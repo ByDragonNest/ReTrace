@@ -29,11 +29,35 @@ def test_hardening_is_not_a_vulnerability():
     assert A.classify(f) == "hardening"
 
 
-def test_isolated_sink_is_informational_not_a_vulnerability():
-    """A dangerous API in the import table with nothing else around it is attack surface."""
-    f = {"title": "exec sink present (CreateProcessA)", "severity": "LOW", "status": "HYPOTHESIS",
-         "vuln_type": "exec", "evidence_bundle": {"isolated_only": True}}
-    assert A.classify(f) == "informational"
+@pytest.mark.parametrize("mode", ["deterministic", "llm"])
+def test_isolated_sink_is_informational_not_a_vulnerability(monkeypatch, mode):
+    """A dangerous API in the import table with nothing else around it is attack surface.
+
+    W1-4: classification reads the report's view, so the finding is the one the sink analyzer
+    really emits (INFO presence severity when no input source is in view), admitted and
+    engine-reviewed. The hand-built HYPOTHESIS/LOW/isolated_only record this test used before
+    cannot come from the analyzer; the engine reviews it as an INDICATOR above INFO, which the
+    report counts as an unconfirmed lead, so the dashboard now does too.
+    """
+    from reforge import config, report_pt, sinks
+    from reforge.engine import intake
+    monkeypatch.setattr(config, "FINDING_AUTHORITY", mode)
+    s = Session("p", "demo")
+    for f in sinks.inventory(["CreateProcessA"])["findings"]:
+        s.add_finding(f, origin=intake.ORIGIN_STATIC, tool="static_analysis")
+    [view] = report_pt.report_view(s)["findings"]
+    assert A.classify(view) == "informational"
+    snap = A.snapshot(s)
+    assert snap["counts"]["informational"] == 1 and snap["counts"]["vulnerabilities"] == 0
+    # With an input source in view the sink is a lead to validate: counted as a vulnerability
+    # candidate, never as confirmed, exactly as the report lists it under 7B.
+    s2 = Session("p", "demo")
+    for f in sinks.inventory(["CreateProcessA", "recv"])["findings"]:
+        s2.add_finding(f, origin=intake.ORIGIN_STATIC, tool="static_analysis")
+    snap2 = A.snapshot(s2)
+    assert snap2["counts"]["vulnerabilities"] == 1
+    assert snap2["counts"]["status"] == {"confirmed": 0, "tentative": 1, "observation": 0,
+                                         "rejected": 0}
 
 
 def test_indicator_status_is_informational():
