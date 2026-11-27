@@ -17,15 +17,18 @@ vulnerability:
 CVSS RULES
   * No CVSS for OBSERVATION / INDICATOR / HYPOTHESIS (returns None).
   * No hard-coded band scores (the old 8.0 / 5.5 / 3.0 defaults are gone).
-  * Every CVSS metric must be justified by a cited evidence id (an observed fact ReTrace holds,
-    not a key the finding's author supplied); an unjustified metric is dropped and
-    the vector is marked incomplete rather than invented.
+  * Every CVSS metric must be justified by a cited evidence id that resolves to a tool record
+    the ReTrace host produced (not a key the finding's author supplied, not model or analyst
+    text, not a bridge post); an unjustified metric is dropped and the vector is marked
+    incomplete rather than invented.
+  * Scores come from `engine.cvss`, the one strict CVSS 3.1 implementation.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
-from . import status as st
+from . import cvss, status as st
+from .. import evidence as _ev
 
 # Severity bands -> a *range*, never a single invented number.
 BANDS = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]
@@ -40,7 +43,7 @@ RISK_FIELDS = [
 
 # The eight base metrics of CVSS 3.1. Each one is justified by a cited evidence id
 # (`cvss_justification = {"AV": "E-0004", ...}`), see justified_cvss().
-_CVSS_METRICS = ["AV", "AC", "PR", "UI", "S", "C", "I", "A"]
+_CVSS_METRICS = cvss.BASE_METRICS
 
 
 def norm_band(v: Any, default: str = "INFO") -> str:
@@ -48,75 +51,81 @@ def norm_band(v: Any, default: str = "INFO") -> str:
     return t if t in _BAND_RANGE else default
 
 
-def cvss_from_vector(vector: str) -> Optional[float]:
-    """Compute the CVSS 3.1 base score from a full vector string. Returns None if incomplete."""
-    if not vector:
-        return None
-    parts = dict(p.split(":", 1) for p in vector.replace("CVSS:3.1/", "").split("/") if ":" in p)
-    if not all(m in parts for m in _CVSS_METRICS):
-        return None
-    av = {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.2}.get(parts["AV"])
-    ac = {"L": 0.77, "H": 0.44}.get(parts["AC"])
-    scope_changed = parts["S"] == "C"
-    # CVSS 3.1 spec: PR Low is 0.62 with Scope Unchanged and 0.68 with Scope Changed.
-    # (It was inverted - L:0.68 when unchanged, 0.5 when changed - which overscored every
-    # PR:L/S:U vector, e.g. AV:N/AC:H/PR:L/UI:R/S:U/C:H/I:H/A:H came out 7.2 instead of 7.1.)
-    pr = {"N": 0.85, "L": 0.62 if not scope_changed else 0.68,
-          "H": 0.27 if not scope_changed else 0.5}.get(parts["PR"])
-    ui = {"N": 0.85, "R": 0.62}.get(parts["UI"])
-    imp = {"H": 0.56, "L": 0.22, "N": 0.0}
-    c, i, a = imp.get(parts["C"]), imp.get(parts["I"]), imp.get(parts["A"])
-    # Explicit rather than `if None in (...)`: a membership test over a tuple of maybe-None
-    # floats reads as a guard but does not narrow the types, so every use below was an operation
-    # on a possible None that only happened to be safe.
-    if av is None or ac is None or pr is None or ui is None:
-        return None
-    if c is None or i is None or a is None:
-        return None
-    iss = 1 - (1 - c) * (1 - i) * (1 - a)
-    impact = 7.52 * (iss - 0.029) - 3.25 * (iss - 0.02) ** 15 if scope_changed \
-        else 6.42 * iss
-    exploit = 8.22 * av * ac * pr * ui
-    if impact <= 0:
-        return 0.0
-    raw = min((1.08 if scope_changed else 1.0) * (impact + exploit), 10.0)
-    import math
-    return math.ceil(raw * 10) / 10.0
+def valid_metrics(raw: Any) -> Dict[str, str]:
+    """The base metrics of a `{metric: value}` dict whose value `engine.cvss.check` accepts.
+
+    A metric named twice ("AV" and "av") with different values is ambiguous and left out, as
+    is anything that is not a base metric or not a valid value for it.
+    """
+    out: Dict[str, str] = {}
+    ambiguous = set()
+    for k, v in (raw.items() if isinstance(raw, dict) else ()):
+        m = str(k).strip().upper()
+        try:
+            value = cvss.check(m, v)
+        except cvss.CvssError:
+            if m in cvss.BASE_VALUES:
+                ambiguous.add(m)
+            continue
+        if out.get(m, value) != value:
+            ambiguous.add(m)
+        out[m] = value
+    return {m: v for m, v in out.items() if m not in ambiguous}
 
 
-def justified_cvss(f: Dict[str, Any]) -> Dict[str, Any]:
-    """Build a CVSS vector using ONLY metrics justified by observed facts (prompt §2).
+def justified_cvss(f: Dict[str, Any],
+                   known: Optional[Mapping[str, Mapping[str, Any]]] = None) -> Dict[str, Any]:
+    """Build a CVSS vector using ONLY metrics justified by tool evidence ReTrace holds (ADR 0007
+    rule 7).
 
     Reads `f['cvss_metrics']` = {"AV":"N", ...} and `f['cvss_justification']` = {"AV": "E-0004",
-    ...}: each metric maps to the evidence id that justifies it. A metric is kept only if its
-    evidence id is one the finding cites (`evidence_refs`, which admission has already resolved
-    against the session's evidence store). If any of the eight metrics is unjustified, the score is
-    None and the vector carries an `(incomplete)` tag — we never fall back to 8.0/5.5/3.0.
+    ...}: each metric maps to the evidence id that justifies it. A metric is kept only when
+    - its value is a valid CVSS 3.1 value for it (`engine.cvss.check`);
+    - its evidence id is one the finding cites (`evidence_refs`, already resolved by admission);
+    - that id resolves, in `known` (the project's `{id: record}` evidence), to a TOOL record the
+      ReTrace host produced (`evidence.is_tool_record` and `evidence.is_host_produced`).
+    Model text (`llm`), analyst notes (`user`), echo servers (`findings`) and bridge-posted
+    records never justify a metric: a bridge record is output an external agent chose to post,
+    so citing it is the same self-certification as citing the model's own words (W2-9 decides
+    when a bridge record may ground a claim). A record stored before ADR 0007 has no producer
+    label and is not counted either, because a bridge post and a host record looked the same
+    then. Without `known` nothing can be checked, so nothing is justified.
+
+    If any of the eight metrics is unjustified the score is None and the vector carries an
+    `(incomplete)` tag; nothing is ever estimated. Returns {score, vector, note, metrics, refs}
+    where `metrics`/`refs` are the justified metrics and the evidence id justifying each.
 
     The older shape, a bare list of justifier key names (`attack_vector_observed`, ...), is not
     accepted: no deterministic code produces it, so the only way it was ever populated was by the
     author of the finding certifying its own vector (ADR 0007).
     """
     if not st.is_confirmed(f.get("status")):
-        return {"score": None, "vector": None,
+        return {"score": None, "vector": None, "metrics": {}, "refs": {},
                 "note": "CVSS withheld: not a confirmed finding"}
-    metrics = {k.upper(): str(v).upper() for k, v in (f.get("cvss_metrics") or {}).items()}
+    metrics = valid_metrics(f.get("cvss_metrics"))
     justification = f.get("cvss_justification")
-    by_metric = ({str(k).upper(): str(v) for k, v in justification.items()}
+    by_metric = ({str(k).strip().upper(): str(v) for k, v in justification.items()}
                  if isinstance(justification, dict) else {})
     cited = {str(r) for r in (f.get("evidence_refs") or [])}
-    kept, missing = {}, []
+    records = known or {}
+    kept: Dict[str, str] = {}
+    refs: Dict[str, str] = {}
+    missing: List[str] = []
     for m in _CVSS_METRICS:
-        if m in metrics and by_metric.get(m) in cited:
+        ref = by_metric.get(m, "")
+        rec = records.get(ref) if ref in cited else None
+        if (m in metrics and rec is not None and _ev.is_tool_record(rec)
+                and _ev.is_host_produced(rec)):
             kept[m] = metrics[m]
+            refs[m] = str(ref)
         else:
             missing.append(m)
     if missing:
-        vec = "CVSS:3.1/" + "/".join(f"{m}:{kept[m]}" for m in _CVSS_METRICS if m in kept)
-        return {"score": None, "vector": vec + " (incomplete)",
+        return {"score": None, "vector": cvss.canonical(kept), "metrics": kept, "refs": refs,
                 "note": "unjustified metrics dropped: " + ", ".join(missing)}
-    vector = "CVSS:3.1/" + "/".join(f"{m}:{kept[m]}" for m in _CVSS_METRICS)
-    return {"score": cvss_from_vector(vector), "vector": vector, "note": "fully justified"}
+    v = cvss.from_metrics(kept)
+    return {"score": cvss.score(v), "vector": cvss.vector(v), "metrics": kept, "refs": refs,
+            "note": "fully justified"}
 
 
 def remediation_priority(f: Dict[str, Any]) -> str:
@@ -138,8 +147,15 @@ def remediation_priority(f: Dict[str, Any]) -> str:
     return "P3" if pot in ("CRITICAL", "HIGH") else "P4"
 
 
-def enrich_risk(f: Dict[str, Any]) -> Dict[str, Any]:
-    """Populate the separated risk fields deterministically. Mutates and returns f."""
+def enrich_risk(f: Dict[str, Any],
+                known: Optional[Mapping[str, Mapping[str, Any]]] = None) -> Dict[str, Any]:
+    """Populate the separated risk fields deterministically. Mutates and returns f.
+
+    `known` is the project's evidence as `{id: record}`; `justified_cvss` needs it to tell a
+    tool record from model text. `cvss_justified` records, for the report, which metrics a cited
+    host tool record justifies and by which id; it is always recomputed here, never kept from
+    the finding.
+    """
     status = st.normalize(f.get("status"))
     # potential vs confirmed severity are distinct.
     pot = norm_band(f.get("potential_severity") or f.get("severity"))
@@ -148,9 +164,14 @@ def enrich_risk(f: Dict[str, Any]) -> Dict[str, Any]:
         f["confirmed_severity"] = norm_band(f.get("confirmed_severity") or f.get("severity"))
     else:
         f["confirmed_severity"] = None
-    cvss = justified_cvss(f)
-    f["cvss_score"] = cvss["score"]
-    f["cvss_vector"] = cvss["vector"]
+    just = justified_cvss(f, known)
+    f["cvss_score"] = just["score"]
+    f["cvss_vector"] = just["vector"]
+    if just["metrics"]:
+        f["cvss_justified"] = {"metrics": just["metrics"], "refs": just["refs"],
+                               "note": just["note"]}
+    else:
+        f.pop("cvss_justified", None)
     f.setdefault("assumptions", [])
     f.setdefault("missing_validation_steps", [])
     f.setdefault("coverage_gaps", [])
