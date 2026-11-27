@@ -175,3 +175,204 @@ def test_the_administrator_reaches_every_declared_route_type(api):
         for path in ("/api/status", "/api/whoami", "/api/projects", "/api/settings",
                      "/api/tools", "/api/servers", "/api/audit", "/api/playbooks"):
             assert api.get(path).status_code == 200, path
+
+
+# --------------------------------------------------------------------------- body-scoped routes
+# The central check in `_route_policy` sees path parameters only. A route that takes its project
+# from the JSON body must call `server.require_body_project` (or, for a file path, which can name
+# another project's upload, `server.require_path_project`). The table below is the functional
+# check; the discovery tests make a new body-scoped route fail here until it calls the helper and
+# has a row in the table.
+import inspect  # noqa: E402
+import typing  # noqa: E402
+
+from pydantic import BaseModel  # noqa: E402
+
+from reforge import server as _server  # noqa: E402
+
+ALICE_PID = "__alice__"          # placeholders, substituted at run time
+ALICE_FILE = "__alice_file__"
+BOB_PID = "__bob__"
+
+#: (method, template) -> (concrete path, JSON body) sent by Bob, who is not a member of Alice's
+#: project.
+BODY_SCOPED = {
+    ("POST", "/api/message"): ("/api/message", {"session_id": ALICE_PID, "text": "hi"}),
+    ("POST", "/api/stop"): ("/api/stop", {"session_id": ALICE_PID}),
+    ("POST", "/api/approve"): ("/api/approve", {"session_id": ALICE_PID, "approval_id": "A-1",
+                                                "decision": "approve"}),
+    ("POST", "/api/local-assist"): ("/api/local-assist", {"session_id": ALICE_PID,
+                                                          "kind": "graph"}),
+    # A real playbook, so a 404 can only come from the project check.
+    ("POST", "/api/playbooks/run"): ("/api/playbooks/run", {"session_id": ALICE_PID,
+                                                            "playbook_id": "__playbook__"}),
+    ("POST", "/api/jobs"): ("/api/jobs", {"session_id": ALICE_PID, "kind": "static_analysis"}),
+    # Bob is a member of A, not of B: one hidden project is enough to refuse.
+    ("POST", "/api/graph/diff"): ("/api/graph/diff", {"session_a": BOB_PID,
+                                                      "session_b": ALICE_PID}),
+    # A file path in the body: Alice's upload is Alice's project data.
+    ("POST", "/api/diff"): ("/api/diff", {"path_a": ALICE_FILE, "path_b": ALICE_FILE}),
+    ("POST", "/api/analyze"): ("/api/analyze", {"file_path": ALICE_FILE}),
+    ("POST", "/api/projects/{pid}/target"): (f"/api/projects/{BOB_PID}/target",
+                                             {"path": ALICE_FILE}),
+}
+
+
+def _body_fields(endpoint) -> set:
+    try:
+        hints = typing.get_type_hints(endpoint)
+    except Exception:
+        hints = getattr(endpoint, "__annotations__", {})
+    fields = set()
+    for hint in hints.values():
+        for candidate in (typing.get_args(hint) or (hint,)):
+            if isinstance(candidate, type) and issubclass(candidate, BaseModel):
+                fields |= set(candidate.model_fields)
+    return fields
+
+
+def _scoped_routes():
+    """(method, template, endpoint, project fields, path fields) for every API route whose body
+    names a project or a file."""
+    out = []
+    for route in app.router.routes:
+        path = getattr(route, "path", "")
+        endpoint = getattr(route, "endpoint", None)
+        if not path.startswith("/api") or endpoint is None:
+            continue
+        fields = _body_fields(endpoint)
+        project = fields & set(_server.PROJECT_BODY_FIELDS)
+        paths = fields & set(_server.PATH_BODY_FIELDS)
+        if project or paths:
+            for method in sorted(route.methods or ()):
+                out.append((method, path, endpoint, project, paths))
+    return out
+
+
+def test_body_scoped_routes_are_discovered():
+    found = {(m, p) for m, p, *_ in _scoped_routes()}
+    # The six the security review listed, and the ones it did not.
+    for key in [("POST", "/api/message"), ("POST", "/api/stop"), ("POST", "/api/approve"),
+                ("POST", "/api/playbooks/run"), ("POST", "/api/jobs"),
+                ("POST", "/api/local-assist"), ("POST", "/api/graph/diff"),
+                ("POST", "/api/diff"), ("POST", "/api/analyze"),
+                ("POST", "/api/projects/{pid}/target")]:
+        assert key in found, key
+
+
+def test_every_body_scoped_route_calls_the_shared_check():
+    """No handler can forget it: a body that names a project or a file means the helper runs."""
+    for method, path, endpoint, project, paths in _scoped_routes():
+        src = inspect.getsource(endpoint)
+        if project:
+            assert "require_body_project(" in src, f"{method} {path} skips require_body_project"
+        if paths:
+            assert "require_path_project(" in src, f"{method} {path} skips require_path_project"
+
+
+def test_every_body_scoped_route_has_a_non_member_case():
+    missing = {(m, p) for m, p, *_ in _scoped_routes()} - set(BODY_SCOPED)
+    assert not missing, f"add these to BODY_SCOPED with a sample body: {sorted(missing)}"
+
+
+@pytest.fixture()
+def two_analysts(api, tmp_path):
+    """Alice owns a project with an uploaded file; Bob owns another. Both are plain analysts."""
+    with _As(Role.ANALYST, "alice"):
+        alice = api.post("/api/projects", json={"name": "alice-engagement"}).json()["id"]
+    with _As(Role.ANALYST, "bob"):
+        bob = api.post("/api/projects", json={"name": "bob-engagement"}).json()["id"]
+    f = tmp_path / alice / "artifacts" / "A-1.bin"
+    f.parent.mkdir(parents=True)
+    f.write_bytes(b"MZ" + b"\0" * 64)
+    return alice, bob, str(f)
+
+
+def _fill(value, alice, bob, alice_file):
+    if isinstance(value, dict):
+        return {k: _fill(v, alice, bob, alice_file) for k, v in value.items()}
+    if isinstance(value, str):
+        from reforge import playbook
+        return (value.replace(ALICE_PID, alice).replace(BOB_PID, bob)
+                .replace(ALICE_FILE, alice_file)
+                .replace("__playbook__", playbook.list_summaries()[0]["id"]))
+    return value
+
+
+@pytest.mark.parametrize("key", sorted(BODY_SCOPED))
+def test_a_non_member_gets_the_same_404_as_on_a_path_scoped_route(api, two_analysts, key):
+    alice, bob, alice_file = two_analysts
+    path, body = BODY_SCOPED[key]
+    with _As(Role.ANALYST, "bob"):
+        reference = api.get(f"/api/projects/{alice}")          # path-scoped: the central check
+        assert reference.status_code == 404
+        r = api.request(key[0], _fill(path, alice, bob, alice_file),
+                        json=_fill(body, alice, bob, alice_file))
+    assert r.status_code == reference.status_code, f"{key}: {r.status_code} {r.text[:200]}"
+    assert r.json()["error"]["code"] == reference.json()["error"]["code"] == "not_found"
+
+
+def test_a_missing_project_and_a_hidden_one_answer_alike(api, two_analysts):
+    """No existence oracle (the review's `local-assist` case)."""
+    alice, _bob, _f = two_analysts
+    with _As(Role.ANALYST, "bob"):
+        hidden = api.post("/api/local-assist", json={"session_id": alice, "kind": "graph"})
+        absent = api.post("/api/local-assist", json={"session_id": "nope", "kind": "graph"})
+    assert hidden.status_code == absent.status_code == 404
+    assert hidden.json()["error"]["message"] == absent.json()["error"]["message"]
+
+
+def test_members_still_reach_their_own_project(api, two_analysts):
+    alice, bob, alice_file = two_analysts
+    with _As(Role.ANALYST, "alice"):
+        assert api.post("/api/stop", json={"session_id": alice}).status_code == 200
+        r = api.post("/api/approve", json={"session_id": alice, "approval_id": "A-1",
+                                           "decision": "deny"})
+        assert r.status_code == 200 and r.json() == {"ok": False}
+        assert api.post("/api/analyze", json={"file_path": alice_file}).status_code == 200
+    with _As(Role.ANALYST, "bob"):
+        assert api.post("/api/stop", json={"session_id": bob}).status_code == 200
+
+
+def test_a_refused_approval_is_not_audited_as_a_grant(api, two_analysts):
+    from reforge import audit
+    alice, _bob, _f = two_analysts
+    with _As(Role.ANALYST, "bob"):
+        api.post("/api/approve", json={"session_id": alice, "approval_id": "A-9",
+                                       "decision": "approve"})
+    grants = [e for e in audit.read(limit=100, action="approval.grant")
+              if (e.get("detail") or {}).get("approval_id") == "A-9"]
+    assert not grants
+    denied = audit.read(limit=100, action="authz.denied", project_id=alice)
+    assert denied, "the refusal itself is audited"
+
+
+def test_jobs_are_visible_and_cancellable_only_by_project_members(api, two_analysts):
+    from reforge.job_manager import manager as jm
+    alice, _bob, _f = two_analysts
+    job = jm.submit("no-such-kind", {"session_id": alice})       # fails at once, no task
+    try:
+        with _As(Role.ANALYST, "bob"):
+            assert job.id not in [j["id"] for j in api.get("/api/jobs").json()["jobs"]]
+            assert api.get(f"/api/jobs/{job.id}").status_code == 404
+            assert api.post(f"/api/jobs/{job.id}/cancel").status_code == 404
+            # The same answer as for a job that does not exist.
+            assert api.get("/api/jobs/J-nothere").status_code == 404
+        with _As(Role.ANALYST, "alice"):
+            assert job.id in [j["id"] for j in api.get("/api/jobs").json()["jobs"]]
+            got = api.get(f"/api/jobs/{job.id}")
+            assert got.status_code == 200 and got.json()["project_id"] == alice
+            assert api.post(f"/api/jobs/{job.id}/cancel").status_code == 200
+        with _As(Role.SECURITY_MANAGER, "carol"):     # sees every project, so every job
+            assert job.id in [j["id"] for j in api.get("/api/jobs").json()["jobs"]]
+    finally:
+        jm.forget_project(alice)
+
+
+def test_a_session_created_through_the_legacy_route_is_owned(api):
+    """An ownerless project is visible to everyone; `/api/sessions` must not make one."""
+    with _As(Role.ANALYST, "alice"):
+        sid = api.post("/api/sessions").json()["session_id"]
+    assert _server.store.get(sid).owner == "alice"
+    with _As(Role.ANALYST, "bob"):
+        assert api.post("/api/stop", json={"session_id": sid}).status_code == 404

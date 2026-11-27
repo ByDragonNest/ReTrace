@@ -379,6 +379,37 @@ def can_access(principal, session) -> bool:
         return True
     return principal.can(Permission.PROJECT_DELETE) or principal.can(Permission.PROJECT_SHARE)
 
+def remove_project_files(pid: str, *, mirror: bool = True) -> Dict[str, Any]:
+    """Everything a deleted project leaves outside its database row, removed.
+
+    The JSON mirror (which `db.migrate_json_projects` would otherwise import back on the next
+    start, resurrecting a purged project), the project's jobs and their persisted records, and
+    `workspace/<pid>/` through the confined `workspace.remove_project_dir`. Used by the hard delete
+    and by `db.purge_expired`; never by the soft delete, which must keep all of it for restore.
+    """
+    from . import workspace
+    from .job_manager import manager as _jobs
+
+    out: Dict[str, Any] = {}
+    if mirror:
+        path = config.PROJECTS_DIR / f"{pid}.json"
+        try:
+            if path.is_file():
+                path.unlink()
+        except OSError:
+            pass
+    try:
+        out["jobs_removed"] = _jobs.forget_project(pid)
+    except Exception:                       # noqa: BLE001 - never block the file removal on jobs
+        out["jobs_removed"] = 0
+    ws = workspace.remove_project_dir(pid)
+    out.update(workspace_removed=ws["removed"], files_removed=ws["files_removed"],
+               bytes_removed=ws["bytes_removed"])
+    if ws.get("error"):
+        out["workspace_error"] = ws["error"]
+    return out
+
+
 class SessionStore:
     def __init__(self):
         self._sessions: Dict[str, Session] = {}
@@ -484,6 +515,18 @@ class SessionStore:
         return out
 
     def delete(self, sid: str) -> bool:
+        return self.delete_with_report(sid)["deleted"]
+
+    def delete_with_report(self, sid: str) -> Dict[str, Any]:
+        """Hard-delete a project: its row (and, by cascade, its fingerprint key), its JSON mirror,
+        its jobs and its workspace directory. Returns what was removed, for the audit record.
+
+        This is the analyst's "delete this engagement", and at contract end an NDA usually means
+        the client's binary and raw evidence must go with it, not only the database row. The
+        workspace is removed only when a project was actually deleted, so a mistyped id can never
+        remove a directory that is not a project's. The reversible path is the retention sweep's
+        soft delete (`db.sweep_expired`), which keeps everything for `db.restore_project`.
+        """
         self._sessions.pop(sid, None)
         deleted = False
         try:
@@ -495,4 +538,7 @@ class SessionStore:
         if path.is_file():
             path.unlink()
             deleted = True
-        return deleted
+        report: Dict[str, Any] = {"deleted": deleted}
+        if deleted:
+            report.update(remove_project_files(sid, mirror=False))
+        return report
