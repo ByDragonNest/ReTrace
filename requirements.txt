@@ -54,6 +54,5 @@ requests>=2.31.0         # HTTP client for the x64dbg bridge
 #      pip install -e ".[reports]"    python-docx, xhtml2pdf - DOCX / PDF export
 #      pip install -e ".[knowledge]"  pypdf            - methodology PDF ingestion
 #      pip install -e ".[neo4j]"      neo4j            - optional Evidence Graph mirror
-#      pip install -e ".[servers]"    flare-floss      - obfuscated-string MCP server
 #      pip install -e ".[dev]"        pytest, ruff, mypy
 #  See requirements-angr.txt for reach_mcp (angr goes in its own virtualenv).

@@ -193,7 +193,6 @@ const PLAYBOOK_STEP_LABELS = {
   finding_validation:"validate findings",
   report_generation:"generate report",
   static_triage:"static triage",
-  floss_strings:"FLOSS strings",
   load_both_versions:"load both versions",
   binary_diff:"binary diff",
   changed_function_review:"review changed functions",
@@ -1278,10 +1277,7 @@ function downloadJson(obj, name){
 }
 async function exportGraphArtifact(kind){
   if(!sessionId) return;
-  let url=`/api/projects/${sessionId}/export/${kind}`;
-  if(kind==="cyclonedx" && confirm("Enrich the SBOM with known CVEs (requires a connection to NVD)? Cancel for an offline export.")){
-    url+="?online=true";
-  }
+  const url=`/api/projects/${sessionId}/export/${kind}`;
   try{
     const r=await fetch(url);
     if(!r.ok){ alert("Export failed."); return; }

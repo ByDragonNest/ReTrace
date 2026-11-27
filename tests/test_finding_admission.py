@@ -420,7 +420,8 @@ def test_the_refusal_names_the_gap(authority):
 
 
 def test_an_echo_server_record_does_not_count_as_tool_evidence(authority):
-    """findings_mcp records whatever the model sends it; citing it proves nothing."""
+    """findings_mcp recorded whatever the model sent it; citing it proves nothing. The server is
+    gone (W1-9), but projects stored before that can still hold its records."""
     s, [eid] = _session_with(_host("mcp", "finding recorded", "findings__finding_add"))
     with pytest.raises(intake.EvidenceRequired):
         s.add_finding({**_BASE, "status": "CONFIRMED", "evidence_refs": [eid]},
@@ -695,7 +696,8 @@ def _triage(binary, exit_code, kind):
     """The report servers/fuzz_mcp.py:triage_crash prints (the classified-crash branch)."""
     return (f"# Triage: c1.bin\ntarget: `{binary}`\nexit code: {exit_code}\n\n## Classification\n"
             f"- type: **{kind}**\n- estimated severity: **info**\n- CWE: n/d\n- description\n\n"
-            "If you confirm the finding, record it with `finding_add` on the findings server.")
+            "If you confirm the finding, record it with `add_finding` (in ReTrace) or "
+            "`retrace_add_finding` (from an external harness), citing this output's evidence id.")
 
 
 TRIAGE_OF_TARGET = _triage(PROJECT_TARGET, -11, "SIGSEGV")
@@ -722,7 +724,8 @@ _FALSE_OUTPUT = (  # servers/fuzz_mcp.py triage_crash(binary="/usr/bin/false", .
     "- type: **unknown**\n- estimated severity: **info**\n- CWE: n/d\n- no recognised crash "
     "pattern in the output\n\nNo extractable stack trace: without symbols deduplication is "
     "unreliable. Build with symbols or use an ASAN build.\n\n<details>Output debugger\n\n"
-    "</details>\n\nIf you confirm the finding, record it with `finding_add` on the findings server.")
+    "</details>\n\nIf you confirm the finding, record it with `add_finding` (in ReTrace) or "
+    "`retrace_add_finding` (from an external harness), citing this output's evidence id.")
 
 
 @pytest.mark.parametrize("output,target", [

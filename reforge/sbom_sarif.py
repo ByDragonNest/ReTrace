@@ -119,12 +119,12 @@ def _bom_ref(comp: Dict[str, Any]) -> str:
 
 
 def to_cyclonedx(components: List[Dict[str, Any]], *,
-                 binary_name: str = "binary",
-                 online: bool = False, api_key: str = "") -> Dict[str, Any]:
+                 binary_name: str = "binary") -> Dict[str, Any]:
     """Build a CycloneDX 1.5 SBOM from the identified components (libs.fingerprint).
 
-    With `online=True`, each component is enriched with its candidate CVEs via NVD (best-effort),
-    reported both as properties and in the document's standard `vulnerabilities` section.
+    Offline: nothing is looked up. A component that already carries `cves` (a caller-supplied,
+    version-matched list) is reported both as properties and in the standard `vulnerabilities`
+    section. There is no keyword CVE search: it returned CVEs for every version of a library.
     """
     comps = []
     vulns = []
@@ -137,13 +137,6 @@ def to_cyclonedx(components: List[Dict[str, Any]], *,
             "version": c.get("version") or "unknown",
         }
         cves = c.get("cves") or []
-        if online and not cves:
-            try:
-                from . import libs
-                cves = libs.nvd_lookup(c.get("keyword") or c.get("library") or "",
-                                       c.get("version") or "", api_key)
-            except Exception:  # noqa: BLE001
-                cves = []
         if cves:
             entry["properties"] = [{"name": "reforge:candidate_cves",
                                     "value": ", ".join(cv.get("id", "") for cv in cves)}]
@@ -193,7 +186,7 @@ def _cdx_sev(sev: str) -> str:
     return band.lower() if band else "unknown"
 
 
-def cyclonedx_from_session(session, *, online: bool = False, api_key: str = "") -> Dict[str, Any]:
+def cyclonedx_from_session(session) -> Dict[str, Any]:
     """CycloneDX SBOM derived from the session's binary (component fingerprints)."""
     from . import libs
     binary_name = "binary"
@@ -204,8 +197,7 @@ def cyclonedx_from_session(session, *, online: bool = False, api_key: str = "") 
     path = getattr(session, "target_path", None)
     if path:
         try:
-            with open(path, "rb") as fh:
-                components = libs.fingerprint(fh.read())
+            components = libs.scan_file(path)["components"]
         except OSError:
             components = []
     # Fallback: derive the components from third_party_component findings.
@@ -218,7 +210,7 @@ def cyclonedx_from_session(session, *, online: bool = False, api_key: str = "") 
                 parts = tail.rsplit(" ", 1)
                 if len(parts) == 2:
                     components.append({"library": parts[0], "version": parts[1]})
-    return to_cyclonedx(components, binary_name=binary_name, online=online, api_key=api_key)
+    return to_cyclonedx(components, binary_name=binary_name)
 
 
 def dumps(obj: Dict[str, Any]) -> str:

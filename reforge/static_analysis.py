@@ -159,9 +159,7 @@ def analyze(path: str) -> Dict[str, Any]:
     # Sink/source inventory: kept ONLY as attack-surface context (where to point Ghidra/x64dbg),
     # never as findings. Presence of a dangerous sink is not a vulnerability.
     attack = sinks.inventory(imports)
-    from . import config as _cfg
-    libsres = libs.audit(path, online=getattr(_cfg, "NVD_ONLINE_LOOKUP", False),
-                         api_key=getattr(_cfg, "NVD_API_KEY", ""))
+    libsres = libs.audit(path)
     if libsres.get("findings"):
         findings = findings + libsres["findings"]
     crypto = cryptosec.scan(data, imports)
