@@ -61,8 +61,9 @@
     {
       "name": "retrace_raw_export",
       "risk_class": "write_or_patch",
-      "capability": "Writes the whole unredacted project (findings, strings, imports, evidence, graph) as Markdown to the path given in save_to.",
-      "cost": "medium"
+      "capability": "Writes the whole unredacted project (findings, strings, imports, evidence, graph) as a new Markdown file under the project's exports folder; never overwrites.",
+      "cost": "medium",
+      "requires_approval_always": true
     },
     {
       "name": "retrace_record_dataflow",
@@ -90,8 +91,8 @@
     },
     {
       "name": "retrace_workflow",
-      "risk_class": "safe_read",
-      "capability": "Reads the current workflow phase; set_phase pins or unpins it.",
+      "risk_class": "write_or_patch",
+      "capability": "Reads the current workflow phase; with set_phase it pins or unpins the phase stored in the project.",
       "cost": "fast"
     }
   ]

@@ -515,7 +515,16 @@ with `REFORGE_AGENT_MODE`:
 
 The same project can be worked from another harness through `servers/retrace_mcp.py` (findings go
 through the same admission). `scripts/claude_permissions.py` turns the MCP manifests into Claude
-Code permission rules, so the servers have one policy whichever front-end drives them.
+Code permission rules, so the servers have one policy whichever front-end drives them. It imports
+`reforge`, so run it with the project's dependencies installed (the ReTrace venv).
+`retrace_raw_export` writes only new `.md` files under `workspace/<project>/exports/`, or under
+`RETRACE_EXPORT_DIR` when that is set.
+
+The fuzz server (`servers/fuzz_mcp.py`) runs the target on crash inputs, so it runs only a native
+executable (PE, ELF, Mach-O) that sits, with its crash files and output folders, inside the
+project workspace, a folder in `external_roots`, or a folder listed in `REFORGE_TARGET_ROOTS`
+(separated by the OS path separator, set in the server's `env`). Roots that are `/`, your home
+folder or a system folder are ignored.
 
 ## Offline static fallback & local LLM
 

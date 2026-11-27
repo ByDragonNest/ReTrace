@@ -168,8 +168,8 @@
     },
     {
       "name": "MiscParseExpression",
-      "risk_class": "sensitive_read",
-      "capability": "Parse expression using Script API (numeric / duint result only NO STRINGS).",
+      "risk_class": "write_or_patch",
+      "capability": "Evaluates an x64dbg expression. Expressions can assign registers and memory and call plugin functions, so it can change the debuggee.",
       "cost": "medium"
     },
     {
