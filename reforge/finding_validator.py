@@ -87,7 +87,11 @@ def validate_finding(f: Dict[str, Any],
     warnings: List[str] = []
 
     has_cs = _has_callsite(f)
-    has_eid = _has_evidence_id(reviewed)
+    known_ids = ({str(e.get("id")) for e in known_evidence if isinstance(e, Mapping)}
+                 if known_evidence is not None else None)
+    cited = [r for r in (f.get("evidence_refs") or [])
+             if known_ids is None or str(r) in known_ids]
+    has_eid = _has_evidence_id({**f, "evidence_refs": cited})
     has_s2s = bool(f.get("source_to_sink")) or bool(bundle.get("source") and bundle.get("sink"))
     has_dyn = bool(bundle.get("runtime_observed"))
 

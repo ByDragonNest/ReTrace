@@ -272,13 +272,83 @@ def _model_dispute(prior: Mapping[str, Any], candidate: Mapping[str, Any], tool:
         changes["severity"] = want_sev
     if not changes:
         return None
-    reason = candidate.get("dispute_reason") or candidate.get("description") or ""
+    # Only the model's stated reason. Falling back to its `description` put attacker-shaped text
+    # (a "note to reviewer" planted in the target) into the analyst's dispute view.
+    reason = str(candidate.get("dispute_reason") or "").strip() or NO_REASON
     return {**changes,
             "from_status": st.normalize(prior.get("status")),
             "from_severity": str(prior.get("severity") or "").upper() or None,
-            "reason": str(reason)[:1000], "evidence_refs": list(refs),
+            "reason": reason[:1000], "evidence_refs": list(refs),
             "tool": tool or "llm", "ts": time.time(),
             "applies_with": "finding:review"}
+
+
+NO_REASON = "no reason given"
+
+#: What the owner of a finding decides. A write by anyone else cannot change these.
+_VERDICT_FIELDS = (
+    "status", "severity", "confirmed_severity", "potential_severity", "confidence", "cwe",
+    "cvss_score", "cvss_vector", "remediation_priority", "declared_status", "status_ceiling",
+    "status_capped", "status_capped_note", "status_reasons", "evidence_bundle", "antifp_fired",
+    "deterministic_review", "status_authority", "llm_cvss_vector",
+)
+
+
+def _lowered(new: Mapping[str, Any], prior: Mapping[str, Any]) -> bool:
+    """True when `new` has a lower status, severity or confirmed severity than `prior`."""
+    from . import schema as sc
+
+    old_s, new_s = st.normalize(prior.get("status")), st.normalize(new.get("status"))
+    if new_s == st.REJECTED and old_s != st.REJECTED:
+        return True
+    if old_s != st.REJECTED and st.rank(new_s) < st.rank(old_s):
+        return True
+    for key in ("severity", "confirmed_severity"):
+        if prior.get(key) and (not new.get(key)
+                               or sc._band_rank(new[key]) > sc._band_rank(prior[key])):
+            return True
+    return False
+
+
+def _gate_induced_dispute(prior: Mapping[str, Any], gated: Mapping[str, Any],
+                          tool: str) -> Dict[str, Any]:
+    """A dispute recording what re-gating with the model's text would have done."""
+    return {"status": st.normalize(gated.get("status")),
+            "severity": str(gated.get("severity") or "").upper() or None,
+            "from_status": st.normalize(prior.get("status")),
+            "from_severity": str(prior.get("severity") or "").upper() or None,
+            "reason": ("gate-induced: re-evaluating the finding with the model's text lowers it; "
+                       "not applied because the model does not own this finding"),
+            "gate_induced": True, "evidence_refs": [],
+            "tool": tool or "llm", "ts": time.time(), "applies_with": "finding:review"}
+
+
+def _trim_history(history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """At most _HISTORY_MAX entries, and the creator's entry is never evicted."""
+    if len(history) <= _HISTORY_MAX:
+        return history
+    return [history[0]] + history[-(_HISTORY_MAX - 1):]
+
+
+def _provenance_cap(declared: str, prov: Mapping[str, Any], unresolved: List[str],
+                    known: Optional[Mapping[str, Mapping[str, Any]]], refs: List[Any]
+                    ) -> Tuple[str, str]:
+    """Rules 2-3 as a cap, for a status the model's authority would otherwise keep.
+
+    Returns (status, note); the note is empty when the status stands.
+    """
+    if not st.is_confirmed(declared):
+        return declared, ""
+    if not prov.get("tool_evidence"):
+        gap = _evidence_gap([str(r) for r in refs], unresolved, known)
+        return st.HYPOTHESIS, f"declared {declared}, stored as HYPOTHESIS: {gap}"
+    if declared == st.CONFIRMED_DYNAMIC and not prov.get("host_runtime"):
+        # The "confirmed" judgement stays the model's; only the "dynamic" label is corrected.
+        return st.CONFIRMED_STATIC, (
+            f"declared {st.CONFIRMED_DYNAMIC}, stored as {st.CONFIRMED_STATIC}: "
+            f"{adapter.NO_HOST_RUNTIME} (a bridge-posted or static record does not show "
+            "runtime behaviour)")
+    return declared, ""
 
 
 def admit(candidate: Dict[str, Any], *, origin: str,
@@ -354,6 +424,12 @@ def admit(candidate: Dict[str, Any], *, origin: str,
                 base.pop("evidence_bundle", None)
             if clean_candidate.get("evidence_refs") is not None and not unresolved:
                 base.pop("unresolved_evidence_refs", None)
+            # Evidence accumulates: citing one new id must not drop the ones already cited
+            # (a model citing a single non-tool id could otherwise shed the tool refs).
+            refs = [str(r) for r in prior.get("evidence_refs") or []]
+            refs += [str(r) for r in merged.get("evidence_refs") or []]
+            if refs:
+                base["evidence_refs"] = list(dict.fromkeys(refs))
             merged = base
     if llm_authority:
         merged["status_authority"] = "llm"
@@ -361,6 +437,8 @@ def admit(candidate: Dict[str, Any], *, origin: str,
         merged.pop("status_authority", None)
 
     declared = st.normalize(merged.get("status"))
+    # A note describes THIS write's cap; an earlier one must not be shown again as if it were.
+    merged.pop("status_capped_note", None)
     prov = (provenance(merged.get("evidence_refs") or [], known)
             if owner in UNTRUSTED_ORIGINS else None)
     capped_note = ""
@@ -378,18 +456,11 @@ def admit(candidate: Dict[str, Any], *, origin: str,
                     f"record ReTrace holds (tool output, not model or analyst text); {gap}. "
                     "Nothing was stored. Cite the E-#### id shown on the tool result that proves "
                     "it, or record the finding as HYPOTHESIS.")
-            if llm_authority:
-                # Inherited from an earlier write (or a legacy record): the model did not assert
-                # it now, so it is capped rather than refused - nothing can stand as CONFIRMED.
-                merged["status"] = st.HYPOTHESIS
-                capped_note = f"declared {declared}, stored as HYPOTHESIS: {gap}"
-            # Otherwise the deterministic gate applies and the bounded ceiling caps it.
-        elif declared == st.CONFIRMED_DYNAMIC and not prov["host_runtime"] and llm_authority:
-            # The "confirmed" judgement stays the model's; only the "dynamic" label is corrected.
-            merged["status"] = st.CONFIRMED_STATIC
-            capped_note = (f"declared {st.CONFIRMED_DYNAMIC}, stored as {st.CONFIRMED_STATIC}: "
-                           f"{adapter.NO_HOST_RUNTIME} (a bridge-posted or static record does "
-                           "not show runtime behaviour)")
+        if llm_authority:
+            # Inherited from an earlier write (or a legacy record), or a dynamic label without a
+            # host runtime record: capped. The deterministic gate handles the other modes.
+            merged["status"], capped_note = _provenance_cap(declared, prov, unresolved, known,
+                                                            merged.get("evidence_refs") or [])
 
     gated = adapter.normalize([merged], binary_sha256, provenance=prov)
     if not gated:
@@ -409,6 +480,20 @@ def admit(candidate: Dict[str, Any], *, origin: str,
     if tool_version and owner == origin:
         admitted["produced_by_tool_version"] = tool_version
 
+    if prior is not None and owner != origin:
+        # A writer that does not own the finding cannot change its verdict, not even indirectly:
+        # its prose re-runs the gate, and anti-FP trigger words ("memcpy", "SELECT") in a
+        # model's description used to lower someone else's finding with no dispute recorded.
+        # The prose is kept; the verdict is the owner's. A lowering the gate would have made is
+        # recorded as a (gate-induced) dispute for the analyst.
+        if origin == ORIGIN_LLM and not dispute and _lowered(admitted, prior):
+            dispute = _gate_induced_dispute(prior, admitted, tool)
+        for key in _VERDICT_FIELDS:
+            if key in prior:
+                admitted[key] = prior[key]
+            else:
+                admitted.pop(key, None)
+
     history = list((prior or {}).get("origin_history") or [])
     if prior is not None and not history:
         history.append({"origin": prior_origin, "action": "created",
@@ -417,16 +502,16 @@ def admit(candidate: Dict[str, Any], *, origin: str,
     action = "created" if prior is None else ("disputed" if dispute else
                                               "enriched" if foreign else "updated")
     history.append({"origin": origin, "action": action, "ts": now, "tool": tool or ""})
-    admitted["origin_history"] = history[-_HISTORY_MAX:]
 
     if dispute:
         admitted["model_dispute"] = dispute
     elif origin == ORIGIN_HUMAN and admitted.get("model_dispute"):
         # An analyst's write decides the finding; a pending model dispute is closed by it.
         closed = admitted.pop("model_dispute")
-        admitted["origin_history"].append({
+        history.append({
             "origin": ORIGIN_HUMAN, "action": "dispute_closed", "ts": now, "tool": tool or "",
             "dispute": {k: closed.get(k) for k in ("status", "severity", "tool", "ts")}})
+    admitted["origin_history"] = _trim_history(history)
 
     if rejected:
         # Kept on the record: an operator reviewing a finding should be able to see that a model
@@ -445,16 +530,42 @@ def engine_review(finding: Mapping[str, Any], *,
     resolved against `known_evidence`, untrusted origins are bounded by what those records prove,
     and `adapter.review` makes the verdict. Returns the reviewed COPY; the stored finding is not
     touched. A record without an origin is treated as an analyst's, as admit_legacy does.
+
+    The model's authority is read from the CURRENT setting, not from a `status_authority` flag
+    stored on the record: a finding written under LLM authority is gated when the operator has
+    since switched to deterministic, and an unbacked CONFIRMED stored before ADR 0007 is capped
+    by rules 2-3 here exactly as it would be on its next write.
     """
     g = dict(finding)
     known = _ev.index(known_evidence)
     refs = [str(r) for r in g.get("evidence_refs") or []]
-    if known is not None:
-        refs = [r for r in refs if r in known]
-        g["evidence_refs"] = refs
+    resolved = [r for r in refs if r in known] if known is not None else refs
     owner = _origin_of(g)
-    prov = provenance(refs, known) if owner in UNTRUSTED_ORIGINS else None
-    return adapter.review(g, provenance=prov)
+    prov = provenance(resolved, known) if owner in UNTRUSTED_ORIGINS else None
+    note = ""
+    if owner == ORIGIN_LLM and _llm_has_authority():
+        g["status_authority"] = "llm"
+        if prov is not None:
+            unresolved = [r for r in refs if r not in resolved]
+            g["status"], note = _provenance_cap(st.normalize(g.get("status")), prov,
+                                                unresolved, known, resolved)
+    else:
+        g.pop("status_authority", None)
+    reviewed = adapter.review(g, provenance=prov)
+    if note:
+        reviewed["status_capped_note"] = note
+    return reviewed
+
+
+def engine_view(findings: Iterable[Mapping[str, Any]], *,
+                known_evidence: Optional[_ev.EvidenceStore] = None,
+                binary_sha256: str = "") -> List[Dict[str, Any]]:
+    """`engine_review` over every finding, then deduplication: the report's view (ADR 0007 §6)."""
+    from . import dedup
+
+    work = [engine_review(f, known_evidence=known_evidence) for f in findings or []
+            if isinstance(f, Mapping)]
+    return dedup.deduplicate(work, binary_sha256)
 
 
 def apply_model_dispute(finding: Dict[str, Any], *, reason: str, reviewer: str = "",
@@ -478,7 +589,10 @@ def apply_model_dispute(finding: Dict[str, Any], *, reason: str, reviewer: str =
     admitted, _ = admit(candidate, origin=ORIGIN_HUMAN, prior=finding,
                         binary_sha256=binary_sha256, tool=f"analyst:{reviewer or 'unknown'}",
                         known_evidence=known_evidence)
-    admitted["origin_history"][-1].update(action="dispute_applied", reason=str(reason)[:1000])
+    admitted["origin_history"] = _trim_history(list(admitted["origin_history"]) + [{
+        "origin": ORIGIN_HUMAN, "action": "dispute_applied", "ts": time.time(),
+        "tool": f"analyst:{reviewer or 'unknown'}", "reason": str(reason)[:1000],
+        "dispute": {k: dispute.get(k) for k in ("status", "severity", "tool", "ts")}}])
     return admitted
 
 

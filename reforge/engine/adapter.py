@@ -16,8 +16,11 @@ evidence records the finding cites and ReTrace holds. The ceiling is then bounde
 records, never by what the finding says about itself:
 
 * CONFIRMED_DYNAMIC needs a cited runtime-tool record produced by the ReTrace host;
-* CONFIRMED_STATIC needs a cited tool record (not `llm`, not `user`) and a call site taken from
-  `location`, not from anywhere in the prose;
+* a call site is taken from `location`, not from anywhere in the prose;
+* source->sink, reachability and an absent control written by the author (a `source_to_sink`
+  dict, or prose such as "no validation") are kept for display but never promote, so the engine
+  does not reach CONFIRMED_STATIC on an untrusted author's own words (deriving source->sink from
+  evidence records is W2-9);
 * nothing promotes on `evidence_source`, a declared status, or a bundle the candidate supplied.
 
 `provenance=None` means a trusted deterministic origin, whose inference is unchanged.
@@ -47,6 +50,8 @@ NON_PROMOTING_KEYS = frozenset({"isolated_only", "string_context", "observation_
 
 NO_TOOL_EVIDENCE = "no cited tool evidence record (CONFIRMED needs one)"
 NO_HOST_RUNTIME = "no cited runtime-tool evidence produced by the ReTrace host"
+NO_S2S_EVIDENCE = ("source->sink written by the finding's author, not derived from evidence "
+                   "(kept for display; does not promote)")
 
 
 def _text(f: Dict[str, Any]) -> str:
@@ -68,8 +73,10 @@ def infer_bundle(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = No
     if existing:
         return dict(existing)
 
-    # A full structured source_to_sink dict is authoritative.
-    if f.get("source_to_sink"):
+    # A full structured source_to_sink dict is authoritative - from a deterministic analyzer.
+    # Written by a model or an analyst it is a claim, not an observation: it is kept on the
+    # finding for display (and its gaps reported) but never feeds a promoting key.
+    if trusted and f.get("source_to_sink"):
         b = evidence_gate.to_bundle(f["source_to_sink"])
         b.pop("_gaps", None)
         b.pop("_complete", None)
@@ -102,8 +109,10 @@ def infer_bundle(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = No
     if isinstance(fingerprints, (list, tuple)) and len(fingerprints) >= 2:
         bundle["independent_fingerprints"] = len(fingerprints)
 
-    s2s_hint = bool(_S2S_HINT.search(text))
-    control_absent = bool(_CONTROL_ABSENT.search(text))
+    # Prose hints ("source-to-sink", "no validation") are the author's own words. Only a trusted
+    # analyzer's prose may promote; for llm/human authors they can still lower (isolated_only).
+    s2s_hint = trusted and bool(_S2S_HINT.search(text))
+    control_absent = trusted and bool(_CONTROL_ABSENT.search(text))
     isolated = bool(_ISOLATED.search(text)) and not call_site and not s2s_hint
 
     # A declared static confirmation is honoured only if the evidence actually supports a full
@@ -130,26 +139,36 @@ def infer_bundle(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = No
     return bundle
 
 
-def bound(bundle: Dict[str, Any], provenance: Optional[Dict[str, Any]]
+def bound(bundle: Dict[str, Any], provenance: Optional[Dict[str, Any]], location: str = ""
           ) -> Tuple[Dict[str, Any], List[str]]:
-    """Remove from `bundle` what the cited evidence records do not support. Returns (bundle, why).
+    """Keep only what the cited evidence records support. Returns (bundle, why).
 
     `provenance` is `{"tool_evidence": bool, "host_runtime": bool}` (see `intake.provenance`);
-    None means a trusted origin and leaves the bundle alone.
+    None means a trusted origin and leaves the bundle alone. For an untrusted author the bundle is
+    an allow-list: the keys that can only lower the ceiling, `call_site` when `location` itself
+    names one, and `runtime_observed` when a cited host runtime record backs it. Everything else
+    (source/sink, reachability, dataflow, absent control, fingerprints, anti-FP corroboration
+    flags) is an assertion, whether it came from the candidate, a model-written `source_to_sink`
+    or a bundle stored before ADR 0007.
     """
     if provenance is None:
         return bundle, []
-    out = dict(bundle or {})
+    src = dict(bundle or {})
+    out = {k: v for k, v in src.items() if k in NON_PROMOTING_KEYS}
     why: List[str] = []
-    if out.get("runtime_observed") and not provenance.get("host_runtime"):
-        out.pop("runtime_observed", None)
-        why.append(NO_HOST_RUNTIME)
-    if not provenance.get("tool_evidence"):
-        dropped = [k for k in ("dataflow_complete", "independent_fingerprints") if out.get(k)]
-        for k in dropped:
-            out.pop(k, None)
-        if dropped:
-            why.append(NO_TOOL_EVIDENCE)
+    if src.get("call_site") and _PRECISE_LOC.search(location or ""):
+        out["call_site"] = src["call_site"]
+    if src.get("runtime_observed"):
+        if provenance.get("host_runtime"):
+            out["runtime_observed"] = True
+        else:
+            why.append(NO_HOST_RUNTIME)
+    if any(src.get(k) for k in ("source", "sink", "reachable", "dataflow_complete",
+                                "control_absent")):
+        why.append(NO_S2S_EVIDENCE)
+    if src.get("independent_fingerprints"):
+        why.append(NO_TOOL_EVIDENCE if not provenance.get("tool_evidence")
+                   else "fingerprints asserted by the finding's author do not count")
     return out, why
 
 
@@ -164,12 +183,18 @@ def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None) ->
     g = dict(f)
     declared = st.normalize(g.get("status"))
     g["declared_status"] = declared
-    bundle, why = bound(infer_bundle(g, provenance=provenance), provenance)
+    location = str(g.get("location") or "")
+    bundle, why = bound(infer_bundle(g, provenance=provenance), provenance, location)
     g["evidence_bundle"] = bundle
     if g.get("source_to_sink"):
+        # Always run for the coverage gaps it reports; for an untrusted author the presence of
+        # the s2s keys it merges in is the author's claim, so the bounded bundle is put back.
         evidence_gate.gate_finding(g)
-        g["evidence_bundle"], more = bound(g["evidence_bundle"], provenance)
-        why += [w for w in more if w not in why]
+        if provenance is not None:
+            if any(g["evidence_bundle"].get(k) for k in ("source", "sink", "reachable",
+                                                          "dataflow_complete", "control_absent")):
+                why.append(NO_S2S_EVIDENCE)
+            g["evidence_bundle"] = bundle
     if provenance is not None:
         # Say why a confirmation cannot stand even when no bundle key had to be removed.
         if st.is_confirmed(declared) and not provenance.get("tool_evidence"):

@@ -153,12 +153,14 @@ class Session:
         outputs are written under the project's workspace and referenced (not kept in the prompt)."""
         h = ev.get("hash")
         if h:
+            # Dedup only within the same producer and tool. Matching on the output hash alone let
+            # an external agent pre-post output it could predict (a decompilation) under a runtime
+            # tool's name; the host's later call then got that record's id back, and with it a
+            # runtime label it never earned (ADR 0007 §1, §3). A host call always gets a host
+            # record of its own tool; a bridge record stays a bridge record.
+            same = (h, ev.get("produced_by"), ev.get("tool_name"), ev.get("source"))
             for e in self.evidence:
-                if e.get("hash") == h:
-                    # The host producing output an external agent already posted means ReTrace
-                    # has now observed it itself; the reverse never downgrades a host record.
-                    if ev.get("produced_by") == "host" and e.get("produced_by") != "host":
-                        e["produced_by"] = "host"
+                if (e.get("hash"), e.get("produced_by"), e.get("tool_name"), e.get("source")) == same:
                     return e["id"]
         self._ev_seq += 1
         eid = f"E-{self._ev_seq:04d}"

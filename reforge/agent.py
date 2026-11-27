@@ -455,17 +455,20 @@ async def _handle_finding(session, args) -> Dict[str, Any]:
     await session.emit("finding", finding=args, updated=(not added))
     verb = "recorded" if added else "updated/validated"
     text = f"Finding {verb}: [{args.get('severity')}/{args.get('status')}] {args.get('title')}."
-    if not added:
-        text += " The new fields were merged into the existing finding (status/evidence/impact updated)."
     stored = session.find_finding(str(args.get("title") or ""), str(args.get("location") or ""))
+    last = ((stored or {}).get("origin_history") or [{}])[-1].get("action")
+    if not added and last == "updated":
+        text += " The new fields were merged into the existing finding (status/evidence/impact updated)."
     if stored:
-        if stored.get("status_capped_note"):
+        if stored.get("status_capped_note") and last in ("created", "updated"):
             # ADR 0007 §3: the model learns why the stored status differs from its own.
             text += f" Stored as {stored.get('status')}: {stored['status_capped_note']}."
-        last = (stored.get("origin_history") or [{}])[-1]
-        if last.get("action") == "disputed":
+        if last == "disputed":
             text += (f" This finding belongs to origin '{stored.get('origin')}': your status/"
                      "severity change was stored as a dispute for the analyst, not applied.")
+        elif last == "enriched":
+            text += (f" This finding belongs to origin '{stored.get('origin')}': only your "
+                     "descriptive text was merged; its status and severity are unchanged.")
     return {"is_error": False, "text": text}
 
 
