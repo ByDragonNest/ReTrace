@@ -27,7 +27,19 @@ no rule, so Claude Code asks for it.
 `--merge` replaces only the rules a previous `--merge` added. It records them in a sidecar file
 next to the settings (`<settings>.retrace-rules.json`). Rules the user wrote are never removed, and
 a user `ask` or `deny` is never weakened: a tool the user asks for or denies is not added to
-`allow`.
+`allow`. Two exceptions, both towards stricter:
+  * a bare whole-server allow for a manifested server (`mcp__ghidra`, `mcp__fuzz__*`), which this
+    script wrote before it emitted per-tool rules, is dropped from `allow` and reported on stderr.
+    It would auto-allow any tool the server grows. The same rule in `ask` or `deny` is kept.
+  * the sidecar is trusted only for rules this script could have generated
+    (`mcp__<manifested server>__<declared tool>`); any other entry is ignored, so an edited
+    sidecar cannot remove an unrelated user rule. A sidecar that is not valid JSON of the
+    expected shape stops the merge with nothing written.
+The two files are written one after the other: first the sidecar listing both the previous and
+the new rules, then the settings, then the sidecar with the new rules only, so an interrupted run
+leaves no generated rule unaccounted for. Deleting the sidecar makes every current rule count as
+the user's: nothing is removed on the next merge (except bare whole-server allows), so rules from
+an earlier mode stay until you remove them by hand.
 Server names must match the keys in .mcp.json (they are the manifest `server` names).
 """
 from __future__ import annotations
@@ -96,6 +108,33 @@ def build(mode: str) -> dict:
     return {"permissions": {"allow": sorted(allow), "ask": sorted(ask)}}
 
 
+def manifested_servers() -> set:
+    servers = set()
+    for path in sorted(MANIFESTS.glob("*.json")):
+        server = json.loads(path.read_text(encoding="utf-8"))["server"]
+        if server not in SKIP:
+            servers.add(server)
+    return servers
+
+
+def declared_rules() -> set:
+    """Every rule `build` can generate, in any mode."""
+    rules = set()
+    for path in sorted(MANIFESTS.glob("*.json")):
+        m = json.loads(path.read_text(encoding="utf-8"))
+        if m["server"] not in SKIP:
+            rules.update(f"mcp__{m['server']}__{t['name']}" for t in m.get("tools", []))
+    return rules
+
+
+def _whole_server(rule: str, servers: set) -> bool:
+    """`mcp__<server>` or `mcp__<server>__*` for a manifested server."""
+    if not isinstance(rule, str) or not rule.startswith("mcp__"):
+        return False
+    rest = rule[len("mcp__"):]
+    return rest in servers or (rest.endswith("__*") and rest[:-3] in servers)
+
+
 def merge(current: dict, generated: dict,
           owned: Optional[Dict[str, Iterable[str]]] = None) -> Tuple[dict, Dict[str, List[str]]]:
     """Put `generated` into a settings dict. Returns (settings, {"allow": [...], "ask": [...]} that
@@ -103,12 +142,22 @@ def merge(current: dict, generated: dict,
 
     `owned` is what a previous merge added (from the sidecar), per list; an owned rule is removed
     only from the list it was put in, so a rule the user moved from allow to ask stays in ask.
-    A generated `allow` is skipped when the user asks for or denies the same rule.
+    Only rules this script can generate are honoured as owned. A generated `allow` is skipped when
+    the user asks for or denies the same rule. A whole-server allow for a manifested server is
+    dropped (see the module docstring).
     """
-    owned = owned or {}
+    generable = declared_rules()
+    owned = {key: {r for r in (owned or {}).get(key, []) if r in generable}
+             for key in ("allow", "ask")}
+    servers = manifested_servers()
     perms = current.setdefault("permissions", {})
-    user = {key: [r for r in perms.get(key, []) if r not in set(owned.get(key, []))]
-            for key in ("allow", "ask")}
+    user = {key: [r for r in perms.get(key, []) if r not in owned[key]] for key in ("allow", "ask")}
+    dropped = [r for r in user["allow"] if _whole_server(r, servers)]
+    if dropped:
+        user["allow"] = [r for r in user["allow"] if r not in dropped]
+        print(f"dropped whole-server allow rule(s) {', '.join(sorted(dropped))}: they would "
+              f"auto-allow any tool those servers add; per-tool rules replace them",
+              file=sys.stderr)
     deny = set(perms.get("deny", []))
     added: Dict[str, List[str]] = {"allow": [], "ask": []}
 
@@ -127,8 +176,32 @@ def merge(current: dict, generated: dict,
     return current, {k: sorted(v) for k, v in added.items()}
 
 
+class SidecarError(ValueError):
+    """The sidecar is not what this script writes; merging on top of it is refused."""
+
+
 def sidecar(settings: Path) -> Path:
     return settings.with_name(settings.name + ".retrace-rules.json")
+
+
+def read_sidecar(side: Path) -> Dict[str, List[str]]:
+    """Owned rules from the sidecar; {} when there is none. Raises SidecarError when malformed."""
+    if not side.is_file():
+        return {}
+    try:
+        data = json.loads(side.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SidecarError(f"{side}: {exc}") from exc
+    rules = data.get("rules") if isinstance(data, dict) else None
+    if not isinstance(rules, dict) or set(rules) - {"allow", "ask"} or not all(
+            isinstance(v, list) and all(isinstance(r, str) for r in v) for v in rules.values()):
+        raise SidecarError(f'{side}: expected {{"rules": {{"allow": [...], "ask": [...]}}}}')
+    return rules
+
+
+def _write_sidecar(side: Path, mode: str, rules: Dict[str, List[str]]) -> None:
+    side.write_text(json.dumps({"generated_by": "scripts/claude_permissions.py", "mode": mode,
+                                "rules": rules}, indent=2) + "\n", encoding="utf-8")
 
 
 def main() -> int:
@@ -141,14 +214,19 @@ def main() -> int:
         p = Path(a.merge)
         cur = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
         side = sidecar(p)
-        owned = json.loads(side.read_text(encoding="utf-8")).get("rules", {}) \
-            if side.is_file() else {}
+        try:
+            owned = read_sidecar(side)
+        except SidecarError as exc:
+            print(f"refused: {exc}. Fix or delete the sidecar; nothing was written.",
+                  file=sys.stderr)
+            return 2
         cur, added = merge(cur, out, owned)
         perms = cur["permissions"]
+        # Sidecar first, listing old and new, so an interruption cannot orphan a generated rule.
+        _write_sidecar(side, a.mode, {k: sorted(set(owned.get(k, [])) | set(added[k]))
+                                      for k in ("allow", "ask")})
         p.write_text(json.dumps(cur, indent=2) + "\n", encoding="utf-8")
-        side.write_text(json.dumps({"generated_by": "scripts/claude_permissions.py",
-                                    "mode": a.mode, "rules": added}, indent=2) + "\n",
-                        encoding="utf-8")
+        _write_sidecar(side, a.mode, added)
         n = len(added["allow"]) + len(added["ask"])
         print(f"updated {p}: {len(perms['allow'])} allow, {len(perms['ask'])} ask "
               f"({n} owned by this script, listed in {side.name})", file=sys.stderr)
