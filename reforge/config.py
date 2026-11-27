@@ -476,6 +476,14 @@ def apply_runtime(provider=None, anthropic_model=None, anthropic_api_key=None,
             problem = candidate.local_endpoint_problem()
             if problem:
                 raise ValueError(problem)
+        if local_model_hosts is not None and candidate.deployment_profile != "workstation":
+            from .settings import broad_model_hosts, normalise_model_hosts
+            broad = broad_model_hosts(normalise_model_hosts(local_model_hosts)[0])
+            if broad:
+                raise ValueError(
+                    f"local_model_hosts: {', '.join(broad)} is a broad or public network, refused "
+                    f"on a {candidate.deployment_profile} install. Declare the lab machines "
+                    "themselves, or a private range of /16 (IPv6 /48) or narrower.")
         SETTINGS = candidate
     _export()
 
@@ -532,6 +540,7 @@ def current_settings() -> Dict[str, Any]:
         "local_base_url": s.local_base_url,
         "local_model_hosts": list(s.local_model_hosts),
         "local_endpoint_problem": s.local_endpoint_problem(),
+        "local_model_hosts_warning": s.local_model_hosts_warning(),
         "operating_profile": s.operating_profile,
         "require_approval": s.require_approval,
         "safety_mode": s.safety_mode,

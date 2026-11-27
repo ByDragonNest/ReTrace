@@ -108,7 +108,12 @@ async def structured(client: Any, model: Type[T], *, system: str, user: str,
             payload = await client.complete_json(system, instruction)
         except Exception as exc:                       # transport/provider failure
             last_error = f"{type(exc).__name__}: {exc}"
-            log.warning("%s attempt %d/%d failed: %s", schema_name, attempt, max_attempts, last_error)
+            # The message can name the model host (an egress refusal) or quote the reply: the
+            # class goes to the captured log, the text to the content logger (not the bundle).
+            log.warning("%s attempt %d/%d failed: %s", schema_name, attempt, max_attempts,
+                        type(exc).__name__)
+            logging.getLogger("reforge.content.llm_schema").warning(
+                "%s attempt %d/%d failed: %s", schema_name, attempt, max_attempts, last_error)
             continue
 
         raw = json.dumps(payload, default=str)[:2000] if payload else ""

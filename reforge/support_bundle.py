@@ -45,9 +45,8 @@ _HOSTS_COUNTED = {"local_model_hosts", "cors_allow_origins"}
 
 
 def _host_digest(url: str) -> str:
-    """A model URL reduced to what diagnoses it: scheme, whether the host is loopback, and a short
-    digest of the host (two bundles from one install can be compared; the name is not shown)."""
-    import hashlib
+    """A model URL reduced to what diagnoses it: scheme, port and whether the host is loopback.
+    No digest of the host: an unkeyed hash of a short machine name is reversible by guessing."""
     from urllib.parse import urlsplit
 
     from . import model_gateway
@@ -61,8 +60,7 @@ def _host_digest(url: str) -> str:
         return "«not set»"
     if model_gateway.is_loopback_host(host):
         return f"{scheme}://{host}" + (f":{port}" if port else "") + " «loopback»"
-    digest = hashlib.sha256(host.lower().encode("utf-8")).hexdigest()[:12]
-    return f"{scheme}://«host {digest}»" + (f":{port}" if port else "")
+    return f"{scheme}://«non-loopback host»" + (f":{port}" if port else "")
 
 
 def _safe_config() -> Dict[str, Any]:

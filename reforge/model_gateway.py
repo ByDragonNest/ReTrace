@@ -457,6 +457,14 @@ async def attempt_hook(request) -> None:
     if decision.extra.get("off_host") is False and not _is_literal_ip(host):
         if not await _resolves_to_loopback_only(host, request.url.port or 0):
             raise EgressMismatch(decision, f"{host} does not resolve to loopback only")
+    # Bound to one request: a retry (or the complete_json fallback) re-sends to the same method
+    # and URL; anything else is a new request, which needs its own decision (`end_send` also
+    # forgets the decision after each SDK call).
+    target = (str(request.method), str(request.url))
+    if state.get("target") is None:
+        state["target"] = target
+    elif state["target"] != target:
+        raise EgressMismatch(decision, "a second, different request rode on one egress decision")
     state["attempts"] += 1
     if state["attempts"] > 1:
         record(EgressDecision(decision.allowed, decision.profile, decision.data_class,
@@ -465,6 +473,16 @@ async def attempt_hook(request) -> None:
                               payload_chars=decision.payload_chars,
                               reason="the same payload sent again (retry or fallback)",
                               extra={**decision.extra, "attempt": state["attempts"]}))
+
+
+def end_send() -> None:
+    """Forget the decision once the SDK call it was made for has returned or failed.
+
+    A decision covers one SDK call: its request and the SDK's own retries of it (and, for
+    `complete_json`, the fallback request of the same payload). A later request in the same task
+    must pass `guard` again; without this it would ride on the old decision as a "retry".
+    """
+    _SEND.set(None)
 
 
 def http_client(*, timeout: float, trust_env: bool = False):

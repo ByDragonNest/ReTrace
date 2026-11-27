@@ -695,7 +695,8 @@ def test_no_content_reaches_the_bundle_through_any_logger(ledger, monkeypatch, s
     assert leaks == []
     configuration = json.loads(archive.read("configuration.json"))
     assert configuration["local_model_hosts"] == "«1 host(s)»"
-    assert configuration["local_base_url"].startswith("https://«host ")
+    # No digest of the host (H5 re-check): an unkeyed hash of a short name is guessable.
+    assert configuration["local_base_url"] == "https://«non-loopback host»"
 
 
 def test_a_schema_violation_quoting_values_stays_off_the_ring(monkeypatch):
@@ -840,3 +841,166 @@ process.stdout.write(JSON.stringify(out));
     assert out["dbg"][0]["label"] == "Command" and out["dbg"][0]["text"] == "bp 1\ng"
     assert out["none"] == []
     assert out["bidi"] == "exec('⟨U+202E⟩fdp.exe')⟨U+200B⟩\nnext\tline"
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_tag_characters_are_made_visible_whole():
+    """Re-check: U+E0000-E007F (invisible ASCII look-alikes) passed; without `u` they would be
+    split into surrogates."""
+    import subprocess
+
+    script = H._js_function("visibleText") + """
+const tagged = "run" + String.fromCodePoint(0xE0072, 0xE006D) + "!" + String.fromCodePoint(0xE0101);
+process.stdout.write(JSON.stringify(visibleText(tagged)));
+"""
+    res = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0, res.stderr
+    assert json.loads(res.stdout) == "run⟨U+E0072⟩⟨U+E006D⟩!⟨U+E0101⟩"
+    assert "/gu," in H._js_function("visibleText")
+
+
+# --------------------------------------------------------------------------- re-check: hook.py
+def test_a_later_unguarded_request_does_not_ride_on_an_old_decision(ledger, monkeypatch):
+    """hook.py: after one guarded call, a second request in the same task to the same host passed
+    the send-time check and was recorded as a "retry" with the first payload's class."""
+    capture, seen = _capture()
+    provider = _real_local(monkeypatch, f"http://127.0.0.1:{capture.server_address[1]}/v1",
+                           profile="frontier")
+
+    async def scenario():
+        assert await provider.complete("s", [], "hello") == "ok"
+        with pytest.raises(EgressDenied):
+            await provider._c._client.post(
+                f"http://127.0.0.1:{capture.server_address[1]}/v1/b",
+                content=b"UNGUARDED second request")
+
+    asyncio.run(scenario())
+    capture.shutdown()
+    assert len(seen) == 1 and "UNGUARDED" not in seen[0][2]
+    assert len([e for e in mg.ledger() if e["action"] == "llm.egress"]) == 1
+
+
+def test_one_decision_covers_one_request_and_its_retries(ledger):
+    """hook.py, literally: guard once, then two posts to different paths on the same client."""
+    capture, seen = _capture()
+    base = f"http://127.0.0.1:{capture.server_address[1]}/v1"
+
+    async def stale():
+        client = mg.http_client(timeout=5, trust_env=False)
+        mg.guard("x", provider="local", model="m", purpose="t",
+                 cfg=SimpleNamespace(OPERATING_PROFILE="frontier"),
+                 endpoint=mg.classify_endpoint(base, []))
+        await client.post(base + "/a", content=b"guarded")
+        await client.post(base + "/a", content=b"guarded")        # a retry of the same request
+        with pytest.raises(mg.EgressMismatch):
+            await client.post(base + "/b", content=b"UNGUARDED second request")
+
+    asyncio.run(stale())
+    capture.shutdown()
+    assert [s[1] for s in seen] == ["/v1/a", "/v1/a"]
+    assert [e["detail"].get("attempt", 1) for e in reversed(mg.ledger())] == [1, 2]
+
+
+def test_a_cloud_request_through_a_proxy_is_a_tunnel(ledger, monkeypatch):
+    """hook.py, first half: with an HTTPS proxy the cloud client only sends CONNECT to it; the
+    payload is inside TLS to the decided destination."""
+    import socketserver as _ss
+
+    lines = []
+
+    class Proxy(_ss.StreamRequestHandler):
+        def handle(self):
+            lines.append(self.rfile.readline().decode("utf-8", "replace").strip())
+            self.wfile.write(b"HTTP/1.1 502 no\r\nContent-Length: 0\r\n\r\n")
+
+    srv = _ss.ThreadingTCPServer(("127.0.0.1", 0), Proxy)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    for var in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", f"http://127.0.0.1:{srv.server_address[1]}")
+
+    async def cloud():
+        client = mg.http_client(timeout=5, trust_env=True)
+        mg.guard("a finding", provider="anthropic", model="m", purpose="t",
+                 cfg=SimpleNamespace(OPERATING_PROFILE="frontier"),
+                 endpoint=mg.classify_endpoint("https://api.anthropic.com", provider="anthropic"))
+        try:
+            await client.post("https://api.anthropic.com/v1/messages", content=b"PAYLOAD")
+        except Exception:  # noqa: BLE001 - the stand-in proxy refuses the tunnel
+            pass
+        finally:
+            mg.end_send()
+
+    asyncio.run(cloud())
+    srv.shutdown()
+    assert lines == ["CONNECT api.anthropic.com:443 HTTP/1.1"]
+
+
+# --------------------------------------------------------------------------- re-check: broad nets
+@pytest.mark.parametrize("entry,broad", [
+    ("10.0.0.0/8", True), ("10.20.0.0/16", False), ("10.20.0.0/24", False),
+    ("8.8.8.0/24", True), ("0.0.0.0/0", True), ("fd00::/8", True), ("fd12:3456:789a::/48", False),
+    ("2001:db8::/48", False), ("2606:4700::/48", True), ("8.8.8.8", False), ("gpu.lan", False),
+])
+def test_what_counts_as_a_broad_model_network(entry, broad):
+    from reforge.settings import broad_model_hosts
+
+    assert (broad_model_hosts([entry]) == [entry]) is broad
+
+
+def test_a_team_install_drops_broad_networks_and_a_workstation_is_warned():
+    team_s = Settings(deployment_profile="team", local_model_hosts=["10.0.0.0/8", "gpu.lan"])
+    assert team_s.local_model_hosts == ["gpu.lan"]
+    ws = Settings(local_model_hosts=["10.0.0.0/8", "gpu.lan"])
+    assert ws.local_model_hosts == ["10.0.0.0/8", "gpu.lan"]
+    assert "broad or public network" in ws.local_model_hosts_warning()
+    assert Settings(local_model_hosts=["10.20.0.0/24"]).local_model_hosts_warning() == ""
+
+
+def test_a_runtime_change_refuses_a_broad_network_on_team(settings_restored):
+    """What POST /api/settings calls (it answers the ValueError with a 400). Driven directly: a
+    `team` install refuses the local identity the test client would use."""
+    config.SETTINGS = Settings(deployment_profile="team", local_model_hosts=["gpu.lan"])
+    config._export()
+    with pytest.raises(ValueError) as exc:
+        config.apply_runtime(local_model_hosts=["8.8.0.0/16"])
+    assert "broad or public" in str(exc.value)
+    assert config.SETTINGS.local_model_hosts == ["gpu.lan"]
+
+
+def test_the_settings_route_warns_a_workstation(settings_api):
+    config.SETTINGS = Settings()
+    config._export()
+    body = settings_api.post("/api/settings", json={"local_model_hosts": ["10.0.0.0/8"]}).json()
+    assert body["local_model_hosts"] == ["10.0.0.0/8"]
+    assert "broad or public network" in body["local_model_hosts_warning"]
+
+
+# --------------------------------------------------------------------------- re-check: bundle_e2e2
+def test_egress_refusals_and_dropped_hosts_stay_off_the_ring(ledger, monkeypatch):
+    """bundle_e2e2.py: llm_schema logged EgressDenied's text (naming the host), and the
+    local_model_hosts validator logged the dropped entries, on captured loggers."""
+    from pydantic import BaseModel
+
+    from reforge import llm_schema, server, support_bundle
+
+    monkeypatch.setattr(server._RECENT_LOGS, "_lines", [])
+    monkeypatch.setattr(config, "OPERATING_PROFILE", "local_only")
+    monkeypatch.setattr(config, "LOCAL_MODEL_HOSTS", [])
+    monkeypatch.setattr(config, "LOCAL_BASE_URL", f"https://{S.lower()}-gpu.acmebank.example/v1")
+    provider = llm.LocalLLM.__new__(llm.LocalLLM)
+    provider._base_url, provider._model = config.LOCAL_BASE_URL, "m"
+    provider._c = SimpleNamespace(chat=SimpleNamespace(completions=_Fake()))
+
+    class M(BaseModel):
+        x: int
+
+    with pytest.raises(Exception):
+        asyncio.run(llm_schema.structured(provider, M, system="s", user="u", prompt_version="1",
+                                          provider="local", model_name="m"))
+    Settings(local_model_hosts=[f"{S} lab box", "gpu.lan"])
+    lines = server._RECENT_LOGS.lines()
+    assert any("failed: EgressDenied" in line for line in lines)
+    assert any("ignored 1 entry" in line for line in lines)
+    text = H._zip_text(support_bundle.build(recent_logs=lines))
+    assert S.lower() not in text.lower()

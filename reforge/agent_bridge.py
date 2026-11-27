@@ -287,12 +287,12 @@ async def harness_egress(body: HarnessEgressIn, request: Request):
     answers `allowed: false`.
     """
     from . import config, model_gateway
-    from .server import APIError, require, require_project
+    from .server import APIError, require_body_project
 
-    # Its own permission: writing to the egress ledger is not the same act as reading a project.
-    actor = require(request, Permission.EGRESS_DECLARE, body.project_id)
-    if body.project_id:
-        actor, _session = require_project(request, body.project_id, Permission.PROJECT_READ)
+    # The route's declared permission is its own (`egress:declare`): writing to the egress ledger
+    # is not the same act as reading a project. A named project must also be one the caller may
+    # see (W1-12's shared body check; an empty project_id is skipped, the permission still holds).
+    actor, _sessions = require_body_project(request, body, required=False)
     if _rate_limited(getattr(actor, "subject", "") or "?"):
         raise APIError("rate_limited", "too many egress declarations; retry in a minute",
                        status=429)
