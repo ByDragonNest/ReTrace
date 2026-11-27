@@ -143,7 +143,7 @@ def spawn_argv(target: str, args: str = "") -> Tuple[Optional[List[str]], str]:
     `/bin/sh` or `cmd.exe` as `target` with an argument string and run any command on the
     analyst's machine under instrumentation. The RESOLVED path is the one spawned.
     """
-    real, refused = confine_binary(target)
+    real, refused = confine_binary(target, "frida")
     if refused:
         return None, refused
     bad = check_args_template(args or "")
@@ -185,7 +185,7 @@ def attach_pid(frida, target: str) -> Tuple[Optional[int], str]:
     if not image:
         return None, (f"refused: cannot tell which executable {who} runs, so it cannot be "
                       "checked against the target roots. Spawn the target instead (spawn=true).")
-    _real, refused = confine_binary(image)
+    _real, refused = confine_binary(image, "frida")
     if refused:
         return None, (f"refused: {who} runs {image}, which is not a target this server may "
                       f"instrument. {refused}")

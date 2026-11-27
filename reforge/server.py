@@ -1025,8 +1025,8 @@ async def raw_export(pid: str, request: Request, download: int = 0, format: str 
 
 
 class ArtifactParseIn(BaseModel):
-    tool: str | None = None        # override qualified tool, e.g. "procmon__procmon_load_xml"
-    args: dict | None = None       # extra args merged into the call (e.g. process_name filter)
+    tool: str | None = None        # a declared parser, e.g. "procmon__procmon_load_xml"
+    args: dict | None = None       # options only (agent.PARSER_OPTIONS), never a path
 
 
 @app.post("/api/projects/{pid}/artifacts/{aid}/parse")
@@ -1051,10 +1051,8 @@ async def parse_artifact(pid: str, aid: str, body: ArtifactParseIn | None = None
     body = body or ArtifactParseIn()
     if body.tool:
         qualified = body.tool
-        path_arg = (body.args or {}).get("__path_arg") or "path"
     elif routing.get("server") and routing.get("tool"):
         qualified = f"{routing['server']}{'__'}{routing['tool']}"
-        path_arg = routing.get("path_arg", "path")
     else:
         raise HTTPException(400, "no MCP tool suggested for this artifact type; "
                                  "specify 'tool' explicitly")
@@ -1082,10 +1080,14 @@ async def parse_artifact(pid: str, aid: str, body: ArtifactParseIn | None = None
         execution.check(rclass, config)
     except execution.ExecutionRefused as exc:
         raise HTTPException(403, str(exc))
-    call_args = {path_arg: resolved}
-    for k, v in (body.args or {}).items():
-        if not k.startswith("__"):
-            call_args[k] = v
+    # The resolved artifact path is the only file the parser gets, under the argument the tool
+    # declares for it (tshark takes `pcap`); the caller may add a few bounded options, nothing
+    # that names a file.
+    path_arg = agent._parser_path_arg(info)
+    options, why = agent.parser_options(info, path_arg, body.args)
+    if why:
+        raise HTTPException(400, why)
+    call_args = {path_arg: resolved, **options}
     result = await host.call(qualified, call_args)
     graph_summary = _try_project_procmon_summary(session, aid, qualified, result)
     return {"ok": not result.get("is_error", False),

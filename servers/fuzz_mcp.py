@@ -146,19 +146,22 @@ def target_roots(include_rejected: bool = False):
     return (out, rejected) if include_rejected else out
 
 
-def _outside(path: str, what: str) -> str:
+def _outside(path: str, what: str, purpose: str = "triage") -> str:
     roots, rejected = target_roots(include_rejected=True)
     where = ", ".join(roots) if roots else "none configured"
     ignored = (f" Ignored as too broad, shared or world-writable: {', '.join(rejected)}."
                if rejected else "")
+    why = ("Triage runs the target on its inputs, so the target, the crash files and any output "
+           "folder must sit with the assessed target." if purpose == "triage" else
+           f"{purpose[:1].upper()}{purpose[1:]} runs only the assessed target, so it must sit "
+           "with the project.")
     return (f"refused: {what} {path} is outside the directories this server may use ({where})."
-            f"{ignored} Triage runs the target on its inputs, so the target, the crash files and "
-            f"any output folder must sit with the assessed target. Upload it to the ReTrace "
+            f"{ignored} {why} Upload it to the ReTrace "
             f"project, add its folder to external_roots in ReTrace's settings, or set "
             f"{TARGET_ROOTS_ENV} in this server's env to the folder that holds it.")
 
 
-def confine_path(path: str, what: str) -> Tuple[Optional[str], str]:
+def confine_path(path: str, what: str, purpose: str = "triage") -> Tuple[Optional[str], str]:
     """(resolved path, "") when `path` is inside a target root, else (None, why). The path need
     not exist yet (an output folder); links in the existing part are resolved first."""
     if not path:
@@ -166,7 +169,7 @@ def confine_path(path: str, what: str) -> Tuple[Optional[str], str]:
     real = _real(path)
     if any(_within(real, root) for root in target_roots()):
         return real, ""
-    return None, _outside(path, what)
+    return None, _outside(path, what, purpose)
 
 
 #: Leading bytes of a native executable: PE, ELF, Mach-O (both byte orders, 32/64-bit, fat).
@@ -177,7 +180,7 @@ _SCRIPT_EXT = {".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", "
                ".hta", ".msc", ".sh", ".py", ".pl", ".rb", ".lnk", ".url"}
 
 
-def confine_binary(binary: str) -> Tuple[Optional[str], str]:
+def confine_binary(binary: str, purpose: str = "triage") -> Tuple[Optional[str], str]:
     """(resolved path, "") when `binary` may be executed, else (None, why and what to do).
 
     Triage executes the binary it is given. Without this check the model, or text planted in the
@@ -185,16 +188,19 @@ def confine_binary(binary: str) -> Tuple[Optional[str], str]:
     and run any command on the analyst's machine. Accepted only: a native executable (PE, ELF or
     Mach-O magic, no script extension) inside the project workspace or a configured target root.
     Symlinks are resolved first, and the RESOLVED path is the one executed, so a link inside a
-    root cannot point the run elsewhere.
+    root cannot point the run elsewhere. `purpose` names the caller in the refusals ("triage",
+    "frida"), so another server reusing this check does not explain itself as triage.
     """
+    point = ("Point triage at the program that parses the input." if purpose == "triage"
+             else f"Point {purpose} at the target program itself.")
     if not binary or not os.path.isfile(binary):
         return None, f"binary not found: {binary}"
-    real, refused = confine_path(binary, "binary")
+    real, refused = confine_path(binary, "binary", purpose)
     if refused:
         return None, refused
     if os.path.splitext(real)[1].lower() in _SCRIPT_EXT:
-        return None, (f"refused: {binary} is a script; triage runs native executables only "
-                      "(PE, ELF, Mach-O). Point it at the program that parses the input.")
+        return None, (f"refused: {binary} is a script; {purpose} runs native executables only "
+                      f"(PE, ELF, Mach-O). {point}")
     try:
         with open(real, "rb") as fh:
             head = fh.read(4)
@@ -206,7 +212,7 @@ def confine_binary(binary: str) -> Tuple[Optional[str], str]:
     for name in {os.path.basename(binary), os.path.basename(real)}:
         if _INTERPRETER.fullmatch(name.lower()):
             return None, (f"refused: {name} is an interpreter or launcher, which runs whatever "
-                          "its arguments say. Point triage at the program that parses the input.")
+                          f"its arguments say. {point}")
     try:
         st = os.stat(real)
     except OSError as e:

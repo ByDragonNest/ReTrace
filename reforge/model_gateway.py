@@ -193,12 +193,17 @@ def evaluate(text: str, *, provider: str, model: str, purpose: str, cfg,
 
 
 def guard(text: str, *, provider: str, model: str, purpose: str, cfg,
-          declared: Optional[DataClass] = None) -> Tuple[str, EgressDecision]:
+          declared: Optional[DataClass] = None,
+          original: Optional[str] = None) -> Tuple[str, EgressDecision]:
     """Evaluate, redact and record. Returns the text to actually send.
 
     Raises EgressDenied when the profile forbids it. Both outcomes are recorded: a refusal is as
     much a fact about this deployment as a send, and a ledger of only successes cannot answer
     "did we ever try".
+
+    `original` is the payload before the caller redacted it, when the caller redacts first (the
+    Anthropic provider does, so the count is taken on what is sent); `redacted_chars` is measured
+    against it.
     """
     decision = evaluate(text, provider=provider, model=model, purpose=purpose, cfg=cfg,
                         declared=declared)
@@ -211,7 +216,8 @@ def guard(text: str, *, provider: str, model: str, purpose: str, cfg,
         # Count the redactions, not a character delta: the mask has its own length, so a delta is
         # neither the number of secrets removed nor their size, and would read as both.
         decision.extra["redactions"] = outbound.count(_redact._MASK)
-        decision.redacted_chars = len(text or "") - len(outbound)
+        decision.redacted_chars = len(original if original is not None else (text or "")) \
+            - len(outbound)
 
     record(decision)
     if not decision.allowed:

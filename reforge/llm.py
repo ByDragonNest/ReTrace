@@ -213,14 +213,21 @@ def offered_names(tools: List[Dict[str, Any]]) -> frozenset:
 def unoffered_refusal(name: str, offered) -> str:
     """"" when `name` was offered in this step; otherwise the refusal the model is shown.
 
-    `offered=None` means the caller sent no list (a direct dispatch in a test, the bridge); the
-    agent loop always passes one.
+    `offered=None` means the caller passed no list (a direct `_dispatch` call, as in unit tests);
+    the agent loop always passes one. The advice depends on what the model can actually do: a
+    team lead has no search_tools, it delegates.
     """
     if offered is None or name in offered:
         return ""
-    return (f"Refused: '{name}' was not in the tool list offered for this step, so it was not "
-            "executed. Call one of the offered tools; use search_tools to load another one if "
-            "your role allows it.")
+    head = (f"Refused: '{name}' was not in the tool list offered for this step, so it was not "
+            "executed. ")
+    if "search_tools" in offered:
+        return head + ("Call one of the offered tools, or use search_tools to load another one "
+                       "if your role allows it.")
+    if "delegate" in offered:
+        return head + ("As the lead you do not run analysis tools: delegate the task to the role "
+                       "whose servers include this tool.")
+    return head + "Call one of the offered tools."
 
 
 def tool_result(call_id: str, content: Any, is_error: bool = False) -> Dict[str, Any]:
@@ -296,11 +303,30 @@ def _model_obj_to_dict(obj: Any) -> Dict[str, Any]:
     return out
 
 
+def _block_text(block: Any) -> str:
+    """All the text a content block carries, nested tool_result content and tool inputs included."""
+    if not isinstance(block, dict):
+        return str(block)
+    parts = []
+    if isinstance(block.get("text"), str):
+        parts.append(block["text"])
+    content = block.get("content")
+    if isinstance(content, str):
+        parts.append(content)
+    elif isinstance(content, list):
+        parts.extend(_block_text(b) for b in content)
+    if "input" in block:
+        parts.append(json.dumps(block.get("input"), default=str, ensure_ascii=False))
+    return "\n".join(parts)
+
+
 def _payload_text(system: str, messages: List[Dict]) -> str:
     """Everything that would be sent, as one string, for classification.
 
     A request is only as safe as its most sensitive part, so the whole payload is classified
-    together rather than per message.
+    together rather than per message. That includes what the model itself wrote into a call's
+    arguments (Anthropic `tool_use.input`, OpenAI `tool_calls[].function.arguments`): a model that
+    read a credential can echo it there.
     """
     parts = [str(system or "")]
     for message in messages or []:
@@ -308,39 +334,85 @@ def _payload_text(system: str, messages: List[Dict]) -> str:
         if isinstance(content, str):
             parts.append(content)
         elif isinstance(content, list):
-            for block in content:
-                if isinstance(block, dict):
-                    parts.append(str(block.get("text") or block.get("content") or ""))
-                else:
-                    parts.append(str(block))
+            parts.extend(_block_text(block) for block in content)
+        for call in message.get("tool_calls") or []:
+            fn = (call or {}).get("function") or {}
+            if isinstance(fn.get("arguments"), str):
+                parts.append(fn["arguments"])
     return "\n".join(parts)
 
 
+def _redact_value(value: Any, redact) -> Any:
+    """Every string in a JSON-like value redacted, keys included; structure kept."""
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, dict):
+        return {redact(k) if isinstance(k, str) else k: _redact_value(v, redact)
+                for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_value(v, redact) for v in value]
+    return value
+
+
+def _redact_block(block: Any, redact) -> Any:
+    if not isinstance(block, dict):
+        return block
+    out = dict(block)
+    if isinstance(out.get("text"), str):
+        out["text"] = redact(out["text"])
+    content = out.get("content")
+    if isinstance(content, str):
+        # A tool_result carries its text in `content`.
+        out["content"] = redact(content)
+    elif isinstance(content, list):
+        # ... or in a list of blocks.
+        out["content"] = [_redact_block(b, redact) for b in content]
+    if "input" in out:
+        # Anthropic tool_use: the arguments the model wrote.
+        out["input"] = _redact_value(out["input"], redact)
+    return out
+
+
 def _apply_redaction(system: str, messages: List[Dict]):
-    """Redact each part, so what is sent matches what the gate approved."""
+    """Redact every part of a request, in the shapes both providers send.
+
+    Handles a plain string, a list of blocks (text, tool_result with string or list content,
+    tool_use input) and OpenAI-style `tool_calls[].function.arguments`. The last is for
+    LocalLLM, which W1-11 routes through the gateway.
+    """
     from . import redact as _redact
+    redact = _redact.redact
 
     out_messages = []
     for message in messages or []:
+        out = dict(message)
         content = message.get("content")
         if isinstance(content, str):
-            out_messages.append({**message, "content": _redact.redact(content)})
+            out["content"] = redact(content)
         elif isinstance(content, list):
-            blocks = []
-            for block in content:
-                if isinstance(block, dict) and isinstance(block.get("text"), str):
-                    blocks.append({**block, "text": _redact.redact(block["text"])})
-                elif isinstance(block, dict) and isinstance(block.get("content"), str):
-                    # A tool_result block carries its text in `content`. It was classified as
-                    # part of the payload (`_payload_text`) but skipped here, so tool output -
-                    # digests, credentials - went to the remote model unredacted.
-                    blocks.append({**block, "content": _redact.redact(block["content"])})
-                else:
-                    blocks.append(block)
-            out_messages.append({**message, "content": blocks})
-        else:
-            out_messages.append(message)
-    return _redact.redact(str(system or "")), out_messages
+            out["content"] = [_redact_block(b, redact) for b in content]
+        if message.get("tool_calls"):
+            calls = []
+            for call in message["tool_calls"]:
+                call = dict(call or {})
+                fn = call.get("function")
+                if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+                    call["function"] = {**fn, "arguments": _redact_arguments(fn["arguments"],
+                                                                             redact)}
+                calls.append(call)
+            out["tool_calls"] = calls
+        out_messages.append(out)
+    return redact(str(system or "")), out_messages
+
+
+def _redact_arguments(arguments: str, redact) -> str:
+    """OpenAI arguments are a JSON string: redact its values and re-serialise, so a mask never
+    breaks the JSON; text that is not JSON is redacted as text."""
+    try:
+        parsed = json.loads(arguments)
+    except (TypeError, ValueError):
+        return redact(arguments)
+    return json.dumps(_redact_value(parsed, redact), ensure_ascii=False)
 
 
 class AnthropicLLM(BaseLLM):
@@ -354,7 +426,7 @@ class AnthropicLLM(BaseLLM):
                                  max_retries=int(getattr(config, 'LLM_MAX_RETRIES', 2)))
         self._model = config.DEFAULT_MODEL
 
-    def _guard(self, payload: str, purpose: str) -> str:
+    def _guard(self, payload: str, purpose: str, original: Optional[str] = None) -> str:
         """Classify, redact and record before anything leaves the host.
 
         Here rather than at the call sites: a check at the caller is a check the next caller
@@ -365,7 +437,7 @@ class AnthropicLLM(BaseLLM):
 
         outbound, _decision = model_gateway.guard(
             payload, provider=self.provider_name, model=self._model,
-            purpose=purpose, cfg=config)
+            purpose=purpose, cfg=config, original=original)
         return outbound
 
     @staticmethod
@@ -408,9 +480,11 @@ class AnthropicLLM(BaseLLM):
         # The whole conversation is classified as one payload: a request is only as safe as its
         # most sensitive part, and classifying message-by-message would let a decompilation ride
         # along beside a benign question.
-        guarded = self._guard(_payload_text(system, messages), purpose="agent_turn")
-        if guarded != _payload_text(system, messages):
-            system, messages = _apply_redaction(system, messages)
+        # Redacted first, then guarded: the ledger then classifies and counts the redactions on
+        # exactly what is sent, and nothing depends on comparing two flattenings of the request.
+        original = _payload_text(system, messages)
+        system, messages = _apply_redaction(system, messages)
+        self._guard(_payload_text(system, messages), purpose="agent_turn", original=original)
         async with self._c.messages.stream(
                 model=self._model, max_tokens=config.MAX_TOKENS, system=system,
                 messages=messages, tools=tools) as stream:
@@ -423,8 +497,9 @@ class AnthropicLLM(BaseLLM):
 
     async def complete(self, system, history, extra_user):
         msgs = self._to_messages(history) + [{"role": "user", "content": (extra_user or "").strip() or "(continue)"}]
-        self._guard(_payload_text(system, msgs), purpose="completion")
+        original = _payload_text(system, msgs)
         system, msgs = _apply_redaction(system, msgs)
+        self._guard(_payload_text(system, msgs), purpose="completion", original=original)
         resp = await self._c.messages.create(
             model=self._model, max_tokens=config.MAX_TOKENS, system=system, messages=msgs)
         self.last_usage = _model_obj_to_dict(getattr(resp, "usage", None))
