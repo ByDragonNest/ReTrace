@@ -84,12 +84,27 @@ def test_validator_import_only_stays_hypothesis():
 
 
 def test_validator_dynamic_confirmed():
+    # The validator is a view of the engine's verdict (ADR 0007 §6): the confirmation rests on
+    # the cited runtime records the host produced, not on the words "runtime" and "x64dbg".
+    known = [{"id": "E-1", "source": "x64dbg", "produced_by": "host"},
+             {"id": "E-2", "source": "x64dbg", "produced_by": "host"}]
     r = fv.validate_finding({"id": "F-2", "severity": "CRITICAL", "status": "confirmed_dynamic",
                              "location": "0x4015af", "recommendation": "fix",
                              "evidence": "osservato a runtime in x64dbg, breakpoint, source→sink",
-                             "evidence_refs": ["E-1", "E-2"]})
+                             "evidence_refs": ["E-1", "E-2"]}, known)
     assert r["status"] == fv.CONFIRMED
     assert r["exportable_as_confirmed"] is True
+
+
+def test_validator_does_not_confirm_on_prose_and_unresolvable_ids():
+    """The old validator said CONFIRMED here while admission said HYPOTHESIS: two verdicts."""
+    r = fv.validate_finding({"id": "F-2", "severity": "CRITICAL", "status": "confirmed_dynamic",
+                             "location": "0x4015af", "recommendation": "fix",
+                             "evidence": "observed at runtime in x64dbg, breakpoint, source-sink",
+                             "evidence_refs": ["E-1", "E-2"]}, [])
+    assert r["status"] != fv.CONFIRMED
+    assert r["exportable_as_confirmed"] is False
+    assert r["engine_status"] != "CONFIRMED_DYNAMIC"
 
 
 def test_validator_no_evidence_id_blocks_confirmed():

@@ -1,6 +1,6 @@
 # ADR 0006 — LLM-first findings and team mode
 
-Status: accepted (2026-11-26). Amends ADR 0002 where noted.
+Status: accepted (2026-11-26). Amends ADR 0002 where noted. §1–2 amended by ADR 0007.
 
 ## Context
 ReTrace exists for the cases where the binary cannot be moved to the analysts' local RE VMs: the

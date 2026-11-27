@@ -1,27 +1,30 @@
-"""LLM-independent (deterministic) finding validator.
+"""LLM-independent (deterministic) finding validator: a view of the engine's one verdict.
 
-Decides whether a finding has enough evidence to be promoted, and with what confidence, WITHOUT
-asking an LLM. It builds on the semantics already in `findings.py` (status lattice, confidence,
-missing_validation) and adds the gating rules the prompt requires:
+It used to keep its own keyword heuristics ("runtime" in the prose, `evidence_source: x64dbg`, a
+declared `confirmed_dynamic`), so one finding could get two engine verdicts that disagreed: the
+admission gate said HYPOTHESIS while this said CONFIRMED, or the reverse. ADR 0007 §6 makes
+`deterministic_review` the only engine verdict. This module now asks the engine for it
+(`engine.intake.engine_review`, the computation admission stores) and only translates it into
+the summary categories the API and the external bridge expose, plus advisory warnings:
 
   * HIGH/CRITICAL without a precise call site          -> warning
-  * no source→sink                                     -> the finding cannot rise above HYPOTHESIS
+  * no source→sink in the evidence                     -> warning
   * no evidence ID                                     -> not exportable as CONFIRMED
   * derived from a string/import alone                 -> low confidence
-  * dynamic evidence present                           -> confidence increases
+  * runtime evidence the host produced                 -> confidence increases
   * no remediation                                     -> warning
   * no affected function/address                       -> warning
 
-Output per finding (see the prompt):
-    {"finding_id": "F-0001", "status": "NEEDS_DYNAMIC_VALIDATION",
+Output per finding:
+    {"finding_id": "F-0001", "status": "NEEDS_DYNAMIC_VALIDATION", "engine_status": "PROBABLE",
      "confidence": 0.62, "warnings": [...]}
 """
-from typing import Any, Dict, List
+from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 from . import findings as fx
+from .engine import intake as _intake, status as st
 
-# The "explicit" states the prompt asks for, exposed as the validator's summary category on
-# top of the internal lattice in findings.py.
+# The "explicit" states exposed as the validator's summary category on top of the lattice.
 HYPOTHESIS = "HYPOTHESIS"
 SUSPICIOUS = "SUSPICIOUS"
 CONFIRMED = "CONFIRMED"
@@ -30,25 +33,20 @@ NEEDS_DYNAMIC_VALIDATION = "NEEDS_DYNAMIC_VALIDATION"
 
 # Italian stems of the hints below. INPUT tolerance, not output: findings in projects saved before
 # the product became English-only carry Italian evidence text, and re-validating them must not
-# silently downgrade them. Nothing here is ever emitted.
+# silently change their confidence. Nothing here is ever emitted.
 _LEGACY_IT_HINTS = {
-    "dynamic": ("osserv",),
-    "source_sink": ("argoment", "raggiung"),
     "weak_only": ("tabella import",),
 }
-_DYNAMIC_HINT = ("runtime", "x64dbg", "debug", "breakpoint", "procmon", "trace") \
-    + _LEGACY_IT_HINTS["dynamic"]
-_SOURCE_SINK_HINT = ("source", "sink", "xref", "→", "flows") + _LEGACY_IT_HINTS["source_sink"]
 _WEAK_ONLY_HINT = ("import table", "symbol inventory") + _LEGACY_IT_HINTS["weak_only"]
 
 
 def _text(f: Dict[str, Any]) -> str:
-    return ((f.get("evidence") or "") + " " + (f.get("description") or "")).lower()
+    return (str(f.get("evidence") or "") + " " + str(f.get("description") or "")).lower()
 
 
 def _has_callsite(f: Dict[str, Any]) -> bool:
     loc = (f.get("location") or "").lower()
-    return bool(loc) and ("0x" in loc or "@" in loc or "fun_" in loc or "sub_" in loc)
+    return bool(loc) and ("0x" in loc or "fun_" in loc or "sub_" in loc)
 
 
 def _has_evidence_id(f: Dict[str, Any]) -> bool:
@@ -56,37 +54,42 @@ def _has_evidence_id(f: Dict[str, Any]) -> bool:
     return any(str(r).startswith("E-") for r in refs) or bool(f.get("evidence_id"))
 
 
-def _has_source_to_sink(f: Dict[str, Any]) -> bool:
-    if f.get("source_to_sink"):
-        return True
-    return any(k in _text(f) for k in _SOURCE_SINK_HINT)
+def _category(stored: str, engine: str, bundle: Mapping[str, Any], sev: str) -> str:
+    """Translate the engine's verdict into the validator's summary category."""
+    if stored == st.REJECTED or engine == st.REJECTED:
+        return FALSE_POSITIVE
+    if st.is_confirmed(engine):
+        return CONFIRMED
+    if engine == st.PROBABLE:
+        return NEEDS_DYNAMIC_VALIDATION
+    if bundle.get("source") and bundle.get("sink"):
+        return NEEDS_DYNAMIC_VALIDATION if sev in ("HIGH", "CRITICAL") else SUSPICIOUS
+    return HYPOTHESIS
 
 
-def _has_dynamic(f: Dict[str, Any]) -> bool:
-    if "dynamic" in (f.get("status") or "").lower():
-        return True
-    if (f.get("evidence_source") or "").lower() in ("x64dbg", "procmon", "dynamic_analysis"):
-        return True
-    return any(k in _text(f) for k in _DYNAMIC_HINT)
+def validate_finding(f: Dict[str, Any],
+                     known_evidence: Optional[Iterable[Mapping[str, Any]]] = None
+                     ) -> Dict[str, Any]:
+    """Evaluate a single finding and return the structured verdict.
 
-
-def _weak_only(f: Dict[str, Any]) -> bool:
-    t = _text(f)
-    return any(k in t for k in _WEAK_ONLY_HINT) and not _has_source_to_sink(f)
-
-
-def validate_finding(f: Dict[str, Any]) -> Dict[str, Any]:
-    """Evaluate a single finding and return the structured verdict."""
+    `known_evidence` is the project's evidence store. Without it no cited id resolves, so a
+    finding from an untrusted origin (model, analyst, a record with no origin) cannot be
+    CONFIRMED here, exactly as it could not be at admission.
+    """
     fx.enrich(f)
     sev = (f.get("severity") or "INFO").upper()
-    declared = fx.normalize_status(f.get("status"))
+    reviewed = _intake.engine_review(f, known_evidence=known_evidence)
+    review = reviewed.get("deterministic_review") or {}
+    engine = st.normalize(review.get("status") or reviewed.get("status"))
+    bundle = reviewed.get("evidence_bundle") or {}
+    stored = st.normalize(f.get("status"))
     conf = fx.confidence(f)
     warnings: List[str] = []
 
     has_cs = _has_callsite(f)
-    has_eid = _has_evidence_id(f)
-    has_s2s = _has_source_to_sink(f)
-    has_dyn = _has_dynamic(f)
+    has_eid = _has_evidence_id(reviewed)
+    has_s2s = bool(f.get("source_to_sink")) or bool(bundle.get("source") and bundle.get("sink"))
+    has_dyn = bool(bundle.get("runtime_observed"))
 
     # --- warning rules ---
     if sev in ("HIGH", "CRITICAL") and not has_cs:
@@ -103,30 +106,14 @@ def validate_finding(f: Dict[str, Any]) -> Dict[str, Any]:
         warnings.append("Missing affected function/address")
 
     # --- confidence adjustments ---
-    if _weak_only(f):
+    t = _text(f)
+    if any(k in t for k in _WEAK_ONLY_HINT) and not has_s2s:
         conf = min(conf, 0.30)
         warnings.append("Finding derived only from strings/imports (low confidence)")
     if has_dyn:
         conf = min(0.97, conf + 0.10)
 
-    # --- summary status (gating) ---
-    if declared == "rejected":
-        status = FALSE_POSITIVE
-    elif has_dyn and has_cs:
-        status = CONFIRMED
-    elif declared in ("confirmed_static", "confirmed_dynamic") and has_cs and has_eid:
-        # statically confirmed: accepted, but a HIGH/CRIT without dynamic proof is still flagged
-        status = CONFIRMED
-    elif not has_s2s:
-        # without source→sink it never rises above a hypothesis (explicit rule in the prompt)
-        status = HYPOTHESIS
-    elif has_s2s and not has_dyn and sev in ("HIGH", "CRITICAL"):
-        status = NEEDS_DYNAMIC_VALIDATION
-    elif has_s2s:
-        status = SUSPICIOUS
-    else:
-        status = HYPOTHESIS
-
+    status = _category(stored, engine, bundle, sev)
     # final gate: no CONFIRMED without an evidence ID
     if status == CONFIRMED and not has_eid:
         status = NEEDS_DYNAMIC_VALIDATION
@@ -136,6 +123,8 @@ def validate_finding(f: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "finding_id": f.get("id") or f.get("title", "F-?"),
         "status": status,
+        "engine_status": engine,
+        "engine_reasons": list(review.get("reasons") or []),
         "confidence": round(conf, 2),
         "exportable_as_confirmed": status == CONFIRMED,
         "warnings": warnings,
@@ -144,7 +133,8 @@ def validate_finding(f: Dict[str, Any]) -> Dict[str, Any]:
 
 def validate_session(session) -> Dict[str, Any]:
     """Validate every finding of a session. Returns verdicts plus a summary."""
-    results = [validate_finding(f) for f in (getattr(session, "findings", []) or [])]
+    known = getattr(session, "evidence", None) or []
+    results = [validate_finding(f, known) for f in (getattr(session, "findings", []) or [])]
     summary = {
         "total": len(results),
         "confirmed": sum(1 for r in results if r["status"] == CONFIRMED),

@@ -12,9 +12,14 @@ Talks to a running ReTrace over HTTP (`/api/v1/...`). Configure with environment
     RETRACE_TOKEN    X-Reforge-Token; not needed on a workstation with loopback trust
     RETRACE_PROJECT  the project id this session works on (or pass project= on each call)
 
-Nothing here decides a finding's status, severity or CVSS: findings are proposed with an `llm`
-origin and ReTrace's admission keeps every deterministic field. The response tells the caller what
-the evidence actually allowed.
+Findings are proposed with an `llm` origin and go through ReTrace's admission, which applies the
+same rules as to ReTrace's own model (ADR 0006 as amended by ADR 0007). The model owns judgement:
+under the default `finding_authority = llm` your status, severity and CVSS vector stand for your
+own findings, with the engine's verdict stored beside them as `deterministic_review`; under
+`deterministic` the evidence gate caps them. ReTrace owns provenance, in both modes: CONFIRMED
+needs a cited evidence id that resolves to a tool record, CONFIRMED_DYNAMIC needs a runtime
+record ReTrace's own host produced (evidence posted through this server is `produced_by: bridge`),
+proof fields you send are ignored, and a finding someone else owns can only be disputed.
 """
 import functools
 import json
@@ -120,7 +125,9 @@ def retrace_record_evidence(tool: str, output: str, args_json: str = "{}", agent
                             project: str = "") -> str:
     """Record evidence that did not come from an MCP call the hook already captured - a pasted
     icacls output, a Procmon extract, a log excerpt the user provided. Returns an id (E-NNNN) to
-    cite in findings. `tool` names where it came from (e.g. 'manual:icacls')."""
+    cite in findings. `tool` names where it came from (e.g. 'manual:icacls'). The record is
+    stored as `produced_by: bridge`: it can back a CONFIRMED (static) finding, never a
+    CONFIRMED_DYNAMIC one, because ReTrace did not observe it itself."""
     try:
         args = json.loads(args_json or "{}")
     except ValueError:
@@ -152,11 +159,19 @@ def retrace_add_finding(title: str, cwe: str, location: str, plain: str, descrip
                         recommendation: str = "", vuln_type: str = "", agent: str = "",
                         project: str = "") -> str:
     """Propose (or update - same title+location) a finding. ReTrace admits it with an `llm`
-    origin: status, severity, CVSS and confidence are decided by its evidence gate, not by you.
-    The reply shows what was stored - read `status`, `confirmed_severity` and
-    `blocked_enrichment` to learn what the evidence does not yet support.
+    origin. Under the default LLM authority your status and severity stand for findings you
+    created, and `deterministic_review` in the reply says where the engine disagrees; under
+    deterministic authority the evidence gate caps them. In both modes:
+    - CONFIRMED is refused (error, nothing stored) unless evidence_refs cites at least one id
+      that resolves to a tool record;
+    - CONFIRMED_DYNAMIC is stored as CONFIRMED_STATIC (see `status_capped_note`) unless a cited
+      runtime record was produced by ReTrace itself; evidence you post is `produced_by: bridge`;
+    - on a finding you did not create (an analyst's, an analyzer's) a status or severity change
+      is stored as `model_dispute` for an analyst to decide, not applied.
+    Read `status`, `status_capped_note`, `unresolved_evidence_refs`, `deterministic_review` and
+    `blocked_enrichment` in the reply to learn what the evidence does not yet support.
 
-    status: HYPOTHESIS | CONFIRMED | REJECTED (a request; admission caps it).
+    status: HYPOTHESIS | CONFIRMED | CONFIRMED_DYNAMIC | REJECTED.
     evidence_refs: E-NNNN ids from tool results or retrace_record_evidence.
     location: module+RVA and/or function, e.g. 'target.exe+0x14878 (FUN_00414878)'."""
     finding = {"title": title, "cwe": cwe, "location": location, "plain": plain,
@@ -180,8 +195,10 @@ def retrace_findings(status: str = "", min_severity: str = "", project: str = ""
 @mcp.tool()
 @_safe
 def retrace_validate_findings(project: str = "") -> str:
-    """ReTrace's deterministic validator over every finding: confidence, and for each one what is
-    still missing to promote it (call site, evidence id, source→sink, dynamic confirmation)."""
+    """ReTrace's deterministic validator over every finding: the engine's verdict
+    (`engine_status`, the same one stored as `deterministic_review`), confidence, and for each
+    one what is still missing to promote it (call site, evidence id, source→sink, dynamic
+    confirmation from a runtime record ReTrace produced)."""
     return _out(_call("GET", f"/projects/{_pid(project)}/validate-findings"))
 
 
