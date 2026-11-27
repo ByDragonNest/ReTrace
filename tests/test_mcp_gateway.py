@@ -201,10 +201,17 @@ def test_writing_a_finding_is_still_classified_as_a_write():
 
 # --------------------------------------------------------------------------- manifests shipped
 def test_every_bundled_server_in_the_catalogue_has_a_manifest():
-    """A bundled server without one pays the unmanifested floor for no reason."""
-    from reforge import config
+    """A bundled server without one pays the unmanifested floor for no reason.
 
-    catalogue = set(config.load_server_config())
+    Reads the catalogue shipped with the package, not `config.load_server_config()`: that one
+    prefers an operator's own `mcp.servers.json`, which is git-ignored and may still list servers
+    retired since (it made this test fail on a checkout whose local catalogue predated W1-9)."""
+    from pathlib import Path
+
+    import reforge
+
+    shipped = Path(reforge.__file__).resolve().parent / "mcp.servers.default.json"
+    catalogue = set(json.loads(shipped.read_text(encoding="utf-8"))["mcpServers"])
     manifested = set(mcp_manifest.registry().servers())
     missing = sorted(catalogue - manifested)
     assert not missing, f"bundled servers with no manifest: {missing}"
