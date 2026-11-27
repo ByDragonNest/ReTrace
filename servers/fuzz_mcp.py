@@ -17,7 +17,7 @@ import shutil
 import subprocess
 import sys
 from collections import Counter, defaultdict
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 # Resolve external tools without depending on the PATH the MCP client happened to inherit.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -45,6 +45,74 @@ def _run(cmd: List[str], timeout: int = 120, stdin_data: Optional[bytes] = None)
         return {"ok": False, "err": "timeout", "timeout": True}
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "err": str(e)}
+
+
+# ---------------------------------------------------------------------------
+# Where a binary that triage runs may live
+# ---------------------------------------------------------------------------
+#: Directories holding targets this server may execute, separated by os.pathsep. Set it in the
+#: server's `env` block (mcp.servers.json, or .mcp.json for Claude Code).
+TARGET_ROOTS_ENV = "REFORGE_TARGET_ROOTS"
+
+
+def _retrace_roots() -> List[str]:
+    """ReTrace's project workspace and its configured `external_roots`, when reforge is importable.
+
+    The server also runs standalone (from Claude Code, say), where reforge may be absent; the
+    environment variable is then the only source, and that is fine.
+    """
+    try:
+        from _reforge_locator import ensure_reforge
+
+        root, _tried = ensure_reforge()
+        if not root:
+            return []
+        from reforge import workspace
+
+        return [str(workspace.workspace_dir())] + [str(p) for p in workspace.allowed_roots()]
+    except Exception:  # noqa: BLE001 - a broken reforge must not take the server down
+        return []
+
+
+def target_roots() -> List[str]:
+    """Resolved, absolute directories a target binary must be inside. Relative entries are ignored:
+    an allow-list that means something different depending on the server's cwd is no allow-list."""
+    raw = [p.strip() for p in os.environ.get(TARGET_ROOTS_ENV, "").split(os.pathsep)]
+    out: List[str] = []
+    for entry in [os.path.expanduser(p) for p in raw if p] + _retrace_roots():
+        if not os.path.isabs(entry):
+            continue
+        real = os.path.realpath(entry)
+        if os.path.isdir(real) and real not in out:
+            out.append(real)
+    return out
+
+
+def confine_binary(binary: str) -> Tuple[Optional[str], str]:
+    """(resolved path, "") when `binary` may be executed, else (None, why and what to do).
+
+    Triage executes the binary it is given. Without this check the model, or text planted in the
+    target and echoed by the model, could pass `/bin/sh` or `cmd.exe` with an argument template
+    and run any command on the analyst's machine. Only a file inside the project workspace or a
+    configured target root is accepted. Symlinks are resolved first, and the RESOLVED path is the
+    one executed, so a link inside a root cannot point the run elsewhere.
+    """
+    if not binary or not os.path.isfile(binary):
+        return None, f"binary not found: {binary}"
+    real = os.path.realpath(binary)
+    roots = target_roots()
+    for root in roots:
+        try:
+            if os.path.commonpath([real, root]) == root:
+                return real, ""
+        except ValueError:          # different drives on Windows
+            continue
+    where = ", ".join(roots) if roots else "none configured"
+    return None, (f"refused: {binary} is outside the directories this server may execute from "
+                  f"({where}). Triage runs the binary, so only the assessed target is accepted. "
+                  f"Upload the target to the ReTrace project, add its folder to external_roots in "
+                  f"ReTrace's settings, or set {TARGET_ROOTS_ENV} in this server's env to the "
+                  f"folder that holds it.")
 
 
 def _sha(path: str) -> str:
@@ -251,9 +319,13 @@ def triage_crash(binary: str, crash_file: str, args_template: str = "@@",
 
     args_template uses @@ as the placeholder for the crash file path (AFL convention); use '-' to
     feed the input on stdin instead. Uses gdb on Linux and cdb on Windows when available, and falls
-    back to sanitizer output on stderr."""
-    if not os.path.isfile(binary):
-        return f"binary not found: {binary}"
+    back to sanitizer output on stderr.
+
+    The target RUNS. binary must be inside the ReTrace project workspace, a folder listed in
+    ReTrace's external_roots, or REFORGE_TARGET_ROOTS; anything else is refused with the fix."""
+    binary, refused = confine_binary(binary)
+    if refused:
+        return refused
     if not os.path.isfile(crash_file):
         return f"crash file not found: {crash_file}"
 
@@ -314,7 +386,7 @@ def triage_crash(binary: str, crash_file: str, args_template: str = "@@",
     else:
         lines.append("\n⚠ No extractable stack trace: without symbols deduplication is "
                      "unreliable. Build with symbols or use an ASAN build.")
-    lines.append(f"\n<details>Output debugger\n{debugger_out[-3000:]}\n</details>")
+    lines.append(f"\n<details>Debugger output\n{debugger_out[-3000:]}\n</details>")
     lines.append("\nIf you confirm the finding, record it with `finding_add` on the findings server.")
     return _cap("\n".join(lines))
 
@@ -326,7 +398,13 @@ def dedup_crashes(binary: str, crashes_dir: str, args_template: str = "@@",
     representative per group with its classification.
 
     This is the step that turns '3000 crashes' into 'four bugs, here they are, ranked'. Run it
-    before doing any manual analysis."""
+    before doing any manual analysis.
+
+    The target RUNS once per file. binary must be inside the ReTrace project workspace, a folder
+    listed in ReTrace's external_roots, or REFORGE_TARGET_ROOTS."""
+    binary, refused = confine_binary(binary)
+    if refused:
+        return refused
     if not os.path.isdir(crashes_dir):
         return f"directory not found: {crashes_dir}"
     files = sorted(os.path.join(crashes_dir, f) for f in os.listdir(crashes_dir)
@@ -417,7 +495,7 @@ def check_fuzzing_setup(binary: str = "") -> str:
                  "Coverage-guided plus a sanitizer is the combination that finds the most bugs.")
     lines.append("- **Binary only, Windows**: WinAFL (DynamoRIO/TinyInst instrumentation) "
                  "or Jackalope. Neither installs onto the PATH; they have to be configured "
-                 "a mano su un harness.")
+                 "by hand around a harness.")
     lines.append("- **Binary only, Linux**: AFL++ in QEMU mode (`-Q`), slower "
                  "but it needs no recompilation.")
     lines.append("\n## An often-overlooked prerequisite")

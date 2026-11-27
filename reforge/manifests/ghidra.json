@@ -23,6 +23,12 @@
       "cost": "fast"
     },
     {
+      "name": "list_exports",
+      "risk_class": "safe_read",
+      "capability": "Lists the exported symbols of the program loaded in Ghidra.",
+      "cost": "fast"
+    },
+    {
       "name": "patch_bytes",
       "risk_class": "write_or_patch",
       "capability": "Modifies the Ghidra project database or the target bytes.",
