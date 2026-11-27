@@ -412,10 +412,13 @@ def test_c1_the_scope_lists_the_call_that_wrote_the_enrichment(profile, monkeypa
 
 def test_c1_usage_rows_record_where_the_call_went(monkeypatch):
     monkeypatch.setattr(config, "OPERATING_PROFILE", "local_only")
-    monkeypatch.setattr(config, "LOCAL_BASE_URL", "http://10.1.2.3:11434/v1")
+    monkeypatch.setattr(config, "LOCAL_MODEL_HOSTS", [])
+    monkeypatch.setattr(config, "LOCAL_BASE_URL", "https://10.1.2.3:11434/v1")
     row = llm_cost.usage_entry("local", "qwen", {})
     assert (row["egress"], row["endpoint_host"], row["profile"]) == (
-        "network", "10.1.2.3", "local_only")
+        "network", "10.1.2.3:11434", "local_only")
+    monkeypatch.setattr(config, "LOCAL_MODEL_HOSTS", ["10.1.2.3"])
+    assert llm_cost.usage_entry("local", "qwen", {})["egress"] == "declared"
     monkeypatch.setattr(config, "LOCAL_BASE_URL", "http://127.0.0.1:11434/v1")
     assert llm_cost.usage_entry("local", "qwen", {})["egress"] == "loopback"
     assert llm_cost.usage_entry("anthropic", "m", {})["egress"] == "cloud"
