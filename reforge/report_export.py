@@ -1,14 +1,30 @@
-"""Export a Markdown report to HTML, PDF, or DOCX.
+"""Export a Markdown report to HTML or PDF, and the Markdown dialect both exporters read.
 
-HTML is dependency-free. PDF uses xhtml2pdf (pip install xhtml2pdf), DOCX uses python-docx
-(pip install python-docx); if a library is missing the caller gets a clear error instead of a
-crash. The Markdown subset matches what report.py emits: # headings, **bold**, `code`, - lists,
-| tables |, --- rules.
+HTML is dependency-free. PDF uses xhtml2pdf (pip install xhtml2pdf); if it is missing the caller
+gets a clear error instead of a crash. Word is `report_docx.to_docx`, the one DOCX exporter; it
+reads the same dialect through the helpers below, so a construct renders the same way in all
+three formats.
+
+The dialect is the subset `report_pt` and `raw_export` emit:
+- blocks, read line by line: `#`..`####` headings, `>` callouts, `-`/`*` lists (nested by
+  indentation), `| tables |`, `---` rules, and fenced code blocks (``` at the start of a line,
+  closed by a line of ```; an unclosed fence is not a block);
+- inline: `code`, **bold**, *italic*, and links to http(s) URLs (`safe_href`) or to a heading on
+  the same page (`[text](#slug)`).
+- two escapes, both GFM's: `\\|` is a `|` inside a table cell (rows are split only on a `|` with
+  no backslash before it), and a backslash before the first character of a line that would open
+  a block (`#`, `>`, `|`, `-`, `+`, `*`, `=`, `_`, `<`, `~`, `[`, `:`) prints that character as
+  text.
+  `report_pt` writes the first in every cell (`escape_cell`) and the second at the start of each
+  line of multi-line prose it did not write (`lead_escape`). No other backslash is special, so a
+  Windows path such as `..\\..\\a.dll` prints as written.
+
+There is no placeholder: each block is parsed from the source lines, and inline markup is
+tokenised per line, so nothing in the input can be mistaken for the renderer's own bookkeeping.
 """
 import io
-import html as _html
 import re
-from typing import List, Tuple
+from typing import List, NamedTuple, Optional, Tuple
 
 _PRINT_CSS = """
 @page { size: A4; margin: 1.9cm; }
@@ -33,7 +49,6 @@ blockquote.callout p { margin: 0; }
 
 
 _ESC_MAP = {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}
-_UNESC_MAP = {v: k for k, v in _ESC_MAP.items()}
 # A link target is accepted only as http(s)://host[:port][/?#rest], where the host is letters,
 # digits, dots and hyphens (or a bracketed IPv6 literal), the port is at most 65535, the rest is
 # printable ASCII, and none of " < > ` \ | appears anywhere. The SPA's HREF_OK and safeHref()
@@ -42,16 +57,14 @@ _UNESC_MAP = {v: k for k, v in _ESC_MAP.items()}
 _HREF_OK = re.compile(r"https?://(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::([0-9]{1,5}))?(?:[/?#][\x21-\x7e]*)?",
                       re.I | re.A)
 _HREF_BAD = re.compile(r"[\"<>`\\|]")
+#: A link to a heading of the same document: `#` and slug characters only (`slugify`).
+_FRAGMENT_OK = re.compile(r"#[a-z0-9_-]+", re.A)
 
 
 def _esc(s: str) -> str:
     """The one escaping rule, shared with the SPA's esc(): & < > " ' become entities, so the
     result is safe both as text and inside a quoted attribute."""
     return re.sub(r"[&<>\"']", lambda m: _ESC_MAP[m.group(0)], s)
-
-
-def _unesc(s: str) -> str:
-    return re.sub(r"&(?:amp|lt|gt|quot|#39);", lambda m: _UNESC_MAP[m.group(0)], s)
 
 
 def safe_href(url: str) -> "str | None":
@@ -63,15 +76,6 @@ def safe_href(url: str) -> "str | None":
     return _esc(url)
 
 
-def _link(m: "re.Match[str]") -> str:
-    # The text is already escaped: undo that for the URL, validate it, escape it once for the
-    # attribute. A rejected target is kept whole as inert (already escaped) text.
-    href = safe_href(_unesc(m.group(2)))
-    if href is None:
-        return m.group(0)
-    return f'<a href="{href}" target="_blank" rel="noopener noreferrer">{m.group(1)}</a>'
-
-
 def slugify(text: str) -> str:
     """GitHub-style heading slug. The one implementation; report_pt imports it for TOC links."""
     s = (text or "").strip().lower()
@@ -79,82 +83,337 @@ def slugify(text: str) -> str:
     return re.sub(r"[\s_]+", "-", s).strip("-")
 
 
+# ---------------------------------------------------------------- the dialect: writer side
+#: The characters that open a block when they start a line, in GFM or in these exporters.
+LEAD_ESCAPABLE = "#>|-+*=_<~[:"
+_LEAD_OPEN = re.compile(r"^(\s*)([#>|\-+*=_<~\[:])")
+_LEAD_ESC = re.compile(r"^(\s*)\\([#>|\-+*=_<~\[:])")
+
+#: **bold**: what both exporters render as bold, and what `disarm_emphasis` takes apart.
+BOLD_RE = re.compile(r"\*\*([^*]+)\*\*")
+#: *italic*: a `*` followed by a non-space, then text with no `*` and no line break ending in a
+#: non-space that is not a backslash, then a `*`. This is every pair CommonMark could render as
+#: emphasis (it also needs the opener left-flanking and the closer right-flanking) and a little
+#: more, so `char *buf, int *len` is not italic but `*Verified*` is.
+EM_RE = re.compile(r"(?<!\\)\*(?=[^\s*])([^*\n]*?[^\s*\\])\*")
+
+
+def escape_cell(text: str) -> str:
+    """`text` for a table cell: every `|` written as `\\|`. A row is split only on a `|` with no
+    backslash before it, so after this nothing in the text can end the cell; `split_row` gives
+    the text back exactly."""
+    return (text or "").replace("|", "\\|")
+
+
+def lead_escape(line: str) -> str:
+    """One line of prose with a backslash before a first character that would open a block (a
+    heading, a callout, a table row or delimiter row (GFM lets a table interrupt a paragraph), a
+    list item, a rule or setext underline, an HTML block, a fence or a link definition), so the
+    line is read as text. Indentation is kept."""
+    m = _LEAD_OPEN.match(line or "")
+    return f"{m.group(1)}\\{line[m.end(1):]}" if m else (line or "")
+
+
+def disarm_emphasis(text: str) -> str:
+    """Text whose `**...**` and `*...*` pairs can no longer render as bold or italic, in these
+    exporters or in a CommonMark reader: the asterisks of each pair become U+2217 (`∗`), which
+    reads the same. A `*` that pairs with nothing (`char *buf`) is kept byte for byte."""
+    t = BOLD_RE.sub("∗∗\\1∗∗", text or "")
+    while True:
+        nxt = EM_RE.sub("∗\\1∗", t)
+        if nxt == t:
+            return t
+        t = nxt
+
+
+# ---------------------------------------------------------------- the dialect: reader side
+_FENCE_OPEN = re.compile(r"^```(\w*)[ \t]*$")
+_FENCE_CLOSE = re.compile(r"^```[ \t]*$")
+
+
+def fenced_block(lines, i):
+    """When `lines[i]` opens a fenced code block, `(its lines, the index after the closing
+    fence)`; otherwise None.
+
+    A fence of three backticks at the start of a line, closed by a line of three backticks; an
+    unclosed fence is not a block (W1-8 review S1/S2). The lines in between are code: the caller
+    prints them as they are, never as Markdown.
+    """
+    if not _FENCE_OPEN.match(lines[i].rstrip("\r")):
+        return None
+    for j in range(i + 1, len(lines)):
+        if _FENCE_CLOSE.match(lines[j].rstrip("\r")):
+            return lines[i + 1:j], j + 1
+    return None
+
+
+_CELL_SEP = re.compile(r"(?<!\\)\|")
+_SEP_ROW = re.compile(r"^\|[\s:|-]+\|$")
+
+
+def is_row(text: str) -> bool:
+    """A table row: starts with `|` and ends with a `|` that is not escaped."""
+    t = (text or "").strip()
+    return len(t) >= 2 and t.startswith("|") and t.endswith("|") and not t.endswith("\\|")
+
+
+def is_table_start(lines, i) -> bool:
+    """`lines[i]` is a header row and the next line its delimiter row."""
+    return (is_row(lines[i]) and i + 1 < len(lines)
+            and bool(_SEP_ROW.match(lines[i + 1].strip())))
+
+
+def split_row(text: str) -> List[str]:
+    """A table row's cells: split on every `|` with no backslash before it, each cell stripped
+    and its `\\|` read back as `|`."""
+    inner = (text or "").strip()[1:-1]
+    return [c.strip().replace("\\|", "|") for c in _CELL_SEP.split(inner)]
+
+
+def fit_row(cells, width: int):
+    """A table row fitted to the header's `width`.
+
+    Extra cells (a `|` an author did not escape) are joined back into the last cell instead of
+    being dropped: dropping them used to cut the real cells off the end of the row, silently, so
+    the Word document lost a recommendation or a status while showing forged text in its place.
+    A short row is padded.
+    """
+    cells = list(cells)
+    if width <= 0:
+        return []
+    if len(cells) > width:
+        cells = cells[:width - 1] + [" | ".join(cells[width - 1:])]
+    return cells + [""] * (width - len(cells))
+
+
+def lead_unescape(line: str) -> "Tuple[str, str] | None":
+    """For a line written by `lead_escape`: (the literal prefix, the rest to read inline);
+    otherwise None."""
+    m = _LEAD_ESC.match(line)
+    return (m.group(1) + m.group(2), line[m.end():]) if m else None
+
+
+class Token(NamedTuple):
+    """One run of inline text and how it is shown."""
+    text: str
+    bold: bool = False
+    italic: bool = False
+    code: bool = False
+    href: Optional[str] = None      # validated, unescaped: an http(s) URL or "#slug"
+    link: int = -1                  # which link the run belongs to (adjacent links stay apart)
+
+
+_INLINE_RE = re.compile(r"`(?P<code>[^`]+)`|\[(?P<text>[^\]]+)\]\((?P<url>[^)]+)\)")
+
+
+def _link_target(url: str) -> Optional[str]:
+    if url.startswith("#"):
+        return url if _FRAGMENT_OK.fullmatch(url) else None
+    return url if safe_href(url) is not None else None
+
+
+def _emphasis(text: str, href: Optional[str] = None, link: int = -1) -> List[Token]:
+    out: List[Token] = []
+
+    def italics(part: str, bold: bool) -> None:
+        pos = 0
+        for m in ([] if bold else EM_RE.finditer(part)):
+            if m.start() > pos:
+                out.append(Token(part[pos:m.start()], href=href, link=link))
+            out.append(Token(m.group(1), italic=True, href=href, link=link))
+            pos = m.end()
+        if pos < len(part) or (bold and part):
+            out.append(Token(part[pos:], bold=bold, href=href, link=link))
+
+    pos = 0
+    for m in BOLD_RE.finditer(text):
+        italics(text[pos:m.start()], False)
+        italics(m.group(1), True)
+        pos = m.end()
+    italics(text[pos:], False)
+    return [t for t in out if t.text]
+
+
+def inline_tokens(text: str, _link: int = -1, _href: Optional[str] = None) -> List[Token]:
+    """`text` (one line) as tokens: code spans first (their content is literal), then links,
+    then bold and italic in the text between them. A link whose target is refused stays as its
+    literal text, URL included."""
+    text = text or ""
+    out: List[Token] = []
+    buf, pos, links = "", 0, 0
+    while True:
+        m = _INLINE_RE.search(text, pos)
+        if m is None:
+            break
+        if m.group("code") is not None:
+            out += _emphasis(buf + text[pos:m.start()], _href, _link)
+            out.append(Token(m.group("code"), code=True, href=_href, link=_link))
+            buf, pos = "", m.end()
+            continue
+        href = None if _href is not None else _link_target(m.group("url"))
+        if href is None:
+            # Not a link: keep the "[" as text and read on from the next character, so a code
+            # span inside the refused text is still a code span.
+            buf += text[pos:m.start() + 1]
+            pos = m.start() + 1
+            continue
+        out += _emphasis(buf + text[pos:m.start()], _href, _link)
+        links += 1
+        out += inline_tokens(m.group("text"), _link=links, _href=href)
+        buf, pos = "", m.end()
+    out += _emphasis(buf + text[pos:], _href, _link)
+    return out
+
+
+def plain_text(text: str) -> str:
+    """The text a reader sees of one line of inline Markdown (markup removed)."""
+    return "".join(t.text for t in inline_tokens(text))
+
+
+# ---------------------------------------------------------------- HTML
+_CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _inline_html(text: str) -> str:
+    html: List[str] = []
+    current = -2
+    for tok in inline_tokens(text):
+        if tok.link != current:
+            if current >= 0:
+                html.append("</a>")
+            if tok.link >= 0 and tok.href:
+                if tok.href.startswith("#"):
+                    html.append(f'<a href="{_esc(tok.href)}">')
+                else:
+                    html.append(f'<a href="{_esc(tok.href)}" target="_blank" '
+                                f'rel="noopener noreferrer">')
+            current = tok.link
+        s = _esc(tok.text)
+        if tok.code:
+            s = f"<code>{s}</code>"
+        else:
+            if tok.italic:
+                s = f"<em>{s}</em>"
+            if tok.bold:
+                s = f"<strong>{s}</strong>"
+        html.append(s)
+    if current >= 0:
+        html.append("</a>")
+    return "".join(html)
+
+
+def _para_html(line: str) -> str:
+    lead = lead_unescape(line)
+    if lead is not None:
+        return _esc(lead[0]) + _inline_html(lead[1])
+    return _inline_html(line)
+
+
+def _indent(prefix: str) -> int:
+    return len(prefix.expandtabs(4))
+
+
 def md_to_html_fragment(src: str) -> str:
-    # \x00 is the placeholder delimiter below; input must not be able to forge one.
-    src = (src or "").replace("\x00", "")
-    blocks: List[str] = []
-    codes: List[str] = []
-
-    def _stash_code(m: "re.Match[str]") -> str:
-        codes.append(f"<code>{m.group(1)}</code>")
-        return f"\x00c{len(codes) - 1}\x00"
-
-    def _stash(m: "re.Match[str]") -> str:
-        blocks.append(f"<pre><code>{_esc(m.group(2).rstrip())}</code></pre>")
-        return f"\x00{len(blocks) - 1}\x00"
-
-    # A fence opens and closes only at the start of a line (W1-8 review S1): a ``` inside a
-    # table cell or a sentence used to open one there and flip every pairing after it.
-    src = re.sub(r"(?m)^```(\w*)[ \t]*\r?\n([\s\S]*?)^```[ \t]*\r?$", _stash, src)
-    src = _esc(src)
-    # Inline code is set aside so emphasis and links never rewrite it, then put back.
-    src = re.sub(r"`([^`]+)`", _stash_code, src)
-    src = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", src)
-    src = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"<em>\1</em>", src)
-    src = re.sub(r"\[([^\]]+)\]\((https?:[^)]+)\)", _link, src)
-    src = re.sub(r"\x00c(\d+)\x00", lambda m: codes[int(m.group(1))], src)
-    lines = src.split("\n")
+    """The report's Markdown as an HTML fragment (no <html>/<body>)."""
+    lines = _CONTROLS.sub("", src or "").split("\n")
     html: List[str] = []
     para: List[str] = []
-    i, in_list = 0, False
+    items: List[str] = []           # the open list, as one string so a nested list stays inside
+    depth: List[int] = []           # its item's <li>; the indentation of each open level
+    used: dict = {}
 
-    def flush_p():
+    def flush_p() -> None:
         if para:
             html.append("<p>" + "<br>".join(para) + "</p>")
             para.clear()
 
-    def close_list():
-        nonlocal in_list
-        if in_list:
-            html.append("</ul>"); in_list = False
+    def close_list() -> None:
+        if depth:
+            items.append("</li></ul>" * len(depth))
+            depth.clear()
+            html.append("".join(items))
+            items.clear()
 
+    def list_item(indent: int, content: str) -> None:
+        if depth and indent > depth[-1]:
+            items.append("<ul>")
+            depth.append(indent)
+        else:
+            while len(depth) > 1 and indent < depth[-1]:
+                items.append("</li></ul>")
+                depth.pop()
+            if depth:
+                items.append("</li>")
+            else:
+                items.append("<ul>")
+                depth.append(indent)
+        items.append("<li>" + _inline_html(content))
+
+    def heading_id(text: str) -> str:
+        # Unique, as HTML requires; the first heading with a slug keeps it, which is the one
+        # the report's table of contents points at (`report_pt._toc`, same `slugify`).
+        base = slugify(plain_text(text)) or "section"
+        n = used.get(base, 0)
+        used[base] = n + 1
+        return base if n == 0 else f"{base}-{n}"
+
+    i = 0
     while i < len(lines):
-        line = lines[i]; t = line.strip()
-        m_ph = re.fullmatch(r"\x00(\d+)\x00", t)
-        if m_ph:
-            flush_p(); close_list(); html.append(blocks[int(m_ph.group(1))]); i += 1; continue
-        if re.match(r"^\|.*\|$", t) and i + 1 < len(lines) and re.match(r"^\|[\s:|-]+\|$", lines[i + 1].strip()):
+        line = lines[i].rstrip("\r")
+        t = line.strip()
+        block = fenced_block(lines, i)
+        if block is not None:
             flush_p(); close_list()
-            head = [c.strip() for c in t[1:-1].split("|")]
-            i += 2; rows = []
-            while i < len(lines) and re.match(r"^\|.*\|$", lines[i].strip()):
-                rows.append([c.strip() for c in lines[i].strip()[1:-1].split("|")]); i += 1
-            html.append("<table><thead><tr>" + "".join(f"<th>{h}</th>" for h in head) + "</tr></thead><tbody>"
-                        + "".join("<tr>" + "".join(f"<td>{c}</td>" for c in r) + "</tr>" for r in rows) + "</tbody></table>")
+            code, i = block
+            html.append("<pre><code>" + _esc("\n".join(c.rstrip("\r") for c in code).rstrip())
+                        + "</code></pre>")
+            continue
+        if is_table_start(lines, i):
+            flush_p(); close_list()
+            head = split_row(t)
+            i += 2
+            rows = []
+            while i < len(lines) and is_row(lines[i]):
+                rows.append(fit_row(split_row(lines[i]), len(head)))
+                i += 1
+            html.append("<table><thead><tr>"
+                        + "".join(f"<th>{_inline_html(h)}</th>" for h in head)
+                        + "</tr></thead><tbody>"
+                        + "".join("<tr>" + "".join(f"<td>{_inline_html(c)}</td>" for c in r)
+                                  + "</tr>" for r in rows)
+                        + "</tbody></table>")
             continue
         mh = re.match(r"^(#{1,4})\s+(.*)$", line)
         if mh:
-            flush_p(); close_list(); n = len(mh.group(1))
-            # The id is what makes the report's table of contents work once it is HTML or PDF:
-            # report_pt builds its links with the same slugify, so the two cannot drift apart.
-            html.append(f'<h{n} id="{slugify(_html.unescape(mh.group(2)))}">{mh.group(2)}</h{n}>'); i += 1; continue
-        if t.startswith("&gt;"):     # blockquote / callout (">" escaped to "&gt;")
+            flush_p(); close_list()
+            n = len(mh.group(1))
+            html.append(f'<h{n} id="{_esc(heading_id(mh.group(2)))}">'
+                        f"{_inline_html(mh.group(2))}</h{n}>")
+            i += 1
+            continue
+        if t.startswith(">"):     # callout
             flush_p(); close_list()
             buf = []
-            while i < len(lines) and lines[i].strip().startswith("&gt;"):
-                buf.append(re.sub(r"^\s*&gt;\s?", "", lines[i])); i += 1
+            while i < len(lines) and lines[i].strip().startswith(">"):
+                buf.append(_inline_html(re.sub(r"^\s*>\s?", "", lines[i].rstrip("\r"))))
+                i += 1
             html.append(f"<blockquote class='callout'>{'<br>'.join(buf)}</blockquote>")
             continue
-        if re.match(r"^\s*[-*]\s+", line):
+        ml = re.match(r"^(\s*)[-*]\s+(.*)$", line)
+        if ml:
             flush_p()
-            if not in_list:
-                html.append("<ul>"); in_list = True
-            html.append("<li>" + re.sub(r"^\s*[-*]\s+", "", line) + "</li>"); i += 1; continue
+            list_item(_indent(ml.group(1)), ml.group(2))
+            i += 1
+            continue
         if re.match(r"^\s*(---|___)\s*$", line):
-            flush_p(); close_list(); html.append("<hr>"); i += 1; continue
+            flush_p(); close_list(); html.append("<hr>"); i += 1
+            continue
         if t == "":
-            flush_p(); close_list(); i += 1; continue
-        close_list(); para.append(line); i += 1
+            flush_p(); close_list(); i += 1
+            continue
+        close_list()
+        para.append(_para_html(line))
+        i += 1
     flush_p(); close_list()
     return "\n".join(html)
 
@@ -181,64 +440,3 @@ def to_pdf(md: str, title: str = "ReTrace Report") -> Tuple[bytes, str]:
     out = io.BytesIO()
     pisa.CreatePDF(to_html(_for_pdf(md), title), dest=out, encoding="utf-8")
     return out.getvalue(), ""
-
-
-def to_docx(md: str, title: str = "ReTrace Report") -> Tuple[bytes, str]:
-    try:
-        from docx import Document
-        from docx.shared import Pt, RGBColor
-    except ImportError:
-        return b"", "DOCX export unavailable — install the optional dependency: pip install python-docx"
-    doc = Document()
-    lines = (md or "").split("\n")
-    i = 0
-    while i < len(lines):
-        line = lines[i]; t = line.strip()
-        mh = re.match(r"^(#{1,4})\s+(.*)$", line)
-        if mh:
-            doc.add_heading(_plain(mh.group(2)), level=min(int(len(mh.group(1))), 4)); i += 1; continue
-        if t.startswith(">"):
-            buf = []
-            while i < len(lines) and lines[i].strip().startswith(">"):
-                buf.append(re.sub(r"^\s*>\s?", "", lines[i])); i += 1
-            try:
-                p = doc.add_paragraph(style="Intense Quote")
-            except Exception:
-                p = doc.add_paragraph()
-            _para_with_bold(p, " ".join(buf))
-            continue
-        if re.match(r"^\|.*\|$", t) and i + 1 < len(lines) and re.match(r"^\|[\s:|-]+\|$", lines[i + 1].strip()):
-            head = [c.strip() for c in t[1:-1].split("|")]
-            i += 2; rows = []
-            while i < len(lines) and re.match(r"^\|.*\|$", lines[i].strip()):
-                rows.append([c.strip() for c in lines[i].strip()[1:-1].split("|")]); i += 1
-            tbl = doc.add_table(rows=1, cols=len(head)); tbl.style = "Light Grid Accent 1"
-            for j, h in enumerate(head):
-                tbl.rows[0].cells[j].text = _plain(h)
-            for r in rows:
-                cells = tbl.add_row().cells
-                for j, c in enumerate(r[:len(head)]):
-                    cells[j].text = _plain(c)
-            continue
-        if re.match(r"^\s*[-*]\s+", line):
-            doc.add_paragraph(_plain(re.sub(r"^\s*[-*]\s+", "", line)), style="List Bullet"); i += 1; continue
-        if t == "" or re.match(r"^\s*(---|___)\s*$", line):
-            i += 1; continue
-        _para_with_bold(doc.add_paragraph(), line)
-        i += 1
-    out = io.BytesIO(); doc.save(out)
-    return out.getvalue(), ""
-
-
-def _plain(s: str) -> str:
-    return re.sub(r"`([^`]+)`", r"\1", re.sub(r"\*\*([^*]+)\*\*", r"\1", s))
-
-
-def _para_with_bold(paragraph, text: str) -> None:
-    for part in re.split(r"(\*\*[^*]+\*\*)", text):
-        if not part:
-            continue
-        if part.startswith("**") and part.endswith("**"):
-            paragraph.add_run(part[2:-2]).bold = True
-        else:
-            paragraph.add_run(re.sub(r"`([^`]+)`", r"\1", part))
