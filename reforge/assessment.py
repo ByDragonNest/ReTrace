@@ -77,11 +77,14 @@ def bucket(found: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
 def risk(vulnerabilities: List[Dict[str, Any]],
          hardening: List[Dict[str, Any]],
          analyzed: bool = True) -> Dict[str, Any]:
-    """Overall risk band, with the reasoning that produced it.
+    """Overall risk: the CONFIRMED band, and the potential band beside it as a second value.
 
-    The band is the highest severity among *confirmed* vulnerabilities; if nothing is confirmed it
-    is the highest severity among tentative ones, demoted one step because it is not yet
-    demonstrated. Missing mitigations never raise the band by themselves — they are reported as an
+    `band` is the highest severity among *confirmed* vulnerabilities, exactly the report's
+    confirmed risk; with nothing confirmed it is ``NONE`` ("None confirmed"), whatever the
+    unconfirmed candidates claim. `potential_band` is the worst potential severity if every
+    unconfirmed candidate were confirmed, the report's second, labelled value. (Until W1-4 an
+    unconfirmed CRITICAL showed as HIGH, "one band lower": a band nobody had demonstrated and the
+    report did not print.) Missing mitigations never raise either band — they are reported as an
     amplifier so the analyst sees why an open bug would be worse here than elsewhere.
 
     ``analyzed=False`` (no static pass yet) yields ``UNKNOWN`` rather than ``NONE``: "we have not
@@ -89,44 +92,37 @@ def risk(vulnerabilities: List[Dict[str, Any]],
     """
     if not vulnerabilities:
         if not analyzed:
-            return {"band": "UNKNOWN", "confirmed": False,
+            return {"band": "UNKNOWN", "confirmed": False, "potential_band": "UNKNOWN",
                     "basis": "Static analysis has not run for this target yet.",
                     "amplifiers": _amplifiers(hardening)}
-        return {"band": "NONE", "confirmed": False,
+        return {"band": "NONE", "confirmed": False, "potential_band": "NONE",
                 "basis": "Static analysis completed and recorded no vulnerability for this target.",
                 "amplifiers": _amplifiers(hardening)}
 
+    def band_of(f, field):
+        return sev.norm_severity(f.get(field) or f.get("severity"), "INFO")
+
     confirmed = [f for f in vulnerabilities if fx.category(f) == "confirmed"]
-    pool, demote, basis_kind = (confirmed, False, "confirmed") if confirmed else (vulnerabilities, True, "unconfirmed")
-
-    def band_of(f):
-        # A confirmed finding's band is its confirmed severity, as in the report's confirmed
-        # risk (report_pt.report_view); a raw record without one falls back to its severity.
-        return sev.norm_severity((f.get("confirmed_severity") if basis_kind == "confirmed"
-                                  else None) or f.get("severity"), "INFO")
-
-    top = min(pool, key=lambda f: sev.severity_rank(band_of(f)))
-    band = band_of(top)
-    if demote:
-        band = _demote(band)
-
-    if basis_kind == "confirmed":
+    open_ = [f for f in vulnerabilities if fx.category(f) != "confirmed"]
+    worst = min(vulnerabilities,
+                key=lambda f: sev.severity_rank(band_of(f, "potential_severity")))
+    potential = band_of(worst, "potential_severity")
+    if confirmed:
+        top = min(confirmed, key=lambda f: sev.severity_rank(f.get("severity")))
+        band = sev.norm_severity(top.get("severity"), "INFO")
         basis = (f"{len(confirmed)} confirmed vulnerability"
-                 f"{'' if len(confirmed) == 1 else 's'}; highest severity "
-                 f"{band_of(top)}.")
+                 f"{'' if len(confirmed) == 1 else 's'}; highest severity {band}.")
+        if open_:
+            basis += (f" {len(open_)} unconfirmed candidate{'' if len(open_) == 1 else 's'} "
+                      f"remain; if all were confirmed the risk would be {potential}.")
     else:
-        basis = (f"No confirmed vulnerability yet. {len(vulnerabilities)} unconfirmed "
-                 f"candidate{'' if len(vulnerabilities) == 1 else 's'}; highest claimed severity "
-                 f"{sev.norm_severity(top.get('severity'), 'INFO')}, shown one band lower until "
-                 "evidence supports it.")
-    return {"band": band, "confirmed": bool(confirmed), "basis": basis,
-            "top_finding": top.get("title"), "amplifiers": _amplifiers(hardening)}
-
-
-def _demote(band: str) -> str:
-    order = sev.BANDS                      # CRITICAL .. INFO
-    i = order.index(band) if band in order else len(order) - 1
-    return order[min(i + 1, len(order) - 1)]
+        top = worst
+        band = "NONE"
+        basis = (f"No confirmed vulnerability. {len(open_)} unconfirmed "
+                 f"candidate{'' if len(open_) == 1 else 's'}; if all were confirmed the risk "
+                 f"would be {potential}.")
+    return {"band": band, "confirmed": bool(confirmed), "potential_band": potential,
+            "basis": basis, "top_finding": top.get("title"), "amplifiers": _amplifiers(hardening)}
 
 
 def _amplifiers(hardening: List[Dict[str, Any]]) -> List[str]:
@@ -289,8 +285,9 @@ def next_actions(session, buckets: Dict[str, List[Dict[str, Any]]],
     if tentative_high:
         add("validate_high", f"Validate {len(tentative_high)} high-severity candidate"
                              f"{'' if len(tentative_high) == 1 else 's'}",
-            "These are claimed HIGH or CRITICAL but have no confirming evidence. They decide the "
-            "overall risk band, so they are the highest-value thing to settle next.",
+            "These are claimed HIGH or CRITICAL but have no confirming evidence. They set the "
+            "potential risk and are not in the confirmed risk until proven, so they are the "
+            "highest-value thing to settle next.",
             "p0", "findings", len(tentative_high))
 
     no_evidence = [f for f in buckets["vulnerabilities"]
@@ -386,9 +383,8 @@ def snapshot(session) -> Dict[str, Any]:
 
     posture = risk(buckets["vulnerabilities"], buckets["hardening"],
                    analyzed=bool(getattr(session, "static_done", False)))
-    # The report's two values, named as the report names them. `band` keeps its meaning (the
-    # confirmed band, or the unconfirmed one shown one band lower and flagged `confirmed:
-    # False`); with a confirmed finding it equals `confirmed_band`.
+    # The report's two values. `band` IS the report's confirmed band (owner decision, W1-4
+    # review): NONE with nothing confirmed, UNKNOWN only before any analysis.
     posture["confirmed_band"] = rv["risk"]["confirmed"]
     posture["potential_band"] = rv["risk"]["potential"]
     return {

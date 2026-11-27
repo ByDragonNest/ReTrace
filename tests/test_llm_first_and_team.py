@@ -42,7 +42,8 @@ def test_the_models_status_stands_and_the_engine_only_advises(llm_first):
 
 
 def test_the_model_can_score_a_potential_finding(llm_first):
-    """GPI reports score Potenziale findings too; the gate used to refuse any CVSS there."""
+    """The model's vector on an unconfirmed (potential) finding is stored on the finding, for the
+    hand-off export; the client report withholds it until the finding is confirmed (W1-4)."""
     s = Session(name="t")
     s.add_finding(_finding(status="HYPOTHESIS", cvss_vector="AV:N/AC:H/PR:L/UI:R/S:U/C:H/I:H/A:H"),
                   origin=intake.ORIGIN_LLM)

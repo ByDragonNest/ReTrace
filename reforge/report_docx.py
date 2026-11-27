@@ -50,6 +50,22 @@ def _sanitize_xml_text(s: str) -> str:
     return "".join(out)
 
 
+def fit_row(cells, width: int):
+    """A Markdown table row fitted to the header's `width`.
+
+    Extra cells (a stray `|` in a cell's text) are joined back into the last cell instead of
+    being dropped: dropping them used to cut the real cells off the end of the row, silently, so
+    the Word document lost a recommendation or a status while showing forged text in its place.
+    A short row is padded.
+    """
+    cells = list(cells)
+    if width <= 0:
+        return []
+    if len(cells) > width:
+        cells = cells[:width - 1] + [" | ".join(cells[width - 1:])]
+    return cells + [""] * (width - len(cells))
+
+
 def _plain(s: str) -> str:
     s = re.sub(r"\[([^\]]+)\]\((?:#|https?:)[^)]+\)", r"\1", s or "")  # links -> text
     s = re.sub(r"`([^`]+)`", r"\1", re.sub(r"\*\*([^*]+)\*\*", r"\1", s))
@@ -226,7 +242,7 @@ def to_docx(md: str, title: str = "ReTrace Report") -> Tuple[bytes, str]:
         # first column emphasis (label columns like in the template attribute tables)
         for r in rows:
             cells = tbl.add_row().cells
-            for j, c in enumerate(r[:len(head)]):
+            for j, c in enumerate(fit_row(r, len(head))):
                 cell_text(cells[j], c)
                 if sev_col is not None and j == sev_col:
                     fill = SEV_FILL.get(_plain(c).strip().lower())

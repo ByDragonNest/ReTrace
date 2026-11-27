@@ -123,6 +123,23 @@ def finding_id(f: Dict[str, Any], binary_sha256: str = "") -> str:
     return "F-" + digest
 
 
+def _list_field(f: Dict[str, Any], key: str, create: bool = True) -> List[Any]:
+    """`f[key]` as a list, replacing anything else (a string, a dict) with an empty list.
+
+    Admission strips these fields from candidates, but a record loaded from a project file can
+    still carry any shape; a string `merged_from` used to crash the report, the dashboard and the
+    SARIF export with an AttributeError (W1-4 review S1). With `create=False` an absent key stays
+    absent.
+    """
+    if key not in f and not create:
+        return []
+    value = f.get(key)
+    if not isinstance(value, list):
+        value = []
+        f[key] = value
+    return value
+
+
 def _verdict(f: Dict[str, Any]) -> tuple:
     return (st.normalize(f.get("status")), str(f.get("severity") or "").strip().upper())
 
@@ -157,13 +174,13 @@ def _merge_two(base: Dict[str, Any], other: Dict[str, Any]) -> Dict[str, Any]:
     `deterministic_review`; the other side's verdict is recorded in `merged_verdicts`.
     """
     if (base.get("origin") or "") != (other.get("origin") or ""):
-        verdicts = base.setdefault("merged_verdicts", [])
+        verdicts = _list_field(base, "merged_verdicts")
         verdicts.append({"origin": other.get("origin") or "",
                          "status": st.normalize(other.get("status")),
                          "severity": str(other.get("severity") or "").upper() or None,
                          "id": other.get("id"), "title": other.get("title"),
                          "evidence_refs": list(other.get("evidence_refs") or [])})
-        children = base.setdefault("merged_from", [])
+        children = _list_field(base, "merged_from")
         label = other.get("title") or other.get("id") or ""
         if label and label not in children:
             children.append(label)
@@ -187,7 +204,7 @@ def _merge_two(base: Dict[str, Any], other: Dict[str, Any]) -> Dict[str, Any]:
     if sc._band_rank(_other_band) < sc._band_rank(_base_band):
         base["potential_severity"] = sc.norm_band(other.get("potential_severity") or other.get("severity"))
     # record child titles (do NOT add to totals).
-    children = base.setdefault("merged_from", [])
+    children = _list_field(base, "merged_from")
     label = other.get("title") or other.get("id") or ""
     if label and label not in children:
         children.append(label)
@@ -209,25 +226,25 @@ def deduplicate(findings: List[Dict[str, Any]], binary_sha256: str = "") -> List
             fid = "F-" + hashlib.sha256(
                 f"{fid}|{f.get('origin') or ''}|{status}|{severity}".encode("utf-8")
             ).hexdigest()[:12]
-            related = first.setdefault("related", [])
+            related = _list_field(first, "related")
             if fid not in related:
                 related.append(fid)
-            f["related"] = sorted(set(f.get("related") or []) | {first["id"]})
+            f["related"] = sorted(set(str(r) for r in _list_field(f, "related")) | {first["id"]})
         f["id"] = fid
         if fid in by_id:
             base = by_id[fid]
             if _prefer_as_base(f, base):
                 # Owners differ and the earlier one is the model's: the merged entry is shown
                 # under the analyzer's or analyst's title, prose and origin, not the model's.
-                f["merged_from"] = list(base.get("merged_from") or [])
+                f["merged_from"] = list(_list_field(base, "merged_from"))
                 for key in ("merged_verdicts", "related"):
-                    if base.get(key):
+                    if _list_field(base, key, create=False):
                         f[key] = list(base[key])
                 by_id[fid] = _merge_two(f, base)
             else:
                 _merge_two(base, f)
         else:
-            f.setdefault("merged_from", [])
+            _list_field(f, "merged_from")
             by_id[fid] = f
             order.append(fid)
     return [by_id[i] for i in order]

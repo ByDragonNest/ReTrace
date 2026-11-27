@@ -271,8 +271,8 @@ def test_the_engine_review_shows_its_verdict_beside_a_contested_model_claim(auth
     _model_confirmed(s, g)
     entry = _entry(_body(s), "Stack buffer overflow in parse_args")
     assert "- Claimed by: AI model (`llm`), via `llm:add_finding`." in entry
-    assert "- Evidence: E-0001 (ghidra `ghidra__decompile_function`: tool output, produced by " \
-           "ReTrace, at svc.exe+0x1400)." in entry
+    assert ("- Evidence: E-0001 (ghidra `ghidra__decompile_function` at `svc.exe+0x1400`: tool "
+            "output, produced by ReTrace).") in entry
     assert "declared at admission CONFIRMED_STATIC" in entry
     if authority == "llm":
         assert ("**Engine review: disagrees.** The deterministic engine would allow at most "
@@ -448,7 +448,7 @@ def test_a_model_vector_is_shown_as_the_models_with_the_unjustified_metrics(auth
         assert "| CVSS | Withheld: not confirmed (potential severity: High) |" in entry
         assert "CVSS:3.1/" not in entry
         return
-    assert "| CVSS | 8.4 (authored by the AI model) |" in entry
+    assert "| CVSS | 8.4 (authored by the AI model; no rationale recorded) |" in entry
     assert f"| CVSS vector | {FULL_VECTOR} |" in entry
     assert "**CVSS rationale** (vector authored by the AI model" in entry
     assert "- No per-metric rationale recorded." in entry
