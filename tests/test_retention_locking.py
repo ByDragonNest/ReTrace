@@ -153,11 +153,14 @@ def test_purging_reports_before_it_destroys(store):
 
     dry = dbmod.purge_expired(grace_days=30, confirm=False)
     assert dry["would_purge"] == 1 and dry["purged"] == 0
-    assert dbmod.load_project("old") is not None, "a dry run deleted something"
+    # `include_deleted`: a soft-deleted project is hidden from a plain load (W1-12), but its row
+    # must still be there after a dry run, and gone after the real one.
+    assert dbmod.load_project("old", include_deleted=True) is not None, \
+        "a dry run deleted something"
 
     done = dbmod.purge_expired(grace_days=30, confirm=True)
     assert done["purged"] == 1
-    assert dbmod.load_project("old") is None
+    assert dbmod.load_project("old", include_deleted=True) is None
 
 
 def test_a_project_inside_its_grace_period_is_not_purged(store):

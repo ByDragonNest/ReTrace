@@ -2860,8 +2860,20 @@ async function createProject(){
   $("#projName").value=""; await openProject(r.id);
 }
 async function deleteProject(id){
-  if(!confirm("Permanently delete this project (local file)?")) return;
-  await fetch(`/api/projects/${id}`,{method:"DELETE"});
+  if(!confirm("Permanently delete this project? Its findings, uploaded binaries, raw evidence and exports are deleted from this machine. This cannot be undone.")) return;
+  let res;
+  try{
+    const r=await fetch(`/api/projects/${id}`,{method:"DELETE"});
+    res=await r.json().catch(()=>({}));
+    if(!r.ok){
+      // 409 project_busy: a turn is running. 500 workspace_not_removed: the project was kept so the
+      // deletion can be retried.
+      alert((res&&res.error&&res.error.message)||"Could not delete the project.");
+      return;
+    }
+  }catch(e){ alert("Network error: the project was not deleted."); return; }
+  if(res&&res.workspace_removed===false)
+    alert("The project was deleted, but some of its files could not be removed from the workspace. Ask an administrator to check the server log.");
   if(id===sessionId){ const list=await fetchProjects();
     if(list.length) await openProject(list[0].id);
     else { const r=await (await fetch("/api/projects",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:"Assessment 1"})})).json(); await openProject(r.id); } }

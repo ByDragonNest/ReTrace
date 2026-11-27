@@ -48,24 +48,107 @@ def workspace_dir() -> Path:
     return d
 
 
+#: The one project-id grammar. `Session` generates ``uuid4().hex[:12]`` (12 lowercase hex digits);
+#: the wider form admits the short lowercase ids older installs and fixtures use. Lowercase only,
+#: no dot, no separator: an id is a single directory and file name component on every file
+#: system, including the case-insensitive ones, so no two accepted ids name the same file and no
+#: accepted id names a file outside the directory it is joined to.
+_PROJECT_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+
+
+def is_project_id(value) -> bool:
+    """Whether `value` is a well-formed project id. Everything that builds a path from a project
+    id, or looks one up, checks this first; anything else is answered as "no such project"."""
+    return (isinstance(value, str) and _PROJECT_ID.fullmatch(value) is not None
+            and sanitize_filename(value) == value)
+
+
+class ProjectGone(UnsafePathError):
+    """The project was deleted in this process: nothing may write under its directory again."""
+
+
+#: Projects hard-deleted or purged by this process. An upload, an evidence write or a graph save
+#: that was already in flight when the project was deleted would otherwise recreate
+#: `workspace/<pid>/` after its removal, holding the client's data for a project nobody can see.
+#: Ids are random and never reused, so the set only grows by deletions.
+_TOMBSTONES: set = set()
+
+
+def mark_deleted(project_id: str) -> None:
+    _TOMBSTONES.add(project_id)
+
+
+def unmark_deleted(project_id: str) -> None:
+    """For a deletion that failed and kept the project (its files could not be removed)."""
+    _TOMBSTONES.discard(project_id)
+
+
+def is_deleted(project_id: str) -> bool:
+    return project_id in _TOMBSTONES
+
+
 def project_dir(project_id: str) -> Path:
-    pid = sanitize_filename(project_id) or "default"
-    d = workspace_dir() / pid
+    """``workspace/<project_id>/``, created on first use.
+
+    Refuses an id outside the project-id grammar (it used to be sanitised into some other
+    directory name, possibly another project's, or "default") and the id of a project deleted by
+    this process (`ProjectGone`).
+    """
+    if not is_project_id(project_id):
+        raise UnsafePathError(f"not a project id: {project_id!r}")
+    if is_deleted(project_id):
+        raise ProjectGone(f"project {project_id} has been deleted")
+    d = workspace_dir() / project_id
     d.mkdir(parents=True, exist_ok=True)
     return d
 
 
 def project_of_path(resolved: Path) -> str:
-    """The workspace directory name `resolved` sits under (``workspace/<name>/...``), or "".
+    """The real name of the workspace entry `resolved` sits under (``workspace/<name>/...``), or "".
 
-    The caller decides whether that name is a project. A file directly in the workspace root, or
-    a path outside the workspace, belongs to no project and answers "".
+    A file directly in the workspace root, or a path outside the workspace, belongs to no entry
+    and answers "". The caller decides whether the name is a project it may see.
+
+    Matched by file identity, not by spelling. On a case-insensitive file system (APFS, NTFS)
+    ``.../WORKSPACE/<pid>/...`` or ``<ws>/<PID>/...`` is the same file as the canonical path but
+    not a string prefix of it, which made a lexical check answer "no project". The workspace is
+    found as the ancestor that is the same directory (`os.path.samefile`), and the next component
+    is mapped to the real directory entry by ``(st_dev, st_ino)``.
     """
-    try:
-        rel = Path(resolved).relative_to(workspace_dir().resolve())
-    except ValueError:
+    import os
+
+    p = Path(resolved)
+    ws = workspace_dir()
+    anchor = None
+    for ancestor in p.parents:
+        try:
+            if os.path.samefile(ancestor, ws):
+                anchor = ancestor
+                break
+        except OSError:
+            continue
+    if anchor is None:
         return ""
-    return rel.parts[0] if len(rel.parts) > 1 else ""
+    rest = p.parts[len(anchor.parts):]
+    if len(rest) < 2:                          # the workspace root itself, or a file directly in it
+        return ""
+    first = rest[0]
+    try:
+        st = os.stat(anchor / first)
+        with os.scandir(ws) as entries:
+            for entry in entries:
+                try:
+                    # The real directory, not a link to it: `resolved` has no links left in it.
+                    est = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if (est.st_dev, est.st_ino) == (st.st_dev, st.st_ino):
+                    return entry.name
+    except OSError:
+        pass
+    # Not an existing entry: report the spelling given. The caller fails closed on a name that is
+    # not a live project it may see.
+    return first
 
 
 def remove_project_dir(project_id: str) -> dict:
@@ -76,8 +159,8 @@ def remove_project_dir(project_id: str) -> dict:
 
     Confinement, because this is the one place ReTrace deletes a tree it did not just create:
 
-    * the project id must be its own safe directory name (`sanitize_filename(pid) == pid`); an id
-      that sanitises to something else could name another project's directory, so it is refused;
+    * the project id must match the project-id grammar (`is_project_id`); an id that does not
+      could name another project's directory, or a path, so it is refused;
     * the directory is addressed as ``<resolved workspace root>/<pid>`` and its resolved parent must
       be that root, so nothing outside the workspace is ever a candidate;
     * a symlink at ``workspace/<pid>`` is unlinked, never followed: the link goes, its target stays;
@@ -95,7 +178,7 @@ def remove_project_dir(project_id: str) -> dict:
 
     out = {"removed": False, "files_removed": 0, "bytes_removed": 0, "path": "", "error": ""}
     pid = str(project_id or "")
-    if not pid or pid in (".", "..") or sanitize_filename(pid) != pid:
+    if not is_project_id(pid):
         out["error"] = "project id is not a safe directory name; nothing removed"
         log.error("refusing to remove the workspace of project %r: its id is not a safe "
                   "directory name, so the directory it maps to may belong to another project", pid)
