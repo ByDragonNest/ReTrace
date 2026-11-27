@@ -3,8 +3,8 @@
   "server": "ghidra",
   "version": "unknown",
   "author": "LaurieWired/GhidraMCP (third party)",
-  "description": "Static analysis via the external GhidraMCP bridge. Third party: the tool list cannot be enumerated from here, so this manifest CLASSIFIES rather than allow-lists. Pin it to a reviewed tool list once you have one.",
-  "default_risk_class": "safe_read",
+  "description": "Static analysis via the external GhidraMCP bridge. Third party: the installed bridge may be a different version from the one vendored in servers/bridge_mcp_ghidra.py, so this manifest CLASSIFIES rather than allow-lists. Every tool of the vendored bridge is declared; a tool it does not declare is treated as write_or_patch and asks for approval, because a name cannot prove a tool is a read.",
+  "default_risk_class": "write_or_patch",
   "prerequisites": [
     "Ghidra with the GhidraMCP plugin on :8080"
   ],

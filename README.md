@@ -524,7 +524,9 @@ The fuzz server (`servers/fuzz_mcp.py`) runs the target on crash inputs, so it r
 executable (PE, ELF, Mach-O) that sits, with its crash files and output folders, inside the
 project workspace, a folder in `external_roots`, or a folder listed in `REFORGE_TARGET_ROOTS`
 (separated by the OS path separator, set in the server's `env`). Roots that are `/`, your home
-folder or a system folder are ignored.
+folder, a system folder, a shared temp folder or world-writable are ignored. The binary must be
+owned by you, have a single hard link and not be an interpreter (python, sh, cmd, ...): copy an
+installed target into the project workspace and triage the copy.
 
 ## Offline static fallback & local LLM
 

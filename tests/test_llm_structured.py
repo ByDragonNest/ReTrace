@@ -244,7 +244,14 @@ def test_state_changing_tools_are_not_salvageable(tool):
     assert llm.salvageable(tool) is False
 
 
+# `ghidra__get_xrefs_to`: GhidraMCP has no `get_xrefs`. It used to pass only because an undeclared
+# GhidraMCP tool defaulted to safe_read; W1-2 made undeclared tools write_or_patch.
 @pytest.mark.parametrize("tool", ["ghidra__decompile_function", "ghidra__list_imports",
-                                  "ghidra__get_xrefs", "workflow_status"])
+                                  "ghidra__get_xrefs_to", "workflow_status"])
 def test_read_only_tools_are_salvageable(tool):
     assert llm.salvageable(tool) is True
+
+
+def test_an_undeclared_third_party_tool_is_not_salvageable():
+    """A call recovered from free text must not reach a tool no manifest vouches for."""
+    assert llm.salvageable("ghidra__run_command") is False

@@ -66,12 +66,18 @@ def classify(qualified_tool: str) -> Tuple[bool, str]:
 # or lookbehind on one known read, and tests/test_mcp_gateway.py pins both directions.
 #
 # Execution verbs. `script`, `exec`, `eval`, `shell`, `spawn`, `launch`, `attach` and `inject`
-# are the floor for an undeclared tool such as GhidraMCP's `execute_script`; the exclusions keep
-# `description`, `executable`, `retrieval`, `shellcode` and `attachment` reads.
+# raise an unmanifested tool such as `execute_script`. The exclusions keep the reads a
+# vulnerability-research server is likely to have: `description`, `executable`, `executive_summary`,
+# `winexec_sinks`, `evaluate_risk`, `retrieval`, `shellcode`, `shell32_imports`, `attachment`,
+# `command_injection_candidates`. This is a floor, not the control: a keyword list always misses a
+# name (`run_command`, `popen`), which is why a classifying manifest's undeclared default is
+# write_or_patch.
 _DYNAMIC_RE = re.compile(r"(debugrun|debugstep|stepin|stepout|stepover|^run$|continue|"
                          r"detonate|emulate|execute|execcommand|"
-                         r"script(?!ion)|exec(?!utable)|(?:^|_)eval|eval(?:uate|expr)|"
-                         r"shell(?!code)|spawn|launch|attach(?!ment)|inject)", re.IGNORECASE)
+                         r"script(?!ion)|(?<!win)exec(?!utable|utive)|"
+                         r"(?:^|_)eval(?:_|$|expr)|evaluate_?(?:expr|script|code)|"
+                         r"shell(?!code|32)|spawn|launch|attach(?!ment)|inject(?!ion))",
+                         re.IGNORECASE)
 # `export` as a verb that produces a file (`export_report`, `RawExport`, `SaveExport`,
 # `exports_to_file`), not the noun of a module's export table (`list_exports`, `ListExports`,
 # `exported_functions`). Names are lowercased first, so no `_` boundary can be relied on.

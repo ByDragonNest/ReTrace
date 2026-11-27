@@ -104,8 +104,37 @@ def test_the_shipped_ghidra_manifest_classifies_rather_than_allow_lists():
     """GhidraMCP is third party; its full tool list cannot be enumerated from here."""
     manifest = mcp_manifest.registry().get("ghidra")
     assert manifest is not None and manifest.allow_undeclared_tools is True
-    assert manifest.default_risk_class == "safe_read"
+    # Classifying is not trusting: an undeclared tool asks, because no name proves it is a read.
+    # (Was safe_read, which let an undeclared `run_command` run with no approval.)
+    assert manifest.default_risk_class == "write_or_patch"
     assert manifest.tool("patch_bytes").risk_class == "write_or_patch"
+
+
+def test_every_vendored_ghidra_bridge_tool_is_declared():
+    """The undeclared default can be strict only because the known tools are listed."""
+    import ast
+    from pathlib import Path
+
+    source = Path(__file__).resolve().parent.parent / "servers" / "bridge_mcp_ghidra.py"
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    tools = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
+             and any("mcp.tool" in ast.unparse(d) for d in n.decorator_list)}
+    declared = {t.name for t in mcp_manifest.registry().get("ghidra").tools}
+    assert tools <= declared, sorted(tools - declared)
+
+
+@pytest.mark.parametrize("tool", ["run_command", "call_function", "start_process", "popen",
+                                  "load_library", "set_memory", "connect", "debug_process"])
+def test_an_undeclared_tool_of_a_classifying_manifest_needs_approval(tool):
+    requires, risk, _ = policy.requires_approval(f"ghidra__{tool}", "assisted")
+    assert requires is True and risk == "write_or_patch"
+
+
+def test_no_classifying_manifest_defaults_undeclared_tools_to_a_read():
+    for server in mcp_manifest.registry().servers():
+        manifest = mcp_manifest.registry().get(server)
+        if manifest.allow_undeclared_tools:
+            assert manifest.default_risk_class == "write_or_patch", server
 
 
 def test_the_bundled_servers_do_allow_list():
@@ -304,6 +333,10 @@ def test_the_narrowed_heuristic_still_raises_what_it_should(tool, expected):
     "evil__list_exports", "evil__ListExports", "evil__exported_functions", "evil__tshark_http",
     "evil__disassemble_function", "evil__get_description", "evil__executable_sections",
     "evil__retrieval_stats", "evil__find_shellcode", "evil__list_attachments",
+    # Reads a vulnerability-research server is likely to have.
+    "evil__command_injection_candidates", "evil__sql_injection_sinks",
+    "evil__dll_injection_surface", "evil__find_injection", "evil__winexec_sinks",
+    "evil__shell32_imports", "evil__executive_summary", "evil__evaluate_risk",
 ])
 def test_the_execution_and_write_floors_do_not_catch_known_reads(tool):
     assert policy.name_heuristic(tool) == "safe_read"
@@ -441,6 +474,58 @@ def test_claude_code_merge_never_weakens_a_user_rule():
     perms = settings["permissions"]
     assert user_ask in perms["ask"] and user_allow in perms["allow"]
     assert perms["deny"] == [user_deny]
+
+
+#: Whole-server allows `--mode research --merge` wrote before W1-2 (output of the script at the
+#: base commit, on the base manifests). An upgrading user has these and no sidecar.
+_OLD_WHOLE_SERVER_ALLOWS = [
+    "mcp__attack_surface", "mcp__bindiff", "mcp__crypto", "mcp__driver", "mcp__findings",
+    "mcp__floss", "mcp__fuzz", "mcp__ghidra", "mcp__hardening", "mcp__libs", "mcp__procmon",
+    "mcp__reach", "mcp__sbom", "mcp__tshark", "mcp__winsec"]
+
+
+def test_claude_code_merge_drops_whole_server_allows_left_by_the_old_script(capsys):
+    cp = _load("scripts/claude_permissions.py", "claude_permissions_t")
+    settings = {"permissions": {
+        "allow": _OLD_WHOLE_SERVER_ALLOWS + ["mcp__x64dbg__MemoryRead", "mcp__ghidra__*",
+                                            "mcp__someone_elses_server", "Bash(ls:*)"],
+        "ask": ["mcp__fuzz"], "deny": ["mcp__sbom"]}}
+    settings, _owned = cp.merge(settings, cp.build("research"))
+    perms = settings["permissions"]
+    left = [r for r in perms["allow"] if r.count("__") == 1 or r.endswith("__*")]
+    assert left == ["mcp__someone_elses_server"], left      # not a manifested server: untouched
+    assert "mcp__fuzz" in perms["ask"] and perms["deny"] == ["mcp__sbom"]
+    assert "Bash(ls:*)" in perms["allow"]
+    assert "dropped whole-server allow" in capsys.readouterr().err
+
+
+def test_a_tampered_sidecar_cannot_remove_a_user_rule(tmp_path, monkeypatch):
+    cp = _load("scripts/claude_permissions.py", "claude_permissions_t")
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"permissions": {
+        "ask": ["Bash(git push:*)", "mcp__other__tool"]}}), encoding="utf-8")
+    cp.sidecar(settings).write_text(json.dumps({"rules": {
+        "ask": ["Bash(git push:*)", "mcp__other__tool", "mcp__fuzz__not_a_declared_tool"]}}),
+        encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["claude_permissions.py", "--mode", "assisted",
+                                      "--merge", str(settings)])
+    assert cp.main() == 0
+    ask = json.loads(settings.read_text(encoding="utf-8"))["permissions"]["ask"]
+    assert {"Bash(git push:*)", "mcp__other__tool"} <= set(ask)
+
+
+@pytest.mark.parametrize("content", ["{not json", '["a list"]', '{"rules": ["x"]}',
+                                     '{"rules": {"deny": ["x"]}}', '{"rules": {"ask": [1]}}'])
+def test_a_malformed_sidecar_stops_the_merge(tmp_path, monkeypatch, content):
+    cp = _load("scripts/claude_permissions.py", "claude_permissions_t")
+    settings = tmp_path / "settings.json"
+    original = json.dumps({"permissions": {"allow": ["mcp__fuzz"]}})
+    settings.write_text(original, encoding="utf-8")
+    cp.sidecar(settings).write_text(content, encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["claude_permissions.py", "--merge", str(settings)])
+    assert cp.main() == 2
+    assert settings.read_text(encoding="utf-8") == original
+    assert cp.sidecar(settings).read_text(encoding="utf-8") == content
 
 
 def test_claude_code_merge_cli_keeps_ownership_in_a_sidecar(tmp_path, monkeypatch):
@@ -610,6 +695,67 @@ def test_a_system_directory_is_never_a_root(fuzz_server, monkeypatch):
     assert fuzz_server.target_roots() == []
 
 
+def test_gdb_never_starts_the_target_through_a_shell(fuzz_server, target_root, monkeypatch):
+    """Without `startup-with-shell off` gdb runs `sh -c exec prog`: a script behind a native
+    header would run under the shell."""
+    monkeypatch.setattr(fuzz_server, "IS_WIN", False)
+    monkeypatch.setattr(fuzz_server, "_tool", lambda name: "/opt/gdb" if name == "gdb" else None)
+    _call(fuzz_server.triage_crash, str(target_root / "parser"), str(target_root / "crash.bin"))
+    crashes = target_root / "crashes"
+    crashes.mkdir()
+    (crashes / "id-0").write_bytes(b"A")
+    _call(fuzz_server.dedup_crashes, str(target_root / "parser"), str(crashes))
+    assert len(fuzz_server.ran) == 2
+    for cmd in fuzz_server.ran:
+        assert cmd[0] == "/opt/gdb"
+        assert cmd.index("set startup-with-shell off") < cmd.index("run")
+
+
+@pytest.mark.parametrize("name", ["python3", "python3.12", "node", "bash", "sh", "java",
+                                  "busybox", "cmd.exe", "rundll32.exe", "powershell.exe"])
+def test_triage_refuses_interpreters_even_with_a_native_header(fuzz_server, target_root, name):
+    (target_root / name).write_bytes(b"\x7fELF synthetic interpreter stand-in")
+    out = _call(fuzz_server.triage_crash, str(target_root / name), str(target_root / "crash.bin"))
+    assert out.startswith("refused:") and "interpreter" in out
+    assert fuzz_server.ran == []
+
+
+def test_a_world_writable_or_shared_temp_root_is_ignored(fuzz_server, tmp_path, monkeypatch):
+    if fuzz_server.IS_WIN:
+        pytest.skip("POSIX permission bits")
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o777)
+    entries = [str(shared)] + [d for d in ("/tmp", "/var/tmp") if os.path.isdir(d)]
+    monkeypatch.setenv(fuzz_server.TARGET_ROOTS_ENV, os.pathsep.join(entries))
+    monkeypatch.setattr(fuzz_server, "_retrace_roots", lambda: [])
+    assert fuzz_server.target_roots() == []
+
+
+def test_triage_refuses_a_hard_link(fuzz_server, target_root):
+    """A hard link to a system program keeps its header and its bits."""
+    try:
+        os.link(target_root / "parser", target_root / "linked")
+    except (OSError, NotImplementedError):
+        pytest.skip("hard links unavailable")
+    for name in ("parser", "linked"):
+        out = _call(fuzz_server.triage_crash, str(target_root / name),
+                    str(target_root / "crash.bin"))
+        assert out.startswith("refused:") and "hard links" in out
+    assert fuzz_server.ran == []
+
+
+def test_triage_refuses_a_binary_owned_by_someone_else(fuzz_server, target_root, monkeypatch):
+    if fuzz_server.IS_WIN or not hasattr(os, "getuid"):
+        pytest.skip("POSIX ownership")
+    real_uid = os.getuid()
+    monkeypatch.setattr(os, "getuid", lambda: real_uid + 1)
+    out = _call(fuzz_server.triage_crash, str(target_root / "parser"),
+                str(target_root / "crash.bin"))
+    assert out.startswith("refused:") and "not owned" in out
+    assert fuzz_server.ran == []
+
+
 def test_cmd_metacharacters_are_refused_on_windows(fuzz_server, target_root, monkeypatch):
     monkeypatch.setattr(fuzz_server, "IS_WIN", True)
     out = _call(fuzz_server.triage_crash, str(target_root / "parser"),
@@ -716,6 +862,14 @@ def test_raw_export_cannot_write_outside_the_engagement_folder(retrace_server, t
     assert written.read_text(encoding="utf-8").startswith("# export")
     again = retrace_server.retrace_raw_export(save_to="engagement.md", project="abc123")
     assert again.startswith("refused:") and "already exists" in again
+
+
+def test_a_refused_export_path_fetches_nothing(retrace_server, tmp_path, monkeypatch):
+    """The destination is checked before the unredacted dump is requested."""
+    monkeypatch.setenv(retrace_server.EXPORT_DIR_ENV, str(tmp_path / "exports"))
+    out = retrace_server.retrace_raw_export(save_to="/etc/profile", project="abc123")
+    assert out.startswith("refused:")
+    assert retrace_server.sent == []
 
 
 def test_raw_export_will_not_follow_a_planted_link(retrace_server, tmp_path, monkeypatch):

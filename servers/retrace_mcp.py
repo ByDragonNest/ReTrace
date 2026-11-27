@@ -264,14 +264,17 @@ def retrace_methodology(query: str = "", vuln_class: str = "", k: int = 4,
 @_safe
 def retrace_raw_export(save_to: str, project: str = "") -> str:
     """Write the whole investigation as one Markdown document (target, findings, strings, imports,
-    evidence, graph) to `save_to` and return the path - too large to return inline. Input for the
-    reporter. It is unredacted project data: keep it inside the engagement folder."""
-    data = _call("GET", f"/projects/{_pid(project)}/raw-export")
-    if not isinstance(data, dict) or "markdown" not in data:
-        return _out(data)
+    evidence, graph) and return its path - too large to return inline. Input for the reporter.
+
+    save_to: a new file name such as 'raw-export.md', written under the project's exports folder
+    (workspace/<project>/exports, or RETRACE_EXPORT_DIR). It must end in .md and must not exist:
+    nothing is overwritten. It is unredacted project data and stays in the engagement folder."""
     path, refused = _export_path(_pid(project), save_to)
     if refused:
         return refused
+    data = _call("GET", f"/projects/{_pid(project)}/raw-export")
+    if not isinstance(data, dict) or "markdown" not in data:
+        return _out(data)
     try:
         # "x": never overwrite, and never follow a link planted at the final name.
         with open(path, "x", encoding="utf-8") as fh:

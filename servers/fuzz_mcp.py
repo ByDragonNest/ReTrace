@@ -14,6 +14,7 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from collections import Counter, defaultdict
@@ -108,6 +109,24 @@ def _too_broad(root: str) -> bool:
     return any(_within(_real(d), root) for d in not_above if d and os.path.isabs(d))
 
 
+#: Shared temporary folders: anyone on the machine can place a file there.
+_SHARED_TEMP = ["/tmp", "/var/tmp", "/private/tmp", "/private/var/tmp", "/private/var",
+                os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "Temp")]
+
+
+def _world_writable(root: str) -> bool:
+    """A shared temp folder (or one above it), or a folder any user may write to."""
+    for d in _SHARED_TEMP:
+        if d and os.path.isabs(d) and _within(_real(d), root):
+            return True
+    if IS_WIN:
+        return False
+    try:
+        return bool(os.stat(root).st_mode & stat.S_IWOTH)
+    except OSError:
+        return True
+
+
 def target_roots(include_rejected: bool = False):
     """Resolved, absolute directories a target and its inputs must be inside.
 
@@ -123,14 +142,15 @@ def target_roots(include_rejected: bool = False):
         real = os.path.realpath(entry)
         if not os.path.isdir(real) or real in out or real in rejected:
             continue
-        (rejected if _too_broad(real) else out).append(real)
+        (rejected if _too_broad(real) or _world_writable(real) else out).append(real)
     return (out, rejected) if include_rejected else out
 
 
 def _outside(path: str, what: str) -> str:
     roots, rejected = target_roots(include_rejected=True)
     where = ", ".join(roots) if roots else "none configured"
-    ignored = f" Ignored as too broad: {', '.join(rejected)}." if rejected else ""
+    ignored = (f" Ignored as too broad, shared or world-writable: {', '.join(rejected)}."
+               if rejected else "")
     return (f"refused: {what} {path} is outside the directories this server may use ({where})."
             f"{ignored} Triage runs the target on its inputs, so the target, the crash files and "
             f"any output folder must sit with the assessed target. Upload it to the ReTrace "
@@ -183,7 +203,29 @@ def confine_binary(binary: str) -> Tuple[Optional[str], str]:
     if not head.startswith(_EXEC_MAGIC):
         return None, (f"refused: {binary} is not a native executable (no PE, ELF or Mach-O "
                       "header). Scripts and data files are not run.")
+    for name in {os.path.basename(binary), os.path.basename(real)}:
+        if _INTERPRETER.fullmatch(name.lower()):
+            return None, (f"refused: {name} is an interpreter or launcher, which runs whatever "
+                          "its arguments say. Point triage at the program that parses the input.")
+    try:
+        st = os.stat(real)
+    except OSError as e:
+        return None, f"cannot stat {binary}: {e}"
+    if st.st_nlink > 1:
+        return None, (f"refused: {binary} has {st.st_nlink} hard links, so it may be a system "
+                      "program linked into the folder. Copy the target in instead.")
+    if not IS_WIN and hasattr(os, "getuid") and st.st_uid != os.getuid():
+        return None, (f"refused: {binary} is not owned by the current user. Copy the target into "
+                      "the project workspace (or a target root you own) and run that copy.")
     return real, ""
+
+
+#: Interpreters and launchers: native executables that run whatever their arguments name.
+_INTERPRETER = re.compile(
+    r"(python[\d.]*w?|pypy[\d.]*|node(js)?|deno|bun|java\w*|perl[\d.]*|ruby[\d.]*|php[\d.]*"
+    r"|lua[\d.]*|tclsh[\d.]*|wish[\d.]*|osascript|env|bash|sh|zsh|dash|ksh|csh|tcsh|fish"
+    r"|busybox|pwsh|powershell(_ise)?|cmd|wscript|cscript|mshta|rundll32|regsvr32|msiexec)"
+    r"(\.exe)?")
 
 
 #: cmd.exe metacharacters. The argv is passed without a shell, but on Windows a program may hand
@@ -443,7 +485,10 @@ def triage_crash(binary: str, crash_file: str, args_template: str = "@@",
         debugger_out = (r.get("out", "") + r.get("err", ""))
     elif not IS_WIN and _tool("gdb"):
         script = "run\necho ---CRASH---\\n\nbt 15\ninfo registers rip rsp\nquit\n"
-        cmd = [_tool("gdb"), "-batch", "-nx", "-ex", "set confirm off"]
+        # startup-with-shell off: gdb otherwise starts the program as `sh -c exec prog`, and a
+        # file with a native header that is really a script would run under the shell.
+        cmd = [_tool("gdb"), "-batch", "-nx", "-ex", "set confirm off",
+               "-ex", "set startup-with-shell off"]
         for line in script.strip().split("\n"):
             cmd += ["-ex", line]
         cmd += ["--args"] + argv
@@ -531,7 +576,8 @@ def dedup_crashes(binary: str, crashes_dir: str, args_template: str = "@@",
         else:
             argv = [binary] + [f if a == "@@" else a for a in args_template.split()]
         if not IS_WIN and _tool("gdb"):
-            cmd = [_tool("gdb"), "-batch", "-nx", "-ex", "set confirm off", "-ex", "run",
+            cmd = [_tool("gdb"), "-batch", "-nx", "-ex", "set confirm off",
+                   "-ex", "set startup-with-shell off", "-ex", "run",
                    "-ex", "bt 15", "-ex", "quit", "--args"] + argv
             r = _run(cmd, timeout, stdin_data)
         else:
