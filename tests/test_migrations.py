@@ -218,3 +218,80 @@ def test_the_row_version_increments_on_each_save(tmp_path, monkeypatch):
     dbmod.save_project(payload)
     with sqlite3.connect(str(tmp_path / "p.db")) as con:
         assert con.execute("SELECT version FROM projects WHERE id='p1'").fetchone()[0] == 2
+
+
+# --------------------------------------------------------------------------- fingerprint keys (W1-5)
+def _keyed_database(tmp_path: Path) -> Path:
+    db = _legacy_database(tmp_path / "p.db", [("p1", "x", "alice"), ("p2", "y", "bob")])
+    migrations.migrate(db)
+    with sqlite3.connect(str(db)) as con:
+        for pid in ("p1", "p2"):
+            con.execute("INSERT INTO project_fingerprint_keys VALUES (?, ?, ?)",
+                        (pid, bytes(32), time.time()))
+    return db
+
+
+def test_migration_4_creates_the_fingerprint_key_table_with_a_cascade(tmp_path):
+    db = _keyed_database(tmp_path)
+    con = sqlite3.connect(str(db))
+    con.execute("PRAGMA foreign_keys=ON")
+    con.execute("DELETE FROM projects WHERE id = 'p1'")
+    con.commit()
+    left = [r[0] for r in con.execute("SELECT project_id FROM project_fingerprint_keys")]
+    con.close()
+    assert left == ["p2"], "a deleted project must take its fingerprint key with it"
+
+
+def test_a_later_rebuild_of_projects_keeps_the_keys(tmp_path, monkeypatch):
+    """SQLite's rebuild procedure (new table, copy, drop, rename) inside `migrate`: foreign keys
+    are off for the migration, so dropping the old `projects` does not cascade into the keys."""
+    db = _keyed_database(tmp_path)
+
+    def _rebuild(con):
+        con.execute("""CREATE TABLE new_projects (id TEXT PRIMARY KEY, name TEXT, created REAL,
+                       updated REAL, target_path TEXT, payload TEXT NOT NULL, owner TEXT,
+                       version INTEGER, retain_until REAL, deleted_at REAL)""")
+        con.execute("""INSERT INTO new_projects SELECT id, name, created, updated, target_path,
+                       payload, owner, version, retain_until, deleted_at FROM projects""")
+        con.execute("DROP TABLE projects")
+        con.execute("ALTER TABLE new_projects RENAME TO projects")
+
+    monkeypatch.setattr(migrations, "MIGRATIONS", list(migrations.MIGRATIONS) + [
+        migrations.Migration(99, "rebuild", _rebuild, lambda c: None, "test rebuild")])
+    migrations.migrate(db)
+    with sqlite3.connect(str(db)) as con:
+        assert con.execute("SELECT COUNT(*) FROM project_fingerprint_keys").fetchone()[0] == 2
+        assert not con.execute("PRAGMA foreign_key_check").fetchall()
+
+
+def test_a_rebuild_that_loses_the_primary_key_is_refused(tmp_path, monkeypatch):
+    """`CREATE TABLE … AS SELECT` drops the PRIMARY KEY the keys reference: the check refuses it."""
+    db = _keyed_database(tmp_path)
+
+    def _bad_rebuild(con):
+        con.execute("CREATE TABLE new_projects AS SELECT * FROM projects")
+        con.execute("DROP TABLE projects")
+        con.execute("ALTER TABLE new_projects RENAME TO projects")
+
+    monkeypatch.setattr(migrations, "MIGRATIONS", list(migrations.MIGRATIONS) + [
+        migrations.Migration(99, "bad rebuild", _bad_rebuild, lambda c: None, "test")])
+    with pytest.raises(MigrationError):
+        migrations.migrate(db)
+    with sqlite3.connect(str(db)) as con:
+        assert con.execute("SELECT COUNT(*) FROM project_fingerprint_keys").fetchone()[0] == 2
+
+
+def test_a_migration_that_would_orphan_keys_is_refused(tmp_path, monkeypatch):
+    db = _keyed_database(tmp_path)
+
+    def _drops_a_project(con):
+        con.execute("DELETE FROM projects WHERE id = 'p1'")
+
+    monkeypatch.setattr(migrations, "MIGRATIONS", list(migrations.MIGRATIONS) + [
+        migrations.Migration(99, "orphans", _drops_a_project, lambda c: None, "test orphan")])
+    with pytest.raises(MigrationError) as exc:
+        migrations.migrate(db)
+    assert "missing parent" in str(exc.value)
+    with sqlite3.connect(str(db)) as con:
+        assert con.execute("SELECT COUNT(*) FROM projects").fetchone()[0] == 2
+        assert con.execute("SELECT COUNT(*) FROM project_fingerprint_keys").fetchone()[0] == 2

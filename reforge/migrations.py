@@ -99,6 +99,30 @@ def _m003_down(con: sqlite3.Connection) -> None:
     con.execute("DROP INDEX IF EXISTS idx_projects_retain")
 
 
+def _m004_up(con: sqlite3.Connection) -> None:
+    """The per-project fingerprint key (W1-5): HMAC key for `redact.fingerprint`.
+
+    Its own table, never the payload, so nothing that serialises a project (mirror, raw export,
+    hand-off, support bundle) can carry it; `ON DELETE CASCADE`, so every way a project is
+    deleted deletes its key. A later migration that rebuilds `projects` must follow SQLite's
+    procedure (create `new_projects`, copy, drop `projects`, rename `new_projects` to `projects`):
+    `migrate` runs with foreign keys off, so the drop does not cascade, and checks them before
+    committing, so an orphaned key fails the migration instead of being kept.
+    """
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS project_fingerprint_keys (
+            project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+            fp_key BLOB NOT NULL,
+            created REAL NOT NULL
+        )""")
+
+
+def _m004_down(con: sqlite3.Connection) -> None:
+    # Kept: dropping it would destroy every project's key, and with it the only way to match a
+    # fingerprint in stored evidence. Older code does not read the table.
+    pass
+
+
 MIGRATIONS: List[Migration] = [
     Migration(1, "project_owner", _m001_up, _m001_down,
               "Ownership as a column and an index, backfilled from the payload."),
@@ -106,7 +130,22 @@ MIGRATIONS: List[Migration] = [
               "Row version for optimistic locking."),
     Migration(3, "project_retention", _m003_up, _m003_down,
               "Retention deadline and soft-delete marker."),
+    Migration(4, "project_fingerprint_keys", _m004_up, _m004_down,
+              "Per-project fingerprint key for redaction, deleted with its project."),
 ]
+
+
+def _foreign_keys_off(con: sqlite3.Connection) -> None:
+    """SQLite's schema-change procedure: foreign keys off for the migration (a table rebuild must
+    not cascade-delete the rows that reference it), checked before each commit."""
+    con.execute("PRAGMA foreign_keys=OFF")
+
+
+def _check_foreign_keys(con: sqlite3.Connection, what: str) -> None:
+    bad = con.execute("PRAGMA foreign_key_check").fetchall()
+    if bad:
+        raise MigrationError(f"{what} left {len(bad)} row(s) referencing a missing parent "
+                             f"(first: {tuple(bad[0])})")
 
 
 # --------------------------------------------------------------------------- machinery
@@ -195,6 +234,7 @@ def migrate(db_path: Path, *, to: Optional[int] = None) -> Dict[str, object]:
     done: List[str] = []
     con = sqlite3.connect(str(db_path))
     try:
+        _foreign_keys_off(con)
         _ensure_table(con)
         for migration in sorted(MIGRATIONS, key=lambda m: m.version):
             if migration.version <= start or migration.version > goal:
@@ -202,6 +242,7 @@ def migrate(db_path: Path, *, to: Optional[int] = None) -> Dict[str, object]:
             log.info("applying migration %d (%s)", migration.version, migration.name)
             try:
                 migration.up(con)
+                _check_foreign_keys(con, f"migration {migration.version}")
                 con.execute(
                     "INSERT OR REPLACE INTO schema_migrations (version, name, applied_at) "
                     "VALUES (?, ?, ?)", (migration.version, migration.name, time.time()))
@@ -231,11 +272,13 @@ def rollback(db_path: Path, *, to: int) -> Dict[str, object]:
     reverted: List[str] = []
     con = sqlite3.connect(str(db_path))
     try:
+        _foreign_keys_off(con)
         for migration in sorted(MIGRATIONS, key=lambda m: m.version, reverse=True):
             if migration.version <= to or migration.version > start:
                 continue
             log.info("reverting migration %d (%s)", migration.version, migration.name)
             migration.down(con)
+            _check_foreign_keys(con, f"reverting migration {migration.version}")
             con.execute("DELETE FROM schema_migrations WHERE version = ?", (migration.version,))
             con.commit()
             reverted.append(f"{migration.version}:{migration.name}")
