@@ -18,7 +18,7 @@ import json
 import sys
 from typing import Any, List, Optional
 
-_SECRET_FIELDS = {"anthropic_api_key", "nvd_api_key", "local_api_key"}
+_SECRET_FIELDS = {"anthropic_api_key", "local_api_key"}
 
 
 def _parse_value(raw: str) -> Any:
@@ -45,10 +45,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
 def cmd_config_show(args: argparse.Namespace) -> int:
     from . import config
 
+    from .model_gateway import display_url
+
     payload = config.SETTINGS.model_dump(mode="json")
     for key in _SECRET_FIELDS:
         if payload.get(key):
             payload[key] = "***"
+    payload["local_base_url"] = display_url(payload.get("local_base_url", ""))
     print(json.dumps(payload, indent=2, sort_keys=True))
     return 0
 
@@ -96,7 +99,9 @@ def cmd_check(args: argparse.Namespace) -> int:
     elif problem:
         print(f"llm: {s.llm_provider} - NOT READY: {problem}")
     elif reachable is False:
-        print(f"llm: {s.llm_provider} - NOT READY: {s.local_base_url} is not reachable ({probe_error})")
+        from .model_gateway import display_url
+        print(f"llm: {s.llm_provider} - NOT READY: {display_url(s.local_base_url)} is not "
+              f"reachable ({probe_error})")
     elif probe_error:
         print(f"llm: {s.llm_provider} - NOT READY: {probe_error}")
     else:

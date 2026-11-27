@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Tuple
 
@@ -62,6 +63,24 @@ class Settings(BaseModel):
     llm_provider: Provider = "auto"
     anthropic_model: str = "claude-sonnet-4-5"
     local_base_url: str = "http://127.0.0.1:11434/v1"
+    local_model_hosts: List[str] = Field(
+        default_factory=list,
+        description="Hosts, besides loopback, that count as LOCAL for the local model provider: "
+                    "host names or IP addresses matched literally (never resolved), or CIDR "
+                    "networks such as 10.20.0.0/24.\n\n"
+                    "Empty - the default - means loopback only (127.0.0.0/8, ::1, localhost). A "
+                    "`local_base_url` pointing anywhere else is egress like a cloud provider: "
+                    "classified, redacted, recorded in the ledger, and refused under "
+                    "`local_only`. An RE-lab GPU box is a legitimate place to run the model, but "
+                    "it has to be a declared one. A declared host is permitted under `local_only`, "
+                    "`hybrid` and `frontier` (`offline_deterministic` calls no model at all) and "
+                    "recorded as `declared_local`; requests to it are still redacted, because they "
+                    "cross a network. Plain http:// is refused to any non-loopback host that is "
+                    "not declared here; to a declared host it carries the payload in clear on the "
+                    "LAN, which is the operator's accepted risk.\n\n"
+                    "A URL, `host:port` or `[v6]:port` entry is reduced to its host; an entry that "
+                    "is still not a host, an address or a network is dropped with a note, never "
+                    "an error (an error would reset the whole configuration to its defaults).")
     # Sized for a 16 GB Apple-silicon laptop: an 8B Q4 model plus a 16k-token KV cache stays
     # around 7-8 GB. A 14B model at 16k context needs about 12 GB. Re-decide on eval numbers.
     local_model: str = "qwen3:8b"
@@ -96,9 +115,6 @@ class Settings(BaseModel):
         "list imports", "strings"])
     cost_aware_tool_loading: bool = True
     intent_tool_budget: int = Field(2, ge=1)
-
-    # ---- external lookups ------------------------------------------------------------------
-    nvd_online_lookup: bool = False        # fail-closed: no egress unless asked for
 
     # ---- agentic behaviour -----------------------------------------------------------------
     finding_authority: Literal["llm", "deterministic"] = Field(
@@ -312,6 +328,48 @@ class Settings(BaseModel):
             raise ValueError("local_base_url must start with http:// or https://")
         return v
 
+    @field_validator("local_model_hosts", mode="before")
+    @classmethod
+    def _hosts_shape(cls, v: Any) -> List[str]:
+        """Normalised, never raised: a raise here makes `load()` fall back to the defaults, and
+        one bad entry would turn a `local_only` install into `frontier`. Unusable entries are
+        dropped (`load()` notes them; a runtime change logs them)."""
+        kept, dropped = normalise_model_hosts(v)
+        if dropped:
+            # A count on the captured log; the entries (machine names) on the content logger.
+            log.warning("local_model_hosts: ignored %d entr%s (not a host, an address or a "
+                        "network)", len(dropped), "y" if len(dropped) == 1 else "ies")
+            logging.getLogger("reforge.content.settings").warning(
+                "local_model_hosts: ignored %s", ", ".join(repr(d) for d in dropped))
+        return kept
+
+    def local_model_hosts_warning(self) -> str:
+        """"" unless a declared network is broad (see `broad_model_hosts`). A workstation keeps
+        it and is warned; `team` drops it (`_harden_for_profile`)."""
+        broad = broad_model_hosts(self.local_model_hosts)
+        if not broad:
+            return ""
+        return (f"{len(broad)} local_model_hosts entr{'y is' if len(broad) == 1 else 'ies are'} "
+                "a broad or public network: every host in it counts as local. Declare the lab "
+                "machines themselves, or a narrower private range.")
+
+    def local_endpoint_problem(self) -> str:
+        """"" when the local model endpoint is usable under the operating profile, else why not.
+
+        Reported, not raised: raising here would make `load()` fall back to the defaults
+        (operating_profile=frontier), which turns a strict misconfiguration into a lax one. The
+        refusal itself happens at call time, in the model gateway.
+        """
+        from . import model_gateway
+        ep = model_gateway.classify_endpoint(self.local_base_url, self.local_model_hosts)
+        if ep.refusal:
+            return ep.refusal
+        if ep.remote and self.operating_profile in ("local_only", "offline_deterministic"):
+            return (f"local_base_url points at {ep.destination}, which is not this machine; "
+                    f"operating_profile={self.operating_profile} refuses it. Add the host to "
+                    "local_model_hosts if it is a lab machine you control.")
+        return ""
+
     @model_validator(mode="after")
     def _harden_for_profile(self) -> "Settings":
         """A non-workstation profile can only tighten the posture, never relax it.
@@ -338,6 +396,13 @@ class Settings(BaseModel):
         if self.allow_unisolated_execution:
             object.__setattr__(self, "allow_unisolated_execution", False)
             forced.append("allow_unisolated_execution=False")
+        broad = broad_model_hosts(self.local_model_hosts)
+        if broad:
+            # A /8 or a public range turns "declared lab host" into "most of the network": on a
+            # shared install that is not one analyst's call.
+            object.__setattr__(self, "local_model_hosts",
+                               [h for h in self.local_model_hosts if h not in broad])
+            forced.append(f"local_model_hosts without {len(broad)} broad or public network(s)")
         if self.operating_profile == "frontier":
             # §9.1: a shared install must prevent the binary or a full decompilation from
             # reaching an external provider. `hybrid` still allows the model to help.
@@ -377,6 +442,96 @@ class Settings(BaseModel):
         return path
 
 
+# ------------------------------------------------------------------------------ model hosts
+_HOSTNAME = re.compile(r"^(?=.{1,253}$)[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?"
+                       r"(\.[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?)*$")
+
+
+def normalise_model_host(raw: Any) -> str:
+    """One `local_model_hosts` entry reduced to a host, an IP address or a CIDR network; "" when
+    nothing usable is left. `http://gpu.lan:11434/v1`, `gpu.lan:11434`, `[fe80::1]:11434` and
+    `user@gpu.lan` all become the host."""
+    import ipaddress
+
+    s = str(raw or "").strip().lower()
+    if "://" in s:
+        s = s.split("://", 1)[1]
+    if "@" in s.split("/", 1)[0]:
+        s = s.split("@", 1)[1] if s.count("@") == 1 else s.rsplit("@", 1)[1]
+    if "/" in s:
+        head, tail = s.split("/", 1)
+        prefix = tail.split("/", 1)[0]
+        if prefix.isdigit():
+            try:
+                return str(ipaddress.ip_network(f"{head.strip('[]')}/{prefix}", strict=False))
+            except ValueError:
+                return ""
+        s = head
+    if s.startswith("["):
+        s = s[1:s.index("]")] if "]" in s else ""
+    elif s.count(":") == 1:
+        s = s.split(":", 1)[0]
+    s = s.rstrip(".")
+    if not s:
+        return ""
+    try:
+        return str(ipaddress.ip_address(s.split("%", 1)[0]))
+    except ValueError:
+        pass
+    return s if _HOSTNAME.match(s) else ""
+
+
+#: The narrowest a declared network may be broad: an IPv4 network shorter than /16 or an IPv6
+#: network shorter than /48, or any network reaching beyond private address space.
+BROAD_V4_PREFIX = 16
+BROAD_V6_PREFIX = 48
+
+
+def broad_model_hosts(hosts: Any) -> List[str]:
+    """The `local_model_hosts` network entries that are too broad to vouch for (see above).
+    Single hosts and addresses are never broad."""
+    import ipaddress
+
+    out = []
+    for entry in hosts or []:
+        if "/" not in str(entry):
+            continue
+        try:
+            net = ipaddress.ip_network(str(entry), strict=False)
+        except ValueError:
+            continue
+        if net.prefixlen == net.max_prefixlen:
+            continue
+        floor = BROAD_V4_PREFIX if net.version == 4 else BROAD_V6_PREFIX
+        if net.prefixlen < floor or not net.is_private:
+            out.append(str(entry))
+    return out
+
+
+def normalise_model_hosts(values: Any) -> Tuple[List[str], List[str]]:
+    """(kept, dropped) for a `local_model_hosts` value: a list, a JSON array or a comma list."""
+    if isinstance(values, str):
+        text = values.strip()
+        if text.startswith("["):
+            try:
+                values = json.loads(text)
+            except ValueError:
+                return [], [values]
+        else:
+            values = [p for p in text.split(",")]
+    kept: List[str] = []
+    dropped: List[str] = []
+    for raw in values or []:
+        if not str(raw or "").strip():
+            continue
+        host = normalise_model_host(raw)
+        if not host:
+            dropped.append(str(raw))
+        elif host not in kept:
+            kept.append(host)
+    return kept, dropped
+
+
 # ------------------------------------------------------------------------------ env layer
 # Historical names kept working so an existing deployment's environment does not break.
 _ENV_ALIASES = {
@@ -405,6 +560,16 @@ def _coerce(field: str, raw: str) -> Any:
     if annotation is float:
         return float(raw)
     if annotation == List[str]:
+        text = raw.strip()
+        if text.startswith("["):
+            # A JSON array, as `retrace config show` prints it.
+            try:
+                parsed = json.loads(text)
+            except ValueError as exc:
+                raise ValueError(f"expected a JSON array or a comma-separated list: {exc}") from None
+            if not isinstance(parsed, list):
+                raise ValueError("expected a JSON array or a comma-separated list")
+            return [str(p).strip() for p in parsed if str(p).strip()]
         return [p.strip() for p in raw.split(",") if p.strip()]
     return raw
 
@@ -506,6 +671,16 @@ def load(state_root: Path, legacy_config: Path | None = None,
     env_values, env_problems = env_overrides(environ)
     values.update(env_values)
     notes.extend(env_problems)
+
+    if "local_model_hosts" in values:
+        _kept, dropped = normalise_model_hosts(values["local_model_hosts"])
+        if dropped:
+            # Notes are logged on a captured logger: a count here, the names on the content one.
+            notes.append(f"local_model_hosts: ignored {len(dropped)} entr"
+                         f"{'y' if len(dropped) == 1 else 'ies'} (not a host name, an IP "
+                         "address or a CIDR network)")
+            logging.getLogger("reforge.content.settings").warning(
+                "local_model_hosts: ignored %s", ", ".join(repr(d) for d in dropped))
 
     # Unknown keys (a stale settings file from an older version) must not take the app down.
     known = set(Settings.model_fields)

@@ -115,20 +115,22 @@ class Session:
 
     async def request_approval(self, tool: str, args: Dict[str, Any], reason: str,
                                risk_class: str = "", consequence: str = "",
-                               risk_level: str = "") -> bool:
+                               risk_level: str = "",
+                               provenance: Optional[Dict[str, Any]] = None) -> bool:
         """Pause the turn until the operator decides.
 
         The risk metadata travels with the event so the UI can present *informed* consent — which
         tool, which operation, on what target, why, and what approving it permits — instead of a
         bare Approve/Deny over a JSON blob. All three fields are optional and default to empty so
-        older callers keep working unchanged.
+        older callers keep working unchanged. `provenance` says which model (and, in team mode,
+        which role, briefed by the lead model) proposed the call (`agent.approval_provenance`).
         """
         approval_id = uuid.uuid4().hex[:8]
         fut: asyncio.Future = asyncio.get_event_loop().create_future()
         self.pending[approval_id] = fut
         await self.emit("awaiting_approval", approval_id=approval_id, tool=tool, args=args,
                         reason=reason, risk_class=risk_class, consequence=consequence,
-                        risk_level=risk_level)
+                        risk_level=risk_level, provenance=dict(provenance or {}))
         try:
             return await fut
         finally:
@@ -188,11 +190,15 @@ class Session:
         if raw_full and len(raw_full) > 2000:
             try:
                 from . import workspace
-                d = workspace.project_dir(self.id) / "evidence"
+                d = workspace.project_dir(self.id) / "evidence"   # refuses a deleted project
                 d.mkdir(parents=True, exist_ok=True)
                 p = d / f"{eid}.txt"
                 p.write_text(raw_full, encoding="utf-8")
-                rec["raw_ref"] = str(p)
+                if workspace.is_deleted(self.id):
+                    # Deleted while this was being written: do not leave it behind.
+                    p.unlink(missing_ok=True)
+                else:
+                    rec["raw_ref"] = str(p)
             except Exception:
                 pass
         self.evidence.append(rec)
@@ -289,7 +295,21 @@ class Session:
         `check_version=False` is for the caller that has decided to win - after showing the
         operator the conflict, or when reconciling. It is an argument rather than a separate
         method so the decision is visible at the call site.
+
+        Refused for an id outside the project-id grammar (the mirror's file name is built from it),
+        and skipped for a project this process has deleted: a turn, upload or job still holding
+        the object must not write the row and the mirror back after the deletion.
         """
+        from . import workspace
+
+        if not workspace.is_project_id(self.id):
+            raise ValueError(f"refusing to persist a project with an invalid id: {self.id!r}")
+        if workspace.is_deleted(self.id):
+            import logging
+
+            logging.getLogger("reforge.session").warning(
+                "not persisting project %s: it has been deleted", self.id)
+            return
         payload = self.to_dict()
         try:
             from . import db
@@ -379,6 +399,65 @@ def can_access(principal, session) -> bool:
         return True
     return principal.can(Permission.PROJECT_DELETE) or principal.can(Permission.PROJECT_SHARE)
 
+def remove_project_files(pid: str) -> Dict[str, Any]:
+    """Everything a deleted project keeps outside its database row, removed: run BEFORE the row.
+
+    In order: the project is tombstoned (`workspace.mark_deleted`), so an upload, evidence write
+    or persist still in flight cannot recreate anything; its jobs are cancelled and their persisted
+    records removed; `workspace/<pid>/` is removed through the confined
+    `workspace.remove_project_dir`; and, when Neo4j sync is on, its graph nodes are deleted there.
+
+    The caller deletes the row and the JSON mirror only when ``workspace_removed`` is true. When
+    the files could not be removed the tombstone is lifted and the project is kept, whole, so the
+    deletion can be retried; a row deleted first would have left the files with no project that
+    could ever remove them. Used by the hard delete and `db.purge_expired`; never by the soft
+    delete, which must keep all of it for `restore_project`.
+    """
+    from . import workspace
+    from .job_manager import manager as _jobs
+
+    out: Dict[str, Any] = {"jobs_removed": 0, "workspace_removed": False, "files_removed": 0,
+                           "bytes_removed": 0}
+    if not workspace.is_project_id(pid):
+        out["workspace_error"] = "not a project id; nothing removed"
+        return out
+    workspace.mark_deleted(pid)
+    try:
+        out["jobs_removed"] = _jobs.forget_project(pid)
+    except Exception:                       # noqa: BLE001 - never block the file removal on jobs
+        pass
+    ws = workspace.remove_project_dir(pid)
+    out.update(workspace_removed=ws["removed"], files_removed=ws["files_removed"],
+               bytes_removed=ws["bytes_removed"])
+    if ws.get("error"):
+        out["workspace_error"] = ws["error"]
+    if not ws["removed"]:
+        workspace.unmark_deleted(pid)
+        return out
+    try:
+        from . import neo4j_sync
+
+        if neo4j_sync.is_enabled():
+            out["graph_db"] = neo4j_sync.delete_project(pid)
+    except Exception as exc:                # noqa: BLE001 - an external graph DB is best effort
+        out["graph_db"] = {"ok": False, "error": str(exc)}
+    return out
+
+
+def remove_project_mirror(pid: str) -> None:
+    """The JSON mirror, which `db.migrate_json_projects` would otherwise import back on the next
+    start, resurrecting a deleted project."""
+    from . import workspace
+
+    if not workspace.is_project_id(pid):
+        return
+    for path in (config.PROJECTS_DIR / f"{pid}.json", config.PROJECTS_DIR / f"{pid}.json.tmp"):
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
 class SessionStore:
     def __init__(self):
         self._sessions: Dict[str, Session] = {}
@@ -386,6 +465,16 @@ class SessionStore:
             from . import db
             db.init()
             db.migrate_json_projects(config.PROJECTS_DIR)
+            bad = db.invalid_project_ids()
+            if bad:
+                import logging
+
+                logging.getLogger("reforge.session").warning(
+                    "%d stored project row(s) have an id that is not a valid project id and can "
+                    "no longer be opened, deleted or purged through ReTrace: %s. Remove them by "
+                    "hand (DELETE FROM projects WHERE id = ...) in %s, and the matching mirror "
+                    "and workspace directory if any.",
+                    len(bad), ", ".join(repr(b) for b in bad[:20]), db.db_file())
         except Exception:
             pass
 
@@ -427,17 +516,47 @@ class SessionStore:
             return out
 
     def get(self, sid: str) -> Optional[Session]:
+        """The live project `sid`, or None.
+
+        None for an id outside the project-id grammar (an id is never a path: an absolute path,
+        ``../projects/<pid>`` or an upper-case variant used to be read as a file and cached),
+        for a project this process deleted, and for a soft-deleted project (`load`).
+        """
+        from . import workspace
+
+        if not workspace.is_project_id(sid) or workspace.is_deleted(sid):
+            return None
         if sid in self._sessions:
+            try:
+                from . import db
+
+                if db.is_soft_deleted(sid):     # swept or marked while it was cached
+                    return None
+            except Exception:
+                pass
             return self._sessions[sid]
         return self.load(sid)
 
     def load(self, sid: str) -> Optional[Session]:
+        """Load from the database, else from the JSON mirror. Never a soft-deleted project.
+
+        The stored id must be `sid`: a payload naming another id is refused, never cached or saved
+        under that other id (a forged mirror could otherwise take over another project's row).
+        """
+        from . import workspace
+
+        if not workspace.is_project_id(sid) or workspace.is_deleted(sid):
+            return None
         try:
             from . import db
+            if db.is_soft_deleted(sid):
+                return None                     # retention-swept: no uploads, no model calls
             d = db.load_project(sid)
-            if d:
+            if isinstance(d, dict) and d:
+                if d.get("id") != sid:
+                    return None
                 s = Session.from_dict(d)
-                self._sessions[s.id] = s
+                self._sessions[sid] = s
                 return s
         except Exception:
             pass
@@ -445,15 +564,26 @@ class SessionStore:
         if not path.is_file():
             return None
         try:
-            s = Session.from_dict(json.loads(path.read_text(encoding="utf-8")))
+            d = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(d, dict):
+                raise ValueError("a project mirror is a JSON object")
         except Exception:
-            # Corrupted/partial file: set it aside so it doesn't keep breaking, don't crash.
+            # Corrupted/partial file: set it aside so it doesn't keep breaking, don't crash. Only
+            # ever a file in PROJECTS_DIR, named by a well-formed id.
             try:
                 path.rename(path.with_suffix(".json.corrupt"))
             except Exception:
                 pass
             return None
-        self._sessions[s.id] = s
+        if d.get("id", sid) != sid:
+            import logging
+
+            logging.getLogger("reforge.session").warning(
+                "ignoring the mirror %s: it names project %r", path.name, d.get("id"))
+            return None
+        d["id"] = sid
+        s = Session.from_dict(d)
+        self._sessions[sid] = s
         try:
             from . import db
             db.save_project(s.to_dict())
@@ -464,9 +594,9 @@ class SessionStore:
     def list_projects(self) -> List[Dict[str, Any]]:
         try:
             from . import db
-            out = db.list_projects()
-            if out:
-                return out
+            # The database answers even when it answers "none": the mirrors were imported at
+            # start, and scanning them here would list soft-deleted projects the database hides.
+            return db.list_projects()
         except Exception:
             pass
         out = []
@@ -484,15 +614,42 @@ class SessionStore:
         return out
 
     def delete(self, sid: str) -> bool:
-        self._sessions.pop(sid, None)
-        deleted = False
+        return self.delete_with_report(sid)["deleted"]
+
+    def delete_with_report(self, sid: str) -> Dict[str, Any]:
+        """Hard-delete a project: its workspace directory, jobs and graph-DB nodes first, then its
+        row (and, by cascade, its fingerprint key) and its JSON mirror. Returns what was removed,
+        for the audit record.
+
+        This is the analyst's "delete this engagement", and at contract end an NDA usually means
+        the client's binary and raw evidence must go with it, not only the database row. Nothing
+        is removed for an id that is not a stored project, so a mistyped id can never remove a
+        directory that is not a project's. When the files cannot be removed the project is kept
+        (``deleted: false``) and the deletion can be retried. The reversible path is the retention
+        sweep's soft delete (`db.sweep_expired`), which keeps everything for `db.restore_project`.
+        """
+        from . import db, workspace
+
+        if not workspace.is_project_id(sid):
+            return {"deleted": False}
+        exists = (sid in self._sessions or (config.PROJECTS_DIR / f"{sid}.json").is_file())
         try:
-            from . import db
-            deleted = db.delete_project(sid) or deleted
+            exists = exists or db.project_exists(sid)
         except Exception:
             pass
-        path = config.PROJECTS_DIR / f"{sid}.json"
-        if path.is_file():
-            path.unlink()
-            deleted = True
-        return deleted
+        if not exists:
+            return {"deleted": False}
+        report: Dict[str, Any] = remove_project_files(sid)
+        if not report["workspace_removed"]:
+            report["deleted"] = False
+            return report
+        self._sessions.pop(sid, None)
+        try:
+            db.delete_project(sid)
+        except Exception:
+            pass
+        remove_project_mirror(sid)
+        report["deleted"] = True
+        # The deletion does not reach the pre-migration copies of the database (db.purge_expired).
+        report["backups_not_purged"] = len(db.migration_backups())
+        return report

@@ -193,7 +193,6 @@ const PLAYBOOK_STEP_LABELS = {
   finding_validation:"validate findings",
   report_generation:"generate report",
   static_triage:"static triage",
-  floss_strings:"FLOSS strings",
   load_both_versions:"load both versions",
   binary_diff:"binary diff",
   changed_function_review:"review changed functions",
@@ -1283,10 +1282,7 @@ function downloadJson(obj, name){
 }
 async function exportGraphArtifact(kind){
   if(!sessionId) return;
-  let url=`/api/projects/${sessionId}/export/${kind}`;
-  if(kind==="cyclonedx" && confirm("Enrich the SBOM with known CVEs (requires a connection to NVD)? Cancel for an offline export.")){
-    url+="?online=true";
-  }
+  const url=`/api/projects/${sessionId}/export/${kind}`;
   try{
     const r=await fetch(url);
     if(!r.ok){ alert("Export failed."); return; }
@@ -2703,11 +2699,68 @@ function approvalOperation(tool, args){
   if(verb.includes("free")) return `Free memory in the target process${where}`;
   if(verb.startsWith("debugrun")||verb==="run"||verb.includes("continue")) return `Resume execution of the target process`;
   if(verb.includes("step")) return `Single-step the target process`;
-  if(verb.includes("execcommand")) return `Execute a debugger command: ${esc(String(a.command??a.cmd??"")).slice(0,80)}`;
+  // The command itself is shown in full on its own row (approvalCommand), escaped once there.
+  if(verb.includes("execcommand")) return `Execute a debugger command`;
   if(verb.includes("delete")||verb.includes("remove")) return `Delete${where||" the referenced item"}`;
   if(verb.includes("export")) return `Write results to a file on disk${where}`;
   if(verb.includes("download")||verb.includes("fetch")||verb.includes("http")) return `Contact a remote service${where}`;
   return `Run ${base}${where}`;
+}
+
+/* The text of a command the call would run, raw (escaped once, at render). Always shown in full
+   on the card, never cut: the dangerous part of a debugger command is often its tail
+   ("bp x; ... ; StartRun"), and the card must not leave it only in the collapsed arguments. A long
+   command is flagged so the operator knows there is more to read. */
+const APPROVAL_COMMAND_LONG = 200;
+function approvalCommand(tool, args){
+  const verb=(tool||"").split("__").pop().toLowerCase();
+  const a=args||{};
+  const raw=a.command ?? a.cmd ?? (verb.includes("execcommand") ? "" : null);
+  if(raw==null) return null;
+  const text=(typeof raw==="object")?JSON.stringify(raw):String(raw);
+  return {text, long:text.length>APPROVAL_COMMAND_LONG};
+}
+
+/* Every argument that is code or a command line, each on its own visible row: Frida's spawn
+   `args`, a script or an expression, as well as a debugger command. Same rule: in full, never
+   only in the collapsed section. */
+const APPROVAL_PAYLOAD_KEYS = [["command","Command"],["cmd","Command"],["args","Arguments"],
+  ["argv","Arguments"],["script","Script"],["script_src","Script"],["source","Script"],
+  ["code","Code"],["expression","Expression"],["expr","Expression"],["apis","Hooked APIs"],
+  ["payload","Payload"],["input","Input"]];
+function approvalPayloads(tool, args){
+  const a=args||{}; const out=[]; const seen=new Set();
+  const cmd=approvalCommand(tool, a);
+  if(cmd){ out.push({label:"Command", ...cmd}); seen.add("command"); seen.add("cmd"); }
+  for(const [k,label] of APPROVAL_PAYLOAD_KEYS){
+    if(seen.has(k) || a[k]==null || a[k]==="") continue;
+    const text=(typeof a[k]==="object")?JSON.stringify(a[k]):String(a[k]);
+    out.push({label, text, long:text.length>APPROVAL_COMMAND_LONG}); seen.add(k);
+  }
+  return out;
+}
+
+/* Text on the card with the invisible made visible: bidi overrides and isolates, zero-width and
+   other format characters, and control characters other than newline and tab become ⟨U+XXXX⟩,
+   so "exec('safe')" cannot be a right-to-left override of something else. Raw in, raw out; the
+   caller escapes once. */
+function visibleText(s){
+  // `u`: match by code point, so the tag characters (U+E0000-E007F, invisible ASCII look-alikes)
+  // and variation selectors past the BMP are caught whole, not as two surrogates.
+  return String(s??"").replace(/[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u00AD\u061C\u115F\u1160\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFF9-\uFFFB\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]/gu,
+    c=>"⟨U+"+c.codePointAt(0).toString(16).toUpperCase().padStart(4,"0")+"⟩");
+}
+
+/* Who proposed the call. Always a model; in team mode a role whose task the lead MODEL wrote. */
+function approvalProvenance(p){
+  if(!p || typeof p!=="object" || !p.proposed_by) return null;
+  const model=[p.model, p.provider?`via ${p.provider}`:""].filter(Boolean).join(" ");
+  const who=p.role ? `The ${p.role} role (AI model${model?`: ${model}`:""})`
+                   : `The AI model${model?` (${model})`:""}`;
+  const note=p.instructed_by==="lead_model"
+    ? "This role's task was written by the lead AI model, not by you."
+    : "Proposed by the model while working on your request; not chosen by you.";
+  return {who, note};
 }
 
 function renderApproval(e){
@@ -2718,6 +2771,8 @@ function renderApproval(e){
   const tone=RISK_TONE[level]||"high";
   const target=approvalTarget(e.args);
   const operation=approvalOperation(e.tool, e.args);
+  const payloads=approvalPayloads(e.tool, e.args);
+  const prov=approvalProvenance(e.provenance);
   const argsJson=JSON.stringify(e.args??{}, null, 2);
 
   const card=document.createElement("div");
@@ -2736,8 +2791,10 @@ function renderApproval(e){
       ${e.risk_class?`<span class="ap-class">${esc(String(e.risk_class).replace(/_/g," "))}</span>`:""}
     </div>
     <dl class="ap-grid">
-      ${target?`<dt>Target</dt><dd class="mono">${esc(target.value)}</dd>`:""}
-      <dt>Operation</dt><dd>${esc(operation)}</dd>
+      ${target?`<dt>Target</dt><dd class="mono">${esc(visibleText(target.value))}</dd>`:""}
+      <dt>Operation</dt><dd>${esc(visibleText(operation))}</dd>
+      ${payloads.map(p=>`<dt>${esc(p.label)}</dt><dd class="mono ap-command" style="white-space:pre-wrap">${p.long?`<strong>Long ${esc(p.label.toLowerCase())} (${p.text.length} characters): read all of it before approving.</strong><br>`:""}${esc(visibleText(p.text))}</dd>`).join("")}
+      ${prov?`<dt>Proposed by</dt><dd>${esc(prov.who)}<br><span class="ap-prov-note">${esc(prov.note)}</span></dd>`:""}
       ${e.reason?`<dt>Reason</dt><dd>${esc(e.reason)}</dd>`:""}
     </dl>
     ${e.consequence?`<p class="ap-consequence"><strong>What approving this permits:</strong> ${esc(e.consequence)}</p>`:""}
@@ -2865,8 +2922,20 @@ async function createProject(){
   $("#projName").value=""; await openProject(r.id);
 }
 async function deleteProject(id){
-  if(!confirm("Permanently delete this project (local file)?")) return;
-  await fetch(`/api/projects/${id}`,{method:"DELETE"});
+  if(!confirm("Permanently delete this project? Its findings, uploaded binaries, raw evidence and exports are deleted from this machine. This cannot be undone.")) return;
+  let res;
+  try{
+    const r=await fetch(`/api/projects/${id}`,{method:"DELETE"});
+    res=await r.json().catch(()=>({}));
+    if(!r.ok){
+      // 409 project_busy: a turn is running. 500 workspace_not_removed: the project was kept so the
+      // deletion can be retried.
+      alert((res&&res.error&&res.error.message)||"Could not delete the project.");
+      return;
+    }
+  }catch(e){ alert("Network error: the project was not deleted."); return; }
+  if(res&&res.workspace_removed===false)
+    alert("The project was deleted, but some of its files could not be removed from the workspace. Ask an administrator to check the server log.");
   if(id===sessionId){ const list=await fetchProjects();
     if(list.length) await openProject(list[0].id);
     else { const r=await (await fetch("/api/projects",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:"Assessment 1"})})).json(); await openProject(r.id); } }
@@ -3054,14 +3123,30 @@ $("#closeReport").addEventListener("click",()=>$("#reportModal").hidden=true);
 $("#closeFinding").addEventListener("click",()=>$("#findingModal").hidden=true);
 
 /* ---------- settings ---------- */
+/* "Local model hosts": lab machines that count as local for the local model. Built here, next to
+   the base URL, so the LAN setup is visible where the URL is typed. */
+function ensureLocalHostsField(){
+  if($("#setLocalHosts")) return;
+  const url=$("#setLocalUrl"); if(!url) return;
+  const field=document.createElement("div"); field.className="field";
+  field.innerHTML=`<label for="setLocalHosts">Local model hosts</label>`+
+    `<input id="setLocalHosts" placeholder="gpu-box.lan, 10.20.0.0/24">`+
+    `<span class="faint-note">${esc("Lab machines you control that count as local. Any other non-loopback URL is egress; requests to a listed host are still redacted.")}</span>`;
+  url.closest(".field").after(field);
+}
+function showEndpointProblem(problem, prefix){
+  $("#setMsg").textContent=(prefix||"")+(problem?`${prefix?" - ":""}Local model endpoint: ${problem}`:"");
+}
 $("#settingsBtn").addEventListener("click",async()=>{
   const s=await (await fetch("/api/settings")).json();
+  ensureLocalHostsField();
+  $("#setLocalHosts").value=(s.local_model_hosts||[]).join(", ");
   const r=document.querySelector(`input[name=prov][value="${s.provider_setting}"]`); if(r) r.checked=true;
   $("#setLocalModel").value=s.local_model||""; $("#setLocalUrl").value=s.local_base_url||"";
   $("#setAnthModel").value=s.anthropic_model||""; $("#setAnthKey").value="";
   $("#setAnthKey").placeholder=s.has_anthropic_key?(s.anthropic_key_masked||"•••• (set)"):"sk-ant-…";
   const sm=document.querySelector(`input[name=safety][value="${s.safety_mode||"assisted"}"]`); if(sm) sm.checked=true;
-  $("#setMsg").textContent=""; $("#setPersist").checked=false; $("#settingsModal").hidden=false;
+  showEndpointProblem([s.local_endpoint_problem, s.local_model_hosts_warning].filter(Boolean).join(" "), ""); $("#setPersist").checked=false; $("#settingsModal").hidden=false;
 });
 $("#closeSettings").addEventListener("click",()=>$("#settingsModal").hidden=true);
 $("#closeSettings2").addEventListener("click",()=>$("#settingsModal").hidden=true);
@@ -3070,12 +3155,19 @@ $("#saveSettings").addEventListener("click",async()=>{
   const safety=document.querySelector("input[name=safety]:checked");
   const body={provider:prov?prov.value:null,local_model:$("#setLocalModel").value.trim()||null,
     local_base_url:$("#setLocalUrl").value.trim()||null,anthropic_model:$("#setAnthModel").value.trim()||null,
-    anthropic_api_key:key||null,safety_mode:safety?safety.value:null,persist:$("#setPersist").checked};
+    anthropic_api_key:key||null,safety_mode:safety?safety.value:null,persist:$("#setPersist").checked,
+    local_model_hosts:$("#setLocalHosts")?$("#setLocalHosts").value.split(",").map(h=>h.trim()).filter(Boolean):null};
   $("#saveSettings").textContent="Applying…"; $("#saveSettings").disabled=true;
-  try{ const r=await (await fetch("/api/settings",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)})).json();
+  try{ const resp=await fetch("/api/settings",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+    const r=await resp.json().catch(()=>({}));
+    if(!resp.ok){   // refused (e.g. an endpoint local_only would refuse): the running settings are kept
+      $("#setMsg").textContent="Not applied: "+((r.error&&r.error.message)||r.detail||("HTTP "+resp.status)); return;
+    }
     const model=r.provider_resolved==="local"?r.local_model:r.anthropic_model;
     renderModel(r.provider_resolved,model); renderSafety(r.safety_mode); $("#llmBanner").hidden=r.provider_resolved!=="none"?true:false;
-    $("#setMsg").textContent=r.persist_error?("Error: "+r.persist_error):(body.persist?"Applied and saved":"Applied");
+    if(r.persist_error) $("#setMsg").textContent="Error: "+r.persist_error;
+    else showEndpointProblem([r.local_endpoint_problem, r.local_model_hosts_warning].filter(Boolean).join(" "),
+                             body.persist?"Applied and saved":"Applied");
   } catch(e){ $("#setMsg").textContent="Error: "+e; }
   finally{ $("#saveSettings").textContent="Apply"; $("#saveSettings").disabled=false; }
 });

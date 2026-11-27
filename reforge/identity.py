@@ -43,6 +43,9 @@ class Permission(str, Enum):
     # --- analysis
     ANALYSIS_RUN = "analysis:run"
     ARTIFACT_UPLOAD = "artifact:upload"
+    #: Declare a read served to an external agent harness (servers/retrace_mcp.py) into the
+    #: egress ledger. Its own permission: it writes to the ledger, which reading does not.
+    EGRESS_DECLARE = "egress:declare"
     # --- findings
     FINDING_WRITE = "finding:write"
     FINDING_REVIEW = "finding:review"          # accept risk, suppress, sign off
@@ -79,6 +82,7 @@ _ANALYST: FrozenSet[Permission] = _READ_ONLY | frozenset({
     Permission.PROJECT_WRITE,
     Permission.ANALYSIS_RUN,
     Permission.ARTIFACT_UPLOAD,
+    Permission.EGRESS_DECLARE,
     Permission.FINDING_WRITE,
     Permission.APPROVAL_GRANT,
     Permission.REPORT_EXPORT,

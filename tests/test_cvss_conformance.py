@@ -280,7 +280,8 @@ def test_score_takes_only_a_parsed_vector():
 # --------------------------------------------------------------------------- one scorer
 def test_there_is_one_cvss_scorer_in_reforge():
     """The base equations' constants appear in engine/cvss.py only; the old copies are gone.
-    (`servers/findings_mcp.py` keeps its own until W1-9 deletes that server.)"""
+    The servers are checked too: `servers/findings_mcp.py` carried a second, lenient scorer
+    until W1-9 deleted it."""
     root = pathlib.Path(cvss.__file__).resolve().parent.parent
     holders = []
     for path in root.rglob("*.py"):
@@ -288,5 +289,9 @@ def test_there_is_one_cvss_scorer_in_reforge():
         if "8.22" in text or "6.42" in text or "7.52" in text:
             holders.append(path.relative_to(root).as_posix())
     assert holders == ["engine/cvss.py"]
+    servers = root.parent / "servers"
+    in_servers = [p.name for p in servers.glob("*.py")
+                  if any(c in p.read_text(encoding="utf-8") for c in ("8.22", "6.42", "7.52"))]
+    assert in_servers == [], f"a CVSS scorer outside engine/cvss.py: {in_servers}"
     from reforge.engine import schema
     assert not hasattr(schema, "cvss_from_vector")

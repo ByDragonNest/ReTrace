@@ -65,8 +65,6 @@ neo4j = ["neo4j>=5.0"]
 # OIDC bearer-token validation (reforge/identity_providers.py, lazy imports). Only needed when
 # identity_provider = "oidc_bearer"; the workstation profile's local operator needs neither.
 oidc = ["PyJWT[crypto]>=2.8", "httpx>=0.27"]
-# Optional dependencies of the bundled MCP servers. tshark/Wireshark is an OS package, not a wheel.
-servers = ["flare-floss>=3.0"]
 dev = [
   "pytest>=8.0",
   "tomli>=2.0; python_version < '3.11'",   # tomllib backport for the packaging tests on 3.10
@@ -79,7 +77,7 @@ dev = [
 # (angr lives in its own virtualenv — see requirements-angr.txt — and frida is
 # operator-installed).
 all = [
-  "retrace[cloud,local,reports,knowledge,neo4j,oidc,servers]",
+  "retrace[cloud,local,reports,knowledge,neo4j,oidc]",
 ]
 
 [project.scripts]

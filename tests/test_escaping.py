@@ -227,9 +227,10 @@ def test_spa_error_messages_are_escaped():
 
 
 def test_spa_never_truncates_escaped_text():
-    # Slicing after esc() can cut an entity in half. The approval-card line is tracked separately.
+    # Slicing after esc() can cut an entity in half. The approval card's debugger command was the
+    # last offender (H6, fixed in W1-11): it is now escaped once and shown in full.
     offenders = [m.group(0) for m in re.finditer(r"esc\((?:[^()]|\([^()]*\))*\)\.slice\(", APP)]
-    assert offenders == ['esc(String(a.command??a.cmd??"")).slice('], offenders
+    assert offenders == [], offenders
 
 
 # --------------------------------------------------------------------------- SPA (executed)

@@ -287,12 +287,19 @@ def _finalize(tmp: Path, project_id: str, original_name: str, size: int) -> Dict
     atype = detect_type(tmp, declared_name=original_name)
     artifact_id = "A-" + uuid.uuid4().hex[:10]
     stored_name = artifact_id + _EXT_FOR_TYPE.get(atype, ".bin")
-    dest = artifacts_dir(project_id) / stored_name
     try:
+        dest = artifacts_dir(project_id) / stored_name
         tmp.replace(dest)
-    except OSError:
+    except (OSError, ValueError):               # ValueError: workspace.ProjectGone / bad id
         tmp.unlink(missing_ok=True)
+        if workspace.is_deleted(project_id):
+            raise _gone(project_id) from None
         raise
+    if workspace.is_deleted(project_id):
+        # Deleted while this upload was in flight: the deletion's removal may already have run, so
+        # what was just written is removed here rather than left for nobody to see.
+        dest.unlink(missing_ok=True)
+        raise _gone(project_id)
     declared_ext = Path(str(original_name or "")).suffix.lower()
     expected_ext = _EXT_FOR_TYPE.get(atype, ".bin")
     rec: Dict[str, Any] = {
@@ -315,9 +322,18 @@ def _finalize(tmp: Path, project_id: str, original_name: str, size: int) -> Dict
     if atype == TYPE_ARCHIVE:
         rec["note"] = ("Stored as an opaque container. ReTrace does not expand archives; "
                        "extract it yourself and upload the files you want analysed.")
-    log.info("stored artifact %s type=%s size=%d sha256=%s… (original name: %r)",
-             artifact_id, atype, size, rec["sha256"][:12], original_name)
+    log.info("stored artifact %s type=%s size=%d sha256=%s…",
+             artifact_id, atype, size, rec["sha256"][:12])
+    # The file name names the client as often as not: content logger only (see
+    # agent.CONTENT_LOGGER_ROOT; the support bundle's ring handler does not capture it).
+    logging.getLogger("reforge.content.artifacts").info(
+        "artifact %s original name: %r", artifact_id, original_name)
     return rec
+
+
+def _gone(project_id: str) -> "UploadRejected":
+    return UploadRejected(f"project {project_id} was deleted; the upload was discarded",
+                          status=410, reason="project_deleted")
 
 
 def store_stream(project_id: str, filename: str, fileobj, chunk: int = 1 << 20,
@@ -327,6 +343,8 @@ def store_stream(project_id: str, filename: str, fileobj, chunk: int = 1 << 20,
     Raises UploadRejected (carrying the HTTP status the API should answer with) when a limit is
     hit. Nothing partial survives a rejection.
     """
+    if workspace.is_deleted(project_id):
+        raise _gone(project_id)
     check_can_accept(project_id, declared_size)
     tmp, size = _stream_to_temp(project_id, fileobj, chunk)
     try:

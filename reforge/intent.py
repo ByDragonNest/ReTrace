@@ -38,7 +38,7 @@ _INTENT_QUERIES: Dict[str, List[str]] = {
     REPORT_GENERATION: [],   # report is deterministic; no MCP tools needed
     STATIC_RE:         ["decompile function", "cross references xref", "list imports", "disassemble"],
     NETWORK_ANALYSIS:  ["pcap traffic", "http dns", "tcp stream"],
-    STRINGS_TRIAGE:    ["strings", "floss obfuscated strings"],
+    STRINGS_TRIAGE:    ["strings", "string references xref"],
     GENERAL:           ["list functions", "list imports"],
 }
 
@@ -60,7 +60,7 @@ _PATTERNS = [
         r"\breport\b|\brelazione\b|\bgenera\w*\s+(?:il\s+)?report|\bexport\w*\s+report|"
         r"\bpt\s*report\b|\bdocx\b|\bpdf\b.*report", re.I)),
     (STRINGS_TRIAGE, re.compile(
-        r"\bstringhe?\b|\bstrings?\b|\bfloss\b|\bhigh[- ]signal\b", re.I)),
+        r"\bstringhe?\b|\bstrings?\b|\bhigh[- ]signal\b", re.I)),
     (STATIC_RE, re.compile(
         r"\bdecompil\w*|\bdisassembl\w*|\bghidra\b|\bxref\b|\bcross[- ]reference|"
         r"\bimport\w*|\bfunzion\w*|\bfunction\w*|\bstatic\w*|\bstatica\b", re.I)),
