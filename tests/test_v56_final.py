@@ -97,7 +97,7 @@ def test_enrich_without_host_degrades():
 # --------------------------- CycloneDX + CVE -------------------------------
 def test_cyclonedx_offline_no_vulnerabilities():
     cdx = ss.to_cyclonedx([{"library": "zlib", "version": "1.2.11", "keyword": "zlib"}],
-                          binary_name="x", online=False)
+                          binary_name="x")
     assert "vulnerabilities" not in cdx
 
 

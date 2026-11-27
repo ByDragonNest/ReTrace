@@ -191,7 +191,9 @@ the hardware — pick a smaller one.
 `mcp.servers.json` is git-ignored: like the database and the projects it belongs to the install,
 not to the source, and a fresh clone runs from the packaged default until you create it.
 Copy the default into your state directory and edit it there. Most bundled servers (Procmon,
-hardening, libs, crypto, bindiff, floss, tshark) only need their optional pip dependency. **Ghidra**
+hardening, sbom, crypto, bindiff, tshark) only need their optional pip dependency.
+The `findings`, `libs` and `floss` servers were removed (W1-9). ReTrace refuses to start a
+catalogue entry with one of those names, so delete them from an older `mcp.servers.json`. **Ghidra**
 and **x64dbg** need their own bridge installed separately; replace the `PATH/TO/...` placeholder
 with a real path.
 
@@ -208,8 +210,16 @@ Works today, with limits worth stating plainly:
 - **Checkable, not just claimed**: `GET /api/egress` reports whether anything has left this host.
   Under `local_only` every model request is recorded and none is remote, so
   `nothing_has_left_this_host` stays true and you can show it.
-- `nvd_online_lookup` is off by default, so component fingerprinting stays offline (no CVE
-  enrichment).
+- Component fingerprinting is offline only (version banners, in the static baseline and in
+  `sbom`'s `detect_components`). The `sbom` server ships enabled, and two of its tools go online:
+  `cve_lookup` sends a product name and version to api.osv.dev, and `scan_vulnerabilities` runs
+  grype, which updates its vulnerability database over the network unless
+  `GRYPE_DB_AUTO_UPDATE=false` (copy a database in for air-gapped use). Both are `network`-class
+  tools, so they wait for approval. `generate_sbom` runs syft locally. ReTrace turns off syft's
+  and grype's own update checks.
+- The analysis-configuration hash in a report's reproducibility section no longer includes
+  `nvd_online_lookup`, which was removed. Reports made before and after this change show
+  different hashes for the same configuration.
 - **Installation** uses a bundle built on a connected machine:
 
   ```bash

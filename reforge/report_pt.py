@@ -906,7 +906,6 @@ def _analysis_config_fingerprint() -> Dict[str, Any]:
     relevant = {
         "safety_mode": getattr(config, "SAFETY_MODE", ""),
         "allow_outside_workspace": getattr(config, "ALLOW_OUTSIDE_WORKSPACE", None),
-        "nvd_online_lookup": getattr(config, "NVD_ONLINE_LOOKUP", None),
         "report_use_llm_enrichment": getattr(config, "REPORT_USE_LLM_ENRICHMENT", None),
         "llm_provider": getattr(config, "LLM_PROVIDER", ""),
         "model": config.active_model() if hasattr(config, "active_model") else "",

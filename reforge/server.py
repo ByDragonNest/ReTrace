@@ -1910,15 +1910,14 @@ async def export_sarif(pid: str):
 
 
 @app.get("/api/projects/{pid}/export/cyclonedx")
-async def export_cyclonedx(pid: str, online: bool = False):
-    """Export a CycloneDX 1.5 SBOM of the third-party components.
-    With `?online=true` it enriches each component with candidate CVEs via NVD (best-effort)."""
+async def export_cyclonedx(pid: str):
+    """Export a CycloneDX 1.5 SBOM of the third-party components, built offline from the
+    version banners. No CVE lookup is made: match versions with the sbom server's tools."""
     s = store.get(pid)
     if not s:
         raise HTTPException(404, "project not found")
     from . import sbom_sarif as _ss
-    key = getattr(config, "NVD_API_KEY", "")
-    return JSONResponse(_ss.cyclonedx_from_session(s, online=online, api_key=key))
+    return JSONResponse(_ss.cyclonedx_from_session(s))
 
 
 @app.get("/api/playbooks")

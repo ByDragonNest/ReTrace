@@ -1,6 +1,6 @@
 """Minimal job manager, with optional persistence on disk.
 
-Decouples work from the chat: static analyses, FLOSS, Ghidra imports, source→sink, report
+Decouples work from the chat: static analyses, Ghidra imports, source→sink, report
 generation, patch diffs and dynamic-trace imports can run as jobs with an explicit state and a
 record of input/output/errors/duration.
 
