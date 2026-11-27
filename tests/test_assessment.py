@@ -172,7 +172,8 @@ def test_coverage_counts_real_records():
     s = _target(Session("p", "demo"))
     # A runtime record ReTrace's host produced. Since ADR 0007 a cited id that does not exist
     # (this test used a bare "E-0001") no longer supports CONFIRMED_DYNAMIC.
-    eid = s.add_evidence(evidence.make("x64dbg", "overflow reproduced", "EIP=41414141",
+    hit = '{\n  "breakpoint": "0x401400",\n  "hit": true,\n  "arguments": [\n    {"index": 1}\n  ]\n}'
+    eid = s.add_evidence(evidence.make("x64dbg", "overflow reproduced", hit,
                                        tool_name="x64dbg__BreakAndInspect"))
     s.add_finding({"title": "a", "severity": "HIGH", "status": "confirmed_dynamic",
                    "vuln_type": "mem_copy", "evidence_refs": [eid]})

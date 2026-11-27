@@ -468,7 +468,8 @@ async def _handle_finding(session, args) -> Dict[str, Any]:
                      "severity change was stored as a dispute for the analyst, not applied.")
         elif last == "enriched":
             text += (f" This finding belongs to origin '{stored.get('origin')}': only your "
-                     "descriptive text was merged; its status and severity are unchanged.")
+                     "descriptive text was kept, beside the finding as your enrichment; its "
+                     "text, status and severity are unchanged.")
     return {"is_error": False, "text": text}
 
 

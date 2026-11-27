@@ -294,33 +294,26 @@ _VERDICT_FIELDS = (
 )
 
 
-def _lowered(new: Mapping[str, Any], prior: Mapping[str, Any]) -> bool:
-    """True when `new` has a lower status, severity or confirmed severity than `prior`."""
-    from . import schema as sc
+def _foreign_write(prior: Mapping[str, Any], candidate: Mapping[str, Any]
+                   ) -> Tuple[Dict[str, Any], List[str], Dict[str, Any]]:
+    """A model's write on a finding it does not own. Returns (record, blocked, enrichment).
 
-    old_s, new_s = st.normalize(prior.get("status")), st.normalize(new.get("status"))
-    if new_s == st.REJECTED and old_s != st.REJECTED:
-        return True
-    if old_s != st.REJECTED and st.rank(new_s) < st.rank(old_s):
-        return True
-    for key in ("severity", "confirmed_severity"):
-        if prior.get(key) and (not new.get(key)
-                               or sc._band_rank(new[key]) > sc._band_rank(prior[key])):
-            return True
-    return False
-
-
-def _gate_induced_dispute(prior: Mapping[str, Any], gated: Mapping[str, Any],
-                          tool: str) -> Dict[str, Any]:
-    """A dispute recording what re-gating with the model's text would have done."""
-    return {"status": st.normalize(gated.get("status")),
-            "severity": str(gated.get("severity") or "").upper() or None,
-            "from_status": st.normalize(prior.get("status")),
-            "from_severity": str(prior.get("severity") or "").upper() or None,
-            "reason": ("gate-induced: re-evaluating the finding with the model's text lowers it; "
-                       "not applied because the model does not own this finding"),
-            "gate_induced": True, "evidence_refs": [],
-            "tool": tool or "llm", "ts": time.time(), "applies_with": "finding:review"}
+    The record is the prior, unchanged. Descriptive fields the model sent become `enrichment`
+    (stored as `model_enrichment`); a change to a deterministic field is reported as blocked,
+    exactly as `sanitize_enrichment` reports it, but nothing of the owner's text is rewritten.
+    """
+    record = dict(prior)
+    blocked: List[str] = []
+    enrichment: Dict[str, Any] = {}
+    for key, value in candidate.items():
+        if value in (None, "", [], {}):
+            continue
+        if key in llm_safety.ALLOWED and key != "title":
+            if value != prior.get(key):
+                enrichment[key] = value
+        elif key in llm_safety.LOCKED and value != prior.get(key):
+            blocked.append(f"blocked change to locked field '{key}'")
+    return record, blocked, enrichment
 
 
 def _trim_history(history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -404,8 +397,16 @@ def admit(candidate: Dict[str, Any], *, origin: str,
             merged["llm_cvss_vector"] = str(clean_candidate["cvss_vector"]).strip()
 
     prose_only = prior is not None and origin == ORIGIN_LLM and not llm_authority
+    enrichment: Dict[str, Any] = {}
     if prior is not None:
-        if prose_only:
+        if foreign:
+            # A model writing on a finding it does not own: nothing of the record changes. Its
+            # prose is kept BESIDE the finding, never in the fields the gate, the anti-FP rules
+            # and deduplication read; otherwise "SELECT" or "memcpy" in its description lowered
+            # someone else's finding again at report time and on the owner's next write.
+            merged, blocked, enrichment = _foreign_write(prior, merged)
+            rejected.extend(blocked)
+        elif prose_only:
             # Deterministic mode, or a model writing on a finding it does not own: prose only.
             # The status the candidate asked for is blocked here, so it is never stored.
             merged, blocked = llm_safety.sanitize_enrichment(prior, merged)
@@ -481,18 +482,19 @@ def admit(candidate: Dict[str, Any], *, origin: str,
         admitted["produced_by_tool_version"] = tool_version
 
     if prior is not None and owner != origin:
-        # A writer that does not own the finding cannot change its verdict, not even indirectly:
-        # its prose re-runs the gate, and anti-FP trigger words ("memcpy", "SELECT") in a
-        # model's description used to lower someone else's finding with no dispute recorded.
-        # The prose is kept; the verdict is the owner's. A lowering the gate would have made is
-        # recorded as a (gate-induced) dispute for the analyst.
-        if origin == ORIGIN_LLM and not dispute and _lowered(admitted, prior):
-            dispute = _gate_induced_dispute(prior, admitted, tool)
+        # A writer that does not own the finding cannot change its verdict, not even indirectly
+        # by re-running the gate. A model's prose already stays out of the record
+        # (`_foreign_write`); this also covers an analyzer re-deriving an analyst's finding.
         for key in _VERDICT_FIELDS:
             if key in prior:
                 admitted[key] = prior[key]
             else:
                 admitted.pop(key, None)
+
+    if enrichment:
+        # Rendering it, labelled as the model's, is W1-4. Stored so nothing is lost.
+        admitted["model_enrichment"] = {**(prior or {}).get("model_enrichment", {}),
+                                        **enrichment, "tool": tool or "llm", "ts": now}
 
     history = list((prior or {}).get("origin_history") or [])
     if prior is not None and not history:

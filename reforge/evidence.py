@@ -29,41 +29,135 @@ NON_TOOL_SOURCES = {"llm", "user"}
 #: Servers whose output only echoes the caller's own arguments (findings_mcp records whatever the
 #: model sends it). A record from them proves nothing about the target.
 ECHO_SERVERS = {"findings"}
-#: The TOOLS (not servers) whose output is an observation of the running target. A cited record
-#: from one of these, produced by the host, is what CONFIRMED_DYNAMIC rests on. Classified per
-#: tool because most calls on a runtime server observe nothing about the target: setup checks,
-#: status, listings, help (`fuzz__check_fuzzing_setup`, `procmon__procmon_summary` with no capture
-#: loaded, `x64dbg__DebugRun`, which only says the process is running).
-#: TODO(after W1-2): move this to manifest metadata (an `observes_runtime` flag per tool) once the
-#: manifest reclassification has merged; it lives here so the two branches do not collide.
+# --------------------------------------------------------------------------- runtime success
+# A record is runtime proof only if (1) its TOOL observes the running target and (2) this output
+# shows the tool succeeded at observing it. Both are decided by a positive predicate per tool,
+# written against the strings the servers actually return (servers/x64dbg.py, frida_mcp.py,
+# procmon_mcp.py, fuzz_mcp.py, tshark_mcp.py). There is no blacklist of failure strings: a tool
+# without a predicate, or an output the predicate does not recognise, is not runtime proof.
+# FastMCP serialises a dict result as indented JSON, so JSON tools are read by key.
+# TODO(after W1-2): move the tool list to manifest metadata (an `observes_runtime` flag per tool)
+# once the manifest reclassification has merged; it lives here so the two branches do not collide.
+
+#: x64dbg's HTTP helpers return transport failures as ordinary strings (`safe_get`/`safe_post`).
+_TRANSPORT_FAILURE = re.compile(r"^\s*(?:Request failed\b|Error \d+\b)", re.I)
+
+
+def _as_json(text: str) -> Optional[Dict[str, Any]]:
+    import json
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _field(text: str, key: str) -> Any:
+    """Top-level JSON value of `key`. The stored excerpt may be truncated JSON; then the first
+    `"key": scalar` occurrence is read. Returns None when absent or not a scalar/container start."""
+    doc = _as_json(text)
+    if doc is not None:
+        return doc.get(key)
+    m = re.search(r'"%s"\s*:\s*(true|false|null|-?\d+|"(?:[^"\\]|\\.)*"|\[\s*[^\]\s]|\[\s*\]|\{)'
+                  % re.escape(key), text)
+    if not m:
+        return None
+    raw = m.group(1)
+    if raw in ("true", "false"):
+        return raw == "true"
+    if raw == "null":
+        return None
+    if raw[0] == '"':
+        return raw[1:-1]
+    if raw[0] == "[":
+        return [] if raw.replace(" ", "").replace("\n", "") == "[]" else ["..."]
+    if raw == "{":
+        return {"...": "..."}
+    return int(raw)
+
+
+def _no_error(text: str) -> bool:
+    return not _TRANSPORT_FAILURE.search(text) and _field(text, "error") is None
+
+
+def _positive(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _nonempty(value: Any) -> bool:
+    return bool(value) and not isinstance(value, bool)
+
+
+def _first_line(text: str) -> str:
+    return text.strip().splitlines()[0] if text.strip() else ""
+
+
+_HEX_DUMP = re.compile(r"^[0-9a-fA-F]{2}(?:[0-9a-fA-F\s]*)$")
+_FRIDA_EVENTS = re.compile(r"events captured:\s*(\d+)")
+_HOSTNAME = re.compile(r"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+\.?$")
+
+
+def _tshark_ok(text: str) -> bool:
+    first = _first_line(text)
+    return bool(first) and not first.lower().startswith(("tshark", "no "))
+
+
+#: (server, tool) -> predicate over the output text. ONLY tools listed here can be runtime proof.
+#: Deliberately absent: x64dbg DebugRun/state/EnumHandles/EnumTcpConnections (state of a process,
+#: not behaviour of the target), tshark_conversations (prints a header for any capture),
+#: procmon_summary/load/va_summary, fuzz setup and corpus tools, frida listings and presets.
+RUNTIME_SUCCESS = {
+    # x64dbg: the breakpoint was really hit and the arguments read at it.
+    ("x64dbg", "BreakAndInspect"):
+        lambda t: _field(t, "hit") is True and _no_error(t),
+    ("x64dbg", "BreakAtApiAndInspect"):
+        lambda t: _field(t, "hit") is True and _no_error(t),
+    ("x64dbg", "ReadCallArguments"):
+        lambda t: _no_error(t) and _nonempty(_field(t, "arguments")),
+    ("x64dbg", "WaitForBreak"):
+        lambda t: _field(t, "paused") is True,
+    ("x64dbg", "GetCallStack"):
+        lambda t: _no_error(t) and (_positive(_field(t, "total"))
+                                    or _nonempty(_field(t, "entries"))),
+    ("x64dbg", "ReadStringSmart"):
+        lambda t: _no_error(t) and _nonempty(_field(t, "string")),
+    ("x64dbg", "MemoryRead"):
+        lambda t: not _TRANSPORT_FAILURE.search(t) and bool(_HEX_DUMP.match(_first_line(t))),
+    # Frida: at least one call intercepted inside the running process.
+    ("frida", "trace_sinks"):
+        lambda t: _first_line(t).startswith("# Trace")
+        and any(int(n) > 0 for n in _FRIDA_EVENTS.findall(t)),
+    ("frida", "trace_custom_apis"):
+        lambda t: _first_line(t).startswith("# Trace")
+        and any(int(n) > 0 for n in _FRIDA_EVENTS.findall(t)),
+    # Procmon: events of the captured run, or one of the analyses that found something.
+    ("procmon", "procmon_query_events"):
+        lambda t: _positive(_field(t, "count")) and _nonempty(_field(t, "events")),
+    ("procmon", "procmon_behavior_summary"):
+        lambda t: _positive(_field(t, "events_considered")),
+    ("procmon", "procmon_dll_hijack_candidates"):
+        lambda t: _first_line(t).startswith("# DLL hijacking candidates (runtime)"),
+    ("procmon", "procmon_insecure_file_usage"):
+        lambda t: _first_line(t).startswith("# File use in user-writable paths"),
+    ("procmon", "procmon_toctou_candidates"):
+        lambda t: _first_line(t).startswith("# TOCTOU candidates"),
+    # Fuzzing: the target crashed (or hung) on the input under the debugger.
+    ("fuzz", "triage_crash"):
+        lambda t: _first_line(t).startswith("# Triage:") and "No crash:" not in t,
+    # tshark: requests / queries actually present in the capture (fields output, one per line).
+    ("tshark", "tshark_http"):
+        lambda t: _tshark_ok(t) and _first_line(t).count("|") >= 2,
+    ("tshark", "tshark_dns"):
+        lambda t: _tshark_ok(t) and bool(_HOSTNAME.match(_first_line(t).split("|")[0])),
+}
+
+#: server -> the tools that can be runtime proof (derived from RUNTIME_SUCCESS).
 RUNTIME_TOOLS: Dict[str, frozenset] = {
-    # x64dbg: captures taken from a live, stopped debuggee.
-    "x64dbg": frozenset({"BreakAndInspect", "BreakAtApiAndInspect", "ReadCallArguments",
-                         "WaitForBreak", "GetCallStack", "GetRegisterDump", "MemoryRead",
-                         "ReadStringSmart", "EnumHandles", "EnumTcpConnections"}),
-    # Frida: API calls traced inside the running process.
-    "frida": frozenset({"trace_sinks", "trace_custom_apis"}),
-    # Procmon: event queries and analyses over a capture of the target's run.
-    "procmon": frozenset({"procmon_query_events", "procmon_behavior_summary",
-                          "procmon_dll_hijack_candidates", "procmon_insecure_file_usage",
-                          "procmon_toctou_candidates"}),
-    # Fuzzing: a crash the target actually produced, triaged.
-    "fuzz": frozenset({"triage_crash"}),
-    # tshark: the target's own traffic, from a capture.
-    "tshark": frozenset({"tshark_http", "tshark_dns", "tshark_conversations"}),
+    server: frozenset(t for (s, t) in RUNTIME_SUCCESS if s == server)
+    for server in {s for (s, _t) in RUNTIME_SUCCESS}
 }
 #: Kept for callers that only need the server families with runtime tools.
 RUNTIME_SERVERS = frozenset(RUNTIME_TOOLS)
-
-#: A non-error result that says nothing was observed: no capture loaded, no events, no crash,
-#: not debugging, a timeout. Matched against the FIRST LINE of the output, where the tools put
-#: their status; deeper text is the observation itself (procmon's "NAME NOT FOUND" on a DLL
-#: load is exactly the evidence a hijack finding needs, and must not read as "nothing").
-_NOTHING_OBSERVED = re.compile(
-    r"^\s*(?:no|nothing|empty|error)\b|^[\w .-]{0,40}\bnot found\b|"
-    r"\b(?:not loaded|not debugging|not running|not attached|not hit|timed out)\b|"
-    r"\bload\w*\(.*\) first\b", re.I)
-_JSON_ERROR = re.compile(r"\"error\"\s*:", re.I)
 
 
 def _hash(text: str) -> str:
@@ -134,23 +228,24 @@ def tool_of(rec: Mapping[str, Any]) -> str:
 
 
 def observed_something(rec: Mapping[str, Any]) -> bool:
-    """False when the output is empty or says nothing was loaded, found or hit."""
-    head = str(rec.get("raw_excerpt") or "").strip()[:300]
-    if not head:
+    """True only when the record's tool has a success predicate and this output satisfies it."""
+    predicate = RUNTIME_SUCCESS.get((server_of(rec), tool_of(rec)))
+    text = str(rec.get("raw_excerpt") or "").strip()
+    if predicate is None or not text:
         return False
-    first = head.splitlines()[0]
-    return not (_NOTHING_OBSERVED.search(first) or _JSON_ERROR.search(head))
+    try:
+        return bool(predicate(text))
+    except Exception:  # noqa: BLE001 - an output the predicate cannot read proves nothing
+        return False
 
 
 def is_runtime_record(rec: Mapping[str, Any]) -> bool:
     """True when a tool that observes the running target produced it AND it observed something.
 
-    Per tool (RUNTIME_TOOLS), not per server: a setup check or a summary of nothing on a runtime
-    server is not runtime proof.
+    Per tool (RUNTIME_SUCCESS), not per server, and per output: a setup check, a summary of
+    nothing, a breakpoint that was never hit or a transport failure is not runtime proof.
     """
-    if not is_tool_record(rec):
-        return False
-    return tool_of(rec) in RUNTIME_TOOLS.get(server_of(rec), ()) and observed_something(rec)
+    return is_tool_record(rec) and observed_something(rec)
 
 
 def is_host_produced(rec: Mapping[str, Any]) -> bool:

@@ -87,9 +87,11 @@ def test_validator_dynamic_confirmed():
     # The validator is a view of the engine's verdict (ADR 0007 §6): the confirmation rests on
     # the cited runtime records the host produced, not on the words "runtime" and "x64dbg".
     known = [{"id": "E-1", "source": "x64dbg", "produced_by": "host",
-              "tool_name": "x64dbg__BreakAndInspect", "raw_excerpt": "EIP=0x4015af, RCX=..."},
+              "tool_name": "x64dbg__BreakAndInspect",
+              "raw_excerpt": '{\n  "breakpoint": "0x4015af",\n  "hit": true\n}'},
              {"id": "E-2", "source": "x64dbg", "produced_by": "host",
-              "tool_name": "x64dbg__ReadCallArguments", "raw_excerpt": "arg0=0x0019ff00"}]
+              "tool_name": "x64dbg__ReadCallArguments",
+              "raw_excerpt": '{\n  "arch": "x64",\n  "arguments": [{"index": 1, "value": "0x19ff00"}]\n}'}]
     r = fv.validate_finding({"id": "F-2", "severity": "CRITICAL", "status": "confirmed_dynamic",
                              "location": "0x4015af", "recommendation": "fix",
                              "evidence": "osservato a runtime in x64dbg, breakpoint, source→sink",
