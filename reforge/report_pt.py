@@ -1515,6 +1515,95 @@ def _validation_warnings(session: Session, rv: Dict[str, Any]) -> List[Dict[str,
         session.findings = original
 
 
+#: Appendix B prints at most this many lines of each cited evidence excerpt (W1-8).
+EXCERPT_LINES = 20
+
+
+def fence_for(text: str) -> str:
+    """A backtick fence longer than the longest backtick run in `text` (at least three), so no
+    line of the text can close it (CommonMark: a closing fence is at least as long as the
+    opening one)."""
+    import re
+    longest = max((len(m) for m in re.findall(r"`+", text or "")), default=0)
+    return "`" * max(3, longest + 1)
+
+
+def _excerpt_lines(raw: Any) -> List[str]:
+    """An excerpt as lines: control characters removed, CR/CRLF read as a line break, trailing
+    blank lines dropped."""
+    text = str(raw or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = _strip_controls(text).split("\n")
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return lines
+
+
+def _excerpt_block(rec: Dict[str, Any]) -> List[str]:
+    """The first EXCERPT_LINES lines of one evidence record's stored excerpt, for Appendix B.
+
+    The excerpt is the target's code or a tool's output, so nothing in it may become report
+    structure, in any of the three renderers the report goes through:
+    - each line starts with its line number, so no line can open a heading, a table row, a list
+      item, a quote or a rule in the line-based exporters (`report_docx` reads every line as
+      Markdown and has no code blocks; `report_export` and the SPA do the same once outside a
+      block);
+    - a run of three or more backticks is printed as U+02CB (`ˋ`), because the HTML/PDF exporter
+      and the SPA end a code block at the first three backticks anywhere (their fence rule); the
+      fence is still longer than any backtick run left, which is what CommonMark needs.
+    The raw export carries the excerpt exactly.
+    """
+    import re
+    from . import evidence as _ev
+    rid = _ident(rec.get("id"), 40) or "?"
+    lines = _excerpt_lines(rec.get("raw_excerpt"))
+    tool = _ident(rec.get("tool_name"), 60)
+    src = _ident(rec.get("source"), 20) or "?"
+    kind = ("runtime observation" if _ev.is_runtime_record(rec)
+            else "tool output" if _ev.is_tool_record(rec)
+            else "not tool output: text written by the AI model or an analyst")
+    head = f"**Excerpt of {rid}** ({src}{' `' + tool + '`' if tool else ''}: {kind}"
+    if not lines:
+        return [head + "): no excerpt recorded.", ""]
+    shown = lines[:EXCERPT_LINES]
+    cut = []
+    if len(lines) > len(shown):
+        cut.append(f"first {len(shown)} of {len(lines)} lines")
+    if rec.get("truncated") is True:
+        cut.append(f"the stored excerpt holds only the first {_ev.EXCERPT_CAP} characters of "
+                   "the tool output")
+    head += ("; truncated: " + "; ".join(cut) if cut
+             else f"; complete, {_plural(len(shown), 'line', 'lines')}") + ")."
+    width = len(str(len(shown)))
+    body = [f"{n:>{width}}  {re.sub(r'`{3,}', lambda m: 'ˋ' * len(m.group()), line)}".rstrip()
+            for n, line in enumerate(shown, 1)]
+    fence = fence_for("\n".join(body))
+    return [head, "", fence, *body, fence, ""]
+
+
+def _cited_excerpts(evs: List[Dict[str, Any]], rv: Dict[str, Any]) -> List[str]:
+    """Excerpts of the evidence records a reported finding cites, in evidence order (W1-8).
+
+    Only cited records: an uncited record supports no claim in this report. The ids a merged
+    look-alike cites count, since the finding's provenance lists them.
+    """
+    cited = set()
+    for f in rv["findings"]:
+        cited.update(str(r) for r in f.get("evidence_refs") or [])
+        for m in f.get("merged_verdicts") if isinstance(f.get("merged_verdicts"), list) else []:
+            if isinstance(m, dict):
+                cited.update(str(r) for r in m.get("evidence_refs") or [])
+    recs = [e for e in evs if isinstance(e, dict) and str(e.get("id")) in cited]
+    if not recs:
+        return []
+    L = ["**Excerpts of the evidence cited by findings.** Up to "
+         f"{EXCERPT_LINES} lines of each record's stored excerpt, with line numbers added. Runs "
+         "of three or more backticks are printed as ˋ; the raw export carries every excerpt "
+         "exactly.", ""]
+    for rec in recs:
+        L += _excerpt_block(rec)
+    return L
+
+
 def _appendices(session: Session, rv: Dict[str, Any]) -> List[str]:
     none_tool = "No tool calls recorded (offline analysis)."
     none_ev = "No evidence recorded."
@@ -1534,6 +1623,7 @@ def _appendices(session: Session, rv: Dict[str, Any]) -> List[str]:
             loc = " ".join(f"{k}={v}" for k, v in location.items() if v) or "—"
             L.append(_row(e.get("id"), e.get("source", "?"), loc,
                           _clip(_one_line(e.get("summary") or ""), 90)))
+        L += [""] + _cited_excerpts(evs, rv)
     else:
         L.append(none_ev)
     L += ["", f"### {T['appC']}", ""]

@@ -988,18 +988,30 @@ async def artifact_overview(pid: str, aid: str):
 
 
 @app.get("/api/projects/{pid}/raw-export")
-async def raw_export(pid: str, request: Request, download: int = 0):
-    actor, _sess = require_project(request, pid, Permission.RAW_EXPORT)
-    audit.record("raw.export", principal=actor, project_id=pid, download=bool(download))
-    """Full Markdown dump of everything detected/used/done in this investigation.
+async def raw_export(pid: str, request: Request, download: int = 0, format: str = "md"):
+    """The analyst's hand-off of this investigation (unredacted, offline, deterministic).
 
-    Offline and deterministic — no LLM is called. Intended to be pasted into any LLM to generate a
-    report, or archived. With download=1 it is served as a .md attachment.
+    `format=md` (default): the Markdown export. `format=json`: the findings bundle
+    (`raw_export.SCHEMA`), the same findings and evidence as data. Same permission and audit
+    record for both. With download=1 it is served as a .md or .json attachment.
     """
+    actor, _sess = require_project(request, pid, Permission.RAW_EXPORT)
+    if format not in ("md", "json"):
+        raise HTTPException(400, "format must be 'md' or 'json'")
+    audit.record("raw.export", principal=actor, project_id=pid, download=bool(download),
+                 format=format)
     session = store.get(pid)
     if not session:
         raise HTTPException(404, "project not found")
     from . import raw_export as _raw
+    if format == "json":
+        text = await asyncio.to_thread(_raw.build_json, session)
+        if download:
+            safe = re.sub(r"[^A-Za-z0-9._-]", "_", (getattr(session, "name", None) or pid))
+            return Response(content=text, media_type="application/json",
+                            headers={"Content-Disposition":
+                                     f'attachment; filename="reforge_{safe}.json"'})
+        return {"ok": True, "bundle": json.loads(text), "bytes": len(text)}
     md = await asyncio.to_thread(_raw.build_markdown, session)
     if download:
         safe = re.sub(r"[^A-Za-z0-9._-]", "_", (getattr(session, "name", None) or pid))
