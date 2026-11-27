@@ -632,7 +632,8 @@ def test_r3_fix3_symbol_names_survive_byte_for_byte(authority, origin):
     md = report_pt._deterministic(s)
     entry = _entry(md, "Overflow in __vsnprintf_wrapper")
     assert entry.splitlines()[0].endswith(" Overflow in __vsnprintf_wrapper"), "heading"
-    assert "| Location | a.exe+0x1400 (__vsnprintf_wrapper) |" in entry
+    # W1-10 review S4: the location is a code span (no link or emphasis can form in it).
+    assert "| Location | `a.exe+0x1400 (__vsnprintf_wrapper)` |" in entry
     desc = next(ln for ln in entry.splitlines() if ln.startswith("**Description"))
     for symbol in ("__imp_strcpy", "char *buf", "*argv[1]", "sub_401000"):
         assert symbol in desc, symbol

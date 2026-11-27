@@ -9,18 +9,25 @@ The dialect is the subset `report_pt` and `raw_export` emit:
 - blocks, read line by line: `#`..`####` headings, `>` callouts, `-`/`*` lists (nested by
   indentation), `| tables |`, `---` rules, and fenced code blocks (``` at the start of a line,
   closed by a line of ```; an unclosed fence is not a block);
-- inline: `code`, **bold**, *italic*, and links to http(s) URLs (`safe_href`) or to a heading on
-  the same page (`[text](#slug)`).
-- two escapes, both GFM's: `\\|` is a `|` inside a table cell (rows are split only on a `|` with
-  no backslash before it), and a backslash before the first character of a line that would open
-  a block (`#`, `>`, `|`, `-`, `+`, `*`, `=`, `_`, `<`, `~`, `[`, `:`) prints that character as
-  text.
+- inline: `code`, **bold**, *italic* (found with code spans and links masked, in one linear
+  pass), and links to http(s) URLs (`safe_href`) or to a heading on the same page
+  (`[text](#slug)`). A link is made only when its text is its URL (or MITRE's page for
+  `CWE-n`); any other prints as "text (URL)" with only the URL linked, so no link text can
+  claim a destination it does not have (W1-10 review S4);
+- two escapes, both GFM's: `\\|` is a `|` inside a table cell (rows are split only on a `|`
+  with no backslash before it), and a backslash before the first character of a line that would
+  open a block (`#`, `>`, `|`, `-`, `+`, `*`, `=`, `_`, `<`, `~`, `[`, `:`, or an ordered-list
+  marker) prints that character as text; a run of backslashes there reads as in CommonMark.
   `report_pt` writes the first in every cell (`escape_cell`) and the second at the start of each
   line of multi-line prose it did not write (`lead_escape`). No other backslash is special, so a
-  Windows path such as `..\\..\\a.dll` prints as written.
+  Windows path such as `..\\..\\a.dll` prints as written;
+- U+2217 and U+FF3F, which `disarm_emphasis` writes for an emphasis marker in text the report
+  did not write, print as `*` and `_` once the line is parsed (`DISPLAY`).
 
 There is no placeholder: each block is parsed from the source lines, and inline markup is
 tokenised per line, so nothing in the input can be mistaken for the renderer's own bookkeeping.
+Every step is linear in the input (W1-10 review S2/S3); a line over MAX_INLINE characters is
+printed as plain text.
 """
 import io
 import re
@@ -49,6 +56,7 @@ blockquote.callout p { margin: 0; }
 
 
 _ESC_MAP = {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}
+_ESC_RE = re.compile(r"[&<>\"']")
 # A link target is accepted only as http(s)://host[:port][/?#rest], where the host is letters,
 # digits, dots and hyphens (or a bracketed IPv6 literal), the port is at most 65535, the rest is
 # printable ASCII, and none of " < > ` \ | appears anywhere. The SPA's HREF_OK and safeHref()
@@ -64,7 +72,7 @@ _FRAGMENT_OK = re.compile(r"#[a-z0-9_-]+", re.A)
 def _esc(s: str) -> str:
     """The one escaping rule, shared with the SPA's esc(): & < > " ' become entities, so the
     result is safe both as text and inside a quoted attribute."""
-    return re.sub(r"[&<>\"']", lambda m: _ESC_MAP[m.group(0)], s)
+    return _ESC_RE.sub(lambda m: _ESC_MAP[m.group(0)], s)
 
 
 def safe_href(url: str) -> "str | None":
@@ -86,16 +94,31 @@ def slugify(text: str) -> str:
 # ---------------------------------------------------------------- the dialect: writer side
 #: The characters that open a block when they start a line, in GFM or in these exporters.
 LEAD_ESCAPABLE = "#>|-+*=_<~[:"
-_LEAD_OPEN = re.compile(r"^(\s*)([#>|\-+*=_<~\[:])")
-_LEAD_ESC = re.compile(r"^(\s*)\\([#>|\-+*=_<~\[:])")
+_BLOCK_CH = r"[#>|\-+*=_<~\[:]"
+# A run of backslashes before such a character counts (CommonMark): pairs print one backslash
+# each, and an odd one escapes the character. An ordered-list marker (`1.` / `1)`) is escaped at
+# its punctuation.
+_LEAD_OPEN = re.compile(rf"^(\s*)(\\*)({_BLOCK_CH})")
+_LEAD_OPEN_OL = re.compile(r"^(\s*)(\d{1,9})(\\*)([.)])(?=\s|$)")
+_LEAD_ESC = re.compile(rf"^(\s*)(\\+)({_BLOCK_CH})")
+_LEAD_ESC_OL = re.compile(r"^(\s*)(\d{1,9})(\\+)([.)])")
 
-#: **bold**: what both exporters render as bold, and what `disarm_emphasis` takes apart.
-BOLD_RE = re.compile(r"\*\*([^*]+)\*\*")
-#: *italic*: a `*` followed by a non-space, then text with no `*` and no line break ending in a
-#: non-space that is not a backslash, then a `*`. This is every pair CommonMark could render as
-#: emphasis (it also needs the opener left-flanking and the closer right-flanking) and a little
-#: more, so `char *buf, int *len` is not italic but `*Verified*` is.
-EM_RE = re.compile(r"(?<!\\)\*(?=[^\s*])([^*\n]*?[^\s*\\])\*")
+#: What `disarm_emphasis` writes instead of an emphasis marker: U+2217 for `*` and U+FF3F for
+#: `_`. Neither is Markdown, so no reader pairs them; the exporters print them back as `*` and
+#: `_` once the inline markup is parsed (`DISPLAY`), so the PDF's font never needs the glyph.
+DISARMED = {"*": "∗", "_": "＿"}
+#: Applied to inline text after parsing, in HTML, PDF and Word.
+DISPLAY = str.maketrans({v: k for k, v in DISARMED.items()})
+
+#: A code span, the same pattern for the writer (which keeps code spans as written) and the
+#: reader (which reads them first), so both see the same spans.
+CODE_RE = re.compile(r"`([^`]+)`")
+#: A link: bounded text and target (no nesting, no whitespace or parentheses in the target), so a
+#: search costs a bounded amount at each position (W1-10 review S3).
+_LINK_RE = re.compile(r"\[([^\[\]\n]{1,500})\]\(([^()\s]{1,2048})\)")
+#: Inline text longer than this is printed as plain text, without markup (review S3: a bound on
+#: what one line can cost, which loses nothing).
+MAX_INLINE = 20000
 
 
 def escape_cell(text: str) -> str:
@@ -108,22 +131,76 @@ def escape_cell(text: str) -> str:
 def lead_escape(line: str) -> str:
     """One line of prose with a backslash before a first character that would open a block (a
     heading, a callout, a table row or delimiter row (GFM lets a table interrupt a paragraph), a
-    list item, a rule or setext underline, an HTML block, a fence or a link definition), so the
-    line is read as text. Indentation is kept."""
-    m = _LEAD_OPEN.match(line or "")
-    return f"{m.group(1)}\\{line[m.end(1):]}" if m else (line or "")
+    list item, an ordered-list marker, a rule or setext underline, an HTML block, a fence or a
+    link definition), so the line is read as text. Indentation is kept.
+
+    Backslashes already in front of that character are doubled first, so the reader
+    (`lead_unescape`, GFM alike) prints exactly the line that was given: `\\-flag` stays
+    `\\-flag` (review C6)."""
+    line = line or ""
+    m = _LEAD_OPEN.match(line)
+    if m:
+        return (m.group(1) + "\\" * (2 * len(m.group(2)) + 1) + m.group(3)
+                + line[m.end():])
+    m = _LEAD_OPEN_OL.match(line)
+    if m:
+        return (m.group(1) + m.group(2) + "\\" * (2 * len(m.group(3)) + 1) + m.group(4)
+                + line[m.end():])
+    return line
 
 
-def disarm_emphasis(text: str) -> str:
-    """Text whose `**...**` and `*...*` pairs can no longer render as bold or italic, in these
-    exporters or in a CommonMark reader: the asterisks of each pair become U+2217 (`∗`), which
-    reads the same. A `*` that pairs with nothing (`char *buf`) is kept byte for byte."""
-    t = BOLD_RE.sub("∗∗\\1∗∗", text or "")
-    while True:
-        nxt = EM_RE.sub("∗\\1∗", t)
-        if nxt == t:
-            return t
-        t = nxt
+def disarm_emphasis(text: str, protected=()) -> str:
+    """`text` with every `*` and `_` run that could take part in emphasis written as U+2217 or
+    U+FF3F (`DISARMED`), so no reader, these exporters or CommonMark, renders bold or italic of
+    its own (review S1: a once-only bold pass left `** x *(y)***` a bold pair).
+
+    One linear pass over delimiter runs (review S2). A run "may open" when the character after
+    it is not whitespace (for `_`, also when the character before it is not a letter or digit),
+    and "may close" when the character before it is not whitespace (for `_`, also when the one
+    after it is not a letter or digit): what CommonMark requires of an opener and a closer, and a
+    little more. Emphasis needs an opener run before a closer run of the same character, so a
+    run that may open and has a run that may close after it, or may close and has one that may
+    open before it, is disarmed; every other run (`char *buf, int *len`, `__vsnprintf_wrapper`)
+    is kept byte for byte.
+
+    `protected` are (start, end) spans kept exactly as written (code spans); they read as
+    ordinary non-space characters around them.
+    """
+    text = text or ""
+    n = len(text)
+    if "*" not in text and "_" not in text:
+        return text
+    masked = list(text)
+    for a, b in protected:
+        masked[a:b] = "x" * (b - a)
+    runs = []                                   # (start, end, char, may_open, may_close)
+    i = 0
+    while i < n:
+        ch = masked[i]
+        if ch not in "*_":
+            i += 1
+            continue
+        j = i
+        while j < n and masked[j] == ch:
+            j += 1
+        before = masked[i - 1] if i else " "
+        after = masked[j] if j < n else " "
+        may_open = not after.isspace() and (ch == "*" or not before.isalnum())
+        may_close = not before.isspace() and (ch == "*" or not after.isalnum())
+        runs.append((i, j, ch, may_open, may_close))
+        i = j
+    first_open = {"*": n, "_": n}
+    last_close = {"*": -1, "_": -1}
+    for start, _end, ch, may_open, may_close in runs:
+        if may_open:
+            first_open[ch] = min(first_open[ch], start)
+        if may_close:
+            last_close[ch] = max(last_close[ch], start)
+    out = list(text)
+    for start, end, ch, may_open, may_close in runs:
+        if (may_open and last_close[ch] > start) or (may_close and first_open[ch] < start):
+            out[start:end] = DISARMED[ch] * (end - start)
+    return "".join(out)
 
 
 # ---------------------------------------------------------------- the dialect: reader side
@@ -131,16 +208,29 @@ _FENCE_OPEN = re.compile(r"^```(\w*)[ \t]*$")
 _FENCE_CLOSE = re.compile(r"^```[ \t]*$")
 
 
-def fenced_block(lines, i):
+def fence_closers(lines) -> List[int]:
+    """For each index, the index of the first line at or after it that can close a fence (or
+    len(lines)): one backward pass, so finding every fence costs O(lines) (review S3)."""
+    nxt = [len(lines)] * (len(lines) + 1)
+    for k in range(len(lines) - 1, -1, -1):
+        nxt[k] = k if _FENCE_CLOSE.match(lines[k].rstrip("\r")) else nxt[k + 1]
+    return nxt
+
+
+def fenced_block(lines, i, closers=None):
     """When `lines[i]` opens a fenced code block, `(its lines, the index after the closing
     fence)`; otherwise None.
 
     A fence of three backticks at the start of a line, closed by a line of three backticks; an
     unclosed fence is not a block (W1-8 review S1/S2). The lines in between are code: the caller
-    prints them as they are, never as Markdown.
+    prints them as they are, never as Markdown. `closers` (`fence_closers(lines)`) makes the
+    search constant-time; without it the lines are scanned.
     """
     if not _FENCE_OPEN.match(lines[i].rstrip("\r")):
         return None
+    if closers is not None:
+        j = closers[i + 1]
+        return (lines[i + 1:j], j + 1) if j < len(lines) else None
     for j in range(i + 1, len(lines)):
         if _FENCE_CLOSE.match(lines[j].rstrip("\r")):
             return lines[i + 1:j], j + 1
@@ -187,10 +277,24 @@ def fit_row(cells, width: int):
 
 
 def lead_unescape(line: str) -> "Tuple[str, str] | None":
-    """For a line written by `lead_escape`: (the literal prefix, the rest to read inline);
-    otherwise None."""
+    """For a line that starts with a backslash escape (`lead_escape`): (the literal prefix, the
+    rest to read inline); otherwise None. A run of backslashes reads as CommonMark does: each
+    pair is one backslash, and an odd one escapes the character after it."""
+    first = line.lstrip()[:1]
+    if first != "\\" and not first.isdigit():
+        return None
     m = _LEAD_ESC.match(line)
-    return (m.group(1) + m.group(2), line[m.end():]) if m else None
+    if m:
+        k = len(m.group(2))
+        prefix = m.group(1) + "\\" * (k // 2)
+        if k % 2:
+            return prefix + m.group(3), line[m.end():]
+        return prefix, line[m.start(3):]
+    m = _LEAD_ESC_OL.match(line)
+    if m:
+        return (m.group(1) + m.group(2) + "\\" * (len(m.group(3)) // 2) + m.group(4),
+                line[m.end():])
+    return None
 
 
 class Token(NamedTuple):
@@ -203,7 +307,7 @@ class Token(NamedTuple):
     link: int = -1                  # which link the run belongs to (adjacent links stay apart)
 
 
-_INLINE_RE = re.compile(r"`(?P<code>[^`]+)`|\[(?P<text>[^\]]+)\]\((?P<url>[^)]+)\)")
+_CWE_LINK = re.compile(r"CWE-(\d{1,5})")
 
 
 def _link_target(url: str) -> Optional[str]:
@@ -212,93 +316,190 @@ def _link_target(url: str) -> Optional[str]:
     return url if safe_href(url) is not None else None
 
 
-def _emphasis(text: str, href: Optional[str] = None, link: int = -1) -> List[Token]:
-    out: List[Token] = []
+def _shows_its_target(text: str, url: str) -> bool:
+    """A link is made only when its visible text tells the reader where it goes (review S4):
+    the text is the URL, a `#section` link of the same document, or `CWE-n` pointing at MITRE's
+    page for CWE-n (the report's own index). Otherwise the text is printed with the URL after it,
+    `text (URL)`, and only the URL is a link."""
+    if url.startswith("#") or text == url:
+        return True
+    m = _CWE_LINK.fullmatch(text)
+    return m is not None and url == f"https://cwe.mitre.org/data/definitions/{m.group(1)}.html"
 
-    def italics(part: str, bold: bool) -> None:
-        pos = 0
-        for m in ([] if bold else EM_RE.finditer(part)):
-            if m.start() > pos:
-                out.append(Token(part[pos:m.start()], href=href, link=link))
-            out.append(Token(m.group(1), italic=True, href=href, link=link))
+
+def _atoms(text: str) -> list:
+    """The code spans and accepted links of one line, in order: (start, end, kind, payload).
+    Code spans are found first, over the whole line (`CODE_RE`, as the writer finds them); links
+    only between them, so a link never contains or crosses a code span."""
+    atoms: list = []
+
+    def links(a: int, b: int) -> None:
+        pos = a
+        while pos < b:
+            m = _LINK_RE.search(text, pos, b)
+            if m is None:
+                return
+            href = _link_target(m.group(2))
+            if href is None:
+                pos = m.end(1) + 1                     # past the "]": a refused link is text
+                continue
+            atoms.append((m.start(), m.end(), "link", (m.group(1), href)))
             pos = m.end()
-        if pos < len(part) or (bold and part):
-            out.append(Token(part[pos:], bold=bold, href=href, link=link))
 
     pos = 0
-    for m in BOLD_RE.finditer(text):
-        italics(text[pos:m.start()], False)
-        italics(m.group(1), True)
+    for m in CODE_RE.finditer(text):
+        links(pos, m.start())
+        atoms.append((m.start(), m.end(), "code", m.group(1)))
         pos = m.end()
-    italics(text[pos:], False)
-    return [t for t in out if t.text]
+    links(pos, len(text))
+    return atoms
 
 
-def inline_tokens(text: str, _link: int = -1, _href: Optional[str] = None) -> List[Token]:
-    """`text` (one line) as tokens: code spans first (their content is literal), then links,
-    then bold and italic in the text between them. A link whose target is refused stays as its
-    literal text, URL included."""
+def _emphasis_pairs(masked: str) -> dict:
+    """{start of a marker run: (end, "b" | "i")} for the bold and italic pairs of one line, with
+    code spans and links masked. Pairs are adjacent runs of one `*` or two, of the same length,
+    the first followed and the second preceded by a non-space, neither after a backslash: one
+    linear pass. Every such pair is one `disarm_emphasis` takes apart."""
+    n = len(masked)
+    runs = []
+    i = 0
+    while i < n:
+        if masked[i] != "*":
+            i += 1
+            continue
+        j = i
+        while j < n and masked[j] == "*":
+            j += 1
+        runs.append((i, j))
+        i = j
+    pairs: dict = {}
+    k = 0
+    while k + 1 < len(runs):
+        (a, b), (c, d) = runs[k], runs[k + 1]
+        size = b - a
+        if (size == d - c and size in (1, 2) and b < n and not masked[b].isspace()
+                and not masked[c - 1].isspace() and (a == 0 or masked[a - 1] != "\\")
+                and masked[c - 1] != "\\"):
+            kind = "b" if size == 2 else "i"
+            pairs[a] = (b, kind)
+            pairs[c] = (d, kind)
+            k += 2
+        else:
+            k += 1
+    return pairs
+
+
+def inline_tokens(text: str, _bold: bool = False, _italic: bool = False,
+                  _href: Optional[str] = None, _link: int = -1,
+                  _counter: Optional[list] = None) -> List[Token]:
+    """`text` (one line) as tokens: code spans first (their content is literal), links between
+    them, then bold and italic found with both masked, so `**\\`strcpy\\`**` is bold code (review
+    C4). A refused link stays as its literal text, URL included; a link whose text is not its
+    URL prints as `text (URL)`. Linear in the length of the line; a line over MAX_INLINE
+    characters is one plain token."""
     text = text or ""
+    counter = _counter if _counter is not None else [0]
+    plain = [Token(text, _bold, _italic, False, _href, _link)] if text else []
+    if len(text) > MAX_INLINE:
+        return plain
+    atoms = _atoms(text) if ("`" in text or "[" in text) else []
+    if not atoms and "*" not in text:
+        return plain
+    if _href is not None:                       # no link inside a link
+        atoms = [a for a in atoms if a[2] == "code"]
+    masked = list(text)
+    for a, b, _k, _p in atoms:
+        masked[a:b] = "x" * (b - a)
+    pairs = _emphasis_pairs("".join(masked))
+    atom_at = {a[0]: a for a in atoms}
     out: List[Token] = []
-    buf, pos, links = "", 0, 0
-    while True:
-        m = _INLINE_RE.search(text, pos)
-        if m is None:
-            break
-        if m.group("code") is not None:
-            out += _emphasis(buf + text[pos:m.start()], _href, _link)
-            out.append(Token(m.group("code"), code=True, href=_href, link=_link))
-            buf, pos = "", m.end()
+    bold = italic = False
+    pos = 0
+
+    def add(chunk: str, code: bool = False, href: Optional[str] = _href, link: int = _link):
+        if chunk:
+            out.append(Token(chunk, _bold or bold, _italic or italic, code, href, link))
+
+    for at in sorted(set(atom_at) | set(pairs)):
+        if at < pos:
             continue
-        href = None if _href is not None else _link_target(m.group("url"))
-        if href is None:
-            # Not a link: keep the "[" as text and read on from the next character, so a code
-            # span inside the refused text is still a code span.
-            buf += text[pos:m.start() + 1]
-            pos = m.start() + 1
-            continue
-        out += _emphasis(buf + text[pos:m.start()], _href, _link)
-        links += 1
-        out += inline_tokens(m.group("text"), _link=links, _href=href)
-        buf, pos = "", m.end()
-    out += _emphasis(buf + text[pos:], _href, _link)
+        add(text[pos:at])
+        if at in atom_at:
+            _a, end, kind, payload = atom_at[at]
+            if kind == "code":
+                add(payload, code=True)
+            else:
+                label, href = payload
+                counter[0] += 1
+                flags = (_bold or bold, _italic or italic)
+                if _shows_its_target(plain_text(label), href):
+                    out.extend(inline_tokens(label, *flags, href, counter[0], counter))
+                else:
+                    out.extend(inline_tokens(label, *flags, None, -1, counter))
+                    add(" (", href=None, link=-1)
+                    add(href, href=href, link=counter[0])
+                    add(")", href=None, link=-1)
+        else:
+            end, kind = pairs[at]
+            if kind == "b":
+                bold = not bold
+            else:
+                italic = not italic
+        pos = end
+    add(text[pos:])
     return out
 
 
 def plain_text(text: str) -> str:
     """The text a reader sees of one line of inline Markdown (markup removed)."""
-    return "".join(t.text for t in inline_tokens(text))
+    return "".join(t.text for t in inline_tokens(text)).translate(DISPLAY)
 
 
 # ---------------------------------------------------------------- HTML
 _CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_SURROGATES = re.compile("[\ud800-\udfff]")
+_HEADING = re.compile(r"^(#{1,4})\s+(.*)$")
+_BULLET = re.compile(r"^(\s*)[-*]\s+(.*)$")
+_RULE = re.compile(r"^\s*(---|___)\s*$")
 
 
 def _inline_html(text: str) -> str:
+    """One line of inline Markdown as HTML. Adjacent tokens share their <a>, <strong> and <em>,
+    nested in that order."""
     html: List[str] = []
-    current = -2
+    link, bold, italic = -1, False, False
+
+    def close(to_link: bool, to_bold: bool) -> None:
+        nonlocal link, bold, italic
+        if italic:
+            html.append("</em>"); italic = False
+        if to_bold and bold:
+            html.append("</strong>"); bold = False
+        if to_link and link >= 0:
+            html.append("</a>"); link = -1
+
     for tok in inline_tokens(text):
-        if tok.link != current:
-            if current >= 0:
-                html.append("</a>")
+        if tok.link != link:
+            close(True, True)
             if tok.link >= 0 and tok.href:
                 if tok.href.startswith("#"):
                     html.append(f'<a href="{_esc(tok.href)}">')
                 else:
                     html.append(f'<a href="{_esc(tok.href)}" target="_blank" '
                                 f'rel="noopener noreferrer">')
-            current = tok.link
-        s = _esc(tok.text)
-        if tok.code:
-            s = f"<code>{s}</code>"
-        else:
-            if tok.italic:
-                s = f"<em>{s}</em>"
+                link = tok.link
+        if tok.bold != bold:
+            close(False, True)
             if tok.bold:
-                s = f"<strong>{s}</strong>"
-        html.append(s)
-    if current >= 0:
-        html.append("</a>")
+                html.append("<strong>"); bold = True
+        if tok.italic != italic:
+            if italic:
+                html.append("</em>"); italic = False
+            else:
+                html.append("<em>"); italic = True
+        s = _esc(tok.text.translate(DISPLAY))
+        html.append(f"<code>{s}</code>" if tok.code else s)
+    close(True, True)
     return "".join(html)
 
 
@@ -313,25 +514,31 @@ def _indent(prefix: str) -> int:
     return len(prefix.expandtabs(4))
 
 
+def _first_link_line(lines) -> int:
+    """The index of the first line with a `](#` link (the report's table of contents), or
+    len(lines)."""
+    return next((k for k, ln in enumerate(lines) if "](#" in ln), len(lines))
+
+
 def md_to_html_fragment(src: str) -> str:
     """The report's Markdown as an HTML fragment (no <html>/<body>)."""
-    lines = _CONTROLS.sub("", src or "").split("\n")
-    html: List[str] = []
+    lines = _SURROGATES.sub("\ufffd", _CONTROLS.sub("", src or "")).split("\n")
+    closers = fence_closers(lines)
+    blocks: List[object] = []       # HTML strings, and [level, inner HTML, plain text] headings
     para: List[str] = []
     items: List[str] = []           # the open list, as one string so a nested list stays inside
     depth: List[int] = []           # its item's <li>; the indentation of each open level
-    used: dict = {}
 
     def flush_p() -> None:
         if para:
-            html.append("<p>" + "<br>".join(para) + "</p>")
+            blocks.append("<p>" + "<br>".join(para) + "</p>")
             para.clear()
 
     def close_list() -> None:
         if depth:
             items.append("</li></ul>" * len(depth))
             depth.clear()
-            html.append("".join(items))
+            blocks.append("".join(items))
             items.clear()
 
     def list_item(indent: int, content: str) -> None:
@@ -349,24 +556,18 @@ def md_to_html_fragment(src: str) -> str:
                 depth.append(indent)
         items.append("<li>" + _inline_html(content))
 
-    def heading_id(text: str) -> str:
-        # Unique, as HTML requires; the first heading with a slug keeps it, which is the one
-        # the report's table of contents points at (`report_pt._toc`, same `slugify`).
-        base = slugify(plain_text(text)) or "section"
-        n = used.get(base, 0)
-        used[base] = n + 1
-        return base if n == 0 else f"{base}-{n}"
-
+    toc_line = _first_link_line(lines)
+    heading_line: List[int] = []
     i = 0
     while i < len(lines):
         line = lines[i].rstrip("\r")
         t = line.strip()
-        block = fenced_block(lines, i)
+        block = fenced_block(lines, i, closers) if line.startswith("```") else None
         if block is not None:
             flush_p(); close_list()
             code, i = block
-            html.append("<pre><code>" + _esc("\n".join(c.rstrip("\r") for c in code).rstrip())
-                        + "</code></pre>")
+            blocks.append("<pre><code>" + _esc("\n".join(c.rstrip("\r") for c in code).rstrip())
+                          + "</code></pre>")
             continue
         if is_table_start(lines, i):
             flush_p(); close_list()
@@ -376,19 +577,18 @@ def md_to_html_fragment(src: str) -> str:
             while i < len(lines) and is_row(lines[i]):
                 rows.append(fit_row(split_row(lines[i]), len(head)))
                 i += 1
-            html.append("<table><thead><tr>"
-                        + "".join(f"<th>{_inline_html(h)}</th>" for h in head)
-                        + "</tr></thead><tbody>"
-                        + "".join("<tr>" + "".join(f"<td>{_inline_html(c)}</td>" for c in r)
-                                  + "</tr>" for r in rows)
-                        + "</tbody></table>")
+            blocks.append("<table><thead><tr>"
+                          + "".join(f"<th>{_inline_html(h)}</th>" for h in head)
+                          + "</tr></thead><tbody>"
+                          + "".join("<tr>" + "".join(f"<td>{_inline_html(c)}</td>" for c in r)
+                                    + "</tr>" for r in rows)
+                          + "</tbody></table>")
             continue
-        mh = re.match(r"^(#{1,4})\s+(.*)$", line)
+        mh = _HEADING.match(line)
         if mh:
             flush_p(); close_list()
-            n = len(mh.group(1))
-            html.append(f'<h{n} id="{_esc(heading_id(mh.group(2)))}">'
-                        f"{_inline_html(mh.group(2))}</h{n}>")
+            blocks.append([len(mh.group(1)), _inline_html(mh.group(2)), plain_text(mh.group(2))])
+            heading_line.append(i)
             i += 1
             continue
         if t.startswith(">"):     # callout
@@ -397,16 +597,16 @@ def md_to_html_fragment(src: str) -> str:
             while i < len(lines) and lines[i].strip().startswith(">"):
                 buf.append(_inline_html(re.sub(r"^\s*>\s?", "", lines[i].rstrip("\r"))))
                 i += 1
-            html.append(f"<blockquote class='callout'>{'<br>'.join(buf)}</blockquote>")
+            blocks.append(f"<blockquote class='callout'>{'<br>'.join(buf)}</blockquote>")
             continue
-        ml = re.match(r"^(\s*)[-*]\s+(.*)$", line)
+        ml = _BULLET.match(line)
         if ml:
             flush_p()
             list_item(_indent(ml.group(1)), ml.group(2))
             i += 1
             continue
-        if re.match(r"^\s*(---|___)\s*$", line):
-            flush_p(); close_list(); html.append("<hr>"); i += 1
+        if _RULE.match(line):
+            flush_p(); close_list(); blocks.append("<hr>"); i += 1
             continue
         if t == "":
             flush_p(); close_list(); i += 1
@@ -415,7 +615,33 @@ def md_to_html_fragment(src: str) -> str:
         para.append(_para_html(line))
         i += 1
     flush_p(); close_list()
-    return "\n".join(html)
+
+    # Heading ids, unique as HTML requires. The headings after the table of contents claim their
+    # slugs first, in order, so the section a TOC link names keeps it: a cover heading (the
+    # target's file name, review S7) or a later heading with the same text gets a suffix.
+    headings = [b for b in blocks if isinstance(b, list)]
+    order = ([k for k, at in enumerate(heading_line) if at > toc_line]
+             + [k for k, at in enumerate(heading_line) if at <= toc_line])
+    taken: set = set()
+    suffix: dict = {}
+    ids = {}
+    for k in order:
+        base = slugify(headings[k][2]) or "section"
+        cand = base
+        while cand in taken:
+            suffix[base] = suffix.get(base, 0) + 1
+            cand = f"{base}-{suffix[base]}"
+        taken.add(cand)
+        ids[k] = cand
+    out: List[str] = []
+    k = 0
+    for b in blocks:
+        if isinstance(b, list):
+            out.append(f'<h{b[0]} id="{_esc(ids[k])}">{b[1]}</h{b[0]}>')
+            k += 1
+        else:
+            out.append(str(b))
+    return "\n".join(out)
 
 
 def to_html(md: str, title: str = "ReTrace Report") -> str:
