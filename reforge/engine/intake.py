@@ -39,6 +39,7 @@ See docs/adr/0002-canonical-finding-pipeline.md and docs/adr/0007-provenance-own
 """
 from __future__ import annotations
 
+import re
 import time
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
@@ -72,6 +73,12 @@ UNTRUSTED_ORIGINS = {ORIGIN_LLM, ORIGIN_HUMAN}
 _PROOF_FIELDS = ("runtime_observed", "fingerprints")
 #: Fields only admission writes. A candidate carrying them (a model echoing a stored record back,
 #: or one that has learnt the field names) does not get to set them.
+#: Fields report-time deduplication and admission write about a finding's relations to others
+#: (`dedup.py`, `_foreign_write`). A candidate never supplies them: believed, a forged
+#: `merged_verdicts` entry rendered as an analyst's verdict, and a string `merged_from` crashed
+#: the report, the dashboard and the SARIF export (W1-4 review S1). Removed for every origin.
+_BOOKKEEPING_FIELDS = ("merged_verdicts", "related", "merged_from", "model_enrichment", "id")
+_CWE_ID = re.compile(r"CWE-\d{1,5}", re.I)
 _ADMISSION_FIELDS = (
     "status_authority", "llm_cvss_vector", "deterministic_review", "declared_status",
     "status_ceiling", "status_capped", "status_capped_note", "status_reasons", "origin",
@@ -146,8 +153,14 @@ def validate(candidate: Any) -> Dict[str, Any]:
             raise FindingRejected(f"confidence={numeric} is outside [0, 1]", "confidence")
 
     cwe = candidate.get("cwe")
-    if cwe not in (None, "") and not str(cwe).upper().startswith("CWE-"):
-        raise FindingRejected(f"cwe={cwe!r} must look like 'CWE-123'", "cwe")
+    if cwe not in (None, "", []):
+        # Exactly an id, or a list of ids: "starts with CWE-" let a newline and a whole forged
+        # report section ride along in the field (W1-4 review S2).
+        ids = list(cwe) if isinstance(cwe, (list, tuple)) else [cwe]
+        if not all(isinstance(c, str) and _CWE_ID.fullmatch(c.strip()) for c in ids):
+            raise FindingRejected(
+                f"cwe={str(cwe)[:80]!r} must be a CWE id like 'CWE-123', or a list of them; put "
+                "the weakness name in the title or the description", "cwe")
 
     refs = candidate.get("evidence_refs")
     if refs is not None and not isinstance(refs, (list, tuple)):
@@ -399,6 +412,10 @@ def admit(candidate: Dict[str, Any], *, origin: str,
 
     merged = validate(candidate)
     rejected: List[str] = []
+    for field in _BOOKKEEPING_FIELDS:
+        value = merged.pop(field, None)
+        if field != "id" and _present(value) and origin in UNTRUSTED_ORIGINS:
+            rejected.append(f"ignored bookkeeping field '{field}' supplied by the candidate")
     if origin in UNTRUSTED_ORIGINS:
         merged, stripped = strip_proof_fields(merged)
         rejected.extend(stripped)

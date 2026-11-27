@@ -123,38 +123,102 @@ def _one_line(text: Any) -> str:
     return " ".join(str(text or "").split())
 
 
+def _strip_controls(text: str) -> str:
+    return "".join(ch for ch in text if ch in "\t\n" or (ord(ch) >= 0x20 and ord(ch) != 0x7f
+                                                         and not 0x80 <= ord(ch) <= 0x9f))
+
+
+def _neutral(text: Any) -> str:
+    """One line with the Markdown that could forge emphasis, a link or a code span disarmed.
+
+    For text the report did not write (the model's, a writer-supplied field name): `**` cannot
+    render a bold label of its own ("**Engine review: agrees.**"), `[x](https://...)` is not a
+    link, and a backtick cannot open or close a code span. Asterisks become U+2217, backticks an
+    apostrophe, `](` is split and `__` is broken, so the words stay readable.
+    """
+    t = _one_line(_strip_controls(str(text or "")))
+    return (t.replace("`", "'").replace("*", "∗").replace("](", "] (")
+            .replace("__", "_​_"))
+
+
+def _cell(text: Any) -> str:
+    """Any text printed in a Markdown table cell: one line, no control characters, and no `|`.
+
+    A `|` in a title used to add columns of its own ("... | Confirmed | Critical | 9.8"), and
+    Word dropped the real cells it pushed off the row. The exporters split rows on every `|`
+    (they do not honour `\\|`), so it is replaced with U+00A6, which reads the same.
+    """
+    return _one_line(_strip_controls(str(text if text is not None else ""))).replace("|", "¦")
+
+
+def _ident(text: Any, n: int = 80) -> str:
+    """A tool name, an id or a location printed inside a code span: only identifier and address
+    characters survive, so the text cannot close the span or imitate the words after it
+    ("...: runtime observation, produced by ReTrace")."""
+    import re
+    return re.sub(r"[^A-Za-z0-9_.:+@$?~<>/\\=,-]", "", str(text or ""))[:n]
+
+
 def _model_text(text: Any, known: Any = ()) -> str:
     """Text the AI model wrote, made safe to print inside a labelled line.
 
-    The same treatment the Model note has had since W1-1: the unsupported-claim filter
-    (`claims.review`, which drops overclaims, fabricated context and citations of evidence ids
-    that do not exist) and newline collapsing. Returns "" when nothing survives the filter.
+    The unsupported-claim filter (`claims.review`, which drops overclaims, fabricated context and
+    citations of evidence ids that do not exist), newline collapsing, and `_neutral`, so the text
+    cannot render a bold label, a link or a code span of its own. Returns "" when nothing
+    survives the filter.
     """
     from .engine import claims
     flat = _one_line(text)
     if not flat:
         return ""
-    return _one_line(claims.review(flat, {str(r) for r in known or []})["clean_text"])
+    return _neutral(claims.review(flat, {str(r) for r in known or []})["clean_text"])
 
 
 def _origin_label(origin: Any) -> str:
     o = str(origin or "")
-    return _ORIGIN_LABEL.get(o, "analyst (record without an origin)" if not o else o)
+    if not o:
+        return "analyst (record without an origin)"
+    return _ORIGIN_LABEL.get(o, "unknown origin")
 
 
 def _is_model(f: Dict[str, Any]) -> bool:
     return str(f.get("origin") or "") == "llm"
 
 
+def _title(f: Dict[str, Any]) -> str:
+    """A finding's title as the report prints it. The AI model's passes the claim filter."""
+    if _is_model(f):
+        return (_model_text(f.get("title"), f.get("evidence_refs"))
+                or "(title removed by the unsupported-claim filter)")
+    return _neutral(f.get("title")) or "(no title)"
+
+
+def _title_cell(f: Dict[str, Any]) -> str:
+    """A title in a table cell, marked when the AI model wrote it."""
+    return _cell(_title(f) + (" (model)" if _is_model(f) else ""))
+
+
+def _text_cell(f: Dict[str, Any], key: str, n: int) -> str:
+    """A short owner text (recommendation, next step) in a table cell, marked when the AI
+    model wrote it, or "—"."""
+    v = f.get(key)
+    if isinstance(v, (list, tuple)):
+        v = v[0] if v else ""
+    text = _model_text(v, f.get("evidence_refs")) if _is_model(f) else _one_line(v)
+    if not text:
+        return "—"
+    return _cell(_clip(text, n) + (" (model)" if _is_model(f) else ""))
+
+
 def _cwe_str(f, default="—") -> str:
-    """Normalize a finding's `cwe` (list or string or absent) to a display string."""
+    """Normalize a finding's `cwe` (list or string or absent) to a one-line display string."""
     v = f.get("cwe")
     if not v:
         return default
     if isinstance(v, (list, tuple, set)):
-        items = [str(x).strip() for x in v if str(x).strip()]
-        return ", ".join(dict.fromkeys(items)) or default
-    return str(v).strip() or default
+        items = [_one_line(x) for x in v if _one_line(x)]
+        return _cell(", ".join(dict.fromkeys(items))) or default
+    return _cell(v) or default
 
 
 def _clip(text: str, n: int) -> str:
@@ -231,11 +295,6 @@ def bucket_of(f: Dict[str, Any]) -> str:
     return "unconfirmed"
 
 
-def _finding_key(f: Dict[str, Any]) -> tuple:
-    # Session._finding_key: the (title, location) a stored finding is matched on.
-    return ((f.get("title") or "").strip().lower(), (f.get("location") or "").strip().lower())
-
-
 def _worst(found: List[Dict[str, Any]], field: str) -> str:
     """The worst band of `field` (falling back to `severity`) over `found`; NONE when empty."""
     if not found:
@@ -281,23 +340,23 @@ def report_view(session) -> Dict[str, Any]:
       cvss                {"confirmed": n, "scored": n}: confirmed findings with a complete vector
       authority           "llm" | "deterministic" (the current setting)
     """
+    from .engine import schema as _esc
+    # `_engine_view` carries each stored record's admission-time `declared_status` and
+    # `status_capped_note` on its copy (`declared_at_admission`, `admission_capped_note`): the
+    # review re-derives the first and, under LLM authority, drops the second.
     findings = _engine_view(session)
-    # The engine view re-derives `declared_status` from the STORED status, and under LLM
-    # authority drops the admission-time `status_capped_note` (the review only notes a cap it
-    # makes itself). What the writer declared, and the cap admission applied, are only on the
-    # stored record.
-    stored = {_finding_key(f): f
-              for f in (getattr(session, "findings", None) or []) if isinstance(f, dict)}
-    for f in findings:
-        rec = stored.get(_finding_key(f)) or {}
-        if rec.get("declared_status"):
-            f["declared_at_admission"] = str(rec["declared_status"])
-        if rec.get("status_capped_note") and not f.get("status_capped_note"):
-            f["status_capped_note"] = str(rec["status_capped_note"])
-
     buckets: Dict[str, List[Dict[str, Any]]] = {b: [] for b in BUCKETS}
     for f in findings:
-        buckets[bucket_of(f)].append(f)
+        if f.get("admission_capped_note") and not f.get("status_capped_note"):
+            f["status_capped_note"] = str(f["admission_capped_note"])
+        bucket = bucket_of(f)
+        # One severity field feeds counts, risk, tables and priority: `severity`. A separately
+        # supplied `confirmed_severity` above it gave "Confirmed risk: CRITICAL" over a table
+        # with no Critical row (W1-4 review S5). Confirmed severity is the severity of a
+        # confirmed finding, and nothing otherwise.
+        f["confirmed_severity"] = _band(f.get("severity")) if bucket == "confirmed" else None
+        f["remediation_priority"] = _esc.remediation_priority(f)
+        buckets[bucket].append(f)
 
     def conf(f):
         return -fx.confidence_value(f.get("confidence"), fx.confidence(f))
@@ -348,17 +407,31 @@ _CVSS_SOURCE_LABEL = {"engine-justified": "engine-justified (every metric cites 
                       "analyst-assessed": "analyst-assessed"}
 
 
-def _vector_text(vector: Any) -> str:
-    """A vector as printable text. A vector only contains these characters; anything else in a
-    model-supplied string is dropped, so it cannot break the table cell it is printed in."""
-    import re
-    return re.sub(r"[^A-Za-z0-9:/.() ]", "", _one_line(vector))[:120]
+#: The values each CVSS 3.1 base metric can take. Anything else is not printed.
+_CVSS_VALUES = {"AV": "NALP", "AC": "LH", "PR": "NLH", "UI": "NR", "S": "UC",
+                "C": "HLN", "I": "HLN", "A": "HLN"}
 
 
-def _vector_metrics(vector: str) -> Dict[str, str]:
+def _vector_metrics(vector: Any) -> Dict[str, str]:
+    """The valid base metrics a vector string names; unknown metrics and values are dropped."""
     body = str(vector or "").split("(")[0].strip()
-    parts = [p for p in body.split("/") if ":" in p and not p.upper().startswith("CVSS:")]
-    return {k.strip().upper(): v.strip().upper() for k, v in (p.split(":", 1) for p in parts)}
+    out: Dict[str, str] = {}
+    for part in body.split("/"):
+        if ":" not in part or part.strip().upper().startswith("CVSS:"):
+            continue
+        k, v = (x.strip().upper() for x in part.split(":", 1))
+        if k in _CVSS_VALUES and len(v) == 1 and v in _CVSS_VALUES[k]:
+            out[k] = v
+    return out
+
+
+def _canonical(metrics: Dict[str, str]) -> str:
+    """The vector printed in the report: rebuilt from the parsed metrics in canonical order,
+    never the stored free text (W1-4 review H3). Marked incomplete when a metric is missing."""
+    known = {k: v for k, v in metrics.items()
+             if k in _CVSS_VALUES and len(v) == 1 and v in _CVSS_VALUES[k]}
+    text = "CVSS:3.1/" + "/".join(f"{m}:{known[m]}" for m in _CVSS_METRICS if m in known)
+    return text if len(known) == len(_CVSS_METRICS) else text + " (incomplete)"
 
 
 def cvss_assessment(f: Dict[str, Any]) -> Dict[str, Any]:
@@ -375,8 +448,9 @@ def cvss_assessment(f: Dict[str, Any]) -> Dict[str, Any]:
       finding whose every metric maps to a cited evidence id; a vector the AI model supplied is
       `model-authored` and an analyst's is `analyst-assessed`, even when each metric cites an
       evidence id (the author chose the metric and the citation);
+    - the printed vector is rebuilt from the parsed metrics, never the stored text;
     - a per-metric rationale is listed when one is stored (`cvss_rationale`, metric -> sentence;
-      `cvss_justification`, metric -> evidence id).
+      `cvss_justification`, metric -> evidence id), and a score without one says so.
 
     Returns {score, vector, source, label, note, rationale: [(metric, value, text, evidence id)]}
     where `label` is the one-cell summary for tables.
@@ -402,7 +476,7 @@ def cvss_assessment(f: Dict[str, Any]) -> Dict[str, Any]:
     origin = str(f.get("origin") or "")
     source = ("engine-justified" if origin in _ANALYZER_ORIGINS
               else "model-authored" if origin == "llm" else "analyst-assessed")
-    metrics = ({str(k).upper(): str(v).upper() for k, v in f["cvss_metrics"].items()}
+    metrics = (_vector_metrics("/".join(f"{k}:{v}" for k, v in f["cvss_metrics"].items()))
                if isinstance(f.get("cvss_metrics"), dict) else {})
     rationale = f.get("cvss_rationale") if isinstance(f.get("cvss_rationale"), dict) else {}
     rationale = {str(k).upper(): v for k, v in rationale.items()}
@@ -413,43 +487,51 @@ def cvss_assessment(f: Dict[str, Any]) -> Dict[str, Any]:
     unjustified = [m for m in _CVSS_METRICS
                    if not (m in metrics and justification.get(m) in cited)]
     model_authority = f.get("status_authority") == "llm"
+    complete = len(metrics) == len(_CVSS_METRICS)
 
     j = _esc.justified_cvss(f)
-    vector = ""
     if model_authority and f.get("llm_cvss_vector"):
         # LLM-first: the model's own vector is the finding's (ADR 0006); never engine-justified.
-        vector = str(f["llm_cvss_vector"]).strip()
+        values = _vector_metrics(f["llm_cvss_vector"])
     elif j.get("score") is not None:
-        vector = str(j["vector"])
-    elif (len([m for m in _CVSS_METRICS if m in metrics]) == len(_CVSS_METRICS)
-          and all(_one_line(rationale.get(m)) for m in _CVSS_METRICS)
-          and (origin == "human" or (origin == "llm" and model_authority))):
+        values = _vector_metrics(j["vector"])
+    elif (complete and all(_one_line(rationale.get(m)) for m in _CVSS_METRICS)
+          and (origin in ("", "human") or (origin == "llm" and model_authority))):
         # Proposal cvss-honesty part 3: a complete vector with a rationale for every metric,
         # from the analyst (or the model under its own authority), is scored and labelled as
-        # theirs, without waiting for an engine justifier nothing produces yet.
-        vector = "CVSS:3.1/" + "/".join(f"{m}:{metrics[m]}" for m in _CVSS_METRICS)
+        # theirs, without waiting for an engine justifier nothing produces yet. A record with
+        # no origin is an analyst's (`intake._origin_of`).
+        values = metrics
+    elif origin == "llm" and not model_authority and (complete or f.get("llm_cvss_vector")):
+        out["label"] = ("Not scored: a vector authored by the AI model is not scored under "
+                        "deterministic authority")
+        return out
     elif metrics:
-        out.update(vector=_vector_text(j.get("vector")), source=source,
-                   label="Not scored: incomplete vector",
-                   note=str(j.get("note") or ""))
-        out["rationale"] = _rationale_rows(f, _vector_metrics(out["vector"]), rationale,
-                                           justification, cited)
+        # Only the metrics an evidence id justifies (`justified_cvss`), marked incomplete.
+        kept = _vector_metrics(j.get("vector"))
+        out.update(vector=_canonical(kept) if len(kept) < len(_CVSS_METRICS)
+                   else _canonical(kept) + " (incomplete)",
+                   source=source, label="Not scored: incomplete vector",
+                   note=_neutral(j.get("note") or ""))
+        out["rationale"] = _rationale_rows(f, kept, rationale, justification, cited)
         return out
     else:
         out["label"] = "Not scored: no CVSS vector recorded"
         return out
 
-    score = _esc.cvss_from_vector(vector.split(" (")[0])
-    vector = _vector_text(vector)
-    out.update(vector=vector, source=source, score=score)
+    vector = _canonical(values)
+    score = _esc.cvss_from_vector(vector) if len(values) == len(_CVSS_METRICS) else None
+    rows = _rationale_rows(f, values, rationale, justification, cited)
+    out.update(vector=vector, source=source, score=score, rationale=rows)
+    short = _CVSS_SOURCE_LABEL[source].split(" (")[0]
     if score is None:
-        out["label"] = f"Not scored: incomplete or invalid vector ({_CVSS_SOURCE_LABEL[source]})"
+        out["label"] = f"Not scored: incomplete or invalid vector ({short})"
     else:
-        out["label"] = f"{score:.1f} ({_CVSS_SOURCE_LABEL[source].split(' (')[0]})"
+        bare = "" if any(text or ref for _m, _v, text, ref in rows) else "; no rationale recorded"
+        out["label"] = f"{score:.1f} ({short}{bare})"
     if source != "engine-justified" and unjustified:
         out["note"] = ("The engine could not justify " + ", ".join(unjustified)
                        + " from cited evidence.")
-    out["rationale"] = _rationale_rows(f, _vector_metrics(vector), rationale, justification, cited)
     return out
 
 
@@ -461,8 +543,8 @@ def _rationale_rows(f, values: Dict[str, str], rationale: Dict[str, Any],
             continue
         text = rationale.get(m)
         text = (_model_text(text, f.get("evidence_refs")) if _is_model(f)
-                else _one_line(text))
-        ref = justification.get(m) if justification.get(m) in cited else ""
+                else _neutral(text))
+        ref = _ident(justification.get(m), 40) if justification.get(m) in cited else ""
         rows.append((m, values[m], text, ref))
     return rows
 
@@ -480,9 +562,12 @@ def _app_name(session: Session) -> str:
     return p.get("file") or session.name or session.id
 
 
-def _missing_mitigations(session: Session) -> List[str]:
-    return [f["title"].split(":", 1)[1].strip() for f in (session.findings or [])
-            if f.get("vuln_type") == "hardening" and f.get("title", "").startswith("Missing mitigation")]
+def _missing_mitigations(rv: Dict[str, Any]) -> List[str]:
+    """Mitigation gaps that stand: observations only, so a refuted gap ("DEP is enforced by
+    policy") is not listed as missing (W1-4 review C3)."""
+    return [_neutral(f["title"].split(":", 1)[1]) for f in rv["observations"]
+            if f.get("vuln_type") == "hardening"
+            and str(f.get("title") or "").startswith("Missing mitigation")]
 
 
 def _mitigation_rows(session: Session) -> List[Dict[str, Any]]:
@@ -599,10 +684,9 @@ def _plain_exec_summary(rv: Dict[str, Any], miss: List[str]) -> List[str]:
         if _is_model(f):
             text = _model_text(f["plain"], f.get("evidence_refs"))
             if text:
-                out.append(f"- **{_one_line(f.get('title'))}** — {text} "
-                           "_(written by the AI model)_")
+                out.append(f"- **{_title(f)}** — {text} _(written by the AI model)_")
         else:
-            out.append(f"- **{_one_line(f.get('title'))}** — {_one_line(f['plain'])}")
+            out.append(f"- **{_title(f)}** — {_neutral(f['plain'])}")
     if picks:
         out.append("")
     sev = rv["severity"]["confirmed"]
@@ -645,7 +729,8 @@ def _authority_sentences(rv: Dict[str, Any]) -> List[str]:
     dis = {id(f) for f in rv["disagreements"]}
     disagree_conf = [f for f in rv["confirmed"] if id(f) in dis]
     disagree_ref = [f for f in rv["refuted"] if id(f) in dis]
-    disagree_other = [f for f in rv["unconfirmed"] + rv["observations"] if id(f) in dis]
+    # Unconfirmed leads only: 7D has no engine-review line to point to (W1-4 review C7).
+    disagree_other = [f for f in rv["unconfirmed"] if id(f) in dis]
     L: List[str] = []
     if rv["authority"] == "llm":
         L.append("**Status authority: the AI model (LLM-first).** The model decides the status "
@@ -708,7 +793,7 @@ def _executive_summary(session: Session, app_name: str, rv: Dict[str, Any]) -> L
                  f"| {sev['unconfirmed'][band]} |")
     L += [f"| **{T['total']}** | **{c['confirmed'] + c['unconfirmed']}** | **{c['confirmed']}** "
           f"| **{c['unconfirmed']}** |", ""]
-    L += _plain_exec_summary(rv, _missing_mitigations(session)) + [""]
+    L += _plain_exec_summary(rv, _missing_mitigations(rv)) + [""]
     return L
 
 
@@ -788,17 +873,20 @@ def _reproducibility_section(session: Session) -> List[str]:
         L.append(f"| Artifact SHA-256 | `{data['artifact_sha256']}` |")
     cfg = data["analysis_config"]
     L += [f"| Analysis configuration | `{cfg['fingerprint']}` |",
-          f"| LLM provider / model | {cfg['llm_provider'] or 'none'} / {cfg['model'] or '—'} |",
+          _row("LLM provider / model", f"{cfg['llm_provider'] or 'none'} / {cfg['model'] or '—'}"),
           f"| LLM narrative enrichment | {'on' if cfg['report_use_llm_enrichment'] else 'off'} |",
           f"| Generated | {data['generated_at']} |", ""]
     if data["tools"]:
+        # Tool names reach this table from finding records (a bridge writer names its own).
         L += ["**Analyzer versions**", "", "| tool | version |", "|---|---|"]
-        L += [f"| `{name}` | `{ver}` |" for name, ver in sorted(data["tools"].items())]
+        L += [_row(f"`{_ident(name)}`", f"`{_ident(ver)}`")
+              for name, ver in sorted(data["tools"].items())]
         L.append("")
     if data["prompts"]:
         L += ["**Prompt versions** (content hashes; a changed prompt changes its version)", "",
               "| prompt | version |", "|---|---|"]
-        L += [f"| `{name}` | `{ver}` |" for name, ver in sorted(data["prompts"].items())]
+        L += [_row(f"`{_ident(name)}`", f"`{_ident(ver)}`")
+              for name, ver in sorted(data["prompts"].items())]
         L.append("")
     return L
 
@@ -838,7 +926,7 @@ def _mitigation_profile(session: Session) -> List[str]:
     L = [f"### {T['mitig_h']}", "", f"| **{T['mitig_col']}** | **{T['status']}** |", "| --- | --- |"]
     for m in mits:
         state = T["present"] if m.get("present") else T["absent"]
-        L.append(f"| {m.get('name', '?')} | {state} |")
+        L.append(_row(_neutral(m.get("name", "?")), state))
     return L + [""]
 
 
@@ -850,11 +938,11 @@ def _scope(session: Session, app_name: str) -> List[str]:
         f"| Time window | {today} |",
         "| Test mode | White box (binary analysis) |",
         "| Execution mode | Local analysis via ReTrace (offline) |",
-        f"| Application | {app_name} |",
-        f"| Format / Architecture | {p.get('format', 'n/a')} · {p.get('arch', 'n/a')} |",
-        f"| Size | {p.get('size', 'n/a')} bytes |",
-        f"| MD5 | {p.get('md5', 'n/a')} |",
-        f"| SHA-256 | {p.get('sha256', 'n/a')} |", "",
+        _row("Application", _neutral(app_name)),
+        _row("Format / Architecture", f"{p.get('format', 'n/a')} · {p.get('arch', 'n/a')}"),
+        _row("Size", f"{p.get('size', 'n/a')} bytes"),
+        _row("MD5", p.get("md5", "n/a")),
+        _row("SHA-256", p.get("sha256", "n/a")), "",
     ]
 
 
@@ -875,8 +963,8 @@ def _cwe_index(rv: Dict[str, Any]) -> List[str]:
          f"| **{T['tovalidate_col']}** | **{T['maxsev']}** |", "| --- | --- | --- | --- | --- |"]
     for cwe, fs in sorted(by_cwe.items(), key=lambda item: min(_sev(x) for x in item[1])):
         n_conf = sum(1 for f in fs if bucket_of(f) == "confirmed")
-        L.append(f"| {_cwe_links(cwe)} | {len(fs)} | {n_conf} | {len(fs) - n_conf} "
-                 f"| {_sev_label(sorted(fs, key=_sev)[0])} |")
+        L.append(_row(_cwe_links(cwe), len(fs), n_conf, len(fs) - n_conf,
+                      _sev_label(sorted(fs, key=_sev)[0])))
     return L + [""]
 
 
@@ -935,10 +1023,9 @@ def _summary_table(rv: Dict[str, Any]) -> List[str]:
     if not rv["confirmed"]:
         L.append(f"| — | {T['no_conf']} | — | — | — | — | — | — |")
     for f in rv["confirmed"]:
-        rec = _clip(_one_line(f.get("recommendation")) or "—", 80)
-        L.append(f"| {rv['sections'].get(str(f.get('id')), '—')} "
-                 f"| {_one_line(f.get('title')) or notitle} | {_sev_label(f)} | {_cvss_cell(f)} "
-                 f"| {_cwe_str(f)} | {_status_label(f)} | {_engine_cell(f)} | {rec} |")
+        L.append(_row(rv["sections"].get(str(f.get("id")), "—"), _title_cell(f), _sev_label(f),
+                      _cvss_cell(f), _cwe_str(f), _status_label(f), _engine_cell(f),
+                      _text_cell(f, "recommendation", 80)))
     L += ["", f"### {T['s6_2']}", "",
           "A lead is a possible vulnerability that has not been demonstrated. Its severity is "
           "the one claimed for it; it carries no CVSS score until it is confirmed.", "",
@@ -948,13 +1035,11 @@ def _summary_table(rv: Dict[str, Any]) -> List[str]:
     if not rv["unconfirmed"]:
         L.append(f"| — | {T['no_lead']} | — | — | — | — | — | — |")
     for f in rv["unconfirmed"]:
-        steps = f.get("missing_validation_steps") or []
-        nxt = _one_line(steps[0] if isinstance(steps, list) and steps else
-                        f.get("recommendation")) or "—"
-        L.append(f"| {rv['sections'].get(str(f.get('id')), '—')} "
-                 f"| {_one_line(f.get('title')) or notitle} | {_sev_label(f)} "
-                 f"| {_SEV_LABEL[_band(f.get('potential_severity') or f.get('severity'))]} "
-                 f"| {_cwe_str(f)} | {_status_label(f)} | {_engine_cell(f)} | {_clip(nxt, 80)} |")
+        steps = f.get("missing_validation_steps")
+        nxt = _text_cell(f, "missing_validation_steps" if steps else "recommendation", 80)
+        L.append(_row(rv["sections"].get(str(f.get("id")), "—"), _title_cell(f), _sev_label(f),
+                      _SEV_LABEL[_band(f.get("potential_severity") or f.get("severity"))],
+                      _cwe_str(f), _status_label(f), _engine_cell(f), nxt))
     L += [""]
     L += _remediation_plan(rv)
     return L
@@ -986,11 +1071,15 @@ def _remediation_plan(rv: Dict[str, Any]) -> List[str]:
           "| --- | --- | --- | --- | --- | --- | --- |"]
     notitle = "(no title)"
     for i, f in enumerate(ordered, 1):
-        action = _clip(_one_line(f.get("recommendation")) or "—", 90)
-        L.append(f"| {i} | {f.get('remediation_priority') or '—'} "
-                 f"| {_clip(_one_line(f.get('title')) or notitle, 48)} | {_BASIS[bucket_of(f)]} "
-                 f"| {_sev_label(f)} | {_cvss_cell(f)} | {action} |")
+        title = _clip(_title(f), 48) + (" (model)" if _is_model(f) else "")
+        L.append(_row(i, f.get("remediation_priority") or "—", title, _BASIS[bucket_of(f)],
+                      _sev_label(f), _cvss_cell(f), _text_cell(f, "recommendation", 90)))
     return L + [""]
+
+
+def _row(*cells: Any) -> str:
+    """One Markdown table row; every cell goes through `_cell` (W1-4 review S4)."""
+    return "| " + " | ".join(_cell(c) for c in cells) + " |"
 
 
 # ---------------------------------------------------------------- detailed findings
@@ -1007,26 +1096,38 @@ def _title_of(entry: Dict[str, Any]) -> str:
     if str(entry.get("origin") or "") == "llm":
         t = _model_text(entry.get("title"), entry.get("evidence_refs"))
         return f"\"{t}\"" if t else "(title removed by the unsupported-claim filter)"
-    t = _one_line(entry.get("title"))
+    t = _neutral(entry.get("title"))
     return f"\"{t}\"" if t else "(no title)"
 
 
+def _ids(values: Any, n: int = 40) -> str:
+    """Evidence or finding ids as one comma-separated list of identifier characters."""
+    if not isinstance(values, (list, tuple)):
+        values = [values] if values else []
+    return ", ".join(i for i in (_ident(v, n) for v in values) if i)
+
+
 def _location_text(loc: Any) -> str:
-    """An evidence record's location: module+RVA when it has one, else its key=value pairs."""
+    """An evidence record's location: module+RVA when it has one, else its key=value pairs.
+
+    The location comes from tool arguments (the model's, a bridge's) and from target symbol
+    names, so only identifier and address characters survive (`_ident`): it is printed in a
+    code span before the producer label and cannot imitate that label (W1-4 review S3).
+    """
     if not isinstance(loc, dict) or not loc:
         return ""
     module = loc.get("module")
     rva = loc.get("rva") or loc.get("offset")
     if module and rva:
-        return _one_line(f"{module}+{rva}")
-    return _one_line(" ".join(f"{k}={v}" for k, v in loc.items() if v))
+        return _ident(f"{module}+{rva}")
+    return _ident(" ".join(f"{k}={v}" for k, v in loc.items() if v).replace(" ", ","))
 
 
 def _evidence_items(refs: List[Any], index: Dict[str, Any]) -> List[str]:
     from . import evidence as _ev
     out = []
     for r in refs:
-        rid = _clip(_one_line(r), 40)
+        rid = _ident(r, 40) or "?"
         rec = index.get(str(r))
         if rec is None:
             out.append(f"{rid} (not in the evidence store)")
@@ -1039,27 +1140,30 @@ def _evidence_items(refs: List[Any], index: Dict[str, Any]) -> List[str]:
             kind = "not tool output"
         producer = {"host": "produced by ReTrace", "bridge": "posted by an external agent"}.get(
             str(rec.get("produced_by") or ""), "producer not recorded")
-        tool = _clip(_one_line(rec.get("tool_name") or ""), 60)
-        src = _one_line(rec.get("source") or "?")
+        tool = _ident(rec.get("tool_name"), 60)
+        src = _ident(rec.get("source"), 20) or "?"
         loc = _location_text(rec.get("location"))
-        out.append(f"{rid} ({src}{' `' + tool.replace('`', '') + '`' if tool else ''}: {kind}, "
-                   f"{producer}{', at ' + loc if loc else ''})")
+        # Writer-influenced parts (tool name, location) come first, in code spans of identifier
+        # characters; the labels ReTrace computed come last.
+        out.append(f"{rid} ({src}{' `' + tool + '`' if tool else ''}"
+                   f"{' at `' + loc + '`' if loc else ''}: {kind}, {producer})")
     return out
 
 
 def _engine_review_line(f: Dict[str, Any]) -> str:
     """The engine review, one labelled line (ADR 0006 consequences; ADR 0007 §6)."""
+    from .engine import status as _st
     dr = f.get("deterministic_review") or {}
     if not dr:
         return "Engine review: not recorded for this finding."
     status = _status_label(f)
-    engine = str(dr.get("status") or "")
-    reasons = _one_line("; ".join(str(r) for r in dr.get("reasons") or [])) or "no reason recorded"
+    engine = _st.normalize(dr.get("status"))
+    reasons = _neutral("; ".join(str(r) for r in dr.get("reasons") or [])) or "no reason recorded"
     if dr.get("agrees") is False:
         if status == "REJECTED":
             ceiling, why = _evidence_ceiling(f)
             return (f"**Engine review: disagrees.** The AI model rejected this finding, but the "
-                    f"evidence it cites supports up to {ceiling} ({_one_line('; '.join(why))}). "
+                    f"evidence it cites supports up to {ceiling} ({_neutral('; '.join(why))}). "
                     "The rejection stands as the model's judgement (LLM-first).")
         return (f"**Engine review: disagrees.** The deterministic engine would allow at most "
                 f"{engine}: {reasons}. Status kept as declared by the AI model (LLM-first).")
@@ -1068,7 +1172,7 @@ def _engine_review_line(f: Dict[str, Any]) -> str:
             ceiling, why = _evidence_ceiling(f)
             return (f"Engine review: applied. A rejection is its owner's decision and the engine "
                     f"keeps it; the cited evidence alone would support up to {ceiling} "
-                    f"({_one_line('; '.join(why))}).")
+                    f"({_neutral('; '.join(why))}).")
         return (f"Engine review: applied. The reported status {status} is the deterministic "
                 f"engine's verdict ({reasons}).")
     return (f"Engine review: agrees. The evidence supports {engine}, and the declared status "
@@ -1076,19 +1180,20 @@ def _engine_review_line(f: Dict[str, Any]) -> str:
 
 
 def _dispute_line(f: Dict[str, Any]) -> str:
+    from .engine import status as _st
     d = f.get("model_dispute") or {}
     changes = []
     if d.get("status"):
-        changes.append(f"status {d.get('from_status') or '?'} → {_one_line(d['status'])}")
+        changes.append(f"status {_st.normalize(d.get('from_status'))} → {_st.normalize(d['status'])}")
     if d.get("severity"):
-        changes.append(f"severity {d.get('from_severity') or '?'} → {_one_line(d['severity'])}")
+        changes.append(f"severity {_band(d.get('from_severity'))} → {_band(d['severity'])}")
     known = list(f.get("evidence_refs") or []) + list(d.get("evidence_refs") or [])
     raw = str(d.get("reason") or "")
     if not raw or raw == "no reason given":
-        reason = "none given"
+        reason = "none given."
     else:
-        reason = _model_text(raw, known) or "removed by the unsupported-claim filter"
-    cited = ", ".join(_clip(_one_line(r), 40) for r in d.get("evidence_refs") or []) or "none"
+        reason = _model_text(raw, known) or "removed by the unsupported-claim filter."
+    cited = _ids(d.get("evidence_refs")) or "none"
     when = _when(d.get("ts"))
     return (f"**Model dispute (proposed by the AI model{' on ' + when if when else ''}; not "
             f"applied, it needs an analyst's review):** {'; '.join(changes) or 'no change'}. "
@@ -1097,19 +1202,20 @@ def _dispute_line(f: Dict[str, Any]) -> str:
 
 def _provenance(f: Dict[str, Any], rv: Dict[str, Any], index: Dict[str, Any]) -> List[str]:
     """Who claimed the finding, on what evidence, and what the engine and other owners said."""
+    from .engine import status as _st
     L = [f"**{T['prov_h']}.**", ""]
-    tool = _one_line(f.get("produced_by_tool") or "")
-    ver = _one_line(f.get("produced_by_tool_version") or "")
-    by = f"{_origin_label(f.get('origin'))} (`{_one_line(f.get('origin') or 'none')}`)"
+    tool = _ident(f.get("produced_by_tool"), 60)
+    ver = _ident(f.get("produced_by_tool_version"), 30)
+    by = f"{_origin_label(f.get('origin'))} (`{_ident(f.get('origin'), 30) or 'none'}`)"
     if tool:
-        by += f", via `{(tool + ('@' + ver if ver else '')).replace('`', '')}`"
+        by += f", via `{tool + ('@' + ver if ver else '')}`"
     L.append(f"- Claimed by: {by}.")
     history = [h for h in f.get("origin_history") or [] if isinstance(h, dict)]
     if len(history) > 1:
         steps = []
         for h in history:
             when = _when(h.get("ts"))
-            steps.append(f"{_one_line(h.get('action') or 'written')} by "
+            steps.append(f"{_neutral(h.get('action') or 'written')} by "
                          f"{_origin_label(h.get('origin'))}{' on ' + when if when else ''}")
         L.append("- History: " + "; ".join(steps) + ".")
     refs = [str(r) for r in f.get("evidence_refs") or []]
@@ -1117,36 +1223,35 @@ def _provenance(f: Dict[str, Any], rv: Dict[str, Any], index: Dict[str, Any]) ->
                                else "no evidence id is cited") + ".")
     if f.get("unresolved_evidence_refs"):
         L.append("- Cited ids not found in the evidence store (set aside at admission): "
-                 + ", ".join(_clip(_one_line(r), 40) for r in f["unresolved_evidence_refs"])
-                 + ".")
+                 + (_ids(f["unresolved_evidence_refs"]) or "unreadable ids") + ".")
     authority = ("the AI model's own status (LLM-first)" if f.get("status_authority") == "llm"
                  else "the owner's status, capped by the deterministic gate to what the "
                       "evidence supports")
     declared = f.get("declared_at_admission")
     L.append(f"- Status: reported {_status_label(f)}"
-             f"{'; declared at admission ' + _one_line(declared) if declared else ''}; "
+             f"{'; declared at admission ' + _st.normalize(declared) if declared else ''}; "
              f"status authority: {authority}.")
     L.append("- " + _engine_review_line(f))
     if f.get("status_capped_note"):
-        L.append(f"- Status capped: {_one_line(f['status_capped_note'])}.")
+        L.append(f"- Status capped: {_neutral(f['status_capped_note'])}.")
     if f.get("model_dispute"):
         L.append("- " + _dispute_line(f))
-    for m in f.get("merged_verdicts") or []:
+    merged = f.get("merged_verdicts")
+    for m in merged if isinstance(merged, list) else []:
         if not isinstance(m, dict):
             continue
+        sev = f" / {_SEV_LABEL[_band(m.get('severity'))]}" if m.get("severity") else ""
         L.append(f"- Merged look-alike: {_title_of(m)} by {_origin_label(m.get('origin'))}, "
-                 f"rated {_one_line(m.get('status')) or '?'}"
-                 f"{' / ' + _SEV_LABEL[_band(m.get('severity'))] if m.get('severity') else ''}; same "
-                 "verdict, so it is reported as this entry, under this owner's text. Its "
-                 "evidence: " + (", ".join(_clip(_one_line(r), 40)
-                                           for r in m.get("evidence_refs") or []) or "none")
-                 + ".")
+                 f"rated {_st.normalize(m.get('status'))}{sev}; same verdict, so it is reported "
+                 "as this entry, under this owner's text. Its evidence: "
+                 + (_ids(m.get("evidence_refs")) or "none") + ".")
     by_id = {str(x.get("id")): x for x in rv["findings"]}
-    for rid in f.get("related") or []:
+    related = f.get("related")
+    for rid in related if isinstance(related, list) else []:
         other = by_id.get(str(rid))
         if other is None:
-            L.append(f"- Related entry `{_one_line(rid)}`: kept separate (different owner and "
-                     "verdict).")
+            L.append(f"- Related entry `{_ident(rid, 40) or '?'}`: kept separate (different "
+                     "owner and verdict).")
             continue
         where = rv["sections"].get(str(rid)) or ("7D" if bucket_of(other) == "observations"
                                                   else "")
@@ -1154,15 +1259,17 @@ def _provenance(f: Dict[str, Any], rv: Dict[str, Any], index: Dict[str, Any]) ->
                  f"verdict: {_title_of(other)} by {_origin_label(other.get('origin'))}, "
                  f"{_status_label(other)} / {_sev_label(other)}"
                  f"{' (see ' + where + ')' if where else ''}.")
-    enrichment = f.get("model_enrichment") or {}
+    enrichment = f.get("model_enrichment") if isinstance(f.get("model_enrichment"), dict) else {}
     if enrichment.get("evidence_refs"):
         L.append("- Evidence ids the AI model cited in its own earlier record of this finding: "
-                 + ", ".join(_clip(_one_line(r), 40) for r in enrichment["evidence_refs"]) + ".")
+                 + (_ids(enrichment["evidence_refs"]) or "unreadable ids") + ".")
     blocked = [str(b) for b in f.get("blocked_enrichment") or []]
     if blocked:
-        shown = "; ".join(_clip(_one_line(b), 100) for b in blocked[:5])
+        # The entries quote field names the writer chose: one line, clipped, neutralised.
+        shown = "; ".join(_clip(_neutral(b), 100) for b in blocked[:5])
         more = f"; and {len(blocked) - 5} more" if len(blocked) > 5 else ""
-        L.append(f"- Blocked at admission ({len(blocked)}): {shown}{more}.")
+        L.append(f"- Blocked at admission ({len(blocked)}; field names as the writer supplied "
+                 f"them): {shown}{more}.")
     return L + [""]
 
 
@@ -1216,7 +1323,7 @@ def _limits(f: Dict[str, Any]) -> List[str]:
         if isinstance(vals, str):
             vals = [vals]
         for v in vals:
-            text = _model_text(v, f.get("evidence_refs")) if _is_model(f) else _one_line(v)
+            text = _model_text(v, f.get("evidence_refs")) if _is_model(f) else _neutral(v)
             if text:
                 rows.append(f"- {label}: {text}")
     if not rows:
@@ -1252,28 +1359,58 @@ def _finding_table(f: Dict[str, Any], bucket: str) -> List[str]:
     refs = ", ".join(_clip(_one_line(r), 40) for r in f.get("evidence_refs") or []) or "—"
     conf = f.get("confidence", fx.confidence(f))
     pot = _SEV_LABEL[_band(f.get("potential_severity") or f.get("severity"))]
-    rows = [f"| {T['field']} | {T['value']} |", "| --- | --- |",
-            f"| {T['fid']} | {_one_line(f.get('id')) or '—'} |",
-            f"| CWE | {_cwe_str(f)} |"]
+    pairs = [(T["fid"], _one_line(f.get("id")) or "—"), ("CWE", _cwe_str(f))]
     if bucket == "confirmed":
-        rows += [f"| {T['conf_sev']} | {_SEV_LABEL[_band(f.get('confirmed_severity') or f.get('severity'))]} |",
-                 f"| {T['pot_sev_worst']} | {pot} |"]
+        pairs += [(T["conf_sev"], _SEV_LABEL[_band(f.get("confirmed_severity")
+                                                   or f.get("severity"))]),
+                  (T["pot_sev_worst"], pot)]
     elif bucket == "unconfirmed":
-        rows += [f"| {T['conf_sev']} | — (not confirmed) |",
-                 f"| {T['claimed_col']} | {_sev_label(f)} |",
-                 f"| {T['pot_col']} | {pot} |"]
+        pairs += [(T["conf_sev"], "— (not confirmed)"), (T["claimed_col"], _sev_label(f)),
+                  (T["pot_col"], pot)]
     if bucket in ("confirmed", "unconfirmed"):
         a = cvss_assessment(f)
-        rows.append(f"| CVSS | {a['label']} |")
+        pairs.append(("CVSS", a["label"]))
         if a["vector"]:
-            rows.append(f"| CVSS vector | {a['vector']} |")
-    rows.append(f"| {T['status']} | {_status_label(f)} |")
+            pairs.append(("CVSS vector", a["vector"]))
+    pairs.append((T["status"], _status_label(f)))
     if bucket in ("confirmed", "unconfirmed"):
-        rows += [f"| {T['prio_row']} | {f.get('remediation_priority') or '—'} |",
-                 f"| {T['confidence']} | {fx.confidence_pct(conf, fx.confidence(f))}% |"]
-    rows += [f"| {T['location']} | {_one_line(f.get('location')) or '—'} |",
-             f"| {T['evidences']} | {refs} |", ""]
-    return rows
+        pairs += [(T["prio_row"], f.get("remediation_priority") or "—"),
+                  (T["confidence"], f"{fx.confidence_pct(conf, fx.confidence(f))}%")]
+    pairs += [(T["location"], _neutral(f.get("location")) or "—"), (T["evidences"], refs)]
+    return ([f"| {T['field']} | {T['value']} |", "| --- | --- |"]
+            + [_row(k, v) for k, v in pairs] + [""])
+
+
+def _refutation(f: Dict[str, Any]) -> List[str]:
+    """Who refuted the finding and why, from text the refuter wrote (W1-4 review C1).
+
+    The reason is, in order: the analyst's reason when a model dispute was applied
+    (`origin_history`, `dispute_applied`); the description when the refuter also created the
+    finding (it is then the refuter's own text). Otherwise the description on record is the
+    creator's, not a reason for the refutation: it is printed apart, as the original
+    description, and the reason reads "not recorded".
+    """
+    history = [h for h in f.get("origin_history") or [] if isinstance(h, dict)]
+    owner = str(f.get("origin") or "")
+    creator = str(history[0].get("origin") or "") if history else owner
+    applied = [h for h in history if h.get("action") == "dispute_applied" and h.get("reason")]
+    L = [f"**{T['refuted_by']}:** {_origin_label(owner)}."]
+    if applied:
+        L[0] += (f" **{T['reason_l']} (the analyst's, applying the AI model's dispute):** "
+                 f"{_neutral(applied[-1]['reason'])}")
+        return L + [""]
+    if creator == owner:
+        reason = _prose(f, "description")
+        who = " (written by the AI model)" if _is_model(f) else ""
+        L[0] += (f" **{T['reason_l']}{who}:** "
+                 f"{(reason if _is_model(f) else _neutral(reason)) or 'not recorded.'}")
+        return L + [""]
+    L[0] += f" **{T['reason_l']}:** not recorded."
+    text = f.get("description")
+    text = _model_text(text, f.get("evidence_refs")) if creator == "llm" else _neutral(text)
+    if text:
+        L += ["", f"**Original description (by {_origin_label(creator)}).** {text}"]
+    return L + [""]
 
 
 def _detailed(session: Session, rv: Dict[str, Any]) -> List[str]:
@@ -1301,13 +1438,10 @@ def _detailed(session: Session, rv: Dict[str, Any]) -> List[str]:
             continue
         for f in rv[bucket]:
             num = rv["sections"].get(str(f.get("id")), "")
-            L += [f"#### {num} {_one_line(f.get('title')) or notitle}".replace("  ", " "), ""]
+            L += [f"#### {num} {_title(f)}".replace("  ", " "), ""]
             L += _finding_table(f, bucket)
             if bucket == "refuted":
-                reason = _prose(f, "description")
-                who = " (written by the AI model)" if _is_model(f) else ""
-                L += [f"**{T['refuted_by']}:** {_origin_label(f.get('origin'))}. "
-                      f"**{T['reason_l']}{who}:** {reason or 'no reason recorded.'}", ""]
+                L += _refutation(f)
                 L += _provenance(f, rv, index)
                 note = _model_note(f)
                 if note:
@@ -1324,10 +1458,10 @@ def _detailed(session: Session, rv: Dict[str, Any]) -> List[str]:
     if not rv["observations"]:
         L += [T["none_observations"], ""]
     for f in rv["observations"]:
-        refs = ", ".join(_clip(_one_line(r), 40) for r in f.get("evidence_refs") or []) or "none"
-        rec = _clip(_one_line(_prose(f, "recommendation")), 160)
-        L.append(f"- **{_one_line(f.get('title')) or notitle}** — {_status_label(f)}; "
-                 f"{_one_line(f.get('location')) or 'no location'}; claimed by "
+        refs = _ids(f.get("evidence_refs")) or "none"
+        rec = _clip(_neutral(_prose(f, "recommendation")), 160)
+        L.append(f"- **{_title(f)}** — {_status_label(f)}; "
+                 f"{_neutral(f.get('location')) or 'no location'}; claimed by "
                  f"{_origin_label(f.get('origin'))}; evidence: {refs}."
                  f"{' Recommendation' + (' (written by the AI model)' if _is_model(f) else '') + ': ' + rec if rec else ''}")
     return L + [""]
@@ -1450,7 +1584,16 @@ def _engine_view(session: Session) -> List[Dict[str, Any]]:
     from .engine import intake as _intake
     prof = session.target_profile or {}
     sha = prof.get("sha256") or prof.get("sha-256") or ""
-    return _intake.engine_view(session.findings or [],
+    # Each copy carries its own record's admission-time fields under names the review does not
+    # touch. Matching them back afterwards by (title, location) could attach another record's
+    # fields when a legacy project holds two records with the same key (W1-4 review C2).
+    # Deep copies: the review copies shallowly, and deduplication appends to `merged_from` and
+    # `merged_verdicts`, which wrote into the STORED record's lists on every render.
+    import copy
+    copies = [{**copy.deepcopy(f), "declared_at_admission": f.get("declared_status"),
+               "admission_capped_note": f.get("status_capped_note")}
+              for f in (session.findings or []) if isinstance(f, dict)]
+    return _intake.engine_view(copies,
                                known_evidence=getattr(session, "evidence", None) or [],
                                binary_sha256=sha)
 
@@ -1515,10 +1658,16 @@ async def generate(session: Session, lang: str | None = None) -> str:
     if not llm.available or not session.findings:
         return base
     try:
-        view = _engine_view(session)
-        mits = _mitigation_rows(session)
-        missing = [str(m.get("name") or "") for m in mits if not m.get("present")]
-        payload = ("Findings (JSON):\n" + json.dumps(view, indent=2, default=str)
+        # Only what the report stands behind, labelled by bucket: refuted hypotheses and
+        # observations are not sent as findings to summarise (W1-4 review C5).
+        rv = report_view(session)
+        view = rv["confirmed"] + rv["unconfirmed"]
+        buckets = {"confirmed_vulnerabilities": rv["confirmed"],
+                   "unconfirmed_leads_not_proven": rv["unconfirmed"]}
+        missing = _missing_mitigations(rv)
+        payload = ("Findings by bucket (JSON). Only `confirmed_vulnerabilities` are demonstrated; "
+                   "`unconfirmed_leads_not_proven` must be described as leads to validate, never "
+                   "as vulnerabilities:\n" + json.dumps(buckets, indent=2, default=str)
                    + "\n\nMissing mitigations: " + (", ".join(missing) or "none") + "\n\n" + _ENRICH_EN)
         extra = await llm.complete(system_prompt(), [], payload)
         usage = getattr(llm, "last_usage", None)

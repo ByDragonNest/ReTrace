@@ -112,13 +112,18 @@ def test_risk_band_is_the_highest_confirmed_severity():
     assert r["confirmed"] is True
 
 
-def test_unconfirmed_claims_are_demoted_one_band():
-    """An LLM or heuristic claiming CRITICAL with no evidence must not drive the headline number."""
+def test_unconfirmed_claims_do_not_set_the_risk_band():
+    """An LLM or heuristic claiming CRITICAL with no evidence must not drive the headline number.
+
+    Owner decision (W1-4 review): the band is strictly the confirmed band, as in the report; it
+    used to show the unconfirmed claim one band lower (HIGH), a value neither demonstrated nor
+    printed in the report. The claim is the separate potential band."""
     vulns = [{"title": "a", "severity": "CRITICAL", "status": "HYPOTHESIS", "vuln_type": "exec"}]
     r = A.risk(vulns, [], analyzed=True)
-    assert r["band"] == "HIGH"
+    assert r["band"] == "NONE"
+    assert r["potential_band"] == "CRITICAL"
     assert r["confirmed"] is False
-    assert "one band lower" in r["basis"]
+    assert "No confirmed vulnerability" in r["basis"]
 
 
 def test_hardening_never_raises_the_risk_band():
