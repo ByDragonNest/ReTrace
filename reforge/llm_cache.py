@@ -13,9 +13,13 @@ Two deliberate limits:
 * **Only deterministic requests.** A cached sample from a temperature>0 request would present one
   draw from a distribution as if it were the answer. The caller decides; `enabled` is off unless
   asked for.
-* **Entries live under STATE_ROOT**, next to the projects, never in the source tree. They can
-  contain customer-derived text, so they inherit the state directory's handling: deleting the
-  project directory deletes them, and nothing here is written to a report or a log.
+* **Entries live under STATE_ROOT**, never in the source tree, and nothing here is written to a
+  report or a log. They can contain customer-derived text. The cache is ONE global directory
+  (`STATE_ROOT/cache/llm`), keyed by request hash and not by project: deleting a project does NOT
+  delete its entries, and nothing scopes an entry to the project it came from. Before this cache
+  is wired into any path that carries project data, entries must be scoped per project (a
+  directory per project id, removed by `session.remove_project_files`) so a project deletion can
+  remove them.
 """
 from __future__ import annotations
 
