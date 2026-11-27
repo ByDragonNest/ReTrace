@@ -10,8 +10,9 @@ was counted from.
 Three ideas drive the structure:
 
 1. **Vulnerabilities, hardening weaknesses and informational signals are not the same thing.**
-   The engine already distinguishes them (``vuln_type == "hardening"``, ``status == INDICATOR``,
-   ``evidence_bundle.isolated_only``); the dashboard must not blend them into one scary number.
+   They are the report's buckets (`report_pt.report_view`: confirmed and unconfirmed
+   vulnerabilities, refuted hypotheses, observations), read from the same engine view, so the
+   dashboard and the report count the same findings the same way.
 2. **Risk comes from demonstrated weaknesses, not from attack surface.** A binary that imports
    ``strcpy`` is not HIGH risk; a binary with a confirmed overflow is. Missing mitigations raise
    exploitability of a real bug, so they *amplify* risk but never create it on their own.
@@ -27,9 +28,6 @@ from . import workflow
 # Hardening/mitigation gaps: real weaknesses, but not vulnerabilities on their own.
 _HARDENING_TYPES = {"hardening"}
 
-# Findings the engine itself flagged as context rather than defect.
-_INFO_STATUSES = {"indicator", "observation"}
-
 # Review priority for a sink class, derived from its worst case if the sink turns out to be
 # reachable from untrusted input. Nothing here describes behaviour ("persists", "injects") — only
 # what an attacker could do with a defect at that sink.
@@ -43,23 +41,22 @@ _PRIORITY_BY_SEVERITY = {"CRITICAL": "high", "HIGH": "high", "MEDIUM": "medium",
 def classify(f: Dict[str, Any]) -> str:
     """``vulnerability`` | ``hardening`` | ``informational`` | ``rejected``.
 
-    This is the top-level split the dashboard and the posture view are built on. It deliberately
-    sits *above* ``findings.category()`` (which grades confidence) and answers a different
-    question: is this thing a defect, a missing defence, or a note?
+    The dashboard's names for the report's buckets (`report_pt.bucket_of`), so the dashboard and
+    the report cannot classify a finding differently: confirmed and unconfirmed are
+    ``vulnerability`` (the status counts say which), refuted is ``rejected``, and observations
+    split into ``hardening`` and ``informational``. It used to be a classifier of its own over
+    stored statuses, which treated an INDICATOR above INFO as informational while the report
+    counted it, so the two showed different totals for the same project.
+
+    Pass engine-reviewed findings (`report_pt.report_view`); `snapshot` does.
     """
-    status = (f.get("status") or "").strip().lower()
-    if fx.normalize_status(f.get("status")) == "rejected":
+    from .report_pt import bucket_of
+    kind = bucket_of(f)
+    if kind == "refuted":
         return "rejected"
-    if (f.get("vuln_type") or "").strip().lower() in _HARDENING_TYPES:
-        return "hardening"
-    if status in _INFO_STATUSES:
-        return "informational"
-    bundle = f.get("evidence_bundle")
-    if isinstance(bundle, dict) and bundle.get("isolated_only"):
-        # A sink symbol with nothing else around it: attack surface, not a finding.
-        return "informational"
-    if sev.norm_severity(f.get("severity"), "INFO") == "INFO":
-        return "informational"
+    if kind == "observations":
+        return ("hardening" if (f.get("vuln_type") or "").strip().lower() in _HARDENING_TYPES
+                else "informational")
     return "vulnerability"
 
 
@@ -74,32 +71,20 @@ def bucket(found: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
     return out
 
 
-def severity_counts(found: List[Dict[str, Any]]) -> Dict[str, int]:
-    counts = {band: 0 for band in sev.BANDS}
-    for f in found or []:
-        counts[sev.norm_severity(f.get("severity"), "INFO")] += 1
-    return counts
-
-
-def status_counts(found: List[Dict[str, Any]]) -> Dict[str, int]:
-    """Counts over the deterministic status lattice (confirmed / tentative / observation / rejected)."""
-    counts = {"confirmed": 0, "tentative": 0, "observation": 0, "rejected": 0}
-    for f in found or []:
-        counts[fx.category(f)] += 1
-    return counts
-
-
 # --------------------------------------------------------------------------------------
 # risk
 # --------------------------------------------------------------------------------------
 def risk(vulnerabilities: List[Dict[str, Any]],
          hardening: List[Dict[str, Any]],
          analyzed: bool = True) -> Dict[str, Any]:
-    """Overall risk band, with the reasoning that produced it.
+    """Overall risk: the CONFIRMED band, and the potential band beside it as a second value.
 
-    The band is the highest severity among *confirmed* vulnerabilities; if nothing is confirmed it
-    is the highest severity among tentative ones, demoted one step because it is not yet
-    demonstrated. Missing mitigations never raise the band by themselves — they are reported as an
+    `band` is the highest severity among *confirmed* vulnerabilities, exactly the report's
+    confirmed risk; with nothing confirmed it is ``NONE`` ("None confirmed"), whatever the
+    unconfirmed candidates claim. `potential_band` is the worst potential severity if every
+    unconfirmed candidate were confirmed, the report's second, labelled value. (Until W1-4 an
+    unconfirmed CRITICAL showed as HIGH, "one band lower": a band nobody had demonstrated and the
+    report did not print.) Missing mitigations never raise either band — they are reported as an
     amplifier so the analyst sees why an open bug would be worse here than elsewhere.
 
     ``analyzed=False`` (no static pass yet) yields ``UNKNOWN`` rather than ``NONE``: "we have not
@@ -107,37 +92,37 @@ def risk(vulnerabilities: List[Dict[str, Any]],
     """
     if not vulnerabilities:
         if not analyzed:
-            return {"band": "UNKNOWN", "confirmed": False,
+            return {"band": "UNKNOWN", "confirmed": False, "potential_band": "UNKNOWN",
                     "basis": "Static analysis has not run for this target yet.",
                     "amplifiers": _amplifiers(hardening)}
-        return {"band": "NONE", "confirmed": False,
+        return {"band": "NONE", "confirmed": False, "potential_band": "NONE",
                 "basis": "Static analysis completed and recorded no vulnerability for this target.",
                 "amplifiers": _amplifiers(hardening)}
 
+    def band_of(f, field):
+        return sev.norm_severity(f.get(field) or f.get("severity"), "INFO")
+
     confirmed = [f for f in vulnerabilities if fx.category(f) == "confirmed"]
-    pool, demote, basis_kind = (confirmed, False, "confirmed") if confirmed else (vulnerabilities, True, "unconfirmed")
-    top = min(pool, key=lambda f: sev.severity_rank(f.get("severity")))
-    band = sev.norm_severity(top.get("severity"), "INFO")
-    if demote:
-        band = _demote(band)
-
-    if basis_kind == "confirmed":
+    open_ = [f for f in vulnerabilities if fx.category(f) != "confirmed"]
+    worst = min(vulnerabilities,
+                key=lambda f: sev.severity_rank(band_of(f, "potential_severity")))
+    potential = band_of(worst, "potential_severity")
+    if confirmed:
+        top = min(confirmed, key=lambda f: sev.severity_rank(f.get("severity")))
+        band = sev.norm_severity(top.get("severity"), "INFO")
         basis = (f"{len(confirmed)} confirmed vulnerability"
-                 f"{'' if len(confirmed) == 1 else 's'}; highest severity "
-                 f"{sev.norm_severity(top.get('severity'), 'INFO')}.")
+                 f"{'' if len(confirmed) == 1 else 's'}; highest severity {band}.")
+        if open_:
+            basis += (f" {len(open_)} unconfirmed candidate{'' if len(open_) == 1 else 's'} "
+                      f"remain; if all were confirmed the risk would be {potential}.")
     else:
-        basis = (f"No confirmed vulnerability yet. {len(vulnerabilities)} unconfirmed "
-                 f"candidate{'' if len(vulnerabilities) == 1 else 's'}; highest claimed severity "
-                 f"{sev.norm_severity(top.get('severity'), 'INFO')}, shown one band lower until "
-                 "evidence supports it.")
-    return {"band": band, "confirmed": bool(confirmed), "basis": basis,
-            "top_finding": top.get("title"), "amplifiers": _amplifiers(hardening)}
-
-
-def _demote(band: str) -> str:
-    order = sev.BANDS                      # CRITICAL .. INFO
-    i = order.index(band) if band in order else len(order) - 1
-    return order[min(i + 1, len(order) - 1)]
+        top = worst
+        band = "NONE"
+        basis = (f"No confirmed vulnerability. {len(open_)} unconfirmed "
+                 f"candidate{'' if len(open_) == 1 else 's'}; if all were confirmed the risk "
+                 f"would be {potential}.")
+    return {"band": band, "confirmed": bool(confirmed), "potential_band": potential,
+            "basis": basis, "top_finding": top.get("title"), "amplifiers": _amplifiers(hardening)}
 
 
 def _amplifiers(hardening: List[Dict[str, Any]]) -> List[str]:
@@ -300,8 +285,9 @@ def next_actions(session, buckets: Dict[str, List[Dict[str, Any]]],
     if tentative_high:
         add("validate_high", f"Validate {len(tentative_high)} high-severity candidate"
                              f"{'' if len(tentative_high) == 1 else 's'}",
-            "These are claimed HIGH or CRITICAL but have no confirming evidence. They decide the "
-            "overall risk band, so they are the highest-value thing to settle next.",
+            "These are claimed HIGH or CRITICAL but have no confirming evidence. They set the "
+            "potential risk and are not in the confirmed risk until proven, so they are the "
+            "highest-value thing to settle next.",
             "p0", "findings", len(tentative_high))
 
     no_evidence = [f for f in buckets["vulnerabilities"]
@@ -372,9 +358,22 @@ def activity(session, limit: int = 12) -> List[Dict[str, Any]]:
 # the snapshot
 # --------------------------------------------------------------------------------------
 def snapshot(session) -> Dict[str, Any]:
-    """The full deterministic assessment state for one project."""
-    found = list(getattr(session, "findings", []) or [])
-    buckets = bucket(found)
+    """The full deterministic assessment state for one project.
+
+    Findings are read through the report's view (`report_pt.report_view`): the same engine
+    review, deduplication and buckets the report uses, so the dashboard cannot show more
+    confirmed findings, or a different total, than the report for the same project. Counting
+    stored statuses did: under LLM authority a capped or contested status and the report-time
+    merges were invisible here.
+    """
+    from .report_pt import report_view
+    rv = report_view(session)
+    buckets: Dict[str, List[Dict[str, Any]]] = {
+        "vulnerabilities": rv["confirmed"] + rv["unconfirmed"],
+        "hardening": [f for f in rv["observations"] if classify(f) == "hardening"],
+        "informational": [f for f in rv["observations"] if classify(f) == "informational"],
+        "rejected": list(rv["refuted"]),
+    }
     surface = attack_surface(session)
     cov = coverage(session, buckets)
 
@@ -382,17 +381,31 @@ def snapshot(session) -> Dict[str, Any]:
     profile["loaded"] = bool(getattr(session, "target_path", None))
     profile["path"] = getattr(session, "target_path", None)
 
+    posture = risk(buckets["vulnerabilities"], buckets["hardening"],
+                   analyzed=bool(getattr(session, "static_done", False)))
+    # The report's two values. `band` IS the report's confirmed band (owner decision, W1-4
+    # review): NONE with nothing confirmed, UNKNOWN only before any analysis.
+    posture["confirmed_band"] = rv["risk"]["confirmed"]
+    posture["potential_band"] = rv["risk"]["potential"]
     return {
         "target": profile,
-        "risk": risk(buckets["vulnerabilities"], buckets["hardening"],
-                     analyzed=bool(getattr(session, "static_done", False))),
+        "risk": posture,
         "counts": {
             "vulnerabilities": len(buckets["vulnerabilities"]),
             "hardening": len(buckets["hardening"]),
             "informational": len(buckets["informational"]),
             "rejected": len(buckets["rejected"]),
-            "severity": severity_counts(buckets["vulnerabilities"]),
-            "status": status_counts(buckets["vulnerabilities"]),
+            "severity": dict(rv["severity"]["total"]),
+            "status": {"confirmed": rv["counts"]["confirmed"],
+                       "tentative": rv["counts"]["unconfirmed"],
+                       "observation": 0, "rejected": 0},
+            # The report's bucket names, beside the dashboard's older ones.
+            "confirmed": rv["counts"]["confirmed"],
+            "unconfirmed": rv["counts"]["unconfirmed"],
+            "refuted": rv["counts"]["refuted"],
+            "observations": rv["counts"]["observations"],
+            "engine_disagreements": len(rv["disagreements"]),
+            "model_disputes": len(rv["disputes"]),
         },
         "attack_surface": surface,
         "coverage": cov,

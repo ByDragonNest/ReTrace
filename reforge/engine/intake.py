@@ -39,6 +39,7 @@ See docs/adr/0002-canonical-finding-pipeline.md and docs/adr/0007-provenance-own
 """
 from __future__ import annotations
 
+import re
 import time
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
@@ -72,6 +73,45 @@ UNTRUSTED_ORIGINS = {ORIGIN_LLM, ORIGIN_HUMAN}
 _PROOF_FIELDS = ("runtime_observed", "fingerprints")
 #: Fields only admission writes. A candidate carrying them (a model echoing a stored record back,
 #: or one that has learnt the field names) does not get to set them.
+#: Fields report-time deduplication and admission write about a finding's relations to others
+#: (`dedup.py`, `_foreign_write`). A candidate never supplies them: believed, a forged
+#: `merged_verdicts` entry rendered as an analyst's verdict, and a string `merged_from` crashed
+#: the report, the dashboard and the SARIF export (W1-4 review S1). Removed for every origin.
+_BOOKKEEPING_FIELDS = ("merged_verdicts", "related", "merged_from", "model_enrichment", "id")
+#: A CWE id and any slash-joined siblings ("CWE-120/121/122", "CWE-78/CWE-88").
+_CWE_RX = re.compile(r"CWE-(\d{1,5})(?!\d)((?:\s*/\s*(?:CWE-)?\d{1,5}(?!\d))*)", re.I)
+
+
+def normalise_cwe(value: Any) -> Any:
+    """The CWE ids in `value` (a string or a list of strings), rebuilt from their digits.
+
+    Returns "CWE-n" for a single id written as a string, a list of "CWE-n" otherwise, or None
+    when no id is found. Servers, playbooks and the report itself write CWEs with names and
+    slash lists ("CWE-78 (OS command injection)", "CWE-120/121/122 (buffer overflow)",
+    "CWE-121, CWE-787"); a model copying one should not lose its finding over it. Only the digits
+    survive, so a newline and a forged report section after the id do not (W1-4 review S2).
+    """
+    items = list(value) if isinstance(value, (list, tuple)) else [value]
+    ids: List[str] = []
+    for item in items:
+        if not isinstance(item, (str, int)) or isinstance(item, bool):
+            continue
+        for m in _CWE_RX.finditer(str(item)):
+            for digits in [m.group(1)] + re.findall(r"\d{1,5}", m.group(2) or ""):
+                ids.append(f"CWE-{int(digits)}")
+    ids = list(dict.fromkeys(ids))
+    if not ids:
+        return None
+    if len(ids) == 1 and not isinstance(value, (list, tuple)):
+        return ids[0]
+    return ids
+
+
+def _one_line(text: Any) -> str:
+    """All whitespace collapsed to single spaces and control characters removed."""
+    text = "".join(ch for ch in str(text) if ch in "\t\n\r" or (
+        ord(ch) >= 0x20 and ord(ch) != 0x7f and not 0x80 <= ord(ch) <= 0x9f))
+    return " ".join(text.split())
 _ADMISSION_FIELDS = (
     "status_authority", "llm_cvss_vector", "deterministic_review", "declared_status",
     "status_ceiling", "status_capped", "status_capped_note", "status_reasons", "origin",
@@ -146,8 +186,12 @@ def validate(candidate: Any) -> Dict[str, Any]:
             raise FindingRejected(f"confidence={numeric} is outside [0, 1]", "confidence")
 
     cwe = candidate.get("cwe")
-    if cwe not in (None, "") and not str(cwe).upper().startswith("CWE-"):
-        raise FindingRejected(f"cwe={cwe!r} must look like 'CWE-123'", "cwe")
+    if cwe not in (None, "", []) and normalise_cwe(cwe) is None:
+        # Refused only when no id can be read at all; `admit` stores the ids it finds, rebuilt
+        # from their digits (`normalise_cwe`).
+        raise FindingRejected(
+            f"cwe={str(cwe)[:80]!r} contains no CWE id; give one or more ids like 'CWE-787', "
+            "and put the weakness name in the title or the description", "cwe")
 
     refs = candidate.get("evidence_refs")
     if refs is not None and not isinstance(refs, (list, tuple)):
@@ -399,6 +443,31 @@ def admit(candidate: Dict[str, Any], *, origin: str,
 
     merged = validate(candidate)
     rejected: List[str] = []
+    # Normalised, not refused (W1-4 review): a title or location is one line without control
+    # characters, so it cannot open a heading, a section or a table row wherever it is quoted;
+    # a CWE is stored as the ids it names, upper case. Each change is reported.
+    for field in ("title", "location"):
+        value = merged.get(field)
+        if value is not None and not isinstance(value, str):
+            value = str(value)
+        if isinstance(value, str) and _one_line(value) != value:
+            merged[field] = _one_line(value)
+            rejected.append(f"normalised {field}: whitespace collapsed to one line and control "
+                            "characters removed")
+    if not merged.get("title"):
+        raise FindingRejected("a finding must have a title", "title")
+    if merged.get("cwe") not in (None, "", []):
+        cwe = normalise_cwe(merged["cwe"])
+        if cwe != merged["cwe"]:
+            # The input is not quoted: whatever rode along with the id stays out of the record.
+            rejected.append("normalised cwe to "
+                            f"{cwe if isinstance(cwe, str) else ', '.join(cwe)} (only the CWE "
+                            "ids were kept)")
+            merged["cwe"] = cwe
+    for field in _BOOKKEEPING_FIELDS:
+        value = merged.pop(field, None)
+        if field != "id" and _present(value) and origin in UNTRUSTED_ORIGINS:
+            rejected.append(f"ignored bookkeeping field '{field}' supplied by the candidate")
     if origin in UNTRUSTED_ORIGINS:
         merged, stripped = strip_proof_fields(merged)
         rejected.extend(stripped)
@@ -672,6 +741,17 @@ def admit_legacy(finding: Dict[str, Any], *, binary_sha256: str = "",
         admitted, _ = admit(finding, origin=finding.get("origin") or ORIGIN_HUMAN,
                             binary_sha256=binary_sha256,
                             known_evidence=known_evidence, unbacked_confirmation="cap")
+        # The stored record is not a candidate: its `model_enrichment` was written by admission
+        # (and passed the claim filter then), so it is carried over, not stripped as a
+        # candidate's would be. Otherwise a schema bump would silently drop the model's notes.
+        if isinstance(finding.get("model_enrichment"), dict) and finding["model_enrichment"]:
+            admitted["model_enrichment"] = dict(finding["model_enrichment"])
+            note = "ignored bookkeeping field 'model_enrichment' supplied by the candidate"
+            blocked = [b for b in admitted.get("blocked_enrichment") or [] if b != note]
+            if blocked:
+                admitted["blocked_enrichment"] = blocked
+            else:
+                admitted.pop("blocked_enrichment", None)
         admitted["migrated_from_legacy"] = True
         return admitted
     except FindingRejected as exc:

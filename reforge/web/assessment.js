@@ -18,7 +18,7 @@ const RISK_COPY = {
   MEDIUM:   { label: "Medium",   tone: "med" },
   LOW:      { label: "Low",      tone: "low" },
   INFO:     { label: "Info",     tone: "info" },
-  NONE:     { label: "None found", tone: "ok" },
+  NONE:     { label: "None confirmed", tone: "ok" },
   UNKNOWN:  { label: "Not assessed", tone: "unknown" },
 };
 
@@ -167,8 +167,8 @@ function heroHtml(snap) {
       <div class="hero-hashes">${copyChip(t.sha256, "SHA-256")}${copyChip(t.md5, "MD5")}</div>
     </div>
     <div class="hero-tiles">
-      ${tileHtml("Risk", `<span class="risk-band tone-${risk.tone}">${esc(risk.label)}</span>`,
-                 r.basis || "", r.confirmed ? "Evidence-backed" : "Not yet confirmed")}
+      ${tileHtml("Confirmed risk", `<span class="risk-band tone-${risk.tone}">${esc(risk.label)}</span>`,
+                 r.basis || "", potentialFoot(r))}
       ${tileHtml("Vulnerabilities", `${confirmed} <span class="tile-of">of ${vulnTotal}</span>`,
                  "Confirmed out of all recorded vulnerabilities. Hardening gaps and informational "
                  + "signals are counted separately.",
@@ -183,6 +183,17 @@ function heroHtml(snap) {
                  `${num(cov.phases_done)}/${num(cov.phases_total)} phases`)}
     </div>
   </section>`;
+}
+
+/* The risk tile shows the CONFIRMED band, as the report does; the band if every open lead
+   were confirmed is a second, labelled value beside it, never the headline. */
+function potentialFoot(r) {
+  const pot = r.potential_band;
+  if (!pot || pot === "NONE" || pot === "UNKNOWN" || pot === r.band) {
+    return r.confirmed ? "Evidence-backed" : "Nothing confirmed yet";
+  }
+  const label = (RISK_COPY[pot] || RISK_COPY.UNKNOWN).label;
+  return `If open leads are confirmed: ${label}`;
 }
 
 function tileHtml(label, value, tooltip, foot) {

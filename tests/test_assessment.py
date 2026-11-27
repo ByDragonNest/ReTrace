@@ -29,11 +29,35 @@ def test_hardening_is_not_a_vulnerability():
     assert A.classify(f) == "hardening"
 
 
-def test_isolated_sink_is_informational_not_a_vulnerability():
-    """A dangerous API in the import table with nothing else around it is attack surface."""
-    f = {"title": "exec sink present (CreateProcessA)", "severity": "LOW", "status": "HYPOTHESIS",
-         "vuln_type": "exec", "evidence_bundle": {"isolated_only": True}}
-    assert A.classify(f) == "informational"
+@pytest.mark.parametrize("mode", ["deterministic", "llm"])
+def test_isolated_sink_is_informational_not_a_vulnerability(monkeypatch, mode):
+    """A dangerous API in the import table with nothing else around it is attack surface.
+
+    W1-4: classification reads the report's view, so the finding is the one the sink analyzer
+    really emits (INFO presence severity when no input source is in view), admitted and
+    engine-reviewed. The hand-built HYPOTHESIS/LOW/isolated_only record this test used before
+    cannot come from the analyzer; the engine reviews it as an INDICATOR above INFO, which the
+    report counts as an unconfirmed lead, so the dashboard now does too.
+    """
+    from reforge import config, report_pt, sinks
+    from reforge.engine import intake
+    monkeypatch.setattr(config, "FINDING_AUTHORITY", mode)
+    s = Session("p", "demo")
+    for f in sinks.inventory(["CreateProcessA"])["findings"]:
+        s.add_finding(f, origin=intake.ORIGIN_STATIC, tool="static_analysis")
+    [view] = report_pt.report_view(s)["findings"]
+    assert A.classify(view) == "informational"
+    snap = A.snapshot(s)
+    assert snap["counts"]["informational"] == 1 and snap["counts"]["vulnerabilities"] == 0
+    # With an input source in view the sink is a lead to validate: counted as a vulnerability
+    # candidate, never as confirmed, exactly as the report lists it under 7B.
+    s2 = Session("p", "demo")
+    for f in sinks.inventory(["CreateProcessA", "recv"])["findings"]:
+        s2.add_finding(f, origin=intake.ORIGIN_STATIC, tool="static_analysis")
+    snap2 = A.snapshot(s2)
+    assert snap2["counts"]["vulnerabilities"] == 1
+    assert snap2["counts"]["status"] == {"confirmed": 0, "tentative": 1, "observation": 0,
+                                         "rejected": 0}
 
 
 def test_indicator_status_is_informational():
@@ -88,13 +112,18 @@ def test_risk_band_is_the_highest_confirmed_severity():
     assert r["confirmed"] is True
 
 
-def test_unconfirmed_claims_are_demoted_one_band():
-    """An LLM or heuristic claiming CRITICAL with no evidence must not drive the headline number."""
+def test_unconfirmed_claims_do_not_set_the_risk_band():
+    """An LLM or heuristic claiming CRITICAL with no evidence must not drive the headline number.
+
+    Owner decision (W1-4 review): the band is strictly the confirmed band, as in the report; it
+    used to show the unconfirmed claim one band lower (HIGH), a value neither demonstrated nor
+    printed in the report. The claim is the separate potential band."""
     vulns = [{"title": "a", "severity": "CRITICAL", "status": "HYPOTHESIS", "vuln_type": "exec"}]
     r = A.risk(vulns, [], analyzed=True)
-    assert r["band"] == "HIGH"
+    assert r["band"] == "NONE"
+    assert r["potential_band"] == "CRITICAL"
     assert r["confirmed"] is False
-    assert "one band lower" in r["basis"]
+    assert "No confirmed vulnerability" in r["basis"]
 
 
 def test_hardening_never_raises_the_risk_band():
