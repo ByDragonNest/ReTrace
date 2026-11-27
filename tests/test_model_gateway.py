@@ -126,20 +126,33 @@ def test_secrets_are_redacted_on_the_way_out(monkeypatch, tmp_path):
 
 
 def test_egress_keeps_the_outbound_profile_over_ingest_redacted_evidence(monkeypatch, tmp_path):
-    """W1-5: evidence keeps digests and fingerprints credentials (ingest profile), but what leaves
-    the host is still redacted with the unchanged outbound profile: the 40+ hex catch-all masks
-    the digest, the fingerprint passes through intact, and only plain masks are counted."""
+    """W1-5: evidence keeps digests and fingerprints credentials (ingest profile, project key);
+    what leaves the host is redacted again with the outbound profile: the 40+ hex catch-all masks
+    the digest, the keyed fingerprint passes through intact (it carries no secret), and the
+    ledger counts only the masks this egress added."""
     from reforge import redact
 
     monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
+    key = bytes(range(32))
     sha = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
-    evidence = redact.redact(f"sha256 {sha}\npassword: hunter2hunter2", profile="ingest")
+    evidence = redact.redact(f"sha256 {sha}\npassword: hunter2hunter2", profile="ingest",
+                             fp_key=key)
     assert sha in evidence and "hunter2hunter2" not in evidence
     sent, decision = mg.guard(evidence, provider="anthropic", model="m", purpose="t",
                               cfg=_Cfg("frontier"))
     assert sent == redact.redact(evidence, profile="outbound")
     assert sha not in sent
-    assert redact.fingerprint("hunter2hunter2") in sent
+    assert redact.fingerprint("hunter2hunter2", key) in sent
+    assert decision.extra.get("redactions") == 1
+
+
+def test_egress_does_not_count_masks_the_payload_already_carried(monkeypatch, tmp_path):
+    """S-H2: three `[REDACTED]` written by the target are not three redactions."""
+    monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
+    payload = "[REDACTED] [REDACTED] [REDACTED] and sk-ant-api03-REDACTME0123456789"
+    sent, decision = mg.guard(payload, provider="anthropic", model="m", purpose="t",
+                              cfg=_Cfg("frontier"))
+    assert "REDACTME" not in sent
     assert decision.extra.get("redactions") == 1
 
 

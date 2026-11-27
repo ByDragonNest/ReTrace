@@ -8,8 +8,8 @@ none of that happened: its findings and evidence lived in files ReTrace never sa
 These routes close that gap without a second code path:
 
 * evidence posted here goes through `evidence.make()` + `session.add_evidence()` (redacted with the
-  evidence-preserving `ingest` profile of `redact.redact`, deduped, raw output stored outside the
-  record), as `agent._dispatch` does for its own calls, but
+  evidence-preserving `ingest` profile of `redact.redact` and the project's fingerprint key,
+  deduped, raw output stored outside the record), as `agent._dispatch` does for its own calls, but
   stamped `produced_by: bridge`: ReTrace did not run that tool, so a posted record can support a
   static confirmation and never a runtime one (ADR 0007 §3);
 * findings go through `session.add_finding(origin=llm)`, i.e. `engine.intake.admit()`, under the
@@ -90,13 +90,15 @@ def _server_of(tool: str) -> str:
 async def post_evidence(pid: str, body: EvidenceIn, request: Request):
     """Record one external tool call as evidence. Returns its stable id (E-NNNN) to cite in findings."""
     from . import evidence
-    from .redact import redact
+    from .redact import project_key, redact
 
     _actor, session = _project(request, pid, Permission.ANALYSIS_RUN, write=True)
-    # Ingest profile: this output becomes evidence, so digests, byte runs and hex dumps are kept
-    # and credentials are fingerprinted, not erased (W1-5). It leaves the host only through the
-    # model gateway, which applies the outbound profile on top.
-    out = redact((body.output or "")[:_MAX_RAW], profile="ingest")
+    # Ingest profile (W1-5): this output becomes evidence, so digests, byte runs and hex dumps are
+    # kept, and secrets are masked with the project's keyed fingerprint. Masked here, once: what
+    # is stored is what the investigation log, the SPA, the client report, the hand-off export
+    # and `retrace_list_evidence` (which returns the summary to the external agent) show. Only
+    # text sent to a remote model is redacted again, with the outbound profile.
+    out = redact((body.output or "")[:_MAX_RAW], profile="ingest", fp_key=project_key(pid))
     server = _server_of(body.tool)
     session.log_tool(f"{server}__{body.tool.split('__')[-1]}", body.args, out, body.is_error,
                      True)

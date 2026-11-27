@@ -1,51 +1,72 @@
 """Secret redaction for anything that could end up in logs, tool outputs, the UI, or reports.
 
 Treat all of those surfaces as potentially observable. We mask (a) the concrete secrets we
-know about from config (API keys, auth token) and (b) common secret-looking patterns, so a
-leaked key in a tool output / LLM message / exception never reaches the screen verbatim.
+know about from config (API keys, auth token) and (b) secret-looking values, so a leaked key in a
+tool output / LLM message / exception never reaches the screen verbatim.
 
 Two profiles, because the same text has two different jobs:
 
-* ``outbound`` (the default) is for text leaving the host: model egress, operational logs, the
-  support bundle. It keeps the broad catch-all that masks any run of 40 or more hex characters,
-  so an unlabelled key printed alone does not leave. Its output is pinned byte for byte by
-  ``tests/test_redaction_profiles.py``; do not change it without the threat-model owner.
 * ``ingest`` is for tool output becoming stored evidence, and for framing target-derived content
-  to the model. Hashes, byte runs, hex dumps, opcode sequences and overflow payload bytes are the
-  proof of a finding, so the hex catch-all is dropped. Secrets are still masked, but a value
-  found in the target (a credential behind a ``password=`` / ``api_key:`` key, a provider token, a
-  private key body, a URL password) is replaced with a fingerprint instead of erased, so a CWE-798
-  hardcoded-credential finding stays provable without carrying the value::
+  to the model. Stored evidence reaches the client report, the hand-off export, the SPA, and the
+  external agent (`retrace_list_evidence` returns its summary), so secrets are masked here, once.
+  Hashes, byte runs, hex dumps, opcode sequences and overflow payload bytes are the proof of a
+  finding, so there is no broad hex catch-all. A secret found in the target (a credential behind a
+  ``password=`` / ``api_key:`` key, a connection-string or URL password, an ``Authorization``
+  header, a provider token, a private key body, key material behind a crypto label, an NTLM or
+  Kerberos hash, a password on a command line) is replaced with a keyed fingerprint, so a
+  CWE-798 finding stays provable without carrying the value::
 
-      password: hu…[REDACTED len=14 sha256:76880d60191af3b3]
+      password: [REDACTED len=14 hmac:3f0c9d7a1b2e4c58]
+      token sk-[REDACTED len=33 hmac:91aa04c2d6e8f710]
 
-  The key name and separator are kept verbatim; then the first 2 characters (only when the value
-  is at least 8 characters long), the length, and the first 16 hex digits of the SHA-256 of the
-  value. That is the same digest as ``engine.secrets`` stores in ``value_hash``, so an evidence
-  record and a CWE-798 finding about the same value can be matched, and the client can match it
-  against its own secret store. ReTrace's own configured secrets are replaced by the plain mask in
-  both profiles, never fingerprinted. Code behind a credential key is not a value and is kept
-  (`password = FUN_00401a30(param_1);`, `printf("Password: %s")`), so decompiled evidence of how
-  a program handles its password stays readable.
+  The key name and separator are kept verbatim, then the length and the first 16 hex digits of
+  HMAC-SHA256 over the value under the PROJECT's fingerprint key (`project_key`). Keyed, so a
+  weak password cannot be confirmed by guessing against a report; per project, so values match
+  within one engagement (``engine.secrets`` stores the same digest as ``value_hash``) and not
+  across clients. A known non-secret format prefix (``sk-``, ``AKIA``, ``ghp_``, ``eyJ``...) is
+  kept; no character of a credential value is. **Without a key** (`fp_key=None`) a credential
+  becomes the plain ``[REDACTED]``: there is no unsalted fallback.
 
-  Limits: a low-entropy password can be confirmed by guessing against its fingerprint (the same
-  holds for ``value_hash``); a hex dump of memory that holds a secret still encodes it; a literal
-  with no credential key in front of it (`strcmp(input, "s3cret")`) is not recognised. Text sent
-  to a remote model passes through the model gateway, which applies ``outbound`` on top.
+* ``outbound`` (the default) is for text leaving the host: model egress, operational logs, the
+  support bundle. It masks a superset of ``ingest``: the same rules with the plain ``[REDACTED]``,
+  then the pre-W1-5 catch-alls (any run of 40 or more hex characters included). A keyed
+  fingerprint already present is left intact: it carries no secret. Owner decision 2026-11-27.
+
+Both profiles run the same rules on the same text: outbound, and ingest without a key, write the
+keyed shape with throw-away digests and turn those masks plain at the end, so what one rule wrote
+cannot change what a later rule sees, and outbound ⊇ ingest holds by construction.
+
+Both profiles first neutralise a literal ``[REDACTED`` in the input that is not a mask of the
+exact shape this module writes, or that does not end its value (it becomes ``[redacted``, with
+``_`` for spaces), so a target cannot plant a mask that hides the secret behind it, and a mask in
+the output is one ReTrace made. ``outbound`` also neutralises the plain ``[REDACTED]``, so
+``out.count(_MASK)`` counts the masks that call added. Key names are matched after NFKC normalisation and with zero-width and bidi characters removed.
+Code behind a credential key is not a value and is kept (``password = FUN_00401a30(param_1);``,
+``printf("Password: %s")``, ``token: TOKEN_ELEVATION``), so decompiled evidence of how a program
+handles its password stays readable, and a prompt literal (``"Enter password: "``) is not a key.
+
+Limits: a hex dump of memory that holds a secret still encodes it; a literal with no credential
+key or known format (`strcmp(input, "s3cret")`) is not recognised; a PEM body printed one line
+per `strings` row is not reassembled.
 """
+from __future__ import annotations
+
 import hashlib
+import hmac
 import re
+import secrets as _secrets
+import unicodedata
 from collections.abc import Callable
-from typing import Iterable
+from typing import Iterable, List, Optional, Tuple
 
 _MASK = "[REDACTED]"
 
 #: The profiles `redact()` accepts. Anything else is a caller bug and raises ValueError.
 PROFILES = ("outbound", "ingest")
 
-# --------------------------------------------------------------------------- outbound
-# Generic high-confidence secret patterns (provider keys, bearer tokens, long hex/base64 blobs).
-# The outbound profile: do not edit (pinned by the golden test).
+# --------------------------------------------------------------------------- the pre-W1-5 rules
+# Kept byte for byte and applied LAST in the outbound profile, after the precise rules: a run of
+# 40+ hex characters still never leaves the host.
 _PATTERNS = [
     re.compile(r"sk-[A-Za-z0-9\-_]{16,}"),                 # OpenAI / Anthropic style
     re.compile(r"(?i)\bbearer\s+[A-Za-z0-9\-_\.=]{16,}"),  # Authorization: Bearer ...
@@ -53,162 +74,533 @@ _PATTERNS = [
     re.compile(r"(?i)(api[_-]?key|token|secret|password)\s*[=:]\s*['\"]?[A-Za-z0-9\-_\.]{12,}"),
 ]
 
+# --------------------------------------------------------------------------- the mask shape
+#: Known non-secret format prefixes, kept in front of a masked token.
+_PFX = (r"(?:sk-|AKIA|ASIA|gh[pousr]_|github_pat_|xox[abposr]-|AIza|[rsp]k_(?:live|test)_|eyJ"
+        r"|glpat-|\$krb5(?:tgs|asrep)\$|\$(?:1|5|6|y|2[abxy]?)\$)")
+_EXACT_MASK = re.compile(r"\A(?:" + _PFX + r")?\[REDACTED(?: len=\d+ hmac:[0-9a-f]{16})?\]\Z")
+# A mask ends a value: one followed directly by more value (`[REDACTED]Hunter2`) is not a mask.
+# `@` ends one only in front of a host (`scheme://user:[REDACTED]@host`), `\` before an escaped
+# line break, `-----` before a PEM END line.
+_MASK_END = re.compile(r"\Z|[\s\"'`,;&<>|)\]}:]|@(?=[A-Za-z0-9\[])|\\[nr]|-----")
+_MASK_LIKE = re.compile(r"\[REDACTED(?P<tail>\]| len=\d+ hmac:[0-9a-f]{16}\])?")
 
-# --------------------------------------------------------------------------- ingest
-#: Minimum length of an unquoted value behind a credential key before it is fingerprinted.
-_MIN_VALUE = 4
-#: Values at least this long keep their first 2 characters; shorter ones keep none.
-_KEEP_HEAD_FROM = 8
+
+def _neutralise(text: str, profile: str) -> str:
+    """Rewrite every `[REDACTED` that is not a mask this module would keep: ingest keeps an
+    exact plain or keyed mask, outbound only a keyed one (so it counts only its own), and only
+    where the mask ends its value. The rest becomes `[redacted` with no spaces, so a planted
+    mask in front of a secret is masked together with it."""
+    def sub(m: re.Match) -> str:
+        tail = m.group("tail") or ""
+        keep = bool(tail) and (profile == "ingest" or tail != "]")
+        if keep and _MASK_END.match(text, m.end()):
+            return m.group(0)
+        return "[redacted" + tail.replace(" ", "_")
+    return _MASK_LIKE.sub(sub, text) if "[REDACTED" in text else text
 
 
-def fingerprint(value: str) -> str:
-    """The ingest mask for one secret value: ``hu…[REDACTED len=14 sha256:<16 hex>]``.
-
-    The digest is the first 16 hex digits of SHA-256 over the value as found (UTF-8), the same
-    as `engine.secrets` stores as ``value_hash``. The first 2 characters are kept only for
-    values of at least 8 characters, so a short value does not lose half of itself.
-    """
-    v = str(value)
-    digest = hashlib.sha256(v.encode("utf-8", "replace")).hexdigest()[:16]
-    head = v[:2] + "…" if len(v) >= _KEEP_HEAD_FROM else ""
-    return f"{head}[REDACTED len={len(v)} sha256:{digest}]"
+# A keyed-shape mask; those a call wrote with throw-away digests are made plain (see `redact`).
+_KEYED_ANY = re.compile(r"(?P<pfx>" + _PFX + r")?\[REDACTED len=\d+ hmac:(?P<d>[0-9a-f]{16})\]")
+#: A value may not start inside a mask this module wrote.
+_NOT_A_MASK = r"(?-i:(?!(?:" + _PFX + r")?\[REDACTED))"     # case-sensitive: `[redacted` is text
+_MASK_START = re.compile(r"(?:" + _PFX + r")?\[REDACTED[ \]]")
 
 
 def _already_masked(value: str) -> bool:
-    return "[REDACTED" in value
+    """True only for a whole value of the exact mask shape; `[REDACTED]Hunter2` is not masked."""
+    return bool(_EXACT_MASK.match(value))
 
 
-# Words that make the key of a key/value pair a credential key. A key may carry any prefix
-# (`db_password`, `client_secret`, `x-api-key`, `accessToken`) but must END with one of these and
-# be followed directly by its separator, so `token_type`, `secretary` and `password_policy` are
-# not credential keys. Bare `pass` must start the key or follow a separator (`bypass` is not one).
-_CRED_WORDS = (
-    r"pass(?:word|wd|phrase)|pwd|(?<![A-Za-z0-9])pass|secret|api[_.\-]?key|apikey|"
-    r"access[_.\-]?key|account[_.\-]?key|private[_.\-]?key|secret[_.\-]?key|token|"
-    r"session[_.\-]?(?:id|key|token)|sessionid|credentials?"
-)
-_CRED_KV = re.compile(
-    r"(?i)(?P<key>(?<![A-Za-z0-9_.\-])[A-Za-z0-9_.\-]*?(?:" + _CRED_WORDS + r"))"
-    r"(?P<sep>[\"']?\s*(?::=|=>|[:=])\s*)"
-    # A quoted value runs to its closing quote (backslash escapes included) or to the end of the
-    # line when the excerpt cut it, so a long or unterminated literal is not left in clear.
-    r"(?:(?P<q>[\"'`])(?P<qv>(?:\\.|(?!(?P=q))[^\r\n\\]){1,4096})(?P<qe>(?P=q)?)"
-    r"|(?P<v>[^\s\"'`,;&<>]{" + str(_MIN_VALUE) + r",}))"
-)
-# An unquoted value that is code, not a credential, so `password = FUN_00401a30(param_1);` (the
-# evidence of how the program handles its password) stays readable. Decompiler and disassembler
-# names and constants are code anywhere; an expression (a call, a dereference, a cast) only in a
-# C-style assignment with spaces around `=`, because `password=Passw0rd(1)` is a value.
-_CODE_NAME = re.compile(
-    r"(?:param_\d+|local_[0-9A-Fa-f]+|[a-z]{1,3}Var\d+|unaff_\w+|extraout_\w+|in_(?:[A-Z]{2}\w*|stack_\w+)"
-    r"|(?:FUN|DAT|PTR|LAB|SUB|UNK|sub|unk|off|byte|word|dword|qword)_[0-9A-Fa-f]+"
-    r"|NULL|nullptr|null|None|true|false|TRUE|FALSE|0x[0-9A-Fa-f]{1,16})\Z"
-    r"|%[-+ #0-9.*]*(?:hh|ll|[hlLqjztIw])?[diouxXeEfFgGaAcCsSpnZ]"    # printf: "Password: %s\n"
-)
-_CODE_EXPR = re.compile(r"[*&(!]|[A-Za-z_]\w*\(")
-_C_IDENT = re.compile(r"[A-Za-z_]\w*\Z")
-# `<password>hunter2</password>`, `<ApiKey>...</ApiKey>`.
-_CRED_XML = re.compile(
-    r"(?i)(?P<open><(?P<tag>[A-Za-z0-9_.\-]*?(?:" + _CRED_WORDS + r"))>)"
-    r"(?P<v>[^<\r\n]{1,512})(?P<close></(?P=tag)>)"
-)
-# A crypto key given as hex behind a `key` label (`AES key: 0011...`, `key=0x...`): CWE-321 proof
-# that must not travel verbatim. Only hex of 128 bits or more, so `registry key: HKLM\...` stays,
-# and never behind `public key`, which is not a secret.
-_HEX_KEY = re.compile(
-    r"(?i)(?P<key>(?<![A-Za-z0-9])(?<!public[_.\- ])(?!public[_.\- ]?key)"
-    r"(?:[A-Za-z0-9]+[_.\- ])?key\s*[:=]\s*(?:0x)?)"
-    r"(?P<v>[A-Fa-f0-9]{32,})\b"
-)
-# `-----BEGIN RSA PRIVATE KEY----- ... -----END RSA PRIVATE KEY-----`, also when the excerpt was
-# cut before the END line: the body runs to the END line or to the first non-PEM character.
+# --------------------------------------------------------------------------- the fingerprint key
+_KEY_TABLE = """
+CREATE TABLE IF NOT EXISTS project_fingerprint_keys (
+    project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    fp_key BLOB NOT NULL,
+    created REAL NOT NULL
+)"""
+
+
+def project_key(pid: Optional[str]) -> Optional[bytes]:
+    """The project's 32-byte fingerprint key, created on first use. None when there is no stored
+    project to hold it (the caller then gets plain masks, never an unsalted digest).
+
+    The key lives in its own table of the project database, `ON DELETE CASCADE` from the project
+    row, so every way a project is deleted (`Session.delete`, `purge_expired`) deletes its key,
+    and nothing that serialises a project payload (the JSON mirror, raw export, hand-off, support
+    bundle) can carry it.
+    """
+    if not pid:
+        return None
+    import sqlite3
+    import time
+
+    from . import db
+
+    try:
+        db.init()
+        with db._LOCK, db._connect() as con:
+            con.execute(_KEY_TABLE)
+            row = con.execute("SELECT fp_key FROM project_fingerprint_keys WHERE project_id = ?",
+                              (pid,)).fetchone()
+            if row:
+                return bytes(row[0])
+            try:
+                con.execute("INSERT INTO project_fingerprint_keys(project_id, fp_key, created) "
+                            "VALUES(?, ?, ?)", (pid, _secrets.token_bytes(32), time.time()))
+            except sqlite3.IntegrityError:
+                return None                          # no project row (yet): no key
+            row = con.execute("SELECT fp_key FROM project_fingerprint_keys WHERE project_id = ?",
+                              (pid,)).fetchone()
+            return bytes(row[0]) if row else None
+    except sqlite3.Error:
+        return None
+
+
+def keyed_digest(value: str, fp_key: Optional[bytes]) -> str:
+    """``hmac:<16 hex>``: HMAC-SHA256 of the value under the project key, or "" without a key."""
+    if not fp_key:
+        return ""
+    mac = hmac.new(bytes(fp_key), str(value).encode("utf-8", "replace"), hashlib.sha256)
+    return "hmac:" + mac.hexdigest()[:16]
+
+
+def fingerprint(value: str, fp_key: Optional[bytes] = None, prefix: str = "") -> str:
+    """The ingest mask for one secret value: ``<prefix>[REDACTED len=N hmac:<16 hex>]``, or the
+    plain ``<prefix>[REDACTED]`` when there is no key."""
+    digest = keyed_digest(value, fp_key)
+    if not digest:
+        return prefix + _MASK
+    return f"{prefix}[REDACTED len={len(str(value))} {digest}]"
+
+
+# --------------------------------------------------------------------------- normalisation
+_INVISIBLE = ("\u00ad\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e"
+              "\u2060\u2061\u2062\u2063\u2064\u2066\u2067\u2068\u2069\ufeff")
+# Zero-width and bidi characters inside a word or before its separator: `pass\u200bword=` is a key.
+_INVIS_IN_WORD = re.compile(f"(?<=[A-Za-z0-9_])[{_INVISIBLE}]+(?=[A-Za-z0-9_]|[ \\t]*[:=\uff1a\uff1d])")
+_NFKC_CACHE: dict = {}
+
+
+def _norm(text: str) -> str:
+    """A same-length copy for matching: each character NFKC-normalised when that gives exactly
+    one ASCII character (fullwidth `ｐａｓｓｗｏｒｄ＝`, NBSP), otherwise kept. Same length, so a
+    match on the copy is a span of the original."""
+    if text.isascii():
+        return text
+    out = []
+    for ch in text:
+        if ch.isascii():
+            out.append(ch)
+            continue
+        n = _NFKC_CACHE.get(ch)
+        if n is None:
+            m = unicodedata.normalize("NFKC", ch)
+            n = m if len(m) == 1 and m.isascii() else ch
+            _NFKC_CACHE[ch] = n
+        out.append(n)
+    return "".join(out)
+
+
+# --------------------------------------------------------------------------- the rules
+class _Ctx:
+    """One `redact()` call: its profile, key, and the literal scanner of the current rule pass
+    (per call, so concurrent calls from worker threads share nothing)."""
+
+    def __init__(self, profile: str, fp_key: Optional[bytes]):
+        self.profile = profile
+        self.fp_key = fp_key
+        self.literal: Optional[_LiteralState] = None
+        self.made: set = set()        # outbound / keyless ingest: throw-away digests it wrote
+        self.base = int.from_bytes(_secrets.token_bytes(8), "big")
+
+    def mask(self, value: str, prefix: str = "") -> str:
+        if self.profile == "outbound" or not self.fp_key:
+            # The keyed shape with a unique per-call digest (no HMAC needed: it becomes the plain
+            # mask before the call returns), so every profile's rules see the same text.
+            digest = f"{(self.base + len(self.made)) & 0xFFFFFFFFFFFFFFFF:016x}"
+            self.made.add(digest)
+            return f"{prefix}[REDACTED len={len(value)} hmac:{digest}]"
+        return fingerprint(value, self.fp_key, prefix)
+
+
+# A replacement function gets the match (on the normalised copy), the original text and the
+# context, and returns the replacement for the whole match, or None to leave it.
+_Repl = Callable[[re.Match, str, _Ctx], Optional[str]]
+
+
+_VGROUPS: dict = {}
+
+
+def _sub_values(m: re.Match, orig: str, ctx: _Ctx) -> Optional[str]:
+    """Mask every matched group named `v`, `v2`, ... keeping the rest of the match verbatim; a
+    `pfx` group inside a value is a format prefix kept in front of the mask."""
+    names = _VGROUPS.get(m.re)
+    if names is None:
+        names = _VGROUPS[m.re] = [g for g in m.re.groupindex if re.fullmatch(r"v\d*", g)]
+    spans = sorted((m.span(g), g) for g in names if m.group(g) is not None)
+    if not spans:
+        return None
+    start, end = m.span()
+    out, last, changed = [], start, False
+    for (vs, ve), _g in spans:
+        value = orig[vs:ve]
+        if not value or _already_masked(value) or _MASK_START.match(orig, vs):
+            continue
+        prefix = ""
+        if "pfx" in m.re.groupindex and m.group("pfx") is not None:
+            ps, pe = m.span("pfx")
+            if vs <= ps < pe <= ve:
+                prefix = orig[ps:pe]
+        out += [orig[last:vs], ctx.mask(value, prefix)]
+        last, changed = ve, True
+    if not changed:
+        return None
+    out.append(orig[last:end])
+    return "".join(out)
+
+
+# ---- PEM private keys: strict body (base64 lines of up to 76 characters, after optional
+# Proc-Type / DEK-Info / Version / Comment headers), ending at the first other line. A planted
+# BEGIN line in front of disassembly masks nothing. `\n` is a line break, real or escaped.
+_NL = r"(?:\r?\n|\\n)"
 _PEM = re.compile(
-    r"(?P<begin>-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----)"
-    r"(?P<body>[A-Za-z0-9+/=:,\-\s]*?)"
-    r"(?P<end>-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|(?=[^A-Za-z0-9+/=:,\-\s])|\Z)"
-)
-# `scheme://user:password@host`: the password, nothing else of the URL.
-_URL_CRED = re.compile(
-    r"(?i)(?P<pre>\b[a-z][a-z0-9+.\-]{1,20}://[^\s:/@'\"<>]{1,128}:)"
-    r"(?P<v>[^\s@/'\"<>]{1,256})(?P<at>@)"
-)
-# `Authorization: Basic dXNlcjpwYXNz`, `Authorization: Bearer ...`: the scheme stays.
-_AUTH_HEADER = re.compile(
-    r"(?i)(?P<pre>\bauthorization[\"']?\s*[:=]\s*[\"']?(?:basic|bearer|ntlm|negotiate|token)\s+)"
-    r"(?P<v>[A-Za-z0-9+/=._\-~]{4,})"
-)
-_BEARER = re.compile(r"(?i)(?P<pre>\bbearer\s+)(?P<v>[A-Za-z0-9+/=._\-~]{16,})")
-# Provider token formats, recognisable with no key in front of them.
-_PROVIDER = re.compile(
-    r"(?P<v>(?<![A-Za-z0-9])sk-[A-Za-z0-9\-_]{16,}"                    # OpenAI / Anthropic
-    r"|\b(?:AKIA|ASIA|AGPA|AIDA|AROA|ANPA|ANVA|AIPA)[0-9A-Z]{16}\b"     # AWS key ids
-    r"|\bgh[pousr]_[A-Za-z0-9]{36,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}"   # GitHub
-    r"|\bxox[abposr]-[A-Za-z0-9\-]{10,}"                                 # Slack
-    r"|\bAIza[0-9A-Za-z\-_]{35}"                                         # Google API key
-    r"|\b[rsp]k_(?:live|test)_[A-Za-z0-9]{16,}"                          # Stripe
-    r"|\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,})"  # JWT
+    r"(?P<begin>-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----)"
+    r"(?P<hdr>(?:" + _NL + r"(?:Proc-Type|DEK-Info|Version|Comment):[^\r\n\\]{0,200})*"
+    r"(?:" + _NL + r"(?=" + _NL + r"))?)"
+    r"(?P<body>(?:" + _NL + r"[A-Za-z0-9+/]{2,76}={0,2}(?![^\r\n\\]))+)"
+    r"(?P<end>" + _NL + r"-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----)?"
 )
 
 
-def _sub_value(m: re.Match[str]) -> str:
-    """Replace the `v` group of a match with its fingerprint, keeping everything around it."""
-    value = m.group("v")
-    if _already_masked(value):
-        return m.group(0)
-    start, end = m.span("v")
-    whole = m.group(0)
-    base = m.start(0)
-    return whole[:start - base] + fingerprint(value) + whole[end - base:]
+def _sub_pem(m: re.Match, orig: str, ctx: _Ctx) -> Optional[str]:
+    bs, be = m.span("body")
+    body = orig[bs:be]
+    core = re.sub(r"\r?\n|\\n", "", body)
+    if not core:
+        return None
+    nl = "\\n" if body.startswith("\\n") else ("\r\n" if body.startswith("\r\n") else "\n")
+    return orig[m.start():bs] + nl + ctx.mask(core) + orig[be:m.end()]
 
 
-def _is_code(value: str, sep: str, following: str) -> bool:
-    """True when an unquoted value behind a credential key is program code, not a value."""
-    if _CODE_NAME.match(value):
+# ---- the key/value credential rule
+# A key may carry any prefix (`db_password`, `client_secret`, `x-api-key`, `accessToken`) but must
+# END with one of these words and be followed directly by its separator, so `token_type`,
+# `secretary` and `password_policy` are not keys. Bare `pass` / `pin` must start the key or
+# follow a separator or a lower-case letter in camelCase (`UserPass`), so `bypass` and `spin`
+# are not keys. `sig` is an Azure SAS signature.
+_CRED_WORDS = (
+    r"pass(?:word|wd|phrase|code)|pwd|secret|api[_.\-]?key|apikey|access[_.\-]?key|"
+    r"account[_.\-]?key|private[_.\-]?key|token|auth|credentials?|"
+    r"(?:secret|encryption|decryption|signing|hmac|master|aes|enc|crypt|licen[cs]e)[_.\-]?key|"
+    r"session(?:[_.\-]?(?:id|key|token))?|sessid|"
+    r"(?:(?<![A-Za-z0-9])|(?-i:(?<=[a-z0-9])(?=P)))pass|(?<![A-Za-z0-9])(?:pin|sig)"
+)
+# The lookahead is a cheap pre-check: only a token followed by a separator is tried against the
+# word list (the word search is the expensive part, and most tokens are not keys).
+_KEY = (r"(?P<key>(?<![A-Za-z0-9_.\-])(?=[A-Za-z0-9_.\-$]{1,72}[\"']?[ \t]*[:=])"
+        r"[A-Za-z0-9_.\-$]{0,64}?(?:" + _CRED_WORDS + r"))")
+_SEP = r"(?P<sep>[\"']?[ \t]*(?::=|=>|[:=])[ \t]*)"
+_VALUE_CH = r"[^\s\"'`,;&<>|]"
+# W1-6's frame markers (`[UNTRUSTED DATA <nonce> …]`, `[END UNTRUSTED DATA <nonce>]`): a value
+# that runs to the end of its line or of an unterminated literal stops before one.
+_FRAME = r"\[(?:END )?UNTRUSTED DATA\b"
+_CRED_KV = re.compile(
+    r"(?i)" + _KEY + _SEP + _NOT_A_MASK + r"(?!=)"
+    # A quoted value (`L"…"`, `u8"…"` too) runs to its closing quote, backslash escapes included,
+    # or to the end of the line when the excerpt cut it.
+    r"(?:(?P<cp>(?:u8|[LuU])?)(?P<q>[\"'`])(?P<qv>(?:\\.|(?!(?P=q)|" + _FRAME + r")[^\r\n\\]){1,4096})"
+    r"(?P<qe>(?P=q)?)"
+    # An unquoted value is one word, or the rest of the line when only words follow
+    # (`password: correct horse battery staple`).
+    r"|(?P<v>(?:->|" + _VALUE_CH + r")+(?:(?:[ \t]+(?!" + _FRAME + r")[^\s\"'`,;&<>|=:]+)+"
+    r"(?=[ \t]*(?:\r?\n|\Z)))?))"
+)
+_MIN_VALUE = 4
+
+# Code behind a credential key, anywhere: decompiler names, constants, Win32 API names,
+# printf conversions, template placeholders, a cast, a member access through `->`.
+_CODE_ANY = re.compile(r"""(?x)(?:
+    param_\d+ | local_[0-9A-Fa-f]+ | [a-z]{1,3}Var\d+ | unaff_\w+ | extraout_\w+
+  | in_(?:[A-Z]{2}\w*|stack_\w+)
+  | (?:FUN|DAT|PTR|LAB|SUB|UNK|sub|unk|off|byte|word|dword|qword)_[0-9A-Fa-f]+
+  | NULL | nullptr | null | NONE | None | none | true | false | TRUE | FALSE
+  | 0x[0-9A-Fa-f]{1,16}
+  | [A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+
+  | Se[A-Z][A-Za-z]+Privilege
+  | (?:Get|Set|Open|Close|Create|Adjust|Query|Duplicate|Impersonate|Revert|Lookup|Logon|Cred
+     |Crypt|BCrypt|NCrypt|Reg|Nt|Zw|Rtl|Lsa|Sam|Net|Internet|Http|Win)(?:[A-Z][a-z]+)+(?:Ex)?[AW]?
+  | %[-+\ #0-9.*]*(?:hh|ll|[hlLqjztIw])?[diouxXeEfFgGaAcCsSpnZ](?:\\[nrt0])*
+  | \$\{[^}\s]*\} | \{\{[^}]*\}\} | \{[A-Za-z_]\w*\} | %[A-Za-z_]\w*% | \$\(?[A-Z_][A-Z0-9_]*\)?
+  | [A-Za-z_]\w*(?:->[A-Za-z_]\w*)+(?:\[[^\]]*\])?
+)\Z""")
+# Code only in a C-style assignment (`=` with spaces around it): a call, a dereference or an
+# address-of, `.` or `[` member access. `password=Passw0rd(1)` is a value.
+_CODE_ASSIGN = re.compile(r"""(?x)(?:
+    [*&]\(? [A-Za-z_(]
+  | [A-Za-z_]\w*\(
+  | [A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+(?:\[[^\]]*\])?\Z
+  | [A-Za-z_]\w*\[[^\]]*\]\Z
+)""")
+# An identifier closed by `;` in a C assignment is code only when it does not look like a value:
+# snake_case or camelCase letters, `m_` / `g_` members. `hunter2hunter2hunter2;`, `Hunter;` and
+# Ghidra string labels (`s_Sup3rS3cretP4ss_0041a2c0`, which carry the string) are values.
+_CODE_IDENT = re.compile(r"(?:(?:[a-z]+_)+[a-z]+\d{0,2}|[a-z]+(?:[A-Z][a-z]+)+\d{0,2}|[mg]_[A-Za-z]\w*)\Z")
+
+
+# A leading cast: `(char *)param_1`, `(undefined4 *)local_28`.
+_CAST = re.compile(r"\(\s*(?:(?:const|unsigned|signed|struct|volatile)\s+)*[A-Za-z_]\w*\s*\**\s*\)")
+
+
+def _is_code(value: str, sep: str, rest: str) -> bool:
+    """`value` is the matched value, `rest` the text from its start to the end of its line (or
+    at least 256 characters of it)."""
+    # The whole value, or the first word of a rest-of-line value (`token = DAT_0041a2c0 + 8`).
+    if _CODE_ANY.match(value) or _CODE_ANY.match(value.split(None, 1)[0]) or _CAST.match(rest):
         return True
-    c_assignment = sep.strip() == "=" and sep[:1].isspace() and sep[-1:].isspace()
-    if not c_assignment:
+    following = rest[len(value):len(value) + 1]
+    c_assign = sep.strip() == "=" and sep[:1] in " \t" and sep[-1:] in " \t"
+    if not c_assign:
         return False
-    # `password = *(char **)...`, `token = get_token(ctx);`, and `password = user_input;` (an
-    # identifier closed by `;`). A connection string's `Password=Sup3r;` has no spaces.
-    return bool(_CODE_EXPR.match(value)) or (following == ";" and bool(_C_IDENT.match(value)))
+    if _CODE_ASSIGN.match(value):
+        return True
+    return following == ";" and bool(_CODE_IDENT.match(value))
 
 
-def _sub_kv(m: re.Match[str]) -> str:
-    key, sep, q = m.group("key"), m.group("sep"), m.group("q")
-    value = m.group("qv") if q else m.group("v")
-    if _already_masked(value):
-        return m.group(0)
+class _LiteralState:
+    """Whether a position on its line is inside a string literal, scanned left to right once per
+    rule pass. `'` opens a literal only after a non-word character (`It's` is an apostrophe)."""
+
+    def __init__(self, text: str):
+        self.text = text
+        self.pos = 0
+        self.quote = ""
+
+    def at(self, pos: int) -> str:
+        t, q, i = self.text, self.quote, self.pos
+        while i < pos:
+            c = t[i]
+            if c == "\n":
+                q = ""
+            elif q:
+                if c == "\\":
+                    i += 1
+                elif c == q:
+                    q = ""
+            elif c == '"' or (c == "'" and (i == 0 or not (t[i - 1].isalnum() or t[i - 1] == "_"))):
+                q = c
+            i += 1
+        self.pos, self.quote = max(i, pos), q
+        return q
+
+
+def _kv_repl(m: re.Match, orig: str, ctx: _Ctx) -> Optional[str]:
+    norm = m.string
+    sep = m.group("sep")
+    key = orig[m.start("key"):m.end("key")]
+    sep_o = orig[m.start("sep"):m.end("sep")]
+    if m.group("q") is not None:
+        lit = ctx.literal.at(m.start("key")) if ctx.literal else ""
+        # A key inside an open literal is a prompt (`printf("Password: ")`), not a key; a quoted
+        # key (`"password": "x"`) closes its literal right after the key.
+        if lit and not sep.startswith(lit):
+            return None
+        vs, ve = m.span("qv")
+        value = orig[vs:ve]
+        if _already_masked(value):
+            return None
+        return (key + sep_o + orig[m.start("cp"):m.end("q")] + ctx.mask(value)
+                + orig[m.start("qe"):m.end("qe")])
+    vs, ve = m.span("v")
+    value = orig[vs:ve]
+    if len(value) < _MIN_VALUE or _already_masked(value):
+        return None
     # `PWD=/home/user` is the shell's working directory, not an ODBC password.
     if key.lower() in ("pwd", "oldpwd") and value.startswith(("/", "~")):
-        return m.group(0)
-    if not q and _is_code(value, sep, m.string[m.end():m.end() + 1]):
-        return m.group(0)
-    masked = fingerprint(value)
-    return f"{key}{sep}{q}{masked}{m.group('qe')}" if q else f"{key}{sep}{masked}"
+        return None
+    rest = norm[vs:max(ve + 1, vs + 256)].split("\n", 1)[0]       # bounded: no rescans
+    if _is_code(norm[vs:ve], sep, rest):
+        return None
+    return key + sep_o + ctx.mask(value)
+
+# `<password>hunter2</password>`, `<Password><![CDATA[x]]></Password>`.
+_XML_TAG = r"(?P<tag>[A-Za-z0-9_.\-:]{0,64}?(?:" + _CRED_WORDS + r"))"
+_CRED_XML = re.compile(
+    r"(?i)<" + _XML_TAG + r">(?:<!\[CDATA\[(?P<v>[^\]\r\n]{1,4096})\]\]>"
+    r"|" + _NOT_A_MASK + r"(?P<v2>[^<\r\n]{1,4096}))</(?P=tag)>")
+# `<add key="AdminPassword" value="…" />` (.NET appSettings).
+_XML_ADD = re.compile(
+    r"(?i)<add\b[^>]{0,200}?\bkey[ \t]*=[ \t]*[\"'][^\"'<>]{0,64}?(?:" + _CRED_WORDS + r")[\"']"
+    r"[^>]{0,200}?\bvalue[ \t]*=[ \t]*(?P<q>[\"'])(?P<v>[^\"'\r\n]{1,4096})(?P=q)")
+# `reg query`: `DefaultPassword    REG_SZ    Winter2024!` (the rest of the line).
+_REG = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])(?=[A-Za-z0-9_.\-]{1,72}[ \t]+REG_)"
+    r"[A-Za-z0-9_.\-]{0,64}?(?:" + _CRED_WORDS + r")[ \t]+REG_(?:EXPAND_|MULTI_)?SZ"
+    r"[ \t]+(?P<v>[^\r\n]*?[^\s])(?=[ \t]*(?:\r?\n|\Z))")
+# `scheme://user:password@host`, the password may hold `@` or `/`; a port is not a password.
+_URL_CRED = re.compile(
+    r"(?i)\b[a-z][a-z0-9+.\-]{1,20}://[^\s:/@'\"<>]{1,128}:"
+    r"(?!\d{1,5}(?:/|\Z|\s))(?P<v>[^\s'\"<>@/]{1,128}(?:[@/][^\s'\"<>@/]{1,128}){0,3})"
+    r"@(?=[A-Za-z0-9\[])")
+# `Authorization: Basic …`, `Proxy-Authorization: Bearer …`: the scheme stays.
+_AUTH_HEADER = re.compile(
+    r"(?i)\b(?:proxy-)?authorization[\"']?[ \t]*[:=][ \t]*[\"']?(?:basic|bearer|ntlm|negotiate|token)"
+    r"[ \t]+(?P<v>[A-Za-z0-9+/=._\-~]{4,})")
+_BEARER = re.compile(r"(?i)\bbearer[ \t]+(?P<v>[A-Za-z0-9+/=._\-~]{16,})")
+_SMTP_AUTH = re.compile(r"\bAUTH[ \t]+(?:PLAIN|LOGIN)[ \t]+(?P<v>[A-Za-z0-9+/]{8,}={0,2})")
+# Provider tokens, recognisable with no key in front of them; the format prefix stays.
+_PROVIDER = re.compile(
+    r"(?P<v>(?<![A-Za-z0-9])sk-[A-Za-z0-9\-_]{16,}"
+    r"|\b(?:AKIA|ASIA|AGPA|AIDA|AROA|ANPA|ANVA|AIPA)[0-9A-Z]{16}\b"
+    r"|\bgh[pousr]_[A-Za-z0-9]{36,}|\bgithub_pat_[A-Za-z0-9_]{22,}|\bglpat-[A-Za-z0-9\-_]{20,}"
+    r"|\bxox[abposr]-[A-Za-z0-9\-]{10,}"
+    r"|\bAIza[0-9A-Za-z\-_]{35}"
+    r"|\b[rsp]k_(?:live|test)_[A-Za-z0-9]{16,}"
+    # JWT. Not `\beyJ`: in `eyJ-eyJ-…` that starts a scan before every `eyJ` (quadratic).
+    r"|(?<![A-Za-z0-9_\-])eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,})")
+_PROVIDER_PFX = re.compile(r"sk-|AKIA|ASIA|gh[pousr]_|github_pat_|glpat-|xox[abposr]-|AIza"
+                           r"|[rsp]k_(?:live|test)_|eyJ")
 
 
-def _sub_pem(m: re.Match[str]) -> str:
-    body = m.group("body")
-    core = "".join(body.split())
-    after = m.string[m.end("body"):m.end("body") + len(_MASK) + 1]
-    if not core or _already_masked(body) or _already_masked(after):
-        return m.group(0)          # an empty body, or one fingerprinted already
-    lead = body[:len(body) - len(body.lstrip())]
-    trail = body[len(body.rstrip()):]
-    return f"{m.group('begin')}{lead}{fingerprint(core)}{trail}{m.group('end')}"
+def _sub_provider(m: re.Match, orig: str, ctx: _Ctx) -> Optional[str]:
+    value = orig[m.start("v"):m.end("v")]
+    if _already_masked(value):
+        return None
+    p = _PROVIDER_PFX.match(value)
+    return ctx.mask(value, p.group(0) if p else "")
 
 
-#: The ingest rules, applied in order after the known-secret replacement.
-_INGEST_RULES: list[tuple[re.Pattern[str], Callable[[re.Match[str]], str]]] = [
-    (_PEM, _sub_pem),
-    (_URL_CRED, _sub_value),
-    (_AUTH_HEADER, _sub_value),
-    (_BEARER, _sub_value),
-    (_PROVIDER, _sub_value),
-    (_CRED_XML, _sub_value),
-    (_CRED_KV, _sub_kv),
-    (_HEX_KEY, _sub_value),
+# Password hashes and Windows credential material.
+_NTLM_DUMP = re.compile(       # pwdump / secretsdump: user:rid:LM:NT:::
+    r"(?<!\S)[^\s:]{1,256}:\d{1,10}:(?P<v>[0-9A-Fa-f]{32}):(?P<v2>[0-9A-Fa-f]{32}):")
+_KRB_KEYS = re.compile(        # secretsdump Kerberos keys: user:aes256-cts-hmac-sha1-96:<hex>
+    r"(?<!\S)[^\s:]{1,256}:(?:aes(?:128|256)-cts-hmac-sha1-96|des-cbc-(?:md5|crc)|rc4[_-]hmac(?:[_-]nt)?)"
+    r":(?P<v>[0-9A-Fa-f]{16,})")
+_NETNTLM = re.compile(         # user::DOMAIN:challenge:response:blob (v1 and v2)
+    r"(?<!\S)[^\s:]{1,256}::[^\s:]{0,256}:(?P<v>[0-9A-Fa-f]{16,}(?::[0-9A-Fa-f]{16,}){1,2})")
+_KRB_HASH = re.compile(r"(?P<v>(?P<pfx>\$krb5(?:tgs|asrep)\$)[^\s]{8,})")
+_CRYPT = re.compile(
+    r"(?<![A-Za-z0-9$])(?P<v>(?P<pfx>\$(?:1|5|6|y|2[abxy]?)\$)[./A-Za-z0-9$,=+\-]{8,})")
+# Passwords on command lines.
+_CLI = [
+    re.compile(r"(?i)\bnet(?:\.exe)?[ \t]+use(?:[ \t]+(?:[A-Za-z]:|\*))?[ \t]+\\\\[^\s]+[ \t]+"
+               r"(?P<v>[^\s/*][^\s]*)"),
+    re.compile(r"(?i)\bnet(?:\.exe)?[ \t]+use(?:[ \t]+[^\s/][^\s]*){0,3}?[ \t]+/user:[^\s]+[ \t]+"
+               r"(?P<v>[^\s/*][^\s]*)"),
+    re.compile(r"(?i)\b(?:psexec(?:64)?|paexec|sshpass)(?:\.exe)?\b[^\r\n]{0,120}?[ \t]-p[ \t]+"
+               r"(?P<v>[^\s]+)"),
+    re.compile(r"(?i)\bmysql(?:dump|admin)?(?:\.exe)?\b[^\r\n]{0,120}?[ \t]-p(?P<v>[^\s-][^\s]*)"),
+    re.compile(r"(?i)\bcurl(?:\.exe)?\b[^\r\n]{0,120}?[ \t](?:-u|--user)[ \t]+[\"']?[^\s:\"']+:"
+               r"(?P<v>[^\s\"']+)"),
+    re.compile(r"(?i)(?<![\w-])--?(?:password|passwd|pass|pwd|token|api-?key|secret|client-secret"
+               r"|access-token)[ \t]+(?P<v>[^\s\"'\-][^\s\"']*)"),
 ]
+
+# ---- key material behind a crypto label (S-F2): 32+ hex, or long base64, behind a label that
+# names a key, secret, token, salt, HMAC, signing, validation, decryption or machine key, or AES /
+# DES / IV. Digest labels (sha*, md5, hash, digest, checksum) and non-crypto labels (cache key,
+# registry key, public key, CLSID) keep their value in clear.
+_MATERIAL = re.compile(
+    r"(?P<label>(?<![A-Za-z0-9_.\-])[A-Za-z0-9_.\-]{1,64}(?![A-Za-z0-9_.\-]))"
+    r"[\"']?(?:[ \t]*(?::=|=>|[:=])[ \t]*|[ \t]+)[\"']?(?:0x)?"
+    + _NOT_A_MASK +
+    r"(?P<v>[0-9A-Fa-f]{32,}|[A-Za-z0-9+/]{32,}={0,2})(?![A-Za-z0-9+/=])")
+_MAT_STRONG = ("key", "secret", "token", "salt", "hmac", "sign", "validation", "decryption",
+               "machine", "oauth", "auth", "passw", "pwd", "credential")
+_MAT_EXACT = re.compile(r"(?:aes|des|3des|tdes|iv|rc4)\d*\Z")
+_MAT_EXCLUDE = ("hash", "digest", "checksum", "fingerprint", "thumbprint", "cache", "registry",
+                "public", "pubkey", "clsid", "guid", "uuid", "subkey", "hkey")
+_MAT_FORCE = ("nthash", "lmhash", "ntlm", "nt", "lm")
+_MAT_EXCLUDE_EXACT = re.compile(r"(?:sha\d*|md[45]|crc\d*)\Z")
+
+
+_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_WORD_SPLIT = re.compile(r"[_.\-\s]+")
+
+
+def _words(label: str) -> List[str]:
+    return [w for w in _WORD_SPLIT.split(_CAMEL.sub("_", label).lower()) if w]
+
+
+def _sub_material(m: re.Match, orig: str, ctx: _Ctx) -> Optional[str]:
+    value = m.group("v")
+    if value.isalpha() and value.isascii():
+        return None                                  # a long identifier, not material
+    norm = m.string
+    ls = m.start("label")
+    lo = max(0, ls - 96)                             # bounded: no rescan of a long line
+    before = norm[max(lo, norm.rfind("\n", lo, ls) + 1):ls]
+    words = _words(m.group("label")) + _words(" ".join(before.split()[-2:]))
+    if any(w in _MAT_FORCE for w in words):
+        return _sub_values(m, orig, ctx)             # `NTHash:` is a credential, not a digest
+    if any(_MAT_EXCLUDE_EXACT.match(w) or any(x in w for x in _MAT_EXCLUDE) for w in words):
+        return None
+    own = _words(m.group("label")) + _words(" ".join(before.split()[-1:]))
+    if not any(_MAT_EXACT.match(w) or any(s in w for s in _MAT_STRONG) for w in own):
+        return None
+    return _sub_values(m, orig, ctx)
+
+
+def _rules() -> List[Tuple[re.Pattern, _Repl, Optional[str]]]:
+    """(pattern, replacement, cheap pre-check on the lower-cased text or None)."""
+    rules: List[Tuple[re.Pattern, _Repl, Optional[str]]] = [
+        (_PEM, _sub_pem, "private key"),
+        (_URL_CRED, _sub_values, "://"),
+        (_AUTH_HEADER, _sub_values, "authorization"),
+        (_BEARER, _sub_values, "bearer"),
+        (_SMTP_AUTH, _sub_values, "auth"),
+        (_PROVIDER, _sub_provider, None),
+        (_NTLM_DUMP, _sub_values, ":"),
+        (_KRB_KEYS, _sub_values, "-"),
+        (_NETNTLM, _sub_values, "::"),
+        (_KRB_HASH, _sub_values, "$krb5"),
+        (_CRYPT, _sub_values, "$"),
+    ]
+    rules += [(p, _sub_values, None) for p in _CLI]
+    rules += [
+        (_XML_ADD, _sub_values, "<add"),
+        (_CRED_XML, _sub_values, "<"),
+        (_REG, _sub_values, "reg_"),
+        (_CRED_KV, _kv_repl, None),
+        (_MATERIAL, _sub_material, None),
+    ]
+    return rules
+
+
+_RULES = _rules()
+
+
+def _apply(orig: str, norm: str, pat: re.Pattern, repl: _Repl, ctx: _Ctx) -> Tuple[str, str]:
+    """One rule over the text. Matched on the normalised copy, replaced in both (same length per
+    character, so spans agree). A refused match lets the scan resume one character later."""
+    ctx.literal = _LiteralState(norm) if repl is _kv_repl else None
+    same = orig is norm
+    parts_o: List[str] = []
+    parts_n: List[str] = []
+    last = pos = 0
+    n = len(norm)
+    while pos <= n:
+        m = pat.search(norm, pos)
+        if not m:
+            break
+        r = repl(m, orig, ctx)
+        if r is None:
+            pos = m.start() + 1
+            continue
+        s, e = m.span()
+        parts_o += [orig[last:s], r]
+        if not same:
+            parts_n += [norm[last:s], _norm(r)]
+        last = e
+        pos = e if e > s else e + 1
+    if not parts_o:
+        return orig, norm
+    parts_o.append(orig[last:])
+    new_o = "".join(parts_o)
+    if same:
+        return new_o, new_o
+    parts_n.append(norm[last:])
+    return new_o, "".join(parts_n)
 
 
 def _known_secrets() -> Iterable[str]:
@@ -225,27 +617,43 @@ def _known_secrets() -> Iterable[str]:
     return out
 
 
-def redact(text: str, profile: str = "outbound") -> str:
-    """Return text with known secrets and secret-looking tokens masked.
+def redact(text: str, profile: str = "outbound", fp_key: Optional[bytes] = None) -> str:
+    """Return text with known secrets and secret-looking values masked.
 
-    `profile` is ``"outbound"`` (default: text leaving the host, today's rules unchanged) or
-    ``"ingest"`` (tool output becoming evidence, and framing for the model: evidence kept,
-    credentials fingerprinted). See the module docstring. Any other profile raises ValueError.
+    `profile` is ``"outbound"`` (default: text leaving the host; plain masks, a superset of
+    ingest) or ``"ingest"`` (tool output becoming evidence, and framing for the model: evidence
+    kept, secrets fingerprinted with `fp_key`, the project's key from `project_key`). Without
+    `fp_key`, ingest masks secrets with the plain ``[REDACTED]``. See the module docstring. Any
+    other profile raises ValueError.
     """
     if profile not in PROFILES:
         raise ValueError(f"unknown redaction profile {profile!r}; expected one of {PROFILES}")
     if not text or not isinstance(text, str):
         return text
-    out = text
+    # Every profile runs the same rules on the same text shapes: outbound and keyless ingest
+    # write keyed-shape masks with throw-away digests and turn them into plain masks at the end.
+    # So outbound masks a superset of what ingest masks by construction, before its catch-alls.
+    ctx = _Ctx(profile, fp_key if profile == "ingest" else None)
+    out = _neutralise(text, profile)
     for sec in _known_secrets():
         if sec:
             out = out.replace(sec, _MASK)
+    out = _INVIS_IN_WORD.sub("", out)
+    norm = _norm(out)
+    low = norm.lower()
+    for pat, repl, needle in _RULES:
+        if needle is not None and needle not in low:
+            continue
+        out, norm = _apply(out, norm, pat, repl, ctx)
+    if ctx.made:
+        # The masks this call made with throw-away digests become plain: outbound drops the
+        # format prefix too, ingest without a key keeps it.
+        keep_pfx = profile == "ingest"
+        out = _KEYED_ANY.sub(lambda m: m.group(0) if m.group("d") not in ctx.made else
+                             ((m.group("pfx") or "") if keep_pfx else "") + _MASK, out)
     if profile == "outbound":
-        for pat in _PATTERNS:
-            out = pat.sub(_MASK, out)
-        return out
-    for pat, repl in _INGEST_RULES:
-        out = pat.sub(repl, out)
+        for p in _PATTERNS:
+            out = p.sub(_MASK, out)
     return out
 
 
