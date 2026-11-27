@@ -107,6 +107,26 @@
       "risk_class": "safe_read",
       "cost": "fast"
     },
+    "sbom": {
+      "transport": "stdio",
+      "command": "python",
+      "args": [
+        "servers/sbom_mcp.py"
+      ],
+      "timeout": 660,
+      "comment": "Third-party components and their CVEs. detect_components works offline from the version banners (reforge.libs). cve_lookup queries api.osv.dev and scan_vulnerabilities runs grype, which updates its database online unless GRYPE_DB_AUTO_UPDATE=false: both are network-class and need approval. generate_sbom needs syft. Timeout above the tools' own 600 s default.",
+      "tags": [
+        "library",
+        "component",
+        "third_party",
+        "cve",
+        "dependency",
+        "version",
+        "sbom"
+      ],
+      "risk_class": "network",
+      "cost": "medium"
+    },
     "crypto": {
       "transport": "stdio",
       "command": "python",

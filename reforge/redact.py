@@ -723,9 +723,17 @@ def _known_secrets() -> Iterable[str]:
         from . import config
     except Exception:  # noqa: BLE001
         return []
+    import os
+    values = [getattr(config, name, "")
+              for name in ("ANTHROPIC_API_KEY", "LOCAL_API_KEY", "AUTH_TOKEN")]
+    # The NVD lookup is gone (W1-9) and config no longer reads its key, but an old value can still
+    # sit in the environment, which MCP subprocesses inherit, or in the secrets store. It is still
+    # a secret wherever it turns up.
+    stored = getattr(config, "_secrets", None)
+    values += [os.environ.get("NVD_API_KEY", ""),
+               stored.get("nvd_api_key", "") if isinstance(stored, dict) else ""]
     out = []
-    for name in ("ANTHROPIC_API_KEY", "LOCAL_API_KEY", "AUTH_TOKEN"):
-        v = getattr(config, name, "")
+    for v in values:
         if isinstance(v, str) and len(v) >= 6 and v.lower() not in ("ollama", ""):
             out.append(v)
     return out

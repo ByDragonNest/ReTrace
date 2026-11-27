@@ -1,7 +1,8 @@
 """MCP server: SBOM generation and CVE matching for third-party components.
 
-Component identification (`detect_components`) uses `reforge.libs.fingerprint`, the same banner
-table the static baseline runs, so the model and the deterministic path see the same components.
+Component identification (`detect_components`) uses `reforge.libs.scan_file`, the same detector
+the static baseline runs (raw bytes and UTF-16 text, bounded), so the model and the deterministic
+path see the same components.
 CVE matching is by version range, never by keyword: a keyword query for "openssl 1.1.1" returns
 CVEs for every OpenSSL version ever. Syft produces CPEs and PURLs, and Grype/OSV match them against
 version ranges, so you get "this exact version is affected" instead of "this library has had CVEs
@@ -14,7 +15,6 @@ from __future__ import annotations
 import json
 import os
 import sys
-import re
 import subprocess
 from collections import defaultdict
 from typing import Any, Dict, List
@@ -28,10 +28,10 @@ _REFORGE_ROOT, _TRIED = ensure_reforge()
 
 from mcp.server.fastmcp import FastMCP
 try:
-    from reforge.libs import fingerprint as _fingerprint
+    from reforge.libs import scan_file as _scan_file
     _IMPORT_ERROR = ""
 except Exception as _e:  # noqa: BLE001
-    _fingerprint = None
+    _scan_file = None
     _IMPORT_ERROR = str(_e)
 
 mcp = FastMCP("sbom")
@@ -43,9 +43,16 @@ def _cap(s: str) -> str:
     return s[:CAP] + "\n…(truncated)" if len(s) > CAP else s
 
 
+#: syft and grype each check for a newer release of themselves on every run unless told not to.
+#: That is an outbound call nobody asked for; the vulnerability-DB update is a separate setting
+#: (GRYPE_DB_AUTO_UPDATE) and is described by the manifest's `network` class.
+_NO_SELF_UPDATE = {"SYFT_CHECK_FOR_APP_UPDATE": "false", "GRYPE_CHECK_FOR_APP_UPDATE": "false"}
+
+
 def _run(cmd: List[str], timeout: int = 300) -> Dict[str, Any]:
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, errors="replace")
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, errors="replace",
+                           env={**os.environ, **_NO_SELF_UPDATE})
         return {"ok": p.returncode == 0, "out": p.stdout, "err": p.stderr, "rc": p.returncode}
     except FileNotFoundError:
         return {"ok": False, "err": f"not found: {cmd[0]}"}
@@ -53,23 +60,6 @@ def _run(cmd: List[str], timeout: int = 300) -> Dict[str, Any]:
         return {"ok": False, "err": f"timeout after {timeout}s"}
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "err": str(e)}
-
-
-#: Above this size detect_components refuses rather than reading the whole file into memory.
-FINGERPRINT_LIMIT_MB = 200
-
-
-def _fingerprint_bytes(path: str) -> bytes:
-    """The bytes `reforge.libs.fingerprint` scans: the file itself, then its UTF-16LE text runs
-    narrowed to ASCII, so a banner stored as a wide string (common in Windows resources) matches
-    the same table. Raises OSError when the file cannot be read, ValueError when it is too big."""
-    if os.path.getsize(path) > FINGERPRINT_LIMIT_MB * 1024 * 1024:
-        raise ValueError(f"larger than {FINGERPRINT_LIMIT_MB} MB")
-    with open(path, "rb") as fh:
-        data = fh.read()
-    wide = re.findall(rb"(?:[\x20-\x7e]\x00){6,}", data)
-    return data + b"\n" + b"\n".join(w.decode("utf-16le", "ignore").encode("ascii", "ignore")
-                                     for w in wide)
 
 
 @mcp.tool()
@@ -82,19 +72,21 @@ def detect_components(path: str) -> str:
     not a finding: confirm that the vulnerable code is reachable before reporting a CVE.
     Statically linked libraries are the usual source of the highest-severity findings on a
     closed-source executable, because nobody patches what they forgot they bundled."""
-    if _fingerprint is None:
+    if _scan_file is None:
         return missing_reforge_message("detect_components", _TRIED, _IMPORT_ERROR)
     if not os.path.isfile(path):
         return f"file not found: {path}. Pass the absolute path of the target binary."
     try:
-        found = _fingerprint(_fingerprint_bytes(path))
-    except (OSError, ValueError) as e:
+        res = _scan_file(path)
+    except OSError as e:
         return f"Cannot read {os.path.basename(path)} for fingerprinting: {e}."
+    found = res["components"]
+    cut = ("\nTruncated: " + "; ".join(res["notes"]) + "." if res["truncated"] else "")
     if not found:
         return ("No version banner recognised.\n"
                 "That does not mean there are no dependencies: many libraries leave no banner. "
                 "Try `generate_sbom` (Syft), which uses more techniques, or look for the symbols "
-                "in the decompiler.")
+                "in the decompiler." + cut)
     lines = [f"# Components detected in {os.path.basename(path)} ({len(found)})\n"]
     for c in sorted(found, key=lambda c: (c["library"].lower(), c["version"])):
         lines.append(f"- **{c['library']}** {c['version']}  "
@@ -102,6 +94,8 @@ def detect_components(path: str) -> str:
     lines.append("\nEach is identified by a version string only. `cve_lookup` matches by version "
                  "range; a CVE for the version is still a candidate until the vulnerable code is "
                  "shown to be reachable.")
+    if cut:
+        lines.append(cut)
     return _cap("\n".join(lines))
 
 
