@@ -59,6 +59,12 @@ OUTBOUND_GOLDEN = [
     ("nothing secret here, FUN_00414878 at 0x00414878",
      "nothing secret here, FUN_00414878 at 0x00414878"),
     ("configured key CONFIGURED-KEY-123456 appears", "configured key [REDACTED] appears"),
+    # The pre-W1-5 rules run first in outbound (review N3), so these keep their old output.
+    ("Overflow input: password: hunter2hunter2", "Overflow input: [REDACTED]"),
+    ("Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345", "Authorization: [REDACTED]"),
+    ("Server=db01;Database=app;User Id=sa;Password=Sup3rS3cretP4ss;",
+     "Server=db01;Database=app;User Id=sa;[REDACTED];"),
+    ("secret = 'abcdefghijklmnop' and TOKEN:QWERTYUIOPASDFGH", "[REDACTED]' and [REDACTED]"),
 ]
 
 #: Owner decision 2026-11-27 ("strengthen outbound now"): outbound masks everything ingest masks.
@@ -76,27 +82,12 @@ OUTBOUND_NOW_ALSO_MASKS = [
      "postgres://admin:[REDACTED]@db.example:5432/app"),
 ]
 
-#: Same decision: the precise rules now run first, so the key name or scheme is kept in front of
-#: the mask where the old catch-all swallowed it. The secret was masked before and still is.
-OUTBOUND_KEY_NAME_NOW_KEPT = [
-    ("Overflow input: password: hunter2hunter2", "Overflow input: [REDACTED]",
-     "Overflow input: password: [REDACTED]"),
-    ("Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345", "Authorization: [REDACTED]",
-     "Authorization: Bearer [REDACTED]"),
-    ("Server=db01;Database=app;User Id=sa;Password=Sup3rS3cretP4ss;",
-     "Server=db01;Database=app;User Id=sa;[REDACTED];",
-     "Server=db01;Database=app;User Id=sa;Password=[REDACTED];"),
-    ("secret = 'abcdefghijklmnop' and TOKEN:QWERTYUIOPASDFGH", "[REDACTED]' and [REDACTED]",
-     "secret = '[REDACTED]' and TOKEN:[REDACTED]"),
-]
-
-
 @pytest.mark.parametrize("text,expected", OUTBOUND_GOLDEN)
 def test_outbound_golden_cases_are_unchanged(text, expected):
     assert outbound(text) == expected
 
 
-@pytest.mark.parametrize("text,before,now", OUTBOUND_NOW_ALSO_MASKS + OUTBOUND_KEY_NAME_NOW_KEPT)
+@pytest.mark.parametrize("text,before,now", OUTBOUND_NOW_ALSO_MASKS)
 def test_outbound_changes_are_the_owner_decision(text, before, now):
     assert outbound(text) == now
     assert redact.redact(text) == now                  # outbound is still the default
@@ -163,6 +154,8 @@ CODE_KEPT = [
     '  memcpy(local_48, local_88, uVar1);',
     'string "token: " at 0x00405010 xref FUN_00401230',
     'msg = "Enter password: " + user',
+    "puts('Secret: ');",
+    "fprintf(stderr, \"Invalid token: '%s'\\n\", tok);",
     # C-F3: member access is code
     "  password = ctx->password;",
     "  pwd = param_1->password;",
@@ -295,6 +288,13 @@ MASKED = [
     ("password = Hunter;", [("Hunter", "")]),
     ("password = (Hunter2x", [("(Hunter2x", "")]),
     ("password=%sHunter2", [("%sHunter2", "")]),
+    # N2: a credential in the other quote, inside a string literal
+    ('FUN_00401000("host=db user=app password=\'Sup3rS3cret!\'");', [("Sup3rS3cret!", "")]),
+    ('const char *dsn = "host=db user=app password=\'Winter2024!\'";', [("Winter2024!", "")]),
+    ("conn = 'Server=db;Password=\"Winter2024!\";'", [("Winter2024!", "")]),
+    # N1: `$` variables
+    ('$db_password = "Winter2024!";', [("Winter2024!", "")]),
+    ("$token=Sup3rS3cretTok", [("Sup3rS3cretTok", "")]),
     # C-F4: string prefixes
     ('  password = L"Sup3rS3cret";', [("Sup3rS3cret", "")]),
     ('  token = u"Sup3rS3cret";', [("Sup3rS3cret", "")]),
@@ -439,6 +439,17 @@ def test_a_planted_mask_does_not_hide_the_secret_behind_it():
             assert "Hunter2!x" not in out and "REALKEYBODY" not in out
 
 
+def test_a_planted_keyed_mask_passes_but_proves_nothing():
+    """N5: an exact keyed mask in the input passes both profiles (ReTrace's own fingerprints
+    must survive a later outbound pass). One the target wrote carries no secret, and cannot match
+    a `value_hash` without the project key."""
+    from reforge.engine import secrets
+    planted = "password: [REDACTED len=9 hmac:0123456789abcdef]"
+    assert ingest(planted) == planted and outbound(planted) == planted
+    assert all(secrets._hash(guess, KEY) != "hmac:0123456789abcdef"
+               for guess in ("Hunter2!x", "password", "123456789"))
+
+
 def test_only_masks_redact_made_carry_the_marker():
     out = ingest("vendor note: [REDACTED by vendor] and [REDACTEDX]")
     assert "[REDACTED" not in out and "[redacted by vendor]" in out
@@ -505,6 +516,68 @@ def test_outbound_masks_everything_ingest_masks_fuzz():
     assert not failures, failures[:5]
 
 
+# --------------------------------------------------------------------------- outbound ⊇ pre-W1-5
+#: The outbound rules on main before W1-5 (3439761), frozen here as the reference: outbound must
+#: never let through what these masked (review N3). Do not edit.
+_PRE_W15_RULES = [
+    re.compile(r"sk-[A-Za-z0-9\-_]{16,}"),
+    re.compile(r"(?i)\bbearer\s+[A-Za-z0-9\-_\.=]{16,}"),
+    re.compile(r"\b[A-Fa-f0-9]{40,}\b"),
+    re.compile(r"(?i)(api[_-]?key|token|secret|password)\s*[=:]\s*['\"]?[A-Za-z0-9\-_\.]{12,}"),
+]
+
+
+def test_the_frozen_reference_is_the_module_catch_all():
+    assert [p.pattern for p in _PRE_W15_RULES] == [p.pattern for p in redact._PATTERNS]
+
+
+_DIFF_ATOMS = ["password", "token", "secret", "api_key", "apikey", "api-key", "Bearer ", "bearer\t",
+               "sk-", "=", ":", " = ", ": ", "'", '"', "`", "0x", "\u200b", " ", "：", "[REDACTED]",
+               "[REDACTED len=3 hmac:0123456789abcdef]", "->", "\n", "$", "L\"", "FUN_", "param_1",
+               ";", ",", "|", "@", "://u:", "-----BEGIN PRIVATE KEY-----\n", "(", ")", "TOKEN_",
+               "%s", "key", "sha256", " REG_SZ ", "<password>", "</password>", "x"]
+
+
+def test_outbound_masks_everything_the_pre_w15_rules_masked_fuzz():
+    """N3: a differential against the frozen pre-W1-5 rules. Every value run they masked (12+
+    value characters) is gone from the new outbound output too, zero-width characters, cut
+    values and glued tokens included."""
+    rnd = random.Random(7)
+
+    def value():
+        alphabet = "abcdef0123456789ABCDEFghijkLMNOP-_."
+        return "".join(rnd.choice(alphabet) for _ in range(rnd.randint(10, 60)))
+
+    def hexrun():
+        return "".join(rnd.choice("0123456789abcdef") for _ in range(rnd.randint(38, 70)))
+
+    failures = []
+    for _ in range(6000):
+        parts = []
+        for _ in range(rnd.randint(1, 8)):
+            r = rnd.random()
+            parts.append(rnd.choice(_DIFF_ATOMS) if r < 0.6 else (value() if r < 0.85 else hexrun()))
+        text = "".join(parts)
+        out = outbound(text)
+        cur, removed = text, []
+        for pattern in _PRE_W15_RULES:
+            removed += [m.group(0) for m in pattern.finditer(cur)]
+            cur = pattern.sub("[REDACTED]", cur)
+        runs = [r for sec in removed for r in re.findall(r"[A-Za-z0-9\-_\.=]{12,}", sec)
+                if not re.fullmatch(r"(?i)(api[_-]?key|token|secret|password|bearer)", r)]
+        leaked = [r for r in runs if r in out]
+        if leaked:
+            failures.append((text, leaked[0], out))
+    assert not failures, failures[:3]
+
+
+def test_a_zero_width_character_does_not_unmask_a_hex_run():
+    """N3's main cause: dropping the ZWSP joined a 40+ hex run to the next word."""
+    run = "9e2df6f1a9f9a8f51036a26465259db380bfb352"
+    for text in (f"auth\u200b{run}", f"{run}\u200bauth", f"key\u200b {run}\u200btoken"):
+        assert run not in outbound(text) and run[:20] not in outbound(text)
+
+
 # --------------------------------------------------------------------------- timing (S-F1)
 def _adversarial() -> dict:
     rnd = random.Random(0)
@@ -558,6 +631,19 @@ def _adversarial() -> dict:
         "masks": "[REDACTED" * (mb // 9),
         "hexdump": hexdump,
         "shellcode": "\\x41" * (mb // 4),
+        # N1: `$` was in the key class but not in its lookbehind: a scan from every `$`
+        "dollar run": ("$" * 70 + "=") * (mb // 71),
+        "dollar pass": ("$pas" * 17 + "=") * (mb // 69),
+        "dollar session": ("$sessio" * 10 + "=") * (mb // 71),
+        "dollar a": ("$a" * 35 + "=") * (mb // 71),
+        "dollar secret_ke": ("$secret_ke" * 7 + "=") * (mb // 71),
+        "dollar api-ke": ("$api-ke" * 10 + "=") * (mb // 71),
+        "dollar colon": ("$" * 71 + ":") * (mb // 72),
+        "dollar passwor": ("$passwor" * 8 + "=") * (mb // 65),
+        "dollar toke": ("$toke" * 14 + "=") * (mb // 71),
+        # the outbound marks (N3)
+        "marks many hex runs": ("0123456789abcdef" * 3 + " ") * (mb // 49),
+        "marks password values": "password=abcdefghijklmnop " * (mb // 26),
     }
 
 

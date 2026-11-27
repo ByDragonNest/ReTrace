@@ -28,19 +28,26 @@ Two profiles, because the same text has two different jobs:
   becomes the plain ``[REDACTED]``: there is no unsalted fallback.
 
 * ``outbound`` (the default) is for text leaving the host: model egress, operational logs, the
-  support bundle. It masks a superset of ``ingest``: the same rules with the plain ``[REDACTED]``,
-  then the pre-W1-5 catch-alls (any run of 40 or more hex characters included). A keyed
-  fingerprint already present is left intact: it carries no secret. Owner decision 2026-11-27.
+  support bundle. It masks a superset of ``ingest`` AND of the pre-W1-5 outbound, by
+  construction: it marks what the pre-W1-5 rules mask in the input as it came (any run of 40 or
+  more hex characters included), runs the same rules as ingest on the same text with the plain
+  ``[REDACTED]``, masks whatever marked text is still there, then runs the pre-W1-5 rules once
+  more. A keyed fingerprint already present is left intact: it carries no secret. Owner decision
+  2026-11-27; review N3.
 
 Both profiles run the same rules on the same text: outbound, and ingest without a key, write the
 keyed shape with throw-away digests and turn those masks plain at the end, so what one rule wrote
-cannot change what a later rule sees, and outbound ⊇ ingest holds by construction.
+cannot change what a later rule sees.
 
 Both profiles first neutralise a literal ``[REDACTED`` in the input that is not a mask of the
 exact shape this module writes, or that does not end its value (it becomes ``[redacted``, with
 ``_`` for spaces), so a target cannot plant a mask that hides the secret behind it, and a mask in
-the output is one ReTrace made. ``outbound`` also neutralises the plain ``[REDACTED]``, so
-``out.count(_MASK)`` counts the masks that call added. Key names are matched after NFKC normalisation and with zero-width and bidi characters removed.
+the output was made by ReTrace with one exception: an exact keyed mask in the input
+(``[REDACTED len=9 hmac:0123456789abcdef]``) passes, because ReTrace's own fingerprints must
+pass a later outbound pass. A planted one carries no secret, and cannot match a ``value_hash``
+without the project key. ``outbound`` also neutralises the plain ``[REDACTED]``, so
+``out.count(_MASK)`` counts the masks that call added. Key names are matched after NFKC
+normalisation and with zero-width and bidi characters removed.
 Code behind a credential key is not a value and is kept (``password = FUN_00401a30(param_1);``,
 ``printf("Password: %s")``, ``token: TOKEN_ELEVATION``), so decompiled evidence of how a program
 handles its password stays readable, and a prompt literal (``"Enter password: "``) is not a key.
@@ -51,6 +58,7 @@ per `strings` row is not reassembled.
 """
 from __future__ import annotations
 
+import bisect
 import hashlib
 import hmac
 import re
@@ -82,7 +90,8 @@ _EXACT_MASK = re.compile(r"\A(?:" + _PFX + r")?\[REDACTED(?: len=\d+ hmac:[0-9a-
 # A mask ends a value: one followed directly by more value (`[REDACTED]Hunter2`) is not a mask.
 # `@` ends one only in front of a host (`scheme://user:[REDACTED]@host`), `\` before an escaped
 # line break, `-----` before a PEM END line.
-_MASK_END = re.compile(r"\Z|[\s\"'`,;&<>|)\]}:]|@(?=[A-Za-z0-9\[])|\\[nr]|-----")
+_MASK_END_RE = r"(?:\Z|[\s\"'`,;&<>|)\]}:]|@(?=[A-Za-z0-9\[])|\\[nr]|-----)"
+_MASK_END = re.compile(_MASK_END_RE)
 _MASK_LIKE = re.compile(r"\[REDACTED(?P<tail>\]| len=\d+ hmac:[0-9a-f]{16}\])?")
 
 
@@ -102,9 +111,12 @@ def _neutralise(text: str, profile: str) -> str:
 
 # A keyed-shape mask; those a call wrote with throw-away digests are made plain (see `redact`).
 _KEYED_ANY = re.compile(r"(?P<pfx>" + _PFX + r")?\[REDACTED len=\d+ hmac:(?P<d>[0-9a-f]{16})\]")
-#: A value may not start inside a mask this module wrote.
-_NOT_A_MASK = r"(?-i:(?!(?:" + _PFX + r")?\[REDACTED))"     # case-sensitive: `[redacted` is text
-_MASK_START = re.compile(r"(?:" + _PFX + r")?\[REDACTED[ \]]")
+_MASK_TOKEN = r"(?:" + _PFX + r")?\[REDACTED(?: len=\d+ hmac:[0-9a-f]{16})?\]"
+#: A value is not re-masked when it IS a mask (a whole one, ending its value). A mask followed
+#: by more value (`[REDACTED]!tail`, left by an earlier rule) is masked again with that value.
+#: Case-sensitive: a neutralised `[redacted` is text.
+_NOT_A_MASK = r"(?-i:(?!" + _MASK_TOKEN + _MASK_END_RE + r"))"
+_MASK_TOKEN_RE = re.compile(_MASK_TOKEN)
 
 
 def _already_masked(value: str) -> bool:
@@ -113,20 +125,12 @@ def _already_masked(value: str) -> bool:
 
 
 # --------------------------------------------------------------------------- the fingerprint key
-_KEY_TABLE = """
-CREATE TABLE IF NOT EXISTS project_fingerprint_keys (
-    project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
-    fp_key BLOB NOT NULL,
-    created REAL NOT NULL
-)"""
-
-
 def project_key(pid: Optional[str]) -> Optional[bytes]:
     """The project's 32-byte fingerprint key, created on first use. None when there is no stored
     project to hold it (the caller then gets plain masks, never an unsalted digest).
 
-    The key lives in its own table of the project database, `ON DELETE CASCADE` from the project
-    row, so every way a project is deleted (`Session.delete`, `purge_expired`) deletes its key,
+    The key lives in its own table of the project database (`project_fingerprint_keys`, created
+    by migration 4), `ON DELETE CASCADE` from the project row, so every way a project is deleted (`Session.delete`, `purge_expired`) deletes its key,
     and nothing that serialises a project payload (the JSON mirror, raw export, hand-off, support
     bundle) can carry it.
     """
@@ -140,7 +144,6 @@ def project_key(pid: Optional[str]) -> Optional[bytes]:
     try:
         db.init()
         with db._LOCK, db._connect() as con:
-            con.execute(_KEY_TABLE)
             row = con.execute("SELECT fp_key FROM project_fingerprint_keys WHERE project_id = ?",
                               (pid,)).fetchone()
             if row:
@@ -245,8 +248,12 @@ def _sub_values(m: re.Match, orig: str, ctx: _Ctx) -> Optional[str]:
     out, last, changed = [], start, False
     for (vs, ve), _g in spans:
         value = orig[vs:ve]
-        if not value or _already_masked(value) or _MASK_START.match(orig, vs):
+        if not value or _already_masked(value):
             continue
+        inner = _MASK_TOKEN_RE.match(orig, vs)
+        if inner and inner.end() >= ve:
+            continue                                 # the value is a piece of a mask
+        # A mask followed by more value (`[REDACTED]!tail`) is masked again with that value.
         prefix = ""
         if "pfx" in m.re.groupindex and m.group("pfx") is not None:
             ps, pe = m.span("pfx")
@@ -298,7 +305,7 @@ _CRED_WORDS = (
 )
 # The lookahead is a cheap pre-check: only a token followed by a separator is tried against the
 # word list (the word search is the expensive part, and most tokens are not keys).
-_KEY = (r"(?P<key>(?<![A-Za-z0-9_.\-])(?=[A-Za-z0-9_.\-$]{1,72}[\"']?[ \t]*[:=])"
+_KEY = (r"(?P<key>(?<![A-Za-z0-9_.\-$])(?=[A-Za-z0-9_.\-$]{1,72}[\"']?[ \t]*[:=])"
         r"[A-Za-z0-9_.\-$]{0,64}?(?:" + _CRED_WORDS + r"))")
 _SEP = r"(?P<sep>[\"']?[ \t]*(?::=|=>|[:=])[ \t]*)"
 _VALUE_CH = r"[^\s\"'`,;&<>|]"
@@ -313,7 +320,7 @@ _CRED_KV = re.compile(
     r"(?P<qe>(?P=q)?)"
     # An unquoted value is one word, or the rest of the line when only words follow
     # (`password: correct horse battery staple`).
-    r"|(?P<v>(?:->|" + _VALUE_CH + r")+(?:(?:[ \t]+(?!" + _FRAME + r")[^\s\"'`,;&<>|=:]+)+"
+    r"|(?P<v>(?-i:" + _MASK_TOKEN + r")?(?:->|" + _VALUE_CH + r")+(?:(?:[ \t]+(?!" + _FRAME + r")[^\s\"'`,;&<>|=:]+)+"
     r"(?=[ \t]*(?:\r?\n|\Z)))?))"
 )
 _MIN_VALUE = 4
@@ -348,6 +355,11 @@ _CODE_ASSIGN = re.compile(r"""(?x)(?:
 _CODE_IDENT = re.compile(r"(?:(?:[a-z]+_)+[a-z]+\d{0,2}|[a-z]+(?:[A-Z][a-z]+)+\d{0,2}|[mg]_[A-Za-z]\w*)\Z")
 
 
+# A quoted value that is a placeholder, not a value: `password='%s'`, `token="{token}"`.
+_PLACEHOLDER = re.compile(r"""(?x)(?:
+    %[-+\ #0-9.*]*(?:hh|ll|[hlLqjztIw])?[diouxXeEfFgGaAcCsSpnZ](?:\\[nrt0])*
+  | \$\{[^}\s]*\} | \{\{[^}]*\}\} | \{[A-Za-z_]\w*\} | %[A-Za-z_]\w*% | \$\(?[A-Z_][A-Z0-9_]*\)?
+)\Z""")
 # A leading cast: `(char *)param_1`, `(undefined4 *)local_28`.
 _CAST = re.compile(r"\(\s*(?:(?:const|unsigned|signed|struct|volatile)\s+)*[A-Za-z_]\w*\s*\**\s*\)")
 
@@ -401,13 +413,15 @@ def _kv_repl(m: re.Match, orig: str, ctx: _Ctx) -> Optional[str]:
     sep_o = orig[m.start("sep"):m.end("sep")]
     if m.group("q") is not None:
         lit = ctx.literal.at(m.start("key")) if ctx.literal else ""
-        # A key inside an open literal is a prompt (`printf("Password: ")`), not a key; a quoted
-        # key (`"password": "x"`) closes its literal right after the key.
-        if lit and not sep.startswith(lit):
+        # A key inside an open literal whose quote would close that literal is a prompt
+        # (`printf("Password: ")`), not a key. A quoted key (`"password": "x"`) closes its literal
+        # right after the key, and a value in the OTHER quote is a credential inside a string
+        # (`"host=db password='Sup3r'"`).
+        if lit and m.group("q") == lit and not sep.startswith(lit):
             return None
         vs, ve = m.span("qv")
         value = orig[vs:ve]
-        if _already_masked(value):
+        if _already_masked(value) or _PLACEHOLDER.match(norm[vs:ve]):
             return None
         return (key + sep_o + orig[m.start("cp"):m.end("q")] + ctx.mask(value)
                 + orig[m.start("qe"):m.end("qe")])
@@ -570,14 +584,14 @@ def _rules() -> List[Tuple[re.Pattern, _Repl, Optional[str]]]:
 _RULES = _rules()
 
 
-def _apply(orig: str, norm: str, pat: re.Pattern, repl: _Repl, ctx: _Ctx) -> Tuple[str, str]:
+def _apply(orig: str, norm: str, marks: Optional[str], pat: re.Pattern, repl: _Repl,
+           ctx: _Ctx) -> Tuple[str, str, Optional[str]]:
     """One rule over the text. Matched on the normalised copy, replaced in both (same length per
-    character, so spans agree). A refused match lets the scan resume one character later."""
+    character, so spans agree), and in the outbound marks when there are any. A refused match
+    lets the scan resume one character later."""
     ctx.literal = _LiteralState(norm) if repl is _kv_repl else None
-    same = orig is norm
-    parts_o: List[str] = []
-    parts_n: List[str] = []
-    last = pos = 0
+    spans: List[Tuple[int, int, str]] = []
+    pos = 0
     n = len(norm)
     while pos <= n:
         m = pat.search(norm, pos)
@@ -588,19 +602,119 @@ def _apply(orig: str, norm: str, pat: re.Pattern, repl: _Repl, ctx: _Ctx) -> Tup
             pos = m.start() + 1
             continue
         s, e = m.span()
-        parts_o += [orig[last:s], r]
-        if not same:
-            parts_n += [norm[last:s], _norm(r)]
-        last = e
+        spans.append((s, e, r))
         pos = e if e > s else e + 1
-    if not parts_o:
-        return orig, norm
-    parts_o.append(orig[last:])
-    new_o = "".join(parts_o)
-    if same:
-        return new_o, new_o
-    parts_n.append(norm[last:])
-    return new_o, "".join(parts_n)
+    if not spans:
+        return orig, norm, marks
+    new_o = _splice(orig, spans)
+    new_n = new_o if orig is norm else _splice(norm, [(s, e, _norm(r)) for s, e, r in spans])
+    new_m = None if marks is None else _splice(
+        marks, [(s, e, _replacement_marks(r, orig[s:e], marks[s:e])) for s, e, r in spans])
+    return new_o, new_n, new_m
+
+
+_ANY_MASK = re.compile(r"\[REDACTED(?: len=\d+ hmac:[0-9a-f]{16})?\]")
+
+
+def _replacement_marks(r: str, span: str, old: str) -> str:
+    """Marks for a replacement: its masks are unmarked, and each piece of text it kept verbatim
+    from the span (a key name, a separator, a quote) keeps that text's marks. So a key the old
+    rules swallowed with its value is still masked in outbound, as it was before W1-5, and a key
+    they did not touch is not."""
+    if "1" not in old:
+        return "0" * len(r)
+    out: List[str] = []
+    cur = last = 0
+    for m in list(_ANY_MASK.finditer(r)) + [None]:
+        end = m.start() if m else len(r)
+        piece = r[last:end]
+        if piece:
+            i = span.find(piece, cur)
+            if i < 0:
+                out.append("1" * len(piece))         # not found verbatim: keep it masked
+            else:
+                out.append(old[i:i + len(piece)])
+                cur = i + len(piece)
+        if m:
+            out.append("0" * (m.end() - m.start()))
+            last = m.end()
+    return "".join(out)
+
+
+def _splice(text: str, spans: List[Tuple[int, int, str]]) -> str:
+    parts: List[str] = []
+    last = 0
+    for s, e, r in spans:
+        parts += [text[last:s], r]
+        last = e
+    parts.append(text[last:])
+    return "".join(parts)
+
+
+def _sub_marked(pattern: re.Pattern, func: Callable[[re.Match], str], text: str,
+                marks: Optional[str]) -> Tuple[str, Optional[str]]:
+    """`pattern.sub(func, text)`, keeping the outbound marks aligned (a replacement is unmarked)."""
+    spans = []
+    for m in pattern.finditer(text):
+        r = func(m)
+        if r != m.group(0):
+            spans.append((m.start(), m.end(), r))
+    if not spans:
+        return text, marks
+    new_m = None if marks is None else _splice(marks, [(s, e, "0" * len(r)) for s, e, r in spans])
+    return _splice(text, spans), new_m
+
+
+def _pre_w15_marks(text: str) -> Optional[str]:
+    """Outbound: every character the pre-W1-5 rules masked in the input as it came, applied one
+    after the other exactly as before W1-5, as a `0`/`1` string aligned with the text (W1-5
+    review N3). A later rule never matches inside an earlier mask (`[` is in none of their
+    classes), so each match maps back to one span of the input."""
+    marks: Optional[bytearray] = None
+    cur = text
+    # Masks in `cur`: start in `cur`, and the input span it replaced.
+    masks: List[Tuple[int, int, int]] = []
+    for pattern in _PATTERNS:
+        found = [m.span() for m in pattern.finditer(cur)]
+        if not found:
+            continue
+        if marks is None:
+            marks = bytearray(b"0" * len(text))
+        starts = [c for c, _a, _b in masks]
+        shift = [0]
+        for c, a, b in masks:
+            shift.append(shift[-1] + (b - a) - len(_MASK))
+        for cs, ce in found:
+            k = bisect.bisect_right(starts, cs)       # masks entirely before this match
+            a = cs + shift[k]
+            b = ce + shift[k]
+            marks[a:b] = b"1" * (b - a)
+        # Rebuild `cur` and the mask list with this pattern's matches replaced.
+        merged: List[Tuple[int, int, int]] = []
+        parts: List[str] = []
+        last = 0
+        k = 0
+        offset = 0                                    # len(new) - len(old) so far
+        events = sorted([(c, c + len(_MASK), "old", a, b) for c, a, b in masks]
+                        + [(cs, ce, "new", 0, 0) for cs, ce in found])
+        for st, en, kind, a, b in events:
+            if kind == "old":
+                merged.append((st + offset, a, b))
+                continue
+            kk = bisect.bisect_right(starts, st)
+            ia, ib = st + shift[kk], en + shift[kk]
+            parts += [cur[last:st], _MASK]
+            last = en
+            merged.append((st + offset, ia, ib))
+            offset += len(_MASK) - (en - st)
+        parts.append(cur[last:])
+        cur = "".join(parts)
+        masks = sorted(merged)
+    return None if marks is None else marks.decode("ascii")
+
+
+_MARKED = re.compile(r"1+")
+_MASK_RUN = re.compile(r"(?:\[REDACTED\]){2,}")
 
 
 def _known_secrets() -> Iterable[str]:
@@ -638,20 +752,29 @@ def redact(text: str, profile: str = "outbound", fp_key: Optional[bytes] = None)
     for sec in _known_secrets():
         if sec:
             out = out.replace(sec, _MASK)
-    out = _INVIS_IN_WORD.sub("", out)
+    # Outbound marks what the pre-W1-5 rules match in the input as it came, carries the marks
+    # through every step below, and masks whatever marked text survives: nothing here (such as
+    # dropping a zero-width character that joins a hex run to the next word) can make outbound
+    # mask less than it did before W1-5, and the rules still see the same text as ingest.
+    marks = _pre_w15_marks(out) if profile == "outbound" else None
+    out, marks = _sub_marked(_INVIS_IN_WORD, lambda m: "", out, marks)
     norm = _norm(out)
     low = norm.lower()
     for pat, repl, needle in _RULES:
         if needle is not None and needle not in low:
             continue
-        out, norm = _apply(out, norm, pat, repl, ctx)
+        out, norm, marks = _apply(out, norm, marks, pat, repl, ctx)
     if ctx.made:
         # The masks this call made with throw-away digests become plain: outbound drops the
         # format prefix too, ingest without a key keeps it.
         keep_pfx = profile == "ingest"
-        out = _KEYED_ANY.sub(lambda m: m.group(0) if m.group("d") not in ctx.made else
-                             ((m.group("pfx") or "") if keep_pfx else "") + _MASK, out)
+        out, marks = _sub_marked(
+            _KEYED_ANY, lambda m: m.group(0) if m.group("d") not in ctx.made else
+            ((m.group("pfx") or "") if keep_pfx else "") + _MASK, out, marks)
     if profile == "outbound":
+        if marks is not None and "1" in marks:
+            out = _splice(out, [(m.start(), m.end(), _MASK) for m in _MARKED.finditer(marks)])
+            out = _MASK_RUN.sub(_MASK, out)          # a key and its value: one mask, as before
         for p in _PATTERNS:
             out = p.sub(_MASK, out)
     return out
