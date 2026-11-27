@@ -426,7 +426,7 @@ class AnthropicLLM(BaseLLM):
                                  max_retries=int(getattr(config, 'LLM_MAX_RETRIES', 2)))
         self._model = config.DEFAULT_MODEL
 
-    def _guard(self, payload: str, purpose: str, original: Optional[str] = None) -> str:
+    def _guard(self, payload: str, purpose: str, sent: Optional[str] = None) -> str:
         """Classify, redact and record before anything leaves the host.
 
         Here rather than at the call sites: a check at the caller is a check the next caller
@@ -437,7 +437,7 @@ class AnthropicLLM(BaseLLM):
 
         outbound, _decision = model_gateway.guard(
             payload, provider=self.provider_name, model=self._model,
-            purpose=purpose, cfg=config, original=original)
+            purpose=purpose, cfg=config, sent=sent)
         return outbound
 
     @staticmethod
@@ -480,11 +480,11 @@ class AnthropicLLM(BaseLLM):
         # The whole conversation is classified as one payload: a request is only as safe as its
         # most sensitive part, and classifying message-by-message would let a decompilation ride
         # along beside a benign question.
-        # Redacted first, then guarded: the ledger then classifies and counts the redactions on
-        # exactly what is sent, and nothing depends on comparing two flattenings of the request.
+        # Redacted part by part, then guarded: the decision is made on the payload as it came,
+        # and the ledger counts the redactions on exactly what is sent.
         original = _payload_text(system, messages)
         system, messages = _apply_redaction(system, messages)
-        self._guard(_payload_text(system, messages), purpose="agent_turn", original=original)
+        self._guard(original, purpose="agent_turn", sent=_payload_text(system, messages))
         async with self._c.messages.stream(
                 model=self._model, max_tokens=config.MAX_TOKENS, system=system,
                 messages=messages, tools=tools) as stream:
@@ -499,7 +499,7 @@ class AnthropicLLM(BaseLLM):
         msgs = self._to_messages(history) + [{"role": "user", "content": (extra_user or "").strip() or "(continue)"}]
         original = _payload_text(system, msgs)
         system, msgs = _apply_redaction(system, msgs)
-        self._guard(_payload_text(system, msgs), purpose="completion", original=original)
+        self._guard(original, purpose="completion", sent=_payload_text(system, msgs))
         resp = await self._c.messages.create(
             model=self._model, max_tokens=config.MAX_TOKENS, system=system, messages=msgs)
         self.last_usage = _model_obj_to_dict(getattr(resp, "usage", None))
