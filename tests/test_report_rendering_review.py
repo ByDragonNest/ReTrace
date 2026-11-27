@@ -188,10 +188,11 @@ def test_s3_the_html_export_is_linear_on_1mb(name):
 @pytest.mark.parametrize("name", ["link opens", "nested stars", "unclosed fences",
                                   "same headings", "mixed lines", "pipes"])
 def test_s3_the_word_export_is_linear(name):
-    """python-docx spends about 0.1 ms per paragraph, so Word is measured on 100 KB; the ratio
-    is what catches a quadratic step (its add_paragraph searched the whole body every time)."""
+    """python-docx spends 0.1-0.3 ms per paragraph, so Word is measured on 50 KB (up to 12,500
+    paragraphs); the ratio is what catches a quadratic step (its add_paragraph searched the
+    whole body every time: 40,000 lines took 28 s)."""
     pytest.importorskip("docx")
-    _assert_linear(lambda t: report_docx.to_docx(t, "t"), ADVERSARIAL[name][:100_000],
+    _assert_linear(lambda t: report_docx.to_docx(t, "t"), ADVERSARIAL[name][:50_000],
                    f"docx / {name}")
 
 
