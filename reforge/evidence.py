@@ -183,6 +183,15 @@ RUNTIME_TOOLS: Dict[str, frozenset] = {
 RUNTIME_SERVERS = frozenset(RUNTIME_TOOLS)
 
 
+class EvidenceRecord(dict):
+    """A record built by `make()`, whose runtime flag was computed on the full tool output.
+
+    `Session.add_evidence` keeps the flag of such a record; for any other dict it recomputes the
+    flag from what it has (the full output if passed, the excerpt if it is complete) or sets it
+    to false. Stored and serialised as a plain dict.
+    """
+
+
 def _hash(text: str) -> str:
     return hashlib.sha1((text or "").encode("utf-8", "replace")).hexdigest()[:12]
 
@@ -200,7 +209,7 @@ def make(source: str, summary: str, raw: str = "", *, tool_name: str = "",
         raise ValueError(f"produced_by={produced_by!r} is not one of {sorted(PRODUCERS)}")
     raw = raw or ""
     excerpt = raw[:EXCERPT_CAP]
-    rec = {
+    rec = EvidenceRecord({
         "source": source if source in VALID_SOURCES else "mcp",
         "tool_name": tool_name or "",
         "location": location or {},
@@ -209,7 +218,7 @@ def make(source: str, summary: str, raw: str = "", *, tool_name: str = "",
         "hash": _hash(raw or summary),
         "truncated": bool(truncated or len(raw) > EXCERPT_CAP),
         "produced_by": produced_by,
-    }
+    })
     # Evaluated on the FULL output, here where it is still available (the stored excerpt is
     # capped). Only the host observes; target-bound checks are completed by Session.add_evidence.
     rec[RUNTIME_FLAG] = (produced_by == PRODUCED_BY_HOST and runtime_observation(rec, raw))
