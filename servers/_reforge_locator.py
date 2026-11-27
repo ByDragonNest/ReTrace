@@ -2,7 +2,7 @@
 
 Why this exists
 ---------------
-The four servers bindiff/crypto/hardening/libs import `reforge.*`. If the package is not found,
+The servers bindiff/crypto/hardening/sbom import `reforge.*`. If the package is not found,
 the `import` at the top of the file raises ModuleNotFoundError, the process dies before it can
 even answer the MCP handshake, and the client shows nothing but:
 
@@ -13,9 +13,15 @@ which says nothing about what went wrong. The real cause ends up only in the log
 This module solves two problems:
 
 1. **Finds `reforge` even when the servers have been moved.** It looks, in order, at the
-   REFORGE_PATH environment variable, then walks up the directories from this file, then the CWD
-   and its parents. Copying the servers into a folder outside the project is the most common way
-   to break the import, because `reforge` stays behind.
+   REFORGE_PATH environment variable, then walks up the directories from this file. Copying the
+   servers into a folder outside the project is the most common way to break the import, because
+   `reforge` stays behind: set REFORGE_PATH, or install the package (`pip install -e .`), which
+   the normal import then finds without this module.
+
+   The current directory is deliberately NOT searched. A server copied elsewhere and started
+   from a directory that holds a planted `reforge/` would have imported that package and run it
+   in a process the analyst trusts. The two documented layouts (servers inside the project, or
+   REFORGE_PATH) never needed it.
 
 2. **Never lets the server die.** If the package is not found the server still starts, and the
    tool returns a readable diagnosis inside the client, with the list of paths it tried. A tool
@@ -52,16 +58,6 @@ def _candidate_roots() -> List[str]:
     #    <project>/reforge/, and deeper nestings as well.
     here = os.path.dirname(os.path.abspath(__file__))
     cur = here
-    for _ in range(_MAX_WALK):
-        add(cur)
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            break
-        cur = parent
-
-    # 3. CWD and parents. The CWD an MCP client spawns the process with is unreliable (often
-    #    C:\Windows\system32), but it works when the server is launched by hand.
-    cur = os.path.abspath(os.getcwd())
     for _ in range(_MAX_WALK):
         add(cur)
         parent = os.path.dirname(cur)
@@ -108,7 +104,7 @@ def missing_reforge_message(module: str, tried: List[str], original_error: str =
         "no logic of its own to run.",
         "",
         "**Most likely cause:** the server files were copied into a folder outside the project and",
-        "`reforge/` stayed behind. The four servers bindiff, crypto, hardening and libs must stay",
+        "`reforge/` stayed behind. The servers bindiff, crypto, hardening and sbom must stay",
         "next to the package, or be told where it is.",
         "",
         "**How to fix it — pick one of the three:**",

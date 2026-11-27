@@ -46,7 +46,7 @@ _DIST_FOR_IMPORT = {
 }
 
 # Imported by the bundled MCP servers or installed as OS packages, never part of the wheel.
-_OUT_OF_SCOPE = {"angr", "frida", "frida_tools", "floss", "_reforge_locator", "_toolpath"}
+_OUT_OF_SCOPE = {"angr", "frida", "frida_tools", "_reforge_locator", "_toolpath"}
 
 # Packages ReTrace can use but must never distribute, with the reason. Each one must be imported
 # lazily and must degrade cleanly when absent - asserted by

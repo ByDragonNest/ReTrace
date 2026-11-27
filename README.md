@@ -130,7 +130,7 @@ partial relaxation. `reforge/settings.py` is the full, documented list.
 > Safety settings are deliberately **not** migrated — see "Shipped posture" below.
 
 **Secrets are never configuration.** Provider keys and the access token live in the secrets store
-under `REFORGE_STATE_DIR`, or come from the environment (`ANTHROPIC_API_KEY`, `NVD_API_KEY`,
+under `REFORGE_STATE_DIR`, or come from the environment (`ANTHROPIC_API_KEY`,
 `REFORGE_TOKEN`, `REFORGE_NEO4J_PASSWORD`). They are never written to `settings.json`, to the
 source tree, to a report or to a log.
 
@@ -158,7 +158,6 @@ ReTrace ships closed and is opened deliberately. The full posture is printed at 
 | `backup_retention_count` | `10` | pre-migration backups kept |
 | `auth_trust_localhost` | `true` on `workstation`, forced `false` on `team` | who may call the API from this machine without a credential |
 | `auth_required` | `true` | `/api` is authenticated |
-| `nvd_online_lookup` | `false` | no outbound request unless you ask for one |
 | `operating_profile` | `frontier` on `workstation`, forced `hybrid` on `team` | what may leave this machine when a model is called |
 | `allow_unisolated_execution` | `true` on `workstation`, forced `false` on `team` | whether target code may run in the ReTrace process |
 | `report_use_llm_enrichment` | `false` | the report is deterministic |
@@ -298,7 +297,7 @@ Automation uses the `X-Reforge-Token` header. The API does **not** accept a toke
 string.
 
 Create **`mcp.servers.json`** for your machine by copying `reforge/mcp.servers.default.json`: it declares every MCP server ReTrace connects to, and it is git-ignored because it holds this machine's paths and ports.
-Most (Procmon, hardening, libs, crypto, bindiff, floss, tshark) ship inside this repo and just
+Most (Procmon, hardening, crypto, bindiff, tshark) ship inside this repo and just
 need their optional pip dependency (see `requirements-servers.txt`). **x64dbg** needs its HTTP
 plugin loaded in the debugger. A server that cannot start is reported by name in *Servers &
 tools* and in the log, and never stops the rest.
@@ -362,7 +361,7 @@ Click **Report** for the structured write-up.
    (`vuln_triage`, `vulnerability_audit`, `patch_diff`, `supply_chain_audit`,
    `dynamic_confirmation`, `report_only`). The agent calls MCP tools (Ghidra for
    disassembly/decompilation/xrefs, x64dbg for dynamic confirmation, Procmon for runtime
-   behaviour, plus the bundled hardening/libs/crypto/floss/tshark/bindiff servers) and
+   behaviour, plus the bundled hardening/crypto/tshark/bindiff servers) and
    records **evidence** for everything it observes.
 3. **Findings get promoted, not asserted.** The agent (or the deterministic heuristic engine)
    proposes a finding with severity, CWE, location and evidence references. The
@@ -469,8 +468,8 @@ truth):
   API: `POST /api/graph/diff`.
 - **Interoperable export** (`reforge/sbom_sarif.py`) — **SARIF 2.1.0** from findings (consumable
   by GitHub code scanning / VS Code) and a **CycloneDX 1.5** SBOM of embedded third-party
-  components, optionally enriched with candidate CVEs via NVD (`?online=true`). API:
-  `GET /api/projects/{pid}/export/sarif`, `…/export/cyclonedx[?online=true]`.
+  components, built offline from their version banners (no CVE lookup). API:
+  `GET /api/projects/{pid}/export/sarif`, `…/export/cyclonedx`.
 - **Ghidra xref enrichment job** (`reforge/xref_enrich.py`) — discovers the Ghidra MCP xref tool,
   queries real call sites for each candidate sink, and refines source→sink chains with the actual
   function+address. Read-only; degrades cleanly when Ghidra isn't connected.
@@ -485,10 +484,8 @@ isn't installed, calling it returns a clear "install X" message instead of faili
 | Server | Tool | What it does | Extra dependency |
 | --- | --- | --- | --- |
 | `hardening` | `hardening_audit(path)` | PE/ELF exploit-mitigation audit (DEP/NX, ASLR/PIE, stack canary, CFG, SafeSEH, RELRO, FORTIFY, Authenticode) | none (pure-Python + `pefile`) |
-| `libs` | `fingerprint_libraries(path, online=False)` | Detects embedded third-party libraries + versions → known CVEs | none |
 | `bindiff` | `binary_diff(path_a, path_b)` | Security-oriented patch diff between two binary versions | none |
 | `crypto` | `crypto_secrets_scan(path)` | Weak crypto, insecure RNG, hardcoded secrets (redacted) | none |
-| `floss` | `floss_obfuscated_strings(path)` | Stack/tight/decoded string extraction | `flare-floss` |
 | `tshark` | `tshark_protocols/http/dns/conversations(pcap)` | PCAP protocol analysis | `tshark` on `PATH` |
 
 Install the optional dependencies you want with `pip install -r requirements-servers.txt`

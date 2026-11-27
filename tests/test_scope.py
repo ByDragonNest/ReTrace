@@ -91,6 +91,65 @@ def test_evidence_sources_do_not_include_malware_tools():
     from reforge import evidence
     assert "yara" not in evidence.VALID_SOURCES
     assert "capa" not in evidence.VALID_SOURCES
+    assert "floss" not in evidence.VALID_SOURCES
+
+
+# --------------------------------------------------------------------------- W1-9 removals
+#: Removed in W1-9 (backlog 2026-11-26), with why. A server listed here must not come back.
+_REMOVED_SERVERS = {
+    "findings": "a second findings store in ~/.va_findings.sqlite that bypassed intake.admit() "
+                "and carried its own lenient CVSS scorer; use add_finding / retrace_add_finding",
+    "libs": "NVD keyword CVE search (noise); sbom does identification and version-range matching",
+    "floss": "stack/tight/decoded string recovery is malware-analysis tooling",
+}
+
+
+@pytest.mark.parametrize("server", sorted(_REMOVED_SERVERS))
+def test_removed_servers_stay_removed(server):
+    import json
+    for tree in ("servers", "mcp_servers", "reforge/servers"):
+        assert not (ROOT / tree / f"{server}_mcp.py").exists(), (
+            f"{tree}/{server}_mcp.py is back: {_REMOVED_SERVERS[server]}")
+    assert not (ROOT / "reforge" / "manifests" / f"{server}.json").exists()
+    cfg = json.loads((ROOT / "reforge" / "mcp.servers.default.json").read_text(encoding="utf-8"))
+    assert server not in cfg.get("mcpServers", cfg)
+    from reforge import team
+    for name, role in team.load_roles().items():
+        assert server not in role["servers"], f"role {name} still asks for {server}"
+
+
+def test_no_server_keeps_a_database_of_its_own():
+    """Findings live in the project, admitted by engine/intake.admit(). A server with its own
+    sqlite store (findings_mcp did this) records findings the report never reads."""
+    import ast
+    for path in sorted((ROOT / "servers").glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names = [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                names = [node.module or ""]
+            else:
+                continue
+            assert not any(n.split(".")[0] == "sqlite3" for n in names), (
+                f"{path.name} imports sqlite3: record findings through retrace_add_finding")
+
+
+def test_component_identification_makes_no_network_call():
+    """The libs NVD keyword lookup is gone (W1-9). reforge.libs is offline identification only;
+    CVE matching by version range is the sbom server's job."""
+    import ast
+    import inspect
+
+    from reforge import libs
+    tree = ast.parse(inspect.getsource(libs))
+    imported = {(n.module or "") if isinstance(n, ast.ImportFrom) else a.name
+                for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))
+                for a in (n.names if isinstance(n, ast.Import) else [None])}
+    for net in ("urllib", "urllib.request", "http", "http.client", "socket", "requests", "httpx"):
+        assert net not in imported, f"reforge.libs imports {net}"
+    assert not hasattr(libs, "nvd_lookup")
+    assert list(inspect.signature(libs.audit).parameters) == ["path"]
 
 
 def test_string_categories_have_no_persistence_bucket():

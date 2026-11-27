@@ -183,6 +183,30 @@ def sync_graph(project_id: str, graph_json: Dict[str, Any]) -> Dict[str, Any]:
             "database": db, "uri": config.NEO4J_URI}
 
 
+def delete_project(project_id: str) -> Dict[str, Any]:
+    """Delete a deleted project's mirror from Neo4j (`session.remove_project_files`).
+
+    A synced graph holds the project's function names, strings and finding titles; deleting the
+    project in ReTrace must delete it there too. Best effort: never raises, reports what happened.
+    """
+    if not is_enabled():
+        return {"ok": True, "skipped": "neo4j sync is not enabled"}
+    if not driver_available():
+        return {"ok": False, "error": "the 'neo4j' driver is not installed; delete the project's "
+                                      "ReforgeNode nodes by hand"}
+    db = getattr(config, "NEO4J_DATABASE", "neo4j")
+    try:
+        drv = _connect()
+        try:
+            with drv.session(database=db) as s:
+                s.run("MATCH (n:ReforgeNode {project_id:$pid}) DETACH DELETE n", pid=project_id)
+        finally:
+            drv.close()
+    except Exception as exc:                 # noqa: BLE001 - an external database is best effort
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    return {"ok": True, "database": db}
+
+
 # --------------------------------------------------------------------------- Cypher export (fallback)
 def _cypher_literal(props: Dict[str, Any]) -> str:
     parts = []

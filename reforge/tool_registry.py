@@ -23,7 +23,7 @@ ALWAYS_ON_RE = re.compile(
 
 _PHASE_HINTS = {
     "triage":         ["list_imports","list_functions","get_metadata","get_loaded_file_summary","list_sections"],
-    "classification": ["floss","entropy","strings","libs","classify"],
+    "classification": ["component","sbom","entropy","strings","classify"],
     "imports":        ["list_imports","find_dangerous_imports","get_metadata","import"],
     "attack_surface": ["find_dangerous_imports","sink","attack","decompile","xref"],
     "vuln_hunting":   ["decompile","xref","callers","string_uses","disassemble","get_function","strings"],
@@ -117,7 +117,7 @@ class ToolRegistry:
             if phase_hints:
                 score += sum(2 for h in phase_hints if h in name_l or h in tags_l)
 
-            if i.cost == "slow" and not any(t in ("decoded", "slow", "floss") for t in terms):
+            if i.cost == "slow" and not any(t in ("decoded", "slow") for t in terms):
                 score -= 2
 
             if score > 0:

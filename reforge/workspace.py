@@ -12,6 +12,7 @@ Confinement is governed by config.ALLOW_OUTSIDE_WORKSPACE:
 """
 import logging
 import re
+import sys
 from pathlib import Path
 
 from . import config
@@ -47,11 +48,197 @@ def workspace_dir() -> Path:
     return d
 
 
+#: The one project-id grammar. `Session` generates ``uuid4().hex[:12]`` (12 lowercase hex digits);
+#: the wider form admits the short lowercase ids older installs and fixtures use. Lowercase only,
+#: no dot, no separator: an id is a single directory and file name component on every file
+#: system, including the case-insensitive ones, so no two accepted ids name the same file and no
+#: accepted id names a file outside the directory it is joined to.
+_PROJECT_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+
+
+def is_project_id(value) -> bool:
+    """Whether `value` is a well-formed project id. Everything that builds a path from a project
+    id, or looks one up, checks this first; anything else is answered as "no such project"."""
+    return (isinstance(value, str) and _PROJECT_ID.fullmatch(value) is not None
+            and sanitize_filename(value) == value)
+
+
+class ProjectGone(UnsafePathError):
+    """The project was deleted in this process: nothing may write under its directory again."""
+
+
+#: Projects hard-deleted or purged by this process. An upload, an evidence write or a graph save
+#: that was already in flight when the project was deleted would otherwise recreate
+#: `workspace/<pid>/` after its removal, holding the client's data for a project nobody can see.
+#: Ids are random and never reused, so the set only grows by deletions.
+_TOMBSTONES: set = set()
+
+
+def mark_deleted(project_id: str) -> None:
+    _TOMBSTONES.add(project_id)
+
+
+def unmark_deleted(project_id: str) -> None:
+    """For a deletion that failed and kept the project (its files could not be removed)."""
+    _TOMBSTONES.discard(project_id)
+
+
+def is_deleted(project_id: str) -> bool:
+    return project_id in _TOMBSTONES
+
+
 def project_dir(project_id: str) -> Path:
-    pid = sanitize_filename(project_id) or "default"
-    d = workspace_dir() / pid
+    """``workspace/<project_id>/``, created on first use.
+
+    Refuses an id outside the project-id grammar (it used to be sanitised into some other
+    directory name, possibly another project's, or "default") and the id of a project deleted by
+    this process (`ProjectGone`).
+    """
+    if not is_project_id(project_id):
+        raise UnsafePathError(f"not a project id: {project_id!r}")
+    if is_deleted(project_id):
+        raise ProjectGone(f"project {project_id} has been deleted")
+    d = workspace_dir() / project_id
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def project_of_path(resolved: Path) -> str:
+    """The real name of the workspace entry `resolved` sits under (``workspace/<name>/...``), or "".
+
+    A file directly in the workspace root, or a path outside the workspace, belongs to no entry
+    and answers "". The caller decides whether the name is a project it may see.
+
+    Matched by file identity, not by spelling. On a case-insensitive file system (APFS, NTFS)
+    ``.../WORKSPACE/<pid>/...`` or ``<ws>/<PID>/...`` is the same file as the canonical path but
+    not a string prefix of it, which made a lexical check answer "no project". The workspace is
+    found as the ancestor that is the same directory (`os.path.samefile`), and the next component
+    is mapped to the real directory entry by ``(st_dev, st_ino)``.
+    """
+    import os
+
+    p = Path(resolved)
+    ws = workspace_dir()
+    anchor = None
+    for ancestor in p.parents:
+        try:
+            if os.path.samefile(ancestor, ws):
+                anchor = ancestor
+                break
+        except OSError:
+            continue
+    if anchor is None:
+        return ""
+    rest = p.parts[len(anchor.parts):]
+    if len(rest) < 2:                          # the workspace root itself, or a file directly in it
+        return ""
+    first = rest[0]
+    try:
+        st = os.stat(anchor / first)
+        with os.scandir(ws) as entries:
+            for entry in entries:
+                try:
+                    # The real directory, not a link to it: `resolved` has no links left in it.
+                    est = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if (est.st_dev, est.st_ino) == (st.st_dev, st.st_ino):
+                    return entry.name
+    except OSError:
+        pass
+    # Not an existing entry: report the spelling given. The caller fails closed on a name that is
+    # not a live project it may see.
+    return first
+
+
+def remove_project_dir(project_id: str) -> dict:
+    """Delete ``workspace/<project_id>/`` (artifacts, evidence, exports, graph files), confined.
+
+    Called when a project is deleted for good (`SessionStore.delete`, `db.purge_expired`); a soft
+    delete keeps the directory so `restore_project` gives the analyst back a whole project.
+
+    Confinement, because this is the one place ReTrace deletes a tree it did not just create:
+
+    * the project id must match the project-id grammar (`is_project_id`); an id that does not
+      could name another project's directory, or a path, so it is refused;
+    * the directory is addressed as ``<resolved workspace root>/<pid>`` and its resolved parent must
+      be that root, so nothing outside the workspace is ever a candidate;
+    * a symlink at ``workspace/<pid>`` is unlinked, never followed: the link goes, its target stays;
+    * `shutil.rmtree` removes symlinks inside the tree as links and never descends into them, and
+      refuses a top-level symlink swapped in after the check above (it uses the fd-based,
+      symlink-attack-resistant implementation where the platform has one: Linux and macOS);
+    * the removal is verified afterwards, and a leftover is logged as an error, as
+      `execution.job_workspace` does for job workspaces.
+
+    Returns ``{"removed", "files_removed", "bytes_removed", "path", "error"}`` for the audit record;
+    ``removed`` means nothing of the project's directory is left (true when there was none).
+    """
+    import os
+    import shutil
+
+    out = {"removed": False, "files_removed": 0, "bytes_removed": 0, "path": "", "error": ""}
+    pid = str(project_id or "")
+    if not is_project_id(pid):
+        out["error"] = "project id is not a safe directory name; nothing removed"
+        log.error("refusing to remove the workspace of project %r: its id is not a safe "
+                  "directory name, so the directory it maps to may belong to another project", pid)
+        return out
+    root = Path(getattr(config, "WORKSPACE_DIR", config.ROOT / "workspace"))
+    if not root.exists():
+        out["removed"] = True                        # nothing there, nothing left
+        return out
+    root = root.resolve()
+    target = root / pid
+    out["path"] = str(target)
+    if os.path.islink(target):
+        # A link where the project directory should be: remove the link, never what it points at.
+        try:
+            points_to = os.readlink(target)
+            os.unlink(target)
+            out["removed"] = True
+            log.warning("workspace/%s was a symlink (to %s); the link was removed and its target "
+                        "left untouched", pid, points_to)
+        except OSError as exc:
+            out["error"] = f"could not remove the symlink: {exc}"
+        return out
+    if not target.exists():
+        out["removed"] = True                        # the project never wrote a file
+        return out
+    if not target.is_dir():
+        out["error"] = "workspace entry for the project is not a directory; nothing removed"
+        return out
+    if target.resolve().parent != root:
+        out["error"] = "project directory resolves outside the workspace; nothing removed"
+        log.error("refusing to remove %s: it resolves outside the workspace root %s", target, root)
+        return out
+    files = size = 0
+    for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+        for name in filenames + [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))]:
+            try:
+                st = os.lstat(os.path.join(dirpath, name))
+            except OSError:
+                continue
+            files += 1
+            if not os.path.islink(os.path.join(dirpath, name)):
+                size += st.st_size
+    errors: list = []
+
+    def _record(_fn, path, exc_or_info):
+        exc = exc_or_info[1] if isinstance(exc_or_info, tuple) else exc_or_info
+        errors.append(f"{path}: {exc}")
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(target, onexc=_record)
+    else:                                            # Python 3.10/3.11
+        shutil.rmtree(target, onerror=_record)
+    out["removed"] = not target.exists()
+    out["files_removed"], out["bytes_removed"] = files, size
+    if not out["removed"]:
+        left = sum(1 for _ in target.rglob("*")) if target.is_dir() else 0
+        out["error"] = f"{left} entr(ies) left after removal" + (f": {errors[0]}" if errors else "")
+        log.error("PROJECT WORKSPACE NOT DELETED: %s still exists (%d entries). A client's files "
+                  "may be left on disk.", target, left)
+    return out
 
 
 def allowed_roots() -> list:
@@ -93,6 +280,60 @@ def _reject_if_deny_listed(resolved: Path) -> None:
         raise UnsafePathError("access to a sensitive directory (.ssh) denied")
 
 
+#: Entries of STATE_ROOT that are ReTrace's state, refused even when STATE_ROOT is the source
+#: tree (the default without REFORGE_STATE_DIR), where the rest of the tree may hold samples.
+_STATE_NAMES = {"projects", "sessions", "jobs", "audit", "cache", "roles", "settings.json",
+                "servers_state.json", "mcp.servers.json", ".reforge_secrets.json"}
+
+
+def _same_or_inside(path: Path, directory: Path) -> bool:
+    """`path` is `directory` or inside it, by spelling or by file identity (a case variant on a
+    case-insensitive file system is the same directory without being a string prefix)."""
+    import os
+
+    if _is_within(path, directory):
+        return True
+    for candidate in (path, *path.parents):
+        try:
+            if os.path.samefile(candidate, directory):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _reject_if_state(resolved: Path, ws: Path) -> None:
+    """Refuse a path into STATE_ROOT outside the workspace.
+
+    The project database and its backups, mirrors, jobs, the audit trail, settings and the
+    secrets store are not samples, and `external_roots` naming a parent of STATE_ROOT (or
+    `allow_outside_workspace`) must not make them readable through analyze, diff or target.
+    """
+    state = Path(getattr(config, "STATE_ROOT", "") or "")
+    if not str(state):
+        return
+    try:
+        state = state.resolve()
+    except (OSError, RuntimeError):
+        return
+    if not _same_or_inside(resolved, state) or _same_or_inside(resolved, ws):
+        return
+    try:
+        source_tree = state == Path(config.ROOT).resolve()
+    except (OSError, RuntimeError, AttributeError):
+        source_tree = False
+    if source_tree:
+        # The legacy default: STATE_ROOT is the source tree. Refuse its state entries only.
+        try:
+            first = resolved.relative_to(state).parts[0] if resolved != state else ""
+        except ValueError:
+            first = ""                              # a case variant: refuse, do not guess
+        if first and first not in _STATE_NAMES and not first.startswith("reforge.db"):
+            return
+    raise UnsafePathError("ReTrace's state directory (projects database, mirrors, audit trail, "
+                          "settings) is not analysable; only the workspace inside it is")
+
+
 def _is_within(child: Path, parent: Path) -> bool:
     try:
         child.relative_to(parent)
@@ -124,6 +365,9 @@ def safe_resolve(path: str, *, must_exist: bool = True) -> Path:
         resolved = p.resolve()
     except (OSError, RuntimeError) as exc:        # e.g. symlink loop
         raise UnsafePathError(f"path cannot be resolved: {exc}") from exc
+
+    # ReTrace's own state is never a sample, whatever allowed root or permissive mode overlaps it.
+    _reject_if_state(resolved, ws)
 
     # Allow-list first: the workspace, plus any root the operator has explicitly named.
     #

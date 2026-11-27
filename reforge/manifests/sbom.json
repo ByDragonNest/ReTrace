@@ -22,7 +22,7 @@
     {
       "name": "detect_components",
       "risk_class": "safe_read",
-      "capability": "Fingerprint embedded third-party libraries and their versions from version banners in the",
+      "capability": "Fingerprints embedded third-party libraries and their versions from the version banners in the binary (reforge.libs), offline. Each component is a lead for cve_lookup, not a finding.",
       "cost": "medium"
     },
     {
