@@ -123,11 +123,19 @@ def finding_id(f: Dict[str, Any], binary_sha256: str = "") -> str:
     return "F-" + digest
 
 
-def _rejection_across_owners(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
-    """True when exactly one side is REJECTED and the two have different owners (origins)."""
-    ra = st.normalize(a.get("status")) == st.REJECTED
-    rb = st.normalize(b.get("status")) == st.REJECTED
-    return ra != rb and (a.get("origin") or "") != (b.get("origin") or "")
+def _verdict(f: Dict[str, Any]) -> tuple:
+    return (st.normalize(f.get("status")), str(f.get("severity") or "").strip().upper())
+
+
+def _keep_apart(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    """True when the two have different owners (origins) and different verdicts.
+
+    Merging them would show only one owner's verdict: a model's REJECTED look-alike used to
+    take an analyzer's finding out of the report (B4), and a model's CONFIRMED/HIGH merged into
+    an analyzer's HYPOTHESIS/MEDIUM vanished from the report and from the confirmed-risk figure.
+    Both stay, each with its own verdict, linked with `related`.
+    """
+    return (a.get("origin") or "") != (b.get("origin") or "") and _verdict(a) != _verdict(b)
 
 
 def _prefer_as_base(candidate: Dict[str, Any], base: Dict[str, Any]) -> bool:
@@ -139,7 +147,8 @@ def _prefer_as_base(candidate: Dict[str, Any], base: Dict[str, Any]) -> bool:
 
 def _merge_two(base: Dict[str, Any], other: Dict[str, Any]) -> Dict[str, Any]:
     """Merge `other` into `base`: keep strongest status, union evidence/assumptions/gaps, record
-    the merged children so the count logic can ignore them.
+    the merged children so the count logic can ignore them. Cross-owner merges only happen for
+    the same verdict (`_keep_apart`).
 
     Across owners (different `origin`) nothing of `other` reaches the base's verdict: a model's
     CONFIRMED look-alike used to raise an analyzer's HYPOTHESIS, so the report showed
@@ -191,13 +200,19 @@ def deduplicate(findings: List[Dict[str, Any]], binary_sha256: str = "") -> List
     order: List[str] = []
     for f in findings:
         fid = finding_id(f, binary_sha256)
-        if fid in by_id and _rejection_across_owners(by_id[fid], f):
-            # A REJECTED finding never absorbs (or is absorbed by) another owner's live finding:
-            # a model's own "(false positive)" look-alike used to merge into an analyzer's
-            # finding, win the merge, and take it out of the report (ADR 0007 §4). Both stay.
+        if fid in by_id and _keep_apart(by_id[fid], f):
+            # Another owner's look-alike with a different verdict is a separate entry (ADR 0007
+            # §4): keyed by owner and verdict, so the same owner's same-verdict look-alikes still
+            # merge with each other, and linked both ways with `related`.
+            first = by_id[fid]
+            status, severity = _verdict(f)
             fid = "F-" + hashlib.sha256(
-                f"{fid}|{f.get('origin') or ''}|{st.normalize(f.get('status'))}".encode("utf-8")
+                f"{fid}|{f.get('origin') or ''}|{status}|{severity}".encode("utf-8")
             ).hexdigest()[:12]
+            related = first.setdefault("related", [])
+            if fid not in related:
+                related.append(fid)
+            f["related"] = sorted(set(f.get("related") or []) | {first["id"]})
         f["id"] = fid
         if fid in by_id:
             base = by_id[fid]
@@ -205,8 +220,9 @@ def deduplicate(findings: List[Dict[str, Any]], binary_sha256: str = "") -> List
                 # Owners differ and the earlier one is the model's: the merged entry is shown
                 # under the analyzer's or analyst's title, prose and origin, not the model's.
                 f["merged_from"] = list(base.get("merged_from") or [])
-                if base.get("merged_verdicts"):
-                    f["merged_verdicts"] = list(base["merged_verdicts"])
+                for key in ("merged_verdicts", "related"):
+                    if base.get(key):
+                        f[key] = list(base[key])
                 by_id[fid] = _merge_two(f, base)
             else:
                 _merge_two(base, f)

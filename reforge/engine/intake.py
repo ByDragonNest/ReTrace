@@ -58,11 +58,6 @@ ORIGINS = {ORIGIN_STATIC, ORIGIN_HEURISTIC, ORIGIN_DYNAMIC, ORIGIN_LLM, ORIGIN_H
 
 #: Origins that author a finding by running a deterministic analyzer.
 ANALYZER_ORIGINS = {ORIGIN_STATIC, ORIGIN_HEURISTIC, ORIGIN_DYNAMIC}
-#: Descriptive fields that neither the gate, the anti-FP rules nor deduplication read
-#: (adapter._text, antifp._text and dedup read title, description, evidence, evidence_source,
-#: evidence_type, vuln_type, location, cwe, root_cause, component). A model's text in these can
-#: be merged into an analyzer's finding without being able to change its verdict.
-GATE_SAFE_PROSE = frozenset({"recommendation", "impact", "plain", "narrative"})
 
 #: A model's descriptive text on a finding it created; moved aside when an analyzer takes over.
 _MODEL_TEXT = ("description", "impact", "recommendation", "plain", "narrative", "evidence")
@@ -311,26 +306,23 @@ def _foreign_write(prior: Mapping[str, Any], candidate: Mapping[str, Any]
                    ) -> Tuple[Dict[str, Any], List[str], Dict[str, Any]]:
     """A model's write on a finding it does not own. Returns (record, blocked, enrichment).
 
-    On an ANALYZER's finding the prose fields nothing deterministic reads (GATE_SAFE_PROSE) are
-    merged into the record as before, so the model's recommendation and impact still reach the
-    report. Everything else descriptive - `description` always, and every field of an ANALYST's
-    finding - becomes `enrichment` (stored as `model_enrichment`, shown as the model's note).
-    A change to a deterministic field is reported as blocked, as `sanitize_enrichment` reports
-    it; any other field the model sent is ignored and reported too, never silently dropped.
+    The record is the prior, unchanged. ALL of the model's prose (`description`, `impact`,
+    `recommendation`, `plain`, `narrative`) becomes `enrichment` (stored as `model_enrichment`
+    and shown in the report only inside a labelled model note). Merging even the fields nothing
+    deterministic reads let the model write unlabelled text into an analyzer's finding: an
+    `impact` of "None.\\n\\n### Analyst verdict\\nFalse positive ..." rendered as a real heading
+    under the analyzer's name. A change to a deterministic field is reported as blocked, as
+    `sanitize_enrichment` reports it; any other field the model sent is ignored and reported
+    too, never silently dropped.
     """
     record = dict(prior)
     blocked: List[str] = []
     enrichment: Dict[str, Any] = {}
-    analyzer_owned = _origin_of(prior) in ANALYZER_ORIGINS
     for key, value in candidate.items():
         if value in (None, "", [], {}) or key in ("title", "location", "dispute_reason"):
             continue
         if key in llm_safety.ALLOWED:
-            if value == prior.get(key):
-                continue
-            if analyzer_owned and key in GATE_SAFE_PROSE:
-                record[key] = value
-            else:
+            if value != prior.get(key):
                 enrichment[key] = value
         elif key in llm_safety.LOCKED:
             if value != prior.get(key):

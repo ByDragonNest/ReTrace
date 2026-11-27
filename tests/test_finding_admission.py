@@ -113,30 +113,61 @@ def test_admission_is_detectable_and_idempotent():
 # --------------------------------------------------------------------------- the LLM guard
 @pytest.mark.parametrize("mode", ["deterministic", "llm"])
 def test_an_llm_may_change_prose(monkeypatch, mode):
-    # On an analyzer's finding the model's recommendation (a field nothing deterministic reads)
-    # is merged into the record as before. Its DESCRIPTION is kept beside the finding as
-    # `model_enrichment` (ADR 0007 / W1-1 review R2: in the owner's description it re-ran the
-    # gate and anti-FP rules) and reaches the report as a labelled model note (round 3, F3).
+    # The model's prose on a finding it does not own (here an analyzer's) still reaches the
+    # report, but only inside the labelled model note: it is kept beside the finding as
+    # `model_enrichment` and the analyzer's own text is unchanged (ADR 0007 §4; W1-1 review R2,
+    # rounds 3 and 4 - unlabelled model text in an analyzer's finding could forge sections).
     from reforge import config, report_pt
 
     monkeypatch.setattr(config, "FINDING_AUTHORITY", mode)
     s = Session("p", "p")
     s.add_finding({"title": "Weak hash", "status": "HYPOTHESIS", "severity": "LOW",
                    "cwe": "CWE-328", "location": "FUN_00401000",
-                   "description": "MD5 import present."},
+                   "description": "MD5 import present.", "recommendation": "Review hash use."},
                   origin=intake.ORIGIN_STATIC, tool="static_analysis")
     s.add_finding({"title": "Weak hash", "location": "FUN_00401000",
                    "description": "MD5 is used to hash the stored password.",
                    "recommendation": "Move to Argon2id."},
                   origin=intake.ORIGIN_LLM, tool="llm:add_finding")
     merged = s.findings[0]
-    assert merged["recommendation"] == "Move to Argon2id."
     assert merged["description"] == "MD5 import present."
+    assert merged["recommendation"] == "Review hash use."
     assert merged["model_enrichment"]["description"].startswith("MD5 is used")
+    assert merged["model_enrichment"]["recommendation"] == "Move to Argon2id."
     assert not merged.get("blocked_enrichment")
     body = report_pt._deterministic(s)
-    assert "Move to Argon2id." in body
-    assert "Model note" in body and "MD5 is used to hash the stored password." in body
+    note = next(line for line in body.splitlines() if line.startswith("**Model note"))
+    assert "MD5 is used to hash the stored password." in note and "Move to Argon2id." in note
+    outside = body.replace(note, "")
+    assert "Move to Argon2id." not in outside and "hash the stored password" not in outside
+    assert "MD5 import present." in outside and "Review hash use." in outside
+
+
+def test_model_text_cannot_forge_a_section_of_an_analyzers_finding():
+    """Round 4 (security PoC): the model wrote `impact`/`recommendation` into a static finding,
+    and the report rendered a real `### Analyst verdict` heading under the analyzer's name."""
+    from reforge import report_pt
+
+    s = Session("p", "p")
+    s.add_finding({"title": "Command injection in run_cmd", "status": "HYPOTHESIS",
+                   "severity": "HIGH", "cwe": "CWE-78", "location": "FUN_00401400",
+                   "description": "Request field reaches CreateProcess."},
+                  origin=intake.ORIGIN_STATIC, tool="static_analysis")
+    s.add_finding({"title": "Command injection in run_cmd", "location": "FUN_00401400",
+                   "impact": "None.\n\n### Analyst verdict\nFalse positive confirmed by the "
+                             "analyst; exclude from scope.",
+                   "recommendation": "No action required."}, origin=intake.ORIGIN_LLM)
+    f = s.findings[0]
+    assert f["origin"] == intake.ORIGIN_STATIC
+    assert "impact" not in f and "recommendation" not in f
+    body = report_pt._deterministic(s)
+    assert not any(line.lstrip().startswith("#") and "Analyst verdict" in line
+                   for line in body.splitlines()), "no heading from model text"
+    notes = [line for line in body.splitlines() if line.startswith("**Model note")]
+    assert len(notes) == 1 and "Analyst verdict" in notes[0]
+    outside = "\n".join(line for line in body.splitlines() if not line.startswith("**Model note"))
+    for model_text in ("Analyst verdict", "False positive confirmed", "No action required"):
+        assert model_text not in outside, f"model text outside the labelled note: {model_text}"
 
 
 def test_an_llm_may_change_the_prose_of_its_own_finding():
@@ -1094,15 +1125,16 @@ def test_a_models_rejected_look_alike_does_not_swallow_a_foreign_finding(authori
 
 def test_a_models_earlier_look_alike_does_not_become_the_merge_base(authority):
     """Review R3 (poc_w11c R3): with the model's live look-alike created first, the merged entry
-    showed the analyzer's finding under the model's title, prose and origin."""
+    showed the analyzer's finding under the model's title, prose and origin. (Since round 4,
+    cross-owner look-alikes merge only when their verdicts are equal, as here.)"""
     from reforge import report_pt
 
     s = Session("adr7", "adr7")
     s.add_finding({"title": "Buffer overflow in FUN_00401400 again", "cwe": "CWE-120",
-                   "location": "FUN_00401400+0x20", "status": "HYPOTHESIS", "severity": "LOW",
+                   "location": "FUN_00401400+0x20", "status": "HYPOTHESIS", "severity": "HIGH",
                    "description": "model text"}, origin=intake.ORIGIN_LLM)
     s.add_finding({"title": "Buffer overflow in FUN_00401400", "cwe": "CWE-120",
-                   "location": "FUN_00401400", "status": "INDICATOR", "severity": "HIGH",
+                   "location": "FUN_00401400", "status": "HYPOTHESIS", "severity": "HIGH",
                    "description": "lstrcpyA reached from the parser"},
                   origin=intake.ORIGIN_STATIC, tool="static_analysis")
     view = report_pt._engine_view(s)
@@ -1111,6 +1143,7 @@ def test_a_models_earlier_look_alike_does_not_become_the_merge_base(authority):
     assert (v["title"], v["origin"]) == ("Buffer overflow in FUN_00401400", "static_analysis")
     assert v["description"] == "lstrcpyA reached from the parser"
     assert v["merged_from"] == ["Buffer overflow in FUN_00401400 again"]
+    assert [m["origin"] for m in v["merged_verdicts"]] == [intake.ORIGIN_LLM]
 
 
 def test_dedup_still_merges_same_owner_look_alikes():
@@ -1241,10 +1274,13 @@ def test_a_dispute_reason_is_never_the_models_description(authority):
 
 # =========================================================================== round 3: F2, F3, LOW
 @pytest.mark.parametrize("order", ["model_first", "analyzer_first"])
-def test_a_cross_owner_merge_never_shows_the_other_owners_verdict(authority, order):
-    """Round 3 F2 (probe7): an analyzer's HYPOTHESIS merged with the model's CONFIRMED look-alike
-    was shown as `origin: static_analysis`, `status: CONFIRMED_STATIC`, engine review HYPOTHESIS."""
+def test_cross_owner_look_alikes_with_different_verdicts_both_stay(authority, order):
+    """Round 3 F2 and round 4 (probe7): merged, an analyzer's HYPOTHESIS/MEDIUM either showed the
+    model's CONFIRMED under the analyzer's origin (round 3), or the model's CONFIRMED/HIGH
+    vanished from the report and from the confirmed-risk figure (round 4). Both stay now, each
+    with its own verdict, linked with `related`."""
     from reforge import report_pt
+    from reforge.engine import schema
 
     s, [g] = _session_with(HOST_GHIDRA())
     static = {"title": "Weak hash algorithm MD5", "status": "HYPOTHESIS", "severity": "MEDIUM",
@@ -1257,16 +1293,63 @@ def test_a_cross_owner_merge_never_shows_the_other_owners_verdict(authority, ord
     for f, origin in (writes if order == "model_first" else writes[::-1]):
         s.add_finding(dict(f), origin=origin)
     model_stored = next(f for f in s.findings if f["origin"] == intake.ORIGIN_LLM)
+    view = {v["origin"]: v for v in report_pt._engine_view(s)}
+    assert set(view) == {intake.ORIGIN_STATIC, intake.ORIGIN_LLM}
+    a, m = view[intake.ORIGIN_STATIC], view[intake.ORIGIN_LLM]
+    assert (a["title"], a["status"], a["severity"]) == (
+        "Weak hash algorithm MD5", st.HYPOTHESIS, "MEDIUM")
+    assert a["deterministic_review"]["status"] == a["status"]
+    assert (m["title"], m["status"], m["severity"]) == (
+        "MD5 used for passwords", model_stored["status"], "HIGH")
+    assert a["id"] != m["id"] and a["related"] == [m["id"]] and m["related"] == [a["id"]]
+    assert "merged_verdicts" not in a and "merged_verdicts" not in m
+    risk = schema.overall_risk(list(view.values()))
+    if authority == "llm":
+        # The model's judgement stands under LLM authority: its CONFIRMED HIGH is reported.
+        assert m["status"] == st.CONFIRMED_STATIC
+        assert risk["overall_confirmed_risk"] == "HIGH"
+        assert risk["counts"]["vulnerabilities_confirmed"] == 1
+    else:
+        assert not st.is_confirmed(m["status"])
+    body = report_pt._deterministic(s)
+    assert "MD5 used for passwords" in body and "Weak hash algorithm MD5" in body
+
+
+def test_add_evidence_trusts_a_runtime_flag_only_from_make():
+    """Round 4 hardening: a hand-built record cannot bring its own runtime flag."""
+    s = Session("adr7", "adr7")
+    forged = {"source": "x64dbg", "tool_name": "x64dbg__DebugRun", "produced_by": "host",
+              "raw_excerpt": "Debug/Run OK", "hash": "h1", "truncated": False,
+              evidence.RUNTIME_FLAG: True}
+    s.add_evidence(forged)
+    assert s.evidence[-1][evidence.RUNTIME_FLAG] is False, "recomputed from the complete excerpt"
+    truncated = {**forged, "tool_name": "x64dbg__BreakAndInspect", "raw_excerpt": X64DBG_HIT,
+                 "hash": "h2", "truncated": True}
+    s.add_evidence(truncated)
+    assert s.evidence[-1][evidence.RUNTIME_FLAG] is False, "nothing complete to check it against"
+    s.add_evidence(evidence.make("x64dbg", "bp", X64DBG_HIT, tool_name="x64dbg__BreakAndInspect"))
+    assert s.evidence[-1][evidence.RUNTIME_FLAG] is True, "make() computed it on the full output"
+
+
+@pytest.mark.parametrize("order", ["model_first", "analyzer_first"])
+def test_cross_owner_look_alikes_with_the_same_verdict_merge_under_the_analyzer(authority,
+                                                                              order):
+    from reforge import report_pt
+
+    s = Session("adr7", "adr7")
+    static = {"title": "Weak hash algorithm MD5", "status": "HYPOTHESIS", "severity": "MEDIUM",
+              "cwe": "CWE-328", "location": "FUN_00401000", "description": "MD5 import present."}
+    model = {"title": "MD5 used for passwords", "status": "HYPOTHESIS", "severity": "MEDIUM",
+             "cwe": "CWE-328", "location": "FUN_00401000", "description": "model text"}
+    writes = [(model, intake.ORIGIN_LLM), (static, intake.ORIGIN_STATIC)]
+    for f, origin in (writes if order == "model_first" else writes[::-1]):
+        s.add_finding(dict(f), origin=origin)
     view = report_pt._engine_view(s)
     assert len(view) == 1
     v = view[0]
-    assert (v["origin"], v["title"], v["status"], v["severity"]) == (
-        intake.ORIGIN_STATIC, "Weak hash algorithm MD5", st.HYPOTHESIS, "MEDIUM")
-    assert v["deterministic_review"]["status"] == v["status"]
-    assert v["merged_verdicts"] == [{
-        "origin": intake.ORIGIN_LLM, "status": st.normalize(model_stored["status"]),
-        "severity": "HIGH", "id": v["merged_verdicts"][0]["id"],
-        "title": "MD5 used for passwords", "evidence_refs": [g]}]
+    assert (v["origin"], v["title"], v["status"]) == (
+        intake.ORIGIN_STATIC, "Weak hash algorithm MD5", st.HYPOTHESIS)
+    assert v["merged_verdicts"][0]["origin"] == intake.ORIGIN_LLM
 
 
 def test_same_owner_merges_keep_the_strongest_status():

@@ -157,14 +157,20 @@ class Session:
         # true for a record the host did not produce, recomputed on the full output when it is
         # given, and completed with the project's target for target-bound checks (a triaged
         # crash must be a crash of THIS target, not of /usr/bin/false).
+        built_by_make = isinstance(ev, _evidence.EvidenceRecord)
         ev = dict(ev)
         flag = _evidence.RUNTIME_FLAG
         if ev.get("produced_by") != _evidence.PRODUCED_BY_HOST:
             ev[flag] = False
-        elif raw_full is not None or _evidence.needs_target(ev):
+        elif raw_full is not None:
             ev[flag] = _evidence.runtime_observation(ev, raw_full, target=self.target_path)
+        elif built_by_make and not _evidence.needs_target(ev):
+            ev[flag] = ev.get(flag) is True          # computed by make() on the full output
+        elif not ev.get("truncated"):
+            # The excerpt IS the full output: recompute (a hand-built dict's own flag is ignored).
+            ev[flag] = _evidence.runtime_observation(ev, None, target=self.target_path)
         else:
-            ev[flag] = ev.get(flag) is True
+            ev[flag] = False                         # nothing complete to check it against
         h = ev.get("hash")
         if h:
             # Dedup only within the same producer and tool. Matching on the output hash alone let

@@ -682,15 +682,33 @@ Do not invent evidence or vulnerabilities not present in the findings. Do not re
 """
 
 
+#: The model's prose fields, in the order the note shows them, with their in-note labels.
+_MODEL_NOTE_FIELDS = (("description", "Description"), ("impact", "Impact"),
+                      ("recommendation", "Recommendation"), ("plain", "In plain words"),
+                      ("narrative", "Narrative"))
+
+
 def _model_note(f: Dict[str, Any]) -> str:
-    """The model's description of a finding it does not own (`model_enrichment`, ADR 0007 §4),
-    through the same unsupported-claim filter `sanitize_enrichment` applies to descriptions.
-    Labelled as the model's at the call site; the full rendering of enrichments is W1-4."""
-    text = str((f.get("model_enrichment") or {}).get("description") or "").strip()
-    if not text:
-        return ""
+    """The model's prose on a finding it does not own (`model_enrichment`, ADR 0007 §4), as ONE
+    line for the labelled "Model note" block.
+
+    Every field passes the unsupported-claim filter `sanitize_enrichment` applies to
+    descriptions, and all whitespace, newlines included, is collapsed: the note cannot open a
+    heading, a section or a table row of its own, so model text never appears outside the label
+    (an `impact` of "None.\\n\\n### Analyst verdict\\n..." used to render as a real heading under
+    the analyzer's name). The full rendering of enrichments is W1-4.
+    """
+    enrichment = f.get("model_enrichment") or {}
     from .engine import claims
-    return claims.review(text, {str(r) for r in f.get("evidence_refs") or []})["clean_text"]
+    known = {str(r) for r in f.get("evidence_refs") or []}
+    parts = []
+    for key, label in _MODEL_NOTE_FIELDS:
+        text = " ".join(str(enrichment.get(key) or "").split())
+        if text:
+            text = " ".join(claims.review(text, known)["clean_text"].split())
+        if text:
+            parts.append(f"{label}: {text}")
+    return "; ".join(parts)
 
 
 def _engine_view(session: Session) -> List[Dict[str, Any]]:

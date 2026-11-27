@@ -62,22 +62,27 @@ This happened in both authority modes, and a string in the target could trigger 
    "dynamic" provenance label is corrected.
 4. **A writer that does not own a finding cannot change its verdict.** A model cannot change the
    status or severity of a finding whose current origin is not `llm`; the change is stored as
-   `model_dispute` and applying it needs `finding:review`. Its descriptive text never enters the
-   fields the gate, the anti-false-positive rules and deduplication read (title, description,
-   evidence, vuln_type, location, CWE), so a model's "SELECT" or "memcpy" cannot lower someone
-   else's finding at report time or on the owner's next write:
-   - on an analyzer's finding, its `recommendation`, `impact`, `plain` and `narrative` (which
-     nothing deterministic reads) are merged into the record, as before;
-   - its `description`, and every field it sends for an analyst's finding, are kept beside the
-     finding as `model_enrichment`, after the unsupported-claim filter applied to sanitised
-     descriptions. The report shows the description as a labelled "Model note";
+   `model_dispute` and applying it needs `finding:review`. None of its text is written into the
+   owner's record:
+   - ALL of its prose (`description`, `impact`, `recommendation`, `plain`, `narrative`) is kept
+     beside the finding as `model_enrichment`, after the unsupported-claim filter applied to
+     sanitised descriptions. So a model's "SELECT" or "memcpy" cannot lower someone else's
+     finding through the gate or the anti-FP rules, and its text cannot appear under the
+     owner's name: the report shows it only inside one labelled "Model note (written by the AI
+     model, not verified by the engine)" line per finding, with newlines collapsed so it cannot
+     open a heading or a section. (A merge of the fields nothing deterministic reads was tried
+     and reverted: an `impact` of "None.\n\n### Analyst verdict\n..." rendered as a real
+     heading under the analyzer's name.)
    - any other field it sends is ignored and listed in `blocked_enrichment`.
 
    When an analyzer takes over a finding the model created, it starts from its own candidate;
-   the model's text and evidence ids move to `model_enrichment`. Report-time deduplication
-   prefers the non-model finding as the merge base, and when the two sides have different
-   owners the base keeps its own status, severity, origin and `deterministic_review`: the other
-   side's verdict is recorded in `merged_verdicts` and never raises it.
+   the model's text and evidence ids move to `model_enrichment`. In report-time deduplication,
+   look-alikes from different owners whose status or severity differ are NOT merged: both stay,
+   each with its own verdict, linked with `related` (a model's CONFIRMED/HIGH merged into an
+   analyzer's HYPOTHESIS/MEDIUM vanished from the report and from the confirmed-risk figure; a
+   model's REJECTED look-alike took an analyzer's finding out of it). Different owners with the
+   same verdict still merge, under the non-model finding, with the other side recorded in
+   `merged_verdicts`; same-owner merges are unchanged.
    `origin_history` records every writer instead of `origin` being overwritten; the creator's
    entry is never evicted. Report-time deduplication never merges a REJECTED finding with a live
    finding of another owner.
@@ -113,6 +118,14 @@ severity, and its CVSS vector.
   function, the Procmon process, the Frida target, where a capture came from) is not checked:
   W2-9. Only `triage_crash` is bound to the project's target, because its report names the
   binary it ran.
+- Known gap (safe side): when the fuzz server runs on a separate VM, the triage report's
+  `target:` path is the VM's path and differs from `session.target_path`, so a real crash of
+  the target is not counted as runtime proof (it under-confirms) until a path mapping exists.
+- `Session.add_evidence` keeps a runtime flag only from a record built by `evidence.make` (an
+  `EvidenceRecord`, whose flag was computed on the full output); for any other dict it
+  recomputes the flag from the full output when given, from the excerpt when the excerpt is
+  complete, and otherwise sets it to false. Records loaded by `Session.from_dict` keep their
+  stored flag: a crafted project file is local-storage trust, outside this ADR.
 - A record without `produced_by` (stored before this ADR) counts as tool evidence for rule 2 but
   not as host-produced for rule 3.
 - A CONFIRMED status inherited from an earlier write, or found while loading a legacy project, is
@@ -147,8 +160,11 @@ severity, and its CVSS vector.
 - Existing CONFIRMED_DYNAMIC findings that do not cite a runtime record produced by ReTrace
   itself drop to CONFIRMED_STATIC on their next update. Evidence recorded before this release
   carries no runtime flag, so a dynamic confirmation needs the runtime tool to be run again.
-- In deterministic mode, a model's description of an analyzer's finding appears in the report
-  as a separate, labelled model note instead of replacing the analyzer's description.
+- A model's text about a finding it does not own (description, impact, recommendation) no
+  longer replaces or extends the owner's text; it appears in the report as one labelled model
+  note per finding.
+- A model's finding and an analyzer's look-alike with a different status or severity are now
+  two report entries instead of one merged entry.
 - Legacy findings with no origin are treated as analyst findings, so the fingerprints and
   evidence bundles stored on them are stripped. For example, an old library finding with two
   fingerprints loads as INDICATOR instead of PROBABLE.
