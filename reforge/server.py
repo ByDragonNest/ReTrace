@@ -988,24 +988,40 @@ async def artifact_overview(pid: str, aid: str):
 
 
 @app.get("/api/projects/{pid}/raw-export")
-async def raw_export(pid: str, request: Request, download: int = 0):
-    actor, _sess = require_project(request, pid, Permission.RAW_EXPORT)
-    audit.record("raw.export", principal=actor, project_id=pid, download=bool(download))
-    """Full Markdown dump of everything detected/used/done in this investigation.
+async def raw_export(pid: str, request: Request, download: int = 0, format: str = "md"):
+    """The analyst's hand-off of this investigation (unredacted, offline, deterministic).
 
-    Offline and deterministic — no LLM is called. Intended to be pasted into any LLM to generate a
-    report, or archived. With download=1 it is served as a .md attachment.
+    `format=md` (default): the Markdown export. `format=json`: the findings bundle
+    (`raw_export.SCHEMA`), the same findings and evidence as data. Same permission and audit
+    record for both. With download=1 it is served as a .md or .json attachment.
     """
+    actor, _sess = require_project(request, pid, Permission.RAW_EXPORT)
+    if format not in ("md", "json"):
+        raise HTTPException(400, "format must be 'md' or 'json'")
+    audit.record("raw.export", principal=actor, project_id=pid, download=bool(download),
+                 format=format)
     session = store.get(pid)
     if not session:
         raise HTTPException(404, "project not found")
     from . import raw_export as _raw
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", (getattr(session, "name", None) or pid))
+    if format == "json":
+        def _json_payload() -> bytes:
+            # Built and encoded in the worker thread; the bundle text is embedded as is, never
+            # parsed back on the event loop. `bytes` is the bundle's UTF-8 size.
+            data = _raw.build_json(session).encode("utf-8")
+            if download:
+                return data
+            return b'{"ok": true, "bytes": %d, "bundle": ' % len(data) + data + b"}"
+        payload = await asyncio.to_thread(_json_payload)
+        headers = ({"Content-Disposition": f'attachment; filename="reforge_{safe}.json"'}
+                   if download else None)
+        return Response(content=payload, media_type="application/json", headers=headers)
     md = await asyncio.to_thread(_raw.build_markdown, session)
     if download:
-        safe = re.sub(r"[^A-Za-z0-9._-]", "_", (getattr(session, "name", None) or pid))
         return Response(content=md, media_type="text/markdown",
                         headers={"Content-Disposition": f'attachment; filename="reforge_{safe}.md"'})
-    return {"ok": True, "markdown": md, "bytes": len(md)}
+    return {"ok": True, "markdown": md, "bytes": len(md.encode("utf-8"))}
 
 
 class ArtifactParseIn(BaseModel):

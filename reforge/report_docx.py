@@ -66,6 +66,32 @@ def fit_row(cells, width: int):
     return cells + [""] * (width - len(cells))
 
 
+_FENCE_OPEN = re.compile(r"^```(\w*)[ \t]*$")
+_FENCE_CLOSE = re.compile(r"^```[ \t]*$")
+
+
+def fenced_block(lines, i):
+    """When `lines[i]` opens a fenced code block, `(its lines, the index after the closing
+    fence)`; otherwise None.
+
+    The rule is report_export's (W1-8 review S1/S2): a fence of three backticks at the start of
+    a line, closed by a line of three backticks; an unclosed fence is not a block. The lines in
+    between are code: the caller prints them as they are, never as Markdown (an excerpt line
+    `**Engine review: agrees.**` used to become a bold run in Word).
+    """
+    if not _FENCE_OPEN.match(lines[i].rstrip("\r")):
+        return None
+    for j in range(i + 1, len(lines)):
+        if _FENCE_CLOSE.match(lines[j].rstrip("\r")):
+            return lines[i + 1:j], j + 1
+    return None
+
+
+def code_text(line: str) -> str:
+    """One line of a code block as Word shows it: sanitised, with nothing parsed."""
+    return _sanitize_xml_text(line.rstrip("\r"))
+
+
 def _plain(s: str) -> str:
     s = re.sub(r"\[([^\]]+)\]\((?:#|https?:)[^)]+\)", r"\1", s or "")  # links -> text
     s = re.sub(r"`([^`]+)`", r"\1", re.sub(r"\*\*([^*]+)\*\*", r"\1", s))
@@ -253,6 +279,17 @@ def to_docx(md: str, title: str = "ReTrace Report") -> Tuple[bytes, str]:
     # ============ BODY ============
     while i < len(lines):
         line = lines[i]; t = line.strip()
+
+        block = fenced_block(lines, i)
+        if block is not None:
+            # Code: one plain monospace run per line; the fence lines are not printed.
+            code, i = block
+            for code_line in code:
+                p = doc.add_paragraph(); p.paragraph_format.space_after = Pt(0)
+                run = p.add_run(code_text(code_line))
+                run.font.name = "Courier New"; run.font.size = Pt(8.5)
+            doc.add_paragraph()
+            continue
 
         mh = re.match(r"^(#{1,4})\s+(.*)$", line)
         if mh:

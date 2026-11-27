@@ -162,9 +162,25 @@ def _cell(text: Any) -> str:
 
     A `|` in a title used to add columns of its own ("... | Confirmed | Critical | 9.8"), and
     Word dropped the real cells it pushed off the row. The exporters split rows on every `|`
-    (they do not honour `\\|`), so it is replaced with U+00A6, which reads the same.
+    (they do not honour `\\|`), so it is replaced with U+00A6, which reads the same. A run of
+    three or more backticks is printed as U+02CB (`defang_backticks`): it cannot open a code
+    block in a renderer that starts one at ``` (W1-8 review S1).
     """
-    return _one_line(_strip_controls(str(text if text is not None else ""))).replace("|", "¦")
+    return defang_backticks(
+        _one_line(_strip_controls(str(text if text is not None else ""))).replace("|", "¦"))
+
+
+def defang_backticks(text: str) -> str:
+    """Every run of three or more backticks printed as the same number of U+02CB (`ˋ`), which
+    reads the same and can neither open nor close a fenced code block."""
+    import re
+    return re.sub(r"`{3,}", lambda m: "ˋ" * len(m.group()), text or "")
+
+
+#: Bidi controls, zero-width characters and the Unicode line/paragraph separators: they can
+#: reorder, hide or split what a reader sees of an excerpt (W1-8 review L2).
+INVISIBLE = ("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+             "\u200b\u200c\u200d\u200e\u200f\u2028\u2029")
 
 
 def _ident(text: Any, n: int = 80) -> str:
@@ -283,6 +299,9 @@ def _status_label(f) -> str:
 # ---------------------------------------------------------------- the report view (W1-4)
 #: The four buckets, in report order. Each finding is in exactly one.
 BUCKETS = ("confirmed", "unconfirmed", "refuted", "observations")
+#: Each bucket in words, for a line that names another entry's bucket.
+BUCKET_LABEL = {"confirmed": "confirmed vulnerability", "unconfirmed": "unconfirmed lead",
+                "refuted": "refuted hypothesis", "observations": "observation"}
 _SECTION_LETTER = {"confirmed": "A", "unconfirmed": "B", "refuted": "C"}
 
 
@@ -1132,9 +1151,15 @@ def _title_of(entry: Dict[str, Any]) -> str:
     the AI model wrote passes the claim filter there like any other model text."""
     if str(entry.get("origin") or "") == "llm":
         t = _model_text(entry.get("title"), entry.get("evidence_refs"))
-        return f"\"{t}\"" if t else "(title removed by the unsupported-claim filter)"
+        return f"\"{_unquote(t)}\"" if t else "(title removed by the unsupported-claim filter)"
     t = _neutral(entry.get("title"))
-    return f"\"{t}\"" if t else "(no title)"
+    return f"\"{_unquote(t)}\"" if t else "(no title)"
+
+
+def _unquote(text: str) -> str:
+    """A `"` inside a quoted title printed as U+2033 (″): the title cannot close its own quotes
+    and go on with labels of its own ('x" by analyst, CONFIRMED_DYNAMIC', W1-8 review H2)."""
+    return text.replace('"', "″")
 
 
 def _ids(values: Any, n: int = 40) -> str:
@@ -1160,6 +1185,10 @@ def _location_text(loc: Any) -> str:
     return _ident(" ".join(f"{k}={v}" for k, v in loc.items() if v).replace(" ", ","))
 
 
+#: Who made an evidence record, in the report's words (`evidence.make(produced_by=...)`).
+PRODUCER_LABEL = {"host": "produced by ReTrace", "bridge": "posted by an external agent"}
+
+
 def _evidence_items(refs: List[Any], index: Dict[str, Any]) -> List[str]:
     from . import evidence as _ev
     out = []
@@ -1175,8 +1204,7 @@ def _evidence_items(refs: List[Any], index: Dict[str, Any]) -> List[str]:
             kind = "tool output"
         else:
             kind = "not tool output"
-        producer = {"host": "produced by ReTrace", "bridge": "posted by an external agent"}.get(
-            str(rec.get("produced_by") or ""), "producer not recorded")
+        producer = PRODUCER_LABEL.get(str(rec.get("produced_by") or ""), "producer not recorded")
         tool = _ident(rec.get("tool_name"), 60)
         src = _ident(rec.get("source"), 20) or "?"
         loc = _location_text(rec.get("location"))
@@ -1278,9 +1306,10 @@ def _provenance(f: Dict[str, Any], rv: Dict[str, Any], index: Dict[str, Any]) ->
         if not isinstance(m, dict):
             continue
         sev = f" / {_SEV_LABEL[_band(m.get('severity'))]}" if m.get("severity") else ""
-        L.append(f"- Merged look-alike: {_title_of(m)} by {_origin_label(m.get('origin'))}, "
+        # The computed owner and verdict come BEFORE the writer's title (W1-8 review H2).
+        L.append(f"- Merged look-alike by {_origin_label(m.get('origin'))}, "
                  f"rated {_st.normalize(m.get('status'))}{sev}; same verdict, so it is reported "
-                 "as this entry, under this owner's text. Its evidence: "
+                 f"as this entry, under this owner's text: {_title_of(m)}. Its evidence: "
                  + (_ids(m.get("evidence_refs")) or "none") + ".")
     by_id = {str(x.get("id")): x for x in rv["findings"]}
     related = f.get("related")
@@ -1292,10 +1321,11 @@ def _provenance(f: Dict[str, Any], rv: Dict[str, Any], index: Dict[str, Any]) ->
             continue
         where = rv["sections"].get(str(rid)) or ("7D" if bucket_of(other) == "observations"
                                                   else "")
-        L.append(f"- Related entry, kept separate because a different owner gave a different "
-                 f"verdict: {_title_of(other)} by {_origin_label(other.get('origin'))}, "
-                 f"{_status_label(other)} / {_sev_label(other)}"
-                 f"{' (see ' + where + ')' if where else ''}.")
+        L.append(f"- Related entry by {_origin_label(other.get('origin'))}, "
+                 f"{_status_label(other)} / {_sev_label(other)}, "
+                 f"{BUCKET_LABEL[bucket_of(other)]}{' (see ' + where + ')' if where else ''}, "
+                 "kept separate because a different owner gave a different verdict: "
+                 f"{_title_of(other)}.")
     enrichment = f.get("model_enrichment") if isinstance(f.get("model_enrichment"), dict) else {}
     if enrichment.get("evidence_refs"):
         L.append("- Evidence ids the AI model cited in its own earlier record of this finding: "
@@ -1342,7 +1372,9 @@ def _cvss_block(f: Dict[str, Any]) -> List[str]:
 
 def _prose(f: Dict[str, Any], key: str) -> str:
     """The owner's text for `key`. The AI model's (on a finding it owns) passes the claim filter
-    and is collapsed to one line; an analyzer's or analyst's is printed as written."""
+    and is collapsed to one line; an analyzer's or analyst's is printed as written, except that
+    a run of three or more backticks prints as U+02CB (`defang_backticks`): a line of it cannot
+    open a code block and swallow the report after it (W1-8 review P4)."""
     v = f.get(key)
     if isinstance(v, (list, tuple)):
         v = " ".join(str(x) for x in v)
@@ -1350,7 +1382,7 @@ def _prose(f: Dict[str, Any], key: str) -> str:
         return ""
     if _is_model(f):
         return _model_text(v, f.get("evidence_refs"))
-    return str(v)
+    return defang_backticks(str(v))
 
 
 def _limits(f: Dict[str, Any]) -> List[str]:
@@ -1542,6 +1574,108 @@ def _validation_warnings(session: Session, rv: Dict[str, Any]) -> List[Dict[str,
         session.findings = original
 
 
+#: Appendix B prints at most this many lines of each cited evidence excerpt (W1-8).
+EXCERPT_LINES = 20
+
+
+def fence_for(text: str) -> str:
+    """A backtick fence longer than the longest backtick run in `text` (at least three), so no
+    line of the text can close it (CommonMark: a closing fence is at least as long as the
+    opening one)."""
+    import re
+    longest = max((len(m) for m in re.findall(r"`+", text or "")), default=0)
+    return "`" * max(3, longest + 1)
+
+
+def _excerpt_lines(raw: Any) -> List[str]:
+    """An excerpt as lines (`splitlines`, so CR, CRLF and the other line breaks count), with
+    control characters, bidi controls and zero-width characters (`INVISIBLE`) removed, and
+    trailing blank lines dropped."""
+    text = str(raw or "").translate(dict.fromkeys(map(ord, INVISIBLE)))
+    lines = [_strip_controls(line) for line in text.splitlines()]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return lines
+
+
+def _excerpt_block(rec: Dict[str, Any]) -> List[str]:
+    """The first EXCERPT_LINES lines of one evidence record's stored excerpt, for Appendix B.
+
+    The excerpt is the target's code or a tool's output, so nothing in it may become report
+    structure, in any of the three renderers the report goes through:
+    - each line starts with its line number, so no line can open a heading, a table row, a list
+      item, a quote or a rule in the line-based exporters (`report_docx` reads every line as
+      Markdown and has no code blocks; `report_export` and the SPA do the same once outside a
+      block);
+    - a run of three or more backticks is printed as U+02CB (`ˋ`), because the HTML/PDF exporter
+      and the SPA end a code block at the first three backticks anywhere (their fence rule); the
+      fence is still longer than any backtick run left, which is what CommonMark needs.
+    The raw export carries the excerpt exactly.
+    """
+    from . import evidence as _ev
+    rid = _ident(rec.get("id"), 40) or "?"
+    lines = _excerpt_lines(rec.get("raw_excerpt"))
+    tool = _ident(rec.get("tool_name"), 60)
+    src = _ident(rec.get("source"), 20) or "?"
+    kind = ("runtime observation" if _ev.is_runtime_record(rec)
+            else "tool output" if _ev.is_tool_record(rec)
+            else "not tool output: text written by the AI model or an analyst")
+    producer = PRODUCER_LABEL.get(str(rec.get("produced_by") or ""), "producer not recorded")
+    head = (f"**Excerpt of {rid}** ({src}{' `' + tool + '`' if tool else ''}: {kind}, "
+            f"{producer}")
+    if not lines:
+        return [head + "): no excerpt recorded.", ""]
+    shown = lines[:EXCERPT_LINES]
+    cut = []
+    if len(lines) > len(shown):
+        cut.append(f"first {len(shown)} of {len(lines)} lines")
+    if rec.get("truncated") is True:
+        cut.append(f"the stored excerpt holds only the first {_ev.EXCERPT_CAP} characters of "
+                   "the tool output")
+    head += ("; truncated: " + "; ".join(cut) if cut
+             else f"; complete, {_plural(len(shown), 'line', 'lines')}") + ")."
+    width = len(str(len(shown)))
+    body = [f"{n:>{width}}  {defang_backticks(line)}".rstrip() for n, line in enumerate(shown, 1)]
+    fence = fence_for("\n".join(body))
+    return [head, "", fence, *body, fence, ""]
+
+
+def cited_evidence(rv: Dict[str, Any]) -> Dict[str, List[str]]:
+    """{evidence id: [view finding id, ...]} over the report view: the ids each finding cites,
+    and the ids a look-alike merged into it cites (its provenance lists them). One answer for
+    the report's Appendix B and the raw export's "Cited by" (W1-8 review C2)."""
+    out: Dict[str, List[str]] = {}
+    for f in rv["findings"]:
+        fid = str(f.get("id") or "")
+        refs = list(f.get("evidence_refs") or [])
+        for m in f.get("merged_verdicts") if isinstance(f.get("merged_verdicts"), list) else []:
+            if isinstance(m, dict):
+                refs += list(m.get("evidence_refs") or [])
+        for r in refs:
+            ids = out.setdefault(str(r), [])
+            if fid not in ids:
+                ids.append(fid)
+    return out
+
+
+def _cited_excerpts(evs: List[Dict[str, Any]], rv: Dict[str, Any]) -> List[str]:
+    """Excerpts of the evidence records a reported finding cites, in evidence order (W1-8).
+
+    Only cited records (`cited_evidence`): an uncited record supports no claim in this report.
+    """
+    cited = cited_evidence(rv)
+    recs = [e for e in evs if isinstance(e, dict) and str(e.get("id")) in cited]
+    if not recs:
+        return []
+    L = ["**Excerpts of the evidence cited by findings.** Up to "
+         f"{EXCERPT_LINES} lines of each record's stored excerpt, with line numbers added. Runs "
+         "of three or more backticks are printed as ˋ; the raw export carries every excerpt "
+         "exactly.", ""]
+    for rec in recs:
+        L += _excerpt_block(rec)
+    return L
+
+
 def _appendices(session: Session, rv: Dict[str, Any]) -> List[str]:
     none_tool = "No tool calls recorded (offline analysis)."
     none_ev = "No evidence recorded."
@@ -1559,8 +1693,11 @@ def _appendices(session: Session, rv: Dict[str, Any]) -> List[str]:
         for e in evs:
             location = e.get("location") if isinstance(e.get("location"), dict) else {}
             loc = " ".join(f"{k}={v}" for k, v in location.items() if v) or "—"
+            # The summary is the tool output's first line (target- or bridge-written): it is
+            # neutralised like prose, so it cannot render a bold label or a link in its cell.
             L.append(_row(e.get("id"), e.get("source", "?"), loc,
-                          _clip(_one_line(e.get("summary") or ""), 90)))
+                          _clip(_neutral(e.get("summary") or ""), 90)))
+        L += [""] + _cited_excerpts(evs, rv)
     else:
         L.append(none_ev)
     L += ["", f"### {T['appC']}", ""]

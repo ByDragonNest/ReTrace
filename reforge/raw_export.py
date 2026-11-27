@@ -1,39 +1,128 @@
-"""Raw export — a complete Markdown dump of everything an investigation has detected, used, and done.
+"""Raw export: the analyst's hand-off of an investigation, as Markdown and as a JSON bundle.
 
 WHY THIS EXISTS
 ---------------
-The operator wants to take an entire ReTrace investigation and drop it, as-is, into *any* LLM (no
-API wiring) to have it write a report, or just to archive/inspect it later. This module serializes
-the whole session state into one self-contained, human-readable Markdown document:
+GPI writes its client deliverables (in Italian) outside ReTrace, from this export, and the
+operator may also drop it into any LLM or archive it. It must therefore carry what the client
+report decides, not a second opinion of its own:
 
-  * the target profile (format, arch, hashes, mitigations),
-  * the static analysis findings,
-  * high-signal strings grouped by their EFFECTIVE category (LLM/user reassignments applied),
-  * imports and the attack surface (dangerous sinks, untrusted input sources),
-  * every uploaded artifact with its offline overview AND offline heuristic findings (CWE-tagged),
-  * the Evidence Graph (nodes + relationships),
-  * the investigation log (what the agent actually did) and token usage.
+  * the findings, bucketed by the REPORT VIEW (`report_pt.report_view`: the same engine view and
+    the same classifier the client report, the dashboard and SARIF use) into confirmed
+    vulnerabilities, unconfirmed leads, refuted hypotheses and observations, each with its
+    status, the engine review, origin and provenance, evidence ids, disputes, merges, related
+    entries, capped-status notes, the model's text labelled as the model's, and CVSS;
+  * every evidence record with its producer, runtime flag and stored excerpt;
+  * the target profile, strings, imports, attack surface, artifacts, the Evidence Graph, the
+    investigation log and token usage.
 
-It is plain text, deterministic, and offline — no model is called to produce it. The point is the
-*raw* material: nothing is summarized away, so a downstream LLM has the full picture.
+`build_markdown` renders it for people and LLMs; `build_json` is the same content as data
+(`SCHEMA`), served by the same route with `?format=json`.
+
+The export is unredacted by design (`Permission.RAW_EXPORT`, "the unredacted dump"). It is plain
+text, deterministic and offline: no model is called to produce it.
+
+Everything printed comes from the model, a bridge or the target, so the Markdown uses the
+report's helpers: `_cell` for table cells, `_neutral` / `_model_text` for prose, `_code` for
+locations and symbols. Fenced text (excerpts, strings, imports) gets the report's Appendix B
+treatment: runs of three or more backticks print as U+02CB, and bidi and zero-width characters
+print as a visible `<U+XXXX>`, so neither a CommonMark reader nor a renderer that starts a code
+block at ``` (ReTrace's own `to_html`) can be steered by the content. No heading, table row or
+label can be forged from content. The JSON bundle carries the exact bytes and the exact text.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List
+import json
+import logging
+from typing import Any, Dict, List, Optional
 
+from . import report_pt as rp
 from . import string_signal
 
+log = logging.getLogger(__name__)
 
+#: The JSON bundle's schema id. Bump the number on any incompatible change of its keys.
+SCHEMA = "retrace.findings-bundle/1"
+
+#: Caps the Markdown export applies (stated in its header). The JSON bundle has the same caps for
+#: evidence (none beyond the store's own) and carries no strings, imports, graph or log.
+STRINGS_PER_GROUP = 200
+GRAPH_ROWS = 300
+LOG_ROWS = 200
+LOG_DETAIL_CHARS = 120
+
+_BUCKET_HEAD = {
+    "confirmed": "2A. Confirmed vulnerabilities",
+    "unconfirmed": "2B. Unconfirmed leads (not demonstrated; not reported to the client as "
+                   "vulnerabilities)",
+    "refuted": "2C. Refuted hypotheses (not vulnerabilities)",
+    "observations": "2D. Observations (not vulnerabilities)",
+}
+_BUCKET_INTRO = {
+    "confirmed": "Reported to the client as vulnerabilities (report section 7A). The reported "
+                 "status is CONFIRMED_STATIC or CONFIRMED_DYNAMIC in the report view.",
+    "unconfirmed": "Possible vulnerabilities that have not been demonstrated (report section "
+                   "7B). The client report gives them no CVSS score and leaves them out of the "
+                   "confirmed risk; a vector recorded on one is shown here, labelled unconfirmed.",
+    "refuted": "Hypotheses that were investigated and ruled out (report section 7C). They are "
+               "not vulnerabilities; their recorded severity is the original claim, not a "
+               "rating.",
+    "observations": "Facts about the binary that are not vulnerabilities by themselves (report "
+                    "section 7D).",
+}
+_HEAD_LABEL = {"confirmed": "Confirmed", "unconfirmed": "Lead", "refuted": "Refuted",
+               "observations": "Observation"}
+_BUCKET_LABEL = {
+    "confirmed": "confirmed vulnerability",
+    "unconfirmed": "unconfirmed lead (not demonstrated)",
+    "refuted": "refuted hypothesis (not a vulnerability)",
+    "observations": "observation (not a vulnerability)",
+}
+_UNCONFIRMED_CVSS = "unconfirmed (not reported to the client)"
+#: `stated_cvss_source` (set by admission, W1-7) in words.
+_STATED_SOURCE_LABEL = {"model": "authored by the AI model",
+                        "bridge": "posted by an external agent (bridge)",
+                        "analyst": "analyst-assessed",
+                        "analyzer": "recorded by an analyzer"}
+#: Marks a piece of the AI model's prose from which the claim filter removed something.
+FILTERED = "(filtered: unsupported claims removed)"
+#: How the JSON bundle labels exact text: as stored by its writer, not checked by anything.
+_UNVERIFIED = "not applied"
+#: The owner's prose, in the order printed, with its label.
+_TEXT_FIELDS = (("description", "Description"), ("impact", "Impact"),
+                ("evidence", "Activity evidence"), ("recommendation", "Recommendation"),
+                ("plain", "In plain words"), ("narrative", "Narrative"))
+_LIMIT_FIELDS = (("assumptions", "Assumptions"),
+                 ("missing_validation_steps", "Still to validate"),
+                 ("coverage_gaps", "Coverage gaps"))
+
+
+# ------------------------------------------------------------------ Markdown primitives
 def _h(level: int, text: str) -> str:
-    return f"{'#' * level} {text}\n"
+    """A heading. `text` is the export's own words, or content passed through `_neutral`."""
+    return f"{'#' * level} {rp._one_line(text)}\n"
 
 
 def _kv(label: str, value: Any) -> str:
-    return f"- **{label}:** {value}\n"
+    """A `- **label:** value` line. `label` is the export's own; `value` is made one line here
+    (callers that print content pass it through `_neutral`, `_code` or `_model_text` first)."""
+    return f"- **{label}:** {rp._one_line(value)}\n"
 
 
-def _code(text: str, lang: str = "") -> str:
-    return f"```{lang}\n{text}\n```\n"
+def _clean(text: Any) -> str:
+    """Text for a fenced block: CR/CRLF read as a line break, control characters removed (tab
+    and newline kept), bidi and zero-width characters shown as `<U+XXXX>`, and runs of three or
+    more backticks printed as U+02CB (`report_pt.defang_backticks`). The JSON bundle carries
+    the exact bytes."""
+    t = str(text if text is not None else "").replace("\r\n", "\n").replace("\r", "\n")
+    t = "".join(f"<U+{ord(ch):04X}>" if ch in rp.INVISIBLE else ch for ch in t)
+    return rp.defang_backticks(rp._strip_controls(t))
+
+
+def _fenced(text: Any, lang: str = "") -> str:
+    """`text` (cleaned, `_clean`) in a fenced block that no line of it can close."""
+    body = _clean(text).rstrip("\n")
+    fence = rp.fence_for(body)
+    return f"{fence}{lang}\n{body}\n{fence}\n"
 
 
 def _table(headers: List[str], rows: List[List[Any]]) -> str:
@@ -42,100 +131,468 @@ def _table(headers: List[str], rows: List[List[Any]]) -> str:
     out = "| " + " | ".join(headers) + " |\n"
     out += "| " + " | ".join("---" for _ in headers) + " |\n"
     for r in rows:
-        cells = [str(c).replace("|", "\\|").replace("\n", " ") for c in r]
-        out += "| " + " | ".join(cells) + " |\n"
+        out += rp._row(*r) + "\n"
     return out + "\n"
 
 
-def _findings_block(findings: List[Dict[str, Any]]) -> str:
-    if not findings:
-        return "_(no detections)_\n\n"
-    out = ""
-    for f in findings:
-        cwe = ", ".join(f.get("cwe", f.get("attck", [])) or []) or "—"
-        out += f"#### [{f.get('severity', 'info').upper()}] {f.get('title', '?')}\n"
-        out += _kv("Confidence", f.get("confidence", "—"))
-        out += _kv("CWE", cwe)
-        out += _kv("Occurrences", f.get("count", len(f.get("evidence", []))))
-        if f.get("summary"):
-            out += f"\n{f['summary']}\n"
-        ev = f.get("evidence", [])
-        if ev:
-            out += "\nEvidence:\n"
-            out += _code("\n".join(str(e) for e in ev))
-        out += "\n"
+def _list(values: Any) -> List[Any]:
+    if values is None or values == "":
+        return []
+    return list(values) if isinstance(values, (list, tuple)) else [values]
+
+
+def _yes(flag: Any) -> str:
+    return "yes" if flag else "no"
+
+
+# ------------------------------------------------------------------ shared facts
+def _location_text(loc: Any) -> str:
+    """An evidence location as text: module+RVA when it has one, else its key=value pairs. Kept
+    byte for byte (printed through `_code`, which only drops backticks and newlines)."""
+    if not isinstance(loc, dict) or not loc:
+        return str(loc or "")
+    module, rva = loc.get("module"), loc.get("rva") or loc.get("offset")
+    if module and rva:
+        return f"{module}+{rva}"
+    return ", ".join(f"{k}={v}" for k, v in loc.items() if v)
+
+
+def _producer(rec: Dict[str, Any]) -> str:
+    who = str(rec.get("produced_by") or "")
+    return f"{who} ({rp.PRODUCER_LABEL[who]})" if who in rp.PRODUCER_LABEL else "not recorded"
+
+
+def _kind(rec: Dict[str, Any]) -> str:
+    from . import evidence as _ev
+    if _ev.is_runtime_record(rec):
+        return "runtime observation"
+    if _ev.is_tool_record(rec):
+        return "tool output"
+    return "not tool output (model or analyst text)"
+
+
+def _parse_vector(value: Any) -> tuple:
+    """(canonical CVSS 3.1 vector, "") when `value` parses (`engine.cvss`, a string or a metric
+    mapping), else (None, why). `why` is the parser's message, which never quotes the input."""
+    from .engine import cvss
+    try:
+        v = cvss.from_metrics(value) if isinstance(value, dict) else cvss.parse(value)
+    except cvss.CvssError as exc:
+        return None, str(exc)
+    return cvss.vector(v), ""
+
+
+def _stored_vectors(f: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The writer's CVSS vector on an unconfirmed lead, which the client report withholds (owner
+    decision, W1-4), with its source and whether ReTrace could parse it.
+
+    One source of truth: `stated_cvss_vector` / `stated_cvss_source` (admission, W1-7); only a
+    record stored before W1-7 falls back to `llm_cvss_vector` and `cvss_vector`. Metrics the
+    writer gave as `cvss_metrics` are listed too when they say something else. Entries are
+    deduplicated on the parsed canonical form; a vector is printed only canonical, never as the
+    writer typed it (the exact text is under `as_stored_unverified`). No score is given: a lead
+    carries none.
+    """
+    origin = str(f.get("origin") or "")
+    owner = ("model" if origin == "llm" else "analyst" if origin in ("", "human")
+             else "analyzer")
+    source = str(f.get("stated_cvss_source") or "") or owner
+    candidates = []
+    if f.get("stated_cvss_vector") not in (None, ""):
+        candidates.append(("stated_cvss_vector", f["stated_cvss_vector"], source))
+    else:
+        for field in ("llm_cvss_vector", "cvss_vector"):        # stored before W1-7
+            if f.get(field) not in (None, ""):
+                candidates.append((field, f[field], "model" if field == "llm_cvss_vector"
+                                   else owner))
+    if isinstance(f.get("cvss_metrics"), dict) and f["cvss_metrics"]:
+        candidates.append(("cvss_metrics", f["cvss_metrics"], source))
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    for field, raw, who in candidates:
+        canonical, why = _parse_vector(raw)
+        key = canonical or json.dumps(raw, sort_keys=True, default=str)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"vector": canonical, "parsed": canonical is not None,
+                    "not_parsed_because": why or None, "field": field, "source": who,
+                    "source_label": _STATED_SOURCE_LABEL.get(who, "source not recorded"),
+                    "status": _UNCONFIRMED_CVSS, "score": None,
+                    "as_stored_unverified": _unverified(who, text=raw)})
     return out
 
 
+def _justified(f: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """`cvss_justified` (the engine's reading, W1-7) per base metric: justified or not, with the
+    value and the cited host record that justifies it."""
+    from .engine import cvss
+    jd = f.get("cvss_justified") if isinstance(f.get("cvss_justified"), dict) else {}
+    if not jd:
+        return None
+    jm = jd.get("metrics") if isinstance(jd.get("metrics"), dict) else {}
+    jr = jd.get("refs") if isinstance(jd.get("refs"), dict) else {}
+    return {"metrics": [{"metric": m, "justified": m in jm,
+                         "value": jm.get(m), "evidence_id": jr.get(m) if m in jm else None}
+                        for m in cvss.BASE_METRICS],
+            "note": jd.get("note") or None}
+
+
+def _cvss(f: Dict[str, Any], bucket: str) -> Dict[str, Any]:
+    """CVSS for the hand-off: what the client report says (`cvss_assessment`, called as is, the
+    only place a score appears), and for confirmed findings and leads the engine's per-metric
+    justification, the scoring error and the stated source; for a lead, the writer's vector the
+    client report withholds."""
+    live = bucket in ("confirmed", "unconfirmed")
+    return {"client_report": rp.cvss_assessment(f),
+            "stored_unconfirmed": _stored_vectors(f) if bucket == "unconfirmed" else [],
+            "stated_source": (f.get("stated_cvss_source") or None) if live else None,
+            "error": (f.get("cvss_error") or None) if live else None,
+            "justified": _justified(f) if live else None}
+
+
+# ------------------------------------------------------------------ findings (Markdown)
+def _filtered(f: Dict[str, Any], value: Any) -> bool:
+    """True when the claim filter removed a sentence from this piece of the AI model's prose."""
+    from .engine import claims
+    if isinstance(value, (list, tuple)):
+        value = " ".join(str(x) for x in value)
+    flat = rp._one_line(value)
+    if not (rp._is_model(f) and flat):
+        return False
+    known = {str(r) for r in f.get("evidence_refs") or []}
+    return bool(claims.review(flat, known).get("removed"))
+
+
+def _note_filtered(f: Dict[str, Any]) -> bool:
+    """True when the claim filter removed a sentence from the model note (`model_enrichment`,
+    the model's prose on a finding it does not own)."""
+    from .engine import claims
+    e = f.get("model_enrichment") if isinstance(f.get("model_enrichment"), dict) else {}
+    known = {str(r) for r in f.get("evidence_refs") or []}
+    for key, _label in rp._MODEL_NOTE_FIELDS:
+        flat = rp._one_line(e.get(key))
+        if flat and claims.review(flat, known).get("removed"):
+            return True
+    return False
+
+
+def _in_report(f: Dict[str, Any], value: Any) -> str:
+    """One piece of the owner's prose as the client report shows it: the AI model's through the
+    claim filter (`_model_text`), anyone else's neutralised. One line either way."""
+    if isinstance(value, (list, tuple)):
+        value = " ".join(str(x) for x in value)
+    if rp._is_model(f):
+        return rp._model_text(value, f.get("evidence_refs"))
+    return rp._neutral(value)
+
+
+def _prose(f: Dict[str, Any], value: Any) -> str:
+    """`_in_report`, with `FILTERED` appended when the claim filter removed something, so a
+    reader of the export knows the model wrote more than is shown (W1-8 review C1)."""
+    text = _in_report(f, value)
+    if _filtered(f, value):
+        return f"{text} {FILTERED}" if text else FILTERED
+    return text
+
+
+def _cvss_md(f: Dict[str, Any], bucket: str) -> List[str]:
+    c = _cvss(f, bucket)
+    a = c["client_report"] or {}
+    L = [_kv("CVSS in the client report", rp._neutral(a.get("label")) or "—")]
+    if a.get("vector"):
+        src = rp._CVSS_SOURCE_LABEL.get(str(a.get("source")), rp._neutral(a.get("source")))
+        L.append(_kv("CVSS vector", f"{rp._code(a['vector'])} (source: {src or 'not recorded'})"))
+    if a.get("score") is not None:
+        L.append(_kv("CVSS score", rp._neutral(a["score"])))
+    for row in a.get("rationale") or []:
+        if isinstance(row, dict):
+            m, v, text, ref = (row.get(k) for k in ("metric", "value", "text", "evidence_id"))
+        elif isinstance(row, (list, tuple)) and len(row) >= 4:
+            m, v, text, ref = row[:4]
+        else:
+            continue
+        L.append(f"  - {rp._ident(m, 4)}:{rp._ident(v, 2)} — "
+                 f"{rp._neutral(text) or 'no rationale recorded'}"
+                 f"{' (evidence ' + rp._ident(ref, 40) + ')' if ref else ''}\n")
+    if a.get("note"):
+        L.append(_kv("CVSS note", rp._neutral(a["note"])))
+    if c["stated_source"]:
+        L.append(_kv("Stated CVSS source", rp._code(c["stated_source"])))
+    if c["error"]:
+        L.append(_kv("CVSS scoring error", rp._neutral(c["error"])))
+    j = c["justified"]
+    if j:
+        yes = [f"{rp._ident(m['metric'], 4)}:{rp._ident(m['value'], 2)} by host record "
+               f"{rp._code(m['evidence_id']) or '(id not recorded)'}"
+               for m in j["metrics"] if m["justified"]]
+        no = [rp._ident(m["metric"], 4) for m in j["metrics"] if not m["justified"]]
+        L.append(_kv("CVSS metrics justified by cited evidence (engine)",
+                     ("; ".join(yes) or "none") + "; not justified: " + (", ".join(no) or "none")
+                     + (f"; note: {rp._neutral(j['note'])}" if j["note"] else "")))
+    for s in c["stored_unconfirmed"]:
+        where = f"source: {s['source_label']} (field `{s['field']}`)"
+        if s["parsed"]:
+            text = (f"{rp._code(s['vector'])}; {where}; a valid CVSS 3.1 vector as parsed by "
+                    "ReTrace; no score is given for an unconfirmed lead")
+        else:
+            text = (f"not a valid CVSS 3.1 vector ({rp._neutral(s['not_parsed_because'])}); "
+                    f"{where}; the writer's text is in the JSON bundle, labelled unverified")
+        L.append(_kv(f"Stored CVSS vector, {s['status']}", text))
+    return L
+
+
+def _finding_md(f: Dict[str, Any], bucket: str, n: int, rv: Dict[str, Any],
+                index: Dict[str, Any], by_id: Dict[str, Dict[str, Any]]) -> List[str]:
+    from .engine import status as _st
+    from . import findings as fx
+    model = rp._is_model(f)
+    who = " (written by the AI model)" if model else ""
+    section = rv["sections"].get(str(f.get("id")), "7D" if bucket == "observations" else "")
+    L = [_h(4, f"{_HEAD_LABEL[bucket]} {n}: {rp._title(f)}{' (model)' if model else ''}"), "\n"]
+    L.append(_kv("Finding id", rp._code(f.get("id")) or "none"))
+    L.append(_kv("Bucket", f"{_BUCKET_LABEL[bucket]}"
+                 f"{'; report section ' + section if section else ''}"))
+    declared = f.get("declared_at_admission")
+    L.append(_kv("Status", f"{rp._code(rp._status_label(f))} (reported, report view)"
+                 + (f"; declared at admission {rp._code(_st.normalize(declared))}"
+                    if declared else "")))
+    authority = ("the AI model's own status (LLM-first)" if f.get("status_authority") == "llm"
+                 else "the owner's status, capped by the deterministic gate to what the "
+                      "evidence supports")
+    L.append(_kv("Status authority", f"{authority}; current setting: {rv['authority']}"))
+    dr = f.get("deterministic_review") if isinstance(f.get("deterministic_review"), dict) else {}
+    if dr:
+        reasons = rp._neutral("; ".join(str(r) for r in _list(dr.get("reasons")))) or "none"
+        L.append(_kv("Engine verdict",
+                     f"agrees: {_agrees(dr)}; engine status "
+                     f"{rp._code(_st.normalize(dr.get('status')))}; applied: "
+                     f"{_yes(dr.get('applied'))}; reasons: {reasons}"))
+    L.append("- " + rp._engine_review_line(f) + "\n")
+    if f.get("status_capped_note"):
+        L.append(_kv("Status capped", rp._neutral(f["status_capped_note"])))
+    by = f"{rp._origin_label(f.get('origin'))} ({rp._code(f.get('origin')) or 'no origin'})"
+    tool = rp._code(f.get("produced_by_tool"))
+    if tool:
+        ver = rp._ident(f.get("produced_by_tool_version"), 30)
+        by += f", via {tool}{' version ' + ver if ver else ''}"
+    L.append(_kv("Origin", by))
+    history = [h for h in _list(f.get("origin_history")) if isinstance(h, dict)]
+    if history:
+        L.append(_kv("Origin history", "; ".join(
+            f"{rp._neutral(h.get('action') or 'written')} by {rp._origin_label(h.get('origin'))}"
+            f"{' on ' + rp._when(h.get('ts')) if rp._when(h.get('ts')) else ''}"
+            for h in history)))
+    pot = f.get("potential_severity") or f.get("severity")
+    conf = f.get("confirmed_severity")
+    L.append(_kv("Severity", f"claimed {rp._band(f.get('severity'))}; potential "
+                             f"{rp._band(pot)}; confirmed {rp._band(conf) if conf else '— (not confirmed)'}"))
+    L += _cvss_md(f, bucket)
+    L.append(_kv("CWE", rp._cwe_str(f)))
+    L.append(_kv("Location", rp._code(f.get("location")) or "none"))
+    cv = f.get("confidence", fx.confidence(f))
+    L.append(_kv("Confidence", f"{fx.confidence_pct(cv, fx.confidence(f))}%"))
+    if f.get("remediation_priority"):
+        L.append(_kv("Remediation priority", rp._ident(f["remediation_priority"], 4)))
+    refs = [str(r) for r in _list(f.get("evidence_refs"))]
+    L.append(_kv("Evidence ids", rp._ids(refs) or "none cited"))
+    if refs:
+        L.append(_kv("Evidence", "; ".join(rp._evidence_items(refs, index))))
+    if f.get("unresolved_evidence_refs"):
+        L.append(_kv("Cited ids not found in the evidence store",
+                     rp._ids(f["unresolved_evidence_refs"]) or "unreadable ids"))
+    if f.get("model_dispute"):
+        L.append("- " + rp._dispute_line(f) + "\n")
+    # Another entry: the computed owner, verdict and bucket come BEFORE its writer's title, and
+    # the title cannot close its own quotes (`report_pt._title_of`, W1-8 review H2).
+    for m in [m for m in _list(f.get("merged_verdicts")) if isinstance(m, dict)]:
+        L.append(_kv("Merged look-alike (same verdict)",
+                     f"by {rp._origin_label(m.get('origin'))}, rated "
+                     f"{rp._code(_st.normalize(m.get('status')))}"
+                     f"{' / ' + rp._band(m.get('severity')) if m.get('severity') else ''}; "
+                     f"its evidence: {rp._ids(m.get('evidence_refs')) or 'none'}; "
+                     f"title: {rp._title_of(m)}"))
+    for rid in _list(f.get("related")):
+        other = by_id.get(str(rid))
+        if other is None:
+            L.append(_kv("Related entry (kept separate)", f"{rp._code(rid)}; not in this view"))
+            continue
+        L.append(_kv("Related entry (kept separate: different owner and verdict)",
+                     f"{rp._code(rid)} by {rp._origin_label(other.get('origin'))}, "
+                     f"{rp._code(rp._status_label(other))} / {rp._band(other.get('severity'))}, "
+                     f"bucket: {_BUCKET_LABEL[rp.bucket_of(other)]}; "
+                     f"title: {rp._title_of(other)}"))
+    merged_from = _list(f.get("merged_from"))
+    if merged_from:
+        L.append(_kv("Merged from (titles as their writers gave them)",
+                     "; ".join(f'"{rp._unquote(rp._neutral(t))}"' for t in merged_from)))
+    enrichment = f.get("model_enrichment") if isinstance(f.get("model_enrichment"), dict) else {}
+    if enrichment.get("evidence_refs"):
+        L.append(_kv("Evidence ids the AI model cited in its own earlier record",
+                     rp._ids(enrichment["evidence_refs"]) or "unreadable ids"))
+    blocked = [str(b) for b in _list(f.get("blocked_enrichment"))]
+    if blocked:
+        L.append(_kv(f"Blocked at admission ({len(blocked)}; as the writer supplied them)",
+                     "; ".join(rp._clip(rp._neutral(b), 100) for b in blocked)))
+    for key, label in _TEXT_FIELDS:
+        text = _prose(f, f.get(key))
+        if text:
+            L.append(_kv(label + who, text))
+    for key, label in _LIMIT_FIELDS:
+        items = [_prose(f, v) for v in _list(f.get(key))]
+        items = [i for i in items if i]
+        if items:
+            L.append(_kv(label + who, "; ".join(items)))
+    note = rp._model_note(f)
+    if note or _note_filtered(f):
+        note = f"{note} {FILTERED}".strip() if _note_filtered(f) else note
+        L.append(_kv("Model note (written by the AI model, not verified by the engine)", note))
+    L.append("\n")
+    if bucket == "refuted":
+        L += [line + "\n" for line in rp._refutation(f)]
+    return L
+
+
+def _findings_md(session, rv: Dict[str, Any]) -> List[str]:
+    from . import evidence as _ev
+    index = _ev.index(getattr(session, "evidence", None) or []) or {}
+    c = rv["counts"]
+    by_id = {str(x.get("id")): x for x in rv["findings"]}
+    L = [_h(2, "2. Findings"),
+         "\nBucketed by the report view (`report_pt.report_view`), the same one the client report "
+         f"uses, under the current finding authority ({rv['authority']}). Confirmed: "
+         f"{c['confirmed']}; unconfirmed leads: {c['unconfirmed']}; refuted: {c['refuted']}; "
+         f"observations: {c['observations']}. Confirmed risk: {rv['risk']['confirmed']}; risk "
+         f"if every open lead were confirmed: {rv['risk']['potential']}.\n\n"]
+    for bucket in rp.BUCKETS:
+        L += [_h(3, f"{_BUCKET_HEAD[bucket]} ({len(rv[bucket])})"),
+              "\n" + _BUCKET_INTRO[bucket] + "\n\n"]
+        if not rv[bucket]:
+            L.append("_(none)_\n\n")
+        for n, f in enumerate(rv[bucket], 1):
+            L += _finding_md(f, bucket, n, rv, index, by_id)
+    return L
+
+
+# ------------------------------------------------------------------ evidence (Markdown)
+def _evidence_md(session, rv: Dict[str, Any]) -> List[str]:
+    from . import evidence as _ev
+    recs = [e for e in getattr(session, "evidence", None) or [] if isinstance(e, dict)]
+    cited = rp.cited_evidence(rv)
+    L = [_h(2, "3. Evidence records"),
+         f"\nEvery evidence record of the project ({len(recs)}), with its stored excerpt (at "
+         f"most {_ev.EXCERPT_CAP} characters of the tool output). In this document control "
+         "characters are removed, bidi and zero-width characters are shown as <U+XXXX> and runs "
+         "of three or more backticks as ˋ; the JSON bundle carries every excerpt exactly. The "
+         "producer and the runtime flag are set by ReTrace when the record is made, never by "
+         "the writer.\n\n"]
+    if not recs:
+        L.append("_(no evidence recorded)_\n\n")
+    for rec in recs:
+        rid = rp._ident(rec.get("id"), 40)
+        L.append(_h(3, rid or "(record without an id)"))
+        L.append("\n")
+        L.append(_kv("Evidence id", rp._code(rid) or "none"))
+        L.append(_kv("Source", rp._code(rec.get("source")) or "not recorded"))
+        L.append(_kv("Tool", rp._code(rec.get("tool_name")) or "not recorded"))
+        L.append(_kv("Producer", _producer(rec)))
+        flag = rec.get(_ev.RUNTIME_FLAG) is True
+        L.append(_kv("Runtime observation",
+                     ("yes (host-computed flag)" if _ev.is_runtime_record(rec)
+                      else "no (the flag is set on a record that is not tool output)" if flag
+                      else "no")))
+        L.append(_kv("Kind", _kind(rec)))
+        L.append(_kv("Location", rp._code(_location_text(rec.get("location"))) or "none"))
+        L.append(_kv("Summary", rp._neutral(rec.get("summary")) or "none"))
+        if rec.get("hash"):
+            L.append(_kv("Hash of the full output", rp._code(rec["hash"])))
+        refs = cited.get(str(rec.get("id")), [])
+        L.append(_kv("Cited by", ", ".join(
+            f"{rp._code(fid)}{' (' + rv['sections'][fid] + ')' if fid in rv['sections'] else ''}"
+            for fid in refs) or "no finding"))
+        excerpt = _clean(rec.get("raw_excerpt")).rstrip("\n")
+        state = (f"truncated (the first {_ev.EXCERPT_CAP} characters of the tool output)"
+                 if rec.get("truncated") is True else "complete")
+        L.append(_kv("Excerpt", f"{len(excerpt.splitlines())} lines, {len(excerpt)} "
+                                f"characters; {state}" if excerpt else "none recorded"))
+        L.append("\n")
+        if excerpt:
+            L.append(_fenced(excerpt))
+            L.append("\n")
+    return L
+
+
+# ------------------------------------------------------------------ Markdown export
 def build_markdown(session) -> str:
-    """Serialize the full investigation to a single Markdown string."""
+    """Serialize the investigation to a single Markdown string (the analyst's hand-off)."""
     from datetime import datetime, timezone
+    from . import evidence as _ev
 
     name = getattr(session, "name", None) or getattr(session, "id", "investigation")
+    rv = rp.report_view(session)
     parts: List[str] = []
-    parts.append(_h(1, f"ReTrace — Investigation export: {name}"))
+    parts.append(_h(1, f"ReTrace — Investigation export: {rp._neutral(name)}"))
     parts.append(_kv("Generated", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")))
-    parts.append(_kv("Project ID", getattr(session, "id", "—")))
+    parts.append(_kv("Project ID", rp._code(getattr(session, "id", "")) or "—"))
     parts.append(
-        "\n> Raw, complete analysis document (offline). Meant to be pasted into an "
-        "LLM to generate a report, or archived. No data has been summarized or omitted.\n\n")
+        "\n> The analyst's hand-off of this investigation (offline, deterministic, unredacted). "
+        "Findings are bucketed as in the client report: confirmed vulnerabilities, unconfirmed "
+        "leads, refuted hypotheses and observations are kept apart, each with its status, "
+        "engine review and evidence. The same findings and evidence are available as JSON "
+        f"(`?format=json`, schema `{SCHEMA}`), which carries the exact bytes of every excerpt "
+        "and the exact text of every finding.\n"
+        "> Text written by the AI model is shown as the client report shows it: on one line, "
+        "through the unsupported-claim filter, and marked "
+        f"\"{FILTERED}\" where the filter removed a sentence. The JSON bundle carries it "
+        "exactly as stored, labelled unverified.\n"
+        f"> Caps: evidence excerpts hold at most {_ev.EXCERPT_CAP} characters of each tool "
+        f"output; string groups list {STRINGS_PER_GROUP} items each; the Evidence Graph lists "
+        f"{GRAPH_ROWS} nodes and {GRAPH_ROWS} relationships; the investigation log lists the "
+        f"last {LOG_ROWS} actions, {LOG_DETAIL_CHARS} characters each. Text written by the AI "
+        "model is labelled as the model's.\n\n")
 
     # ---- Target -----------------------------------------------------------
     parts.append(_h(2, "1. Target"))
     prof = getattr(session, "target_profile", None) or {}
     if getattr(session, "target_path", None):
-        parts.append(_kv("Path", session.target_path))
+        parts.append(_kv("Path", rp._code(session.target_path)))
     if prof:
         for k in ("file", "format", "arch", "size", "md5", "sha256", "import_count"):
             if prof.get(k) is not None:
-                parts.append(_kv(k, prof[k]))
+                parts.append(_kv(k, rp._code(prof[k])))
         if prof.get("mitigations"):
-            parts.append(_kv("Mitigations", prof["mitigations"]))
+            parts.append(_kv("Mitigations", rp._neutral(json.dumps(prof["mitigations"],
+                                                                   default=str))))
     if not prof and not getattr(session, "target_path", None):
         parts.append("_(no target binary set)_\n")
     parts.append("\n")
 
-    # ---- Static findings --------------------------------------------------
-    parts.append(_h(2, "2. Static findings"))
-    findings = getattr(session, "findings", []) or []
-    if findings:
-        for f in findings:
-            sev = (f.get("severity") or "info")
-            parts.append(f"#### [{str(sev).upper()}] {f.get('title', f.get('name', '?'))}\n")
-            for key in ("description", "summary", "detail"):
-                if f.get(key):
-                    parts.append(f"{f[key]}\n\n")
-                    break
-            if f.get("evidence"):
-                ev = f["evidence"]
-                ev = ev if isinstance(ev, list) else [ev]
-                parts.append(_code("\n".join(str(e) for e in ev)))
-            if f.get("recommendation") or f.get("remediation"):
-                parts.append(_kv("Remediation", f.get("recommendation") or f.get("remediation")))
-            parts.append("\n")
-    else:
-        parts.append("_(no static finding recorded)_\n\n")
+    # ---- Findings and evidence ---------------------------------------------
+    parts += _findings_md(session, rv)
+    parts += _evidence_md(session, rv)
 
     # ---- Strings (effective categories) -----------------------------------
-    parts.append(_h(2, "3. High-signal strings (effective categories)"))
+    parts.append(_h(2, "4. High-signal strings (effective categories)"))
     overrides = dict(getattr(session, "string_overrides", {}) or {})
     if overrides:
         parts.append(_kv("Reclassifications applied", len(overrides)))
     ov = string_signal.grouped_overview(session)
     groups = ov.get("groups", {})
     if groups:
+        cap = STRINGS_PER_GROUP
         for cat, items in groups.items():
-            parts.append(f"**{cat}** ({len(items)})\n")
-            parts.append(_code("\n".join(items[:200]) + ("" if len(items) <= 200 else f"\n… (+{len(items)-200})")))
+            parts.append(f"**{rp._neutral(cat)}** ({len(items)})\n")
+            more = "" if len(items) <= cap else f"\n… (+{len(items) - cap})"
+            parts.append(_fenced("\n".join(str(i) for i in items[:cap]) + more))
     else:
         parts.append("_(no strings)_\n")
     parts.append("\n")
 
     # ---- Imports ----------------------------------------------------------
     imports = getattr(session, "static_imports", []) or []
-    parts.append(_h(2, "4. Imports"))
+    parts.append(_h(2, "5. Imports"))
     if imports:
-        parts.append(_code("\n".join(imports)))
+        parts.append(_fenced("\n".join(str(i) for i in imports)))
     else:
         parts.append("_(no imports)_\n")
     parts.append("\n")
@@ -146,16 +603,17 @@ def build_markdown(session) -> str:
     surface = getattr(session, "attack_surface", {}) or {}
     sinks_map = surface.get("sinks") or {}
     sources_map = surface.get("sources") or {}
-    parts.append(_h(2, "5. Attack surface (sinks and input sources)"))
+    parts.append(_h(2, "6. Attack surface (sinks and input sources)"))
     if sinks_map:
         parts.append("**Dangerous sinks**\n")
         for klass, apis in sinks_map.items():
-            parts.append(f"- `{klass}`: " + ", ".join(f"`{a}`" for a in sorted(apis)) + "\n")
+            parts.append(f"- {rp._code(klass)}: " + ", ".join(rp._code(a) for a in sorted(apis))
+                         + "\n")
         parts.append("\n")
     if sources_map:
         parts.append("**Untrusted input sources**\n")
         for sym, origin in sorted(sources_map.items()):
-            parts.append(f"- `{sym}` — {origin}\n")
+            parts.append(f"- {rp._code(sym)} — {rp._neutral(origin)}\n")
         parts.append("\n")
     if not sinks_map and not sources_map:
         parts.append("_(attack surface not mapped — run static analysis on a target)_\n")
@@ -163,19 +621,21 @@ def build_markdown(session) -> str:
 
     # ---- Artifacts: overview + heuristics ---------------------------------
     artifacts = getattr(session, "artifacts", []) or []
-    parts.append(_h(2, "6. Uploaded artifacts and offline analysis"))
+    parts.append(_h(2, "7. Uploaded artifacts and offline analysis"))
+    parts.append("\nOffline heuristic detections on uploaded artifacts are leads for the "
+                 "analysis, not findings: none of them is a vulnerability unless it is recorded "
+                 "as a finding (section 2).\n\n")
     if not artifacts:
         parts.append("_(no artifact uploaded)_\n\n")
     for a in artifacts:
-        parts.append(_h(3, f"{a.get('name', '?')}  ·  {a.get('type', '?')}"))
-        parts.append(_kv("ID", a.get("id", "—")))
-        parts.append(_kv("Size", a.get("size", "—")))
+        parts.append(_h(3, f"{rp._neutral(a.get('name', '?'))}  ·  {rp._neutral(a.get('type', '?'))}"))
+        parts.append(_kv("ID", rp._code(a.get("id")) or "—"))
+        parts.append(_kv("Size", rp._neutral(a.get("size", "—"))))
         if a.get("sha256"):
-            parts.append(_kv("SHA-256", a["sha256"]))
-        # overview
+            parts.append(_kv("SHA-256", rp._code(a["sha256"])))
         aov = a.get("overview") or {}
         if aov.get("headline"):
-            parts.append(_kv("Overview", aov["headline"]))
+            parts.append(_kv("Overview", rp._neutral(aov["headline"])))
         for key, label in (("top_processes", "Top processes"), ("top_operations", "Top operations"),
                            ("top_talkers", "Top talkers"), ("top_ports", "Top ports"),
                            ("top_network", "Network"), ("sink_classes", "Sink classes"),
@@ -186,18 +646,17 @@ def build_markdown(session) -> str:
                 rows = [[x[0], x[1]] if isinstance(x, (list, tuple)) else [x, ""] for x in vals[:10]]
                 parts.append(f"\n_{label}_\n\n")
                 parts.append(_table(["value", "n"], rows))
-        # heuristics findings
         he = a.get("heuristics") or {}
         if he.get("headline"):
-            parts.append(f"\n**Offline heuristic analysis:** {he['headline']}\n\n")
+            parts.append(f"\n**Offline heuristic analysis:** {rp._neutral(he['headline'])}\n\n")
         if he.get("findings"):
-            parts.append(_findings_block(he["findings"]))
+            parts.append(_heuristic_block(he["findings"]))
         elif he.get("error"):
-            parts.append(_kv("Heuristic error", he["error"]))
+            parts.append(_kv("Heuristic error", rp._neutral(he["error"])))
         parts.append("\n")
 
     # ---- Graph ------------------------------------------------------------
-    parts.append(_h(2, "7. Evidence Graph"))
+    parts.append(_h(2, "8. Evidence Graph"))
     try:
         from . import evidence_graph as eg
         g = eg.for_session(session)
@@ -208,27 +667,28 @@ def build_markdown(session) -> str:
         parts.append(_kv("Nodes", len(nodes)))
         parts.append(_kv("Relationships", len(edges)))
         if nodes:
-            parts.append("\n_Nodes_\n\n")
+            parts.append("\n_Nodes_ (the severity column is the stored claim of each node, not "
+                         "a rating: section 2 has each finding's status)\n\n")
             rows = [[n.get("id", ""), n.get("type", ""), n.get("label", ""),
-                     n.get("severity", "") or ""] for n in nodes[:300]]
-            parts.append(_table(["id", "type", "label", "severity"], rows))
+                     n.get("severity", "") or ""] for n in nodes[:GRAPH_ROWS]]
+            parts.append(_table(["id", "type", "label", "stored severity"], rows))
         if edges:
             parts.append("\n_Relationships_\n\n")
             rows = [[e.get("source", e.get("src", "")), e.get("type", e.get("edge_type", "")),
-                     e.get("target", e.get("dst", ""))] for e in edges[:300]]
+                     e.get("target", e.get("dst", ""))] for e in edges[:GRAPH_ROWS]]
             parts.append(_table(["from", "relationship", "to"], rows))
     except Exception as exc:  # noqa: BLE001
-        parts.append(f"_(graph unavailable: {exc})_\n")
+        parts.append(f"_(graph unavailable: {rp._neutral(exc)})_\n")
     parts.append("\n")
 
     # ---- Investigation log ------------------------------------------------
     log = getattr(session, "investigation_log", []) or []
-    parts.append(_h(2, "8. Investigation log (actions performed)"))
+    parts.append(_h(2, "9. Investigation log (actions performed)"))
     if log:
         rows = []
-        for e in log[-200:]:
+        for e in log[-LOG_ROWS:]:
             rows.append([e.get("ts", e.get("time", "")), e.get("kind", e.get("type", "")),
-                         str(e.get("summary", e.get("detail", e.get("text", ""))))[:120]])
+                         str(e.get("summary", e.get("detail", e.get("text", ""))))[:LOG_DETAIL_CHARS]])
         parts.append(_table(["when", "type", "detail"], rows))
     else:
         parts.append("_(empty log)_\n")
@@ -237,7 +697,7 @@ def build_markdown(session) -> str:
     # ---- Token usage ------------------------------------------------------
     usage = getattr(session, "llm_usage", []) or []
     if usage:
-        parts.append(_h(2, "9. LLM usage"))
+        parts.append(_h(2, "10. LLM usage"))
         parts.append(_kv("Recorded calls", len(usage)))
         tot_in = sum(u.get("input_tokens", 0) or 0 for u in usage)
         tot_out = sum(u.get("output_tokens", 0) or 0 for u in usage)
@@ -247,3 +707,205 @@ def build_markdown(session) -> str:
 
     parts.append("---\n_End of export. Document generated offline by ReTrace._\n")
     return "".join(parts)
+
+
+def _heuristic_block(findings: List[Dict[str, Any]]) -> str:
+    """Offline heuristic detections on an artifact: leads, labelled as such, never findings."""
+    if not findings:
+        return "_(no detections)_\n\n"
+    out = ""
+    for f in findings:
+        cwe = ", ".join(str(c) for c in _list(f.get("cwe"))) or "—"
+        out += _h(4, f"Heuristic lead: {rp._neutral(f.get('title', '?'))}")
+        out += _kv("Severity hint (heuristic, not a rating)",
+                   rp._band(f.get("severity")))
+        out += _kv("Confidence", rp._neutral(f.get("confidence", "—")))
+        out += _kv("CWE", rp._neutral(cwe))
+        out += _kv("Occurrences", rp._neutral(f.get("count", len(_list(f.get("evidence"))))))
+        if f.get("summary"):
+            out += _kv("Summary", rp._neutral(f["summary"]))
+        ev = _list(f.get("evidence"))
+        if ev:
+            out += "\nEvidence:\n"
+            out += _fenced("\n".join(str(e) for e in ev))
+        out += "\n"
+    return out
+
+
+# ------------------------------------------------------------------ JSON bundle
+def _agrees(dr: Dict[str, Any]) -> str:
+    return {True: "yes", False: "no"}.get(dr.get("agrees"), "not recorded")
+
+
+def _unverified(written_by: Any, **text: Any) -> Dict[str, Any]:
+    """Text exactly as its writer stored it, labelled so no reader takes it as verified."""
+    return {"written_by": written_by or None, "claim_filter": _UNVERIFIED, **text}
+
+
+def _dispute_json(f: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """`model_dispute` with its reason as the report shows it, the exact reason labelled."""
+    from .engine import intake
+    d = f.get("model_dispute")
+    if not isinstance(d, dict) or not d:
+        return None
+    raw = d.get("reason")
+    known = list(f.get("evidence_refs") or []) + list(d.get("evidence_refs") or [])
+    shown = (rp._model_text(raw, known) if raw and raw != intake.NO_REASON else "")
+    return {**{k: v for k, v in d.items() if k != "reason"},
+            "reason_in_report": shown or None,
+            "as_stored_unverified": _unverified("llm", reason=raw)}
+
+
+def _enrichment_json(f: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """`model_enrichment` (the model's prose on a finding it does not own): the model note as
+    the report shows it, the exact fields labelled."""
+    e = f.get("model_enrichment")
+    if not isinstance(e, dict) or not e:
+        return None
+    return {"note_in_report": rp._model_note(f) or None,
+            "as_stored_unverified": _unverified("llm", fields=e)}
+
+
+def _texts_json(f: Dict[str, Any]) -> Dict[str, Any]:
+    """The owner's text: as the client report shows it, and exactly as stored (labelled)."""
+    in_report: Dict[str, Any] = {}
+    stored: Dict[str, Any] = {}
+    filtered: List[str] = []
+    for key, _label in _TEXT_FIELDS + _LIMIT_FIELDS:
+        value = f.get(key)
+        if value in (None, "", []):
+            continue
+        stored[key] = value
+        if key in dict(_LIMIT_FIELDS):
+            shown = [_in_report(f, v) for v in _list(value)]
+            in_report[key] = [v for v in shown if v]
+            hit = any(_filtered(f, v) for v in _list(value))
+        else:
+            in_report[key] = rp._prose(f, key) if key in ("description", "impact", "evidence",
+                                                          "recommendation") \
+                else _in_report(f, value)
+            hit = _filtered(f, value)
+        if hit:
+            filtered.append(key)
+    return {"text_in_report": in_report, "claim_filter_removed_from": filtered,
+            "as_stored_unverified": _unverified(f.get("origin"), title=f.get("title"),
+                                                text=stored)}
+
+
+def _finding_json(f: Dict[str, Any], bucket: str, rv: Dict[str, Any]) -> Dict[str, Any]:
+    """One finding of the report view as data. Verdict fields are the view's; prose is given as
+    the client report shows it (`*_in_report`), and exactly as stored under
+    `as_stored_unverified`, with its writer and `claim_filter: "not applied"`."""
+    from .engine import status as _st
+    dr = f.get("deterministic_review") if isinstance(f.get("deterministic_review"), dict) else {}
+    declared = f.get("declared_at_admission")
+    return {
+        "id": f.get("id"),
+        "title": rp._title(f),
+        "bucket": bucket,
+        "report_section": rv["sections"].get(str(f.get("id")),
+                                             "7D" if bucket == "observations" else None),
+        "status": {
+            "reported": rp._status_label(f),
+            "declared_at_admission": _st.normalize(declared) if declared else None,
+            "authority": f.get("status_authority") or "deterministic",
+            "capped_note": f.get("status_capped_note") or None,
+        },
+        "deterministic_review": dr or None,
+        "engine_review": rp._engine_review_line(f),
+        "origin": f.get("origin") or None,
+        "origin_label": rp._origin_label(f.get("origin")),
+        "origin_history": _list(f.get("origin_history")),
+        "produced_by_tool": f.get("produced_by_tool") or None,
+        "produced_by_tool_version": f.get("produced_by_tool_version") or None,
+        "severity": {"claimed": rp._band(f.get("severity")),
+                     "potential": rp._band(f.get("potential_severity") or f.get("severity")),
+                     "confirmed": rp._band(f["confirmed_severity"])
+                     if f.get("confirmed_severity") else None},
+        "remediation_priority": f.get("remediation_priority"),
+        "cvss": _cvss(f, bucket),
+        "cwe": _list(f.get("cwe")),
+        "location": f.get("location"),
+        "confidence": f.get("confidence"),
+        "vuln_type": f.get("vuln_type"),
+        "evidence_refs": [str(r) for r in _list(f.get("evidence_refs"))],
+        "unresolved_evidence_refs": [str(r) for r in _list(f.get("unresolved_evidence_refs"))],
+        "model_dispute": _dispute_json(f),
+        "merged_verdicts": _list(f.get("merged_verdicts")),
+        "related": _list(f.get("related")),
+        "merged_from": _list(f.get("merged_from")),
+        "model_enrichment": _enrichment_json(f),
+        "blocked_enrichment": _list(f.get("blocked_enrichment")),
+        **_texts_json(f),
+    }
+
+
+def _evidence_json(rec: Dict[str, Any], cited: Dict[str, List[str]]) -> Dict[str, Any]:
+    from . import evidence as _ev
+    return {
+        "id": rec.get("id"),
+        "source": rec.get("source"),
+        "tool_name": rec.get("tool_name"),
+        "produced_by": rec.get("produced_by"),
+        "runtime_observation": rec.get(_ev.RUNTIME_FLAG) is True,
+        "counts_as_runtime_proof": _ev.is_runtime_record(rec),
+        "kind": _kind(rec),
+        "location": rec.get("location") or {},
+        "location_text": _location_text(rec.get("location")),
+        "summary": rec.get("summary"),
+        "hash": rec.get("hash"),
+        "truncated": rec.get("truncated") is True,
+        "excerpt": rec.get("raw_excerpt") or "",
+        "cited_by": cited.get(str(rec.get("id")), []),
+    }
+
+
+def build_bundle(session) -> Dict[str, Any]:
+    """The findings bundle as a dict (`SCHEMA`): the report view's buckets, the evidence records
+    with their excerpts, the target profile and the reproducibility block."""
+    from datetime import datetime, timezone
+    from . import evidence as _ev
+    rv = rp.report_view(session)
+    prof = getattr(session, "target_profile", None) or {}
+    cited = rp.cited_evidence(rv)
+    try:
+        repro: Optional[Dict[str, Any]] = rp.reproducibility(session)
+    except Exception:  # noqa: BLE001 - a bundle without it is still the bundle
+        log.exception("findings bundle: reproducibility() failed; exported as null")
+        repro = None
+    return {
+        "schema": SCHEMA,
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "project": {"id": getattr(session, "id", None), "name": getattr(session, "name", None)},
+        "authority": rv["authority"],
+        "about": ("Findings bucketed by the report view (the client report's classifier). "
+                  "Confirmed findings are reported to the client; unconfirmed leads, refuted "
+                  "hypotheses and observations are not vulnerabilities. cvss.client_report is "
+                  "what the client report says, and the only score in this bundle; "
+                  "cvss.stored_unconfirmed is the writer's vector on an unconfirmed lead, "
+                  "withheld from the client report, canonical when ReTrace parsed it (parsed: "
+                  "true) and never scored; cvss.justified is the engine's per-metric reading. Prose is given "
+                  "twice: text_in_report (and title, reason_in_report, note_in_report) is what "
+                  "the client report shows, with the AI model's text through the "
+                  "unsupported-claim filter (claim_filter_removed_from names the fields it cut); "
+                  "as_stored_unverified is the exact text as its writer stored it "
+                  "(written_by; 'llm' is the AI model), checked by nothing (claim_filter: 'not "
+                  "applied'). Never present as_stored_unverified text as a verified fact. "
+                  f"Evidence excerpts hold at most {_ev.EXCERPT_CAP} characters of the tool "
+                  "output, given exactly."),
+        "target": {"path": getattr(session, "target_path", None),
+                   **{k: prof.get(k) for k in ("file", "format", "arch", "size", "md5",
+                                               "sha256", "import_count", "mitigations")}},
+        "reproducibility": repro,
+        "counts": rv["counts"],
+        "severity": rv["severity"],
+        "risk": rv["risk"],
+        "buckets": {b: [_finding_json(f, b, rv) for f in rv[b]] for b in rp.BUCKETS},
+        "evidence": [_evidence_json(e, cited) for e in getattr(session, "evidence", None) or []
+                     if isinstance(e, dict)],
+    }
+
+
+def build_json(session) -> str:
+    """The findings bundle as JSON text (UTF-8, English keys and labels)."""
+    return json.dumps(build_bundle(session), indent=2, ensure_ascii=False, default=str)
