@@ -125,15 +125,15 @@ def _remap_args(args: Dict[str, Any], schema: Dict[str, Any]) -> Dict[str, Any]:
 
 SEARCH_TOOL = {
     "name": "search_tools",
-    "description": ("Search and load MCP tools (Ghidra/x64dbg/Procmon/floss/tshark/…) by keywords. "
+    "description": ("Search and load MCP tools (Ghidra/x64dbg/Procmon/sbom/tshark/…) by keywords. "
                     "The search is phase-aware: it boosts tools relevant to the current workflow phase. "
                     "Use 'risk_class' to restrict to safe reads only when in doubt. Call this before "
                     "using any tool not yet loaded. Phase-recommended tools appear higher in results."),
     "input_schema": {"type": "object", "properties": {
         "query": {"type": "string"},
         "server": {"type": "string",
-                   "enum": ["ghidra","x64dbg","procmon","floss","tshark",
-                            "hardening","libs","crypto","bindiff"]},
+                   "enum": ["ghidra","x64dbg","procmon","tshark",
+                            "hardening","sbom","crypto","bindiff"]},
         "risk_class": {"type": "string", "enum": ["safe_read","sensitive_read",
                                                    "dynamic_execution","write_or_patch","network"],
                        "description": "Restrict results to tools of this risk class."},

@@ -86,10 +86,6 @@ PRELOAD_QUERIES = ["decompile function", "list functions", "cross references xre
 COST_AWARE_TOOL_LOADING = True
 # Max tools retrieved per intent query (small keeps the prompt lean for local models).
 INTENT_TOOL_BUDGET = 2
-# Third-party component fingerprinting: optional online CVE lookup against the NVD API.
-# OFF by default (needs network). An NVD API key raises the rate limit (optional).
-NVD_ONLINE_LOOKUP = False
-NVD_API_KEY = ""
 
 # ------- report generation -------------------------------------------
 # Reports are ALWAYS built deterministically from the findings/evidence (no LLM needed for the
@@ -254,8 +250,7 @@ def _warn_if_key_is_a_source_literal() -> None:
     The literal is copied, not moved. Only the operator can decide whether the working copy is
     safe to edit, and only they can rotate the key. Idempotent: silent once the literals are empty.
     """
-    found = {k: v for k, v in (("anthropic_api_key", ANTHROPIC_API_KEY),
-                               ("nvd_api_key", NVD_API_KEY)) if v}
+    found = {k: v for k, v in (("anthropic_api_key", ANTHROPIC_API_KEY),) if v}
     if not found:
         return
     save_secrets(found)
@@ -269,7 +264,6 @@ _warn_if_key_is_a_source_literal()
 
 # env > secrets store > legacy literal. Keys are never written back to source.
 ANTHROPIC_API_KEY = _os.environ.get("ANTHROPIC_API_KEY") or _secrets.get("anthropic_api_key") or ANTHROPIC_API_KEY
-NVD_API_KEY = _os.environ.get("NVD_API_KEY") or _secrets.get("nvd_api_key") or NVD_API_KEY
 NEO4J_PASSWORD = _os.environ.get("REFORGE_NEO4J_PASSWORD") or _secrets.get("neo4j_password") or ""
 
 # ---------------------------------------------------------------- the typed settings object
@@ -311,7 +305,6 @@ def _export() -> None:
         PRELOAD_QUERIES=list(s.preload_queries),
         COST_AWARE_TOOL_LOADING=s.cost_aware_tool_loading,
         INTENT_TOOL_BUDGET=s.intent_tool_budget,
-        NVD_ONLINE_LOOKUP=s.nvd_online_lookup,
         REPORT_USE_LLM_ENRICHMENT=s.report_use_llm_enrichment,
         FINDING_AUTHORITY=s.finding_authority,
         AGENT_MODE=s.agent_mode,
@@ -465,7 +458,7 @@ def persist_settings(values: Dict[str, Any]) -> Path:
 
     Replaces the old persist_to_file(), which rewrote this source file with regex substitutions.
     """
-    secret_map = {"anthropic_api_key": "anthropic_api_key", "nvd_api_key": "nvd_api_key"}
+    secret_map = {"anthropic_api_key": "anthropic_api_key"}
     secrets_out = {dst: values[src] for src, dst in secret_map.items()
                    if values.get(src) is not None}
     if secrets_out:

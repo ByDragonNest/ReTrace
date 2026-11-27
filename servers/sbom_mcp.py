@@ -1,9 +1,11 @@
 """MCP server: SBOM generation and CVE matching for third-party components.
 
-Replaces the NVD keyword search in libs_mcp, which is very noisy: a keyword query for "openssl 1.1.1"
-returns CVEs for every OpenSSL version ever. Syft produces CPEs and PURLs, and Grype/OSV match them
-against version ranges, so you get "this exact version is affected" instead of "this library has had
-CVEs at some point".
+Component identification (`detect_components`) uses `reforge.libs.fingerprint`, the same banner
+table the static baseline runs, so the model and the deterministic path see the same components.
+CVE matching is by version range, never by keyword: a keyword query for "openssl 1.1.1" returns
+CVEs for every OpenSSL version ever. Syft produces CPEs and PURLs, and Grype/OSV match them against
+version ranges, so you get "this exact version is affected" instead of "this library has had CVEs
+at some point".
 
 Falls back to the OSV.dev API when Grype is unavailable.
 """
@@ -20,32 +22,21 @@ from typing import Any, Dict, List
 # Resolve external tools without depending on the PATH the MCP client happened to inherit.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _toolpath import resolve as _tool, missing_message as _tool_missing
+from _reforge_locator import ensure_reforge, missing_reforge_message
+
+_REFORGE_ROOT, _TRIED = ensure_reforge()
 
 from mcp.server.fastmcp import FastMCP
+try:
+    from reforge.libs import fingerprint as _fingerprint
+    _IMPORT_ERROR = ""
+except Exception as _e:  # noqa: BLE001
+    _fingerprint = None
+    _IMPORT_ERROR = str(_e)
 
 mcp = FastMCP("sbom")
 CAP = 14000
 SEV_ORDER = {"critical": 4, "high": 3, "medium": 2, "low": 1, "negligible": 0, "unknown": 0}
-
-# Version banners embedded by common C/C++ libraries. Static fallback when no SBOM tool exists.
-BANNERS = [
-    (r"OpenSSL\s+(\d+\.\d+\.\d+[a-z]?(?:-[a-z0-9]+)?)", "openssl"),
-    (r"zlib\s+(?:version\s+)?(\d+\.\d+(?:\.\d+)?(?:\.\d+)?)", "zlib"),
-    (r"libpng\s+(?:version\s+)?(\d+\.\d+\.\d+)", "libpng"),
-    (r"libcurl[/ ](\d+\.\d+\.\d+)", "curl"),
-    (r"SQLite\s+(?:version\s+)?(\d+\.\d+\.\d+(?:\.\d+)?)", "sqlite"),
-    (r"mbed\s?TLS\s+(\d+\.\d+\.\d+)", "mbedtls"),
-    (r"libssh2[/ ](\d+\.\d+\.\d+)", "libssh2"),
-    (r"PCRE2?\s+(\d+\.\d+)", "pcre"),
-    (r"libxml2?\s+(\d+\.\d+\.\d+)", "libxml2"),
-    (r"expat_(\d+)_(\d+)_(\d+)", "expat"),
-    (r"Lua\s+(\d+\.\d+(?:\.\d+)?)", "lua"),
-    (r"FreeType\s+(\d+\.\d+\.\d+)", "freetype"),
-    (r"libjpeg-turbo\s+(\d+\.\d+\.\d+)", "libjpeg-turbo"),
-    (r"Boost\s+(\d+[._]\d+[._]\d+)", "boost"),
-    (r"nginx/(\d+\.\d+\.\d+)", "nginx"),
-    (r"OpenSSH[_ ](\d+\.\d+)", "openssh"),
-]
 
 
 def _cap(s: str) -> str:
@@ -64,52 +55,53 @@ def _run(cmd: List[str], timeout: int = 300) -> Dict[str, Any]:
         return {"ok": False, "err": str(e)}
 
 
-def _strings(path: str, min_len: int = 6, limit_mb: int = 200) -> List[str]:
-    """Extract printable ASCII and UTF-16 runs without shelling out to `strings`."""
-    try:
-        size = os.path.getsize(path)
-        if size > limit_mb * 1024 * 1024:
-            return []
-        with open(path, "rb") as fh:
-            data = fh.read()
-    except OSError:
-        return []
-    out = re.findall(rb"[\x20-\x7e]{%d,}" % min_len, data)
-    wide = re.findall(rb"(?:[\x20-\x7e]\x00){%d,}" % min_len, data)
-    res = [b.decode("ascii", "ignore") for b in out]
-    res += [b.decode("utf-16le", "ignore") for b in wide]
-    return res
+#: Above this size detect_components refuses rather than reading the whole file into memory.
+FINGERPRINT_LIMIT_MB = 200
+
+
+def _fingerprint_bytes(path: str) -> bytes:
+    """The bytes `reforge.libs.fingerprint` scans: the file itself, then its UTF-16LE text runs
+    narrowed to ASCII, so a banner stored as a wide string (common in Windows resources) matches
+    the same table. Raises OSError when the file cannot be read, ValueError when it is too big."""
+    if os.path.getsize(path) > FINGERPRINT_LIMIT_MB * 1024 * 1024:
+        raise ValueError(f"larger than {FINGERPRINT_LIMIT_MB} MB")
+    with open(path, "rb") as fh:
+        data = fh.read()
+    wide = re.findall(rb"(?:[\x20-\x7e]\x00){6,}", data)
+    return data + b"\n" + b"\n".join(w.decode("utf-16le", "ignore").encode("ascii", "ignore")
+                                     for w in wide)
 
 
 @mcp.tool()
 def detect_components(path: str) -> str:
     """Fingerprint embedded third-party libraries and their versions from version banners in the
-    binary. Works with no external tooling. Use this first: the output feeds cve_lookup.
+    binary (OpenSSL, zlib, libpng, curl, SQLite, mbedTLS, libssh2, ...). Works offline with no
+    external tooling. Use this first: each line gives the `cve_lookup` call for that component.
 
+    Returns one line per component (library, version, lookup name). A detected version is a lead,
+    not a finding: confirm that the vulnerable code is reachable before reporting a CVE.
     Statically linked libraries are the usual source of the highest-severity findings on a
     closed-source executable, because nobody patches what they forgot they bundled."""
+    if _fingerprint is None:
+        return missing_reforge_message("detect_components", _TRIED, _IMPORT_ERROR)
     if not os.path.isfile(path):
-        return f"file not found: {path}"
-    strs = _strings(path)
-    if not strs:
-        return "Cannot extract strings (file too large or unreadable)."
-    blob = "\n".join(strs)
-    found: Dict[str, set] = defaultdict(set)
-    for pattern, name in BANNERS:
-        for m in re.finditer(pattern, blob, re.I):
-            ver = ".".join(g for g in m.groups() if g).replace("_", ".")
-            found[name].add(ver)
+        return f"file not found: {path}. Pass the absolute path of the target binary."
+    try:
+        found = _fingerprint(_fingerprint_bytes(path))
+    except (OSError, ValueError) as e:
+        return f"Cannot read {os.path.basename(path)} for fingerprinting: {e}."
     if not found:
         return ("No version banner recognised.\n"
                 "That does not mean there are no dependencies: many libraries leave no banner. "
                 "Try `generate_sbom` (Syft), which uses more techniques, or look for the symbols "
                 "in the decompiler.")
-    lines = [f"# Components detected in {os.path.basename(path)}\n"]
-    for name, vers in sorted(found.items()):
-        for v in sorted(vers):
-            lines.append(f"- **{name}** {v}")
-    lines.append("\nPass each one to `cve_lookup(product, version)` for matching by "
-                 "version range.")
+    lines = [f"# Components detected in {os.path.basename(path)} ({len(found)})\n"]
+    for c in sorted(found, key=lambda c: (c["library"].lower(), c["version"])):
+        lines.append(f"- **{c['library']}** {c['version']}  "
+                     f"(`cve_lookup(product=\"{c['keyword']}\", version=\"{c['version']}\")`)")
+    lines.append("\nEach is identified by a version string only. `cve_lookup` matches by version "
+                 "range; a CVE for the version is still a candidate until the vulnerable code is "
+                 "shown to be reachable.")
     return _cap("\n".join(lines))
 
 

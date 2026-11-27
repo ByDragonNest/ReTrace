@@ -64,25 +64,6 @@
       "risk_class": "safe_read",
       "cost": "medium"
     },
-    "floss": {
-      "transport": "stdio",
-      "command": "python",
-      "args": [
-        "servers/floss_mcp.py"
-      ],
-      "timeout": 420,
-      "comment": "Obfuscated strings (stack/tight/decoded). Requires: pip install flare-floss. Fast by default; the slow DECODED analysis is opt-in with include_decoded=true.",
-      "tags": [
-        "strings",
-        "obfuscated",
-        "stack_strings",
-        "tight_strings",
-        "decoded",
-        "floss"
-      ],
-      "risk_class": "safe_read",
-      "cost": "slow"
-    },
     "tshark": {
       "transport": "stdio",
       "command": "python",
@@ -125,24 +106,6 @@
       ],
       "risk_class": "safe_read",
       "cost": "fast"
-    },
-    "libs": {
-      "transport": "stdio",
-      "command": "python",
-      "args": [
-        "servers/libs_mcp.py"
-      ],
-      "comment": "Third-party library fingerprints plus optional NVD CVE lookup. Pure Python, no external tool.",
-      "tags": [
-        "library",
-        "component",
-        "third_party",
-        "cve",
-        "dependency",
-        "version"
-      ],
-      "risk_class": "safe_read",
-      "cost": "medium"
     },
     "crypto": {
       "transport": "stdio",
