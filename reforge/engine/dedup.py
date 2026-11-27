@@ -139,7 +139,26 @@ def _prefer_as_base(candidate: Dict[str, Any], base: Dict[str, Any]) -> bool:
 
 def _merge_two(base: Dict[str, Any], other: Dict[str, Any]) -> Dict[str, Any]:
     """Merge `other` into `base`: keep strongest status, union evidence/assumptions/gaps, record
-    the merged children so the count logic can ignore them."""
+    the merged children so the count logic can ignore them.
+
+    Across owners (different `origin`) nothing of `other` reaches the base's verdict: a model's
+    CONFIRMED look-alike used to raise an analyzer's HYPOTHESIS, so the report showed
+    `origin: static_analysis` with `status: CONFIRMED_STATIC` and an engine review saying
+    HYPOTHESIS (ADR 0007 §4). The base keeps its own status, severity, origin, evidence and
+    `deterministic_review`; the other side's verdict is recorded in `merged_verdicts`.
+    """
+    if (base.get("origin") or "") != (other.get("origin") or ""):
+        verdicts = base.setdefault("merged_verdicts", [])
+        verdicts.append({"origin": other.get("origin") or "",
+                         "status": st.normalize(other.get("status")),
+                         "severity": str(other.get("severity") or "").upper() or None,
+                         "id": other.get("id"), "title": other.get("title"),
+                         "evidence_refs": list(other.get("evidence_refs") or [])})
+        children = base.setdefault("merged_from", [])
+        label = other.get("title") or other.get("id") or ""
+        if label and label not in children:
+            children.append(label)
+        return base
     if st.rank(other.get("status")) > st.rank(base.get("status")):
         base["status"] = st.normalize(other.get("status"))
     # union list-ish fields
@@ -186,6 +205,8 @@ def deduplicate(findings: List[Dict[str, Any]], binary_sha256: str = "") -> List
                 # Owners differ and the earlier one is the model's: the merged entry is shown
                 # under the analyzer's or analyst's title, prose and origin, not the model's.
                 f["merged_from"] = list(base.get("merged_from") or [])
+                if base.get("merged_verdicts"):
+                    f["merged_verdicts"] = list(base["merged_verdicts"])
                 by_id[fid] = _merge_two(f, base)
             else:
                 _merge_two(base, f)

@@ -42,8 +42,17 @@ This happened in both authority modes, and a string in the target could trigger 
    - Procmon `procmon_query_events`: a positive `count` with events;
      `procmon_behavior_summary`: `events_considered` above zero; the DLL-hijack, insecure-file
      and TOCTOU analyses: their findings header (not their "No …" answer);
-   - fuzz `triage_crash`: a `# Triage:` report that is not "No crash";
+   - fuzz `triage_crash`: a `# Triage:` report of a classified fault (a `type:` other than
+     `unknown`, or an exit by signal or by a Windows exception code) whose `target:` is the
+     project's target binary; a non-zero exit of another binary, an unclassified non-zero exit,
+     a hang and "No crash" are not crashes;
    - tshark `tshark_http`: field rows; `tshark_dns`: query names (not `tshark: …`, not `No …`).
+
+   The check runs ONCE, on the full tool output, when the host creates the record
+   (`evidence.make`, completed by `Session.add_evidence` with the project's target), and its
+   result is stored on the record as the host-computed `runtime_observation` flag. Admission,
+   the validator and the report read that flag; they never re-read the capped excerpt, and a
+   record without the flag (stored before it existed, or built by hand) is not runtime proof.
 
    Excluded because they observe no behaviour of the target: x64dbg run/state, handle and TCP
    connection listings; `tshark_conversations` (it prints a header for any capture); Procmon
@@ -53,11 +62,22 @@ This happened in both authority modes, and a string in the target could trigger 
    "dynamic" provenance label is corrected.
 4. **A writer that does not own a finding cannot change its verdict.** A model cannot change the
    status or severity of a finding whose current origin is not `llm`; the change is stored as
-   `model_dispute` and applying it needs `finding:review`. Its descriptive text is kept beside the
-   finding as `model_enrichment`, never in the owner's fields: those are what the gate, the
-   anti-false-positive rules and deduplication read, so a model's "SELECT" or "memcpy" would
-   otherwise lower someone else's finding at report time or on the owner's next write.
-   Report-time deduplication prefers the non-model finding as the merge base.
+   `model_dispute` and applying it needs `finding:review`. Its descriptive text never enters the
+   fields the gate, the anti-false-positive rules and deduplication read (title, description,
+   evidence, vuln_type, location, CWE), so a model's "SELECT" or "memcpy" cannot lower someone
+   else's finding at report time or on the owner's next write:
+   - on an analyzer's finding, its `recommendation`, `impact`, `plain` and `narrative` (which
+     nothing deterministic reads) are merged into the record, as before;
+   - its `description`, and every field it sends for an analyst's finding, are kept beside the
+     finding as `model_enrichment`, after the unsupported-claim filter applied to sanitised
+     descriptions. The report shows the description as a labelled "Model note";
+   - any other field it sends is ignored and listed in `blocked_enrichment`.
+
+   When an analyzer takes over a finding the model created, it starts from its own candidate;
+   the model's text and evidence ids move to `model_enrichment`. Report-time deduplication
+   prefers the non-model finding as the merge base, and when the two sides have different
+   owners the base keeps its own status, severity, origin and `deterministic_review`: the other
+   side's verdict is recorded in `merged_verdicts` and never raises it.
    `origin_history` records every writer instead of `origin` being overwritten; the creator's
    entry is never evicted. Report-time deduplication never merges a REJECTED finding with a live
    finding of another owner.
@@ -84,8 +104,15 @@ severity, and its CVSS vector.
   `EvidenceRequired`, `engine_review`, `engine_view`); the evidence-bounded ceiling in
   `reforge/engine/adapter.py` (`bound`, `review`); record provenance and the per-tool success
   predicates in `reforge/evidence.py` (`make(produced_by=...)`, `RUNTIME_SUCCESS`,
-  `is_tool_record`, `is_runtime_record`, `is_host_produced`). The runtime and echo lists move to
-  manifest metadata after W1-2.
+  `runtime_observation`, `RUNTIME_FLAG`, `is_tool_record`, `is_runtime_record`,
+  `is_host_produced`); cross-owner merges in `reforge/engine/dedup.py` (`_merge_two`,
+  `merged_verdicts`); the model note in `reforge/report_pt.py` (`_model_note`). The runtime and
+  echo lists move to manifest metadata after W1-2. Rendering `merged_verdicts`, disputes and the
+  rest of `model_enrichment` is W1-4.
+- Whether a runtime record is relevant to the claim (the breakpoint or frame in the claimed
+  function, the Procmon process, the Frida target, where a capture came from) is not checked:
+  W2-9. Only `triage_crash` is bound to the project's target, because its report names the
+  binary it ran.
 - A record without `produced_by` (stored before this ADR) counts as tool evidence for rule 2 but
   not as host-produced for rule 3.
 - A CONFIRMED status inherited from an earlier write, or found while loading a legacy project, is
@@ -118,7 +145,10 @@ severity, and its CVSS vector.
 - The report and the validator show the lower, evidence-derived verdict immediately, for every
   finding; only the status stored on the finding waits for its next update.
 - Existing CONFIRMED_DYNAMIC findings that do not cite a runtime record produced by ReTrace
-  itself drop to CONFIRMED_STATIC on their next update.
+  itself drop to CONFIRMED_STATIC on their next update. Evidence recorded before this release
+  carries no runtime flag, so a dynamic confirmation needs the runtime tool to be run again.
+- In deterministic mode, a model's description of an analyzer's finding appears in the report
+  as a separate, labelled model note instead of replacing the analyzer's description.
 - Legacy findings with no origin are treated as analyst findings, so the fingerprints and
   evidence bundles stored on them are stripped. For example, an old library finding with two
   fingerprints loads as INDICATOR instead of PROBABLE.

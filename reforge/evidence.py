@@ -53,27 +53,11 @@ def _as_json(text: str) -> Optional[Dict[str, Any]]:
 
 
 def _field(text: str, key: str) -> Any:
-    """Top-level JSON value of `key`. The stored excerpt may be truncated JSON; then the first
-    `"key": scalar` occurrence is read. Returns None when absent or not a scalar/container start."""
+    """Top-level JSON value of `key`, or None. The predicates run on the FULL tool output when the
+    record is created; text that does not parse as a JSON object (truncated, or not JSON) proves
+    nothing, so there is no partial-text fallback (a nested `"hit": true` would satisfy one)."""
     doc = _as_json(text)
-    if doc is not None:
-        return doc.get(key)
-    m = re.search(r'"%s"\s*:\s*(true|false|null|-?\d+|"(?:[^"\\]|\\.)*"|\[\s*[^\]\s]|\[\s*\]|\{)'
-                  % re.escape(key), text)
-    if not m:
-        return None
-    raw = m.group(1)
-    if raw in ("true", "false"):
-        return raw == "true"
-    if raw == "null":
-        return None
-    if raw[0] == '"':
-        return raw[1:-1]
-    if raw[0] == "[":
-        return [] if raw.replace(" ", "").replace("\n", "") == "[]" else ["..."]
-    if raw == "{":
-        return {"...": "..."}
-    return int(raw)
+    return doc.get(key) if doc is not None else None
 
 
 def _no_error(text: str) -> bool:
@@ -100,6 +84,41 @@ _HOSTNAME = re.compile(r"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+\.?$")
 def _tshark_ok(text: str) -> bool:
     first = _first_line(text)
     return bool(first) and not first.lower().startswith(("tshark", "no "))
+
+
+_TRIAGE_TARGET = re.compile(r"^target:\s*`([^`]+)`\s*$", re.M)
+_TRIAGE_TYPE = re.compile(r"^-\s*type:\s*\*\*([^*]+)\*\*", re.M)
+_TRIAGE_EXIT = re.compile(r"^exit code:\s*(-?\d+)\s*$", re.M)
+
+
+def _same_path(a: str, b: str) -> bool:
+    import os
+    norm = lambda p: os.path.normcase(os.path.normpath(os.path.abspath(p)))  # noqa: E731
+    return bool(a) and bool(b) and norm(a) == norm(b)
+
+
+def _triage_ok(text: str, target: Optional[str]) -> bool:
+    """`fuzz__triage_crash`: a classified fault of THE PROJECT'S TARGET.
+
+    The report names the binary it ran (`target: \\`...\\``); any non-zero exit of any binary
+    used to count (`/usr/bin/false` "crashed"). Required: the binary is the project's target, and
+    the fault is classified (a `type:` other than `unknown`) or the process died by a signal
+    (negative exit code on POSIX) or an exception (NTSTATUS 0xC0000000 and up on Windows). A hang
+    is not a crash; "No crash" is not one either.
+    """
+    if not _first_line(text).startswith("# Triage:") or "No crash:" in text:
+        return False
+    named = _TRIAGE_TARGET.search(text)
+    if not named or not _same_path(named.group(1), target or ""):
+        return False
+    kind = _TRIAGE_TYPE.search(text)
+    if kind and kind.group(1).strip().lower() not in ("unknown", ""):
+        return True
+    code = _TRIAGE_EXIT.search(text)
+    if not code:
+        return False             # no exit code: a hang/timeout report, not a crash
+    rc = int(code.group(1))
+    return rc < 0 or (rc & 0xFFFFFFFF) >= 0xC0000000
 
 
 #: (server, tool) -> predicate over the output text. ONLY tools listed here can be runtime proof.
@@ -142,14 +161,18 @@ RUNTIME_SUCCESS = {
     ("procmon", "procmon_toctou_candidates"):
         lambda t: _first_line(t).startswith("# TOCTOU candidates"),
     # Fuzzing: the target crashed (or hung) on the input under the debugger.
-    ("fuzz", "triage_crash"):
-        lambda t: _first_line(t).startswith("# Triage:") and "No crash:" not in t,
+    ("fuzz", "triage_crash"): _triage_ok,     # needs the project's target: see _triage_ok
     # tshark: requests / queries actually present in the capture (fields output, one per line).
     ("tshark", "tshark_http"):
         lambda t: _tshark_ok(t) and _first_line(t).count("|") >= 2,
     ("tshark", "tshark_dns"):
         lambda t: _tshark_ok(t) and bool(_HOSTNAME.match(_first_line(t).split("|")[0])),
 }
+
+#: Checks that take the project's target as a second argument.
+_TARGET_BOUND = frozenset({("fuzz", "triage_crash")})
+#: The host-computed field on an evidence record that says it is runtime proof.
+RUNTIME_FLAG = "runtime_observation"
 
 #: server -> the tools that can be runtime proof (derived from RUNTIME_SUCCESS).
 RUNTIME_TOOLS: Dict[str, frozenset] = {
@@ -177,7 +200,7 @@ def make(source: str, summary: str, raw: str = "", *, tool_name: str = "",
         raise ValueError(f"produced_by={produced_by!r} is not one of {sorted(PRODUCERS)}")
     raw = raw or ""
     excerpt = raw[:EXCERPT_CAP]
-    return {
+    rec = {
         "source": source if source in VALID_SOURCES else "mcp",
         "tool_name": tool_name or "",
         "location": location or {},
@@ -187,6 +210,10 @@ def make(source: str, summary: str, raw: str = "", *, tool_name: str = "",
         "truncated": bool(truncated or len(raw) > EXCERPT_CAP),
         "produced_by": produced_by,
     }
+    # Evaluated on the FULL output, here where it is still available (the stored excerpt is
+    # capped). Only the host observes; target-bound checks are completed by Session.add_evidence.
+    rec[RUNTIME_FLAG] = (produced_by == PRODUCED_BY_HOST and runtime_observation(rec, raw))
+    return rec
 
 
 def location_from_finding(f: Dict[str, Any]) -> Dict[str, Any]:
@@ -227,25 +254,40 @@ def tool_of(rec: Mapping[str, Any]) -> str:
     return parts[-1] if len(parts) >= 2 else ""
 
 
-def observed_something(rec: Mapping[str, Any]) -> bool:
-    """True only when the record's tool has a success predicate and this output satisfies it."""
+def needs_target(rec: Mapping[str, Any]) -> bool:
+    """True when the record's success check must compare against the project's target."""
+    return (server_of(rec), tool_of(rec)) in _TARGET_BOUND
+
+
+def runtime_observation(rec: Mapping[str, Any], raw: Optional[str] = None,
+                        target: Optional[str] = None) -> bool:
+    """Whether this tool output is an observation of the running target (RUNTIME_SUCCESS).
+
+    `raw` is the FULL tool output (the excerpt is used only when it is not given); `target` is the
+    project's target path, which target-bound checks (triage_crash) require. Computed when the
+    record is created, never from a record's own claim.
+    """
     predicate = RUNTIME_SUCCESS.get((server_of(rec), tool_of(rec)))
-    text = str(rec.get("raw_excerpt") or "").strip()
+    text = str(raw if raw is not None else rec.get("raw_excerpt") or "").strip()
     if predicate is None or not text:
         return False
     try:
+        if (server_of(rec), tool_of(rec)) in _TARGET_BOUND:
+            return bool(predicate(text, target))
         return bool(predicate(text))
     except Exception:  # noqa: BLE001 - an output the predicate cannot read proves nothing
         return False
 
 
 def is_runtime_record(rec: Mapping[str, Any]) -> bool:
-    """True when a tool that observes the running target produced it AND it observed something.
+    """True when the record carries the host-computed runtime flag (RUNTIME_FLAG).
 
-    Per tool (RUNTIME_SUCCESS), not per server, and per output: a setup check, a summary of
-    nothing, a breakpoint that was never hit or a transport failure is not runtime proof.
+    The flag is set from the full output when the record is created (`make`, and
+    `Session.add_evidence` with the project's target), per tool and per output: a setup check, a
+    summary of nothing, a breakpoint that was never hit, a transport failure or a crash of some
+    other binary is not runtime proof. A record without the flag (stored before it existed) is not.
     """
-    return is_tool_record(rec) and observed_something(rec)
+    return is_tool_record(rec) and rec.get(RUNTIME_FLAG) is True
 
 
 def is_host_produced(rec: Mapping[str, Any]) -> bool:

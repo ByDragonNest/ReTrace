@@ -151,6 +151,20 @@ class Session:
     def add_evidence(self, ev: Dict[str, Any], raw_full: Optional[str] = None) -> str:
         """Store an evidence record, returning its stable ID. Dedups by content hash. Large raw
         outputs are written under the project's workspace and referenced (not kept in the prompt)."""
+        from . import evidence as _evidence
+
+        # The runtime flag is the HOST's verdict on its own tool output (ADR 0007 §3): never
+        # true for a record the host did not produce, recomputed on the full output when it is
+        # given, and completed with the project's target for target-bound checks (a triaged
+        # crash must be a crash of THIS target, not of /usr/bin/false).
+        ev = dict(ev)
+        flag = _evidence.RUNTIME_FLAG
+        if ev.get("produced_by") != _evidence.PRODUCED_BY_HOST:
+            ev[flag] = False
+        elif raw_full is not None or _evidence.needs_target(ev):
+            ev[flag] = _evidence.runtime_observation(ev, raw_full, target=self.target_path)
+        else:
+            ev[flag] = ev.get(flag) is True
         h = ev.get("hash")
         if h:
             # Dedup only within the same producer and tool. Matching on the output hash alone let

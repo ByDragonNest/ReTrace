@@ -56,6 +56,19 @@ ORIGIN_LLM = "llm"
 ORIGIN_HUMAN = "human"
 ORIGINS = {ORIGIN_STATIC, ORIGIN_HEURISTIC, ORIGIN_DYNAMIC, ORIGIN_LLM, ORIGIN_HUMAN}
 
+#: Origins that author a finding by running a deterministic analyzer.
+ANALYZER_ORIGINS = {ORIGIN_STATIC, ORIGIN_HEURISTIC, ORIGIN_DYNAMIC}
+#: Descriptive fields that neither the gate, the anti-FP rules nor deduplication read
+#: (adapter._text, antifp._text and dedup read title, description, evidence, evidence_source,
+#: evidence_type, vuln_type, location, cwe, root_cause, component). A model's text in these can
+#: be merged into an analyzer's finding without being able to change its verdict.
+GATE_SAFE_PROSE = frozenset({"recommendation", "impact", "plain", "narrative"})
+
+#: A model's descriptive text on a finding it created; moved aside when an analyzer takes over.
+_MODEL_TEXT = ("description", "impact", "recommendation", "plain", "narrative", "evidence")
+#: Bookkeeping an analyzer takeover keeps from the model's record.
+_TAKEOVER_KEEP = ("admitted_at", "origin_history", "blocked_enrichment", "model_enrichment")
+
 #: Origins that author a finding by judgement rather than by running a tool. What they say about
 #: their own proof is not evidence (ADR 0007 §1). The external bridge admits as `llm`.
 UNTRUSTED_ORIGINS = {ORIGIN_LLM, ORIGIN_HUMAN}
@@ -298,22 +311,49 @@ def _foreign_write(prior: Mapping[str, Any], candidate: Mapping[str, Any]
                    ) -> Tuple[Dict[str, Any], List[str], Dict[str, Any]]:
     """A model's write on a finding it does not own. Returns (record, blocked, enrichment).
 
-    The record is the prior, unchanged. Descriptive fields the model sent become `enrichment`
-    (stored as `model_enrichment`); a change to a deterministic field is reported as blocked,
-    exactly as `sanitize_enrichment` reports it, but nothing of the owner's text is rewritten.
+    On an ANALYZER's finding the prose fields nothing deterministic reads (GATE_SAFE_PROSE) are
+    merged into the record as before, so the model's recommendation and impact still reach the
+    report. Everything else descriptive - `description` always, and every field of an ANALYST's
+    finding - becomes `enrichment` (stored as `model_enrichment`, shown as the model's note).
+    A change to a deterministic field is reported as blocked, as `sanitize_enrichment` reports
+    it; any other field the model sent is ignored and reported too, never silently dropped.
     """
     record = dict(prior)
     blocked: List[str] = []
     enrichment: Dict[str, Any] = {}
+    analyzer_owned = _origin_of(prior) in ANALYZER_ORIGINS
     for key, value in candidate.items():
-        if value in (None, "", [], {}):
+        if value in (None, "", [], {}) or key in ("title", "location", "dispute_reason"):
             continue
-        if key in llm_safety.ALLOWED and key != "title":
-            if value != prior.get(key):
+        if key in llm_safety.ALLOWED:
+            if value == prior.get(key):
+                continue
+            if analyzer_owned and key in GATE_SAFE_PROSE:
+                record[key] = value
+            else:
                 enrichment[key] = value
-        elif key in llm_safety.LOCKED and value != prior.get(key):
-            blocked.append(f"blocked change to locked field '{key}'")
+        elif key in llm_safety.LOCKED:
+            if value != prior.get(key):
+                blocked.append(f"blocked change to locked field '{key}'")
+        elif value != prior.get(key):
+            blocked.append(f"ignored field '{key}' on a finding the model does not own")
     return record, blocked, enrichment
+
+
+def _reviewed_enrichment(enrichment: Mapping[str, Any], refs: Iterable[Any]) -> Dict[str, Any]:
+    """The unsupported-claim filter `sanitize_enrichment` applies to descriptions, applied to
+    every text the model leaves beside a finding."""
+    from . import claims as cl
+
+    known = {str(r) for r in refs or []}
+    out: Dict[str, Any] = {}
+    for key, value in enrichment.items():
+        if isinstance(value, str):
+            value = cl.review(value, known)["clean_text"]
+            if not value:
+                continue
+        out[key] = value
+    return out
 
 
 def _trim_history(history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -407,10 +447,20 @@ def admit(candidate: Dict[str, Any], *, origin: str,
             merged, blocked, enrichment = _foreign_write(prior, merged)
             rejected.extend(blocked)
         elif prose_only:
-            # Deterministic mode, or a model writing on a finding it does not own: prose only.
-            # The status the candidate asked for is blocked here, so it is never stored.
+            # Deterministic mode, on the model's OWN finding: prose only. (A finding it does not
+            # own took the branch above.) The status the candidate asked for is blocked here, so
+            # it is never stored.
             merged, blocked = llm_safety.sanitize_enrichment(prior, merged)
             rejected.extend(blocked)
+        elif origin in ANALYZER_ORIGINS and prior_origin == ORIGIN_LLM:
+            # An analyzer taking over a finding the model created (the fallback promoting a lead
+            # the model had already recorded): start from the analyzer's own candidate. The
+            # model's text, evidence and source->sink are not trusted analyzer input; its prose
+            # and evidence ids are kept beside the finding as the model's enrichment.
+            enrichment = {k: prior[k] for k in _MODEL_TEXT if prior.get(k)}
+            if prior.get("evidence_refs"):
+                enrichment["evidence_refs"] = list(prior["evidence_refs"])
+            merged = {**{k: prior[k] for k in _TAKEOVER_KEEP if k in prior}, **merged}
         else:
             base = dict(prior)
             base.update({k: v for k, v in merged.items() if v not in (None, "", [], {})})
@@ -491,10 +541,13 @@ def admit(candidate: Dict[str, Any], *, origin: str,
             else:
                 admitted.pop(key, None)
 
+    enrichment = _reviewed_enrichment(enrichment, (prior or {}).get("evidence_refs") or [])
     if enrichment:
-        # Rendering it, labelled as the model's, is W1-4. Stored so nothing is lost.
+        # The report shows the description as the model's note (report_pt); full rendering of
+        # the rest is W1-4. Passed through the unsupported-claim filter before it is stored.
+        by = tool if foreign else str((prior or {}).get("produced_by_tool") or "")
         admitted["model_enrichment"] = {**(prior or {}).get("model_enrichment", {}),
-                                        **enrichment, "tool": tool or "llm", "ts": now}
+                                        **enrichment, "tool": by or "llm", "ts": now}
 
     history = list((prior or {}).get("origin_history") or [])
     if prior is not None and not history:

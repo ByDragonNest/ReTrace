@@ -111,19 +111,32 @@ def test_admission_is_detectable_and_idempotent():
 
 
 # --------------------------------------------------------------------------- the LLM guard
-def test_an_llm_may_change_prose():
-    # On a finding the model does not own (here an analyzer's), its prose is kept but stored
-    # BESIDE the finding as `model_enrichment` since ADR 0007 / W1-1 review R2: in the owner's
-    # fields it re-ran the gate and the anti-FP rules and could lower someone else's finding.
-    prior, _ = intake.admit({"title": "Weak hash", "status": "HYPOTHESIS", "severity": "LOW"},
-                            origin=intake.ORIGIN_STATIC)
-    merged, blocked = intake.admit(
-        {"title": "Weak hash", "description": "MD5 is used for password storage.",
-         "recommendation": "Move to Argon2id."},
-        origin=intake.ORIGIN_LLM, prior=prior)
+@pytest.mark.parametrize("mode", ["deterministic", "llm"])
+def test_an_llm_may_change_prose(monkeypatch, mode):
+    # On an analyzer's finding the model's recommendation (a field nothing deterministic reads)
+    # is merged into the record as before. Its DESCRIPTION is kept beside the finding as
+    # `model_enrichment` (ADR 0007 / W1-1 review R2: in the owner's description it re-ran the
+    # gate and anti-FP rules) and reaches the report as a labelled model note (round 3, F3).
+    from reforge import config, report_pt
+
+    monkeypatch.setattr(config, "FINDING_AUTHORITY", mode)
+    s = Session("p", "p")
+    s.add_finding({"title": "Weak hash", "status": "HYPOTHESIS", "severity": "LOW",
+                   "cwe": "CWE-328", "location": "FUN_00401000",
+                   "description": "MD5 import present."},
+                  origin=intake.ORIGIN_STATIC, tool="static_analysis")
+    s.add_finding({"title": "Weak hash", "location": "FUN_00401000",
+                   "description": "MD5 is used to hash the stored password.",
+                   "recommendation": "Move to Argon2id."},
+                  origin=intake.ORIGIN_LLM, tool="llm:add_finding")
+    merged = s.findings[0]
+    assert merged["recommendation"] == "Move to Argon2id."
+    assert merged["description"] == "MD5 import present."
     assert merged["model_enrichment"]["description"].startswith("MD5 is used")
-    assert merged["model_enrichment"]["recommendation"].startswith("Move to Argon2id")
-    assert not blocked
+    assert not merged.get("blocked_enrichment")
+    body = report_pt._deterministic(s)
+    assert "Move to Argon2id." in body
+    assert "Model note" in body and "MD5 is used to hash the stored password." in body
 
 
 def test_an_llm_may_change_the_prose_of_its_own_finding():
@@ -487,8 +500,13 @@ def test_evidence_records_carry_who_produced_them():
         evidence.make("ghidra", "s", "r", produced_by="model")
     legacy = {"id": "E-0001", "source": "x64dbg"}
     assert evidence.is_tool_record(legacy) and not evidence.is_host_produced(legacy)
-    assert evidence.is_runtime_record({"source": "mcp", "tool_name": "frida__trace_sinks",
-                                       "raw_excerpt": FRIDA_TRACE})
+    assert evidence.is_runtime_record(evidence.make("mcp", "trace", FRIDA_TRACE,
+                                                    tool_name="frida__trace_sinks"))
+    # The runtime flag is computed by the host when the record is made, never read from text:
+    # a hand-built record that only carries the output is not runtime proof.
+    assert not evidence.is_runtime_record({"source": "mcp", "tool_name": "frida__trace_sinks",
+                                           "raw_excerpt": FRIDA_TRACE, "produced_by": "host"})
+    assert not _bridge("mcp", FRIDA_TRACE, "frida__trace_sinks")[evidence.RUNTIME_FLAG]
 
 
 # --------------------------------------------------------------------------- review B1: per tool
@@ -632,27 +650,106 @@ OBSERVED = [
                                              "\\Vendor\\cfg.ini`  ×3"),
     ("procmon__procmon_toctou_candidates", "# TOCTOU candidates — 1 paths (CWE-367)\n"
                                            "`C:\\Temp\\upd.exe`  (gap 4 events, 3 ops)"),
-    ("fuzz__triage_crash", "# Triage: c1\ntarget: `svc.exe`\nexit code: -1073741819\n\n## "
-                           "Classification\n- type: **write-av**\n- estimated severity: **high**"),
+    ("fuzz__triage_crash", None),          # TRIAGE_OF_TARGET
     ("tshark__tshark_http", "10.0.0.5|api.vendor.example|POST|/login|svc/1.0"),
     ("tshark__tshark_dns", "update.vendor.example\nlicense.vendor.example"),
 ]
 FRIDA_TRACE = ("# Trace sink: svc.exe (command_exec)\nhooks installed: 9  |  events captured: 3\n"
                "\n\n## CreateProcessW — 3 calls\n  - cmd.exe /c calc\n      called from: "
                "svc.exe!0x401400")
-OBSERVED = [(t, FRIDA_TRACE if o is None else o) for t, o in OBSERVED]
+PROJECT_TARGET = "/opt/vendor/svc.exe"
+
+
+def _triage(binary, exit_code, kind):
+    """The report servers/fuzz_mcp.py:triage_crash prints (the classified-crash branch)."""
+    return (f"# Triage: c1.bin\ntarget: `{binary}`\nexit code: {exit_code}\n\n## Classification\n"
+            f"- type: **{kind}**\n- estimated severity: **info**\n- CWE: n/d\n- description\n\n"
+            "If you confirm the finding, record it with `finding_add` on the findings server.")
+
+
+TRIAGE_OF_TARGET = _triage(PROJECT_TARGET, -11, "SIGSEGV")
+OBSERVED = [(t, o if o is not None else (FRIDA_TRACE if t.startswith("frida") else TRIAGE_OF_TARGET))
+            for t, o in OBSERVED]
 
 
 @pytest.mark.parametrize("tool,output", OBSERVED)
 def test_a_runtime_tool_that_observed_the_target_is_runtime_proof(authority, tool, output):
     server = tool.split("__", 1)[0]
     s = Session("adr7", "adr7")
-    eid = s.add_evidence(evidence.make(server, tool, output, tool_name=tool))
+    s.target_path = PROJECT_TARGET
+    eid = s.add_evidence(evidence.make(server, tool, output, tool_name=tool), raw_full=output)
     assert evidence.is_runtime_record(s.evidence[-1])
     s.add_finding({**_BASE, "status": "CONFIRMED_DYNAMIC", "location": "0x00401400",
                    "evidence": "reproduced at runtime", "evidence_refs": [eid]},
                   origin=intake.ORIGIN_LLM)
     assert s.findings[0]["status"] == st.CONFIRMED_DYNAMIC
+
+
+# --------------------------------------------------------------------------- round 3: F1
+_FALSE_OUTPUT = (  # servers/fuzz_mcp.py triage_crash(binary="/usr/bin/false", ...), verbatim
+    "# Triage: c1.bin\ntarget: `/usr/bin/false`\nexit code: 1\n\n## Classification\n"
+    "- type: **unknown**\n- estimated severity: **info**\n- CWE: n/d\n- no recognised crash "
+    "pattern in the output\n\nNo extractable stack trace: without symbols deduplication is "
+    "unreliable. Build with symbols or use an ASAN build.\n\n<details>Output debugger\n\n"
+    "</details>\n\nIf you confirm the finding, record it with `finding_add` on the findings server.")
+
+
+@pytest.mark.parametrize("output,target", [
+    pytest.param(_FALSE_OUTPUT, PROJECT_TARGET, id="another-binary-nonzero-exit"),
+    pytest.param(_triage("/usr/bin/other", -11, "SIGSEGV"), PROJECT_TARGET,
+                 id="another-binary-real-crash"),
+    pytest.param(_triage(PROJECT_TARGET, 1, "unknown"), PROJECT_TARGET,
+                 id="target-nonzero-exit-unclassified"),
+    pytest.param(f"# Triage: c1.bin\n\n**Hang**, not a crash: no termination within 30s.\n"
+                 "A hang is still an availability finding (CWE-834 Excessive Iteration or "
+                 "CWE-835 Infinite Loop), but it is classified separately from crashes.",
+                 PROJECT_TARGET, id="hang"),
+    pytest.param(TRIAGE_OF_TARGET, None, id="no-project-target"),
+])
+def test_a_triage_is_runtime_proof_only_for_a_classified_crash_of_the_target(authority, output,
+                                                                           target):
+    """Round 3 F1 (poc_w11d D1): triage_crash on /usr/bin/false printed `exit code: 1`, counted
+    as runtime proof and confirmed a finding dynamically with agrees=True."""
+    s = Session("adr7", "adr7")
+    s.target_path = target
+    eid = s.add_evidence(evidence.make("mcp", "triage", output, tool_name="fuzz__triage_crash"),
+                         raw_full=output)
+    assert s.evidence[-1][evidence.RUNTIME_FLAG] is False
+    s.add_finding({**_BASE, "status": "CONFIRMED_DYNAMIC", "location": "0x00401400",
+                   "evidence": "reproduced at runtime", "evidence_refs": [eid]},
+                  origin=intake.ORIGIN_LLM)
+    assert s.findings[0]["status"] != st.CONFIRMED_DYNAMIC
+    assert s.findings[0]["deterministic_review"]["status"] != st.CONFIRMED_DYNAMIC
+
+
+def test_a_windows_exception_exit_of_the_target_is_a_crash():
+    s = Session("adr7", "adr7")
+    s.target_path = PROJECT_TARGET
+    out = _triage(PROJECT_TARGET, -1073741819, "unknown")     # 0xC0000005, unclassified text
+    s.add_evidence(evidence.make("mcp", "triage", out, tool_name="fuzz__triage_crash"),
+                   raw_full=out)
+    assert evidence.is_runtime_record(s.evidence[-1])
+
+
+@pytest.mark.parametrize("output", [
+    pytest.param(_mcp_json({"breakpoint": "0x401400", "hit": False, "set_result": "A" * 2000,
+                            "paused": False, "timeout": True}), id="miss-longer-than-excerpt"),
+    pytest.param(_mcp_json({"breakpoint": "0x401400", "set_result": {"hit": True, "pad": "B" * 1600},
+                            "hit": False}), id="nested-hit-true-before-top-level-false"),
+    pytest.param(_mcp_json({"breakpoint": "0x401400", "hit": True, "arguments": ["A" * 1600],
+                            "error": "debuggee not paused"}), id="error-after-the-excerpt"),
+])
+def test_the_runtime_check_reads_the_full_output_not_the_excerpt(authority, output):
+    """Round 3 (poc_w11d D3): the check ran on the 1500-character excerpt, where truncated JSON
+    fell back to the first `"hit": true` anywhere, nested or not."""
+    s = Session("adr7", "adr7")
+    eid = s.add_evidence(evidence.make("x64dbg", "bp", output,
+                                       tool_name="x64dbg__BreakAndInspect"), raw_full=output)
+    assert not evidence.is_runtime_record(s.evidence[-1])
+    s.add_finding({**_BASE, "status": "CONFIRMED_DYNAMIC", "location": "0x00401400",
+                   "evidence": "reproduced at runtime", "evidence_refs": [eid]},
+                  origin=intake.ORIGIN_LLM)
+    assert s.findings[0]["status"] != st.CONFIRMED_DYNAMIC
 
 
 # --------------------------------------------------------------------------- §1 strip proof fields
@@ -1140,3 +1237,111 @@ def test_a_dispute_reason_is_never_the_models_description(authority):
                    "status": "REJECTED", "dispute_reason": "The server re-validates the input."},
                   origin=intake.ORIGIN_LLM)
     assert s.findings[0]["model_dispute"]["reason"] == "The server re-validates the input."
+
+
+# =========================================================================== round 3: F2, F3, LOW
+@pytest.mark.parametrize("order", ["model_first", "analyzer_first"])
+def test_a_cross_owner_merge_never_shows_the_other_owners_verdict(authority, order):
+    """Round 3 F2 (probe7): an analyzer's HYPOTHESIS merged with the model's CONFIRMED look-alike
+    was shown as `origin: static_analysis`, `status: CONFIRMED_STATIC`, engine review HYPOTHESIS."""
+    from reforge import report_pt
+
+    s, [g] = _session_with(HOST_GHIDRA())
+    static = {"title": "Weak hash algorithm MD5", "status": "HYPOTHESIS", "severity": "MEDIUM",
+              "cwe": "CWE-328", "location": "FUN_00401000", "description": "MD5 import present.",
+              "evidence_refs": [g]}
+    model = {"title": "MD5 used for passwords", "status": "CONFIRMED", "severity": "HIGH",
+             "cwe": "CWE-328", "location": "FUN_00401000", "description": "MD5 hashes the password.",
+             "evidence_refs": [g]}
+    writes = [(model, intake.ORIGIN_LLM), (static, intake.ORIGIN_STATIC)]
+    for f, origin in (writes if order == "model_first" else writes[::-1]):
+        s.add_finding(dict(f), origin=origin)
+    model_stored = next(f for f in s.findings if f["origin"] == intake.ORIGIN_LLM)
+    view = report_pt._engine_view(s)
+    assert len(view) == 1
+    v = view[0]
+    assert (v["origin"], v["title"], v["status"], v["severity"]) == (
+        intake.ORIGIN_STATIC, "Weak hash algorithm MD5", st.HYPOTHESIS, "MEDIUM")
+    assert v["deterministic_review"]["status"] == v["status"]
+    assert v["merged_verdicts"] == [{
+        "origin": intake.ORIGIN_LLM, "status": st.normalize(model_stored["status"]),
+        "severity": "HIGH", "id": v["merged_verdicts"][0]["id"],
+        "title": "MD5 used for passwords", "evidence_refs": [g]}]
+
+
+def test_same_owner_merges_keep_the_strongest_status():
+    from reforge.engine import dedup
+    a = {"title": "Buffer overflow in FUN_1", "cwe": "CWE-120", "location": "FUN_1",
+         "status": "HYPOTHESIS", "origin": "static_analysis"}
+    b = dict(a, title="Stack overflow in FUN_1", status="PROBABLE")
+    out = dedup.deduplicate([dict(a), dict(b)])
+    assert len(out) == 1 and out[0]["status"] == st.PROBABLE and "merged_verdicts" not in out[0]
+
+
+def test_the_model_note_goes_through_the_unsupported_claim_filter(authority):
+    """Round 3 F3: model_enrichment is filtered like a sanitised description before it is stored,
+    and the report renders only the filtered text, labelled as the model's."""
+    from reforge import report_pt
+
+    s = Session("adr7", "adr7")
+    s.add_finding({"title": "Weak hash", "status": "HYPOTHESIS", "severity": "LOW",
+                   "location": "FUN_00401000"}, origin=intake.ORIGIN_STATIC)
+    s.add_finding({"title": "Weak hash", "location": "FUN_00401000",
+                   "description": "MD5 may be used for passwords. This is definitely exploitable "
+                                  "in production."}, origin=intake.ORIGIN_LLM)
+    note = s.findings[0]["model_enrichment"]["description"]
+    assert note == "MD5 may be used for passwords."
+    body = report_pt._deterministic(s)
+    assert "Model note" in body and "definitely exploitable" not in body
+
+
+def test_every_field_of_an_analysts_finding_stays_beside_it(authority):
+    """Round 3 F3 (a): only an ANALYZER's finding takes the model's gate-safe prose."""
+    s = Session("adr7", "adr7")
+    _analyst_finding(s, recommendation="Quote the path.")
+    s.add_finding({"title": "Command injection", "location": "svc.exe+0x1400",
+                   "recommendation": "Use CreateProcess with an argument array.",
+                   "impact": "Code execution as SYSTEM may follow."}, origin=intake.ORIGIN_LLM)
+    f = s.findings[0]
+    assert f["recommendation"] == "Quote the path." and "impact" not in f
+    assert f["model_enrichment"]["recommendation"].startswith("Use CreateProcess")
+    assert f["model_enrichment"]["impact"].startswith("Code execution")
+
+
+def test_fields_the_model_cannot_set_on_a_foreign_finding_are_reported(authority):
+    """Round 3 LOW: evidence ids, source->sink and vuln_type were dropped silently."""
+    s = Session("adr7", "adr7")
+    before = dict(_static_confirmed(s))
+    s.add_finding({"title": before["title"], "location": before["location"],
+                   "evidence_refs": [], "source_to_sink": {"source": ""},
+                   "vuln_type": "hardening", "evidence": "SELECT strcpy"},
+                  origin=intake.ORIGIN_LLM)
+    f = s.findings[0]
+    blocked = " ".join(f["blocked_enrichment"])
+    for name in ("'source_to_sink'", "'vuln_type'", "'evidence'"):
+        assert name in blocked
+    assert f["status"] == before["status"] and f.get("vuln_type") == before.get("vuln_type")
+
+
+def test_an_analyzer_taking_over_a_model_finding_starts_from_its_own_candidate(authority):
+    """Round 3 LOW (poc_w11d D4): the fallback promoting a lead the model had already recorded
+    inherited the model's description, evidence text and source->sink as trusted input."""
+    s, [g] = _session_with(HOST_GHIDRA())
+    s.add_finding({"title": "DLL search order", "location": "FUN_00402000", "cwe": "CWE-427",
+                   "status": "HYPOTHESIS", "severity": "HIGH", "description": "SELECT handler",
+                   "evidence_source": "x64dbg", "evidence": "observed at runtime",
+                   "source_to_sink": _S2S_ALL_YES, "evidence_refs": [g]},
+                  origin=intake.ORIGIN_LLM, tool="llm:static")
+    s.add_finding({"title": "DLL search order", "location": "FUN_00402000", "cwe": "CWE-427",
+                   "status": "HYPOTHESIS", "severity": "HIGH"},
+                  origin=intake.ORIGIN_STATIC, tool="static_analysis:fallback")
+    f = s.findings[0]
+    assert f["origin"] == intake.ORIGIN_STATIC
+    for key in ("description", "evidence", "evidence_source", "source_to_sink"):
+        assert key not in f, key
+    assert not any((f.get("evidence_bundle") or {}).get(k)
+                   for k in ("source", "sink", "reachable", "dataflow_complete"))
+    assert f["model_enrichment"]["description"] == "SELECT handler"
+    assert f["model_enrichment"]["evidence_refs"] == [g]
+    assert f["model_enrichment"]["tool"] == "llm:static"
+    assert [h["origin"] for h in f["origin_history"]] == ["llm", "static_analysis"]
