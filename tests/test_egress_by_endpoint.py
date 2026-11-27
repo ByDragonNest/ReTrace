@@ -164,7 +164,9 @@ def test_a_bad_host_entry_does_not_turn_local_only_into_frontier(tmp_path):
     loaded, notes = settings_mod.load(tmp_path, environ={})
     assert loaded.operating_profile == "local_only"
     assert loaded.local_model_hosts == ["gpu-box.lan"]
-    assert any("gpu box" in n for n in notes)
+    # A count in the notes (they are logged on a captured logger), never the entry itself.
+    assert any("ignored 1 entry" in n for n in notes)
+    assert not any("gpu box" in n for n in notes)
     loaded, notes = settings_mod.load(tmp_path, environ={
         "REFORGE_LOCAL_MODEL_HOSTS": '["http://lab1.lan:11434", "10.9.0.0/16"]'})
     assert loaded.local_model_hosts == ["lab1.lan", "10.9.0.0/16"]

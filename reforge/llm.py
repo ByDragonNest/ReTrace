@@ -496,12 +496,16 @@ class AnthropicLLM(BaseLLM):
         original = _payload_text(system, messages)
         system, messages = _apply_redaction(system, messages)
         self._guard(original, purpose="agent_turn", sent=_payload_text(system, messages))
-        async with self._c.messages.stream(
-                model=self._model, max_tokens=config.MAX_TOKENS, system=system,
-                messages=messages, tools=tools) as stream:
-            async for delta in stream.text_stream:
-                await on_delta(delta)
-            final = await stream.get_final_message()
+        from .model_gateway import end_send
+        try:
+            async with self._c.messages.stream(
+                    model=self._model, max_tokens=config.MAX_TOKENS, system=system,
+                    messages=messages, tools=tools) as stream:
+                async for delta in stream.text_stream:
+                    await on_delta(delta)
+                final = await stream.get_final_message()
+        finally:
+            end_send()
         text = "".join(b.text for b in final.content if b.type == "text")
         calls = [ToolCall(b.id, b.name, b.input or {}) for b in final.content if b.type == "tool_use"]
         return TurnResult(text, calls, final.stop_reason, _model_obj_to_dict(getattr(final, "usage", None)))
@@ -511,8 +515,12 @@ class AnthropicLLM(BaseLLM):
         original = _payload_text(system, msgs)
         system, msgs = _apply_redaction(system, msgs)
         self._guard(original, purpose="completion", sent=_payload_text(system, msgs))
-        resp = await self._c.messages.create(
-            model=self._model, max_tokens=config.MAX_TOKENS, system=system, messages=msgs)
+        from .model_gateway import end_send
+        try:
+            resp = await self._c.messages.create(
+                model=self._model, max_tokens=config.MAX_TOKENS, system=system, messages=msgs)
+        finally:
+            end_send()
         self.last_usage = _model_obj_to_dict(getattr(resp, "usage", None))
         return "".join(b.text for b in resp.content if b.type == "text")
 
@@ -625,6 +633,14 @@ class LocalLLM(BaseLLM):
         kw = self._opts()
         msgs = self._guarded(self._to_messages(system, history), purpose="agent_turn")
         local_tools = self._to_tools(tools) if tools else []
+        from .model_gateway import end_send
+        try:
+            return await self._run_sent(msgs, local_tools, tools, use_stream, kw, on_delta)
+        finally:
+            end_send()
+
+    async def _run_sent(self, msgs, local_tools, tools, use_stream, kw, on_delta):
+        """`run` after the gateway: the one SDK call (and its stream) the decision covers."""
 
         if not use_stream:
             resp = await self._c.chat.completions.create(
@@ -701,7 +717,12 @@ class LocalLLM(BaseLLM):
     async def complete(self, system, history, extra_user):
         msgs = self._guarded(self._to_messages(system, history)
                              + [{"role": "user", "content": extra_user}], purpose="completion")
-        resp = await self._c.chat.completions.create(model=self._model, messages=msgs, **self._opts())
+        from .model_gateway import end_send
+        try:
+            resp = await self._c.chat.completions.create(model=self._model, messages=msgs,
+                                                         **self._opts())
+        finally:
+            end_send()
         self.last_usage = _model_obj_to_dict(getattr(resp, "usage", None))
         return resp.choices[0].message.content or ""
 
@@ -714,6 +735,13 @@ class LocalLLM(BaseLLM):
         msgs = self._guarded([{"role": "system", "content": system},
                               {"role": "user", "content": extra_user}], purpose="completion_json")
         opts = self._opts()
+        from .model_gateway import end_send
+        try:
+            return await self._json_sent(msgs, opts)
+        finally:
+            end_send()          # after the fallback too: it re-sends the same payload
+
+    async def _json_sent(self, msgs, opts):
         try:
             resp = await self._c.chat.completions.create(
                 model=self._model, messages=msgs,

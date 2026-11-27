@@ -336,9 +336,22 @@ class Settings(BaseModel):
         dropped (`load()` notes them; a runtime change logs them)."""
         kept, dropped = normalise_model_hosts(v)
         if dropped:
-            log.warning("local_model_hosts: ignored %s (not a host, an address or a network)",
-                        ", ".join(repr(d) for d in dropped))
+            # A count on the captured log; the entries (machine names) on the content logger.
+            log.warning("local_model_hosts: ignored %d entr%s (not a host, an address or a "
+                        "network)", len(dropped), "y" if len(dropped) == 1 else "ies")
+            logging.getLogger("reforge.content.settings").warning(
+                "local_model_hosts: ignored %s", ", ".join(repr(d) for d in dropped))
         return kept
+
+    def local_model_hosts_warning(self) -> str:
+        """"" unless a declared network is broad (see `broad_model_hosts`). A workstation keeps
+        it and is warned; `team` drops it (`_harden_for_profile`)."""
+        broad = broad_model_hosts(self.local_model_hosts)
+        if not broad:
+            return ""
+        return (f"{len(broad)} local_model_hosts entr{'y is' if len(broad) == 1 else 'ies are'} "
+                "a broad or public network: every host in it counts as local. Declare the lab "
+                "machines themselves, or a narrower private range.")
 
     def local_endpoint_problem(self) -> str:
         """"" when the local model endpoint is usable under the operating profile, else why not.
@@ -383,6 +396,13 @@ class Settings(BaseModel):
         if self.allow_unisolated_execution:
             object.__setattr__(self, "allow_unisolated_execution", False)
             forced.append("allow_unisolated_execution=False")
+        broad = broad_model_hosts(self.local_model_hosts)
+        if broad:
+            # A /8 or a public range turns "declared lab host" into "most of the network": on a
+            # shared install that is not one analyst's call.
+            object.__setattr__(self, "local_model_hosts",
+                               [h for h in self.local_model_hosts if h not in broad])
+            forced.append(f"local_model_hosts without {len(broad)} broad or public network(s)")
         if self.operating_profile == "frontier":
             # §9.1: a shared install must prevent the binary or a full decompilation from
             # reaching an external provider. `hybrid` still allows the model to help.
@@ -459,6 +479,33 @@ def normalise_model_host(raw: Any) -> str:
     except ValueError:
         pass
     return s if _HOSTNAME.match(s) else ""
+
+
+#: The narrowest a declared network may be broad: an IPv4 network shorter than /16 or an IPv6
+#: network shorter than /48, or any network reaching beyond private address space.
+BROAD_V4_PREFIX = 16
+BROAD_V6_PREFIX = 48
+
+
+def broad_model_hosts(hosts: Any) -> List[str]:
+    """The `local_model_hosts` network entries that are too broad to vouch for (see above).
+    Single hosts and addresses are never broad."""
+    import ipaddress
+
+    out = []
+    for entry in hosts or []:
+        if "/" not in str(entry):
+            continue
+        try:
+            net = ipaddress.ip_network(str(entry), strict=False)
+        except ValueError:
+            continue
+        if net.prefixlen == net.max_prefixlen:
+            continue
+        floor = BROAD_V4_PREFIX if net.version == 4 else BROAD_V6_PREFIX
+        if net.prefixlen < floor or not net.is_private:
+            out.append(str(entry))
+    return out
 
 
 def normalise_model_hosts(values: Any) -> Tuple[List[str], List[str]]:
@@ -628,8 +675,12 @@ def load(state_root: Path, legacy_config: Path | None = None,
     if "local_model_hosts" in values:
         _kept, dropped = normalise_model_hosts(values["local_model_hosts"])
         if dropped:
-            notes.append("local_model_hosts: ignored " + ", ".join(repr(d) for d in dropped)
-                         + " (not a host name, an IP address or a CIDR network)")
+            # Notes are logged on a captured logger: a count here, the names on the content one.
+            notes.append(f"local_model_hosts: ignored {len(dropped)} entr"
+                         f"{'y' if len(dropped) == 1 else 'ies'} (not a host name, an IP "
+                         "address or a CIDR network)")
+            logging.getLogger("reforge.content.settings").warning(
+                "local_model_hosts: ignored %s", ", ".join(repr(d) for d in dropped))
 
     # Unknown keys (a stale settings file from an older version) must not take the app down.
     known = set(Settings.model_fields)

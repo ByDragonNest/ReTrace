@@ -2740,8 +2740,10 @@ function approvalPayloads(tool, args){
    so "exec('safe')" cannot be a right-to-left override of something else. Raw in, raw out; the
    caller escapes once. */
 function visibleText(s){
-  return String(s??"").replace(/[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u00AD\u061C\u115F\u1160\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFF9-\uFFFB]/g,
-    c=>"⟨U+"+c.charCodeAt(0).toString(16).toUpperCase().padStart(4,"0")+"⟩");
+  // `u`: match by code point, so the tag characters (U+E0000-E007F, invisible ASCII look-alikes)
+  // and variation selectors past the BMP are caught whole, not as two surrogates.
+  return String(s??"").replace(/[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u00AD\u061C\u115F\u1160\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFF9-\uFFFB\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}]/gu,
+    c=>"⟨U+"+c.codePointAt(0).toString(16).toUpperCase().padStart(4,"0")+"⟩");
 }
 
 /* Who proposed the call. Always a model; in team mode a role whose task the lead MODEL wrote. */
@@ -3139,7 +3141,7 @@ $("#settingsBtn").addEventListener("click",async()=>{
   $("#setAnthModel").value=s.anthropic_model||""; $("#setAnthKey").value="";
   $("#setAnthKey").placeholder=s.has_anthropic_key?(s.anthropic_key_masked||"•••• (set)"):"sk-ant-…";
   const sm=document.querySelector(`input[name=safety][value="${s.safety_mode||"assisted"}"]`); if(sm) sm.checked=true;
-  showEndpointProblem(s.local_endpoint_problem||"", ""); $("#setPersist").checked=false; $("#settingsModal").hidden=false;
+  showEndpointProblem([s.local_endpoint_problem, s.local_model_hosts_warning].filter(Boolean).join(" "), ""); $("#setPersist").checked=false; $("#settingsModal").hidden=false;
 });
 $("#closeSettings").addEventListener("click",()=>$("#settingsModal").hidden=true);
 $("#closeSettings2").addEventListener("click",()=>$("#settingsModal").hidden=true);
@@ -3159,7 +3161,8 @@ $("#saveSettings").addEventListener("click",async()=>{
     const model=r.provider_resolved==="local"?r.local_model:r.anthropic_model;
     renderModel(r.provider_resolved,model); renderSafety(r.safety_mode); $("#llmBanner").hidden=r.provider_resolved!=="none"?true:false;
     if(r.persist_error) $("#setMsg").textContent="Error: "+r.persist_error;
-    else showEndpointProblem(r.local_endpoint_problem||"", body.persist?"Applied and saved":"Applied");
+    else showEndpointProblem([r.local_endpoint_problem, r.local_model_hosts_warning].filter(Boolean).join(" "),
+                             body.persist?"Applied and saved":"Applied");
   } catch(e){ $("#setMsg").textContent="Error: "+e; }
   finally{ $("#saveSettings").textContent="Apply"; $("#saveSettings").disabled=false; }
 });

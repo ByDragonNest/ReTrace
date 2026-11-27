@@ -178,13 +178,18 @@ name: loopback (`127.0.0.0/8`, `::1`, `localhost`) stays on the host; any other 
 like a cloud provider - classified, redacted, recorded in the ledger and refused under
 `local_only` - unless you declare it. Declare a lab machine you control in `local_model_hosts`
 (Settings → *Local model hosts*, or `retrace config set local_model_hosts '["gpu-box.lan"]'`;
-host names, IPs or CIDR networks such as `10.20.0.0/24`, never resolved). A declared host is
+host names, IPs or CIDR networks such as `10.20.0.0/24`, never resolved). A network broader
+than /16 (IPv6 /48), or one reaching public addresses, is refused on `team` and warned about on a
+workstation. A declared host is
 permitted under `local_only`, `hybrid` and `frontier` and recorded as `declared_local`; requests to
 it are still redacted with the outbound profile, because they cross a network. Plain `http://` to
 an undeclared host is refused; to a declared host it is allowed, and then decompiled code and
 strings travel the LAN **in clear** - an accepted risk you take by declaring it; prefer https on
 the box (a reverse proxy in front of Ollama) when the LAN is shared. The local provider never uses
-an environment or system proxy and never follows a redirect. Under `local_only`, Settings refuses
+an environment or system proxy and never follows a redirect. The cloud client does honour the
+environment (`HTTPS_PROXY`, and `SSL_CERT_FILE` for the CA it trusts), so a TLS-inspecting proxy
+whose CA is configured that way can read cloud requests; they are already classified remote and
+redacted. Under `local_only`, Settings refuses
 a URL that every call would refuse and says why; the startup log warns about it too.
 
 **"Configured" is not "running".** The status endpoint probes `<local_base_url>/models` (cached

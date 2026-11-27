@@ -216,6 +216,10 @@ BODY_SCOPED = {
     ("POST", "/api/analyze"): ("/api/analyze", {"file_path": ALICE_FILE}),
     ("POST", "/api/projects/{pid}/target"): (f"/api/projects/{BOB_PID}/target",
                                              {"path": ALICE_FILE}),
+    # W1-11: an egress declaration naming a project the caller cannot see is refused (404).
+    ("POST", "/api/egress/harness"): ("/api/egress/harness", {
+        "tool": "retrace_findings", "project_id": ALICE_PID, "data_class": "findings",
+        "payload_chars": 10, "sent_chars": 10, "redactions": 0}),
 }
 
 
