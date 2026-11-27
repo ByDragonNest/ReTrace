@@ -307,7 +307,11 @@ class MCPHost:
             _manifest.validate_against(getattr(info, "schema", None), arguments or {},
                                        direction="arguments", tool=qualified)
         except _manifest.SchemaViolation as exc:
-            logger.warning("tool %s refused: %s", qualified, exc)
+            # The violation quotes the offending values (model-written arguments): its text goes
+            # to the content logger only (agent.CONTENT_LOGGER_ROOT), not the support bundle.
+            logger.warning("tool %s refused: arguments do not match its schema", qualified)
+            logging.getLogger("reforge.content.mcp_host").warning("tool %s refused: %s",
+                                                                  qualified, exc)
             return {"is_error": True, "schema_violation": True, "text": str(exc)}
 
         spec = self._servers.get(info.server, {})

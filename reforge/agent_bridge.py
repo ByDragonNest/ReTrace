@@ -32,10 +32,10 @@ never interleave writes into one session.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from .identity import Permission
 
@@ -230,7 +230,87 @@ ROUTES = {
     ("POST", "/api/projects/{pid}/findings"): Permission.FINDING_WRITE.value,
     ("GET", "/api/projects/{pid}/findings"): Permission.PROJECT_READ.value,
     ("POST", "/api/projects/{pid}/agent-tools/{name}"): Permission.ANALYSIS_RUN.value,
+    ("POST", "/api/egress/harness"): Permission.EGRESS_DECLARE.value,
 }
+
+
+# --------------------------------------------------------------------------- harness egress
+#: Bounds on a declaration. A declaration is a statement of shape, and a shape past these is not
+#: one `retrace_mcp` can produce (its results are cut to 14,000 characters; a raw export file is
+#: declared at its size, capped here).
+_DECL_MAX_CHARS = 50_000_000
+_DECL_RATE = 240                      # declarations per principal per minute
+_DECL_WINDOW_S = 60.0
+_decl_times: Dict[str, List[float]] = {}
+
+
+class HarnessEgressIn(BaseModel):
+    """What `servers/retrace_mcp.py` is about to hand the external harness: its shape, never the
+    payload (the ledger records shape and provenance only)."""
+    model_config = {"extra": "forbid"}
+
+    tool: str = Field(..., min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_.:-]+$")
+    project_id: str = Field("", max_length=64, pattern=r"^[A-Za-z0-9_-]*$")
+    data_class: Literal["metadata", "findings", "derived_analysis", "artifact_bytes"]
+    payload_chars: int = Field(0, ge=0, le=_DECL_MAX_CHARS)
+    sent_chars: int = Field(0, ge=0, le=_DECL_MAX_CHARS)
+    redactions: int = Field(0, ge=0, le=_DECL_MAX_CHARS)
+
+    @model_validator(mode="after")
+    def _consistent(self) -> "HarnessEgressIn":
+        # Each mask is ten characters of what was sent.
+        if self.redactions * len("[REDACTED]") > max(self.sent_chars, 0):
+            raise ValueError("redactions exceed what sent_chars can hold")
+        return self
+
+
+def _rate_limited(subject: str) -> bool:
+    """A sliding one-minute window per principal, separate from the API-wide limit."""
+    import time
+
+    now = time.monotonic()
+    times = [t for t in _decl_times.get(subject, []) if now - t < _DECL_WINDOW_S]
+    limited = len(times) >= _DECL_RATE
+    if not limited:
+        times.append(now)
+    _decl_times[subject] = times
+    return limited
+
+
+async def harness_egress(body: HarnessEgressIn, request: Request):
+    """Decide and record one read the external harness is about to receive.
+
+    The harness (Claude Code or any MCP client) is a model client: what `retrace_mcp` returns
+    becomes part of a prompt its model provider receives. ReTrace does not know where that model
+    runs, so it is classified as remote, through the same profile decision as ReTrace's own
+    providers, and recorded in the egress ledger. `retrace_mcp` withholds the content when this
+    answers `allowed: false`.
+    """
+    from . import config, model_gateway
+    from .server import APIError, require_body_project
+
+    # The route's declared permission is its own (`egress:declare`): writing to the egress ledger
+    # is not the same act as reading a project. A named project must also be one the caller may
+    # see (W1-12's shared body check; an empty project_id is skipped, the permission still holds).
+    actor, _sessions = require_body_project(request, body, required=False)
+    if _rate_limited(getattr(actor, "subject", "") or "?"):
+        raise APIError("rate_limited", "too many egress declarations; retry in a minute",
+                       status=429)
+    declared = model_gateway.DataClass(body.data_class)
+    endpoint = model_gateway.Endpoint("external_harness", remote=True)
+    decision = model_gateway.evaluate("", provider="external_harness", model="",
+                                      purpose=f"harness:{body.tool}", cfg=config,
+                                      declared=declared, endpoint=endpoint)
+    decision.payload_chars = body.payload_chars
+    decision.extra.update(redactions=body.redactions,
+                          sent_chars=body.sent_chars if decision.allowed else 0,
+                          project=body.project_id,
+                          principal=getattr(actor, "subject", "") or "")
+    if decision.allowed:
+        decision.redacted_chars = max(0, body.payload_chars - body.sent_chars)
+    model_gateway.record(decision)
+    return {"allowed": decision.allowed, "reason": decision.reason,
+            "profile": decision.profile.value, "data_class": decision.data_class.value}
 
 
 async def promote_leads_route(pid: str, request: Request):
@@ -265,3 +345,4 @@ def register(app) -> None:
     app.post("/api/projects/{pid}/agent-tools/{name}")(call_meta_tool)
     app.post("/api/projects/{pid}/leads/promote")(promote_leads_route)
     app.get("/api/roles")(list_roles)
+    app.post("/api/egress/harness")(harness_egress)

@@ -371,7 +371,8 @@ def test_each_destination_has_its_own_redaction_seam(env, caplog):
     becomes a keyed fingerprint. Log lines (`_log_redact`) use outbound: neither survives."""
     import logging
 
-    caplog.set_level(logging.DEBUG, logger="reforge.agent")
+    # "reforge": the content logger is `reforge.content.agent` since W1-11's review.
+    caplog.set_level(logging.DEBUG, logger="reforge")
     host = _crypto_host()
     s = _persisted_session()
     out = asyncio.run(agent._gated_mcp_call(s, host, Registry(host),
@@ -651,7 +652,9 @@ def test_parse_artifact_respects_the_role_scope(env):
     rec = _upload(s, "p.xml", "<procmon/>")
     out = asyncio.run(agent._dispatch(s, host, Registry(host), ToolCall(
         "c1", "parse_artifact", {"artifact_id": rec["id"], "tool": "procmon__procmon_load_xml"})))
-    assert out["is_error"] and "outside your role" in out["content"] and host.calls == []
+    # Refused by the role's artifact scope (W1-11) before the server scope is even consulted.
+    assert out["is_error"] and host.calls == []
+    assert "may not read artifact" in out["content"]
 
 
 def test_parse_artifact_is_refused_on_a_team_install_when_the_class_needs_isolation(env,

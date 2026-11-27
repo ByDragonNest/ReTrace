@@ -287,6 +287,7 @@ def _export() -> None:
         ANTHROPIC_MODEL=s.anthropic_model,
         DEFAULT_MODEL=s.anthropic_model,          # back-compat alias used by the LLM layer
         LOCAL_BASE_URL=s.local_base_url,
+        LOCAL_MODEL_HOSTS=list(s.local_model_hosts),
         LOCAL_MODEL=s.local_model,
         LOCAL_API_KEY=s.local_api_key,
         LOCAL_NUM_CTX=s.local_num_ctx,
@@ -371,6 +372,7 @@ MAX_ARTIFACTS_PER_PROJECT: int = SETTINGS.max_artifacts_per_project
 MAX_PROJECT_BYTES: int = SETTINGS.max_project_bytes
 MIN_FREE_DISK_BYTES: int = SETTINGS.min_free_disk_bytes
 EXTERNAL_ROOTS: list = list(SETTINGS.external_roots)
+LOCAL_MODEL_HOSTS: list = list(SETTINGS.local_model_hosts)
 UNMANIFESTED_RISK_FLOOR: str = SETTINGS.unmanifested_risk_floor
 ALLOW_UNISOLATED_EXECUTION: bool = SETTINGS.allow_unisolated_execution
 LOG_FORMAT: str = SETTINGS.log_format
@@ -401,6 +403,20 @@ if AUTH_REQUIRED and not AUTH_TOKEN:
     save_secrets({"auth_token": AUTH_TOKEN})
 
 
+def auth_token_location() -> str:
+    """Where the access token in force can be read, for the startup log. Never the value."""
+    if _os.environ.get("REFORGE_TOKEN"):
+        return "the REFORGE_TOKEN environment variable"
+    for path in (SECRETS_FILE, LEGACY_SECRETS_FILE):
+        try:
+            if path.is_file() and json.loads(path.read_text(encoding="utf-8")).get(
+                    "auth_token") == AUTH_TOKEN:
+                return f"{path} (key 'auth_token')"
+        except Exception:  # noqa: BLE001
+            continue
+    return f"{SECRETS_FILE} (key 'auth_token')"
+
+
 def legacy_drift() -> Dict[str, Any]:
     """Legacy-block values that no longer match the active settings.
 
@@ -415,8 +431,13 @@ def legacy_drift() -> Dict[str, Any]:
 
 def apply_runtime(provider=None, anthropic_model=None, anthropic_api_key=None,
                   local_model=None, local_base_url=None, require_approval=None,
-                  safety_mode=None, deployment_profile=None) -> None:
-    """Update settings for the running process. Validation and profile hardening still apply."""
+                  safety_mode=None, deployment_profile=None, local_model_hosts=None,
+                  refuse_unusable_endpoint: bool = False) -> None:
+    """Update settings for the running process. Validation and profile hardening still apply.
+
+    `refuse_unusable_endpoint`: raise ValueError, and keep the running settings, when the change
+    leaves a local model endpoint the `local_only` profile would refuse at every call.
+    """
     global SETTINGS, ANTHROPIC_API_KEY
     if anthropic_api_key is not None:
         ANTHROPIC_API_KEY = anthropic_api_key
@@ -429,6 +450,8 @@ def apply_runtime(provider=None, anthropic_model=None, anthropic_api_key=None,
         update["local_model"] = local_model
     if local_base_url is not None:
         update["local_base_url"] = local_base_url
+    if local_model_hosts is not None:
+        update["local_model_hosts"] = local_model_hosts
     if deployment_profile is not None:
         update["deployment_profile"] = deployment_profile
     if safety_mode is not None:
@@ -449,6 +472,18 @@ def apply_runtime(provider=None, anthropic_model=None, anthropic_api_key=None,
         # raised, which is exactly how a bad settings change becomes a silent relaxation.
         candidate = _settings_mod.Settings(
             **{**SETTINGS.model_dump(), **update})
+        if refuse_unusable_endpoint and candidate.operating_profile == "local_only":
+            problem = candidate.local_endpoint_problem()
+            if problem:
+                raise ValueError(problem)
+        if local_model_hosts is not None and candidate.deployment_profile != "workstation":
+            from .settings import broad_model_hosts, normalise_model_hosts
+            broad = broad_model_hosts(normalise_model_hosts(local_model_hosts)[0])
+            if broad:
+                raise ValueError(
+                    f"local_model_hosts: {', '.join(broad)} is a broad or public network, refused "
+                    f"on a {candidate.deployment_profile} install. Declare the lab machines "
+                    "themselves, or a private range of /16 (IPv6 /48) or narrower.")
         SETTINGS = candidate
     _export()
 
@@ -466,13 +501,18 @@ def persist_settings(values: Dict[str, Any]) -> Path:
 
     keymap = {"provider": "llm_provider", "anthropic_model": "anthropic_model",
               "local_model": "local_model", "local_base_url": "local_base_url",
+              "local_model_hosts": "local_model_hosts",
               "safety_mode": "safety_mode", "ui_lang": "ui_lang",
               "deployment_profile": "deployment_profile"}
     update = {keymap[k]: v for k, v in values.items() if k in keymap and v is not None}
     if update:
         apply_runtime(**{k: v for k, v in values.items()
                          if k in ("provider", "anthropic_model", "local_model",
-                                  "local_base_url", "safety_mode", "deployment_profile")})
+                                  "local_base_url", "local_model_hosts", "safety_mode",
+                                  "deployment_profile")})
+        if "local_model_hosts" in update:
+            # model_copy() does not validate: keep the normalised list apply_runtime produced.
+            update["local_model_hosts"] = list(SETTINGS.local_model_hosts)
         globals()["SETTINGS"] = SETTINGS.model_copy(update=update)
         _export()
     return SETTINGS.save(STATE_ROOT)
@@ -498,6 +538,10 @@ def current_settings() -> Dict[str, Any]:
         "anthropic_key_masked": mask(ANTHROPIC_API_KEY) if ANTHROPIC_API_KEY else "",
         "local_model": s.local_model,
         "local_base_url": s.local_base_url,
+        "local_model_hosts": list(s.local_model_hosts),
+        "local_endpoint_problem": s.local_endpoint_problem(),
+        "local_model_hosts_warning": s.local_model_hosts_warning(),
+        "operating_profile": s.operating_profile,
         "require_approval": s.require_approval,
         "safety_mode": s.safety_mode,
         "auth_required": s.auth_required,
