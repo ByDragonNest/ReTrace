@@ -116,6 +116,23 @@ def _powershell(script: str, timeout: int = 90) -> Dict[str, Any]:
     return _run([exe, "-NoProfile", "-NonInteractive", "-Command", script], timeout)
 
 
+#: Every character PowerShell accepts as a single quote. Doubling only the ASCII one leaves
+#: U+2018..U+201B free to close the literal: PowerShell treats them as the same delimiter.
+_PS_SINGLE_QUOTES = "'\u2018\u2019\u201a\u201b"
+
+
+def _ps_quote(value: str) -> str:
+    """`value` as a PowerShell single-quoted literal, safe to splice into a -Command script.
+
+    Paths and device names reach these scripts from the model, and the model reads them out of the
+    target: a name like `x'; iex(...); '` would otherwise end the literal and run as a command.
+    Inside single quotes PowerShell expands nothing, and a doubled quote is a literal quote."""
+    text = str(value).replace("\x00", "")
+    for q in _PS_SINGLE_QUOTES:
+        text = text.replace(q, q + q)
+    return "'" + text + "'"
+
+
 # ---------------------------------------------------------------------------
 # IOCTL decoding
 # ---------------------------------------------------------------------------
@@ -506,7 +523,7 @@ def device_access_check(device_path: str) -> str:
     }}
 '@
     Add-Type -TypeDefinition $sig
-    $h = [Dev]::CreateFile('{device_path}', 0xC0000000, 0, [IntPtr]::Zero, 3, 0, [IntPtr]::Zero)
+    $h = [Dev]::CreateFile({_ps_quote(device_path)}, 0xC0000000, 0, [IntPtr]::Zero, 3, 0, [IntPtr]::Zero)
     $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
     if ($h -eq -1 -or $h -eq [IntPtr]::Zero) {{
         "FAIL|$err"
