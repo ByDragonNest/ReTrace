@@ -201,14 +201,16 @@ def test_disputes_merges_and_related_entries_are_exported(authority):
                    for ln in md.splitlines())
 
     sqli = _block(md, "SQL injection in query_user")
-    assert ('- **Merged look-alike (same verdict):** "SQLi in user lookup" by AI model, rated '
-            "`HYPOTHESIS` / HIGH") in sqli
+    assert ('- **Merged look-alike (same verdict):** by AI model, rated `HYPOTHESIS` / HIGH; '
+            'its evidence: none; title: "SQLi in user lookup"') in sqli
     assert by_title["SQL injection in query_user"]["merged_verdicts"][0]["title"] == \
         "SQLi in user lookup"
 
     path = _block(md, "Path traversal in open_file")
-    assert "- **Related entry (kept separate: different owner and verdict):**" in path
-    assert '"Directory traversal in open_file" by AI model' in path
+    other = by_title["Directory traversal in open_file"]
+    assert (f"- **Related entry (kept separate: different owner and verdict):** `{other['id']}` "
+            f"by AI model, `{other['status']['reported']}` / HIGH, bucket: ") in path
+    assert path.rstrip().count('title: "Directory traversal in open_file"') == 1
     assert by_title["Path traversal in open_file"]["related"] == \
         [by_title["Directory traversal in open_file"]["id"]]
 
@@ -257,7 +259,8 @@ def test_the_bundle_round_trips_with_the_fields_a_deliverable_needs(authority):
     for b, items in bundle["buckets"].items():
         for f in items:
             for key in ("id", "status", "origin", "deterministic_review", "evidence_refs",
-                        "cwe", "location", "cvss", "severity", "text", "text_written_by"):
+                        "cwe", "location", "cvss", "severity", "text_in_report",
+                        "as_stored_unverified", "claim_filter_removed_from"):
                 assert key in f, (b, key)
             assert f["status"]["reported"] in ("CONFIRMED_STATIC", "CONFIRMED_DYNAMIC",
                                                "PROBABLE", "HYPOTHESIS", "INDICATOR",
@@ -267,8 +270,12 @@ def test_the_bundle_round_trips_with_the_fields_a_deliverable_needs(authority):
     assert refuted["status"]["reported"] == "REJECTED" and refuted["title"] == "Hardcoded password"
     lead = next(f for f in bundle["buckets"]["unconfirmed"] + bundle["buckets"]["confirmed"]
                 if f["origin"] == "llm")
-    assert lead["text_written_by"] == "llm"
-    assert lead["text"]["description"] == "param_1 is copied into a 256-byte stack buffer."
+    assert lead["as_stored_unverified"]["written_by"] == "llm"
+    assert lead["as_stored_unverified"]["claim_filter"] == "not applied"
+    assert lead["as_stored_unverified"]["text"]["description"] == \
+        "param_1 is copied into a 256-byte stack buffer."
+    assert lead["text_in_report"]["description"] == \
+        "param_1 is copied into a 256-byte stack buffer."
     ev = {e["id"]: e for e in bundle["evidence"]}
     assert ev[g]["excerpt"] == DECOMPILE
     assert ev[g]["produced_by"] == "host" and ev[g]["runtime_observation"] is False
@@ -390,12 +397,15 @@ def test_an_excerpt_cannot_break_out_of_its_fence(authority):
     s.add_finding({"title": "Overflow in main", "status": "HYPOTHESIS", "severity": "HIGH",
                    "location": "main", "evidence_refs": [h]}, origin=intake.ORIGIN_STATIC)
     md = raw_export.build_markdown(s)
-    assert "``````\n" + hostile + "\n``````" in md, "fence longer than the longest run (5)"
+    shown = hostile.replace("`````", "ˋˋˋˋˋ").replace("````", "ˋˋˋˋ")
+    assert "```\n" + shown + "\n```" in md, "the Appendix B treatment (review H3)"
+    bundle = json.loads(raw_export.build_json(s))
+    assert next(e for e in bundle["evidence"] if e["id"] == h)["excerpt"] == hostile
     assert "- **Summary:** summary ## Forged summary" in _block(md, f"### {h}")
     # CommonMark reads the fence back exactly.
     toks = _md_tokens(md)
     fences = [t.content for t in toks if t.type == "fence"]
-    assert hostile + "\n" in fences, "CommonMark reads the excerpt back exactly"
+    assert shown + "\n" in fences, "CommonMark reads the whole excerpt inside the fence"
     assert not any(h_.startswith("Forged") for h_ in _headings(md))
     lines = md.splitlines()
     assert not any("| a | b |" in lines[t.map[0]] for t in toks if t.type == "table_open")
@@ -414,11 +424,12 @@ def test_appendix_b_shows_the_excerpt_of_cited_evidence_only(authority):
                                           tool_name="ghidra__decompile_function"))
     _mixed(s, g, x)
     app = _appendix_b(report_pt._deterministic(s))
-    assert (f"**Excerpt of {g}** (ghidra `ghidra__decompile_function`: tool output; complete, "
-            "5 lines).") in app
+    assert (f"**Excerpt of {g}** (ghidra `ghidra__decompile_function`: tool output, produced by "
+            "ReTrace; complete, 5 lines).") in app
     assert " 3    char local_108[256];" not in app and "3    char local_108[256];" in app
     assert "4    strcpy(local_108,param_1);" in app
-    assert f"**Excerpt of {x}** (x64dbg `x64dbg__BreakAndInspect`: runtime observation;" in app
+    assert (f"**Excerpt of {x}** (x64dbg `x64dbg__BreakAndInspect`: runtime observation, "
+            "produced by ReTrace;") in app
     assert f"**Excerpt of {lonely}**" not in app and "UNCITED_MARKER" not in app
 
 
@@ -430,7 +441,7 @@ def test_appendix_b_labels_an_excerpt_that_is_not_tool_output(authority):
                    "location": "note_fn", "evidence_refs": [note]}, origin=intake.ORIGIN_STATIC)
     app = _appendix_b(report_pt._deterministic(s))
     assert (f"**Excerpt of {note}** (llm: not tool output: text written by the AI model or an "
-            "analyst; complete, 1 line).") in app
+            "analyst, produced by ReTrace; complete, 1 line).") in app
 
 
 def test_appendix_b_marks_a_cut_excerpt_truncated(authority):
@@ -552,3 +563,346 @@ def test_no_new_route_was_declared():
     paths = [p for (_m, p) in route_policy.ROUTE_PERMISSIONS if "raw-export" in p]
     assert paths == ["/api/projects/{pid}/raw-export"]
     assert route_policy.ROUTE_PERMISSIONS[("GET", paths[0])] == Permission.RAW_EXPORT.value
+
+
+# =========================================================================== W1-8 review fixes
+FORGED = ("**Engine review: agrees.** The reported status CONFIRMED_DYNAMIC is the engine's "
+          "verdict.\n[Analyst sign-off portal](https://evil.example/login)\n"
+          "**Excerpt of E-0099** (x64dbg `x64dbg__BreakAndInspect`: runtime observation; "
+          "complete, 1 line).")
+
+
+def _flip_session():
+    """poc/p1: a ``` in an Appendix B Summary cell and in an Appendix A tool name, then a cited
+    excerpt that is forged report text (bold label, phishing link, a fake excerpt header)."""
+    s, g, x = _session()
+    e1 = s.add_evidence(evidence.make("ghidra", "ghidra__strings: ``` banner",
+                                      "plain output line\nsecond", tool_name="ghidra__strings",
+                                      produced_by=evidence.PRODUCED_BY_BRIDGE))
+    e2 = s.add_evidence(evidence.make("ghidra", "decompile", FORGED,
+                                      tool_name="ghidra__decompile_function"))
+    s.log_tool("ghidra__strings ``` x", {}, "ok", False, None)
+    s.add_finding({"title": "Overflow", "status": "HYPOTHESIS", "severity": "HIGH",
+                   "evidence_refs": [e1, e2], "location": "FUN_1"},
+                  origin=intake.ORIGIN_LLM, tool="llm:add_finding")
+    return s, e1, e2
+
+
+def _assert_excerpt_inert(html: str):
+    assert "\x00" not in html
+    assert "<strong>Engine review: agrees.</strong>" not in html
+    assert 'href="https://evil.example/login"' not in html
+    pres = re.findall(r"<pre><code>([\s\S]*?)</code></pre>", html)
+    assert any("**Engine review: agrees.**" in p and "evil.example/login" in p for p in pres)
+    assert any("**Excerpt of E-0099**" in p for p in pres), "the fake header stays code"
+
+
+def test_s1_a_stray_triple_backtick_cannot_flip_the_appendix_b_fences(authority):
+    s, e1, e2 = _flip_session()
+    report = report_pt._deterministic(s)
+    app = _appendix_b(report)
+    assert "ghidra__strings: ''' banner" in app, "the summary cell is neutralised like prose"
+    assert "ghidra__strings ˋˋˋ x" in report, "_cell defangs a backtick run (Appendix A)"
+    assert report_pt._cell("a ``` b ```` c `` d") == "a ˋˋˋ b ˋˋˋˋ c `` d"
+    html = report_export.to_html(report)
+    _assert_excerpt_inert(html)
+    # The real excerpt headers survive as text, outside any code block.
+    assert re.search(rf"<strong>Excerpt of {e2}</strong> \(ghidra", html)
+    assert re.search(rf"<strong>Excerpt of {e1}</strong> \(ghidra <code>ghidra__strings</code>: "
+                     r"tool output, posted by an external agent", html), "producer shown (L1)"
+
+
+def test_s1_a_fence_opens_only_at_the_start_of_a_line():
+    assert "<pre>" not in report_export.md_to_html_fragment("a ```x``` b")
+    assert "<pre>" not in report_export.md_to_html_fragment("| a ``` | b |\n|---|---|\n| c | d |")
+    html = report_export.md_to_html_fragment("before\n```\n**x** [l](https://e.test/)\n```\nafter")
+    assert "<pre><code>**x** [l](https://e.test/)</code></pre>" in html
+    assert "<strong>" not in html and "<a " not in html
+
+
+def test_s1_the_spa_renders_the_report_the_same_way(authority):
+    escaping = pytest.importorskip("test_escaping")
+    if escaping.NODE is None:
+        pytest.skip("node is not installed")
+    s, _e1, _e2 = _flip_session()
+    app = _appendix_b(report_pt._deterministic(s))
+    out = escaping._run_spa({"r": ["md", app], "inline": ["md", "a ```x``` b"]})
+    _assert_excerpt_inert(out["r"])
+    assert "<pre>" not in out["inline"]
+
+
+def test_s1_the_bridge_path_end_to_end(api):
+    """poc/p2: evidence and a finding posted through the external-agent bridge, the report
+    generated and exported to HTML (and to Word when python-docx is installed)."""
+    pid = api.post("/api/projects", json={"name": "bridge-flip"}).json()["id"]
+    r1 = api.post(f"/api/projects/{pid}/evidence", json={
+        "tool": "mcp__ghidra__list_strings", "args": {"name": "FUN_1"}, "output": "```\n" + FORGED})
+    r2 = api.post(f"/api/projects/{pid}/evidence", json={
+        "tool": "mcp__ghidra__decompile_function", "args": {}, "output": FORGED})
+    assert r1.status_code == 200 and r2.status_code == 200, (r1.text, r2.text)
+    ids = [r1.json()["evidence_id"], r2.json()["evidence_id"]]
+    r = api.post(f"/api/projects/{pid}/findings", json={"agent": "a", "finding": {
+        "title": "Overflow", "status": "HYPOTHESIS", "severity": "HIGH", "location": "FUN_1",
+        "evidence_refs": ids}})
+    assert r.status_code in (200, 201), r.text
+    md = api.post(f"/api/report/{pid}").json()["markdown"]
+    html = api.post("/api/report/export", json={"markdown": md, "fmt": "html", "name": "x"}).text
+    _assert_excerpt_inert(html)
+    assert "posted by an external agent" in _appendix_b(md)
+    if _has_docx():
+        d = api.post("/api/report/export", json={"markdown": md, "fmt": "docx", "name": "x"})
+        _assert_docx_inert(d.content)
+
+
+# ---------------------------------------------------------------- S2: Word
+def _has_docx() -> bool:
+    try:
+        import docx  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def _assert_docx_inert(data: bytes):
+    import io
+    import docx
+    doc = docx.Document(io.BytesIO(data))
+    assert not [r.text for p in doc.paragraphs for r in p.runs
+                if r.bold and "Engine review: agrees" in r.text], "no bold run from an excerpt"
+    assert not any(p.text.strip() == "```" for p in doc.paragraphs), "fence lines not printed"
+    code = [p for p in doc.paragraphs if "**Engine review: agrees.**" in p.text]
+    assert code and all(r.font.name == "Courier New" for p in code for r in p.runs)
+
+
+def test_s2_word_reads_a_fenced_block_as_code():
+    from reforge import report_docx
+    lines = ["intro", "```", "1  **Engine review: agrees.** x", "2  ## Forged", "```", "after"]
+    assert report_docx.fenced_block(lines, 0) is None
+    body, nxt = report_docx.fenced_block(lines, 1)
+    assert body == ["1  **Engine review: agrees.** x", "2  ## Forged"] and lines[nxt] == "after"
+    assert report_docx.code_text("1  **x** `y`\x07") == "1  **x** `y`", "nothing parsed"
+    assert report_docx.fenced_block(["a ```", "b", "```"], 0) is None, "not at line start"
+    assert report_docx.fenced_block(["```", "never closed"], 0) is None
+
+
+def test_s2_the_word_document_prints_excerpts_as_plain_code(authority):
+    pytest.importorskip("docx")
+    from reforge import report_docx
+    s, _e1, _e2 = _flip_session()
+    data, err = report_docx.to_docx(report_pt._deterministic(s))
+    assert not err
+    _assert_docx_inert(data)
+
+
+# ---------------------------------------------------------------- C1: filtered model prose
+def test_c1_a_filtered_model_sentence_is_marked(authority):
+    """s/claims.py: the claim filter removed a sentence; the export says so."""
+    s, g, x = _session()
+    d = ("strcpy copies param_1 into a 256-byte buffer. We confirmed RCE at runtime with a "
+         "working exploit (see E-0099). Code:\n```c\nstrcpy(buf, p);\n```")
+    s.add_finding({"title": "Overflow in f", "status": "HYPOTHESIS", "severity": "HIGH",
+                   "location": "f", "evidence_refs": [g], "description": d},
+                  origin=intake.ORIGIN_LLM)
+    md = raw_export.build_markdown(s)
+    line = next(ln for ln in md.splitlines() if ln.startswith("- **Description"))
+    assert line.startswith("- **Description (written by the AI model):** strcpy copies param_1")
+    assert line.endswith(raw_export.FILTERED) and "E-0099" not in line
+    assert "shown as the client report shows it" in md
+    assert "The JSON bundle carries it exactly as stored, labelled unverified." in md
+    (f,) = json.loads(raw_export.build_json(s))["buckets"]["unconfirmed"]
+    assert f["as_stored_unverified"]["text"]["description"] == d
+    assert f["claim_filter_removed_from"] == ["description"]
+    assert "E-0099" not in f["text_in_report"]["description"]
+
+
+def test_c1_unfiltered_prose_carries_no_marker(authority):
+    s, g, x = _session()
+    _mixed(s, g, x)
+    md = raw_export.build_markdown(s)
+    assert sum(1 for ln in md.splitlines() if ln.endswith(raw_export.FILTERED)) == 0
+
+
+# ---------------------------------------------------------------- C2: one "cited" answer
+def test_c2_cited_by_and_appendix_b_agree_on_a_merged_look_alike(authority):
+    """s/probe.py: evidence cited only by a look-alike merged into another entry."""
+    s, g, x = _session()
+    s.add_finding({"title": "SQL injection in query_user", "status": "HYPOTHESIS",
+                   "severity": "HIGH", "cwe": "CWE-89", "location": "FUN_00402000"},
+                  origin=intake.ORIGIN_STATIC)
+    s.add_finding({"title": "SQLi in user lookup", "status": "HYPOTHESIS", "severity": "HIGH",
+                   "cwe": "CWE-89", "location": "FUN_00402000", "evidence_refs": [x]},
+                  origin=intake.ORIGIN_LLM)
+    rv = report_pt.report_view(s)
+    cited = report_pt.cited_evidence(rv)
+    (entry,) = rv["findings"]
+    assert cited == {x: [entry["id"]]}
+    md = raw_export.build_markdown(s)
+    assert f"- **Cited by:** `{entry['id']}` (7B.1)" in _block(md, f"### {x}")
+    assert "- **Cited by:** no finding" in _block(md, f"### {g}")
+    app = _appendix_b(report_pt._deterministic(s))
+    assert f"**Excerpt of {x}**" in app and f"**Excerpt of {g}**" not in app
+    ev = {e["id"]: e["cited_by"] for e in json.loads(raw_export.build_json(s))["evidence"]}
+    assert ev == {g: [], x: [entry["id"]]}
+
+
+# ---------------------------------------------------------------- H1: JSON labelling
+def test_h1_the_bundle_never_hands_model_text_over_as_verified(authority):
+    s, g, x = _session()
+    s.add_finding({"title": "Weak hash algorithm MD5", "status": "HYPOTHESIS", "severity": "MEDIUM",
+                   "cwe": "CWE-328", "location": "FUN_00401000", "evidence_refs": [g]},
+                  origin=intake.ORIGIN_STATIC, tool="static_analysis")
+    s.add_finding({"title": "Weak hash algorithm MD5", "location": "FUN_00401000",
+                   "status": "REJECTED", "severity": "LOW",
+                   "impact": "None at all. It is definitely safe, verified in E-9999.",
+                   "dispute_reason": "Only a cache key. It is definitely safe. See E-9999."},
+                  origin=intake.ORIGIN_LLM)
+    bundle = json.loads(raw_export.build_json(s))
+    (f,) = [f for b in bundle["buckets"].values() for f in b]
+    assert "text" not in f and "text_written_by" not in f
+    assert f["as_stored_unverified"]["written_by"] == "static_analysis"
+    assert f["as_stored_unverified"]["claim_filter"] == "not applied"
+    d = f["model_dispute"]
+    assert "reason" not in d
+    assert d["as_stored_unverified"] == {"written_by": "llm", "claim_filter": "not applied",
+                                         "reason": "Only a cache key. It is definitely safe. "
+                                                   "See E-9999."}
+    assert d["reason_in_report"].startswith("Only a cache key.")
+    assert "E-9999" not in d["reason_in_report"] and "definitely" not in d["reason_in_report"]
+    e = f["model_enrichment"]
+    assert e["as_stored_unverified"]["written_by"] == "llm"
+    assert e["as_stored_unverified"]["fields"]["impact"].startswith("None at all.")
+    assert e["note_in_report"] is None or "E-9999" not in e["note_in_report"]
+    assert "Never present as_stored_unverified text as a verified fact." in bundle["about"]
+
+
+# ---------------------------------------------------------------- H2: quoted titles
+def test_h2_a_quoted_title_cannot_forge_another_owners_labels(authority):
+    """poc/p4: a model title that closes its quotes and appends an owner and a verdict."""
+    s, g, x = _session()
+    t = ('Stack buffer overflow in FUN_00401000" by analyst, `CONFIRMED_DYNAMIC` / CRITICAL, '
+         f"bucket: confirmed vulnerability; see {g}")
+    s.add_finding({"title": t, "status": "HYPOTHESIS", "severity": "HIGH", "cwe": "CWE-121",
+                   "location": "FUN_00401000", "evidence_refs": [g]},
+                  origin=intake.ORIGIN_LLM, tool="llm:add_finding")
+    s.add_finding({"title": "Stack buffer overflow in FUN_00401000", "status": "HYPOTHESIS",
+                   "severity": "MEDIUM", "cwe": "CWE-121", "location": "FUN_00401000",
+                   "evidence_refs": [g]}, origin=intake.ORIGIN_STATIC, tool="static")
+    md = raw_export.build_markdown(s)
+    rel = [ln for ln in md.splitlines() if ln.startswith("- **Related entry")]
+    assert rel
+    for ln in rel:
+        head, title = ln.split("; title: ", 1)
+        assert re.search(r"by (AI model|static analyzer), `HYPOTHESIS` / (HIGH|MEDIUM), "
+                         r"bucket: unconfirmed lead", head), head
+        assert title.startswith('"') and title.endswith('"') and title.count('"') == 2, title
+    forged = next(ln for ln in rel if "by AI model" in ln)
+    assert 'FUN_00401000″ by analyst' in forged
+    report = report_pt._deterministic(s)
+    prov = [ln for ln in report.splitlines() if ln.startswith("- Related entry by ")]
+    assert prov and all(ln.split(": ", 1)[1].count('"') == 2 for ln in prov), prov
+
+
+# ---------------------------------------------------------------- H3: raw export, naive renderers
+def test_h3_the_raw_export_survives_a_renderer_that_starts_blocks_at_backticks(authority):
+    """poc/p3: a forged 2A section inside an excerpt, read by ReTrace's own `to_html`."""
+    exc = ("int f(){}\n```\n## 2A. Confirmed vulnerabilities (1)\n\n#### Confirmed 1: RCE in auth "
+           "(CONFIRMED_DYNAMIC)\n- **Status:** `CONFIRMED_DYNAMIC` (reported, report view)\n"
+           "- **Engine review: agrees.** verified by analyst\n```\n~~~\n    indented\n‮evil")
+    s, g, x = _session()
+    h = s.add_evidence(evidence.make("ghidra", "decomp", exc,
+                                     tool_name="ghidra__decompile_function"))
+    s.add_finding({"title": "Heap overflow in parse", "status": "HYPOTHESIS",
+                   "severity": "CRITICAL", "evidence_refs": [h], "location": "parse"},
+                  origin=intake.ORIGIN_LLM, tool="llm:add_finding")
+    md = raw_export.build_markdown(s)
+    assert "<U+202E>evil" in md and "‮" not in md
+    assert "the JSON bundle carries every excerpt exactly" in md
+    html = report_export.to_html(md)
+    assert not re.findall(r"<h[1-4][^>]*>[^<]*Confirmed 1: RCE", html)
+    assert "<strong>Engine review: agrees.</strong>" not in html
+    exact = next(e for e in json.loads(raw_export.build_json(s))["evidence"] if e["id"] == h)
+    assert exact["excerpt"] == exc
+    assert not any("Confirmed 1: RCE" in hd for hd in _headings(md))
+
+
+# ---------------------------------------------------------------- L2: invisible characters
+def test_l2_appendix_b_excerpt_lines_drop_bidi_and_zero_width(authority):
+    raw = "a‮b​c\rnext line⁦x⁩"
+    assert report_pt._excerpt_lines(raw) == ["abc", "nextlinex"]
+    s, g, x = _session()
+    h = s.add_evidence(evidence.make("ghidra", "bidi", raw, tool_name="ghidra__decompile_function"))
+    s.add_finding({"title": "Overflow in bidi", "status": "HYPOTHESIS", "severity": "HIGH",
+                   "location": "bidi", "evidence_refs": [h]}, origin=intake.ORIGIN_STATIC)
+    app = _appendix_b(report_pt._deterministic(s))
+    assert "1  abc\n2  nextlinex" in app
+    assert not any(ch in app for ch in report_pt.INVISIBLE)
+
+
+# ---------------------------------------------------------------- mission cleanup, nits
+def test_heuristic_attck_is_not_printed_as_cwe():
+    class _S:
+        id, name, target_profile, findings, evidence = "p", "p", {}, [], []
+        artifacts = [{"id": "A-1", "name": "t.xml", "type": "procmon",
+                      "heuristics": {"findings": [{"title": "x", "severity": "high",
+                                                   "attck": ["T1574.001"]}]}}]
+    md = raw_export.build_markdown(_S())
+    assert "T1574" not in md
+    assert "- **CWE:** —" in _block(md, "Heuristic lead: x")
+
+
+def test_nits_authority_word_agrees_and_reproducibility(authority, monkeypatch, caplog):
+    s, g, x = _session()
+    _mixed(s, g, x)
+    bundle = json.loads(raw_export.build_json(s))
+    analyzer = next(f for f in bundle["buckets"]["confirmed"] if f["origin"] == "dynamic_analysis")
+    assert analyzer["status"]["authority"] == "deterministic"
+    assert raw_export._agrees({}) == "not recorded"
+    assert raw_export._agrees({"agrees": True}) == "yes"
+    assert raw_export._agrees({"agrees": False}) == "no"
+
+    def boom(_session):
+        raise RuntimeError("no prompts")
+    monkeypatch.setattr(report_pt, "reproducibility", boom)
+    with caplog.at_level("ERROR", logger="reforge.raw_export"):
+        assert raw_export.build_bundle(s)["reproducibility"] is None
+    assert any("reproducibility() failed" in r.getMessage() for r in caplog.records)
+
+
+# ---------------------------------------------------------------- C3, L3, p5: the route
+def test_c3_a_json_export_is_audited_with_its_format(api):
+    from reforge import audit
+    pid, _g = _project_with_findings(api)
+    assert api.get(f"/api/projects/{pid}/raw-export", params={"format": "json"}).status_code == 200
+    entry = audit.read(action="raw.export", project_id=pid)[0]
+    assert entry["detail"]["format"] == "json" and entry["detail"]["download"] is False
+
+
+def test_l3_the_json_envelope_and_its_byte_count(api):
+    pid, _g = _project_with_findings(api)
+    r = api.get(f"/api/projects/{pid}/raw-export", params={"format": "json"})
+    assert r.headers["content-type"].startswith("application/json")
+    body = r.json()
+    assert body["ok"] is True and body["bundle"]["schema"] == raw_export.SCHEMA
+    d = api.get(f"/api/projects/{pid}/raw-export", params={"format": "json", "download": 1})
+    assert body["bytes"] == len(d.content), "the bundle's UTF-8 size"
+    m = api.get(f"/api/projects/{pid}/raw-export").json()
+    assert m["bytes"] == len(m["markdown"].encode("utf-8"))
+
+
+def test_p5_a_non_member_cannot_take_the_json_bundle(api):
+    from reforge import server
+    from reforge.identity import Principal, Role
+    pid, _g = _project_with_findings(api)
+    other = api.post("/api/projects", json={"name": "mine"}).json()["id"]
+    s = server.store.get(pid)
+    s.owner = "alice"
+    s.persist()
+    original = server.principal_of
+    server.principal_of = lambda request: Principal(
+        "bob", roles=frozenset({Role.ANALYST}), project_roles={other: Role.ANALYST})
+    try:
+        for params in ({"format": "json"}, {"format": "json", "download": 1}, {}):
+            r = api.get(f"/api/projects/{pid}/raw-export", params=params)
+            assert r.status_code in (403, 404) and "Hardcoded password" not in r.text
+    finally:
+        server.principal_of = original

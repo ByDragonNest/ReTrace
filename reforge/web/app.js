@@ -461,7 +461,9 @@ function md(src, opts){
   // \u0000 is the placeholder delimiter below; input must not be able to forge one.
   src = (src || "").toString().replace(/\u0000/g, "");
   const blocks=[], codes=[];
-  src = src.replace(/```(\w+)?\n?([\s\S]*?)```/g,(m,l,c)=>{blocks.push(`<pre><code>${esc(c.replace(/\n$/,""))}</code></pre>`);return `\u0000${blocks.length-1}\u0000`;});
+  // A fence opens and closes only at the start of a line: a ``` inside a cell or a sentence
+  // used to open one there and flip every pairing after it.
+  src = src.replace(/^```(\w*)[ \t]*\r?\n([\s\S]*?)^```[ \t]*\r?$/gm,(m,l,c)=>{blocks.push(`<pre><code>${esc(c.replace(/\n$/,""))}</code></pre>`);return `\u0000${blocks.length-1}\u0000`;});
   src = esc(src);
   // Inline code is set aside so emphasis and links never rewrite it, then put back.
   src = src.replace(/`([^`]+)`/g,(m,c)=>{codes.push(`<code>${c}</code>`);return `\u0000c${codes.length-1}\u0000`;});

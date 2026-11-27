@@ -72,6 +72,7 @@ dev = [
   "tomli>=2.0; python_version < '3.11'",   # tomllib backport for the packaging tests on 3.10
   "ruff>=0.5",
   "mypy>=1.10",
+  "markdown-it-py>=3.0",   # CommonMark reader for the report/export injection tests
 ]
 # Everything an analyst workstation normally wants, minus the heavyweight extras
 # (angr lives in its own virtualenv — see requirements-angr.txt — and frida is
