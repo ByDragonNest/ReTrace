@@ -125,6 +125,24 @@ def test_secrets_are_redacted_on_the_way_out(monkeypatch, tmp_path):
     assert decision.extra.get("redactions", 0) >= 1
 
 
+def test_egress_keeps_the_outbound_profile_over_ingest_redacted_evidence(monkeypatch, tmp_path):
+    """W1-5: evidence keeps digests and fingerprints credentials (ingest profile), but what leaves
+    the host is still redacted with the unchanged outbound profile: the 40+ hex catch-all masks
+    the digest, the fingerprint passes through intact, and only plain masks are counted."""
+    from reforge import redact
+
+    monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
+    sha = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+    evidence = redact.redact(f"sha256 {sha}\npassword: hunter2hunter2", profile="ingest")
+    assert sha in evidence and "hunter2hunter2" not in evidence
+    sent, decision = mg.guard(evidence, provider="anthropic", model="m", purpose="t",
+                              cfg=_Cfg("frontier"))
+    assert sent == redact.redact(evidence, profile="outbound")
+    assert sha not in sent
+    assert redact.fingerprint("hunter2hunter2") in sent
+    assert decision.extra.get("redactions") == 1
+
+
 def test_a_local_call_is_not_redacted():
     """Redaction is a cost paid for leaving the host; a local model gets the real text."""
     payload = "sk-ant-api03-REDACTME0123456789"
