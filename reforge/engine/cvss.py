@@ -18,7 +18,10 @@ API:
 Parsing rules. A vector is refused (CvssError) when:
 - it is not a string, is empty or longer than MAX_LENGTH;
 - it names a version other than 3.1 (`CVSS:3.0/`, `CVSS:4.0/`); a vector with no `CVSS:` label
-  is read as 3.1, the version this module implements;
+  is read as 3.1, the version this module implements. A 3.0 vector is refused rather than
+  rescored: its author chose the metrics under 3.0's rules (a different Roundup, and metric
+  guidance 3.1 revised), and printing it under a 3.1 label would silently change the standard
+  the score claims; the author restates it as 3.1;
 - any component is not `METRIC:VALUE` (free text, a trailing "(estimated)", spaces, `//`, `=`);
 - a metric is unknown, a value is not one the specification defines for it (`S:Q`), or a metric
   appears twice (§6: "must not include the same metric more than once");
@@ -67,7 +70,8 @@ W_UI = {"N": 0.85, "R": 0.62}
 W_CIA = {"H": 0.56, "L": 0.22, "N": 0.0}
 
 _COMPONENT = re.compile(r"([A-Za-z]{1,3}):([A-Za-z])")
-_LABEL = re.compile(r"CVSS:([^/]*)/", re.I)
+# ASCII only: under Unicode case folding "ſ" (U+017F) matches "s" and "K" (U+212A) matches "k".
+_LABEL = re.compile(r"CVSS:([^/]*)/", re.I | re.ASCII)
 
 
 class CvssError(ValueError):
@@ -93,11 +97,12 @@ class Vector:
 
 def check(metric: Any, value: Any) -> str:
     """The upper-cased value of one base metric. Raises CvssError for anything else."""
-    m = str(metric).strip().upper() if isinstance(metric, str) else ""
+    # ASCII only: "ſ".upper() is "S" and "ı".upper() is "I", which would accept look-alikes.
+    m = metric.strip().upper() if isinstance(metric, str) and metric.isascii() else ""
     if m not in BASE_VALUES:
         raise CvssError("not a CVSS 3.1 base metric"
                         + (f": {m}" if re.fullmatch(r"[A-Z]{1,3}", m) else ""))
-    v = value.strip().upper() if isinstance(value, str) else ""
+    v = value.strip().upper() if isinstance(value, str) and value.isascii() else ""
     if len(v) != 1 or v not in BASE_VALUES[m]:
         raise CvssError(f"invalid value for {m} (allowed: {', '.join(BASE_VALUES[m])})")
     return v

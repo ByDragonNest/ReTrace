@@ -244,6 +244,10 @@ def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
             parsed = cvss.parse(g["llm_cvss_vector"])
         except cvss.CvssError as exc:
             g["cvss_error"] = f"model CVSS vector not scored: {exc}"
+            # The model's vector is the finding's under its authority; when it does not parse
+            # there is no score, not one taken from its `cvss_metrics` instead.
+            g["cvss_score"] = None
+            g["cvss_vector"] = None
         else:
             g["cvss_vector"] = cvss.vector(parsed)
             g["cvss_score"] = cvss.score(parsed)

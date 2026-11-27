@@ -124,8 +124,13 @@ def _one_line(text: Any) -> str:
 
 
 def _strip_controls(text: str) -> str:
-    return "".join(ch for ch in text if ch in "\t\n" or (ord(ch) >= 0x20 and ord(ch) != 0x7f
-                                                         and not 0x80 <= ord(ch) <= 0x9f))
+    """Control characters and invisible format characters removed: bidi overrides and
+    isolates (U+202A-202E, U+2066-2069) and the rest of category Cf, which can make printed
+    text read differently from what it is. ZWJ and ZWNJ are kept (they join scripts)."""
+    import unicodedata
+    return "".join(ch for ch in text if ch in "\t\n" or (
+        ord(ch) >= 0x20 and ord(ch) != 0x7f and not 0x80 <= ord(ch) <= 0x9f
+        and (ch in "\u200c\u200d" or unicodedata.category(ch) != "Cf")))
 
 
 def _neutral(text: Any) -> str:
@@ -490,10 +495,22 @@ def cvss_assessment(f: Dict[str, Any]) -> Dict[str, Any]:
     except _cvss.CvssError:
         stated = None
     rationale = f.get("cvss_rationale") if isinstance(f.get("cvss_rationale"), dict) else {}
-    rationale = {str(k).upper(): v for k, v in rationale.items()}
+    rationale = {k.strip().upper(): v for k, v in rationale.items()
+                 if isinstance(k, str) and k.isascii()}
     justified, refs = _tool_justified(f, metrics)
     model_authority = f.get("status_authority") == "llm"
 
+    if origin == "llm" and not model_authority:
+        # Deterministic authority: the model's (or a bridge harness's) CVSS is never the
+        # finding's, whatever it cites. Checked before the justified branch, so metrics the
+        # model chose and pointed at a host record are not scored either.
+        if (metrics or f.get("cvss_metrics") or f.get("llm_cvss_vector")
+                or f.get("stated_cvss_vector")):
+            out["label"] = ("Not scored: a vector authored by the AI model is not scored under "
+                            "deterministic authority")
+        else:
+            out["label"] = "Not scored: no CVSS vector recorded"
+        return out
     if model_authority and f.get("llm_cvss_vector"):
         # LLM-first: the model's own vector is the finding's (ADR 0006); never engine-justified.
         try:
@@ -513,11 +530,6 @@ def cvss_assessment(f: Dict[str, Any]) -> Dict[str, Any]:
         # theirs, without waiting for an engine justifier nothing produces yet. A record with
         # no origin is an analyst's (`intake._origin_of`).
         parsed = stated
-    elif origin == "llm" and not model_authority and (stated is not None
-                                                      or f.get("llm_cvss_vector")):
-        out["label"] = ("Not scored: a vector authored by the AI model is not scored under "
-                        "deterministic authority")
-        return out
     elif metrics:
         # Only the metrics a cited tool record justifies (`justified_cvss`), marked incomplete.
         missing = [m for m in _CVSS_METRICS if m not in justified]
@@ -537,11 +549,27 @@ def cvss_assessment(f: Dict[str, Any]) -> Dict[str, Any]:
     out.update(vector=_cvss.vector(parsed), source=source, score=score, rationale=rows)
     bare = "" if any(text or ref for _m, _v, text, ref in rows) else "; no rationale recorded"
     out["label"] = f"{score:.1f} ({short}{bare})"
+    notes: List[str] = []
     unjustified = [m for m in _CVSS_METRICS if justified.get(m) != values[m]]
-    if source != "engine-justified" and unjustified:
-        out["note"] = ("The engine could not justify " + ", ".join(unjustified)
-                       + " from cited evidence.")
+    if source != "engine-justified":
+        if unjustified:
+            notes.append("The engine could not justify " + ", ".join(unjustified)
+                         + " from cited evidence.")
+        # A cited host record is not proof that it supports the metric (relevance is W2-9).
+        notes.append("The engine has not verified these metrics; any evidence id shown was "
+                     f"cited by {_CVSS_CITED_BY[source]}.")
+    sev = _band(f.get("confirmed_severity") or f.get("severity"))
+    cvss_band = _cvss.band(score)
+    if (cvss_band if cvss_band != "NONE" else "INFO") != sev:
+        notes.append(f"The CVSS base score band ({cvss_band.capitalize()}) differs from the "
+                     f"finding's severity ({_SEV_LABEL[sev]}); the severity shown is the "
+                     "finding's own.")
+    out["note"] = " ".join(notes)
     return out
+
+
+#: Who chose the evidence id printed beside a metric of a vector the engine did not author.
+_CVSS_CITED_BY = {"model-authored": "the AI model", "analyst-assessed": "the analyst"}
 
 
 def _rationale_rows(f, values: Dict[str, str], rationale: Dict[str, Any],
@@ -1300,9 +1328,11 @@ def _cvss_block(f: Dict[str, Any]) -> List[str]:
         L.append("")
         rows = a["rationale"]
         if rows and any(text or ref for _m, _v, text, ref in rows):
+            cited_by = _CVSS_CITED_BY.get(a["source"])
             for m, v, text, ref in rows:
-                L.append(f"- {m}:{v} — {text or 'no rationale recorded'}"
-                         f"{' (evidence ' + _one_line(ref) + ')' if ref else ''}")
+                ev = (f" (evidence {_one_line(ref)}, cited by {cited_by})" if ref and cited_by
+                      else f" (evidence {_one_line(ref)})" if ref else "")
+                L.append(f"- {m}:{v} — {text or 'no rationale recorded'}{ev}")
         else:
             L.append("- No per-metric rationale recorded.")
     if a["note"]:

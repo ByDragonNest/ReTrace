@@ -159,8 +159,15 @@ ADD_FINDING = {
         "impact": {"type": "string"}, "recommendation": {"type": "string"},
         "references": {"type": "string", "description": "Knowledge citation(s) used, e.g. 'doc p.N'."},
         "confidence": {"type": "string"},
-        "cvss_vector": {"type": "string", "description": "CVSS 3.1 base vector, e.g. "
-                        "'AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N'. Score it on what was demonstrated."}},
+        "cvss_vector": {"type": "string", "description": "CVSS:3.1 base vector only, e.g. "
+                        "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H; 3.0 or text after the "
+                        "vector is refused. Score it on what was demonstrated."},
+        "cvss_rationale": {"type": "object", "additionalProperties": False,
+                           "description": "Why each base metric has its value: one short "
+                                          "sentence per metric citing the evidence id, e.g. "
+                                          "{'AV': 'reachable over TCP 4444 (E-0007)'}.",
+                           "properties": {m: {"type": "string"} for m in
+                                          ("AV", "AC", "PR", "UI", "S", "C", "I", "A")}}},
         "required": ["title", "severity", "status", "plain", "description"]},
 }
 

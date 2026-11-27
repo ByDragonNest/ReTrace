@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import re
 import time
+import unicodedata
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from . import adapter, llm_safety, status as st
@@ -127,7 +128,8 @@ def cvss_rationale(value: Any) -> Tuple[Dict[str, str], List[str]]:
     out: Dict[str, str] = {}
     notes: List[str] = []
     for key, text in value.items():
-        metric = str(key).strip().upper() if isinstance(key, str) else ""
+        # ASCII only: "ſ".upper() is "S".
+        metric = key.strip().upper() if isinstance(key, str) and key.isascii() else ""
         if metric not in _CVSS_BASE:
             notes.append(f"dropped cvss_rationale key {_one_line(key)[:20]!r}: not a CVSS 3.1 "
                          "base metric")
@@ -147,10 +149,48 @@ def cvss_rationale(value: Any) -> Tuple[Dict[str, str], List[str]]:
     return out, notes
 
 
+#: The vector a writer stated, kept for display and export (never a score by itself), and who
+#: stated it. Written only by admission; a candidate cannot set either field.
+STATED_VECTOR = "stated_cvss_vector"
+STATED_SOURCE = "stated_cvss_source"
+_MAX_STATED_VECTOR = 200
+
+
+def _stated_source(origin: str, tool: str) -> str:
+    if origin == ORIGIN_HUMAN:
+        return "analyst"
+    if origin == ORIGIN_LLM:
+        # The external bridge admits as `llm` with an `external:<agent>` tool (agent_bridge).
+        return "bridge" if str(tool or "").startswith("external:") else "model"
+    return "analyzer"
+
+
+def stated_cvss(value: Any) -> Tuple[str, str]:
+    """The writer's `cvss_vector` as stored: (text, note).
+
+    The canonical vector when it parses (`engine.cvss`), otherwise the text one-lined, stripped
+    of control characters and clipped to _MAX_STATED_VECTOR characters, with a note saying why
+    it was not read as a vector. Returns ("", "") for an empty value.
+    """
+    from . import cvss
+
+    if value in (None, ""):
+        return "", ""
+    try:
+        return cvss.vector(cvss.parse(value)), ""
+    except cvss.CvssError as exc:
+        text = _one_line(value)[:_MAX_STATED_VECTOR]
+        return text, (f"cvss_vector is not a valid CVSS 3.1 base vector ({exc}); kept as the "
+                      "writer's text in stated_cvss_vector, not scored")
+
+
 def _one_line(text: Any) -> str:
-    """All whitespace collapsed to single spaces and control characters removed."""
+    """All whitespace collapsed to single spaces; control characters and invisible format
+    characters (category Cf: bidi overrides and isolates U+202A-202E and U+2066-2069, zero-width
+    marks) removed, except ZWJ and ZWNJ, which join scripts."""
     text = "".join(ch for ch in str(text) if ch in "\t\n\r" or (
-        ord(ch) >= 0x20 and ord(ch) != 0x7f and not 0x80 <= ord(ch) <= 0x9f))
+        ord(ch) >= 0x20 and ord(ch) != 0x7f and not 0x80 <= ord(ch) <= 0x9f
+        and (ch in "\u200c\u200d" or unicodedata.category(ch) != "Cf")))
     return " ".join(text.split())
 _ADMISSION_FIELDS = (
     "status_authority", "llm_cvss_vector", "deterministic_review", "declared_status",
@@ -158,10 +198,13 @@ _ADMISSION_FIELDS = (
     "origin_history", "model_dispute", "schema_version", "admitted_at", "updated_at",
     "produced_by_tool", "produced_by_tool_version", "blocked_enrichment",
     "unresolved_evidence_refs", "migrated_from_legacy", "admission_error",
+    "cvss_justified", "cvss_score", "cvss_error",
 )
 #: The admission-owned fields that would grant authority if believed; supplying one is recorded.
+#: The CVSS ones are recomputed on every review (`schema.enrich_risk`, `adapter.review`), so a
+#: planted value never stands; it is recorded so the attempt is visible.
 _AUTHORITY_FIELDS = {"status_authority", "llm_cvss_vector", "deterministic_review",
-                     "model_dispute"}
+                     "model_dispute", "cvss_justified", "cvss_score", "cvss_error"}
 _HISTORY_MAX = 50
 
 _MAX_TITLE = 300
@@ -509,6 +552,16 @@ def admit(candidate: Dict[str, Any], *, origin: str,
         if rationale:
             merged["cvss_rationale"] = rationale
         rejected.extend(notes)
+    # A bare `cvss` number is not CVSS: nothing scores it, and the dashboard printed it as a score.
+    if "cvss" in merged and merged.pop("cvss") not in (None, ""):
+        rejected.append("dropped field 'cvss': a CVSS score is computed from a CVSS 3.1 vector, "
+                        "never taken as supplied")
+    for field in (STATED_VECTOR, STATED_SOURCE):
+        if merged.pop(field, None) not in (None, ""):
+            rejected.append(f"ignored admission-owned field '{field}' supplied by the candidate")
+    # The writer's vector as stated, for every origin (`stated_cvss`). It is never a score by
+    # itself; it is stored below only when this write owns the finding's verdict.
+    stated, stated_note = stated_cvss(merged.get("cvss_vector"))
     for field in _BOOKKEEPING_FIELDS:
         value = merged.pop(field, None)
         if field != "id" and _present(value) and origin in UNTRUSTED_ORIGINS:
@@ -541,6 +594,11 @@ def admit(candidate: Dict[str, Any], *, origin: str,
         # still runs (adapter.review) and records its own verdict next to it as advice.
         if clean_candidate.get("cvss_vector"):
             merged["llm_cvss_vector"] = str(clean_candidate["cvss_vector"]).strip()
+    elif (origin == ORIGIN_LLM and owner == ORIGIN_LLM and prior is None
+          and clean_candidate.get("cvss_vector")):
+        # Deterministic authority: the vector is kept as stated, never as the finding's.
+        rejected.append("cvss_vector kept only as stated_cvss_vector: a vector the AI model "
+                        "supplies is not scored under deterministic authority")
 
     prose_only = prior is not None and origin == ORIGIN_LLM and not llm_authority
     enrichment: Dict[str, Any] = {}
@@ -558,6 +616,12 @@ def admit(candidate: Dict[str, Any], *, origin: str,
             # it is never stored.
             merged, blocked = llm_safety.sanitize_enrichment(prior, merged)
             rejected.extend(blocked)
+            if (clean_candidate.get("cvss_rationale")
+                    and clean_candidate["cvss_rationale"] != prior.get("cvss_rationale")):
+                # CVSS is the engine's under deterministic authority, like `cvss_vector` above;
+                # the rationale stated with the finding's first write stays as stated.
+                rejected.append("blocked change to 'cvss_rationale': under deterministic "
+                                "authority the model's CVSS is not the finding's")
         elif origin in ANALYZER_ORIGINS and prior_origin == ORIGIN_LLM:
             # An analyzer taking over a finding the model created (the fallback promoting a lead
             # the model had already recorded): start from the analyzer's own candidate. The
@@ -588,6 +652,12 @@ def admit(candidate: Dict[str, Any], *, origin: str,
             if refs:
                 base["evidence_refs"] = list(dict.fromkeys(refs))
             merged = base
+    merged.pop("cvss", None)      # nor carried forward from a record stored before this rule
+    if stated and owner == origin and not prose_only:
+        merged[STATED_VECTOR] = stated
+        merged[STATED_SOURCE] = _stated_source(origin, tool)
+        if stated_note:
+            rejected.append(stated_note)
     if llm_authority:
         merged["status_authority"] = "llm"
     else:
@@ -623,6 +693,8 @@ def admit(candidate: Dict[str, Any], *, origin: str,
     if not gated:
         raise FindingRejected("the finding was eliminated by deduplication during admission")
     admitted = gated[0]
+    if owner == ORIGIN_LLM and not _llm_has_authority():
+        _withhold_model_cvss(admitted)
 
     now = time.time()
     admitted["schema_version"] = SCHEMA_VERSION
@@ -713,6 +785,8 @@ def engine_review(finding: Mapping[str, Any], *,
     else:
         g.pop("status_authority", None)
     reviewed = adapter.review(g, provenance=prov, known=known)
+    if owner == ORIGIN_LLM and not _llm_has_authority():
+        _withhold_model_cvss(reviewed)
     if note:
         reviewed["status_capped_note"] = note
     return reviewed
@@ -755,6 +829,14 @@ def apply_model_dispute(finding: Dict[str, Any], *, reason: str, reviewer: str =
         "tool": f"analyst:{reviewer or 'unknown'}", "reason": str(reason)[:1000],
         "dispute": {k: dispute.get(k) for k in ("status", "severity", "tool", "ts")}}])
     return admitted
+
+
+def _withhold_model_cvss(f: Dict[str, Any]) -> None:
+    """Under deterministic authority a model-owned finding carries no CVSS score or vector,
+    whatever its metrics cite: the model's (or a bridge harness's) CVSS is never the finding's
+    in that mode. `cvss_justified` stays as the engine's per-metric reading, for review."""
+    f["cvss_score"] = None
+    f["cvss_vector"] = None
 
 
 def _llm_has_authority() -> bool:

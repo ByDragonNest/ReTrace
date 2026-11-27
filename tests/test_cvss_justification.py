@@ -160,7 +160,9 @@ def test_a_model_metric_cited_to_a_bridge_record_is_reported_unjustified(monkeyp
                   origin=intake.ORIGIN_LLM, tool="llm:add_finding")
     a = report_pt.cvss_assessment(_confirmed_view(s))
     assert a["label"] == "8.4 (authored by the AI model)"
-    assert a["note"] == "The engine could not justify C from cited evidence."
+    assert a["note"] == ("The engine could not justify C from cited evidence. The engine has not "
+                         "verified these metrics; any evidence id shown was cited by the AI "
+                         "model.")
     refs = {m: ref for m, _v, _t, ref in a["rationale"]}
     assert refs["C"] == "" and refs["AV"] == g
 
