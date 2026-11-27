@@ -340,8 +340,9 @@ def test_a_merged_look_alike_is_shown(authority):
                    "cwe": "CWE-89", "location": "FUN_00402000"}, origin=intake.ORIGIN_LLM)
     body = _body(s)
     entry = _entry(body, "SQL injection in query_user")
-    assert ('- Merged look-alike: "SQLi in user lookup" by AI model, rated HYPOTHESIS / High; '
-            "same verdict") in entry
+    # The computed owner and verdict come before the writer's title (W1-8 review H2).
+    assert ('- Merged look-alike by AI model, rated HYPOTHESIS / High; same verdict, so it is '
+            'reported as this entry, under this owner\'s text: "SQLi in user lookup".') in entry
     assert not any(ln.startswith("#### ") and "SQLi in user lookup" in ln
                    for ln in body.splitlines()), "merged, not a second entry"
 
@@ -359,9 +360,12 @@ def test_a_related_look_alike_links_to_its_own_entry(authority):
     model = next(f for f in rv["findings"] if f["origin"] == "llm")
     where = rv["sections"][model["id"]]
     entry = _entry(body, "Path traversal in open_file")
-    assert ('- Related entry, kept separate because a different owner gave a different verdict: '
-            f'"Directory traversal in open_file" by AI model') in entry
-    assert f"(see {where})" in entry
+    # The computed owner, verdict and bucket come before the writer's title (W1-8 review H2).
+    bucket = report_pt.BUCKET_LABEL[report_pt.bucket_of(model)]
+    assert (f"- Related entry by AI model, {report_pt._status_label(model)} / "
+            f"{report_pt._sev_label(model)}, {bucket} (see {where}), kept separate because a "
+            'different owner gave a different verdict: "Directory traversal in open_file".') \
+        in entry
     assert f"#### {where} Directory traversal in open_file" in body
 
 
