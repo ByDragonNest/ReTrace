@@ -116,9 +116,6 @@ class Settings(BaseModel):
     cost_aware_tool_loading: bool = True
     intent_tool_budget: int = Field(2, ge=1)
 
-    # ---- external lookups ------------------------------------------------------------------
-    nvd_online_lookup: bool = False        # fail-closed: no egress unless asked for
-
     # ---- agentic behaviour -----------------------------------------------------------------
     finding_authority: Literal["llm", "deterministic"] = Field(
         "llm",

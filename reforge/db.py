@@ -33,7 +33,36 @@ def _connect() -> sqlite3.Connection:
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA foreign_keys=ON")
+    # Deleted content is overwritten, not left in free pages where `strings reforge.db` reads a
+    # deleted engagement's name, findings and evidence back. Paired with a WAL checkpoint after
+    # a deletion (`_compact`), since until then the old pages also sit in the -wal file.
+    con.execute("PRAGMA secure_delete=ON")
     return con
+
+
+def _compact(*, vacuum: bool = False) -> None:
+    """After a deletion: fold the WAL into the database and truncate it, optionally VACUUM.
+
+    `secure_delete` zeroes freed pages in the database, but a deleted row's old page images stay
+    in the write-ahead log until it is checkpointed. VACUUM (after a purge, which may remove many
+    projects) rebuilds the file so no freed page of theirs remains at all.
+    """
+    import logging
+
+    try:
+        with _LOCK:
+            con = _connect()
+            try:
+                con.isolation_level = None          # VACUUM cannot run inside a transaction
+                if vacuum:
+                    con.execute("VACUUM")
+                con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            finally:
+                con.close()
+    except sqlite3.Error as exc:
+        logging.getLogger("reforge.db").warning(
+            "could not compact the database after a deletion (%s): deleted content may remain "
+            "in its free pages or write-ahead log until the next checkpoint", exc)
 
 
 def init() -> None:
@@ -137,10 +166,28 @@ def save_project(payload: Dict[str, Any], expected_version: Optional[int] = None
     return int(row[0]) if row and row[0] is not None else 1
 
 
-def load_project(pid: str) -> Optional[Dict[str, Any]]:
+def project_exists(pid: str) -> bool:
+    """A row for `pid`, live or soft-deleted."""
     init()
     with _LOCK, _connect() as con:
-        row = con.execute("SELECT payload FROM projects WHERE id=?", (pid,)).fetchone()
+        return con.execute("SELECT 1 FROM projects WHERE id = ?", (pid,)).fetchone() is not None
+
+
+def is_soft_deleted(pid: str) -> bool:
+    """The row exists and the retention sweep (or an operator) marked it deleted."""
+    init()
+    with _LOCK, _connect() as con:
+        row = con.execute("SELECT deleted_at FROM projects WHERE id = ?", (pid,)).fetchone()
+    return bool(row) and row[0] is not None
+
+
+def load_project(pid: str, *, include_deleted: bool = False) -> Optional[Dict[str, Any]]:
+    """The stored payload, or None. A soft-deleted project is None unless `include_deleted`:
+    a retention-swept engagement must take no uploads and no model calls until it is restored."""
+    init()
+    where = "id=?" if include_deleted else "id=? AND deleted_at IS NULL"
+    with _LOCK, _connect() as con:
+        row = con.execute(f"SELECT payload FROM projects WHERE {where}", (pid,)).fetchone()
     if not row:
         return None
     try:
@@ -189,7 +236,8 @@ def list_projects() -> List[Dict[str, Any]]:
     init()
     out: List[Dict[str, Any]] = []
     with _LOCK, _connect() as con:
-        rows = con.execute("SELECT id, name, created, updated, payload FROM projects ORDER BY updated DESC").fetchall()
+        rows = con.execute("SELECT id, name, created, updated, payload FROM projects "
+                           "WHERE deleted_at IS NULL ORDER BY updated DESC").fetchall()
     for row in rows:
         try:
             payload = json.loads(row["payload"])
@@ -208,10 +256,20 @@ def list_projects() -> List[Dict[str, Any]]:
 
 
 def delete_project(pid: str) -> bool:
+    """Delete the row (and, by cascade, the fingerprint key), then VACUUM and checkpoint the WAL
+    (`_compact(vacuum=True)`).
+
+    VACUUM, not only the checkpoint: `secure_delete` zeroes pages freed from the moment it is on,
+    but a database written by older code (before `secure_delete`) still holds earlier saved
+    versions of this project's payload in free pages, and only rebuilding the file removes them.
+    The API calls this off the event loop."""
     init()
     with _LOCK, _connect() as con:
         cur = con.execute("DELETE FROM projects WHERE id=?", (pid,))
-        return cur.rowcount > 0
+        deleted = cur.rowcount > 0
+    if deleted:
+        _compact(vacuum=True)
+    return deleted
 
 
 def migrate_json_projects(projects_dir: Path | None = None) -> int:
@@ -231,6 +289,11 @@ def migrate_json_projects(projects_dir: Path | None = None) -> int:
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
             pid = payload.get("id") or path.stem
+            # A mirror is `<id>.json` for its own id; anything else is not ReTrace's.
+            from .workspace import is_project_id
+
+            if pid != path.stem or not is_project_id(pid):
+                continue
             if pid in known:
                 continue
             payload["id"] = pid
@@ -285,11 +348,33 @@ def restore_project(pid: str) -> bool:
 
 
 def purge_expired(*, grace_days: int = 30, now: Optional[float] = None,
-                  confirm: bool = False) -> Dict[str, Any]:
+                  confirm: bool = False, exclude: Optional[set] = None,
+                  prune_backups: bool = False) -> Dict[str, Any]:
     """Permanently remove projects soft-deleted longer than `grace_days` ago.
 
     `confirm=False` reports what WOULD go without touching anything. Irreversible destruction of
     customer findings should take two steps, and the first one should show you the list.
+
+    A confirmed purge, per project: first everything the project keeps outside the database
+    (`session.remove_project_files`: its jobs, `workspace/<pid>/`, its Neo4j nodes), then the row
+    (and, by `ON DELETE CASCADE`, its fingerprint key) and its JSON mirror. A project whose files
+    could not be removed keeps its row, still soft-deleted, so the next purge retries it; it is
+    listed in ``failed``. Ids in `exclude` (the server passes projects with a turn running) are
+    skipped the same way, listed in ``skipped``. Afterwards the database is vacuumed and its WAL
+    truncated, so purged content is not left in free pages (see also `secure_delete` in
+    `_connect`). The soft delete that precedes it keeps all of that, which is what makes
+    `restore_project` give back a whole project.
+
+    **What a purge does not reach by default: migration backups.** Every schema migration first
+    copies the whole database to `reforge.db.backup-<timestamp>` beside it (`migrations.backup`).
+    A backup taken before the purge still holds the purged projects' payloads, evidence excerpts
+    and fingerprint keys. Backups are never rewritten: a backup edited after the fact is no longer
+    a backup. They are pruned to the newest `backup_retention_count` (setting, default 10) only
+    when the next migration runs, so on a stable schema they stay indefinitely. An operator
+    honouring a deletion obligation must rotate or delete those files separately, or pass
+    `prune_backups=True` with `confirm=True`, which deletes every one of them (all of them predate
+    the purge, so all of them hold what it removed). Otherwise the purge logs a warning naming how
+    many exist, and returns the count as `backups_not_purged`.
     """
     cutoff = (now or time.time()) - grace_days * 86400
     init()
@@ -297,10 +382,77 @@ def purge_expired(*, grace_days: int = 30, now: Optional[float] = None,
         rows = con.execute(
             "SELECT id, name FROM projects WHERE deleted_at IS NOT NULL AND deleted_at < ?",
             (cutoff,)).fetchall()
-        candidates = [{"id": r[0], "name": r[1]} for r in rows]
-        if confirm:
-            for row in rows:
-                con.execute("DELETE FROM projects WHERE id = ?", (row[0],))
-    return {"purged": len(candidates) if confirm else 0,
-            "would_purge": 0 if confirm else len(candidates),
-            "projects": candidates, "grace_days": grace_days, "confirmed": confirm}
+    candidates = [{"id": r[0], "name": r[1]} for r in rows]
+    result: Dict[str, Any] = {
+        "purged": 0,
+        "would_purge": 0 if confirm else len(candidates),
+        "projects": [] if confirm else candidates,
+        "grace_days": grace_days, "confirmed": confirm}
+    if confirm:
+        from .session import remove_project_files, remove_project_mirror
+
+        skipped, failed = [], []
+        for project in candidates:
+            pid = project["id"]
+            if exclude and pid in exclude:
+                skipped.append(pid)
+                continue
+            project.update(remove_project_files(pid))
+            if not project.get("workspace_removed"):
+                failed.append(pid)
+                continue
+            with _LOCK, _connect() as con:
+                con.execute("DELETE FROM projects WHERE id = ?", (pid,))
+            remove_project_mirror(pid)
+            result["projects"].append(project)
+        result["purged"] = len(result["projects"])
+        result["skipped"], result["failed"] = skipped, failed
+        if result["purged"]:
+            _compact(vacuum=True)
+    backups = migration_backups()
+    # On any confirmed purge, even one that purged nothing now: an operator who purged earlier
+    # must be able to prune the backups that still hold what was purged then.
+    if confirm and prune_backups:
+        removed = 0
+        for path in backups:
+            try:
+                path.unlink()
+                removed += 1
+            except OSError:
+                pass
+        result["backups_pruned"] = removed
+        backups = migration_backups()
+    result["backups_not_purged"] = len(backups)
+    if confirm and result["purged"] and backups:
+        import logging
+
+        logging.getLogger("reforge.db").warning(
+            "retention: purged %d project(s), but %d migration backup(s) (%s.backup-*) taken "
+            "earlier still contain them. Backups are not rewritten; rotate or delete them "
+            "separately if the deletion must be complete, or purge with prune_backups=true "
+            "(setting backup_retention_count only prunes them when the next migration runs).",
+            result["purged"], len(backups), db_file().name)
+    return result
+
+
+def invalid_project_ids() -> List[str]:
+    """Stored rows whose id is not a project id (`workspace.is_project_id`).
+
+    Nothing can reach them any more - every lookup refuses such an id - so neither the API nor a
+    purge can delete them. Logged at start (`SessionStore`) for an operator to remove by hand.
+    """
+    from .workspace import is_project_id
+
+    init()
+    with _LOCK, _connect() as con:
+        ids = [row[0] for row in con.execute("SELECT id FROM projects")]
+    return [i for i in ids if not is_project_id(i)]
+
+
+def migration_backups() -> List[Path]:
+    """The pre-migration database copies beside the live database (`migrations.backup`)."""
+    path = Path(db_file())
+    try:
+        return sorted(path.parent.glob(f"{path.name}.backup-*"))
+    except OSError:
+        return []

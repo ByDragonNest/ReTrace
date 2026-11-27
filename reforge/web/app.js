@@ -193,7 +193,6 @@ const PLAYBOOK_STEP_LABELS = {
   finding_validation:"validate findings",
   report_generation:"generate report",
   static_triage:"static triage",
-  floss_strings:"FLOSS strings",
   load_both_versions:"load both versions",
   binary_diff:"binary diff",
   changed_function_review:"review changed functions",
@@ -1278,10 +1277,7 @@ function downloadJson(obj, name){
 }
 async function exportGraphArtifact(kind){
   if(!sessionId) return;
-  let url=`/api/projects/${sessionId}/export/${kind}`;
-  if(kind==="cyclonedx" && confirm("Enrich the SBOM with known CVEs (requires a connection to NVD)? Cancel for an offline export.")){
-    url+="?online=true";
-  }
+  const url=`/api/projects/${sessionId}/export/${kind}`;
   try{
     const r=await fetch(url);
     if(!r.ok){ alert("Export failed."); return; }
@@ -2919,8 +2915,20 @@ async function createProject(){
   $("#projName").value=""; await openProject(r.id);
 }
 async function deleteProject(id){
-  if(!confirm("Permanently delete this project (local file)?")) return;
-  await fetch(`/api/projects/${id}`,{method:"DELETE"});
+  if(!confirm("Permanently delete this project? Its findings, uploaded binaries, raw evidence and exports are deleted from this machine. This cannot be undone.")) return;
+  let res;
+  try{
+    const r=await fetch(`/api/projects/${id}`,{method:"DELETE"});
+    res=await r.json().catch(()=>({}));
+    if(!r.ok){
+      // 409 project_busy: a turn is running. 500 workspace_not_removed: the project was kept so the
+      // deletion can be retried.
+      alert((res&&res.error&&res.error.message)||"Could not delete the project.");
+      return;
+    }
+  }catch(e){ alert("Network error: the project was not deleted."); return; }
+  if(res&&res.workspace_removed===false)
+    alert("The project was deleted, but some of its files could not be removed from the workspace. Ask an administrator to check the server log.");
   if(id===sessionId){ const list=await fetchProjects();
     if(list.length) await openProject(list[0].id);
     else { const r=await (await fetch("/api/projects",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:"Assessment 1"})})).json(); await openProject(r.id); } }

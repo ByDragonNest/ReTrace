@@ -539,7 +539,8 @@ def triage_crash(binary: str, crash_file: str, args_template: str = "@@",
         lines.append("\n⚠ No extractable stack trace: without symbols deduplication is "
                      "unreliable. Build with symbols or use an ASAN build.")
     lines.append(f"\n<details>Debugger output\n{debugger_out[-3000:]}\n</details>")
-    lines.append("\nIf you confirm the finding, record it with `finding_add` on the findings server.")
+    lines.append("\nIf you confirm the finding, record it with `add_finding` (in ReTrace) or "
+                 "`retrace_add_finding` (from an external harness), citing this output's evidence id.")
     return _cap("\n".join(lines))
 
 
@@ -621,7 +622,7 @@ def dedup_crashes(binary: str, crashes_dir: str, args_template: str = "@@",
         lines.append(f"- minimal reproducer: `{g['representative']}` ({g['size']} bytes)")
         lines.append(f"- stack hash: `{h}`")
     lines.append("\nDig into each group with `triage_crash` on the reproducer, "
-                 "then record the confirmed ones with `finding_add`.")
+                 "then record the confirmed ones with `add_finding` (or `retrace_add_finding`).")
     return _cap("\n".join(lines))
 
 

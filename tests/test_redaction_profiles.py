@@ -650,22 +650,39 @@ def _adversarial() -> dict:
 ADVERSARIAL = _adversarial()
 
 
+def _cpu_seconds(fn) -> float:
+    """CPU time this process spends in `fn`. Wall-clock time made these tests fail whenever the
+    machine was busy (other processes, parallel CI jobs); CPU time measures the regex itself."""
+    t0 = time.process_time()
+    fn()
+    return time.process_time() - t0
+
+
+# A linear rule takes about 4x as long on 4x the input; a quadratic one about 16x. 8x is the line
+# between them, with room for noise. The floor keeps tiny timings from making the ratio meaningless,
+# and the ceiling still catches a catastrophic rule outright.
+_LINEAR_RATIO, _RATIO_FLOOR_S, _CEILING_S = 8.0, 0.05, 3.0
+
+
+def _assert_linear(text: str, profile: str, label: str) -> None:
+    quarter = _cpu_seconds(lambda: redact.redact(text[: len(text) // 4], profile=profile, fp_key=KEY))
+    full = _cpu_seconds(lambda: redact.redact(text, profile=profile, fp_key=KEY))
+    assert full < _CEILING_S, f"{label} / {profile}: {full:.2f}s CPU on {len(text)} chars"
+    assert full < _LINEAR_RATIO * max(quarter, _RATIO_FLOOR_S), (
+        f"{label} / {profile}: {quarter:.3f}s on 1/4 of the input but {full:.3f}s on all of it "
+        f"(more than {_LINEAR_RATIO:.0f}x: not linear)")
+
+
 @pytest.mark.parametrize("name", list(ADVERSARIAL))
 @pytest.mark.parametrize("profile", ["ingest", "outbound"])
 def test_every_rule_is_linear_on_1mb_adversarial_input(name, profile):
-    text = ADVERSARIAL[name]
-    t0 = time.perf_counter()
-    redact.redact(text, profile=profile, fp_key=KEY)
-    elapsed = time.perf_counter() - t0
-    assert elapsed < 1.0, f"{name} / {profile}: {elapsed:.2f}s on {len(text)} chars"
+    _assert_linear(ADVERSARIAL[name], profile, name)
 
 
 def test_the_jwt_rule_is_not_quadratic():
     """S-F1: `\\beyJ` started a scan before every `eyJ` in `eyJ-eyJ-…`: 400 KB took 28 s."""
     for profile in ("ingest", "outbound"):
-        t0 = time.perf_counter()
-        redact.redact("eyJ-" * 100_000, profile=profile)
-        assert time.perf_counter() - t0 < 1.0
+        _assert_linear("eyJ-" * 100_000, profile, "jwt eyJ- run")
 
 
 # --------------------------------------------------------------------------- the project key

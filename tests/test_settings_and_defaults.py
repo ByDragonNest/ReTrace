@@ -40,7 +40,8 @@ def test_shipped_defaults_are_fail_closed():
     assert s.auth_required is True
     # auth_trust_localhost is profile-dependent, not blanket-closed: see
     # test_loopback_trust_is_allowed_on_a_workstation_and_forced_off_elsewhere below.
-    assert s.nvd_online_lookup is False, "no egress unless explicitly enabled"
+    assert "nvd_online_lookup" not in Settings.model_fields, (
+        "component identification is offline only (W1-9): no setting may add a CVE lookup")
     assert s.report_use_llm_enrichment is False, "the report is deterministic by default"
 
 
