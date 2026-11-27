@@ -22,13 +22,13 @@
     {
       "name": "trace_custom_apis",
       "risk_class": "dynamic_execution",
-      "capability": "Attaches to a live process and injects instrumentation.",
+      "capability": "Spawns the target, or attaches to a running process whose executable is the target, and injects instrumentation. Only native executables inside the project's target roots; interpreters and other processes are refused.",
       "cost": "medium"
     },
     {
       "name": "trace_sinks",
       "risk_class": "dynamic_execution",
-      "capability": "Attaches to a live process and injects instrumentation.",
+      "capability": "Spawns the target, or attaches to a running process whose executable is the target, and injects instrumentation. Only native executables inside the project's target roots; interpreters and other processes are refused.",
       "cost": "medium"
     }
   ]

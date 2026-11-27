@@ -193,12 +193,19 @@ def evaluate(text: str, *, provider: str, model: str, purpose: str, cfg,
 
 
 def guard(text: str, *, provider: str, model: str, purpose: str, cfg,
-          declared: Optional[DataClass] = None) -> Tuple[str, EgressDecision]:
+          declared: Optional[DataClass] = None,
+          sent: Optional[str] = None) -> Tuple[str, EgressDecision]:
     """Evaluate, redact and record. Returns the text to actually send.
 
     Raises EgressDenied when the profile forbids it. Both outcomes are recorded: a refusal is as
     much a fact about this deployment as a send, and a ledger of only successes cannot answer
     "did we ever try".
+
+    `sent` is the payload as the caller actually sends it, when the caller redacts it itself part
+    by part (the Anthropic provider does: `llm._apply_redaction`). The decision is still made on
+    `text`, the payload before redaction, and the redactions are counted on `sent`, which is
+    returned. Outbound redaction neutralises a plain mask already in its input, so the count is
+    the masks this pass added.
     """
     decision = evaluate(text, provider=provider, model=model, purpose=purpose, cfg=cfg,
                         declared=declared)
@@ -207,7 +214,7 @@ def guard(text: str, *, provider: str, model: str, purpose: str, cfg,
     if decision.allowed and is_remote(provider):
         from . import redact as _redact
 
-        outbound = _redact.redact(outbound)
+        outbound = sent if sent is not None else _redact.redact(outbound)
         # Count the redactions, not a character delta: the mask has its own length, so a delta is
         # neither the number of secrets removed nor their size, and would read as both.
         decision.extra["redactions"] = outbound.count(_redact._MASK)
