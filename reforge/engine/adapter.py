@@ -28,9 +28,9 @@ records, never by what the finding says about itself:
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-from . import antifp, dedup, evidence_gate, schema, status as st
+from . import antifp, cvss, dedup, evidence_gate, schema, status as st
 
 # `@` used to count as a precise location on its own, so "parse_packet @ main" was a call site.
 _PRECISE_LOC = re.compile(r"0x[0-9a-f]+|\bfun_[0-9a-f]+|\bsub_[0-9a-f]+", re.I)
@@ -172,7 +172,8 @@ def bound(bundle: Dict[str, Any], provenance: Optional[Dict[str, Any]], location
     return out, why
 
 
-def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
+           known: Optional[Mapping[str, Mapping[str, Any]]] = None) -> Dict[str, Any]:
     """Gate ONE finding: a copy carrying the engine's verdict. The only place a verdict is made.
 
     The copy's `status` is the engine-capped status; `deterministic_review` records it next to
@@ -232,17 +233,30 @@ def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None) ->
         "agrees": agrees, "applied": not llm_authority,
         "reasons": list(g.get("status_reasons") or []),
     }
-    schema.enrich_risk(g)
+    # `known` ({id: record}) lets the CVSS justification check that each metric's evidence id is
+    # a host tool record, not model text or a bridge post (ADR 0007 rule 7).
+    schema.enrich_risk(g, known)
+    g.pop("cvss_error", None)
     if llm_authority and g.get("llm_cvss_vector"):
-        score = schema.cvss_from_vector(g["llm_cvss_vector"])
-        if score is not None:
-            g["cvss_vector"] = g["llm_cvss_vector"]
-            g["cvss_score"] = score
+        # The model's vector is scored by the one strict module; a vector it cannot parse is not
+        # scored, and the reason is kept for the analyst (the finding itself stands).
+        try:
+            parsed = cvss.parse(g["llm_cvss_vector"])
+        except cvss.CvssError as exc:
+            g["cvss_error"] = f"model CVSS vector not scored: {exc}"
+            # The model's vector is the finding's under its authority; when it does not parse
+            # there is no score, not one taken from its `cvss_metrics` instead.
+            g["cvss_score"] = None
+            g["cvss_vector"] = None
+        else:
+            g["cvss_vector"] = cvss.vector(parsed)
+            g["cvss_score"] = cvss.score(parsed)
     return g
 
 
 def normalize(findings: List[Dict[str, Any]], binary_sha256: str = "", *,
-              provenance: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+              provenance: Optional[Dict[str, Any]] = None,
+              known: Optional[Mapping[str, Mapping[str, Any]]] = None) -> List[Dict[str, Any]]:
     """Return gated + risk-scored + deduplicated COPIES of `findings` for the report/agent view."""
-    work = [review(f, provenance=provenance) for f in findings or []]
+    work = [review(f, provenance=provenance, known=known) for f in findings or []]
     return dedup.deduplicate(work, binary_sha256)

@@ -157,7 +157,7 @@ async def post_finding(pid: str, body: FindingIn, request: Request):
 
 def _finding_view(f: Dict[str, Any]) -> Dict[str, Any]:
     keep = ("id", "title", "location", "cwe", "status", "declared_status", "severity",
-            "potential_severity", "confirmed_severity", "confidence", "cvss", "cvss_vector",
+            "potential_severity", "confirmed_severity", "confidence", "cvss_vector", "cvss_error",
             "evidence_refs", "unresolved_evidence_refs", "blocked_enrichment", "validation_gaps",
             "origin", "produced_by_tool", "status_capped_note", "deterministic_review",
             "model_dispute", "model_enrichment")

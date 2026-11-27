@@ -135,9 +135,35 @@ severity, and its CVSS vector.
 - Rule 5 at admission level: an analyst write takes ownership and closes a pending dispute;
   `intake.apply_model_dispute()` applies one through the same gate. The route and the UI are W3-2.
 - Rule 7 is implemented here only as far as admission needs it (`cvss_justification` maps metric
-  to evidence id). The strict CVSS module, `band()` and "no estimated vector" are W1-7.
+  to evidence id). The strict CVSS module and `band()` came with W1-7 and "no estimated vector"
+  with W1-4 (see the W1-7 notes below).
 - Not yet covered: a bridge-posted record counts as tool evidence for rule 2, and whether a cited
   record is relevant to the claim is not checked (W2-9).
+
+## Implementation notes (W1-7)
+- `reforge/engine/cvss.py` is the single CVSS scorer (`parse`, `from_metrics`, `check`, `vector`,
+  `canonical`, `score`, `band`, `roundup`); the report, admission and the LLM-authority path all
+  use it. Parsing is strict: 3.1 only, and unknown, duplicate, missing or invalid metrics and any
+  free text (a trailing "(estimated)", spaces, look-alike Unicode letters) are refused. The
+  printed vector is always rebuilt from the parsed metrics.
+- A `CVSS:3.0/` vector is refused, not rescored as 3.1. Its author chose the metrics under 3.0's
+  rules (a different Roundup, and metric guidance 3.1 revised); printing it under a 3.1 label
+  would silently change the standard the score claims. The author restates it as 3.1.
+- A metric is engine-justified only when it is cited to a tool record with `produced_by: host`
+  (`schema.justified_cvss`, `evidence.is_tool_record` and `is_host_produced`). Bridge-posted
+  records and records stored before this ADR without a producer never justify a metric. This is
+  stricter than rule 7's wording ("maps to a cited evidence id"), on purpose: a bridge record is
+  output an external agent chose to post, so citing it certifies the agent's own vector, and a
+  record without a producer cannot be told apart from a bridge post. (Both still count as tool
+  evidence for rule 2.) A host record supporting the metric, rather than merely existing, is
+  W2-9; until then the report says the engine has not verified a model's or analyst's metrics.
+- Under deterministic authority a model-owned finding (bridge included) carries no CVSS score,
+  whatever its metrics cite. The vector each writer stated is kept, never as a score by itself,
+  in `stated_cvss_vector` (canonical when it parses, otherwise the one-lined text, at most 200
+  characters) with `stated_cvss_source` (`model`, `bridge`, `analyst` or `analyzer`).
+- `cvss_rationale` is stored as one line per metric, at most 300 characters, control and
+  invisible format characters removed, for the eight base metrics only; anything dropped or
+  clipped is recorded in `blocked_enrichment`. A bare `cvss` number is dropped and recorded.
 
 ## Consequences
 - Some stored findings will be re-derived on their next update and may drop in status. No
