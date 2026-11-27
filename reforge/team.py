@@ -1,0 +1,245 @@
+"""Team mode: a lead agent that plans and delegates to role agents.
+
+The single-agent loop gives one model every tool and one ever-growing history. That works on a
+frontier model and breaks first on a small local one: the context fills with tool output from
+phases long finished, and a 14B model handed thirty tools picks the wrong one. Team mode applies
+the orchestrator-worker pattern inside ReTrace:
+
+* the **lead** sees the project state and a `delegate` tool, not the analysis servers;
+* each **role** (recon, static, dynamic, ...) runs the same agent loop with a **fresh history**
+  holding only the lead's brief, and with only **its own servers'** tools;
+* the role hands back a short result, which is all the lead keeps.
+
+Roles share the project, not the conversation: findings, evidence and the Evidence Graph are the
+memory between them. A role that has to wait for the operator (relaunch the target, export a
+capture) pauses the whole turn, and its conversation is saved so `delegate(..., resume=true)`
+continues it where it stopped.
+
+Role definitions are Markdown files with YAML front matter in `reforge/roles/` (and, if present,
+`$REFORGE_STATE_DIR/roles/` for the analyst's own), the same shape Claude Code uses for subagents.
+"""
+from __future__ import annotations
+
+import logging
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+log = logging.getLogger("reforge")
+
+_BUILTIN_DIR = Path(__file__).parent / "roles"
+_SUMMARY_CAP = 3500
+
+
+def _parse(path: Path) -> Optional[Dict[str, Any]]:
+    try:
+        import yaml
+        text = path.read_text(encoding="utf-8")
+        if not text.startswith("---"):
+            return None
+        _, front, body = text.split("---", 2)
+        meta = yaml.safe_load(front) or {}
+    except Exception as exc:  # noqa: BLE001 - a broken role file must not stop the app
+        log.warning("role file %s ignored: %s", path, exc)
+        return None
+    name = str(meta.get("name") or "").strip()
+    if not name:
+        return None
+    return {
+        "name": name,
+        "description": str(meta.get("description") or "").strip(),
+        "servers": [str(s) for s in (meta.get("servers") or [])],
+        "max_steps": int(meta.get("max_steps") or 25),
+        "prompt": body.strip(),
+        "source": str(path),
+    }
+
+
+def load_roles() -> Dict[str, Dict[str, Any]]:
+    """Built-in roles, overridden by same-named roles in the state directory."""
+    roles: Dict[str, Dict[str, Any]] = {}
+    dirs = [_BUILTIN_DIR]
+    try:
+        from . import config
+        dirs.append(Path(config.STATE_ROOT) / "roles")
+    except Exception:
+        pass
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        for p in sorted(d.glob("*.md")):
+            r = _parse(p)
+            if r:
+                roles[r["name"]] = r
+    return roles
+
+
+def effective_mode(session, requested: Optional[str] = None) -> str:
+    from . import config
+    for value in (requested, getattr(session, "agent_mode", None), getattr(config, "AGENT_MODE", "single")):
+        if value in ("single", "team"):
+            return value
+    return "single"
+
+
+def delegate_spec(roles: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    listing = "; ".join(f"{n}: {r['description']}" for n, r in sorted(roles.items()))
+    return {
+        "name": "delegate",
+        "description": ("Hand one focused task to a role agent. It starts with a fresh context, only "
+                        "its own tools, and returns a short result; findings and evidence it records "
+                        "are shared with the whole project. Give it an objective, the inputs "
+                        "(functions, addresses, finding titles, evidence ids) and what to return. "
+                        "Roles: " + listing),
+        "input_schema": {"type": "object", "properties": {
+            "role": {"type": "string", "enum": sorted(roles)},
+            "task": {"type": "string", "description": "Objective, inputs, expected output, limits."},
+            "resume": {"type": "boolean",
+                       "description": "Continue this role's paused conversation (after the operator "
+                                      "acted on a wait_for_reload request)."},
+        }, "required": ["role", "task"]},
+    }
+
+
+PROJECT_STATUS = {
+    "name": "project_status",
+    "description": ("Compact state of the assessment: target, workflow phase, findings with status and "
+                    "severity, pending deterministic leads, recent role results and next actions. "
+                    "Call it before planning the next delegation."),
+    "input_schema": {"type": "object", "properties": {}},
+}
+
+
+def project_status(session) -> str:
+    lines: List[str] = []
+    prof = getattr(session, "target_profile", None) or {}
+    if prof:
+        lines.append(f"Target: {prof.get('file') or session.target_path} "
+                     f"({prof.get('format', '?')} {prof.get('arch', '?')})")
+    try:
+        from . import workflow as _wf
+        g = _wf.guidance(session)
+        lines.append(f"Phase {g['index'] + 1}/{g['total']}: {g['title']}. Next: "
+                     + "; ".join(g["next_steps"][:3]))
+    except Exception:
+        pass
+    if session.findings:
+        lines.append(f"Findings ({len(session.findings)}):")
+        for f in session.findings[:40]:
+            review = (f.get("deterministic_review") or {})
+            flag = "" if review.get("agrees", True) else f" [engine suggests {review.get('status')}]"
+            lines.append(f"- [{f.get('status')}/{f.get('severity')}] {f.get('title')} @ "
+                         f"{f.get('location') or '?'}{flag}")
+    else:
+        lines.append("No findings recorded yet.")
+    leads = getattr(session, "leads", []) or []
+    if leads:
+        lines.append(f"Deterministic leads awaiting review: {len(leads)} (the recon role reviews them).")
+    for rep in (getattr(session, "role_reports", []) or [])[-6:]:
+        lines.append(f"Role {rep['role']}{' (paused)' if rep.get('paused') else ''}: "
+                     f"{rep['summary'][:300]}")
+    return "\n".join(lines)
+
+
+def lead_system_prompt(base: str) -> str:
+    return (base + "\n\n## Team mode: you are the LEAD researcher\n"
+            "You do not run analysis tools yourself. Plan, delegate, and keep the big picture:\n"
+            "1. Call project_status to see where the assessment stands.\n"
+            "2. Delegate ONE focused task at a time with `delegate`: give the role an objective, the "
+            "inputs (functions, addresses, finding titles, evidence ids) and what to return. Typical "
+            "order: recon and deployment first; reconstruct if the decompilation is poor (Delphi, "
+            "undefined code, sinks without xrefs); static per attack surface; dynamic for what needs "
+            "runtime proof; artifacts for uploaded captures; validator over the recorded findings.\n"
+            "3. Read each result, decide the next delegation from it.\n"
+            "4. If a role result says PAUSED, stop and tell the operator exactly what to do; on the "
+            "next message delegate to the same role with resume=true.\n"
+            "Finish when a validator pass is done and nothing worth testing remains; then summarise "
+            "the findings and what was not covered.")
+
+
+def role_system_prompt(role: Dict[str, Any], base: str) -> str:
+    return (base + "\n\n## Your role: " + role["name"] + "\n" + role["prompt"]
+            + "\n\nYou were given ONE task by the lead. Do it with your tools, record findings with "
+              "add_finding, then finish with a short result: what you did, what you found "
+              "(titles, status, evidence ids), what remains open, and what the next step should be.")
+
+
+async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
+                   resume: bool = False) -> str:
+    """Run one role with a fresh (or resumed) history and only its servers' tools."""
+    from . import agent
+
+    roles = load_roles()
+    role = roles.get(role_name)
+    if role is None:
+        return f"Unknown role {role_name!r}. Available: {', '.join(sorted(roles))}."
+    if getattr(session, "active_role", None):
+        return "A role cannot delegate to another role."
+
+    saved = (session.messages, set(session.loaded_tools), dict(getattr(session, "_call_counts", {}) or {}))
+    thread = list(session.role_threads.get(role_name, [])) if resume else []
+    brief = (f"[Task from the lead]\n{task}" if not resume
+             else f"[The operator has acted. Continue your task.]\n{task}")
+    session.messages = thread + [{"role": "user", "content": brief}]
+    registry = ctx["registry"]
+    allowed = _allowed_tools(registry, role)
+    loaded = set(registry.always_on()) & allowed
+    for server in role.get("servers") or []:
+        try:
+            loaded.update(q for q in registry.search(task[:300], 2, server=server, session=session)
+                          if q in allowed)
+        except Exception:  # noqa: BLE001 - preloading is a convenience; search_tools remains
+            pass
+    session.loaded_tools = loaded
+    session.active_role = role
+    session._call_counts = {}
+    findings_before = len(session.findings)
+    await session.emit("role_start", role=role_name, task=task[:500], resume=resume)
+    paused = False
+    try:
+        text = await agent._loop(session, ctx, max_steps=min(role["max_steps"],
+                                                              ctx.get("max_steps", 40)),
+                                 system_prompt=lambda base: role_system_prompt(role, base))
+        paused = bool(getattr(session, "awaiting_reload", False))
+        if paused:
+            session.role_threads[role_name] = session.messages[-60:]
+        else:
+            session.role_threads.pop(role_name, None)
+    finally:
+        role_messages = session.messages
+        session.messages, session.loaded_tools, session._call_counts = saved
+        session.active_role = None
+    summary = (text or "").strip() or _last_text(role_messages) or "(the role returned no summary)"
+    summary = summary[:_SUMMARY_CAP]
+    added = len(session.findings) - findings_before
+    report = {"role": role_name, "task": task[:1000], "summary": summary, "ts": time.time(),
+              "findings_added": added, "paused": paused}
+    session.role_reports.append(report)
+    await session.emit("role_end", **report)
+    head = f"[{role_name} {'PAUSED - waiting for the operator' if paused else 'finished'}; " \
+           f"{added} new finding(s)]\n"
+    return head + summary
+
+
+def _last_text(messages: List[Dict[str, Any]]) -> str:
+    for m in reversed(messages):
+        if m.get("role") == "assistant" and m.get("text"):
+            return str(m["text"])
+    return ""
+
+
+def _allowed_tools(registry, role: Dict[str, Any]) -> set:
+    servers = set(role.get("servers") or [])
+    out = set()
+    for q in getattr(registry, "all_qualified", lambda: [])():
+        if q.split("__", 1)[0] in servers:
+            out.add(q)
+    return out
+
+
+def tool_allowed(session, qualified: str) -> bool:
+    """While a role runs, only its servers' tools may be loaded or called."""
+    role = getattr(session, "active_role", None)
+    if not role:
+        return True
+    return qualified.split("__", 1)[0] in set(role.get("servers") or [])

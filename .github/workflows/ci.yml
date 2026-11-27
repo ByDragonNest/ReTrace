@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  REFORGE_FINDING_AUTHORITY: deterministic
+
+jobs:
+  # Nothing stateful, secret or client-derived is tracked, the ignore rules still cover every kind
+  # of runtime state, and no text file is stored with CRLF. Same rules as the local tests, so
+  # "green here" and "green on the laptop" mean the same thing.
+  hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Ignore rules and tracked files
+        run: |
+          pip install pytest
+          python -m pytest -q tests/test_packaging_and_state.py \
+            -k "tracked_by_git or ignore_rules_cover"
+      - name: No CRLF in the index
+        run: |
+          if git ls-files --eol | grep -E '^i/(crlf|mixed)' | grep -vE '\.(bat|cmd|ps1)$'; then
+            echo "::error::text files stored with CRLF (see .gitattributes)"; exit 1
+          fi
+
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, python: "3.10" }
+          - { os: ubuntu-latest, python: "3.12" }
+          # Suspended until the suite can be run and fixed from a Windows machine
+          # (2026-10-14). Re-enable: PE, x64dbg and Procmon are Windows-first.
+          # - { os: windows-latest, python: "3.12" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install -e ".[dev]"
+      - run: python -m pytest -q
+      - name: MCP servers import
+        run: python servers/smoke_test.py
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "ruff>=0.5"
+      - run: ruff check .
+
+  types:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # The project itself, not mypy alone: [tool.mypy] loads the pydantic plugin.
+      - run: pip install -e ".[dev]"
+      - run: mypy
+
+  benchmark:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e .
+      - run: python -m benchmarks.run --baseline benchmarks/baseline.json
+
+  dist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install build
+      - name: Build and verify the release artifacts
+        run: python scripts/build_release.py --out dist

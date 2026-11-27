@@ -1,0 +1,20 @@
+# Normalise every text file to LF in the repository and in the checkout, on every OS.
+# Without this a Windows checkout produced a 100-file, 25k-line diff with two real changes.
+* text=auto eol=lf
+
+# Windows-only scripts keep CRLF.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Never touch binary content.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.docx binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
