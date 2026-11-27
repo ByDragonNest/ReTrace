@@ -271,8 +271,9 @@ def test_s2_generate_works_on_a_snapshot_and_leaves_the_project_alone():
     first = dict(findings[0])
     md = asyncio.run(report_pt.generate(s))
     assert s.findings is findings and s.findings[0] == first
-    assert md.split("| Report generated")[0] == \
-        report_pt._deterministic(s).split("| Report generated")[0]
+    def stable(text):        # the generation timestamps (seconds) may differ between renders
+        return re.sub(r"\| (Generated|Report generated) \|[^\n]*", "", text)
+    assert stable(md) == stable(report_pt._deterministic(s))
 
 
 # =========================================================================== S4/S5: bridge
