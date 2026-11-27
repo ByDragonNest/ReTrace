@@ -55,6 +55,16 @@ class Job:
         self._task: Optional[asyncio.Task] = None
 
     @property
+    def project_id(self) -> str:
+        """The project this job runs for, from its input. "" for a job started for no project.
+
+        Read from the input rather than stored apart so a job persisted before this field existed
+        is still scoped: every job the API starts carries `session_id`.
+        """
+        inp = self.input if isinstance(self.input, dict) else {}
+        return str(inp.get("session_id") or inp.get("project_id") or "")
+
+    @property
     def duration(self) -> Optional[float]:
         if self.started and self.finished:
             return round(self.finished - self.started, 3)
@@ -71,6 +81,7 @@ class Job:
         # scratch space was actually removed.
         return {
             "id": self.id, "kind": self.kind, "tool": self.tool,
+            "project_id": self.project_id,
             "status": self.status, "input": self.input,
             "output": self.output, "error": self.error,
             "evidence_ids": self.evidence_ids,
@@ -111,6 +122,10 @@ class JobManager:
     def _save(self, job: Job) -> None:
         if not self.persist_dir:
             return
+        if self._jobs.get(job.id) is not job:
+            # Forgotten (its project was deleted): a cancelled task finishing must not write the
+            # record back.
+            return
         try:
             p = self.persist_dir / f"{job.id}.json"
             tmp = p.with_suffix(".json.tmp")
@@ -145,9 +160,37 @@ class JobManager:
     def get(self, job_id: str) -> Optional[Job]:
         return self._jobs.get(job_id)
 
-    def list(self) -> List[Dict[str, Any]]:
-        return [j.to_dict() for j in sorted(self._jobs.values(),
-                                            key=lambda x: x.created, reverse=True)]
+    def list(self, visible: Optional[Callable[["Job"], bool]] = None) -> List[Dict[str, Any]]:
+        """Every job, newest first, or only those `visible(job)` accepts.
+
+        The API passes a project-membership predicate: a job's input and output are its project's
+        data, so a caller sees only the jobs of projects they can see.
+        """
+        jobs = sorted(self._jobs.values(), key=lambda x: x.created, reverse=True)
+        return [j.to_dict() for j in jobs if visible is None or visible(j)]
+
+    def forget_project(self, project_id: str) -> int:
+        """Cancel and remove every job of a deleted project, with its persisted record.
+
+        A job's record holds its project's input and output; keeping it after the project is
+        deleted keeps part of the client's data. Returns how many jobs were removed.
+        """
+        if not project_id:
+            return 0
+        n = 0
+        for job in [j for j in self._jobs.values() if j.project_id == project_id]:
+            if job._task and not job._task.done():
+                job._task.cancel()
+            self._jobs.pop(job.id, None)
+            if self.persist_dir:
+                for path in (self.persist_dir / f"{job.id}.json",
+                             self.persist_dir / f"{job.id}.json.tmp"):
+                    try:
+                        path.unlink()
+                    except OSError:              # absent already, or not removable: go on
+                        pass
+            n += 1
+        return n
 
     def submit(self, kind: str, payload: Optional[Dict[str, Any]] = None,
                tool: str = "") -> Job:
