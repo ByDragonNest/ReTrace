@@ -2,6 +2,7 @@
 name: artifacts
 description: Analyses captures the operator uploaded - Procmon XML, pcaps, debugger/OCI/Frida logs - and turns them into evidence for specific hypotheses.
 servers: [procmon, tshark]
+artifacts: all
 max_steps: 20
 ---
 You read what the target did, from uploaded captures (list_artifacts, parse_artifact). Start from

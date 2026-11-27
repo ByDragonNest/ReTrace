@@ -230,7 +230,57 @@ ROUTES = {
     ("POST", "/api/projects/{pid}/findings"): Permission.FINDING_WRITE.value,
     ("GET", "/api/projects/{pid}/findings"): Permission.PROJECT_READ.value,
     ("POST", "/api/projects/{pid}/agent-tools/{name}"): Permission.ANALYSIS_RUN.value,
+    ("POST", "/api/egress/harness"): Permission.PROJECT_READ.value,
 }
+
+
+# --------------------------------------------------------------------------- harness egress
+class HarnessEgressIn(BaseModel):
+    """What `servers/retrace_mcp.py` is about to hand the external harness: its shape, never the
+    payload (the ledger records shape and provenance only)."""
+    tool: str = Field(..., max_length=80)
+    project_id: str = Field("", max_length=64)
+    data_class: str
+    payload_chars: int = Field(0, ge=0)
+    sent_chars: int = Field(0, ge=0)
+    redactions: int = Field(0, ge=0)
+
+
+async def harness_egress(body: HarnessEgressIn, request: Request):
+    """Decide and record one read the external harness is about to receive.
+
+    The harness (Claude Code or any MCP client) is a model client: what `retrace_mcp` returns
+    becomes part of a prompt its model provider receives. ReTrace does not know where that model
+    runs, so it is classified as remote, through the same profile decision as ReTrace's own
+    providers, and recorded in the egress ledger. `retrace_mcp` withholds the content when this
+    answers `allowed: false`.
+    """
+    from . import config, model_gateway
+    from .server import APIError, require, require_project
+
+    if body.project_id:
+        actor, _session = require_project(request, body.project_id, Permission.PROJECT_READ)
+    else:
+        actor = require(request, Permission.PROJECT_READ)
+    try:
+        declared = model_gateway.DataClass(body.data_class)
+    except ValueError:
+        raise APIError("validation_error", f"unknown data_class {body.data_class!r}",
+                       status=422) from None
+    endpoint = model_gateway.Endpoint("external_harness", remote=True)
+    decision = model_gateway.evaluate("", provider="external_harness", model="",
+                                      purpose=f"harness:{body.tool}", cfg=config,
+                                      declared=declared, endpoint=endpoint)
+    decision.payload_chars = body.payload_chars
+    decision.extra.update(redactions=body.redactions,
+                          sent_chars=body.sent_chars if decision.allowed else 0,
+                          project=body.project_id,
+                          principal=getattr(actor, "subject", "") or "")
+    if decision.allowed:
+        decision.redacted_chars = max(0, body.payload_chars - body.sent_chars)
+    model_gateway.record(decision)
+    return {"allowed": decision.allowed, "reason": decision.reason,
+            "profile": decision.profile.value, "data_class": decision.data_class.value}
 
 
 async def promote_leads_route(pid: str, request: Request):
@@ -265,3 +315,4 @@ def register(app) -> None:
     app.post("/api/projects/{pid}/agent-tools/{name}")(call_meta_tool)
     app.post("/api/projects/{pid}/leads/promote")(promote_leads_route)
     app.get("/api/roles")(list_roles)
+    app.post("/api/egress/harness")(harness_egress)

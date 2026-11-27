@@ -435,9 +435,11 @@ class AnthropicLLM(BaseLLM):
         """
         from . import model_gateway
 
+        base = str(getattr(getattr(self, "_c", None), "base_url", "") or "https://api.anthropic.com")
         outbound, _decision = model_gateway.guard(
             payload, provider=self.provider_name, model=self._model,
-            purpose=purpose, cfg=config, sent=sent)
+            purpose=purpose, cfg=config, sent=sent,
+            endpoint=model_gateway.classify_endpoint(base, provider=self.provider_name))
         return outbound
 
     @staticmethod
@@ -508,16 +510,51 @@ class AnthropicLLM(BaseLLM):
 
 # --------------------------------------------------------------------------
 class LocalLLM(BaseLLM):
+    """OpenAI-compatible (Ollama, LM Studio, llama.cpp). Non-streamed by default.
+
+    `is_remote` is False because the provider is not a third-party service by name. Whether a
+    request to it is egress is decided per request by its ENDPOINT (`model_gateway.
+    classify_endpoint`): loopback stays here; a host in `local_model_hosts` is a declared lab
+    machine; anything else is egress like a cloud provider. Every request passes `_guarded`.
+    """
     is_remote = False
     provider_name = "local"
 
-    """OpenAI-compatible. Non-streamed (emits the full reply once) for simplicity."""
     def __init__(self):
         from openai import AsyncOpenAI
-        self._c = AsyncOpenAI(base_url=config.LOCAL_BASE_URL, api_key=config.LOCAL_API_KEY,
+        # The URL the client is built with is the one classified: a settings change rebuilds
+        # the client (`reset()`), so the two cannot drift.
+        self._base_url = config.LOCAL_BASE_URL
+        self._c = AsyncOpenAI(base_url=self._base_url, api_key=config.LOCAL_API_KEY,
                               timeout=float(getattr(config, 'LOCAL_TIMEOUT_S', 600)),
                               max_retries=int(getattr(config, 'LLM_MAX_RETRIES', 2)))
         self._model = config.LOCAL_MODEL
+
+    def _endpoint(self):
+        from . import model_gateway
+        return model_gateway.classify_endpoint(
+            getattr(self, "_base_url", None) or config.LOCAL_BASE_URL,
+            getattr(config, "LOCAL_MODEL_HOSTS", None) or [])
+
+    def _guarded(self, msgs: List[Dict], purpose: str) -> List[Dict]:
+        """The messages to send, after the model gateway: classified, redacted when the request
+        leaves this machine, recorded with its real destination. Raises EgressDenied.
+
+        The same gate as the cloud provider, for the same reason: a check at the call site is the
+        check the next call site forgets. Every method below that reaches the network calls this
+        first.
+        """
+        from . import model_gateway
+
+        endpoint = self._endpoint()
+        original = _payload_text("", msgs)
+        out = msgs
+        if endpoint.off_host:
+            _system, out = _apply_redaction("", msgs)
+        model_gateway.guard(original, provider=self.provider_name, model=self._model,
+                            purpose=purpose, cfg=config, sent=_payload_text("", out),
+                            endpoint=endpoint)
+        return out
 
     def _opts(self) -> Dict[str, Any]:
         kw: Dict[str, Any] = {}
@@ -568,7 +605,7 @@ class LocalLLM(BaseLLM):
         # reliably detect both native tool_calls and text-embedded calls.
         use_stream = getattr(config, "LOCAL_STREAM", False)
         kw = self._opts()
-        msgs = self._to_messages(system, history)
+        msgs = self._guarded(self._to_messages(system, history), purpose="agent_turn")
         local_tools = self._to_tools(tools) if tools else []
 
         if not use_stream:
@@ -644,7 +681,8 @@ class LocalLLM(BaseLLM):
         return TurnResult(text, calls, stop)
 
     async def complete(self, system, history, extra_user):
-        msgs = self._to_messages(system, history) + [{"role": "user", "content": extra_user}]
+        msgs = self._guarded(self._to_messages(system, history)
+                             + [{"role": "user", "content": extra_user}], purpose="completion")
         resp = await self._c.chat.completions.create(model=self._model, messages=msgs, **self._opts())
         self.last_usage = _model_obj_to_dict(getattr(resp, "usage", None))
         return resp.choices[0].message.content or ""
@@ -655,7 +693,8 @@ class LocalLLM(BaseLLM):
         Ollama and LM Studio honour {"type":"json_object"}; some llama.cpp servers reject it, so on
         any error we retry without it and brace-extract the JSON from the reply.
         """
-        msgs = [{"role": "system", "content": system}, {"role": "user", "content": extra_user}]
+        msgs = self._guarded([{"role": "system", "content": system},
+                              {"role": "user", "content": extra_user}], purpose="completion_json")
         opts = self._opts()
         try:
             resp = await self._c.chat.completions.create(

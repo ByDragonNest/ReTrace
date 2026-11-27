@@ -12,8 +12,14 @@ protect. That makes what it *excludes* the design, not an afterthought:
   bundle carries the chain's integrity verdict and counts, not the entries.
 
 What it does carry: versions, the resolved security posture, metrics and SLIs, the MCP server
-catalogue and manifest state, recent operational log lines (scrubbed), and the environment facts
-that explain most problems.
+catalogue and manifest state, recent operational log lines, and the environment facts that
+explain most problems.
+
+The log lines carry no content by construction, not by pattern: finding titles, model text, tool
+arguments and output, queries and the operator's message are logged on the agent's content
+logger (`agent.CONTENT_LOGGER`), which the ring handler feeding this bundle does not capture.
+What is captured is redacted with the outbound profile, scrubbed of symbol names and hex dumps,
+and stripped of project names and ids.
 """
 from __future__ import annotations
 
@@ -31,6 +37,9 @@ _NEVER_INCLUDE = {
     "oidc_audience",
 }
 _SECRET_SHAPED = ("key", "token", "secret", "password", "credential")
+#: Config keys whose value is a list of paths: a path names a client folder as often as not, so
+#: only the count is included.
+_PATHS_COUNTED = {"external_roots"}
 
 
 def _safe_config() -> Dict[str, Any]:
@@ -49,11 +58,23 @@ def _safe_config() -> Dict[str, Any]:
         if any(marker in low for marker in _SECRET_SHAPED):
             out[key] = "«present»" if value else "«not set»"
             continue
+        if low in _PATHS_COUNTED:
+            out[key] = f"«{len(value or [])} path(s)»"
+            continue
+        if isinstance(value, str):
+            # A URL can carry credentials (`https://user:pass@host`).
+            from .redact import redact
+            value = _strip_userinfo(redact(value))
         out[key] = value
     # Whether a credential exists is diagnostic; its value never is.
     out["_has_anthropic_key"] = bool(getattr(config, "ANTHROPIC_API_KEY", ""))
     out["_has_auth_token"] = bool(getattr(config, "AUTH_TOKEN", ""))
     return out
+
+
+def _strip_userinfo(value: str) -> str:
+    import re
+    return re.sub(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/@\s]+@", r"\1«userinfo»@", value)
 
 
 def _posture() -> Dict[str, Any]:
@@ -153,9 +174,13 @@ def build(recent_logs: List[str] | None = None) -> bytes:
             # Project names it cannot: a project is called whatever the analyst called it, and
             # what they called it is usually the customer. Those are removed by name, which means
             # looking them up. (A test caught "acme-corp" surviving the first pass.)
+            # The lines come from the ring handler, which captures no content logger and has
+            # already redacted them; redacting again costs nothing and holds for any caller.
+            from .redact import redact
             identifiers = _project_identifiers()
             scrubbed = "\n".join(
-                observability.scrub_identifiers(observability.scrub(line), identifiers)
+                observability.scrub_identifiers(observability.scrub(redact(str(line))),
+                                                identifiers)
                 for line in recent_logs)
             archive.writestr("recent-logs.txt", scrubbed)
     return buffer.getvalue()
@@ -178,10 +203,12 @@ def _readme() -> str:
         "======================\n\n"
         "What this contains: versions, the resolved security posture, configuration with every\n"
         "credential masked, the MCP server and manifest state, metrics and SLIs, the audit\n"
-        "chain's integrity verdict, and recent operational log lines.\n\n"
+        "chain's integrity verdict, and recent operational log lines (events, counts, timings,\n"
+        "tool names and error classes; never their content).\n\n"
         "What this does NOT contain, by design:\n"
         "  - any analysed sample, or any part of one\n"
         "  - findings, evidence, decompiled code, extracted strings\n"
+        "  - prompts, model replies, tool arguments or tool output\n"
         "  - project names or identifiers\n"
         "  - any API key, access token or password\n"
         "  - audit entries (only the chain's integrity verdict and counts)\n\n"

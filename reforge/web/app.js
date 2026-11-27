@@ -2698,11 +2698,38 @@ function approvalOperation(tool, args){
   if(verb.includes("free")) return `Free memory in the target process${where}`;
   if(verb.startsWith("debugrun")||verb==="run"||verb.includes("continue")) return `Resume execution of the target process`;
   if(verb.includes("step")) return `Single-step the target process`;
-  if(verb.includes("execcommand")) return `Execute a debugger command: ${esc(String(a.command??a.cmd??"")).slice(0,80)}`;
+  // The command itself is shown in full on its own row (approvalCommand), escaped once there.
+  if(verb.includes("execcommand")) return `Execute a debugger command`;
   if(verb.includes("delete")||verb.includes("remove")) return `Delete${where||" the referenced item"}`;
   if(verb.includes("export")) return `Write results to a file on disk${where}`;
   if(verb.includes("download")||verb.includes("fetch")||verb.includes("http")) return `Contact a remote service${where}`;
   return `Run ${base}${where}`;
+}
+
+/* The text of a command the call would run, raw (escaped once, at render). Always shown in full
+   on the card, never cut: the dangerous part of a debugger command is often its tail
+   ("bp x; ... ; StartRun"), and the card must not leave it only in the collapsed arguments. A long
+   command is flagged so the operator knows there is more to read. */
+const APPROVAL_COMMAND_LONG = 200;
+function approvalCommand(tool, args){
+  const verb=(tool||"").split("__").pop().toLowerCase();
+  const a=args||{};
+  const raw=a.command ?? a.cmd ?? (verb.includes("execcommand") ? "" : null);
+  if(raw==null) return null;
+  const text=(typeof raw==="object")?JSON.stringify(raw):String(raw);
+  return {text, long:text.length>APPROVAL_COMMAND_LONG};
+}
+
+/* Who proposed the call. Always a model; in team mode a role whose task the lead MODEL wrote. */
+function approvalProvenance(p){
+  if(!p || typeof p!=="object" || !p.proposed_by) return null;
+  const model=[p.model, p.provider?`via ${p.provider}`:""].filter(Boolean).join(" ");
+  const who=p.role ? `The ${p.role} role (AI model${model?`: ${model}`:""})`
+                   : `The AI model${model?` (${model})`:""}`;
+  const note=p.instructed_by==="lead_model"
+    ? "This role's task was written by the lead AI model, not by you."
+    : "Proposed by the model while working on your request; not chosen by you.";
+  return {who, note};
 }
 
 function renderApproval(e){
@@ -2713,6 +2740,8 @@ function renderApproval(e){
   const tone=RISK_TONE[level]||"high";
   const target=approvalTarget(e.args);
   const operation=approvalOperation(e.tool, e.args);
+  const command=approvalCommand(e.tool, e.args);
+  const prov=approvalProvenance(e.provenance);
   const argsJson=JSON.stringify(e.args??{}, null, 2);
 
   const card=document.createElement("div");
@@ -2733,6 +2762,8 @@ function renderApproval(e){
     <dl class="ap-grid">
       ${target?`<dt>Target</dt><dd class="mono">${esc(target.value)}</dd>`:""}
       <dt>Operation</dt><dd>${esc(operation)}</dd>
+      ${command?`<dt>Command</dt><dd class="mono ap-command">${command.long?`<strong>Long command (${command.text.length} characters): read all of it before approving.</strong><br>`:""}${esc(command.text)}</dd>`:""}
+      ${prov?`<dt>Proposed by</dt><dd>${esc(prov.who)}<br><span class="ap-prov-note">${esc(prov.note)}</span></dd>`:""}
       ${e.reason?`<dt>Reason</dt><dd>${esc(e.reason)}</dd>`:""}
     </dl>
     ${e.consequence?`<p class="ap-consequence"><strong>What approving this permits:</strong> ${esc(e.consequence)}</p>`:""}

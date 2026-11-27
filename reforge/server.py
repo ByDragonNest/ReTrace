@@ -34,7 +34,14 @@ class _RingLogHandler(logging.Handler):
     In memory rather than read back off disk: the log file may be rotated, redirected to a
     collector, or not exist at all, and a support bundle that works only when logging happens to
     be configured one way is a support bundle that fails when you need it.
+
+    It holds no customer content, by construction rather than by pattern: records from the
+    content logger (`agent.CONTENT_LOGGER`: finding titles, model text, tool arguments and output)
+    are not captured at all, and every captured line is passed through the outbound redaction
+    profile, so a credential or the access token never reaches the bundle.
     """
+
+    CONTENT_LOGGERS = (agent.CONTENT_LOGGER,)
 
     def __init__(self, capacity: int = 500):
         super().__init__()
@@ -42,8 +49,11 @@ class _RingLogHandler(logging.Handler):
         self._lines: list = []
 
     def emit(self, record: logging.LogRecord) -> None:
+        if any(record.name == n or record.name.startswith(n + ".") for n in self.CONTENT_LOGGERS):
+            return
         try:
-            self._lines.append(self.format(record))
+            from .redact import redact as _redact_line
+            self._lines.append(_redact_line(self.format(record)))
             if len(self._lines) > self.capacity:
                 del self._lines[:-self.capacity]
         except Exception:                    # a logging handler must never raise
@@ -54,6 +64,11 @@ class _RingLogHandler(logging.Handler):
 
 
 _RECENT_LOGS = _RingLogHandler()
+
+
+def _masked_token(token: str) -> str:
+    """A token as the startup log may show it: its last four characters, never the value."""
+    return f"…{token[-4:]}" if token and len(token) >= 16 else "(set)"
 
 logging.basicConfig(
     level=getattr(logging, config.LOG_LEVEL, logging.INFO),
@@ -206,6 +221,15 @@ async def lifespan(app: FastAPI):
                "hybrid": "raw bytes and decompiled code stay local",
                "frontier": "cloud permitted; every request is classified, redacted and recorded",
                }.get(config.OPERATING_PROFILE, "unknown profile"))
+    if config.LLM_PROVIDER == "local":
+        _problem = config.SETTINGS.local_endpoint_problem()
+        _ep = model_gateway.configured_local_endpoint(config)
+        if _problem:
+            _log.warning("Local model endpoint: %s", _problem)
+        elif _ep is not None and _ep.off_host:
+            _log.warning("Local model endpoint %s is not on this machine (%s); its requests are "
+                         "redacted and recorded in the egress ledger.", _ep.destination,
+                         "declared in local_model_hosts" if _ep.declared else "treated as egress")
     if config.SAFETY_MODE == "autonomous":
         _log.warning("safety_mode=autonomous - risky actions run WITHOUT approval. "
                      "This was explicitly configured; it is not the default.")
@@ -216,11 +240,11 @@ async def lifespan(app: FastAPI):
         if config.AUTH_TRUST_LOCALHOST:
             _log.warning("auth_trust_localhost=true - ANY local process reaches the API "
                          "unauthenticated. Intended for single-user workstations only.")
-        # The bootstrap link is the only way to learn an auto-generated token, so it is printed
-        # once here and nowhere else. Visiting it exchanges the token for an HttpOnly cookie and
-        # redirects to a clean URL, so the secret does not persist in the address bar or history.
-        _log.info("Auth enabled. Open this link ONCE to authenticate this browser:\n"
-                  "    http://%s:%s/?token=%s", config.HOST, config.PORT, config.AUTH_TOKEN)
+        # Secrets are never logged: log lines reach files, collectors and the support bundle.
+        # The token is named by where it lives, with a masked tail to tell two tokens apart.
+        _log.info("Auth enabled. Token %s is in %s (key 'auth_token'; REFORGE_TOKEN overrides "
+                  "it). To authenticate a browser once, open http://%s:%s/?token=<that token>.",
+                  _masked_token(config.AUTH_TOKEN), config.SECRETS_FILE, config.HOST, config.PORT)
     else:
         _log.warning("AUTH DISABLED - the /api endpoints are open to anyone who can reach them.")
     if config.RETENTION_DAYS:
