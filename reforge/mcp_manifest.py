@@ -54,6 +54,20 @@ def higher_risk(a: str, b: str) -> str:
     return pick if pick in RISK_ORDER else RISK_ORDER[-1]
 
 
+def with_name_floor(base: str, name_heuristic: str) -> str:
+    """`base` raised by the name heuristic - and never pulled off `dynamic_execution`.
+
+    `RISK_ORDER` ranks write_or_patch above dynamic_execution, but only dynamic_execution asks for
+    VM isolation (`execution.REQUIRED_ISOLATION`). Taking the plain maximum turned an undeclared
+    `execute_script` on a server whose default is write_or_patch into a "write": subprocess
+    isolation on `team` instead of the VM refusal, and an approval card saying "Modifies state".
+    When the name says the tool runs code, the resolved class says so too.
+    """
+    if name_heuristic == "dynamic_execution":
+        return "dynamic_execution"
+    return higher_risk(base, name_heuristic or "safe_read")
+
+
 class ToolDeclaration(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -167,8 +181,8 @@ class ManifestRegistry:
             # `assisted` mode that floor is gated, so it surfaces as an approval rather than a
             # silent execution. A reviewed server gets a manifest and stops paying this cost.
             floor = unmanifested_floor()
-            resolved = higher_risk(
-                higher_risk(catalogue_hint or "safe_read", name_heuristic or "safe_read"), floor)
+            resolved = with_name_floor(
+                higher_risk(catalogue_hint or "safe_read", floor), name_heuristic)
             return {
                 "allowed": True,
                 "risk_class": resolved,
@@ -196,7 +210,7 @@ class ManifestRegistry:
                     "capability": "",
                     "requires_approval_always": True,
                 }
-            resolved = higher_risk(manifest.default_risk_class, name_heuristic or "safe_read")
+            resolved = with_name_floor(manifest.default_risk_class, name_heuristic)
             return {
                 "allowed": True, "risk_class": resolved, "source": "manifest_default",
                 "reason": (f"not individually declared; server default "
@@ -210,7 +224,7 @@ class ManifestRegistry:
         # A declared tool still cannot talk its way *below* what its name suggests. The manifest
         # is the authority on what a tool does; it is not a licence to relabel `memory_write` as
         # a read.
-        resolved = higher_risk(declared.risk_class, name_heuristic or "safe_read")
+        resolved = with_name_floor(declared.risk_class, name_heuristic)
         return {
             "allowed": True,
             "risk_class": resolved,

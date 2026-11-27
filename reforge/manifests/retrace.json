@@ -1,0 +1,99 @@
+{
+  "manifest_version": 1,
+  "server": "retrace",
+  "version": "1.0.0",
+  "author": "ReTrace",
+  "description": "ReTrace as the system of record for an external harness (servers/retrace_mcp.py): reads the project's assessment, evidence and findings over ReTrace's local API, and proposes findings and evidence through the same admission.",
+  "default_risk_class": "write_or_patch",
+  "allow_undeclared_tools": false,
+  "prerequisites": [
+    "A running ReTrace at RETRACE_URL (default http://127.0.0.1:8000)"
+  ],
+  "tools": [
+    {
+      "name": "retrace_add_finding",
+      "risk_class": "write_or_patch",
+      "capability": "Proposes or updates a finding in the ReTrace project; admission decides its status and severity.",
+      "cost": "fast"
+    },
+    {
+      "name": "retrace_assessment",
+      "risk_class": "safe_read",
+      "capability": "Reads the project's deterministic assessment snapshot.",
+      "cost": "fast"
+    },
+    {
+      "name": "retrace_exploitability",
+      "risk_class": "safe_read",
+      "capability": "Computes an exploitability verdict from the bug class, mitigations, reachability and control.",
+      "cost": "fast"
+    },
+    {
+      "name": "retrace_findings",
+      "risk_class": "safe_read",
+      "capability": "Lists the project's findings in their admitted shape.",
+      "cost": "fast"
+    },
+    {
+      "name": "retrace_graph_gaps",
+      "risk_class": "safe_read",
+      "capability": "Lists unvalidated sinks and under-evidenced HIGH/CRITICAL findings from the Evidence Graph.",
+      "cost": "fast"
+    },
+    {
+      "name": "retrace_list_evidence",
+      "risk_class": "safe_read",
+      "capability": "Lists the project's evidence records, newest first.",
+      "cost": "fast"
+    },
+    {
+      "name": "retrace_methodology",
+      "risk_class": "safe_read",
+      "capability": "Returns a hunting checklist or methodology passages from ReTrace's library.",
+      "cost": "fast"
+    },
+    {
+      "name": "retrace_projects",
+      "risk_class": "safe_read",
+      "capability": "Lists ReTrace projects.",
+      "cost": "fast"
+    },
+    {
+      "name": "retrace_raw_export",
+      "risk_class": "write_or_patch",
+      "capability": "Writes the whole unredacted project (findings, strings, imports, evidence, graph) as a new Markdown file under the project's exports folder; never overwrites.",
+      "cost": "medium",
+      "requires_approval_always": true
+    },
+    {
+      "name": "retrace_record_dataflow",
+      "risk_class": "write_or_patch",
+      "capability": "Persists a source-to-sink chain into the project's Evidence Graph.",
+      "cost": "fast"
+    },
+    {
+      "name": "retrace_record_evidence",
+      "risk_class": "write_or_patch",
+      "capability": "Stores a new evidence record in the project; findings can then cite it.",
+      "cost": "fast"
+    },
+    {
+      "name": "retrace_source_to_sink",
+      "risk_class": "safe_read",
+      "capability": "Lists candidate source-to-sink chains derived from the binary.",
+      "cost": "fast"
+    },
+    {
+      "name": "retrace_validate_findings",
+      "risk_class": "safe_read",
+      "capability": "Runs the deterministic validator over every finding and lists what each one still lacks.",
+      "cost": "fast"
+    },
+    {
+      "name": "retrace_workflow",
+      "risk_class": "write_or_patch",
+      "capability": "Reads the current workflow phase; with set_phase it pins or unpins the phase stored in the project.",
+      "cost": "fast"
+    }
+  ]
+}

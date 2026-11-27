@@ -21,8 +21,8 @@
     },
     {
       "name": "tshark_http",
-      "risk_class": "network",
-      "capability": "HTTP requests in a capture: destination IP, host, method, URI, user-agent.",
+      "risk_class": "sensitive_read",
+      "capability": "HTTP requests recorded in a local capture file: destination IP, host, method, URI, user-agent. Reads the pcap only; contacts nothing.",
       "cost": "medium"
     },
     {
