@@ -1372,7 +1372,9 @@ def _cvss_block(f: Dict[str, Any]) -> List[str]:
 
 def _prose(f: Dict[str, Any], key: str) -> str:
     """The owner's text for `key`. The AI model's (on a finding it owns) passes the claim filter
-    and is collapsed to one line; an analyzer's or analyst's is printed as written."""
+    and is collapsed to one line; an analyzer's or analyst's is printed as written, except that
+    a run of three or more backticks prints as U+02CB (`defang_backticks`): a line of it cannot
+    open a code block and swallow the report after it (W1-8 review P4)."""
     v = f.get(key)
     if isinstance(v, (list, tuple)):
         v = " ".join(str(x) for x in v)
@@ -1380,7 +1382,7 @@ def _prose(f: Dict[str, Any], key: str) -> str:
         return ""
     if _is_model(f):
         return _model_text(v, f.get("evidence_refs"))
-    return str(v)
+    return defang_backticks(str(v))
 
 
 def _limits(f: Dict[str, Any]) -> List[str]:
