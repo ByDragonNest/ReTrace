@@ -612,6 +612,10 @@ def _detailed(session: Session) -> List[str]:
         L += rows
         if f.get("description"):
             L += [f"**{T['descr_l']}.** {f['description']}", ""]
+        note = _model_note(f)
+        if note:
+            L += [f"**Model note (written by the AI model, not verified by the engine).** {note}",
+                  ""]
         if f.get("impact"):
             L += [f"**{T['impact_l']}.** {f['impact']}", ""]
         if f.get("evidence"):
@@ -676,6 +680,17 @@ Numbered list by priority: what to fix first and why, tying severity to exploita
 
 Do not invent evidence or vulnerabilities not present in the findings. Do not repeat the full list.
 """
+
+
+def _model_note(f: Dict[str, Any]) -> str:
+    """The model's description of a finding it does not own (`model_enrichment`, ADR 0007 §4),
+    through the same unsupported-claim filter `sanitize_enrichment` applies to descriptions.
+    Labelled as the model's at the call site; the full rendering of enrichments is W1-4."""
+    text = str((f.get("model_enrichment") or {}).get("description") or "").strip()
+    if not text:
+        return ""
+    from .engine import claims
+    return claims.review(text, {str(r) for r in f.get("evidence_refs") or []})["clean_text"]
 
 
 def _engine_view(session: Session) -> List[Dict[str, Any]]:
