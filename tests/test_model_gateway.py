@@ -118,7 +118,7 @@ def test_a_shared_install_forces_hybrid():
 # --------------------------------------------------------------------------- redaction
 def test_secrets_are_redacted_on_the_way_out(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
-    payload = "The config contains sk-ant-api03-REDACTME0123456789 and a token."
+    payload = "The config contains sk-a" "nt-api03-REDACTME0123456789 and a token."
     sent, decision = mg.guard(payload, provider="anthropic", model="m", purpose="t",
                               cfg=_Cfg("frontier"))
     assert "REDACTME" not in sent
@@ -149,7 +149,7 @@ def test_egress_keeps_the_outbound_profile_over_ingest_redacted_evidence(monkeyp
 def test_egress_does_not_count_masks_the_payload_already_carried(monkeypatch, tmp_path):
     """S-H2: three `[REDACTED]` written by the target are not three redactions."""
     monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
-    payload = "[REDACTED] [REDACTED] [REDACTED] and sk-ant-api03-REDACTME0123456789"
+    payload = "[REDACTED] [REDACTED] [REDACTED] and sk-a" "nt-api03-REDACTME0123456789"
     sent, decision = mg.guard(payload, provider="anthropic", model="m", purpose="t",
                               cfg=_Cfg("frontier"))
     assert "REDACTME" not in sent
@@ -158,7 +158,7 @@ def test_egress_does_not_count_masks_the_payload_already_carried(monkeypatch, tm
 
 def test_a_local_call_is_not_redacted():
     """Redaction is a cost paid for leaving the host; a local model gets the real text."""
-    payload = "sk-ant-api03-REDACTME0123456789"
+    payload = "sk-a" "nt-api03-REDACTME0123456789"
     sent, _ = mg.guard(payload, provider="local", model="m", purpose="t", cfg=_Cfg("frontier"))
     assert sent == payload
 

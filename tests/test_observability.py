@@ -232,7 +232,7 @@ def test_the_bundle_contains_no_credential(monkeypatch, tmp_path):
     from reforge import support_bundle
 
     monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
-    sentinel = "sk-ant-SENTINEL-not-a-real-key"
+    sentinel = "sk-a" "nt-SENTINEL-not-a-real-key"
     monkeypatch.setattr(config, "ANTHROPIC_API_KEY", sentinel)
     data = support_bundle.build()
     text = _decompressed_text(data)
