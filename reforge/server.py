@@ -491,6 +491,11 @@ def require_project(request: Request, pid: str, permission):
     from . import audit
     from .session import can_access
 
+    if not workspace.is_project_id(pid):
+        # Not an id at all (a path, a case variant, `../projects/<pid>`): nothing is looked up,
+        # nothing is read or cached, and the answer is the one a missing project gets.
+        require(request, permission)
+        raise APIError("not_found", "project not found", status=404)
     actor = require(request, permission, pid)
     session = store.get(pid)
     if session is None:
@@ -526,38 +531,63 @@ def _declared_permission(request: Request):
     return Permission(policy)
 
 
-def require_body_project(request: Request, body) -> tuple:
+def require_body_project(request: Request, body, *, required: bool = True) -> tuple:
     """`require_project` for a route whose project ids are in the JSON body.
 
-    Every field of `PROJECT_BODY_FIELDS` the body carries is checked with the route's declared
-    permission; a non-member gets the same 404 a path-scoped route gives. Returns
-    ``(actor, {field: session})``.
+    Every field of `PROJECT_BODY_FIELDS` the body carries with a non-empty value is checked with
+    the route's declared permission; a non-member gets the same 404 a path-scoped route gives.
+    Empty fields ("" or None) are skipped, so a route whose project is optional can call this
+    unconditionally with ``required=False``; with the default ``required=True`` a body naming no
+    project is a 404. Returns ``(actor, {field: session})``.
     """
     permission = _declared_permission(request)
     actor, sessions = None, {}
     for field in PROJECT_BODY_FIELDS:
         pid = getattr(body, field, None)
-        if pid is None:
+        if pid is None or pid == "":
             continue
         actor, sessions[field] = require_project(request, str(pid), permission)
-    if actor is None:                          # no project named at all: nothing to act on
-        raise APIError("not_found", "project not found", status=404)
+    if actor is None:
+        if required:                           # no project named at all: nothing to act on
+            require(request, permission)
+            raise APIError("not_found", "project not found", status=404)
+        actor = require(request, permission)
     return actor, sessions
 
 
-def require_path_project(request: Request, resolved, *, own_project: str = "") -> str:
-    """Membership of the project whose workspace holds `resolved`, if any. Returns its id.
+def require_path_project(request: Request, raw_path: str, *, own_project: str = "") -> Path:
+    """Resolve a file path from a request body, and check the caller may read it. Returns it.
 
     `workspace.safe_resolve` confines a path to the workspace, and every project's uploads live in
-    it, so a confined path can still name another project's binary or raw evidence. A file under
-    ``workspace/<pid>/`` for a stored project is checked like a body-named project; a file in no
-    project's directory (the workspace root, an external root) is not project data.
+    it, so a confined path can still name another project's binary or raw evidence. Fails closed:
+
+    * a file directly in the workspace root, or outside the workspace (an external root, or
+      anywhere under `allow_outside_workspace`), is not project data and passes;
+    * a file under ``workspace/<name>/`` passes only when `name` is `own_project` or a live
+      project the caller can see. Any other directory there - another member's project, a
+      deleted or soft-deleted project's leftovers, something that is not a project - is a 404.
+      `name` is the real directory entry, found by file identity (`workspace.project_of_path`),
+      so a case variant of the path on a case-insensitive file system names the same project;
+    * the project check runs BEFORE the file's existence is checked, so "no such file" and
+      "a file in a project you cannot see" are the same answer: no existence oracle.
     """
-    pid = workspace.project_of_path(resolved)
-    if not pid or pid == own_project or store.get(pid) is None:
-        return ""
-    require_project(request, pid, _declared_permission(request))
-    return pid
+    try:
+        resolved = workspace.safe_resolve(raw_path, must_exist=False)
+    except UnsafePathError as exc:
+        raise HTTPException(400, f"invalid path: {exc}")
+    name = workspace.project_of_path(resolved)
+    if name and name != own_project:
+        permission = _declared_permission(request)
+        if not workspace.is_project_id(name) or store.get(name) is None:
+            actor = require(request, permission)
+            audit.record("authz.denied", principal=actor, outcome="denied",
+                         permission=permission.value, path=request.url.path,
+                         reason="file in a workspace directory that is not a live project")
+            raise APIError("not_found", "project not found", status=404)
+        require_project(request, name, permission)
+    if not resolved.is_file():
+        raise HTTPException(400, "invalid path: file does not exist or is not a regular file")
+    return resolved
 
 
 def visible_to(actor, pid: str) -> bool:
@@ -955,12 +985,8 @@ async def set_target(pid: str, body: TargetIn, request: Request):
     session = store.get(pid)
     if not session:
         raise HTTPException(404, "project not found")
-    try:
-        resolved = workspace.safe_resolve(body.path)
-    except UnsafePathError as exc:
-        raise HTTPException(400, f"invalid path: {exc}")
     # Another project's upload is that project's data, not a target for this one.
-    require_path_project(request, resolved, own_project=pid)
+    resolved = require_path_project(request, body.path, own_project=pid)
     session.target_path = str(resolved)
     session.static_done = False
     session.persist()
@@ -1205,13 +1231,8 @@ class DiffIn(BaseModel):
 
 @app.post("/api/diff")
 async def binary_diff(body: DiffIn, request: Request):
-    try:
-        pa = str(workspace.safe_resolve(body.path_a))
-        pb = str(workspace.safe_resolve(body.path_b))
-    except UnsafePathError as exc:
-        raise HTTPException(400, f"invalid path: {exc}")
-    require_path_project(request, pa)
-    require_path_project(request, pb)
+    pa = str(require_path_project(request, body.path_a))
+    pb = str(require_path_project(request, body.path_b))
     res = await asyncio.to_thread(bindiff.diff, pa, pb)
     return res
 
@@ -1275,11 +1296,7 @@ class AnalyzeIn(BaseModel):
 @app.post("/api/analyze")
 async def analyze(body: AnalyzeIn, request: Request):
     """Offline static triage — works with no LLM and no MCP servers."""
-    try:
-        resolved = str(workspace.safe_resolve(body.file_path))
-    except UnsafePathError as exc:
-        raise HTTPException(400, f"invalid path: {exc}")
-    require_path_project(request, resolved)
+    resolved = str(require_path_project(request, body.file_path))
     return static_analysis.analyze(resolved)
 
 
@@ -1424,16 +1441,22 @@ async def retention_status(request: Request):
 
 
 @app.post("/api/retention/purge")
-async def retention_purge(request: Request, grace_days: int = 30, confirm: bool = False):
+async def retention_purge(request: Request, grace_days: int = 30, confirm: bool = False,
+                          prune_backups: bool = False):
     """Permanently remove projects soft-deleted longer than `grace_days` ago.
 
     `confirm=false` (the default) reports what would go and touches nothing. Irreversible
     destruction of customer findings takes two steps, and the first shows you the list.
+    A project with a turn still running is skipped (``skipped``) and purged by a later run.
+    `prune_backups=true` (with `confirm`) also deletes the migration backups, which still hold
+    every purged project (`db.purge_expired`).
     """
     actor = require(request, Permission.PROJECT_DELETE)
     from . import db as _db
 
-    result = _db.purge_expired(grace_days=grace_days, confirm=confirm)
+    busy = {pid for pid, s in list(store._sessions.items()) if _is_busy(s)}
+    result = await asyncio.to_thread(_db.purge_expired, grace_days=grace_days, confirm=confirm,
+                                     exclude=busy, prune_backups=prune_backups)
     if confirm:
         for p in result["projects"]:
             store._sessions.pop(p["id"], None)   # a cached copy must not persist it back
@@ -1442,6 +1465,8 @@ async def retention_purge(request: Request, grace_days: int = 30, confirm: bool 
                      project_ids=[p["id"] for p in result["projects"]],
                      files_removed=sum(p.get("files_removed", 0) for p in result["projects"]),
                      bytes_removed=sum(p.get("bytes_removed", 0) for p in result["projects"]),
+                     skipped=result.get("skipped", []), failed=result.get("failed", []),
+                     backups_pruned=result.get("backups_pruned", 0),
                      backups_not_purged=result.get("backups_not_purged", 0))
     return result
 
@@ -1518,7 +1543,9 @@ async def create_project(body: ProjectIn, request: Request):
     # The creator owns it. Ownership is what makes `can_access` mean anything: without it every
     # project is visible to every caller who holds project:read, which is the model being replaced.
     s = store.create(name=body.name.strip() or None, owner=actor.subject)
-    audit.record("project.create", principal=actor, project_id=s.id, name=s.name)
+    # The id only: the audit trail outlives the project, and an engagement's name is often the
+    # client's name, which a deletion at contract end must not leave behind.
+    audit.record("project.create", principal=actor, project_id=s.id)
     return {"id": s.id, "name": s.name, "owner": s.owner}
 
 
@@ -1698,17 +1725,31 @@ async def tool_log(pid: str):
 @app.delete("/api/projects/{pid}")
 async def delete_project(pid: str, request: Request):
     actor, session = require_project(request, pid, Permission.PROJECT_DELETE)
-    if getattr(session, "busy", False):
+    if _is_busy(session):
         # A running turn would persist the project again (and write evidence into the workspace)
         # after it was deleted. Stop it first.
         raise APIError("project_busy", "a turn is running on this project; stop it before "
                        "deleting the project", status=409)
-    report = store.delete_with_report(pid)
+    findings = len(getattr(session, "findings", []) or [])
+    report = await asyncio.to_thread(store.delete_with_report, pid)
+    # No project name in the audit trail: it outlives the project (see `create_project`).
     audit.record("project.delete", principal=actor, project_id=pid,
-                 name=getattr(session, "name", ""),
-                 findings=len(getattr(session, "findings", []) or []),
+                 outcome="ok" if report.get("deleted") else "failed", findings=findings,
                  **{k: v for k, v in report.items() if k != "deleted"})
+    if not report.get("deleted"):
+        # The files could not be removed, so the project was kept, whole: retry the deletion.
+        raise APIError("workspace_not_removed",
+                       "The project's files could not all be removed from the workspace, so the "
+                       "project was kept and the deletion can be retried. "
+                       + str(report.get("workspace_error", "")), status=500,
+                       workspace_removed=False)
     return report
+
+
+def _is_busy(session) -> bool:
+    """A turn is running: the flag, or a task that has not finished (the flag can lag it)."""
+    task = getattr(session, "task", None)
+    return bool(getattr(session, "busy", False)) or (task is not None and not task.done())
 
 
 @app.post("/api/message")

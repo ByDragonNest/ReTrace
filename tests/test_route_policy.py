@@ -184,6 +184,7 @@ def test_the_administrator_reaches_every_declared_route_type(api):
 # check; the discovery tests make a new body-scoped route fail here until it calls the helper and
 # has a row in the table.
 import inspect  # noqa: E402
+import os  # noqa: E402
 import typing  # noqa: E402
 
 from pydantic import BaseModel  # noqa: E402
@@ -218,6 +219,14 @@ BODY_SCOPED = {
 }
 
 
+#: Routes that take a project id as a filter, not as the project acted on. Each with its reason.
+QUERY_SCOPE_EXEMPT = {
+    # `audit:read` holders see every project by role, and the trail of a deleted project must stay
+    # readable (that is what an investigation needs); a membership check would 404 it.
+    ("GET", "/api/audit"),
+}
+
+
 def _body_fields(endpoint) -> set:
     try:
         hints = typing.get_type_hints(endpoint)
@@ -241,6 +250,11 @@ def _scoped_routes():
         if not path.startswith("/api") or endpoint is None:
             continue
         fields = _body_fields(endpoint)
+        # A project id in the query string is the same thing as one in the body.
+        dependant = getattr(route, "dependant", None)
+        fields |= {q.name for q in getattr(dependant, "query_params", [])}
+        if (sorted(route.methods or ())[0], path) in QUERY_SCOPE_EXEMPT:
+            fields -= set(_server.PROJECT_BODY_FIELDS)
         project = fields & set(_server.PROJECT_BODY_FIELDS)
         paths = fields & set(_server.PATH_BODY_FIELDS)
         if project or paths:
@@ -376,3 +390,150 @@ def test_a_session_created_through_the_legacy_route_is_owned(api):
     assert _server.store.get(sid).owner == "alice"
     with _As(Role.ANALYST, "bob"):
         assert api.post("/api/stop", json={"session_id": sid}).status_code == 404
+
+
+def test_the_query_scope_exemptions_are_not_stale():
+    """An exemption must name a route that really takes a project id in its query."""
+    for method, path in QUERY_SCOPE_EXEMPT:
+        route = next(r for r in app.router.routes if getattr(r, "path", "") == path
+                     and method in (r.methods or ()))
+        names = {q.name for q in route.dependant.query_params}
+        assert names & set(_server.PROJECT_BODY_FIELDS), (method, path)
+
+
+def test_empty_project_fields_are_skipped_for_an_optional_project():
+    """For a route whose project is optional (W1-11's `POST /api/egress/harness`): an empty field
+    names nothing and is not checked; a non-empty one is."""
+    from types import SimpleNamespace
+
+    class _Req:
+        method = "POST"
+        url = SimpleNamespace(path="/api/stop")
+        scope = {"route": next(r for r in app.router.routes
+                               if getattr(r, "path", "") == "/api/stop")}
+        state = SimpleNamespace(principal=Principal(subject="bob",
+                                                    roles=frozenset({Role.ANALYST})))
+
+    actor, sessions = _server.require_body_project(_Req(), SimpleNamespace(session_id=""),
+                                                   required=False)
+    assert actor.subject == "bob" and sessions == {}
+    with pytest.raises(_server.APIError) as exc:
+        _server.require_body_project(_Req(), SimpleNamespace(session_id=None))
+    assert exc.value.status == 404
+    with pytest.raises(_server.APIError) as exc:
+        _server.require_body_project(_Req(), SimpleNamespace(session_id="no-such-project"),
+                                     required=False)
+    assert exc.value.status == 404
+
+
+# --------------------------------------------------------------------------- file paths in a body
+def _case_insensitive(path) -> bool:
+    import os
+    flipped = str(path).swapcase()
+    return os.path.exists(flipped) and os.path.samefile(flipped, path)
+
+
+def _path_variants(ws, alice, alice_file):
+    rel = os.path.relpath(alice_file, ws)
+    upper_ws = str(ws).replace("/workspace", "/WORKSPACE")
+    return {
+        "relative": rel,
+        "upper-case pid": alice_file.replace(alice, alice.upper()),
+        "upper-case pid, relative": rel.replace(alice, alice.upper(), 1),
+        "dot segment": alice_file.replace("/artifacts/", "/./artifacts/"),
+        "double slash": alice_file.replace("/artifacts/", "//artifacts/"),
+        "case-variant workspace": upper_ws + alice_file[len(str(ws)):],
+    }
+
+
+@pytest.fixture()
+def alice_file_setup(api, two_analysts):
+    from reforge import workspace
+    alice, bob, _f = two_analysts
+    ws = workspace.workspace_dir().resolve()
+    return alice, bob, str(ws / alice / "artifacts" / "A-1.bin"), ws
+
+
+@pytest.mark.parametrize("variant", ["relative", "upper-case pid", "upper-case pid, relative",
+                                     "dot segment", "double slash", "case-variant workspace"])
+@pytest.mark.parametrize("external", ["confined", "external root", "permissive"])
+def test_another_projects_file_is_refused_however_it_is_spelled(
+        api, alice_file_setup, monkeypatch, variant, external):
+    alice, bob, alice_file, ws = alice_file_setup
+    monkeypatch.setattr(config, "ALLOW_OUTSIDE_WORKSPACE", external == "permissive")
+    monkeypatch.setattr(config, "EXTERNAL_ROOTS",
+                        [str(ws.parent)] if external == "external root" else [])
+    path = _path_variants(ws, alice, alice_file)[variant]
+    insensitive = _case_insensitive(ws)
+    with _As(Role.ANALYST, "bob"):
+        for method, url, body in [
+                ("POST", "/api/analyze", {"file_path": path}),
+                ("POST", f"/api/projects/{bob}/target", {"path": path}),
+                ("POST", "/api/diff", {"path_a": path, "path_b": path})]:
+            r = api.request(method, url, json=body)
+            assert r.status_code != 200, (variant, external, url)
+            if insensitive or "upper" not in variant and "case" not in variant:
+                # The same file as Alice's: refused as hers, whichever route and spelling.
+                assert r.status_code == 404, (variant, external, url, r.text[:200])
+    with _As(Role.ANALYST, "alice"):                       # the owner reaches it
+        if insensitive or ("upper" not in variant and "case" not in variant):
+            if external != "confined" or variant != "case-variant workspace":
+                assert api.post("/api/analyze", json={"file_path": path}).status_code == 200
+
+
+def test_a_link_in_the_workspace_to_another_projects_file_is_refused(api, alice_file_setup):
+    alice, bob, alice_file, ws = alice_file_setup
+    (ws / "samples").mkdir(exist_ok=True)
+    os.symlink(alice_file, ws / "samples" / "l.bin")
+    (ws / bob).mkdir(exist_ok=True)
+    os.symlink(alice_file, ws / bob / "lnk.bin")
+    with _As(Role.ANALYST, "bob"):
+        for p in (ws / "samples" / "l.bin", ws / bob / "lnk.bin"):
+            assert api.post("/api/analyze", json={"file_path": str(p)}).status_code == 404
+            assert api.post(f"/api/projects/{bob}/target",
+                            json={"path": str(p)}).status_code == 404
+
+
+def test_the_answer_does_not_say_whether_the_file_exists(api, alice_file_setup):
+    """Code review 7: the project check runs before the existence check."""
+    alice, _bob, alice_file, ws = alice_file_setup
+    with _As(Role.ANALYST, "bob"):
+        there = api.post("/api/analyze", json={"file_path": alice_file})
+        absent = api.post("/api/analyze",
+                          json={"file_path": str(ws / alice / "artifacts" / "nope.bin")})
+    assert there.status_code == absent.status_code == 404
+    assert there.json() == absent.json()
+
+
+def test_a_workspace_directory_that_is_not_a_live_project_fails_closed(api, alice_file_setup):
+    """Leftovers of a deleted project, or anything else, are nobody's to read through the API."""
+    _alice, bob, _f, ws = alice_file_setup
+    for name in ("0123456789ab", "samples", "Some Dir"):
+        f = ws / name / "x.bin"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"MZ" + b"\0" * 64)
+        with _As(Role.ANALYST, "bob"):
+            assert api.post("/api/analyze", json={"file_path": str(f)}).status_code == 404, name
+    # A file directly in the workspace root is no project's: it stays reachable.
+    root_file = ws / "shared.bin"
+    root_file.write_bytes(b"MZ" + b"\0" * 64)
+    with _As(Role.ANALYST, "bob"):
+        assert api.post("/api/analyze", json={"file_path": str(root_file)}).status_code == 200
+        own = ws / bob / "artifacts" / "B.bin"
+        own.parent.mkdir(parents=True, exist_ok=True)
+        own.write_bytes(b"MZ" + b"\0" * 64)
+        assert api.post("/api/analyze", json={"file_path": str(own)}).status_code == 200
+
+
+def test_the_workspace_entry_is_found_by_identity_not_spelling(tmp_path, monkeypatch):
+    from reforge import workspace
+    monkeypatch.setattr(config, "WORKSPACE_DIR", tmp_path / "workspace")
+    d = workspace.project_dir("0a1b2c3d4e5f")
+    (d / "f.bin").write_bytes(b"x")
+    ws = workspace.workspace_dir()
+    assert workspace.project_of_path(d / "f.bin") == "0a1b2c3d4e5f"
+    assert workspace.project_of_path(ws / "f.bin") == ""
+    assert workspace.project_of_path(tmp_path / "elsewhere" / "f.bin") == ""
+    if _case_insensitive(ws):
+        upper = str(ws).replace("/workspace", "/WORKSPACE") + "/0A1B2C3D4E5F/f.bin"
+        assert workspace.project_of_path(upper) == "0a1b2c3d4e5f"

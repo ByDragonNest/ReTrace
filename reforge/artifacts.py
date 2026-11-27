@@ -287,12 +287,19 @@ def _finalize(tmp: Path, project_id: str, original_name: str, size: int) -> Dict
     atype = detect_type(tmp, declared_name=original_name)
     artifact_id = "A-" + uuid.uuid4().hex[:10]
     stored_name = artifact_id + _EXT_FOR_TYPE.get(atype, ".bin")
-    dest = artifacts_dir(project_id) / stored_name
     try:
+        dest = artifacts_dir(project_id) / stored_name
         tmp.replace(dest)
-    except OSError:
+    except (OSError, ValueError):               # ValueError: workspace.ProjectGone / bad id
         tmp.unlink(missing_ok=True)
+        if workspace.is_deleted(project_id):
+            raise _gone(project_id) from None
         raise
+    if workspace.is_deleted(project_id):
+        # Deleted while this upload was in flight: the deletion's removal may already have run, so
+        # what was just written is removed here rather than left for nobody to see.
+        dest.unlink(missing_ok=True)
+        raise _gone(project_id)
     declared_ext = Path(str(original_name or "")).suffix.lower()
     expected_ext = _EXT_FOR_TYPE.get(atype, ".bin")
     rec: Dict[str, Any] = {
@@ -320,6 +327,11 @@ def _finalize(tmp: Path, project_id: str, original_name: str, size: int) -> Dict
     return rec
 
 
+def _gone(project_id: str) -> "UploadRejected":
+    return UploadRejected(f"project {project_id} was deleted; the upload was discarded",
+                          status=410, reason="project_deleted")
+
+
 def store_stream(project_id: str, filename: str, fileobj, chunk: int = 1 << 20,
                  declared_size: Optional[int] = None) -> Dict[str, Any]:
     """Stream an upload to disk under policy, and return its Artifact record.
@@ -327,6 +339,8 @@ def store_stream(project_id: str, filename: str, fileobj, chunk: int = 1 << 20,
     Raises UploadRejected (carrying the HTTP status the API should answer with) when a limit is
     hit. Nothing partial survives a rejection.
     """
+    if workspace.is_deleted(project_id):
+        raise _gone(project_id)
     check_can_accept(project_id, declared_size)
     tmp, size = _stream_to_temp(project_id, fileobj, chunk)
     try:

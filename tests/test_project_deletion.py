@@ -6,6 +6,7 @@ project used to remove its database row and JSON mirror only, and leave `workspa
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import time
@@ -25,6 +26,7 @@ def state(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "WORKSPACE_DIR", root / "workspace")
     monkeypatch.setattr(config, "PROJECTS_DIR", root / "projects")
     monkeypatch.setattr(config, "PROJECTS_DB", root / "reforge.db")
+    monkeypatch.setattr(config, "JOBS_DIR", root / "jobs")
     return root
 
 
@@ -232,3 +234,234 @@ def test_the_raw_export_filename_comes_from_the_project_name_sanitised(api):
     assert r.headers["content-disposition"] == 'attachment; filename="reforge_Acme__Q4___x_y.md"'
     r = api.get(f"/api/projects/{pid}/raw-export?download=1&format=json")
     assert r.headers["content-disposition"] == 'attachment; filename="reforge_Acme__Q4___x_y.json"'
+
+
+# --------------------------------------------------------------------------- review fixes (F2-F4)
+NAME = "ContosoBank-NDA-Engagement"
+SECRET = "CONTOSO_PRIVATE_SIGNING_KEY_ZZ9"
+
+
+def _engagement(api):
+    """A project whose name, upload, evidence and stored payload all carry client data."""
+    from reforge import evidence as _ev
+    from reforge.server import store
+
+    pid = api.post("/api/projects", json={"name": NAME}).json()["id"]
+    up = api.post(f"/api/projects/{pid}/artifacts",
+                  files={"file": ("core.exe", b"MZ" + b"\x90" * 300 + SECRET.encode())})
+    assert up.status_code == 200
+    s = store.get(pid)
+    raw = (SECRET + " decompiled body\n") * 200
+    s.add_evidence(_ev.make(source="ghidra", tool_name="ghidra__decompile", summary=SECRET,
+                            raw=raw), raw_full=raw)
+    s.persist()
+    assert list((workspace.project_dir(pid) / "evidence").glob("E-*.txt"))
+    return pid
+
+
+def _holding(root, needles):
+    """Every file under `root` whose CONTENT (or path) holds one of `needles`."""
+    hits = []
+    for p in root.rglob("*"):
+        if not p.is_file():
+            continue
+        data = p.read_bytes()
+        found = [n for n in needles if n.encode() in data or n in str(p)]
+        if found:
+            hits.append((str(p.relative_to(root)), found))
+    return hits
+
+
+@pytest.mark.parametrize("how", ["hard delete", "retention purge"])
+def test_nothing_of_a_deleted_project_is_left_in_any_file_or_the_database(api, state, how):
+    """F3: `strings reforge.db` recovered a deleted engagement's name and secrets. With
+    `secure_delete`, a WAL checkpoint and (after a purge) VACUUM, file CONTENTS are clean too."""
+    pid = _engagement(api)
+    if how == "hard delete":
+        assert api.delete(f"/api/projects/{pid}").json()["deleted"] is True
+    else:
+        with db._LOCK, db._connect() as con:
+            con.execute("UPDATE projects SET deleted_at = 1 WHERE id = ?", (pid,))
+        r = api.post("/api/retention/purge?grace_days=0&confirm=true").json()
+        assert [p["id"] for p in r["projects"]] == [pid]
+    assert _holding(state, [NAME, SECRET]) == []
+    # The pid itself survives only in the audit trail, which records that the deletion happened.
+    assert [h for h in _holding(state, [pid]) if not h[0].startswith("audit/")] == []
+    for f in state.glob("reforge.db*"):
+        data = f.read_bytes()
+        assert NAME.encode() not in data and SECRET.encode() not in data
+        assert pid.encode() not in data
+
+
+def test_the_audit_trail_keeps_the_id_not_the_name(api, state):
+    """F4: the trail outlives the project; an engagement's name is often the client's."""
+    from reforge import audit
+
+    pid = api.post("/api/projects", json={"name": NAME}).json()["id"]
+    api.delete(f"/api/projects/{pid}")
+    entries = audit.read(limit=50, project_id=pid)
+    assert {e["action"] for e in entries} >= {"project.create", "project.delete"}
+    assert NAME not in json.dumps(entries)
+
+
+def test_writes_in_flight_when_a_project_is_deleted_leave_nothing(api, state):
+    """F2: an upload, evidence write or persist still holding the project recreated its
+    workspace after the deletion, readable by anyone."""
+    from reforge import artifacts
+    from reforge.server import store
+
+    pid = api.post("/api/projects", json={"name": "late"}).json()["id"]
+    held = store.get(pid)
+    assert api.delete(f"/api/projects/{pid}").json()["deleted"] is True
+
+    with pytest.raises(artifacts.UploadRejected) as exc:
+        artifacts.store_upload(pid, "late.exe", b"MZ" + b"\x90" * 200 + SECRET.encode())
+    assert exc.value.status == 410
+    eid = held.add_evidence({"tool_name": "t", "summary": "s"}, raw_full="y" * 5000)
+    assert not any(e.get("raw_ref") for e in held.evidence if e["id"] == eid)
+    held.persist()
+    assert db.load_project(pid, include_deleted=True) is None
+    assert not (config.PROJECTS_DIR / f"{pid}.json").exists()
+    assert not (workspace.workspace_dir() / pid).exists()
+    assert store.get(pid) is None
+
+
+def test_an_upload_finishing_after_the_deletion_is_discarded(api, state, monkeypatch):
+    """The deletion lands between the upload's streaming and its rename into place."""
+    from reforge import artifacts
+
+    pid = api.post("/api/projects", json={"name": "race"}).json()["id"]
+    real = artifacts.detect_type
+
+    def deleted_meanwhile(path, declared_name=""):
+        workspace.mark_deleted(pid)
+        workspace.remove_project_dir(pid)
+        return real(path, declared_name=declared_name)
+
+    monkeypatch.setattr(artifacts, "detect_type", deleted_meanwhile)
+    with pytest.raises(artifacts.UploadRejected):
+        artifacts.store_upload(pid, "x.exe", b"MZ" + b"\0" * 100)
+    assert not (workspace.workspace_dir() / pid).exists()
+
+
+def test_a_soft_deleted_project_takes_no_uploads_turns_or_jobs(api, state):
+    """A retention-swept engagement is hidden until restored, cached or not."""
+    pid = api.post("/api/projects", json={"name": "swept"}).json()["id"]
+    f = api.post(f"/api/projects/{pid}/artifacts",
+                 files={"file": ("x.exe", b"MZ" + b"\0" * 100)}).json()["artifact"]["path"]
+    with db._LOCK, db._connect() as con:                     # the cached copy stays cached
+        con.execute("UPDATE projects SET deleted_at = ? WHERE id = ?", (time.time(), pid))
+    assert api.get(f"/api/projects/{pid}").status_code == 404
+    assert api.post(f"/api/projects/{pid}/artifacts",
+                    files={"file": ("y.exe", b"MZ")}).status_code == 404
+    assert api.post("/api/analyze", json={"file_path": f}).status_code == 404
+    assert api.post("/api/stop", json={"session_id": pid}).status_code == 404
+    assert api.post("/api/message", json={"session_id": pid, "text": "x"}).status_code == 404
+    assert api.post("/api/jobs", json={"session_id": pid, "kind": "graph_sync"}).status_code == 404
+    assert pid not in json.dumps(api.get("/api/projects").json())
+    assert db.restore_project(pid) is True
+    assert api.get(f"/api/projects/{pid}").status_code == 200
+    assert api.post("/api/analyze", json={"file_path": f}).status_code == 200
+
+
+def test_purge_skips_a_project_with_a_turn_running(api, state):
+    from reforge.server import store
+
+    pid = api.post("/api/projects", json={"name": "running"}).json()["id"]
+    _populate(pid)
+    session = store.get(pid)
+    with db._LOCK, db._connect() as con:
+        con.execute("UPDATE projects SET deleted_at = 1 WHERE id = ?", (pid,))
+    session.busy = True
+    r = api.post("/api/retention/purge?grace_days=0&confirm=true").json()
+    assert r["skipped"] == [pid] and r["purged"] == 0
+    assert (workspace.workspace_dir() / pid).is_dir()
+    assert db.load_project(pid, include_deleted=True) is not None
+    session.busy = False
+    r = api.post("/api/retention/purge?grace_days=0&confirm=true").json()
+    assert [p["id"] for p in r["projects"]] == [pid]
+    assert not (workspace.workspace_dir() / pid).exists()
+
+
+def test_a_running_task_blocks_the_delete_even_when_the_flag_lags(api):
+    """Code review 4: `busy` can be false while the turn's task has not finished."""
+    from reforge.server import store
+
+    class _Running:
+        def done(self):
+            return False
+
+    pid = api.post("/api/projects", json={"name": "task"}).json()["id"]
+    session = store.get(pid)
+    session.busy, session.task = False, _Running()
+    try:
+        r = api.delete(f"/api/projects/{pid}")
+        assert r.status_code == 409 and r.json()["error"]["code"] == "project_busy"
+    finally:
+        session.task = None
+    assert api.delete(f"/api/projects/{pid}").status_code == 200
+
+
+def test_a_failed_file_removal_keeps_the_project_for_a_retry(api, state, monkeypatch):
+    """Code review 3: the row is not deleted before the workspace is gone, so a partial failure
+    leaves a whole project that can be deleted again, not files with no project."""
+    pid = api.post("/api/projects", json={"name": "stuck"}).json()["id"]
+    files = _populate(pid)
+    real = workspace.remove_project_dir
+    monkeypatch.setattr(workspace, "remove_project_dir", lambda p: {
+        "removed": False, "files_removed": 0, "bytes_removed": 0, "path": "",
+        "error": "1 entr(ies) left after removal"})
+    r = api.delete(f"/api/projects/{pid}")
+    assert r.status_code == 500
+    err = r.json()["error"]
+    assert err["code"] == "workspace_not_removed" and err["context"]["workspace_removed"] is False
+    assert api.get(f"/api/projects/{pid}").status_code == 200        # kept, whole
+    assert not workspace.is_deleted(pid)                            # and writable again
+    assert all((workspace.project_dir(pid) / rel).is_file() for rel in files)
+    monkeypatch.setattr(workspace, "remove_project_dir", real)
+    assert api.delete(f"/api/projects/{pid}").json()["deleted"] is True
+
+
+def test_backups_are_reported_by_a_delete_and_pruned_on_request(api, state):
+    """F4 / item 4: backups hold deleted projects; say so, and offer to prune them."""
+    pid = api.post("/api/projects", json={"name": "b"}).json()["id"]
+    backup = state / "reforge.db.backup-20000101-000000"
+    backup.write_bytes(b"SQLite format 3\0")
+    assert api.delete(f"/api/projects/{pid}").json()["backups_not_purged"] >= 1
+
+    pid2 = api.post("/api/projects", json={"name": "c"}).json()["id"]
+    with db._LOCK, db._connect() as con:
+        con.execute("UPDATE projects SET deleted_at = 1 WHERE id = ?", (pid2,))
+    dry = api.post("/api/retention/purge?grace_days=0&prune_backups=true").json()
+    assert backup.exists() and dry["would_purge"] == 1                 # not without confirm
+    r = api.post("/api/retention/purge?grace_days=0&confirm=true&prune_backups=true").json()
+    assert r["backups_pruned"] >= 1 and r["backups_not_purged"] == 0
+    assert list(state.glob("reforge.db.backup-*")) == []
+
+
+def test_a_deletion_removes_the_project_from_neo4j_when_sync_is_on(api, monkeypatch):
+    from reforge import neo4j_sync
+
+    calls = []
+    monkeypatch.setattr(neo4j_sync, "is_enabled", lambda: True)
+    monkeypatch.setattr(neo4j_sync, "delete_project",
+                        lambda pid: calls.append(pid) or {"ok": True})
+    pid = api.post("/api/projects", json={"name": "graph"}).json()["id"]
+    body = api.delete(f"/api/projects/{pid}").json()
+    assert calls == [pid] and body["graph_db"] == {"ok": True}
+
+
+def test_the_neo4j_delete_hook_is_a_no_op_when_sync_is_off(monkeypatch):
+    from reforge import neo4j_sync
+    monkeypatch.setattr(config, "NEO4J_ENABLED", False, raising=False)
+    assert neo4j_sync.delete_project("abc")["ok"] is True
+
+
+def test_the_spa_reports_a_refused_or_partial_deletion():
+    """Code review 3: the SPA ignored the answer to DELETE."""
+    from pathlib import Path
+    src = (Path(__file__).resolve().parent.parent / "reforge" / "web" / "app.js").read_text()
+    body = src[src.index("async function deleteProject("):src.index("async function setTarget(")]
+    assert "r.ok" in body and "error.message" in body
+    assert "workspace_removed===false" in body
+    assert "uploaded binaries" in body
