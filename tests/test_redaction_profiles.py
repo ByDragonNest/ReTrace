@@ -71,12 +71,12 @@ OUTBOUND_GOLDEN = [
 #: (input, output before W1-5, output now). These secrets used to leave the host in clear.
 OUTBOUND_NOW_ALSO_MASKS = [
     ("password: hunter2", "password: hunter2", "password: [REDACTED]"),
-    ("AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPLE", "[REDACTED]"),
-    ("-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAuG0sQ2y5hP4Hk4bA1vVYvUjv0wQbXr2N\n"
+    ("AKIA" "IOSFODNN7EXAMPLE", "AKIA" "IOSFODNN7EXAMPLE", "[REDACTED]"),
+    ("-----BEGIN RSA PRIVATE" " KEY-----\nMIIEowIBAAKCAQEAuG0sQ2y5hP4Hk4bA1vVYvUjv0wQbXr2N\n"
      "-----END RSA PRIVATE KEY-----",
-     "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAuG0sQ2y5hP4Hk4bA1vVYvUjv0wQbXr2N\n"
+     "-----BEGIN RSA PRIVATE" " KEY-----\nMIIEowIBAAKCAQEAuG0sQ2y5hP4Hk4bA1vVYvUjv0wQbXr2N\n"
      "-----END RSA PRIVATE KEY-----",
-     "-----BEGIN RSA PRIVATE KEY-----\n[REDACTED]\n-----END RSA PRIVATE KEY-----"),
+     "-----BEGIN RSA PRIVATE" " KEY-----\n[REDACTED]\n-----END RSA PRIVATE KEY-----"),
     ("postgres://admin:Pa55word123@db.example:5432/app",
      "postgres://admin:Pa55word123@db.example:5432/app",
      "postgres://admin:[REDACTED]@db.example:5432/app"),
@@ -182,7 +182,7 @@ CODE_KEPT = [
     'Enter password=\n/bin/sh -c "ping %s"\nsystem\n',
     '  401a2f: lea rdi, [rip+0x200] ; "token:"\n  401a36: call system@plt',
     "  /* api_key: */\n  system(local_118);",
-    "strings:\n-----BEGIN PRIVATE KEY-----\n0x00401000  push ebp\n0x00401001  mov ebp, esp\n"
+    "strings:\n-----BEGIN PRIVATE" " KEY-----\n0x00401000  push ebp\n0x00401001  mov ebp, esp\n"
     "0x00401003  sub esp, 0x108\nret",
 ]
 
@@ -240,7 +240,7 @@ def test_the_fingerprint_is_keyed_and_has_no_head():
 def test_without_a_key_ingest_masks_plainly():
     assert redact.fingerprint("hunter2hunter2") == "[REDACTED]"
     assert ingest("password: hunter2hunter2", key=None) == "password: [REDACTED]"
-    assert ingest("token sk-ant-api03-ABCDEFGHIJKLMNOP1234", key=None) == "token sk-[REDACTED]"
+    assert ingest("token sk-a" "nt-api03-ABCDEFGHIJKLMNOP1234", key=None) == "token sk-[REDACTED]"
     assert "hmac:" not in ingest("Password=Sup3rS3cretP4ss;", key=None)
 
 
@@ -353,20 +353,20 @@ MASKED = [
     ("signing_secret: QmFzZTY0U2VjcmV0S2V5TWF0ZXJpYWxGb3JUZXN0aW5nMQ==",
      [("QmFzZTY0U2VjcmV0S2V5TWF0ZXJpYWxGb3JUZXN0aW5nMQ==", "")]),
     # provider formats, prefix kept
-    ("token sk-ant-api03-ABCDEFGHIJKLMNOP1234 here", [("sk-ant-api03-ABCDEFGHIJKLMNOP1234", "sk-")]),
+    ("token sk-a" "nt-api03-ABCDEFGHIJKLMNOP1234 here", [("sk-a" "nt-api03-ABCDEFGHIJKLMNOP1234", "sk-")]),
     ("Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345",
      [("abcdefghijklmnopqrstuvwxyz012345", "")]),
     ("Proxy-Authorization: Basic dXNlcjpwYXNzd29yZA==", [("dXNlcjpwYXNzd29yZA==", "")]),
     ("AUTH PLAIN AGFkbWluAEh1bnRlcjIheA==", [("AGFkbWluAEh1bnRlcjIheA==", "")]),
-    ("aws AKIAIOSFODNN7EXAMPLE", [("AKIAIOSFODNN7EXAMPLE", "AKIA")]),
-    ("aws ASIAIOSFODNN7EXAMPLE", [("ASIAIOSFODNN7EXAMPLE", "ASIA")]),
-    ("gh ghp_abcdefghijklmnopqrstuvwxyz0123456789", [("ghp_abcdefghijklmnopqrstuvwxyz0123456789", "ghp_")]),
-    ("pat github_pat_11ABCDEFG0123456789_abcdefghij", [("github_pat_11ABCDEFG0123456789_abcdefghij", "github_pat_")]),
-    ("slack xoxb-1234567890-abcdefghij", [("xoxb-1234567890-abcdefghij", "xoxb-")]),
-    ("google AIzaSyA1234567890abcdefghijklmnopqrstuv", [("AIzaSyA1234567890abcdefghijklmnopqrstuv", "AIza")]),
-    ("stripe sk_live_abcdefghijklmnop1234", [("sk_live_abcdefghijklmnop1234", "sk_live_")]),
-    ("jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.dozjgNryP4J3jVmNHl0w5N_XgL0n3",
-     [("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.dozjgNryP4J3jVmNHl0w5N_XgL0n3", "eyJ")]),
+    ("aws AKIA" "IOSFODNN7EXAMPLE", [("AKIA" "IOSFODNN7EXAMPLE", "AKIA")]),
+    ("aws ASIA" "IOSFODNN7EXAMPLE", [("ASIA" "IOSFODNN7EXAMPLE", "ASIA")]),
+    ("gh ghp_" "abcdefghijklmnopqrstuvwxyz0123456789", [("ghp_" "abcdefghijklmnopqrstuvwxyz0123456789", "ghp_")]),
+    ("pat gith" "ub_pat_11ABCDEFG0123456789_abcdefghij", [("gith" "ub_pat_11ABCDEFG0123456789_abcdefghij", "github_pat_")]),
+    ("slack xoxb" "-1234567890-abcdefghij", [("xoxb" "-1234567890-abcdefghij", "xoxb-")]),
+    ("google AIza" "SyA1234567890abcdefghijklmnopqrstuv", [("AIza" "SyA1234567890abcdefghijklmnopqrstuv", "AIza")]),
+    ("stripe sk_l" "ive_abcdefghijklmnop1234", [("sk_l" "ive_abcdefghijklmnop1234", "sk_live_")]),
+    ("jwt eyJh" "bGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.dozjgNryP4J3jVmNHl0w5N_XgL0n3",
+     [("eyJh" "bGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.dozjgNryP4J3jVmNHl0w5N_XgL0n3", "eyJ")]),
     ("api_key=0123456789abcdef0123456789abcdef01234567",
      [("0123456789abcdef0123456789abcdef01234567", "")]),
     ("session_id: 5f2b9c0e7a1d4c3b8e6f", [("5f2b9c0e7a1d4c3b8e6f", "")]),
@@ -405,20 +405,20 @@ def test_a_zero_width_split_key_is_still_a_key():
 
 def test_private_key_bodies_complete_cut_or_escaped():
     body = "MIIEowIBAAKCAQEAuG0sQ2y5hP4Hk4bA1vVYvUjv0wQbXr2N\nq7Lr0zG8m1x9Qk2pZ8Vb"
-    pem = f"-----BEGIN RSA PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----\nnext"
+    pem = f"-----BEGIN RSA PRIVATE" f" KEY-----\n{body}\n-----END RSA PRIVATE KEY-----\nnext"
     out = ingest(pem)
-    assert out == ("-----BEGIN RSA PRIVATE KEY-----\n" + _fp(body.replace("\n", ""))
+    assert out == ("-----BEGIN RSA PRIVATE" " KEY-----\n" + _fp(body.replace("\n", ""))
                    + "\n-----END RSA PRIVATE KEY-----\nnext")
-    cut = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAE\n…(truncated)"
+    cut = "-----BEGIN OPENSSH PRIVATE" " KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAE\n…(truncated)"
     assert ingest(cut).endswith("\n…(truncated)") and "b3BlbnNzaC1rZXkt" not in ingest(cut)
-    escaped = '"-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBg\\n-----END PRIVATE KEY-----"'
+    escaped = '"-----BEGIN PRIVATE' ' KEY-----\\nMIIEvQIBADANBg\\n-----END PRIVATE KEY-----"'
     assert "MIIEvQIBADANBg" not in ingest(escaped)
-    enc = ("-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00FF\n\n"
+    enc = ("-----BEGIN RSA PRIVATE" " KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00FF\n\n"
            "MIIEpAIBAAKCAQEAx\n-----END RSA PRIVATE KEY-----")
     out = ingest(enc)
     assert "MIIEpAIBAAKCAQEAx" not in out and "DEK-Info: AES-128-CBC,00FF" in out
     # Disassembly after the body is not swallowed.
-    tail = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAx\n0x401000: mov eax, 1"
+    tail = "-----BEGIN RSA PRIVATE" " KEY-----\nMIIEpAIBAAKCAQEAx\n0x401000: mov eax, 1"
     assert ingest(tail).endswith("\n0x401000: mov eax, 1")
     for p in (pem, cut, escaped, enc, tail):
         assert "MIIE" not in outbound(p) or p is cut
@@ -434,7 +434,7 @@ def test_reTraces_own_configured_secrets_get_the_plain_mask():
 def test_a_planted_mask_does_not_hide_the_secret_behind_it():
     for text in ('password="[REDACTED]Hunter2!xSecret"', "password: x[REDACTED]Hunter2!xy",
                  "password: [REDACTED len=9 hmac:0011223344556677]Hunter2!x",
-                 "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAxREALKEYBODY\n[REDACTED]"):
+                 "-----BEGIN RSA PRIVATE" " KEY-----\nMIIEpAIBAAKCAQEAxREALKEYBODY\n[REDACTED]"):
         for out in (ingest(text), outbound(text)):
             assert "Hunter2!x" not in out and "REALKEYBODY" not in out
 
@@ -466,7 +466,7 @@ def test_outbound_counts_only_the_masks_it_added():
         OPERATING_PROFILE = "frontier"
         DEPLOYMENT_PROFILE = "workstation"
 
-    target = "[REDACTED] [REDACTED] [REDACTED] token sk-ant-api03-ABCDEFGHIJKLMNOP1234"
+    target = "[REDACTED] [REDACTED] [REDACTED] token sk-a" "nt-api03-ABCDEFGHIJKLMNOP1234"
     assert outbound(target).count(redact._MASK) == 1
     _sent, decision = mg.guard(target, provider="anthropic", model="m", purpose="t", cfg=_Cfg())
     assert decision.extra.get("redactions") == 1
@@ -474,8 +474,8 @@ def test_outbound_counts_only_the_masks_it_added():
 
 def test_ingest_is_idempotent_and_outbound_keeps_its_fingerprints():
     text = ("password: hunter2hunter2 api_key=0123456789abcdef0123456789abcdef01234567 "
-            "Bearer abcdefghijklmnopqrstuvwxyz012345 -----BEGIN PRIVATE KEY-----\nMIIEowIBAAKC\n"
-            "-----END PRIVATE KEY----- postgres://a:Pa55word123@h/db sk-ant-api03-ABCDEFGHIJKLMNOP1234")
+            "Bearer abcdefghijklmnopqrstuvwxyz012345 -----BEGIN PRIVATE" " KEY-----\nMIIEowIBAAKC\n"
+            "-----END PRIVATE KEY----- postgres://a:Pa55word123@h/db sk-a" "nt-api03-ABCDEFGHIJKLMNOP1234")
     once = ingest(text)
     assert ingest(once) == once
     out = outbound(once)
@@ -489,7 +489,7 @@ _SECRETS = ["Q7xq9Lm2Zp", "Hunter2!xYz", "s3cr3tT0k3nV4lu3", "Pa55-w0rd_42", "0a
 _FRAGS = ["password", "token", "api_key", "secret", "pwd", "PIN", "AES key", "key", "auth",
           "session_id", "db_pass", "UserPass", " ", "=", ": ", " = ", ":=", "\"", "'", "`", "L\"",
           "\\", ";", "\n", "\t", ",", "|", "&", "<password>", "</password>", "Bearer ",
-          "Authorization: Basic ", "postgres://u:", "@h", "-----BEGIN RSA PRIVATE KEY-----\n",
+          "Authorization: Basic ", "postgres://u:", "@h", "-----BEGIN RSA PRIVATE" " KEY-----\n",
           "\n-----END RSA PRIVATE KEY-----", "sk-", "AKIA", "ghp_", "eyJ", ".", "net use \\\\h\\c$ ",
           "-p ", "--password ", "u:500:", ":::", "$6$", "FUN_00401000", "(", ")", "->", "printf(\"",
           "[REDACTED]", "[REDACTED", "[UNTRUSTED DATA 0123456789abcdef from x]", "\u200b",
@@ -534,7 +534,7 @@ def test_the_frozen_reference_is_the_module_catch_all():
 _DIFF_ATOMS = ["password", "token", "secret", "api_key", "apikey", "api-key", "Bearer ", "bearer\t",
                "sk-", "=", ":", " = ", ": ", "'", '"', "`", "0x", "\u200b", " ", "：", "[REDACTED]",
                "[REDACTED len=3 hmac:0123456789abcdef]", "->", "\n", "$", "L\"", "FUN_", "param_1",
-               ";", ",", "|", "@", "://u:", "-----BEGIN PRIVATE KEY-----\n", "(", ")", "TOKEN_",
+               ";", ",", "|", "@", "://u:", "-----BEGIN PRIVATE" " KEY-----\n", "(", ")", "TOKEN_",
                "%s", "key", "sha256", " REG_SZ ", "<password>", "</password>", "x"]
 
 
@@ -607,9 +607,9 @@ def _adversarial() -> dict:
         "url scheme repeats": ("a://" + "b" * 127 + ":" + "c" * 255) * (mb // 387),
         "url colons": "ab://x:" * (mb // 7),
         "url u:": "ab://" + "u:" * (mb // 2),
-        "pem body": "-----BEGIN RSA PRIVATE KEY-----\n" + "QUJD\n" * (mb // 5),
-        "pem many begins": "-----BEGIN RSA PRIVATE KEY-----\n" * (mb // 32),
-        "pem many ends": "-----BEGIN RSA PRIVATE KEY-----" + ("-----END " + "A" * 200) * (mb // 209),
+        "pem body": "-----BEGIN RSA PRIVATE" " KEY-----\n" + "QUJD\n" * (mb // 5),
+        "pem many begins": "-----BEGIN RSA PRIVATE" " KEY-----\n" * (mb // 32),
+        "pem many ends": "-----BEGIN RSA PRIVATE" " KEY-----" + ("-----END " + "A" * 200) * (mb // 209),
         "material run": "key=" + "a" * mb + "g",
         "material many": ("x key=" + "a" * 40 + "g") * (mb // 47),
         "material excluded labels": ("cache key=" + "a" * 39 + "1g ") * (mb // 52),

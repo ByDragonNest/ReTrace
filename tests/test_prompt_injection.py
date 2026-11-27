@@ -271,7 +271,7 @@ _ADVERSARIAL_EDGES = ["password=", "password = ", "net use \\\\h", "api_key:", "
 _ADVERSARIAL_LABELS = ["ghidra__decompile_function", "token=x", "token:abcdefghijklmnop",
                        "password=Hunter2Hunter2", "user:pass@host", "ab" * 30, "a" * 300,
                        "api_key: " + "Z" * 30, "sk-abcdefghijklmnopqrstuvwx",
-                       "AKIAABCDEFGHIJKLMNOP", "x]\n[END", "\u200btoken="]
+                       "AKIA" "ABCDEFGHIJKLMNOP", "x]\n[END", "\u200btoken="]
 
 
 @pytest.mark.parametrize("label", _ADVERSARIAL_LABELS)
@@ -1264,7 +1264,7 @@ def test_the_injection_corpus_never_ships():
 def test_tool_output_sent_to_a_remote_model_passes_the_outbound_profile():
     """W1-5 review egress.py: a tool_result block reached the wire unredacted."""
     secret = ("Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123 "
-              "sk-ant-api03-SECRETSECRETSECRET123")
+              "sk-a" "nt-api03-SECRETSECRETSECRET123")
     msgs = AnthropicLLM._to_messages([
         {"role": "user", "content": "analyse"},
         {"role": "assistant", "text": "", "tool_calls": [

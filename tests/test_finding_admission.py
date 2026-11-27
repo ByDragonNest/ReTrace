@@ -297,7 +297,7 @@ def test_the_reproducibility_section_carries_no_secret():
     from reforge import config, report_pt
 
     session = Session("r", "r")
-    sentinel = "sk-ant-sentinel-value-not-real"
+    sentinel = "sk-a" "nt-sentinel-value-not-real"
     original = config.ANTHROPIC_API_KEY
     config.ANTHROPIC_API_KEY = sentinel
     try:

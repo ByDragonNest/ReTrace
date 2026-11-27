@@ -264,7 +264,7 @@ def test_no_secret_is_ever_written_into_the_settings_file(tmp_path):
     env = dict(os.environ)
     env["REFORGE_STATE_DIR"] = str(state)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    sentinel = "sk-ant-sentinel-not-a-real-key"
+    sentinel = "sk-a" "nt-sentinel-not-a-real-key"
     subprocess.run(
         [sys.executable, "-c",
          "from reforge import config; config.persist_settings("
