@@ -60,7 +60,8 @@ def valid_metrics(raw: Any) -> Dict[str, str]:
     out: Dict[str, str] = {}
     ambiguous = set()
     for k, v in (raw.items() if isinstance(raw, dict) else ()):
-        m = str(k).strip().upper()
+        # ASCII only: "ſ".upper() is "S", so a look-alike key must not become a metric name.
+        m = k.strip().upper() if isinstance(k, str) and k.isascii() else ""
         try:
             value = cvss.check(m, v)
         except cvss.CvssError:
@@ -104,7 +105,8 @@ def justified_cvss(f: Dict[str, Any],
                 "note": "CVSS withheld: not a confirmed finding"}
     metrics = valid_metrics(f.get("cvss_metrics"))
     justification = f.get("cvss_justification")
-    by_metric = ({str(k).strip().upper(): str(v) for k, v in justification.items()}
+    by_metric = ({k.strip().upper(): str(v) for k, v in justification.items()
+                  if isinstance(k, str) and k.isascii()}
                  if isinstance(justification, dict) else {})
     cited = {str(r) for r in (f.get("evidence_refs") or [])}
     records = known or {}
@@ -121,7 +123,10 @@ def justified_cvss(f: Dict[str, Any],
         else:
             missing.append(m)
     if missing:
-        return {"score": None, "vector": cvss.canonical(kept), "metrics": kept, "refs": refs,
+        # Nothing kept, no vector: an empty "CVSS:3.1/ (incomplete)" reached bridge agents, which
+        # could echo it back as their own vector.
+        return {"score": None, "vector": cvss.canonical(kept) if kept else None,
+                "metrics": kept, "refs": refs,
                 "note": "unjustified metrics dropped: " + ", ".join(missing)}
     v = cvss.from_metrics(kept)
     return {"score": cvss.score(v), "vector": cvss.vector(v), "metrics": kept, "refs": refs,

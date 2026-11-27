@@ -77,6 +77,8 @@ def stage_d_dedup(ctx: EngineContext) -> EngineContext:
 def stage_e_risk(ctx: EngineContext) -> EngineContext:
     for f in ctx.findings:
         f.setdefault("confidence", _base_confidence(f))
+        # No evidence records here (ctx.known_evidence holds ids only), so this path never
+        # justifies a CVSS metric; findings get their CVSS through intake.admit().
         schema.enrich_risk(f)
     ctx.ledger.apply_penalties(ctx.findings)
     ctx.risk = schema.overall_risk(ctx.findings)

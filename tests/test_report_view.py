@@ -483,7 +483,10 @@ def test_model_metrics_citing_evidence_are_never_engine_justified(authority):
         return
     assert "| CVSS | 8.4 (authored by the AI model) |" in entry
     assert "engine-justified" not in entry
-    assert f"- AV:L — no rationale recorded (evidence {g})" in entry
+    # W1-7 security review: the id is the model's citation, not an engine check of relevance.
+    assert f"- AV:L — no rationale recorded (evidence {g}, cited by the AI model)" in entry
+    assert ("The engine has not verified these metrics; any evidence id shown was cited by the "
+            "AI model.") in entry
 
 
 def test_an_analyzers_fully_justified_vector_is_engine_justified(authority):
