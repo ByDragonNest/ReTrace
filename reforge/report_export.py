@@ -93,7 +93,9 @@ def md_to_html_fragment(src: str) -> str:
         blocks.append(f"<pre><code>{_esc(m.group(2).rstrip())}</code></pre>")
         return f"\x00{len(blocks) - 1}\x00"
 
-    src = re.sub(r"```(\w+)?\n?([\s\S]*?)```", _stash, src)
+    # A fence opens and closes only at the start of a line (W1-8 review S1): a ``` inside a
+    # table cell or a sentence used to open one there and flip every pairing after it.
+    src = re.sub(r"(?m)^```(\w*)[ \t]*\r?\n([\s\S]*?)^```[ \t]*\r?$", _stash, src)
     src = _esc(src)
     # Inline code is set aside so emphasis and links never rewrite it, then put back.
     src = re.sub(r"`([^`]+)`", _stash_code, src)

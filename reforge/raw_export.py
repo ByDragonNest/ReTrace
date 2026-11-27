@@ -23,16 +23,22 @@ text, deterministic and offline: no model is called to produce it.
 
 Everything printed comes from the model, a bridge or the target, so the Markdown uses the
 report's helpers: `_cell` for table cells, `_neutral` / `_model_text` for prose, `_code` for
-locations and symbols, and fences longer than any backtick run for excerpts. No heading, table
-row or label can be forged from content.
+locations and symbols. Fenced text (excerpts, strings, imports) gets the report's Appendix B
+treatment: runs of three or more backticks print as U+02CB, and bidi and zero-width characters
+print as a visible `<U+XXXX>`, so neither a CommonMark reader nor a renderer that starts a code
+block at ``` (ReTrace's own `to_html`) can be steered by the content. No heading, table row or
+label can be forged from content. The JSON bundle carries the exact bytes and the exact text.
 """
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any, Dict, List, Optional
 
 from . import report_pt as rp
 from . import string_signal
+
+log = logging.getLogger(__name__)
 
 #: The JSON bundle's schema id. Bump the number on any incompatible change of its keys.
 SCHEMA = "retrace.findings-bundle/1"
@@ -74,10 +80,10 @@ _BUCKET_LABEL = {
 #: Where a stored CVSS vector of an unconfirmed lead can be, in the order printed.
 _STORED_CVSS = ("llm_cvss_vector", "cvss_vector", "cvss_metrics")
 _UNCONFIRMED_CVSS = "unconfirmed (not reported to the client)"
-#: `cvss_assessment` sources, in words (kept here: the CVSS helpers belong to W1-7).
-_CVSS_SOURCE = {"engine-justified": "engine-justified (every metric cites an evidence id)",
-                "model-authored": "authored by the AI model",
-                "analyst-assessed": "analyst-assessed"}
+#: Marks a piece of the AI model's prose from which the claim filter removed something.
+FILTERED = "(filtered: unsupported claims removed)"
+#: How the JSON bundle labels exact text: as stored by its writer, not checked by anything.
+_UNVERIFIED = "not applied"
 #: The owner's prose, in the order printed, with its label.
 _TEXT_FIELDS = (("description", "Description"), ("impact", "Impact"),
                 ("evidence", "Activity evidence"), ("recommendation", "Recommendation"),
@@ -100,14 +106,17 @@ def _kv(label: str, value: Any) -> str:
 
 
 def _clean(text: Any) -> str:
-    """Text for a fenced block: control characters removed (tab and newline kept), CR/CRLF read
-    as a line break. Nothing else changes: the excerpt is the analyst's evidence."""
+    """Text for a fenced block: CR/CRLF read as a line break, control characters removed (tab
+    and newline kept), bidi and zero-width characters shown as `<U+XXXX>`, and runs of three or
+    more backticks printed as U+02CB (`report_pt.defang_backticks`). The JSON bundle carries
+    the exact bytes."""
     t = str(text if text is not None else "").replace("\r\n", "\n").replace("\r", "\n")
-    return rp._strip_controls(t)
+    t = "".join(f"<U+{ord(ch):04X}>" if ch in rp.INVISIBLE else ch for ch in t)
+    return rp.defang_backticks(rp._strip_controls(t))
 
 
 def _fenced(text: Any, lang: str = "") -> str:
-    """`text` in a fenced block that no line of it can close (`report_pt.fence_for`)."""
+    """`text` (cleaned, `_clean`) in a fenced block that no line of it can close."""
     body = _clean(text).rstrip("\n")
     fence = rp.fence_for(body)
     return f"{fence}{lang}\n{body}\n{fence}\n"
@@ -146,9 +155,8 @@ def _location_text(loc: Any) -> str:
 
 
 def _producer(rec: Dict[str, Any]) -> str:
-    return {"host": "host (produced by ReTrace)",
-            "bridge": "bridge (posted by an external agent)"}.get(
-        str(rec.get("produced_by") or ""), "not recorded")
+    who = str(rec.get("produced_by") or "")
+    return f"{who} ({rp.PRODUCER_LABEL[who]})" if who in rp.PRODUCER_LABEL else "not recorded"
 
 
 def _kind(rec: Dict[str, Any]) -> str:
@@ -193,19 +201,22 @@ def _cvss(f: Dict[str, Any], bucket: str) -> Dict[str, Any]:
             "stored_unconfirmed": _stored_vectors(f) if bucket == "unconfirmed" else []}
 
 
-def _cited_by(rv: Dict[str, Any]) -> Dict[str, List[str]]:
-    """{evidence id: [finding id, ...]} over the report view."""
-    out: Dict[str, List[str]] = {}
-    for f in rv["findings"]:
-        for r in _list(f.get("evidence_refs")):
-            out.setdefault(str(r), []).append(str(f.get("id") or ""))
-    return out
-
-
 # ------------------------------------------------------------------ findings (Markdown)
-def _prose(f: Dict[str, Any], value: Any) -> str:
-    """One piece of the owner's prose: the AI model's through the claim filter, anyone else's
-    neutralised. One line either way."""
+def _filtered(f: Dict[str, Any], value: Any) -> bool:
+    """True when the claim filter removed a sentence from this piece of the AI model's prose."""
+    from .engine import claims
+    if isinstance(value, (list, tuple)):
+        value = " ".join(str(x) for x in value)
+    flat = rp._one_line(value)
+    if not (rp._is_model(f) and flat):
+        return False
+    known = {str(r) for r in f.get("evidence_refs") or []}
+    return bool(claims.review(flat, known).get("removed"))
+
+
+def _in_report(f: Dict[str, Any], value: Any) -> str:
+    """One piece of the owner's prose as the client report shows it: the AI model's through the
+    claim filter (`_model_text`), anyone else's neutralised. One line either way."""
     if isinstance(value, (list, tuple)):
         value = " ".join(str(x) for x in value)
     if rp._is_model(f):
@@ -213,12 +224,21 @@ def _prose(f: Dict[str, Any], value: Any) -> str:
     return rp._neutral(value)
 
 
+def _prose(f: Dict[str, Any], value: Any) -> str:
+    """`_in_report`, with `FILTERED` appended when the claim filter removed something, so a
+    reader of the export knows the model wrote more than is shown (W1-8 review C1)."""
+    text = _in_report(f, value)
+    if _filtered(f, value):
+        return f"{text} {FILTERED}" if text else FILTERED
+    return text
+
+
 def _cvss_md(f: Dict[str, Any], bucket: str) -> List[str]:
     c = _cvss(f, bucket)
     a = c["client_report"] or {}
     L = [_kv("CVSS in the client report", rp._neutral(a.get("label")) or "—")]
     if a.get("vector"):
-        src = _CVSS_SOURCE.get(str(a.get("source")), rp._neutral(a.get("source")))
+        src = rp._CVSS_SOURCE_LABEL.get(str(a.get("source")), rp._neutral(a.get("source")))
         L.append(_kv("CVSS vector", f"{rp._code(a['vector'])} (source: {src or 'not recorded'})"))
     if a.get("score") is not None:
         L.append(_kv("CVSS score", rp._neutral(a["score"])))
@@ -242,7 +262,7 @@ def _cvss_md(f: Dict[str, Any], bucket: str) -> List[str]:
 
 
 def _finding_md(f: Dict[str, Any], bucket: str, n: int, rv: Dict[str, Any],
-                index: Dict[str, Any]) -> List[str]:
+                index: Dict[str, Any], by_id: Dict[str, Dict[str, Any]]) -> List[str]:
     from .engine import status as _st
     from . import findings as fx
     model = rp._is_model(f)
@@ -264,7 +284,7 @@ def _finding_md(f: Dict[str, Any], bucket: str, n: int, rv: Dict[str, Any],
     if dr:
         reasons = rp._neutral("; ".join(str(r) for r in _list(dr.get("reasons")))) or "none"
         L.append(_kv("Engine verdict",
-                     f"agrees: {'no' if dr.get('agrees') is False else 'yes'}; engine status "
+                     f"agrees: {_agrees(dr)}; engine status "
                      f"{rp._code(_st.normalize(dr.get('status')))}; applied: "
                      f"{_yes(dr.get('applied'))}; reasons: {reasons}"))
     L.append("- " + rp._engine_review_line(f) + "\n")
@@ -302,27 +322,29 @@ def _finding_md(f: Dict[str, Any], bucket: str, n: int, rv: Dict[str, Any],
                      rp._ids(f["unresolved_evidence_refs"]) or "unreadable ids"))
     if f.get("model_dispute"):
         L.append("- " + rp._dispute_line(f) + "\n")
+    # Another entry: the computed owner, verdict and bucket come BEFORE its writer's title, and
+    # the title cannot close its own quotes (`report_pt._title_of`, W1-8 review H2).
     for m in [m for m in _list(f.get("merged_verdicts")) if isinstance(m, dict)]:
         L.append(_kv("Merged look-alike (same verdict)",
-                     f"{rp._title_of(m)} by {rp._origin_label(m.get('origin'))}, rated "
+                     f"by {rp._origin_label(m.get('origin'))}, rated "
                      f"{rp._code(_st.normalize(m.get('status')))}"
                      f"{' / ' + rp._band(m.get('severity')) if m.get('severity') else ''}; "
-                     f"its evidence: {rp._ids(m.get('evidence_refs')) or 'none'}"))
-    by_id = {str(x.get("id")): x for x in rv["findings"]}
+                     f"its evidence: {rp._ids(m.get('evidence_refs')) or 'none'}; "
+                     f"title: {rp._title_of(m)}"))
     for rid in _list(f.get("related")):
         other = by_id.get(str(rid))
         if other is None:
             L.append(_kv("Related entry (kept separate)", f"{rp._code(rid)}; not in this view"))
             continue
         L.append(_kv("Related entry (kept separate: different owner and verdict)",
-                     f"{rp._code(rid)} {rp._title_of(other)} by "
-                     f"{rp._origin_label(other.get('origin'))}, "
+                     f"{rp._code(rid)} by {rp._origin_label(other.get('origin'))}, "
                      f"{rp._code(rp._status_label(other))} / {rp._band(other.get('severity'))}, "
-                     f"bucket: {_BUCKET_LABEL[rp.bucket_of(other)]}"))
+                     f"bucket: {_BUCKET_LABEL[rp.bucket_of(other)]}; "
+                     f"title: {rp._title_of(other)}"))
     merged_from = _list(f.get("merged_from"))
     if merged_from:
         L.append(_kv("Merged from (titles as their writers gave them)",
-                     "; ".join(rp._neutral(t) for t in merged_from)))
+                     "; ".join(f'"{rp._unquote(rp._neutral(t))}"' for t in merged_from)))
     enrichment = f.get("model_enrichment") if isinstance(f.get("model_enrichment"), dict) else {}
     if enrichment.get("evidence_refs"):
         L.append(_kv("Evidence ids the AI model cited in its own earlier record",
@@ -353,6 +375,7 @@ def _findings_md(session, rv: Dict[str, Any]) -> List[str]:
     from . import evidence as _ev
     index = _ev.index(getattr(session, "evidence", None) or []) or {}
     c = rv["counts"]
+    by_id = {str(x.get("id")): x for x in rv["findings"]}
     L = [_h(2, "2. Findings"),
          "\nBucketed by the report view (`report_pt.report_view`), the same one the client report "
          f"uses, under the current finding authority ({rv['authority']}). Confirmed: "
@@ -365,7 +388,7 @@ def _findings_md(session, rv: Dict[str, Any]) -> List[str]:
         if not rv[bucket]:
             L.append("_(none)_\n\n")
         for n, f in enumerate(rv[bucket], 1):
-            L += _finding_md(f, bucket, n, rv, index)
+            L += _finding_md(f, bucket, n, rv, index, by_id)
     return L
 
 
@@ -373,12 +396,14 @@ def _findings_md(session, rv: Dict[str, Any]) -> List[str]:
 def _evidence_md(session, rv: Dict[str, Any]) -> List[str]:
     from . import evidence as _ev
     recs = [e for e in getattr(session, "evidence", None) or [] if isinstance(e, dict)]
-    cited = _cited_by(rv)
+    cited = rp.cited_evidence(rv)
     L = [_h(2, "3. Evidence records"),
-         f"\nEvery evidence record of the project ({len(recs)}), with its stored excerpt exactly "
-         f"as recorded (at most {_ev.EXCERPT_CAP} characters of the tool output; control "
-         "characters removed). The producer and the runtime flag are set by ReTrace when the "
-         "record is made, never by the writer.\n\n"]
+         f"\nEvery evidence record of the project ({len(recs)}), with its stored excerpt (at "
+         f"most {_ev.EXCERPT_CAP} characters of the tool output). In this document control "
+         "characters are removed, bidi and zero-width characters are shown as <U+XXXX> and runs "
+         "of three or more backticks as ˋ; the JSON bundle carries every excerpt exactly. The "
+         "producer and the runtime flag are set by ReTrace when the record is made, never by "
+         "the writer.\n\n"]
     if not recs:
         L.append("_(no evidence recorded)_\n\n")
     for rec in recs:
@@ -432,7 +457,12 @@ def build_markdown(session) -> str:
         "Findings are bucketed as in the client report: confirmed vulnerabilities, unconfirmed "
         "leads, refuted hypotheses and observations are kept apart, each with its status, "
         "engine review and evidence. The same findings and evidence are available as JSON "
-        f"(`?format=json`, schema `{SCHEMA}`).\n"
+        f"(`?format=json`, schema `{SCHEMA}`), which carries the exact bytes of every excerpt "
+        "and the exact text of every finding.\n"
+        "> Text written by the AI model is shown as the client report shows it: on one line, "
+        "through the unsupported-claim filter, and marked "
+        f"\"{FILTERED}\" where the filter removed a sentence. The JSON bundle carries it "
+        "exactly as stored, labelled unverified.\n"
         f"> Caps: evidence excerpts hold at most {_ev.EXCERPT_CAP} characters of each tool "
         f"output; string groups list {STRINGS_PER_GROUP} items each; the Evidence Graph lists "
         f"{GRAPH_ROWS} nodes and {GRAPH_ROWS} relationships; the investigation log lists the "
@@ -603,7 +633,7 @@ def _heuristic_block(findings: List[Dict[str, Any]]) -> str:
         return "_(no detections)_\n\n"
     out = ""
     for f in findings:
-        cwe = ", ".join(str(c) for c in _list(f.get("cwe", f.get("attck", [])))) or "—"
+        cwe = ", ".join(str(c) for c in _list(f.get("cwe"))) or "—"
         out += _h(4, f"Heuristic lead: {rp._neutral(f.get('title', '?'))}")
         out += _kv("Severity hint (heuristic, not a rating)",
                    rp._band(f.get("severity")))
@@ -621,23 +651,82 @@ def _heuristic_block(findings: List[Dict[str, Any]]) -> str:
 
 
 # ------------------------------------------------------------------ JSON bundle
+def _agrees(dr: Dict[str, Any]) -> str:
+    return {True: "yes", False: "no"}.get(dr.get("agrees"), "not recorded")
+
+
+def _unverified(written_by: Any, **text: Any) -> Dict[str, Any]:
+    """Text exactly as its writer stored it, labelled so no reader takes it as verified."""
+    return {"written_by": written_by or None, "claim_filter": _UNVERIFIED, **text}
+
+
+def _dispute_json(f: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """`model_dispute` with its reason as the report shows it, the exact reason labelled."""
+    from .engine import intake
+    d = f.get("model_dispute")
+    if not isinstance(d, dict) or not d:
+        return None
+    raw = d.get("reason")
+    known = list(f.get("evidence_refs") or []) + list(d.get("evidence_refs") or [])
+    shown = (rp._model_text(raw, known) if raw and raw != intake.NO_REASON else "")
+    return {**{k: v for k, v in d.items() if k != "reason"},
+            "reason_in_report": shown or None,
+            "as_stored_unverified": _unverified("llm", reason=raw)}
+
+
+def _enrichment_json(f: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """`model_enrichment` (the model's prose on a finding it does not own): the model note as
+    the report shows it, the exact fields labelled."""
+    e = f.get("model_enrichment")
+    if not isinstance(e, dict) or not e:
+        return None
+    return {"note_in_report": rp._model_note(f) or None,
+            "as_stored_unverified": _unverified("llm", fields=e)}
+
+
+def _texts_json(f: Dict[str, Any]) -> Dict[str, Any]:
+    """The owner's text: as the client report shows it, and exactly as stored (labelled)."""
+    in_report: Dict[str, Any] = {}
+    stored: Dict[str, Any] = {}
+    filtered: List[str] = []
+    for key, _label in _TEXT_FIELDS + _LIMIT_FIELDS:
+        value = f.get(key)
+        if value in (None, "", []):
+            continue
+        stored[key] = value
+        if key in dict(_LIMIT_FIELDS):
+            shown = [_in_report(f, v) for v in _list(value)]
+            in_report[key] = [v for v in shown if v]
+            hit = any(_filtered(f, v) for v in _list(value))
+        else:
+            in_report[key] = rp._prose(f, key) if key in ("description", "impact", "evidence",
+                                                          "recommendation") \
+                else _in_report(f, value)
+            hit = _filtered(f, value)
+        if hit:
+            filtered.append(key)
+    return {"text_in_report": in_report, "claim_filter_removed_from": filtered,
+            "as_stored_unverified": _unverified(f.get("origin"), title=f.get("title"),
+                                                text=stored)}
+
+
 def _finding_json(f: Dict[str, Any], bucket: str, rv: Dict[str, Any]) -> Dict[str, Any]:
-    """One finding of the report view as data. Values are as stored on the view (exact); text
-    fields are their writer's, named by `origin` (the AI model's when it is `llm`)."""
+    """One finding of the report view as data. Verdict fields are the view's; prose is given as
+    the client report shows it (`*_in_report`), and exactly as stored under
+    `as_stored_unverified`, with its writer and `claim_filter: "not applied"`."""
     from .engine import status as _st
     dr = f.get("deterministic_review") if isinstance(f.get("deterministic_review"), dict) else {}
     declared = f.get("declared_at_admission")
     return {
         "id": f.get("id"),
-        "title": f.get("title"),
-        "title_in_report": rp._title(f),
+        "title": rp._title(f),
         "bucket": bucket,
         "report_section": rv["sections"].get(str(f.get("id")),
                                              "7D" if bucket == "observations" else None),
         "status": {
             "reported": rp._status_label(f),
             "declared_at_admission": _st.normalize(declared) if declared else None,
-            "authority": f.get("status_authority") or "deterministic gate",
+            "authority": f.get("status_authority") or "deterministic",
             "capped_note": f.get("status_capped_note") or None,
         },
         "deterministic_review": dr or None,
@@ -659,15 +748,13 @@ def _finding_json(f: Dict[str, Any], bucket: str, rv: Dict[str, Any]) -> Dict[st
         "vuln_type": f.get("vuln_type"),
         "evidence_refs": [str(r) for r in _list(f.get("evidence_refs"))],
         "unresolved_evidence_refs": [str(r) for r in _list(f.get("unresolved_evidence_refs"))],
-        "model_dispute": f.get("model_dispute") or None,
+        "model_dispute": _dispute_json(f),
         "merged_verdicts": _list(f.get("merged_verdicts")),
         "related": _list(f.get("related")),
         "merged_from": _list(f.get("merged_from")),
-        "model_enrichment": f.get("model_enrichment") or None,
+        "model_enrichment": _enrichment_json(f),
         "blocked_enrichment": _list(f.get("blocked_enrichment")),
-        "text_written_by": f.get("origin") or None,
-        "text": {key: f.get(key) for key, _label in _TEXT_FIELDS + _LIMIT_FIELDS
-                 if f.get(key) not in (None, "", [])},
+        **_texts_json(f),
     }
 
 
@@ -698,10 +785,11 @@ def build_bundle(session) -> Dict[str, Any]:
     from . import evidence as _ev
     rv = rp.report_view(session)
     prof = getattr(session, "target_profile", None) or {}
-    cited = _cited_by(rv)
+    cited = rp.cited_evidence(rv)
     try:
         repro: Optional[Dict[str, Any]] = rp.reproducibility(session)
     except Exception:  # noqa: BLE001 - a bundle without it is still the bundle
+        log.exception("findings bundle: reproducibility() failed; exported as null")
         repro = None
     return {
         "schema": SCHEMA,
@@ -712,10 +800,15 @@ def build_bundle(session) -> Dict[str, Any]:
                   "Confirmed findings are reported to the client; unconfirmed leads, refuted "
                   "hypotheses and observations are not vulnerabilities. cvss.client_report is "
                   "what the client report says; cvss.stored_unconfirmed lists vectors recorded "
-                  "on an unconfirmed lead, withheld from the client report. Text fields are "
-                  "exactly as their writer stored them; text_written_by 'llm' marks the AI "
-                  "model's text, which the engine does not verify. Evidence excerpts hold at "
-                  f"most {_ev.EXCERPT_CAP} characters of the tool output."),
+                  "on an unconfirmed lead, withheld from the client report. Prose is given "
+                  "twice: text_in_report (and title, reason_in_report, note_in_report) is what "
+                  "the client report shows, with the AI model's text through the "
+                  "unsupported-claim filter (claim_filter_removed_from names the fields it cut); "
+                  "as_stored_unverified is the exact text as its writer stored it "
+                  "(written_by; 'llm' is the AI model), checked by nothing (claim_filter: 'not "
+                  "applied'). Never present as_stored_unverified text as a verified fact. "
+                  f"Evidence excerpts hold at most {_ev.EXCERPT_CAP} characters of the tool "
+                  "output, given exactly."),
         "target": {"path": getattr(session, "target_path", None),
                    **{k: prof.get(k) for k in ("file", "format", "arch", "size", "md5",
                                                "sha256", "import_count", "mitigations")}},

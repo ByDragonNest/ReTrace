@@ -1004,20 +1004,24 @@ async def raw_export(pid: str, request: Request, download: int = 0, format: str 
     if not session:
         raise HTTPException(404, "project not found")
     from . import raw_export as _raw
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", (getattr(session, "name", None) or pid))
     if format == "json":
-        text = await asyncio.to_thread(_raw.build_json, session)
-        if download:
-            safe = re.sub(r"[^A-Za-z0-9._-]", "_", (getattr(session, "name", None) or pid))
-            return Response(content=text, media_type="application/json",
-                            headers={"Content-Disposition":
-                                     f'attachment; filename="reforge_{safe}.json"'})
-        return {"ok": True, "bundle": json.loads(text), "bytes": len(text)}
+        def _json_payload() -> bytes:
+            # Built and encoded in the worker thread; the bundle text is embedded as is, never
+            # parsed back on the event loop. `bytes` is the bundle's UTF-8 size.
+            data = _raw.build_json(session).encode("utf-8")
+            if download:
+                return data
+            return b'{"ok": true, "bytes": %d, "bundle": ' % len(data) + data + b"}"
+        payload = await asyncio.to_thread(_json_payload)
+        headers = ({"Content-Disposition": f'attachment; filename="reforge_{safe}.json"'}
+                   if download else None)
+        return Response(content=payload, media_type="application/json", headers=headers)
     md = await asyncio.to_thread(_raw.build_markdown, session)
     if download:
-        safe = re.sub(r"[^A-Za-z0-9._-]", "_", (getattr(session, "name", None) or pid))
         return Response(content=md, media_type="text/markdown",
                         headers={"Content-Disposition": f'attachment; filename="reforge_{safe}.md"'})
-    return {"ok": True, "markdown": md, "bytes": len(md)}
+    return {"ok": True, "markdown": md, "bytes": len(md.encode("utf-8"))}
 
 
 class ArtifactParseIn(BaseModel):
