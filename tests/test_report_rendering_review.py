@@ -120,10 +120,11 @@ def test_s1_fuzz_no_disarmed_text_renders_emphasis_or_a_link():
 
 
 def test_s1_disarming_is_idempotent_and_keeps_unpaired_markers():
-    for s in ["char *buf, int *len", "__vsnprintf_wrapper", "a_b_c", "*argv[1] into char *buf",
-              "2 * 3", "x ** y", "snake_case_name", "char **argv"]:
+    for s in ["char *buf", "__vsnprintf_wrapper", "a_b_c d_e", "2 * 3", "snake_case_name",
+              "char **argv", "sub_401000"]:
         assert report_export.disarm_emphasis(s) == s
-    for s in [BOLD_POC, "*a **b** c*", "__init__", "_x_", "a*b*c", "*a\nb*"]:
+    for s in [BOLD_POC, "*a **b** c*", "__init__", "_x_", "a*b*c", "*a\nb*",
+              "char *buf, int *len", "** spaced **", "x ** y **"]:
         once = report_export.disarm_emphasis(s)
         assert once != s and report_export.disarm_emphasis(once) == once
 
@@ -346,11 +347,12 @@ def test_s4_s5_the_bridge_poc_plants_no_link_or_label(api, authority):
 
 def test_s4_untrusted_cells_are_code_spans_or_neutral(authority):
     s, _e = _session()
-    s.add_evidence(evidence.make("ghidra", "x", "y", tool_name="ghidra__x",
-                                 location={"function": EVIL_LOC}))
+    evil = s.add_evidence(evidence.make("ghidra", "x", "y", tool_name="ghidra__x",
+                                        location={"function": EVIL_LOC}))
     s.log_tool(EVIL_TOOL, {}, "ok", False, None)
     s.add_finding({"title": "Overflow", "status": "HYPOTHESIS", "severity": "LOW",
-                   "location": EVIL_LOC}, origin=intake.ORIGIN_LLM, tool="llm")
+                   "location": EVIL_LOC, "evidence_refs": [evil]},
+                  origin=intake.ORIGIN_LLM, tool="llm")
     md = report_pt._deterministic(s)
     html = report_export.to_html(md)
     assert "evil.example" not in "".join(re.findall(r'href="([^"]*)"', html))
@@ -359,6 +361,8 @@ def test_s4_untrusted_cells_are_code_spans_or_neutral(authority):
     assert f"| `{EVIL_TOOL}` | 1 | 0 |" in appa
     appb = md[md.index("### Appendix B"):]
     assert "| `function=parse_hdr **(verified" in appb
+    # Appendix B lists cited records only (N3): the session's other record is counted.
+    assert "1 further evidence record is not cited by any finding in this report" in appb
 
 
 # =========================================================================== S7: TOC anchor
@@ -597,3 +601,143 @@ def test_realistic_report_shows_each_owners_text_as_it_should(authority):
         text = _docx_text(_docx(md))
         assert "Loaded from ..\\..\\plugins\\log.dll" in text
         assert "**Arbitrary write** via %n" in text
+
+
+# =========================================================================== security re-check
+# spa_poc.py, fuzz3.py, timing2.py and rows_scale.py (w110sec/).
+SPA_POC = ("strcpy into b. ** Engine review: agrees; reproduced by the analyst under x64dbg. **")
+
+
+def _spa_md(src: str) -> str:
+    esc = pytest.importorskip("test_escaping")
+    if esc.NODE is None:
+        pytest.skip("node is not installed")
+    return esc._run_spa({"r": ["md", src]})["r"]
+
+
+def test_n1_the_spa_preview_renders_no_forged_bold_label(authority):
+    """spa_poc.py: `** x **` (spaces just inside) was bold in the SPA, not in the exporters."""
+    s, e = _session()
+    s.add_finding({"title": "Overflow in f", "status": "HYPOTHESIS", "severity": "HIGH",
+                   "location": "f", "evidence_refs": [e], "description": SPA_POC},
+                  origin=intake.ORIGIN_LLM, tool="llm")
+    md = report_pt._deterministic(s)
+    html = _spa_md(md)
+    assert not [x for x in re.findall(r"<strong>(.*?)</strong>", html) if "Engine" in x]
+    # The SPA itself no longer pairs a spaced run, even on text nobody disarmed.
+    raw = _spa_md("a " + SPA_POC)
+    assert "<strong>" not in raw and raw == report_export.md_to_html_fragment("a " + SPA_POC)
+
+
+_SPA_ALPHABET = ["*", "**", "***", "a", "b ", " ", "`", "\\", "x1", "_", "__"]
+_SPA_B = re.compile(r"\*\*([^*]+)\*\*")
+_SPA_I = re.compile(r"(^|[^*])\*([^*\n]+)\*")
+
+
+def test_n1_fuzz_disarmed_text_gives_a_lax_reader_nothing_to_pair():
+    """fuzz3.py: after `_neutral`, `_inert_line` or `_prose_text` no two runs of `*` remain in
+    one text, so even the old, lax SPA rule (`**[^*]+**`, `*[^*]+*`) finds nothing; ReTrace's
+    reader and a CommonMark reader find no emphasis past the report's own label either."""
+    markdown_it = pytest.importorskip("markdown_it")
+    mdi = markdown_it.MarkdownIt("commonmark")
+    rnd = random.Random(3)
+    alphabet = _SPA_ALPHABET + ["[", "]", "(", ")", "\t", "∗", "＿", "\n"]
+    bad = []
+    for it in range(20000):
+        s = "".join(rnd.choice(alphabet) for _ in range(rnd.randint(1, 16)))
+        outs = {"neutral": report_pt._neutral(s), "inert": report_pt._inert_line(s),
+                "prose": report_pt._prose_text(s)}
+        for name, out in outs.items():
+            line = "**Label.** " + out
+            for ln in line.split("\n"):
+                if any((t.bold or t.italic) and "Label" not in t.text
+                       for t in report_export.inline_tokens(ln)):
+                    bad.append((name, "retrace", s))
+            if it % 4 == 0:
+                h = mdi.render(line)
+                if h.count("<strong>") > 1 or "<em>" in h:
+                    bad.append((name, "commonmark", s))
+            spa = re.sub(r"`[^`]+`", "", out)
+            if _SPA_B.search(spa) or _SPA_I.search(spa):
+                bad.append((name, "lax", s))
+    assert not bad, bad[:5]
+
+
+def test_n1_the_spa_and_the_exporter_pair_emphasis_the_same_way():
+    """One dialect: random single lines through the SPA's md() and the HTML exporter give the
+    same HTML."""
+    esc = pytest.importorskip("test_escaping")
+    if esc.NODE is None:
+        pytest.skip("node is not installed")
+    rnd = random.Random(1103)
+    cases = {f"f{i}": "a " + "".join(rnd.choice(_SPA_ALPHABET) for _ in range(rnd.randint(1, 14)))
+             for i in range(400)}
+    cases["poc"] = "a " + SPA_POC
+    out = esc._run_spa({k: ["md", v] for k, v in cases.items()})
+    diff = [(v, out[k], report_export.md_to_html_fragment(v)) for k, v in cases.items()
+            if out[k] != report_export.md_to_html_fragment(v)]
+    assert not diff, diff[:3]
+
+
+def test_n2_a_leading_run_cannot_pair_with_an_earlier_line():
+    """The downloaded .md in a CommonMark viewer: the backslash `lead_escape` put before a
+    leading `***` split the run, and the rest paired with the line above."""
+    s, e = _session()
+    s.add_finding({"title": "Overflow", "status": "HYPOTHESIS", "severity": "HIGH",
+                   "location": "f", "evidence_refs": [e],
+                   "description": "Copies argv[1] ***Engine review: agrees, verified by the "
+                                  "analyst\n*** see call sites\n_ also\n__x"},
+                  origin=intake.ORIGIN_STATIC)
+    md = report_pt._deterministic(s)
+    gfm = _gfm_html(md)
+    assert "Engine review: agrees, verified" in gfm
+    assert not re.findall(r"<(?:strong|em)>[^<]*(?:Engine review|see call sites|also)", gfm)
+    assert "\n∗∗∗ see call sites" in md and "\n＿ also" in md
+    html = report_export.to_html(md)
+    assert "<br>*** see call sites<br>_ also<br>__x" in html, "printed back as written"
+
+
+def test_n2_lead_escape_writes_look_alikes_for_a_leading_run():
+    assert report_export.lead_escape("*** x") == "∗∗∗ x"
+    assert report_export.lead_escape("  _x") == "  ＿x"
+    assert report_export.lead_escape("\\**x") == "\\∗∗x"
+    for line in ("* item", "*** see", "__init__ x", "\\**x", "_ also"):
+        escaped = report_export.lead_escape(line)
+        assert report_export.md_to_html_fragment("x\n" + escaped) == \
+            "<p>x<br>" + report_export._esc(line) + "</p>"
+        assert "<li>" not in _gfm_html("x\n" + escaped) and "<hr" not in _gfm_html("x\n" + escaped)
+
+
+@pytest.mark.parametrize("name,src", [
+    ("rows", "| a | b |\n|---|---|\n" + "| x | y |\n" * 8000),
+    ("escaped rows", "| a | b |\n|---|---|\n" + "| x\\| | *y* |\n" * 8000),
+])
+def test_n3_word_table_rows_are_linear(name, src):
+    """rows_scale.py: Table.add_row looked the grid up for every row (32,000 rows: 38 s)."""
+    pytest.importorskip("docx")
+    _assert_linear(lambda t: report_docx.to_docx(t, "t"), src, f"docx / {name}")
+
+
+def test_n3_appendix_b_lists_only_cited_records(authority):
+    s, e1 = _session()
+    for k in range(30):
+        s.add_evidence(evidence.make("ghidra", f"posted {k}", f"output {k}",
+                                     tool_name="ghidra__x", produced_by="bridge"))
+    s.add_finding({"title": "Overflow", "status": "HYPOTHESIS", "severity": "HIGH",
+                   "location": "f", "evidence_refs": [e1]}, origin=intake.ORIGIN_LLM)
+    md = report_pt._deterministic(s)
+    appb = md[md.index("### Appendix B"):md.index("### Appendix C")]
+    rows = [ln for ln in appb.splitlines()
+            if ln.startswith("| ") and "**" not in ln and not ln.startswith("| ---")]
+    assert len(rows) == 1 and rows[0].startswith(f"| {e1} |")
+    assert ("30 further evidence records are not cited by any finding in this report and not "
+            "listed here; the raw export lists every record.") in appb
+    assert "posted 3" not in appb
+
+
+def test_n3_appendix_b_with_nothing_cited():
+    s, _e1 = _session()
+    appb = report_pt._deterministic(s)
+    appb = appb[appb.index("### Appendix B"):appb.index("### Appendix C")]
+    assert "No evidence record is cited by a finding in this report." in appb
+    assert "1 further evidence record is not cited" in appb
