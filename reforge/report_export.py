@@ -9,7 +9,6 @@ import io
 import html as _html
 import re
 from typing import List, Tuple
-from urllib.parse import urlsplit
 
 _PRINT_CSS = """
 @page { size: A4; margin: 1.9cm; }
@@ -35,9 +34,14 @@ blockquote.callout p { margin: 0; }
 
 _ESC_MAP = {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}
 _UNESC_MAP = {v: k for k, v in _ESC_MAP.items()}
-# A link target must be an absolute http(s) URL without whitespace, quotes, angle brackets,
-# backticks, backslashes or control characters. The SPA's safeHref applies the same rule.
-_HREF_BAD = re.compile(r"[\s\"'<>`\\\x00-\x1f\x7f]")
+# A link target is accepted only as http(s)://host[:port][/?#rest], where the host is letters,
+# digits, dots and hyphens (or a bracketed IPv6 literal), the port is at most 65535, the rest is
+# printable ASCII, and none of " < > ` \ | appears anywhere. The SPA's HREF_OK and safeHref()
+# use the same pattern (anchored there, fullmatch here). re.A keeps case folding ASCII-only, as
+# JavaScript's /i does without /u.
+_HREF_OK = re.compile(r"https?://(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::([0-9]{1,5}))?(?:[/?#][\x21-\x7e]*)?",
+                      re.I | re.A)
+_HREF_BAD = re.compile(r"[\"<>`\\|]")
 
 
 def _esc(s: str) -> str:
@@ -53,24 +57,18 @@ def _unesc(s: str) -> str:
 def safe_href(url: str) -> "str | None":
     """Return `url` escaped for an href attribute, or None when it is not a plain http(s) link."""
     url = url or ""
-    if not re.match(r"(?i)https?://", url) or _HREF_BAD.search(url):
-        return None
-    try:
-        parts = urlsplit(url)
-        parts.port  # raises ValueError on an invalid port, as the browser's URL parser rejects it
-    except ValueError:
-        return None
-    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+    m = _HREF_OK.fullmatch(url)
+    if not m or _HREF_BAD.search(url) or (m.group(1) and int(m.group(1)) > 65535):
         return None
     return _esc(url)
 
 
 def _link(m: "re.Match[str]") -> str:
     # The text is already escaped: undo that for the URL, validate it, escape it once for the
-    # attribute. A rejected target keeps the link text and drops the link.
+    # attribute. A rejected target is kept whole as inert (already escaped) text.
     href = safe_href(_unesc(m.group(2)))
     if href is None:
-        return m.group(1)
+        return m.group(0)
     return f'<a href="{href}" target="_blank" rel="noopener noreferrer">{m.group(1)}</a>'
 
 
@@ -82,8 +80,14 @@ def slugify(text: str) -> str:
 
 
 def md_to_html_fragment(src: str) -> str:
-    src = src or ""
+    # \x00 is the placeholder delimiter below; input must not be able to forge one.
+    src = (src or "").replace("\x00", "")
     blocks: List[str] = []
+    codes: List[str] = []
+
+    def _stash_code(m: "re.Match[str]") -> str:
+        codes.append(f"<code>{m.group(1)}</code>")
+        return f"\x00c{len(codes) - 1}\x00"
 
     def _stash(m: "re.Match[str]") -> str:
         blocks.append(f"<pre><code>{_esc(m.group(2).rstrip())}</code></pre>")
@@ -91,10 +95,12 @@ def md_to_html_fragment(src: str) -> str:
 
     src = re.sub(r"```(\w+)?\n?([\s\S]*?)```", _stash, src)
     src = _esc(src)
-    src = re.sub(r"`([^`]+)`", r"<code>\1</code>", src)
+    # Inline code is set aside so emphasis and links never rewrite it, then put back.
+    src = re.sub(r"`([^`]+)`", _stash_code, src)
     src = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", src)
     src = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"<em>\1</em>", src)
     src = re.sub(r"\[([^\]]+)\]\((https?:[^)]+)\)", _link, src)
+    src = re.sub(r"\x00c(\d+)\x00", lambda m: codes[int(m.group(1))], src)
     lines = src.split("\n")
     html: List[str] = []
     para: List[str] = []

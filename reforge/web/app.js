@@ -439,14 +439,15 @@ const ESC_MAP = {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"};
 const esc = (s) => (s ?? "").toString().replace(/[&<>"']/g, c => ESC_MAP[c]);
 const UNESC_MAP = {"&amp;":"&","&lt;":"<","&gt;":">","&quot;":'"',"&#39;":"'"};
 const unesc = (s) => (s ?? "").toString().replace(/&(?:amp|lt|gt|quot|#39);/g, m => UNESC_MAP[m]);
-/* A link target is accepted only as an absolute http(s) URL with a host and no whitespace,
-   quotes, angle brackets, backticks, backslashes or control characters (the same rule as
-   report_export.safe_href). Returns the value escaped for an href, or null. */
+/* A link target is accepted only as http(s)://host[:port][/?#rest], where the host is letters,
+   digits, dots and hyphens (or a bracketed IPv6 literal), the port is at most 65535, the rest is
+   printable ASCII, and none of " < > ` \ | appears anywhere. report_export._HREF_OK is the same
+   pattern (fullmatch there). Returns the value escaped for an href, or null. */
+const HREF_OK = /^https?:\/\/(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::([0-9]{1,5}))?(?:[\/?#][\x21-\x7e]*)?$/i;
 function safeHref(url){
   url = (url ?? "").toString();
-  if(!/^https?:\/\//i.test(url) || /[\s"'<>`\\\u0000-\u001f\u007f]/.test(url)) return null;
-  let u; try{ u = new URL(url); }catch(e){ return null; }
-  if((u.protocol !== "http:" && u.protocol !== "https:") || !u.hostname) return null;
+  const m = HREF_OK.exec(url);
+  if(!m || /["<>`\\|]/.test(url) || (m[1] && +m[1] > 65535)) return null;
   return esc(url);
 }
 const scrollDown = () => stream.scrollTop = stream.scrollHeight;
@@ -457,18 +458,21 @@ const clearEmpty = () => { const e=$("#empty"); if(e) e.remove(); };
 /* ---------- markdown (with tables) ---------- */
 function md(src, opts){
   opts = opts || {};
-  src = src || "";
-  const blocks=[];
+  // \u0000 is the placeholder delimiter below; input must not be able to forge one.
+  src = (src || "").toString().replace(/\u0000/g, "");
+  const blocks=[], codes=[];
   src = src.replace(/```(\w+)?\n?([\s\S]*?)```/g,(m,l,c)=>{blocks.push(`<pre><code>${esc(c.replace(/\n$/,""))}</code></pre>`);return `\u0000${blocks.length-1}\u0000`;});
   src = esc(src);
-  src = src.replace(/`([^`]+)`/g,(m,c)=>`<code>${c}</code>`);
+  // Inline code is set aside so emphasis and links never rewrite it, then put back.
+  src = src.replace(/`([^`]+)`/g,(m,c)=>{codes.push(`<code>${c}</code>`);return `\u0000c${codes.length-1}\u0000`;});
   src = src.replace(/\*\*([^*]+)\*\*/g,"<strong>$1</strong>").replace(/(^|[^*])\*([^*\n]+)\*/g,"$1<em>$2</em>");
   // src is already escaped: undo that for the URL, validate it, and escape it once for the
-  // attribute. A rejected target keeps the link text and drops the link.
+  // attribute. A rejected target is kept whole as inert (already escaped) text.
   src = src.replace(/\[([^\]]+)\]\((https?:[^)]+)\)/g,(m,text,url)=>{
     const href=safeHref(unesc(url));
-    return href ? `<a href="${href}" target="_blank" rel="noopener noreferrer">${text}</a>` : text;
+    return href ? `<a href="${href}" target="_blank" rel="noopener noreferrer">${text}</a>` : m;
   });
+  src = src.replace(/\u0000c(\d+)\u0000/g,(m,n)=>codes[+n]);
   const lines=src.split("\n"); let html="",list=null,para=[],i=0;
   const flushP=()=>{ if(para.length){html+=`<p>${para.join("<br>")}</p>`;para=[];} };
   const closeL=()=>{ if(list){html+=`</${list}>`;list=null;} };
@@ -481,7 +485,7 @@ function md(src, opts){
       const head=t.slice(1,-1).split("|").map(x=>x.trim());
       let rows=[]; i+=2;
       while(i<lines.length && /^\|.*\|$/.test(lines[i].trim())){ rows.push(lines[i].trim().slice(1,-1).split("|").map(x=>x.trim())); i++; }
-      if(!rows.length || rows.every(r=>r.every(c=>c===""))){ html+=`<p>${esc(t)}</p>`; continue; }
+      if(!rows.length || rows.every(r=>r.every(c=>c===""))){ html+=`<p>${t}</p>`; continue; }  // t is escaped already
       html+="<table><thead><tr>"+head.map(h=>`<th>${h}</th>`).join("")+"</tr></thead><tbody>"+
         rows.map(r=>"<tr>"+r.map(c=>`<td>${c}</td>`).join("")+"</tr>").join("")+"</tbody></table>";
       continue;
@@ -964,7 +968,7 @@ const _strAi=$("#strLocalAi"); if(_strAi) _strAi.addEventListener("click",async(
       ? stringAiAppliedHtml({applied, skipped:j.skipped||[]})
       : `<div class="analysis-note compact"><strong>0</strong><span>${esc(`No strings to fix out of ${j.submitted||0} analysed.`)}</span></div>`;
     if(out) out.innerHTML=`<div class="local-ai-head">Local AI · ${esc(j.note||"reclassification")}</div>${note}${stringAiScopeHtml(j.submitted||0,q)}`;
-  }catch(e){ if(out) out.innerHTML=`<div class="findings-empty">${esc("Local AI error: ")+(e.message||e)}</div>`; }
+  }catch(e){ if(out) out.innerHTML=`<div class="findings-empty">${esc("Local AI error: "+(e.message||e))}</div>`; }
 });
 
 function cleanAiStringRef(value){
@@ -1351,7 +1355,7 @@ async function openNeo4j(){
         downloadText(r.cypher||"", `reforge_${sessionId}.cypher`);
         res.innerHTML=`<p class="n4j-err">${esc(`Sync failed (${r.reason||"error"}). Cypher script downloaded.`)}</p>`;
       }
-    }catch(e){ res.innerHTML=`<p class="n4j-err">${esc("Error: ")+(e.message||e)}</p>`; }
+    }catch(e){ res.innerHTML=`<p class="n4j-err">${esc("Error: "+(e.message||e))}</p>`; }
     finally{ syncBtn.disabled=false; syncBtn.textContent="Sync graph to Neo4j"; }
   });
 }
@@ -3770,9 +3774,9 @@ function tmAiResponseHtml(text) {
   }
   push();
   const html = cards.slice(0, 5).map(c =>
-    `<section class="tm-ai-card"><h4>${esc(c.title)}</h4><ul>${c.rows.slice(0, 4).map(r => `<li>${esc(r).slice(0, 260)}</li>`).join("")}</ul></section>`
+    `<section class="tm-ai-card"><h4>${esc(c.title)}</h4><ul>${c.rows.slice(0, 4).map(r => `<li>${esc(String(r).slice(0, 260))}</li>`).join("")}</ul></section>`
   ).join("");
-  return `<div class="tm-ai-a structured">${html || `<p>${esc(text).slice(0, 900)}</p>`}</div>`;
+  return `<div class="tm-ai-a structured">${html || `<p>${esc(String(text ?? "").slice(0, 900))}</p>`}</div>`;
 }
 
 /* ---------- graph summary for the AI + sending questions ---------- */
@@ -3875,7 +3879,7 @@ function tmRenderDossier(n) {
   const attrEntries = Object.entries(attrs).filter(([, v]) => v !== null && v !== undefined && v !== "");
   const attrRowsAll = attrEntries.slice(0, 60).map(([k, v]) => {
     const val = typeof v === "object" ? JSON.stringify(v, null, 2) : String(v);
-    return `<tr><td>${esc(k)}</td><td>${esc(val).slice(0, 2400)}</td></tr>`;
+    return `<tr><td>${esc(k)}</td><td>${esc(val.slice(0, 2400))}</td></tr>`;
   }).join("");
 
   box.innerHTML = `<div class="tm-dossier">`
