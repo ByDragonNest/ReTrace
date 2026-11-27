@@ -31,6 +31,23 @@ from mcp.server.fastmcp import FastMCP
 mcp = FastMCP("driver")
 CAP = 14000
 IS_WIN = sys.platform.startswith("win")
+#: Largest file the static tools read. Kernel drivers are a few MB; the cap is what keeps a
+#: model-chosen path (a disk image, a VM file) from being read whole into memory.
+MAX_FILE_BYTES = 64 * 1024 * 1024
+
+
+def _unreadable(path: str) -> str:
+    """"" when `path` is a regular file the static tools may read, else the reason."""
+    if not os.path.isfile(path):
+        return f"file not found: {path}"
+    try:
+        size = os.path.getsize(path)
+    except OSError as e:
+        return f"read error: {e}"
+    if size > MAX_FILE_BYTES:
+        return (f"refused: {path} is {size // (1024 * 1024)} MB, over the "
+                f"{MAX_FILE_BYTES // (1024 * 1024)} MB limit for a driver. Point at the .sys file.")
+    return ""
 
 METHODS = {
     0: ("METHOD_BUFFERED", "info",
@@ -182,6 +199,8 @@ def _pe_text_sections(path: str) -> List[Tuple[str, bytes, int]]:
         import pefile
     except ImportError:
         return []
+    if _unreadable(path):
+        return []
     try:
         pe = pefile.PE(path, fast_load=True)
     except Exception:  # noqa: BLE001
@@ -313,8 +332,9 @@ def list_ioctls(path: str, strict: bool = True, limit: int = 60) -> str:
 
     strict=false widens the search when a driver hides its codes behind a jump table, at the cost
     of many more false positives."""
-    if not os.path.isfile(path):
-        return f"file not found: {path}"
+    refused = _unreadable(path)
+    if refused:
+        return refused
     res = extract_ioctls(path, strict=strict)
     if "error" in res:
         return res["error"]
@@ -400,8 +420,9 @@ def driver_imports_audit(path: str) -> str:
 
     Also checks for the ProbeForRead/ProbeForWrite pair: their absence in a driver that exposes
     METHOD_NEITHER IOCTLs is a strong indicator of unvalidated user-mode pointers."""
-    if not os.path.isfile(path):
-        return f"file not found: {path}"
+    refused = _unreadable(path)
+    if refused:
+        return refused
     try:
         import pefile
     except ImportError:
@@ -460,11 +481,12 @@ def find_device_names(path: str, limit: int = 40) -> str:
     """Extract the device and symbolic-link names a driver creates (\\Device\\X, \\DosDevices\\X,
     \\??\\X). These are what a user-mode process opens with CreateFile, so they are the entry point
     to the whole IOCTL surface. Feed the result to device_access_check."""
-    if not os.path.isfile(path):
-        return f"file not found: {path}"
+    refused = _unreadable(path)
+    if refused:
+        return refused
     try:
         with open(path, "rb") as fh:
-            data = fh.read()
+            data = fh.read(MAX_FILE_BYTES + 1)
     except OSError as e:
         return f"read error: {e}"
 
@@ -625,8 +647,9 @@ def driver_attack_surface(path: str, strict: bool = True) -> str:
     device names, and the reachability question spelled out.
 
     This is the right entry point when the target installs a .sys file."""
-    if not os.path.isfile(path):
-        return f"file not found: {path}"
+    refused = _unreadable(path)
+    if refused:
+        return refused
     blocks = [f"# Driver attack surface: {os.path.basename(path)}\n",
               "## 1. Kernel imports\n" + driver_imports_audit(path),
               "\n## 2. Exposed IOCTLs\n" + list_ioctls(path, strict=strict, limit=30),

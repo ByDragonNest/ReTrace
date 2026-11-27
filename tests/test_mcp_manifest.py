@@ -109,11 +109,18 @@ _SUBPROCESS = re.compile(
     r"|asyncio\.create_subprocess_\w+|pty\.spawn)$")
 _RUNS_TARGET = re.compile(r"^frida\.(spawn|attach|resume)$|\.create_script$")
 #: x64dbg plugin endpoints that let the debuggee execute.
-_DEBUGGER_RESUME = re.compile(r"^(Debug/(Run|StepIn|StepOver|StepOut)|ExecCommand)$")
+_DEBUGGER_RESUME = re.compile(
+    r"^(Debug/(Run|StepIn|StepOver|StepOut)|Disasm/StepInWithDisasm|ExecCommand)$")
 _FILE_WRITE = re.compile(
-    r"^(os\.(remove|unlink|rmdir|removedirs|rename|renames|replace|makedirs|mkdir|truncate)"
-    r"|shutil\.(rmtree|move|copy|copy2|copyfile|copytree))$"
-    r"|\.(write_text|write_bytes|unlink|touch|rmdir)$")
+    r"^(os\.(remove|unlink|rmdir|removedirs|rename|renames|replace|makedirs|mkdir|truncate"
+    r"|chmod|lchmod|chown|lchown|symlink|link)"
+    r"|shutil\.(rmtree|move|copy|copy2|copyfile|copytree|unpack_archive))$"
+    r"|\.(write_text|write_bytes|unlink|touch|rmdir|extractall|extract|symlink_to"
+    r"|hardlink_to|chmod)$")
+#: `os.open` flags that create or modify a file.
+_OS_OPEN_WRITE = re.compile(r"O_(WRONLY|RDWR|CREAT|APPEND|TRUNC)")
+#: A file mode string, as opposed to a file name that happens to contain an `a`.
+_MODE = re.compile(r"[rwaxbtU+]{1,4}")
 _NETWORK = re.compile(
     r"^(requests\.(get|post|put|patch|delete|head|request|Session)"
     r"|urllib\.request\.(urlopen|Request)|httpx\.\w+|aiohttp\.\w+"
@@ -161,11 +168,22 @@ def _dotted(expr: ast.AST, imports: Dict[str, str]) -> str:
     return ".".join(reversed(parts))
 
 
-def _opens_for_writing(call: ast.Call) -> bool:
-    mode = call.args[1] if len(call.args) > 1 else next(
-        (k.value for k in call.keywords if k.arg == "mode"), None)
-    return isinstance(mode, ast.Constant) and isinstance(mode.value, str) \
-        and any(c in mode.value for c in "wax+")
+def _is_write_mode(node: Optional[ast.AST]) -> bool:
+    return isinstance(node, ast.Constant) and isinstance(node.value, str) \
+        and bool(_MODE.fullmatch(node.value)) and any(c in node.value for c in "wax+")
+
+
+def _opens_for_writing(call: ast.Call, name: str) -> bool:
+    """open(path, "w"), Path(...).open("w"), tarfile.open(path, "w"), os.open(path, O_WRONLY)."""
+    if name == "os.open":
+        return len(call.args) > 1 and bool(_OS_OPEN_WRITE.search(ast.unparse(call.args[1])))
+    keyword = next((k.value for k in call.keywords if k.arg == "mode"), None)
+    if name in ("open", "io.open", "builtins.open"):
+        return _is_write_mode(call.args[1] if len(call.args) > 1 else keyword)
+    if name.endswith(".open"):
+        # Path.open(mode), or a module-level open(name, mode): the mode is either position.
+        return any(_is_write_mode(a) for a in call.args[:2]) or _is_write_mode(keyword)
+    return False
 
 
 def _tainted(fn: ast.AST, params: Set[str]) -> Set[str]:
@@ -190,13 +208,72 @@ def _tainted(fn: ast.AST, params: Set[str]) -> Set[str]:
     return tainted
 
 
+def _derives(expr: ast.AST, tainted: Set[str]) -> Optional[str]:
+    """The tainted name `expr` is, or reads from: `path`, `path.name`, `path[0]`, `path.strip()`.
+
+    A call that takes the argument as a parameter (`_ps_quote(path)`, `shlex.quote(path)`) is
+    treated as a transformation, and so as a possible quoting step; a method called ON the
+    argument is not, because it returns the same text."""
+    if isinstance(expr, ast.Name):
+        return expr.id if expr.id in tainted else None
+    if isinstance(expr, (ast.Attribute, ast.Subscript)):
+        return _derives(expr.value, tainted)
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute):
+        return _derives(expr.func.value, tainted)
+    return None
+
+
+def _is_str(expr: ast.AST) -> bool:
+    return isinstance(expr, ast.JoinedStr) or (
+        isinstance(expr, ast.Constant) and isinstance(expr.value, str))
+
+
+def _add_leaves(expr: ast.AST) -> List[ast.AST]:
+    """Operands of an `a + b + c` chain."""
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        return _add_leaves(expr.left) + _add_leaves(expr.right)
+    return [expr]
+
+
+def _is_concat(expr: ast.AST) -> bool:
+    """`"..." + x`: a string concatenation, not a list one (`[binary] + args`) or arithmetic."""
+    leaves = _add_leaves(expr)
+    return len(leaves) > 1 and any(_is_str(n) for n in leaves) \
+        and not any(isinstance(n, (ast.List, ast.ListComp, ast.Tuple)) for n in leaves)
+
+
+def _argv_head(expr: ast.AST) -> Optional[ast.AST]:
+    """The program of an argv expression: `[prog, ...]` or `[prog, ...] + more`."""
+    first = _add_leaves(expr)[0]
+    return first.elts[0] if isinstance(first, ast.List) and first.elts else None
+
+
 def _raw_interpolations(expr: ast.AST, tainted: Set[str]) -> List[str]:
-    """Tainted names placed into an f-string as they are, with no quoting call around them."""
-    hits = []
-    for node in ast.walk(expr):
-        if isinstance(node, ast.FormattedValue) and isinstance(node.value, ast.Name) \
-                and node.value.id in tainted:
-            hits.append(node.value.id)
+    """Tainted values spliced into a string unquoted: f-string, `+`, `%` or `.format`."""
+    hits: List[str] = []
+
+    def add(value: ast.AST) -> None:
+        name = _derives(value, tainted)
+        if name:
+            hits.append(name)
+
+    if isinstance(expr, ast.JoinedStr):
+        for part in expr.values:
+            if isinstance(part, ast.FormattedValue):
+                add(part.value)
+    elif _is_concat(expr):
+        for leaf in _add_leaves(expr):
+            if _derives(leaf, tainted):
+                add(leaf)
+            else:
+                hits.extend(_raw_interpolations(leaf, tainted))
+    elif isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mod) and _is_str(expr.left):
+        for value in (expr.right.elts if isinstance(expr.right, ast.Tuple) else [expr.right]):
+            add(value)
+    elif isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute) \
+            and expr.func.attr == "format" and _is_str(expr.func.value):
+        for value in list(expr.args) + [k.value for k in expr.keywords]:
+            add(value)
     return hits
 
 
@@ -244,8 +321,7 @@ def scan(path: Path, server: str = "") -> ServerScan:
             if _RUNS_TARGET.search(name):
                 fn.direct.add(RUNS_TARGET)
                 fn.why.setdefault(RUNS_TARGET, name)
-            if _FILE_WRITE.search(name) or (name in ("open", "io.open", "builtins.open")
-                                            and _opens_for_writing(node)):
+            if _FILE_WRITE.search(name) or _opens_for_writing(node, name):
                 fn.direct.add(FILE_WRITE)
                 fn.why.setdefault(FILE_WRITE, name)
             if _NETWORK.match(name):
@@ -276,21 +352,28 @@ def scan(path: Path, server: str = "") -> ServerScan:
         if not fn.is_tool or SUBPROCESS not in reach[name]:
             continue
         tainted = _tainted(fn.node, fn.params)
-        for node in ast.walk(fn.node):
-            # A program path taken from an argument: `[binary] + args`.
-            if isinstance(node, ast.List) and node.elts and isinstance(node.elts[0], ast.Name) \
-                    and node.elts[0].id in tainted:
-                argv_from_argument.setdefault(
-                    name, f"argv starts with {node.elts[0].id!r}, derived from a tool argument")
-        # A command string built from a raw argument, then handed to something that runs it.
+        # What each local name may hold: an argv (`[prog, ...]`), or a string being built.
+        argvs: Dict[str, List[ast.AST]] = {}
+        strings: Set[str] = set()
         built: Dict[str, List[str]] = {}
         for node in ast.walk(fn.node):
-            if isinstance(node, ast.Assign):
-                hits = _raw_interpolations(node.value, tainted)
+            if not isinstance(node, (ast.Assign, ast.AugAssign)):
+                continue
+            targets = [t.id for t in (node.targets if isinstance(node, ast.Assign)
+                                      else [node.target]) if isinstance(t, ast.Name)]
+            head = _argv_head(node.value) if isinstance(node, ast.Assign) else None
+            if head is not None:
+                for t in targets:
+                    argvs.setdefault(t, []).append(head)
+            if _is_str(node.value) or _is_concat(node.value):
+                strings.update(targets)
+            hits = _raw_interpolations(node.value, tainted)
+            if isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Add) \
+                    and any(t in strings for t in targets):
+                hits = hits + [h for h in [_derives(node.value, tainted)] if h]
+            for t in targets:
                 if hits:
-                    for t in node.targets:
-                        if isinstance(t, ast.Name):
-                            built[t.id] = hits
+                    built.setdefault(t, []).extend(hits)
         for node in ast.walk(fn.node):
             if not isinstance(node, ast.Call):
                 continue
@@ -299,9 +382,22 @@ def scan(path: Path, server: str = "") -> ServerScan:
                 _SUBPROCESS.match(_dotted(node.func, imports))
             if not runs:
                 continue
+            # A program path taken from an argument: `[binary] + args`,
+            # `[os.path.abspath(binary)]`, directly or through a local name.
+            heads = argvs.get(node.args[0].id, []) if node.args and isinstance(
+                node.args[0], ast.Name) else [h for h in [_argv_head(node.args[0])] if h is not None] \
+                if node.args else []
+            for head in heads:
+                used = sorted({n.id for n in ast.walk(head)
+                               if isinstance(n, ast.Name) and n.id in tainted})
+                if used:
+                    argv_from_argument.setdefault(
+                        name, f"argv starts with {ast.unparse(head)!r}, derived from tool "
+                              f"argument(s) {used}")
+            # A command string built from a raw argument, then handed to something that runs it.
             for arg in node.args:
                 hits = built.get(arg.id, []) if isinstance(arg, ast.Name) else \
-                    (_raw_interpolations(arg, tainted) if isinstance(arg, ast.JoinedStr) else [])
+                    _raw_interpolations(arg, tainted)
                 if hits:
                     injections.setdefault(
                         name, f"argument(s) {sorted(set(hits))} interpolated unquoted into a "
@@ -412,12 +508,16 @@ def test_no_exemption_is_stale():
 
 # --------------------------------------------------------------------------- the scan itself
 _FIXTURE = '''
-import subprocess, os, shutil, urllib.request
+import subprocess, os, shutil, tarfile, urllib.request
+from pathlib import Path
 from mcp.server.fastmcp import FastMCP
 mcp = FastMCP("fixture")
 
-def _run(cmd):
-    return subprocess.run(cmd, capture_output=True)
+def _get(endpoint):
+    return endpoint
+
+def _run(cmd, timeout=60):
+    return subprocess.run(cmd, capture_output=True, timeout=timeout)
 
 def _ps(script):
     return _run(["powershell", "-Command", script])
@@ -432,8 +532,78 @@ def runs_what_it_is_given(binary: str, args: str = "") -> str:
     return str(_run(argv))
 
 @mcp.tool()
-def runs_a_fixed_tool(pcap: str) -> str:
-    return str(_run(["tshark", "-r", pcap]))
+def runs_a_fixed_tool(pcap: str, timeout: int = 60) -> str:
+    limit = timeout + 5                     # arithmetic on an argument is not a command string
+    return str(_run(["tshark", "-r", pcap, "-Y", f"frame.len > {timeout}"], limit))
+
+@mcp.tool()
+def runs_a_path_built_from_its_argument(binary: str) -> str:
+    return str(_run([os.path.abspath(binary), "--version"]))
+
+@mcp.tool()
+def injects_by_concatenation(path: str) -> str:
+    script = "Get-Item -LiteralPath '" + path + "'"
+    return str(_ps(script))
+
+@mcp.tool()
+def injects_by_format(path: str) -> str:
+    return str(_ps("Get-Item -LiteralPath '{}'".format(path)))
+
+@mcp.tool()
+def injects_by_percent(path: str) -> str:
+    return str(_ps("Get-Item -LiteralPath '%s'" % path))
+
+@mcp.tool()
+def injects_through_a_method(path: str) -> str:
+    script = f"Get-Item -LiteralPath '{path.strip()}'"
+    return str(_ps(script))
+
+@mcp.tool()
+def injects_by_appending(path: str) -> str:
+    script = "Get-Item -LiteralPath "
+    script += path
+    return str(_ps(script))
+
+@mcp.tool()
+def steps_and_disassembles() -> str:
+    return _get("Disasm/StepInWithDisasm")
+
+@mcp.tool()
+def opens_a_path_for_writing(path: str) -> str:
+    with Path(path).open("w") as fh:
+        fh.write("x")
+    return "ok"
+
+@mcp.tool()
+def opens_with_os_open(path: str) -> str:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT)
+    os.close(fd)
+    return "ok"
+
+@mcp.tool()
+def unpacks(path: str, dest: str) -> str:
+    tarfile.open(path).extractall(dest)
+    return "ok"
+
+@mcp.tool()
+def makes_executable(path: str) -> str:
+    os.chmod(path, 0o755)
+    return "ok"
+
+@mcp.tool()
+def plants_a_link(src: str, dst: str) -> str:
+    os.symlink(src, dst)
+    return "ok"
+
+@mcp.tool()
+def plants_a_hard_link(src: str, dst: str) -> str:
+    os.link(src, dst)
+    return "ok"
+
+@mcp.tool()
+def reads_an_archive(path: str) -> str:
+    with tarfile.open(path, "r") as tf:
+        return ",".join(tf.getnames())
 
 @mcp.tool()
 def injects(path: str) -> str:
@@ -478,8 +648,29 @@ def test_the_scan_sees_a_program_taken_from_an_argument(fixture_scan):
 
 
 def test_the_scan_sees_an_unquoted_argument_in_a_command_string(fixture_scan):
-    assert "injects" in fixture_scan.injections
+    for tool in ("injects", "injects_by_concatenation", "injects_by_format", "injects_by_percent",
+                 "injects_through_a_method", "injects_by_appending"):
+        assert tool in fixture_scan.injections, tool
     assert "quotes" not in fixture_scan.injections
+    assert "runs_a_fixed_tool" not in fixture_scan.injections
+
+
+def test_the_scan_sees_a_program_path_built_from_an_argument(fixture_scan):
+    assert "runs_a_path_built_from_its_argument" in fixture_scan.argv_from_argument
+
+
+def test_the_scan_sees_step_with_disasm_as_running_the_target(fixture_scan):
+    assert RUNS_TARGET in fixture_scan.reach["steps_and_disassembles"]
+
+
+@pytest.mark.parametrize("tool", ["opens_a_path_for_writing", "opens_with_os_open", "unpacks",
+                                  "makes_executable", "plants_a_link", "plants_a_hard_link"])
+def test_the_scan_sees_indirect_writes(fixture_scan, tool):
+    assert FILE_WRITE in fixture_scan.reach[tool]
+
+
+def test_a_read_mode_or_a_file_name_is_not_a_write(fixture_scan):
+    assert FILE_WRITE not in fixture_scan.reach["reads_an_archive"]
 
 
 def test_the_scan_sees_writes_deletes_and_egress(fixture_scan):

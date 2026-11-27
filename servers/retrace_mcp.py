@@ -19,7 +19,10 @@ the evidence actually allowed.
 import functools
 import json
 import os
+import re
+import sys
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
 import requests
 from mcp.server.fastmcp import FastMCP
@@ -41,16 +44,28 @@ def _headers() -> Dict[str, str]:
     return h
 
 
+# A project id is spliced into a URL path. Unchecked, `x/../../retention/purge?...#` from a
+# read-classed tool reached any route of the API (requests resolves `..` and drops `#`).
+_PROJECT_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
 def _pid(project: str) -> str:
     pid = project or os.environ.get("RETRACE_PROJECT", "")
     if not pid:
         raise ValueError("no project: set RETRACE_PROJECT or pass project=<id> "
                          "(retrace_projects lists them)")
-    return pid
+    if not _PROJECT_ID.fullmatch(pid):
+        raise ValueError(f"invalid project id {pid[:80]!r}: an id is 1-64 letters, digits, '-' "
+                         "or '_' (retrace_projects lists them)")
+    return quote(pid, safe="")
 
 
 def _call(method: str, path: str, body: Optional[Dict[str, Any]] = None,
           params: Optional[Dict[str, Any]] = None) -> Any:
+    # Second line of defence behind _pid: every path is built here from constants and ids, so a
+    # dot segment, a query or a fragment in it can only be an injection.
+    if any(seg in (".", "..") for seg in path.split("/")) or "?" in path or "#" in path:
+        return {"error": f"refused: unsafe API path {path[:120]!r}"}
     try:
         r = requests.request(method, _base() + path, headers=_headers(), json=body,
                              params=params, timeout=_TIMEOUT)
@@ -254,11 +269,69 @@ def retrace_raw_export(save_to: str, project: str = "") -> str:
     data = _call("GET", f"/projects/{_pid(project)}/raw-export")
     if not isinstance(data, dict) or "markdown" not in data:
         return _out(data)
-    path = os.path.abspath(save_to)
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(data["markdown"])
+    path, refused = _export_path(_pid(project), save_to)
+    if refused:
+        return refused
+    try:
+        # "x": never overwrite, and never follow a link planted at the final name.
+        with open(path, "x", encoding="utf-8") as fh:
+            fh.write(data["markdown"])
+    except FileExistsError:
+        return f"refused: {path} already exists; pass a new file name"
     return _out({"saved_to": path, "bytes": data.get("bytes")})
+
+
+#: Overrides the folder raw exports are written to (absolute path).
+EXPORT_DIR_ENV = "RETRACE_EXPORT_DIR"
+
+
+def _export_dir(pid: str) -> Optional[str]:
+    """The engagement folder for exports: RETRACE_EXPORT_DIR, else <workspace>/<pid>/exports."""
+    env = os.environ.get(EXPORT_DIR_ENV, "").strip()
+    if env:
+        env = os.path.expanduser(env)
+        return os.path.realpath(env) if os.path.isabs(env) else None
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        from _reforge_locator import ensure_reforge
+
+        root, _tried = ensure_reforge()
+        if not root:
+            return None
+        from reforge import workspace
+
+        return os.path.realpath(str(workspace.project_dir(pid) / "exports"))
+    except Exception:  # noqa: BLE001 - a broken reforge must not take the server down
+        return None
+
+
+def _export_path(pid: str, save_to: str):
+    """(absolute path, "") for a new Markdown file inside the export folder, else (None, why).
+
+    The export holds target strings verbatim, one per line. Written to `~/.zshrc` it is a shell
+    script the analyst runs at the next login, so the destination is confined and never replaced.
+    """
+    base = _export_dir(pid)
+    if not base:
+        return None, (f"refused: no export folder. Set {EXPORT_DIR_ENV} to an absolute folder, or "
+                      "run this server next to ReTrace so the project workspace can be found.")
+    name = (save_to or "").strip() or "raw-export.md"
+    target = os.path.realpath(os.path.join(base, name))
+    try:
+        inside = os.path.commonpath([target, base]) == base and target != base
+    except ValueError:
+        inside = False
+    if not inside:
+        return None, (f"refused: {save_to!r} is outside the export folder {base}. Pass a file "
+                      "name such as 'raw-export.md'; it is written there.")
+    if not target.lower().endswith(".md"):
+        return None, "refused: the export is Markdown; give the file name a .md extension"
+    if os.path.lexists(target):
+        return None, f"refused: {target} already exists; pass a new file name"
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    return target, ""
 
 
 if __name__ == "__main__":

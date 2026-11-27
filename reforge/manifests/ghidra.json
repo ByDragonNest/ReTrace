@@ -23,9 +23,123 @@
       "cost": "fast"
     },
     {
+      "name": "decompile_callers",
+      "risk_class": "safe_read",
+      "capability": "Decompiles the callers of a function.",
+      "cost": "fast"
+    },
+    {
+      "name": "decompile_function",
+      "risk_class": "safe_read",
+      "capability": "Decompiles a function by name.",
+      "cost": "fast"
+    },
+    {
+      "name": "decompile_function_by_address",
+      "risk_class": "safe_read",
+      "capability": "Decompiles the function at an address.",
+      "cost": "fast"
+    },
+    {
+      "name": "disassemble_function",
+      "risk_class": "safe_read",
+      "capability": "Disassembles the function at an address.",
+      "cost": "fast"
+    },
+    {
+      "name": "find_dangerous_imports",
+      "risk_class": "safe_read",
+      "capability": "Lists imported functions that map to dangerous sinks.",
+      "cost": "fast"
+    },
+    {
+      "name": "get_current_address",
+      "risk_class": "safe_read",
+      "capability": "Returns the address selected in the Ghidra UI.",
+      "cost": "fast"
+    },
+    {
+      "name": "get_current_function",
+      "risk_class": "safe_read",
+      "capability": "Returns the function selected in the Ghidra UI.",
+      "cost": "fast"
+    },
+    {
+      "name": "get_function_by_address",
+      "risk_class": "safe_read",
+      "capability": "Returns the function containing an address.",
+      "cost": "fast"
+    },
+    {
+      "name": "get_function_xrefs",
+      "risk_class": "safe_read",
+      "capability": "Lists the references to a function.",
+      "cost": "fast"
+    },
+    {
+      "name": "get_xrefs_from",
+      "risk_class": "safe_read",
+      "capability": "Lists the references from an address.",
+      "cost": "fast"
+    },
+    {
+      "name": "get_xrefs_to",
+      "risk_class": "safe_read",
+      "capability": "Lists the references to an address.",
+      "cost": "fast"
+    },
+    {
+      "name": "list_classes",
+      "risk_class": "safe_read",
+      "capability": "Lists the classes and namespaces of the program.",
+      "cost": "fast"
+    },
+    {
+      "name": "list_data_items",
+      "risk_class": "safe_read",
+      "capability": "Lists defined data items.",
+      "cost": "fast"
+    },
+    {
       "name": "list_exports",
       "risk_class": "safe_read",
       "capability": "Lists the exported symbols of the program loaded in Ghidra.",
+      "cost": "fast"
+    },
+    {
+      "name": "list_functions",
+      "risk_class": "safe_read",
+      "capability": "Lists the functions of the program.",
+      "cost": "fast"
+    },
+    {
+      "name": "list_imports",
+      "risk_class": "safe_read",
+      "capability": "Lists the imported symbols of the program.",
+      "cost": "fast"
+    },
+    {
+      "name": "list_methods",
+      "risk_class": "safe_read",
+      "capability": "Lists function names, paginated.",
+      "cost": "fast"
+    },
+    {
+      "name": "list_namespaces",
+      "risk_class": "safe_read",
+      "capability": "Lists non-global namespaces.",
+      "cost": "fast"
+    },
+    {
+      "name": "list_segments",
+      "risk_class": "safe_read",
+      "capability": "Lists the memory segments of the program.",
+      "cost": "fast"
+    },
+    {
+      "name": "list_strings",
+      "risk_class": "safe_read",
+      "capability": "Lists defined strings, optionally filtered.",
       "cost": "fast"
     },
     {
@@ -59,6 +173,12 @@
       "cost": "fast"
     },
     {
+      "name": "search_functions_by_name",
+      "risk_class": "safe_read",
+      "capability": "Searches functions by a substring of their name.",
+      "cost": "fast"
+    },
+    {
       "name": "set_decompiler_comment",
       "risk_class": "write_or_patch",
       "capability": "Modifies the Ghidra project database or the target bytes.",
@@ -80,6 +200,12 @@
       "name": "set_local_variable_type",
       "risk_class": "write_or_patch",
       "capability": "Modifies the Ghidra project database or the target bytes.",
+      "cost": "fast"
+    },
+    {
+      "name": "string_uses",
+      "risk_class": "safe_read",
+      "capability": "Lists the code that references a string.",
       "cost": "fast"
     },
     {

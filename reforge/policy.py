@@ -20,6 +20,7 @@ EXPLICIT_SAFE = {
     "set_function_prototype", "set_local_variable_type",
     "getpatchlist", "getpatchat",  # reads, not writes
     "list_exports",                # a module's export table: its attack surface, not a file export
+    "miscremotegetprocaddress",    # symbol lookup in the debuggee; "remote" is not a host here
 }
 
 # Always dangerous (explicit), regardless of keyword heuristics.
@@ -59,21 +60,29 @@ def classify(qualified_tool: str) -> Tuple[bool, str]:
 # These keywords are a FLOOR for servers that ship no manifest, and they can raise a declared
 # class, never lower it. So a keyword that also matches plain reads is not harmless caution: it
 # gates a read in every manifest that cannot argue back, and an operator who approves reads all
-# day stops reading approval cards. Each keyword below therefore names a verb, not a topic.
+# day stops reading approval cards. Narrowing one is just as dangerous the other way: an
+# unmanifested tool that no keyword matches falls to the floor, and a server that allow-lists
+# nothing (`allow_undeclared_tools`) gets its default class. Every exclusion below is a lookahead
+# or lookbehind on one known read, and tests/test_mcp_gateway.py pins both directions.
+#
+# Execution verbs. `script`, `exec`, `eval`, `shell`, `spawn`, `launch`, `attach` and `inject`
+# are the floor for an undeclared tool such as GhidraMCP's `execute_script`; the exclusions keep
+# `description`, `executable`, `retrieval`, `shellcode` and `attachment` reads.
 _DYNAMIC_RE = re.compile(r"(debugrun|debugstep|stepin|stepout|stepover|^run$|continue|"
-                         r"detonate|emulate|execute|execcommand)", re.IGNORECASE)
-# `export` only as a verb that produces a file (`export_report`, `raw_export`,
-# `export_query_results`), not the noun of a module's export table (`list_exports`,
-# `exported_functions`).
-_WRITE_RE = re.compile(r"(write|patch|assemble|alloc|free|setprotect|setpagerights|regset|"
-                       r"flagset|stackpush|stackpop|delete|remove|"
-                       r"(?:^|_)export(?!s(?:_|$)|ed))", re.IGNORECASE)
-# `http` only as a request verb (`http_get`, `send_http`), not the protocol a capture is filtered
-# on (`tshark_http` reads a local pcap). No bare `remote`: in a debugger it means "in the
-# debuggee" (`MiscRemoteGetProcAddress`), and an approval card that says "Contacts a remote
-# service" for a symbol lookup is misinformed consent.
-_NETWORK_RE = re.compile(r"(https?_?(?:get|post|put|request|send|call|client)|"
-                         r"(?:send|post|call)_?https?|fetch|download|upload|nvd|online|url|"
+                         r"detonate|emulate|execute|execcommand|"
+                         r"script(?!ion)|exec(?!utable)|(?:^|_)eval|eval(?:uate|expr)|"
+                         r"shell(?!code)|spawn|launch|attach(?!ment)|inject)", re.IGNORECASE)
+# `export` as a verb that produces a file (`export_report`, `RawExport`, `SaveExport`,
+# `exports_to_file`), not the noun of a module's export table (`list_exports`, `ListExports`,
+# `exported_functions`). Names are lowercased first, so no `_` boundary can be relied on.
+# `assemble` but not `disassemble`, which is a read.
+_WRITE_RE = re.compile(r"(write|patch|(?<!dis)assemble|alloc|free|setprotect|setpagerights|"
+                       r"regset|flagset|stackpush|stackpop|delete|remove|"
+                       r"export(?!s$|ed))", re.IGNORECASE)
+# `http` except `tshark_http`, which filters a local pcap. `remote` stays: an unmanifested
+# `remote_*` is more likely a host than a debuggee; x64dbg's MiscRemoteGetProcAddress is in
+# EXPLICIT_SAFE instead.
+_NETWORK_RE = re.compile(r"((?<!tshark_)http|fetch|download|upload|nvd|online|remote|url|"
                          r"detonat)", re.IGNORECASE)
 _SENSITIVE_READ_RE = re.compile(r"(memoryread|readmemory|dumpmemory|readmem|readfile|"
                                 r"read_file|getsecret|dump|cred|password|registryread)", re.IGNORECASE)
