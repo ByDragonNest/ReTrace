@@ -27,21 +27,22 @@ no rule, so Claude Code asks for it.
 `--merge` replaces only the rules a previous `--merge` added. It records them in a sidecar file
 next to the settings (`<settings>.retrace-rules.json`). Rules the user wrote are never removed, and
 a user `ask` or `deny` is never weakened: a tool the user asks for or denies is not added to
-`allow`. Two exceptions, both towards stricter:
+`allow`. Three exceptions, all towards stricter:
   * a bare whole-server allow for a manifested server (`mcp__ghidra`, `mcp__fuzz__*`), which this
     script wrote before it emitted per-tool rules, is dropped from `allow` and reported on stderr.
     It would auto-allow any tool the server grows. The same rule in `ask` or `deny` is kept.
-    Servers ReTrace no longer ships (RETIRED_SERVERS) count as manifested here, and rules for them
-    recorded in the sidecar are still removed, so an upgrade does not leave them allowed.
+    Servers ReTrace no longer ships (RETIRED_SERVERS) count as manifested here.
+  * an `allow` for a tool of a retired server (RETIRED_TOOLS, the exact names its last manifest
+    declared) is dropped and reported, with or without a sidecar. `ask` and `deny` are kept.
   * the sidecar is trusted only for rules this script could have generated
-    (`mcp__<manifested server>__<declared tool>`); any other entry is ignored, so an edited
-    sidecar cannot remove an unrelated user rule. A sidecar that is not valid JSON of the
+    (`mcp__<manifested server>__<declared tool>`, or a RETIRED_TOOLS rule); any other entry is
+    ignored, so an edited sidecar cannot remove an unrelated user rule. A sidecar that is not valid JSON of the
     expected shape stops the merge with nothing written.
 The two files are written one after the other: first the sidecar listing both the previous and
 the new rules, then the settings, then the sidecar with the new rules only, so an interrupted run
 leaves no generated rule unaccounted for. Deleting the sidecar makes every current rule count as
-the user's: nothing is removed on the next merge (except bare whole-server allows), so rules from
-an earlier mode stay until you remove them by hand.
+the user's: nothing is removed on the next merge (except bare whole-server allows and
+retired-tool allows), so rules from an earlier mode stay until you remove them by hand.
 Server names must match the keys in .mcp.json (they are the manifest `server` names).
 """
 from __future__ import annotations
@@ -88,6 +89,16 @@ RETIRED_SERVERS = {
     "libs": "W1-9: superseded by sbom (detect_components, then cve_lookup by version range)",
     "floss": "W1-9: obfuscated-string recovery is malware-analysis tooling",
 }
+#: The exact tools the retired servers' last manifests declared (reforge/manifests at f34277e).
+#: Frozen here because the manifests are deleted: these are the only rules an earlier run could
+#: have written for them, so they are the only ones a sidecar may claim.
+RETIRED_TOOLS = {
+    "findings": ("cvss_calculate", "export_report", "finding_add", "finding_delete", "finding_get",
+                 "finding_list", "finding_update"),
+    "libs": ("fingerprint_libraries",),
+    "floss": ("floss_obfuscated_strings",),
+}
+RETIRED_RULES = frozenset(f"mcp__{s}__{t}" for s, tools in RETIRED_TOOLS.items() for t in tools)
 
 
 def _resolved(server: str, tool: str, declared: str) -> str:
@@ -138,11 +149,6 @@ def declared_rules() -> set:
     return rules
 
 
-def _retired(rule: str) -> bool:
-    """`mcp__<retired server>__<anything>`: a per-tool rule an earlier run generated for it."""
-    return isinstance(rule, str) and any(rule.startswith(f"mcp__{s}__") for s in RETIRED_SERVERS)
-
-
 def _whole_server(rule: str, servers: set) -> bool:
     """`mcp__<server>` or `mcp__<server>__*` for a manifested server."""
     if not isinstance(rule, str) or not rule.startswith("mcp__"):
@@ -163,7 +169,7 @@ def merge(current: dict, generated: dict,
     dropped (see the module docstring).
     """
     generable = declared_rules()
-    owned = {key: {r for r in (owned or {}).get(key, []) if r in generable or _retired(r)}
+    owned = {key: {r for r in (owned or {}).get(key, []) if r in generable or r in RETIRED_RULES}
              for key in ("allow", "ask")}
     servers = manifested_servers() | set(RETIRED_SERVERS)
     perms = current.setdefault("permissions", {})
@@ -174,6 +180,12 @@ def merge(current: dict, generated: dict,
         print(f"dropped whole-server allow rule(s) {', '.join(sorted(dropped))}: they would "
               f"auto-allow any tool those servers add; per-tool rules replace them",
               file=sys.stderr)
+    retired = [r for r in user["allow"] if r in RETIRED_RULES]
+    if retired:
+        user["allow"] = [r for r in user["allow"] if r not in retired]
+        print(f"dropped allow rule(s) {', '.join(sorted(retired))}: ReTrace no longer ships "
+              f"these servers ({', '.join(sorted({r.split('__')[1] for r in retired}))}); an old "
+              f"copy must not run unattended", file=sys.stderr)
     deny = set(perms.get("deny", []))
     added: Dict[str, List[str]] = {"allow": [], "ask": []}
 

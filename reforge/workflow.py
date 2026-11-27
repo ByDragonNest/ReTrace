@@ -12,11 +12,16 @@ from . import findings as fx
 _SINK_TYPES = {"mem_copy", "format", "unbounded", "exec", "load", "alloc_int", "file"}
 
 
+#: Tools whose run means the components were inventoried. `libs__fingerprint_libraries` and
+#: `floss__floss_obfuscated_strings` belong to servers removed in W1-9: projects stored before that
+#: can still name them in their logs. `sbom__check_sbom_setup` only checks the tooling: not here.
+_INVENTORY_TOOLS = ("detect_components", "generate_sbom", "fingerprint_libraries",
+                    "floss_obfuscated_strings")
+
+
 def s_components(ev_sources, tool_names) -> bool:
-    """A component inventory was run. `floss` and `libs` are servers removed in W1-9: projects
-    stored before that can still name them in their evidence and logs."""
-    return (bool(ev_sources & {"floss"})
-            or any(t in tool_names for t in ("sbom", "detect_components", "floss", "libs")))
+    """A component inventory was run (see _INVENTORY_TOOLS)."""
+    return bool(ev_sources & {"floss"}) or any(t in tool_names for t in _INVENTORY_TOOLS)
 
 
 def snapshot(session) -> Dict[str, Any]:

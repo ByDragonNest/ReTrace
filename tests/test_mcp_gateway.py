@@ -535,7 +535,7 @@ def test_claude_code_merge_removes_rules_it_wrote_for_retired_servers():
     allows an earlier merge recorded in the sidecar must still be removed, not adopted as the
     user's: someone running an old copy of findings_mcp would otherwise call it unattended."""
     cp = _load("scripts/claude_permissions.py", "claude_permissions_t")
-    assert set(cp.RETIRED_SERVERS) == {"findings", "libs", "floss"}
+    assert set(cp.RETIRED_SERVERS) == set(cp.RETIRED_TOOLS) == {"findings", "libs", "floss"}
     old = ["mcp__findings__finding_add", "mcp__libs__fingerprint_libraries",
            "mcp__floss__floss_obfuscated_strings"]
     settings = {"permissions": {"allow": old + ["mcp__libs", "mcp__someone_elses__tool"]}}
@@ -543,6 +543,43 @@ def test_claude_code_merge_removes_rules_it_wrote_for_retired_servers():
     allow = settings["permissions"]["allow"]
     assert not [r for r in allow if r.startswith(("mcp__findings", "mcp__libs", "mcp__floss"))]
     assert "mcp__someone_elses__tool" in allow
+
+
+def test_retired_tool_allows_are_dropped_without_a_sidecar_and_ask_and_deny_are_kept(capsys):
+    """PoC 2: with no sidecar (deleted, or the rules hand-copied), `mcp__findings__finding_add`
+    in `allow` looked like the user's own rule and stayed."""
+    cp = _load("scripts/claude_permissions.py", "claude_permissions_t")
+    settings = {"permissions": {
+        "allow": ["mcp__findings__finding_add", "mcp__findings__finding_delete",
+                  "mcp__floss__floss_obfuscated_strings", "mcp__findings__mine"],
+        "ask": ["mcp__libs__fingerprint_libraries"],
+        "deny": ["mcp__findings__export_report"]}}
+    settings, _owned = cp.merge(settings, cp.build("assisted"))
+    perms = settings["permissions"]
+    assert "mcp__findings__finding_add" not in perms["allow"]
+    assert "mcp__findings__finding_delete" not in perms["allow"]
+    assert "mcp__floss__floss_obfuscated_strings" not in perms["allow"]
+    # Not a tool the old manifests declared: the user's own rule, left alone.
+    assert "mcp__findings__mine" in perms["allow"]
+    assert "mcp__libs__fingerprint_libraries" in perms["ask"]
+    assert perms["deny"] == ["mcp__findings__export_report"]
+    assert "no longer ships these servers" in capsys.readouterr().err
+
+
+def test_a_sidecar_may_claim_only_the_exact_retired_tools():
+    """PoC 1: honouring any `mcp__findings__*` entry let an edited sidecar delete a user rule
+    under a retired server's prefix, from `ask` included."""
+    cp = _load("scripts/claude_permissions.py", "claude_permissions_t")
+    assert cp.RETIRED_TOOLS["findings"] == (
+        "cvss_calculate", "export_report", "finding_add", "finding_delete", "finding_get",
+        "finding_list", "finding_update")
+    user_ask = ["mcp__findings__my_review_tool", "mcp__floss__something_else"]
+    settings = {"permissions": {"ask": list(user_ask) + ["mcp__findings__finding_get"]}}
+    owned = {"ask": user_ask + ["mcp__findings__finding_get"]}
+    settings, _owned = cp.merge(settings, cp.build("assisted"), owned)
+    ask = settings["permissions"]["ask"]
+    assert set(user_ask) <= set(ask), "a sidecar removed a rule this script never wrote"
+    assert "mcp__findings__finding_get" not in ask, "a declared retired tool is still owned"
 
 
 def test_a_tampered_sidecar_cannot_remove_a_user_rule(tmp_path, monkeypatch):

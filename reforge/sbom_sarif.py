@@ -197,8 +197,7 @@ def cyclonedx_from_session(session) -> Dict[str, Any]:
     path = getattr(session, "target_path", None)
     if path:
         try:
-            with open(path, "rb") as fh:
-                components = libs.fingerprint(fh.read())
+            components = libs.scan_file(path)["components"]
         except OSError:
             components = []
     # Fallback: derive the components from third_party_component findings.
