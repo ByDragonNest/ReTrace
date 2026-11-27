@@ -30,6 +30,7 @@ from collections import Counter
 from typing import Any, Dict, List
 
 from . import findings as fx
+from .report_export import disarm_emphasis, escape_cell, lead_escape
 from .session import Session
 
 CLASSIFICATION = "INTERNAL USE — CONFIDENTIAL"
@@ -134,20 +135,64 @@ def _strip_controls(text: str) -> str:
 
 
 def _neutral(text: Any) -> str:
-    """One line of prose with the Markdown that could forge a bold label, a link or a code span
-    disarmed.
+    """One line of prose with the Markdown that could forge a bold label, emphasis, a link or a
+    code span disarmed.
 
     For prose the report did not write (the model's, a writer-supplied field name): a `**...**`
-    pair cannot render a bold label of its own ("**Engine review: agrees.**") — its asterisks
-    become U+2217 —, `[x](https://...)` is not a link (`](` is split), and a backtick becomes an
-    apostrophe. A lone `*` (`char *buf`) and `__` (`__vsnprintf_wrapper`) are left alone: neither
-    exporter renders `__...__`, and a symbol must survive byte for byte. Never used for a
-    location or a symbol name: those go through `_cell` or `_code`.
+    or `*...*` pair cannot render bold or italic of its own ("**Engine review: agrees.**",
+    "*(verified by the engine)*") — its asterisks become U+2217 (`disarm_emphasis`) —,
+    `[x](https://...)` is not a link (`](` is split), and a backtick becomes an apostrophe. A `*`
+    that pairs with nothing (`char *buf`, `*argv[1] into char *buf`) and `__`
+    (`__vsnprintf_wrapper`) are left alone: neither renders as emphasis, and a symbol must
+    survive byte for byte. Never used for a location or a symbol name: those go through `_cell`
+    or `_code`.
     """
-    import re
-    t = _one_line(_strip_controls(str(text or "")))
-    t = re.sub(r"\*\*([^*]+)\*\*", "∗∗\\1∗∗", t)
+    t = disarm_emphasis(_one_line(_strip_controls(str(text or ""))))
     return t.replace("`", "'").replace("](", "] (")
+
+
+def _prose_text(text: Any) -> str:
+    """Multi-line prose the report neither wrote nor filters (an analyzer's or an analyst's
+    description, impact, evidence or recommendation), made safe to print after a label.
+
+    Its line breaks are kept: an analyzer's description can be a list of call sites, and
+    collapsing it would destroy what it says. Nothing in it can become report structure (W1-4
+    review H5: target-derived substrings reach this text):
+    - control and invisible format characters are removed, and a run of three or more
+      backticks prints as U+02CB (`defang_backticks`), so no line opens a code block;
+    - outside code spans, a `**...**` or `*...*` pair is disarmed (`disarm_emphasis`) and `](`
+      is split, so no bold label, emphasis or link of its own;
+    - every line after the first, which follows the label, starts with a backslash when its
+      first character would open a heading, a callout, a table row, a list item, a rule, an HTML
+      block or a fence (`lead_escape`); the exporters print that character as text.
+    Leading and trailing blank lines are dropped.
+    """
+    raw = str(text if text is not None else "").replace("\r\n", "\n").replace("\r", "\n")
+    out = [_inert_line(line) for line in raw.split("\n")]
+    while out and not out[0].strip():
+        out.pop(0)
+    while out and not out[-1].strip():
+        out.pop()
+    return "\n".join(out[:1] + [lead_escape(line) for line in out[1:]])
+
+
+def _inert_line(line: str) -> str:
+    """One line of prose the report did not write, with its code spans kept: control and
+    invisible characters removed, backtick runs defanged, and, outside code spans, emphasis
+    pairs disarmed and `](` split (see `_prose_text`)."""
+    import re
+    line = defang_backticks(_strip_controls(str(line or "").replace("\n", " ")))
+    # The disarming sees each code span as opaque text of the same length, so a pair is found
+    # across one (as CommonMark would) while the code itself is printed exactly.
+    masked = list(line)
+    for m in re.finditer(r"`[^`]+`", line):
+        masked[m.start():m.end()] = "x" * (m.end() - m.start())
+    flat = "".join(masked)
+    safe = disarm_emphasis(flat)
+    chars = [now if was != now else ch for ch, was, now in zip(line, flat, safe, strict=True)]
+    for m in re.finditer(r"\]\(", flat):
+        chars[m.start()] = "] "
+    return "".join(chars)
 
 
 def _code(text: Any) -> str:
@@ -158,16 +203,22 @@ def _code(text: Any) -> str:
 
 
 def _cell(text: Any) -> str:
-    """Any text printed in a Markdown table cell: one line, no control characters, and no `|`.
+    """Any text printed in a Markdown table cell: one line, no control characters, and every
+    `|` escaped as `\\|` (`escape_cell`).
 
     A `|` in a title used to add columns of its own ("... | Confirmed | Critical | 9.8"), and
-    Word dropped the real cells it pushed off the row. The exporters split rows on every `|`
-    (they do not honour `\\|`), so it is replaced with U+00A6, which reads the same. A run of
-    three or more backticks is printed as U+02CB (`defang_backticks`): it cannot open a code
-    block in a renderer that starts one at ``` (W1-8 review S1).
+    Word dropped the real cells it pushed off the row. Both exporters, like GFM, split a row
+    only on a `|` with no backslash before it and read `\\|` back as `|`, so the cell holds
+    exactly its text and nothing in it can end the cell. (It used to print U+00A6 instead,
+    because the exporters split on every `|`.) A run of three or more backticks is printed as
+    U+02CB (`defang_backticks`): it cannot open a code block in a renderer that starts one at
+    ``` (W1-8 review S1).
+
+    Applied once per cell, by `_row`: the helpers that build a cell's text (`_title_cell`,
+    `_text_cell`, `_cwe_str`) return it unescaped, so nothing is escaped twice.
     """
-    return defang_backticks(
-        _one_line(_strip_controls(str(text if text is not None else ""))).replace("|", "¦"))
+    return escape_cell(defang_backticks(
+        _one_line(_strip_controls(str(text if text is not None else "")))))
 
 
 def defang_backticks(text: str) -> str:
@@ -226,31 +277,33 @@ def _title(f: Dict[str, Any]) -> str:
 
 
 def _title_cell(f: Dict[str, Any]) -> str:
-    """A title in a table cell, marked when the AI model wrote it."""
-    return _cell(_title(f) + (" (model)" if _is_model(f) else ""))
+    """A title for a table cell (escaped by `_row`), marked when the AI model wrote it."""
+    return _title(f) + (" (model)" if _is_model(f) else "")
 
 
 def _text_cell(f: Dict[str, Any], key: str, n: int) -> str:
-    """A short owner text (recommendation, next step) in a table cell, marked when the AI
-    model wrote it, or "—"."""
+    """A short owner text (recommendation, next step) for a table cell (escaped by `_row`),
+    marked when the AI model wrote it, or "—"."""
     v = f.get(key)
     if isinstance(v, (list, tuple)):
         v = v[0] if v else ""
-    text = _model_text(v, f.get("evidence_refs")) if _is_model(f) else _one_line(v)
+    text = (_model_text(v, f.get("evidence_refs")) if _is_model(f)
+            else _inert_line(_one_line(v)))
     if not text:
         return "—"
-    return _cell(_clip(text, n) + (" (model)" if _is_model(f) else ""))
+    return _clip(text, n) + (" (model)" if _is_model(f) else "")
 
 
 def _cwe_str(f, default="—") -> str:
-    """Normalize a finding's `cwe` (list or string or absent) to a one-line display string."""
+    """Normalize a finding's `cwe` (list or string or absent) to a one-line display string
+    (unescaped: `_row` escapes a cell once)."""
     v = f.get("cwe")
     if not v:
         return default
     if isinstance(v, (list, tuple, set)):
-        items = [_one_line(x) for x in v if _one_line(x)]
-        return _cell(", ".join(dict.fromkeys(items))) or default
-    return _cell(v) or default
+        items = [_one_line(_strip_controls(str(x))) for x in v]
+        return ", ".join(dict.fromkeys(i for i in items if i)) or default
+    return _one_line(_strip_controls(str(v))) or default
 
 
 def _clip(text: str, n: int) -> str:
@@ -613,8 +666,11 @@ def _profile(session: Session) -> Dict[str, Any]:
 
 
 def _app_name(session: Session) -> str:
+    """The target's file name (or the project's name), as the report prints it in headings and
+    bold text: one line, neutralised like prose (a file name is the target's, not the
+    report's)."""
     p = _profile(session)
-    return p.get("file") or session.name or session.id
+    return _neutral(p.get("file") or session.name or session.id) or "(unnamed target)"
 
 
 def _missing_mitigations(rv: Dict[str, Any]) -> List[str]:
@@ -645,7 +701,7 @@ def _tool_summary(session: Session) -> List[str]:
 
 # ---------------------------------------------------------------- sections
 def _cover(session: Session, app_name: str) -> List[str]:
-    today = time.strftime("%d/%m/%Y")
+    today = time.strftime("%Y-%m-%d")
     return [
         f"# {T['title']}",
         f"## {app_name}",
@@ -740,7 +796,7 @@ def _plain_exec_summary(rv: Dict[str, Any], miss: List[str]) -> List[str]:
         if _is_model(f):
             text = _model_text(f["plain"], f.get("evidence_refs"))
             if text:
-                out.append(f"- **{_title(f)}** — {text} _(written by the AI model)_")
+                out.append(f"- **{_title(f)}** — {text} *(written by the AI model)*")
         else:
             out.append(f"- **{_title(f)}** — {_neutral(f['plain'])}")
     if picks:
@@ -926,7 +982,7 @@ def _reproducibility_section(session: Session) -> List[str]:
          "| | |", "|---|---|",
          f"| ReTrace version | `{data['retrace_version']}` |"]
     if data["artifact_sha256"]:
-        L.append(f"| Artifact SHA-256 | `{data['artifact_sha256']}` |")
+        L.append(_row("Artifact SHA-256", f"`{_ident(data['artifact_sha256'], 128)}`"))
     cfg = data["analysis_config"]
     L += [f"| Analysis configuration | `{cfg['fingerprint']}` |",
           _row("LLM provider / model", f"{cfg['llm_provider'] or 'none'} / {cfg['model'] or '—'}"),
@@ -986,20 +1042,154 @@ def _mitigation_profile(session: Session) -> List[str]:
     return L + [""]
 
 
+#: What each operating profile lets the model gateway send to a cloud provider
+#: (`model_gateway._ALLOWED_REMOTE`), in the report's words.
+_PROFILE_MEANING = {
+    "offline_deterministic": "no model may be called",
+    "local_only": "no cloud provider may be called; only the local-model provider",
+    "hybrid": ("a cloud provider may receive metadata and finding text, classified, redacted "
+               "and recorded in the egress ledger; strings, disassembly, decompiled code and "
+               "bytes of the artefact may not be sent to it"),
+    "frontier": ("a cloud provider may receive any class of context, including decompiled code "
+                 "and extracts of the artefact, classified, redacted and recorded in the egress "
+                 "ledger"),
+}
+
+
+def _endpoint_is_loopback(url: str) -> bool:
+    import ipaddress
+    from urllib.parse import urlsplit
+    try:
+        host = (urlsplit(str(url or "")).hostname or "").strip("[]").lower()
+    except ValueError:
+        return False
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def model_use(session: Session) -> Dict[str, Any]:
+    """What the project records about model use, and the egress settings in force, for the scope
+    section. Nothing here is assumed: a value comes from the project's metered model calls
+    (`session.llm_usage`), its findings and evidence, or the configuration read now.
+
+    Returns {profile, profile_meaning, calls: [{provider, model, n, remote, where}],
+    external_agents: [names], model_findings: n, conversation: bool}.
+    """
+    from . import config, model_gateway as _mg
+    profile = _mg.active_profile(config).value
+    counts: Counter = Counter()
+    for u in getattr(session, "llm_usage", None) or []:
+        if isinstance(u, dict):
+            counts[(str(u.get("provider") or "unknown"), str(u.get("model") or "unknown"))] += 1
+    calls = []
+    for (provider, model), n in sorted(counts.items()):
+        remote = _mg.is_remote(provider)
+        if remote:
+            where = "cloud"
+        elif provider == "local":
+            where = ("loopback" if _endpoint_is_loopback(getattr(config, "LOCAL_BASE_URL", ""))
+                     else "network")
+        else:
+            where = "unknown"
+        calls.append({"provider": provider, "model": model, "n": n, "remote": remote,
+                      "where": where})
+    agents = sorted({str(f.get("produced_by_tool"))[len("external:"):] or "agent"
+                     for f in session.findings or [] if isinstance(f, dict)
+                     and str(f.get("produced_by_tool") or "").startswith("external:")})
+    if any(isinstance(e, dict) and e.get("produced_by") == "bridge"
+           for e in getattr(session, "evidence", None) or []) and not agents:
+        agents = ["agent"]
+    return {
+        "profile": profile,
+        "profile_meaning": _PROFILE_MEANING.get(profile, "unknown profile"),
+        "calls": calls,
+        "external_agents": agents,
+        "model_findings": sum(1 for f in session.findings or []
+                              if isinstance(f, dict) and _is_model(f)),
+        "conversation": any(isinstance(m, dict) and m.get("role") == "assistant"
+                            for m in getattr(session, "messages", None) or []),
+    }
+
+
+def _model_use_rows(session: Session) -> List[str]:
+    """The scope rows on model use and egress (`model_use`). They state what is recorded and
+    what the settings permit; they never claim the analysis was offline or local-only unless
+    the records show it."""
+    mu = model_use(session)
+    rows = [_row("Operating profile (when this report was generated)",
+                 f"{mu['profile']}: {mu['profile_meaning']}")]
+    where_text = {
+        "cloud": ("cloud provider: the context of each request left the analysis host, "
+                  "classified and redacted under the operating profile, and the request is "
+                  "recorded in the egress ledger"),
+        "loopback": ("local-model provider at a loopback endpoint (as configured when this "
+                     "report was generated): requests stayed on the analysis host"),
+        "network": ("local-model provider at an endpoint that is not on the analysis host (as "
+                    "configured when this report was generated): the context of each request "
+                    "left the analysis host for that endpoint"),
+        "unknown": "provider not recognised: where its requests went is not recorded",
+    }
+    for c in mu["calls"]:
+        rows.append(_row("Model calls recorded",
+                         f"{c['provider']} / {c['model']}: "
+                         f"{_plural(c['n'], 'call', 'calls')}; {where_text[c['where']]}"))
+    if not mu["calls"]:
+        if mu["model_findings"] or mu["conversation"]:
+            rows.append(_row("Model calls recorded",
+                             "none metered for this project, although AI-model text is present; "
+                             "which model wrote it, and where it ran, is not recorded"))
+        else:
+            rows.append(_row("Model calls recorded", "none: no model call is recorded for this "
+                                                     "project"))
+    if mu["external_agents"]:
+        rows.append(_row("External agent",
+                         ", ".join(mu["external_agents"]) + ": findings or evidence were posted "
+                         "by an external agent; ReTrace does not record which model it used or "
+                         "where that model ran"))
+    return rows
+
+
+def _activity_window(session: Session) -> str:
+    """First and last recorded tool call, or "" when the log holds no timestamp."""
+    stamps = []
+    for e in getattr(session, "investigation_log", None) or []:
+        try:
+            stamps.append(float(e.get("ts")))
+        except (AttributeError, TypeError, ValueError):
+            continue
+    if not stamps:
+        return ""
+    first, last = _when(min(stamps)), _when(max(stamps))
+    if not first:
+        return ""
+    return (f"{first} to {last} (first and last recorded tool call)" if last != first
+            else f"{first} (one recorded tool call)")
+
+
 def _scope(session: Session, app_name: str) -> List[str]:
+    """The scope rows, from the target profile, the project's records and the settings in force.
+
+    W1-10: this used to print "Local analysis via ReTrace (offline)" and "White box" whatever
+    happened, under a default operating profile that permits cloud egress.
+    """
     p = _profile(session)
-    today = time.strftime("%d/%m/%Y")
-    return [
-        f"### {T['perimeter']}", "", f"| {T['elem']} | {T['value']} |", "| --- | --- |",
-        f"| Time window | {today} |",
-        "| Test mode | White box (binary analysis) |",
-        "| Execution mode | Local analysis via ReTrace (offline) |",
-        _row("Application", app_name),
-        _row("Format / Architecture", f"{p.get('format', 'n/a')} · {p.get('arch', 'n/a')}"),
-        _row("Size", f"{p.get('size', 'n/a')} bytes"),
-        _row("MD5", p.get("md5", "n/a")),
-        _row("SHA-256", p.get("sha256", "n/a")), "",
-    ]
+    L = [f"### {T['perimeter']}", "", f"| {T['elem']} | {T['value']} |", "| --- | --- |",
+         _row("Report generated", time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime()))]
+    window = _activity_window(session)
+    if window:
+        L.append(_row("Activity window", window))
+    L += [_row("Analysed artefact", "Compiled binary; no source code"),
+          *_model_use_rows(session),
+          _row("Application", app_name),
+          _row("Format / Architecture", f"{p.get('format', 'n/a')} · {p.get('arch', 'n/a')}"),
+          _row("Size", f"{p['size']} bytes" if p.get("size") is not None else "n/a"),
+          _row("MD5", p.get("md5", "n/a")),
+          _row("SHA-256", p.get("sha256", "n/a")), ""]
+    return L
 
 
 def _cwe_index(rv: Dict[str, Any]) -> List[str]:
@@ -1371,10 +1561,10 @@ def _cvss_block(f: Dict[str, Any]) -> List[str]:
 
 
 def _prose(f: Dict[str, Any], key: str) -> str:
-    """The owner's text for `key`. The AI model's (on a finding it owns) passes the claim filter
-    and is collapsed to one line; an analyzer's or analyst's is printed as written, except that
-    a run of three or more backticks prints as U+02CB (`defang_backticks`): a line of it cannot
-    open a code block and swallow the report after it (W1-8 review P4)."""
+    """The owner's text for `key`, to print after a label. The AI model's (on a finding it owns)
+    passes the claim filter and is collapsed to one line (`_model_text`); an analyzer's or
+    analyst's keeps its line breaks and is made inert line by line (`_prose_text`: no code
+    block, heading, table row, bold label or link of its own; W1-8 review P4, W1-4 review H5)."""
     v = f.get(key)
     if isinstance(v, (list, tuple)):
         v = " ".join(str(x) for x in v)
@@ -1382,7 +1572,17 @@ def _prose(f: Dict[str, Any], key: str) -> str:
         return ""
     if _is_model(f):
         return _model_text(v, f.get("evidence_refs"))
-    return defang_backticks(str(v))
+    return _prose_text(v)
+
+
+def _prose_line(f: Dict[str, Any], key: str) -> str:
+    """The owner's text for `key` on one line, for a sentence or a list item."""
+    if _is_model(f):
+        return _prose(f, key)
+    v = f.get(key)
+    if isinstance(v, (list, tuple)):
+        v = " ".join(str(x) for x in v)
+    return _neutral(v)
 
 
 def _limits(f: Dict[str, Any]) -> List[str]:
@@ -1447,7 +1647,7 @@ def _finding_table(f: Dict[str, Any], bucket: str) -> List[str]:
     if bucket in ("confirmed", "unconfirmed"):
         pairs += [(T["prio_row"], f.get("remediation_priority") or "—"),
                   (T["confidence"], f"{fx.confidence_pct(conf, fx.confidence(f))}%")]
-    pairs += [(T["location"], _cell(f.get("location")) or "—"), (T["evidences"], refs)]
+    pairs += [(T["location"], _one_line(f.get("location")) or "—"), (T["evidences"], refs)]
     return ([f"| {T['field']} | {T['value']} |", "| --- | --- |"]
             + [_row(k, v) for k, v in pairs] + [""])
 
@@ -1471,10 +1671,9 @@ def _refutation(f: Dict[str, Any]) -> List[str]:
                  f"{_neutral(applied[-1]['reason'])}")
         return L + [""]
     if creator == owner:
-        reason = _prose(f, "description")
+        reason = _prose_line(f, "description")
         who = " (written by the AI model)" if _is_model(f) else ""
-        L[0] += (f" **{T['reason_l']}{who}:** "
-                 f"{(reason if _is_model(f) else _neutral(reason)) or 'not recorded.'}")
+        L[0] += f" **{T['reason_l']}{who}:** {reason or 'not recorded.'}"
         return L + [""]
     L[0] += f" **{T['reason_l']}:** not recorded."
     text = f.get("description")
@@ -1530,7 +1729,7 @@ def _detailed(session: Session, rv: Dict[str, Any]) -> List[str]:
         L += [T["none_observations"], ""]
     for f in rv["observations"]:
         refs = _ids(f.get("evidence_refs")) or "none"
-        rec = _clip(_neutral(_prose(f, "recommendation")), 160)
+        rec = _clip(_prose_line(f, "recommendation"), 160)
         L.append(f"- **{_title(f)}** — {_status_label(f)}; "
                  f"{_code(f.get('location')) or 'no location'}; claimed by "
                  f"{_origin_label(f.get('origin'))}; evidence: {refs}."
@@ -1677,7 +1876,7 @@ def _cited_excerpts(evs: List[Dict[str, Any]], rv: Dict[str, Any]) -> List[str]:
 
 
 def _appendices(session: Session, rv: Dict[str, Any]) -> List[str]:
-    none_tool = "No tool calls recorded (offline analysis)."
+    none_tool = "No tool calls recorded."
     none_ev = "No evidence recorded."
     none_warn = "No validation warnings."
     L = [f"## {T['s9']}", "", f"### {T['appA']}", ""]
@@ -1880,10 +2079,10 @@ def template(lang: str | None = None) -> str:
 
     `lang` is accepted for call-site compatibility; the module is single-language (English) today.
     """
-    today = "dd/mm/yyyy"
+    today = "YYYY-MM-DD"
     return "\n".join([
         f"# {T['title']}",
-        "## [APPLICATION NAME / DM-VERSION]",
+        "## [APPLICATION NAME / VERSION]",
         "",
         f"> **{T['classif']}**",
         f"> **{T['date']}:** {today} · **{T['tool']}:** ReTrace",
@@ -1896,7 +2095,7 @@ def template(lang: str | None = None) -> str:
         f"## {T['s1']}", "_(standard table)_", "",
         f"## {T['s2']}", "[confidentiality text] · [disclaimer]", "",
         f"## {T['s3']}",
-        "In the period [DD/MM/YYYY – DD/MM/YYYY] the analysis of [APPLICATION] was carried out.",
+        "From [YYYY-MM-DD] to [YYYY-MM-DD] the analysis of [APPLICATION] was carried out.",
         f"**{T['risk_conf']}: [NONE / LOW / MEDIUM / HIGH / CRITICAL]** — confirmed findings only.",
         f"{T['risk_pot']}: [BAND] — a separate, hypothetical value.", "",
         f"| {T['sev']} | {T['nvuln']} | {T['confirmed_col']} | {T['tovalidate_col']} |",
@@ -1908,6 +2107,12 @@ def template(lang: str | None = None) -> str:
         "### CVSS", "_(standard severity table)_",
         f"### {T['perimeter']}",
         f"| {T['elem']} | {T['value']} |", "| --- | --- |",
+        "| Report generated | [YYYY-MM-DD HH:MM UTC] |",
+        "| Activity window | [first and last recorded tool call] |",
+        "| Analysed artefact | Compiled binary; no source code |",
+        "| Operating profile (when this report was generated) | [offline_deterministic / "
+        "local_only / hybrid / frontier: what it permits] |",
+        "| Model calls recorded | [provider / model: N calls; where the requests went] |",
         "| Application | [NAME] |", "| Format / Architecture | [PE/ELF · x86/x64] |",
         "| MD5 | [HASH] |", "| SHA-256 | [HASH] |", "",
         f"## {T['s5']}", "[strategic summary + distribution chart]", "",

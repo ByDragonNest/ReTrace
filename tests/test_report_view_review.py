@@ -41,6 +41,13 @@ def _add(s, f, origin=intake.ORIGIN_LLM, tool="llm"):
     s.add_finding(f, origin=origin, tool=tool)
 
 
+def _cells(row: str) -> list:
+    """A Markdown row's cells as both exporters and GFM read them: split on a `|` with no
+    backslash before it (W1-10: cells escape `|` as `\\|`; a plain `split("|")` counted the
+    escaped ones as columns)."""
+    return report_export.split_row(row)
+
+
 def _table_with(md: str, needle: str):
     """(header cells, row cells) of the first table row containing `needle`."""
     lines = md.splitlines()
@@ -49,8 +56,7 @@ def _table_with(md: str, needle: str):
             j = i
             while j > 0 and lines[j - 1].startswith("|"):
                 j -= 1
-            head = [c.strip() for c in lines[j].strip()[1:-1].split("|")]
-            return head, [c.strip() for c in ln.strip()[1:-1].split("|")]
+            return _cells(lines[j]), _cells(ln)
     raise AssertionError(f"no table row with {needle!r}")
 
 
@@ -170,8 +176,7 @@ def test_s1_bridge_forgery_and_crash(tmp_path, monkeypatch, authority):
                 j = i
                 while lines[j - 1].startswith("|"):
                     j -= 1
-                head = [c.strip() for c in lines[j].strip()[1:-1].split("|")]
-                row = [c.strip() for c in ln.strip()[1:-1].split("|")]
+                head, row = _cells(lines[j]), _cells(ln)
                 assert len(row) == len(head), ln
                 title = next(c for c in row if c.startswith("Stack overflow in parse_hdr"))
                 assert title.endswith("(model)"), row
@@ -249,9 +254,11 @@ def test_s4_a_pipe_cannot_add_columns_in_markdown(authority):
         j = i
         while lines[j - 1].startswith("|"):
             j -= 1
-        head = lines[j].strip()[1:-1].split("|")
-        assert len(lines[i].strip()[1:-1].split("|")) == len(head), lines[i]
-    assert "x ¦ y ¦ z" in md and "run it ¦ CONFIRMED_DYNAMIC ¦ agrees" in md
+        assert len(_cells(lines[i])) == len(_cells(lines[j])), lines[i]
+    # W1-10: the cell holds its text, `|` escaped (it used to print U+00A6).
+    assert "x \\| y \\| z" in md and "run it \\| CONFIRMED_DYNAMIC \\| agrees" in md
+    _head, row = _table_with(md, "run it")
+    assert "run it | CONFIRMED_DYNAMIC | agrees (model)" in row
 
 
 def test_s4_a_pipe_cannot_add_columns_in_html(authority):
@@ -669,7 +676,7 @@ def test_r3_fix5_appendix_a_and_b_cells_go_through_cell(authority):
         part = part[:part.index("\n### ", 5)]
         rows = [ln for ln in part.splitlines() if ln.startswith("|")]
         assert rows, section
-        widths = {len(ln.strip()[1:-1].split("|")) for ln in rows}
+        widths = {len(_cells(ln)) for ln in rows}
         assert len(widths) == 1, rows
 
 
