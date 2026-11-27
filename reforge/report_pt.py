@@ -3,9 +3,17 @@
 Produces one complete, professional report structure covering the full lifecycle of a binary
 vulnerability-research engagement:
   cover · definitions · classification/disclaimer · executive summary (with a plain-language
-  digest) · methodology/CVSS · scope · vulnerability overview · CWE index · summary table ·
-  prioritized remediation · detailed findings · conclusions · appendices (tool execution log,
-  evidence, validation warnings).
+  digest) · methodology/CVSS · scope · vulnerability overview · CWE index · summary tables ·
+  prioritized remediation · detailed findings (7A confirmed, 7B unconfirmed leads, 7C refuted,
+  7D observations) · conclusions · appendices (tool execution log, evidence, validation warnings).
+
+One bucketing feeds all of it: `report_view()` splits the engine view of the findings into
+confirmed, unconfirmed, refuted and observations, and the dashboard (`assessment.snapshot`) and
+the SARIF export read the same buckets. Each detailed finding carries its provenance: who claimed
+it, the evidence ids behind it, the deterministic engine's review, any model dispute, merged or
+related look-alikes and a capped status. Text the AI model wrote is labelled as the model's and
+passes the unsupported-claim filter. CVSS is shown only for confirmed findings, with its source,
+and is never estimated (`cvss_assessment`, the function W1-7 replaces).
 
 The backbone is fully DETERMINISTIC — built from the structured findings and the target profile —
 so a complete, well-formatted report exists even with no LLM configured. If an LLM provider is
@@ -34,7 +42,10 @@ _STR = {
     "version": "Version", "changes": "Changes", "first": "First issue",
     "s1": "1. Definitions and acronyms", "term": "Term", "desc": "Description",
     "s2": "2. Classification and confidentiality", "disclaimer": "Disclaimer",
-    "s3": "3. Executive Summary", "sev": "Severity", "nvuln": "Number of Vulnerabilities",
+    "s3": "3. Executive Summary", "sev": "Severity",
+    "nvuln": "Number of Vulnerabilities (confirmed + to validate)",
+    "confirmed_col": "Confirmed", "tovalidate_col": "To validate",
+    "risk_conf": "Confirmed risk", "risk_pot": "Risk if the open leads are confirmed",
     "crit": "Critical", "high": "High", "med": "Medium", "low": "Low", "info": "Informational",
     "s4": "4. Activity description", "obj": "Objectives and methodology",
     "cvss_def": "Definition", "perimeter": "Scope definition (technical data)",
@@ -43,6 +54,16 @@ _STR = {
     "s6": "6. Vulnerability summary and assessment sheet",
     "vuln": "Vulnerability", "reco": "Recommendation",
     "s7": "7. Detailed vulnerability analysis",
+    "s7a": "7A Confirmed vulnerabilities", "s7b": "7B Unconfirmed leads (to validate)",
+    "s7c": "7C Refuted hypotheses", "s7d": "7D Observations (not vulnerabilities)",
+    "none_confirmed": "No vulnerability was confirmed.",
+    "none_unconfirmed": "No unconfirmed lead remains open.",
+    "none_refuted": "No hypothesis was refuted.",
+    "none_observations": "No observation recorded.",
+    "fid": "Finding id", "conf_sev": "Confirmed severity",
+    "pot_sev_worst": "Potential severity (worst case)", "prio_row": "Remediation priority",
+    "prov_h": "Provenance", "limits_h": "Limits", "refuted_by": "Refuted by",
+    "reason_l": "Reason",
     "field": "Field", "status": "Status", "confidence": "Confidence",
     "location": "Location", "evidences": "Evidence",
     "descr_l": "Description", "impact_l": "Impact", "evid_act": "Activity evidence", "reco_l": "Recommendation",
@@ -51,35 +72,78 @@ _STR = {
     "appB": "Appendix B — Collected evidence", "appC": "Appendix C — Limits and validation",
     "tool_h": "Tool", "calls": "Calls", "errors": "Errors",
     "id": "ID", "source": "Source", "synth": "Summary",
-    "end": "End of report", "risk_low": "LOW", "risk_mid": "MEDIUM", "risk_high": "HIGH",
-    "no_vuln": "No vulnerability recorded", "no_detail": "No vulnerability to detail.",
+    "end": "End of report", "no_detail": "No finding to detail.",
     "cwe_idx": "5.1 CWE index", "cwe_col": "CWE", "nfind": "Findings", "maxsev": "Max severity",
     "plain_h": "In plain language (executive digest)", "mitig_h": "4.1 Mitigation profile",
     "mitig_col": "Mitigation", "present": "Present", "absent": "Absent",
     "ai_h1": "10. Management summary (AI-assisted)",
     "ai_h2": "11. Prioritized remediation plan (AI-assisted)",
-    "toc": "Contents", "total": "Total", "risk_overall": "Overall risk",
-    "distrib": "Distribution by severity", "vulns_word": "vulnerabilities",
-    "s6_1": "6.1 Remediation priorities", "prio": "Priority",
-    "action": "Recommended action",
-    "remediation_intro": "Actions ordered by urgency (severity and level of confirmation). "
-                         "Start from the top: the leading items combine the worst impact with the "
-                         "highest certainty of exploitability.",
+    "toc": "Contents", "total": "Total",
+    "distrib": "Distribution by severity (confirmed vulnerabilities and unconfirmed leads)",
+    "s6_1": "6.1 Confirmed vulnerabilities", "s6_2": "6.2 Unconfirmed leads (to validate)",
+    "s6_3": "6.3 Remediation priorities", "prio": "Priority",
+    "action": "Recommended action", "engine_col": "Engine review", "lead_col": "Lead",
+    "claimed_col": "Claimed severity (not demonstrated)",
+    "pot_col": "Potential severity (if confirmed)", "next_col": "Next step to validate",
+    "basis_col": "Basis",
+    "no_conf": "No confirmed vulnerability", "no_lead": "No open lead",
+    "remediation_intro": "Actions ordered by the engine's remediation priority (P1 to P4), then "
+                         "by severity. A confirmed vulnerability ranks above an unconfirmed lead "
+                         "of the same priority; a lead is at best P3, because its first action is "
+                         "to validate it.",
     "no_remediation": "No remediation required: no vulnerabilities were recorded.",
 }
 
 T = _STR  # module-level shortcut (single language)
 
-# Severity → CVSS band (deterministic mapping, v3.1 qualitative ranges).
+# Severity bands, five of them everywhere: CRITICAL is never folded into HIGH.
 _SEV_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
 _SEV_LABEL = {"CRITICAL": "Critical", "HIGH": "High", "MEDIUM": "Medium", "LOW": "Low", "INFO": "Informational"}
-_CVSS_BAND = {"CRITICAL": "9.0 – 10.0", "HIGH": "7.0 – 8.9", "MEDIUM": "4.0 – 6.9",
-              "LOW": "0.1 – 3.9", "INFO": "N/A"}
-_CVSS_REPR = {"CRITICAL": "9.8", "HIGH": "8.1", "MEDIUM": "6.1", "LOW": "3.1", "INFO": "0.0"}
+_BANDS = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
+
+#: Who wrote a finding, in the words the report uses. No origin means a record stored before
+#: admission existed, which the engine treats as an analyst's (`intake._origin_of`).
+_ORIGIN_LABEL = {"llm": "AI model", "human": "analyst", "static_analysis": "static analyzer",
+                 "heuristics": "heuristic engine", "dynamic_analysis": "dynamic analyzer"}
+_ANALYZER_ORIGINS = ("static_analysis", "heuristics", "dynamic_analysis")
+
+
+def _band(v: Any) -> str:
+    t = str(v or "").strip().upper()
+    return t if t in _SEV_ORDER else "INFO"
 
 
 def _sev(f) -> int:
-    return _SEV_ORDER.get((f.get("severity") or "INFO").upper(), 4)
+    return _SEV_ORDER[_band(f.get("severity"))]
+
+
+def _one_line(text: Any) -> str:
+    """All whitespace, newlines included, collapsed: the text cannot open a heading, a section
+    or a table row of its own."""
+    return " ".join(str(text or "").split())
+
+
+def _model_text(text: Any, known: Any = ()) -> str:
+    """Text the AI model wrote, made safe to print inside a labelled line.
+
+    The same treatment the Model note has had since W1-1: the unsupported-claim filter
+    (`claims.review`, which drops overclaims, fabricated context and citations of evidence ids
+    that do not exist) and newline collapsing. Returns "" when nothing survives the filter.
+    """
+    from .engine import claims
+    flat = _one_line(text)
+    if not flat:
+        return ""
+    return _one_line(claims.review(flat, {str(r) for r in known or []})["clean_text"])
+
+
+def _origin_label(origin: Any) -> str:
+    o = str(origin or "")
+    return _ORIGIN_LABEL.get(o, "analyst (record without an origin)" if not o else o)
+
+
+def _is_model(f: Dict[str, Any]) -> bool:
+    return str(f.get("origin") or "") == "llm"
 
 
 def _cwe_str(f, default="—") -> str:
@@ -127,66 +191,284 @@ def _slugify(text: str) -> str:
 
 
 def _sev_label(f) -> str:
-    return _SEV_LABEL.get((f.get("severity") or "INFO").upper(), "Informational")
+    return _SEV_LABEL[_band(f.get("severity"))]
 
 
-def _counts(F) -> Dict[str, int]:
-    """Severity distribution over UNIQUE VULNERABILITY-CANDIDATE findings.
+def _status_label(f) -> str:
+    """The canonical engine status (CONFIRMED_STATIC, HYPOTHESIS, ...), never a softer alias."""
+    from .engine import status as _st
+    return _st.normalize(f.get("status"))
 
-    Aggregated children never inflate counts. Neutral observations (hardening/mitigation gaps) and
-    rejected findings are excluded — they are reported in their own sections and are not
-    vulnerabilities, so counting them here overstated the vulnerability totals. Prompt §4/§13/§17.
+
+# ---------------------------------------------------------------- the report view (W1-4)
+#: The four buckets, in report order. Each finding is in exactly one.
+BUCKETS = ("confirmed", "unconfirmed", "refuted", "observations")
+_SECTION_LETTER = {"confirmed": "A", "unconfirmed": "B", "refuted": "C"}
+
+
+def bucket_of(f: Dict[str, Any]) -> str:
+    """The bucket of ONE engine-reviewed finding. The engine lattice is the only classifier.
+
+    - `refuted`: REJECTED (first: a rejected hardening item is still a refuted claim);
+    - `observations`: hardening, OBSERVATION, and an INDICATOR at INFO (attack surface);
+    - `confirmed`: CONFIRMED_STATIC or CONFIRMED_DYNAMIC;
+    - `unconfirmed`: PROBABLE, HYPOTHESIS, and an INDICATOR above INFO (a lead to validate).
+
+    Read the status of the ENGINE VIEW (`report_view`), not the stored one: under deterministic
+    authority the view is gated, under LLM authority it is the model's status with the engine's
+    verdict beside it.
     """
-    from .engine import dedup as _dd
-    uniq = _dd.deduplicate([dict(f) for f in F])
-    c = {k: 0 for k in _SEV_ORDER}
-    for f in uniq:
-        if fx.category(f) in ("observation", "rejected"):
-            continue
-        s = (f.get("severity") or "INFO").upper()
-        c[s] = c.get(s, 0) + 1
+    from .engine import status as _st
+    s = _st.normalize(f.get("status"))
+    if s == _st.REJECTED:
+        return "refuted"
+    if str(f.get("vuln_type") or "").strip().lower() == "hardening" or s == _st.OBSERVATION:
+        return "observations"
+    if _st.is_confirmed(s):
+        return "confirmed"
+    if s == _st.INDICATOR and _band(f.get("severity")) == "INFO":
+        return "observations"
+    return "unconfirmed"
+
+
+def _finding_key(f: Dict[str, Any]) -> tuple:
+    # Session._finding_key: the (title, location) a stored finding is matched on.
+    return ((f.get("title") or "").strip().lower(), (f.get("location") or "").strip().lower())
+
+
+def _worst(found: List[Dict[str, Any]], field: str) -> str:
+    """The worst band of `field` (falling back to `severity`) over `found`; NONE when empty."""
+    if not found:
+        return "NONE"
+    return min((_band(f.get(field) or f.get("severity")) for f in found), key=_SEV_ORDER.get)
+
+
+def _sev_counts(found: List[Dict[str, Any]]) -> Dict[str, int]:
+    c = {b: 0 for b in _BANDS}
+    for f in found:
+        c[_band(f.get("severity"))] += 1
     return c
 
 
-def _risk_split(F) -> Dict[str, Any]:
-    """Dual overall risk: confirmed-only vs potential-if-hypotheses-confirmed (prompt §13)."""
-    from .engine import schema as _esc, dedup as _dd
-    uniq = _dd.deduplicate([dict(f) for f in F])
-    return _esc.overall_risk(uniq)
+def _authority() -> str:
+    try:
+        from . import config
+        return "llm" if str(getattr(config, "FINDING_AUTHORITY", "llm")).lower() == "llm" \
+            else "deterministic"
+    except Exception:  # pragma: no cover - config import cannot really fail here
+        return "llm"
 
 
-def _overall_risk(F) -> str:
-    """Overall CONFIRMED risk only — hypotheses do not raise it (prompt §13)."""
-    split = _risk_split(F)
-    band = split.get("overall_confirmed_risk", "NONE")
-    if band in ("CRITICAL", "HIGH"):
-        return T["risk_high"]
-    if band == "MEDIUM":
-        return T["risk_mid"]
-    return T["risk_low"]
+def report_view(session) -> Dict[str, Any]:
+    """The single bucketing of a project's findings. Everything that counts findings uses it.
 
+    Built once on the engine view (`_engine_view`: each finding reviewed with the project's
+    evidence under the current authority, then deduplicated), and split by `bucket_of`. The
+    report body, the executive summary, the dashboard (`assessment.snapshot`) and the SARIF
+    export all read these buckets, so they cannot disagree about what is confirmed.
 
-def _cvss_score(f) -> str:
-    """Numeric CVSS string, gated by confirmation (prompt §2/§13).
-
-    CVSS is withheld ("N/A") for anything that is not CONFIRMED_STATIC/DYNAMIC — a hypothesis must
-    never carry a CVSS number. For confirmed findings we prefer a fully-justified vector; failing
-    that, an explicit numeric cvss field; we never invent a band-representative score.
+    Returns a dict:
+      findings            every view finding (copies; the stored findings are not touched)
+      confirmed, unconfirmed, refuted, observations    the four buckets, each sorted
+      counts              {bucket: n, "hardening": n, "informational": n}
+      severity            {"confirmed": {band: n}, "unconfirmed": {band: n}, "total": {band: n}}
+      risk                {"confirmed": band|NONE, "potential": band|NONE}: the confirmed risk,
+                          and, separately, the risk if every open lead were confirmed
+      disagreements       findings whose `deterministic_review.agrees` is False
+      capped              findings carrying a `status_capped_note`
+      disputes            findings carrying a pending `model_dispute`
+      sections            {finding id: "7A.1" | "7B.2" | "7C.1"}
+      cvss                {"confirmed": n, "scored": n}: confirmed findings with a complete vector
+      authority           "llm" | "deterministic" (the current setting)
     """
-    from . import severity as _sevmod
-    from .engine import status as _est, schema as _esc
-    if not _est.is_confirmed(f.get("status")):
-        return "N/A"
+    findings = _engine_view(session)
+    # The engine view re-derives `declared_status` from the STORED status, and under LLM
+    # authority drops the admission-time `status_capped_note` (the review only notes a cap it
+    # makes itself). What the writer declared, and the cap admission applied, are only on the
+    # stored record.
+    stored = {_finding_key(f): f
+              for f in (getattr(session, "findings", None) or []) if isinstance(f, dict)}
+    for f in findings:
+        rec = stored.get(_finding_key(f)) or {}
+        if rec.get("declared_status"):
+            f["declared_at_admission"] = str(rec["declared_status"])
+        if rec.get("status_capped_note") and not f.get("status_capped_note"):
+            f["status_capped_note"] = str(rec["status_capped_note"])
+
+    buckets: Dict[str, List[Dict[str, Any]]] = {b: [] for b in BUCKETS}
+    for f in findings:
+        buckets[bucket_of(f)].append(f)
+
+    def conf(f):
+        return -fx.confidence_value(f.get("confidence"), fx.confidence(f))
+
+    buckets["confirmed"].sort(key=lambda f: (_SEV_ORDER[_band(f.get("confirmed_severity")
+                                                              or f.get("severity"))],
+                                             str(f.get("remediation_priority") or "P9"), conf(f)))
+    buckets["unconfirmed"].sort(key=lambda f: (_SEV_ORDER[_band(f.get("potential_severity")
+                                                                or f.get("severity"))],
+                                               _sev(f), conf(f)))
+    buckets["observations"].sort(key=_sev)
+
+    sections: Dict[str, str] = {}
+    for name, letter in _SECTION_LETTER.items():
+        for i, f in enumerate(buckets[name], 1):
+            if f.get("id"):
+                sections[str(f["id"])] = f"7{letter}.{i}"
+
+    severity = {name: _sev_counts(buckets[name]) for name in ("confirmed", "unconfirmed")}
+    severity["total"] = {b: severity["confirmed"][b] + severity["unconfirmed"][b] for b in _BANDS}
+    hardening = [f for f in buckets["observations"]
+                 if str(f.get("vuln_type") or "").strip().lower() == "hardening"]
+    scored = sum(1 for f in buckets["confirmed"] if cvss_assessment(f)["score"] is not None)
+    return {
+        "findings": findings,
+        **buckets,
+        "counts": {**{b: len(buckets[b]) for b in BUCKETS},
+                   "hardening": len(hardening),
+                   "informational": len(buckets["observations"]) - len(hardening)},
+        "severity": severity,
+        "risk": {"confirmed": _worst(buckets["confirmed"], "confirmed_severity"),
+                 "potential": _worst(buckets["confirmed"] + buckets["unconfirmed"],
+                                     "potential_severity")},
+        "disagreements": [f for f in findings
+                          if (f.get("deterministic_review") or {}).get("agrees") is False],
+        "capped": [f for f in findings if f.get("status_capped_note")],
+        "disputes": [f for f in findings if f.get("model_dispute")],
+        "sections": sections,
+        "cvss": {"confirmed": len(buckets["confirmed"]), "scored": scored},
+        "authority": _authority(),
+    }
+
+
+# ---------------------------------------------------------------- CVSS (rendering side)
+_CVSS_METRICS = ("AV", "AC", "PR", "UI", "S", "C", "I", "A")
+_CVSS_SOURCE_LABEL = {"engine-justified": "engine-justified (every metric cites an evidence id)",
+                      "model-authored": "authored by the AI model",
+                      "analyst-assessed": "analyst-assessed"}
+
+
+def _vector_text(vector: Any) -> str:
+    """A vector as printable text. A vector only contains these characters; anything else in a
+    model-supplied string is dropped, so it cannot break the table cell it is printed in."""
+    import re
+    return re.sub(r"[^A-Za-z0-9:/.() ]", "", _one_line(vector))[:120]
+
+
+def _vector_metrics(vector: str) -> Dict[str, str]:
+    body = str(vector or "").split("(")[0].strip()
+    parts = [p for p in body.split("/") if ":" in p and not p.upper().startswith("CVSS:")]
+    return {k.strip().upper(): v.strip().upper() for k, v in (p.split(":", 1) for p in parts)}
+
+
+def cvss_assessment(f: Dict[str, Any]) -> Dict[str, Any]:
+    """What the report says about a finding's CVSS. THE SEAM W1-7 REPLACES.
+
+    W1-7 brings the strict CVSS module (`engine/cvss.py`: `parse`, `base_score`, `band`) and
+    stores `cvss_rationale` at admission. Until then this function uses the existing scorer
+    (`engine.schema.cvss_from_vector` / `justified_cvss`) and the severity shown stays the
+    finding's own band; nothing here derives a severity from a score. Rules (ADR 0007 §7):
+
+    - no vector is ever invented or "estimated";
+    - unconfirmed, refuted and observation entries carry no vector, whatever is stored;
+    - a vector is shown with its source: `engine-justified` only for a deterministic analyzer's
+      finding whose every metric maps to a cited evidence id; a vector the AI model supplied is
+      `model-authored` and an analyst's is `analyst-assessed`, even when each metric cites an
+      evidence id (the author chose the metric and the citation);
+    - a per-metric rationale is listed when one is stored (`cvss_rationale`, metric -> sentence;
+      `cvss_justification`, metric -> evidence id).
+
+    Returns {score, vector, source, label, note, rationale: [(metric, value, text, evidence id)]}
+    where `label` is the one-cell summary for tables.
+    """
+    from .engine import schema as _esc
+    out: Dict[str, Any] = {"score": None, "vector": None, "source": None, "label": "",
+                           "note": "", "rationale": []}
+    bucket = bucket_of(f)
+    if bucket == "refuted":
+        out["label"] = "Not applicable (refuted)"
+        return out
+    if bucket == "observations":
+        out["label"] = "Not applicable (observation)"
+        return out
+    if bucket == "unconfirmed":
+        pot = _SEV_LABEL[_band(f.get("potential_severity") or f.get("severity"))]
+        out["label"] = f"Withheld: not confirmed (potential severity: {pot})"
+        if f.get("llm_cvss_vector") or f.get("cvss_vector"):
+            out["note"] = ("A vector is recorded on this finding; it is not reported while the "
+                           "finding is unconfirmed.")
+        return out
+
+    origin = str(f.get("origin") or "")
+    source = ("engine-justified" if origin in _ANALYZER_ORIGINS
+              else "model-authored" if origin == "llm" else "analyst-assessed")
+    metrics = ({str(k).upper(): str(v).upper() for k, v in f["cvss_metrics"].items()}
+               if isinstance(f.get("cvss_metrics"), dict) else {})
+    rationale = f.get("cvss_rationale") if isinstance(f.get("cvss_rationale"), dict) else {}
+    rationale = {str(k).upper(): v for k, v in rationale.items()}
+    justification = (f.get("cvss_justification")
+                     if isinstance(f.get("cvss_justification"), dict) else {})
+    justification = {str(k).upper(): str(v) for k, v in justification.items()}
+    cited = {str(r) for r in f.get("evidence_refs") or []}
+    unjustified = [m for m in _CVSS_METRICS
+                   if not (m in metrics and justification.get(m) in cited)]
+    model_authority = f.get("status_authority") == "llm"
+
     j = _esc.justified_cvss(f)
-    if j.get("score") is not None:
-        return f"{j['score']:.1f}"
-    raw = f.get("cvss") or f.get("cvss_score")
-    score = _sevmod.cvss_score(raw, severity=f.get("severity"), allow_band_default=False)
-    return f"{score:.1f}" if score else "N/A"
+    vector = ""
+    if model_authority and f.get("llm_cvss_vector"):
+        # LLM-first: the model's own vector is the finding's (ADR 0006); never engine-justified.
+        vector = str(f["llm_cvss_vector"]).strip()
+    elif j.get("score") is not None:
+        vector = str(j["vector"])
+    elif (len([m for m in _CVSS_METRICS if m in metrics]) == len(_CVSS_METRICS)
+          and all(_one_line(rationale.get(m)) for m in _CVSS_METRICS)
+          and (origin == "human" or (origin == "llm" and model_authority))):
+        # Proposal cvss-honesty part 3: a complete vector with a rationale for every metric,
+        # from the analyst (or the model under its own authority), is scored and labelled as
+        # theirs, without waiting for an engine justifier nothing produces yet.
+        vector = "CVSS:3.1/" + "/".join(f"{m}:{metrics[m]}" for m in _CVSS_METRICS)
+    elif metrics:
+        out.update(vector=_vector_text(j.get("vector")), source=source,
+                   label="Not scored: incomplete vector",
+                   note=str(j.get("note") or ""))
+        out["rationale"] = _rationale_rows(f, _vector_metrics(out["vector"]), rationale,
+                                           justification, cited)
+        return out
+    else:
+        out["label"] = "Not scored: no CVSS vector recorded"
+        return out
+
+    score = _esc.cvss_from_vector(vector.split(" (")[0])
+    vector = _vector_text(vector)
+    out.update(vector=vector, source=source, score=score)
+    if score is None:
+        out["label"] = f"Not scored: incomplete or invalid vector ({_CVSS_SOURCE_LABEL[source]})"
+    else:
+        out["label"] = f"{score:.1f} ({_CVSS_SOURCE_LABEL[source].split(' (')[0]})"
+    if source != "engine-justified" and unjustified:
+        out["note"] = ("The engine could not justify " + ", ".join(unjustified)
+                       + " from cited evidence.")
+    out["rationale"] = _rationale_rows(f, _vector_metrics(vector), rationale, justification, cited)
+    return out
 
 
-def _cvss_vector(f) -> str:
-    return f.get("cvss_vector") or "CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H (estimated)"
+def _rationale_rows(f, values: Dict[str, str], rationale: Dict[str, Any],
+                    justification: Dict[str, str], cited) -> List[tuple]:
+    rows = []
+    for m in _CVSS_METRICS:
+        if m not in values:
+            continue
+        text = rationale.get(m)
+        text = (_model_text(text, f.get("evidence_refs")) if _is_model(f)
+                else _one_line(text))
+        ref = justification.get(m) if justification.get(m) in cited else ""
+        rows.append((m, values[m], text, ref))
+    return rows
+
+
+def _cvss_cell(f) -> str:
+    return cvss_assessment(f)["label"]
 
 
 def _profile(session: Session) -> Dict[str, Any]:
@@ -220,43 +502,6 @@ def _tool_summary(session: Session) -> List[str]:
     return [f"| {tname} | {n} | {errors.get(tname, 0)} |" for tname, n in calls.most_common()]
 
 
-def _plain_exec_summary(F, top_label: str, miss: List[str]) -> List[str]:
-    """High-level, non-technical executive digest built from the findings' plain-language
-    explanations (when present). Works fully offline, no LLM needed."""
-    risk_word = {"CRITICAL": "very high", "HIGH": "high", "MEDIUM": "medium",
-                 "LOW": "low", "INFO": "negligible"}
-    risk = risk_word.get(top_label, risk_word["INFO"])
-    if not F:
-        return ["> **" + T["plain_h"] + "** — No relevant security issues were found in this "
-                "program. It is still good practice to keep it up to date."]
-    n_crit = sum(1 for f in F if (f.get("severity") or "").upper() == "CRITICAL")
-    n_high = sum(1 for f in F if (f.get("severity") or "").upper() == "HIGH")
-    out = [f"> **{T['plain_h']}** — The overall risk level of this program is **{risk}**. "
-           f"Here is what was found and why it matters, without jargon.", ""]
-    seen, picks = set(), []
-    for f in sorted(F, key=_sev):
-        title = (f.get("title") or "").strip().lower()
-        if f.get("plain") and title not in seen:
-            seen.add(title); picks.append(f)
-        if len(picks) >= 3:
-            break
-    out += [f"- **{f.get('title', 'Finding')}** — {f['plain']}" for f in picks]
-    if picks:
-        out.append("")
-    if n_crit or n_high:
-        cw = f"{n_crit} critical" if n_crit else ""
-        hw = f"{n_high} high-severity" if n_high else ""
-        parts = ", ".join(p for p in (cw, hw) if p)
-        out.append(f"The most serious issues ({parts}) should be addressed first: they carry "
-                   "the worst consequences if exploited.")
-    if miss:
-        out.append("The program also does not have some standard protections enabled ("
-                   + ", ".join(sorted(miss)) + "): not vulnerabilities by themselves, but they "
-                   "lower the defenses.")
-    out.append("Full technical details, evidence and recommendations follow in the next sections.")
-    return out
-
-
 # ---------------------------------------------------------------- sections
 def _cover(session: Session, app_name: str) -> List[str]:
     today = time.strftime("%d/%m/%Y")
@@ -286,6 +531,9 @@ def _toc() -> List[str]:
     for k in keys:
         title = T[k]
         L.append(f"- [{title}](#{_slugify(title)})")
+        if k == "s7":
+            for sub in ("s7a", "s7b", "s7c", "s7d"):
+                L.append(f"  - [{T[sub]}](#{_slugify(T[sub])})")
     return L + [""]
 
 
@@ -318,47 +566,149 @@ def _classification() -> List[str]:
     ]
 
 
-def _executive_summary(session: Session, app_name: str) -> List[str]:
-    F = session.findings or []
-    counts = _counts(F)
-    risk = _overall_risk(F)
-    confirmed = [f for f in F if fx.category(f) == "confirmed"]
-    presence = "presence" if confirmed else "absence"
+def _plural(n: int, one: str, many: str) -> str:
+    return f"{n} {one if n == 1 else many}"
+
+
+def _plain_exec_summary(rv: Dict[str, Any], miss: List[str]) -> List[str]:
+    """High-level, non-technical executive digest. Works fully offline, no LLM needed.
+
+    Built from CONFIRMED findings only: an unconfirmed lead is mentioned as something still to
+    check, never described as a problem the program has. Its severity counts are the
+    "Confirmed" column of the table above it. A plain-language line the AI model wrote passes
+    the unsupported-claim filter and is marked as the model's.
+    """
+    risk_word = {"CRITICAL": "very high", "HIGH": "high", "MEDIUM": "medium",
+                 "LOW": "low", "INFO": "negligible", "NONE": "not established"}
+    confirmed, open_leads = rv["confirmed"], rv["unconfirmed"]
+    if not confirmed and not open_leads:
+        return ["> **" + T["plain_h"] + "** — No vulnerability was confirmed and no lead remains "
+                "open in this program. It is still good practice to keep it up to date."]
+    risk = risk_word[rv["risk"]["confirmed"]]
+    out = [f"> **{T['plain_h']}** — The confirmed risk level of this program is **{risk}**. "
+           f"Here is what was demonstrated and why it matters, without jargon.", ""]
+    seen, picks = set(), []
+    for f in confirmed:
+        title = (f.get("title") or "").strip().lower()
+        if f.get("plain") and title not in seen:
+            seen.add(title)
+            picks.append(f)
+        if len(picks) >= 3:
+            break
+    for f in picks:
+        if _is_model(f):
+            text = _model_text(f["plain"], f.get("evidence_refs"))
+            if text:
+                out.append(f"- **{_one_line(f.get('title'))}** — {text} "
+                           "_(written by the AI model)_")
+        else:
+            out.append(f"- **{_one_line(f.get('title'))}** — {_one_line(f['plain'])}")
+    if picks:
+        out.append("")
+    sev = rv["severity"]["confirmed"]
+    if sev["CRITICAL"] or sev["HIGH"]:
+        parts = ", ".join(p for p in (f"{sev['CRITICAL']} critical" if sev["CRITICAL"] else "",
+                                      f"{sev['HIGH']} high-severity" if sev["HIGH"] else "") if p)
+        out.append(f"The most serious confirmed issues ({parts}) should be addressed first: they "
+                   "carry the worst consequences if exploited.")
+    if not confirmed:
+        out.append("No problem has been demonstrated yet.")
+    if open_leads:
+        out.append(f"{_plural(len(open_leads), 'possible issue still needs', 'possible issues still need')} "
+                   "to be checked before anyone can say whether "
+                   f"{'it is' if len(open_leads) == 1 else 'they are'} real.")
+    if miss:
+        out.append("The program also does not have some standard protections enabled ("
+                   + ", ".join(sorted(miss)) + "): not vulnerabilities by themselves, but they "
+                   "lower the defenses.")
+    out.append("Full technical details, evidence and recommendations follow in the next sections.")
+    return out
+
+
+def _risk_sentence(rv: Dict[str, Any]) -> List[str]:
+    """Confirmed risk first; the risk if the open leads were confirmed beside it, labelled."""
+    c = rv["counts"]
+    conf, pot = rv["risk"]["confirmed"], rv["risk"]["potential"]
+    basis = (f"based only on the {_plural(c['confirmed'], 'confirmed vulnerability', 'confirmed vulnerabilities')}"
+             if c["confirmed"] else "no vulnerability has been confirmed")
+    L = [f"> **{T['risk_conf']}: {conf}** — {basis}."]
+    if c["unconfirmed"]:
+        L += [">", f"> {T['risk_pot']}: **{pot}** — a separate, hypothetical value: it assumes "
+              f"every one of the {_plural(c['unconfirmed'], 'open lead', 'open leads')} is "
+              "confirmed. It is not the risk of the program as assessed."]
+    return L + [""]
+
+
+def _authority_sentences(rv: Dict[str, Any]) -> List[str]:
+    """Who decided the statuses, and where the deterministic engine disagreed (ADR 0006/0007)."""
+    c = rv["counts"]
+    dis = {id(f) for f in rv["disagreements"]}
+    disagree_conf = [f for f in rv["confirmed"] if id(f) in dis]
+    disagree_ref = [f for f in rv["refuted"] if id(f) in dis]
+    disagree_other = [f for f in rv["unconfirmed"] + rv["observations"] if id(f) in dis]
+    L: List[str] = []
+    if rv["authority"] == "llm":
+        L.append("**Status authority: the AI model (LLM-first).** The model decides the status "
+                 "of the findings it wrote; the deterministic engine reviews each one against "
+                 "the evidence ReTrace holds, and its verdict is printed beside the finding.")
+    else:
+        L.append("**Status authority: the deterministic engine.** Every status in this report is "
+                 "the engine's verdict on the evidence ReTrace holds.")
+    if c["confirmed"] and rv["authority"] == "llm":
+        L.append(f"Of the {_plural(c['confirmed'], 'confirmed finding', 'confirmed findings')}, "
+                 f"**{len(disagree_conf)}** "
+                 f"{'was' if len(disagree_conf) == 1 else 'were'} confirmed by the AI model and "
+                 "not by the deterministic engine (see 7A, \"Engine review\").")
+    if disagree_ref:
+        L.append(f"**{len(disagree_ref)}** refuted "
+                 f"{'finding was' if len(disagree_ref) == 1 else 'findings were'} rejected by the "
+                 "AI model although the cited evidence supports more (see 7C).")
+    if disagree_other:
+        L.append(f"**{len(disagree_other)}** other "
+                 f"{'finding carries' if len(disagree_other) == 1 else 'findings carry'} a status "
+                 "the engine does not support (see \"Engine review\").")
+    if rv["capped"]:
+        L.append(f"**{len(rv['capped'])}** declared "
+                 f"{'status was' if len(rv['capped']) == 1 else 'statuses were'} capped to what "
+                 "the cited evidence supports (see \"Status capped\").")
+    if rv["disputes"]:
+        L.append(f"**{len(rv['disputes'])}** "
+                 f"{'finding has' if len(rv['disputes']) == 1 else 'findings have'} a change "
+                 "proposed by the AI model that is not applied: a model cannot change the "
+                 "verdict of a finding it does not own, and applying it needs an analyst's "
+                 "review (see \"Model dispute\").")
+    return [" ".join(L), ""]
+
+
+def _executive_summary(session: Session, app_name: str, rv: Dict[str, Any]) -> List[str]:
+    c = rv["counts"]
+    sev = rv["severity"]
     L = [
         f"## {T['s3']}", "",
         f"A reverse-engineering and vulnerability-research activity was carried out on the application "
         f"**{app_name}**, to assess its security posture and identify exploitable defects.", "",
-        f"Given the current state of technology, the risk-exposure profile of **{app_name}** is **{risk}**.", "",
-        f"The **{presence}** of criticalities able to facilitate exploitation was observed. "
-        f"The identified vulnerabilities are summarised below, grouped by risk level.", "",
     ]
-    total = sum(counts.values())
-    snapshot = (f"{counts['CRITICAL']} {T['crit']} · {counts['HIGH']} {T['high']} · "
-                f"{counts['MEDIUM']} {T['med']} · {counts['LOW']} {T['low']} · "
-                f"{counts['INFO']} {T['info']}")
-    split = _risk_split(F)
-    sc = split.get("counts", {})
-    n_conf = sc.get("vulnerabilities_confirmed", 0)
-    n_hyp = sc.get("hypotheses", 0)
-    n_obs = sc.get("observations", 0)
-    L += [f"> **{T['risk_overall']}: {risk}** — {snapshot}", "",
-          f"> Of these, **{n_conf} confirmed** vulnerabilit{'y' if n_conf == 1 else 'ies'}, "
-          f"**{n_hyp} to validate** (attack-surface leads from static/offline signals, not yet "
-          f"proven exploitable), and **{n_obs} neutral observations** (e.g. missing exploit "
-          f"mitigations). The severity distribution below counts vulnerability candidates only; "
-          f"observations are detailed in the mitigation-profile section.", "",
-          f"| {T['sev']} | {T['nvuln']} |", "| --- | --- |",
-          f"| {T['crit']} | {counts['CRITICAL']} |",
-          f"| {T['high']} | {counts['HIGH']} |",
-          f"| {T['med']} | {counts['MEDIUM']} |",
-          f"| {T['low']} | {counts['LOW']} |",
-          f"| {T['info']} | {counts['INFO']} |",
-          f"| **{T['total']}** | **{total}** |", "",
-    ]
-    top = min((_sev(x) for x in F), default=4)
-    top_label = next((k for k, v in _SEV_ORDER.items() if v == top), "INFO")
-    miss = _missing_mitigations(session)
-    L += _plain_exec_summary(F, top_label, miss) + [""]
+    L += _risk_sentence(rv)
+    L += [f"Findings: **{c['confirmed']} confirmed** "
+          f"{'vulnerability' if c['confirmed'] == 1 else 'vulnerabilities'} (section 7A), "
+          f"**{c['unconfirmed']} unconfirmed** {'lead' if c['unconfirmed'] == 1 else 'leads'} "
+          f"to validate (7B: not yet proven, so not counted as vulnerabilities), "
+          f"**{c['refuted']} refuted** {'hypothesis' if c['refuted'] == 1 else 'hypotheses'} "
+          f"(7C), and **{c['observations']}** "
+          f"{'observation that is not a vulnerability' if c['observations'] == 1 else 'observations that are not vulnerabilities'} "
+          f"(7D, e.g. missing exploit mitigations).", ""]
+    L += _authority_sentences(rv)
+    L += [f"The table counts confirmed vulnerabilities and unconfirmed leads by severity; a lead "
+          f"is listed at the severity claimed for it, which is not demonstrated.", "",
+          f"| {T['sev']} | {T['nvuln']} | {T['confirmed_col']} | {T['tovalidate_col']} |",
+          "| --- | --- | --- | --- |"]
+    for band, key in (("CRITICAL", "crit"), ("HIGH", "high"), ("MEDIUM", "med"),
+                      ("LOW", "low"), ("INFO", "info")):
+        L.append(f"| {T[key]} | {sev['total'][band]} | {sev['confirmed'][band]} "
+                 f"| {sev['unconfirmed'][band]} |")
+    L += [f"| **{T['total']}** | **{c['confirmed'] + c['unconfirmed']}** | **{c['confirmed']}** "
+          f"| **{c['unconfirmed']}** |", ""]
+    L += _plain_exec_summary(rv, _missing_mitigations(session)) + [""]
     return L
 
 
@@ -453,7 +803,8 @@ def _reproducibility_section(session: Session) -> List[str]:
     return L
 
 
-def _methodology() -> List[str]:
+def _methodology(rv: Dict[str, Any]) -> List[str]:
+    scored, n_conf = rv["cvss"]["scored"], rv["cvss"]["confirmed"]
     return [
         f"## {T['s4']}", "", f"### {T['obj']}",
         "The analysis aims to assess the overall security level of the binary, documenting the "
@@ -463,13 +814,20 @@ def _methodology() -> List[str]:
         "decompilation, strings, imports, attack surface) and, where applicable, dynamic analysis "
         "(debugger).",
         "", "### Common Vulnerability Scoring System (CVSS)",
-        "Severity is expressed via CVSS v3.1 (Base Score). The table below defines the levels and ranges.", "",
+        "Severity bands follow the CVSS v3.1 qualitative ranges in the table below.", "",
         f"| {T['sev']} | CVSS Score | {T['cvss_def']} |", "| --- | --- | --- |",
         f"| {T['crit']} | 9.0 – 10.0 | Immediate exploitation. Immediate intervention and patching. |",
         f"| {T['high']} | 7.0 – 8.9 | More complex exploitation but high impact. Prioritised patching. |",
         f"| {T['med']} | 4.0 – 6.9 | Present but not directly exploitable or with prerequisites. Planned patching. |",
         f"| {T['low']} | 0.1 – 3.9 | Not directly exploitable; increases the attack surface. |",
         f"| {T['info']} | N/A | No known vulnerability; hardening guidance. |", "",
+        "A CVSS base score is given only for confirmed findings, and only from a complete vector "
+        "recorded for the finding: no vector is estimated. Each vector is shown with its source: "
+        "engine-justified (a deterministic analyzer's finding whose every metric cites an "
+        "evidence id), authored by the AI model, or analyst-assessed, with the per-metric "
+        "rationale where one was recorded. Unconfirmed leads carry no vector; their potential "
+        f"severity is shown instead. **{scored} of {n_conf}** confirmed "
+        f"{'finding carries' if n_conf == 1 else 'findings carry'} a complete vector.", "",
     ]
 
 
@@ -500,146 +858,518 @@ def _scope(session: Session, app_name: str) -> List[str]:
     ]
 
 
-def _cwe_index(session: Session) -> List[str]:
-    """5.1 — findings grouped by CWE, sorted by worst severity in each group."""
+def _cwe_index(rv: Dict[str, Any]) -> List[str]:
+    """5.1 — confirmed vulnerabilities and unconfirmed leads grouped by CWE, worst first.
+
+    Refuted hypotheses and observations are not vulnerabilities and are not indexed here.
+    """
     from collections import defaultdict
-    F = session.findings or []
     no_cwe = "No CWE"
-    by_cwe = defaultdict(list)
-    for f in F:
+    by_cwe: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for f in rv["confirmed"] + rv["unconfirmed"]:
         by_cwe[_cwe_str(f, no_cwe)].append(f)
     if not by_cwe:
         return []
     L = [f"### {T['cwe_idx']}", "",
-         f"| **{T['cwe_col']}** | **{T['nfind']}** | **{T['maxsev']}** |", "| --- | --- | --- |"]
-    for cwe, fs in sorted(by_cwe.items(), key=lambda item: min((_sev(x) for x in item[1]), default=4)):
-        maxsev = _sev_label(sorted(fs, key=_sev)[0])
-        L.append(f"| {_cwe_links(cwe)} | {len(fs)} | {maxsev} |")
+         f"| **{T['cwe_col']}** | **{T['nfind']}** | **{T['confirmed_col']}** "
+         f"| **{T['tovalidate_col']}** | **{T['maxsev']}** |", "| --- | --- | --- | --- | --- |"]
+    for cwe, fs in sorted(by_cwe.items(), key=lambda item: min(_sev(x) for x in item[1])):
+        n_conf = sum(1 for f in fs if bucket_of(f) == "confirmed")
+        L.append(f"| {_cwe_links(cwe)} | {len(fs)} | {n_conf} | {len(fs) - n_conf} "
+                 f"| {_sev_label(sorted(fs, key=_sev)[0])} |")
     return L + [""]
 
 
-def _overview(session: Session) -> List[str]:
-    F = session.findings or []
-    counts = _counts(F)
+def _overview(rv: Dict[str, Any]) -> List[str]:
     intro = ("This section summarises the risk-exposure profile. The analysis, however thorough, "
              "cannot be considered exhaustive.")
     L = [f"## {T['s5']}", "", intro, "", f"**{T['distrib']}**", ""]
-    total = sum(counts.values())
-    maxc = max(counts.values()) if total else 0
+    sev = rv["severity"]
+    total = sum(sev["total"].values())
+    maxc = max(sev["total"].values()) if total else 0
     sevkeys = {"CRITICAL": T["crit"], "HIGH": T["high"], "MEDIUM": T["med"], "LOW": T["low"], "INFO": T["info"]}
-    for sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"):
-        n = counts[sev]
+    for band in _BANDS:
+        n = sev["total"][band]
         pct = round(100 * n / total) if total else 0
         bar = "█" * int(round(20 * n / maxc)) if (maxc and n) else ""
-        L.append(f"- **{sevkeys[sev]}**: {n} ({pct}%) {bar}".rstrip())
+        L.append(f"- **{sevkeys[band]}**: {n} ({pct}%; {sev['confirmed'][band]} confirmed, "
+                 f"{sev['unconfirmed'][band]} to validate) {bar}".rstrip())
     L.append("")
-    L.append(f"{T['total']}: {total} {T['vulns_word']}.")
+    c = rv["counts"]
+    L.append(f"{T['total']}: {total} — {c['confirmed']} confirmed "
+             f"{'vulnerability' if c['confirmed'] == 1 else 'vulnerabilities'} and "
+             f"{c['unconfirmed']} unconfirmed {'lead' if c['unconfirmed'] == 1 else 'leads'}.")
     L.append("")
-    L += _cwe_index(session)
+    L += _cwe_index(rv)
     return L
 
 
-def _summary_table(session: Session) -> List[str]:
-    F = sorted(session.findings or [], key=_sev)
+def _engine_cell(f: Dict[str, Any]) -> str:
+    """One-cell form of the engine review, for the summary tables."""
+    dr = f.get("deterministic_review") or {}
+    if not dr:
+        return "not recorded"
+    if dr.get("agrees") is False:
+        if _status_label(f) == "REJECTED":
+            ceiling, _why = _evidence_ceiling(f)
+            return f"**disagrees**: evidence supports {ceiling}"
+        return f"**disagrees**: at most {dr.get('status')}"
+    return "engine verdict" if dr.get("applied") else "agrees"
+
+
+def _evidence_ceiling(f: Dict[str, Any]) -> tuple:
+    """What the evidence bundle the engine derived supports, ignoring a rejection."""
+    from .engine import status as _st
+    return _st.max_attainable(f)
+
+
+def _summary_table(rv: Dict[str, Any]) -> List[str]:
     notitle = "(no title)"
     L = [f"## {T['s6']}", "",
-         f"| # | {T['vuln']} | {T['sev']} | CVSS | CWE | {T['status']} | {T['reco']} |",
-         "| --- | --- | --- | --- | --- | --- | --- |"]
-    if not F:
-        L.append(f"| — | {T['no_vuln']} | — | — | — | — | — |")
-    for i, f in enumerate(F, 1):
-        rec = _clip(f.get("recommendation") or "—", 80)
-        L.append(f"| {i} | {f.get('title', notitle)} | {_sev_label(f)} | {_cvss_score(f)} "
-                 f"| {_cwe_str(f)} | {fx.normalize_status(f.get('status'))} | {rec} |")
+         "Confirmed vulnerabilities and unconfirmed leads are listed apart. Refuted hypotheses "
+         "(7C) and observations (7D) are not vulnerabilities and are not listed here.", "",
+         f"### {T['s6_1']}", "",
+         f"| # | {T['vuln']} | {T['sev']} | CVSS | CWE | {T['status']} | {T['engine_col']} "
+         f"| {T['reco']} |",
+         "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+    if not rv["confirmed"]:
+        L.append(f"| — | {T['no_conf']} | — | — | — | — | — | — |")
+    for f in rv["confirmed"]:
+        rec = _clip(_one_line(f.get("recommendation")) or "—", 80)
+        L.append(f"| {rv['sections'].get(str(f.get('id')), '—')} "
+                 f"| {_one_line(f.get('title')) or notitle} | {_sev_label(f)} | {_cvss_cell(f)} "
+                 f"| {_cwe_str(f)} | {_status_label(f)} | {_engine_cell(f)} | {rec} |")
+    L += ["", f"### {T['s6_2']}", "",
+          "A lead is a possible vulnerability that has not been demonstrated. Its severity is "
+          "the one claimed for it; it carries no CVSS score until it is confirmed.", "",
+          f"| # | {T['lead_col']} | {T['claimed_col']} | {T['pot_col']} | CWE | {T['status']} "
+          f"| {T['engine_col']} | {T['next_col']} |",
+          "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+    if not rv["unconfirmed"]:
+        L.append(f"| — | {T['no_lead']} | — | — | — | — | — | — |")
+    for f in rv["unconfirmed"]:
+        steps = f.get("missing_validation_steps") or []
+        nxt = _one_line(steps[0] if isinstance(steps, list) and steps else
+                        f.get("recommendation")) or "—"
+        L.append(f"| {rv['sections'].get(str(f.get('id')), '—')} "
+                 f"| {_one_line(f.get('title')) or notitle} | {_sev_label(f)} "
+                 f"| {_SEV_LABEL[_band(f.get('potential_severity') or f.get('severity'))]} "
+                 f"| {_cwe_str(f)} | {_status_label(f)} | {_engine_cell(f)} | {_clip(nxt, 80)} |")
     L += [""]
-    L += _remediation_plan(session)
+    L += _remediation_plan(rv)
     return L
 
 
-def _remediation_plan(session: Session) -> List[str]:
+_PRIORITY_RANK = {"P1": 0, "P2": 1, "P3": 2, "P4": 3}
+_BASIS = {"confirmed": "Confirmed", "unconfirmed": "To validate", "observations": "Observation"}
+
+
+def _remediation_plan(rv: Dict[str, Any]) -> List[str]:
     """Deterministic, always-present remediation priority list.
 
-    Ranks findings by severity, then by confidence (more certain first) so the top rows combine
-    worst impact with highest exploitability certainty. No LLM, no invented content.
+    Ordered by the engine's `remediation_priority` (P1..P4: an unconfirmed lead is at best P3,
+    because the first action on it is to validate it), then by severity, then confirmed before
+    unconfirmed, then by confidence. Refuted hypotheses are not listed. No LLM, no invented
+    content.
     """
-    F = [f for f in (session.findings or []) if fx.category(f) != "rejected"]
-    L = [f"### {T['s6_1']}", ""]
-    if not F:
+    items = rv["confirmed"] + rv["unconfirmed"] + rv["observations"]
+    L = [f"### {T['s6_3']}", ""]
+    if not items:
         return L + [T["no_remediation"], ""]
-    ordered = sorted(F, key=lambda f: (_sev(f),
-                                       -fx.confidence_value(f.get("confidence"), fx.confidence(f))))
+    order = {"confirmed": 0, "unconfirmed": 1, "observations": 2}
+    ordered = sorted(items, key=lambda f: (
+        _PRIORITY_RANK.get(str(f.get("remediation_priority") or ""), 4), _sev(f),
+        order[bucket_of(f)], -fx.confidence_value(f.get("confidence"), fx.confidence(f))))
     L += [T["remediation_intro"], "",
-          f"| {T['prio']} | {T['vuln']} | {T['sev']} | CVSS | {T['status']} | {T['action']} |",
-          "| --- | --- | --- | --- | --- | --- |"]
+          f"| # | {T['prio']} | {T['vuln']} | {T['basis_col']} | {T['sev']} | CVSS "
+          f"| {T['action']} |",
+          "| --- | --- | --- | --- | --- | --- | --- |"]
     notitle = "(no title)"
     for i, f in enumerate(ordered, 1):
-        action = _clip(f.get("recommendation") or "—", 90)
-        L.append(f"| {i} | {_clip(f.get('title', notitle), 48)} | {_sev_label(f)} "
-                 f"| {_cvss_score(f)} | {fx.normalize_status(f.get('status'))} | {action} |")
+        action = _clip(_one_line(f.get("recommendation")) or "—", 90)
+        L.append(f"| {i} | {f.get('remediation_priority') or '—'} "
+                 f"| {_clip(_one_line(f.get('title')) or notitle, 48)} | {_BASIS[bucket_of(f)]} "
+                 f"| {_sev_label(f)} | {_cvss_cell(f)} | {action} |")
     return L + [""]
 
 
-def _detailed(session: Session) -> List[str]:
-    F = sorted(session.findings or [], key=_sev)
-    notitle = "(no title)"
-    L = [f"## {T['s7']}", ""]
-    if not F:
-        return L + [T["no_detail"], ""]
-    for i, f in enumerate(F, 1):
-        refs = ", ".join(f.get("evidence_refs") or []) or "—"
-        conf = f.get("confidence", fx.confidence(f))
-        pot = (f.get("potential_severity") or "").upper()
-        cur = (f.get("severity") or "INFO").upper()
-        rows = [
-            f"### 7.{i} {f.get('title', notitle)}", "",
-            f"| {T['field']} | {T['value']} |", "| --- | --- |",
-            f"| CWE | {_cwe_str(f)} |",
-            f"| {T['sev']} | {_sev_label(f)} |",
-        ]
-        # If the finding is a lead whose worst case is higher than its presence severity, show it —
-        # the reader still sees the potential impact without the count being inflated.
-        if pot and pot in _SEV_ORDER and _SEV_ORDER[pot] < _SEV_ORDER.get(cur, 4):
-            rows.append(f"| Potential severity (if confirmed) | "
-                        f"{_SEV_LABEL.get(pot, 'Informational')} |")
-        rows += [
-            f"| CVSS Score | {_cvss_score(f)} |",
-            f"| CVSS Vector | {_cvss_vector(f)} |",
-            f"| {T['status']} | {fx.normalize_status(f.get('status'))} |",
-            f"| {T['confidence']} | {fx.confidence_pct(conf, fx.confidence(f))}% |",
-            f"| {T['location']} | {f.get('location', '—')} |",
-            f"| {T['evidences']} | {refs} |", "",
-        ]
-        L += rows
-        if f.get("description"):
-            L += [f"**{T['descr_l']}.** {f['description']}", ""]
-        note = _model_note(f)
-        if note:
-            L += [f"**Model note (written by the AI model, not verified by the engine).** {note}",
-                  ""]
-        if f.get("impact"):
-            L += [f"**{T['impact_l']}.** {f['impact']}", ""]
-        if f.get("evidence"):
-            L += [f"**{T['evid_act']}.** {f['evidence']}", ""]
-        if f.get("recommendation"):
-            L += [f"**{T['reco_l']}.** {f['recommendation']}", ""]
+# ---------------------------------------------------------------- detailed findings
+def _when(ts: Any) -> str:
+    try:
+        return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(float(ts)))
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
+
+
+def _title_of(entry: Dict[str, Any]) -> str:
+    """A title shown OUTSIDE its own finding's heading (a merged or related look-alike). A title
+    the AI model wrote passes the claim filter there like any other model text."""
+    if str(entry.get("origin") or "") == "llm":
+        t = _model_text(entry.get("title"), entry.get("evidence_refs"))
+        return f"\"{t}\"" if t else "(title removed by the unsupported-claim filter)"
+    t = _one_line(entry.get("title"))
+    return f"\"{t}\"" if t else "(no title)"
+
+
+def _location_text(loc: Any) -> str:
+    """An evidence record's location: module+RVA when it has one, else its key=value pairs."""
+    if not isinstance(loc, dict) or not loc:
+        return ""
+    module = loc.get("module")
+    rva = loc.get("rva") or loc.get("offset")
+    if module and rva:
+        return _one_line(f"{module}+{rva}")
+    return _one_line(" ".join(f"{k}={v}" for k, v in loc.items() if v))
+
+
+def _evidence_items(refs: List[Any], index: Dict[str, Any]) -> List[str]:
+    from . import evidence as _ev
+    out = []
+    for r in refs:
+        rid = _clip(_one_line(r), 40)
+        rec = index.get(str(r))
+        if rec is None:
+            out.append(f"{rid} (not in the evidence store)")
+            continue
+        if _ev.is_runtime_record(rec):
+            kind = "runtime observation"
+        elif _ev.is_tool_record(rec):
+            kind = "tool output"
+        else:
+            kind = "not tool output"
+        producer = {"host": "produced by ReTrace", "bridge": "posted by an external agent"}.get(
+            str(rec.get("produced_by") or ""), "producer not recorded")
+        tool = _clip(_one_line(rec.get("tool_name") or ""), 60)
+        src = _one_line(rec.get("source") or "?")
+        loc = _location_text(rec.get("location"))
+        out.append(f"{rid} ({src}{' `' + tool.replace('`', '') + '`' if tool else ''}: {kind}, "
+                   f"{producer}{', at ' + loc if loc else ''})")
+    return out
+
+
+def _engine_review_line(f: Dict[str, Any]) -> str:
+    """The engine review, one labelled line (ADR 0006 consequences; ADR 0007 §6)."""
+    dr = f.get("deterministic_review") or {}
+    if not dr:
+        return "Engine review: not recorded for this finding."
+    status = _status_label(f)
+    engine = str(dr.get("status") or "")
+    reasons = _one_line("; ".join(str(r) for r in dr.get("reasons") or [])) or "no reason recorded"
+    if dr.get("agrees") is False:
+        if status == "REJECTED":
+            ceiling, why = _evidence_ceiling(f)
+            return (f"**Engine review: disagrees.** The AI model rejected this finding, but the "
+                    f"evidence it cites supports up to {ceiling} ({_one_line('; '.join(why))}). "
+                    "The rejection stands as the model's judgement (LLM-first).")
+        return (f"**Engine review: disagrees.** The deterministic engine would allow at most "
+                f"{engine}: {reasons}. Status kept as declared by the AI model (LLM-first).")
+    if dr.get("applied"):
+        if status == "REJECTED":
+            ceiling, why = _evidence_ceiling(f)
+            return (f"Engine review: applied. A rejection is its owner's decision and the engine "
+                    f"keeps it; the cited evidence alone would support up to {ceiling} "
+                    f"({_one_line('; '.join(why))}).")
+        return (f"Engine review: applied. The reported status {status} is the deterministic "
+                f"engine's verdict ({reasons}).")
+    return (f"Engine review: agrees. The evidence supports {engine}, and the declared status "
+            f"{status} does not exceed it ({reasons}).")
+
+
+def _dispute_line(f: Dict[str, Any]) -> str:
+    d = f.get("model_dispute") or {}
+    changes = []
+    if d.get("status"):
+        changes.append(f"status {d.get('from_status') or '?'} → {_one_line(d['status'])}")
+    if d.get("severity"):
+        changes.append(f"severity {d.get('from_severity') or '?'} → {_one_line(d['severity'])}")
+    known = list(f.get("evidence_refs") or []) + list(d.get("evidence_refs") or [])
+    raw = str(d.get("reason") or "")
+    if not raw or raw == "no reason given":
+        reason = "none given"
+    else:
+        reason = _model_text(raw, known) or "removed by the unsupported-claim filter"
+    cited = ", ".join(_clip(_one_line(r), 40) for r in d.get("evidence_refs") or []) or "none"
+    when = _when(d.get("ts"))
+    return (f"**Model dispute (proposed by the AI model{' on ' + when if when else ''}; not "
+            f"applied, it needs an analyst's review):** {'; '.join(changes) or 'no change'}. "
+            f"The model's reason: {reason} Evidence it cites: {cited}.")
+
+
+def _provenance(f: Dict[str, Any], rv: Dict[str, Any], index: Dict[str, Any]) -> List[str]:
+    """Who claimed the finding, on what evidence, and what the engine and other owners said."""
+    L = [f"**{T['prov_h']}.**", ""]
+    tool = _one_line(f.get("produced_by_tool") or "")
+    ver = _one_line(f.get("produced_by_tool_version") or "")
+    by = f"{_origin_label(f.get('origin'))} (`{_one_line(f.get('origin') or 'none')}`)"
+    if tool:
+        by += f", via `{(tool + ('@' + ver if ver else '')).replace('`', '')}`"
+    L.append(f"- Claimed by: {by}.")
+    history = [h for h in f.get("origin_history") or [] if isinstance(h, dict)]
+    if len(history) > 1:
+        steps = []
+        for h in history:
+            when = _when(h.get("ts"))
+            steps.append(f"{_one_line(h.get('action') or 'written')} by "
+                         f"{_origin_label(h.get('origin'))}{' on ' + when if when else ''}")
+        L.append("- History: " + "; ".join(steps) + ".")
+    refs = [str(r) for r in f.get("evidence_refs") or []]
+    L.append("- Evidence: " + ("; ".join(_evidence_items(refs, index)) if refs
+                               else "no evidence id is cited") + ".")
+    if f.get("unresolved_evidence_refs"):
+        L.append("- Cited ids not found in the evidence store (set aside at admission): "
+                 + ", ".join(_clip(_one_line(r), 40) for r in f["unresolved_evidence_refs"])
+                 + ".")
+    authority = ("the AI model's own status (LLM-first)" if f.get("status_authority") == "llm"
+                 else "the owner's status, capped by the deterministic gate to what the "
+                      "evidence supports")
+    declared = f.get("declared_at_admission")
+    L.append(f"- Status: reported {_status_label(f)}"
+             f"{'; declared at admission ' + _one_line(declared) if declared else ''}; "
+             f"status authority: {authority}.")
+    L.append("- " + _engine_review_line(f))
+    if f.get("status_capped_note"):
+        L.append(f"- Status capped: {_one_line(f['status_capped_note'])}.")
+    if f.get("model_dispute"):
+        L.append("- " + _dispute_line(f))
+    for m in f.get("merged_verdicts") or []:
+        if not isinstance(m, dict):
+            continue
+        L.append(f"- Merged look-alike: {_title_of(m)} by {_origin_label(m.get('origin'))}, "
+                 f"rated {_one_line(m.get('status')) or '?'}"
+                 f"{' / ' + _SEV_LABEL[_band(m.get('severity'))] if m.get('severity') else ''}; same "
+                 "verdict, so it is reported as this entry, under this owner's text. Its "
+                 "evidence: " + (", ".join(_clip(_one_line(r), 40)
+                                           for r in m.get("evidence_refs") or []) or "none")
+                 + ".")
+    by_id = {str(x.get("id")): x for x in rv["findings"]}
+    for rid in f.get("related") or []:
+        other = by_id.get(str(rid))
+        if other is None:
+            L.append(f"- Related entry `{_one_line(rid)}`: kept separate (different owner and "
+                     "verdict).")
+            continue
+        where = rv["sections"].get(str(rid)) or ("7D" if bucket_of(other) == "observations"
+                                                  else "")
+        L.append(f"- Related entry, kept separate because a different owner gave a different "
+                 f"verdict: {_title_of(other)} by {_origin_label(other.get('origin'))}, "
+                 f"{_status_label(other)} / {_sev_label(other)}"
+                 f"{' (see ' + where + ')' if where else ''}.")
+    enrichment = f.get("model_enrichment") or {}
+    if enrichment.get("evidence_refs"):
+        L.append("- Evidence ids the AI model cited in its own earlier record of this finding: "
+                 + ", ".join(_clip(_one_line(r), 40) for r in enrichment["evidence_refs"]) + ".")
+    blocked = [str(b) for b in f.get("blocked_enrichment") or []]
+    if blocked:
+        shown = "; ".join(_clip(_one_line(b), 100) for b in blocked[:5])
+        more = f"; and {len(blocked) - 5} more" if len(blocked) > 5 else ""
+        L.append(f"- Blocked at admission ({len(blocked)}): {shown}{more}.")
+    return L + [""]
+
+
+def _cvss_block(f: Dict[str, Any]) -> List[str]:
+    """CVSS rationale and source, below the finding table, for a confirmed finding."""
+    a = cvss_assessment(f)
+    if not a["vector"] and not a["note"]:
+        return []
+    if not a["vector"]:
+        return [f"**CVSS.** {a['note']}", ""]
+    L: List[str] = []
+    if a["vector"]:
+        who = ("the AI model's rationale" if a["source"] == "model-authored"
+               else "the analyst's rationale" if a["source"] == "analyst-assessed"
+               else "the analyzer's rationale")
+        what = (_CVSS_SOURCE_LABEL.get(a["source"], "") if a["score"] is not None
+                else "incomplete or invalid, not scored")
+        L.append(f"**CVSS rationale** (vector {what}; text is {who}).")
+        L.append("")
+        rows = a["rationale"]
+        if rows and any(text or ref for _m, _v, text, ref in rows):
+            for m, v, text, ref in rows:
+                L.append(f"- {m}:{v} — {text or 'no rationale recorded'}"
+                         f"{' (evidence ' + _one_line(ref) + ')' if ref else ''}")
+        else:
+            L.append("- No per-metric rationale recorded.")
+    if a["note"]:
+        L.append(f"- {a['note']}")
+    return L + [""]
+
+
+def _prose(f: Dict[str, Any], key: str) -> str:
+    """The owner's text for `key`. The AI model's (on a finding it owns) passes the claim filter
+    and is collapsed to one line; an analyzer's or analyst's is printed as written."""
+    v = f.get(key)
+    if isinstance(v, (list, tuple)):
+        v = " ".join(str(x) for x in v)
+    if not v:
+        return ""
+    if _is_model(f):
+        return _model_text(v, f.get("evidence_refs"))
+    return str(v)
+
+
+def _limits(f: Dict[str, Any]) -> List[str]:
+    rows = []
+    for key, label in (("assumptions", "Assumption"),
+                       ("missing_validation_steps", "Still to validate"),
+                       ("coverage_gaps", "Coverage gap")):
+        vals = f.get(key) or []
+        if isinstance(vals, str):
+            vals = [vals]
+        for v in vals:
+            text = _model_text(v, f.get("evidence_refs")) if _is_model(f) else _one_line(v)
+            if text:
+                rows.append(f"- {label}: {text}")
+    if not rows:
+        return []
+    who = " (written by the AI model)" if _is_model(f) else ""
+    return [f"**{T['limits_h']}{who}.**", ""] + rows + [""]
+
+
+def _texts(f: Dict[str, Any]) -> List[str]:
+    """Description, Model note, impact, limits, activity evidence, recommendation."""
+    who = " (written by the AI model)" if _is_model(f) else ""
+    L: List[str] = []
+    text = _prose(f, "description")
+    if text:
+        L += [f"**{T['descr_l']}{who}.** {text}", ""]
+    note = _model_note(f)
+    if note:
+        L += [f"**Model note (written by the AI model, not verified by the engine).** {note}", ""]
+    text = _prose(f, "impact")
+    if text:
+        L += [f"**{T['impact_l']}{who}.** {text}", ""]
+    L += _limits(f)
+    text = _prose(f, "evidence")
+    if text:
+        L += [f"**{T['evid_act']}{who}.** {text}", ""]
+    text = _prose(f, "recommendation")
+    if text:
+        L += [f"**{T['reco_l']}{who}.** {text}", ""]
     return L
 
 
-def _conclusions(session: Session, app_name: str) -> List[str]:
-    F = session.findings or []
-    risk = _overall_risk(F)
-    confirmed = [f for f in F if fx.category(f) == "confirmed"]
-    presence = "presence" if confirmed else "absence"
-    body = [
-        f"Given the current state of technology, the risk-exposure profile of **{app_name}** is **{risk}**.", "",
-        f"The **{presence}** of criticalities able to facilitate the execution and finalisation of known "
-        f"exploits was observed. It is recommended to address the vulnerabilities following the priority "
-        f"order in the assessment sheet and to repeat the analysis after the fixes.", "",
-    ]
+def _finding_table(f: Dict[str, Any], bucket: str) -> List[str]:
+    refs = ", ".join(_clip(_one_line(r), 40) for r in f.get("evidence_refs") or []) or "—"
+    conf = f.get("confidence", fx.confidence(f))
+    pot = _SEV_LABEL[_band(f.get("potential_severity") or f.get("severity"))]
+    rows = [f"| {T['field']} | {T['value']} |", "| --- | --- |",
+            f"| {T['fid']} | {_one_line(f.get('id')) or '—'} |",
+            f"| CWE | {_cwe_str(f)} |"]
+    if bucket == "confirmed":
+        rows += [f"| {T['conf_sev']} | {_SEV_LABEL[_band(f.get('confirmed_severity') or f.get('severity'))]} |",
+                 f"| {T['pot_sev_worst']} | {pot} |"]
+    elif bucket == "unconfirmed":
+        rows += [f"| {T['conf_sev']} | — (not confirmed) |",
+                 f"| {T['claimed_col']} | {_sev_label(f)} |",
+                 f"| {T['pot_col']} | {pot} |"]
+    if bucket in ("confirmed", "unconfirmed"):
+        a = cvss_assessment(f)
+        rows.append(f"| CVSS | {a['label']} |")
+        if a["vector"]:
+            rows.append(f"| CVSS vector | {a['vector']} |")
+    rows.append(f"| {T['status']} | {_status_label(f)} |")
+    if bucket in ("confirmed", "unconfirmed"):
+        rows += [f"| {T['prio_row']} | {f.get('remediation_priority') or '—'} |",
+                 f"| {T['confidence']} | {fx.confidence_pct(conf, fx.confidence(f))}% |"]
+    rows += [f"| {T['location']} | {_one_line(f.get('location')) or '—'} |",
+             f"| {T['evidences']} | {refs} |", ""]
+    return rows
+
+
+def _detailed(session: Session, rv: Dict[str, Any]) -> List[str]:
+    from . import evidence as _ev
+    index = _ev.index(getattr(session, "evidence", None) or []) or {}
+    notitle = "(no title)"
+    L = [f"## {T['s7']}", ""]
+    if not rv["findings"]:
+        L += [T["no_detail"], ""]
+    intros = {
+        "confirmed": "Vulnerabilities whose reported status is CONFIRMED_STATIC or "
+                     "CONFIRMED_DYNAMIC. Each one shows who confirmed it, on which evidence, and "
+                     "whether the deterministic engine agrees.",
+        "unconfirmed": "Possible vulnerabilities that have not been demonstrated. They carry no "
+                       "CVSS score and are not counted in the confirmed risk; each lists what is "
+                       "still to validate.",
+        "refuted": "Hypotheses that were investigated and ruled out, with the reason. They are "
+                   "not vulnerabilities and carry no severity in this report.",
+    }
+    heads = {"confirmed": T["s7a"], "unconfirmed": T["s7b"], "refuted": T["s7c"]}
+    for bucket in ("confirmed", "unconfirmed", "refuted"):
+        L += [f"### {heads[bucket]}", "", intros[bucket], ""]
+        if not rv[bucket]:
+            L += [T["none_" + bucket], ""]
+            continue
+        for f in rv[bucket]:
+            num = rv["sections"].get(str(f.get("id")), "")
+            L += [f"#### {num} {_one_line(f.get('title')) or notitle}".replace("  ", " "), ""]
+            L += _finding_table(f, bucket)
+            if bucket == "refuted":
+                reason = _prose(f, "description")
+                who = " (written by the AI model)" if _is_model(f) else ""
+                L += [f"**{T['refuted_by']}:** {_origin_label(f.get('origin'))}. "
+                      f"**{T['reason_l']}{who}:** {reason or 'no reason recorded.'}", ""]
+                L += _provenance(f, rv, index)
+                note = _model_note(f)
+                if note:
+                    L += [f"**Model note (written by the AI model, not verified by the engine).** "
+                          f"{note}", ""]
+                continue
+            L += _provenance(f, rv, index)
+            L += _cvss_block(f)
+            L += _texts(f)
+    L += [f"### {T['s7d']}", "",
+          "Facts about the binary that are not vulnerabilities by themselves (for example a "
+          "missing exploit mitigation, or a dangerous API present in the import table with "
+          "nothing else around it).", ""]
+    if not rv["observations"]:
+        L += [T["none_observations"], ""]
+    for f in rv["observations"]:
+        refs = ", ".join(_clip(_one_line(r), 40) for r in f.get("evidence_refs") or []) or "none"
+        rec = _clip(_one_line(_prose(f, "recommendation")), 160)
+        L.append(f"- **{_one_line(f.get('title')) or notitle}** — {_status_label(f)}; "
+                 f"{_one_line(f.get('location')) or 'no location'}; claimed by "
+                 f"{_origin_label(f.get('origin'))}; evidence: {refs}."
+                 f"{' Recommendation' + (' (written by the AI model)' if _is_model(f) else '') + ': ' + rec if rec else ''}")
+    return L + [""]
+
+
+def _conclusions(app_name: str, rv: Dict[str, Any]) -> List[str]:
+    c = rv["counts"]
+    conf, pot = rv["risk"]["confirmed"], rv["risk"]["potential"]
+    if c["confirmed"]:
+        found = (f"{_plural(c['confirmed'], 'vulnerability was', 'vulnerabilities were')} "
+                 "confirmed with evidence. It is recommended to address them following the "
+                 "priority order in the assessment sheet (6.3) and to repeat the analysis after "
+                 "the fixes.")
+    else:
+        found = "No vulnerability was confirmed with evidence during the activity."
+    body = [f"The confirmed risk-exposure profile of **{app_name}** is **{conf}**. {found}", ""]
+    if c["unconfirmed"]:
+        body += [f"{_plural(c['unconfirmed'], 'lead remains', 'leads remain')} to validate (7B); "
+                 f"if all were confirmed, the risk would be {pot}. Until they are validated or "
+                 "refuted, the assessment of those areas is incomplete.", ""]
+    if c["refuted"]:
+        body += [f"{_plural(c['refuted'], 'hypothesis was', 'hypotheses were')} investigated and "
+                 "refuted (7C).", ""]
     return [f"## {T['s8']}", ""] + body + ["_______________________  ", f"**{T['validation']}**", ""]
 
 
-def _appendices(session: Session) -> List[str]:
+def _validation_warnings(session: Session, rv: Dict[str, Any]) -> List[Dict[str, str]]:
+    """`findings.validate` over the confirmed vulnerabilities and unconfirmed leads only.
+
+    A refuted hypothesis needs no validation (warning about it repeated the severity it no longer
+    has), and an observation is not a hypothesis; over these two buckets the "unvalidated
+    hypotheses" count is the report's unconfirmed count.
+    """
+    original = session.findings
+    try:
+        session.findings = rv["confirmed"] + rv["unconfirmed"]
+        return fx.validate(session)
+    finally:
+        session.findings = original
+
+
+def _appendices(session: Session, rv: Dict[str, Any]) -> List[str]:
     none_tool = "No tool calls recorded (offline analysis)."
     none_ev = "No evidence recorded."
     none_warn = "No validation warnings."
@@ -659,7 +1389,7 @@ def _appendices(session: Session) -> List[str]:
     else:
         L.append(none_ev)
     L += ["", f"### {T['appC']}", ""]
-    warns = fx.validate(session)
+    warns = _validation_warnings(session, rv)
     if warns:
         L += [f"- {'⚠️' if w['level'] == 'warn' else 'ℹ️'} {w['msg']}" for w in warns]
     else:
@@ -696,16 +1426,14 @@ def _model_note(f: Dict[str, Any]) -> str:
     descriptions, and all whitespace, newlines included, is collapsed: the note cannot open a
     heading, a section or a table row of its own, so model text never appears outside the label
     (an `impact` of "None.\\n\\n### Analyst verdict\\n..." used to render as a real heading under
-    the analyzer's name). The full rendering of enrichments is W1-4.
+    the analyzer's name). The evidence ids of the model's earlier record are listed in the
+    provenance block (`_provenance`).
     """
     enrichment = f.get("model_enrichment") or {}
-    from .engine import claims
-    known = {str(r) for r in f.get("evidence_refs") or []}
+    known = f.get("evidence_refs") or []
     parts = []
     for key, label in _MODEL_NOTE_FIELDS:
-        text = " ".join(str(enrichment.get(key) or "").split())
-        if text:
-            text = " ".join(claims.review(text, known)["clean_text"].split())
+        text = _model_text(enrichment.get(key), known)
         if text:
             parts.append(f"{label}: {text}")
     return "; ".join(parts)
@@ -728,26 +1456,31 @@ def _engine_view(session: Session) -> List[Dict[str, Any]]:
 
 
 def _deterministic(session: Session) -> str:
-    """Build the full deterministic report body (no LLM), from the engine-normalized view."""
+    """Build the full deterministic report body (no LLM), from the report view (`report_view`).
+
+    Every count, band, table and section below is read from the one bucketing; the session's
+    findings are swapped for the view only so the appendices' validation warnings read it too.
+    """
+    rv = report_view(session)
     original = session.findings
     try:
-        session.findings = _engine_view(session)
+        session.findings = rv["findings"]
         app = _app_name(session)
         L: List[str] = []
         L += _cover(session, app)
         L += _toc()
         L += _definitions()
         L += _classification()
-        L += _executive_summary(session, app)
-        L += _methodology()
+        L += _executive_summary(session, app, rv)
+        L += _methodology(rv)
         L += _reproducibility_section(session)
         L += _scope(session, app)
         L += _mitigation_profile(session)
-        L += _overview(session)
-        L += _summary_table(session)
-        L += _detailed(session)
-        L += _conclusions(session, app)
-        L += _appendices(session)
+        L += _overview(rv)
+        L += _summary_table(rv)
+        L += _detailed(session, rv)
+        L += _conclusions(app, rv)
+        L += _appendices(session, rv)
         L.append(f"*{T['end']} — ReTrace · {T['classif']}*")
         return "\n".join(L)
     finally:
@@ -836,10 +1569,13 @@ def template(lang: str | None = None) -> str:
         f"## {T['s2']}", "[confidentiality text] · [disclaimer]", "",
         f"## {T['s3']}",
         "In the period [DD/MM/YYYY – DD/MM/YYYY] the analysis of [APPLICATION] was carried out.",
-        "The risk-exposure profile is **[LOW / MEDIUM / HIGH]**.", "",
-        f"| {T['sev']} | {T['nvuln']} |", "| --- | --- |",
-        f"| {T['crit']} | [N] |", f"| {T['high']} | [N] |", f"| {T['med']} | [N] |",
-        f"| {T['low']} | [N] |", f"| {T['info']} | [N] |", "",
+        f"**{T['risk_conf']}: [NONE / LOW / MEDIUM / HIGH / CRITICAL]** — confirmed findings only.",
+        f"{T['risk_pot']}: [BAND] — a separate, hypothetical value.", "",
+        f"| {T['sev']} | {T['nvuln']} | {T['confirmed_col']} | {T['tovalidate_col']} |",
+        "| --- | --- | --- | --- |",
+        f"| {T['crit']} | [N] | [N] | [N] |", f"| {T['high']} | [N] | [N] | [N] |",
+        f"| {T['med']} | [N] | [N] | [N] |", f"| {T['low']} | [N] | [N] | [N] |",
+        f"| {T['info']} | [N] | [N] | [N] |", "",
         f"## {T['s4']}", f"### {T['obj']}", "[methodology and workflow]",
         "### CVSS", "_(standard severity table)_",
         f"### {T['perimeter']}",
@@ -847,17 +1583,32 @@ def template(lang: str | None = None) -> str:
         "| Application | [NAME] |", "| Format / Architecture | [PE/ELF · x86/x64] |",
         "| MD5 | [HASH] |", "| SHA-256 | [HASH] |", "",
         f"## {T['s5']}", "[strategic summary + distribution chart]", "",
-        f"## {T['s6']}",
-        f"| # | {T['vuln']} | {T['sev']} | CWE | {T['reco']} |", "| --- | --- | --- | --- | --- |",
-        f"| 1 | [TITLE] | [CRITICAL/HIGH/…] | [CWE-XXX] | [RECOMMENDATION] |", "",
-        f"## {T['s7']}", "### 7.1 [VULNERABILITY TITLE]",
+        f"## {T['s6']}", f"### {T['s6_1']}",
+        f"| # | {T['vuln']} | {T['sev']} | CVSS | CWE | {T['reco']} |",
+        "| --- | --- | --- | --- | --- | --- |",
+        f"| 7A.1 | [TITLE] | [CRITICAL/HIGH/…] | [SCORE (SOURCE)] | [CWE-XXX] | [RECOMMENDATION] |",
+        "", f"### {T['s6_2']}",
+        f"| # | {T['lead_col']} | {T['claimed_col']} | {T['pot_col']} | CWE | {T['next_col']} |",
+        "| --- | --- | --- | --- | --- | --- |",
+        f"| 7B.1 | [TITLE] | [BAND] | [BAND] | [CWE-XXX] | [WHAT TO CHECK] |", "",
+        f"### {T['s6_3']}", "[P1..P4, then severity]", "",
+        f"## {T['s7']}", f"### {T['s7a']}", "#### 7A.1 [VULNERABILITY TITLE]",
         f"| {T['field']} | {T['value']} |", "| --- | --- |",
-        "| CWE | [CWE-XXX] |", f"| {T['sev']} | [CRITICAL/HIGH/…] |",
-        "| CVSS Score | [0.0-10.0] |", "| CVSS Vector | [CVSS:3.1/...] |",
-        f"| {T['location']} | [function @ offset] |", "",
+        "| CWE | [CWE-XXX] |", f"| {T['conf_sev']} | [CRITICAL/HIGH/…] |",
+        f"| {T['pot_sev_worst']} | [BAND] |",
+        "| CVSS | [0.0-10.0] ([engine-justified / authored by the AI model / analyst-assessed]) |",
+        "| CVSS vector | [CVSS:3.1/... — only for a confirmed finding, never estimated] |",
+        f"| {T['location']} | [module+RVA / function @ offset] |",
+        f"| {T['evidences']} | [E-####] |", "",
+        f"**{T['prov_h']}.** [who claimed it; evidence ids; engine review; disputes]",
+        "**CVSS rationale.** [one line per metric]",
         f"**{T['descr_l']}.** [TEXT]", f"**{T['impact_l']}.** [TEXT]",
+        f"**{T['limits_h']}.** [assumptions; still to validate; coverage gaps]",
         f"**{T['evid_act']}.** [HOW THE VULN WAS REACHED]", f"**{T['reco_l']}.** [HOW TO FIX]", "",
-        f"## {T['s8']}", "The risk-exposure profile is **[LOW / MEDIUM / HIGH]**. [TEXT]", "",
+        f"### {T['s7b']}", "[same fields; no CVSS; what is still to validate]", "",
+        f"### {T['s7c']}", "[title; who refuted it; the reason]", "",
+        f"### {T['s7d']}", "[facts that are not vulnerabilities]", "",
+        f"## {T['s8']}", f"{T['risk_conf']}: **[BAND]**. [TEXT]", "",
         "_______________________  ", f"**{T['validation']}**", "",
         f"## {T['s9']}", f"### {T['appA']}", f"### {T['appB']}", f"### {T['appC']}", "",
         f"*ReTrace template · {T['classif']}*",

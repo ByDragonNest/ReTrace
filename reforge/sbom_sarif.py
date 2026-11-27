@@ -41,8 +41,16 @@ def _rule_id(f: Dict[str, Any]) -> str:
 
 
 def to_sarif(session, tool_version: str = "5.5") -> Dict[str, Any]:
-    """Build a SARIF 2.1.0 document from the session's findings."""
-    F = getattr(session, "findings", []) or []
+    """Build a SARIF 2.1.0 document from the session's findings.
+
+    Findings come from the report's view (`report_pt.report_view`): the same engine review,
+    deduplication and buckets as the report and the dashboard. Refuted hypotheses are left out;
+    `status` is the view's status, so a capped claim is not exported as confirmed. (Schema
+    validity, leads as `review` and stable fingerprints are W3-6.)
+    """
+    from .report_pt import report_view
+    rv = report_view(session)
+    F = rv["confirmed"] + rv["unconfirmed"] + rv["observations"]
     rules: Dict[str, Dict[str, Any]] = {}
     results: List[Dict[str, Any]] = []
 
@@ -54,8 +62,6 @@ def to_sarif(session, tool_version: str = "5.5") -> Dict[str, Any]:
         artifact = session.target_path
 
     for f in F:
-        if fx.category(f) == "rejected":
-            continue
         rid = _rule_id(f)
         sev = (f.get("severity") or "INFO").upper()
         if rid not in rules:
