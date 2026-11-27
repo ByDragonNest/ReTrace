@@ -17,7 +17,7 @@ import re
 from typing import Any, Dict, Iterable, Mapping, Optional, Union
 
 EXCERPT_CAP = 1500
-VALID_SOURCES = {"ghidra", "x64dbg", "floss", "tshark", "procmon",
+VALID_SOURCES = {"ghidra", "x64dbg", "tshark", "procmon",
                  "static_analysis", "dynamic_analysis", "llm", "user", "mcp"}
 
 PRODUCED_BY_HOST = "host"
@@ -26,8 +26,10 @@ PRODUCERS = {PRODUCED_BY_HOST, PRODUCED_BY_BRIDGE}
 
 #: Sources that are not a tool observing the target: model text and analyst notes.
 NON_TOOL_SOURCES = {"llm", "user"}
-#: Servers whose output only echoes the caller's own arguments (findings_mcp records whatever the
-#: model sends it). A record from them proves nothing about the target.
+#: Servers whose output only echoes the caller's own arguments. A record from them proves nothing
+#: about the target. `findings` is the findings_mcp server removed in W1-9 (it recorded whatever the
+#: model sent it); it stays listed because projects stored before the removal can still hold
+#: evidence records from it, and citing one must not count as tool evidence.
 #: `retrace` (retrace_list_evidence and friends) returns ReTrace's own records, bridge-posted
 #: text included, so citing its output would launder that text into tool evidence.
 ECHO_SERVERS = {"findings", "retrace"}

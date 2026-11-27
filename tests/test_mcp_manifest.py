@@ -65,11 +65,6 @@ SOURCES: Dict[str, str] = {
 
 NOT_SCANNED: Dict[str, str] = {
     "builtin": "ReTrace's in-process meta-tools (reforge/agent.py), not an MCP server file.",
-    # W1-9 deletes these three servers and their manifests (backlog 2026-11-26). They are not
-    # fixed here on purpose; remove these entries with them.
-    "findings": "deleted in W1-9",
-    "libs": "deleted in W1-9",
-    "floss": "deleted in W1-9",
 }
 
 #: (server, tool) -> why the process it starts is a fixed, trusted analysis tool and never the

@@ -191,7 +191,7 @@ the hardware — pick a smaller one.
 `mcp.servers.json` is git-ignored: like the database and the projects it belongs to the install,
 not to the source, and a fresh clone runs from the packaged default until you create it.
 Copy the default into your state directory and edit it there. Most bundled servers (Procmon,
-hardening, libs, crypto, bindiff, floss, tshark) only need their optional pip dependency. **Ghidra**
+hardening, crypto, bindiff, tshark) only need their optional pip dependency. **Ghidra**
 and **x64dbg** need their own bridge installed separately; replace the `PATH/TO/...` placeholder
 with a real path.
 
@@ -208,8 +208,8 @@ Works today, with limits worth stating plainly:
 - **Checkable, not just claimed**: `GET /api/egress` reports whether anything has left this host.
   Under `local_only` every model request is recorded and none is remote, so
   `nothing_has_left_this_host` stays true and you can show it.
-- `nvd_online_lookup` is off by default, so component fingerprinting stays offline (no CVE
-  enrichment).
+- Component fingerprinting is offline only (version banners). Matching versions against CVEs
+  is the `sbom` server's job (`cve_lookup` needs api.osv.dev; Grype works from a local database).
 - **Installation** uses a bundle built on a connected machine:
 
   ```bash

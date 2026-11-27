@@ -530,6 +530,21 @@ def test_claude_code_merge_drops_whole_server_allows_left_by_the_old_script(caps
     assert "dropped whole-server allow" in capsys.readouterr().err
 
 
+def test_claude_code_merge_removes_rules_it_wrote_for_retired_servers():
+    """findings, libs and floss were removed in W1-9; their manifests went with them. Per-tool
+    allows an earlier merge recorded in the sidecar must still be removed, not adopted as the
+    user's: someone running an old copy of findings_mcp would otherwise call it unattended."""
+    cp = _load("scripts/claude_permissions.py", "claude_permissions_t")
+    assert set(cp.RETIRED_SERVERS) == {"findings", "libs", "floss"}
+    old = ["mcp__findings__finding_add", "mcp__libs__fingerprint_libraries",
+           "mcp__floss__floss_obfuscated_strings"]
+    settings = {"permissions": {"allow": old + ["mcp__libs", "mcp__someone_elses__tool"]}}
+    settings, _owned = cp.merge(settings, cp.build("research"), {"allow": old})
+    allow = settings["permissions"]["allow"]
+    assert not [r for r in allow if r.startswith(("mcp__findings", "mcp__libs", "mcp__floss"))]
+    assert "mcp__someone_elses__tool" in allow
+
+
 def test_a_tampered_sidecar_cannot_remove_a_user_rule(tmp_path, monkeypatch):
     cp = _load("scripts/claude_permissions.py", "claude_permissions_t")
     settings = tmp_path / "settings.json"

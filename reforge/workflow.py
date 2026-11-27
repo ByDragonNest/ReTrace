@@ -12,8 +12,11 @@ from . import findings as fx
 _SINK_TYPES = {"mem_copy", "format", "unbounded", "exec", "load", "alloc_int", "file"}
 
 
-def s_floss(ev_sources, tool_names) -> bool:
-    return ("floss" in ev_sources) or ("floss" in tool_names) or ("libs" in tool_names)
+def s_components(ev_sources, tool_names) -> bool:
+    """A component inventory was run. `floss` and `libs` are servers removed in W1-9: projects
+    stored before that can still name them in their evidence and logs."""
+    return (bool(ev_sources & {"floss"})
+            or any(t in tool_names for t in ("sbom", "detect_components", "floss", "libs")))
 
 
 def snapshot(session) -> Dict[str, Any]:
@@ -34,7 +37,7 @@ def snapshot(session) -> Dict[str, Any]:
         "static_done": bool(getattr(session, "static_done", False)),
         "any_tool_run": any_tool_run,
         "has_libs": any(f.get("vuln_type") == "third_party_component" for f in F),
-        "classified": s_floss(ev_sources, tool_names) or any(f.get("vuln_type") == "third_party_component" for f in F),
+        "classified": s_components(ev_sources, tool_names) or any(f.get("vuln_type") == "third_party_component" for f in F),
         "imports_reviewed": "import" in tool_names or "import" in ev_tools,
         "attack_surface": "attack_surface" in ev_tools or "attack_surface" in tool_names
                           or any(f.get("vuln_type") in _SINK_TYPES for f in investigated_findings),
@@ -60,9 +63,10 @@ PHASES: List[Dict[str, Any]] = [
      "done": lambda s: s["static_done"] and s["any_tool_run"]},
     {"key": "classification", "title": "Classification",
      "objective": "Estimate language/compiler, packing, and the included third-party libraries.",
-     "tools": ["floss", "libs (component fingerprint)", "entropy"],
-     "evidence": "Library version banners, entropy, obfuscated strings.",
-     "next_steps": ["Run floss for obfuscated strings", "Check known libraries (CVE)."],
+     "tools": ["detect_components (component fingerprint)", "cve_lookup", "entropy"],
+     "evidence": "Library version banners and their version-matched CVEs, entropy.",
+     "next_steps": ["Run detect_components for embedded libraries",
+                    "Match each version against known CVEs (cve_lookup)."],
      "done": lambda s: s["classified"]},
     {"key": "imports", "title": "Import review",
      "objective": "Inventory the imported API surface and flag the security-relevant families.",

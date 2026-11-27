@@ -2,19 +2,18 @@
 
 Detects embedded library version banners (OpenSSL, zlib, libpng, curl, SQLite, ...)
 from the raw bytes of a binary. Each detected component is a lead toward *known* CVEs
-(CWE-1395, dependency on a vulnerable third-party component). An optional, best-effort
-NVD keyword lookup can attach candidate CVE IDs; it needs network and is off by default.
+(CWE-1395, dependency on a vulnerable third-party component). Identification is offline only:
+there is no CVE lookup here. A keyword search ("openssl 1.1.1") returns CVEs for every version of
+the library, which is noise, not evidence. Version-range matching lives in the `sbom` MCP server
+(Grype / OSV), which takes these components as input.
 
 Detection is signature-based (version strings), so it's high-precision but not exhaustive:
 statically-linked code with stripped banners won't be seen.
 """
-import json
 import re
-import urllib.parse
-import urllib.request
 from typing import Any, Dict, List
 
-# (display name, compiled byte-regex with a version group, NVD keyword vendor/product)
+# (display name, compiled byte-regex with a version group, lookup name for sbom's cve_lookup)
 _PATTERNS = [
     ("OpenSSL",        rb"OpenSSL (\d+\.\d+\.\d+[a-z]?)", "openssl"),
     ("LibreSSL",       rb"LibreSSL (\d+\.\d+\.\d+)",      "libressl"),
@@ -44,8 +43,6 @@ _PATTERNS = [
 ]
 _COMPILED = [(name, re.compile(rx), kw) for name, rx, kw in _PATTERNS]
 
-NVD_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
-
 
 def fingerprint(data: bytes) -> List[Dict[str, Any]]:
     """Return detected components: [{library, version, keyword}], deduped."""
@@ -62,41 +59,9 @@ def fingerprint(data: bytes) -> List[Dict[str, Any]]:
     return out
 
 
-def nvd_lookup(keyword: str, version: str, api_key: str = "", limit: int = 5,
-               timeout: int = 15) -> List[Dict[str, str]]:
-    """Best-effort NVD keyword search for a component+version. Returns [] on any failure
-    (offline, rate-limited, parse error). Never raises."""
-    try:
-        q = urllib.parse.urlencode({"keywordSearch": f"{keyword} {version}",
-                                    "resultsPerPage": limit})
-        req = urllib.request.Request(NVD_URL + "?" + q,
-                                     headers={"User-Agent": "ReTrace"})
-        if api_key:
-            req.add_header("apiKey", api_key)
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            data = json.loads(r.read().decode("utf-8", "ignore"))
-    except Exception:  # noqa: BLE001
-        return []
-    cves = []
-    for item in data.get("vulnerabilities", [])[:limit]:
-        cve = item.get("cve", {})
-        cid = cve.get("id", "")
-        sev = ""
-        metrics = cve.get("metrics", {})
-        for mk in ("cvssMetricV31", "cvssMetricV30", "cvssMetricV2"):
-            if metrics.get(mk):
-                d = metrics[mk][0].get("cvssData", {})
-                sev = d.get("baseSeverity") or str(d.get("baseScore", "")) or ""
-                break
-        if cid:
-            cves.append({"id": cid, "severity": sev})
-    return cves
-
-
-_SEV_MAP = {"CRITICAL": "CRITICAL", "HIGH": "HIGH", "MEDIUM": "MEDIUM", "LOW": "LOW"}
-
-
-def audit(path: str, online: bool = False, api_key: str = "") -> Dict[str, Any]:
+def audit(path: str) -> Dict[str, Any]:
+    """Offline component identification for the static baseline. Each component becomes a
+    HYPOTHESIS lead (CWE-1395); no CVE is attached here."""
     try:
         with open(path, "rb") as fh:
             data = fh.read()
@@ -105,19 +70,10 @@ def audit(path: str, online: bool = False, api_key: str = "") -> Dict[str, Any]:
     components = fingerprint(data)
     findings = []
     for c in components:
-        cves = nvd_lookup(c["keyword"], c["version"], api_key) if online else []
-        c["cves"] = cves
         sev = "LOW"
-        for cv in cves:
-            if cv["severity"].upper() in ("CRITICAL", "HIGH"):
-                sev = "HIGH"; break
-        desc = f"Third-party component detected: {c['library']} {c['version']}."
-        if cves:
-            desc += " CVE candidate: " + ", ".join(
-                f"{cv['id']}" + (f" ({cv['severity']})" if cv["severity"] else "") for cv in cves) + "."
-        else:
-            desc += (" Check known CVEs for this version (e.g. on NVD)."
-                     if not online else " No CVE found via keyword search (verify manually).")
+        desc = (f"Third-party component detected: {c['library']} {c['version']}. "
+                "Check the CVEs that affect this exact version (a version-range match such as "
+                "OSV or the vendor's advisories, not a keyword search).")
         findings.append({
             "title": f"Third-party library: {c['library']} {c['version']}",
             "severity": sev, "status": "HYPOTHESIS", "vuln_type": "third_party_component",
@@ -143,7 +99,7 @@ def audit(path: str, online: bool = False, api_key: str = "") -> Dict[str, Any]:
                               "update to the fixed release or apply the vendor's patches; "
                               "if the library is statically linked, recompile with the updated version.",
         })
-    res = {"components": components, "findings": findings, "online": online}
+    res = {"components": components, "findings": findings}
     res["text"] = render(res)
     return res
 
@@ -155,15 +111,10 @@ def render(res: Dict[str, Any]) -> str:
     if not comps:
         return ("## Third-party components\n\nNo known version banner detected "
                 "(possible static linking with banners stripped).")
-    L = ["## Third-party components", "", "| Library | Version | Candidate CVEs |",
-         "|---|---|---|"]
+    L = ["## Third-party components", "", "| Library | Version |", "|---|---|"]
     for c in comps:
-        cves = c.get("cves") or []
-        cve_txt = ", ".join(f"{cv['id']}" + (f" ({cv['severity']})" if cv["severity"] else "")
-                            for cv in cves) if cves else ("—" if res.get("online") else "(offline lookup)")
-        L.append(f"| {c['library']} | {c['version']} | {cve_txt} |")
-    L += ["", f"{len(comps)} components detected. " +
-          ("NVD lookup active." if res.get("online")
-           else "CVE lookup disabled (offline): compare versions against NVD manually "
-                "or enable NVD_ONLINE_LOOKUP."), ""]
+        L.append(f"| {c['library']} | {c['version']} |")
+    L += ["", f"{len(comps)} components detected from version banners (offline). Match each "
+              "version against known CVEs by version range (the sbom server's cve_lookup, or the "
+              "vendor's advisories).", ""]
     return "\n".join(L)

@@ -31,6 +31,8 @@ a user `ask` or `deny` is never weakened: a tool the user asks for or denies is 
   * a bare whole-server allow for a manifested server (`mcp__ghidra`, `mcp__fuzz__*`), which this
     script wrote before it emitted per-tool rules, is dropped from `allow` and reported on stderr.
     It would auto-allow any tool the server grows. The same rule in `ask` or `deny` is kept.
+    Servers ReTrace no longer ships (RETIRED_SERVERS) count as manifested here, and rules for them
+    recorded in the sidecar are still removed, so an upgrade does not leave them allowed.
   * the sidecar is trusted only for rules this script could have generated
     (`mcp__<manifested server>__<declared tool>`); any other entry is ignored, so an edited
     sidecar cannot remove an unrelated user rule. A sidecar that is not valid JSON of the
@@ -77,6 +79,15 @@ HOST_WRITES = {
     "fuzz__corpus_minimize",
 }
 SKIP = {"builtin"}            # ReTrace's own meta-tools, not an MCP server
+#: Servers ReTrace shipped and removed, with why. Their manifests are gone, so without this list an
+#: allow rule an earlier run wrote for them (`mcp__findings`, `mcp__findings__finding_add`) would
+#: look like the user's own and stay. Someone still running that server from an old copy would
+#: then call it unattended.
+RETIRED_SERVERS = {
+    "findings": "W1-9: a second findings store that bypassed admission; use add_finding",
+    "libs": "W1-9: superseded by sbom (detect_components, then cve_lookup by version range)",
+    "floss": "W1-9: obfuscated-string recovery is malware-analysis tooling",
+}
 
 
 def _resolved(server: str, tool: str, declared: str) -> str:
@@ -127,6 +138,11 @@ def declared_rules() -> set:
     return rules
 
 
+def _retired(rule: str) -> bool:
+    """`mcp__<retired server>__<anything>`: a per-tool rule an earlier run generated for it."""
+    return isinstance(rule, str) and any(rule.startswith(f"mcp__{s}__") for s in RETIRED_SERVERS)
+
+
 def _whole_server(rule: str, servers: set) -> bool:
     """`mcp__<server>` or `mcp__<server>__*` for a manifested server."""
     if not isinstance(rule, str) or not rule.startswith("mcp__"):
@@ -147,9 +163,9 @@ def merge(current: dict, generated: dict,
     dropped (see the module docstring).
     """
     generable = declared_rules()
-    owned = {key: {r for r in (owned or {}).get(key, []) if r in generable}
+    owned = {key: {r for r in (owned or {}).get(key, []) if r in generable or _retired(r)}
              for key in ("allow", "ask")}
-    servers = manifested_servers()
+    servers = manifested_servers() | set(RETIRED_SERVERS)
     perms = current.setdefault("permissions", {})
     user = {key: [r for r in perms.get(key, []) if r not in owned[key]] for key in ("allow", "ask")}
     dropped = [r for r in user["allow"] if _whole_server(r, servers)]

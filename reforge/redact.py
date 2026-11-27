@@ -724,7 +724,7 @@ def _known_secrets() -> Iterable[str]:
     except Exception:  # noqa: BLE001
         return []
     out = []
-    for name in ("ANTHROPIC_API_KEY", "NVD_API_KEY", "LOCAL_API_KEY", "AUTH_TOKEN"):
+    for name in ("ANTHROPIC_API_KEY", "LOCAL_API_KEY", "AUTH_TOKEN"):
         v = getattr(config, name, "")
         if isinstance(v, str) and len(v) >= 6 and v.lower() not in ("ollama", ""):
             out.append(v)
