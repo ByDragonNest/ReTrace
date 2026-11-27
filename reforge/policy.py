@@ -21,6 +21,7 @@ EXPLICIT_SAFE = {
     "getpatchlist", "getpatchat",  # reads, not writes
     "list_exports",                # a module's export table: its attack surface, not a file export
     "miscremotegetprocaddress",    # symbol lookup in the debuggee; "remote" is not a host here
+    "procmon_export_graph_events", # returns a JSON projection of the loaded trace; writes no file
 }
 
 # Always dangerous (explicit), regardless of keyword heuristics.

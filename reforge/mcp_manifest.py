@@ -89,6 +89,12 @@ class ToolDeclaration(BaseModel):
         False,
         description="Force approval regardless of safety mode. For a tool whose risk the class "
                     "system understates - an irreversible action that happens to be a 'read'.")
+    parser: bool = Field(
+        False,
+        description="The tool loads an uploaded artifact (a Procmon export, a capture) from a "
+                    "path. Only parsers may be named in parse_artifact's explicit `tool`: the "
+                    "override exists to pick a parser when type detection failed, not to reach "
+                    "any tool whose arguments a path happens to satisfy.")
 
 
 class ServerManifest(BaseModel):
@@ -237,6 +243,7 @@ class ManifestRegistry:
             "requires_approval_always": declared.requires_approval_always,
             "input_schema": declared.input_schema,
             "output_schema": declared.output_schema,
+            "parser": declared.parser,
             "max_output_chars": declared.max_output_chars,
         }
 

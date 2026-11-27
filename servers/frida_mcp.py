@@ -10,10 +10,17 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 from mcp.server.fastmcp import FastMCP
+
+# Where a spawned or attached target may live: the confinement W1-2 built for fuzz triage (the
+# project workspace, ReTrace's external_roots or REFORGE_TARGET_ROOTS; native executables only;
+# no interpreters or launchers), reused rather than copied so the two cannot drift apart.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fuzz_mcp import check_args_template, confine_binary  # noqa: E402
 
 mcp = FastMCP("frida")
 CAP = 14000
@@ -129,6 +136,89 @@ def _build_hooks(apis: List[str]) -> List[Dict[str, Any]]:
     return hooks
 
 
+def spawn_argv(target: str, args: str = "") -> Tuple[Optional[List[str]], str]:
+    """(argv, "") for a target Frida may spawn, else (None, why).
+
+    Without this the model, or text planted in the target and echoed by the model, could pass
+    `/bin/sh` or `cmd.exe` as `target` with an argument string and run any command on the
+    analyst's machine under instrumentation. The RESOLVED path is the one spawned.
+    """
+    real, refused = confine_binary(target)
+    if refused:
+        return None, refused
+    bad = check_args_template(args or "")
+    if bad:
+        return None, bad.replace("args_template", "args")
+    return [real] + [a for a in (args or "").split() if a], ""
+
+
+def attach_pid(frida, target: str) -> Tuple[Optional[int], str]:
+    """(pid, "") for a running process Frida may attach to, else (None, why).
+
+    Attaching injects code into a live process, so it is limited to processes running a target
+    this server could have spawned itself: one whose executable passes the same confinement as a
+    spawn (inside the project's target roots, a native executable, not an interpreter). A name
+    must match exactly one process. The refusal names the PID and process so the analyst can see
+    what was asked for.
+    """
+    try:
+        try:
+            procs = frida.enumerate_processes(scope="full")
+        except TypeError:                        # older frida: no scope parameter
+            procs = frida.enumerate_processes()
+    except Exception as e:  # noqa: BLE001
+        return None, f"frida: {e}"
+    wanted = str(target or "").strip()
+    if wanted.isdigit():
+        matches = [p for p in procs if int(p.pid) == int(wanted)]
+    else:
+        matches = [p for p in procs if str(p.name).lower() == wanted.lower()]
+    if not matches:
+        return None, f"refused: no running process matches {wanted!r}."
+    if len(matches) > 1:
+        pids = ", ".join(str(p.pid) for p in matches[:10])
+        return None, (f"refused: {len(matches)} processes are named {wanted!r} (PIDs {pids}); "
+                      "pass the PID of the one that runs the target.")
+    proc = matches[0]
+    image = str((getattr(proc, "parameters", None) or {}).get("path") or "")
+    who = f"PID {proc.pid} ({proc.name})"
+    if not image:
+        return None, (f"refused: cannot tell which executable {who} runs, so it cannot be "
+                      "checked against the target roots. Spawn the target instead (spawn=true).")
+    _real, refused = confine_binary(image)
+    if refused:
+        return None, (f"refused: {who} runs {image}, which is not a target this server may "
+                      f"instrument. {refused}")
+    return int(proc.pid), ""
+
+
+def _instrument(frida, target: str, spawn: bool, args: str, script_src: str,
+                duration: int) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Spawn (or attach to) a confined target, run the script for `duration`, detach."""
+    if spawn:
+        argv, refused = spawn_argv(target, args)
+        if refused:
+            return None, refused
+        pid = frida.spawn(argv)
+        session = frida.attach(pid)
+        result = _collect(session, script_src, duration, resume_fn=lambda: frida.resume(pid))
+        try:
+            frida.kill(pid)
+        except Exception:  # noqa: BLE001
+            pass
+    else:
+        pid, refused = attach_pid(frida, target)
+        if refused:
+            return None, refused
+        session = frida.attach(pid)
+        result = _collect(session, script_src, duration)
+    try:
+        session.detach()
+    except Exception:  # noqa: BLE001
+        pass
+    return result, ""
+
+
 def _collect(session, script_src: str, duration: int, resume_fn=None) -> Dict[str, Any]:
     events: List[Dict[str, Any]] = []
     meta: List[Dict[str, Any]] = []
@@ -241,7 +331,9 @@ def trace_sinks(target: str, categories: str = "command_exec,library_load,file_o
     This is the fastest way to see the real command lines, file paths, DLL names and registry keys
     the target uses at runtime — the evidence that turns a suspected sink into a confirmed finding.
 
-    target: an executable path (spawn=true) or a process name/PID (spawn=false).
+    target: an executable path (spawn=true) or a process name/PID (spawn=false). Only targets
+            in the project's target roots are spawned or attached to (native executables, no
+            interpreters); anything else is refused with the reason.
     categories: comma-separated from command_exec, library_load, file_ops, registry, memory_copy,
                 network, crypto, privilege.
     duration: seconds to observe. backtrace: also record the calling stack (slower)."""
@@ -264,27 +356,13 @@ def trace_sinks(target: str, categories: str = "command_exec,library_load,file_o
     script_src = AGENT_JS.replace("%CONFIG%", json.dumps(cfg))
 
     try:
-        if spawn:
-            argv = [target] + ([a for a in args.split() if a] if args else [])
-            pid = frida.spawn(argv)
-            session = frida.attach(pid)
-            result = _collect(session, script_src, duration, resume_fn=lambda: frida.resume(pid))
-            try:
-                frida.kill(pid)
-            except Exception:  # noqa: BLE001
-                pass
-        else:
-            handle = int(target) if target.isdigit() else target
-            session = frida.attach(handle)
-            result = _collect(session, script_src, duration)
-        try:
-            session.detach()
-        except Exception:  # noqa: BLE001
-            pass
+        result, refused = _instrument(frida, target, spawn, args, script_src, duration)
     except Exception as e:  # noqa: BLE001
         return (f"frida: {e}\n"
                 "If the target is elevated, run this server as administrator. "
                 "If the process exits immediately, try spawn=false and attach to a running process.")
+    if refused:
+        return refused
 
     return _format(result, f"Trace sink: {os.path.basename(target)} ({', '.join(cats)})")
 
@@ -307,25 +385,11 @@ def trace_custom_apis(target: str, apis: str, duration: int = 20, spawn: bool = 
            "backtrace": bool(backtrace), "max_events": 3000}
     script_src = AGENT_JS.replace("%CONFIG%", json.dumps(cfg))
     try:
-        if spawn:
-            argv = [target] + ([a for a in args.split() if a] if args else [])
-            pid = frida.spawn(argv)
-            session = frida.attach(pid)
-            result = _collect(session, script_src, duration, resume_fn=lambda: frida.resume(pid))
-            try:
-                frida.kill(pid)
-            except Exception:  # noqa: BLE001
-                pass
-        else:
-            handle = int(target) if target.isdigit() else target
-            session = frida.attach(handle)
-            result = _collect(session, script_src, duration)
-        try:
-            session.detach()
-        except Exception:  # noqa: BLE001
-            pass
+        result, refused = _instrument(frida, target, spawn, args, script_src, duration)
     except Exception as e:  # noqa: BLE001
         return f"frida: {e}"
+    if refused:
+        return refused
     return _format(result, f"Trace custom: {', '.join(api_list[:8])}")
 
 
