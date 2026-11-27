@@ -502,6 +502,107 @@ def require_project(request: Request, pid: str, permission):
     return actor, session
 
 
+#: Body fields that name a project. The central check in `_route_policy` sees path parameters
+#: only; a route that takes its project from the JSON body calls `require_body_project`, and
+#: `tests/test_route_policy.py` fails for any route whose body model has one of these fields and
+#: does not.
+PROJECT_BODY_FIELDS = ("session_id", "project_id", "pid", "session_a", "session_b")
+#: Body fields that name a file. A file under `workspace/<pid>/` is that project's data
+#: (its uploads, evidence and exports); these routes call `require_path_project`.
+PATH_BODY_FIELDS = ("path", "path_a", "path_b", "file_path")
+
+
+def _declared_permission(request: Request):
+    """The permission `route_policy` declares for the route serving this request.
+
+    Body-scoped checks use the same permission the coarse gate already enforced, so the two can
+    never disagree. Undeclared or public fails closed: a project-scoped route is neither.
+    """
+    route = request.scope.get("route") or _matched_route(request)
+    declared, policy = route_policy.lookup(request.method, getattr(route, "path", ""))
+    if not declared or policy == route_policy.PUBLIC:
+        raise APIError("route_not_authorized",
+                       "This endpoint names a project but declares no project permission.", 403)
+    return Permission(policy)
+
+
+def require_body_project(request: Request, body) -> tuple:
+    """`require_project` for a route whose project ids are in the JSON body.
+
+    Every field of `PROJECT_BODY_FIELDS` the body carries is checked with the route's declared
+    permission; a non-member gets the same 404 a path-scoped route gives. Returns
+    ``(actor, {field: session})``.
+    """
+    permission = _declared_permission(request)
+    actor, sessions = None, {}
+    for field in PROJECT_BODY_FIELDS:
+        pid = getattr(body, field, None)
+        if pid is None:
+            continue
+        actor, sessions[field] = require_project(request, str(pid), permission)
+    if actor is None:                          # no project named at all: nothing to act on
+        raise APIError("not_found", "project not found", status=404)
+    return actor, sessions
+
+
+def require_path_project(request: Request, resolved, *, own_project: str = "") -> str:
+    """Membership of the project whose workspace holds `resolved`, if any. Returns its id.
+
+    `workspace.safe_resolve` confines a path to the workspace, and every project's uploads live in
+    it, so a confined path can still name another project's binary or raw evidence. A file under
+    ``workspace/<pid>/`` for a stored project is checked like a body-named project; a file in no
+    project's directory (the workspace root, an external root) is not project data.
+    """
+    pid = workspace.project_of_path(resolved)
+    if not pid or pid == own_project or store.get(pid) is None:
+        return ""
+    require_project(request, pid, _declared_permission(request))
+    return pid
+
+
+def visible_to(actor, pid: str) -> bool:
+    """Whether `actor` may see project `pid`'s jobs. A job of no (or a gone) project is visible
+    only to a principal who sees every project."""
+    from .session import can_access
+
+    session = store.get(pid) if pid else None
+    if session is not None:
+        return can_access(actor, session)
+    return actor.can(Permission.PROJECT_DELETE) or actor.can(Permission.PROJECT_SHARE)
+
+
+def _require_job(request: Request, job_id: str):
+    """The job, if the caller may see its project; 404 otherwise (as for a hidden project)."""
+    from .job_manager import manager as _jm
+
+    permission = _declared_permission(request)
+    actor = require(request, permission)
+    job = _jm.get(job_id)
+    if job is None or not visible_to(actor, job.project_id):
+        if job is not None:
+            audit.record("authz.denied", principal=actor, project_id=job.project_id,
+                         outcome="denied", permission=permission.value,
+                         reason="not a member of this job's project", job_id=job_id)
+        raise APIError("not_found", "job not found", status=404)
+    return actor, job
+
+
+_UNSAFE_FILENAME = re.compile(r"[^A-Za-z0-9._-]")
+
+
+def attachment_header(stem: str, ext: str, fallback: str = "report") -> dict:
+    """`Content-Disposition: attachment` with a filename safe to put in a header.
+
+    Every character outside ``[A-Za-z0-9._-]`` becomes ``_`` (as `raw_export` did), so a project
+    name or a request field cannot close the quoted string, add a header parameter, or carry a
+    path separator or a control character into the client's save dialog.
+    """
+    safe = _UNSAFE_FILENAME.sub("_", str(stem or ""))[:128] or fallback
+    ext = _UNSAFE_FILENAME.sub("_", str(ext or ""))[:16]
+    return {"Content-Disposition": f'attachment; filename="{safe}.{ext}"' if ext
+            else f'attachment; filename="{safe}"'}
+
+
 def _matched_route(request: Request):
     """The route template this request will be dispatched to, resolved before dispatch."""
     return _match(request)[0]
@@ -850,7 +951,7 @@ class TargetIn(BaseModel):
 
 
 @app.post("/api/projects/{pid}/target")
-async def set_target(pid: str, body: TargetIn):
+async def set_target(pid: str, body: TargetIn, request: Request):
     session = store.get(pid)
     if not session:
         raise HTTPException(404, "project not found")
@@ -858,6 +959,8 @@ async def set_target(pid: str, body: TargetIn):
         resolved = workspace.safe_resolve(body.path)
     except UnsafePathError as exc:
         raise HTTPException(400, f"invalid path: {exc}")
+    # Another project's upload is that project's data, not a target for this one.
+    require_path_project(request, resolved, own_project=pid)
     session.target_path = str(resolved)
     session.static_done = False
     session.persist()
@@ -1004,7 +1107,7 @@ async def raw_export(pid: str, request: Request, download: int = 0, format: str 
     if not session:
         raise HTTPException(404, "project not found")
     from . import raw_export as _raw
-    safe = re.sub(r"[^A-Za-z0-9._-]", "_", (getattr(session, "name", None) or pid))
+    stem = "reforge_" + str(getattr(session, "name", None) or pid)
     if format == "json":
         def _json_payload() -> bytes:
             # Built and encoded in the worker thread; the bundle text is embedded as is, never
@@ -1014,13 +1117,12 @@ async def raw_export(pid: str, request: Request, download: int = 0, format: str 
                 return data
             return b'{"ok": true, "bytes": %d, "bundle": ' % len(data) + data + b"}"
         payload = await asyncio.to_thread(_json_payload)
-        headers = ({"Content-Disposition": f'attachment; filename="reforge_{safe}.json"'}
-                   if download else None)
+        headers = attachment_header(stem, "json") if download else None
         return Response(content=payload, media_type="application/json", headers=headers)
     md = await asyncio.to_thread(_raw.build_markdown, session)
     if download:
         return Response(content=md, media_type="text/markdown",
-                        headers={"Content-Disposition": f'attachment; filename="reforge_{safe}.md"'})
+                        headers=attachment_header(stem, "md"))
     return {"ok": True, "markdown": md, "bytes": len(md.encode("utf-8"))}
 
 
@@ -1102,12 +1204,14 @@ class DiffIn(BaseModel):
 
 
 @app.post("/api/diff")
-async def binary_diff(body: DiffIn):
+async def binary_diff(body: DiffIn, request: Request):
     try:
         pa = str(workspace.safe_resolve(body.path_a))
         pb = str(workspace.safe_resolve(body.path_b))
     except UnsafePathError as exc:
         raise HTTPException(400, f"invalid path: {exc}")
+    require_path_project(request, pa)
+    require_path_project(request, pb)
     res = await asyncio.to_thread(bindiff.diff, pa, pb)
     return res
 
@@ -1123,7 +1227,6 @@ async def report_export_endpoint(body: ReportExportIn, request: Request):
     actor = require(request, Permission.REPORT_EXPORT)
     audit.record("report.export", principal=actor,
                  fmt=getattr(body, "fmt", "") or getattr(body, "format", ""))
-    name = (body.name or "report").strip().replace(" ", "_") or "report"
     fmt = body.fmt.lower()
     title = f"ReTrace Report — {body.name or ''}".strip(" —")
     media = {
@@ -1144,7 +1247,7 @@ async def report_export_endpoint(body: ReportExportIn, request: Request):
     if err:
         raise HTTPException(503, err)
     return Response(content=data, media_type=media,
-                    headers={"Content-Disposition": f'attachment; filename="{name}.{fmt}"'})
+                    headers=attachment_header((body.name or "report").strip(), fmt))
 
 
 @app.get("/api/report/template")
@@ -1170,12 +1273,13 @@ class AnalyzeIn(BaseModel):
 
 
 @app.post("/api/analyze")
-async def analyze(body: AnalyzeIn):
+async def analyze(body: AnalyzeIn, request: Request):
     """Offline static triage — works with no LLM and no MCP servers."""
     try:
         resolved = str(workspace.safe_resolve(body.file_path))
     except UnsafePathError as exc:
         raise HTTPException(400, f"invalid path: {exc}")
+    require_path_project(request, resolved)
     return static_analysis.analyze(resolved)
 
 
@@ -1192,15 +1296,14 @@ class SettingsIn(BaseModel):
 
 
 @app.post("/api/local-assist")
-async def local_assist(body: LocalAssistIn):
+async def local_assist(body: LocalAssistIn, request: Request):
     """Short, local-only LLM helper for UI sections.
 
     Used by Strings, Imports, Evidence and the Evidence Graph. It intentionally avoids
     the agent/tool loop and sends only compact context to prevent context bloat.
     """
-    session = store.get(body.session_id)
-    if not session:
-        raise HTTPException(404, "project not found")
+    _actor, sessions = require_body_project(request, body)
+    session = sessions["session_id"]
     local = llm.get_llm("local")
     if not local.available:
         raise HTTPException(503, "local LLM is not configured")
@@ -1332,9 +1435,14 @@ async def retention_purge(request: Request, grace_days: int = 30, confirm: bool 
 
     result = _db.purge_expired(grace_days=grace_days, confirm=confirm)
     if confirm:
+        for p in result["projects"]:
+            store._sessions.pop(p["id"], None)   # a cached copy must not persist it back
         audit.record("retention.purge", principal=actor, outcome="ok",
                      purged=result["purged"], grace_days=grace_days,
-                     project_ids=[p["id"] for p in result["projects"]])
+                     project_ids=[p["id"] for p in result["projects"]],
+                     files_removed=sum(p.get("files_removed", 0) for p in result["projects"]),
+                     bytes_removed=sum(p.get("bytes_removed", 0) for p in result["projects"]),
+                     backups_not_purged=result.get("backups_not_purged", 0))
     return result
 
 
@@ -1361,8 +1469,11 @@ async def audit_log(request: Request, limit: int = 200, action: str = "", projec
 
 
 @app.post("/api/sessions")
-async def new_session():
-    return {"session_id": store.create().id}
+async def new_session(request: Request):
+    # Owned by its creator, like `POST /api/projects`: an ownerless project is visible to every
+    # caller who can read projects, which would make this a way round project membership.
+    actor = require(request, Permission.PROJECT_CREATE)
+    return {"session_id": store.create(owner=actor.subject).id}
 
 
 class ProjectIn(BaseModel):
@@ -1587,18 +1698,23 @@ async def tool_log(pid: str):
 @app.delete("/api/projects/{pid}")
 async def delete_project(pid: str, request: Request):
     actor, session = require_project(request, pid, Permission.PROJECT_DELETE)
+    if getattr(session, "busy", False):
+        # A running turn would persist the project again (and write evidence into the workspace)
+        # after it was deleted. Stop it first.
+        raise APIError("project_busy", "a turn is running on this project; stop it before "
+                       "deleting the project", status=409)
+    report = store.delete_with_report(pid)
     audit.record("project.delete", principal=actor, project_id=pid,
                  name=getattr(session, "name", ""),
-                 findings=len(getattr(session, "findings", []) or []))
-    return {"deleted": store.delete(pid)}
+                 findings=len(getattr(session, "findings", []) or []),
+                 **{k: v for k, v in report.items() if k != "deleted"})
+    return report
 
 
 @app.post("/api/message")
 async def message(body: MessageIn, request: Request):
-    require_project(request, body.session_id, Permission.ANALYSIS_RUN)
-    session = store.get(body.session_id)
-    if not session:
-        raise HTTPException(404, "session not found")
+    _actor, sessions = require_body_project(request, body)
+    session = sessions["session_id"]
     if session.busy:
         raise HTTPException(409, "session busy")
     if body.mode in ("auto", "static", "dynamic"):
@@ -1616,10 +1732,9 @@ class StopIn(BaseModel):
 
 
 @app.post("/api/stop")
-async def stop(body: StopIn):
-    session = store.get(body.session_id)
-    if not session:
-        raise HTTPException(404, "session not found")
+async def stop(body: StopIn, request: Request):
+    _actor, sessions = require_body_project(request, body)
+    session = sessions["session_id"]
     t = session.task
     cancelled = t is not None and not t.done()
     if t is not None and cancelled:
@@ -1633,13 +1748,14 @@ async def stop(body: StopIn):
 
 @app.post("/api/approve")
 async def approve(body: ApproveIn, request: Request):
-    actor = require(request, Permission.APPROVAL_GRANT, body.session_id)
+    # Membership first: approvals are bound to their project's session, so a non-member can
+    # neither resolve one nor learn the project exists, and a refused call is not audited as a
+    # grant.
+    actor, sessions = require_body_project(request, body)
+    session = sessions["session_id"]
     audit.record("approval." + ("grant" if body.decision == "approve" else "deny"),
                  principal=actor, project_id=body.session_id,
                  approval_id=body.approval_id, decision=body.decision)
-    session = store.get(body.session_id)
-    if not session:
-        raise HTTPException(404, "session not found")
     ok = session.resolve_approval(body.approval_id, body.decision == "approve")
     return {"ok": ok}
 
@@ -1788,7 +1904,7 @@ async def neo4j_cypher(pid: str):
     g.sync_from_session(s)
     cypher = neo4j_sync.to_cypher(pid, g.to_json())
     return Response(content=cypher, media_type="text/plain",
-                    headers={"Content-Disposition": f'attachment; filename="reforge_{pid}.cypher"'})
+                    headers=attachment_header(f"reforge_{pid}", "cypher"))
 
 
 @app.get("/api/projects/{pid}/graph/node/{node_id:path}")
@@ -1886,11 +2002,10 @@ class GraphDiffIn(BaseModel):
 
 
 @app.post("/api/graph/diff")
-async def graph_diff_endpoint(body: GraphDiffIn):
+async def graph_diff_endpoint(body: GraphDiffIn, request: Request):
     """Compare the Evidence Graph of two projects/versions (A=previous, B=new)."""
-    sa, sb = store.get(body.session_a), store.get(body.session_b)
-    if not sa or not sb:
-        raise HTTPException(404, "one of the two projects does not exist")
+    _actor, sessions = require_body_project(request, body)       # member of both
+    sa, sb = sessions["session_a"], sessions["session_b"]
     from . import evidence_graph as _eg, graph_diff as _gd
     ga = _eg.for_session(sa); ga.sync_from_session(sa)
     gb = _eg.for_session(sb); gb.sync_from_session(sb)
@@ -1974,11 +2089,10 @@ class PlaybookRunIn(BaseModel):
 
 
 @app.post("/api/playbooks/run")
-async def run_playbook(body: PlaybookRunIn):
+async def run_playbook(body: PlaybookRunIn, request: Request):
     """Start a playbook as a guided message to the agent (honouring the safety mode)."""
-    s = store.get(body.session_id)
-    if not s:
-        raise HTTPException(404, "session not found")
+    _actor, sessions = require_body_project(request, body)
+    s = sessions["session_id"]
     from . import playbook as _pb
     pb = _pb.get(body.playbook_id)
     if not pb:
@@ -1996,17 +2110,16 @@ async def run_playbook(body: PlaybookRunIn):
 
 
 @app.get("/api/jobs")
-async def list_jobs():
+async def list_jobs(request: Request):
+    """The jobs of the projects the caller can see. A job's input and output are its project's."""
     from .job_manager import manager as _jm
-    return {"jobs": _jm.list()}
+    actor = require(request, _declared_permission(request))
+    return {"jobs": _jm.list(visible=lambda job: visible_to(actor, job.project_id))}
 
 
 @app.get("/api/jobs/{job_id}")
-async def get_job(job_id: str):
-    from .job_manager import manager as _jm
-    j = _jm.get(job_id)
-    if not j:
-        raise HTTPException(404, "job not found")
+async def get_job(job_id: str, request: Request):
+    _actor, j = _require_job(request, job_id)
     return j.to_dict()
 
 
@@ -2016,11 +2129,9 @@ class JobIn(BaseModel):
 
 
 @app.post("/api/jobs")
-async def submit_job(body: JobIn):
+async def submit_job(body: JobIn, request: Request):
     """Start a job (static analysis, source_to_sink, report_generation, ...)."""
-    s = store.get(body.session_id)
-    if not s:
-        raise HTTPException(404, "session not found")
+    require_body_project(request, body)
     from . import jobs as _jobs
     _jobs.ensure_registered(store, host, registry)
     from .job_manager import manager as _jm
@@ -2029,9 +2140,10 @@ async def submit_job(body: JobIn):
 
 
 @app.post("/api/jobs/{job_id}/cancel")
-async def cancel_job(job_id: str):
+async def cancel_job(job_id: str, request: Request):
     from .job_manager import manager as _jm
-    return {"cancelled": _jm.cancel(job_id)}
+    _actor, job = _require_job(request, job_id)
+    return {"cancelled": _jm.cancel(job.id)}
 
 
 # How long a bootstrapped browser session stays authenticated before the link must be used again.

@@ -290,6 +290,20 @@ def purge_expired(*, grace_days: int = 30, now: Optional[float] = None,
 
     `confirm=False` reports what WOULD go without touching anything. Irreversible destruction of
     customer findings should take two steps, and the first one should show you the list.
+
+    A confirmed purge removes the row (and, by `ON DELETE CASCADE`, the project's fingerprint key),
+    then everything the project left outside the database: its JSON mirror, its jobs and
+    `workspace/<pid>/` (`session.remove_project_files`). The soft delete that precedes it keeps all
+    of that, which is what makes `restore_project` give back a whole project.
+
+    **What a purge does not reach: migration backups.** Every schema migration first copies the
+    whole database to `reforge.db.backup-<timestamp>` beside it (`migrations.backup`). A backup
+    taken before the purge still holds the purged projects' payloads, evidence excerpts and
+    fingerprint keys. Backups are not rewritten here: a backup edited after the fact is no longer a
+    backup. They are pruned to the newest `backup_retention_count` (setting, default 10) only when
+    the next migration runs, so on a stable schema they stay indefinitely. An operator honouring a
+    deletion obligation must rotate or delete those files separately; the purge logs a warning
+    naming how many exist, and returns the count as `backups_not_purged`.
     """
     cutoff = (now or time.time()) - grace_days * 86400
     init()
@@ -301,6 +315,33 @@ def purge_expired(*, grace_days: int = 30, now: Optional[float] = None,
         if confirm:
             for row in rows:
                 con.execute("DELETE FROM projects WHERE id = ?", (row[0],))
-    return {"purged": len(candidates) if confirm else 0,
-            "would_purge": 0 if confirm else len(candidates),
-            "projects": candidates, "grace_days": grace_days, "confirmed": confirm}
+    result: Dict[str, Any] = {
+        "purged": len(candidates) if confirm else 0,
+        "would_purge": 0 if confirm else len(candidates),
+        "projects": candidates, "grace_days": grace_days, "confirmed": confirm}
+    backups = migration_backups()
+    result["backups_not_purged"] = len(backups)
+    if confirm and candidates:
+        from .session import remove_project_files
+
+        for project in candidates:
+            project.update(remove_project_files(project["id"]))
+        if backups:
+            import logging
+
+            logging.getLogger("reforge.db").warning(
+                "retention: purged %d project(s), but %d migration backup(s) (%s.backup-*) taken "
+                "earlier still contain them. Backups are not rewritten; rotate or delete them "
+                "separately if the deletion must be complete (setting backup_retention_count "
+                "only prunes them when the next migration runs).",
+                len(candidates), len(backups), db_file().name)
+    return result
+
+
+def migration_backups() -> List[Path]:
+    """The pre-migration database copies beside the live database (`migrations.backup`)."""
+    path = Path(db_file())
+    try:
+        return sorted(path.parent.glob(f"{path.name}.backup-*"))
+    except OSError:
+        return []
