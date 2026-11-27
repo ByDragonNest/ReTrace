@@ -241,7 +241,7 @@ NAME = "ContosoBank-NDA-Engagement"
 SECRET = "CONTOSO_PRIVATE_SIGNING_KEY_ZZ9"
 
 
-def _engagement(api):
+def _engagement(api, saves: int = 1):
     """A project whose name, upload, evidence and stored payload all carry client data."""
     from reforge import evidence as _ev
     from reforge.server import store
@@ -251,10 +251,11 @@ def _engagement(api):
                   files={"file": ("core.exe", b"MZ" + b"\x90" * 300 + SECRET.encode())})
     assert up.status_code == 200
     s = store.get(pid)
-    raw = (SECRET + " decompiled body\n") * 200
-    s.add_evidence(_ev.make(source="ghidra", tool_name="ghidra__decompile", summary=SECRET,
-                            raw=raw), raw_full=raw)
-    s.persist()
+    for i in range(saves):                   # each save frees the previous payload's pages
+        raw = (SECRET + f" v{i} decompiled body\n") * 200
+        s.add_evidence(_ev.make(source="ghidra", tool_name="ghidra__decompile",
+                                summary=SECRET + str(i), raw=raw), raw_full=raw)
+        s.persist()
     assert list((workspace.project_dir(pid) / "evidence").glob("E-*.txt"))
     return pid
 
@@ -272,11 +273,27 @@ def _holding(root, needles):
     return hits
 
 
+@pytest.mark.parametrize("history", ["current", "written before secure_delete"])
 @pytest.mark.parametrize("how", ["hard delete", "retention purge"])
-def test_nothing_of_a_deleted_project_is_left_in_any_file_or_the_database(api, state, how):
-    """F3: `strings reforge.db` recovered a deleted engagement's name and secrets. With
-    `secure_delete`, a WAL checkpoint and (after a purge) VACUUM, file CONTENTS are clean too."""
-    pid = _engagement(api)
+def test_nothing_of_a_deleted_project_is_left_in_any_file_or_the_database(
+        api, state, monkeypatch, how, history):
+    """F3 / N1: `strings reforge.db` recovered a deleted engagement's name and secrets. With
+    `secure_delete`, a WAL checkpoint and VACUUM after both a delete and a purge, file CONTENTS
+    are clean too - including on an install upgraded from code without `secure_delete`, whose
+    earlier saves left old payload versions in free pages that only a VACUUM removes."""
+    if history == "written before secure_delete":
+        real = db._connect
+
+        def _pre_upgrade():
+            con = real()
+            con.execute("PRAGMA secure_delete=OFF")
+            return con
+
+        monkeypatch.setattr(db, "_connect", _pre_upgrade)
+        pid = _engagement(api, saves=12)
+        monkeypatch.setattr(db, "_connect", real)                  # the upgrade
+    else:
+        pid = _engagement(api)
     if how == "hard delete":
         assert api.delete(f"/api/projects/{pid}").json()["deleted"] is True
     else:
@@ -465,3 +482,68 @@ def test_the_spa_reports_a_refused_or_partial_deletion():
     assert "r.ok" in body and "error.message" in body
     assert "workspace_removed===false" in body
     assert "uploaded binaries" in body
+
+
+def test_backups_can_be_pruned_by_a_purge_that_purges_nothing(api, state):
+    """An operator who purged earlier must still be able to prune the backups."""
+    backup = state / "reforge.db.backup-20000101-000000"
+    backup.write_bytes(b"SQLite format 3\0")
+    assert api.post("/api/retention/purge?grace_days=0&prune_backups=true").json()[
+        "backups_not_purged"] >= 1
+    assert backup.exists()                                        # never without confirm
+    r = api.post("/api/retention/purge?grace_days=0&confirm=true&prune_backups=true").json()
+    assert r["purged"] == 0 and r["backups_pruned"] >= 1 and not backup.exists()
+
+
+def test_a_stored_row_with_an_invalid_id_is_reported_at_start(state, caplog):
+    """Nothing can open, delete or purge such a row any more; the operator is told to."""
+    from reforge.session import SessionStore
+
+    db.init()
+    with db._LOCK, db._connect() as con:
+        con.execute("INSERT INTO projects(id, name, created, updated, payload) "
+                    "VALUES ('../Bad Id', 'x', 0, 0, '{}')")
+    with caplog.at_level(logging.WARNING, logger="reforge.session"):
+        SessionStore()
+    assert db.invalid_project_ids() == ["../Bad Id"]
+    assert any("'../Bad Id'" in r.getMessage() and "by hand" in r.getMessage()
+               for r in caplog.records)
+
+
+@pytest.mark.parametrize("permissive", [False, True])
+def test_the_state_directory_is_never_analysable(state, tmp_path, monkeypatch, permissive):
+    """Even under an allowed root that contains it, or in permissive mode."""
+    monkeypatch.setattr(config, "ALLOW_OUTSIDE_WORKSPACE", permissive)
+    monkeypatch.setattr(config, "EXTERNAL_ROOTS", [str(tmp_path)])
+    db.init()
+    sample = workspace.workspace_dir() / "s.bin"
+    sample.write_bytes(b"MZ")
+    other = tmp_path / "samples" / "o.bin"
+    other.parent.mkdir()
+    other.write_bytes(b"MZ")
+    (state / "projects" / "abc.json").write_text("{}")
+    (state / "settings.json").write_text("{}")
+    for denied in (state / "reforge.db", state / "projects" / "abc.json",
+                   state / "settings.json"):
+        with pytest.raises(workspace.UnsafePathError):
+            workspace.safe_resolve(str(denied))
+        upper = str(denied).replace("/state/", "/STATE/")
+        if os.path.exists(upper):                                # a case-insensitive file system
+            with pytest.raises(workspace.UnsafePathError):
+                workspace.safe_resolve(upper)
+    assert workspace.safe_resolve(str(sample)) == sample.resolve()
+    assert workspace.safe_resolve(str(other)) == other.resolve()
+
+
+def test_with_the_source_tree_as_state_only_its_state_entries_are_refused(state, monkeypatch):
+    """The legacy default (no REFORGE_STATE_DIR): samples elsewhere in the tree stay usable."""
+    monkeypatch.setattr(config, "ROOT", state)
+    monkeypatch.setattr(config, "ALLOW_OUTSIDE_WORKSPACE", True)
+    db.init()
+    (state / "samples").mkdir()
+    (state / "samples" / "x.bin").write_bytes(b"MZ")
+    (state / "projects" / "abc.json").write_text("{}")
+    assert workspace.safe_resolve(str(state / "samples" / "x.bin"))
+    for denied in ("reforge.db", "projects/abc.json"):
+        with pytest.raises(workspace.UnsafePathError):
+            workspace.safe_resolve(str(state / denied))

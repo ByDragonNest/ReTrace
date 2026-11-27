@@ -256,14 +256,19 @@ def list_projects() -> List[Dict[str, Any]]:
 
 
 def delete_project(pid: str) -> bool:
-    """Delete the row (and, by cascade, the fingerprint key), then checkpoint the WAL so the
-    deleted pages do not survive in it (`_compact`)."""
+    """Delete the row (and, by cascade, the fingerprint key), then VACUUM and checkpoint the WAL
+    (`_compact(vacuum=True)`).
+
+    VACUUM, not only the checkpoint: `secure_delete` zeroes pages freed from the moment it is on,
+    but a database written by older code (before `secure_delete`) still holds earlier saved
+    versions of this project's payload in free pages, and only rebuilding the file removes them.
+    The API calls this off the event loop."""
     init()
     with _LOCK, _connect() as con:
         cur = con.execute("DELETE FROM projects WHERE id=?", (pid,))
         deleted = cur.rowcount > 0
     if deleted:
-        _compact()
+        _compact(vacuum=True)
     return deleted
 
 
@@ -405,7 +410,9 @@ def purge_expired(*, grace_days: int = 30, now: Optional[float] = None,
         if result["purged"]:
             _compact(vacuum=True)
     backups = migration_backups()
-    if confirm and prune_backups and result["purged"]:
+    # On any confirmed purge, even one that purged nothing now: an operator who purged earlier
+    # must be able to prune the backups that still hold what was purged then.
+    if confirm and prune_backups:
         removed = 0
         for path in backups:
             try:
@@ -426,6 +433,20 @@ def purge_expired(*, grace_days: int = 30, now: Optional[float] = None,
             "(setting backup_retention_count only prunes them when the next migration runs).",
             result["purged"], len(backups), db_file().name)
     return result
+
+
+def invalid_project_ids() -> List[str]:
+    """Stored rows whose id is not a project id (`workspace.is_project_id`).
+
+    Nothing can reach them any more - every lookup refuses such an id - so neither the API nor a
+    purge can delete them. Logged at start (`SessionStore`) for an operator to remove by hand.
+    """
+    from .workspace import is_project_id
+
+    init()
+    with _LOCK, _connect() as con:
+        ids = [row[0] for row in con.execute("SELECT id FROM projects")]
+    return [i for i in ids if not is_project_id(i)]
 
 
 def migration_backups() -> List[Path]:

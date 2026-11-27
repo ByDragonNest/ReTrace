@@ -463,6 +463,16 @@ class SessionStore:
             from . import db
             db.init()
             db.migrate_json_projects(config.PROJECTS_DIR)
+            bad = db.invalid_project_ids()
+            if bad:
+                import logging
+
+                logging.getLogger("reforge.session").warning(
+                    "%d stored project row(s) have an id that is not a valid project id and can "
+                    "no longer be opened, deleted or purged through ReTrace: %s. Remove them by "
+                    "hand (DELETE FROM projects WHERE id = ...) in %s, and the matching mirror "
+                    "and workspace directory if any.",
+                    len(bad), ", ".join(repr(b) for b in bad[:20]), db.db_file())
         except Exception:
             pass
 
