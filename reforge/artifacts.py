@@ -315,8 +315,12 @@ def _finalize(tmp: Path, project_id: str, original_name: str, size: int) -> Dict
     if atype == TYPE_ARCHIVE:
         rec["note"] = ("Stored as an opaque container. ReTrace does not expand archives; "
                        "extract it yourself and upload the files you want analysed.")
-    log.info("stored artifact %s type=%s size=%d sha256=%s… (original name: %r)",
-             artifact_id, atype, size, rec["sha256"][:12], original_name)
+    log.info("stored artifact %s type=%s size=%d sha256=%s…",
+             artifact_id, atype, size, rec["sha256"][:12])
+    # The file name names the client as often as not: content logger only (see
+    # agent.CONTENT_LOGGER_ROOT; the support bundle's ring handler does not capture it).
+    logging.getLogger("reforge.content.artifacts").info(
+        "artifact %s original name: %r", artifact_id, original_name)
     return rec
 
 

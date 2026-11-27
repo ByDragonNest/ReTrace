@@ -30,8 +30,10 @@ redacted with the outbound profile, cut to `CAP`, then declared to ReTrace
 providers, and records it in the egress ledger. A result the profile refuses (e.g. decompiled code
 under `hybrid`, anything under `local_only`) is withheld. Messages this server writes itself
 (an invalid project id, a refused export path) carry no ReTrace data and are returned as they are.
-`retrace_raw_export` writes the unredacted dump to a file in the engagement folder; only its path
-and size reach the harness.
+A write tool whose answer is withheld says that the write was applied, so the harness does not
+retry it. `retrace_raw_export` declares the unredacted dump's own class first and writes the file
+only if the profile allows that class (the harness can read any file it is pointed at); then only
+the path and size reach the harness.
 """
 import contextvars
 import functools
@@ -140,27 +142,73 @@ def _ledger_project(kwargs: Dict[str, Any]) -> str:
     return pid if pid and _PROJECT_ID.fullmatch(pid) else ""
 
 
-def _hand_over(tool: str, project: str, text: str) -> str:
+#: Tools whose output has a known shape: a list of findings (title, status, severity, CWE,
+#: location, evidence ids - never an evidence excerpt or a description; see
+#: `agent_bridge._finding_view`) or project metadata. A long list of findings is not an extract of
+#: the artifact, so for these the length rule is dropped and the shape is declared. The content
+#: rules (code markers, hex dumps) still run on the text, so a declared shape cannot carry code.
+_SHAPES = {"retrace_findings": "findings", "retrace_validate_findings": "findings",
+           "retrace_assessment": "findings", "retrace_graph_gaps": "findings",
+           "retrace_projects": "metadata"}
+
+#: How to ask for less when a result is withheld for what it carries.
+_NARROW = {
+    "retrace_findings": "Ask for less: status= (e.g. CONFIRMED) or min_severity= (e.g. HIGH).",
+    "retrace_list_evidence": "Ask for less: contains= and a smaller limit=.",
+    "retrace_validate_findings": "Ask for less: retrace_findings with status= or min_severity=.",
+    "retrace_assessment": "Ask for less: retrace_findings with status= or min_severity=.",
+    "retrace_methodology": "Ask for less: a narrower query= or a smaller k=.",
+}
+
+#: Tools that change ReTrace before they answer. Their write has happened by the time the answer
+#: is declared, so a withheld answer must say so: a harness told only "withheld" retries, and the
+#: retry writes again.
+_WRITES = {"retrace_add_finding": lambda k: True, "retrace_record_evidence": lambda k: True,
+           "retrace_record_dataflow": lambda k: True,
+           "retrace_workflow": lambda k: bool(k.get("set_phase"))}
+
+
+def _data_class(tool: str, text: str, classify) -> str:
+    if tool in _SHAPES:
+        found = classify(text, by_size=False).value
+        return _SHAPES[tool] if found in ("findings", "metadata") else found
+    return classify(text).value
+
+
+def _declare(tool: str, project: str, data_class: str, payload: int, sent: int,
+             redactions: int) -> str:
+    """"" when ReTrace releases it, else why not."""
+    verdict = _call("POST", "/egress/harness", {
+        "tool": tool, "project_id": project, "data_class": data_class,
+        "payload_chars": payload, "sent_chars": sent, "redactions": redactions})
+    if isinstance(verdict, dict) and not verdict.get("error") and verdict.get("allowed"):
+        return ""
+    why = ""
+    if isinstance(verdict, dict):
+        why = str(verdict.get("reason") or verdict.get("error") or "")
+    return why or "no answer from ReTrace"
+
+
+def _hand_over(tool: str, project: str, text: str, wrote: bool = False) -> str:
     """Redact, cut, declare; return what the harness may see, or why it sees nothing."""
+    done = (f"done: {tool} was applied in ReTrace, but " if wrote else "")
+    retry = (" Do not repeat the call: it would apply again." if wrote else "")
     gateway = _gateway()
     if gateway is None:
-        return ("withheld: the `reforge` package is not importable here, so this result cannot be "
-                "redacted before it reaches the harness's model. Set REFORGE_PATH to the folder "
-                "that contains `reforge`.")
+        return ((done or "withheld: ") + "the `reforge` package is not importable here, so this "
+                "result cannot be redacted before it reaches the harness's model. Set "
+                "REFORGE_PATH to the folder that contains `reforge`." + retry)
     redact, classify, mask = gateway
     original = text[:CAP]
     sent = redact(text)
     sent = sent[:CAP] + ("\n…(truncated)" if len(sent) > CAP else "")
-    verdict = _call("POST", "/egress/harness", {
-        "tool": tool, "project_id": project, "data_class": classify(original).value,
-        "payload_chars": len(original), "sent_chars": len(sent),
-        "redactions": sent.count(mask)})
-    if not isinstance(verdict, dict) or verdict.get("error") or not verdict.get("allowed"):
-        why = ""
-        if isinstance(verdict, dict):
-            why = str(verdict.get("reason") or verdict.get("error") or "")
-        return ("withheld: ReTrace did not release this result to the external harness"
-                + (f" ({why})" if why else "") + ". The egress ledger records the refusal.")
+    why = _declare(tool, project, _data_class(tool, original, classify), len(original),
+                   len(sent), sent.count(mask))
+    if why:
+        head = done + "its result is withheld" if wrote else \
+            "withheld: ReTrace did not release this result to the external harness"
+        return (head + f" ({why}). The egress ledger records the refusal."
+                + retry + ("" if wrote else (" " + _NARROW.get(tool, "")).rstrip()))
     return sent
 
 
@@ -176,8 +224,18 @@ def _served(fn):
             _FETCHED.reset(token)
         if not fetched:
             return out
-        return _hand_over(fn.__name__, _ledger_project(k), str(out))
+        wrote = bool(_WRITES.get(fn.__name__, lambda _k: False)(k)) and not _is_error(out)
+        return _hand_over(fn.__name__, _ledger_project(k), str(out), wrote=wrote)
     return wrapper
+
+
+def _is_error(out: Any) -> bool:
+    """Whether a result is ReTrace's refusal (`{"error": ...}`): then nothing was written."""
+    try:
+        parsed = json.loads(out) if isinstance(out, str) else out
+    except ValueError:
+        return False
+    return isinstance(parsed, dict) and "error" in parsed
 
 
 def _safe(fn):
@@ -391,6 +449,13 @@ def retrace_raw_export(save_to: str, project: str = "") -> str:
     data = _call("GET", f"/projects/{_pid(project)}/raw-export")
     if not isinstance(data, dict) or "markdown" not in data:
         return _out(data)
+    # The file is unredacted, and the harness can read any file it is pointed at, so the dump is
+    # declared at its own class BEFORE it is written, and written only if the profile allows it.
+    refused = _declare_dump(_pid(project), str(data["markdown"]))
+    if refused:
+        # This message is ours and carries no ReTrace data: returned as it is, not gated.
+        _FETCHED.set(0)
+        return refused
     try:
         # "x": never overwrite, and never follow a link planted at the final name.
         with open(path, "x", encoding="utf-8") as fh:
@@ -398,6 +463,22 @@ def retrace_raw_export(save_to: str, project: str = "") -> str:
     except FileExistsError:
         return f"refused: {path} already exists; pass a new file name"
     return _out({"saved_to": path, "bytes": data.get("bytes")})
+
+
+def _declare_dump(pid: str, markdown: str) -> str:
+    """"" when the profile lets the unredacted dump be written where the harness can read it."""
+    gateway = _gateway()
+    if gateway is None:
+        return ("refused: the export was not written. The `reforge` package is not importable "
+                "here, so the dump cannot be classified. Set REFORGE_PATH.")
+    _redact, classify, _mask = gateway
+    size = min(len(markdown), 50_000_000)
+    why = _declare("retrace_raw_export.file", pid, classify(markdown).value, size, size, 0)
+    if why:
+        return (f"refused: the export was not written ({why}). The dump holds strings, "
+                "decompiled code and evidence verbatim; the operating profile does not let it "
+                "reach the harness.")
+    return ""
 
 
 #: Overrides the folder raw exports are written to (absolute path).

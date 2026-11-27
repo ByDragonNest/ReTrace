@@ -40,6 +40,29 @@ _SECRET_SHAPED = ("key", "token", "secret", "password", "credential")
 #: Config keys whose value is a list of paths: a path names a client folder as often as not, so
 #: only the count is included.
 _PATHS_COUNTED = {"external_roots"}
+#: Host lists name machines on the client's or GPI's network: counted, never named.
+_HOSTS_COUNTED = {"local_model_hosts", "cors_allow_origins"}
+
+
+def _host_digest(url: str) -> str:
+    """A model URL reduced to what diagnoses it: scheme, whether the host is loopback, and a short
+    digest of the host (two bundles from one install can be compared; the name is not shown)."""
+    import hashlib
+    from urllib.parse import urlsplit
+
+    from . import model_gateway
+
+    try:
+        parts = urlsplit(str(url or ""))
+        host, scheme, port = (parts.hostname or ""), parts.scheme, parts.port
+    except ValueError:
+        return "«unparseable»"
+    if not host:
+        return "«not set»"
+    if model_gateway.is_loopback_host(host):
+        return f"{scheme}://{host}" + (f":{port}" if port else "") + " «loopback»"
+    digest = hashlib.sha256(host.lower().encode("utf-8")).hexdigest()[:12]
+    return f"{scheme}://«host {digest}»" + (f":{port}" if port else "")
 
 
 def _safe_config() -> Dict[str, Any]:
@@ -60,6 +83,12 @@ def _safe_config() -> Dict[str, Any]:
             continue
         if low in _PATHS_COUNTED:
             out[key] = f"«{len(value or [])} path(s)»"
+            continue
+        if low in _HOSTS_COUNTED:
+            out[key] = f"«{len(value or [])} host(s)»"
+            continue
+        if low == "local_base_url":
+            out[key] = _host_digest(value)
             continue
         if isinstance(value, str):
             # A URL can carry credentials (`https://user:pass@host`).

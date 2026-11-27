@@ -216,7 +216,8 @@ def test_the_startup_log_names_where_the_token_is_not_what_it_is(ring, monkeypat
         pass
     joined = "\n".join(handler.lines())
     assert config.AUTH_TOKEN and config.AUTH_TOKEN not in joined
-    assert "auth_token" in joined and str(config.SECRETS_FILE) in joined
+    # It names the file that really holds the token (the legacy one, on an older install).
+    assert config.auth_token_location() in joined
     assert server._masked_token("x" * 20 + "WXYZ") == "…WXYZ"
     assert server._masked_token("short") == "(set)"
 
@@ -345,8 +346,8 @@ def _js_const(start: str) -> str:
 
 def test_the_command_row_is_outside_the_collapsed_arguments():
     render = _js_function("renderApproval")
-    assert render.index("<dt>Command</dt>") < render.index('<details class="ap-args">')
-    assert "esc(command.text)" in render
+    assert render.index("payloads.map(") < render.index('<details class="ap-args">')
+    assert "esc(visibleText(p.text))" in render and "white-space:pre-wrap" in render
     assert "<dt>Proposed by</dt>" in render
     # Escaped once: the operation line no longer carries an esc() of its own.
     assert "esc(" not in _js_function("approvalOperation")
@@ -361,7 +362,9 @@ def test_the_card_shows_the_whole_command_escaped_once_and_the_provenance():
                          _js_const("const APPROVAL_TARGET_KEYS"),
                          _js_function("approvalTarget"), _js_function("approvalOperation"),
                          _js_const("const APPROVAL_COMMAND_LONG"),
-                         _js_function("approvalCommand"), _js_function("approvalProvenance")])
+                         _js_function("approvalCommand"), _js_function("approvalProvenance"),
+                         _js_const("const APPROVAL_PAYLOAD_KEYS"),
+                         _js_function("approvalPayloads"), _js_function("visibleText")])
     tail = "; ".join(["bp 0x401000"] * 30) + "; <b>&</b>; StartRun"
     script = prelude + f"""
 const cmd = {json.dumps(tail)};
