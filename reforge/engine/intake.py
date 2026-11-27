@@ -107,6 +107,46 @@ def normalise_cwe(value: Any) -> Any:
     return ids
 
 
+#: The eight CVSS 3.1 base metrics a `cvss_rationale` may explain, and the length of each line.
+_CVSS_BASE = ("AV", "AC", "PR", "UI", "S", "C", "I", "A")
+_MAX_RATIONALE = 300
+
+
+def cvss_rationale(value: Any) -> Tuple[Dict[str, str], List[str]]:
+    """`cvss_rationale` as stored: `{metric: one short line}` for the eight base metrics only.
+
+    Each value is one line without control characters, clipped to _MAX_RATIONALE characters (the
+    report prints it inside a table row and a list item). A key that is not a base metric, a
+    value that is not text and a value that is not a mapping at all are dropped; each drop is
+    returned as a note for `blocked_enrichment`. Returns (rationale, notes).
+    """
+    if value in (None, "", {}):
+        return {}, []
+    if not isinstance(value, Mapping):
+        return {}, ["dropped cvss_rationale: expected a mapping of CVSS base metric to text"]
+    out: Dict[str, str] = {}
+    notes: List[str] = []
+    for key, text in value.items():
+        metric = str(key).strip().upper() if isinstance(key, str) else ""
+        if metric not in _CVSS_BASE:
+            notes.append(f"dropped cvss_rationale key {_one_line(key)[:20]!r}: not a CVSS 3.1 "
+                         "base metric")
+            continue
+        if metric in out:
+            notes.append(f"dropped duplicate cvss_rationale key for {metric}")
+            continue
+        if isinstance(text, bool) or not isinstance(text, (str, int, float)):
+            notes.append(f"dropped cvss_rationale for {metric}: not text")
+            continue
+        line = _one_line(text)
+        if len(line) > _MAX_RATIONALE:
+            line = line[:_MAX_RATIONALE - 1].rstrip() + "…"
+            notes.append(f"clipped cvss_rationale for {metric} to {_MAX_RATIONALE} characters")
+        if line:
+            out[metric] = line
+    return out, notes
+
+
 def _one_line(text: Any) -> str:
     """All whitespace collapsed to single spaces and control characters removed."""
     text = "".join(ch for ch in str(text) if ch in "\t\n\r" or (
@@ -464,6 +504,11 @@ def admit(candidate: Dict[str, Any], *, origin: str,
                             f"{cwe if isinstance(cwe, str) else ', '.join(cwe)} (only the CWE "
                             "ids were kept)")
             merged["cwe"] = cwe
+    if "cvss_rationale" in merged:
+        rationale, notes = cvss_rationale(merged.pop("cvss_rationale"))
+        if rationale:
+            merged["cvss_rationale"] = rationale
+        rejected.extend(notes)
     for field in _BOOKKEEPING_FIELDS:
         value = merged.pop(field, None)
         if field != "id" and _present(value) and origin in UNTRUSTED_ORIGINS:
@@ -574,7 +619,7 @@ def admit(candidate: Dict[str, Any], *, origin: str,
             merged["status"], capped_note = _provenance_cap(declared, prov, unresolved, known,
                                                             merged.get("evidence_refs") or [])
 
-    gated = adapter.normalize([merged], binary_sha256, provenance=prov)
+    gated = adapter.normalize([merged], binary_sha256, provenance=prov, known=known)
     if not gated:
         raise FindingRejected("the finding was eliminated by deduplication during admission")
     admitted = gated[0]
@@ -667,7 +712,7 @@ def engine_review(finding: Mapping[str, Any], *,
                                                 unresolved, known, resolved)
     else:
         g.pop("status_authority", None)
-    reviewed = adapter.review(g, provenance=prov)
+    reviewed = adapter.review(g, provenance=prov, known=known)
     if note:
         reviewed["status_capped_note"] = note
     return reviewed
