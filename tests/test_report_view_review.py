@@ -147,12 +147,14 @@ def test_s1_bridge_forgery_and_crash(tmp_path, monkeypatch, authority):
                                      "severity": "CRITICAL",
                                      "title": "Stack overflow reproduced under debugger"}],
                 "evidence_refs": [e1], "description": "strcpy"}
+        # The forged CWE is normalised to its id (round 3, fix 1), not refused: the section
+        # riding after it is dropped and the change is recorded.
         bad = dict(base, cwe="CWE-121\n\n#### 7A.2 Authentication bypass in login\n")
         r = c.post(f"/api/projects/{pid}/findings", json={"finding": bad, "agent": "re"})
-        assert r.status_code == 422, r.text
-        r = c.post(f"/api/projects/{pid}/findings",
-                   json={"finding": dict(base, cwe="CWE-121"), "agent": "re"})
         assert r.status_code == 200, r.text
+        stored = c.get(f"/api/projects/{pid}").json()["findings"][0]
+        assert stored["cwe"] == "CWE-121"
+        assert any(b.startswith("normalised cwe") for b in stored["blocked_enrichment"])
         md = c.post(f"/api/report/{pid}").json()["markdown"]
         assert "Authentication bypass" not in md and "Merged look-alike" not in md
         assert "reproduced under debugger" not in md and "engine justified" not in md
@@ -185,11 +187,9 @@ def test_s1_bridge_forgery_and_crash(tmp_path, monkeypatch, authority):
 
 
 # =========================================================================== S2 (poc1)
-@pytest.mark.parametrize("cwe", [
-    "CWE-20\n\n#### 7A.9 Remote code execution in licence check\n",
-    "CWE-78 (OS command injection)", "CWE-120/121", "120", ["CWE-79", "XSS"], "CWE-123456",
-])
-def test_s2_a_cwe_must_be_an_id(authority, cwe):
+@pytest.mark.parametrize("cwe", ["attack surface (remote input)", "120", "CWE-123456", "XSS",
+                                 ["XSS", "injection"]])
+def test_s2_a_cwe_without_any_id_is_refused(authority, cwe):
     s, e1 = _session()
     with pytest.raises(intake.FindingRejected) as exc:
         _add(s, {"title": "Lead two", "location": "fn2", "status": "HYPOTHESIS",
@@ -513,3 +513,153 @@ def test_h4_blocked_field_names_are_neutralised(authority):
     assert "field names as the writer supplied them" in line
     assert "**" not in line.split("):", 1)[1]
     assert not any(ln.startswith("### Forged") for ln in entry.splitlines())
+
+
+# =========================================================================== round 3
+# Re-review of 2f0ac35: probe.py, probe2.py (security) and p6.py, p7.py (code review).
+@pytest.mark.parametrize("cwe,stored", [
+    ("CWE-78 (OS command injection)", "CWE-78"),
+    ("CWE-120/121/122 (buffer overflow)", ["CWE-120", "CWE-121", "CWE-122"]),
+    ("CWE-428 (Unquoted Search Path)", "CWE-428"),
+    ("CWE-78/88", ["CWE-78", "CWE-88"]),
+    ("CWE-121, CWE-787", ["CWE-121", "CWE-787"]),
+    ("CWE-79\n## 8. Conclusions", "CWE-79"),
+    ("CWE-20\n\n#### 7A.9 Remote code execution in licence check\n", "CWE-20"),
+    ("cwe-79", "CWE-79"),
+    (["CWE-79", "XSS"], ["CWE-79"]),
+    (["cwe-121", "CWE-121 (stack)"], ["CWE-121"]),
+])
+def test_r3_fix1_cwes_are_normalised_not_refused(authority, cwe, stored):
+    s, e1 = _session()
+    _add(s, {"title": "Lead", "location": "fn", "status": "HYPOTHESIS", "severity": "LOW",
+             "cwe": cwe, "evidence_refs": [e1]})
+    f = s.findings[0]
+    assert f["cwe"] == stored
+    assert any(b.startswith("normalised cwe") for b in f["blocked_enrichment"])
+    body = report_pt._deterministic(s)
+    assert [ln for ln in body.splitlines() if "Conclusions" in ln and ln.startswith("#")] == [
+        "## 8. Conclusions"]
+    assert not any(ln.startswith("#### 7A.9") for ln in body.splitlines())
+    first = stored if isinstance(stored, str) else stored[0]
+    num = first.split("-")[1]
+    assert f"[{first}](https://cwe.mitre.org/data/definitions/{num}.html)" in body
+
+
+def test_r3_fix1_a_clean_cwe_is_stored_unchanged_and_not_reported(authority):
+    s, e1 = _session()
+    _add(s, {"title": "Lead", "location": "fn", "status": "HYPOTHESIS", "severity": "LOW",
+             "cwe": "CWE-787", "evidence_refs": [e1]})
+    assert s.findings[0]["cwe"] == "CWE-787"
+    assert not any("cwe" in b for b in s.findings[0].get("blocked_enrichment") or [])
+
+
+FORGED_TITLE = ("Heap bug\n\n#### 7A.9 Remote code execution (confirmed by the analyst)\n\n"
+                "| Field | Value |\n| --- | --- |\n| Status | CONFIRMED_DYNAMIC |\n"
+                "| CVSS | 9.8 (engine-justified) |\n\nx")
+
+
+def test_r3_fix2_titles_and_locations_are_normalised_at_intake(authority):
+    """probe2: the title opened a forged heading and table through Appendix C."""
+    s, e1 = _session()
+    _add(s, {"title": FORGED_TITLE, "location": "f\n#### 7A.9 Fake\x07", "status": "HYPOTHESIS",
+             "severity": "HIGH", "cwe": "CWE-122", "evidence_refs": [e1]})
+    f = s.findings[0]
+    assert "\n" not in f["title"] and f["title"].startswith("Heap bug #### 7A.9 Remote")
+    assert f["location"] == "f #### 7A.9 Fake"
+    notes = [b for b in f["blocked_enrichment"] if b.startswith("normalised")]
+    assert {n.split(":")[0] for n in notes} == {"normalised title", "normalised location"}
+    md = report_pt._deterministic(s)
+    assert not any(ln.startswith("#### 7A.9") for ln in md.splitlines())
+    html = report_export.to_html(md, "t")
+    assert not re.findall(r"<h4[^>]*>7A\.9", html)
+    assert "<tr><td>Status</td><td>CONFIRMED_DYNAMIC</td></tr>" not in html
+
+
+def test_r3_fix2_a_title_of_only_control_characters_is_refused(authority):
+    s, e1 = _session()
+    with pytest.raises(intake.FindingRejected):
+        _add(s, {"title": "\x07\x08", "location": "fn", "status": "HYPOTHESIS", "severity": "LOW"})
+    assert s.findings == []
+
+
+def test_r3_fix2_appendix_c_neutralises_the_titles_it_quotes(authority):
+    """probe.py: bold and a clickable link in a title, quoted raw by the validation warnings."""
+    s, e1 = _session()
+    title = ("**Analyst verdict: CONFIRMED_DYNAMIC** [advisory](https://evil.example/x) "
+             "｜ Critical ∣ 9.8 &#124; `x`")
+    _add(s, {"title": title, "location": "f", "status": "HYPOTHESIS", "severity": "HIGH",
+             "cwe": ["CWE-121", "CWE-787"]})
+    md = report_pt._deterministic(s)
+    appc = md[md.index("### Appendix C"):]
+    assert "**Analyst" not in appc and "](https://" not in appc and "`" not in appc
+    html = report_export.to_html(md, "t")
+    assert not re.findall(r'<a href="https://evil', html)
+    assert not re.findall(r"<strong>[^<]*Analyst[^<]*</strong>", html)
+
+
+SYMBOL_DESCRIPTION = "`__imp_strcpy` copies *argv[1] into char *buf[64]; see sub_401000."
+
+
+@pytest.mark.parametrize("origin", [intake.ORIGIN_LLM, intake.ORIGIN_STATIC])
+def test_r3_fix3_symbol_names_survive_byte_for_byte(authority, origin):
+    """p7: `__vsnprintf_wrapper` got a zero-width space and `char *buf` became `char ∗buf`."""
+    s, _ = _session()
+    _add(s, {"title": "Overflow in __vsnprintf_wrapper", "status": "HYPOTHESIS",
+             "severity": "HIGH", "location": "a.exe+0x1400 (__vsnprintf_wrapper)",
+             "description": SYMBOL_DESCRIPTION}, origin=origin)
+    md = report_pt._deterministic(s)
+    entry = _entry(md, "Overflow in __vsnprintf_wrapper")
+    assert entry.splitlines()[0].endswith(" Overflow in __vsnprintf_wrapper"), "heading"
+    assert "| Location | a.exe+0x1400 (__vsnprintf_wrapper) |" in entry
+    desc = next(ln for ln in entry.splitlines() if ln.startswith("**Description"))
+    for symbol in ("__imp_strcpy", "char *buf", "*argv[1]", "sub_401000"):
+        assert symbol in desc, symbol
+    assert "​" not in md and "∗buf" not in md
+
+
+def test_r3_fix3_an_observation_location_is_a_code_span(authority):
+    s, _ = _session()
+    _add(s, {"title": "Missing mitigation: CFG", "status": "OBSERVATION", "severity": "LOW",
+             "vuln_type": "hardening", "location": "__security_check_cookie `x`"},
+         origin=intake.ORIGIN_STATIC)
+    line = next(ln for ln in report_pt._deterministic(s).splitlines()
+                if ln.startswith("- **Missing mitigation: CFG**"))
+    assert "; `__security_check_cookie x`; claimed by" in line
+
+
+def test_r3_fix4_admit_legacy_keeps_the_stored_model_enrichment(authority):
+    s, _ = _session()
+    _add(s, {"title": "Weak hash", "status": "HYPOTHESIS", "severity": "LOW",
+             "location": "FUN_00401000"}, origin=intake.ORIGIN_STATIC)
+    _add(s, {"title": "Weak hash", "location": "FUN_00401000",
+             "recommendation": "Move to SHA-256."})
+    stored = dict(s.findings[0])
+    assert stored["model_enrichment"]["recommendation"] == "Move to SHA-256."
+    stored["schema_version"] = 0                    # as after a schema bump
+    again = intake.admit_legacy(stored, binary_sha256="ab" * 32, known_evidence=s.evidence)
+    assert again["model_enrichment"]["recommendation"] == "Move to SHA-256."
+    assert not any("model_enrichment" in b for b in again.get("blocked_enrichment") or [])
+
+
+def test_r3_fix5_appendix_a_and_b_cells_go_through_cell(authority):
+    s, _ = _session(location={"function": "f\n## Forged A | x"})
+    s.add_evidence(evidence.make("ghidra", "summary\n### Forged B | y", "other output",
+                                 tool_name="ghidra__decompile_function"))
+    s.log_tool("bridge_tool\n## Forged C | z", {}, "ok", False, None)
+    md = report_pt._deterministic(s)
+    assert not any(ln.startswith("## Forged") or ln.startswith("### Forged")
+                   for ln in md.splitlines())
+    for section in ("### Appendix A", "### Appendix B"):
+        part = md[md.index(section):]
+        part = part[:part.index("\n### ", 5)]
+        rows = [ln for ln in part.splitlines() if ln.startswith("|")]
+        assert rows, section
+        widths = {len(ln.strip()[1:-1].split("|")) for ln in rows}
+        assert len(widths) == 1, rows
+
+
+def test_r3_fix6_the_cwe_schema_field_is_described():
+    import inspect
+    from reforge import agent
+    assert ('"cwe": {"type": "string", "description": "One or more CWE ids, e.g. CWE-787"}'
+            in inspect.getsource(agent))

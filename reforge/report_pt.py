@@ -129,16 +129,27 @@ def _strip_controls(text: str) -> str:
 
 
 def _neutral(text: Any) -> str:
-    """One line with the Markdown that could forge emphasis, a link or a code span disarmed.
+    """One line of prose with the Markdown that could forge a bold label, a link or a code span
+    disarmed.
 
-    For text the report did not write (the model's, a writer-supplied field name): `**` cannot
-    render a bold label of its own ("**Engine review: agrees.**"), `[x](https://...)` is not a
-    link, and a backtick cannot open or close a code span. Asterisks become U+2217, backticks an
-    apostrophe, `](` is split and `__` is broken, so the words stay readable.
+    For prose the report did not write (the model's, a writer-supplied field name): a `**...**`
+    pair cannot render a bold label of its own ("**Engine review: agrees.**") — its asterisks
+    become U+2217 —, `[x](https://...)` is not a link (`](` is split), and a backtick becomes an
+    apostrophe. A lone `*` (`char *buf`) and `__` (`__vsnprintf_wrapper`) are left alone: neither
+    exporter renders `__...__`, and a symbol must survive byte for byte. Never used for a
+    location or a symbol name: those go through `_cell` or `_code`.
     """
+    import re
     t = _one_line(_strip_controls(str(text or "")))
-    return (t.replace("`", "'").replace("*", "∗").replace("](", "] (")
-            .replace("__", "_​_"))
+    t = re.sub(r"\*\*([^*]+)\*\*", "∗∗\\1∗∗", t)
+    return t.replace("`", "'").replace("](", "] (")
+
+
+def _code(text: Any) -> str:
+    """A location or symbol name as an inline code span: one line, backticks removed, every
+    other character kept, so `__vsnprintf_wrapper` and `char *buf` can be searched as printed."""
+    t = _one_line(_strip_controls(str(text or ""))).replace("`", "")
+    return f"`{t}`" if t else ""
 
 
 def _cell(text: Any) -> str:
@@ -584,7 +595,8 @@ def _tool_summary(session: Session) -> List[str]:
         calls[tname] += 1
         if e.get("is_error"):
             errors[tname] += 1
-    return [f"| {tname} | {n} | {errors.get(tname, 0)} |" for tname, n in calls.most_common()]
+    # Tool names come from the log, which a bridge writer fills: every cell through `_cell`.
+    return [_row(tname, n, errors.get(tname, 0)) for tname, n in calls.most_common()]
 
 
 # ---------------------------------------------------------------- sections
@@ -926,7 +938,7 @@ def _mitigation_profile(session: Session) -> List[str]:
     L = [f"### {T['mitig_h']}", "", f"| **{T['mitig_col']}** | **{T['status']}** |", "| --- | --- |"]
     for m in mits:
         state = T["present"] if m.get("present") else T["absent"]
-        L.append(_row(_neutral(m.get("name", "?")), state))
+        L.append(_row(m.get("name", "?"), state))
     return L + [""]
 
 
@@ -938,7 +950,7 @@ def _scope(session: Session, app_name: str) -> List[str]:
         f"| Time window | {today} |",
         "| Test mode | White box (binary analysis) |",
         "| Execution mode | Local analysis via ReTrace (offline) |",
-        _row("Application", _neutral(app_name)),
+        _row("Application", app_name),
         _row("Format / Architecture", f"{p.get('format', 'n/a')} · {p.get('arch', 'n/a')}"),
         _row("Size", f"{p.get('size', 'n/a')} bytes"),
         _row("MD5", p.get("md5", "n/a")),
@@ -1376,7 +1388,7 @@ def _finding_table(f: Dict[str, Any], bucket: str) -> List[str]:
     if bucket in ("confirmed", "unconfirmed"):
         pairs += [(T["prio_row"], f.get("remediation_priority") or "—"),
                   (T["confidence"], f"{fx.confidence_pct(conf, fx.confidence(f))}%")]
-    pairs += [(T["location"], _neutral(f.get("location")) or "—"), (T["evidences"], refs)]
+    pairs += [(T["location"], _cell(f.get("location")) or "—"), (T["evidences"], refs)]
     return ([f"| {T['field']} | {T['value']} |", "| --- | --- |"]
             + [_row(k, v) for k, v in pairs] + [""])
 
@@ -1461,7 +1473,7 @@ def _detailed(session: Session, rv: Dict[str, Any]) -> List[str]:
         refs = _ids(f.get("evidence_refs")) or "none"
         rec = _clip(_neutral(_prose(f, "recommendation")), 160)
         L.append(f"- **{_title(f)}** — {_status_label(f)}; "
-                 f"{_neutral(f.get('location')) or 'no location'}; claimed by "
+                 f"{_code(f.get('location')) or 'no location'}; claimed by "
                  f"{_origin_label(f.get('origin'))}; evidence: {refs}."
                  f"{' Recommendation' + (' (written by the AI model)' if _is_model(f) else '') + ': ' + rec if rec else ''}")
     return L + [""]
@@ -1518,14 +1530,17 @@ def _appendices(session: Session, rv: Dict[str, Any]) -> List[str]:
     if evs:
         L += [f"| **{T['id']}** | **{T['source']}** | **{T['location']}** | **{T['synth']}** |", "| --- | --- | --- | --- |"]
         for e in evs:
-            loc = " ".join(f"{k}={v}" for k, v in (e.get("location") or {}).items() if v) or "—"
-            L.append(f"| {e.get('id')} | {e.get('source', '?')} | {loc} | {_clip(e.get('summary') or '', 90)} |")
+            location = e.get("location") if isinstance(e.get("location"), dict) else {}
+            loc = " ".join(f"{k}={v}" for k, v in location.items() if v) or "—"
+            L.append(_row(e.get("id"), e.get("source", "?"), loc,
+                          _clip(_one_line(e.get("summary") or ""), 90)))
     else:
         L.append(none_ev)
     L += ["", f"### {T['appC']}", ""]
     warns = _validation_warnings(session, rv)
     if warns:
-        L += [f"- {'⚠️' if w['level'] == 'warn' else 'ℹ️'} {w['msg']}" for w in warns]
+        # The messages quote finding titles: neutralised like any prose the report did not write.
+        L += [f"- {'⚠️' if w['level'] == 'warn' else 'ℹ️'} {_neutral(w['msg'])}" for w in warns]
     else:
         L.append(none_warn)
     return L + [""]

@@ -148,7 +148,7 @@ ADD_FINDING = {
         "title": {"type": "string"},
         "severity": {"type": "string", "enum": ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]},
         "status": {"type": "string", "enum": ["CONFIRMED", "HYPOTHESIS", "REJECTED"]},
-        "cwe": {"type": "string"}, "vuln_type": {"type": "string"}, "location": {"type": "string"},
+        "cwe": {"type": "string", "description": "One or more CWE ids, e.g. CWE-787"}, "vuln_type": {"type": "string"}, "location": {"type": "string"},
         "plain": {"type": "string", "description": "High-level, jargon-free explanation for non-experts."},
         "description": {"type": "string", "description": "Technical explanation and source→sink reasoning."},
         "evidence": {"type": "string", "description": "Precise evidence: function+offset and code/runtime snippet."},
