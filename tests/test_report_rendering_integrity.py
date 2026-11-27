@@ -436,9 +436,13 @@ def test_disarmed_text_renders_no_emphasis_anywhere(text):
 
 
 def test_a_star_that_pairs_with_nothing_is_kept_byte_for_byte():
-    for text in ("char *buf, int *len", "*argv[1] into char *buf[64]", "char **argv"):
+    """A lone run is kept in the Markdown; with another run of its character in the text it is
+    written as a look-alike (security re-check N1), and every exporter prints it back."""
+    for text in ("char *buf", "char **argv", "2 * 3"):
         assert report_pt._neutral(text) == text
-        assert "<em>" not in report_export.md_to_html_fragment(text)
+    for text in ("char *buf, int *len", "*argv[1] into char *buf[64]", "char **argv"):
+        html = report_export.md_to_html_fragment(report_pt._neutral(text))
+        assert html == f"<p>{text}</p>" and "<em>" not in html
 
 
 def test_model_emphasis_cannot_mimic_the_reports_own_italic_markers(authority):

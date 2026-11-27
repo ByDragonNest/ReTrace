@@ -129,16 +129,24 @@ def escape_cell(text: str) -> str:
 
 
 def lead_escape(line: str) -> str:
-    """One line of prose with a backslash before a first character that would open a block (a
+    """One line of prose with its first character made inert when it would open a block (a
     heading, a callout, a table row or delimiter row (GFM lets a table interrupt a paragraph), a
     list item, an ordered-list marker, a rule or setext underline, an HTML block, a fence or a
     link definition), so the line is read as text. Indentation is kept.
 
-    Backslashes already in front of that character are doubled first, so the reader
-    (`lead_unescape`, GFM alike) prints exactly the line that was given: `\\-flag` stays
-    `\\-flag` (review C6)."""
+    Most characters get a backslash, and backslashes already in front of one are doubled first,
+    so the reader (`lead_unescape`, GFM alike) prints exactly the line that was given:
+    `\\-flag` stays `\\-flag` (review C6). A leading run of `*` or `_` is written as its
+    look-alike instead (`DISARMED`, printed back as itself): a backslash would split the run, and
+    the rest of it could then pair with a marker on an earlier line (security re-check N2)."""
     line = line or ""
     m = _LEAD_OPEN.match(line)
+    if m and m.group(3) in DISARMED:
+        ch = m.group(3)
+        end = m.end()
+        while end < len(line) and line[end] == ch:
+            end += 1
+        return line[:m.start(3)] + DISARMED[ch] * (end - m.start(3)) + line[end:]
     if m:
         return (m.group(1) + "\\" * (2 * len(m.group(2)) + 1) + m.group(3)
                 + line[m.end():])
@@ -151,20 +159,26 @@ def lead_escape(line: str) -> str:
 
 def disarm_emphasis(text: str, protected=()) -> str:
     """`text` with every `*` and `_` run that could take part in emphasis written as U+2217 or
-    U+FF3F (`DISARMED`), so no reader, these exporters or CommonMark, renders bold or italic of
-    its own (review S1: a once-only bold pass left `** x *(y)***` a bold pair).
+    U+FF3F (`DISARMED`), so no reader, these exporters, CommonMark or a laxer one, renders bold
+    or italic of its own (review S1: a once-only bold pass left `** x *(y)***` a bold pair).
 
-    One linear pass over delimiter runs (review S2). A run "may open" when the character after
-    it is not whitespace (for `_`, also when the character before it is not a letter or digit),
-    and "may close" when the character before it is not whitespace (for `_`, also when the one
-    after it is not a letter or digit): what CommonMark requires of an opener and a closer, and a
-    little more. Emphasis needs an opener run before a closer run of the same character, so a
-    run that may open and has a run that may close after it, or may close and has one that may
-    open before it, is disarmed; every other run (`char *buf, int *len`, `__vsnprintf_wrapper`)
-    is kept byte for byte.
+    One linear pass over delimiter runs (review S2). A run is disarmed when either holds:
+    - CommonMark could pair it. A run "may open" when the character after it is not whitespace
+      (for `_`, also when the character before it is not a letter or digit), and "may close"
+      when the character before it is not whitespace (for `_`, also when the one after it is
+      not a letter or digit); emphasis needs an opener run before a closer run of the same
+      character, so a run that may open with one that may close after it, or the reverse, is
+      disarmed, across lines as CommonMark pairs within a paragraph;
+    - a laxer reader could (security re-check N1: `** Engine review: agrees. **`, which
+      CommonMark leaves alone, was bold in the SPA preview): a run with another run of the same
+      character later in the text, whatever the spacing and across lines (some readers pair
+      bold across a line break). An `_` inside a word (`__vsnprintf_wrapper`) is not counted,
+      since no reader takes it for emphasis.
+    A run on its own (`char *buf`, `sub_401000`) is kept byte for byte. The exporters print
+    the look-alikes back as `*` and `_`.
 
-    `protected` are (start, end) spans kept exactly as written (code spans); they read as
-    ordinary non-space characters around them.
+    `protected` are (start, end) spans kept exactly as written; they read as ordinary non-space
+    characters around them.
     """
     text = text or ""
     n = len(text)
@@ -173,7 +187,7 @@ def disarm_emphasis(text: str, protected=()) -> str:
     masked = list(text)
     for a, b in protected:
         masked[a:b] = "x" * (b - a)
-    runs = []                                   # (start, end, char, may_open, may_close)
+    runs = []                         # (start, end, char, may_open, may_close, counted)
     i = 0
     while i < n:
         ch = masked[i]
@@ -187,18 +201,23 @@ def disarm_emphasis(text: str, protected=()) -> str:
         after = masked[j] if j < n else " "
         may_open = not after.isspace() and (ch == "*" or not before.isalnum())
         may_close = not before.isspace() and (ch == "*" or not after.isalnum())
-        runs.append((i, j, ch, may_open, may_close))
+        counted = ch == "*" or not (before.isalnum() and after.isalnum())
+        runs.append((i, j, ch, may_open, may_close, counted))
         i = j
     first_open = {"*": n, "_": n}
     last_close = {"*": -1, "_": -1}
-    for start, _end, ch, may_open, may_close in runs:
+    last_counted = {"*": -1, "_": -1}
+    for start, _end, ch, may_open, may_close, counted in runs:
         if may_open:
             first_open[ch] = min(first_open[ch], start)
         if may_close:
             last_close[ch] = max(last_close[ch], start)
+        if counted:
+            last_counted[ch] = start
     out = list(text)
-    for start, end, ch, may_open, may_close in runs:
-        if (may_open and last_close[ch] > start) or (may_close and first_open[ch] < start):
+    for start, end, ch, may_open, may_close, counted in runs:
+        if ((may_open and last_close[ch] > start) or (may_close and first_open[ch] < start)
+                or (counted and last_counted[ch] > start)):
             out[start:end] = DISARMED[ch] * (end - start)
     return "".join(out)
 

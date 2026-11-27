@@ -1924,9 +1924,15 @@ def _appendices(session: Session, rv: Dict[str, Any]) -> List[str]:
         L.append(none_tool)
     L += ["", f"### {T['appB']}", ""]
     evs = getattr(session, "evidence", []) or []
-    if evs:
+    # Only the records a reported finding cites (`cited_evidence`): an uncited record supports
+    # no claim in this report, and listing every record let a bridge grow the deliverable
+    # without bound (W1-10 security re-check N3). The raw export lists them all.
+    cited = cited_evidence(rv)
+    shown = [e for e in evs if isinstance(e, dict) and str(e.get("id")) in cited]
+    others = sum(1 for e in evs if isinstance(e, dict)) - len(shown)
+    if shown:
         L += [f"| **{T['id']}** | **{T['source']}** | **{T['location']}** | **{T['synth']}** |", "| --- | --- | --- | --- |"]
-        for e in evs:
+        for e in shown:
             location = e.get("location") if isinstance(e.get("location"), dict) else {}
             loc = " ".join(f"{k}={v}" for k, v in location.items() if v) or "—"
             # The summary is the tool output's first line (target- or bridge-written): it is
@@ -1938,7 +1944,12 @@ def _appendices(session: Session, rv: Dict[str, Any]) -> List[str]:
                           _clip(_neutral(e.get("summary") or ""), 90)))
         L += [""] + _cited_excerpts(evs, rv)
     else:
-        L.append(none_ev)
+        L.append(none_ev if not others else "No evidence record is cited by a finding in this "
+                                             "report.")
+    if others:
+        L += ["", f"{_plural(others, 'further evidence record is', 'further evidence records are')}"
+                  " not cited by any finding in this report and not listed here; the raw export "
+                  "lists every record."]
     L += ["", f"### {T['appC']}", ""]
     warns = _validation_warnings(session, rv)
     if warns:

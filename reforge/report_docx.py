@@ -97,7 +97,7 @@ def to_docx(md: str, title: str = "ReTrace Report") -> Tuple[bytes, str]:
         from docx.oxml.ns import qn
         from docx.oxml.table import CT_Tbl
         from docx.shared import Cm, Pt, RGBColor
-        from docx.table import Table
+        from docx.table import Table, _Cell
         from docx.text.paragraph import Paragraph
         from docx.text.run import Run
     except ImportError:
@@ -338,9 +338,23 @@ def to_docx(md: str, title: str = "ReTrace Report") -> Tuple[bytes, str]:
             c = tbl.rows[0].cells[j]; shade(c, BLUE); cell_text(c, h, bold=True, color=WHITE, size=10)
         sev_col = next((j for j, h in enumerate(head)
                         if _plain(h).strip().lower() in ("severity",)), None)
-        # first column emphasis (label columns like in the template attribute tables)
+        # Rows are appended as w:tr elements directly, with the column widths read once:
+        # Table.add_row looks the grid up again for every row, which made a long table
+        # quadratic (32,000 rows: 38 s; W1-10 security re-check N3).
+        widths = [gc.w for gc in tbl._tbl.tblGrid.gridCol_lst]
+
+        def new_row():
+            tr = tbl._tbl.add_tr()
+            row_cells = []
+            for w in widths:
+                tc = tr.add_tc()
+                if w is not None:
+                    tc.width = w
+                row_cells.append(_Cell(tc, tbl))
+            return row_cells
+
         for r in rows:
-            cells = tbl.add_row().cells
+            cells = new_row()
             for j, c in enumerate(fit_row(r, len(head))):
                 cell_text(cells[j], c)
                 if sev_col is not None and j == sev_col:

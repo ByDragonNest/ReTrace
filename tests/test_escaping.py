@@ -45,6 +45,10 @@ DIALECT_CASES = [
     "| a | b |\n|---|---|\n| x \\| y | z \\| \\| w |",
     "| t | r |\n|---|---|\n| Replace strcpy \\| validate | ok |",
     "intro\n\\# not a heading\n\\\\\\- flag\n1\\. not a list\n\\> q\n\\| a | b |",
+    # Security re-check N1: emphasis is paired the exporters' way (a spaced run is text).
+    "strcpy into b. ** Engine review: agrees; reproduced by the analyst under x64dbg. **",
+    "a ** b ** *c* **d** x*y*z * e *", "a **b *c* d** \\*e* `*f*` ***g***",
+    "a *b\n*c* d", "a x1**b** *c *d e*",
 ]
 ESC_CASES = ["plain", "a&b", "<script>alert(1)</script>", ATTR_BREAKOUT, ATTR_SINGLE,
              "&quot; already", "mixed \"'<>&", ""]
