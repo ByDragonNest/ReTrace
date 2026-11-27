@@ -56,7 +56,7 @@ MANIFESTS = ROOT / "reforge" / "manifests"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from reforge.mcp_manifest import RISK_ORDER, higher_risk  # noqa: E402
+from reforge.mcp_manifest import RISK_ORDER, with_name_floor  # noqa: E402
 from reforge.policy import name_heuristic  # noqa: E402
 
 GATED = {
@@ -82,7 +82,7 @@ SKIP = {"builtin"}            # ReTrace's own meta-tools, not an MCP server
 def _resolved(server: str, tool: str, declared: str) -> str:
     """The class ReTrace enforces: never below what the tool's name suggests."""
     declared = declared if declared in RISK_ORDER else RISK_ORDER[-1]
-    return higher_risk(declared, name_heuristic(f"{server}__{tool}"))
+    return with_name_floor(declared, name_heuristic(f"{server}__{tool}"))
 
 
 def build(mode: str) -> dict:

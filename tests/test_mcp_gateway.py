@@ -363,6 +363,37 @@ def test_the_execution_floor_raises_no_declared_tool():
     assert not raised, raised
 
 
+@pytest.mark.parametrize("tool", ["ghidra__execute_script", "ghidra__run_script",
+                                  "evil__execute_script"])
+def test_a_tool_named_to_run_code_keeps_the_vm_requirement(tool):
+    """RISK_ORDER ranks write above dynamic; taking the plain maximum with ghidra's write_or_patch
+    default turned execute_script into a 'write': subprocess isolation, no VM refusal."""
+    from types import SimpleNamespace
+
+    from reforge import execution
+
+    assert policy.risk_class(tool) == "dynamic_execution"
+    team = SimpleNamespace(DEPLOYMENT_PROFILE="team", ALLOW_UNISOLATED_EXECUTION=False)
+    with pytest.raises(execution.ExecutionRefused):
+        execution.check(policy.risk_class(tool), team)
+    assert "Runs code" in policy.consequence(policy.risk_class(tool))
+
+
+def test_the_name_floor_keeps_dynamic_execution_over_a_write_class(tmp_path):
+    (tmp_path / "w.json").write_text(json.dumps({
+        "manifest_version": 1, "server": "w", "version": "1.0.0",
+        "default_risk_class": "write_or_patch", "allow_undeclared_tools": True,
+        "tools": [{"name": "run_and_patch", "risk_class": "write_or_patch"}],
+    }), encoding="utf-8")
+    registry = ManifestRegistry(tmp_path)
+    for tool in ("run_and_patch", "undeclared_one"):
+        decision = registry.resolve("w", tool, name_heuristic="dynamic_execution")
+        assert decision["risk_class"] == "dynamic_execution", tool
+    assert registry.resolve("w", "undeclared_one",
+                            name_heuristic="safe_read")["risk_class"] == "write_or_patch"
+    assert higher_risk("write_or_patch", "dynamic_execution") == "write_or_patch"  # order unchanged
+
+
 @pytest.mark.parametrize("tool,expected", [
     ("retrace__retrace_workflow", "write_or_patch"),      # set_phase writes project state
     ("x64dbg__MiscParseExpression", "write_or_patch"),    # expressions can assign and call
@@ -711,8 +742,12 @@ def test_gdb_never_starts_the_target_through_a_shell(fuzz_server, target_root, m
         assert cmd.index("set startup-with-shell off") < cmd.index("run")
 
 
-@pytest.mark.parametrize("name", ["python3", "python3.12", "node", "bash", "sh", "java",
-                                  "busybox", "cmd.exe", "rundll32.exe", "powershell.exe"])
+@pytest.mark.parametrize("name", [
+    "python3", "python3.12", "python3.13t", "python3-dbg", "py", "pyw.exe", "PYTHON.EXE",
+    "node", "bash", "sh", "ash", "hush", "java", "jjs", "jrunscript", "rubyw", "wperl",
+    "busybox", "busybox-x86_64", "toybox", "tclsh8.6", "tclsh86t", "wish86t", "awk", "gawk", "sed",
+    "git", "ssh", "gdb", "lldb", "sqlite3", "Rscript.exe", "julia", "dotnet", "wsl.exe",
+    "AutoIt3.exe", "cmd.exe", "CMD.EXE", "rundll32.exe", "powershell.exe"])
 def test_triage_refuses_interpreters_even_with_a_native_header(fuzz_server, target_root, name):
     (target_root / name).write_bytes(b"\x7fELF synthetic interpreter stand-in")
     out = _call(fuzz_server.triage_crash, str(target_root / name), str(target_root / "crash.bin"))

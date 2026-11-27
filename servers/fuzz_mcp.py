@@ -222,10 +222,12 @@ def confine_binary(binary: str) -> Tuple[Optional[str], str]:
 
 #: Interpreters and launchers: native executables that run whatever their arguments name.
 _INTERPRETER = re.compile(
-    r"(python[\d.]*w?|pypy[\d.]*|node(js)?|deno|bun|java\w*|perl[\d.]*|ruby[\d.]*|php[\d.]*"
-    r"|lua[\d.]*|tclsh[\d.]*|wish[\d.]*|osascript|env|bash|sh|zsh|dash|ksh|csh|tcsh|fish"
-    r"|busybox|pwsh|powershell(_ise)?|cmd|wscript|cscript|mshta|rundll32|regsvr32|msiexec)"
-    r"(\.exe)?")
+    r"(python[\d.]*[tw]?(-\w+)?|pyw?|pypy[\d.]*|node(js)?|deno|bun|java\w*|jjs|jrunscript"
+    r"|perl[\d.]*|wperl|ruby[\d.]*|rubyw|php[\d.]*|lua[\d.]*|tclsh[\d.]*t?|wish[\d.]*t?"
+    r"|rscript|julia|dotnet|osascript|autoit3|env|bash|sh|ash|hush|zsh|dash|ksh|csh|tcsh|fish"
+    r"|busybox[\w.-]*|toybox|awk|gawk|mawk|nawk|sed|git|ssh|gdb|lldb|sqlite3|wsl"
+    r"|pwsh|powershell(_ise)?|cmd|wscript|cscript|mshta|rundll32|regsvr32|msiexec)"
+    r"(\.exe)?", re.IGNORECASE)
 
 
 #: cmd.exe metacharacters. The argv is passed without a shell, but on Windows a program may hand
