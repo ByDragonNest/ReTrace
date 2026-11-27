@@ -62,6 +62,19 @@ class Settings(BaseModel):
     llm_provider: Provider = "auto"
     anthropic_model: str = "claude-sonnet-4-5"
     local_base_url: str = "http://127.0.0.1:11434/v1"
+    local_model_hosts: List[str] = Field(
+        default_factory=list,
+        description="Hosts, besides loopback, that count as LOCAL for the local model provider: "
+                    "host names or IP addresses matched literally (never resolved), or CIDR "
+                    "networks such as 10.20.0.0/24.\n\n"
+                    "Empty - the default - means loopback only (127.0.0.0/8, ::1, localhost). A "
+                    "`local_base_url` pointing anywhere else is egress like a cloud provider: "
+                    "classified, redacted, recorded in the ledger, and refused under "
+                    "`local_only`. An RE-lab GPU box is a legitimate place to run the model, but "
+                    "it has to be a declared one. A declared host is permitted by every profile "
+                    "and recorded as `declared_local`; requests to it are still redacted, because "
+                    "they cross a network. Plain http:// is refused to any non-loopback host that "
+                    "is not declared here.")
     # Sized for a 16 GB Apple-silicon laptop: an 8B Q4 model plus a 16k-token KV cache stays
     # around 7-8 GB. A 14B model at 16k context needs about 12 GB. Re-decide on eval numbers.
     local_model: str = "qwen3:8b"
@@ -311,6 +324,47 @@ class Settings(BaseModel):
         if v and not v.startswith(("http://", "https://")):
             raise ValueError("local_base_url must start with http:// or https://")
         return v
+
+    @field_validator("local_model_hosts")
+    @classmethod
+    def _hosts_shape(cls, v: List[str]) -> List[str]:
+        """Host names or addresses, not URLs: a scheme or a path in an entry would never match
+        and would silently leave the host classified as remote, which is the safe failure but a
+        confusing one."""
+        out = []
+        for raw in v or []:
+            entry = str(raw or "").strip().lower().strip("[]").rstrip(".")
+            if not entry:
+                continue
+            if "://" in entry or any(ch.isspace() for ch in entry):
+                raise ValueError(f"local_model_hosts entry {raw!r} must be a host name, an IP "
+                                 "address or a CIDR network, not a URL")
+            if "/" in entry:
+                import ipaddress
+                try:
+                    ipaddress.ip_network(entry, strict=False)
+                except ValueError:
+                    raise ValueError(f"local_model_hosts entry {raw!r} is not a host name, an "
+                                     "IP address or a valid CIDR network") from None
+            out.append(entry)
+        return out
+
+    def local_endpoint_problem(self) -> str:
+        """"" when the local model endpoint is usable under the operating profile, else why not.
+
+        Reported, not raised: raising here would make `load()` fall back to the defaults
+        (operating_profile=frontier), which turns a strict misconfiguration into a lax one. The
+        refusal itself happens at call time, in the model gateway.
+        """
+        from . import model_gateway
+        ep = model_gateway.classify_endpoint(self.local_base_url, self.local_model_hosts)
+        if ep.refusal:
+            return ep.refusal
+        if ep.remote and self.operating_profile in ("local_only", "offline_deterministic"):
+            return (f"local_base_url points at {ep.destination}, which is not this machine; "
+                    f"operating_profile={self.operating_profile} refuses it. Add the host to "
+                    "local_model_hosts if it is a lab machine you control.")
+        return ""
 
     @model_validator(mode="after")
     def _harden_for_profile(self) -> "Settings":

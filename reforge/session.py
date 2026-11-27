@@ -115,20 +115,22 @@ class Session:
 
     async def request_approval(self, tool: str, args: Dict[str, Any], reason: str,
                                risk_class: str = "", consequence: str = "",
-                               risk_level: str = "") -> bool:
+                               risk_level: str = "",
+                               provenance: Optional[Dict[str, Any]] = None) -> bool:
         """Pause the turn until the operator decides.
 
         The risk metadata travels with the event so the UI can present *informed* consent — which
         tool, which operation, on what target, why, and what approving it permits — instead of a
         bare Approve/Deny over a JSON blob. All three fields are optional and default to empty so
-        older callers keep working unchanged.
+        older callers keep working unchanged. `provenance` says which model (and, in team mode,
+        which role, briefed by the lead model) proposed the call (`agent.approval_provenance`).
         """
         approval_id = uuid.uuid4().hex[:8]
         fut: asyncio.Future = asyncio.get_event_loop().create_future()
         self.pending[approval_id] = fut
         await self.emit("awaiting_approval", approval_id=approval_id, tool=tool, args=args,
                         reason=reason, risk_class=risk_class, consequence=consequence,
-                        risk_level=risk_level)
+                        risk_level=risk_level, provenance=dict(provenance or {}))
         try:
             return await fut
         finally:

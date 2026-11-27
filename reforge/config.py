@@ -293,6 +293,7 @@ def _export() -> None:
         ANTHROPIC_MODEL=s.anthropic_model,
         DEFAULT_MODEL=s.anthropic_model,          # back-compat alias used by the LLM layer
         LOCAL_BASE_URL=s.local_base_url,
+        LOCAL_MODEL_HOSTS=list(s.local_model_hosts),
         LOCAL_MODEL=s.local_model,
         LOCAL_API_KEY=s.local_api_key,
         LOCAL_NUM_CTX=s.local_num_ctx,
@@ -378,6 +379,7 @@ MAX_ARTIFACTS_PER_PROJECT: int = SETTINGS.max_artifacts_per_project
 MAX_PROJECT_BYTES: int = SETTINGS.max_project_bytes
 MIN_FREE_DISK_BYTES: int = SETTINGS.min_free_disk_bytes
 EXTERNAL_ROOTS: list = list(SETTINGS.external_roots)
+LOCAL_MODEL_HOSTS: list = list(SETTINGS.local_model_hosts)
 UNMANIFESTED_RISK_FLOOR: str = SETTINGS.unmanifested_risk_floor
 ALLOW_UNISOLATED_EXECUTION: bool = SETTINGS.allow_unisolated_execution
 LOG_FORMAT: str = SETTINGS.log_format

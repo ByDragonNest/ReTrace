@@ -20,7 +20,20 @@ own findings, with the engine's verdict stored beside them as `deterministic_rev
 needs a cited evidence id that resolves to a tool record, CONFIRMED_DYNAMIC needs a runtime
 record ReTrace's own host produced (evidence posted through this server is `produced_by: bridge`),
 proof fields you send are ignored, and a finding someone else owns can only be disputed.
+
+Everything this server returns is EGRESS (W1-11). The harness is a model client: a tool result
+becomes part of a prompt that the harness's model provider receives, and ReTrace does not know
+where that model runs. Running on the same host as ReTrace does not make it local; the destination
+of the data does. So every result built from ReTrace data is handed over through `_served`:
+redacted with the outbound profile, cut to `CAP`, then declared to ReTrace
+(`POST /api/v1/egress/harness`), which applies the operating profile to it, as to ReTrace's own
+providers, and records it in the egress ledger. A result the profile refuses (e.g. decompiled code
+under `hybrid`, anything under `local_only`) is withheld. Messages this server writes itself
+(an invalid project id, a refused export path) carry no ReTrace data and are returned as they are.
+`retrace_raw_export` writes the unredacted dump to a file in the engagement folder; only its path
+and size reach the harness.
 """
+import contextvars
 import functools
 import json
 import os
@@ -74,6 +87,7 @@ def _call(method: str, path: str, body: Optional[Dict[str, Any]] = None,
     try:
         r = requests.request(method, _base() + path, headers=_headers(), json=body,
                              params=params, timeout=_TIMEOUT)
+        _FETCHED.set(_FETCHED.get() + 1)
     except requests.ConnectionError:
         return {"error": f"ReTrace is not reachable at {_base()}. Start it with `retrace` "
                          "(or set RETRACE_URL)."}
@@ -90,9 +104,80 @@ def _call(method: str, path: str, body: Optional[Dict[str, Any]] = None,
 
 
 def _out(data: Any) -> str:
-    s = data if isinstance(data, str) else json.dumps(data, indent=1, ensure_ascii=False,
-                                                       default=str)
-    return s[:CAP] + ("\n…(truncated)" if len(s) > CAP else "")
+    """Serialise a result. Not cut here: `_served` redacts first and cuts after, so a secret
+    straddling the cap is masked whole instead of reaching the harness as a stub."""
+    return data if isinstance(data, str) else json.dumps(data, indent=1, ensure_ascii=False,
+                                                          default=str)
+
+
+# --------------------------------------------------------------------------- egress
+#: How many ReTrace responses the current tool call has read. A result is gated only when it was
+#: built from ReTrace data; a message this server wrote itself is returned as it is.
+_FETCHED: contextvars.ContextVar = contextvars.ContextVar("retrace_fetched", default=0)
+
+
+def _gateway():
+    """(redact, classify, mask) from the `reforge` package, or None when it is not importable.
+
+    Without it there is no outbound redaction, and ReTrace data is not handed over at all.
+    """
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        from _reforge_locator import ensure_reforge
+
+        ensure_reforge()
+        from reforge import model_gateway, redact
+
+        return redact.redact, model_gateway.classify, redact._MASK
+    except Exception:  # noqa: BLE001 - degrade to "withheld", never crash the server
+        return None
+
+
+def _ledger_project(kwargs: Dict[str, Any]) -> str:
+    pid = kwargs.get("project") or os.environ.get("RETRACE_PROJECT", "")
+    return pid if pid and _PROJECT_ID.fullmatch(pid) else ""
+
+
+def _hand_over(tool: str, project: str, text: str) -> str:
+    """Redact, cut, declare; return what the harness may see, or why it sees nothing."""
+    gateway = _gateway()
+    if gateway is None:
+        return ("withheld: the `reforge` package is not importable here, so this result cannot be "
+                "redacted before it reaches the harness's model. Set REFORGE_PATH to the folder "
+                "that contains `reforge`.")
+    redact, classify, mask = gateway
+    original = text[:CAP]
+    sent = redact(text)
+    sent = sent[:CAP] + ("\n…(truncated)" if len(sent) > CAP else "")
+    verdict = _call("POST", "/egress/harness", {
+        "tool": tool, "project_id": project, "data_class": classify(original).value,
+        "payload_chars": len(original), "sent_chars": len(sent),
+        "redactions": sent.count(mask)})
+    if not isinstance(verdict, dict) or verdict.get("error") or not verdict.get("allowed"):
+        why = ""
+        if isinstance(verdict, dict):
+            why = str(verdict.get("reason") or verdict.get("error") or "")
+        return ("withheld: ReTrace did not release this result to the external harness"
+                + (f" ({why})" if why else "") + ". The egress ledger records the refusal.")
+    return sent
+
+
+def _served(fn):
+    """Every tool's result leaves through here (see the module docstring)."""
+    @functools.wraps(fn)
+    def wrapper(*a, **k):
+        token = _FETCHED.set(0)
+        try:
+            out = fn(*a, **k)
+            fetched = _FETCHED.get()
+        finally:
+            _FETCHED.reset(token)
+        if not fetched:
+            return out
+        return _hand_over(fn.__name__, _ledger_project(k), str(out))
+    return wrapper
 
 
 def _safe(fn):
@@ -108,12 +193,14 @@ def _safe(fn):
 
 # --------------------------------------------------------------------------- orientation
 @mcp.tool()
+@_served
 def retrace_projects() -> str:
     """List ReTrace projects (id, name, target). Use the id as RETRACE_PROJECT or project=."""
     return _out(_call("GET", "/projects"))
 
 
 @mcp.tool()
+@_served
 @_safe
 def retrace_assessment(project: str = "") -> str:
     """Deterministic assessment snapshot: target profile, risk band with its reasoning, findings
@@ -123,6 +210,7 @@ def retrace_assessment(project: str = "") -> str:
 
 
 @mcp.tool()
+@_served
 @_safe
 def retrace_workflow(set_phase: str = "", project: str = "") -> str:
     """Current workflow phase (triage → classification → imports → attack surface → vuln hunting
@@ -135,6 +223,7 @@ def retrace_workflow(set_phase: str = "", project: str = "") -> str:
 
 # --------------------------------------------------------------------------- evidence
 @mcp.tool()
+@_served
 @_safe
 def retrace_record_evidence(tool: str, output: str, args_json: str = "{}", agent: str = "",
                             project: str = "") -> str:
@@ -152,6 +241,7 @@ def retrace_record_evidence(tool: str, output: str, args_json: str = "{}", agent
 
 
 @mcp.tool()
+@_served
 @_safe
 def retrace_list_evidence(contains: str = "", limit: int = 40, project: str = "") -> str:
     """List evidence records (id, tool, summary, location), newest first; filter by substring."""
@@ -167,6 +257,7 @@ def retrace_list_evidence(contains: str = "", limit: int = 40, project: str = ""
 
 # --------------------------------------------------------------------------- findings
 @mcp.tool()
+@_served
 @_safe
 def retrace_add_finding(title: str, cwe: str, location: str, plain: str, description: str,
                         severity: str = "MEDIUM", status: str = "HYPOTHESIS",
@@ -199,6 +290,7 @@ def retrace_add_finding(title: str, cwe: str, location: str, plain: str, descrip
 
 
 @mcp.tool()
+@_served
 @_safe
 def retrace_findings(status: str = "", min_severity: str = "", project: str = "") -> str:
     """Findings in their admitted shape (status, potential vs confirmed severity, CVSS when
@@ -208,6 +300,7 @@ def retrace_findings(status: str = "", min_severity: str = "", project: str = ""
 
 
 @mcp.tool()
+@_served
 @_safe
 def retrace_validate_findings(project: str = "") -> str:
     """ReTrace's deterministic validator over every finding: the engine's verdict
@@ -218,6 +311,7 @@ def retrace_validate_findings(project: str = "") -> str:
 
 
 @mcp.tool()
+@_served
 @_safe
 def retrace_graph_gaps(project: str = "") -> str:
     """Evidence Graph gaps: dangerous sinks never validated, and HIGH/CRITICAL findings with too
@@ -228,6 +322,7 @@ def retrace_graph_gaps(project: str = "") -> str:
 
 
 @mcp.tool()
+@_served
 @_safe
 def retrace_source_to_sink(project: str = "") -> str:
     """Candidate source→sink chains ReTrace derived from the binary's sources and sinks
@@ -237,6 +332,7 @@ def retrace_source_to_sink(project: str = "") -> str:
 
 # --------------------------------------------------------------------------- analysis helpers
 @mcp.tool()
+@_served
 @_safe
 def retrace_record_dataflow(source: str, sink: str, function: str = "", callsite: str = "",
                             argument: str = "", validation_seen: bool = False,
@@ -252,6 +348,7 @@ def retrace_record_dataflow(source: str, sink: str, function: str = "", callsite
 
 
 @mcp.tool()
+@_served
 @_safe
 def retrace_exploitability(vuln_class: str, reachable: str = "unknown",
                            controllable: str = "unknown", project: str = "") -> str:
@@ -263,6 +360,7 @@ def retrace_exploitability(vuln_class: str, reachable: str = "unknown",
 
 
 @mcp.tool()
+@_served
 @_safe
 def retrace_methodology(query: str = "", vuln_class: str = "", k: int = 4,
                         project: str = "") -> str:
@@ -278,6 +376,7 @@ def retrace_methodology(query: str = "", vuln_class: str = "", k: int = 4,
 
 
 @mcp.tool()
+@_served
 @_safe
 def retrace_raw_export(save_to: str, project: str = "") -> str:
     """Write the whole investigation as one Markdown document (target, findings, strings, imports,

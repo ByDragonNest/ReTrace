@@ -11,17 +11,22 @@ Four operating profiles (prompt §9.1), each a statement about what may leave th
 
 * `offline_deterministic` — no model is called at all. The deterministic analyzers, the Evidence
   Graph and the report still work.
-* `local_only` — a model is called, but only one running on this host. Nothing leaves.
+* `local_only` — a model is called, but only one running on this host (loopback) or on a lab
+  host the operator declared in `local_model_hosts`. Nothing reaches an undeclared endpoint.
 * `hybrid` — raw artifact bytes and full decompilation stay local; only minimized, redacted
   context may reach a frontier provider.
 * `frontier` — cloud use allowed, still classified, still redacted, still recorded.
 
-**Enforcement is at the point of no return**, inside the remote provider, not at the call sites.
-A check at the caller is a check a new caller forgets.
+**Enforcement is at the point of no return**, inside each provider, not at the call sites.
+A check at the caller is a check a new caller forgets. Both providers pass every request through
+`guard`; whether a request leaves is decided by its ENDPOINT (`classify_endpoint`), not by the
+provider's name, so a "local" model on another machine is egress like a cloud one (W1-11).
 
-The ledger is the part that makes the rest checkable: every outbound request is recorded with what
-class of data it carried, to which provider and model, for what purpose, and how many characters
-were redacted. It records *that* data was sent and its shape — never the payload, because a ledger
+The ledger is the part that makes the rest checkable: every model request is recorded with what
+class of data it carried, to which provider, model and destination (`destination`, `remote`,
+`off_host`, `declared_local`), for what purpose, how many characters were sent (`sent_chars`) and
+how many redactions were made on exactly what was sent (`redactions`). Reads served to an
+external agent harness by `servers/retrace_mcp.py` are recorded too (provider `external_harness`). It records *that* data was sent and its shape — never the payload, because a ledger
 you have to redact before showing it is not evidence of anything.
 """
 from __future__ import annotations
@@ -130,8 +135,124 @@ def active_profile(cfg) -> Profile:
 
 
 def is_remote(provider: str) -> bool:
-    """Whether calling this provider sends data off the host."""
-    return str(provider or "").lower() in ("anthropic", "openai", "frontier")
+    """Whether a provider, by NAME, is a third-party service. A cloud provider always is.
+
+    The `local` provider is not decided here: whether it is local depends on where its endpoint
+    is (`classify_endpoint`), not on what it is called.
+    """
+    return str(provider or "").lower() in ("anthropic", "openai", "frontier", "external_harness")
+
+
+# --------------------------------------------------------------------------- endpoints
+# "Local" used to be whatever URL `local_base_url` held: an Ollama on a GPU box across the LAN, or
+# a hosted OpenAI-compatible service, was a "local" provider, unclassified, unredacted and absent
+# from the ledger, while `/api/egress` said nothing had left the host. Where a request goes is now
+# decided by its endpoint:
+#
+#   loopback   127.0.0.0/8, ::1, `localhost`: nothing leaves the machine.
+#   declared   a host the operator listed in `local_model_hosts` (an RE-lab GPU box): data leaves
+#              this machine for a host the operator vouched for. It counts as local for the
+#              profile, is redacted with the outbound profile (it crosses a network) and is
+#              recorded as `declared_local`.
+#   remote     anything else: egress, exactly like a cloud provider - classified, redacted,
+#              recorded, refused under `local_only`.
+#
+# Host names are matched literally and never resolved. A name that happens to resolve to
+# 127.0.0.1 today is not loopback (DNS can change between the check and the connect); declare it.
+_LOOPBACK_NAMES = frozenset({"localhost", "localhost.localdomain", "ip6-localhost",
+                             "ip6-loopback"})
+
+
+@dataclass
+class Endpoint:
+    """Where a model request goes, and what that makes it."""
+    destination: str            # host[:port] as configured, never a path or credential
+    scheme: str = ""
+    loopback: bool = False      # stays on this machine
+    declared: bool = False      # listed in local_model_hosts
+    remote: bool = True         # egress for the profile (neither loopback nor declared)
+    refusal: str = ""           # set when no profile may send here (cleartext to an undeclared host)
+
+    @property
+    def off_host(self) -> bool:
+        """Whether the bytes leave this machine at all (declared hosts included)."""
+        return not self.loopback
+
+    def as_ledger(self) -> Dict[str, Any]:
+        return {"destination": self.destination, "scheme": self.scheme,
+                "remote": self.remote, "off_host": self.off_host,
+                "declared_local": self.declared}
+
+
+def _host_matches(host: str, entry: str) -> bool:
+    import ipaddress
+
+    entry = str(entry or "").strip().lower().rstrip(".")
+    if not entry:
+        return False
+    if host == entry:
+        return True
+    try:
+        net = ipaddress.ip_network(entry, strict=False)
+        return ipaddress.ip_address(host) in net
+    except ValueError:
+        return False
+
+
+def is_loopback_host(host: str) -> bool:
+    import ipaddress
+
+    host = str(host or "").strip().lower().strip("[]").rstrip(".")
+    if host in _LOOPBACK_NAMES or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def classify_endpoint(url: str, declared_hosts=None, *, provider: str = "local") -> Endpoint:
+    """Classify a model endpoint URL. Pure: no DNS, no network.
+
+    A named cloud provider is remote wherever its URL points (a loopback proxy in front of a
+    cloud API still forwards the payload to the cloud).
+    """
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(str(url or ""))
+        host = (parts.hostname or "").lower().rstrip(".")
+        port = parts.port
+        scheme = (parts.scheme or "").lower()
+    except ValueError:
+        host, port, scheme = "", None, ""
+    destination = (f"[{host}]" if ":" in host else host) + (f":{port}" if port else "")
+    if is_remote(provider):
+        return Endpoint(destination or provider, scheme, loopback=False, declared=False,
+                        remote=True)
+    if not host:
+        return Endpoint("(none)", scheme, remote=True,
+                        refusal="the model endpoint has no host; set local_base_url")
+    if is_loopback_host(host):
+        return Endpoint(destination, scheme, loopback=True, declared=False, remote=False)
+    declared = any(_host_matches(host, e) for e in (declared_hosts or []))
+    if declared:
+        return Endpoint(destination, scheme, loopback=False, declared=True, remote=False)
+    refusal = ""
+    if scheme != "https":
+        refusal = (f"{scheme or 'a non-https'}:// to {destination} would send the payload in "
+                   "clear text to a host that is not declared; use https, or add the host to "
+                   "local_model_hosts if it is a lab machine you control")
+    return Endpoint(destination, scheme, loopback=False, declared=False, remote=True,
+                    refusal=refusal)
+
+
+def configured_local_endpoint(cfg) -> Optional[Endpoint]:
+    """The local provider's endpoint from configuration, or None when `cfg` does not say."""
+    url = getattr(cfg, "LOCAL_BASE_URL", None)
+    if url is None:
+        return None
+    return classify_endpoint(url, getattr(cfg, "LOCAL_MODEL_HOSTS", None) or [])
 
 
 # --------------------------------------------------------------------------- the decision
@@ -164,37 +285,60 @@ class EgressDecision:
         }
 
 
+def _endpoint_for(provider: str, cfg, endpoint: Optional[Endpoint]) -> Endpoint:
+    """The endpoint a decision is about. The `local` provider is classified by its configured
+    URL whenever configuration names one, whoever the caller is; a caller-supplied endpoint wins."""
+    if endpoint is not None:
+        return endpoint
+    if is_remote(provider):
+        return Endpoint(str(provider or "?"), remote=True)
+    configured = configured_local_endpoint(cfg) if str(provider).lower() == "local" else None
+    if configured is not None:
+        return configured
+    # No URL to judge (a test double, an in-process provider): only the name is known.
+    return Endpoint(str(provider or "?"), loopback=True, remote=False)
+
+
 def evaluate(text: str, *, provider: str, model: str, purpose: str, cfg,
-             declared: Optional[DataClass] = None) -> EgressDecision:
-    """Decide whether this payload may go to this provider under the active profile."""
+             declared: Optional[DataClass] = None,
+             endpoint: Optional[Endpoint] = None) -> EgressDecision:
+    """Decide whether this payload may go to this endpoint under the active profile."""
     profile = active_profile(cfg)
     data_class = classify(text, declared=declared)
+    ep = _endpoint_for(provider, cfg, endpoint)
 
-    if not is_remote(provider):
-        return EgressDecision(True, profile, data_class, provider, model, purpose,
-                              payload_chars=len(text or ""),
-                              reason="local provider; nothing leaves the host")
+    def decide(allowed: bool, reason: str) -> EgressDecision:
+        return EgressDecision(allowed, profile, data_class, provider, model, purpose,
+                              payload_chars=len(text or ""), reason=reason,
+                              extra=ep.as_ledger())
+
+    if ep.refusal:
+        return decide(False, ep.refusal)
+
+    if not ep.remote:
+        if ep.loopback:
+            return decide(True, "loopback endpoint; nothing leaves the host")
+        return decide(True, f"declared local model host {ep.destination} (local_model_hosts)")
 
     if profile is Profile.OFFLINE_DETERMINISTIC:
-        return EgressDecision(False, profile, data_class, provider, model, purpose,
-                              payload_chars=len(text or ""),
-                              reason="no model may be called in this profile")
+        return decide(False, "no model may be called in this profile")
 
     permitted = _ALLOWED_REMOTE.get(profile, [])
     if data_class not in permitted:
-        return EgressDecision(
-            False, profile, data_class, provider, model, purpose,
-            payload_chars=len(text or ""),
-            reason=(f"{data_class.value} may not leave the host under '{profile.value}'; "
-                    f"permitted: {', '.join(c.value for c in permitted) or 'nothing'}"))
+        reason = (f"{data_class.value} may not leave the host under '{profile.value}'; "
+                  f"permitted: {', '.join(c.value for c in permitted) or 'nothing'}")
+        if not is_remote(provider):
+            reason += (f". The local model endpoint {ep.destination} is not on this machine; "
+                       "if it is a lab host you control, add it to local_model_hosts")
+        return decide(False, reason)
 
-    return EgressDecision(True, profile, data_class, provider, model, purpose,
-                          payload_chars=len(text or ""), reason="permitted by profile")
+    return decide(True, "permitted by profile")
 
 
 def guard(text: str, *, provider: str, model: str, purpose: str, cfg,
           declared: Optional[DataClass] = None,
-          sent: Optional[str] = None) -> Tuple[str, EgressDecision]:
+          sent: Optional[str] = None,
+          endpoint: Optional[Endpoint] = None) -> Tuple[str, EgressDecision]:
     """Evaluate, redact and record. Returns the text to actually send.
 
     Raises EgressDenied when the profile forbids it. Both outcomes are recorded: a refusal is as
@@ -202,16 +346,19 @@ def guard(text: str, *, provider: str, model: str, purpose: str, cfg,
     "did we ever try".
 
     `sent` is the payload as the caller actually sends it, when the caller redacts it itself part
-    by part (the Anthropic provider does: `llm._apply_redaction`). The decision is still made on
-    `text`, the payload before redaction, and the redactions are counted on `sent`, which is
-    returned. Outbound redaction neutralises a plain mask already in its input, so the count is
-    the masks this pass added.
+    by part (both providers do: `llm._apply_redaction`). The decision is still made on `text`,
+    the payload before redaction, and the redactions are counted on `sent`, which is returned.
+    Outbound redaction neutralises a plain mask already in its input, so the count is the masks
+    this pass added.
+
+    Redaction applies to every request that leaves this machine (`Endpoint.off_host`), a
+    declared lab host included; a loopback request is sent as it is.
     """
     decision = evaluate(text, provider=provider, model=model, purpose=purpose, cfg=cfg,
-                        declared=declared)
+                        declared=declared, endpoint=endpoint)
 
     outbound = text or ""
-    if decision.allowed and is_remote(provider):
+    if decision.allowed and decision.extra.get("off_host"):
         from . import redact as _redact
 
         outbound = sent if sent is not None else _redact.redact(outbound)
@@ -219,6 +366,9 @@ def guard(text: str, *, provider: str, model: str, purpose: str, cfg,
         # neither the number of secrets removed nor their size, and would read as both.
         decision.extra["redactions"] = outbound.count(_redact._MASK)
         decision.redacted_chars = len(text or "") - len(outbound)
+    else:
+        decision.extra["redactions"] = 0
+    decision.extra["sent_chars"] = len(outbound) if decision.allowed else 0
 
     record(decision)
     if not decision.allowed:
@@ -251,25 +401,48 @@ def ledger(limit: int = 200) -> List[Dict[str, Any]]:
 def summary() -> Dict[str, Any]:
     """Aggregate for the UI: has anything left this machine, and of what kind."""
     sent = ledger(limit=1000)
-    # Only REMOTE sends count as egress. A local-model call is recorded for completeness - the
-    # ledger should show every model request - but counting it here would mean a `local_only`
+    # Only sends that LEFT count. A loopback call is recorded for completeness - the ledger
+    # should show every model request - but counting it here would mean a `local_only`
     # deployment could never demonstrate that nothing left, which is the one claim this exists
-    # to support.
-    allowed = [e for e in sent
-               if e.get("action") == "llm.egress"
-               and is_remote(e.get("detail", {}).get("provider", ""))]
+    # to support. Whether a send left is the endpoint's verdict recorded with it (`remote`,
+    # `off_host`); entries written before endpoints were recorded fall back to the provider name.
+    def _remote(detail: Dict[str, Any]) -> bool:
+        if "remote" in detail:
+            return bool(detail["remote"])
+        return is_remote(detail.get("provider", ""))
+
+    def _off_host(detail: Dict[str, Any]) -> bool:
+        if "off_host" in detail:
+            return bool(detail["off_host"])
+        return _remote(detail)
+
+    ok = [e for e in sent if e.get("action") == "llm.egress"]
+    allowed = [e for e in ok if _remote(e.get("detail", {}))]
+    declared = [e for e in ok if not _remote(e.get("detail", {}))
+                and _off_host(e.get("detail", {}))]
+    refused = [e for e in sent if e.get("action") == "llm.egress_denied"]
     by_class: Dict[str, int] = {}
     by_provider: Dict[str, int] = {}
-    for entry in allowed:
+    by_destination: Dict[str, int] = {}
+    for entry in allowed + declared:
         detail = entry.get("detail", {})
         by_class[detail.get("data_class", "?")] = by_class.get(detail.get("data_class", "?"), 0) + 1
         by_provider[detail.get("provider", "?")] = by_provider.get(detail.get("provider", "?"), 0) + 1
+        dest = detail.get("destination") or detail.get("provider", "?")
+        by_destination[dest] = by_destination.get(dest, 0) + 1
     return {
+        # Sends to an endpoint that is neither loopback nor declared: third-party egress.
         "requests_sent": len(allowed),
-        "requests_refused": len(sent) - len(allowed),
+        # Sends to a lab host listed in local_model_hosts: off this machine, but vouched for.
+        "requests_to_declared_hosts": len(declared),
+        "requests_refused": len(refused),
         "by_data_class": by_class,
         "by_provider": by_provider,
-        "nothing_has_left_this_host": not allowed,
+        "by_destination": by_destination,
+        # Literal: no byte of a model request left this machine.
+        "nothing_has_left_this_host": not allowed and not declared,
+        # The client's question: did anything reach an endpoint nobody declared.
+        "nothing_reached_an_undeclared_endpoint": not allowed,
     }
 
 
