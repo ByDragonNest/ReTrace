@@ -160,7 +160,7 @@ def _finding_view(f: Dict[str, Any]) -> Dict[str, Any]:
             "potential_severity", "confirmed_severity", "confidence", "cvss", "cvss_vector",
             "evidence_refs", "unresolved_evidence_refs", "blocked_enrichment", "validation_gaps",
             "origin", "produced_by_tool", "status_capped_note", "deterministic_review",
-            "model_dispute")
+            "model_dispute", "model_enrichment")
     return {k: f[k] for k in keep if k in f}
 
 

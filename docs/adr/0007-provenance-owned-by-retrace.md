@@ -29,19 +29,35 @@ This happened in both authority modes, and a string in the target could trigger 
    refuses a model's claim: the model gets a tool error naming the gap, the bridge gets 422, and
    nothing is stored. The check runs inside `admit()` in both authority modes.
 3. **CONFIRMED_DYNAMIC also needs a cited runtime record with `produced_by: host`.** "Runtime" is
-   decided per tool, not per server: only tools that observe the running target qualify (x64dbg
-   break-and-inspect captures, call arguments, registers and memory of a stopped debuggee; Frida
-   traces; Procmon event queries over a capture; a triaged fuzzing crash; tshark traffic of the
-   target), and only when the output observed something (not "no capture loaded", "no events",
-   "not debugging", "not found"). Setup checks, status, listings and help never qualify. Without
-   such a record the finding is stored as CONFIRMED_STATIC with `status_capped_note`, and the
-   note is returned to the model. The "confirmed" judgement stays the model's; only the "dynamic"
-   provenance label is corrected.
+   decided per tool, not per server, and per output, by a positive **success predicate** for each
+   tool that observes the running target. There is no list of failure strings: a tool without a
+   predicate, or an output its predicate does not recognise, is not runtime proof. The
+   predicates read the real server output (indented JSON for dict results):
+   - x64dbg `BreakAndInspect` / `BreakAtApiAndInspect`: `hit: true` and no `error`;
+     `ReadCallArguments`: a non-empty `arguments` list; `WaitForBreak`: `paused: true`;
+     `GetCallStack`: a positive `total` or non-empty `entries`; `ReadStringSmart`: a non-empty
+     `string`; `MemoryRead`: a hex dump, not a transport failure (`Request failed`, `Error NNN`);
+   - Frida `trace_sinks` / `trace_custom_apis`: a `# Trace` report with `events captured` above
+     zero (not `frida is not installed`, not `frida: <error>`);
+   - Procmon `procmon_query_events`: a positive `count` with events;
+     `procmon_behavior_summary`: `events_considered` above zero; the DLL-hijack, insecure-file
+     and TOCTOU analyses: their findings header (not their "No …" answer);
+   - fuzz `triage_crash`: a `# Triage:` report that is not "No crash";
+   - tshark `tshark_http`: field rows; `tshark_dns`: query names (not `tshark: …`, not `No …`).
+
+   Excluded because they observe no behaviour of the target: x64dbg run/state, handle and TCP
+   connection listings; `tshark_conversations` (it prints a header for any capture); Procmon
+   summaries and loaders; fuzzing setup and corpus tools; Frida listings and presets. Without a
+   qualifying record the finding is stored as CONFIRMED_STATIC with `status_capped_note`, and
+   the note is returned to the model. The "confirmed" judgement stays the model's; only the
+   "dynamic" provenance label is corrected.
 4. **A writer that does not own a finding cannot change its verdict.** A model cannot change the
    status or severity of a finding whose current origin is not `llm`; the change is stored as
-   `model_dispute` and applying it needs `finding:review`. Its prose may still be merged, but if
-   re-evaluating the finding with that prose would lower it (anti-false-positive rules read the
-   description), the lowering is not applied either: it is recorded as a gate-induced dispute.
+   `model_dispute` and applying it needs `finding:review`. Its descriptive text is kept beside the
+   finding as `model_enrichment`, never in the owner's fields: those are what the gate, the
+   anti-false-positive rules and deduplication read, so a model's "SELECT" or "memcpy" would
+   otherwise lower someone else's finding at report time or on the owner's next write.
+   Report-time deduplication prefers the non-model finding as the merge base.
    `origin_history` records every writer instead of `origin` being overwritten; the creator's
    entry is never evicted. Report-time deduplication never merges a REJECTED finding with a live
    finding of another owner.
@@ -66,10 +82,10 @@ severity, and its CVSS vector.
 ## Implementation notes (W1-1)
 - Rules 1–4 live in `reforge/engine/intake.py` (`strip_proof_fields`, `provenance`, `admit`,
   `EvidenceRequired`, `engine_review`, `engine_view`); the evidence-bounded ceiling in
-  `reforge/engine/adapter.py` (`bound`, `review`); record provenance and the per-tool runtime
-  list in `reforge/evidence.py` (`make(produced_by=...)`, `RUNTIME_TOOLS`, `is_tool_record`,
-  `is_runtime_record`, `is_host_produced`). The runtime and echo lists move to manifest metadata
-  after W1-2.
+  `reforge/engine/adapter.py` (`bound`, `review`); record provenance and the per-tool success
+  predicates in `reforge/evidence.py` (`make(produced_by=...)`, `RUNTIME_SUCCESS`,
+  `is_tool_record`, `is_runtime_record`, `is_host_produced`). The runtime and echo lists move to
+  manifest metadata after W1-2.
 - A record without `produced_by` (stored before this ADR) counts as tool evidence for rule 2 but
   not as host-produced for rule 3.
 - A CONFIRMED status inherited from an earlier write, or found while loading a legacy project, is
@@ -91,12 +107,16 @@ severity, and its CVSS vector.
   parametrised over authority.
 - Small models will see more refusals on CONFIRMED; W2-3 makes the refusal tell them exactly what
   to fetch.
-- Under deterministic authority a model's or an analyst's finding no longer reaches
-  CONFIRMED_STATIC on its own source-to-sink words; it gets there again when W2-9 derives
-  source-to-sink from evidence records. Under LLM authority the model's CONFIRMED_STATIC stands,
-  with the engine's disagreement in `deterministic_review`.
+- A model's finding under deterministic authority, and an analyst's finding under either
+  authority, no longer reaches CONFIRMED_STATIC until W2-9 derives source-to-sink from evidence
+  records: a source-to-sink dict or source-to-sink prose written by the author does not promote,
+  even with a cited host tool record, a precise location and every s2s key filled in. Under LLM
+  authority the model's own CONFIRMED_STATIC stands, with the engine's disagreement in
+  `deterministic_review`. Findings from the deterministic analyzers are unaffected.
 
 **Release note.**
+- The report and the validator show the lower, evidence-derived verdict immediately, for every
+  finding; only the status stored on the finding waits for its next update.
 - Existing CONFIRMED_DYNAMIC findings that do not cite a runtime record produced by ReTrace
   itself drop to CONFIRMED_STATIC on their next update.
 - Legacy findings with no origin are treated as analyst findings, so the fingerprints and

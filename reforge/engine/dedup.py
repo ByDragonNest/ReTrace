@@ -130,6 +130,13 @@ def _rejection_across_owners(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
     return ra != rb and (a.get("origin") or "") != (b.get("origin") or "")
 
 
+def _prefer_as_base(candidate: Dict[str, Any], base: Dict[str, Any]) -> bool:
+    """True when `candidate` should replace `base` as the merge base: the base is the model's
+    and the candidate belongs to a different, non-model owner."""
+    return (base.get("origin") == "llm"
+            and (candidate.get("origin") or "") not in ("", "llm"))
+
+
 def _merge_two(base: Dict[str, Any], other: Dict[str, Any]) -> Dict[str, Any]:
     """Merge `other` into `base`: keep strongest status, union evidence/assumptions/gaps, record
     the merged children so the count logic can ignore them."""
@@ -174,7 +181,14 @@ def deduplicate(findings: List[Dict[str, Any]], binary_sha256: str = "") -> List
             ).hexdigest()[:12]
         f["id"] = fid
         if fid in by_id:
-            _merge_two(by_id[fid], f)
+            base = by_id[fid]
+            if _prefer_as_base(f, base):
+                # Owners differ and the earlier one is the model's: the merged entry is shown
+                # under the analyzer's or analyst's title, prose and origin, not the model's.
+                f["merged_from"] = list(base.get("merged_from") or [])
+                by_id[fid] = _merge_two(f, base)
+            else:
+                _merge_two(base, f)
         else:
             f.setdefault("merged_from", [])
             by_id[fid] = f

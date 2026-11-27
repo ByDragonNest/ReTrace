@@ -18,6 +18,9 @@ _ALLOWED = {"title", "description", "impact", "recommendation", "plain", "narrat
 # Fields that are deterministic and must survive unchanged.
 _LOCKED = {"status", "severity", "confirmed_severity", "cvss_score", "cvss_vector",
            "confidence", "remediation_priority", "id", "cwe", "evidence_bundle"}
+#: Public names for intake (a model's write on a finding it does not own uses the same split).
+ALLOWED = frozenset(_ALLOWED)
+LOCKED = frozenset(_LOCKED)
 
 
 def sanitize_enrichment(original: Dict[str, Any], enriched: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:

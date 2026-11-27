@@ -112,14 +112,30 @@ def test_admission_is_detectable_and_idempotent():
 
 # --------------------------------------------------------------------------- the LLM guard
 def test_an_llm_may_change_prose():
+    # On a finding the model does not own (here an analyzer's), its prose is kept but stored
+    # BESIDE the finding as `model_enrichment` since ADR 0007 / W1-1 review R2: in the owner's
+    # fields it re-ran the gate and the anti-FP rules and could lower someone else's finding.
     prior, _ = intake.admit({"title": "Weak hash", "status": "HYPOTHESIS", "severity": "LOW"},
                             origin=intake.ORIGIN_STATIC)
     merged, blocked = intake.admit(
         {"title": "Weak hash", "description": "MD5 is used for password storage.",
          "recommendation": "Move to Argon2id."},
         origin=intake.ORIGIN_LLM, prior=prior)
+    assert merged["model_enrichment"]["description"].startswith("MD5 is used")
+    assert merged["model_enrichment"]["recommendation"].startswith("Move to Argon2id")
+    assert not blocked
+
+
+def test_an_llm_may_change_the_prose_of_its_own_finding():
+    prior, _ = intake.admit({"title": "Weak hash", "status": "HYPOTHESIS", "severity": "LOW"},
+                            origin=intake.ORIGIN_LLM, known_evidence=[])
+    merged, blocked = intake.admit(
+        {"title": "Weak hash", "description": "MD5 is used for password storage.",
+         "recommendation": "Move to Argon2id."},
+        origin=intake.ORIGIN_LLM, prior=prior, known_evidence=[])
     assert merged["description"].startswith("MD5 is used")
     assert merged["recommendation"].startswith("Move to Argon2id")
+    assert "model_enrichment" not in merged
     assert not blocked
 
 
@@ -291,12 +307,25 @@ def HOST_GHIDRA():
     return _host("ghidra", "FUN_00414878 calls strcpy(dst, packet)", "ghidra__decompile_function")
 
 
+def _mcp_json(value):
+    """What FastMCP sends for a dict result: indented JSON (pydantic_core.to_json(indent=2))."""
+    import json
+    return json.dumps(value, indent=2)
+
+
+#: A real BreakAndInspect success: the shape servers/x64dbg.py returns when the breakpoint is hit.
+X64DBG_HIT = _mcp_json({"breakpoint": "0x00401400", "hit": True, "stopped_at": "0x00401400",
+                        "arch": "x64", "csp": "0x19fe00",
+                        "arguments": [{"index": 1, "value": "0x19ff40",
+                                       "as_string": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}]})
+
+
 def HOST_X64DBG():
-    return _host("x64dbg", "EIP=41414141 after the crafted packet", "x64dbg__BreakAndInspect")
+    return _host("x64dbg", X64DBG_HIT, "x64dbg__BreakAndInspect")
 
 
 def BRIDGE_X64DBG():
-    return _bridge("x64dbg", "Breakpoint hit, EIP=41414141", "mcp__x64dbg__BreakAndInspect")
+    return _bridge("x64dbg", X64DBG_HIT, "mcp__x64dbg__BreakAndInspect")
 
 
 _BASE = {"title": "Stack overflow in parse_packet", "severity": "CRITICAL", "cwe": "CWE-121"}
@@ -459,25 +488,101 @@ def test_evidence_records_carry_who_produced_them():
     legacy = {"id": "E-0001", "source": "x64dbg"}
     assert evidence.is_tool_record(legacy) and not evidence.is_host_produced(legacy)
     assert evidence.is_runtime_record({"source": "mcp", "tool_name": "frida__trace_sinks",
-                                       "raw_excerpt": "CreateProcessW(cmd=...) from 0x401400"})
+                                       "raw_excerpt": FRIDA_TRACE})
 
 
 # --------------------------------------------------------------------------- review B1: per tool
-@pytest.mark.parametrize("tool,output", [
+# The outputs below are the strings and dict shapes the servers really return (servers/x64dbg.py,
+# frida_mcp.py, procmon_mcp.py, fuzz_mcp.py, tshark_mcp.py); dicts arrive as FastMCP's indented
+# JSON. Review rounds 1 and 2 (B1, R1) each found real failure outputs counted as runtime proof.
+_WAIT_TIMEOUT = {"paused": False, "state": "running", "timeout": True,
+                 "note": "still not paused after 30s: the breakpoint was probably never "
+                         "reached, or the process is waiting on input"}
+_REQUEST_FAILED = ("Request failed: HTTPConnectionPool(host='127.0.0.1', port=8888): Max retries "
+                   "exceeded with url: /Memory/Read?addr=0x19ff40&size=16 (Caused by "
+                   "NewConnectionError('Failed to establish a new connection: [Errno 61] "
+                   "Connection refused'))")
+NOTHING_OBSERVED = [
+    # x64dbg
+    ("x64dbg__BreakAndInspect", _mcp_json({"breakpoint": "0x401400", "hit": False,
+                                           "set_result": True, **_WAIT_TIMEOUT})),
+    ("x64dbg__BreakAndInspect", _mcp_json({"breakpoint": "0x401400", "hit": False,
+                                           "set_result": True})),
+    ("x64dbg__BreakAndInspect", _mcp_json({
+        "breakpoint": "0x401400", "hit": False, "stopped_at": "0x7ffb1c2d0000",
+        "error": "the debuggee paused somewhere other than the breakpoint (another breakpoint, "
+                 "or an exception). Arguments not read.",
+        "hint": "inspect with x64dbg_last_event() / GetCallStack()"})),
+    ("x64dbg__BreakAtApiAndInspect", _mcp_json({"error": "cannot resolve kernel32.dll!WinExec",
+                                                "raw": "Error 404: not found"})),
+    ("x64dbg__WaitForBreak", _mcp_json(_WAIT_TIMEOUT)),
+    ("x64dbg__WaitForBreak", _mcp_json({"paused": False, "state": "terminated",
+                                        "note": "the debuggee exited before the breakpoint was "
+                                                "hit"})),
+    ("x64dbg__ReadCallArguments", _mcp_json({"error": "cannot read stack pointer (is the process "
+                                                      "paused?)", "raw": {}})),
+    ("x64dbg__ReadStringSmart", _mcp_json({"address": "0x0", "string": "", "method": "none"})),
+    ("x64dbg__MemoryRead", _REQUEST_FAILED),
+    ("x64dbg__MemoryRead", "Error 500: Debugger is not active"),
+    ("x64dbg__GetCallStack", _mcp_json({"error": "Failed to parse response",
+                                        "raw": _REQUEST_FAILED})),
+    ("x64dbg__EnumTcpConnections", _mcp_json({"count": 0, "connections": []})),
+    ("x64dbg__EnumTcpConnections", _mcp_json({"count": 1, "connections": [{
+        "remoteAddress": "10.0.0.5", "remotePort": 443, "localAddress": "10.0.0.2",
+        "localPort": 50211, "state": "ESTABLISHED"}]})),  # process state, not target behaviour
+    ("x64dbg__DebugRun", "Debug/Run OK"),
+    # procmon
     ("procmon__procmon_summary", "No Procmon XML loaded. Call procmon_load_xml(path=...) first."),
     ("procmon__procmon_query_events", "No Procmon XML loaded. Call procmon_load_xml(path=...) first."),
     ("procmon__procmon_query_events", "No events match the filters."),
+    ("procmon__procmon_behavior_summary", _mcp_json({
+        "loaded_path": "C:/cap/unrelated.xml", "events_considered": 0, "top_operations": [],
+        "process_start_events": [], "loaded_images_sample": [], "top_file_paths": [],
+        "top_registry_paths": []})),
+    ("procmon__procmon_dll_hijack_candidates",
+     "No failed DLL load attempt in the trace.\nIf you expected candidates, make sure the process "
+     "start was captured: most DLL resolution happens in the first milliseconds."),
+    ("procmon__procmon_insecure_file_usage", "No file operations in user-writable directories."),
+    ("procmon__procmon_toctou_candidates",
+     "No check-then-use pattern detected.\nNote: this is a heuristic on event ordering, not "
+     "proof. The absence of candidates does not rule out a TOCTOU."),
+    # fuzz
     ("fuzz__check_fuzzing_setup", "# Available fuzzing tooling\n- `afl-fuzz` - AFL++"),
     ("fuzz__triage_crash", "crash file not found: /tmp/c1"),
-    ("x64dbg__DebugRun", "Process is running"),
-    ("x64dbg__x64dbg_state", "debugging: true"),
-    ("x64dbg__BreakAndInspect", "Error 500: not debugging"),
-    ("frida__list_sink_presets", "exec: CreateProcessW, WinExec"),
+    ("fuzz__triage_crash", "# Triage: c1\ntarget: `svc.exe`\nexit code: 0\n\nNo crash: the "
+                           "target exited normally. The input may no longer reproduce (state "
+                           "dependence, ASLR, or a different build from the one fuzzed)."),
+    # frida
+    ("frida__trace_sinks", "frida is not installed. Install it with: pip install frida "
+                           "frida-tools\nOn Windows you may need to run as administrator to "
+                           "attach to elevated processes."),
+    ("frida__trace_sinks", "frida: unable to find process with name 'svc.exe'\nIf the target is "
+                           "elevated, run this server as administrator. If the process exits "
+                           "immediately, try spawn=false and attach to a running process."),
+    ("frida__trace_custom_apis", "frida: process not found"),
+    ("frida__trace_sinks", "# Trace sink: svc.exe (command_exec)\nhooks installed: 9  |  events "
+                           "captured: 0\n\nNo call intercepted. Possible causes: the APIs were "
+                           "not invoked during the observation window, the binary resolves them "
+                           "dynamically through GetProcAddress, or it has anti-hooking protection."),
+    ("frida__list_sink_presets", "Categories available for trace_sinks:\n\n## command_exec\n  "
+                                 "CreateProcessW, WinExec"),
+    # tshark
+    ("tshark__tshark_http", 'tshark: The file "C:\\cap.pcap" doesn\'t exist.'),
+    ("tshark__tshark_http", "tshark: timeout after 120s"),
+    ("tshark__tshark_http", "tshark: error: [WinError 2] The system cannot find the file specified"),
+    ("tshark__tshark_dns", "tshark is not installed (install Wireshark/tshark)."),
     ("tshark__tshark_http", "No HTTP requests."),
-])
+    ("tshark__tshark_dns", "No DNS queries."),
+    ("tshark__tshark_conversations", "================================================================"
+                                     "================\nTCP Conversations\nFilter:<No Filter>\n"),
+]
+
+
+@pytest.mark.parametrize("tool,output", NOTHING_OBSERVED)
 def test_a_runtime_server_call_that_observed_nothing_is_not_runtime_proof(authority, tool, output):
-    """Review B1: any call on a runtime server used to count, so a safe_read setup check, or a
-    summary with no capture loaded, confirmed a finding dynamically with agrees=True."""
+    """Review B1 and R1: any call on a runtime server used to count, then real failure outputs
+    (indented JSON whose first line is `{`, "Request failed", "frida:", "tshark:") still did, so a
+    breakpoint that was never hit confirmed a finding dynamically with agrees=True."""
     server = tool.split("__", 1)[0]
     s = Session("adr7", "adr7")
     eid = s.add_evidence(evidence.make(server, f"{tool}: {output[:60]}", output, tool_name=tool),
@@ -491,12 +596,54 @@ def test_a_runtime_server_call_that_observed_nothing_is_not_runtime_proof(author
     assert f["deterministic_review"]["status"] != st.CONFIRMED_DYNAMIC
 
 
-@pytest.mark.parametrize("tool,output", [
-    ("x64dbg__BreakAtApiAndInspect", "Hit CreateProcessW; RCX=0x0019ff00 'cmd.exe /c ...'"),
-    ("frida__trace_sinks", "[+] CreateProcessW('cmd.exe /c calc') from svc.exe+0x1400"),
-    ("procmon__procmon_query_events", "12 events: CreateFile C:\\Users\\Public\\x.dll NAME NOT FOUND"),
-    ("fuzz__triage_crash", "SIGSEGV at 0x41414141, write, exploitable"),
-])
+_PROCMON_EVENT = {"Process_Name": "svc.exe", "Operation": "CreateFile",
+                  "Path": "C:\\Users\\Public\\version.dll", "Result": "NAME NOT FOUND",
+                  "Detail": "Desired Access: Read Data/List Directory, Execute/Traverse"}
+OBSERVED = [
+    ("x64dbg__BreakAndInspect", X64DBG_HIT),
+    ("x64dbg__BreakAtApiAndInspect", _mcp_json({
+        "breakpoint": "0x7ffb1c2d1230", "hit": True, "stopped_at": "0x7ffb1c2d1230",
+        "arch": "x64", "csp": "0x19fe00",
+        "arguments": [{"index": 1, "value": "0x0", }, {"index": 2, "value": "0x19ff40",
+                                                      "as_string": "cmd.exe /c calc"}],
+        "api": "kernel32.dll!CreateProcessW", "api_address": "0x7ffb1c2d1230"})),
+    ("x64dbg__ReadCallArguments", _mcp_json({"arch": "x64", "csp": "0x19fe00", "arguments": [
+        {"index": 1, "value": "0x19ff40", "as_string": "C:\\Users\\Public\\x.dll"}]})),
+    ("x64dbg__WaitForBreak", _mcp_json({"paused": True, "state": "paused", "cip": "0x401400",
+                                        "waited_seconds": 1.4})),
+    ("x64dbg__GetCallStack", _mcp_json({"total": 2, "entries": [
+        {"addr": "0x401400", "from": "0x401980", "to": "0x401400", "comment": "svc.parse"}]})),
+    ("x64dbg__ReadStringSmart", _mcp_json({"address": "0x19ff40", "string": "cmd.exe /c calc",
+                                           "method": "utf16", "truncated": False})),
+    ("x64dbg__MemoryRead", "41414141414141414141414141414141"),
+    ("frida__trace_sinks", None),          # FRIDA_TRACE
+    ("procmon__procmon_query_events", _mcp_json({"count": 1, "events": [_PROCMON_EVENT]})),
+    # Longer than the 1500-character excerpt: read from truncated JSON.
+    ("procmon__procmon_query_events", _mcp_json({"count": 30, "events": [_PROCMON_EVENT] * 30})),
+    ("procmon__procmon_behavior_summary", _mcp_json({
+        "loaded_path": "C:/cap/svc.xml", "events_considered": 412,
+        "top_operations": [["CreateFile", 120]], "process_start_events": []})),
+    ("procmon__procmon_dll_hijack_candidates",
+     "# DLL hijacking candidates (runtime) — 1 DLLs not found\n\n1 with attempts in "
+     "user-writable directories — CWE-427\n\n**version.dll**\n    searched in: "
+     "C:\\Users\\Public\\version.dll  ← USER-WRITABLE"),
+    ("procmon__procmon_insecure_file_usage", "# File use in user-writable paths\n\n## Reads "
+                                             "(1 paths) — untrusted input\n  - `C:\\ProgramData"
+                                             "\\Vendor\\cfg.ini`  ×3"),
+    ("procmon__procmon_toctou_candidates", "# TOCTOU candidates — 1 paths (CWE-367)\n"
+                                           "`C:\\Temp\\upd.exe`  (gap 4 events, 3 ops)"),
+    ("fuzz__triage_crash", "# Triage: c1\ntarget: `svc.exe`\nexit code: -1073741819\n\n## "
+                           "Classification\n- type: **write-av**\n- estimated severity: **high**"),
+    ("tshark__tshark_http", "10.0.0.5|api.vendor.example|POST|/login|svc/1.0"),
+    ("tshark__tshark_dns", "update.vendor.example\nlicense.vendor.example"),
+]
+FRIDA_TRACE = ("# Trace sink: svc.exe (command_exec)\nhooks installed: 9  |  events captured: 3\n"
+               "\n\n## CreateProcessW — 3 calls\n  - cmd.exe /c calc\n      called from: "
+               "svc.exe!0x401400")
+OBSERVED = [(t, FRIDA_TRACE if o is None else o) for t, o in OBSERVED]
+
+
+@pytest.mark.parametrize("tool,output", OBSERVED)
 def test_a_runtime_tool_that_observed_the_target_is_runtime_proof(authority, tool, output):
     server = tool.split("__", 1)[0]
     s = Session("adr7", "adr7")
@@ -589,7 +736,9 @@ def test_a_model_cannot_take_over_an_analyzers_finding(authority):
     f = s.findings[0]
     assert f["origin"] == intake.ORIGIN_STATIC and f["status"] == "HYPOTHESIS"
     assert f["produced_by_tool"] == "static_analysis"
-    assert f["description"] == "Only used for a cache key.", "prose enrichment still merges"
+    assert f["model_enrichment"]["description"] == "Only used for a cache key.", \
+        "prose enrichment is kept, beside the analyzer's own text"
+    assert "description" not in f
     assert f["model_dispute"]["status"] == st.REJECTED
 
 
@@ -768,17 +917,30 @@ def test_a_non_owners_prose_cannot_lower_a_finding_through_the_gate(authority, w
                    "description": f"Request field reaches CreateProcess unvalidated; {words}."},
                   origin=intake.ORIGIN_LLM)
     f = s.findings[0]
-    for key in ("status", "severity", "confirmed_severity", "cvss_score", "deterministic_review"):
+    for key in ("status", "severity", "confirmed_severity", "cvss_score", "deterministic_review",
+                "description"):
         assert f.get(key) == before.get(key), key
-    assert words in f["description"], "the prose is kept"
-    if "SELECT" in words:
-        # The sqli anti-FP rule fires on the model's text: that lowering is recorded, not applied.
-        assert f["model_dispute"]["gate_induced"] is True
-        assert f["model_dispute"]["status"] == st.HYPOTHESIS
+    assert words in f["model_enrichment"]["description"], "the prose is kept, beside the finding"
+    assert "model_dispute" not in f, "nothing was disputed: the model only wrote prose"
+    _assert_views_match_stored(s, f)
 
 
-def test_a_gate_induced_lowering_of_an_analysts_finding_becomes_a_dispute(authority):
-    """Review B3 (PoC P4b): a legacy analyst CONFIRMED_DYNAMIC lowered by "SELECT" in prose."""
+def _assert_views_match_stored(s, f):
+    """Review R2: the report view and the validator must show the stored verdict, not one
+    re-derived over the model's text (anti-FP read it at report time)."""
+    from reforge import finding_validator as fv, report_pt
+
+    view = next(v for v in report_pt._engine_view(s) if v["title"] == f["title"])
+    assert view["status"] == f["status"]
+    assert view.get("confirmed_severity") == f.get("confirmed_severity")
+    assert not view.get("antifp_fired")
+    result = next(r for r, g in zip(fv.validate_session(s)["results"], s.findings) if g is f)
+    assert result["engine_status"] == f["deterministic_review"]["status"]
+
+
+def test_a_non_owners_prose_does_not_lower_an_analysts_finding_anywhere(authority):
+    """Review B3/R2 (PoC P4b, poc_w11c R2): a legacy analyst CONFIRMED_DYNAMIC was stored
+    correctly, but the report showed HYPOTHESIS because "SELECT" sat in its description."""
     s, [xd] = _session_with(HOST_X64DBG())
     legacy = {"title": "Analyst: heap overflow", "location": "svc.exe+0x1400 (FUN_00401400)",
               "status": "CONFIRMED_DYNAMIC", "severity": "CRITICAL", "evidence_refs": [xd],
@@ -790,8 +952,26 @@ def test_a_gate_induced_lowering_of_an_analysts_finding_becomes_a_dispute(author
                   origin=intake.ORIGIN_LLM)
     f = s.findings[0]
     assert (f["status"], f["severity"], f["origin"]) == (st.CONFIRMED_DYNAMIC, "CRITICAL", "human")
-    assert f["model_dispute"]["gate_induced"] is True
-    assert st.rank(f["model_dispute"]["status"]) < st.rank(st.CONFIRMED_DYNAMIC)
+    assert "SELECT" not in str(f.get("description") or "")
+    _assert_views_match_stored(s, f)
+
+
+def test_the_owner_re_deriving_after_a_model_enrichment_keeps_its_verdict(authority):
+    """Review R2 (poc_w11c): the analyzer's next write re-gated over the model's text and
+    inherited HYPOTHESIS."""
+    s = Session("adr7", "adr7")
+    before = dict(_static_confirmed(s))
+    s.add_finding({"title": before["title"], "location": before["location"],
+                   "description": "Request field reaches CreateProcess unvalidated; SELECT branch."},
+                  origin=intake.ORIGIN_LLM)
+    s.add_finding({"title": before["title"], "location": before["location"],
+                   "status": "CONFIRMED_STATIC", "source_to_sink": _S2S_ALL_YES,
+                   "evidence_refs": before["evidence_refs"]},
+                  origin=intake.ORIGIN_STATIC, tool="static_analysis")
+    f = s.findings[0]
+    assert f["status"] == st.CONFIRMED_STATIC and not f.get("antifp_fired")
+    assert "SELECT" in f["model_enrichment"]["description"]
+    _assert_views_match_stored(s, f)
 
 
 # --------------------------------------------------------------------------- B4
@@ -813,6 +993,27 @@ def test_a_models_rejected_look_alike_does_not_swallow_a_foreign_finding(authori
     body = [v["title"] for v in view if fx.category(v) != "rejected"]
     assert body == ["Buffer overflow in FUN_00401400"]
     assert len({v["id"] for v in view}) == len(view) == 2
+
+
+def test_a_models_earlier_look_alike_does_not_become_the_merge_base(authority):
+    """Review R3 (poc_w11c R3): with the model's live look-alike created first, the merged entry
+    showed the analyzer's finding under the model's title, prose and origin."""
+    from reforge import report_pt
+
+    s = Session("adr7", "adr7")
+    s.add_finding({"title": "Buffer overflow in FUN_00401400 again", "cwe": "CWE-120",
+                   "location": "FUN_00401400+0x20", "status": "HYPOTHESIS", "severity": "LOW",
+                   "description": "model text"}, origin=intake.ORIGIN_LLM)
+    s.add_finding({"title": "Buffer overflow in FUN_00401400", "cwe": "CWE-120",
+                   "location": "FUN_00401400", "status": "INDICATOR", "severity": "HIGH",
+                   "description": "lstrcpyA reached from the parser"},
+                  origin=intake.ORIGIN_STATIC, tool="static_analysis")
+    view = report_pt._engine_view(s)
+    assert len(view) == 1
+    v = view[0]
+    assert (v["title"], v["origin"]) == ("Buffer overflow in FUN_00401400", "static_analysis")
+    assert v["description"] == "lstrcpyA reached from the parser"
+    assert v["merged_from"] == ["Buffer overflow in FUN_00401400 again"]
 
 
 def test_dedup_still_merges_same_owner_look_alikes():
