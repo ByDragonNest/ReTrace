@@ -15,8 +15,8 @@
     },
     {
       "name": "cve_lookup",
-      "risk_class": "safe_read",
-      "capability": "Query OSV.dev for the CVEs affecting a specific product version. Unlike an NVD keyword search",
+      "risk_class": "network",
+      "capability": "Sends a product name and version to api.osv.dev and returns the known vulnerabilities for that version. Data about the target leaves this machine.",
       "cost": "medium"
     },
     {
@@ -27,14 +27,14 @@
     },
     {
       "name": "generate_sbom",
-      "risk_class": "safe_read",
-      "capability": "Generate a CycloneDX SBOM with Syft. Syft detects far more than version banners: package",
+      "risk_class": "write_or_patch",
+      "capability": "Runs syft on the target to list its components; when output_path is set, writes the CycloneDX SBOM to that path.",
       "cost": "medium"
     },
     {
       "name": "scan_vulnerabilities",
-      "risk_class": "safe_read",
-      "capability": "Match the components of a binary against known CVEs using Grype, which matches on version",
+      "risk_class": "network",
+      "capability": "Runs grype on the target to match its components against known CVEs. grype updates its vulnerability database over the network unless GRYPE_DB_AUTO_UPDATE=false.",
       "cost": "medium"
     }
   ]

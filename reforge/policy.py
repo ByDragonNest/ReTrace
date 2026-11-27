@@ -19,6 +19,8 @@ EXPLICIT_SAFE = {
     "rename_function", "rename_function_by_address", "rename_data", "rename_variable",
     "set_function_prototype", "set_local_variable_type",
     "getpatchlist", "getpatchat",  # reads, not writes
+    "list_exports",                # a module's export table: its attack surface, not a file export
+    "miscremotegetprocaddress",    # symbol lookup in the debuggee; "remote" is not a host here
 }
 
 # Always dangerous (explicit), regardless of keyword heuristics.
@@ -54,11 +56,40 @@ def classify(qualified_tool: str) -> Tuple[bool, str]:
 
 # ---- Risk classes (Phase 0.3) --------------------------------------------------------------
 # safe_read | sensitive_read | dynamic_execution | write_or_patch | network
+#
+# These keywords are a FLOOR for servers that ship no manifest, and they can raise a declared
+# class, never lower it. So a keyword that also matches plain reads is not harmless caution: it
+# gates a read in every manifest that cannot argue back, and an operator who approves reads all
+# day stops reading approval cards. Narrowing one is just as dangerous the other way: an
+# unmanifested tool that no keyword matches falls to the floor, and a server that allow-lists
+# nothing (`allow_undeclared_tools`) gets its default class. Every exclusion below is a lookahead
+# or lookbehind on one known read, and tests/test_mcp_gateway.py pins both directions.
+#
+# Execution verbs. `script`, `exec`, `eval`, `shell`, `spawn`, `launch`, `attach` and `inject`
+# raise an unmanifested tool such as `execute_script`. The exclusions keep the reads a
+# vulnerability-research server is likely to have: `description`, `executable`, `executive_summary`,
+# `winexec_sinks`, `evaluate_risk`, `retrieval`, `shellcode`, `shell32_imports`, `attachment`,
+# `command_injection_candidates`. This is a floor, not the control: a keyword list always misses a
+# name (`run_command`, `popen`), which is why a classifying manifest's undeclared default is
+# write_or_patch.
 _DYNAMIC_RE = re.compile(r"(debugrun|debugstep|stepin|stepout|stepover|^run$|continue|"
-                         r"detonate|emulate|execute|execcommand)", re.IGNORECASE)
-_WRITE_RE = re.compile(r"(write|patch|assemble|alloc|free|setprotect|setpagerights|regset|"
-                       r"flagset|stackpush|stackpop|delete|remove|export)", re.IGNORECASE)
-_NETWORK_RE = re.compile(r"(http|fetch|download|upload|nvd|online|remote|url|detonat)", re.IGNORECASE)
+                         r"detonate|emulate|execute|execcommand|"
+                         r"script(?!ion)|(?<!win)exec(?!utable|utive)|"
+                         r"(?:^|_)eval(?:_|$|expr)|evaluate_?(?:expr|script|code)|"
+                         r"shell(?!code|32)|spawn|launch|attach(?!ment)|inject(?!ion))",
+                         re.IGNORECASE)
+# `export` as a verb that produces a file (`export_report`, `RawExport`, `SaveExport`,
+# `exports_to_file`), not the noun of a module's export table (`list_exports`, `ListExports`,
+# `exported_functions`). Names are lowercased first, so no `_` boundary can be relied on.
+# `assemble` but not `disassemble`, which is a read.
+_WRITE_RE = re.compile(r"(write|patch|(?<!dis)assemble|alloc|free|setprotect|setpagerights|"
+                       r"regset|flagset|stackpush|stackpop|delete|remove|"
+                       r"export(?!s$|ed))", re.IGNORECASE)
+# `http` except `tshark_http`, which filters a local pcap. `remote` stays: an unmanifested
+# `remote_*` is more likely a host than a debuggee; x64dbg's MiscRemoteGetProcAddress is in
+# EXPLICIT_SAFE instead.
+_NETWORK_RE = re.compile(r"((?<!tshark_)http|fetch|download|upload|nvd|online|remote|url|"
+                         r"detonat)", re.IGNORECASE)
 _SENSITIVE_READ_RE = re.compile(r"(memoryread|readmemory|dumpmemory|readmem|readfile|"
                                 r"read_file|getsecret|dump|cred|password|registryread)", re.IGNORECASE)
 
@@ -73,10 +104,14 @@ def name_heuristic(qualified_tool: str) -> str:
     base = qualified_tool.split("__", 1)[-1].lower()
     if base in EXPLICIT_SAFE:
         return "safe_read"
-    if base in EXPLICIT_DANGEROUS or _WRITE_RE.search(base):
-        return "write_or_patch"
+    # Execution is checked BEFORE writes. `RISK_ORDER` ranks write_or_patch above
+    # dynamic_execution, but only dynamic_execution asks for VM isolation
+    # (`execution.REQUIRED_ISOLATION`). Classing `execcommand` as a write would let a manifest's
+    # `dynamic_execution` be "raised" to write_or_patch and lose the T-3 refusal on `team`.
     if _DYNAMIC_RE.search(base):
         return "dynamic_execution"
+    if base in EXPLICIT_DANGEROUS or _WRITE_RE.search(base):
+        return "write_or_patch"
     if _NETWORK_RE.search(base):
         return "network"
     if _SENSITIVE_READ_RE.search(base):

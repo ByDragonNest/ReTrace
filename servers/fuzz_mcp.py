@@ -14,10 +14,11 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from collections import Counter, defaultdict
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 # Resolve external tools without depending on the PATH the MCP client happened to inherit.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -45,6 +46,201 @@ def _run(cmd: List[str], timeout: int = 120, stdin_data: Optional[bytes] = None)
         return {"ok": False, "err": "timeout", "timeout": True}
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "err": str(e)}
+
+
+# ---------------------------------------------------------------------------
+# Where a binary that triage runs may live
+# ---------------------------------------------------------------------------
+#: Directories holding targets this server may execute, separated by os.pathsep. Set it in the
+#: server's `env` block (mcp.servers.json, or .mcp.json for Claude Code).
+TARGET_ROOTS_ENV = "REFORGE_TARGET_ROOTS"
+
+
+def _retrace_roots() -> List[str]:
+    """ReTrace's project workspace and its configured `external_roots`, when reforge is importable.
+
+    The server also runs standalone (from Claude Code, say), where reforge may be absent; the
+    environment variable is then the only source, and that is fine.
+    """
+    try:
+        from _reforge_locator import ensure_reforge
+
+        root, _tried = ensure_reforge()
+        if not root:
+            return []
+        from reforge import workspace
+
+        return [str(workspace.workspace_dir())] + [str(p) for p in workspace.allowed_roots()]
+    except Exception:  # noqa: BLE001 - a broken reforge must not take the server down
+        return []
+
+
+def _real(path: str) -> str:
+    return os.path.realpath(os.path.expanduser(path))
+
+
+def _within(path: str, root: str) -> bool:
+    try:
+        return os.path.commonpath([path, root]) == root
+    except ValueError:              # different drives on Windows
+        return False
+
+
+def _too_broad(root: str) -> bool:
+    """A root that would let triage run a system program or anything in the user's home.
+
+    A root may not be a filesystem root, the home directory or anything above it, or a system
+    directory or anything above or inside one. Install folders (Program Files, /Applications,
+    /Library) may not be roots themselves, but a product folder inside them may: that is where an
+    installed target lives.
+    """
+    if os.path.dirname(root) == root:
+        return True
+    sealed = ["/bin", "/sbin", "/usr", "/etc", "/System", "/opt/homebrew",
+              os.environ.get("SystemRoot", r"C:\Windows")]
+    not_above = [os.path.expanduser("~"), "/Applications", "/Library",
+                 os.environ.get("ProgramFiles", r"C:\Program Files"),
+                 os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")]
+    # Only names that are absolute on this platform: realpath would anchor `C:\Windows` to the
+    # cwd on POSIX, and a root above the cwd would then be refused for no reason.
+    for d in (_real(d) for d in sealed if d and os.path.isabs(d)):
+        if _within(root, d) or _within(d, root):
+            return True
+    return any(_within(_real(d), root) for d in not_above if d and os.path.isabs(d))
+
+
+#: Shared temporary folders: anyone on the machine can place a file there.
+_SHARED_TEMP = ["/tmp", "/var/tmp", "/private/tmp", "/private/var/tmp", "/private/var",
+                os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "Temp")]
+
+
+def _world_writable(root: str) -> bool:
+    """A shared temp folder (or one above it), or a folder any user may write to."""
+    for d in _SHARED_TEMP:
+        if d and os.path.isabs(d) and _within(_real(d), root):
+            return True
+    if IS_WIN:
+        return False
+    try:
+        return bool(os.stat(root).st_mode & stat.S_IWOTH)
+    except OSError:
+        return True
+
+
+def target_roots(include_rejected: bool = False):
+    """Resolved, absolute directories a target and its inputs must be inside.
+
+    Relative entries are ignored: an allow-list that means something different depending on the
+    server's cwd is no allow-list. Entries that are too broad (`_too_broad`) are dropped; with
+    include_rejected=True the dropped ones are returned as well, for the refusal message."""
+    raw = [p.strip() for p in os.environ.get(TARGET_ROOTS_ENV, "").split(os.pathsep)]
+    out: List[str] = []
+    rejected: List[str] = []
+    for entry in [os.path.expanduser(p) for p in raw if p] + _retrace_roots():
+        if not os.path.isabs(entry):
+            continue
+        real = os.path.realpath(entry)
+        if not os.path.isdir(real) or real in out or real in rejected:
+            continue
+        (rejected if _too_broad(real) or _world_writable(real) else out).append(real)
+    return (out, rejected) if include_rejected else out
+
+
+def _outside(path: str, what: str) -> str:
+    roots, rejected = target_roots(include_rejected=True)
+    where = ", ".join(roots) if roots else "none configured"
+    ignored = (f" Ignored as too broad, shared or world-writable: {', '.join(rejected)}."
+               if rejected else "")
+    return (f"refused: {what} {path} is outside the directories this server may use ({where})."
+            f"{ignored} Triage runs the target on its inputs, so the target, the crash files and "
+            f"any output folder must sit with the assessed target. Upload it to the ReTrace "
+            f"project, add its folder to external_roots in ReTrace's settings, or set "
+            f"{TARGET_ROOTS_ENV} in this server's env to the folder that holds it.")
+
+
+def confine_path(path: str, what: str) -> Tuple[Optional[str], str]:
+    """(resolved path, "") when `path` is inside a target root, else (None, why). The path need
+    not exist yet (an output folder); links in the existing part are resolved first."""
+    if not path:
+        return None, f"{what} not given"
+    real = _real(path)
+    if any(_within(real, root) for root in target_roots()):
+        return real, ""
+    return None, _outside(path, what)
+
+
+#: Leading bytes of a native executable: PE, ELF, Mach-O (both byte orders, 32/64-bit, fat).
+_EXEC_MAGIC = (b"MZ", b"\x7fELF", b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf",
+               b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
+#: Extensions Windows hands to an interpreter whatever the file starts with.
+_SCRIPT_EXT = {".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh",
+               ".hta", ".msc", ".sh", ".py", ".pl", ".rb", ".lnk", ".url"}
+
+
+def confine_binary(binary: str) -> Tuple[Optional[str], str]:
+    """(resolved path, "") when `binary` may be executed, else (None, why and what to do).
+
+    Triage executes the binary it is given. Without this check the model, or text planted in the
+    target and echoed by the model, could pass `/bin/sh` or `cmd.exe` with an argument template
+    and run any command on the analyst's machine. Accepted only: a native executable (PE, ELF or
+    Mach-O magic, no script extension) inside the project workspace or a configured target root.
+    Symlinks are resolved first, and the RESOLVED path is the one executed, so a link inside a
+    root cannot point the run elsewhere.
+    """
+    if not binary or not os.path.isfile(binary):
+        return None, f"binary not found: {binary}"
+    real, refused = confine_path(binary, "binary")
+    if refused:
+        return None, refused
+    if os.path.splitext(real)[1].lower() in _SCRIPT_EXT:
+        return None, (f"refused: {binary} is a script; triage runs native executables only "
+                      "(PE, ELF, Mach-O). Point it at the program that parses the input.")
+    try:
+        with open(real, "rb") as fh:
+            head = fh.read(4)
+    except OSError as e:
+        return None, f"cannot read {binary}: {e}"
+    if not head.startswith(_EXEC_MAGIC):
+        return None, (f"refused: {binary} is not a native executable (no PE, ELF or Mach-O "
+                      "header). Scripts and data files are not run.")
+    for name in {os.path.basename(binary), os.path.basename(real)}:
+        if _INTERPRETER.fullmatch(name.lower()):
+            return None, (f"refused: {name} is an interpreter or launcher, which runs whatever "
+                          "its arguments say. Point triage at the program that parses the input.")
+    try:
+        st = os.stat(real)
+    except OSError as e:
+        return None, f"cannot stat {binary}: {e}"
+    if st.st_nlink > 1:
+        return None, (f"refused: {binary} has {st.st_nlink} hard links, so it may be a system "
+                      "program linked into the folder. Copy the target in instead.")
+    if not IS_WIN and hasattr(os, "getuid") and st.st_uid != os.getuid():
+        return None, (f"refused: {binary} is not owned by the current user. Copy the target into "
+                      "the project workspace (or a target root you own) and run that copy.")
+    return real, ""
+
+
+#: Interpreters and launchers: native executables that run whatever their arguments name.
+_INTERPRETER = re.compile(
+    r"(python[\d.]*[tw]?(-\w+)?|pyw?|pypy[\d.]*|node(js)?|deno|bun|java\w*|jjs|jrunscript"
+    r"|perl[\d.]*|wperl|ruby[\d.]*|rubyw|php[\d.]*|lua[\d.]*|tclsh[\d.]*t?|wish[\d.]*t?"
+    r"|rscript|julia|dotnet|osascript|autoit3|env|bash|sh|ash|hush|zsh|dash|ksh|csh|tcsh|fish"
+    r"|busybox[\w.-]*|toybox|awk|gawk|mawk|nawk|sed|git|ssh|gdb|lldb|sqlite3|wsl"
+    r"|pwsh|powershell(_ise)?|cmd|wscript|cscript|mshta|rundll32|regsvr32|msiexec)"
+    r"(\.exe)?", re.IGNORECASE)
+
+
+#: cmd.exe metacharacters. The argv is passed without a shell, but on Windows a program may hand
+#: its command line to cmd, and none of these belong in a fuzzing argument template.
+_WIN_METACHARS = set("&|<>^%")
+
+
+def check_args_template(args_template: str) -> str:
+    """"" when the template is acceptable, else why not."""
+    if IS_WIN and _WIN_METACHARS & set(args_template or ""):
+        return ("refused: args_template contains a cmd.exe metacharacter (& | < > ^ %). Use @@ "
+                "for the input file and plain arguments only.")
+    return ""
 
 
 def _sha(path: str) -> str:
@@ -226,10 +422,19 @@ def corpus_minimize(corpus_dir: str, output_dir: str = "", max_size_kb: int = 0,
                      "Re-run with dry_run=false to apply.")
         return _cap("\n".join(lines))
 
+    # Changing files is confined like triage: otherwise this copies /bin/sh into a target root
+    # and triage_crash runs it, or deletes files anywhere.
+    _, refused = confine_path(corpus_dir, "corpus folder")
+    if refused:
+        return refused
     if output_dir:
+        output_dir, refused = confine_path(output_dir, "output folder")
+        if refused:
+            return refused
         os.makedirs(output_dir, exist_ok=True)
         for f in keep:
-            shutil.copy2(f, os.path.join(output_dir, os.path.basename(f)))
+            # copyfile, not copy2: contents only, no permission bits, so no executable is staged.
+            shutil.copyfile(f, os.path.join(output_dir, os.path.basename(f)))
         lines.append(f"\n✅ {len(keep)} files copied to {output_dir} (originals untouched).")
     else:
         removed = 0
@@ -251,11 +456,21 @@ def triage_crash(binary: str, crash_file: str, args_template: str = "@@",
 
     args_template uses @@ as the placeholder for the crash file path (AFL convention); use '-' to
     feed the input on stdin instead. Uses gdb on Linux and cdb on Windows when available, and falls
-    back to sanitizer output on stderr."""
-    if not os.path.isfile(binary):
-        return f"binary not found: {binary}"
+    back to sanitizer output on stderr.
+
+    The target RUNS. binary must be inside the ReTrace project workspace, a folder listed in
+    ReTrace's external_roots, or REFORGE_TARGET_ROOTS; anything else is refused with the fix."""
+    binary, refused = confine_binary(binary)
+    if refused:
+        return refused
     if not os.path.isfile(crash_file):
         return f"crash file not found: {crash_file}"
+    crash_file, refused = confine_path(crash_file, "crash file")
+    if refused:
+        return refused
+    refused = check_args_template(args_template)
+    if refused:
+        return refused
 
     stdin_data = None
     if args_template.strip() == "-":
@@ -272,7 +487,10 @@ def triage_crash(binary: str, crash_file: str, args_template: str = "@@",
         debugger_out = (r.get("out", "") + r.get("err", ""))
     elif not IS_WIN and _tool("gdb"):
         script = "run\necho ---CRASH---\\n\nbt 15\ninfo registers rip rsp\nquit\n"
-        cmd = [_tool("gdb"), "-batch", "-nx", "-ex", "set confirm off"]
+        # startup-with-shell off: gdb otherwise starts the program as `sh -c exec prog`, and a
+        # file with a native header that is really a script would run under the shell.
+        cmd = [_tool("gdb"), "-batch", "-nx", "-ex", "set confirm off",
+               "-ex", "set startup-with-shell off"]
         for line in script.strip().split("\n"):
             cmd += ["-ex", line]
         cmd += ["--args"] + argv
@@ -314,7 +532,7 @@ def triage_crash(binary: str, crash_file: str, args_template: str = "@@",
     else:
         lines.append("\n⚠ No extractable stack trace: without symbols deduplication is "
                      "unreliable. Build with symbols or use an ASAN build.")
-    lines.append(f"\n<details>Output debugger\n{debugger_out[-3000:]}\n</details>")
+    lines.append(f"\n<details>Debugger output\n{debugger_out[-3000:]}\n</details>")
     lines.append("\nIf you confirm the finding, record it with `finding_add` on the findings server.")
     return _cap("\n".join(lines))
 
@@ -326,9 +544,21 @@ def dedup_crashes(binary: str, crashes_dir: str, args_template: str = "@@",
     representative per group with its classification.
 
     This is the step that turns '3000 crashes' into 'four bugs, here they are, ranked'. Run it
-    before doing any manual analysis."""
+    before doing any manual analysis.
+
+    The target RUNS once per file. binary must be inside the ReTrace project workspace, a folder
+    listed in ReTrace's external_roots, or REFORGE_TARGET_ROOTS."""
+    binary, refused = confine_binary(binary)
+    if refused:
+        return refused
     if not os.path.isdir(crashes_dir):
         return f"directory not found: {crashes_dir}"
+    crashes_dir, refused = confine_path(crashes_dir, "crashes folder")
+    if refused:
+        return refused
+    refused = check_args_template(args_template)
+    if refused:
+        return refused
     files = sorted(os.path.join(crashes_dir, f) for f in os.listdir(crashes_dir)
                    if os.path.isfile(os.path.join(crashes_dir, f))
                    and not f.startswith(("README", ".")))
@@ -348,7 +578,8 @@ def dedup_crashes(binary: str, crashes_dir: str, args_template: str = "@@",
         else:
             argv = [binary] + [f if a == "@@" else a for a in args_template.split()]
         if not IS_WIN and _tool("gdb"):
-            cmd = [_tool("gdb"), "-batch", "-nx", "-ex", "set confirm off", "-ex", "run",
+            cmd = [_tool("gdb"), "-batch", "-nx", "-ex", "set confirm off",
+                   "-ex", "set startup-with-shell off", "-ex", "run",
                    "-ex", "bt 15", "-ex", "quit", "--args"] + argv
             r = _run(cmd, timeout, stdin_data)
         else:
@@ -417,7 +648,7 @@ def check_fuzzing_setup(binary: str = "") -> str:
                  "Coverage-guided plus a sanitizer is the combination that finds the most bugs.")
     lines.append("- **Binary only, Windows**: WinAFL (DynamoRIO/TinyInst instrumentation) "
                  "or Jackalope. Neither installs onto the PATH; they have to be configured "
-                 "a mano su un harness.")
+                 "by hand around a harness.")
     lines.append("- **Binary only, Linux**: AFL++ in QEMU mode (`-Q`), slower "
                  "but it needs no recompilation.")
     lines.append("\n## An often-overlooked prerequisite")

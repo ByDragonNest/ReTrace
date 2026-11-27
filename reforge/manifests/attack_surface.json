@@ -27,8 +27,8 @@
     },
     {
       "name": "list_exports",
-      "risk_class": "write_or_patch",
-      "capability": "List the exported functions of a DLL/shared object with their RVA. On a DLL every export is",
+      "risk_class": "safe_read",
+      "capability": "List the exported functions of a DLL/shared object with their RVA: the entry points other code can call.",
       "cost": "medium"
     }
   ]

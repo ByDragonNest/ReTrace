@@ -75,6 +75,23 @@ def _powershell(script: str, timeout: int = 90) -> Dict[str, Any]:
     return _run([exe, "-NoProfile", "-NonInteractive", "-Command", script], timeout)
 
 
+#: Every character PowerShell accepts as a single quote. Doubling only the ASCII one leaves
+#: U+2018..U+201B free to close the literal: PowerShell treats them as the same delimiter.
+_PS_SINGLE_QUOTES = "'\u2018\u2019\u201a\u201b"
+
+
+def _ps_quote(value: str) -> str:
+    """`value` as a PowerShell single-quoted literal, safe to splice into a -Command script.
+
+    Paths and device names reach these scripts from the model, and the model reads them out of the
+    target: a name like `x'; iex(...); '` would otherwise end the literal and run as a command.
+    Inside single quotes PowerShell expands nothing, and a doubled quote is a literal quote."""
+    text = str(value).replace("\x00", "")
+    for q in _PS_SINGLE_QUOTES:
+        text = text.replace(q, q + q)
+    return "'" + text + "'"
+
+
 def _parse_icacls(output: str, target: str = "") -> List[Dict[str, str]]:
     """icacls prints `PATH PRINCIPAL:(FLAGS)(RIGHTS)` on the first line, then indented
     continuation lines holding only `PRINCIPAL:(RIGHTS)`.
@@ -421,7 +438,7 @@ def signature_check(path: str) -> str:
         except Exception as e:  # noqa: BLE001
             return f"error: {e}"
 
-    ps = (f"$s = Get-AuthenticodeSignature -LiteralPath '{path}'; "
+    ps = (f"$s = Get-AuthenticodeSignature -LiteralPath {_ps_quote(path)}; "
           "\"$($s.Status)|$($s.StatusMessage)|$($s.SignerCertificate.Subject)|"
           "$($s.SignerCertificate.NotAfter)|$($s.TimeStamperCertificate.Subject)\"")
     r = _powershell(ps)
