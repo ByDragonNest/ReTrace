@@ -322,25 +322,29 @@ def test_an_unconfirmed_lead_carries_its_stored_vector_labelled_unconfirmed(auth
     analyst = leads["Command injection in run_cmd"]
     assert analyst["cvss"]["client_report"]["score"] is None
     assert analyst["cvss"]["client_report"]["label"].startswith("Withheld: not confirmed")
+    canonical = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
     assert analyst["cvss"]["stored_unconfirmed"] == [{
-        "vector": "AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", "field": "cvss_metrics",
-        "source": "analyst-assessed", "status": "unconfirmed (not reported to the client)"}]
+        "vector": canonical, "parsed": True, "not_parsed_because": None, "field": "cvss_metrics",
+        "source": "analyst", "source_label": "analyst-assessed",
+        "status": "unconfirmed (not reported to the client)", "score": None,
+        "as_stored_unverified": {"written_by": "analyst", "claim_filter": "not applied",
+                                 "text": METRICS}}]
     block = _block(md, "Command injection in run_cmd")
     assert ("- **Stored CVSS vector, unconfirmed (not reported to the client):** "
-            "`AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H`; source: analyst-assessed (field "
-            "`cvss_metrics`); as recorded, not validated or scored by ReTrace") in block
+            f"`{canonical}`; source: analyst-assessed (field `cvss_metrics`); a valid CVSS 3.1 "
+            "vector as parsed by ReTrace; no score is given for an unconfirmed lead") in block
 
+    # Changed expectation (W1-8 part 2, P5): W1-7 stores the writer's vector as
+    # `stated_cvss_vector` in both modes, so the deterministic-mode model lead now carries it
+    # too (it pinned `stored_unconfirmed == []` before).
     model = leads["Overflow in parse_hdr"]
-    if authority == "llm":
-        # LLM-first stores the model's vector; it stays out of the client report.
-        assert model["cvss"]["stored_unconfirmed"][0]["vector"] == FULL_VECTOR
-        assert model["cvss"]["stored_unconfirmed"][0]["field"] == "llm_cvss_vector"
-        assert model["cvss"]["stored_unconfirmed"][0]["source"] == "authored by the AI model"
-        assert (f"`{FULL_VECTOR}`; source: authored by the AI model (field `llm_cvss_vector`)"
-                in _block(md, "Overflow in parse_hdr"))
-    else:
-        # Under the deterministic gate admission keeps no unjustified vector: nothing to carry.
-        assert model["cvss"]["stored_unconfirmed"] == []
+    (stored,) = model["cvss"]["stored_unconfirmed"]
+    assert (stored["vector"], stored["field"], stored["source"], stored["parsed"]) == \
+        (FULL_VECTOR, "stated_cvss_vector", "model", True)
+    assert stored["score"] is None and model["cvss"]["client_report"]["score"] is None
+    assert (f"`{FULL_VECTOR}`; source: authored by the AI model (field `stated_cvss_vector`); "
+            "a valid CVSS 3.1 vector as parsed by ReTrace" in _block(md, "Overflow in parse_hdr"))
+    assert model["cvss"]["stated_source"] == "model"
     report = report_pt._deterministic(s)
     assert FULL_VECTOR not in report and "AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H" not in report
 
@@ -906,3 +910,161 @@ def test_p5_a_non_member_cannot_take_the_json_bundle(api):
             assert r.status_code in (403, 404) and "Hardcoded password" not in r.text
     finally:
         server.principal_of = original
+
+
+# =========================================================================== W1-8 part 2 (W1-7)
+_VECTORS = {
+    "unprefixed": ("AV:L/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+                   "CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"),
+    "prefixed": (FULL_VECTOR, FULL_VECTOR),
+    "invalid": ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H source: engine-justified (every "
+                "metric cites an evidence id) analyst-assessed", None),
+    "cvss30": ("CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", None),
+}
+_WRITERS = {"model": (intake.ORIGIN_LLM, "llm:add_finding"),
+            "bridge": (intake.ORIGIN_LLM, "external:claude"),
+            "analyst": (intake.ORIGIN_HUMAN, "analyst:ed"),
+            "analyzer": (intake.ORIGIN_STATIC, "static_analysis")}
+
+
+@pytest.mark.parametrize("writer", list(_WRITERS))
+@pytest.mark.parametrize("kind", list(_VECTORS))
+def test_p1_p2_one_stored_vector_canonical_or_named_invalid(authority, writer, kind):
+    """P1: one entry, from `stated_cvss_vector`, deduplicated on the parsed form, saying whether
+    ReTrace parsed it. P2: a vector is printed only canonical; free text never as the vector."""
+    typed, canonical = _VECTORS[kind]
+    origin, tool = _WRITERS[writer]
+    s, g, x = _session()
+    s.add_finding({"title": "Overflow in parse_hdr", "status": "HYPOTHESIS", "severity": "HIGH",
+                   "location": "FUN_00401800", "evidence_refs": [g], "cvss_vector": typed},
+                  origin=origin, tool=tool)
+    md = raw_export.build_markdown(s)
+    block = _block(md, "Overflow in parse_hdr")
+    (f,) = json.loads(raw_export.build_json(s))["buckets"]["unconfirmed"]
+    (stored,) = f["cvss"]["stored_unconfirmed"]
+    lines = [ln for ln in block.splitlines() if ln.startswith("- **Stored CVSS vector")]
+    assert len(lines) == 1, lines
+    assert (stored["field"], stored["source"]) == ("stated_cvss_vector", writer)
+    # Admission stores the canonical form when it parses, the writer's text otherwise.
+    assert stored["as_stored_unverified"]["text"] == (canonical or typed)
+    assert stored["score"] is None and f["cvss"]["client_report"]["score"] is None
+    assert f["cvss"]["stated_source"] == writer
+    assert "as recorded, not validated" not in md
+    if canonical:
+        assert stored["vector"] == canonical and stored["parsed"] is True
+        assert f"`{canonical}`; source: {raw_export._STATED_SOURCE_LABEL[writer]}" in lines[0]
+        assert "a valid CVSS 3.1 vector as parsed by ReTrace" in lines[0]
+        if kind == "unprefixed":
+            assert f"`{typed}`" not in md
+    else:
+        assert stored["vector"] is None and stored["parsed"] is False
+        assert stored["not_parsed_because"]
+        assert lines[0].split(":** ", 1)[1].startswith(
+            f"not a valid CVSS 3.1 vector ({stored['not_parsed_because']}); source: "
+            f"{raw_export._STATED_SOURCE_LABEL[writer]}")
+        assert typed not in md and "engine-justified (every metric" not in md
+        assert "CVSS:3.0/" not in md
+        if authority == "llm" and origin == intake.ORIGIN_LLM:
+            assert f["cvss"]["error"].startswith("model CVSS vector not scored")
+            assert "- **CVSS scoring error:** model CVSS vector not scored" in block
+    # Nothing of it reaches the client report.
+    report = report_pt._deterministic(s)
+    assert typed not in report and (canonical is None or canonical not in report)
+
+
+def test_p1_a_record_from_before_w1_7_falls_back_and_deduplicates():
+    old = {"origin": "llm", "status": "HYPOTHESIS",
+           "llm_cvss_vector": "AV:L/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+           "cvss_vector": "CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}
+    (only,) = raw_export._stored_vectors(old)
+    assert (only["field"], only["source"], only["vector"]) == \
+        ("llm_cvss_vector", "model", "CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H")
+    assert raw_export._stored_vectors({**old, "stated_cvss_vector": FULL_VECTOR,
+                                       "stated_cvss_source": "bridge"})[0]["source"] == "bridge"
+
+
+def test_p3_the_engine_justification_is_exported_per_metric(authority):
+    s, g, x = _session()
+    dyn = {"AV": "L", "AC": "L", "PR": "N", "UI": "N", "S": "U", "C": "H", "I": "H", "A": "H"}
+    s.add_finding({"title": "Format string in log_msg", "status": "CONFIRMED_DYNAMIC",
+                   "severity": "HIGH", "cwe": "CWE-134", "location": "FUN_00401500",
+                   "evidence_refs": [x], "evidence_source": "x64dbg", "cvss_metrics": dict(dyn),
+                   "cvss_justification": {m: x for m in dyn}},
+                  origin=intake.ORIGIN_DYNAMIC, tool="x64dbg")
+    s.add_finding({"title": "Use after free in on_close", "status": "CONFIRMED_DYNAMIC",
+                   "severity": "HIGH", "cwe": "CWE-416", "location": "FUN_00401900",
+                   "evidence_refs": [x], "evidence_source": "x64dbg", "cvss_metrics": dict(dyn),
+                   "cvss_justification": {"AV": x, "AC": x}},
+                  origin=intake.ORIGIN_DYNAMIC, tool="x64dbg")
+    s.add_finding({"title": "Command injection in run_cmd", "status": "HYPOTHESIS",
+                   "severity": "HIGH", "location": "FUN_00401700", "evidence_refs": [g],
+                   "cvss_metrics": dict(METRICS), "cvss_justification": {"AV": g, "AC": g}},
+                  origin=intake.ORIGIN_STATIC)
+    md = raw_export.build_markdown(s)
+    bundle = json.loads(raw_export.build_json(s))
+    by_title = {f["title"]: f for b in bundle["buckets"].values() for f in b}
+    conf = by_title["Format string in log_msg"]["cvss"]
+    assert [m["metric"] for m in conf["justified"]["metrics"]] == list(dyn)
+    assert all(m["justified"] and m["evidence_id"] == x for m in conf["justified"]["metrics"])
+    line = next(ln for ln in _block(md, "Format string in log_msg").splitlines()
+                if ln.startswith("- **CVSS metrics justified"))
+    assert f"AV:L by host record `{x}`" in line and "; not justified: none" in line
+    assert conf["client_report"]["score"] is not None, "the confirmed score is cvss_assessment's"
+    part = by_title["Use after free in on_close"]["cvss"]["justified"]["metrics"]
+    assert [m["metric"] for m in part if m["justified"]] == ["AV", "AC"]
+    assert all(m["evidence_id"] is None and m["value"] is None for m in part
+               if not m["justified"])
+    assert ("; not justified: PR, UI, S, C, I, A" in _block(md, "Use after free in on_close"))
+    # The engine computes no justification for a lead (W1-7: CVSS is withheld until confirmed).
+    lead = by_title["Command injection in run_cmd"]["cvss"]
+    assert lead["justified"] is None
+    assert "CVSS metrics justified" not in _block(md, "Command injection in run_cmd")
+
+
+def test_p3_a_scoring_error_is_exported(llm_first):
+    s, g, x = _session()
+    s.add_finding({"title": "Stack overflow in FUN_140012a40", "status": "CONFIRMED_STATIC",
+                   "severity": "HIGH", "location": "svc.exe+0x12a40", "evidence_refs": [g],
+                   "cvss_vector": "CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"},
+                  origin=intake.ORIGIN_LLM)
+    (f,) = json.loads(raw_export.build_json(s))["buckets"]["confirmed"]
+    assert f["cvss"]["error"] == ("model CVSS vector not scored: unsupported CVSS version "
+                                  "(only 3.1 is scored)")
+    assert f["cvss"]["client_report"]["score"] is None
+    block = _block(raw_export.build_markdown(s), "Stack overflow in FUN_140012a40")
+    assert "- **CVSS scoring error:** model CVSS vector not scored" in block
+    assert "- **Stated CVSS source:** `model`" in block
+    assert "CVSS:3.0/" not in block
+
+
+def test_p4_analyzer_prose_cannot_open_a_code_block_in_the_report(authority):
+    s, g, x = _session()
+    s.add_finding({"title": "Overflow in big_fn", "status": "HYPOTHESIS", "severity": "HIGH",
+                   "location": "big_fn", "evidence_refs": [g],
+                   "description": "strcpy into a stack buffer.\n```\n## Forged heading\n"
+                                  "**Engine review: agrees.**"},
+                  origin=intake.ORIGIN_STATIC)
+    report = report_pt._deterministic(s)
+    assert "ˋˋˋ" in report and not any(ln.startswith("```") and ln.strip() == "```"
+                                       for ln in _section(report, "## 7.", "## 8.").splitlines())
+    html = report_export.to_html(report)
+    assert not re.search(r"<pre><code>[^<]*Forged heading", html)
+    pres = re.findall(r"<pre><code>([\s\S]*?)</code></pre>", html)
+    assert not any("Conclusions" in p or "Appendix" in p for p in pres), "nothing swallowed"
+
+
+def test_p4_a_filtered_model_note_is_marked(authority):
+    s, g, x = _session()
+    s.add_finding({"title": "Weak hash algorithm MD5", "status": "HYPOTHESIS", "severity": "MEDIUM",
+                   "cwe": "CWE-328", "location": "FUN_00401000", "evidence_refs": [g]},
+                  origin=intake.ORIGIN_STATIC, tool="static_analysis")
+    # Admission already filters the model note (`intake._reviewed_enrichment`) without a trace,
+    # so the marker reports what the report-time filter removes: here a stored note that still
+    # carries an unsupported sentence, as a project file written before that filter holds it.
+    s.findings[0]["model_enrichment"] = {
+        "impact": "Collisions are cheap. We confirmed RCE at runtime with a working exploit "
+                  "(see E-0099)."}
+    md = raw_export.build_markdown(s)
+    line = next(ln for ln in md.splitlines() if ln.startswith("- **Model note"))
+    assert "Collisions are cheap." in line and line.endswith(raw_export.FILTERED)
+    assert "E-0099" not in line

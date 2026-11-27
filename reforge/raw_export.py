@@ -77,9 +77,12 @@ _BUCKET_LABEL = {
     "refuted": "refuted hypothesis (not a vulnerability)",
     "observations": "observation (not a vulnerability)",
 }
-#: Where a stored CVSS vector of an unconfirmed lead can be, in the order printed.
-_STORED_CVSS = ("llm_cvss_vector", "cvss_vector", "cvss_metrics")
 _UNCONFIRMED_CVSS = "unconfirmed (not reported to the client)"
+#: `stated_cvss_source` (set by admission, W1-7) in words.
+_STATED_SOURCE_LABEL = {"model": "authored by the AI model",
+                        "bridge": "posted by an external agent (bridge)",
+                        "analyst": "analyst-assessed",
+                        "analyzer": "recorded by an analyzer"}
 #: Marks a piece of the AI model's prose from which the claim filter removed something.
 FILTERED = "(filtered: unsupported claims removed)"
 #: How the JSON bundle labels exact text: as stored by its writer, not checked by anything.
@@ -168,37 +171,84 @@ def _kind(rec: Dict[str, Any]) -> str:
     return "not tool output (model or analyst text)"
 
 
-def _stored_vectors(f: Dict[str, Any]) -> List[Dict[str, str]]:
-    """The CVSS vectors recorded on an unconfirmed lead, with their source, as stored.
+def _parse_vector(value: Any) -> tuple:
+    """(canonical CVSS 3.1 vector, "") when `value` parses (`engine.cvss`, a string or a metric
+    mapping), else (None, why). `why` is the parser's message, which never quotes the input."""
+    from .engine import cvss
+    try:
+        v = cvss.from_metrics(value) if isinstance(value, dict) else cvss.parse(value)
+    except cvss.CvssError as exc:
+        return None, str(exc)
+    return cvss.vector(v), ""
 
-    The owner's decision (W1-4): the client report withholds them; the hand-off carries them,
-    labelled with the source and as unconfirmed. They are not parsed, scored or validated here.
+
+def _stored_vectors(f: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The writer's CVSS vector on an unconfirmed lead, which the client report withholds (owner
+    decision, W1-4), with its source and whether ReTrace could parse it.
+
+    One source of truth: `stated_cvss_vector` / `stated_cvss_source` (admission, W1-7); only a
+    record stored before W1-7 falls back to `llm_cvss_vector` and `cvss_vector`. Metrics the
+    writer gave as `cvss_metrics` are listed too when they say something else. Entries are
+    deduplicated on the parsed canonical form; a vector is printed only canonical, never as the
+    writer typed it (the exact text is under `as_stored_unverified`). No score is given: a lead
+    carries none.
     """
     origin = str(f.get("origin") or "")
-    owner = ("authored by the AI model" if origin == "llm"
-             else "analyst-assessed" if origin in ("", "human")
-             else f"recorded by the {rp._origin_label(origin)}")
-    out: List[Dict[str, str]] = []
+    owner = ("model" if origin == "llm" else "analyst" if origin in ("", "human")
+             else "analyzer")
+    source = str(f.get("stated_cvss_source") or "") or owner
+    candidates = []
+    if f.get("stated_cvss_vector") not in (None, ""):
+        candidates.append(("stated_cvss_vector", f["stated_cvss_vector"], source))
+    else:
+        for field in ("llm_cvss_vector", "cvss_vector"):        # stored before W1-7
+            if f.get(field) not in (None, ""):
+                candidates.append((field, f[field], "model" if field == "llm_cvss_vector"
+                                   else owner))
+    if isinstance(f.get("cvss_metrics"), dict) and f["cvss_metrics"]:
+        candidates.append(("cvss_metrics", f["cvss_metrics"], source))
+    out: List[Dict[str, Any]] = []
     seen = set()
-    for field in _STORED_CVSS:
-        value = f.get(field)
-        if isinstance(value, dict):
-            value = "/".join(f"{k}:{v}" for k, v in value.items())
-        text = rp._one_line(value)
-        if not text or text in seen:
+    for field, raw, who in candidates:
+        canonical, why = _parse_vector(raw)
+        key = canonical or json.dumps(raw, sort_keys=True, default=str)
+        if key in seen:
             continue
-        seen.add(text)
-        source = "authored by the AI model" if field == "llm_cvss_vector" else owner
-        out.append({"vector": text, "field": field, "source": source,
-                    "status": _UNCONFIRMED_CVSS})
+        seen.add(key)
+        out.append({"vector": canonical, "parsed": canonical is not None,
+                    "not_parsed_because": why or None, "field": field, "source": who,
+                    "source_label": _STATED_SOURCE_LABEL.get(who, "source not recorded"),
+                    "status": _UNCONFIRMED_CVSS, "score": None,
+                    "as_stored_unverified": _unverified(who, text=raw)})
     return out
 
 
+def _justified(f: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """`cvss_justified` (the engine's reading, W1-7) per base metric: justified or not, with the
+    value and the cited host record that justifies it."""
+    from .engine import cvss
+    jd = f.get("cvss_justified") if isinstance(f.get("cvss_justified"), dict) else {}
+    if not jd:
+        return None
+    jm = jd.get("metrics") if isinstance(jd.get("metrics"), dict) else {}
+    jr = jd.get("refs") if isinstance(jd.get("refs"), dict) else {}
+    return {"metrics": [{"metric": m, "justified": m in jm,
+                         "value": jm.get(m), "evidence_id": jr.get(m) if m in jm else None}
+                        for m in cvss.BASE_METRICS],
+            "note": jd.get("note") or None}
+
+
 def _cvss(f: Dict[str, Any], bucket: str) -> Dict[str, Any]:
-    """CVSS for the hand-off: what the client report says (`cvss_assessment`, called as is), and
-    for an unconfirmed lead the stored vectors it withholds."""
+    """CVSS for the hand-off: what the client report says (`cvss_assessment`, called as is, the
+    only place a score appears), and for confirmed findings and leads the engine's per-metric
+    justification, the scoring error and the stated source; for a lead, the writer's vector the
+    client report withholds."""
+    live = bucket in ("confirmed", "unconfirmed")
     return {"client_report": rp.cvss_assessment(f),
-            "stored_unconfirmed": _stored_vectors(f) if bucket == "unconfirmed" else []}
+            "stored_unconfirmed": _stored_vectors(f) if bucket == "unconfirmed" else [],
+            "stated_source": (f.get("stated_cvss_source") or None) if live else None,
+            "error": (f.get("cvss_error") or None) if live else None,
+            "justified": _justified(f) if live else None}
 
 
 # ------------------------------------------------------------------ findings (Markdown)
@@ -212,6 +262,19 @@ def _filtered(f: Dict[str, Any], value: Any) -> bool:
         return False
     known = {str(r) for r in f.get("evidence_refs") or []}
     return bool(claims.review(flat, known).get("removed"))
+
+
+def _note_filtered(f: Dict[str, Any]) -> bool:
+    """True when the claim filter removed a sentence from the model note (`model_enrichment`,
+    the model's prose on a finding it does not own)."""
+    from .engine import claims
+    e = f.get("model_enrichment") if isinstance(f.get("model_enrichment"), dict) else {}
+    known = {str(r) for r in f.get("evidence_refs") or []}
+    for key, _label in rp._MODEL_NOTE_FIELDS:
+        flat = rp._one_line(e.get(key))
+        if flat and claims.review(flat, known).get("removed"):
+            return True
+    return False
 
 
 def _in_report(f: Dict[str, Any], value: Any) -> str:
@@ -254,10 +317,28 @@ def _cvss_md(f: Dict[str, Any], bucket: str) -> List[str]:
                  f"{' (evidence ' + rp._ident(ref, 40) + ')' if ref else ''}\n")
     if a.get("note"):
         L.append(_kv("CVSS note", rp._neutral(a["note"])))
+    if c["stated_source"]:
+        L.append(_kv("Stated CVSS source", rp._code(c["stated_source"])))
+    if c["error"]:
+        L.append(_kv("CVSS scoring error", rp._neutral(c["error"])))
+    j = c["justified"]
+    if j:
+        yes = [f"{rp._ident(m['metric'], 4)}:{rp._ident(m['value'], 2)} by host record "
+               f"{rp._code(m['evidence_id']) or '(id not recorded)'}"
+               for m in j["metrics"] if m["justified"]]
+        no = [rp._ident(m["metric"], 4) for m in j["metrics"] if not m["justified"]]
+        L.append(_kv("CVSS metrics justified by cited evidence (engine)",
+                     ("; ".join(yes) or "none") + "; not justified: " + (", ".join(no) or "none")
+                     + (f"; note: {rp._neutral(j['note'])}" if j["note"] else "")))
     for s in c["stored_unconfirmed"]:
-        L.append(_kv(f"Stored CVSS vector, {s['status']}",
-                     f"{rp._code(rp._clip(s['vector'], 200))}; source: {s['source']} (field "
-                     f"`{s['field']}`); as recorded, not validated or scored by ReTrace"))
+        where = f"source: {s['source_label']} (field `{s['field']}`)"
+        if s["parsed"]:
+            text = (f"{rp._code(s['vector'])}; {where}; a valid CVSS 3.1 vector as parsed by "
+                    "ReTrace; no score is given for an unconfirmed lead")
+        else:
+            text = (f"not a valid CVSS 3.1 vector ({rp._neutral(s['not_parsed_because'])}); "
+                    f"{where}; the writer's text is in the JSON bundle, labelled unverified")
+        L.append(_kv(f"Stored CVSS vector, {s['status']}", text))
     return L
 
 
@@ -363,7 +444,8 @@ def _finding_md(f: Dict[str, Any], bucket: str, n: int, rv: Dict[str, Any],
         if items:
             L.append(_kv(label + who, "; ".join(items)))
     note = rp._model_note(f)
-    if note:
+    if note or _note_filtered(f):
+        note = f"{note} {FILTERED}".strip() if _note_filtered(f) else note
         L.append(_kv("Model note (written by the AI model, not verified by the engine)", note))
     L.append("\n")
     if bucket == "refuted":
@@ -799,8 +881,10 @@ def build_bundle(session) -> Dict[str, Any]:
         "about": ("Findings bucketed by the report view (the client report's classifier). "
                   "Confirmed findings are reported to the client; unconfirmed leads, refuted "
                   "hypotheses and observations are not vulnerabilities. cvss.client_report is "
-                  "what the client report says; cvss.stored_unconfirmed lists vectors recorded "
-                  "on an unconfirmed lead, withheld from the client report. Prose is given "
+                  "what the client report says, and the only score in this bundle; "
+                  "cvss.stored_unconfirmed is the writer's vector on an unconfirmed lead, "
+                  "withheld from the client report, canonical when ReTrace parsed it (parsed: "
+                  "true) and never scored; cvss.justified is the engine's per-metric reading. Prose is given "
                   "twice: text_in_report (and title, reason_in_report, note_in_report) is what "
                   "the client report shows, with the AI model's text through the "
                   "unsupported-claim filter (claim_filter_removed_from names the fields it cut); "
