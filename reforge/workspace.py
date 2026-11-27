@@ -280,6 +280,60 @@ def _reject_if_deny_listed(resolved: Path) -> None:
         raise UnsafePathError("access to a sensitive directory (.ssh) denied")
 
 
+#: Entries of STATE_ROOT that are ReTrace's state, refused even when STATE_ROOT is the source
+#: tree (the default without REFORGE_STATE_DIR), where the rest of the tree may hold samples.
+_STATE_NAMES = {"projects", "sessions", "jobs", "audit", "cache", "roles", "settings.json",
+                "servers_state.json", "mcp.servers.json", ".reforge_secrets.json"}
+
+
+def _same_or_inside(path: Path, directory: Path) -> bool:
+    """`path` is `directory` or inside it, by spelling or by file identity (a case variant on a
+    case-insensitive file system is the same directory without being a string prefix)."""
+    import os
+
+    if _is_within(path, directory):
+        return True
+    for candidate in (path, *path.parents):
+        try:
+            if os.path.samefile(candidate, directory):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _reject_if_state(resolved: Path, ws: Path) -> None:
+    """Refuse a path into STATE_ROOT outside the workspace.
+
+    The project database and its backups, mirrors, jobs, the audit trail, settings and the
+    secrets store are not samples, and `external_roots` naming a parent of STATE_ROOT (or
+    `allow_outside_workspace`) must not make them readable through analyze, diff or target.
+    """
+    state = Path(getattr(config, "STATE_ROOT", "") or "")
+    if not str(state):
+        return
+    try:
+        state = state.resolve()
+    except (OSError, RuntimeError):
+        return
+    if not _same_or_inside(resolved, state) or _same_or_inside(resolved, ws):
+        return
+    try:
+        source_tree = state == Path(config.ROOT).resolve()
+    except (OSError, RuntimeError, AttributeError):
+        source_tree = False
+    if source_tree:
+        # The legacy default: STATE_ROOT is the source tree. Refuse its state entries only.
+        try:
+            first = resolved.relative_to(state).parts[0] if resolved != state else ""
+        except ValueError:
+            first = ""                              # a case variant: refuse, do not guess
+        if first and first not in _STATE_NAMES and not first.startswith("reforge.db"):
+            return
+    raise UnsafePathError("ReTrace's state directory (projects database, mirrors, audit trail, "
+                          "settings) is not analysable; only the workspace inside it is")
+
+
 def _is_within(child: Path, parent: Path) -> bool:
     try:
         child.relative_to(parent)
@@ -311,6 +365,9 @@ def safe_resolve(path: str, *, must_exist: bool = True) -> Path:
         resolved = p.resolve()
     except (OSError, RuntimeError) as exc:        # e.g. symlink loop
         raise UnsafePathError(f"path cannot be resolved: {exc}") from exc
+
+    # ReTrace's own state is never a sample, whatever allowed root or permissive mode overlaps it.
+    _reject_if_state(resolved, ws)
 
     # Allow-list first: the workspace, plus any root the operator has explicitly named.
     #
