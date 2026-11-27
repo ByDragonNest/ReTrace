@@ -28,7 +28,9 @@ PRODUCERS = {PRODUCED_BY_HOST, PRODUCED_BY_BRIDGE}
 NON_TOOL_SOURCES = {"llm", "user"}
 #: Servers whose output only echoes the caller's own arguments (findings_mcp records whatever the
 #: model sends it). A record from them proves nothing about the target.
-ECHO_SERVERS = {"findings"}
+#: `retrace` (retrace_list_evidence and friends) returns ReTrace's own records, bridge-posted
+#: text included, so citing its output would launder that text into tool evidence.
+ECHO_SERVERS = {"findings", "retrace"}
 # --------------------------------------------------------------------------- runtime success
 # A record is runtime proof only if (1) its TOOL observes the running target and (2) this output
 # shows the tool succeeded at observing it. Both are decided by a positive predicate per tool,
