@@ -7,6 +7,7 @@ import logging
 import asyncio
 import re
 import secrets
+import unicodedata
 from typing import Any, Dict, List, Optional
 
 from . import config
@@ -389,6 +390,32 @@ _CHECKLISTS = {
 }
 
 
+def offered_tool_names(session: Session, registry: ToolRegistry, tools: List[Dict[str, Any]],
+                       provider: str | None = None) -> frozenset:
+    """The names the model may call in this step.
+
+    The tools sent, and for a local model also every loaded tool its role may use: `build_tools`
+    trims a local model's list to fit its context (alphabetically, until W2-1 fixes the order),
+    and refusing a tool the model loaded and was told about would leave it looping. The lead's
+    fixed list and the role scope still decide: a lead gets no extension, a role only its servers.
+    """
+    from . import team as _team
+    names = set(_llm_mod.offered_names(tools))
+    if (provider or getattr(config, "LLM_PROVIDER", "")) != "local":
+        return frozenset(names)
+    if getattr(session, "_lead_mode", False) and not getattr(session, "active_role", None):
+        return frozenset(names)
+    for qualified in getattr(session, "loaded_tools", ()) or ():
+        if not _team.tool_allowed(session, qualified):
+            continue
+        try:
+            registry.spec(qualified)
+        except (KeyError, AttributeError):
+            continue
+        names.add(qualified)
+    return frozenset(names)
+
+
 def build_tools(session: Session, registry: ToolRegistry, provider: str | None = None) -> List[Dict[str, Any]]:
     from . import team as _team
     if getattr(session, "_lead_mode", False) and not getattr(session, "active_role", None):
@@ -666,14 +693,43 @@ async def _handle_attack_surface(session, args) -> str:
 #
 # The nonce is 64 random bits drawn after the content exists, fresh for every frame, so the content
 # cannot know it: a planted "[END UNTRUSTED DATA ...]" never matches the real closing marker, and
-# the system prompt tells the model only a marker with the opening nonce ends the block. Marker
-# look-alikes inside the payload (this format and the older "[UNTRUSTED TOOL OUTPUT" one) are
-# defused as well, by swapping their "[" for a full-width "［", so a transcript never shows a
-# plausible boundary the content wrote.
-_MARKER_LOOKALIKE = re.compile(r"\[(?=\s*(?:END\b|UNTRUSTED\b))", re.IGNORECASE)
+# the system prompt tells the model only a marker with the opening nonce ends the block.
+#
+# Look-alikes are defused as well, so a transcript never shows a plausible boundary or authority
+# label the content wrote: frame markers (this format and the older "[UNTRUSTED TOOL OUTPUT"),
+# ReTrace's own labels ("[SYSTEM]", "[Task from the lead", "[WORKFLOW]", "[Automatic static
+# analysis", "[The operator ...") and redaction masks ("[REDACTED", which only ReTrace may write).
+# A look-alike is any bracket-like character followed, after Unicode normalisation (NFKC), with
+# format and combining characters removed and Cyrillic/Greek homoglyphs folded, by one of those
+# words; its bracket becomes a full-width "［". The nonce is the guarantee; this keeps the
+# transcript honest for the model and for the analyst reading it.
+_OPENERS = "[\uff3b\u3010\u27e6\u301a\u3014\u2045\ufe5d\u2772\u298b\u298d\u298f\u3016\u3018"
+_OPENER_RE = re.compile("[" + re.escape(_OPENERS) + "]")
+_DEFUSED = "\uff3b"
+#: Skeletons (letters only, upper case) that make a bracket a look-alike.
+_MARKER_TAGS = ("ENDUNTRUSTED", "UNTRUSTED", "ENDTOOLOUTPUT", "SYSTEM", "TASKFROMTHELEAD",
+                "WORKFLOW", "AUTOMATICSTATICANALYSIS", "THEOPERATOR", "OPERATOR")
+_MASK_TAGS = ("REDACTED",)
+#: Cyrillic and Greek letters that render as the Latin letters of those words.
+_CONFUSABLES = str.maketrans({
+    "\u0410": "A", "\u0412": "B", "\u0415": "E", "\u041a": "K", "\u041c": "M", "\u041d": "H",
+    "\u041e": "O", "\u0420": "P", "\u0421": "C", "\u0422": "T", "\u0423": "Y", "\u0425": "X",
+    "\u0405": "S", "\u0406": "I", "\u0408": "J", "\u0500": "D", "\u0430": "a", "\u0435": "e",
+    "\u043e": "o", "\u0440": "p", "\u0441": "c", "\u0443": "y", "\u0445": "x", "\u0455": "s",
+    "\u0456": "i", "\u0458": "j", "\u0501": "d", "\u051b": "q", "\u051c": "W", "\u051d": "w",
+    "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z", "\u0397": "H", "\u0399": "I",
+    "\u039a": "K", "\u039c": "M", "\u039d": "N", "\u039f": "O", "\u03a1": "P", "\u03a4": "T",
+    "\u03a5": "Y", "\u03a7": "X", "\u03bf": "o", "\u03bd": "v", "\u03b9": "i", "\u03ba": "k",
+    "\u03c4": "t", "\u03c1": "p", "\u03c5": "u",
+})
+_SKELETON_WINDOW = 80
 _SOURCE_SAFE = re.compile(r"[^A-Za-z0-9_.:@/-]")
 #: read_artifact's ceiling, whatever max_chars the model asks for.
 READ_ARTIFACT_MAX_CHARS = 16000
+#: How far past the requested length read_artifact reads, so redaction sees whole secrets.
+_READ_SLACK = 4096
+#: Where artifacts.summarize_for_llm starts the content (the lines before it are metadata).
+_ART_CONTENT_MARK = "--- content head (truncated) ---\n"
 
 
 # Redaction by destination. Tool output goes three ways, and each way has one seam:
@@ -699,9 +755,68 @@ def _log_redact(text: str) -> str:
     return redact(text)
 
 
-def frame_untrusted(source: str, text: str, *, evidence_id: Optional[str] = None) -> str:
-    """Wrap target-derived `text` in a nonce frame the text cannot spoof or close."""
-    payload = _MARKER_LOOKALIKE.sub("［", _frame_redact(str(text or "")))
+def _skeleton(text: str) -> str:
+    """The letters `text` starts with, as a reader would see them: NFKC, format (Cf) and
+    combining (Mn, Me) characters dropped, homoglyphs folded, separators skipped, upper case. A
+    letter that folds to no Latin letter, or any other symbol, ends the skeleton."""
+    out = []
+    for ch in unicodedata.normalize("NFKC", text):
+        if unicodedata.category(ch) in ("Cf", "Mn", "Me"):
+            continue
+        ch = ch.translate(_CONFUSABLES)
+        if ch.isascii() and ch.isalpha():
+            out.append(ch.upper())
+        elif ch.isspace() or ch in "_-/.:":
+            continue
+        else:
+            break
+    return "".join(out)
+
+
+def defuse_markers(text: str, tags=_MARKER_TAGS) -> str:
+    """Replace the bracket of every look-alike of `tags` in `text` with a full-width one."""
+    text = str(text or "")
+    hits = [m.start() for m in _OPENER_RE.finditer(text)
+            if _skeleton(text[m.end():m.end() + _SKELETON_WINDOW]).startswith(tags)]
+    if not hits:
+        return text
+    chars = list(text)
+    for at in hits:
+        chars[at] = _DEFUSED
+    return "".join(chars)
+
+
+def _cut(text: str, limit: int) -> str:
+    """`text` shortened to at most `limit` characters, at whitespace when there is some in the
+    last 256, so a token (a digest, a credential) is never cut in two."""
+    if limit is None or len(text) <= limit:
+        return text
+    head = text[:limit]
+    ws = max(head.rfind(" "), head.rfind("\n"), head.rfind("\t"))
+    return head[:ws] if ws >= max(1, limit - 256) else head
+
+
+def _redact_cut(text: Any, limit: int) -> str:
+    """One line of model-bound text: redacted FIRST, then cut. Cutting first can shorten a
+    secret below the length its redaction pattern needs, and the stub then goes out as is."""
+    flat = _frame_redact(str(text or "").replace("\n", " "))
+    short = _cut(flat, limit)
+    return short + ("…" if len(short) < len(flat) else "")
+
+
+def frame_untrusted(source: str, text: str, *, evidence_id: Optional[str] = None,
+                    max_chars: Optional[int] = None) -> str:
+    """Wrap target-derived `text` in a nonce frame the text cannot spoof or close.
+
+    In this order: masks the content wrote are defused (only ReTrace's redaction may write one),
+    the content is redacted, THEN cut to `max_chars`, look-alike markers are defused, and the
+    frame is put around it. Redacting after the cut let a secret straddling the cap through.
+    """
+    payload = _frame_redact(defuse_markers(str(text or ""), _MASK_TAGS))
+    if max_chars and len(payload) > max_chars:
+        total = len(payload)
+        payload = _cut(payload, max_chars) + f"\n…(output truncated: {total} total characters)"
+    payload = defuse_markers(payload)
     nonce = secrets.token_hex(8)
     while nonce in payload:                      # 2**-64 per frame, but cheap to rule out
         nonce = secrets.token_hex(8)
@@ -750,6 +865,46 @@ def _parser_path_arg(info: Any) -> str:
         return "path"
     required = [r for r in (schema.get("required") or []) if r in props]
     return required[0] if len(required) == 1 else "path"
+
+
+#: What a caller may pass to a parser besides the path ReTrace resolves. Numeric options are
+#: clamped: an unbounded max_events or timeout turns a parse into a denial of service.
+PARSER_OPTIONS = {"process_name": None, "max_events": (1, 200_000), "timeout": (1, 600)}
+#: Argument names that take a file; never accepted from a caller (path names are also refused).
+_FILE_ARG_NAMES = {"pcap", "file", "filename", "dir", "directory", "folder", "output", "out",
+                   "output_dir", "xml", "capture", "src", "source", "dest", "target"}
+
+
+def parser_options(info: Any, path_arg: str, options: Optional[Dict[str, Any]]):
+    """(accepted options, "") or ({}, why). Shared by the agent and the server route.
+
+    The artifact's resolved path is the only file a parser gets: a caller-chosen path made the
+    route parse another project's artifact, or any XML or capture on the server. Only the options
+    in PARSER_OPTIONS are accepted, only when the tool declares them, and numbers are clamped.
+    """
+    props = (getattr(info, "schema", None) or {}).get("properties") or {}
+    out: Dict[str, Any] = {}
+    for key, value in (options or {}).items():
+        name = str(key)
+        low = name.lower()
+        if name == path_arg or "path" in low or low in _FILE_ARG_NAMES:
+            return {}, (f"'{name}' names a file; a parser only ever gets the artifact's own "
+                        "resolved path")
+        if name not in PARSER_OPTIONS:
+            return {}, (f"'{name}' is not an accepted parser option (accepted: "
+                        f"{', '.join(sorted(PARSER_OPTIONS))})")
+        if props and name not in props:
+            return {}, f"'{name}' is not an option of this parser"
+        bounds = PARSER_OPTIONS[name]
+        if bounds:
+            try:
+                number = int(value)
+            except (TypeError, ValueError):
+                return {}, f"'{name}' must be an integer"
+            out[name] = max(bounds[0], min(bounds[1], number))
+        else:
+            out[name] = str(value)[:256]
+    return out, ""
 
 
 def _refused(text: str, **extra: Any) -> Dict[str, Any]:
@@ -809,8 +964,9 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
     if not probe:
         log.info("[%s] 🔧 %s [%s]%s target=%s/%s args=%s", session.id, qualified, rclass,
                  " [GATED]" if requires else "", _target.name, _target.isolation.value,
-                 _short(json.dumps(shown, default=str), 200))
-        log.debug("[%s] args(full)=%s", session.id, json.dumps(args, default=str))
+                 _short(_log_redact(json.dumps(shown, default=str)), 200))
+        log.debug("[%s] args(full)=%s", session.id,
+                  _log_redact(json.dumps(args, default=str)))
         await session.emit("tool_call", tool=qualified, args=shown, gated=requires, risk=rclass)
 
     approved = None
@@ -866,13 +1022,11 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
         await session.emit("evidence", evidence={**ev, "id": eid})
     # Cap what we feed back to the model so the context window doesn't fill up over many steps,
     # and frame it as DATA so the model does not treat embedded text as instructions.
-    # The frame applies its own seam (_frame_redact) to the raw output.
-    cap = getattr(config, "TOOL_RESULT_MAX_CHARS", 0)
-    content = raw_text
-    if cap and len(content) > cap:
-        content = content[:cap] + f"\n…(output truncated: {len(raw_text)} total characters)"
+    # The frame redacts (its own seam) and only then cuts to the cap.
+    cap = getattr(config, "TOOL_RESULT_MAX_CHARS", 0) or None
     return {"executed": True, "is_error": is_err, "text": out_text, "evidence_id": eid,
-            "raw": res, "content": frame_untrusted(qualified, content, evidence_id=eid)}
+            "raw": res, "content": frame_untrusted(qualified, raw_text, evidence_id=eid,
+                                                   max_chars=cap)}
 
 
 async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc: ToolCall,
@@ -933,7 +1087,8 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
             return {"id": tc.id, "content": "No pending leads.", "is_error": False}
         rows = [f"- {l.get('title')} [{l.get('severity', '?')}, {l.get('cwe', 'no CWE')}] @ "
                 f"{l.get('location') or '?'} evidence={l.get('evidence_refs')}: "
-                f"{_short(l.get('description') or l.get('evidence') or '', 220)}" for l in leads[:60]]
+                f"{_redact_cut(l.get('description') or l.get('evidence') or '', 220)}"
+                for l in leads[:60]]
         # Lead titles and descriptions are built from the binary's strings and components.
         return {"id": tc.id, "content": f"{len(leads)} lead(s):\n"
                 + frame_untrusted("static_analysis_leads", "\n".join(rows)), "is_error": False}
@@ -1004,9 +1159,15 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
         except (TypeError, ValueError):
             max_chars = 4000
         max_chars = max(1, min(max_chars, READ_ARTIFACT_MAX_CHARS))
-        summary = _art.summarize_for_llm(rec, max_chars=max_chars)
-        await session.emit("tool_result", tool="read_artifact", text=_short(summary, 200), is_error=False, meta=True)
-        return {"id": tc.id, "content": frame_untrusted(f"artifact:{aid}", summary),
+        # Read past the cap, so the frame can redact before it cuts: a secret straddling the
+        # requested length is then masked whole instead of reaching the model as a stub.
+        summary = _art.summarize_for_llm(rec, max_chars=max_chars + _READ_SLACK)
+        mark = summary.find(_ART_CONTENT_MARK)
+        limit = (mark + len(_ART_CONTENT_MARK) + max_chars) if mark >= 0 else None
+        await session.emit("tool_result", tool="read_artifact", text=_redact_cut(summary, 200),
+                           is_error=False, meta=True)
+        return {"id": tc.id, "content": frame_untrusted(f"artifact:{aid}", summary,
+                                                        max_chars=limit),
                 "is_error": False}
 
     if tc.name == "parse_artifact":
@@ -1048,10 +1209,12 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
             await session.emit("tool_result", tool="parse_artifact", text=why, is_error=True, meta=True)
             return {"id": tc.id, "content": why, "is_error": True}
         path_arg = (routing.get("path_arg", "path") if not explicit else _parser_path_arg(info))
+        options, why = parser_options(
+            info, path_arg, {"process_name": args["process_name"]} if args.get("process_name") else {})
+        if why:
+            return {"id": tc.id, "content": f"parse_artifact refused: {why}.", "is_error": True}
 
-        call_args = {path_arg: resolved}
-        if args.get("process_name"):
-            call_args["process_name"] = args["process_name"]
+        call_args = {path_arg: resolved, **options}
         out = await _gated_mcp_call(session, host, registry, qualified, call_args,
                                     display_args={**call_args, path_arg: rec.get("name")})
         if not out["executed"]:
@@ -1233,7 +1396,9 @@ async def _ensure_static(session: Session) -> None:
     session.static_strings = res.get("strings", [])
     session.static_imports = res.get("imports", [])
     session.attack_surface = res.get("attack_surface", {})
-    summary = (res.get("report_markdown") or "")[:3500]
+    # Redacted before it is cut, like every capped channel (frame_untrusted redacts again; that
+    # is idempotent).
+    summary = _cut(_frame_redact(res.get("report_markdown") or ""), 3500)
     # The attack surface (sinks/sources) is NOT a set of findings — it is where to aim
     # the static (Ghidra source→sink) and dynamic (x64dbg) work. Hand it to the agent explicitly so
     # it investigates and only records a finding once a path is actually demonstrated.
@@ -1362,7 +1527,7 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
             completion_checked = False
             f_before = len(session.findings)
             c_before = len(session._call_counts)
-            offered = _llm_mod.offered_names(tools)
+            offered = offered_tool_names(session, registry, tools, provider_name)
             # Every call gets a result bound to its own id, whatever the dispatcher returned.
             results = [_llm_mod.as_tool_result(c, await _dispatch(session, host, registry, c,
                                                                   offered=offered))
