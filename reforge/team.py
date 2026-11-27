@@ -145,7 +145,7 @@ def project_status(session) -> str:
         lines.append(f"Deterministic leads awaiting review: {len(leads)} (the recon role reviews them).")
     for rep in (getattr(session, "role_reports", []) or [])[-6:]:
         lines.append(f"Role {rep['role']}{' (paused)' if rep.get('paused') else ''}: "
-                     f"{agent._redact_cut(rep['summary'], 300)}")
+                     f"{agent._redact_cut(rep['summary'], 300, session)}")
     return "\n".join(lines)
 
 
@@ -209,7 +209,7 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
     session._call_counts = {}
     findings_before = len(session.findings)
     await session.emit("role_start", role=role_name,
-                       task=agent._cut(agent._evidence_redact(task), 500), resume=resume)
+                       task=agent._cut(agent._evidence_redact(task, session), 500), resume=resume)
     paused = False
     try:
         text = await agent._loop(session, ctx, max_steps=min(role["max_steps"],
@@ -227,9 +227,9 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
     full = (text or "").strip() or _last_text(role_messages) or "(the role returned no summary)"
     # Redacted, then cut (never the other way round: a cut can leave a secret too short for its
     # pattern). The stored copy is the host's; the lead's copy is framed below.
-    summary = agent._cut(agent._evidence_redact(full), _SUMMARY_CAP)
+    summary = agent._cut(agent._evidence_redact(full, session), _SUMMARY_CAP)
     added = len(session.findings) - findings_before
-    report = {"role": role_name, "task": agent._cut(agent._evidence_redact(task), 1000),
+    report = {"role": role_name, "task": agent._cut(agent._evidence_redact(task, session), 1000),
               "summary": summary, "ts": time.time(), "findings_added": added, "paused": paused}
     session.role_reports.append(report)
     await session.emit("role_end", **report)
@@ -238,7 +238,8 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
     # The summary was written by a model that read tool output, so it can carry what the target
     # planted. The lead plans from it: it gets it as framed data, with ReTrace's status line
     # outside the frame.
-    return head + agent.frame_untrusted(f"role:{role_name}", full, max_chars=_SUMMARY_CAP)
+    return head + agent.frame_untrusted(f"role:{role_name}", full, max_chars=_SUMMARY_CAP,
+                                       session=session)
 
 
 def _last_text(messages: List[Dict[str, Any]]) -> str:
