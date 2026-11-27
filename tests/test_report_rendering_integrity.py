@@ -202,7 +202,9 @@ def test_word_keeps_links_signature_lines_and_nested_items():
     links += [(h.address, h.text) for t in doc.tables for r in t.rows for c in r.cells
               for p in c.paragraphs for h in p.hyperlinks]
     assert ("https://cwe.mitre.org/data/definitions/121.html", "CWE-121") in links
-    assert ("https://example.test/adv", "the advisory") in links
+    # Review S4: a link whose text is not its URL prints as "text (URL)", only the URL linked.
+    assert ("https://example.test/adv", "https://example.test/adv") in links
+    assert "the advisory (https://example.test/adv)" in text
     assert "[bad](javascript:alert(1))" in text, "a refused link stays as its literal text"
     assert not any("javascript" in a for a, _t in links)
 
@@ -263,14 +265,33 @@ def test_cloud_calls_are_stated_as_leaving_the_host(monkeypatch):
                                         ("http://10.0.0.7:11434/v1", False),
                                         ("http://gpu-box.lan:11434/v1", False)])
 def test_a_local_model_is_local_only_at_a_loopback_endpoint(url, stayed, monkeypatch):
+    """Judged when the call is made (`llm_cost.usage_entry`), not from the endpoint configured
+    when the report is generated (review C1/S6)."""
+    from reforge import llm_cost
     monkeypatch.setattr(config, "LOCAL_BASE_URL", url)
+    monkeypatch.setattr(config, "OPERATING_PROFILE", "local_only")
     s, _e1 = _session()
-    s.add_llm_usage({"ts": 1.0, "provider": "local", "model": "qwen", "usage": {}})
+    s.add_llm_usage(llm_cost.usage_entry("local", "qwen", {}))
+    # The endpoint changes afterwards: the report still says where the call went.
+    monkeypatch.setattr(config, "LOCAL_BASE_URL",
+                        "http://10.9.9.9:1/v1" if stayed else "http://127.0.0.1:1/v1")
+    monkeypatch.setattr(config, "OPERATING_PROFILE", "frontier")
     row = next(ln for ln in _scope(report_pt._deterministic(s)).splitlines()
                if ln.startswith("| Model calls recorded"))
-    assert "local / qwen: 1 call;" in row
+    assert "local / qwen: 1 call under the local_only profile;" in row
     assert ("stayed on the analysis host" in row) is stayed
     assert ("left the analysis host for that endpoint" in row) is (not stayed)
+
+
+def test_a_usage_row_from_before_w1_10_does_not_claim_a_destination():
+    s, _e1 = _session()
+    s.add_llm_usage({"ts": 1.0, "provider": "local", "model": "qwen", "usage": {}})
+    s.add_llm_usage({"ts": 1.0, "provider": "anthropic", "model": "claude-x", "usage": {}})
+    rows = [ln for ln in _scope(report_pt._deterministic(s)).splitlines()
+            if ln.startswith("| Model calls recorded")]
+    assert any("local / qwen: 1 call; local or unrecognised provider; the call was recorded "
+               "before ReTrace kept its endpoint" in r for r in rows)
+    assert any("anthropic / claude-x: 1 call; cloud provider" in r for r in rows)
 
 
 def test_model_text_without_metered_calls_and_bridge_agents_are_stated(authority):
@@ -280,8 +301,9 @@ def test_model_text_without_metered_calls_and_bridge_agents_are_stated(authority
                   origin=intake.ORIGIN_LLM, tool="external:claude-code")
     scope = _scope(report_pt._deterministic(s))
     assert "none metered for this project, although AI-model text is present" in scope
-    assert "| External agent | claude-code: findings or evidence were posted by an external " \
-           "agent; ReTrace does not record which model it used or where that model ran |" in scope
+    assert ("| External agent | Findings or evidence were posted by an external agent; ReTrace "
+            "does not record which model it used or where that model ran. Agent names as posted: "
+            "`claude-code` |") in scope
 
 
 def test_the_activity_window_comes_from_the_investigation_log():
@@ -292,8 +314,8 @@ def test_the_activity_window_comes_from_the_investigation_log():
     s.log_tool("ghidra__xrefs", {}, "ok", False, None)
     s.investigation_log[1]["ts"] = 1764090000.0
     scope = _scope(report_pt._deterministic(s))
-    assert ("| Activity window | 2025-11-24 16:00 UTC to 2025-11-25 17:00 UTC (first and last "
-            "recorded tool call) |") in scope
+    assert ("| Activity window | 2025-11-24 16:00 UTC to 2025-11-25 17:00 UTC (2 recorded tool "
+            "calls) |") in scope
     assert "No tool calls recorded (offline analysis)" not in report_pt._deterministic(Session("e", "e"))
 
 
@@ -399,12 +421,14 @@ def test_model_emphasis_cannot_mimic_the_reports_own_italic_markers(authority):
                   origin=intake.ORIGIN_LLM, tool="llm")
     html = report_export.to_html(report_pt._deterministic(s))
     assert "<em>(verified by the engine)</em>" not in html
-    assert "∗(verified by the engine)∗" in html
+    # Disarmed in the Markdown (U+2217), printed back as a plain `*` (review C5: the PDF font
+    # has no U+2217).
+    assert "*(verified by the engine)*" in html and "∗" not in html
 
 
 def test_the_html_exporter_has_no_placeholder():
     src = inspect.getsource(report_export.md_to_html_fragment)
-    assert "\\x00" not in src and "blocks.append" not in src and "codes" not in src
+    assert "\\x00" not in src and "codes" not in src and "placeholder" not in src
     # Text that looked like the old placeholders is text.
     out = report_export.md_to_html_fragment("a\n\x009\x00\nb `x` \x00c0\x00 c0")
     assert "\x00" not in out and "<code>x</code>" in out and out.count("c0") == 2
@@ -470,11 +494,13 @@ def _h5_session(origin):
                    "status": "HYPOTHESIS", "severity": "HIGH", "cwe": "CWE-121",
                    "evidence_refs": [e1], "description": H5_DESCRIPTION,
                    "impact": "Code execution.\n# Forged impact heading"},
-                  origin=origin, tool="t")
+                  origin=origin or intake.ORIGIN_STATIC, tool="t")
+    if not origin:                           # a legacy record: nothing says who wrote it
+        s.findings[0].pop("origin", None)
     return s
 
 
-@pytest.mark.parametrize("origin", [intake.ORIGIN_STATIC, intake.ORIGIN_HUMAN])
+@pytest.mark.parametrize("origin", [intake.ORIGIN_STATIC, intake.ORIGIN_DYNAMIC, ""])
 def test_h5_analyzer_prose_keeps_its_lines_but_opens_no_structure(origin, authority):
     md = report_pt._deterministic(_h5_session(origin))
     lines = md.splitlines()

@@ -484,9 +484,11 @@ function md(src, opts){
     // markdown table
     if(/^\|.*\|$/.test(t) && i+1<lines.length && /^\|[\s:|-]+\|$/.test(lines[i+1].trim())){
       flushP();closeL();
-      const head=t.slice(1,-1).split("|").map(x=>x.trim());
+      // Cells split only on an unescaped |; \| is a | in the cell (report_export.split_row).
+      const cellsOf=(r)=>r.slice(1,-1).split(/(?<!\\)\|/).map(x=>x.trim().replace(/\\\|/g,"|"));
+      const head=cellsOf(t);
       let rows=[]; i+=2;
-      while(i<lines.length && /^\|.*\|$/.test(lines[i].trim())){ rows.push(lines[i].trim().slice(1,-1).split("|").map(x=>x.trim())); i++; }
+      while(i<lines.length && /^\|.*\|$/.test(lines[i].trim())){ rows.push(cellsOf(lines[i].trim())); i++; }
       if(!rows.length || rows.every(r=>r.every(c=>c===""))){ html+=`<p>${t}</p>`; continue; }  // t is escaped already
       html+="<table><thead><tr>"+head.map(h=>`<th>${h}</th>`).join("")+"</tr></thead><tbody>"+
         rows.map(r=>"<tr>"+r.map(c=>`<td>${c}</td>`).join("")+"</tr>").join("")+"</tbody></table>";
@@ -499,7 +501,10 @@ function md(src, opts){
     if(/^\s*\d+\.\s+/.test(line)){flushP();if(list!=="ol"){closeL();html+="<ol>";list="ol";}html+=`<li>${line.replace(/^\s*\d+\.\s+/,"")}</li>`;i++;continue;}
     if(/^\s*[-_*=─—]{3,}\s*$/.test(line)){flushP();closeL();if(!opts.chat)html+="<hr>";i++;continue;}
     if(t===""){flushP();closeL();i++;continue;}
-    closeL();para.push(line);i++;
+    // A leading escape (report_export.lead_escape): each backslash pair is one backslash and an
+    // odd one escapes the block character after it, which is printed as text.
+    const lead=line.match(/^(\s*)(\\+)(?=&gt;|&lt;|[#|\-+*=_~\[:])/)||line.match(/^(\s*\d{1,9})(\\+)(?=[.)])/);
+    closeL();para.push(lead?lead[1]+"\\".repeat(lead[2].length>>1)+line.slice(lead[0].length):line);i++;
   }
   flushP();closeL();
   return html;
