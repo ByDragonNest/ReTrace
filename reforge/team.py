@@ -111,6 +111,9 @@ PROJECT_STATUS = {
 
 
 def project_status(session) -> str:
+    """The lead's view of the assessment. Plain text: the agent frames it as untrusted data
+    before the model sees it (`agent.frame_untrusted`), because finding titles and role
+    summaries are model-written after reading the target."""
     lines: List[str] = []
     prof = getattr(session, "target_profile", None) or {}
     if prof:
@@ -218,7 +221,10 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
     await session.emit("role_end", **report)
     head = f"[{role_name} {'PAUSED - waiting for the operator' if paused else 'finished'}; " \
            f"{added} new finding(s)]\n"
-    return head + summary
+    # The summary was written by a model that read tool output, so it can carry what the target
+    # planted. The lead plans from it: it gets it as framed data, with ReTrace's status line
+    # outside the frame.
+    return head + agent.frame_untrusted(f"role:{role_name}", summary)
 
 
 def _last_text(messages: List[Dict[str, Any]]) -> str:

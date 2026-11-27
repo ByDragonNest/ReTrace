@@ -1061,6 +1061,27 @@ async def parse_artifact(pid: str, aid: str, body: ArtifactParseIn | None = None
 
     if host is None:
         raise HTTPException(503, "MCP host is not started yet")
+    # The same rule as the agent's parse_artifact: parsers only, through the gateway's policy and
+    # the isolation check. An explicit `tool` used to reach any MCP tool with any arguments here.
+    # The analyst who posts this request is the one deciding, so a parser that would ask for
+    # approval in the agent loop runs; a tool the manifest forces to always ask is refused,
+    # since this route has no approval card to show.
+    from . import policy as _policy
+
+    info = host.tools.get(qualified)
+    hint = getattr(info, "risk_class", "") or ""
+    why = agent.parser_refusal(qualified, hint)
+    if why:
+        raise HTTPException(403, why)
+    requires, rclass, reason = _policy.requires_approval(
+        qualified, getattr(config, "SAFETY_MODE", "assisted"), hint)
+    if requires and _policy.resolve_risk(qualified, hint).get("requires_approval_always"):
+        raise HTTPException(403, f"'{qualified}' always requires approval ({reason}); "
+                                 "run it from the agent, where the approval card is shown")
+    try:
+        execution.check(rclass, config)
+    except execution.ExecutionRefused as exc:
+        raise HTTPException(403, str(exc))
     call_args = {path_arg: resolved}
     for k, v in (body.args or {}).items():
         if not k.startswith("__"):

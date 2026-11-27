@@ -199,6 +199,52 @@ class TurnResult:
     usage: Dict[str, Any] = field(default_factory=dict)
 
 
+# --------------------------------------------------------------------------- offered tools
+# The tools list sent with a request is a statement of what the model may call in that step. Only
+# Anthropic's API enforces it, and only partly: an OpenAI-compatible local server (Ollama, LM
+# Studio, llama.cpp) returns whatever name the model wrote in `tool_calls`. Without a check on our
+# side, a team-mode lead that was offered only `delegate` and `project_status` could drive Ghidra
+# directly, and text planted in the target could name a tool the step never offered.
+def offered_names(tools: List[Dict[str, Any]]) -> frozenset:
+    """Names of the tools sent to the model for one step."""
+    return frozenset(str(t.get("name")) for t in (tools or []) if t.get("name"))
+
+
+def unoffered_refusal(name: str, offered) -> str:
+    """"" when `name` was offered in this step; otherwise the refusal the model is shown.
+
+    `offered=None` means the caller sent no list (a direct dispatch in a test, the bridge); the
+    agent loop always passes one.
+    """
+    if offered is None or name in offered:
+        return ""
+    return (f"Refused: '{name}' was not in the tool list offered for this step, so it was not "
+            "executed. Call one of the offered tools; use search_tools to load another one if "
+            "your role allows it.")
+
+
+def tool_result(call_id: str, content: Any, is_error: bool = False) -> Dict[str, Any]:
+    """One well-formed neutral tool result: `{"id", "content", "is_error"}`."""
+    return {"id": str(call_id or ""), "content": "" if content is None else str(content),
+            "is_error": bool(is_error)}
+
+
+def as_tool_result(call: "ToolCall", result: Any) -> Dict[str, Any]:
+    """Normalise whatever a dispatcher returned into a result bound to `call.id`.
+
+    Both providers index `r["id"]` and `r["content"]` when they build the next request, and a
+    tool_use without a matching tool_result is rejected by the API. A refusal once came back as
+    `{"is_error", "execution_refused", "text"}` with neither key and crashed the turn with a
+    KeyError. The id always comes from the call, never from the dispatcher.
+    """
+    if not isinstance(result, dict):
+        return tool_result(call.id, result, False)
+    content = result.get("content")
+    if content is None:
+        content = result.get("text", "")
+    return tool_result(call.id, content, bool(result.get("is_error")))
+
+
 class BaseLLM:
     available = True
     #: Whether calling this provider sends data off the host. The egress gate keys on it, so a new
@@ -284,6 +330,11 @@ def _apply_redaction(system: str, messages: List[Dict]):
             for block in content:
                 if isinstance(block, dict) and isinstance(block.get("text"), str):
                     blocks.append({**block, "text": _redact.redact(block["text"])})
+                elif isinstance(block, dict) and isinstance(block.get("content"), str):
+                    # A tool_result block carries its text in `content`. It was classified as
+                    # part of the payload (`_payload_text`) but skipped here, so tool output -
+                    # digests, credentials - went to the remote model unredacted.
+                    blocks.append({**block, "content": _redact.redact(block["content"])})
                 else:
                     blocks.append(block)
             out_messages.append({**message, "content": blocks})
@@ -346,8 +397,9 @@ class AnthropicLLM(BaseLLM):
                     out.append({"role": "assistant", "content": content})
             elif m["role"] == "tool":
                 out.append({"role": "user", "content": [
-                    {"type": "tool_result", "tool_use_id": r["id"],
-                     "content": r["content"] or "(no output)", "is_error": r["is_error"]}
+                    {"type": "tool_result", "tool_use_id": r.get("id", ""),
+                     "content": r.get("content") or r.get("text") or "(no output)",
+                     "is_error": bool(r.get("is_error"))}
                     for r in m["results"]]})
         return out
 
@@ -424,8 +476,8 @@ class LocalLLM(BaseLLM):
                 out.append(msg)
             elif m["role"] == "tool":
                 for r in m["results"]:
-                    out.append({"role": "tool", "tool_call_id": r["id"],
-                                "content": r["content"] or "(no output)"})
+                    out.append({"role": "tool", "tool_call_id": r.get("id", ""),
+                                "content": r.get("content") or r.get("text") or "(no output)"})
         return out
 
     @staticmethod

@@ -21,8 +21,8 @@
     },
     {
       "name": "procmon_export_graph_events",
-      "risk_class": "write_or_patch",
-      "capability": "Return a compact graph-ready projection of the loaded Procmon summary.",
+      "risk_class": "safe_read",
+      "capability": "Return a compact graph-ready projection of the loaded Procmon summary. A pure read of the loaded trace: it writes no file.",
       "cost": "medium"
     },
     {
@@ -35,13 +35,15 @@
       "name": "procmon_load_artifact",
       "risk_class": "safe_read",
       "capability": "Alias for procmon_load_xml used by artifact routers that pass a resolved workspace path.",
-      "cost": "medium"
+      "cost": "medium",
+      "parser": true
     },
     {
       "name": "procmon_load_xml",
       "risk_class": "safe_read",
       "capability": "Load a Procmon XML export and build an in-memory searchable event index.",
-      "cost": "medium"
+      "cost": "medium",
+      "parser": true
     },
     {
       "name": "procmon_query_events",

@@ -119,7 +119,9 @@ def test_the_agent_refuses_before_asking_for_approval():
 
     from reforge import agent
 
-    source = inspect.getsource(agent._dispatch)
+    # Since W1-6 the gate lives in `_gated_mcp_call`, the one path every MCP call takes
+    # (tests/test_prompt_injection.py pins that no other path calls the host).
+    source = inspect.getsource(agent._gated_mcp_call)
     check_at = source.index("execution.check(")
     approval_at = source.index("request_approval(")
     assert check_at < approval_at, \
