@@ -110,11 +110,14 @@ def risk(vulnerabilities: List[Dict[str, Any]],
     if confirmed:
         top = min(confirmed, key=lambda f: sev.severity_rank(f.get("severity")))
         band = sev.norm_severity(top.get("severity"), "INFO")
-        basis = (f"{len(confirmed)} confirmed vulnerability"
-                 f"{'' if len(confirmed) == 1 else 's'}; highest severity {band}.")
+        # Not "vulnerability" + "s" (W1-10: the dashboard printed the misspelt plural).
+        basis = (f"{len(confirmed)} confirmed "
+                 f"{'vulnerability' if len(confirmed) == 1 else 'vulnerabilities'}; "
+                 f"highest severity {band}.")
         if open_:
-            basis += (f" {len(open_)} unconfirmed candidate{'' if len(open_) == 1 else 's'} "
-                      f"remain; if all were confirmed the risk would be {potential}.")
+            basis += (f" {len(open_)} unconfirmed "
+                      f"{'candidate remains' if len(open_) == 1 else 'candidates remain'}; "
+                      f"if all were confirmed the risk would be {potential}.")
     else:
         top = worst
         band = "NONE"
