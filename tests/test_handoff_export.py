@@ -606,7 +606,9 @@ def test_s1_a_stray_triple_backtick_cannot_flip_the_appendix_b_fences(authority)
     report = report_pt._deterministic(s)
     app = _appendix_b(report)
     assert "ghidra__strings: ''' banner" in app, "the summary cell is neutralised like prose"
-    assert "ghidra__strings ˋˋˋ x" in report, "_cell defangs a backtick run (Appendix A)"
+    # W1-10 review S4: an Appendix A tool name is a code span (backticks removed), so it can
+    # open no code block and be no link or emphasis; it used to be a defanged plain cell.
+    assert "| `ghidra__strings x` | 1 | 0 |" in report, "Appendix A tool name as a code span"
     assert report_pt._cell("a ``` b ```` c `` d") == "a ˋˋˋ b ˋˋˋˋ c `` d"
     html = report_export.to_html(report)
     _assert_excerpt_inert(html)

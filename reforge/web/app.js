@@ -466,7 +466,22 @@ function md(src, opts){
   src = esc(src);
   // Inline code is set aside so emphasis and links never rewrite it, then put back.
   src = src.replace(/`([^`]+)`/g,(m,c)=>{codes.push(`<code>${c}</code>`);return `\u0000c${codes.length-1}\u0000`;});
-  src = src.replace(/\*\*([^*]+)\*\*/g,"<strong>$1</strong>").replace(/(^|[^*])\*([^*\n]+)\*/g,"$1<em>$2</em>");
+  // Bold and italic as the exporters pair them (report_export._emphasis_pairs), line by line:
+  // two adjacent runs of the same length (one or two *), a non-space just inside each, neither
+  // after a backslash. A looser rule paired "** x **", which the report leaves as text.
+  const emph=(ln)=>{
+    const runs=[...ln.matchAll(/\*+/g)].map(m=>[m.index,m.index+m[0].length]), tag={};
+    for(let k=0;k+1<runs.length;){
+      const [a,b]=runs[k],[c,d]=runs[k+1],n=b-a;
+      if(n===d-c&&(n===1||n===2)&&b<ln.length&&!/\s/.test(ln[b])&&!/\s/.test(ln[c-1])&&ln[a-1]!=="\\"&&ln[c-1]!=="\\"){
+        const t=n===2?"strong":"em"; tag[a]=[b,`<${t}>`]; tag[c]=[d,`</${t}>`]; k+=2;
+      } else k++;
+    }
+    let out="",pos=0;
+    for(const [a] of runs){ if(tag[a]){ out+=ln.slice(pos,a)+tag[a][1]; pos=tag[a][0]; } }
+    return out+ln.slice(pos);
+  };
+  src = src.split("\n").map(emph).join("\n");
   // src is already escaped: undo that for the URL, validate it, and escape it once for the
   // attribute. A rejected target is kept whole as inert (already escaped) text.
   src = src.replace(/\[([^\]]+)\]\((https?:[^)]+)\)/g,(m,text,url)=>{
@@ -483,9 +498,11 @@ function md(src, opts){
     // markdown table
     if(/^\|.*\|$/.test(t) && i+1<lines.length && /^\|[\s:|-]+\|$/.test(lines[i+1].trim())){
       flushP();closeL();
-      const head=t.slice(1,-1).split("|").map(x=>x.trim());
+      // Cells split only on an unescaped |; \| is a | in the cell (report_export.split_row).
+      const cellsOf=(r)=>r.slice(1,-1).split(/(?<!\\)\|/).map(x=>x.trim().replace(/\\\|/g,"|"));
+      const head=cellsOf(t);
       let rows=[]; i+=2;
-      while(i<lines.length && /^\|.*\|$/.test(lines[i].trim())){ rows.push(lines[i].trim().slice(1,-1).split("|").map(x=>x.trim())); i++; }
+      while(i<lines.length && /^\|.*\|$/.test(lines[i].trim())){ rows.push(cellsOf(lines[i].trim())); i++; }
       if(!rows.length || rows.every(r=>r.every(c=>c===""))){ html+=`<p>${t}</p>`; continue; }  // t is escaped already
       html+="<table><thead><tr>"+head.map(h=>`<th>${h}</th>`).join("")+"</tr></thead><tbody>"+
         rows.map(r=>"<tr>"+r.map(c=>`<td>${c}</td>`).join("")+"</tr>").join("")+"</tbody></table>";
@@ -498,7 +515,10 @@ function md(src, opts){
     if(/^\s*\d+\.\s+/.test(line)){flushP();if(list!=="ol"){closeL();html+="<ol>";list="ol";}html+=`<li>${line.replace(/^\s*\d+\.\s+/,"")}</li>`;i++;continue;}
     if(/^\s*[-_*=─—]{3,}\s*$/.test(line)){flushP();closeL();if(!opts.chat)html+="<hr>";i++;continue;}
     if(t===""){flushP();closeL();i++;continue;}
-    closeL();para.push(line);i++;
+    // A leading escape (report_export.lead_escape): each backslash pair is one backslash and an
+    // odd one escapes the block character after it, which is printed as text.
+    const lead=line.match(/^(\s*)(\\+)(?=&gt;|&lt;|[#|\-+*=_~\[:])/)||line.match(/^(\s*\d{1,9})(\\+)(?=[.)])/);
+    closeL();para.push(lead?lead[1]+"\\".repeat(lead[2].length>>1)+line.slice(lead[0].length):line);i++;
   }
   flushP();closeL();
   return html;

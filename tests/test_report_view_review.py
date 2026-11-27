@@ -41,6 +41,13 @@ def _add(s, f, origin=intake.ORIGIN_LLM, tool="llm"):
     s.add_finding(f, origin=origin, tool=tool)
 
 
+def _cells(row: str) -> list:
+    """A Markdown row's cells as both exporters and GFM read them: split on a `|` with no
+    backslash before it (W1-10: cells escape `|` as `\\|`; a plain `split("|")` counted the
+    escaped ones as columns)."""
+    return report_export.split_row(row)
+
+
 def _table_with(md: str, needle: str):
     """(header cells, row cells) of the first table row containing `needle`."""
     lines = md.splitlines()
@@ -49,8 +56,7 @@ def _table_with(md: str, needle: str):
             j = i
             while j > 0 and lines[j - 1].startswith("|"):
                 j -= 1
-            head = [c.strip() for c in lines[j].strip()[1:-1].split("|")]
-            return head, [c.strip() for c in ln.strip()[1:-1].split("|")]
+            return _cells(lines[j]), _cells(ln)
     raise AssertionError(f"no table row with {needle!r}")
 
 
@@ -170,8 +176,7 @@ def test_s1_bridge_forgery_and_crash(tmp_path, monkeypatch, authority):
                 j = i
                 while lines[j - 1].startswith("|"):
                     j -= 1
-                head = [c.strip() for c in lines[j].strip()[1:-1].split("|")]
-                row = [c.strip() for c in ln.strip()[1:-1].split("|")]
+                head, row = _cells(lines[j]), _cells(ln)
                 assert len(row) == len(head), ln
                 title = next(c for c in row if c.startswith("Stack overflow in parse_hdr"))
                 assert title.endswith("(model)"), row
@@ -249,9 +254,11 @@ def test_s4_a_pipe_cannot_add_columns_in_markdown(authority):
         j = i
         while lines[j - 1].startswith("|"):
             j -= 1
-        head = lines[j].strip()[1:-1].split("|")
-        assert len(lines[i].strip()[1:-1].split("|")) == len(head), lines[i]
-    assert "x ¦ y ¦ z" in md and "run it ¦ CONFIRMED_DYNAMIC ¦ agrees" in md
+        assert len(_cells(lines[i])) == len(_cells(lines[j])), lines[i]
+    # W1-10: the cell holds its text, `|` escaped (it used to print U+00A6).
+    assert "x \\| y \\| z" in md and "run it \\| CONFIRMED_DYNAMIC \\| agrees" in md
+    _head, row = _table_with(md, "run it")
+    assert "run it | CONFIRMED_DYNAMIC | agrees (model)" in row
 
 
 def test_s4_a_pipe_cannot_add_columns_in_html(authority):
@@ -625,11 +632,18 @@ def test_r3_fix3_symbol_names_survive_byte_for_byte(authority, origin):
     md = report_pt._deterministic(s)
     entry = _entry(md, "Overflow in __vsnprintf_wrapper")
     assert entry.splitlines()[0].endswith(" Overflow in __vsnprintf_wrapper"), "heading"
-    assert "| Location | a.exe+0x1400 (__vsnprintf_wrapper) |" in entry
+    # W1-10 review S4: the location is a code span (no link or emphasis can form in it).
+    assert "| Location | `a.exe+0x1400 (__vsnprintf_wrapper)` |" in entry
     desc = next(ln for ln in entry.splitlines() if ln.startswith("**Description"))
+    # W1-10 security re-check N1: a `*` with another `*` later in the text is written as its
+    # look-alike in the Markdown (U+2217), so no reader can pair them; every exporter prints it
+    # back as `*`, so the symbols reach the reader byte for byte.
+    shown = report_export.plain_text(desc)
     for symbol in ("__imp_strcpy", "char *buf", "*argv[1]", "sub_401000"):
-        assert symbol in desc, symbol
-    assert "​" not in md and "∗buf" not in md
+        assert symbol in shown, symbol
+    html = report_export.to_html(md)
+    assert "char *buf[64]" in html and "*argv[1]" in html and "∗" not in html
+    assert "​" not in md
 
 
 def test_r3_fix3_an_observation_location_is_a_code_span(authority):
@@ -657,9 +671,12 @@ def test_r3_fix4_admit_legacy_keeps_the_stored_model_enrichment(authority):
 
 
 def test_r3_fix5_appendix_a_and_b_cells_go_through_cell(authority):
-    s, _ = _session(location={"function": "f\n## Forged A | x"})
-    s.add_evidence(evidence.make("ghidra", "summary\n### Forged B | y", "other output",
-                                 tool_name="ghidra__decompile_function"))
+    s, e1 = _session(location={"function": "f\n## Forged A | x"})
+    e2 = s.add_evidence(evidence.make("ghidra", "summary\n### Forged B | y", "other output",
+                                      tool_name="ghidra__decompile_function"))
+    # W1-10 security re-check N3: Appendix B lists the records a finding cites.
+    _add(s, {"title": "Lead", "location": "fn", "status": "HYPOTHESIS", "severity": "LOW",
+             "evidence_refs": [e1, e2]})
     s.log_tool("bridge_tool\n## Forged C | z", {}, "ok", False, None)
     md = report_pt._deterministic(s)
     assert not any(ln.startswith("## Forged") or ln.startswith("### Forged")
@@ -669,7 +686,7 @@ def test_r3_fix5_appendix_a_and_b_cells_go_through_cell(authority):
         part = part[:part.index("\n### ", 5)]
         rows = [ln for ln in part.splitlines() if ln.startswith("|")]
         assert rows, section
-        widths = {len(ln.strip()[1:-1].split("|")) for ln in rows}
+        widths = {len(_cells(ln)) for ln in rows}
         assert len(widths) == 1, rows
 
 

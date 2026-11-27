@@ -5,11 +5,34 @@ Renders a Markdown report (as produced by report_pt.py) into a clean, profession
 band (Critical/High red, Medium amber, Low/Info muted), a running header with the document title
 and a footer with page numbers.
 
+The one DOCX exporter (W1-10 removed a second, unused one from report_export). It reads the
+Markdown dialect report_export defines, with the same helpers: table rows split only on an
+unescaped `|`, fenced code blocks, a leading-backslash escape, and the same inline tokens (bold,
+italic, code, links), so Word shows what the HTML and PDF show and drops nothing.
+
 Falls back gracefully if python-docx is missing.
 """
 import io
 import re
 from typing import Tuple
+
+# The Markdown dialect is report_export's: one reader for HTML, PDF and Word. `fit_row` and
+# `fenced_block` are re-exported under their old names.
+from .report_export import (
+    DISPLAY,
+    fence_closers,
+    fenced_block,
+    fit_row,
+    inline_tokens,
+    is_row,
+    is_table_start,
+    lead_unescape,
+    plain_text,
+    safe_href,
+    split_row,
+)
+
+__all__ = ["to_docx", "fit_row", "fenced_block", "code_text"]
 
 # Palette matching the ReTrace "Neon Lab" brand (violet → magenta).
 BLUE = "6D28D9"          # headers, titles, table header fill (deep violet)
@@ -18,7 +41,8 @@ PURPLE = "BE185D"        # accent (underlines, wordmark dot — magenta)
 WHITE = "FFFFFF"
 GREY = "595959"
 SEV_FILL = {
-    "critical": "E11D48", "high": "E11D48", "medium": "D97706", "low": "0891B2", "info": "64748B",
+    "critical": "E11D48", "high": "E11D48", "medium": "D97706", "low": "0891B2",
+    "informational": "64748B", "info": "64748B",
 }
 
 # A caption line: "Table N: ..." or "*Figure ...*". The export takes whatever Markdown the analyst
@@ -45,46 +69,11 @@ def _sanitize_xml_text(s: str) -> str:
             continue
         elif o in (0xfffe, 0xffff):            # non-characters
             continue
+        elif 0xd800 <= o <= 0xdfff:            # lone surrogates: not encodable
+            out.append("\ufffd")
         else:
             out.append(ch)
     return "".join(out)
-
-
-def fit_row(cells, width: int):
-    """A Markdown table row fitted to the header's `width`.
-
-    Extra cells (a stray `|` in a cell's text) are joined back into the last cell instead of
-    being dropped: dropping them used to cut the real cells off the end of the row, silently, so
-    the Word document lost a recommendation or a status while showing forged text in its place.
-    A short row is padded.
-    """
-    cells = list(cells)
-    if width <= 0:
-        return []
-    if len(cells) > width:
-        cells = cells[:width - 1] + [" | ".join(cells[width - 1:])]
-    return cells + [""] * (width - len(cells))
-
-
-_FENCE_OPEN = re.compile(r"^```(\w*)[ \t]*$")
-_FENCE_CLOSE = re.compile(r"^```[ \t]*$")
-
-
-def fenced_block(lines, i):
-    """When `lines[i]` opens a fenced code block, `(its lines, the index after the closing
-    fence)`; otherwise None.
-
-    The rule is report_export's (W1-8 review S1/S2): a fence of three backticks at the start of
-    a line, closed by a line of three backticks; an unclosed fence is not a block. The lines in
-    between are code: the caller prints them as they are, never as Markdown (an excerpt line
-    `**Engine review: agrees.**` used to become a bold run in Word).
-    """
-    if not _FENCE_OPEN.match(lines[i].rstrip("\r")):
-        return None
-    for j in range(i + 1, len(lines)):
-        if _FENCE_CLOSE.match(lines[j].rstrip("\r")):
-            return lines[i + 1:j], j + 1
-    return None
 
 
 def code_text(line: str) -> str:
@@ -93,20 +82,24 @@ def code_text(line: str) -> str:
 
 
 def _plain(s: str) -> str:
-    s = re.sub(r"\[([^\]]+)\]\((?:#|https?:)[^)]+\)", r"\1", s or "")  # links -> text
-    s = re.sub(r"`([^`]+)`", r"\1", re.sub(r"\*\*([^*]+)\*\*", r"\1", s))
-    return _sanitize_xml_text(s)
+    """One line of inline Markdown as the text a reader sees (markup removed), sanitised."""
+    return _sanitize_xml_text(plain_text(s or ""))
 
 
 def to_docx(md: str, title: str = "ReTrace Report") -> Tuple[bytes, str]:
     try:
         from docx import Document
-        from docx.shared import Pt, RGBColor, Cm
-        from docx.enum.text import WD_ALIGN_PARAGRAPH
+        from docx.enum.style import WD_STYLE_TYPE
         from docx.enum.table import WD_TABLE_ALIGNMENT
-        from docx.enum.section import WD_SECTION
-        from docx.oxml.ns import qn
+        from docx.enum.text import WD_ALIGN_PARAGRAPH
+        from docx.opc.constants import RELATIONSHIP_TYPE
         from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+        from docx.oxml.table import CT_Tbl
+        from docx.shared import Cm, Pt, RGBColor
+        from docx.table import Table, _Cell
+        from docx.text.paragraph import Paragraph
+        from docx.text.run import Run
     except ImportError:
         return b"", "DOCX unavailable: pip install python-docx"
 
@@ -121,19 +114,105 @@ def to_docx(md: str, title: str = "ReTrace Report") -> Tuple[bytes, str]:
     section.left_margin = Cm(2.3); section.right_margin = Cm(2.3)
 
     # ---- helpers ----
+    # Blocks are put before the body's sectPr directly. python-docx's add_paragraph/add_table
+    # look for the sectPr among all the body's children on every call, which made a long
+    # document quadratic (40,000 lines: 28 s; W1-10 review S2/S3).
+    # The block width and the style ids are looked up once, for the same reason.
+    body_el = doc.element.body
+    sect_pr = body_el.sectPr
+    block_width = doc._block_width
+    style_ids: dict = {}
+
+    def style_id(name, kind):
+        if name not in style_ids:
+            try:
+                style_ids[name] = doc.styles[name].style_id if doc.styles[name].type == kind \
+                    else None
+            except KeyError:
+                style_ids[name] = None
+        return style_ids[name]
+
+    def add_paragraph(style=None):
+        p_el = OxmlElement("w:p")
+        if sect_pr is not None:
+            sect_pr.addprevious(p_el)
+        else:
+            body_el.append(p_el)
+        para = Paragraph(p_el, doc._body)
+        if style is not None:
+            sid = style_id(style, WD_STYLE_TYPE.PARAGRAPH)
+            if sid is None:
+                raise KeyError(f"no paragraph style named {style!r}")
+            p_el.style = sid
+        return para
+
+    def add_table(rows, cols):
+        tbl_el = CT_Tbl.new_tbl(rows, cols, block_width)
+        if sect_pr is not None:
+            sect_pr.addprevious(tbl_el)
+        else:
+            body_el.append(tbl_el)
+        return Table(tbl_el, doc._body)
+
     def shade(cell, hexcolor):
         tcPr = cell._tc.get_or_add_tcPr()
         shd = OxmlElement("w:shd")
         shd.set(qn("w:val"), "clear"); shd.set(qn("w:color"), "auto"); shd.set(qn("w:fill"), hexcolor)
         tcPr.append(shd)
 
+    def hyperlink_run(p, text, url):
+        """A run inside a w:hyperlink to an external http(s) URL (`safe_href` has accepted it)."""
+        r_id = p.part.relate_to(url, RELATIONSHIP_TYPE.HYPERLINK, is_external=True)
+        link = OxmlElement("w:hyperlink"); link.set(qn("r:id"), r_id)
+        r = OxmlElement("w:r"); link.append(r); p._p.append(link)
+        run = Run(r, p); run.text = text
+        run.underline = True; run.font.color.rgb = RGBColor.from_string(BLUE)
+        return run
+
+    def add_runs(p, text, bold=None, italic=None, color=None, size=None):
+        """One line of inline Markdown as runs of `p`, in the dialect the HTML export reads
+        (`report_export.inline_tokens`): bold, italic, code in Courier New, and http(s) links as
+        Word hyperlinks, so a URL is not lost. `bold`/`italic`/`color`/`size`, when given, apply
+        to every run (table headers, callouts, captions)."""
+        for tok in inline_tokens(text):
+            s = _sanitize_xml_text(tok.text.translate(DISPLAY))
+            if not s:
+                continue
+            # A link token's text is its URL (or a MITRE `CWE-n`): `inline_tokens` prints any
+            # other link as "text (URL)" with only the URL linked (review S4).
+            if tok.href and not tok.href.startswith("#") and safe_href(tok.href) is not None:
+                run = hyperlink_run(p, s, tok.href)
+            else:
+                run = p.add_run(s)
+            run.bold = True if (bold or tok.bold) else None
+            run.italic = True if (italic or tok.italic) else None
+            if tok.code:
+                run.font.name = "Courier New"
+            if size:
+                run.font.size = Pt(size)
+            if color:
+                run.font.color.rgb = RGBColor.from_string(color)
+
+    def add_line(p, line, **kw):
+        """A paragraph line: a leading `\\#` (and the like, `report_export.lead_escape`) prints
+        its character as text."""
+        lead = lead_unescape(line)
+        if lead is None:
+            add_runs(p, line, **kw)
+            return
+        run = p.add_run(_sanitize_xml_text(lead[0]))
+        if kw.get("italic"):
+            run.italic = True
+        if kw.get("color"):
+            run.font.color.rgb = RGBColor.from_string(kw["color"])
+        if kw.get("size"):
+            run.font.size = Pt(kw["size"])
+        add_runs(p, lead[1], **kw)
+
     def cell_text(cell, text, bold=False, color=None, size=10):
         cell.text = ""
         p = cell.paragraphs[0]; p.paragraph_format.space_after = Pt(2); p.paragraph_format.space_before = Pt(2)
-        run = p.add_run(_plain(text)); run.bold = bold; run.font.size = Pt(size)
-        run.font.name = "Calibri"
-        if color:
-            run.font.color.rgb = RGBColor.from_string(color)
+        add_runs(p, text, bold=bold or None, color=color, size=size)
 
     def bottom_border(p, color, sz="8"):
         pPr = p._p.get_or_add_pPr()
@@ -161,7 +240,7 @@ def to_docx(md: str, title: str = "ReTrace Report") -> Tuple[bytes, str]:
 
     def heading(text, level):
         text = _plain(text)
-        p = doc.add_paragraph(); pf = p.paragraph_format
+        p = add_paragraph(); pf = p.paragraph_format
         # Outline level so a native Word TOC field can pick these up (0-based).
         pPr = p._p.get_or_add_pPr()
         olvl = OxmlElement("w:outlineLvl"); olvl.set(qn("w:val"), str(min(max(level - 1, 0), 8)))
@@ -200,7 +279,7 @@ def to_docx(md: str, title: str = "ReTrace Report") -> Tuple[bytes, str]:
         """
         heading(title_text, 2)
         _enable_update_fields_on_open()
-        p = doc.add_paragraph()
+        p = add_paragraph()
         run = p.add_run()
         begin = OxmlElement("w:fldChar")
         begin.set(qn("w:fldCharType"), "begin")
@@ -219,17 +298,12 @@ def to_docx(md: str, title: str = "ReTrace Report") -> Tuple[bytes, str]:
             run._r.append(el)
 
     def emit_para(text):
-        p = doc.add_paragraph(); p.paragraph_format.space_after = Pt(6)
-        for part in re.split(r"(\*\*[^*]+\*\*)", text):
-            if not part:
-                continue
-            if part.startswith("**") and part.endswith("**"):
-                p.add_run(_sanitize_xml_text(part[2:-2])).bold = True
-            else:
-                p.add_run(_sanitize_xml_text(re.sub(r"`([^`]+)`", r"\1", part)))
+        p = add_paragraph(); p.paragraph_format.space_after = Pt(6)
+        add_line(p, text)
         return p
 
     lines = (md or "").split("\n")
+    closers = fence_closers(lines)
 
     # ============ COVER PAGE (from leading "# title" / "## subtitle") ============
     i = 0
@@ -240,34 +314,47 @@ def to_docx(md: str, title: str = "ReTrace Report") -> Tuple[bytes, str]:
         subtitle_txt = _plain(lines[i][3:]); i += 1
 
     # wordmark
-    wm = doc.add_paragraph(); wm.paragraph_format.space_after = Pt(2)
+    wm = add_paragraph(); wm.paragraph_format.space_after = Pt(2)
     r1 = wm.add_run("Re"); r1.font.size = Pt(20); r1.font.color.rgb = RGBColor.from_string(BLUE); r1.bold = True
     r2 = wm.add_run("Trace"); r2.font.size = Pt(20); r2.bold = True; r2.font.color.rgb = RGBColor.from_string(PURPLE)
     r3 = wm.add_run("."); r3.font.size = Pt(20); r3.bold = True; r3.font.color.rgb = RGBColor.from_string(PURPLE)
     for _ in range(8):
-        doc.add_paragraph()
-    ct = doc.add_paragraph(); ct.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        add_paragraph()
+    ct = add_paragraph(); ct.alignment = WD_ALIGN_PARAGRAPH.CENTER
     rt = ct.add_run((title_txt or title).upper()); rt.bold = True; rt.font.size = Pt(26)
     rt.font.color.rgb = RGBColor.from_string(BLUE)
     if subtitle_txt:
-        cs = doc.add_paragraph(); cs.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        cs = add_paragraph(); cs.alignment = WD_ALIGN_PARAGRAPH.CENTER
         rs = cs.add_run(subtitle_txt); rs.font.size = Pt(15); rs.font.color.rgb = RGBColor.from_string(BLUE_SUB)
     for _ in range(6):
-        doc.add_paragraph()
+        add_paragraph()
 
     def render_table(head, rows, is_summary_first_col_blue=False):
-        tbl = doc.add_table(rows=1, cols=len(head)); tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-        try:
-            tbl.style = "Table Grid"
-        except Exception:
-            pass
+        tbl = add_table(1, len(head)); tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+        grid = style_id("Table Grid", WD_STYLE_TYPE.TABLE)
+        if grid:
+            tbl._tbl.tblStyle_val = grid
         for j, h in enumerate(head):
             c = tbl.rows[0].cells[j]; shade(c, BLUE); cell_text(c, h, bold=True, color=WHITE, size=10)
         sev_col = next((j for j, h in enumerate(head)
                         if _plain(h).strip().lower() in ("severity",)), None)
-        # first column emphasis (label columns like in the template attribute tables)
+        # Rows are appended as w:tr elements directly, with the column widths read once:
+        # Table.add_row looks the grid up again for every row, which made a long table
+        # quadratic (32,000 rows: 38 s; W1-10 security re-check N3).
+        widths = [gc.w for gc in tbl._tbl.tblGrid.gridCol_lst]
+
+        def new_row():
+            tr = tbl._tbl.add_tr()
+            row_cells = []
+            for w in widths:
+                tc = tr.add_tc()
+                if w is not None:
+                    tc.width = w
+                row_cells.append(_Cell(tc, tbl))
+            return row_cells
+
         for r in rows:
-            cells = tbl.add_row().cells
+            cells = new_row()
             for j, c in enumerate(fit_row(r, len(head))):
                 cell_text(cells[j], c)
                 if sev_col is not None and j == sev_col:
@@ -277,24 +364,46 @@ def to_docx(md: str, title: str = "ReTrace Report") -> Tuple[bytes, str]:
         return tbl
 
     # ============ BODY ============
+    toc_done = False
+    # The nearest non-blank line before and after each line, found in two linear passes.
+    prev_nb = [-1] * len(lines)
+    last = -1
+    for k, ln in enumerate(lines):
+        prev_nb[k] = last
+        if ln.strip():
+            last = k
+    next_nb = [len(lines)] * len(lines)
+    last = len(lines)
+    for k in range(len(lines) - 1, -1, -1):
+        next_nb[k] = last
+        if lines[k].strip():
+            last = k
+
+    def next_to_table(k):
+        before, after = prev_nb[k], next_nb[k]
+        return ((before >= 0 and is_row(lines[before]))
+                or (after < len(lines) and is_table_start(lines, after)))
+
     while i < len(lines):
         line = lines[i]; t = line.strip()
 
-        block = fenced_block(lines, i)
+        block = fenced_block(lines, i, closers)
         if block is not None:
             # Code: one plain monospace run per line; the fence lines are not printed.
             code, i = block
             for code_line in code:
-                p = doc.add_paragraph(); p.paragraph_format.space_after = Pt(0)
+                p = add_paragraph(); p.paragraph_format.space_after = Pt(0)
                 run = p.add_run(code_text(code_line))
                 run.font.name = "Courier New"; run.font.size = Pt(8.5)
-            doc.add_paragraph()
+            add_paragraph()
             continue
 
         mh = re.match(r"^(#{1,4})\s+(.*)$", line)
         if mh:
             htxt = _plain(mh.group(2))
-            if len(mh.group(1)) == 2 and htxt.strip().lower() == "contents":
+            if len(mh.group(1)) == 2 and htxt.strip().lower() == "contents" and not toc_done:
+                # The report's own table of contents (the first one): Word builds its own.
+                toc_done = True
                 insert_toc(htxt); i += 1
                 # skip the markdown TOC anchor list that follows
                 while i < len(lines) and (lines[i].strip() == "" or lines[i].lstrip().startswith("- [")):
@@ -306,38 +415,45 @@ def to_docx(md: str, title: str = "ReTrace Report") -> Tuple[bytes, str]:
             buf = []
             while i < len(lines) and lines[i].strip().startswith(">"):
                 buf.append(re.sub(r"^\s*>\s?", "", lines[i])); i += 1
-            p = doc.add_paragraph(); p.paragraph_format.left_indent = Cm(0.3)
-            run = p.add_run(_plain(" ".join(buf))); run.italic = True; run.font.color.rgb = RGBColor.from_string(GREY)
+            p = add_paragraph(); p.paragraph_format.left_indent = Cm(0.3)
+            for n, quoted in enumerate(buf):
+                if n:
+                    p.add_run().add_break()
+                add_runs(p, quoted, italic=True, color=GREY)
             continue
 
         # caption line: "Table N: ..." or "*Figure ...*"
-        if _CAPTION_RE.match(t):
-            cap = doc.add_paragraph(); cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            rr = cap.add_run(_plain(t)); rr.italic = True; rr.font.size = Pt(8.5); rr.font.color.rgb = RGBColor.from_string(GREY)
+        # Only next to a table: the report never writes captions, and a line of prose it did
+        # not write never touches a table (it follows a label), so such a line cannot be styled
+        # as one (review hardening).
+        if _CAPTION_RE.match(t) and next_to_table(i):
+            cap = add_paragraph(); cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            add_runs(cap, t, italic=True, color=GREY, size=8.5)
             i += 1; continue
 
-        if re.match(r"^\|.*\|$", t) and i + 1 < len(lines) and re.match(r"^\|[\s:|-]+\|$", lines[i + 1].strip()):
-            head = [c.strip() for c in t.strip("|").split("|")]
+        if is_table_start(lines, i):
+            # Rows split only on an unescaped `|`, `\\|` read back as `|` (`split_row`).
+            head = split_row(t)
             i += 2; rows = []
-            while i < len(lines) and re.match(r"^\|.*\|$", lines[i].strip()):
-                rows.append([c.strip() for c in lines[i].strip().strip("|").split("|")]); i += 1
+            while i < len(lines) and is_row(lines[i]):
+                rows.append(split_row(lines[i])); i += 1
             render_table(head, rows)
-            doc.add_paragraph()
+            add_paragraph()
             continue
 
-        if re.match(r"^\s*[-*]\s+", line):
-            txt = re.sub(r"^\s*[-*]\s+", "", line)
-            p = doc.add_paragraph(style="List Bullet")
-            for part in re.split(r"(\*\*[^*]+\*\*)", txt):
-                if not part:
-                    continue
-                if part.startswith("**") and part.endswith("**"):
-                    p.add_run(_sanitize_xml_text(part[2:-2])).bold = True
-                else:
-                    p.add_run(_sanitize_xml_text(re.sub(r"`([^`]+)`", r"\1", part)))
+        ml = re.match(r"^(\s*)[-*]\s+(.*)$", line)
+        if ml:
+            nested = len(ml.group(1).expandtabs(4)) >= 2
+            try:
+                p = add_paragraph(style="List Bullet 2" if nested else "List Bullet")
+            except KeyError:
+                p = add_paragraph(style="List Bullet")
+            add_runs(p, ml.group(2))
             i += 1; continue
 
-        if t == "" or re.match(r"^\s*(---|___+)\s*$", line):
+        # A rule is exactly `---` or `___`, as in the HTML export; a longer run of underscores is
+        # a signature line and is printed.
+        if t == "" or re.match(r"^\s*(---|___)\s*$", line):
             i += 1; continue
 
         emit_para(line); i += 1

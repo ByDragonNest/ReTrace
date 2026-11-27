@@ -1316,7 +1316,9 @@ async def report_export_endpoint(body: ReportExportIn, request: Request):
         raise HTTPException(400, "unsupported format (html|pdf|docx)")
 
     if fmt == "html":
-        data, err = report_export.to_html(body.markdown, title).encode("utf-8"), ""
+        # In a worker thread, like PDF and Word: a large report must not block the event loop.
+        data = (await asyncio.to_thread(report_export.to_html, body.markdown, title)).encode("utf-8")
+        err = ""
     elif fmt == "pdf":
         data, err = await asyncio.to_thread(report_export.to_pdf, body.markdown, title)
     else:

@@ -210,6 +210,53 @@ _HISTORY_MAX = 50
 _MAX_TITLE = 300
 _MAX_TEXT = 20000
 _VALID_BANDS = {"CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"}
+#: Free-text fields capped at admission (W1-10 review S2): clipped, with a note, rather than
+#: refused, since the rest of the record is sound. A one-text field holds at most _MAX_TEXT
+#: characters, as `description` does; a list holds at most _MAX_ITEMS items of _MAX_ITEM.
+_MAX_LOCATION = 500
+_MAX_ITEMS = 50
+_MAX_ITEM = 2000
+_CAPPED_TEXT = ("evidence", "plain", "narrative")
+_CAPPED_LISTS = ("assumptions", "missing_validation_steps", "coverage_gaps")
+
+
+def _clip_text(value: str, limit: int) -> str:
+    return value[:limit - 1].rstrip() + "…"
+
+
+def _cap_free_text(merged: Dict[str, Any]) -> List[str]:
+    """Clip the free-text fields a writer can fill without bound, so no field can make the
+    report or its export slow (the review's 60 KB `evidence` field). Returns the notes."""
+    notes: List[str] = []
+    loc = merged.get("location")
+    if isinstance(loc, str) and len(loc) > _MAX_LOCATION:
+        merged["location"] = _clip_text(loc, _MAX_LOCATION)
+        notes.append(f"clipped location to {_MAX_LOCATION} characters")
+    for field in _CAPPED_TEXT:
+        value = merged.get(field)
+        if isinstance(value, str) and len(value) > _MAX_TEXT:
+            merged[field] = _clip_text(value, _MAX_TEXT)
+            notes.append(f"clipped {field} to {_MAX_TEXT} characters")
+    for field in _CAPPED_LISTS:
+        value = merged.get(field)
+        if isinstance(value, str):
+            if len(value) > _MAX_TEXT:
+                merged[field] = _clip_text(value, _MAX_TEXT)
+                notes.append(f"clipped {field} to {_MAX_TEXT} characters")
+            continue
+        if not isinstance(value, (list, tuple)):
+            continue
+        items = list(value)
+        cut = len(items) > _MAX_ITEMS
+        items = items[:_MAX_ITEMS]
+        long = [i for i, v in enumerate(items) if isinstance(v, str) and len(v) > _MAX_ITEM]
+        for i in long:
+            items[i] = _clip_text(items[i], _MAX_ITEM)
+        if cut or long:
+            merged[field] = items
+            notes.append(f"clipped {field} to {_MAX_ITEMS} items of at most {_MAX_ITEM} "
+                         "characters")
+    return notes
 
 
 class FindingRejected(ValueError):
@@ -539,6 +586,7 @@ def admit(candidate: Dict[str, Any], *, origin: str,
                             "characters removed")
     if not merged.get("title"):
         raise FindingRejected("a finding must have a title", "title")
+    rejected.extend(_cap_free_text(merged))
     if merged.get("cwe") not in (None, "", []):
         cwe = normalise_cwe(merged["cwe"])
         if cwe != merged["cwe"]:

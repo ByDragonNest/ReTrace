@@ -40,6 +40,16 @@ ATTR_SINGLE = "a' onclick='alert(1)"
 PIPE_TABLE = "| a | b |\n|---|---|\n| [Vendor advisory](https://evil.test/a|E-0001) | z |"
 INLINE_CODE = '`[x](https://a" onclick="y)` and `**not bold** [a](https://ok.test/)`'
 
+#: W1-10 (review C2): the table-cell escape and the leading escape, as report_pt writes them.
+DIALECT_CASES = [
+    "| a | b |\n|---|---|\n| x \\| y | z \\| \\| w |",
+    "| t | r |\n|---|---|\n| Replace strcpy \\| validate | ok |",
+    "intro\n\\# not a heading\n\\\\\\- flag\n1\\. not a list\n\\> q\n\\| a | b |",
+    # Security re-check N1: emphasis is paired the exporters' way (a spaced run is text).
+    "strcpy into b. ** Engine review: agrees; reproduced by the analyst under x64dbg. **",
+    "a ** b ** *c* **d** x*y*z * e *", "a **b *c* d** \\*e* `*f*` ***g***",
+    "a *b\n*c* d", "a x1**b** *c *d e*",
+]
 ESC_CASES = ["plain", "a&b", "<script>alert(1)</script>", ATTR_BREAKOUT, ATTR_SINGLE,
              "&quot; already", "mixed \"'<>&", ""]
 HREF_ACCEPT = [
@@ -122,8 +132,11 @@ def test_export_rejected_link_keeps_its_url():
 
 
 def test_export_poc_link_with_quote_stays_clickable():
+    # W1-10 review S4: a link whose text is not its URL prints as "text (URL)", only the URL
+    # linked, so the reader sees where it goes.
     out = rx.md_to_html_fragment("PoC: [request](http://target.test/item?id=1'--) returns 500")
-    assert '<a href="http://target.test/item?id=1&#39;--" target="_blank" rel="noopener noreferrer">request</a>' in out
+    assert ('request (<a href="http://target.test/item?id=1&#39;--" target="_blank" '
+            'rel="noopener noreferrer">http://target.test/item?id=1&#39;--</a>)') in out
 
 
 def test_export_html_and_pdf_share_the_rule():
@@ -134,7 +147,8 @@ def test_export_html_and_pdf_share_the_rule():
 
 def test_export_valid_link_survives_once_escaped():
     out = rx.md_to_html_fragment("[advisory](https://example.test/a?x=1&y=2)")
-    assert '<a href="https://example.test/a?x=1&amp;y=2" target="_blank" rel="noopener noreferrer">advisory</a>' in out
+    assert ('advisory (<a href="https://example.test/a?x=1&amp;y=2" target="_blank" '
+            'rel="noopener noreferrer">https://example.test/a?x=1&amp;y=2</a>)') in out
     assert _anchor_attrs(out) == [{"href", "target", "rel"}]
 
 
@@ -299,6 +313,8 @@ def test_spa_and_export_apply_the_same_rule():
     calls = {f"e{i}": ["esc", s] for i, s in enumerate(ESC_CASES)}
     calls.update({f"h{i}": ["safeHref", u] for i, u in enumerate(HREF_CASES)})
     calls.update({"m0": ["md", HREF_MOUSEOVER], "m1": ["md", INLINE_CODE]})
+    # W1-10 review C2: escaped pipes in cells and leading escapes read the same in the preview.
+    calls.update({f"d{i}": ["md", src] for i, src in enumerate(DIALECT_CASES)})
     out = _run_spa(calls)
     for i, s in enumerate(ESC_CASES):
         assert out[f"e{i}"] == rx._esc(s), s
@@ -307,3 +323,5 @@ def test_spa_and_export_apply_the_same_rule():
     # Same inline rendering of links and code in both renderers.
     assert out["m0"] == rx.md_to_html_fragment(HREF_MOUSEOVER)
     assert out["m1"] == rx.md_to_html_fragment(INLINE_CODE)
+    for i, src in enumerate(DIALECT_CASES):
+        assert out[f"d{i}"] == rx.md_to_html_fragment(src), src

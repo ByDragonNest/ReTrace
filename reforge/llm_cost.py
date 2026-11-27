@@ -65,8 +65,29 @@ def estimate_usd(model: str, usage: Dict[str, Any]) -> Optional[float]:
     return round(total, 8)
 
 
+def egress_at_call(provider: str) -> Dict[str, str]:
+    """Where a request to `provider` goes, judged NOW, from the configuration in force when the
+    call is made: {"egress": "cloud" | "loopback" | "declared" | "network" | "unknown",
+    "endpoint_host", "profile"}. A local provider's endpoint is classified by the gateway's own
+    rule (`model_gateway.configured_local_endpoint`: a literal loopback address or `localhost`,
+    a host listed in `local_model_hosts`, or remote), so the report and the egress ledger agree.
+    The report's scope section reads these from each usage row, so a later change of the
+    endpoint or of the profile does not rewrite what happened (W1-10 review C1/S6, C7)."""
+    from . import config, model_gateway
+    profile = model_gateway.active_profile(config).value
+    if model_gateway.is_remote(provider):
+        return {"egress": "cloud", "endpoint_host": "", "profile": profile}
+    if str(provider or "") == "local":
+        ep = (model_gateway.configured_local_endpoint(config)
+              or model_gateway.classify_endpoint("", []))
+        egress = "loopback" if ep.loopback else "declared" if ep.declared else "network"
+        return {"egress": egress, "endpoint_host": ep.destination, "profile": profile}
+    return {"egress": "unknown", "endpoint_host": "", "profile": profile}
+
+
 def usage_entry(provider: str, model: str, usage: Dict[str, Any], step: int | None = None) -> Dict[str, Any]:
-    """Build a persistable usage row for the current model call."""
+    """Build a persistable usage row for the current model call, with where it went
+    (`egress_at_call`)."""
     usage = dict(usage or {})
     cost = estimate_usd(model, usage) if provider == "anthropic" else None
     return {
@@ -77,6 +98,7 @@ def usage_entry(provider: str, model: str, usage: Dict[str, Any], step: int | No
         "usage": usage,
         "estimated_cost_usd": cost,
         "cost_note": "first_party_token_estimate" if cost is not None else "no_price_table_match",
+        **egress_at_call(provider),
     }
 
 
