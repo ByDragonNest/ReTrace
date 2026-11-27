@@ -1,0 +1,177 @@
+# ADR 0007 — The model owns judgement; ReTrace owns provenance
+
+Status: accepted (2026-11-27). Amends ADR 0006 §1–2.
+
+## Context
+ADR 0006 gave the model authority over status, severity and CVSS, and kept the deterministic gate
+as a stored review. Three things have been reproduced:
+- admission trusted proof fields a candidate supplied about itself (`evidence_bundle`,
+  `runtime_observed`, a declared CONFIRMED_DYNAMIC, `evidence_source: x64dbg` plus the word
+  "runtime" in the prose);
+- an LLM update could overwrite and reject a finding of any origin, including an analyst's;
+- the review then agreed with the fabricated result.
+
+This happened in both authority modes, and a string in the target could trigger it (sources:
+`docs/proposals/2026-11-26-deterministic-engine-gate-requires-evidence.md`,
+`docs/proposals/2026-11-26-security-reviewer-finding-integrity-under-llm-authority.md`).
+
+## Decision
+1. **Provenance is never taken from a candidate.** For `llm` and `human` origins (the external
+   bridge admits as `llm`), admission strips `evidence_bundle` promoting keys, `runtime_observed`,
+   `fingerprints` and any `source_to_sink` confirmation flag, and records each in
+   `blocked_enrichment`. A `source_to_sink` dict or source-to-sink prose written by these authors
+   is kept for display but never feeds a promoting key. Provenance is derived only from evidence
+   records ReTrace holds. Each record carries `produced_by: host | bridge`, and that label never
+   changes: a bridge record is never relabelled `host`, and a host tool call always gets a host
+   record of its own (evidence is deduplicated only within the same producer and tool).
+2. **CONFIRMED_\* needs at least one cited evidence id that resolves to a tool record** (not `llm`,
+   not `user`, not a server that only echoes its caller's arguments). Without one, admission
+   refuses a model's claim: the model gets a tool error naming the gap, the bridge gets 422, and
+   nothing is stored. The check runs inside `admit()` in both authority modes.
+3. **CONFIRMED_DYNAMIC also needs a cited runtime record with `produced_by: host`.** "Runtime" is
+   decided per tool, not per server, and per output, by a positive **success predicate** for each
+   tool that observes the running target. There is no list of failure strings: a tool without a
+   predicate, or an output its predicate does not recognise, is not runtime proof. The
+   predicates read the real server output (indented JSON for dict results):
+   - x64dbg `BreakAndInspect` / `BreakAtApiAndInspect`: `hit: true` and no `error`;
+     `ReadCallArguments`: a non-empty `arguments` list; `WaitForBreak`: `paused: true`;
+     `GetCallStack`: a positive `total` or non-empty `entries`; `ReadStringSmart`: a non-empty
+     `string`; `MemoryRead`: a hex dump, not a transport failure (`Request failed`, `Error NNN`);
+   - Frida `trace_sinks` / `trace_custom_apis`: a `# Trace` report with `events captured` above
+     zero (not `frida is not installed`, not `frida: <error>`);
+   - Procmon `procmon_query_events`: a positive `count` with events;
+     `procmon_behavior_summary`: `events_considered` above zero; the DLL-hijack, insecure-file
+     and TOCTOU analyses: their findings header (not their "No …" answer);
+   - fuzz `triage_crash`: a `# Triage:` report of a classified fault (a `type:` other than
+     `unknown`, or an exit by signal or by a Windows exception code) whose `target:` is the
+     project's target binary; a non-zero exit of another binary, an unclassified non-zero exit,
+     a hang and "No crash" are not crashes;
+   - tshark `tshark_http`: field rows; `tshark_dns`: query names (not `tshark: …`, not `No …`).
+
+   The check runs ONCE, on the full tool output, when the host creates the record
+   (`evidence.make`, completed by `Session.add_evidence` with the project's target), and its
+   result is stored on the record as the host-computed `runtime_observation` flag. Admission,
+   the validator and the report read that flag; they never re-read the capped excerpt, and a
+   record without the flag (stored before it existed, or built by hand) is not runtime proof.
+
+   Excluded because they observe no behaviour of the target: x64dbg run/state, handle and TCP
+   connection listings; `tshark_conversations` (it prints a header for any capture); Procmon
+   summaries and loaders; fuzzing setup and corpus tools; Frida listings and presets. Without a
+   qualifying record the finding is stored as CONFIRMED_STATIC with `status_capped_note`, and
+   the note is returned to the model. The "confirmed" judgement stays the model's; only the
+   "dynamic" provenance label is corrected.
+4. **A writer that does not own a finding cannot change its verdict.** A model cannot change the
+   status or severity of a finding whose current origin is not `llm`; the change is stored as
+   `model_dispute` and applying it needs `finding:review`. None of its text is written into the
+   owner's record:
+   - ALL of its prose (`description`, `impact`, `recommendation`, `plain`, `narrative`) is kept
+     beside the finding as `model_enrichment`, after the unsupported-claim filter applied to
+     sanitised descriptions. So a model's "SELECT" or "memcpy" cannot lower someone else's
+     finding through the gate or the anti-FP rules, and its text cannot appear under the
+     owner's name: the report shows it only inside one labelled "Model note (written by the AI
+     model, not verified by the engine)" line per finding, with newlines collapsed so it cannot
+     open a heading or a section. (A merge of the fields nothing deterministic reads was tried
+     and reverted: an `impact` of "None.\n\n### Analyst verdict\n..." rendered as a real
+     heading under the analyzer's name.)
+   - any other field it sends is ignored and listed in `blocked_enrichment`.
+
+   When an analyzer takes over a finding the model created, it starts from its own candidate;
+   the model's text and evidence ids move to `model_enrichment`. In report-time deduplication,
+   look-alikes from different owners whose status or severity differ are NOT merged: both stay,
+   each with its own verdict, linked with `related` (a model's CONFIRMED/HIGH merged into an
+   analyzer's HYPOTHESIS/MEDIUM vanished from the report and from the confirmed-risk figure; a
+   model's REJECTED look-alike took an analyzer's finding out of it). Different owners with the
+   same verdict still merge, under the non-model finding, with the other side recorded in
+   `merged_verdicts`; same-owner merges are unchanged.
+   `origin_history` records every writer instead of `origin` being overwritten; the creator's
+   entry is never evicted. Report-time deduplication never merges a REJECTED finding with a live
+   finding of another owner.
+5. **Analyst decisions** (`origin: human`, `finding:review`, mandatory reason) can accept, reject
+   or reopen. Accept follows rules 2–3 and never raises a status above what the cited evidence
+   supports. An analyst's write is not refused like a model's claim: it is capped by the
+   deterministic gate, whose ceiling is bounded by the same evidence rules, and the cap is
+   explained in `status_capped_note`. A model update cannot reopen an analyst-rejected finding.
+6. **`deterministic_review` is the only engine verdict.** It is computed from evidence (the gate
+   ceiling now, plus grounding checks in W2-9), and `finding_validator` and the report view are
+   views of it, computed with the project's evidence and the current authority setting (a stored
+   `status_authority` flag does not override it).
+7. **CVSS:**
+   - a vector is engine-justified only when each metric maps to a cited evidence id;
+   - model or analyst vectors are shown with their source and a per-metric rationale;
+   - unconfirmed findings carry no vector;
+   - no vector is ever estimated.
+
+Within these rules the model keeps the judgement ADR 0006 gave it: whether a finding is real, its
+severity, and its CVSS vector.
+
+## Implementation notes (W1-1)
+- Rules 1–4 live in `reforge/engine/intake.py` (`strip_proof_fields`, `provenance`, `admit`,
+  `EvidenceRequired`, `engine_review`, `engine_view`); the evidence-bounded ceiling in
+  `reforge/engine/adapter.py` (`bound`, `review`); record provenance and the per-tool success
+  predicates in `reforge/evidence.py` (`make(produced_by=...)`, `RUNTIME_SUCCESS`,
+  `runtime_observation`, `RUNTIME_FLAG`, `is_tool_record`, `is_runtime_record`,
+  `is_host_produced`); cross-owner merges in `reforge/engine/dedup.py` (`_merge_two`,
+  `merged_verdicts`); the model note in `reforge/report_pt.py` (`_model_note`). The runtime and
+  echo lists move to manifest metadata after W1-2. Rendering `merged_verdicts`, disputes and the
+  rest of `model_enrichment` is W1-4.
+- Whether a runtime record is relevant to the claim (the breakpoint or frame in the claimed
+  function, the Procmon process, the Frida target, where a capture came from) is not checked:
+  W2-9. Only `triage_crash` is bound to the project's target, because its report names the
+  binary it ran.
+- Known gap (safe side): when the fuzz server runs on a separate VM, the triage report's
+  `target:` path is the VM's path and differs from `session.target_path`, so a real crash of
+  the target is not counted as runtime proof (it under-confirms) until a path mapping exists.
+- `Session.add_evidence` keeps a runtime flag only from a record built by `evidence.make` (an
+  `EvidenceRecord`, whose flag was computed on the full output); for any other dict it
+  recomputes the flag from the full output when given, from the excerpt when the excerpt is
+  complete, and otherwise sets it to false. Records loaded by `Session.from_dict` keep their
+  stored flag: a crafted project file is local-storage trust, outside this ADR.
+- A record without `produced_by` (stored before this ADR) counts as tool evidence for rule 2 but
+  not as host-produced for rule 3.
+- A CONFIRMED status inherited from an earlier write, or found while loading a legacy project, is
+  capped with a note rather than refused.
+- Deterministic analyzer origins (`static_analysis`, `heuristics`, `dynamic_analysis`) are
+  engine-authored and keep their inference, including a structured `source_to_sink`.
+- Rule 5 at admission level: an analyst write takes ownership and closes a pending dispute;
+  `intake.apply_model_dispute()` applies one through the same gate. The route and the UI are W3-2.
+- Rule 7 is implemented here only as far as admission needs it (`cvss_justification` maps metric
+  to evidence id). The strict CVSS module, `band()` and "no estimated vector" are W1-7.
+- Not yet covered: a bridge-posted record counts as tool evidence for rule 2, and whether a cited
+  record is relevant to the claim is not checked (W2-9).
+
+## Consequences
+- Some stored findings will be re-derived on their next update and may drop in status. No
+  migration is run on load: findings already carrying the admission stamp are left as stored
+  until they are next written; the report and the validator already show the engine's verdict.
+- `tests/test_agent_bridge.py` and the ADR 0007 tests in `tests/test_finding_admission.py` are
+  parametrised over authority.
+- Small models will see more refusals on CONFIRMED; W2-3 makes the refusal tell them exactly what
+  to fetch.
+- A model's finding under deterministic authority, and an analyst's finding under either
+  authority, no longer reaches CONFIRMED_STATIC until W2-9 derives source-to-sink from evidence
+  records: a source-to-sink dict or source-to-sink prose written by the author does not promote,
+  even with a cited host tool record, a precise location and every s2s key filled in. Under LLM
+  authority the model's own CONFIRMED_STATIC stands, with the engine's disagreement in
+  `deterministic_review`. Findings from the deterministic analyzers are unaffected.
+
+**Release note.**
+- The report and the validator show the lower, evidence-derived verdict immediately, for every
+  finding; only the status stored on the finding waits for its next update.
+- Existing CONFIRMED_DYNAMIC findings that do not cite a runtime record produced by ReTrace
+  itself drop to CONFIRMED_STATIC on their next update. Evidence recorded before this release
+  carries no runtime flag, so a dynamic confirmation needs the runtime tool to be run again.
+- A model's text about a finding it does not own (description, impact, recommendation) no
+  longer replaces or extends the owner's text; it appears in the report as one labelled model
+  note per finding.
+- A model's finding and an analyzer's look-alike with a different status or severity are now
+  two report entries instead of one merged entry.
+- Legacy findings with no origin are treated as analyst findings, so the fingerprints and
+  evidence bundles stored on them are stripped. For example, an old library finding with two
+  fingerprints loads as INDICATOR instead of PROBABLE.
+- Analysts who gathered proof outside ReTrace will see their CONFIRMED findings capped until an
+  analyst-evidence record type exists.
+
+## Alternatives rejected
+- Re-apply the deterministic cap to the model's own findings: reverses ADR 0006.
+- Refuse every model CONFIRMED: removes the authority the product is built around.
+- An LLM injection detector: a model reading the same hostile text gives no structural guarantee.

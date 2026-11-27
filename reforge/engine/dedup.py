@@ -123,9 +123,51 @@ def finding_id(f: Dict[str, Any], binary_sha256: str = "") -> str:
     return "F-" + digest
 
 
+def _verdict(f: Dict[str, Any]) -> tuple:
+    return (st.normalize(f.get("status")), str(f.get("severity") or "").strip().upper())
+
+
+def _keep_apart(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    """True when the two have different owners (origins) and different verdicts.
+
+    Merging them would show only one owner's verdict: a model's REJECTED look-alike used to
+    take an analyzer's finding out of the report (B4), and a model's CONFIRMED/HIGH merged into
+    an analyzer's HYPOTHESIS/MEDIUM vanished from the report and from the confirmed-risk figure.
+    Both stay, each with its own verdict, linked with `related`.
+    """
+    return (a.get("origin") or "") != (b.get("origin") or "") and _verdict(a) != _verdict(b)
+
+
+def _prefer_as_base(candidate: Dict[str, Any], base: Dict[str, Any]) -> bool:
+    """True when `candidate` should replace `base` as the merge base: the base is the model's
+    and the candidate belongs to a different, non-model owner."""
+    return (base.get("origin") == "llm"
+            and (candidate.get("origin") or "") not in ("", "llm"))
+
+
 def _merge_two(base: Dict[str, Any], other: Dict[str, Any]) -> Dict[str, Any]:
     """Merge `other` into `base`: keep strongest status, union evidence/assumptions/gaps, record
-    the merged children so the count logic can ignore them."""
+    the merged children so the count logic can ignore them. Cross-owner merges only happen for
+    the same verdict (`_keep_apart`).
+
+    Across owners (different `origin`) nothing of `other` reaches the base's verdict: a model's
+    CONFIRMED look-alike used to raise an analyzer's HYPOTHESIS, so the report showed
+    `origin: static_analysis` with `status: CONFIRMED_STATIC` and an engine review saying
+    HYPOTHESIS (ADR 0007 §4). The base keeps its own status, severity, origin, evidence and
+    `deterministic_review`; the other side's verdict is recorded in `merged_verdicts`.
+    """
+    if (base.get("origin") or "") != (other.get("origin") or ""):
+        verdicts = base.setdefault("merged_verdicts", [])
+        verdicts.append({"origin": other.get("origin") or "",
+                         "status": st.normalize(other.get("status")),
+                         "severity": str(other.get("severity") or "").upper() or None,
+                         "id": other.get("id"), "title": other.get("title"),
+                         "evidence_refs": list(other.get("evidence_refs") or [])})
+        children = base.setdefault("merged_from", [])
+        label = other.get("title") or other.get("id") or ""
+        if label and label not in children:
+            children.append(label)
+        return base
     if st.rank(other.get("status")) > st.rank(base.get("status")):
         base["status"] = st.normalize(other.get("status"))
     # union list-ish fields
@@ -158,9 +200,32 @@ def deduplicate(findings: List[Dict[str, Any]], binary_sha256: str = "") -> List
     order: List[str] = []
     for f in findings:
         fid = finding_id(f, binary_sha256)
+        if fid in by_id and _keep_apart(by_id[fid], f):
+            # Another owner's look-alike with a different verdict is a separate entry (ADR 0007
+            # §4): keyed by owner and verdict, so the same owner's same-verdict look-alikes still
+            # merge with each other, and linked both ways with `related`.
+            first = by_id[fid]
+            status, severity = _verdict(f)
+            fid = "F-" + hashlib.sha256(
+                f"{fid}|{f.get('origin') or ''}|{status}|{severity}".encode("utf-8")
+            ).hexdigest()[:12]
+            related = first.setdefault("related", [])
+            if fid not in related:
+                related.append(fid)
+            f["related"] = sorted(set(f.get("related") or []) | {first["id"]})
         f["id"] = fid
         if fid in by_id:
-            _merge_two(by_id[fid], f)
+            base = by_id[fid]
+            if _prefer_as_base(f, base):
+                # Owners differ and the earlier one is the model's: the merged entry is shown
+                # under the analyzer's or analyst's title, prose and origin, not the model's.
+                f["merged_from"] = list(base.get("merged_from") or [])
+                for key in ("merged_verdicts", "related"):
+                    if base.get(key):
+                        f[key] = list(base[key])
+                by_id[fid] = _merge_two(f, base)
+            else:
+                _merge_two(base, f)
         else:
             f.setdefault("merged_from", [])
             by_id[fid] = f

@@ -3,13 +3,193 @@
 An evidence record captures where a fact came from (tool/source + location), a short summary, a
 capped raw excerpt, a content hash (for dedup), and a reference to the full raw output stored
 outside the prompt. IDs are assigned by the session (`E-0001`, …).
+
+Provenance (ADR 0007). Every record says who produced it:
+
+* `produced_by: host`   - ReTrace itself ran the tool (`agent._dispatch`, the static baseline);
+* `produced_by: bridge` - an external agent posted the output (`agent_bridge.post_evidence`).
+
+Admission reads provenance only from these records, never from what a finding says about itself.
+A record without `produced_by` (stored before ADR 0007) is treated as not host-produced.
 """
 import hashlib
-from typing import Any, Dict, Optional
+import re
+from typing import Any, Dict, Iterable, Mapping, Optional, Union
 
 EXCERPT_CAP = 1500
 VALID_SOURCES = {"ghidra", "x64dbg", "floss", "tshark", "procmon",
                  "static_analysis", "dynamic_analysis", "llm", "user", "mcp"}
+
+PRODUCED_BY_HOST = "host"
+PRODUCED_BY_BRIDGE = "bridge"
+PRODUCERS = {PRODUCED_BY_HOST, PRODUCED_BY_BRIDGE}
+
+#: Sources that are not a tool observing the target: model text and analyst notes.
+NON_TOOL_SOURCES = {"llm", "user"}
+#: Servers whose output only echoes the caller's own arguments (findings_mcp records whatever the
+#: model sends it). A record from them proves nothing about the target.
+ECHO_SERVERS = {"findings"}
+# --------------------------------------------------------------------------- runtime success
+# A record is runtime proof only if (1) its TOOL observes the running target and (2) this output
+# shows the tool succeeded at observing it. Both are decided by a positive predicate per tool,
+# written against the strings the servers actually return (servers/x64dbg.py, frida_mcp.py,
+# procmon_mcp.py, fuzz_mcp.py, tshark_mcp.py). There is no blacklist of failure strings: a tool
+# without a predicate, or an output the predicate does not recognise, is not runtime proof.
+# FastMCP serialises a dict result as indented JSON, so JSON tools are read by key.
+# TODO(after W1-2): move the tool list to manifest metadata (an `observes_runtime` flag per tool)
+# once the manifest reclassification has merged; it lives here so the two branches do not collide.
+
+#: x64dbg's HTTP helpers return transport failures as ordinary strings (`safe_get`/`safe_post`).
+_TRANSPORT_FAILURE = re.compile(r"^\s*(?:Request failed\b|Error \d+\b)", re.I)
+
+
+def _as_json(text: str) -> Optional[Dict[str, Any]]:
+    import json
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _field(text: str, key: str) -> Any:
+    """Top-level JSON value of `key`, or None. The predicates run on the FULL tool output when the
+    record is created; text that does not parse as a JSON object (truncated, or not JSON) proves
+    nothing, so there is no partial-text fallback (a nested `"hit": true` would satisfy one)."""
+    doc = _as_json(text)
+    return doc.get(key) if doc is not None else None
+
+
+def _no_error(text: str) -> bool:
+    return not _TRANSPORT_FAILURE.search(text) and _field(text, "error") is None
+
+
+def _positive(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _nonempty(value: Any) -> bool:
+    return bool(value) and not isinstance(value, bool)
+
+
+def _first_line(text: str) -> str:
+    return text.strip().splitlines()[0] if text.strip() else ""
+
+
+_HEX_DUMP = re.compile(r"^[0-9a-fA-F]{2}(?:[0-9a-fA-F\s]*)$")
+_FRIDA_EVENTS = re.compile(r"events captured:\s*(\d+)")
+_HOSTNAME = re.compile(r"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+\.?$")
+
+
+def _tshark_ok(text: str) -> bool:
+    first = _first_line(text)
+    return bool(first) and not first.lower().startswith(("tshark", "no "))
+
+
+_TRIAGE_TARGET = re.compile(r"^target:\s*`([^`]+)`\s*$", re.M)
+_TRIAGE_TYPE = re.compile(r"^-\s*type:\s*\*\*([^*]+)\*\*", re.M)
+_TRIAGE_EXIT = re.compile(r"^exit code:\s*(-?\d+)\s*$", re.M)
+
+
+def _same_path(a: str, b: str) -> bool:
+    import os
+    norm = lambda p: os.path.normcase(os.path.normpath(os.path.abspath(p)))  # noqa: E731
+    return bool(a) and bool(b) and norm(a) == norm(b)
+
+
+def _triage_ok(text: str, target: Optional[str]) -> bool:
+    """`fuzz__triage_crash`: a classified fault of THE PROJECT'S TARGET.
+
+    The report names the binary it ran (`target: \\`...\\``); any non-zero exit of any binary
+    used to count (`/usr/bin/false` "crashed"). Required: the binary is the project's target, and
+    the fault is classified (a `type:` other than `unknown`) or the process died by a signal
+    (negative exit code on POSIX) or an exception (NTSTATUS 0xC0000000 and up on Windows). A hang
+    is not a crash; "No crash" is not one either.
+    """
+    if not _first_line(text).startswith("# Triage:") or "No crash:" in text:
+        return False
+    named = _TRIAGE_TARGET.search(text)
+    if not named or not _same_path(named.group(1), target or ""):
+        return False
+    kind = _TRIAGE_TYPE.search(text)
+    if kind and kind.group(1).strip().lower() not in ("unknown", ""):
+        return True
+    code = _TRIAGE_EXIT.search(text)
+    if not code:
+        return False             # no exit code: a hang/timeout report, not a crash
+    rc = int(code.group(1))
+    return rc < 0 or (rc & 0xFFFFFFFF) >= 0xC0000000
+
+
+#: (server, tool) -> predicate over the output text. ONLY tools listed here can be runtime proof.
+#: Deliberately absent: x64dbg DebugRun/state/EnumHandles/EnumTcpConnections (state of a process,
+#: not behaviour of the target), tshark_conversations (prints a header for any capture),
+#: procmon_summary/load/va_summary, fuzz setup and corpus tools, frida listings and presets.
+RUNTIME_SUCCESS = {
+    # x64dbg: the breakpoint was really hit and the arguments read at it.
+    ("x64dbg", "BreakAndInspect"):
+        lambda t: _field(t, "hit") is True and _no_error(t),
+    ("x64dbg", "BreakAtApiAndInspect"):
+        lambda t: _field(t, "hit") is True and _no_error(t),
+    ("x64dbg", "ReadCallArguments"):
+        lambda t: _no_error(t) and _nonempty(_field(t, "arguments")),
+    ("x64dbg", "WaitForBreak"):
+        lambda t: _field(t, "paused") is True,
+    ("x64dbg", "GetCallStack"):
+        lambda t: _no_error(t) and (_positive(_field(t, "total"))
+                                    or _nonempty(_field(t, "entries"))),
+    ("x64dbg", "ReadStringSmart"):
+        lambda t: _no_error(t) and _nonempty(_field(t, "string")),
+    ("x64dbg", "MemoryRead"):
+        lambda t: not _TRANSPORT_FAILURE.search(t) and bool(_HEX_DUMP.match(_first_line(t))),
+    # Frida: at least one call intercepted inside the running process.
+    ("frida", "trace_sinks"):
+        lambda t: _first_line(t).startswith("# Trace")
+        and any(int(n) > 0 for n in _FRIDA_EVENTS.findall(t)),
+    ("frida", "trace_custom_apis"):
+        lambda t: _first_line(t).startswith("# Trace")
+        and any(int(n) > 0 for n in _FRIDA_EVENTS.findall(t)),
+    # Procmon: events of the captured run, or one of the analyses that found something.
+    ("procmon", "procmon_query_events"):
+        lambda t: _positive(_field(t, "count")) and _nonempty(_field(t, "events")),
+    ("procmon", "procmon_behavior_summary"):
+        lambda t: _positive(_field(t, "events_considered")),
+    ("procmon", "procmon_dll_hijack_candidates"):
+        lambda t: _first_line(t).startswith("# DLL hijacking candidates (runtime)"),
+    ("procmon", "procmon_insecure_file_usage"):
+        lambda t: _first_line(t).startswith("# File use in user-writable paths"),
+    ("procmon", "procmon_toctou_candidates"):
+        lambda t: _first_line(t).startswith("# TOCTOU candidates"),
+    # Fuzzing: the target crashed (or hung) on the input under the debugger.
+    ("fuzz", "triage_crash"): _triage_ok,     # needs the project's target: see _triage_ok
+    # tshark: requests / queries actually present in the capture (fields output, one per line).
+    ("tshark", "tshark_http"):
+        lambda t: _tshark_ok(t) and _first_line(t).count("|") >= 2,
+    ("tshark", "tshark_dns"):
+        lambda t: _tshark_ok(t) and bool(_HOSTNAME.match(_first_line(t).split("|")[0])),
+}
+
+#: Checks that take the project's target as a second argument.
+_TARGET_BOUND = frozenset({("fuzz", "triage_crash")})
+#: The host-computed field on an evidence record that says it is runtime proof.
+RUNTIME_FLAG = "runtime_observation"
+
+#: server -> the tools that can be runtime proof (derived from RUNTIME_SUCCESS).
+RUNTIME_TOOLS: Dict[str, frozenset] = {
+    server: frozenset(t for (s, t) in RUNTIME_SUCCESS if s == server)
+    for server in {s for (s, _t) in RUNTIME_SUCCESS}
+}
+#: Kept for callers that only need the server families with runtime tools.
+RUNTIME_SERVERS = frozenset(RUNTIME_TOOLS)
+
+
+class EvidenceRecord(dict):
+    """A record built by `make()`, whose runtime flag was computed on the full tool output.
+
+    `Session.add_evidence` keeps the flag of such a record; for any other dict it recomputes the
+    flag from what it has (the full output if passed, the excerpt if it is complete) or sets it
+    to false. Stored and serialised as a plain dict.
+    """
 
 
 def _hash(text: str) -> str:
@@ -17,11 +197,19 @@ def _hash(text: str) -> str:
 
 
 def make(source: str, summary: str, raw: str = "", *, tool_name: str = "",
-         location: Optional[Dict[str, Any]] = None, truncated: bool = False) -> Dict[str, Any]:
-    """Build an evidence record (without an ID — the session assigns it)."""
+         location: Optional[Dict[str, Any]] = None, truncated: bool = False,
+         produced_by: str = PRODUCED_BY_HOST) -> Dict[str, Any]:
+    """Build an evidence record (without an ID — the session assigns it).
+
+    `produced_by` is `host` for a tool ReTrace ran itself and `bridge` for output an external
+    agent posted. Anything else is refused: a wrong label here would let posted text pass as an
+    observation ReTrace made.
+    """
+    if produced_by not in PRODUCERS:
+        raise ValueError(f"produced_by={produced_by!r} is not one of {sorted(PRODUCERS)}")
     raw = raw or ""
     excerpt = raw[:EXCERPT_CAP]
-    return {
+    rec = EvidenceRecord({
         "source": source if source in VALID_SOURCES else "mcp",
         "tool_name": tool_name or "",
         "location": location or {},
@@ -29,7 +217,12 @@ def make(source: str, summary: str, raw: str = "", *, tool_name: str = "",
         "raw_excerpt": excerpt,
         "hash": _hash(raw or summary),
         "truncated": bool(truncated or len(raw) > EXCERPT_CAP),
-    }
+        "produced_by": produced_by,
+    })
+    # Evaluated on the FULL output, here where it is still available (the stored excerpt is
+    # capped). Only the host observes; target-bound checks are completed by Session.add_evidence.
+    rec[RUNTIME_FLAG] = (produced_by == PRODUCED_BY_HOST and runtime_observation(rec, raw))
+    return rec
 
 
 def location_from_finding(f: Dict[str, Any]) -> Dict[str, Any]:
@@ -38,3 +231,86 @@ def location_from_finding(f: Dict[str, Any]) -> Dict[str, Any]:
     if loc:
         out["function" if ("fun_" in loc.lower() or "sub_" in loc.lower() or "@" in loc) else "address"] = loc
     return out
+
+
+# --------------------------------------------------------------------------- provenance
+def server_of(rec: Mapping[str, Any]) -> str:
+    """The tool family a record came from: its `source`, or the server in its tool name.
+
+    `source` collapses every server outside VALID_SOURCES to `mcp`, so for those the qualified
+    tool name (`frida__attach`, `mcp__frida__attach`) is what still says which server ran.
+    """
+    source = str(rec.get("source") or "").lower()
+    if source and source != "mcp":
+        return source
+    parts = [p for p in str(rec.get("tool_name") or "").lower().split("__") if p]
+    if parts and parts[0] == "mcp":
+        parts = parts[1:]
+    return parts[0] if parts else source
+
+
+def is_tool_record(rec: Mapping[str, Any]) -> bool:
+    """True when the record is a tool's output about the target, not model or analyst text."""
+    source = str(rec.get("source") or "").lower()
+    if not source or source in NON_TOOL_SOURCES:
+        return False
+    return server_of(rec) not in ECHO_SERVERS
+
+
+def tool_of(rec: Mapping[str, Any]) -> str:
+    """The bare tool name of a record: `mcp__x64dbg__BreakAndInspect` -> `BreakAndInspect`."""
+    parts = [p for p in str(rec.get("tool_name") or "").split("__") if p]
+    return parts[-1] if len(parts) >= 2 else ""
+
+
+def needs_target(rec: Mapping[str, Any]) -> bool:
+    """True when the record's success check must compare against the project's target."""
+    return (server_of(rec), tool_of(rec)) in _TARGET_BOUND
+
+
+def runtime_observation(rec: Mapping[str, Any], raw: Optional[str] = None,
+                        target: Optional[str] = None) -> bool:
+    """Whether this tool output is an observation of the running target (RUNTIME_SUCCESS).
+
+    `raw` is the FULL tool output (the excerpt is used only when it is not given); `target` is the
+    project's target path, which target-bound checks (triage_crash) require. Computed when the
+    record is created, never from a record's own claim.
+    """
+    predicate = RUNTIME_SUCCESS.get((server_of(rec), tool_of(rec)))
+    text = str(raw if raw is not None else rec.get("raw_excerpt") or "").strip()
+    if predicate is None or not text:
+        return False
+    try:
+        if (server_of(rec), tool_of(rec)) in _TARGET_BOUND:
+            return bool(predicate(text, target))
+        return bool(predicate(text))
+    except Exception:  # noqa: BLE001 - an output the predicate cannot read proves nothing
+        return False
+
+
+def is_runtime_record(rec: Mapping[str, Any]) -> bool:
+    """True when the record carries the host-computed runtime flag (RUNTIME_FLAG).
+
+    The flag is set from the full output when the record is created (`make`, and
+    `Session.add_evidence` with the project's target), per tool and per output: a setup check, a
+    summary of nothing, a breakpoint that was never hit, a transport failure or a crash of some
+    other binary is not runtime proof. A record without the flag (stored before it existed) is not.
+    """
+    return is_tool_record(rec) and rec.get(RUNTIME_FLAG) is True
+
+
+def is_host_produced(rec: Mapping[str, Any]) -> bool:
+    """True only for records ReTrace's own host produced. A missing label means not host."""
+    return rec.get("produced_by") == PRODUCED_BY_HOST
+
+
+EvidenceStore = Union[Mapping[str, Mapping[str, Any]], Iterable[Mapping[str, Any]]]
+
+
+def index(records: Optional[EvidenceStore]) -> Optional[Dict[str, Mapping[str, Any]]]:
+    """`{id: record}` from a session's evidence list (or an existing mapping). None stays None."""
+    if records is None:
+        return None
+    if isinstance(records, Mapping):
+        return {str(k): v for k, v in records.items()}
+    return {str(r.get("id")): r for r in records if isinstance(r, Mapping) and r.get("id")}

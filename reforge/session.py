@@ -151,10 +151,36 @@ class Session:
     def add_evidence(self, ev: Dict[str, Any], raw_full: Optional[str] = None) -> str:
         """Store an evidence record, returning its stable ID. Dedups by content hash. Large raw
         outputs are written under the project's workspace and referenced (not kept in the prompt)."""
+        from . import evidence as _evidence
+
+        # The runtime flag is the HOST's verdict on its own tool output (ADR 0007 §3): never
+        # true for a record the host did not produce, recomputed on the full output when it is
+        # given, and completed with the project's target for target-bound checks (a triaged
+        # crash must be a crash of THIS target, not of /usr/bin/false).
+        built_by_make = isinstance(ev, _evidence.EvidenceRecord)
+        ev = dict(ev)
+        flag = _evidence.RUNTIME_FLAG
+        if ev.get("produced_by") != _evidence.PRODUCED_BY_HOST:
+            ev[flag] = False
+        elif raw_full is not None:
+            ev[flag] = _evidence.runtime_observation(ev, raw_full, target=self.target_path)
+        elif built_by_make and not _evidence.needs_target(ev):
+            ev[flag] = ev.get(flag) is True          # computed by make() on the full output
+        elif not ev.get("truncated"):
+            # The excerpt IS the full output: recompute (a hand-built dict's own flag is ignored).
+            ev[flag] = _evidence.runtime_observation(ev, None, target=self.target_path)
+        else:
+            ev[flag] = False                         # nothing complete to check it against
         h = ev.get("hash")
         if h:
+            # Dedup only within the same producer and tool. Matching on the output hash alone let
+            # an external agent pre-post output it could predict (a decompilation) under a runtime
+            # tool's name; the host's later call then got that record's id back, and with it a
+            # runtime label it never earned (ADR 0007 §1, §3). A host call always gets a host
+            # record of its own tool; a bridge record stays a bridge record.
+            same = (h, ev.get("produced_by"), ev.get("tool_name"), ev.get("source"))
             for e in self.evidence:
-                if e.get("hash") == h:
+                if (e.get("hash"), e.get("produced_by"), e.get("tool_name"), e.get("source")) == same:
                     return e["id"]
         self._ev_seq += 1
         eid = f"E-{self._ev_seq:04d}"
@@ -189,39 +215,27 @@ class Session:
                     tool: str = "", tool_version: str = "") -> bool:
         """Admit a finding, or UPDATE an existing one with the same (title, location).
 
-        Every write goes through `engine.intake.admit()`: structural validation, LLM-enrichment
-        sanitising, the evidence gate, anti-false-positive rules, the status cap and risk scoring.
-        Before this, those ran only when a report was rendered, so a finding could be *stored*
-        claiming CONFIRMED with nothing behind it and only be corrected on the way out.
+        Every write goes through `engine.intake.admit()`: structural validation, proof-field
+        stripping, evidence-id resolution against this project's evidence store, ownership, the
+        evidence gate, anti-false-positive rules, the status cap and risk scoring. Before this,
+        those ran only when a report was rendered, so a finding could be *stored* claiming
+        CONFIRMED with nothing behind it and only be corrected on the way out.
 
-        `origin` decides how much of the candidate is trusted - an `llm` origin may change prose
-        and nothing else. Raises `engine.intake.FindingRejected` for a structurally invalid
-        candidate; it is not stored and the caller is told why.
+        `origin` decides how much of the candidate is trusted (ADR 0007). Raises
+        `engine.intake.FindingRejected` for a structurally invalid candidate, and its subclass
+        `EvidenceRequired` for a model's CONFIRMED claim with no cited tool evidence; in both
+        cases nothing is stored and the caller is told why.
 
         Returns True if a brand-new finding was added, False if an existing one was updated.
         """
         from .engine import intake as _intake
 
-        def _key(f):
-            return ((f.get("title") or "").strip().lower(),
-                    (f.get("location") or "").strip().lower())
-
-        if origin == _intake.ORIGIN_LLM and _intake._llm_has_authority():
-            # The model has authority over status and severity, not over facts: an evidence id it
-            # cites must exist. Unknown ids are kept aside, visibly, rather than silently trusted.
-            known = {e.get("id") for e in self.evidence}
-            refs = [str(r) for r in (finding.get("evidence_refs") or [])]
-            unresolved = [r for r in refs if r not in known]
-            if unresolved:
-                finding = dict(finding)
-                finding["evidence_refs"] = [r for r in refs if r in known]
-                finding["unresolved_evidence_refs"] = unresolved
-
-        key = _key(finding)
-        prior = next((f for f in self.findings if _key(f) == key), None)
+        key = self._finding_key(finding)
+        prior = next((f for f in self.findings if self._finding_key(f) == key), None)
         sha = (self.target_profile or {}).get("sha256", "") if self.target_profile else ""
         admitted, _blocked = _intake.admit(finding, origin=origin, prior=prior,
-                                           binary_sha256=sha, tool=tool, tool_version=tool_version)
+                                           binary_sha256=sha, tool=tool, tool_version=tool_version,
+                                           known_evidence=self.evidence)
         try:
             from . import findings as _fx
             _fx.enrich(admitted)          # legacy read-side fields the report still consumes
@@ -235,6 +249,15 @@ class Session:
             return False
         self.findings.append(admitted)
         return True
+
+    @staticmethod
+    def _finding_key(f: Dict[str, Any]) -> tuple:
+        return ((f.get("title") or "").strip().lower(), (f.get("location") or "").strip().lower())
+
+    def find_finding(self, title: str, location: str = "") -> Optional[Dict[str, Any]]:
+        """The stored finding with this (title, location), as add_finding matches it."""
+        key = self._finding_key({"title": title, "location": location})
+        return next((f for f in self.findings if self._finding_key(f) == key), None)
 
     SCHEMA = 1
 
@@ -322,9 +345,9 @@ class Session:
             s._db_version = _db.project_version(s.id)
         except Exception:
             s._db_version = None
-        s.findings = [_intake.admit_legacy(f, binary_sha256=sha)
-                      for f in d.get("findings", []) if isinstance(f, dict)]
         s.evidence = d.get("evidence", [])
+        s.findings = [_intake.admit_legacy(f, binary_sha256=sha, known_evidence=s.evidence)
+                      for f in d.get("findings", []) if isinstance(f, dict)]
         s.llm_usage = d.get("llm_usage", [])
         s.artifacts = d.get("artifacts", [])
         s._ev_seq = d.get("ev_seq", len(s.evidence))

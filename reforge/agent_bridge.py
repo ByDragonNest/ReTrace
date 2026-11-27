@@ -8,10 +8,20 @@ none of that happened: its findings and evidence lived in files ReTrace never sa
 These routes close that gap without a second code path:
 
 * evidence posted here goes through `evidence.make()` + `session.add_evidence()` (redacted, deduped,
-  raw output stored outside the record), exactly as `agent._dispatch` does for its own calls;
-* findings go through `session.add_finding(origin=llm)`, i.e. `engine.intake.admit()`: an external
-  model may propose and enrich prose, but status, severity, CVSS and confidence stay with the
-  deterministic gate - the same rule ReTrace applies to its own model;
+  raw output stored outside the record), exactly as `agent._dispatch` does for its own calls, but
+  stamped `produced_by: bridge`: ReTrace did not run that tool, so a posted record can support a
+  static confirmation and never a runtime one (ADR 0007 §3);
+* findings go through `session.add_finding(origin=llm)`, i.e. `engine.intake.admit()`, under the
+  same rules as ReTrace's own model (ADR 0006 as amended by ADR 0007):
+  - with `finding_authority = llm` (the default) the external model's status, severity and CVSS
+    vector stand for its own findings, and the engine's verdict is stored next to them as
+    `deterministic_review`; with `deterministic` the gate caps them and the model enriches prose;
+  - in both modes, CONFIRMED needs at least one cited evidence id resolving to a tool record
+    (otherwise HTTP 422 and nothing is stored), CONFIRMED_DYNAMIC needs a runtime record the
+    host produced (otherwise it is stored as CONFIRMED_STATIC with `status_capped_note`), proof
+    fields in the posted finding (`evidence_bundle`, `runtime_observed`, `fingerprints`) are
+    ignored and listed in `blocked_enrichment`, and a change to a finding the model does not own
+    (an analyst's or an analyzer's) is stored as `model_dispute`, not applied;
 * the analysis meta-tools (`record_dataflow`, `exploitability`, `vuln_checklist`,
   `attack_surface`, `consult_methodology`, `workflow_status`) call the very handlers the internal
   agent uses.
@@ -100,7 +110,8 @@ async def post_evidence(pid: str, body: EvidenceIn, request: Request):
     first = out.strip().splitlines()[0][:200]
     ev = evidence.make(source=server, tool_name=body.tool,
                        summary=f"{body.tool}: {first}", raw=out, location=loc,
-                       truncated=len(body.output or "") > _MAX_RAW)
+                       truncated=len(body.output or "") > _MAX_RAW,
+                       produced_by=evidence.PRODUCED_BY_BRIDGE)
     if body.agent:
         ev["external_agent"] = body.agent[:80]
     eid = session.add_evidence(ev, raw_full=out)
@@ -118,9 +129,11 @@ class FindingIn(BaseModel):
 async def post_finding(pid: str, body: FindingIn, request: Request):
     """Propose or update a finding through write-time admission (origin=llm).
 
-    The response says what admission did with it - the stored status and severity may be lower
-    than what was proposed, and `blocked_enrichment` lists any field the gate refused to take
-    from the model. That is the point: the caller learns what the evidence actually supports.
+    The response says what admission did with it: the stored status (with `status_capped_note`
+    when it differs from the proposal), the engine's verdict in `deterministic_review`, evidence
+    ids that did not resolve, `blocked_enrichment` for every field admission refused to take, and
+    `model_dispute` when the finding belongs to someone else. A CONFIRMED claim without a cited
+    tool record is answered with 422 and the gap named; nothing is stored.
     """
     from .engine import intake
     from .server import APIError
@@ -145,8 +158,9 @@ async def post_finding(pid: str, body: FindingIn, request: Request):
 def _finding_view(f: Dict[str, Any]) -> Dict[str, Any]:
     keep = ("id", "title", "location", "cwe", "status", "declared_status", "severity",
             "potential_severity", "confirmed_severity", "confidence", "cvss", "cvss_vector",
-            "evidence_refs", "blocked_enrichment", "validation_gaps", "origin",
-            "produced_by_tool")
+            "evidence_refs", "unresolved_evidence_refs", "blocked_enrichment", "validation_gaps",
+            "origin", "produced_by_tool", "status_capped_note", "deterministic_review",
+            "model_dispute", "model_enrichment")
     return {k: f[k] for k in keep if k in f}
 
 

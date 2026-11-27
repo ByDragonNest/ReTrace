@@ -51,9 +51,19 @@ def test_the_model_can_score_a_potential_finding(llm_first):
     assert f["cvss_score"] == pytest.approx(7.1, abs=0.05)
 
 
+def _ghidra_evidence(s):
+    """A static tool record the host produced: enough for CONFIRMED to be admitted (ADR 0007 §2)."""
+    from reforge import evidence
+    return s.add_evidence(evidence.make("ghidra", "decompiled TFORM_LOGIN", "if (ok) {...}",
+                                        tool_name="ghidra__decompile_function"))
+
+
 def test_an_invented_evidence_id_is_set_aside_not_trusted(llm_first):
+    # HYPOTHESIS: since ADR 0007 a CONFIRMED claim resting only on an invented id is refused
+    # outright (tests/test_finding_admission.py); a hypothesis is stored with the id set aside.
     s = Session(name="t")
-    s.add_finding(_finding(evidence_refs=["E-9999"]), origin=intake.ORIGIN_LLM)
+    s.add_finding(_finding(status="HYPOTHESIS", evidence_refs=["E-9999"]),
+                  origin=intake.ORIGIN_LLM)
     f = s.findings[0]
     assert "E-9999" not in (f.get("evidence_refs") or [])
     assert f["unresolved_evidence_refs"] == ["E-9999"]
@@ -62,13 +72,14 @@ def test_an_invented_evidence_id_is_set_aside_not_trusted(llm_first):
 def test_deterministic_mode_still_caps_the_model(monkeypatch):
     monkeypatch.setattr(config, "FINDING_AUTHORITY", "deterministic")
     s = Session(name="t")
-    s.add_finding(_finding(), origin=intake.ORIGIN_LLM)
+    s.add_finding(_finding(evidence_refs=[_ghidra_evidence(s)]), origin=intake.ORIGIN_LLM)
     assert not str(s.findings[0]["status"]).upper().startswith("CONFIRMED")
 
 
 def test_the_model_can_reject_its_own_finding(llm_first):
     s = Session(name="t")
-    s.add_finding(_finding(), origin=intake.ORIGIN_LLM)
+    s.add_finding(_finding(evidence_refs=[_ghidra_evidence(s)]), origin=intake.ORIGIN_LLM)
+    assert str(s.findings[0]["status"]).upper().startswith("CONFIRMED")
     s.add_finding(_finding(status="REJECTED", description="Server re-checks the password."),
                   origin=intake.ORIGIN_LLM)
     assert len(s.findings) == 1

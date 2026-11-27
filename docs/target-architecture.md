@@ -159,6 +159,7 @@ Distributed tracing is not implemented and is not planned: there is one process 
 | [0003](adr/0003-mcp-gateway.md) | Manifest-declared capability replaces name-regex risk classification | accepted |
 | [0004](adr/0004-worker-isolation.md) | VM/dedicated Windows workers for native dynamic tooling | **superseded** — run on the analyst's existing RE VM |
 | [0005](adr/0005-persistence-profiles.md) | One repository interface, SQLite and PostgreSQL adapters | **superseded** — SQLite only |
+| [0007](adr/0007-provenance-owned-by-retrace.md) | The model owns judgement; ReTrace owns provenance (CONFIRMED needs cited tool evidence; disputes instead of overwrites) | accepted — amends 0006 §1–2 |
 
 ## What was cut
 

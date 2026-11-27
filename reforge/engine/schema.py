@@ -17,7 +17,8 @@ vulnerability:
 CVSS RULES
   * No CVSS for OBSERVATION / INDICATOR / HYPOTHESIS (returns None).
   * No hard-coded band scores (the old 8.0 / 5.5 / 3.0 defaults are gone).
-  * Every CVSS metric must be justified by an observed fact; an unjustified metric is dropped and
+  * Every CVSS metric must be justified by a cited evidence id (an observed fact ReTrace holds,
+    not a key the finding's author supplied); an unjustified metric is dropped and
     the vector is marked incomplete rather than invented.
 """
 from __future__ import annotations
@@ -37,18 +38,9 @@ RISK_FIELDS = [
     "assumptions", "missing_validation_steps", "coverage_gaps",
 ]
 
-# The eight base metrics of CVSS 3.1 and the evidence key that justifies each one.
+# The eight base metrics of CVSS 3.1. Each one is justified by a cited evidence id
+# (`cvss_justification = {"AV": "E-0004", ...}`), see justified_cvss().
 _CVSS_METRICS = ["AV", "AC", "PR", "UI", "S", "C", "I", "A"]
-_METRIC_JUSTIFIER = {
-    "AV": "attack_vector_observed",   # e.g. reachable from network vs local only
-    "AC": "attack_complexity_observed",
-    "PR": "privileges_observed",
-    "UI": "user_interaction_observed",
-    "S": "scope_observed",
-    "C": "impact_confidentiality_observed",
-    "I": "impact_integrity_observed",
-    "A": "impact_availability_observed",
-}
 
 
 def norm_band(v: Any, default: str = "INFO") -> str:
@@ -95,19 +87,27 @@ def cvss_from_vector(vector: str) -> Optional[float]:
 def justified_cvss(f: Dict[str, Any]) -> Dict[str, Any]:
     """Build a CVSS vector using ONLY metrics justified by observed facts (prompt §2).
 
-    Reads `f['cvss_metrics']` = {"AV":"N", ...} and `f['cvss_justification']` = set/list of
-    evidence keys present. A metric is kept only if its justifier key is present. If any of the
-    eight metrics is unjustified, the score is None and the vector carries an `(incomplete)` tag —
-    we never fall back to 8.0/5.5/3.0.
+    Reads `f['cvss_metrics']` = {"AV":"N", ...} and `f['cvss_justification']` = {"AV": "E-0004",
+    ...}: each metric maps to the evidence id that justifies it. A metric is kept only if its
+    evidence id is one the finding cites (`evidence_refs`, which admission has already resolved
+    against the session's evidence store). If any of the eight metrics is unjustified, the score is
+    None and the vector carries an `(incomplete)` tag — we never fall back to 8.0/5.5/3.0.
+
+    The older shape, a bare list of justifier key names (`attack_vector_observed`, ...), is not
+    accepted: no deterministic code produces it, so the only way it was ever populated was by the
+    author of the finding certifying its own vector (ADR 0007).
     """
     if not st.is_confirmed(f.get("status")):
         return {"score": None, "vector": None,
                 "note": "CVSS withheld: not a confirmed finding"}
     metrics = {k.upper(): str(v).upper() for k, v in (f.get("cvss_metrics") or {}).items()}
-    justified = set(f.get("cvss_justification") or [])
+    justification = f.get("cvss_justification")
+    by_metric = ({str(k).upper(): str(v) for k, v in justification.items()}
+                 if isinstance(justification, dict) else {})
+    cited = {str(r) for r in (f.get("evidence_refs") or [])}
     kept, missing = {}, []
     for m in _CVSS_METRICS:
-        if m in metrics and _METRIC_JUSTIFIER[m] in justified:
+        if m in metrics and by_metric.get(m) in cited:
             kept[m] = metrics[m]
         else:
             missing.append(m)

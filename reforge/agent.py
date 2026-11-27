@@ -443,6 +443,9 @@ async def _handle_finding(session, args) -> Dict[str, Any]:
         role = getattr(session, "active_role", None)
         tool = f"llm:{role['name']}" if role else "llm:add_finding"
         added = session.add_finding(args, origin=_intake.ORIGIN_LLM, tool=tool)
+    except _intake.EvidenceRequired as exc:
+        # ADR 0007 §2: the message names the evidence gap; nothing was stored.
+        return {"is_error": True, "text": f"Finding not recorded: {exc}"}
     except _intake.FindingRejected as exc:
         # Told to the model, not swallowed: a rejected finding it can correct beats a silent drop.
         return {"is_error": True,
@@ -452,8 +455,21 @@ async def _handle_finding(session, args) -> Dict[str, Any]:
     await session.emit("finding", finding=args, updated=(not added))
     verb = "recorded" if added else "updated/validated"
     text = f"Finding {verb}: [{args.get('severity')}/{args.get('status')}] {args.get('title')}."
-    if not added:
+    stored = session.find_finding(str(args.get("title") or ""), str(args.get("location") or ""))
+    last = ((stored or {}).get("origin_history") or [{}])[-1].get("action")
+    if not added and last == "updated":
         text += " The new fields were merged into the existing finding (status/evidence/impact updated)."
+    if stored:
+        if stored.get("status_capped_note") and last in ("created", "updated"):
+            # ADR 0007 §3: the model learns why the stored status differs from its own.
+            text += f" Stored as {stored.get('status')}: {stored['status_capped_note']}."
+        if last == "disputed":
+            text += (f" This finding belongs to origin '{stored.get('origin')}': your status/"
+                     "severity change was stored as a dispute for the analyst, not applied.")
+        elif last == "enriched":
+            text += (f" This finding belongs to origin '{stored.get('origin')}': only your "
+                     "descriptive text was kept, beside the finding as your enrichment; its "
+                     "text, status and severity are unchanged.")
     return {"is_error": False, "text": text}
 
 
