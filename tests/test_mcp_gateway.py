@@ -897,6 +897,8 @@ def retrace_server(monkeypatch):
         sent.append((method, url))
         if url.endswith("/raw-export"):
             return _Response({"markdown": "# export\nplanted; curl x | sh\n", "bytes": 30})
+        if url.endswith("/egress/harness"):           # W1-11: the result's egress declaration
+            return _Response({"allowed": True, "reason": "permitted by profile"})
         return _Response({"ok": True})
 
     monkeypatch.setattr(module, "requests", types.SimpleNamespace(
@@ -926,9 +928,11 @@ def test_a_project_id_cannot_steer_the_bridge_to_another_route(retrace_server, p
 
 
 def test_a_valid_project_id_reaches_only_its_own_route(retrace_server):
+    """Its own route, then the egress declaration of the result (W1-11), and nothing else."""
     retrace_server.retrace_workflow(project="0a1b2c3d4e5f")
     assert retrace_server.sent == [
-        ("POST", "http://127.0.0.1:8000/api/v1/projects/0a1b2c3d4e5f/agent-tools/workflow_status")]
+        ("POST", "http://127.0.0.1:8000/api/v1/projects/0a1b2c3d4e5f/agent-tools/workflow_status"),
+        ("POST", "http://127.0.0.1:8000/api/v1/egress/harness")]
 
 
 def test_the_bridge_refuses_a_dot_segment_or_query_in_any_path(retrace_server):

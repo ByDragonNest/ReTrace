@@ -7,6 +7,7 @@ import logging
 import asyncio
 import re
 import secrets
+import traceback
 import unicodedata
 from typing import Any, Dict, List, Optional
 
@@ -28,6 +29,16 @@ from .session import Session
 from .tool_registry import ToolRegistry
 
 log = logging.getLogger("reforge.agent")
+#: Content-bearing log lines: finding titles, model text, tool arguments and output, queries, the
+#: operator's message. They are what the analyst reads in the terminal, and they are customer
+#: content, so they live on their own logger, which the support bundle's ring handler does not
+#: capture (`server._RingLogHandler`). `log` keeps what support needs: step counts, timings, tool
+#: names, error classes. Pattern scrubbing cannot tell a finding title from an event; a logger can.
+#: Every content logger in ReTrace lives under this root (`reforge.content.artifacts`,
+#: `reforge.content.mcp_host` too); the ring handler drops the whole subtree.
+CONTENT_LOGGER_ROOT = "reforge.content"
+CONTENT_LOGGER = CONTENT_LOGGER_ROOT + ".agent"
+content_log = logging.getLogger(CONTENT_LOGGER)
 
 
 def _short(s: str, n: int = 160) -> str:
@@ -424,6 +435,9 @@ def build_tools(session: Session, registry: ToolRegistry, provider: str | None =
         return [_team.delegate_spec(_team.load_roles()), _team.PROJECT_STATUS, WORKFLOW_STATUS,
                 CONSULT_TOOL, ADD_FINDING, LIST_ARTIFACTS]
     meta = [SEARCH_TOOL, ADD_FINDING, CONSULT_TOOL, ATTACK_SURFACE, VULN_CHECKLIST, EXPLOITABILITY, RECORD_DATAFLOW, WORKFLOW_STATUS, WAIT_FOR_RELOAD, LIST_ARTIFACTS, READ_ARTIFACT, PARSE_ARTIFACT]
+    if not _team.reads_artifacts(getattr(session, "active_role", None)):
+        # A role that may read no artifact is not offered the tool (and is refused if it calls it).
+        meta.remove(READ_ARTIFACT)
     if getattr(session, "leads", None):
         meta.append(REVIEW_LEADS)
     mcp_tools = []
@@ -447,8 +461,10 @@ async def _handle_search(session, registry, args) -> str:
     qualifieds = registry.search(
         args.get("query", ""), int(args.get("limit") or 8),
         server=args.get("server"), risk_classes=risk_classes, session=session)
-    log.info("[%s] 🔎 search_tools query=%r server=%s risk=%s -> %d tool", session.id,
-             args.get("query"), args.get("server"), args.get("risk_class"), len(qualifieds))
+    log.info("[%s] 🔎 search_tools server=%s risk=%s -> %d tool", session.id,
+             args.get("server"), args.get("risk_class"), len(qualifieds))
+    content_log.info("[%s] search_tools query=%r", session.id,
+                     _log_redact(str(args.get("query") or "")))
     if not qualifieds:
         # fallback: suggest phase-recommended tools
         try:
@@ -490,8 +506,10 @@ async def _handle_finding(session, args) -> Dict[str, Any]:
         # Told to the model, not swallowed: a rejected finding it can correct beats a silent drop.
         return {"is_error": True,
                 "text": f"Finding rejected: {exc}. Fix the field and call add_finding again."}
-    log.info("[%s] ⚑ finding [%s/%s] %s (%s)", session.id, args.get("severity"),
-             args.get("status"), _short(args.get("title", ""), 80), "new" if added else "updated")
+    log.info("[%s] ⚑ finding [%s/%s] (%s)", session.id, args.get("severity"),
+             args.get("status"), "new" if added else "updated")
+    content_log.info("[%s] finding title: %s", session.id,
+                     _short(_log_redact(str(args.get("title") or "")), 80))
     await session.emit("finding", finding=args, updated=(not added))
     verb = "recorded" if added else "updated/validated"
     text = f"Finding {verb}: [{args.get('severity')}/{args.get('status')}] {args.get('title')}."
@@ -537,10 +555,14 @@ async def _handle_record_dataflow(session, args) -> str:
             binary_id = g.add_binary(prof)
         g.record_chain(binary_id, chain)
     except Exception as exc:  # noqa: BLE001
-        log.warning("[%s] record_dataflow: could not persist to the graph: %s", session.id, exc)
-    log.info("[%s] 🔗 dataflow %s → %s @%s (conf=%.2f%s)", session.id, chain["source"],
-             chain["sink"], chain["callsite"] or "?", chain["confidence"],
+        log.warning("[%s] record_dataflow: could not persist to the graph (%s)", session.id,
+                    type(exc).__name__)
+        content_log.warning("[%s] record_dataflow graph error: %s", session.id,
+                            _log_redact(str(exc)))
+    log.info("[%s] 🔗 dataflow recorded (conf=%.2f%s)", session.id, chain["confidence"],
              ", dyn" if chain["confirmed_dynamic"] else "")
+    content_log.info("[%s] dataflow %s → %s @%s", session.id, chain["source"], chain["sink"],
+                     chain["callsite"] or "?")
     await session.emit("dataflow", chain=chain)
     cs = chain["callsite"] or "(call site not given)"
     return (f"Data-flow chain recorded in the Evidence Graph: {chain['source']} \u2192 "
@@ -553,7 +575,9 @@ async def _handle_record_dataflow(session, args) -> str:
 async def _handle_consult(session, args) -> str:
     query = args.get("query", "")
     hits = get_kb().search(query, int(args.get("k") or 4))
-    log.info("[%s] 📚 consult_methodology query=%r -> %d passages", session.id, _short(query, 80), len(hits))
+    log.info("[%s] 📚 consult_methodology -> %d passages", session.id, len(hits))
+    content_log.info("[%s] consult_methodology query=%r", session.id,
+                     _short(_log_redact(str(query)), 80))
     await session.emit("consult", query=query,
                        passages=[{"source": h["source"], "page": h["page"],
                                   "text": _short(h["text"], 700)} for h in hits])
@@ -638,8 +662,14 @@ async def _handle_exploitability(session, args) -> str:
         sev = "MEDIUM"; factors.append("unrecognized class: generic verdict")
 
     miss_txt = ", ".join(sorted(miss)) if miss else "none (hardened binary)"
+    # `vuln_class` is the model's free text: only a class this function knows is logged as is.
+    known = cls in ("buffer_overflow", "format_string", "integer_overflow", "command_injection",
+                    "dll_hijack", "path_traversal", "weak_crypto", "hardcoded_secret",
+                    "use_after_free", "race_condition")
     log.info("[%s] 🎯 exploitability %s reach=%s ctrl=%s miss=%s -> %s",
-             session.id, cls, reach, ctrl, sorted(miss), sev)
+             session.id, cls if known else "(other)", reach, ctrl, sorted(miss), sev)
+    if not known:
+        content_log.info("[%s] exploitability class=%r", session.id, _short(str(cls), 80))
     await session.emit("consult", query=f"exploitability {cls}", count=1)
     return (f"Exploitability verdict — class: {cls or '?'}\n"
             f"- Reachable: {reach} · Controllable: {ctrl}\n"
@@ -951,6 +981,32 @@ def parser_options(info: Any, path_arg: str, options: Optional[Dict[str, Any]]):
     return out, ""
 
 
+def approval_provenance(session: Any) -> Dict[str, Any]:
+    """Who proposed a gated call, for the approval card.
+
+    Always a model: approvals are only asked for model-initiated calls. In team mode the call
+    comes from a role whose task was written by the lead MODEL, not by the operator, so an
+    operator reading "approve" on the card knows nobody on their side asked for this exact step.
+    """
+    ctx = getattr(session, "_turn_ctx", None) or {}
+    role = getattr(session, "active_role", None) or {}
+    provider = str(ctx.get("provider_name") or getattr(config, "LLM_PROVIDER", "") or "")
+    model = str(ctx.get("model_name") or "")
+    if not model:
+        try:
+            model = str(config.active_model())
+        except Exception:  # noqa: BLE001
+            model = ""
+    return {
+        "proposed_by": "model",
+        "provider": provider,
+        "model": model,
+        "role": str(role.get("name") or ""),
+        # Whose words the proposing model was acting on.
+        "instructed_by": "lead_model" if role else "operator",
+    }
+
+
 def _refused(text: str, **extra: Any) -> Dict[str, Any]:
     return {"executed": False, "is_error": True, "content": text, "text": text,
             "evidence_id": None, "raw": None, **extra}
@@ -1006,11 +1062,12 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
         return _refused(f"{qualified} needs approval ({reason}); the probe was skipped.")
 
     if not probe:
-        log.info("[%s] 🔧 %s [%s]%s target=%s/%s args=%s", session.id, qualified, rclass,
-                 " [GATED]" if requires else "", _target.name, _target.isolation.value,
-                 _short(_log_redact(json.dumps(shown, default=str)), 200))
-        log.debug("[%s] args(full)=%s", session.id,
-                  _log_redact(json.dumps(args, default=str)))
+        log.info("[%s] 🔧 %s [%s]%s target=%s/%s", session.id, qualified, rclass,
+                 " [GATED]" if requires else "", _target.name, _target.isolation.value)
+        content_log.info("[%s] %s args=%s", session.id, qualified,
+                         _short(_log_redact(json.dumps(shown, default=str)), 200))
+        content_log.debug("[%s] args(full)=%s", session.id,
+                          _log_redact(json.dumps(args, default=str)))
         await session.emit("tool_call", tool=qualified, args=shown, gated=requires, risk=rclass)
 
     approved = None
@@ -1022,7 +1079,8 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
         log.info("[%s] ⏸ awaiting approval for %s (%s)", session.id, qualified, reason)
         approved = await session.request_approval(
             qualified, shown, reason, risk_class=rclass,
-            consequence=policy.consequence(rclass), risk_level=policy.risk_level(rclass))
+            consequence=policy.consequence(rclass), risk_level=policy.risk_level(rclass),
+            provenance=approval_provenance(session))
         log.info("[%s] %s %s", session.id, "✓ approved" if approved else "✗ denied", qualified)
         if not approved:
             text = "DENIED by operator. Action was not executed."
@@ -1045,7 +1103,7 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
     session.log_tool(qualified, args, out_text, is_err, approved)
     log.info("[%s] ← %s %s (%d char%s)", session.id, qualified, "ERR" if is_err else "ok",
              len(raw_text), ", truncated" if res.get("truncated") else "")
-    log.debug("[%s] result(full)=%s", session.id, _log_redact(raw_text))
+    content_log.debug("[%s] result(full)=%s", session.id, _log_redact(raw_text))
     await session.emit("tool_result", tool=qualified, text=out_text[:4000], is_error=is_err,
                        truncated=bool(res.get("truncated")))
     # Evidence object (Phase 1.2): successful tool output becomes a traceable, ID'd record;
@@ -1080,7 +1138,9 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
     args = tc.input or {}
     refusal = _llm_mod.unoffered_refusal(tc.name, offered)
     if refusal:
-        log.warning("[%s] ✋ %s was not offered in this step; refused", session.id, tc.name)
+        # The name is the model's text (a local model can write anything there).
+        log.warning("[%s] ✋ a tool that was not offered in this step was refused", session.id)
+        content_log.warning("[%s] not offered: %r", session.id, _short(str(tc.name), 80))
         await session.emit("tool_result", tool=tc.name, text=refusal, is_error=True, meta=True)
         return _llm_mod.tool_result(tc.id, refusal, True)
     if not isinstance(args, dict):
@@ -1095,8 +1155,8 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
     if counts[sig] > getattr(config, "REPEAT_CALL_LIMIT", 3):
         msg = (f"You have already run this identical call {counts[sig] - 1} times with the same "
                "result. Do not repeat it: perform a DIFFERENT action or, if done, conclude.")
-        log.info("[%s] ⟳ repeated call blocked (%dx): %s", session.id, counts[sig],
-                 _short(sig, 80))
+        log.info("[%s] ⟳ repeated call blocked (%dx)", session.id, counts[sig])
+        content_log.info("[%s] repeated call: %s", session.id, _short(_log_redact(sig), 80))
         await session.emit("tool_result", tool=tc.name, text=msg, is_error=True, meta=True)
         return {"id": tc.id, "content": msg, "is_error": True}
 
@@ -1195,6 +1255,15 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
         if not rec:
             msg = (f"Artifact '{aid}' not found. Use list_artifacts to see the available ids.")
             return {"id": tc.id, "content": msg, "is_error": True}
+        # A role reads only what its scope allows (team.artifact_allowed), whatever its brief says.
+        from . import team as _team
+        why = _team.artifact_allowed(session, rec)
+        if why:
+            log.warning("[%s] ✋ read_artifact refused for role %s", session.id,
+                        (session.active_role or {}).get("name"))
+            await session.emit("tool_result", tool="read_artifact", text=why, is_error=True,
+                               meta=True)
+            return {"id": tc.id, "content": why, "is_error": True}
         # Re-validate the path even for a read (defense in depth).
         try:
             _art.resolve_path(session, aid)
@@ -1224,6 +1293,16 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
         if not rec:
             return {"id": tc.id, "content": f"Artifact '{aid}' not found. Use list_artifacts.",
                     "is_error": True}
+        # The role's artifact scope applies to parsing as to reading: a parser's error message can
+        # quote the file (an explicit `tool` turns any text file into "XML" for procmon).
+        from . import team as _team
+        why = _team.artifact_allowed(session, rec)
+        if why:
+            log.warning("[%s] ✋ parse_artifact refused for role %s", session.id,
+                        (session.active_role or {}).get("name"))
+            await session.emit("tool_result", tool="parse_artifact", text=why, is_error=True,
+                               meta=True)
+            return {"id": tc.id, "content": why, "is_error": True}
         try:
             resolved = _art.resolve_path(session, aid)
         except Exception as exc:  # noqa: BLE001
@@ -1354,8 +1433,10 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
         schema = registry.spec(qualified).get("input_schema", {})
         fixed = _remap_args(args, schema)
         if fixed != args:
-            log.info("[%s] ↪ remapped arguments %s -> %s", session.id,
-                     list(args), list(fixed))
+            log.info("[%s] ↪ remapped %d argument name(s)", session.id,
+                     len(set(args) ^ set(fixed)))
+            content_log.info("[%s] remapped arguments %s -> %s", session.id,
+                             list(args), list(fixed))
             args = fixed
     except (KeyError, AttributeError):
         pass
@@ -1384,7 +1465,9 @@ def promote_leads(session: Session, reason: str) -> int:
                                    tool="static_analysis:fallback", tool_version=_pkg_version):
                 promoted += 1
         except _intake.FindingRejected as exc:
-            log.warning("[%s] lead rejected at fallback admission: %s", session.id, exc)
+            log.warning("[%s] lead rejected at fallback admission (%s)", session.id,
+                        type(exc).__name__)
+            content_log.warning("[%s] lead rejected: %s", session.id, _log_redact(str(exc)))
     session.leads = []
     log.info("[%s] ⤓ deterministic fallback (%s): %d lead(s) promoted", session.id, reason, promoted)
     return promoted
@@ -1399,7 +1482,8 @@ async def _ensure_static(session: Session) -> None:
     try:
         res = await asyncio.to_thread(static_analysis.analyze, session.target_path)
     except Exception as exc:  # noqa: BLE001
-        log.warning("[%s] static analysis failed: %s", session.id, exc)
+        log.warning("[%s] static analysis failed (%s)", session.id, type(exc).__name__)
+        content_log.warning("[%s] static analysis failed: %s", session.id, _log_redact(str(exc)))
         session.static_done = True
         return
     if res.get("error"):
@@ -1431,7 +1515,10 @@ async def _ensure_static(session: Session) -> None:
             is_new = session.add_finding(f, origin=_intake.ORIGIN_STATIC,
                                          tool="static_analysis", tool_version=_pkg_version)
         except _intake.FindingRejected as exc:
-            log.warning("[%s] static finding rejected at admission: %s", session.id, exc)
+            log.warning("[%s] static finding rejected at admission (%s)", session.id,
+                        type(exc).__name__)
+            content_log.warning("[%s] static finding rejected: %s", session.id,
+                                _log_redact(str(exc)))
             continue
         if is_new:
             added += 1
@@ -1556,16 +1643,18 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
             except Exception as exc:
                 log.debug("[%s] LLM cost could not be estimated: %s", session.id, exc)
         await session.emit("assistant_end")
-        log.info("[%s] 💬 text=%r | tool_calls=%d stop=%s", session.id,
-                 _short(result.text, 200), len(result.tool_calls), result.stop_reason)
+        log.info("[%s] 💬 reply %d chars | tool_calls=%d stop=%s", session.id,
+                 len(result.text or ""), len(result.tool_calls), result.stop_reason)
+        content_log.info("[%s] text=%r", session.id, _short(_log_redact(result.text or ""), 200))
         # Local model diagnostics: log what the model received and returned.
         if provider_name == "local" and step <= 2:
-            log.info("[%s] 🔍 LOCAL DIAG step=%d sys_tokens≈%d hist_msgs=%d tools=%d "
-                     "response_text=%r calls=%s",
+            log.info("[%s] 🔍 LOCAL DIAG step=%d sys_tokens≈%d hist_msgs=%d tools=%d calls=%d",
                      session.id, step, len(sys_prompt.split()),
-                     len(session.messages), len(tools),
-                     result.text[:300] if result.text else "(empty)",
-                     [(c.name, c.input) for c in result.tool_calls])
+                     len(session.messages), len(tools), len(result.tool_calls))
+            content_log.info("[%s] LOCAL DIAG response_text=%r calls=%s", session.id,
+                             _log_redact(result.text[:300]) if result.text else "(empty)",
+                             _log_redact(json.dumps([(c.name, c.input) for c in result.tool_calls],
+                                                    default=str)))
 
         session.messages.append({"role": "assistant", "text": result.text,
                                  "tool_calls": [{"id": c.id, "name": c.name, "input": c.input}
@@ -1696,8 +1785,9 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
                            tools=sorted(session.loaded_tools), intent=det["intent"],
                            reason=det["reason"], newly_loaded=[])
     session.messages.append({"role": "user", "content": user_text})
-    log.info("[%s] ▶ turn (%s/%s): %s", session.id, config.LLM_PROVIDER,
-             config.active_model(), _short(user_text, 120))
+    log.info("[%s] ▶ turn (%s/%s)", session.id, config.LLM_PROVIDER, config.active_model())
+    content_log.info("[%s] operator message: %s", session.id,
+                     _short(_log_redact(user_text or ""), 120))
 
     async def _delta(t: str):
         await session.emit("assistant_delta", text=t)
@@ -1716,7 +1806,11 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
         log.info("[%s] ⏹ turn interrupted by the operator", session.id)
         raise
     except Exception as exc:
-        log.exception("[%s] turn failed", session.id)
+        # The class and the frames (ReTrace's own code) for support; the message, which can
+        # quote a title or a tool's output, only on the content logger.
+        log.error("[%s] turn failed: %s\n%s", session.id, type(exc).__name__,
+                  "".join(traceback.format_tb(exc.__traceback__)))
+        content_log.error("[%s] turn failed: %s", session.id, _log_redact(str(exc)))
         if getattr(session, "leads", None) and not any(
                 f.get("origin") == _intake.ORIGIN_LLM for f in session.findings):
             # The model never got to work (unreachable, misconfigured): fall back so the

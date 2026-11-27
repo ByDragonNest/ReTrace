@@ -48,14 +48,31 @@ def _parse(path: Path) -> Optional[Dict[str, Any]]:
     name = str(meta.get("name") or "").strip()
     if not name:
         return None
+    scope = str(meta.get("artifacts") or ARTIFACT_SCOPE_DEFAULT).strip().lower()
+    if scope not in ARTIFACT_SCOPES:
+        # Fail closed: a typo must not widen what the role may read.
+        log.warning("role %s: unknown artifacts scope %r; using 'none'", name, scope)
+        scope = "none"
     return {
         "name": name,
         "description": str(meta.get("description") or "").strip(),
         "servers": [str(s) for s in (meta.get("servers") or [])],
+        "artifacts": scope,
         "max_steps": int(meta.get("max_steps") or 25),
         "prompt": body.strip(),
         "source": str(path),
     }
+
+
+#: What uploaded artifacts a role may read with read_artifact (front matter `artifacts:`).
+#:   all     every artifact (the artifacts role: captures and logs are its whole job);
+#:   routed  only artifacts whose parser server is one of the role's servers (the default:
+#:           deployment, which has procmon, reads Procmon XML and nothing else);
+#:   none    no artifact.
+#: The scope is the role's, not the model's: the brief is model-written, and a brief that says
+#: "read the client's config dump" must not widen what a static role can see.
+ARTIFACT_SCOPES = ("all", "routed", "none")
+ARTIFACT_SCOPE_DEFAULT = "routed"
 
 
 def load_roles() -> Dict[str, Dict[str, Any]]:
@@ -256,6 +273,42 @@ def _allowed_tools(registry, role: Dict[str, Any]) -> set:
         if q.split("__", 1)[0] in servers:
             out.add(q)
     return out
+
+
+def _artifact_servers() -> set:
+    try:
+        from . import artifacts as _art
+        return {r.get("server") for r in _art._TOOL_ROUTING.values() if r.get("server")}
+    except Exception:  # noqa: BLE001
+        return set()
+
+
+def reads_artifacts(role: Optional[Dict[str, Any]]) -> bool:
+    """Whether a role could read any artifact at all (so read_artifact is worth offering)."""
+    if not role:
+        return True
+    scope = role.get("artifacts", ARTIFACT_SCOPE_DEFAULT)
+    if scope == "all":
+        return True
+    if scope == "routed":
+        return bool(set(role.get("servers") or []) & _artifact_servers())
+    return False
+
+
+def artifact_allowed(session, rec: Dict[str, Any]) -> str:
+    """"" when the active role may read this artifact, else why not. No role: always allowed."""
+    role = getattr(session, "active_role", None)
+    if not role:
+        return ""
+    scope = role.get("artifacts", ARTIFACT_SCOPE_DEFAULT)
+    if scope == "all":
+        return ""
+    server = ((rec or {}).get("routing") or {}).get("server")
+    if scope == "routed" and server and server in set(role.get("servers") or []):
+        return ""
+    return (f"Refused: the {role.get('name', '?')} role may not read artifact "
+            f"{(rec or {}).get('id', '?')} (type {(rec or {}).get('type', '?')}). Say in your "
+            "result what you need from it; the lead can delegate it to the artifacts role.")
 
 
 def tool_allowed(session, qualified: str) -> bool:
