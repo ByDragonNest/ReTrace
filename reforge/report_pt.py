@@ -1065,8 +1065,9 @@ def _mitigation_profile(session: Session) -> List[str]:
 #: What each operating profile lets the model gateway send to a cloud provider
 #: (`model_gateway._ALLOWED_REMOTE`), in the report's words.
 _PROFILE_MEANING = {
-    "offline_deterministic": "no model may be called",
-    "local_only": "no cloud provider may be called; only the local-model provider",
+    "offline_deterministic": "no model is called",
+    "local_only": ("a model is called only at a loopback address or a declared local model host "
+                   "(still redacted); no cloud provider"),
     "hybrid": ("a cloud provider may receive metadata and finding text, classified, redacted "
                "and recorded in the egress ledger; strings, disassembly, decompiled code and "
                "bytes of the artefact may not be sent to it"),
@@ -1075,16 +1076,21 @@ _PROFILE_MEANING = {
                  "ledger"),
 }
 
-#: Where a recorded call went, from the verdict stored with it (`llm_cost.egress_at_call`).
+#: Where a recorded call went, from the verdict stored with it (`llm_cost.egress_at_call`,
+#: which uses the gateway's endpoint classifier).
 _WHERE_TEXT = {
     "cloud": ("cloud provider: the context of each request left the analysis host, classified "
               "and redacted under the operating profile, and the request is recorded in the "
               "egress ledger"),
     "loopback": ("local-model provider at a loopback endpoint when the call was made: requests "
                  "stayed on the analysis host"),
-    "network": ("local-model provider at an endpoint that was not on the analysis host when the "
-                "call was made: the context of each request left the analysis host for that "
-                "endpoint"),
+    "declared": ("local-model provider at a declared local model host (local_model_hosts) when "
+                 "the call was made: the context of each request left the analysis host for "
+                 "that host, redacted"),
+    "network": ("local-model provider at an endpoint that was neither loopback nor a declared "
+                "local model host when the call was made: the context of each request left the "
+                "analysis host for that endpoint, classified, redacted and recorded in the "
+                "egress ledger like a cloud request"),
     "unknown": "provider not recognised: where its requests went is not recorded",
     "unrecorded": ("local or unrecognised provider; the call was recorded before ReTrace kept "
                    "its endpoint, so where its requests went is not recorded"),
@@ -1096,7 +1102,7 @@ def _where_of(u: Dict[str, Any]) -> str:
     a cloud provider's can then be stated."""
     from . import model_gateway as _mg
     where = str(u.get("egress") or "")
-    if where in ("cloud", "loopback", "network", "unknown"):
+    if where in ("cloud", "loopback", "declared", "network", "unknown"):
         return where
     return "cloud" if _mg.is_remote(str(u.get("provider") or "")) else "unrecorded"
 

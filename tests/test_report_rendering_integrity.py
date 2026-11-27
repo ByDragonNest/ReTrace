@@ -263,12 +263,16 @@ def test_cloud_calls_are_stated_as_leaving_the_host(monkeypatch):
                                         ("http://localhost:1234/v1", True),
                                         ("http://[::1]:8080/v1", True),
                                         ("http://10.0.0.7:11434/v1", False),
-                                        ("http://gpu-box.lan:11434/v1", False)])
+                                        ("https://gpu-box.lan:11434/v1", False),
+                                        # literal-only loopback (W1-11): a name a resolver may
+                                        # map anywhere is not loopback
+                                        ("http://localhost.localdomain:1/v1", False)])
 def test_a_local_model_is_local_only_at_a_loopback_endpoint(url, stayed, monkeypatch):
     """Judged when the call is made (`llm_cost.usage_entry`), not from the endpoint configured
     when the report is generated (review C1/S6)."""
     from reforge import llm_cost
     monkeypatch.setattr(config, "LOCAL_BASE_URL", url)
+    monkeypatch.setattr(config, "LOCAL_MODEL_HOSTS", [])
     monkeypatch.setattr(config, "OPERATING_PROFILE", "local_only")
     s, _e1 = _session()
     s.add_llm_usage(llm_cost.usage_entry("local", "qwen", {}))
@@ -281,6 +285,31 @@ def test_a_local_model_is_local_only_at_a_loopback_endpoint(url, stayed, monkeyp
     assert "local / qwen: 1 call under the local_only profile;" in row
     assert ("stayed on the analysis host" in row) is stayed
     assert ("left the analysis host for that endpoint" in row) is (not stayed)
+
+
+def test_a_declared_local_model_host_is_named_as_such(monkeypatch):
+    """C7: the gateway's classifier, so a host in `local_model_hosts` is neither loopback nor
+    undeclared egress."""
+    from reforge import llm_cost
+    monkeypatch.setattr(config, "LOCAL_BASE_URL", "http://10.0.0.7:11434/v1")
+    monkeypatch.setattr(config, "LOCAL_MODEL_HOSTS", ["10.0.0.0/24"])
+    monkeypatch.setattr(config, "OPERATING_PROFILE", "local_only")
+    s, _e1 = _session()
+    s.add_llm_usage(llm_cost.usage_entry("local", "qwen", {}))
+    md = report_pt._deterministic(s)
+    row = next(ln for ln in _scope(md).splitlines() if ln.startswith("| Model calls recorded"))
+    assert "under the local_only profile; local-model provider at a declared local model host" \
+        in row and "redacted" in row
+    assert ("| Operating profile (when this report was generated) | local_only: a model is called "
+            "only at a loopback address or a declared local model host (still redacted); no "
+            "cloud provider |") in md
+
+
+def test_offline_deterministic_says_no_model_is_called(monkeypatch):
+    monkeypatch.setattr(config, "OPERATING_PROFILE", "offline_deterministic")
+    s, _e1 = _session()
+    assert ("| Operating profile (when this report was generated) | offline_deterministic: no "
+            "model is called |") in report_pt._deterministic(s)
 
 
 def test_a_usage_row_from_before_w1_10_does_not_claim_a_destination():
