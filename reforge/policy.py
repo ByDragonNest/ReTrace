@@ -19,6 +19,7 @@ EXPLICIT_SAFE = {
     "rename_function", "rename_function_by_address", "rename_data", "rename_variable",
     "set_function_prototype", "set_local_variable_type",
     "getpatchlist", "getpatchat",  # reads, not writes
+    "list_exports",                # a module's export table: its attack surface, not a file export
 }
 
 # Always dangerous (explicit), regardless of keyword heuristics.
@@ -54,11 +55,26 @@ def classify(qualified_tool: str) -> Tuple[bool, str]:
 
 # ---- Risk classes (Phase 0.3) --------------------------------------------------------------
 # safe_read | sensitive_read | dynamic_execution | write_or_patch | network
+#
+# These keywords are a FLOOR for servers that ship no manifest, and they can raise a declared
+# class, never lower it. So a keyword that also matches plain reads is not harmless caution: it
+# gates a read in every manifest that cannot argue back, and an operator who approves reads all
+# day stops reading approval cards. Each keyword below therefore names a verb, not a topic.
 _DYNAMIC_RE = re.compile(r"(debugrun|debugstep|stepin|stepout|stepover|^run$|continue|"
                          r"detonate|emulate|execute|execcommand)", re.IGNORECASE)
+# `export` only as a verb that produces a file (`export_report`, `raw_export`,
+# `export_query_results`), not the noun of a module's export table (`list_exports`,
+# `exported_functions`).
 _WRITE_RE = re.compile(r"(write|patch|assemble|alloc|free|setprotect|setpagerights|regset|"
-                       r"flagset|stackpush|stackpop|delete|remove|export)", re.IGNORECASE)
-_NETWORK_RE = re.compile(r"(http|fetch|download|upload|nvd|online|remote|url|detonat)", re.IGNORECASE)
+                       r"flagset|stackpush|stackpop|delete|remove|"
+                       r"(?:^|_)export(?!s(?:_|$)|ed))", re.IGNORECASE)
+# `http` only as a request verb (`http_get`, `send_http`), not the protocol a capture is filtered
+# on (`tshark_http` reads a local pcap). No bare `remote`: in a debugger it means "in the
+# debuggee" (`MiscRemoteGetProcAddress`), and an approval card that says "Contacts a remote
+# service" for a symbol lookup is misinformed consent.
+_NETWORK_RE = re.compile(r"(https?_?(?:get|post|put|request|send|call|client)|"
+                         r"(?:send|post|call)_?https?|fetch|download|upload|nvd|online|url|"
+                         r"detonat)", re.IGNORECASE)
 _SENSITIVE_READ_RE = re.compile(r"(memoryread|readmemory|dumpmemory|readmem|readfile|"
                                 r"read_file|getsecret|dump|cred|password|registryread)", re.IGNORECASE)
 
@@ -73,10 +89,14 @@ def name_heuristic(qualified_tool: str) -> str:
     base = qualified_tool.split("__", 1)[-1].lower()
     if base in EXPLICIT_SAFE:
         return "safe_read"
-    if base in EXPLICIT_DANGEROUS or _WRITE_RE.search(base):
-        return "write_or_patch"
+    # Execution is checked BEFORE writes. `RISK_ORDER` ranks write_or_patch above
+    # dynamic_execution, but only dynamic_execution asks for VM isolation
+    # (`execution.REQUIRED_ISOLATION`). Classing `execcommand` as a write would let a manifest's
+    # `dynamic_execution` be "raised" to write_or_patch and lose the T-3 refusal on `team`.
     if _DYNAMIC_RE.search(base):
         return "dynamic_execution"
+    if base in EXPLICIT_DANGEROUS or _WRITE_RE.search(base):
+        return "write_or_patch"
     if _NETWORK_RE.search(base):
         return "network"
     if _SENSITIVE_READ_RE.search(base):

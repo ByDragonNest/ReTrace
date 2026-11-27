@@ -1,0 +1,510 @@
+"""Manifest honesty: a tool's declared risk class must cover what its source code can do.
+
+**The defect this closes.** The manifest is the authority for a tool's risk class (ADR 0003, T-4),
+and the name heuristic can only raise it. Nothing checked that the manifest told the truth.
+`fuzz__triage_crash` ran an arbitrary executable with arbitrary arguments and was declared
+`safe_read`: ungated in every mode, and never refused by the VM-isolation check of T-3.
+`x64dbg__BreakAndInspect` resumed the debuggee and was declared `sensitive_read`, so the approval
+card said "Reads potentially sensitive data" for an action that runs the target.
+
+**The control.** An AST scan of every bundled server. For each `@mcp.tool()` function it follows
+the calls into the module's own helpers and other tools, collects what the code can reach, and
+requires the RESOLVED class (what `policy` actually enforces, after the name heuristic) to cover
+it:
+
+- runs the target or arbitrary code (debugger resume or step, `ExecCommand`, `frida.spawn` or
+  `attach`, a subprocess whose program comes from a tool argument) -> exactly `dynamic_execution`,
+  the only class that asks for VM isolation (`execution.REQUIRED_ISOLATION`);
+- starts any other process -> `dynamic_execution`, unless listed in `RUNS_A_FIXED_TOOL` with the
+  reason the program it runs is a fixed analysis tool and never the target;
+- writes, copies or deletes files -> `write_or_patch` or `dynamic_execution`, unless listed in
+  `SCRATCH_WRITES` with a reason;
+- opens a network connection -> at least `network`, unless the server is listed in
+  `LOOPBACK_BRIDGES` and its default endpoint is a loopback address;
+- builds a command string by interpolating a raw tool argument into it -> fails regardless of
+  class. Approval does not make command injection safe.
+
+Every exemption must still be needed: a stale entry fails too, so the lists cannot rot into a
+blanket pass. Names are server-chosen, so this test, not a longer keyword list in
+`policy._DYNAMIC_RE`, is the regression net.
+"""
+from __future__ import annotations
+
+import ast
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Set, Tuple
+
+import pytest
+
+from reforge import mcp_manifest, policy
+
+ROOT = Path(__file__).resolve().parent.parent
+SERVERS = ROOT / "servers"
+
+#: Manifest server name -> source file. Every shipped manifest must appear here or in
+#: NOT_SCANNED, so a new manifest cannot dodge the scan by omission.
+SOURCES: Dict[str, str] = {
+    "attack_surface": "attack_surface_mcp.py",
+    "bindiff": "bindiff_mcp.py",
+    "crypto": "crypto_mcp.py",
+    "driver": "driver_mcp.py",
+    "frida": "frida_mcp.py",
+    "fuzz": "fuzz_mcp.py",
+    "ghidra": "bridge_mcp_ghidra.py",
+    "hardening": "hardening_mcp.py",
+    "procmon": "procmon_mcp.py",
+    "reach": "reach_mcp.py",
+    "retrace": "retrace_mcp.py",
+    "sbom": "sbom_mcp.py",
+    "tshark": "tshark_mcp.py",
+    "winsec": "winsec_mcp.py",
+    "x64dbg": "x64dbg.py",
+}
+
+NOT_SCANNED: Dict[str, str] = {
+    "builtin": "ReTrace's in-process meta-tools (reforge/agent.py), not an MCP server file.",
+    # W1-9 deletes these three servers and their manifests (backlog 2026-11-26). They are not
+    # fixed here on purpose; remove these entries with them.
+    "findings": "deleted in W1-9",
+    "libs": "deleted in W1-9",
+    "floss": "deleted in W1-9",
+}
+
+#: (server, tool) -> why the process it starts is a fixed, trusted analysis tool and never the
+#: target. The program must be resolved by the server (`_toolpath`, `shutil.which`, a literal),
+#: not taken from an argument; the scan enforces that part.
+RUNS_A_FIXED_TOOL: Dict[Tuple[str, str], str] = {
+    ("tshark", "tshark_protocols"): "runs tshark on a capture file",
+    ("tshark", "tshark_http"): "runs tshark on a capture file",
+    ("tshark", "tshark_dns"): "runs tshark on a capture file",
+    ("tshark", "tshark_conversations"): "runs tshark on a capture file",
+    ("sbom", "generate_sbom"): "runs syft, which reads the target and never executes it",
+    ("sbom", "scan_vulnerabilities"): "runs grype, which reads the target and never executes it",
+    ("sbom", "check_sbom_setup"): "runs `syft version`, `grype version`, `grype db status`",
+    ("winsec", "acl_audit"): "runs icacls on a path",
+    ("winsec", "install_dir_audit"): "runs icacls on each path",
+    ("winsec", "service_audit"): "runs a fixed PowerShell query and `sc sdshow`",
+    ("winsec", "signature_check"): "runs Get-AuthenticodeSignature with a quoted literal path",
+    ("winsec", "full_deployment_audit"): "composes the winsec audits above",
+    ("driver", "find_installed_drivers"): "runs a fixed PowerShell CIM query",
+}
+
+#: (server, tool) -> why a file write is not a write the operator needs to approve.
+SCRATCH_WRITES: Dict[Tuple[str, str], str] = {}
+
+#: Server -> why its network traffic is a loopback bridge and not egress. The scan also checks
+#: that the server's source names a loopback default endpoint.
+LOOPBACK_BRIDGES: Dict[str, str] = {
+    "x64dbg": "HTTP bridge to the x64dbg plugin on 127.0.0.1",
+    "ghidra": "HTTP bridge to the GhidraMCP plugin on 127.0.0.1",
+    "retrace": "HTTP client of ReTrace's own API, 127.0.0.1 by default",
+}
+
+# --------------------------------------------------------------------------- primitives
+_SUBPROCESS = re.compile(
+    r"^(subprocess\.(run|Popen|call|check_call|check_output|getoutput|getstatusoutput)"
+    r"|os\.(system|popen|startfile|exec\w*|spawn\w*|posix_spawn\w*)"
+    r"|asyncio\.create_subprocess_\w+|pty\.spawn)$")
+_RUNS_TARGET = re.compile(r"^frida\.(spawn|attach|resume)$|\.create_script$")
+#: x64dbg plugin endpoints that let the debuggee execute.
+_DEBUGGER_RESUME = re.compile(r"^(Debug/(Run|StepIn|StepOver|StepOut)|ExecCommand)$")
+_FILE_WRITE = re.compile(
+    r"^(os\.(remove|unlink|rmdir|removedirs|rename|renames|replace|makedirs|mkdir|truncate)"
+    r"|shutil\.(rmtree|move|copy|copy2|copyfile|copytree))$"
+    r"|\.(write_text|write_bytes|unlink|touch|rmdir)$")
+_NETWORK = re.compile(
+    r"^(requests\.(get|post|put|patch|delete|head|request|Session)"
+    r"|urllib\.request\.(urlopen|Request)|httpx\.\w+|aiohttp\.\w+"
+    r"|http\.client\.HTTPS?Connection|socket\.(socket|create_connection))$")
+_LOOPBACK_URL = re.compile(r"^https?://(127\.0\.0\.1|localhost|\[::1\])[:/]")
+
+RUNS_TARGET, SUBPROCESS, FILE_WRITE, NETWORK = "runs_target", "subprocess", "file_write", "network"
+
+
+@dataclass
+class _Function:
+    name: str
+    node: ast.AST
+    params: Set[str]
+    is_tool: bool
+    direct: Set[str] = field(default_factory=set)
+    callees: Set[str] = field(default_factory=set)
+    why: Dict[str, str] = field(default_factory=dict)
+
+
+def _imports(tree: ast.Module) -> Dict[str, str]:
+    """Local alias -> dotted origin, so `from subprocess import run as r` is still subprocess."""
+    out: Dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                out[a.asname or a.name.split(".")[0]] = a.name if a.asname else a.name.split(".")[0]
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            for a in node.names:
+                out[a.asname or a.name] = f"{node.module}.{a.name}"
+    return out
+
+
+def _dotted(expr: ast.AST, imports: Dict[str, str]) -> str:
+    parts: List[str] = []
+    while isinstance(expr, ast.Attribute):
+        parts.append(expr.attr)
+        expr = expr.value
+    if isinstance(expr, ast.Name):
+        parts.append(imports.get(expr.id, expr.id))
+    elif isinstance(expr, ast.Call):
+        parts.append("<call>")
+    else:
+        parts.append("<expr>")
+    return ".".join(reversed(parts))
+
+
+def _opens_for_writing(call: ast.Call) -> bool:
+    mode = call.args[1] if len(call.args) > 1 else next(
+        (k.value for k in call.keywords if k.arg == "mode"), None)
+    return isinstance(mode, ast.Constant) and isinstance(mode.value, str) \
+        and any(c in mode.value for c in "wax+")
+
+
+def _tainted(fn: ast.AST, params: Set[str]) -> Set[str]:
+    """Names whose value derives from a tool argument (flow-insensitive, to a fixpoint)."""
+    tainted = set(params)
+    assigns = [n for n in ast.walk(fn) if isinstance(n, (ast.Assign, ast.AugAssign, ast.AnnAssign))]
+    changed = True
+    while changed:
+        changed = False
+        for a in assigns:
+            value = a.value
+            if value is None:
+                continue
+            if not any(isinstance(n, ast.Name) and n.id in tainted for n in ast.walk(value)):
+                continue
+            targets = a.targets if isinstance(a, ast.Assign) else [a.target]
+            for t in targets:
+                for n in ast.walk(t):
+                    if isinstance(n, ast.Name) and n.id not in tainted:
+                        tainted.add(n.id)
+                        changed = True
+    return tainted
+
+
+def _raw_interpolations(expr: ast.AST, tainted: Set[str]) -> List[str]:
+    """Tainted names placed into an f-string as they are, with no quoting call around them."""
+    hits = []
+    for node in ast.walk(expr):
+        if isinstance(node, ast.FormattedValue) and isinstance(node.value, ast.Name) \
+                and node.value.id in tainted:
+            hits.append(node.value.id)
+    return hits
+
+
+@dataclass
+class ServerScan:
+    server: str
+    functions: Dict[str, _Function]
+    reach: Dict[str, Set[str]]
+    why: Dict[str, Dict[str, str]]
+    argv_from_argument: Dict[str, str]
+    injections: Dict[str, str]
+    source: str
+
+    @property
+    def tools(self) -> List[str]:
+        return sorted(n for n, f in self.functions.items() if f.is_tool)
+
+
+def scan(path: Path, server: str = "") -> ServerScan:
+    """Capabilities each tool of one server file can reach, through its own module."""
+    source = path.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    imports = _imports(tree)
+    functions: Dict[str, _Function] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            params = {a.arg for a in node.args.args + node.args.kwonlyargs}
+            is_tool = any("mcp.tool" in ast.unparse(d) for d in node.decorator_list)
+            functions[node.name] = _Function(node.name, node, params, is_tool)
+
+    for fn in functions.values():
+        for node in ast.walk(fn.node):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) \
+                    and _DEBUGGER_RESUME.match(node.value):
+                fn.direct.add(RUNS_TARGET)
+                fn.why.setdefault(RUNS_TARGET, f"debugger endpoint {node.value!r}")
+            if not isinstance(node, ast.Call):
+                continue
+            name = _dotted(node.func, imports)
+            if isinstance(node.func, ast.Name) and node.func.id in functions:
+                fn.callees.add(node.func.id)
+            if _SUBPROCESS.match(name):
+                fn.direct.add(SUBPROCESS)
+                fn.why.setdefault(SUBPROCESS, name)
+            if _RUNS_TARGET.search(name):
+                fn.direct.add(RUNS_TARGET)
+                fn.why.setdefault(RUNS_TARGET, name)
+            if _FILE_WRITE.search(name) or (name in ("open", "io.open", "builtins.open")
+                                            and _opens_for_writing(node)):
+                fn.direct.add(FILE_WRITE)
+                fn.why.setdefault(FILE_WRITE, name)
+            if _NETWORK.match(name):
+                fn.direct.add(NETWORK)
+                fn.why.setdefault(NETWORK, name)
+
+    reach: Dict[str, Set[str]] = {}
+    why: Dict[str, Dict[str, str]] = {}
+    for name in functions:
+        caps: Set[str] = set()
+        reasons: Dict[str, str] = {}
+        seen, stack = set(), [name]
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            f = functions[cur]
+            for cap in f.direct:
+                caps.add(cap)
+                reasons.setdefault(cap, f.why[cap] + ("" if cur == name else f" (via {cur})"))
+            stack.extend(f.callees)
+        reach[name], why[name] = caps, reasons
+
+    argv_from_argument: Dict[str, str] = {}
+    injections: Dict[str, str] = {}
+    for name, fn in functions.items():
+        if not fn.is_tool or SUBPROCESS not in reach[name]:
+            continue
+        tainted = _tainted(fn.node, fn.params)
+        for node in ast.walk(fn.node):
+            # A program path taken from an argument: `[binary] + args`.
+            if isinstance(node, ast.List) and node.elts and isinstance(node.elts[0], ast.Name) \
+                    and node.elts[0].id in tainted:
+                argv_from_argument.setdefault(
+                    name, f"argv starts with {node.elts[0].id!r}, derived from a tool argument")
+        # A command string built from a raw argument, then handed to something that runs it.
+        built: Dict[str, List[str]] = {}
+        for node in ast.walk(fn.node):
+            if isinstance(node, ast.Assign):
+                hits = _raw_interpolations(node.value, tainted)
+                if hits:
+                    for t in node.targets:
+                        if isinstance(t, ast.Name):
+                            built[t.id] = hits
+        for node in ast.walk(fn.node):
+            if not isinstance(node, ast.Call):
+                continue
+            callee = node.func.id if isinstance(node.func, ast.Name) else ""
+            runs = (callee in functions and SUBPROCESS in reach[callee]) or \
+                _SUBPROCESS.match(_dotted(node.func, imports))
+            if not runs:
+                continue
+            for arg in node.args:
+                hits = built.get(arg.id, []) if isinstance(arg, ast.Name) else \
+                    (_raw_interpolations(arg, tainted) if isinstance(arg, ast.JoinedStr) else [])
+                if hits:
+                    injections.setdefault(
+                        name, f"argument(s) {sorted(set(hits))} interpolated unquoted into a "
+                              f"command passed to {callee or 'a subprocess call'}()")
+    return ServerScan(server, functions, reach, why, argv_from_argument, injections, source)
+
+
+def _scans() -> Dict[str, ServerScan]:
+    return {server: scan(SERVERS / filename, server) for server, filename in SOURCES.items()}
+
+
+_SCANS: Optional[Dict[str, ServerScan]] = None
+
+
+def scans() -> Dict[str, ServerScan]:
+    global _SCANS
+    if _SCANS is None:
+        _SCANS = _scans()
+    return _SCANS
+
+
+# --------------------------------------------------------------------------- the rule
+_WRITE_OK = {"write_or_patch", "dynamic_execution"}
+_NETWORK_OK = {"network", "dynamic_execution", "write_or_patch"}
+
+
+def violations(server: str, s: ServerScan) -> List[str]:
+    """Every way a tool's resolved class understates what its code can do."""
+    problems: List[str] = []
+    for tool in s.tools:
+        decision = policy.resolve_risk(f"{server}__{tool}")
+        if not decision.get("allowed", True):
+            continue   # refused outright by the allow-list: nothing to understate
+        rc = decision["risk_class"]
+        caps, why = s.reach[tool], s.why[tool]
+        if tool in s.injections:
+            problems.append(f"{server}__{tool}: command injection: {s.injections[tool]}")
+        runs_target = RUNS_TARGET in caps or tool in s.argv_from_argument
+        if runs_target and rc != "dynamic_execution":
+            reason = why.get(RUNS_TARGET) or s.argv_from_argument[tool]
+            problems.append(f"{server}__{tool}: runs the target or arbitrary code ({reason}) "
+                            f"but resolves to {rc}; it must be dynamic_execution")
+        elif SUBPROCESS in caps and rc != "dynamic_execution" \
+                and (server, tool) not in RUNS_A_FIXED_TOOL:
+            problems.append(f"{server}__{tool}: starts a process ({why[SUBPROCESS]}) but resolves "
+                            f"to {rc}; declare dynamic_execution, or list it in "
+                            f"RUNS_A_FIXED_TOOL with the reason the program is not the target")
+        if FILE_WRITE in caps and rc not in _WRITE_OK and (server, tool) not in SCRATCH_WRITES:
+            problems.append(f"{server}__{tool}: writes or deletes files ({why[FILE_WRITE]}) but "
+                            f"resolves to {rc}; it must be write_or_patch")
+        if NETWORK in caps and rc not in _NETWORK_OK and server not in LOOPBACK_BRIDGES:
+            problems.append(f"{server}__{tool}: opens a network connection ({why[NETWORK]}) but "
+                            f"resolves to {rc}; it must be at least network")
+    return problems
+
+
+# --------------------------------------------------------------------------- tests
+def test_every_shipped_manifest_is_scanned_or_explicitly_excluded():
+    shipped = set(mcp_manifest.registry().servers())
+    unaccounted = sorted(shipped - set(SOURCES) - set(NOT_SCANNED))
+    assert not unaccounted, f"manifests with no source mapping in this test: {unaccounted}"
+    assert not set(SOURCES) & set(NOT_SCANNED)
+    for server, filename in SOURCES.items():
+        assert (SERVERS / filename).is_file(), f"{server}: {filename} does not exist"
+        assert server in shipped, f"{server} is scanned but ships no manifest"
+
+
+@pytest.mark.parametrize("server", sorted(SOURCES))
+def test_declared_risk_covers_what_the_source_can_do(server):
+    problems = violations(server, scans()[server])
+    assert not problems, "\n".join(problems)
+
+
+@pytest.mark.parametrize("server", sorted(SOURCES))
+def test_an_allow_listing_manifest_declares_exactly_the_tools_in_its_source(server):
+    """A manifest that disagrees with its server allow-lists the wrong things."""
+    manifest = mcp_manifest.registry().get(server)
+    if manifest.allow_undeclared_tools:
+        pytest.skip(f"{server} classifies rather than allow-lists (third party)")
+    actual = set(scans()[server].tools)
+    declared = {t.name for t in manifest.tools}
+    assert actual == declared, (f"{server}: only in source: {sorted(actual - declared)}; "
+                                f"only in manifest: {sorted(declared - actual)}")
+
+
+def test_no_exemption_is_stale():
+    """An exemption that no longer matches the code is a blanket pass waiting to be reused."""
+    for (server, tool), reason in RUNS_A_FIXED_TOOL.items():
+        s = scans()[server]
+        assert tool in s.tools, f"RUNS_A_FIXED_TOOL names a missing tool {server}__{tool}"
+        assert SUBPROCESS in s.reach[tool], f"{server}__{tool} no longer starts a process"
+        assert tool not in s.argv_from_argument, (
+            f"{server}__{tool} is exempt as a fixed tool, but its argv comes from an argument")
+        assert reason.strip()
+    for (server, tool), reason in SCRATCH_WRITES.items():
+        s = scans()[server]
+        assert tool in s.tools and FILE_WRITE in s.reach[tool], f"stale: {server}__{tool}"
+        assert reason.strip()
+    for server in LOOPBACK_BRIDGES:
+        s = scans()[server]
+        assert any(NETWORK in s.reach[t] for t in s.tools), f"{server} no longer uses the network"
+        literals = [n.value for n in ast.walk(ast.parse(s.source))
+                    if isinstance(n, ast.Constant) and isinstance(n.value, str)
+                    and n.value.startswith(("http://", "https://"))]
+        assert literals and all(_LOOPBACK_URL.match(u) for u in literals), (
+            f"{server} is exempt as a loopback bridge but names a non-loopback URL: {literals}")
+
+
+# --------------------------------------------------------------------------- the scan itself
+_FIXTURE = '''
+import subprocess, os, shutil, urllib.request
+from mcp.server.fastmcp import FastMCP
+mcp = FastMCP("fixture")
+
+def _run(cmd):
+    return subprocess.run(cmd, capture_output=True)
+
+def _ps(script):
+    return _run(["powershell", "-Command", script])
+
+@mcp.tool()
+def harmless_analysis(path: str) -> str:
+    return open(path, "rb").read()[:10].hex()
+
+@mcp.tool()
+def runs_what_it_is_given(binary: str, args: str = "") -> str:
+    argv = [binary] + args.split()
+    return str(_run(argv))
+
+@mcp.tool()
+def runs_a_fixed_tool(pcap: str) -> str:
+    return str(_run(["tshark", "-r", pcap]))
+
+@mcp.tool()
+def injects(path: str) -> str:
+    script = f"Get-Item -LiteralPath '{path}'"
+    return str(_ps(script))
+
+@mcp.tool()
+def quotes(path: str) -> str:
+    script = f"Get-Item -LiteralPath {_quote(path)}"
+    return str(_ps(script))
+
+@mcp.tool()
+def tidy_up(path: str) -> str:
+    os.remove(path)
+    return "ok"
+
+@mcp.tool()
+def saves(path: str, text: str) -> str:
+    with open(path, "w") as fh:
+        fh.write(text)
+    return "ok"
+
+@mcp.tool()
+def phones_home(q: str) -> str:
+    return urllib.request.urlopen("https://api.example.org/?q=" + q).read()
+'''
+
+
+@pytest.fixture()
+def fixture_scan(tmp_path):
+    path = tmp_path / "fixture_mcp.py"
+    path.write_text(_FIXTURE, encoding="utf-8")
+    return scan(path, "fixture")
+
+
+def test_the_scan_sees_a_program_taken_from_an_argument(fixture_scan):
+    assert "runs_what_it_is_given" in fixture_scan.argv_from_argument
+    assert SUBPROCESS in fixture_scan.reach["runs_what_it_is_given"]
+    assert "runs_a_fixed_tool" not in fixture_scan.argv_from_argument
+    assert SUBPROCESS in fixture_scan.reach["runs_a_fixed_tool"]
+    assert fixture_scan.reach["harmless_analysis"] == set()
+
+
+def test_the_scan_sees_an_unquoted_argument_in_a_command_string(fixture_scan):
+    assert "injects" in fixture_scan.injections
+    assert "quotes" not in fixture_scan.injections
+
+
+def test_the_scan_sees_writes_deletes_and_egress(fixture_scan):
+    assert FILE_WRITE in fixture_scan.reach["tidy_up"]
+    assert FILE_WRITE in fixture_scan.reach["saves"]
+    assert FILE_WRITE not in fixture_scan.reach["harmless_analysis"]
+    assert NETWORK in fixture_scan.reach["phones_home"]
+
+
+def test_a_tool_running_its_argument_declared_safe_read_fails_the_rule(fixture_scan, tmp_path,
+                                                                     monkeypatch):
+    """The rule, not just the scan: the regression this test exists for."""
+    import json
+
+    manifests = tmp_path / "manifests"
+    manifests.mkdir()
+    (manifests / "fixture.json").write_text(json.dumps({
+        "manifest_version": 1, "server": "fixture", "version": "1.0.0",
+        "tools": [{"name": n, "risk_class": "safe_read"} for n in fixture_scan.tools],
+    }), encoding="utf-8")
+    monkeypatch.setattr(mcp_manifest, "_registry", mcp_manifest.ManifestRegistry(manifests))
+    problems = "\n".join(violations("fixture", fixture_scan))
+    assert "fixture__runs_what_it_is_given: runs the target" in problems
+    assert "fixture__runs_a_fixed_tool: starts a process" in problems
+    assert "fixture__injects: command injection" in problems
+    assert "fixture__tidy_up: writes or deletes files" in problems
+    assert "fixture__phones_home: opens a network connection" in problems
+    assert "harmless_analysis" not in problems

@@ -3,7 +3,7 @@
   "server": "fuzz",
   "version": "1.0.0",
   "author": "ReTrace",
-  "description": "Fuzzing harness generation and corpus helpers.",
+  "description": "Crash triage (runs the target on crash inputs) and fuzzing-corpus hygiene.",
   "default_risk_class": "safe_read",
   "prerequisites": [],
   "tools": [
@@ -15,8 +15,8 @@
     },
     {
       "name": "corpus_minimize",
-      "risk_class": "safe_read",
-      "capability": "Remove exact duplicates from a corpus, and optionally drop files above a size threshold.",
+      "risk_class": "write_or_patch",
+      "capability": "Finds duplicate and oversized corpus files; with dry_run=false it deletes them in place, or copies the kept files to output_dir.",
       "cost": "medium"
     },
     {
@@ -27,14 +27,14 @@
     },
     {
       "name": "dedup_crashes",
-      "risk_class": "safe_read",
-      "capability": "Group a directory of crash files into distinct bugs by stack hash, and report one",
+      "risk_class": "dynamic_execution",
+      "capability": "Runs the target binary once per crash file (up to max_files) and groups the crashes by stack hash. The binary must live in the project workspace or a configured target root.",
       "cost": "medium"
     },
     {
       "name": "triage_crash",
-      "risk_class": "safe_read",
-      "capability": "Run one crash input against the target under a debugger and classify the resulting fault:",
+      "risk_class": "dynamic_execution",
+      "capability": "Runs the target binary on one crash input (under gdb/cdb when present) and classifies the fault. The binary must live in the project workspace or a configured target root.",
       "cost": "medium"
     }
   ]

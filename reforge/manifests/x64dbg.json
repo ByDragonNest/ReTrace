@@ -12,14 +12,14 @@
   "tools": [
     {
       "name": "BreakAndInspect",
-      "risk_class": "sensitive_read",
-      "capability": "Set a SOFTWARE breakpoint at `addr` (a sink or call site), run until it is ACTUALLY hit, then",
+      "risk_class": "dynamic_execution",
+      "capability": "Sets a breakpoint at an address, RESUMES the debuggee until it is hit, then reads the call arguments. The target runs.",
       "cost": "medium"
     },
     {
       "name": "BreakAtApiAndInspect",
-      "risk_class": "sensitive_read",
-      "capability": "Resolve an imported API (e.g. module=\"kernel32.dll\", api=\"CreateProcessA\"), set a SOFTWARE",
+      "risk_class": "dynamic_execution",
+      "capability": "Sets a breakpoint on an imported API, RESUMES the debuggee until it is called, then reads the arguments. The target runs.",
       "cost": "medium"
     },
     {
@@ -210,8 +210,8 @@
     },
     {
       "name": "RegisterSet",
-      "risk_class": "sensitive_read",
-      "capability": "Set register value using Script API",
+      "risk_class": "write_or_patch",
+      "capability": "Sets a register of the debuggee to a new value.",
       "cost": "medium"
     },
     {
