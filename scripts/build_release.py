@@ -33,7 +33,7 @@ FORBIDDEN_SUFFIXES = (".pem", ".key", ".pyc", ".pyo", ".db", ".sqlite", ".sqlite
 FORBIDDEN_PARTS = (
     ".git", ".pytest_cache", ".ruff_cache", ".mypy_cache", "__pycache__",
     "projects", "sessions", "jobs", "workspace", "uploads", ".venv", "venv",
-    "benchmarks", "mcp_servers",
+    "benchmarks", "mcp_servers", "evals",
 )
 # A wheel must be able to serve the UI on its own.
 REQUIRED_IN_WHEEL = (
