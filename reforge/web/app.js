@@ -432,7 +432,23 @@ const stream = $("#stream");
 let sessionId = null, evSource = null, currentAssistant = null;
 const findingsData = [];
 const sevColor = {CRITICAL:"var(--sev-crit)",HIGH:"var(--sev-high)",MEDIUM:"var(--sev-med)",LOW:"var(--sev-low)",INFO:"var(--sev-info)"};
-const esc = (s) => (s ?? "").toString().replace(/[&<>]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
+/* The one escaping rule, shared with report_export._esc: & < > " ' become entities, so the
+   result is safe both as text and inside a quoted attribute. Target-derived text (strings,
+   symbols, tool output, anything the model echoes) goes through it before reaching innerHTML. */
+const ESC_MAP = {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"};
+const esc = (s) => (s ?? "").toString().replace(/[&<>"']/g, c => ESC_MAP[c]);
+const UNESC_MAP = {"&amp;":"&","&lt;":"<","&gt;":">","&quot;":'"',"&#39;":"'"};
+const unesc = (s) => (s ?? "").toString().replace(/&(?:amp|lt|gt|quot|#39);/g, m => UNESC_MAP[m]);
+/* A link target is accepted only as an absolute http(s) URL with a host and no whitespace,
+   quotes, angle brackets, backticks, backslashes or control characters (the same rule as
+   report_export.safe_href). Returns the value escaped for an href, or null. */
+function safeHref(url){
+  url = (url ?? "").toString();
+  if(!/^https?:\/\//i.test(url) || /[\s"'<>`\\\u0000-\u001f\u007f]/.test(url)) return null;
+  let u; try{ u = new URL(url); }catch(e){ return null; }
+  if((u.protocol !== "http:" && u.protocol !== "https:") || !u.hostname) return null;
+  return esc(url);
+}
 const scrollDown = () => stream.scrollTop = stream.scrollHeight;
 const EMPTY_HTML = `<div class="empty" id="empty"><div class="eyebrow">reverse engineering · agent</div>`+
   `<h1>Ready to investigate.</h1><p>Open or create a project, set the target binary (static analysis starts on its own) and describe what to audit.</p></div>`;
@@ -447,7 +463,12 @@ function md(src, opts){
   src = esc(src);
   src = src.replace(/`([^`]+)`/g,(m,c)=>`<code>${c}</code>`);
   src = src.replace(/\*\*([^*]+)\*\*/g,"<strong>$1</strong>").replace(/(^|[^*])\*([^*\n]+)\*/g,"$1<em>$2</em>");
-  src = src.replace(/\[([^\]]+)\]\((https?:[^)]+)\)/g,'<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  // src is already escaped: undo that for the URL, validate it, and escape it once for the
+  // attribute. A rejected target keeps the link text and drops the link.
+  src = src.replace(/\[([^\]]+)\]\((https?:[^)]+)\)/g,(m,text,url)=>{
+    const href=safeHref(unesc(url));
+    return href ? `<a href="${href}" target="_blank" rel="noopener noreferrer">${text}</a>` : text;
+  });
   const lines=src.split("\n"); let html="",list=null,para=[],i=0;
   const flushP=()=>{ if(para.length){html+=`<p>${para.join("<br>")}</p>`;para=[];} };
   const closeL=()=>{ if(list){html+=`</${list}>`;list=null;} };
@@ -1299,7 +1320,7 @@ async function openNeo4j(){
   let actions;
   if(ready){
     actions=`<button class="solid-btn" id="n4jSyncBtn" type="button">${esc("Sync graph to Neo4j")}</button>
-      <a class="ghost-btn" id="n4jOpen" href="${esc(st.browser_url||'#')}" target="_blank" rel="noopener">${esc("Open Neo4j Browser")}</a>
+      <a class="ghost-btn" id="n4jOpen" href="${safeHref(st.browser_url)||'#'}" target="_blank" rel="noopener">${esc("Open Neo4j Browser")}</a>
       <button class="ghost-btn" id="n4jCypher" type="button">${esc("Download Cypher")}</button>`;
   }else{
     const hint = !st.enabled ? "Enable Neo4j: set NEO4J_ENABLED=True (or env REFORGE_NEO4J_ENABLED=1) and credentials in config.py / Settings."
@@ -1324,7 +1345,7 @@ async function openNeo4j(){
         // Neo4j Browser supports a deep link that pre-fills the editor with a query.
         const deep=`${r.browser_url||st.browser_url||""}?cmd=edit&arg=${q}`;
         res.innerHTML=`<p class="n4j-ok">${esc(`Synced ${r.nodes} nodes and ${r.edges} edges to Neo4j (db ${r.database}).`)}</p>
-          <a class="solid-btn" href="${esc(deep)}" target="_blank" rel="noopener">${esc("View this project in Neo4j Browser")}</a>
+          <a class="solid-btn" href="${safeHref(deep)||'#'}" target="_blank" rel="noopener">${esc("View this project in Neo4j Browser")}</a>
           <details class="n4j-q"><summary>${esc("Cypher query for this project")}</summary><pre>${esc(r.match_cypher||"")}</pre></details>`;
       }else{
         downloadText(r.cypher||"", `reforge_${sessionId}.cypher`);
@@ -3092,7 +3113,7 @@ const TM_CLUSTER_TYPES = new Set(["node_cluster"]);
 
 /* ---------- small shared utilities ---------- */
 function _shortLabel(label, n) { label = (label || "").toString(); return label.length > n ? label.slice(0, n - 1) + "…" : label; }
-function escSvg(s) { return (s ?? "").toString().replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c])); }
+function escSvg(s) { return esc(s); }  // alias: one escaping rule for the whole SPA (see esc)
 function _nodeColor(t) { return GV_COLORS[t] || "#99a0a5"; }
 function tmTypeLabel(t) { return NODE_TYPE_LABEL[t] || t || "node"; }
 function tmEdgeSrc(e) { return e?.src ?? e?.source ?? e?.from; }

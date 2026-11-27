@@ -9,6 +9,7 @@ import io
 import html as _html
 import re
 from typing import List, Tuple
+from urllib.parse import urlsplit
 
 _PRINT_CSS = """
 @page { size: A4; margin: 1.9cm; }
@@ -32,8 +33,45 @@ blockquote.callout p { margin: 0; }
 """
 
 
+_ESC_MAP = {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}
+_UNESC_MAP = {v: k for k, v in _ESC_MAP.items()}
+# A link target must be an absolute http(s) URL without whitespace, quotes, angle brackets,
+# backticks, backslashes or control characters. The SPA's safeHref applies the same rule.
+_HREF_BAD = re.compile(r"[\s\"'<>`\\\x00-\x1f\x7f]")
+
+
 def _esc(s: str) -> str:
-    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    """The one escaping rule, shared with the SPA's esc(): & < > " ' become entities, so the
+    result is safe both as text and inside a quoted attribute."""
+    return re.sub(r"[&<>\"']", lambda m: _ESC_MAP[m.group(0)], s)
+
+
+def _unesc(s: str) -> str:
+    return re.sub(r"&(?:amp|lt|gt|quot|#39);", lambda m: _UNESC_MAP[m.group(0)], s)
+
+
+def safe_href(url: str) -> "str | None":
+    """Return `url` escaped for an href attribute, or None when it is not a plain http(s) link."""
+    url = url or ""
+    if not re.match(r"(?i)https?://", url) or _HREF_BAD.search(url):
+        return None
+    try:
+        parts = urlsplit(url)
+        parts.port  # raises ValueError on an invalid port, as the browser's URL parser rejects it
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+        return None
+    return _esc(url)
+
+
+def _link(m: "re.Match[str]") -> str:
+    # The text is already escaped: undo that for the URL, validate it, escape it once for the
+    # attribute. A rejected target keeps the link text and drops the link.
+    href = safe_href(_unesc(m.group(2)))
+    if href is None:
+        return m.group(1)
+    return f'<a href="{href}" target="_blank" rel="noopener noreferrer">{m.group(1)}</a>'
 
 
 def slugify(text: str) -> str:
@@ -56,7 +94,7 @@ def md_to_html_fragment(src: str) -> str:
     src = re.sub(r"`([^`]+)`", r"<code>\1</code>", src)
     src = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", src)
     src = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"<em>\1</em>", src)
-    src = re.sub(r"\[([^\]]+)\]\((https?:[^)]+)\)", r'<a href="\2" target="_blank" rel="noopener noreferrer">\1</a>', src)
+    src = re.sub(r"\[([^\]]+)\]\((https?:[^)]+)\)", _link, src)
     lines = src.split("\n")
     html: List[str] = []
     para: List[str] = []
