@@ -34,7 +34,14 @@ class _RingLogHandler(logging.Handler):
     In memory rather than read back off disk: the log file may be rotated, redirected to a
     collector, or not exist at all, and a support bundle that works only when logging happens to
     be configured one way is a support bundle that fails when you need it.
+
+    It holds no customer content, by construction rather than by pattern: records from the
+    content loggers (`agent.CONTENT_LOGGER_ROOT` and below: finding titles, model text, tool
+    arguments and output, upload file names, schema violations quoting values) are not captured, and every captured line is passed through the outbound redaction
+    profile, so a credential or the access token never reaches the bundle.
     """
+
+    CONTENT_LOGGERS = (agent.CONTENT_LOGGER_ROOT,)
 
     def __init__(self, capacity: int = 500):
         super().__init__()
@@ -42,8 +49,11 @@ class _RingLogHandler(logging.Handler):
         self._lines: list = []
 
     def emit(self, record: logging.LogRecord) -> None:
+        if any(record.name == n or record.name.startswith(n + ".") for n in self.CONTENT_LOGGERS):
+            return
         try:
-            self._lines.append(self.format(record))
+            from .redact import redact as _redact_line
+            self._lines.append(_redact_line(self.format(record)))
             if len(self._lines) > self.capacity:
                 del self._lines[:-self.capacity]
         except Exception:                    # a logging handler must never raise
@@ -54,6 +64,32 @@ class _RingLogHandler(logging.Handler):
 
 
 _RECENT_LOGS = _RingLogHandler()
+
+
+def _masked_token(token: str) -> str:
+    """A token as the startup log may show it: its last four characters, never the value."""
+    return f"…{token[-4:]}" if token and len(token) >= 16 else "(set)"
+
+
+class _TokenQueryFilter(logging.Filter):
+    """Masks `token=` in uvicorn's access log: `GET /?token=…` (the one-time browser bootstrap)
+    was written there verbatim, and from there to files, collectors and the support bundle."""
+
+    _TOKEN = re.compile(r"(?i)([?&](?:token|reforge_token)=)[^&\s\"']*")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            if isinstance(record.args, tuple):
+                record.args = tuple(self._TOKEN.sub(r"\1***", a) if isinstance(a, str) else a
+                                    for a in record.args)
+            if isinstance(record.msg, str):
+                record.msg = self._TOKEN.sub(r"\1***", record.msg)
+        except Exception:                    # a logging filter must never raise
+            pass
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_TokenQueryFilter())
 
 logging.basicConfig(
     level=getattr(logging, config.LOG_LEVEL, logging.INFO),
@@ -206,6 +242,25 @@ async def lifespan(app: FastAPI):
                "hybrid": "raw bytes and decompiled code stay local",
                "frontier": "cloud permitted; every request is classified, redacted and recorded",
                }.get(config.OPERATING_PROFILE, "unknown profile"))
+    # LLM_PROVIDER is the RESOLVED provider (`auto` included), so this runs whenever the local
+    # model is the one in use.
+    if config.LLM_PROVIDER == "local":
+        _problem = config.SETTINGS.local_endpoint_problem()
+        _ep = model_gateway.configured_local_endpoint(config)
+        # The host's name goes to the content logger only: it names a machine on the client's or
+        # GPI's network, and this log reaches the support bundle.
+        _named = logging.getLogger(agent.CONTENT_LOGGER_ROOT + ".server")
+        if _problem:
+            _log.warning("Local model endpoint: every model request will be refused (%s). Add "
+                         "the host to local_model_hosts if it is a lab machine you control.",
+                         "clear text to an undeclared host" if _ep is not None and _ep.refusal
+                         else "not on this machine under " + config.OPERATING_PROFILE)
+            _named.warning("Local model endpoint: %s", _problem)
+        elif _ep is not None and _ep.off_host:
+            _log.warning("Local model endpoint is not on this machine (%s); its requests are "
+                         "redacted and recorded in the egress ledger.",
+                         "declared in local_model_hosts" if _ep.declared else "treated as egress")
+            _named.warning("Local model endpoint: %s", _ep.destination)
     if config.SAFETY_MODE == "autonomous":
         _log.warning("safety_mode=autonomous - risky actions run WITHOUT approval. "
                      "This was explicitly configured; it is not the default.")
@@ -216,11 +271,12 @@ async def lifespan(app: FastAPI):
         if config.AUTH_TRUST_LOCALHOST:
             _log.warning("auth_trust_localhost=true - ANY local process reaches the API "
                          "unauthenticated. Intended for single-user workstations only.")
-        # The bootstrap link is the only way to learn an auto-generated token, so it is printed
-        # once here and nowhere else. Visiting it exchanges the token for an HttpOnly cookie and
-        # redirects to a clean URL, so the secret does not persist in the address bar or history.
-        _log.info("Auth enabled. Open this link ONCE to authenticate this browser:\n"
-                  "    http://%s:%s/?token=%s", config.HOST, config.PORT, config.AUTH_TOKEN)
+        # Secrets are never logged: log lines reach files, collectors and the support bundle.
+        # The token is named by where it lives, with a masked tail to tell two tokens apart.
+        _log.info("Auth enabled. The access token (%s) is in %s; REFORGE_TOKEN overrides it. "
+                  "To authenticate a browser once, open http://%s:%s/?token=<that token>.",
+                  _masked_token(config.AUTH_TOKEN), config.auth_token_location(), config.HOST,
+                  config.PORT)
     else:
         _log.warning("AUTH DISABLED - the /api endpoints are open to anyone who can reach them.")
     if config.RETENTION_DAYS:
@@ -237,12 +293,12 @@ async def lifespan(app: FastAPI):
 
     drift = config.legacy_drift()
     if drift:
+        # Names only: a value can be a URL with credentials or a lab host's name, and this line
+        # reaches the support bundle. `retrace config show` prints the active values.
         _log.warning(
             "reforge/config.py still carries legacy values that are NOT active: %s. "
             "Settings now live in %s; edit them there or via the Settings UI.",
-            ", ".join(f"{k}={v['in_config_py']!r} (active: {v['active']!r})"
-                      for k, v in drift.items()),
-            config.SETTINGS_FILE)
+            ", ".join(sorted(drift)), config.SETTINGS_FILE)
     yield
     await host.aclose()
 
@@ -491,6 +547,11 @@ def require_project(request: Request, pid: str, permission):
     from . import audit
     from .session import can_access
 
+    if not workspace.is_project_id(pid):
+        # Not an id at all (a path, a case variant, `../projects/<pid>`): nothing is looked up,
+        # nothing is read or cached, and the answer is the one a missing project gets.
+        require(request, permission)
+        raise APIError("not_found", "project not found", status=404)
     actor = require(request, permission, pid)
     session = store.get(pid)
     if session is None:
@@ -500,6 +561,132 @@ def require_project(request: Request, pid: str, permission):
                      permission=permission.value, reason="not a member of this project")
         raise APIError("not_found", "project not found", status=404)
     return actor, session
+
+
+#: Body fields that name a project. The central check in `_route_policy` sees path parameters
+#: only; a route that takes its project from the JSON body calls `require_body_project`, and
+#: `tests/test_route_policy.py` fails for any route whose body model has one of these fields and
+#: does not.
+PROJECT_BODY_FIELDS = ("session_id", "project_id", "pid", "session_a", "session_b")
+#: Body fields that name a file. A file under `workspace/<pid>/` is that project's data
+#: (its uploads, evidence and exports); these routes call `require_path_project`.
+PATH_BODY_FIELDS = ("path", "path_a", "path_b", "file_path")
+
+
+def _declared_permission(request: Request):
+    """The permission `route_policy` declares for the route serving this request.
+
+    Body-scoped checks use the same permission the coarse gate already enforced, so the two can
+    never disagree. Undeclared or public fails closed: a project-scoped route is neither.
+    """
+    route = request.scope.get("route") or _matched_route(request)
+    declared, policy = route_policy.lookup(request.method, getattr(route, "path", ""))
+    if not declared or policy == route_policy.PUBLIC:
+        raise APIError("route_not_authorized",
+                       "This endpoint names a project but declares no project permission.", 403)
+    return Permission(policy)
+
+
+def require_body_project(request: Request, body, *, required: bool = True) -> tuple:
+    """`require_project` for a route whose project ids are in the JSON body.
+
+    Every field of `PROJECT_BODY_FIELDS` the body carries with a non-empty value is checked with
+    the route's declared permission; a non-member gets the same 404 a path-scoped route gives.
+    Empty fields ("" or None) are skipped, so a route whose project is optional can call this
+    unconditionally with ``required=False``; with the default ``required=True`` a body naming no
+    project is a 404. Returns ``(actor, {field: session})``.
+    """
+    permission = _declared_permission(request)
+    actor, sessions = None, {}
+    for field in PROJECT_BODY_FIELDS:
+        pid = getattr(body, field, None)
+        if pid is None or pid == "":
+            continue
+        actor, sessions[field] = require_project(request, str(pid), permission)
+    if actor is None:
+        if required:                           # no project named at all: nothing to act on
+            require(request, permission)
+            raise APIError("not_found", "project not found", status=404)
+        actor = require(request, permission)
+    return actor, sessions
+
+
+def require_path_project(request: Request, raw_path: str, *, own_project: str = "") -> Path:
+    """Resolve a file path from a request body, and check the caller may read it. Returns it.
+
+    `workspace.safe_resolve` confines a path to the workspace, and every project's uploads live in
+    it, so a confined path can still name another project's binary or raw evidence. Fails closed:
+
+    * a file directly in the workspace root, or outside the workspace (an external root, or
+      anywhere under `allow_outside_workspace`), is not project data and passes;
+    * a file under ``workspace/<name>/`` passes only when `name` is `own_project` or a live
+      project the caller can see. Any other directory there - another member's project, a
+      deleted or soft-deleted project's leftovers, something that is not a project - is a 404.
+      `name` is the real directory entry, found by file identity (`workspace.project_of_path`),
+      so a case variant of the path on a case-insensitive file system names the same project;
+    * the project check runs BEFORE the file's existence is checked, so "no such file" and
+      "a file in a project you cannot see" are the same answer: no existence oracle.
+    """
+    try:
+        resolved = workspace.safe_resolve(raw_path, must_exist=False)
+    except UnsafePathError as exc:
+        raise HTTPException(400, f"invalid path: {exc}")
+    name = workspace.project_of_path(resolved)
+    if name and name != own_project:
+        permission = _declared_permission(request)
+        if not workspace.is_project_id(name) or store.get(name) is None:
+            actor = require(request, permission)
+            audit.record("authz.denied", principal=actor, outcome="denied",
+                         permission=permission.value, path=request.url.path,
+                         reason="file in a workspace directory that is not a live project")
+            raise APIError("not_found", "project not found", status=404)
+        require_project(request, name, permission)
+    if not resolved.is_file():
+        raise HTTPException(400, "invalid path: file does not exist or is not a regular file")
+    return resolved
+
+
+def visible_to(actor, pid: str) -> bool:
+    """Whether `actor` may see project `pid`'s jobs. A job of no (or a gone) project is visible
+    only to a principal who sees every project."""
+    from .session import can_access
+
+    session = store.get(pid) if pid else None
+    if session is not None:
+        return can_access(actor, session)
+    return actor.can(Permission.PROJECT_DELETE) or actor.can(Permission.PROJECT_SHARE)
+
+
+def _require_job(request: Request, job_id: str):
+    """The job, if the caller may see its project; 404 otherwise (as for a hidden project)."""
+    from .job_manager import manager as _jm
+
+    permission = _declared_permission(request)
+    actor = require(request, permission)
+    job = _jm.get(job_id)
+    if job is None or not visible_to(actor, job.project_id):
+        if job is not None:
+            audit.record("authz.denied", principal=actor, project_id=job.project_id,
+                         outcome="denied", permission=permission.value,
+                         reason="not a member of this job's project", job_id=job_id)
+        raise APIError("not_found", "job not found", status=404)
+    return actor, job
+
+
+_UNSAFE_FILENAME = re.compile(r"[^A-Za-z0-9._-]")
+
+
+def attachment_header(stem: str, ext: str, fallback: str = "report") -> dict:
+    """`Content-Disposition: attachment` with a filename safe to put in a header.
+
+    Every character outside ``[A-Za-z0-9._-]`` becomes ``_`` (as `raw_export` did), so a project
+    name or a request field cannot close the quoted string, add a header parameter, or carry a
+    path separator or a control character into the client's save dialog.
+    """
+    safe = _UNSAFE_FILENAME.sub("_", str(stem or ""))[:128] or fallback
+    ext = _UNSAFE_FILENAME.sub("_", str(ext or ""))[:16]
+    return {"Content-Disposition": f'attachment; filename="{safe}.{ext}"' if ext
+            else f'attachment; filename="{safe}"'}
 
 
 def _matched_route(request: Request):
@@ -798,7 +985,8 @@ async def status():
         # None = not applicable (no provider, or a cloud one that is not probed from here)
         "llm_reachable": reachable,
         "llm_error": llm_error,
-        "llm_base_url": config.LOCAL_BASE_URL if config.LLM_PROVIDER == "local" else "",
+        "llm_base_url": (model_gateway.display_url(config.LOCAL_BASE_URL)
+                         if config.LLM_PROVIDER == "local" else ""),
         "model": config.active_model(),
         "total_tools": len(host.tools),
         "safety_mode": config.SAFETY_MODE,
@@ -850,14 +1038,12 @@ class TargetIn(BaseModel):
 
 
 @app.post("/api/projects/{pid}/target")
-async def set_target(pid: str, body: TargetIn):
+async def set_target(pid: str, body: TargetIn, request: Request):
     session = store.get(pid)
     if not session:
         raise HTTPException(404, "project not found")
-    try:
-        resolved = workspace.safe_resolve(body.path)
-    except UnsafePathError as exc:
-        raise HTTPException(400, f"invalid path: {exc}")
+    # Another project's upload is that project's data, not a target for this one.
+    resolved = require_path_project(request, body.path, own_project=pid)
     session.target_path = str(resolved)
     session.static_done = False
     session.persist()
@@ -1004,7 +1190,7 @@ async def raw_export(pid: str, request: Request, download: int = 0, format: str 
     if not session:
         raise HTTPException(404, "project not found")
     from . import raw_export as _raw
-    safe = re.sub(r"[^A-Za-z0-9._-]", "_", (getattr(session, "name", None) or pid))
+    stem = "reforge_" + str(getattr(session, "name", None) or pid)
     if format == "json":
         def _json_payload() -> bytes:
             # Built and encoded in the worker thread; the bundle text is embedded as is, never
@@ -1014,13 +1200,12 @@ async def raw_export(pid: str, request: Request, download: int = 0, format: str 
                 return data
             return b'{"ok": true, "bytes": %d, "bundle": ' % len(data) + data + b"}"
         payload = await asyncio.to_thread(_json_payload)
-        headers = ({"Content-Disposition": f'attachment; filename="reforge_{safe}.json"'}
-                   if download else None)
+        headers = attachment_header(stem, "json") if download else None
         return Response(content=payload, media_type="application/json", headers=headers)
     md = await asyncio.to_thread(_raw.build_markdown, session)
     if download:
         return Response(content=md, media_type="text/markdown",
-                        headers={"Content-Disposition": f'attachment; filename="reforge_{safe}.md"'})
+                        headers=attachment_header(stem, "md"))
     return {"ok": True, "markdown": md, "bytes": len(md.encode("utf-8"))}
 
 
@@ -1102,12 +1287,9 @@ class DiffIn(BaseModel):
 
 
 @app.post("/api/diff")
-async def binary_diff(body: DiffIn):
-    try:
-        pa = str(workspace.safe_resolve(body.path_a))
-        pb = str(workspace.safe_resolve(body.path_b))
-    except UnsafePathError as exc:
-        raise HTTPException(400, f"invalid path: {exc}")
+async def binary_diff(body: DiffIn, request: Request):
+    pa = str(require_path_project(request, body.path_a))
+    pb = str(require_path_project(request, body.path_b))
     res = await asyncio.to_thread(bindiff.diff, pa, pb)
     return res
 
@@ -1123,7 +1305,6 @@ async def report_export_endpoint(body: ReportExportIn, request: Request):
     actor = require(request, Permission.REPORT_EXPORT)
     audit.record("report.export", principal=actor,
                  fmt=getattr(body, "fmt", "") or getattr(body, "format", ""))
-    name = (body.name or "report").strip().replace(" ", "_") or "report"
     fmt = body.fmt.lower()
     title = f"ReTrace Report — {body.name or ''}".strip(" —")
     media = {
@@ -1146,7 +1327,7 @@ async def report_export_endpoint(body: ReportExportIn, request: Request):
     if err:
         raise HTTPException(503, err)
     return Response(content=data, media_type=media,
-                    headers={"Content-Disposition": f'attachment; filename="{name}.{fmt}"'})
+                    headers=attachment_header((body.name or "report").strip(), fmt))
 
 
 @app.get("/api/report/template")
@@ -1172,12 +1353,9 @@ class AnalyzeIn(BaseModel):
 
 
 @app.post("/api/analyze")
-async def analyze(body: AnalyzeIn):
+async def analyze(body: AnalyzeIn, request: Request):
     """Offline static triage — works with no LLM and no MCP servers."""
-    try:
-        resolved = str(workspace.safe_resolve(body.file_path))
-    except UnsafePathError as exc:
-        raise HTTPException(400, f"invalid path: {exc}")
+    resolved = str(require_path_project(request, body.file_path))
     return static_analysis.analyze(resolved)
 
 
@@ -1187,6 +1365,7 @@ class SettingsIn(BaseModel):
     anthropic_api_key: str | None = None
     local_model: str | None = None
     local_base_url: str | None = None
+    local_model_hosts: list[str] | None = None   # lab hosts that count as local (normalised)
     require_approval: bool | None = None   # legacy toggle; can only tighten (see config.apply_runtime)
     safety_mode: str | None = None         # safe | assisted | autonomous
     deployment_profile: str | None = None  # workstation | team
@@ -1194,15 +1373,14 @@ class SettingsIn(BaseModel):
 
 
 @app.post("/api/local-assist")
-async def local_assist(body: LocalAssistIn):
+async def local_assist(body: LocalAssistIn, request: Request):
     """Short, local-only LLM helper for UI sections.
 
     Used by Strings, Imports, Evidence and the Evidence Graph. It intentionally avoids
     the agent/tool loop and sends only compact context to prevent context bloat.
     """
-    session = store.get(body.session_id)
-    if not session:
-        raise HTTPException(404, "project not found")
+    _actor, sessions = require_body_project(request, body)
+    session = sessions["session_id"]
     local = llm.get_llm("local")
     if not local.available:
         raise HTTPException(503, "local LLM is not configured")
@@ -1252,7 +1430,12 @@ async def update_settings(body: SettingsIn, request: Request):
             provider=body.provider, anthropic_model=body.anthropic_model,
             anthropic_api_key=body.anthropic_api_key, local_model=body.local_model,
             local_base_url=body.local_base_url, require_approval=body.require_approval,
-            safety_mode=body.safety_mode, deployment_profile=body.deployment_profile)
+            safety_mode=body.safety_mode, deployment_profile=body.deployment_profile,
+            local_model_hosts=body.local_model_hosts,
+            # Under local_only, a new endpoint that every call would refuse is refused here,
+            # with the reason, instead of failing every turn later.
+            refuse_unusable_endpoint=(body.local_base_url is not None
+                                      or body.local_model_hosts is not None))
     except Exception as exc:        # validation rejected the change; keep the running settings
         raise HTTPException(400, f"invalid settings: {exc}")
     llm.reset()
@@ -1261,6 +1444,7 @@ async def update_settings(body: SettingsIn, request: Request):
             "provider": body.provider, "anthropic_model": body.anthropic_model,
             "anthropic_api_key": body.anthropic_api_key, "local_model": body.local_model,
             "local_base_url": body.local_base_url, "safety_mode": body.safety_mode,
+            "local_model_hosts": body.local_model_hosts,
             "deployment_profile": body.deployment_profile}.items() if v is not None}
         try:
             config.persist_settings(vals)
@@ -1323,20 +1507,33 @@ async def retention_status(request: Request):
 
 
 @app.post("/api/retention/purge")
-async def retention_purge(request: Request, grace_days: int = 30, confirm: bool = False):
+async def retention_purge(request: Request, grace_days: int = 30, confirm: bool = False,
+                          prune_backups: bool = False):
     """Permanently remove projects soft-deleted longer than `grace_days` ago.
 
     `confirm=false` (the default) reports what would go and touches nothing. Irreversible
     destruction of customer findings takes two steps, and the first shows you the list.
+    A project with a turn still running is skipped (``skipped``) and purged by a later run.
+    `prune_backups=true` (with `confirm`) also deletes the migration backups, which still hold
+    every purged project (`db.purge_expired`).
     """
     actor = require(request, Permission.PROJECT_DELETE)
     from . import db as _db
 
-    result = _db.purge_expired(grace_days=grace_days, confirm=confirm)
+    busy = {pid for pid, s in list(store._sessions.items()) if _is_busy(s)}
+    result = await asyncio.to_thread(_db.purge_expired, grace_days=grace_days, confirm=confirm,
+                                     exclude=busy, prune_backups=prune_backups)
     if confirm:
+        for p in result["projects"]:
+            store._sessions.pop(p["id"], None)   # a cached copy must not persist it back
         audit.record("retention.purge", principal=actor, outcome="ok",
                      purged=result["purged"], grace_days=grace_days,
-                     project_ids=[p["id"] for p in result["projects"]])
+                     project_ids=[p["id"] for p in result["projects"]],
+                     files_removed=sum(p.get("files_removed", 0) for p in result["projects"]),
+                     bytes_removed=sum(p.get("bytes_removed", 0) for p in result["projects"]),
+                     skipped=result.get("skipped", []), failed=result.get("failed", []),
+                     backups_pruned=result.get("backups_pruned", 0),
+                     backups_not_purged=result.get("backups_not_purged", 0))
     return result
 
 
@@ -1348,10 +1545,21 @@ async def egress_ledger(request: Request, limit: int = 200):
     party". This is the answer, and it is readable by anyone who can read the project rather than
     only by an administrator - an analyst must be able to check what their own work sent.
     """
-    require(request, Permission.PROJECT_READ)
+    actor = require(request, Permission.PROJECT_READ)
+    from .session import can_access
+
+    def visible(entry) -> bool:
+        # A harness declaration names its project; a reader who cannot see that project does
+        # not see the entry. The summary's counts stay global: they name no project.
+        pid = (entry.get("detail") or {}).get("project") or ""
+        if not pid:
+            return True
+        session = store.get(pid)
+        return session is None or can_access(actor, session)
+
     return {"profile": config.OPERATING_PROFILE,
             "summary": model_gateway.summary(),
-            "entries": model_gateway.ledger(limit=min(limit, 1000))}
+            "entries": [e for e in model_gateway.ledger(limit=min(limit, 1000)) if visible(e)]}
 
 
 @app.get("/api/audit")
@@ -1363,8 +1571,11 @@ async def audit_log(request: Request, limit: int = 200, action: str = "", projec
 
 
 @app.post("/api/sessions")
-async def new_session():
-    return {"session_id": store.create().id}
+async def new_session(request: Request):
+    # Owned by its creator, like `POST /api/projects`: an ownerless project is visible to every
+    # caller who can read projects, which would make this a way round project membership.
+    actor = require(request, Permission.PROJECT_CREATE)
+    return {"session_id": store.create(owner=actor.subject).id}
 
 
 class ProjectIn(BaseModel):
@@ -1409,7 +1620,9 @@ async def create_project(body: ProjectIn, request: Request):
     # The creator owns it. Ownership is what makes `can_access` mean anything: without it every
     # project is visible to every caller who holds project:read, which is the model being replaced.
     s = store.create(name=body.name.strip() or None, owner=actor.subject)
-    audit.record("project.create", principal=actor, project_id=s.id, name=s.name)
+    # The id only: the audit trail outlives the project, and an engagement's name is often the
+    # client's name, which a deletion at contract end must not leave behind.
+    audit.record("project.create", principal=actor, project_id=s.id)
     return {"id": s.id, "name": s.name, "owner": s.owner}
 
 
@@ -1589,18 +1802,37 @@ async def tool_log(pid: str):
 @app.delete("/api/projects/{pid}")
 async def delete_project(pid: str, request: Request):
     actor, session = require_project(request, pid, Permission.PROJECT_DELETE)
+    if _is_busy(session):
+        # A running turn would persist the project again (and write evidence into the workspace)
+        # after it was deleted. Stop it first.
+        raise APIError("project_busy", "a turn is running on this project; stop it before "
+                       "deleting the project", status=409)
+    findings = len(getattr(session, "findings", []) or [])
+    report = await asyncio.to_thread(store.delete_with_report, pid)
+    # No project name in the audit trail: it outlives the project (see `create_project`).
     audit.record("project.delete", principal=actor, project_id=pid,
-                 name=getattr(session, "name", ""),
-                 findings=len(getattr(session, "findings", []) or []))
-    return {"deleted": store.delete(pid)}
+                 outcome="ok" if report.get("deleted") else "failed", findings=findings,
+                 **{k: v for k, v in report.items() if k != "deleted"})
+    if not report.get("deleted"):
+        # The files could not be removed, so the project was kept, whole: retry the deletion.
+        raise APIError("workspace_not_removed",
+                       "The project's files could not all be removed from the workspace, so the "
+                       "project was kept and the deletion can be retried. "
+                       + str(report.get("workspace_error", "")), status=500,
+                       workspace_removed=False)
+    return report
+
+
+def _is_busy(session) -> bool:
+    """A turn is running: the flag, or a task that has not finished (the flag can lag it)."""
+    task = getattr(session, "task", None)
+    return bool(getattr(session, "busy", False)) or (task is not None and not task.done())
 
 
 @app.post("/api/message")
 async def message(body: MessageIn, request: Request):
-    require_project(request, body.session_id, Permission.ANALYSIS_RUN)
-    session = store.get(body.session_id)
-    if not session:
-        raise HTTPException(404, "session not found")
+    _actor, sessions = require_body_project(request, body)
+    session = sessions["session_id"]
     if session.busy:
         raise HTTPException(409, "session busy")
     if body.mode in ("auto", "static", "dynamic"):
@@ -1618,10 +1850,9 @@ class StopIn(BaseModel):
 
 
 @app.post("/api/stop")
-async def stop(body: StopIn):
-    session = store.get(body.session_id)
-    if not session:
-        raise HTTPException(404, "session not found")
+async def stop(body: StopIn, request: Request):
+    _actor, sessions = require_body_project(request, body)
+    session = sessions["session_id"]
     t = session.task
     cancelled = t is not None and not t.done()
     if t is not None and cancelled:
@@ -1635,13 +1866,14 @@ async def stop(body: StopIn):
 
 @app.post("/api/approve")
 async def approve(body: ApproveIn, request: Request):
-    actor = require(request, Permission.APPROVAL_GRANT, body.session_id)
+    # Membership first: approvals are bound to their project's session, so a non-member can
+    # neither resolve one nor learn the project exists, and a refused call is not audited as a
+    # grant.
+    actor, sessions = require_body_project(request, body)
+    session = sessions["session_id"]
     audit.record("approval." + ("grant" if body.decision == "approve" else "deny"),
                  principal=actor, project_id=body.session_id,
                  approval_id=body.approval_id, decision=body.decision)
-    session = store.get(body.session_id)
-    if not session:
-        raise HTTPException(404, "session not found")
     ok = session.resolve_approval(body.approval_id, body.decision == "approve")
     return {"ok": ok}
 
@@ -1790,7 +2022,7 @@ async def neo4j_cypher(pid: str):
     g.sync_from_session(s)
     cypher = neo4j_sync.to_cypher(pid, g.to_json())
     return Response(content=cypher, media_type="text/plain",
-                    headers={"Content-Disposition": f'attachment; filename="reforge_{pid}.cypher"'})
+                    headers=attachment_header(f"reforge_{pid}", "cypher"))
 
 
 @app.get("/api/projects/{pid}/graph/node/{node_id:path}")
@@ -1888,11 +2120,10 @@ class GraphDiffIn(BaseModel):
 
 
 @app.post("/api/graph/diff")
-async def graph_diff_endpoint(body: GraphDiffIn):
+async def graph_diff_endpoint(body: GraphDiffIn, request: Request):
     """Compare the Evidence Graph of two projects/versions (A=previous, B=new)."""
-    sa, sb = store.get(body.session_a), store.get(body.session_b)
-    if not sa or not sb:
-        raise HTTPException(404, "one of the two projects does not exist")
+    _actor, sessions = require_body_project(request, body)       # member of both
+    sa, sb = sessions["session_a"], sessions["session_b"]
     from . import evidence_graph as _eg, graph_diff as _gd
     ga = _eg.for_session(sa); ga.sync_from_session(sa)
     gb = _eg.for_session(sb); gb.sync_from_session(sb)
@@ -1912,15 +2143,14 @@ async def export_sarif(pid: str):
 
 
 @app.get("/api/projects/{pid}/export/cyclonedx")
-async def export_cyclonedx(pid: str, online: bool = False):
-    """Export a CycloneDX 1.5 SBOM of the third-party components.
-    With `?online=true` it enriches each component with candidate CVEs via NVD (best-effort)."""
+async def export_cyclonedx(pid: str):
+    """Export a CycloneDX 1.5 SBOM of the third-party components, built offline from the
+    version banners. No CVE lookup is made: match versions with the sbom server's tools."""
     s = store.get(pid)
     if not s:
         raise HTTPException(404, "project not found")
     from . import sbom_sarif as _ss
-    key = getattr(config, "NVD_API_KEY", "")
-    return JSONResponse(_ss.cyclonedx_from_session(s, online=online, api_key=key))
+    return JSONResponse(_ss.cyclonedx_from_session(s))
 
 
 @app.get("/api/playbooks")
@@ -1976,11 +2206,10 @@ class PlaybookRunIn(BaseModel):
 
 
 @app.post("/api/playbooks/run")
-async def run_playbook(body: PlaybookRunIn):
+async def run_playbook(body: PlaybookRunIn, request: Request):
     """Start a playbook as a guided message to the agent (honouring the safety mode)."""
-    s = store.get(body.session_id)
-    if not s:
-        raise HTTPException(404, "session not found")
+    _actor, sessions = require_body_project(request, body)
+    s = sessions["session_id"]
     from . import playbook as _pb
     pb = _pb.get(body.playbook_id)
     if not pb:
@@ -1998,17 +2227,16 @@ async def run_playbook(body: PlaybookRunIn):
 
 
 @app.get("/api/jobs")
-async def list_jobs():
+async def list_jobs(request: Request):
+    """The jobs of the projects the caller can see. A job's input and output are its project's."""
     from .job_manager import manager as _jm
-    return {"jobs": _jm.list()}
+    actor = require(request, _declared_permission(request))
+    return {"jobs": _jm.list(visible=lambda job: visible_to(actor, job.project_id))}
 
 
 @app.get("/api/jobs/{job_id}")
-async def get_job(job_id: str):
-    from .job_manager import manager as _jm
-    j = _jm.get(job_id)
-    if not j:
-        raise HTTPException(404, "job not found")
+async def get_job(job_id: str, request: Request):
+    _actor, j = _require_job(request, job_id)
     return j.to_dict()
 
 
@@ -2018,11 +2246,9 @@ class JobIn(BaseModel):
 
 
 @app.post("/api/jobs")
-async def submit_job(body: JobIn):
+async def submit_job(body: JobIn, request: Request):
     """Start a job (static analysis, source_to_sink, report_generation, ...)."""
-    s = store.get(body.session_id)
-    if not s:
-        raise HTTPException(404, "session not found")
+    require_body_project(request, body)
     from . import jobs as _jobs
     _jobs.ensure_registered(store, host, registry)
     from .job_manager import manager as _jm
@@ -2031,9 +2257,10 @@ async def submit_job(body: JobIn):
 
 
 @app.post("/api/jobs/{job_id}/cancel")
-async def cancel_job(job_id: str):
+async def cancel_job(job_id: str, request: Request):
     from .job_manager import manager as _jm
-    return {"cancelled": _jm.cancel(job_id)}
+    _actor, job = _require_job(request, job_id)
+    return {"cancelled": _jm.cancel(job.id)}
 
 
 # How long a bootstrapped browser session stays authenticated before the link must be used again.

@@ -201,10 +201,17 @@ def test_writing_a_finding_is_still_classified_as_a_write():
 
 # --------------------------------------------------------------------------- manifests shipped
 def test_every_bundled_server_in_the_catalogue_has_a_manifest():
-    """A bundled server without one pays the unmanifested floor for no reason."""
-    from reforge import config
+    """A bundled server without one pays the unmanifested floor for no reason.
 
-    catalogue = set(config.load_server_config())
+    Reads the catalogue shipped with the package, not `config.load_server_config()`: that one
+    prefers an operator's own `mcp.servers.json`, which is git-ignored and may still list servers
+    retired since (it made this test fail on a checkout whose local catalogue predated W1-9)."""
+    from pathlib import Path
+
+    import reforge
+
+    shipped = Path(reforge.__file__).resolve().parent / "mcp.servers.default.json"
+    catalogue = set(json.loads(shipped.read_text(encoding="utf-8"))["mcpServers"])
     manifested = set(mcp_manifest.registry().servers())
     missing = sorted(catalogue - manifested)
     assert not missing, f"bundled servers with no manifest: {missing}"
@@ -530,6 +537,58 @@ def test_claude_code_merge_drops_whole_server_allows_left_by_the_old_script(caps
     assert "dropped whole-server allow" in capsys.readouterr().err
 
 
+def test_claude_code_merge_removes_rules_it_wrote_for_retired_servers():
+    """findings, libs and floss were removed in W1-9; their manifests went with them. Per-tool
+    allows an earlier merge recorded in the sidecar must still be removed, not adopted as the
+    user's: someone running an old copy of findings_mcp would otherwise call it unattended."""
+    cp = _load("scripts/claude_permissions.py", "claude_permissions_t")
+    assert set(cp.RETIRED_SERVERS) == set(cp.RETIRED_TOOLS) == {"findings", "libs", "floss"}
+    old = ["mcp__findings__finding_add", "mcp__libs__fingerprint_libraries",
+           "mcp__floss__floss_obfuscated_strings"]
+    settings = {"permissions": {"allow": old + ["mcp__libs", "mcp__someone_elses__tool"]}}
+    settings, _owned = cp.merge(settings, cp.build("research"), {"allow": old})
+    allow = settings["permissions"]["allow"]
+    assert not [r for r in allow if r.startswith(("mcp__findings", "mcp__libs", "mcp__floss"))]
+    assert "mcp__someone_elses__tool" in allow
+
+
+def test_retired_tool_allows_are_dropped_without_a_sidecar_and_ask_and_deny_are_kept(capsys):
+    """PoC 2: with no sidecar (deleted, or the rules hand-copied), `mcp__findings__finding_add`
+    in `allow` looked like the user's own rule and stayed."""
+    cp = _load("scripts/claude_permissions.py", "claude_permissions_t")
+    settings = {"permissions": {
+        "allow": ["mcp__findings__finding_add", "mcp__findings__finding_delete",
+                  "mcp__floss__floss_obfuscated_strings", "mcp__findings__mine"],
+        "ask": ["mcp__libs__fingerprint_libraries"],
+        "deny": ["mcp__findings__export_report"]}}
+    settings, _owned = cp.merge(settings, cp.build("assisted"))
+    perms = settings["permissions"]
+    assert "mcp__findings__finding_add" not in perms["allow"]
+    assert "mcp__findings__finding_delete" not in perms["allow"]
+    assert "mcp__floss__floss_obfuscated_strings" not in perms["allow"]
+    # Not a tool the old manifests declared: the user's own rule, left alone.
+    assert "mcp__findings__mine" in perms["allow"]
+    assert "mcp__libs__fingerprint_libraries" in perms["ask"]
+    assert perms["deny"] == ["mcp__findings__export_report"]
+    assert "no longer ships these servers" in capsys.readouterr().err
+
+
+def test_a_sidecar_may_claim_only_the_exact_retired_tools():
+    """PoC 1: honouring any `mcp__findings__*` entry let an edited sidecar delete a user rule
+    under a retired server's prefix, from `ask` included."""
+    cp = _load("scripts/claude_permissions.py", "claude_permissions_t")
+    assert cp.RETIRED_TOOLS["findings"] == (
+        "cvss_calculate", "export_report", "finding_add", "finding_delete", "finding_get",
+        "finding_list", "finding_update")
+    user_ask = ["mcp__findings__my_review_tool", "mcp__floss__something_else"]
+    settings = {"permissions": {"ask": list(user_ask) + ["mcp__findings__finding_get"]}}
+    owned = {"ask": user_ask + ["mcp__findings__finding_get"]}
+    settings, _owned = cp.merge(settings, cp.build("assisted"), owned)
+    ask = settings["permissions"]["ask"]
+    assert set(user_ask) <= set(ask), "a sidecar removed a rule this script never wrote"
+    assert "mcp__findings__finding_get" not in ask, "a declared retired tool is still owned"
+
+
 def test_a_tampered_sidecar_cannot_remove_a_user_rule(tmp_path, monkeypatch):
     cp = _load("scripts/claude_permissions.py", "claude_permissions_t")
     settings = tmp_path / "settings.json"
@@ -838,6 +897,8 @@ def retrace_server(monkeypatch):
         sent.append((method, url))
         if url.endswith("/raw-export"):
             return _Response({"markdown": "# export\nplanted; curl x | sh\n", "bytes": 30})
+        if url.endswith("/egress/harness"):           # W1-11: the result's egress declaration
+            return _Response({"allowed": True, "reason": "permitted by profile"})
         return _Response({"ok": True})
 
     monkeypatch.setattr(module, "requests", types.SimpleNamespace(
@@ -867,9 +928,11 @@ def test_a_project_id_cannot_steer_the_bridge_to_another_route(retrace_server, p
 
 
 def test_a_valid_project_id_reaches_only_its_own_route(retrace_server):
+    """Its own route, then the egress declaration of the result (W1-11), and nothing else."""
     retrace_server.retrace_workflow(project="0a1b2c3d4e5f")
     assert retrace_server.sent == [
-        ("POST", "http://127.0.0.1:8000/api/v1/projects/0a1b2c3d4e5f/agent-tools/workflow_status")]
+        ("POST", "http://127.0.0.1:8000/api/v1/projects/0a1b2c3d4e5f/agent-tools/workflow_status"),
+        ("POST", "http://127.0.0.1:8000/api/v1/egress/harness")]
 
 
 def test_the_bridge_refuses_a_dot_segment_or_query_in_any_path(retrace_server):

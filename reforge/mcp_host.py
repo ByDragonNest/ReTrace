@@ -32,6 +32,27 @@ class ServerSpecError(RuntimeError):
     """The catalogue entry cannot be spawned, and the reason is one the operator can act on."""
 
 
+#: Servers ReTrace shipped and removed. An operator's own mcp.servers.json is git-ignored and
+#: survives upgrades, so it can still list them; their manifests are gone, and an old copy of the
+#: script would run unmanifested. They are refused by name, and by script name under another key.
+RETIRED_SERVERS = {
+    "findings": "a second findings store that bypassed admission; findings are recorded with "
+                "add_finding, or retrace_add_finding from an external harness",
+    "libs": "replaced by the sbom server (detect_components, then cve_lookup)",
+    "floss": "obfuscated-string recovery is malware-analysis tooling, out of scope",
+}
+
+
+def check_not_retired(name: str, spec: Dict[str, Any]) -> None:
+    """Raise ServerSpecError for a catalogue entry that names, or runs, a retired server."""
+    scripts = {os.path.basename(str(a)).lower() for a in (spec.get("args") or [])}
+    for server, why in RETIRED_SERVERS.items():
+        if name == server or f"{server}_mcp.py" in scripts:
+            raise ServerSpecError(
+                f"the '{server}' server was retired in W1-9 ({why}). Remove the '{name}' entry "
+                "from mcp.servers.json.")
+
+
 def resolve_stdio_command(spec: Dict[str, Any]) -> Tuple[str, List[str]]:
     """Turn a catalogue entry's `command`/`args` into something that will actually spawn.
 
@@ -96,6 +117,7 @@ class _Connection:
 
     @asynccontextmanager
     async def _open(self):
+        check_not_retired(self.name, self.spec)
         transport = self.spec.get("transport", "stdio")
         if transport == "stdio":
             command, args = resolve_stdio_command(self.spec)
@@ -285,7 +307,11 @@ class MCPHost:
             _manifest.validate_against(getattr(info, "schema", None), arguments or {},
                                        direction="arguments", tool=qualified)
         except _manifest.SchemaViolation as exc:
-            logger.warning("tool %s refused: %s", qualified, exc)
+            # The violation quotes the offending values (model-written arguments): its text goes
+            # to the content logger only (agent.CONTENT_LOGGER_ROOT), not the support bundle.
+            logger.warning("tool %s refused: arguments do not match its schema", qualified)
+            logging.getLogger("reforge.content.mcp_host").warning("tool %s refused: %s",
+                                                                  qualified, exc)
             return {"is_error": True, "schema_violation": True, "text": str(exc)}
 
         spec = self._servers.get(info.server, {})

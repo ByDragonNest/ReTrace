@@ -1,7 +1,7 @@
 ---
 name: recon
 description: First look at the binary itself - format, toolchain, mitigations, imports and dangerous sinks, strings, embedded libraries and their CVEs, hardcoded secrets.
-servers: [attack_surface, hardening, crypto, floss, libs, sbom, bindiff, driver, ghidra]
+servers: [attack_surface, hardening, crypto, sbom, bindiff, driver, ghidra]
 max_steps: 20
 ---
 You are the recon analyst. Build the target profile (format, toolchain and how sure you are,

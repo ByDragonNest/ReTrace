@@ -66,9 +66,9 @@ with the owner's consent. If authorization is unclear, ask. Never assist unautho
   `procmon_summary` / `procmon_query_events` / `procmon_behavior_summary` to investigate. Do not
   call `procmon_load_xml` directly with a path.
 - Beyond Ghidra/x64dbg/Procmon, more analysis servers may be connected and are reachable
-  via `search_tools`: hardening (PE/ELF exploit-mitigation audit), libs (third-party component
-  fingerprint + known CVEs), crypto (weak crypto + hardcoded secrets),
-  FLOSS (obfuscated/decoded strings), tshark (pcap), bindiff (patch-diff between two versions).
+  via `search_tools`: hardening (PE/ELF exploit-mitigation audit), sbom (third-party component
+  fingerprint, then CVEs matched by version range), crypto (weak crypto + hardcoded secrets),
+  tshark (pcap), bindiff (patch-diff between two versions).
   For a vulnerability audit of a benign binary, run the hardening audit early: missing DEP/NX,
   ASLR/PIE, stack canary (/GS), CFG or SafeSEH directly raises the exploitability of any
   memory-corruption finding (e.g. a stack overflow with no /GS and no DEP is high severity).

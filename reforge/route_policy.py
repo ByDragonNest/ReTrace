@@ -133,6 +133,9 @@ ROUTE_PERMISSIONS: Dict[Tuple[str, str], Policy] = {
     # Readable by anyone who can read projects, not only an administrator: an analyst must be able
     # to check what their own work sent off the machine.
     ("GET", "/api/egress"): Permission.PROJECT_READ.value,
+    # retrace_mcp declares each read it hands the external harness, before handing it over; the
+    # answer applies the operating profile and the declaration lands in the egress ledger.
+    ("POST", "/api/egress/harness"): Permission.EGRESS_DECLARE.value,
     ("GET", "/api/metrics"): Permission.PROJECT_READ.value,
     ("GET", "/api/retention"): Permission.AUDIT_READ.value,
     ("POST", "/api/retention/purge"): Permission.PROJECT_DELETE.value,

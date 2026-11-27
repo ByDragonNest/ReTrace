@@ -421,9 +421,18 @@ class AnthropicLLM(BaseLLM):
 
     def __init__(self):
         from anthropic import AsyncAnthropic
+        from . import model_gateway
+
+        timeout = float(getattr(config, 'LLM_TIMEOUT_S', 120))
+        # No redirects, and every request (retries included) passes `attempt_hook`, which checks
+        # it goes to the decided destination and records each attempt. The environment's proxy is
+        # kept for the cloud API: an HTTPS proxy tunnels TLS to the destination (CONNECT), and a
+        # network that requires one has no other way out.
         self._c = AsyncAnthropic(api_key=config.ANTHROPIC_API_KEY or None,
-                                 timeout=float(getattr(config, 'LLM_TIMEOUT_S', 120)),
-                                 max_retries=int(getattr(config, 'LLM_MAX_RETRIES', 2)))
+                                 timeout=timeout,
+                                 max_retries=int(getattr(config, 'LLM_MAX_RETRIES', 2)),
+                                 http_client=model_gateway.http_client(timeout=timeout,
+                                                                       trust_env=True))
         self._model = config.DEFAULT_MODEL
 
     def _guard(self, payload: str, purpose: str, sent: Optional[str] = None) -> str:
@@ -435,9 +444,11 @@ class AnthropicLLM(BaseLLM):
         """
         from . import model_gateway
 
+        base = str(getattr(getattr(self, "_c", None), "base_url", "") or "https://api.anthropic.com")
         outbound, _decision = model_gateway.guard(
             payload, provider=self.provider_name, model=self._model,
-            purpose=purpose, cfg=config, sent=sent)
+            purpose=purpose, cfg=config, sent=sent,
+            endpoint=model_gateway.classify_endpoint(base, provider=self.provider_name))
         return outbound
 
     @staticmethod
@@ -485,12 +496,16 @@ class AnthropicLLM(BaseLLM):
         original = _payload_text(system, messages)
         system, messages = _apply_redaction(system, messages)
         self._guard(original, purpose="agent_turn", sent=_payload_text(system, messages))
-        async with self._c.messages.stream(
-                model=self._model, max_tokens=config.MAX_TOKENS, system=system,
-                messages=messages, tools=tools) as stream:
-            async for delta in stream.text_stream:
-                await on_delta(delta)
-            final = await stream.get_final_message()
+        from .model_gateway import end_send
+        try:
+            async with self._c.messages.stream(
+                    model=self._model, max_tokens=config.MAX_TOKENS, system=system,
+                    messages=messages, tools=tools) as stream:
+                async for delta in stream.text_stream:
+                    await on_delta(delta)
+                final = await stream.get_final_message()
+        finally:
+            end_send()
         text = "".join(b.text for b in final.content if b.type == "text")
         calls = [ToolCall(b.id, b.name, b.input or {}) for b in final.content if b.type == "tool_use"]
         return TurnResult(text, calls, final.stop_reason, _model_obj_to_dict(getattr(final, "usage", None)))
@@ -500,24 +515,72 @@ class AnthropicLLM(BaseLLM):
         original = _payload_text(system, msgs)
         system, msgs = _apply_redaction(system, msgs)
         self._guard(original, purpose="completion", sent=_payload_text(system, msgs))
-        resp = await self._c.messages.create(
-            model=self._model, max_tokens=config.MAX_TOKENS, system=system, messages=msgs)
+        from .model_gateway import end_send
+        try:
+            resp = await self._c.messages.create(
+                model=self._model, max_tokens=config.MAX_TOKENS, system=system, messages=msgs)
+        finally:
+            end_send()
         self.last_usage = _model_obj_to_dict(getattr(resp, "usage", None))
         return "".join(b.text for b in resp.content if b.type == "text")
 
 
 # --------------------------------------------------------------------------
 class LocalLLM(BaseLLM):
+    """OpenAI-compatible (Ollama, LM Studio, llama.cpp). Non-streamed by default.
+
+    `is_remote` is False because the provider is not a third-party service by name. Whether a
+    request to it is egress is decided per request by its ENDPOINT (`model_gateway.
+    classify_endpoint`): loopback stays here; a host in `local_model_hosts` is a declared lab
+    machine; anything else is egress like a cloud provider. Every request passes `_guarded`.
+    """
     is_remote = False
     provider_name = "local"
 
-    """OpenAI-compatible. Non-streamed (emits the full reply once) for simplicity."""
     def __init__(self):
         from openai import AsyncOpenAI
-        self._c = AsyncOpenAI(base_url=config.LOCAL_BASE_URL, api_key=config.LOCAL_API_KEY,
-                              timeout=float(getattr(config, 'LOCAL_TIMEOUT_S', 600)),
-                              max_retries=int(getattr(config, 'LLM_MAX_RETRIES', 2)))
+        # The URL the client is built with is the one classified: a settings change rebuilds
+        # the client (`reset()`), so the two cannot drift.
+        self._base_url = config.LOCAL_BASE_URL
+        from . import model_gateway
+
+        timeout = float(getattr(config, 'LOCAL_TIMEOUT_S', 600))
+        # No proxy (`trust_env=False`: HTTP_PROXY or the system proxy would carry a "loopback"
+        # payload off the machine in clear) and no redirects (a 307 would re-send the body to
+        # wherever it points). `attempt_hook` checks each request against the decision and records
+        # SDK retries.
+        self._c = AsyncOpenAI(base_url=self._base_url, api_key=config.LOCAL_API_KEY,
+                              timeout=timeout,
+                              max_retries=int(getattr(config, 'LLM_MAX_RETRIES', 2)),
+                              http_client=model_gateway.http_client(timeout=timeout,
+                                                                    trust_env=False))
         self._model = config.LOCAL_MODEL
+
+    def _endpoint(self):
+        from . import model_gateway
+        return model_gateway.classify_endpoint(
+            getattr(self, "_base_url", None) or config.LOCAL_BASE_URL,
+            getattr(config, "LOCAL_MODEL_HOSTS", None) or [])
+
+    def _guarded(self, msgs: List[Dict], purpose: str) -> List[Dict]:
+        """The messages to send, after the model gateway: classified, redacted when the request
+        leaves this machine, recorded with its real destination. Raises EgressDenied.
+
+        The same gate as the cloud provider, for the same reason: a check at the call site is the
+        check the next call site forgets. Every method below that reaches the network calls this
+        first.
+        """
+        from . import model_gateway
+
+        endpoint = self._endpoint()
+        original = _payload_text("", msgs)
+        out = msgs
+        if endpoint.off_host:
+            _system, out = _apply_redaction("", msgs)
+        model_gateway.guard(original, provider=self.provider_name, model=self._model,
+                            purpose=purpose, cfg=config, sent=_payload_text("", out),
+                            endpoint=endpoint)
+        return out
 
     def _opts(self) -> Dict[str, Any]:
         kw: Dict[str, Any] = {}
@@ -568,8 +631,16 @@ class LocalLLM(BaseLLM):
         # reliably detect both native tool_calls and text-embedded calls.
         use_stream = getattr(config, "LOCAL_STREAM", False)
         kw = self._opts()
-        msgs = self._to_messages(system, history)
+        msgs = self._guarded(self._to_messages(system, history), purpose="agent_turn")
         local_tools = self._to_tools(tools) if tools else []
+        from .model_gateway import end_send
+        try:
+            return await self._run_sent(msgs, local_tools, tools, use_stream, kw, on_delta)
+        finally:
+            end_send()
+
+    async def _run_sent(self, msgs, local_tools, tools, use_stream, kw, on_delta):
+        """`run` after the gateway: the one SDK call (and its stream) the decision covers."""
 
         if not use_stream:
             resp = await self._c.chat.completions.create(
@@ -644,8 +715,14 @@ class LocalLLM(BaseLLM):
         return TurnResult(text, calls, stop)
 
     async def complete(self, system, history, extra_user):
-        msgs = self._to_messages(system, history) + [{"role": "user", "content": extra_user}]
-        resp = await self._c.chat.completions.create(model=self._model, messages=msgs, **self._opts())
+        msgs = self._guarded(self._to_messages(system, history)
+                             + [{"role": "user", "content": extra_user}], purpose="completion")
+        from .model_gateway import end_send
+        try:
+            resp = await self._c.chat.completions.create(model=self._model, messages=msgs,
+                                                         **self._opts())
+        finally:
+            end_send()
         self.last_usage = _model_obj_to_dict(getattr(resp, "usage", None))
         return resp.choices[0].message.content or ""
 
@@ -655,8 +732,16 @@ class LocalLLM(BaseLLM):
         Ollama and LM Studio honour {"type":"json_object"}; some llama.cpp servers reject it, so on
         any error we retry without it and brace-extract the JSON from the reply.
         """
-        msgs = [{"role": "system", "content": system}, {"role": "user", "content": extra_user}]
+        msgs = self._guarded([{"role": "system", "content": system},
+                              {"role": "user", "content": extra_user}], purpose="completion_json")
         opts = self._opts()
+        from .model_gateway import end_send
+        try:
+            return await self._json_sent(msgs, opts)
+        finally:
+            end_send()          # after the fallback too: it re-sends the same payload
+
+    async def _json_sent(self, msgs, opts):
         try:
             resp = await self._c.chat.completions.create(
                 model=self._model, messages=msgs,
@@ -777,9 +862,16 @@ def _probe_url(base_url: str, timeout: float) -> Tuple[bool, str]:
     import urllib.error
     import urllib.request
     url = base_url.rstrip("/") + "/models"
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None                  # a redirect is answered as the HTTP error it is
+
+    # No proxy, no redirect: the probe goes where the URL says, like the provider's own client.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     try:
         req = urllib.request.Request(url, headers={"Authorization": f"Bearer {config.LOCAL_API_KEY or 'x'}"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - operator-configured loopback URL
+        with opener.open(req, timeout=timeout) as resp:  # noqa: S310 - operator-configured URL
             body = resp.read(1 << 20)
         try:
             return True, model_missing_message(config.LOCAL_MODEL, _json.loads(body.decode("utf-8", "replace")))
@@ -802,6 +894,10 @@ async def local_reachable(timeout: float = 2.0) -> Tuple[Optional[bool], str]:
     import time as _time
     if config.LLM_PROVIDER != "local" or not config.LOCAL_BASE_URL:
         return None, ""
+    problem = probe_refusal()
+    if problem:
+        # The endpoint is one no request may reach: do not contact it at all, not even to ask.
+        return False, f"not contacted: {problem}"
     now = _time.monotonic()
     if (_PROBE_CACHE["url"] == config.LOCAL_BASE_URL and _PROBE_CACHE["ok"] is not None
             and now - float(_PROBE_CACHE["at"]) < _PROBE_TTL_S):
@@ -811,18 +907,47 @@ async def local_reachable(timeout: float = 2.0) -> Tuple[Optional[bool], str]:
     return ok, err
 
 
+def probe_refusal() -> str:
+    """"" when the reachability probe may contact the local endpoint, else why not: the endpoint
+    is refused outright (clear text to an undeclared host) or the profile forbids reaching it."""
+    from . import model_gateway
+
+    ep = model_gateway.configured_local_endpoint(config)
+    if ep is None:
+        return ""
+    if ep.refusal:
+        return ep.refusal
+    profile = model_gateway.active_profile(config)
+    if profile is model_gateway.Profile.OFFLINE_DETERMINISTIC:
+        return "no model may be called under offline_deterministic"
+    if ep.remote and profile is model_gateway.Profile.LOCAL_ONLY:
+        return (f"{ep.destination} is not on this machine and local_only refuses it; add it to "
+                "local_model_hosts if it is a lab machine you control")
+    return ""
+
+
 def explain_error(exc: BaseException, provider_name: str) -> str:
     """The sentence a failed turn shows for a transport failure, naming what to do.
 
     `APIConnectionError: Connection error.` is what the SDK says when nothing listens on the
     local port. The analyst needs the URL and the likely cause, not the exception class.
     """
+    from .model_gateway import EgressDenied
+
+    # The send-time check (`model_gateway.attempt_hook`) raises inside the HTTP client, and the
+    # SDK reports that as a connection error: name the refusal, not a server that is down.
+    cur, depth = exc, 0
+    while cur is not None and depth < 8:
+        if isinstance(cur, EgressDenied):
+            return f"Not sent: {cur}"
+        cur, depth = (cur.__cause__ or cur.__context__), depth + 1
     name = type(exc).__name__
     text = str(exc)
     if name in ("APIConnectionError", "ConnectError", "ConnectionError", "ConnectionRefusedError") \
             or "Connection error" in text or "connection refused" in text.lower():
         if provider_name == "local":
-            return (f"The local LLM server at {config.LOCAL_BASE_URL} is not reachable. Start it "
+            from .model_gateway import display_url
+            return (f"The local LLM server at {display_url(config.LOCAL_BASE_URL)} is not reachable. Start it "
                     f"(for Ollama: open the Ollama app or run `ollama serve`), check that the model "
                     f"'{config.LOCAL_MODEL}' is pulled (`ollama list`), then send the message again.")
         return f"The {provider_name} API could not be reached ({text}). Check the network and the proxy settings."
