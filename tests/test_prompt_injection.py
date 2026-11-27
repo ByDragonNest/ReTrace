@@ -856,6 +856,7 @@ _HEX = "ab" * 32
 def _no_stub(text):
     """No piece of any planted secret long enough to matter reached the text."""
     assert "Hunter2" not in text, text[-300:]
+    assert "password=" not in text, text[-300:]       # a stub: "password=Hunte" (too short)
     assert _HEX[:16] not in text, text[-300:]
     assert config.AUTH_TOKEN[:10] not in text, text[-300:]
 
