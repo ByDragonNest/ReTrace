@@ -103,19 +103,24 @@ _C_BLOCK = re.compile(r"\{[^{}]*;[^{}]*\}", re.DOTALL)
 BULK_EXTRACT_CHARS = 8000
 
 
-def classify(text: str, *, declared: Optional[DataClass] = None) -> DataClass:
+def classify(text: str, *, declared: Optional[DataClass] = None,
+             by_size: bool = True) -> DataClass:
     """Classify an outbound payload. `declared` wins - a caller that knows is more reliable.
 
     A *single* code marker is not enough. A finding legitimately cites the function it was found
     in ("RC4 used in FUN_00401000"), and treating that as decompiled code would refuse almost
     every finding under `hybrid` - which is the profile being useless rather than strict. Two
     independent markers, or a code marker alongside C-like block structure, is the line.
+
+    `by_size=False` drops only the length rule: for output whose shape is known to be a list of
+    findings or metadata, a long list is not an extract of the artifact. The content rules (hex
+    dump, code markers) still apply, so a declared shape cannot carry code past `hybrid`.
     """
     if declared is not None:
         return declared
     if not text:
         return DataClass.METADATA
-    if _HEXDUMP.search(text) or len(text) > BULK_EXTRACT_CHARS:
+    if _HEXDUMP.search(text) or (by_size and len(text) > BULK_EXTRACT_CHARS):
         return DataClass.ARTIFACT_BYTES
 
     hits = sum(1 for marker in _CODE_MARKERS if marker.search(text))
@@ -157,10 +162,11 @@ def is_remote(provider: str) -> bool:
 #   remote     anything else: egress, exactly like a cloud provider - classified, redacted,
 #              recorded, refused under `local_only`.
 #
-# Host names are matched literally and never resolved. A name that happens to resolve to
-# 127.0.0.1 today is not loopback (DNS can change between the check and the connect); declare it.
-_LOOPBACK_NAMES = frozenset({"localhost", "localhost.localdomain", "ip6-localhost",
-                             "ip6-loopback"})
+# Host names are matched literally and never resolved for the classification. Loopback is a
+# literal loopback address or `localhost`, nothing else: `*.localhost`, `localhost.localdomain`
+# and `ip6-localhost` are names a resolver may map anywhere. `localhost` itself is checked again
+# at send time (`attempt_hook`), where every address it resolves to must be loopback.
+_LOOPBACK_NAMES = frozenset({"localhost"})
 
 
 @dataclass
@@ -203,7 +209,7 @@ def is_loopback_host(host: str) -> bool:
     import ipaddress
 
     host = str(host or "").strip().lower().strip("[]").rstrip(".")
-    if host in _LOOPBACK_NAMES or host.endswith(".localhost"):
+    if host in _LOOPBACK_NAMES:
         return True
     try:
         return ipaddress.ip_address(host).is_loopback
@@ -312,6 +318,10 @@ def evaluate(text: str, *, provider: str, model: str, purpose: str, cfg,
                               payload_chars=len(text or ""), reason=reason,
                               extra=ep.as_ledger())
 
+    # No model at all, wherever it runs: checked before anything about the endpoint.
+    if profile is Profile.OFFLINE_DETERMINISTIC:
+        return decide(False, "no model may be called in this profile")
+
     if ep.refusal:
         return decide(False, ep.refusal)
 
@@ -319,9 +329,6 @@ def evaluate(text: str, *, provider: str, model: str, purpose: str, cfg,
         if ep.loopback:
             return decide(True, "loopback endpoint; nothing leaves the host")
         return decide(True, f"declared local model host {ep.destination} (local_model_hosts)")
-
-    if profile is Profile.OFFLINE_DETERMINISTIC:
-        return decide(False, "no model may be called in this profile")
 
     permitted = _ALLOWED_REMOTE.get(profile, [])
     if data_class not in permitted:
@@ -372,8 +379,107 @@ def guard(text: str, *, provider: str, model: str, purpose: str, cfg,
 
     record(decision)
     if not decision.allowed:
+        _SEND.set(None)
         raise EgressDenied(decision.profile, decision.data_class, provider, decision.reason)
+    _SEND.set({"decision": decision, "attempts": 0})
     return outbound, decision
+
+
+# --------------------------------------------------------------------------- at send time
+# `guard` decides on the endpoint as configured. Two things can still move the bytes elsewhere:
+# the HTTP client (an environment or system proxy, a redirect) and the resolver (`localhost`).
+# Both providers build their HTTP client without redirects (and the local one without proxies),
+# and install `attempt_hook`, which runs for every request the SDK sends - retries included -
+# before a byte goes out.
+#
+# It refuses a request that no `guard` decided in this task, a request whose host is not the
+# decided destination, and a loopback decision whose name resolves to anything but loopback. It
+# records every attempt after the first: an SDK retry, or the second request of a fallback, sends
+# the payload again, and the ledger counts sends.
+import contextvars as _contextvars
+
+_SEND: _contextvars.ContextVar = _contextvars.ContextVar("retrace_egress_send", default=None)
+
+
+class EgressMismatch(EgressDenied):
+    """A request about to go somewhere the gateway did not decide on."""
+
+    def __init__(self, decision: "EgressDecision", reason: str):
+        PermissionError.__init__(self, f"refused at send time: {reason}")
+        self.profile, self.data_class = decision.profile, decision.data_class
+        self.provider = decision.provider
+
+
+def _host_of(destination: str) -> str:
+    d = str(destination or "").strip().lower()
+    if d.startswith("["):
+        return d[1:d.index("]")] if "]" in d else d.strip("[]")
+    return d.rsplit(":", 1)[0] if d.count(":") == 1 else d
+
+
+def _is_literal_ip(host: str) -> bool:
+    import ipaddress
+    try:
+        ipaddress.ip_address(host.strip("[]").split("%", 1)[0])
+        return True
+    except ValueError:
+        return False
+
+
+async def _resolves_to_loopback_only(host: str, port: int) -> bool:
+    import asyncio
+    import ipaddress
+
+    try:
+        infos = await asyncio.get_running_loop().getaddrinfo(host, port or None)
+    except OSError:
+        return False
+    addrs = {info[4][0] for info in infos}
+    try:
+        return bool(addrs) and all(ipaddress.ip_address(a.split("%", 1)[0]).is_loopback
+                                   for a in addrs)
+    except ValueError:
+        return False
+
+
+async def attempt_hook(request) -> None:
+    """httpx `request` event hook. Raises EgressDenied (EgressMismatch) to stop a request."""
+    state = _SEND.get()
+    if not state:
+        raise EgressDenied(Profile.HYBRID, DataClass.METADATA, "?",
+                           "no egress decision for this request (it did not pass the gateway)")
+    decision: EgressDecision = state["decision"]
+    host = str(request.url.host or "").lower().strip("[]").rstrip(".")
+    expected = _host_of(decision.extra.get("destination", "")).rstrip(".")
+    if expected and host != expected:
+        raise EgressMismatch(decision, f"the request goes to {host or '?'}, the decision was "
+                                       f"for {expected}")
+    if decision.extra.get("off_host") is False and not _is_literal_ip(host):
+        if not await _resolves_to_loopback_only(host, request.url.port or 0):
+            raise EgressMismatch(decision, f"{host} does not resolve to loopback only")
+    state["attempts"] += 1
+    if state["attempts"] > 1:
+        record(EgressDecision(decision.allowed, decision.profile, decision.data_class,
+                              decision.provider, decision.model, decision.purpose,
+                              redacted_chars=decision.redacted_chars,
+                              payload_chars=decision.payload_chars,
+                              reason="the same payload sent again (retry or fallback)",
+                              extra={**decision.extra, "attempt": state["attempts"]}))
+
+
+def http_client(*, timeout: float, trust_env: bool = False):
+    """The httpx client a provider sends with: no redirects, proxies only when `trust_env`, and
+    `attempt_hook` on every request."""
+    import httpx
+
+    return httpx.AsyncClient(timeout=timeout, trust_env=trust_env, follow_redirects=False,
+                             event_hooks={"request": [attempt_hook]})
+
+
+def display_url(url: str) -> str:
+    """A URL as it may be shown or logged: credentials (`user:pass@`) removed."""
+    import re
+    return re.sub(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/@\s]*@", r"\1", str(url or ""))
 
 
 # --------------------------------------------------------------------------- the ledger
@@ -398,9 +504,36 @@ def ledger(limit: int = 200) -> List[Dict[str, Any]]:
             if e.get("action") in ("llm.egress", "llm.egress_denied")][:limit]
 
 
+_SUMMARY_CACHE: Dict[str, Any] = {}
+
+
+def _all_egress_entries() -> List[Dict[str, Any]]:
+    """Every egress entry in the ledger, oldest first. Cached on the audit file's size and mtime:
+    the file is append-only, so an unchanged size means unchanged contents."""
+    from . import audit
+
+    try:
+        path = audit._log_path()
+        st = path.stat()
+        key = (str(path), st.st_size, st.st_mtime_ns)
+    except OSError:
+        key = None
+    if key is not None and _SUMMARY_CACHE.get("key") == key:
+        return _SUMMARY_CACHE["entries"]
+    entries = [e for e in audit._iter_entries()
+               if e.get("action") in ("llm.egress", "llm.egress_denied")]
+    _SUMMARY_CACHE.update(key=key, entries=entries)
+    return entries
+
+
 def summary() -> Dict[str, Any]:
-    """Aggregate for the UI: has anything left this machine, and of what kind."""
-    sent = ledger(limit=1000)
+    """Aggregate for the UI: has anything left this machine, and of what kind.
+
+    Computed over the WHOLE ledger, not a window: a window can be flushed (a thousand loopback
+    calls, or as many refused declarations), and "nothing has left" must not become true again
+    because the send that did leave scrolled out of it.
+    """
+    sent = _all_egress_entries()
     # Only sends that LEFT count. A loopback call is recorded for completeness - the ledger
     # should show every model request - but counting it here would mean a `local_only`
     # deployment could never demonstrate that nothing left, which is the one claim this exists
@@ -431,6 +564,8 @@ def summary() -> Dict[str, Any]:
         dest = detail.get("destination") or detail.get("provider", "?")
         by_destination[dest] = by_destination.get(dest, 0) + 1
     return {
+        "window": "entire ledger",
+        "entries_considered": len(sent),
         # Sends to an endpoint that is neither loopback nor declared: third-party egress.
         "requests_sent": len(allowed),
         # Sends to a lab host listed in local_model_hosts: off this machine, but vouched for.

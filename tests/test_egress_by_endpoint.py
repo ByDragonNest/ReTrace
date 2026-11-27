@@ -85,11 +85,24 @@ def _run(provider, history=None):
 # --------------------------------------------------------------------------- classification
 @pytest.mark.parametrize("url", [
     "http://127.0.0.1:11434/v1", "http://127.8.9.10:1234/v1", "http://localhost:11434/v1",
-    "http://[::1]:11434/v1", "http://LOCALHOST/v1", "http://ollama.localhost:11434/v1",
+    "http://[::1]:11434/v1", "http://LOCALHOST/v1", "http://[0:0:0:0:0:0:0:1]/v1",
 ])
 def test_loopback_endpoints_stay_on_the_host(url):
     ep = mg.classify_endpoint(url, [])
     assert ep.loopback and not ep.remote and not ep.off_host and not ep.refusal
+
+
+@pytest.mark.parametrize("url", [
+    # Names a resolver may map anywhere (security H1): only `localhost` and literal addresses.
+    "http://ollama.localhost:11434/v1", "http://localhost.localdomain/v1",
+    "http://ip6-localhost/v1", "http://ip6-loopback/v1", "http://localtest.me:11434/v1",
+    "http://127.0.0.1.nip.io/v1", "http://127.1:11434/v1", "http://2130706433/v1",
+    "http://0177.0.0.1/v1", "http://0.0.0.0:11434/v1", "http://evil.com@127.0.0.1.evil.com/v1",
+])
+def test_names_that_merely_look_local_are_not_loopback(url):
+    """classify.py: every one of these is remote (and, over http, refused)."""
+    ep = mg.classify_endpoint(url, [])
+    assert not ep.loopback and ep.remote and ep.refusal
 
 
 def test_any_other_host_is_remote_unless_declared():
@@ -127,10 +140,35 @@ def test_local_model_hosts_defaults_to_loopback_only():
     assert config.LOCAL_MODEL_HOSTS == list(config.SETTINGS.local_model_hosts)
 
 
-@pytest.mark.parametrize("bad", ["http://gpu-box.lan", "10.0.0.0/33", "gpu box", "box/v1"])
-def test_local_model_hosts_takes_hosts_not_urls(bad):
-    with pytest.raises(ValueError):
-        Settings(local_model_hosts=[bad])
+@pytest.mark.parametrize("raw,host", [
+    ("http://gpu-box.lan:11434/v1", "gpu-box.lan"), ("gpu-box.lan:11434", "gpu-box.lan"),
+    ("[fe80::1]:11434", "fe80::1"), ("user@gpu-box.lan", "gpu-box.lan"), ("box/v1", "box"),
+    ("GPU-BOX.LAN.", "gpu-box.lan"), ("10.20.0.0/24", "10.20.0.0/24"),
+])
+def test_local_model_hosts_reduces_urls_and_ports_to_the_host(raw, host):
+    assert Settings(local_model_hosts=[raw]).local_model_hosts == [host]
+
+
+@pytest.mark.parametrize("bad", ["10.0.0.0/33", "gpu box", "http://", "[::1"])
+def test_an_unusable_host_entry_is_dropped_not_raised(bad):
+    """A raise resets the whole configuration to its defaults (code review 1)."""
+    assert Settings(local_model_hosts=[bad, "gpu-box.lan"]).local_model_hosts == ["gpu-box.lan"]
+
+
+def test_a_bad_host_entry_does_not_turn_local_only_into_frontier(tmp_path):
+    from reforge import settings as settings_mod
+
+    (tmp_path / "settings.json").write_text(json.dumps({
+        "operating_profile": "local_only", "local_model_hosts": ["gpu box", "gpu-box.lan"]}),
+        encoding="utf-8")
+    loaded, notes = settings_mod.load(tmp_path, environ={})
+    assert loaded.operating_profile == "local_only"
+    assert loaded.local_model_hosts == ["gpu-box.lan"]
+    assert any("gpu box" in n for n in notes)
+    loaded, notes = settings_mod.load(tmp_path, environ={
+        "REFORGE_LOCAL_MODEL_HOSTS": '["http://lab1.lan:11434", "10.9.0.0/16"]'})
+    assert loaded.local_model_hosts == ["lab1.lan", "10.9.0.0/16"]
+    assert loaded.operating_profile == "local_only"
 
 
 def test_local_model_hosts_from_the_environment():

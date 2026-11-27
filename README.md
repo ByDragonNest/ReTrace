@@ -277,15 +277,17 @@ check the next caller forgets.
 to copy.
 
 **When loopback is not trusted** (the `team` profile, or `auth_trust_localhost=false` on a shared
-machine), use the one-time link printed at startup:
+machine), open the one-time link the startup log describes. The log never prints the token
+itself (log lines reach files, collectors and the support bundle); it says where to read it:
 
 ```
-Auth enabled. Open this link ONCE to authenticate this browser:
-    http://127.0.0.1:8000/?token=…
+Auth enabled. The access token (…x7Qd) is in <state dir>/.reforge_secrets.json (key 'auth_token');
+REFORGE_TOKEN overrides it. To authenticate a browser once, open http://127.0.0.1:8000/?token=<that token>.
 ```
 
-It exchanges the token for the same cookie and redirects to a clean URL, so the credential does
-not stay in the address bar, history or any `Referer` header.
+The link exchanges the token for the same cookie and redirects to a clean URL, so the credential
+does not stay in the address bar, history or any `Referer` header; uvicorn's access log masks the
+`token=` value of that one request.
 
 The cookie — not the reason you were let in — is the credential. That means tightening
 `auth_trust_localhost` later does not break an already-open tab, and a tunnelled session keeps
@@ -562,7 +564,7 @@ binaries, tool outputs, LLM text, filenames and reports as untrusted input throu
 ### Local API authentication
 A random access token protects `/api` (`reforge/auth.py`, enforced by middleware in `server.py`).
 - Read from `REFORGE_TOKEN`, else the git-ignored `.reforge_secrets.json`, else generated on first
-  start (printed once in the logs).
+  start and saved there. It is never printed: the startup log names the file that holds it.
 - **Loopback is trusted by default** (`AUTH_TRUST_LOCALHOST=True`) — the local browser needs no
   token. Set it to `False` to require the token even locally.
 - Remote/tunnel callers must present the token: header `X-Reforge-Token`, cookie

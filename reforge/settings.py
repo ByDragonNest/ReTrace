@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Tuple
 
@@ -71,10 +72,15 @@ class Settings(BaseModel):
                     "`local_base_url` pointing anywhere else is egress like a cloud provider: "
                     "classified, redacted, recorded in the ledger, and refused under "
                     "`local_only`. An RE-lab GPU box is a legitimate place to run the model, but "
-                    "it has to be a declared one. A declared host is permitted by every profile "
-                    "and recorded as `declared_local`; requests to it are still redacted, because "
-                    "they cross a network. Plain http:// is refused to any non-loopback host that "
-                    "is not declared here.")
+                    "it has to be a declared one. A declared host is permitted under `local_only`, "
+                    "`hybrid` and `frontier` (`offline_deterministic` calls no model at all) and "
+                    "recorded as `declared_local`; requests to it are still redacted, because they "
+                    "cross a network. Plain http:// is refused to any non-loopback host that is "
+                    "not declared here; to a declared host it carries the payload in clear on the "
+                    "LAN, which is the operator's accepted risk.\n\n"
+                    "A URL, `host:port` or `[v6]:port` entry is reduced to its host; an entry that "
+                    "is still not a host, an address or a network is dropped with a note, never "
+                    "an error (an error would reset the whole configuration to its defaults).")
     # Sized for a 16 GB Apple-silicon laptop: an 8B Q4 model plus a 16k-token KV cache stays
     # around 7-8 GB. A 14B model at 16k context needs about 12 GB. Re-decide on eval numbers.
     local_model: str = "qwen3:8b"
@@ -325,29 +331,17 @@ class Settings(BaseModel):
             raise ValueError("local_base_url must start with http:// or https://")
         return v
 
-    @field_validator("local_model_hosts")
+    @field_validator("local_model_hosts", mode="before")
     @classmethod
-    def _hosts_shape(cls, v: List[str]) -> List[str]:
-        """Host names or addresses, not URLs: a scheme or a path in an entry would never match
-        and would silently leave the host classified as remote, which is the safe failure but a
-        confusing one."""
-        out = []
-        for raw in v or []:
-            entry = str(raw or "").strip().lower().strip("[]").rstrip(".")
-            if not entry:
-                continue
-            if "://" in entry or any(ch.isspace() for ch in entry):
-                raise ValueError(f"local_model_hosts entry {raw!r} must be a host name, an IP "
-                                 "address or a CIDR network, not a URL")
-            if "/" in entry:
-                import ipaddress
-                try:
-                    ipaddress.ip_network(entry, strict=False)
-                except ValueError:
-                    raise ValueError(f"local_model_hosts entry {raw!r} is not a host name, an "
-                                     "IP address or a valid CIDR network") from None
-            out.append(entry)
-        return out
+    def _hosts_shape(cls, v: Any) -> List[str]:
+        """Normalised, never raised: a raise here makes `load()` fall back to the defaults, and
+        one bad entry would turn a `local_only` install into `frontier`. Unusable entries are
+        dropped (`load()` notes them; a runtime change logs them)."""
+        kept, dropped = normalise_model_hosts(v)
+        if dropped:
+            log.warning("local_model_hosts: ignored %s (not a host, an address or a network)",
+                        ", ".join(repr(d) for d in dropped))
+        return kept
 
     def local_endpoint_problem(self) -> str:
         """"" when the local model endpoint is usable under the operating profile, else why not.
@@ -431,6 +425,69 @@ class Settings(BaseModel):
         return path
 
 
+# ------------------------------------------------------------------------------ model hosts
+_HOSTNAME = re.compile(r"^(?=.{1,253}$)[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?"
+                       r"(\.[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?)*$")
+
+
+def normalise_model_host(raw: Any) -> str:
+    """One `local_model_hosts` entry reduced to a host, an IP address or a CIDR network; "" when
+    nothing usable is left. `http://gpu.lan:11434/v1`, `gpu.lan:11434`, `[fe80::1]:11434` and
+    `user@gpu.lan` all become the host."""
+    import ipaddress
+
+    s = str(raw or "").strip().lower()
+    if "://" in s:
+        s = s.split("://", 1)[1]
+    if "@" in s.split("/", 1)[0]:
+        s = s.split("@", 1)[1] if s.count("@") == 1 else s.rsplit("@", 1)[1]
+    if "/" in s:
+        head, tail = s.split("/", 1)
+        prefix = tail.split("/", 1)[0]
+        if prefix.isdigit():
+            try:
+                return str(ipaddress.ip_network(f"{head.strip('[]')}/{prefix}", strict=False))
+            except ValueError:
+                return ""
+        s = head
+    if s.startswith("["):
+        s = s[1:s.index("]")] if "]" in s else ""
+    elif s.count(":") == 1:
+        s = s.split(":", 1)[0]
+    s = s.rstrip(".")
+    if not s:
+        return ""
+    try:
+        return str(ipaddress.ip_address(s.split("%", 1)[0]))
+    except ValueError:
+        pass
+    return s if _HOSTNAME.match(s) else ""
+
+
+def normalise_model_hosts(values: Any) -> Tuple[List[str], List[str]]:
+    """(kept, dropped) for a `local_model_hosts` value: a list, a JSON array or a comma list."""
+    if isinstance(values, str):
+        text = values.strip()
+        if text.startswith("["):
+            try:
+                values = json.loads(text)
+            except ValueError:
+                return [], [values]
+        else:
+            values = [p for p in text.split(",")]
+    kept: List[str] = []
+    dropped: List[str] = []
+    for raw in values or []:
+        if not str(raw or "").strip():
+            continue
+        host = normalise_model_host(raw)
+        if not host:
+            dropped.append(str(raw))
+        elif host not in kept:
+            kept.append(host)
+    return kept, dropped
+
+
 # ------------------------------------------------------------------------------ env layer
 # Historical names kept working so an existing deployment's environment does not break.
 _ENV_ALIASES = {
@@ -459,6 +516,16 @@ def _coerce(field: str, raw: str) -> Any:
     if annotation is float:
         return float(raw)
     if annotation == List[str]:
+        text = raw.strip()
+        if text.startswith("["):
+            # A JSON array, as `retrace config show` prints it.
+            try:
+                parsed = json.loads(text)
+            except ValueError as exc:
+                raise ValueError(f"expected a JSON array or a comma-separated list: {exc}") from None
+            if not isinstance(parsed, list):
+                raise ValueError("expected a JSON array or a comma-separated list")
+            return [str(p).strip() for p in parsed if str(p).strip()]
         return [p.strip() for p in raw.split(",") if p.strip()]
     return raw
 
@@ -560,6 +627,12 @@ def load(state_root: Path, legacy_config: Path | None = None,
     env_values, env_problems = env_overrides(environ)
     values.update(env_values)
     notes.extend(env_problems)
+
+    if "local_model_hosts" in values:
+        _kept, dropped = normalise_model_hosts(values["local_model_hosts"])
+        if dropped:
+            notes.append("local_model_hosts: ignored " + ", ".join(repr(d) for d in dropped)
+                         + " (not a host name, an IP address or a CIDR network)")
 
     # Unknown keys (a stale settings file from an older version) must not take the app down.
     known = set(Settings.model_fields)

@@ -36,12 +36,12 @@ class _RingLogHandler(logging.Handler):
     be configured one way is a support bundle that fails when you need it.
 
     It holds no customer content, by construction rather than by pattern: records from the
-    content logger (`agent.CONTENT_LOGGER`: finding titles, model text, tool arguments and output)
-    are not captured at all, and every captured line is passed through the outbound redaction
+    content loggers (`agent.CONTENT_LOGGER_ROOT` and below: finding titles, model text, tool
+    arguments and output, upload file names, schema violations quoting values) are not captured, and every captured line is passed through the outbound redaction
     profile, so a credential or the access token never reaches the bundle.
     """
 
-    CONTENT_LOGGERS = (agent.CONTENT_LOGGER,)
+    CONTENT_LOGGERS = (agent.CONTENT_LOGGER_ROOT,)
 
     def __init__(self, capacity: int = 500):
         super().__init__()
@@ -69,6 +69,27 @@ _RECENT_LOGS = _RingLogHandler()
 def _masked_token(token: str) -> str:
     """A token as the startup log may show it: its last four characters, never the value."""
     return f"…{token[-4:]}" if token and len(token) >= 16 else "(set)"
+
+
+class _TokenQueryFilter(logging.Filter):
+    """Masks `token=` in uvicorn's access log: `GET /?token=…` (the one-time browser bootstrap)
+    was written there verbatim, and from there to files, collectors and the support bundle."""
+
+    _TOKEN = re.compile(r"(?i)([?&](?:token|reforge_token)=)[^&\s\"']*")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            if isinstance(record.args, tuple):
+                record.args = tuple(self._TOKEN.sub(r"\1***", a) if isinstance(a, str) else a
+                                    for a in record.args)
+            if isinstance(record.msg, str):
+                record.msg = self._TOKEN.sub(r"\1***", record.msg)
+        except Exception:                    # a logging filter must never raise
+            pass
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_TokenQueryFilter())
 
 logging.basicConfig(
     level=getattr(logging, config.LOG_LEVEL, logging.INFO),
@@ -221,15 +242,25 @@ async def lifespan(app: FastAPI):
                "hybrid": "raw bytes and decompiled code stay local",
                "frontier": "cloud permitted; every request is classified, redacted and recorded",
                }.get(config.OPERATING_PROFILE, "unknown profile"))
+    # LLM_PROVIDER is the RESOLVED provider (`auto` included), so this runs whenever the local
+    # model is the one in use.
     if config.LLM_PROVIDER == "local":
         _problem = config.SETTINGS.local_endpoint_problem()
         _ep = model_gateway.configured_local_endpoint(config)
+        # The host's name goes to the content logger only: it names a machine on the client's or
+        # GPI's network, and this log reaches the support bundle.
+        _named = logging.getLogger(agent.CONTENT_LOGGER_ROOT + ".server")
         if _problem:
-            _log.warning("Local model endpoint: %s", _problem)
+            _log.warning("Local model endpoint: every model request will be refused (%s). Add "
+                         "the host to local_model_hosts if it is a lab machine you control.",
+                         "clear text to an undeclared host" if _ep is not None and _ep.refusal
+                         else "not on this machine under " + config.OPERATING_PROFILE)
+            _named.warning("Local model endpoint: %s", _problem)
         elif _ep is not None and _ep.off_host:
-            _log.warning("Local model endpoint %s is not on this machine (%s); its requests are "
-                         "redacted and recorded in the egress ledger.", _ep.destination,
+            _log.warning("Local model endpoint is not on this machine (%s); its requests are "
+                         "redacted and recorded in the egress ledger.",
                          "declared in local_model_hosts" if _ep.declared else "treated as egress")
+            _named.warning("Local model endpoint: %s", _ep.destination)
     if config.SAFETY_MODE == "autonomous":
         _log.warning("safety_mode=autonomous - risky actions run WITHOUT approval. "
                      "This was explicitly configured; it is not the default.")
@@ -242,9 +273,10 @@ async def lifespan(app: FastAPI):
                          "unauthenticated. Intended for single-user workstations only.")
         # Secrets are never logged: log lines reach files, collectors and the support bundle.
         # The token is named by where it lives, with a masked tail to tell two tokens apart.
-        _log.info("Auth enabled. Token %s is in %s (key 'auth_token'; REFORGE_TOKEN overrides "
-                  "it). To authenticate a browser once, open http://%s:%s/?token=<that token>.",
-                  _masked_token(config.AUTH_TOKEN), config.SECRETS_FILE, config.HOST, config.PORT)
+        _log.info("Auth enabled. The access token (%s) is in %s; REFORGE_TOKEN overrides it. "
+                  "To authenticate a browser once, open http://%s:%s/?token=<that token>.",
+                  _masked_token(config.AUTH_TOKEN), config.auth_token_location(), config.HOST,
+                  config.PORT)
     else:
         _log.warning("AUTH DISABLED - the /api endpoints are open to anyone who can reach them.")
     if config.RETENTION_DAYS:
@@ -261,12 +293,12 @@ async def lifespan(app: FastAPI):
 
     drift = config.legacy_drift()
     if drift:
+        # Names only: a value can be a URL with credentials or a lab host's name, and this line
+        # reaches the support bundle. `retrace config show` prints the active values.
         _log.warning(
             "reforge/config.py still carries legacy values that are NOT active: %s. "
             "Settings now live in %s; edit them there or via the Settings UI.",
-            ", ".join(f"{k}={v['in_config_py']!r} (active: {v['active']!r})"
-                      for k, v in drift.items()),
-            config.SETTINGS_FILE)
+            ", ".join(sorted(drift)), config.SETTINGS_FILE)
     yield
     await host.aclose()
 
@@ -822,7 +854,8 @@ async def status():
         # None = not applicable (no provider, or a cloud one that is not probed from here)
         "llm_reachable": reachable,
         "llm_error": llm_error,
-        "llm_base_url": config.LOCAL_BASE_URL if config.LLM_PROVIDER == "local" else "",
+        "llm_base_url": (model_gateway.display_url(config.LOCAL_BASE_URL)
+                         if config.LLM_PROVIDER == "local" else ""),
         "model": config.active_model(),
         "total_tools": len(host.tools),
         "safety_mode": config.SAFETY_MODE,
@@ -1209,6 +1242,7 @@ class SettingsIn(BaseModel):
     anthropic_api_key: str | None = None
     local_model: str | None = None
     local_base_url: str | None = None
+    local_model_hosts: list[str] | None = None   # lab hosts that count as local (normalised)
     require_approval: bool | None = None   # legacy toggle; can only tighten (see config.apply_runtime)
     safety_mode: str | None = None         # safe | assisted | autonomous
     deployment_profile: str | None = None  # workstation | team
@@ -1274,7 +1308,12 @@ async def update_settings(body: SettingsIn, request: Request):
             provider=body.provider, anthropic_model=body.anthropic_model,
             anthropic_api_key=body.anthropic_api_key, local_model=body.local_model,
             local_base_url=body.local_base_url, require_approval=body.require_approval,
-            safety_mode=body.safety_mode, deployment_profile=body.deployment_profile)
+            safety_mode=body.safety_mode, deployment_profile=body.deployment_profile,
+            local_model_hosts=body.local_model_hosts,
+            # Under local_only, a new endpoint that every call would refuse is refused here,
+            # with the reason, instead of failing every turn later.
+            refuse_unusable_endpoint=(body.local_base_url is not None
+                                      or body.local_model_hosts is not None))
     except Exception as exc:        # validation rejected the change; keep the running settings
         raise HTTPException(400, f"invalid settings: {exc}")
     llm.reset()
@@ -1283,6 +1322,7 @@ async def update_settings(body: SettingsIn, request: Request):
             "provider": body.provider, "anthropic_model": body.anthropic_model,
             "anthropic_api_key": body.anthropic_api_key, "local_model": body.local_model,
             "local_base_url": body.local_base_url, "safety_mode": body.safety_mode,
+            "local_model_hosts": body.local_model_hosts,
             "deployment_profile": body.deployment_profile}.items() if v is not None}
         try:
             config.persist_settings(vals)
@@ -1370,10 +1410,21 @@ async def egress_ledger(request: Request, limit: int = 200):
     party". This is the answer, and it is readable by anyone who can read the project rather than
     only by an administrator - an analyst must be able to check what their own work sent.
     """
-    require(request, Permission.PROJECT_READ)
+    actor = require(request, Permission.PROJECT_READ)
+    from .session import can_access
+
+    def visible(entry) -> bool:
+        # A harness declaration names its project; a reader who cannot see that project does
+        # not see the entry. The summary's counts stay global: they name no project.
+        pid = (entry.get("detail") or {}).get("project") or ""
+        if not pid:
+            return True
+        session = store.get(pid)
+        return session is None or can_access(actor, session)
+
     return {"profile": config.OPERATING_PROFILE,
             "summary": model_gateway.summary(),
-            "entries": model_gateway.ledger(limit=min(limit, 1000))}
+            "entries": [e for e in model_gateway.ledger(limit=min(limit, 1000)) if visible(e)]}
 
 
 @app.get("/api/audit")

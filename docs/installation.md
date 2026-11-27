@@ -78,14 +78,17 @@ ReTrace never writes inside its own installation directory. The test suite asser
 
 ```
 Profile: workstation | safety=assisted (approval gate ON) | workspace=… | external paths=False
-Auth enabled. Open this link ONCE to authenticate this browser:
-    http://127.0.0.1:8000/?token=…
+Auth enabled. The access token (…x7Qd) is in <state dir>/.reforge_secrets.json (key 'auth_token');
+REFORGE_TOKEN overrides it. To authenticate a browser once, open http://127.0.0.1:8000/?token=<that token>.
 ```
+
+The token itself is never logged: read it from the file the line names (an older install may
+keep it in `.reforge_secrets.json` next to the source; the line names whichever file holds it).
 
 On the `workstation` profile, open `http://127.0.0.1:8000` — the first page load gives your
 browser an `HttpOnly`, `SameSite=Strict` session cookie valid for 12 hours and you are done.
 
-The printed link matters when loopback is **not** trusted: the `team` profile forces that, and you
+The link matters when loopback is **not** trusted: the `team` profile forces that, and you
 can set `auth_trust_localhost=false` on a workstation you share with other local processes or
 users. Then the link is how a browser gets its first credential. Either way it
 is the cookie that authenticates afterwards, so tightening the setting later will not break a tab
@@ -169,6 +172,21 @@ then set `llm_provider=local`, `local_model=qwen3:8b` and leave `local_base_url`
 `http://127.0.0.1:11434/v1` (the Settings panel or `retrace config set`). `local_api_key` is a
 placeholder most local servers ignore.
 
+**A model on another machine.** On a 16 GB laptop the larger models run on a lab GPU box, so
+`local_base_url` points across the LAN. ReTrace decides by the endpoint, not by the provider's
+name: loopback (`127.0.0.0/8`, `::1`, `localhost`) stays on the host; any other host is **egress**
+like a cloud provider - classified, redacted, recorded in the ledger and refused under
+`local_only` - unless you declare it. Declare a lab machine you control in `local_model_hosts`
+(Settings → *Local model hosts*, or `retrace config set local_model_hosts '["gpu-box.lan"]'`;
+host names, IPs or CIDR networks such as `10.20.0.0/24`, never resolved). A declared host is
+permitted under `local_only`, `hybrid` and `frontier` and recorded as `declared_local`; requests to
+it are still redacted with the outbound profile, because they cross a network. Plain `http://` to
+an undeclared host is refused; to a declared host it is allowed, and then decompiled code and
+strings travel the LAN **in clear** - an accepted risk you take by declaring it; prefer https on
+the box (a reverse proxy in front of Ollama) when the LAN is shared. The local provider never uses
+an environment or system proxy and never follows a redirect. Under `local_only`, Settings refuses
+a URL that every call would refuse and says why; the startup log warns about it too.
+
 **"Configured" is not "running".** The status endpoint probes `<local_base_url>/models` (cached
 for 10 s) and reports `llm_reachable`; the UI shows *Local LLM configured (model) but
 http://127.0.0.1:11434/v1 is not reachable* until the server answers. A turn that fails on
@@ -179,6 +197,21 @@ Two ceilings: `llm_timeout_s` (default 120 s) for a cloud provider, `local_timeo
 so a long answer is minutes of wall clock before anything comes back. If turns time out while the
 model is loading, raise `local_timeout_s`; if they time out every time, the model is too slow for
 the hardware — pick a smaller one.
+
+### Custom team roles
+
+Team-mode roles are Markdown files with YAML front matter in `reforge/roles/`, overridden by
+same-named files in `$REFORGE_STATE_DIR/roles/`. Besides `name`, `description`, `servers` and
+`max_steps`, a role may set `artifacts:`, which decides what uploaded artifacts it may read with
+`read_artifact` or `parse_artifact`:
+
+- `all` - every artifact (the built-in `artifacts` role);
+- `routed` (default) - only artifacts whose parser server is one of the role's `servers` (a role
+  with `procmon` reads Procmon captures and nothing else);
+- `none` - no artifact.
+
+An unknown value means `none`. A role that may read nothing is not offered `read_artifact`. The
+scope is the role's, not the lead's: a brief written by the lead model cannot widen it.
 
 ## MCP servers
 
@@ -205,9 +238,12 @@ Works today, with limits worth stating plainly:
 
 - **Does work**: `operating_profile = "offline_deterministic"` or `"local_only"`, deterministic
   analysis, Evidence Graph, assessment dashboard, reports and every export.
-- **Checkable, not just claimed**: `GET /api/egress` reports whether anything has left this host.
-  Under `local_only` every model request is recorded and none is remote, so
-  `nothing_has_left_this_host` stays true and you can show it.
+- **Checkable, not just claimed**: `GET /api/egress` reports whether anything has left this host,
+  computed over the whole ledger. Under `local_only` with a loopback model every model request is
+  recorded and none leaves, so `nothing_has_left_this_host` stays true and you can show it. With a
+  declared lab host (`local_model_hosts`) requests do leave this machine for that host, so show
+  `nothing_reached_an_undeclared_endpoint` instead, and `by_destination` for where they went.
+  Reads served to an external harness through `servers/retrace_mcp.py` count as egress too.
 - `nvd_online_lookup` is off by default, so component fingerprinting stays offline (no CVE
   enrichment).
 - **Installation** uses a bundle built on a connected machine:

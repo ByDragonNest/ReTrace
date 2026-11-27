@@ -34,7 +34,10 @@ log = logging.getLogger("reforge.agent")
 #: content, so they live on their own logger, which the support bundle's ring handler does not
 #: capture (`server._RingLogHandler`). `log` keeps what support needs: step counts, timings, tool
 #: names, error classes. Pattern scrubbing cannot tell a finding title from an event; a logger can.
-CONTENT_LOGGER = "reforge.agent.content"
+#: Every content logger in ReTrace lives under this root (`reforge.content.artifacts`,
+#: `reforge.content.mcp_host` too); the ring handler drops the whole subtree.
+CONTENT_LOGGER_ROOT = "reforge.content"
+CONTENT_LOGGER = CONTENT_LOGGER_ROOT + ".agent"
 content_log = logging.getLogger(CONTENT_LOGGER)
 
 
@@ -552,7 +555,10 @@ async def _handle_record_dataflow(session, args) -> str:
             binary_id = g.add_binary(prof)
         g.record_chain(binary_id, chain)
     except Exception as exc:  # noqa: BLE001
-        log.warning("[%s] record_dataflow: could not persist to the graph: %s", session.id, exc)
+        log.warning("[%s] record_dataflow: could not persist to the graph (%s)", session.id,
+                    type(exc).__name__)
+        content_log.warning("[%s] record_dataflow graph error: %s", session.id,
+                            _log_redact(str(exc)))
     log.info("[%s] 🔗 dataflow recorded (conf=%.2f%s)", session.id, chain["confidence"],
              ", dyn" if chain["confirmed_dynamic"] else "")
     content_log.info("[%s] dataflow %s → %s @%s", session.id, chain["source"], chain["sink"],
@@ -656,8 +662,14 @@ async def _handle_exploitability(session, args) -> str:
         sev = "MEDIUM"; factors.append("unrecognized class: generic verdict")
 
     miss_txt = ", ".join(sorted(miss)) if miss else "none (hardened binary)"
+    # `vuln_class` is the model's free text: only a class this function knows is logged as is.
+    known = cls in ("buffer_overflow", "format_string", "integer_overflow", "command_injection",
+                    "dll_hijack", "path_traversal", "weak_crypto", "hardcoded_secret",
+                    "use_after_free", "race_condition")
     log.info("[%s] 🎯 exploitability %s reach=%s ctrl=%s miss=%s -> %s",
-             session.id, cls, reach, ctrl, sorted(miss), sev)
+             session.id, cls if known else "(other)", reach, ctrl, sorted(miss), sev)
+    if not known:
+        content_log.info("[%s] exploitability class=%r", session.id, _short(str(cls), 80))
     await session.emit("consult", query=f"exploitability {cls}", count=1)
     return (f"Exploitability verdict — class: {cls or '?'}\n"
             f"- Reachable: {reach} · Controllable: {ctrl}\n"
@@ -1126,7 +1138,9 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
     args = tc.input or {}
     refusal = _llm_mod.unoffered_refusal(tc.name, offered)
     if refusal:
-        log.warning("[%s] ✋ %s was not offered in this step; refused", session.id, tc.name)
+        # The name is the model's text (a local model can write anything there).
+        log.warning("[%s] ✋ a tool that was not offered in this step was refused", session.id)
+        content_log.warning("[%s] not offered: %r", session.id, _short(str(tc.name), 80))
         await session.emit("tool_result", tool=tc.name, text=refusal, is_error=True, meta=True)
         return _llm_mod.tool_result(tc.id, refusal, True)
     if not isinstance(args, dict):
@@ -1141,7 +1155,7 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
     if counts[sig] > getattr(config, "REPEAT_CALL_LIMIT", 3):
         msg = (f"You have already run this identical call {counts[sig] - 1} times with the same "
                "result. Do not repeat it: perform a DIFFERENT action or, if done, conclude.")
-        log.info("[%s] ⟳ repeated call blocked (%dx): %s", session.id, counts[sig], tc.name)
+        log.info("[%s] ⟳ repeated call blocked (%dx)", session.id, counts[sig])
         content_log.info("[%s] repeated call: %s", session.id, _short(_log_redact(sig), 80))
         await session.emit("tool_result", tool=tc.name, text=msg, is_error=True, meta=True)
         return {"id": tc.id, "content": msg, "is_error": True}
@@ -1279,6 +1293,16 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
         if not rec:
             return {"id": tc.id, "content": f"Artifact '{aid}' not found. Use list_artifacts.",
                     "is_error": True}
+        # The role's artifact scope applies to parsing as to reading: a parser's error message can
+        # quote the file (an explicit `tool` turns any text file into "XML" for procmon).
+        from . import team as _team
+        why = _team.artifact_allowed(session, rec)
+        if why:
+            log.warning("[%s] ✋ parse_artifact refused for role %s", session.id,
+                        (session.active_role or {}).get("name"))
+            await session.emit("tool_result", tool="parse_artifact", text=why, is_error=True,
+                               meta=True)
+            return {"id": tc.id, "content": why, "is_error": True}
         try:
             resolved = _art.resolve_path(session, aid)
         except Exception as exc:  # noqa: BLE001
@@ -1409,8 +1433,10 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
         schema = registry.spec(qualified).get("input_schema", {})
         fixed = _remap_args(args, schema)
         if fixed != args:
-            log.info("[%s] ↪ remapped arguments %s -> %s", session.id,
-                     list(args), list(fixed))
+            log.info("[%s] ↪ remapped %d argument name(s)", session.id,
+                     len(set(args) ^ set(fixed)))
+            content_log.info("[%s] remapped arguments %s -> %s", session.id,
+                             list(args), list(fixed))
             args = fixed
     except (KeyError, AttributeError):
         pass
@@ -1622,9 +1648,9 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
         content_log.info("[%s] text=%r", session.id, _short(_log_redact(result.text or ""), 200))
         # Local model diagnostics: log what the model received and returned.
         if provider_name == "local" and step <= 2:
-            log.info("[%s] 🔍 LOCAL DIAG step=%d sys_tokens≈%d hist_msgs=%d tools=%d calls=%s",
+            log.info("[%s] 🔍 LOCAL DIAG step=%d sys_tokens≈%d hist_msgs=%d tools=%d calls=%d",
                      session.id, step, len(sys_prompt.split()),
-                     len(session.messages), len(tools), [c.name for c in result.tool_calls])
+                     len(session.messages), len(tools), len(result.tool_calls))
             content_log.info("[%s] LOCAL DIAG response_text=%r calls=%s", session.id,
                              _log_redact(result.text[:300]) if result.text else "(empty)",
                              _log_redact(json.dumps([(c.name, c.input) for c in result.tool_calls],
