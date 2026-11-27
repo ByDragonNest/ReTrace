@@ -10,16 +10,16 @@ replaces that with a strict confirmation gate. A candidate is a CONFIRMED secret
   * it has an xref to an auth / connection / decryption function.
 
 Anything failing these stays at INDICATOR/HYPOTHESIS. The report shows ONLY a redacted value and a
-hash — never the plaintext. The engine also refuses to auto-infer shared passwords, DB/API access,
+keyed fingerprint (`value_hash`: HMAC under the project key passed as `fp_key`, empty without
+one) — never the plaintext. The engine also refuses to auto-infer shared passwords, DB/API access,
 production environment, breach or compliance impact from mere presence.
 """
 from __future__ import annotations
 
-import hashlib
 import math
 import re
 from collections import Counter
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from . import status as st
 
@@ -59,13 +59,20 @@ def _redact(v: str) -> str:
     return v[:keep] + "…" + f"({len(v)} chars)"
 
 
-def _hash(v: str) -> str:
-    return "sha256:" + hashlib.sha256(v.encode("utf-8")).hexdigest()[:16]
+def _hash(v: str, fp_key: Optional[bytes] = None) -> str:
+    """The value's keyed fingerprint, ``hmac:<16 hex>`` under the project key, exactly as
+    `redact.fingerprint` writes it into evidence, so a finding and its evidence match within a
+    project and nowhere else. Without a key: "" (never an unsalted digest, which would let anyone
+    holding the report confirm a guessed password)."""
+    from ..redact import keyed_digest
+
+    return keyed_digest(v, fp_key)
 
 
 def classify_secret(candidate: Dict[str, Any], *,
                     xref_to_sensitive_fn: bool = False,
-                    is_ui_resource: bool = False) -> Dict[str, Any]:
+                    is_ui_resource: bool = False,
+                    fp_key: Optional[bytes] = None) -> Dict[str, Any]:
     """Decide the status of one secret candidate. Returns a finding-shaped dict (no plaintext)."""
     raw = str(candidate.get("value") or "").strip()
     context = candidate.get("context") or ""
@@ -112,7 +119,7 @@ def classify_secret(candidate: Dict[str, Any], *,
         "potential_severity": "HIGH",
         # Report shows ONLY redacted + hash. Plaintext is never stored on the finding.
         "value_redacted": _redact(raw) if has_value else "(no value)",
-        "value_hash": _hash(raw) if raw else "",
+        "value_hash": _hash(raw, fp_key) if raw else "",
         "assumptions": [],
         "missing_validation_steps": [r for r in reasons] if status != st.CONFIRMED_STATIC else [],
         # Explicitly forbid the auto-inferences the old pipeline made.
