@@ -178,7 +178,9 @@ def test_an_llm_cannot_raise_severity_or_status_through_an_update():
                   origin=intake.ORIGIN_LLM)
 
     after = s.findings[0]
-    assert after["description"] == "A clearer explanation of the weak hash."  # prose does merge
+    # Prose is kept, beside the finding: the model does not own this (static) finding, and its
+    # text in the owner's fields re-ran the gate and the anti-FP rules (ADR 0007, W1-1 review R2).
+    assert after["model_enrichment"]["description"] == "A clearer explanation of the weak hash."
     assert after["status"] == before["status"]
     assert after["severity"] == before["severity"]
     assert after["cvss_score"] == before["cvss_score"]

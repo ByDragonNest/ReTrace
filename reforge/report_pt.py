@@ -612,6 +612,10 @@ def _detailed(session: Session) -> List[str]:
         L += rows
         if f.get("description"):
             L += [f"**{T['descr_l']}.** {f['description']}", ""]
+        note = _model_note(f)
+        if note:
+            L += [f"**Model note (written by the AI model, not verified by the engine).** {note}",
+                  ""]
         if f.get("impact"):
             L += [f"**{T['impact_l']}.** {f['impact']}", ""]
         if f.get("evidence"):
@@ -678,16 +682,49 @@ Do not invent evidence or vulnerabilities not present in the findings. Do not re
 """
 
 
+#: The model's prose fields, in the order the note shows them, with their in-note labels.
+_MODEL_NOTE_FIELDS = (("description", "Description"), ("impact", "Impact"),
+                      ("recommendation", "Recommendation"), ("plain", "In plain words"),
+                      ("narrative", "Narrative"))
+
+
+def _model_note(f: Dict[str, Any]) -> str:
+    """The model's prose on a finding it does not own (`model_enrichment`, ADR 0007 §4), as ONE
+    line for the labelled "Model note" block.
+
+    Every field passes the unsupported-claim filter `sanitize_enrichment` applies to
+    descriptions, and all whitespace, newlines included, is collapsed: the note cannot open a
+    heading, a section or a table row of its own, so model text never appears outside the label
+    (an `impact` of "None.\\n\\n### Analyst verdict\\n..." used to render as a real heading under
+    the analyzer's name). The full rendering of enrichments is W1-4.
+    """
+    enrichment = f.get("model_enrichment") or {}
+    from .engine import claims
+    known = {str(r) for r in f.get("evidence_refs") or []}
+    parts = []
+    for key, label in _MODEL_NOTE_FIELDS:
+        text = " ".join(str(enrichment.get(key) or "").split())
+        if text:
+            text = " ".join(claims.review(text, known)["clean_text"].split())
+        if text:
+            parts.append(f"{label}: {text}")
+    return "; ".join(parts)
+
+
 def _engine_view(session: Session) -> List[Dict[str, Any]]:
     """Gated + risk-scored + deduplicated COPIES of the session findings (single choke point).
 
     Never mutates the stored findings: the raw status the analyst typed is preserved on disk; the
-    delivered report shows the evidence-gated view (prompt §1/§4/§5/§13).
+    delivered report shows the evidence-gated view (prompt §1/§4/§5/§13). Built from the same
+    per-finding verdict admission and the validator use (`intake.engine_review`, ADR 0007 §6),
+    with the project's evidence, so the report cannot trust proof a stored finding asserts.
     """
-    from .engine import adapter as _ad
+    from .engine import intake as _intake
     prof = session.target_profile or {}
     sha = prof.get("sha256") or prof.get("sha-256") or ""
-    return _ad.normalize(session.findings or [], sha)
+    return _intake.engine_view(session.findings or [],
+                               known_evidence=getattr(session, "evidence", None) or [],
+                               binary_sha256=sha)
 
 
 def _deterministic(session: Session) -> str:
