@@ -495,11 +495,26 @@ def test_h3_the_vector_cell_is_canonical(monkeypatch):
     s, e1 = _session()
     _add(s, {"title": "Stack overflow in parse_hdr", "location": "parse_hdr",
              "status": "CONFIRMED_STATIC", "severity": "CRITICAL", "cwe": "CWE-121",
-             "cvss_vector": "cvss:3.1/a:h/i:h/c:h/s:u/ui:n/pr:n/ac:l/av:n (engine justified) | x",
+             "cvss_vector": "cvss:3.1/a:h/i:h/c:h/s:u/ui:n/pr:n/ac:l/av:n",
              "evidence_refs": [e1]})
     entry = _entry(report_pt._deterministic(s), "Stack overflow in parse_hdr")
     assert "| CVSS vector | CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H |" in entry
-    assert "justified" not in entry.split("| CVSS vector |")[1].splitlines()[0]
+
+
+def test_h3_a_vector_with_free_text_is_not_printed_or_scored(monkeypatch):
+    """W1-7: the strict parser refuses free text after the metrics, so the stored text (which
+    W1-4 rebuilt into a canonical cell) is neither printed nor scored."""
+    monkeypatch.setattr(config, "FINDING_AUTHORITY", "llm")
+    s, e1 = _session()
+    _add(s, {"title": "Stack overflow in parse_hdr", "location": "parse_hdr",
+             "status": "CONFIRMED_STATIC", "severity": "CRITICAL", "cwe": "CWE-121",
+             "cvss_vector": "cvss:3.1/a:h/i:h/c:h/s:u/ui:n/pr:n/ac:l/av:n (engine justified) | x",
+             "evidence_refs": [e1]})
+    entry = _entry(report_pt._deterministic(s), "Stack overflow in parse_hdr")
+    assert "| CVSS | Not scored: incomplete or invalid vector (authored by the AI model) |" in entry
+    assert "| CVSS vector |" not in entry and "CVSS:3.1/" not in entry
+    assert "justified" not in entry
+    assert "not a valid CVSS 3.1 base vector" in entry
 
 
 def test_h4_blocked_field_names_are_neutralised(authority):

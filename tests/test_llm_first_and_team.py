@@ -48,7 +48,10 @@ def test_the_model_can_score_a_potential_finding(llm_first):
     s.add_finding(_finding(status="HYPOTHESIS", cvss_vector="AV:N/AC:H/PR:L/UI:R/S:U/C:H/I:H/A:H"),
                   origin=intake.ORIGIN_LLM)
     f = s.findings[0]
-    assert f["cvss_vector"] == "AV:N/AC:H/PR:L/UI:R/S:U/C:H/I:H/A:H"
+    # Stored canonically, as parsed and scored by engine/cvss.py; the model's own text is kept as
+    # it sent it in llm_cvss_vector.
+    assert f["cvss_vector"] == "CVSS:3.1/AV:N/AC:H/PR:L/UI:R/S:U/C:H/I:H/A:H"
+    assert f["llm_cvss_vector"] == "AV:N/AC:H/PR:L/UI:R/S:U/C:H/I:H/A:H"
     assert f["cvss_score"] == pytest.approx(7.1, abs=0.05)
 
 
