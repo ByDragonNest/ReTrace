@@ -155,6 +155,10 @@ class Session:
         if h:
             for e in self.evidence:
                 if e.get("hash") == h:
+                    # The host producing output an external agent already posted means ReTrace
+                    # has now observed it itself; the reverse never downgrades a host record.
+                    if ev.get("produced_by") == "host" and e.get("produced_by") != "host":
+                        e["produced_by"] = "host"
                     return e["id"]
         self._ev_seq += 1
         eid = f"E-{self._ev_seq:04d}"
@@ -189,39 +193,27 @@ class Session:
                     tool: str = "", tool_version: str = "") -> bool:
         """Admit a finding, or UPDATE an existing one with the same (title, location).
 
-        Every write goes through `engine.intake.admit()`: structural validation, LLM-enrichment
-        sanitising, the evidence gate, anti-false-positive rules, the status cap and risk scoring.
-        Before this, those ran only when a report was rendered, so a finding could be *stored*
-        claiming CONFIRMED with nothing behind it and only be corrected on the way out.
+        Every write goes through `engine.intake.admit()`: structural validation, proof-field
+        stripping, evidence-id resolution against this project's evidence store, ownership, the
+        evidence gate, anti-false-positive rules, the status cap and risk scoring. Before this,
+        those ran only when a report was rendered, so a finding could be *stored* claiming
+        CONFIRMED with nothing behind it and only be corrected on the way out.
 
-        `origin` decides how much of the candidate is trusted - an `llm` origin may change prose
-        and nothing else. Raises `engine.intake.FindingRejected` for a structurally invalid
-        candidate; it is not stored and the caller is told why.
+        `origin` decides how much of the candidate is trusted (ADR 0007). Raises
+        `engine.intake.FindingRejected` for a structurally invalid candidate, and its subclass
+        `EvidenceRequired` for a model's CONFIRMED claim with no cited tool evidence; in both
+        cases nothing is stored and the caller is told why.
 
         Returns True if a brand-new finding was added, False if an existing one was updated.
         """
         from .engine import intake as _intake
 
-        def _key(f):
-            return ((f.get("title") or "").strip().lower(),
-                    (f.get("location") or "").strip().lower())
-
-        if origin == _intake.ORIGIN_LLM and _intake._llm_has_authority():
-            # The model has authority over status and severity, not over facts: an evidence id it
-            # cites must exist. Unknown ids are kept aside, visibly, rather than silently trusted.
-            known = {e.get("id") for e in self.evidence}
-            refs = [str(r) for r in (finding.get("evidence_refs") or [])]
-            unresolved = [r for r in refs if r not in known]
-            if unresolved:
-                finding = dict(finding)
-                finding["evidence_refs"] = [r for r in refs if r in known]
-                finding["unresolved_evidence_refs"] = unresolved
-
-        key = _key(finding)
-        prior = next((f for f in self.findings if _key(f) == key), None)
+        key = self._finding_key(finding)
+        prior = next((f for f in self.findings if self._finding_key(f) == key), None)
         sha = (self.target_profile or {}).get("sha256", "") if self.target_profile else ""
         admitted, _blocked = _intake.admit(finding, origin=origin, prior=prior,
-                                           binary_sha256=sha, tool=tool, tool_version=tool_version)
+                                           binary_sha256=sha, tool=tool, tool_version=tool_version,
+                                           known_evidence=self.evidence)
         try:
             from . import findings as _fx
             _fx.enrich(admitted)          # legacy read-side fields the report still consumes
@@ -235,6 +227,15 @@ class Session:
             return False
         self.findings.append(admitted)
         return True
+
+    @staticmethod
+    def _finding_key(f: Dict[str, Any]) -> tuple:
+        return ((f.get("title") or "").strip().lower(), (f.get("location") or "").strip().lower())
+
+    def find_finding(self, title: str, location: str = "") -> Optional[Dict[str, Any]]:
+        """The stored finding with this (title, location), as add_finding matches it."""
+        key = self._finding_key({"title": title, "location": location})
+        return next((f for f in self.findings if self._finding_key(f) == key), None)
 
     SCHEMA = 1
 
@@ -322,9 +323,9 @@ class Session:
             s._db_version = _db.project_version(s.id)
         except Exception:
             s._db_version = None
-        s.findings = [_intake.admit_legacy(f, binary_sha256=sha)
-                      for f in d.get("findings", []) if isinstance(f, dict)]
         s.evidence = d.get("evidence", [])
+        s.findings = [_intake.admit_legacy(f, binary_sha256=sha, known_evidence=s.evidence)
+                      for f in d.get("findings", []) if isinstance(f, dict)]
         s.llm_usage = d.get("llm_usage", [])
         s.artifacts = d.get("artifacts", [])
         s._ev_seq = d.get("ev_seq", len(s.evidence))

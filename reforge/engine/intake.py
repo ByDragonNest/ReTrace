@@ -8,27 +8,42 @@ severity nothing justified, and look fine until someone exported it.
 
 `admit()` moves that enforcement to the moment a finding is written:
 
-    validate  ->  (LLM enrichment sanitised)  ->  evidence-gate + anti-FP + status cap
-              ->  risk scoring  ->  provenance stamp
+    validate  ->  strip self-asserted proof  ->  resolve cited evidence ids
+              ->  ownership (model disputes)  ->  CONFIRMED needs tool evidence
+              ->  evidence-gate + anti-FP + status cap  ->  risk scoring  ->  provenance stamp
 
-Three rules the rest of the code cannot opt out of:
+Rules the rest of the code cannot opt out of:
 
 1. **A structurally invalid record is rejected, not coerced.** Silently repairing a malformed
    finding is how an unsupported claim acquires a plausible shape.
-2. **An LLM may only enrich prose.** Status, severity, CVSS, confidence and CWE come from
-   deterministic logic; `llm_safety.sanitize_enrichment()` restores any of them the model touched,
-   and the attempt is recorded on the finding rather than discarded.
-3. **Every admitted finding carries its provenance**: schema version, origin, the tool and version
-   that produced it, and the status originally declared versus the one the evidence allows.
+2. **The model owns judgement; ReTrace owns provenance (ADR 0007).** Under
+   `finding_authority = llm` the model decides status, severity and CVSS of its own findings
+   (ADR 0006), but what a candidate says about its own proof is never believed:
+   - proof fields from `llm` and `human` candidates (the bridge posts as `llm`) are stripped and
+     recorded in `blocked_enrichment`; provenance comes only from evidence records ReTrace holds;
+   - CONFIRMED_* needs at least one cited evidence id resolving to a tool record. A model claim
+     without one is refused (`EvidenceRequired`) and nothing is stored, in both authority modes;
+   - CONFIRMED_DYNAMIC also needs a cited runtime-tool record the host produced; without one the
+     finding is stored as CONFIRMED_STATIC with a `status_capped_note`;
+   - a model cannot change the status or severity of a finding it does not own: the change is
+     stored as `model_dispute`, and `origin_history` records every writer instead of `origin`
+     being overwritten.
+3. **Under `finding_authority = deterministic` an LLM may only enrich prose.** Status, severity,
+   CVSS, confidence and CWE come from deterministic logic; `llm_safety.sanitize_enrichment()`
+   restores any of them the model touched, and the attempt is recorded on the finding.
+4. **Every admitted finding carries its provenance**: schema version, origin, the tool and version
+   that produced it, the status originally declared versus the one the evidence allows, and the
+   engine's verdict (`deterministic_review`).
 
-See docs/adr/0002-canonical-finding-pipeline.md.
+See docs/adr/0002-canonical-finding-pipeline.md and docs/adr/0007-provenance-owned-by-retrace.md.
 """
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from . import adapter, llm_safety, status as st
+from .. import evidence as _ev
 
 #: Bumped when the stored shape changes in a way a reader must know about.
 SCHEMA_VERSION = 1
@@ -40,6 +55,26 @@ ORIGIN_DYNAMIC = "dynamic_analysis"
 ORIGIN_LLM = "llm"
 ORIGIN_HUMAN = "human"
 ORIGINS = {ORIGIN_STATIC, ORIGIN_HEURISTIC, ORIGIN_DYNAMIC, ORIGIN_LLM, ORIGIN_HUMAN}
+
+#: Origins that author a finding by judgement rather than by running a tool. What they say about
+#: their own proof is not evidence (ADR 0007 §1). The external bridge admits as `llm`.
+UNTRUSTED_ORIGINS = {ORIGIN_LLM, ORIGIN_HUMAN}
+
+#: Top-level candidate fields that assert proof rather than describe the finding.
+_PROOF_FIELDS = ("runtime_observed", "fingerprints")
+#: Fields only admission writes. A candidate carrying them (a model echoing a stored record back,
+#: or one that has learnt the field names) does not get to set them.
+_ADMISSION_FIELDS = (
+    "status_authority", "llm_cvss_vector", "deterministic_review", "declared_status",
+    "status_ceiling", "status_capped", "status_capped_note", "status_reasons", "origin",
+    "origin_history", "model_dispute", "schema_version", "admitted_at", "updated_at",
+    "produced_by_tool", "produced_by_tool_version", "blocked_enrichment",
+    "unresolved_evidence_refs", "migrated_from_legacy", "admission_error",
+)
+#: The admission-owned fields that would grant authority if believed; supplying one is recorded.
+_AUTHORITY_FIELDS = {"status_authority", "llm_cvss_vector", "deterministic_review",
+                     "model_dispute"}
+_HISTORY_MAX = 50
 
 _MAX_TITLE = 300
 _MAX_TEXT = 20000
@@ -53,6 +88,17 @@ class FindingRejected(ValueError):
         super().__init__(reason)
         self.reason = reason
         self.field = field
+
+
+class EvidenceRequired(FindingRejected):
+    """A CONFIRMED_* claim cites no tool evidence ReTrace holds (ADR 0007 §2). Nothing stored.
+
+    A subclass of FindingRejected so every caller that already reports a rejection to the model
+    (tool error) or to the bridge (HTTP 422) does so for this one too, with the gap named.
+    """
+
+    def __init__(self, reason: str):
+        super().__init__(reason, "evidence_refs")
 
 
 def validate(candidate: Any) -> Dict[str, Any]:
@@ -102,16 +148,155 @@ def validate(candidate: Any) -> Dict[str, Any]:
     return dict(candidate)
 
 
+# --------------------------------------------------------------------------- provenance (ADR 0007)
+def _present(value: Any) -> bool:
+    return value not in (None, "", [], {}, False, 0)
+
+
+def strip_proof_fields(candidate: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
+    """Remove what an untrusted candidate asserts about its own proof. Returns (clean, notes).
+
+    Stripped: `evidence_bundle` keys other than the ones that can only lower the ceiling,
+    top-level `runtime_observed` and `fingerprints`, any `*confirm*` flag inside
+    `source_to_sink`, and the fields only admission writes. Each removal is described in `notes`,
+    which the caller records in `blocked_enrichment`.
+    """
+    out = dict(candidate)
+    notes: List[str] = []
+
+    def note(name: str) -> None:
+        notes.append(f"stripped self-asserted proof field '{name}' "
+                     "(provenance comes from evidence records ReTrace holds)")
+
+    if "evidence_bundle" in out:
+        bundle = out.pop("evidence_bundle")
+        if isinstance(bundle, dict):
+            kept = {k: v for k, v in bundle.items() if k in adapter.NON_PROMOTING_KEYS}
+            for k in sorted(k for k, v in bundle.items()
+                            if k not in adapter.NON_PROMOTING_KEYS and _present(v)):
+                note(f"evidence_bundle.{k}")
+            if kept:
+                out["evidence_bundle"] = kept
+        elif _present(bundle):
+            note("evidence_bundle")
+    for field in _PROOF_FIELDS:
+        if field in out:
+            if _present(out.pop(field)):
+                note(field)
+    s2s = out.get("source_to_sink")
+    if isinstance(s2s, dict):
+        flags = [k for k in s2s if "confirm" in str(k).lower()]
+        if flags:
+            out["source_to_sink"] = {k: v for k, v in s2s.items() if k not in flags}
+            for k in flags:
+                if _present(s2s[k]):
+                    note(f"source_to_sink.{k}")
+    for field in _ADMISSION_FIELDS:
+        if field in out:
+            if _present(out.pop(field)) and field in _AUTHORITY_FIELDS:
+                notes.append(f"ignored admission-owned field '{field}' supplied by the candidate")
+    return out, notes
+
+
+def provenance(refs: Iterable[Any], known: Optional[Mapping[str, Mapping[str, Any]]]
+               ) -> Dict[str, Any]:
+    """What the cited evidence records prove, read from the records alone.
+
+    `tool_refs`: cited ids resolving to a tool's output (not `llm`, not `user`, not an echo
+    server). `host_runtime_refs`: the subset produced by a runtime tool that ReTrace's own host ran.
+    """
+    known = known or {}
+    tool_refs: List[str] = []
+    runtime_refs: List[str] = []
+    for ref in refs or []:
+        rec = known.get(str(ref))
+        if rec is None or not _ev.is_tool_record(rec):
+            continue
+        tool_refs.append(str(ref))
+        if _ev.is_runtime_record(rec) and _ev.is_host_produced(rec):
+            runtime_refs.append(str(ref))
+    return {"tool_evidence": bool(tool_refs), "host_runtime": bool(runtime_refs),
+            "tool_refs": tool_refs, "host_runtime_refs": runtime_refs}
+
+
+def _evidence_gap(cited: List[str], unresolved: List[str],
+                  known: Optional[Mapping[str, Mapping[str, Any]]]) -> str:
+    """Name what is missing for a CONFIRMED claim, in words a model can act on."""
+    if not cited and not unresolved:
+        return "it cites no evidence id"
+    parts: List[str] = []
+    if unresolved:
+        parts.append("evidence ids not found: " + ", ".join(unresolved))
+    not_tool = [r for r in cited if r not in unresolved]
+    if not_tool:
+        kinds = []
+        for r in not_tool:
+            rec = (known or {}).get(r) or {}
+            kinds.append(f"{r} ({rec.get('source') or 'unknown'})")
+        parts.append("cited records are not tool output: " + ", ".join(kinds))
+    return "; ".join(parts)
+
+
+def _origin_of(f: Mapping[str, Any]) -> str:
+    """The current owner of a stored finding. No origin means a pre-admission record, which
+    admit_legacy treats as an analyst's."""
+    origin = str(f.get("origin") or "")
+    return origin if origin in ORIGINS else ORIGIN_HUMAN
+
+
+def _owner(origin: str, prior_origin: Optional[str]) -> str:
+    """Who owns the finding after this write.
+
+    The model never takes ownership of a finding it did not create (ADR 0007 §4); an analyst's
+    write always does (§5); a deterministic analyzer re-deriving a finding owns it unless an
+    analyst has already taken it.
+    """
+    if prior_origin is None:
+        return origin
+    if origin == ORIGIN_HUMAN:
+        return ORIGIN_HUMAN
+    if origin == ORIGIN_LLM:
+        return prior_origin
+    return ORIGIN_HUMAN if prior_origin == ORIGIN_HUMAN else origin
+
+
+def _model_dispute(prior: Mapping[str, Any], candidate: Mapping[str, Any], tool: str,
+                   refs: List[str]) -> Optional[Dict[str, Any]]:
+    """The status/severity change a model proposed on a finding it does not own, or None."""
+    changes: Dict[str, Any] = {}
+    want_status = candidate.get("status")
+    if want_status not in (None, "") and st.normalize(want_status) != st.normalize(prior.get("status")):
+        changes["status"] = st.normalize(want_status)
+    want_sev = str(candidate.get("severity") or "").strip().upper()
+    if want_sev and want_sev != str(prior.get("severity") or "").strip().upper():
+        changes["severity"] = want_sev
+    if not changes:
+        return None
+    reason = candidate.get("dispute_reason") or candidate.get("description") or ""
+    return {**changes,
+            "from_status": st.normalize(prior.get("status")),
+            "from_severity": str(prior.get("severity") or "").upper() or None,
+            "reason": str(reason)[:1000], "evidence_refs": list(refs),
+            "tool": tool or "llm", "ts": time.time(),
+            "applies_with": "finding:review"}
+
+
 def admit(candidate: Dict[str, Any], *, origin: str,
           prior: Optional[Dict[str, Any]] = None,
           binary_sha256: str = "",
-          tool: str = "", tool_version: str = "") -> Tuple[Dict[str, Any], List[str]]:
+          tool: str = "", tool_version: str = "",
+          known_evidence: Optional[_ev.EvidenceStore] = None,
+          unbacked_confirmation: str = "refuse") -> Tuple[Dict[str, Any], List[str]]:
     """Validate, sanitise, gate and stamp a finding. Returns (admitted, rejected_changes).
 
-    `prior` is the existing finding being updated, if any. When `origin` is `llm`, only the
-    descriptive fields of `candidate` are allowed to reach the stored record; every deterministic
-    field is restored from `prior`, and what was blocked is returned *and* recorded on the finding
-    so the attempt is visible rather than silently dropped.
+    `prior` is the existing finding being updated, if any. `known_evidence` is the session's
+    evidence store (a list of records or `{id: record}`); cited ids are resolved against it in
+    both authority modes, and unknown ids move to `unresolved_evidence_refs`. Without it no cited
+    id can be resolved, so an untrusted finding cannot be confirmed.
+
+    Raises `FindingRejected` for an invalid record and `EvidenceRequired` when a model claims
+    CONFIRMED_* without a cited tool record. `unbacked_confirmation="cap"` stores such a claim
+    below CONFIRMED instead of refusing it; only loading a legacy project uses that.
     """
     if origin not in ORIGINS:
         raise FindingRejected(f"unknown origin {origin!r}; expected one of {sorted(ORIGINS)}",
@@ -119,52 +304,182 @@ def admit(candidate: Dict[str, Any], *, origin: str,
 
     merged = validate(candidate)
     rejected: List[str] = []
-    llm_authority = origin == ORIGIN_LLM and _llm_has_authority()
+    if origin in UNTRUSTED_ORIGINS:
+        merged, stripped = strip_proof_fields(merged)
+        rejected.extend(stripped)
+    clean_candidate = dict(merged)
+
+    # Facts stay verified (ADR 0006 §2), now in both authority modes: a cited id must exist.
+    known = _ev.index(known_evidence)
+    unresolved: List[str] = []
+    if known is not None and merged.get("evidence_refs") is not None:
+        refs = list(dict.fromkeys(str(r) for r in merged.get("evidence_refs") or []))
+        unresolved = [r for r in refs if r not in known]
+        merged["evidence_refs"] = [r for r in refs if r in known]
+        if unresolved:
+            merged["unresolved_evidence_refs"] = unresolved
+
+    prior_origin = _origin_of(prior) if prior is not None else None
+    owner = _owner(origin, prior_origin)
+    foreign = origin == ORIGIN_LLM and prior is not None and prior_origin != ORIGIN_LLM
+    llm_authority = origin == ORIGIN_LLM and owner == ORIGIN_LLM and _llm_has_authority()
+    claimed = (st.normalize(clean_candidate.get("status"))
+               if clean_candidate.get("status") not in (None, "") else None)
+    dispute = (_model_dispute(prior, clean_candidate, tool, merged.get("evidence_refs") or [])
+               if foreign and prior is not None else None)
     if llm_authority:
         # LLM-first: the model's status/severity/CVSS are the finding. The deterministic engine
-        # still runs (in adapter.normalize) and records its own verdict next to it as advice.
-        merged["status_authority"] = "llm"
-        if candidate.get("cvss_vector"):
-            merged["llm_cvss_vector"] = str(candidate["cvss_vector"]).strip()
+        # still runs (adapter.review) and records its own verdict next to it as advice.
+        if clean_candidate.get("cvss_vector"):
+            merged["llm_cvss_vector"] = str(clean_candidate["cvss_vector"]).strip()
 
+    prose_only = prior is not None and origin == ORIGIN_LLM and not llm_authority
     if prior is not None:
-        if origin == ORIGIN_LLM and not llm_authority:
-            merged, rejected = llm_safety.sanitize_enrichment(prior, merged)
+        if prose_only:
+            # Deterministic mode, or a model writing on a finding it does not own: prose only.
+            # The status the candidate asked for is blocked here, so it is never stored.
+            merged, blocked = llm_safety.sanitize_enrichment(prior, merged)
+            rejected.extend(blocked)
         else:
             base = dict(prior)
             base.update({k: v for k, v in merged.items() if v not in (None, "", [], {})})
-            if "evidence_bundle" not in candidate:
+            if "evidence_bundle" not in clean_candidate:
                 # The prior's bundle was INFERRED from the prior's fields. After a merge those
                 # fields have changed, so inheriting it would freeze the first assessment: new
                 # runtime evidence could never promote a finding that started as a hypothesis,
                 # because `adapter.infer_bundle` trusts any bundle already present. Drop it and
                 # let it be re-derived from the merged record. An explicitly supplied bundle is
-                # the caller's assertion and is kept.
+                # the caller's assertion and is kept (for untrusted origins, only the keys that
+                # can lower the ceiling survive strip_proof_fields).
                 base.pop("evidence_bundle", None)
+            if clean_candidate.get("evidence_refs") is not None and not unresolved:
+                base.pop("unresolved_evidence_refs", None)
             merged = base
+    if llm_authority:
+        merged["status_authority"] = "llm"
+    else:
+        merged.pop("status_authority", None)
 
     declared = st.normalize(merged.get("status"))
-    gated = adapter.normalize([merged], binary_sha256)
+    prov = (provenance(merged.get("evidence_refs") or [], known)
+            if owner in UNTRUSTED_ORIGINS else None)
+    capped_note = ""
+    if prov is not None and st.is_confirmed(declared):
+        if not prov["tool_evidence"]:
+            cited = [str(r) for r in merged.get("evidence_refs") or []]
+            gap = _evidence_gap(cited, unresolved, known)
+            # Refused only when this write's own CONFIRMED claim would become the stored claim;
+            # a claim the prose-only path has already blocked cannot be stored anyway.
+            asserted_now = (origin == ORIGIN_LLM and not prose_only
+                            and claimed is not None and st.is_confirmed(claimed))
+            if asserted_now and unbacked_confirmation == "refuse":
+                raise EvidenceRequired(
+                    f"{declared} needs at least one cited evidence id that resolves to a tool "
+                    f"record ReTrace holds (tool output, not model or analyst text); {gap}. "
+                    "Nothing was stored. Cite the E-#### id shown on the tool result that proves "
+                    "it, or record the finding as HYPOTHESIS.")
+            if llm_authority:
+                # Inherited from an earlier write (or a legacy record): the model did not assert
+                # it now, so it is capped rather than refused - nothing can stand as CONFIRMED.
+                merged["status"] = st.HYPOTHESIS
+                capped_note = f"declared {declared}, stored as HYPOTHESIS: {gap}"
+            # Otherwise the deterministic gate applies and the bounded ceiling caps it.
+        elif declared == st.CONFIRMED_DYNAMIC and not prov["host_runtime"] and llm_authority:
+            # The "confirmed" judgement stays the model's; only the "dynamic" label is corrected.
+            merged["status"] = st.CONFIRMED_STATIC
+            capped_note = (f"declared {st.CONFIRMED_DYNAMIC}, stored as {st.CONFIRMED_STATIC}: "
+                           f"{adapter.NO_HOST_RUNTIME} (a bridge-posted or static record does "
+                           "not show runtime behaviour)")
+
+    gated = adapter.normalize([merged], binary_sha256, provenance=prov)
     if not gated:
         raise FindingRejected("the finding was eliminated by deduplication during admission")
     admitted = gated[0]
 
+    now = time.time()
     admitted["schema_version"] = SCHEMA_VERSION
-    admitted["origin"] = origin
+    admitted["origin"] = owner
     admitted["declared_status"] = declared
-    admitted.setdefault("admitted_at", time.time())
-    admitted["updated_at"] = time.time()
-    if tool:
+    if capped_note:
+        admitted["status_capped_note"] = capped_note
+    admitted.setdefault("admitted_at", now)
+    admitted["updated_at"] = now
+    if tool and owner == origin:
         admitted["produced_by_tool"] = tool
-    if tool_version:
+    if tool_version and owner == origin:
         admitted["produced_by_tool_version"] = tool_version
+
+    history = list((prior or {}).get("origin_history") or [])
+    if prior is not None and not history:
+        history.append({"origin": prior_origin, "action": "created",
+                        "ts": prior.get("admitted_at"),
+                        "tool": prior.get("produced_by_tool") or ""})
+    action = "created" if prior is None else ("disputed" if dispute else
+                                              "enriched" if foreign else "updated")
+    history.append({"origin": origin, "action": action, "ts": now, "tool": tool or ""})
+    admitted["origin_history"] = history[-_HISTORY_MAX:]
+
+    if dispute:
+        admitted["model_dispute"] = dispute
+    elif origin == ORIGIN_HUMAN and admitted.get("model_dispute"):
+        # An analyst's write decides the finding; a pending model dispute is closed by it.
+        closed = admitted.pop("model_dispute")
+        admitted["origin_history"].append({
+            "origin": ORIGIN_HUMAN, "action": "dispute_closed", "ts": now, "tool": tool or "",
+            "dispute": {k: closed.get(k) for k in ("status", "severity", "tool", "ts")}})
+
     if rejected:
         # Kept on the record: an operator reviewing a finding should be able to see that a model
-        # tried to raise its severity and was stopped.
-        history = list(admitted.get("blocked_enrichment") or [])
-        history.extend(rejected)
-        admitted["blocked_enrichment"] = history
+        # tried to raise its severity (or certify its own proof) and was stopped.
+        blocked = list(admitted.get("blocked_enrichment") or [])
+        blocked.extend(rejected)
+        admitted["blocked_enrichment"] = blocked
     return admitted, rejected
+
+
+def engine_review(finding: Mapping[str, Any], *,
+                  known_evidence: Optional[_ev.EvidenceStore] = None) -> Dict[str, Any]:
+    """The engine's verdict on a stored finding, recomputed from the evidence it cites.
+
+    The same computation admission stores as `deterministic_review` (ADR 0007 §6): ids are
+    resolved against `known_evidence`, untrusted origins are bounded by what those records prove,
+    and `adapter.review` makes the verdict. Returns the reviewed COPY; the stored finding is not
+    touched. A record without an origin is treated as an analyst's, as admit_legacy does.
+    """
+    g = dict(finding)
+    known = _ev.index(known_evidence)
+    refs = [str(r) for r in g.get("evidence_refs") or []]
+    if known is not None:
+        refs = [r for r in refs if r in known]
+        g["evidence_refs"] = refs
+    owner = _origin_of(g)
+    prov = provenance(refs, known) if owner in UNTRUSTED_ORIGINS else None
+    return adapter.review(g, provenance=prov)
+
+
+def apply_model_dispute(finding: Dict[str, Any], *, reason: str, reviewer: str = "",
+                        known_evidence: Optional[_ev.EvidenceStore] = None,
+                        binary_sha256: str = "") -> Dict[str, Any]:
+    """Apply a pending `model_dispute` as an analyst decision (ADR 0007 §4-5).
+
+    The caller must hold `finding:review` (checked at the route). The change is admitted with
+    origin `human`, so it passes the same gate as any analyst write: it can lower or reject, and
+    it can never raise the status above what the cited evidence supports. A reason is mandatory.
+    """
+    dispute = finding.get("model_dispute")
+    if not dispute:
+        raise FindingRejected("this finding has no pending model dispute", "model_dispute")
+    if not str(reason or "").strip():
+        raise FindingRejected("applying a model dispute needs a reason", "reason")
+    candidate = {"title": finding.get("title"), "location": finding.get("location")}
+    for key in ("status", "severity"):
+        if dispute.get(key):
+            candidate[key] = dispute[key]
+    admitted, _ = admit(candidate, origin=ORIGIN_HUMAN, prior=finding,
+                        binary_sha256=binary_sha256, tool=f"analyst:{reviewer or 'unknown'}",
+                        known_evidence=known_evidence)
+    admitted["origin_history"][-1].update(action="dispute_applied", reason=str(reason)[:1000])
+    return admitted
 
 
 def _llm_has_authority() -> bool:
@@ -181,18 +496,21 @@ def is_admitted(finding: Dict[str, Any]) -> bool:
     return finding.get("schema_version") == SCHEMA_VERSION and bool(finding.get("origin"))
 
 
-def admit_legacy(finding: Dict[str, Any], *, binary_sha256: str = "") -> Dict[str, Any]:
+def admit_legacy(finding: Dict[str, Any], *, binary_sha256: str = "",
+                 known_evidence: Optional[_ev.EvidenceStore] = None) -> Dict[str, Any]:
     """Bring a finding stored before write-time admission up to the canonical shape.
 
     Used when loading an existing project. Best-effort by design: a legacy record that cannot be
     validated is returned untouched and flagged, because refusing to open an old project would be
-    a worse failure than showing one unvalidated finding with a visible marker on it.
+    a worse failure than showing one unvalidated finding with a visible marker on it. An
+    unbacked CONFIRMED claim is capped, not refused, for the same reason.
     """
     if is_admitted(finding):
         return finding
     try:
         admitted, _ = admit(finding, origin=finding.get("origin") or ORIGIN_HUMAN,
-                            binary_sha256=binary_sha256)
+                            binary_sha256=binary_sha256,
+                            known_evidence=known_evidence, unbacked_confirmation="cap")
         admitted["migrated_from_legacy"] = True
         return admitted
     except FindingRejected as exc:

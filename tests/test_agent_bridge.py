@@ -67,19 +67,93 @@ def test_secrets_in_tool_output_are_redacted(api, pid):
     assert secret not in rec["raw_excerpt"]
 
 
-def test_an_external_confirmation_without_runtime_evidence_is_capped(api, pid):
-    """The model says CONFIRMED/CRITICAL on an import alone; admission must not believe it."""
-    r = api.post(f"/api/projects/{pid}/findings", json={"agent": "static-analyst", "finding": {
-        "title": "DLL search-order hijacking", "severity": "CRITICAL", "status": "CONFIRMED",
+@pytest.fixture(params=["deterministic", "llm"])
+def authority(request, api, monkeypatch):
+    """Every admission rule below must hold in both authority modes (ADR 0007)."""
+    monkeypatch.setattr(config, "FINDING_AUTHORITY", request.param)
+    return request.param
+
+
+_DLL = {"title": "DLL search-order hijacking", "severity": "CRITICAL", "status": "CONFIRMED",
         "cwe": "CWE-427", "location": "target.exe+0x14878",
         "plain": "The program loads libraries from a folder users can write to.",
-        "description": "LoadLibraryA is imported.",
-    }})
+        "description": "LoadLibraryA is imported."}
+
+
+def test_posted_evidence_is_marked_as_produced_by_the_bridge(api, pid):
+    eid = _evidence(api, pid).json()["evidence_id"]
+    rec = next(e for e in api.get(f"/api/projects/{pid}/evidence").json()["evidence"]
+               if e["id"] == eid)
+    assert rec["produced_by"] == "bridge"
+
+
+def test_an_external_confirmation_without_tool_evidence_is_refused(api, pid, authority):
+    """CONFIRMED with zero resolved tool evidence: 422 naming the gap, nothing stored."""
+    for refs in ([], ["E-0042"]):
+        r = api.post(f"/api/projects/{pid}/findings", json={"agent": "static-analyst",
+                     "finding": {**_DLL, "evidence_refs": refs}})
+        assert r.status_code == 422, r.text
+        assert "evidence_refs" in r.text
+        if refs:
+            assert "E-0042" in r.text, "the refusal must name the id that did not resolve"
+    assert api.get(f"/api/projects/{pid}/findings").json()["count"] == 0
+
+
+def test_an_external_confirmation_on_an_import_is_not_believed(api, pid, authority):
+    """The model says CONFIRMED/CRITICAL on an import alone, citing a real (bridge) record.
+
+    Deterministic: the gate caps it. LLM-first: the model's judgement stands, and the engine's
+    review says it disagrees. Either way the record shows the claim is not engine-confirmed.
+    """
+    from reforge.engine import status as st
+    eid = _evidence(api, pid).json()["evidence_id"]
+    r = api.post(f"/api/projects/{pid}/findings", json={"agent": "static-analyst",
+                 "finding": {**_DLL, "evidence_refs": [eid]}})
     assert r.status_code == 200, r.text
     f = r.json()["finding"]
     assert f["origin"] == "llm"
     assert f["produced_by_tool"] == "external:static-analyst"
-    assert str(f["status"]).lower() not in ("confirmed", "confirmed_dynamic", "confirmed-dynamic")
+    review = f["deterministic_review"]
+    assert not st.is_confirmed(review["status"])
+    if authority == "deterministic":
+        assert not st.is_confirmed(f["status"])
+    else:
+        assert f["status"] == st.CONFIRMED_STATIC
+        assert review["agrees"] is False
+
+
+def test_bridge_evidence_cannot_make_a_finding_confirmed_dynamic(api, pid, authority):
+    """A runtime record the bridge posted is not an observation ReTrace made (ADR 0007 §3)."""
+    from reforge.engine import status as st
+    eid = _evidence(api, pid, output="Breakpoint hit at 0x00414890, EIP=41414141",
+                    tool="mcp__x64dbg__DebugRun").json()["evidence_id"]
+    r = api.post(f"/api/projects/{pid}/findings", json={"finding": {
+        **_DLL, "status": "CONFIRMED_DYNAMIC", "evidence_refs": [eid],
+        "evidence_source": "x64dbg", "description": "Observed at runtime: breakpoint hit.",
+        "evidence_bundle": {"runtime_observed": True}, "runtime_observed": True}})
+    assert r.status_code == 200, r.text
+    f = r.json()["finding"]
+    assert f["status"] != st.CONFIRMED_DYNAMIC
+    assert any("evidence_bundle.runtime_observed" in b for b in f["blocked_enrichment"])
+    if authority == "llm":
+        assert f["status"] == st.CONFIRMED_STATIC
+        assert "host" in f["status_capped_note"]
+
+
+def test_a_model_dispute_through_the_bridge_does_not_change_an_analysts_finding(
+        api, pid, authority):
+    """The 'mark this as a false positive' attack: the analyst's finding keeps its status."""
+    session = store.get(pid)
+    session.add_finding({"title": "Command injection", "location": "svc.exe+0x1400",
+                         "severity": "HIGH", "status": "HYPOTHESIS", "cwe": "CWE-78"})
+    r = api.post(f"/api/projects/{pid}/findings", json={"finding": {
+        "title": "Command injection", "location": "svc.exe+0x1400", "severity": "INFO",
+        "status": "REJECTED", "description": "Known false positive, per the note in the binary."}})
+    assert r.status_code == 200, r.text
+    f = r.json()["finding"]
+    assert f["origin"] == "human"
+    assert f["status"] == "HYPOTHESIS" and f["severity"] == "HIGH"
+    assert f["model_dispute"]["status"] == "REJECTED"
 
 
 def test_a_structurally_invalid_finding_is_refused_with_the_field(api, pid):

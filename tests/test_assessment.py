@@ -168,9 +168,14 @@ def test_coverage_ratios_are_none_without_a_denominator():
 
 
 def test_coverage_counts_real_records():
+    from reforge import evidence
     s = _target(Session("p", "demo"))
+    # A runtime record ReTrace's host produced. Since ADR 0007 a cited id that does not exist
+    # (this test used a bare "E-0001") no longer supports CONFIRMED_DYNAMIC.
+    eid = s.add_evidence(evidence.make("x64dbg", "overflow reproduced", "EIP=41414141",
+                                       tool_name="x64dbg__DebugRun"))
     s.add_finding({"title": "a", "severity": "HIGH", "status": "confirmed_dynamic",
-                   "vuln_type": "mem_copy", "evidence_refs": ["E-0001"]})
+                   "vuln_type": "mem_copy", "evidence_refs": [eid]})
     s.add_finding({"title": "b", "severity": "HIGH", "status": "HYPOTHESIS", "vuln_type": "exec"})
     cov = A.coverage(s, A.bucket(s.findings))
     assert cov["findings_total"] == 2
