@@ -682,12 +682,16 @@ def _engine_view(session: Session) -> List[Dict[str, Any]]:
     """Gated + risk-scored + deduplicated COPIES of the session findings (single choke point).
 
     Never mutates the stored findings: the raw status the analyst typed is preserved on disk; the
-    delivered report shows the evidence-gated view (prompt §1/§4/§5/§13).
+    delivered report shows the evidence-gated view (prompt §1/§4/§5/§13). Built from the same
+    per-finding verdict admission and the validator use (`intake.engine_review`, ADR 0007 §6),
+    with the project's evidence, so the report cannot trust proof a stored finding asserts.
     """
-    from .engine import adapter as _ad
+    from .engine import intake as _intake
     prof = session.target_profile or {}
     sha = prof.get("sha256") or prof.get("sha-256") or ""
-    return _ad.normalize(session.findings or [], sha)
+    return _intake.engine_view(session.findings or [],
+                               known_evidence=getattr(session, "evidence", None) or [],
+                               binary_sha256=sha)
 
 
 def _deterministic(session: Session) -> str:

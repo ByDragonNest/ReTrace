@@ -140,6 +140,28 @@ def test_bridge_evidence_cannot_make_a_finding_confirmed_dynamic(api, pid, autho
         assert "host" in f["status_capped_note"]
 
 
+def test_a_bridge_pre_post_does_not_launder_a_host_call(api, pid, authority):
+    """Review B2 over HTTP (poc_w11b): the bridge posts predictable decompiler output under an
+    x64dbg tool name; the host's later ghidra call must get its own record, and neither id may
+    carry a CONFIRMED_DYNAMIC."""
+    from reforge import evidence
+    from reforge.engine import status as st
+    T = "undefined4 FUN_00401400(char *pkt)\n{\n  char buf[64];\n  strcpy(buf, pkt);\n}"
+    bid = _evidence(api, pid, output=T, tool="mcp__x64dbg__BreakAndInspect").json()["evidence_id"]
+    session = store.get(pid)
+    hid = session.add_evidence(evidence.make("ghidra", "decompile", T,
+                                             tool_name="ghidra__decompile_function"), raw_full=T)
+    assert hid != bid
+    recs = {e["id"]: e for e in api.get(f"/api/projects/{pid}/evidence").json()["evidence"]}
+    assert recs[bid]["produced_by"] == "bridge"
+    for n, ref in enumerate((bid, hid)):
+        r = api.post(f"/api/projects/{pid}/findings", json={"finding": {
+            **_DLL, "title": f"Stack overflow {n}", "status": "CONFIRMED_DYNAMIC",
+            "evidence_refs": [ref], "description": "Crafted packet overflows the buffer at runtime"}})
+        assert r.status_code == 200, r.text
+        assert r.json()["finding"]["status"] != st.CONFIRMED_DYNAMIC
+
+
 def test_a_model_dispute_through_the_bridge_does_not_change_an_analysts_finding(
         api, pid, authority):
     """The 'mark this as a false positive' attack: the analyst's finding keeps its status."""

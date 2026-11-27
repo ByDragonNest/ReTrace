@@ -123,6 +123,13 @@ def finding_id(f: Dict[str, Any], binary_sha256: str = "") -> str:
     return "F-" + digest
 
 
+def _rejection_across_owners(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    """True when exactly one side is REJECTED and the two have different owners (origins)."""
+    ra = st.normalize(a.get("status")) == st.REJECTED
+    rb = st.normalize(b.get("status")) == st.REJECTED
+    return ra != rb and (a.get("origin") or "") != (b.get("origin") or "")
+
+
 def _merge_two(base: Dict[str, Any], other: Dict[str, Any]) -> Dict[str, Any]:
     """Merge `other` into `base`: keep strongest status, union evidence/assumptions/gaps, record
     the merged children so the count logic can ignore them."""
@@ -158,6 +165,13 @@ def deduplicate(findings: List[Dict[str, Any]], binary_sha256: str = "") -> List
     order: List[str] = []
     for f in findings:
         fid = finding_id(f, binary_sha256)
+        if fid in by_id and _rejection_across_owners(by_id[fid], f):
+            # A REJECTED finding never absorbs (or is absorbed by) another owner's live finding:
+            # a model's own "(false positive)" look-alike used to merge into an analyzer's
+            # finding, win the merge, and take it out of the report (ADR 0007 §4). Both stay.
+            fid = "F-" + hashlib.sha256(
+                f"{fid}|{f.get('origin') or ''}|{st.normalize(f.get('status'))}".encode("utf-8")
+            ).hexdigest()[:12]
         f["id"] = fid
         if fid in by_id:
             _merge_two(by_id[fid], f)

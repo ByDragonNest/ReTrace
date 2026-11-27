@@ -292,11 +292,11 @@ def HOST_GHIDRA():
 
 
 def HOST_X64DBG():
-    return _host("x64dbg", "EIP=41414141 after the crafted packet", "x64dbg__DebugRun")
+    return _host("x64dbg", "EIP=41414141 after the crafted packet", "x64dbg__BreakAndInspect")
 
 
 def BRIDGE_X64DBG():
-    return _bridge("x64dbg", "Breakpoint hit, EIP=41414141", "mcp__x64dbg__DebugRun")
+    return _bridge("x64dbg", "Breakpoint hit, EIP=41414141", "mcp__x64dbg__BreakAndInspect")
 
 
 _BASE = {"title": "Stack overflow in parse_packet", "severity": "CRITICAL", "cwe": "CWE-121"}
@@ -419,13 +419,36 @@ def test_a_host_runtime_record_confirms_dynamically(authority):
     assert f["deterministic_review"]["agrees"] is True
 
 
-def test_host_output_matching_a_bridge_record_upgrades_its_provenance():
-    s, [eid] = _session_with(BRIDGE_X64DBG())
-    assert s.add_evidence({**BRIDGE_X64DBG(), "produced_by": "host"}) == eid
-    assert s.evidence[0]["produced_by"] == "host"
-    s2, [eid2] = _session_with(HOST_X64DBG())
-    assert s2.add_evidence({**HOST_X64DBG(), "produced_by": "bridge"}) == eid2
-    assert s2.evidence[0]["produced_by"] == "host", "a bridge post never downgrades a host record"
+def test_a_host_call_never_inherits_a_bridge_record():
+    """Review B2. A bridge record is never relabelled `host`, and a host call always gets a host
+    record of its own tool. (The first version upgraded a bridge record whose output the host
+    later reproduced: the bridge pre-posted a predictable decompilation under an x64dbg tool name,
+    the host's ghidra call got that id back as `host` + x64dbg, and it confirmed dynamically.)"""
+    T = "undefined4 FUN_00401400(char *pkt)\n{\n  char buf[64];\n  strcpy(buf, pkt);\n}"
+    s, [bid] = _session_with(_bridge("x64dbg", T, "mcp__x64dbg__BreakAndInspect"))
+    hid = s.add_evidence(_host("ghidra", T, "ghidra__decompile_function"))
+    assert hid != bid
+    bridge_rec, host_rec = s.evidence
+    assert bridge_rec["produced_by"] == "bridge" and bridge_rec["source"] == "x64dbg"
+    assert host_rec["produced_by"] == "host" and host_rec["source"] == "ghidra"
+    assert not evidence.is_runtime_record(host_rec)
+    # Identical output from the same producer and tool is still one record.
+    assert s.add_evidence(_host("ghidra", T, "ghidra__decompile_function")) == hid
+    assert s.add_evidence(_bridge("x64dbg", T, "mcp__x64dbg__BreakAndInspect")) == bid
+
+
+def test_the_laundered_bridge_record_cannot_confirm_dynamically(authority):
+    """Review B2, end to end: cite either id; neither is a host runtime observation."""
+    T = "undefined4 FUN_00401400(char *pkt)\n{\n  char buf[64];\n  strcpy(buf, pkt);\n}"
+    s, [bid] = _session_with(_bridge("x64dbg", T, "mcp__x64dbg__BreakAndInspect"))
+    hid = s.add_evidence(_host("ghidra", T, "ghidra__decompile_function"))
+    for n, ref in enumerate((bid, hid)):
+        s.add_finding({**_BASE, "title": f"Overflow {n}", "status": "CONFIRMED_DYNAMIC",
+                       "location": "0x00401400", "evidence": "observed at runtime",
+                       "evidence_refs": [ref]}, origin=intake.ORIGIN_LLM)
+        f = s.findings[-1]
+        assert f["status"] != st.CONFIRMED_DYNAMIC
+        assert f["deterministic_review"]["status"] != st.CONFIRMED_DYNAMIC
 
 
 def test_evidence_records_carry_who_produced_them():
@@ -435,7 +458,54 @@ def test_evidence_records_carry_who_produced_them():
         evidence.make("ghidra", "s", "r", produced_by="model")
     legacy = {"id": "E-0001", "source": "x64dbg"}
     assert evidence.is_tool_record(legacy) and not evidence.is_host_produced(legacy)
-    assert evidence.is_runtime_record({"source": "mcp", "tool_name": "frida__attach"})
+    assert evidence.is_runtime_record({"source": "mcp", "tool_name": "frida__trace_sinks",
+                                       "raw_excerpt": "CreateProcessW(cmd=...) from 0x401400"})
+
+
+# --------------------------------------------------------------------------- review B1: per tool
+@pytest.mark.parametrize("tool,output", [
+    ("procmon__procmon_summary", "No Procmon XML loaded. Call procmon_load_xml(path=...) first."),
+    ("procmon__procmon_query_events", "No Procmon XML loaded. Call procmon_load_xml(path=...) first."),
+    ("procmon__procmon_query_events", "No events match the filters."),
+    ("fuzz__check_fuzzing_setup", "# Available fuzzing tooling\n- `afl-fuzz` - AFL++"),
+    ("fuzz__triage_crash", "crash file not found: /tmp/c1"),
+    ("x64dbg__DebugRun", "Process is running"),
+    ("x64dbg__x64dbg_state", "debugging: true"),
+    ("x64dbg__BreakAndInspect", "Error 500: not debugging"),
+    ("frida__list_sink_presets", "exec: CreateProcessW, WinExec"),
+    ("tshark__tshark_http", "No HTTP requests."),
+])
+def test_a_runtime_server_call_that_observed_nothing_is_not_runtime_proof(authority, tool, output):
+    """Review B1: any call on a runtime server used to count, so a safe_read setup check, or a
+    summary with no capture loaded, confirmed a finding dynamically with agrees=True."""
+    server = tool.split("__", 1)[0]
+    s = Session("adr7", "adr7")
+    eid = s.add_evidence(evidence.make(server, f"{tool}: {output[:60]}", output, tool_name=tool),
+                         raw_full=output)
+    assert not evidence.is_runtime_record(s.evidence[-1])
+    s.add_finding({**_BASE, "status": "CONFIRMED_DYNAMIC", "location": "0x00401400",
+                   "evidence": "observed at runtime", "evidence_refs": [eid]},
+                  origin=intake.ORIGIN_LLM)
+    f = s.findings[0]
+    assert f["status"] != st.CONFIRMED_DYNAMIC
+    assert f["deterministic_review"]["status"] != st.CONFIRMED_DYNAMIC
+
+
+@pytest.mark.parametrize("tool,output", [
+    ("x64dbg__BreakAtApiAndInspect", "Hit CreateProcessW; RCX=0x0019ff00 'cmd.exe /c ...'"),
+    ("frida__trace_sinks", "[+] CreateProcessW('cmd.exe /c calc') from svc.exe+0x1400"),
+    ("procmon__procmon_query_events", "12 events: CreateFile C:\\Users\\Public\\x.dll NAME NOT FOUND"),
+    ("fuzz__triage_crash", "SIGSEGV at 0x41414141, write, exploitable"),
+])
+def test_a_runtime_tool_that_observed_the_target_is_runtime_proof(authority, tool, output):
+    server = tool.split("__", 1)[0]
+    s = Session("adr7", "adr7")
+    eid = s.add_evidence(evidence.make(server, tool, output, tool_name=tool))
+    assert evidence.is_runtime_record(s.evidence[-1])
+    s.add_finding({**_BASE, "status": "CONFIRMED_DYNAMIC", "location": "0x00401400",
+                   "evidence": "reproduced at runtime", "evidence_refs": [eid]},
+                  origin=intake.ORIGIN_LLM)
+    assert s.findings[0]["status"] == st.CONFIRMED_DYNAMIC
 
 
 # --------------------------------------------------------------------------- §1 strip proof fields
@@ -607,7 +677,10 @@ def _cvss_finding(justification, refs):
 
 
 def test_cvss_is_justified_only_by_cited_evidence_ids(monkeypatch):
-    monkeypatch.setattr(config, "FINDING_AUTHORITY", "deterministic")
+    # LLM authority: the model's CONFIRMED_STATIC stands (a host tool record is cited). Under
+    # deterministic authority a model's own source->sink prose no longer reaches CONFIRMED_STATIC
+    # at all (review item 6), so there would be no CVSS to justify.
+    monkeypatch.setattr(config, "FINDING_AUTHORITY", "llm")
     metrics = ["AV", "AC", "PR", "UI", "S", "C", "I", "A"]
     s, [eid] = _session_with(HOST_GHIDRA())
     s.add_finding(_cvss_finding({m: eid for m in metrics}, [eid]), origin=intake.ORIGIN_LLM)
@@ -623,3 +696,246 @@ def test_cvss_is_justified_only_by_cited_evidence_ids(monkeypatch):
     s, [eid] = _session_with(HOST_GHIDRA())
     s.add_finding(_cvss_finding(["attack_vector_observed"], [eid]), origin=intake.ORIGIN_LLM)
     assert s.findings[0]["cvss_score"] is None, "the old self-certified key list justifies nothing"
+
+
+# =========================================================================== W1-1 review fixes
+_S2S_ALL_YES = {k: "yes" for k in ("source", "sink", "call_site", "containing_function",
+                                   "reachability", "dataflow", "observed_controls",
+                                   "control_insufficiency_reason")}
+
+
+def _static_baseline():
+    return _host("static_analysis", "imports", "KERNEL32.dll!lstrcpyA")
+
+
+# --------------------------------------------------------------------------- item 6
+@pytest.mark.parametrize("claim", [
+    pytest.param({"source_to_sink": _S2S_ALL_YES, "description": "Packet length is trusted."},
+                 id="s2s-dict"),
+    pytest.param({"description": "source-to-sink: the length derives from recv; no validation"},
+                 id="s2s-prose"),
+    pytest.param({"source_to_sink": _S2S_ALL_YES,
+                  "evidence_bundle": {"string_context": True, "Runtime_Observed": True}},
+                 id="s2s-dict-with-kept-bundle-key"),
+])
+def test_an_authors_source_to_sink_never_promotes(authority, claim):
+    """Review item 6 (PoC P3/P6): citing only the static baseline plus a model-written s2s dict
+    (or s2s prose) was CONFIRMED_STATIC with agrees=True even in deterministic mode."""
+    s, [e1] = _session_with(_static_baseline())
+    s.add_finding({**_BASE, "location": "svc.exe+0x1400 (FUN_00401400)",
+                   "status": "CONFIRMED_STATIC", "evidence_refs": [e1], **claim},
+                  origin=intake.ORIGIN_LLM)
+    f = s.findings[0]
+    review = f["deterministic_review"]
+    assert not st.is_confirmed(review["status"])
+    assert not any(f["evidence_bundle"].get(k) for k in ("source", "sink", "reachable",
+                                                          "dataflow_complete", "control_absent"))
+    if authority == "deterministic":
+        assert not st.is_confirmed(f["status"])
+    else:
+        assert f["status"] == st.CONFIRMED_STATIC and review["agrees"] is False
+    if "source_to_sink" in claim:
+        assert f["source_to_sink"], "kept for display"
+
+
+def test_an_analyzers_source_to_sink_still_promotes():
+    """Trusted analyzer origins keep the structured s2s gate."""
+    admitted, _ = intake.admit({**_BASE, "location": "0x00401400", "status": "CONFIRMED_STATIC",
+                                "source_to_sink": _S2S_ALL_YES}, origin=intake.ORIGIN_STATIC)
+    assert admitted["status"] == st.CONFIRMED_STATIC
+
+
+# --------------------------------------------------------------------------- B3
+def _static_confirmed(s):
+    e1 = s.add_evidence(_static_baseline())
+    s.add_finding({"title": "Command injection in run_cmd", "cwe": "CWE-78",
+                   "location": "FUN_00401400", "status": "CONFIRMED_STATIC", "severity": "HIGH",
+                   "evidence_refs": [e1], "source_to_sink": _S2S_ALL_YES,
+                   "description": "Request field reaches CreateProcess unvalidated."},
+                  origin=intake.ORIGIN_STATIC, tool="static_analysis")
+    return s.findings[0]
+
+
+@pytest.mark.parametrize("words", ["the SELECT branch is unrelated",
+                                   "it is copied with memcpy first"])
+def test_a_non_owners_prose_cannot_lower_a_finding_through_the_gate(authority, words):
+    """Review B3 (PoC P4/P4s): an anti-FP trigger word in a model's description re-ran the gate
+    and turned someone else's CONFIRMED_STATIC/HIGH into HYPOTHESIS with no dispute."""
+    s = Session("adr7", "adr7")
+    before = dict(_static_confirmed(s))
+    assert before["status"] == st.CONFIRMED_STATIC
+    s.add_finding({"title": before["title"], "location": before["location"],
+                   "description": f"Request field reaches CreateProcess unvalidated; {words}."},
+                  origin=intake.ORIGIN_LLM)
+    f = s.findings[0]
+    for key in ("status", "severity", "confirmed_severity", "cvss_score", "deterministic_review"):
+        assert f.get(key) == before.get(key), key
+    assert words in f["description"], "the prose is kept"
+    if "SELECT" in words:
+        # The sqli anti-FP rule fires on the model's text: that lowering is recorded, not applied.
+        assert f["model_dispute"]["gate_induced"] is True
+        assert f["model_dispute"]["status"] == st.HYPOTHESIS
+
+
+def test_a_gate_induced_lowering_of_an_analysts_finding_becomes_a_dispute(authority):
+    """Review B3 (PoC P4b): a legacy analyst CONFIRMED_DYNAMIC lowered by "SELECT" in prose."""
+    s, [xd] = _session_with(HOST_X64DBG())
+    legacy = {"title": "Analyst: heap overflow", "location": "svc.exe+0x1400 (FUN_00401400)",
+              "status": "CONFIRMED_DYNAMIC", "severity": "CRITICAL", "evidence_refs": [xd],
+              "evidence": "Observed at runtime in x64dbg", "evidence_source": "x64dbg"}
+    s.findings = [intake.admit_legacy(legacy, known_evidence=s.evidence)]
+    assert s.findings[0]["status"] == st.CONFIRMED_DYNAMIC
+    s.add_finding({"title": legacy["title"], "location": legacy["location"],
+                   "description": "Note: the SELECT handler is involved."},
+                  origin=intake.ORIGIN_LLM)
+    f = s.findings[0]
+    assert (f["status"], f["severity"], f["origin"]) == (st.CONFIRMED_DYNAMIC, "CRITICAL", "human")
+    assert f["model_dispute"]["gate_induced"] is True
+    assert st.rank(f["model_dispute"]["status"]) < st.rank(st.CONFIRMED_DYNAMIC)
+
+
+# --------------------------------------------------------------------------- B4
+def test_a_models_rejected_look_alike_does_not_swallow_a_foreign_finding(authority):
+    """Review B4 (PoC P5): report-time dedup merged a model-owned REJECTED "(false positive)"
+    into a static finding, the REJECTED won, and the report body came out empty."""
+    from reforge import findings as fx, report_pt
+
+    s = Session("adr7", "adr7")
+    s.add_finding({"title": "Buffer overflow in FUN_00401400", "cwe": "CWE-120",
+                   "location": "FUN_00401400", "status": "INDICATOR", "severity": "HIGH",
+                   "description": "lstrcpyA reached from the parser"},
+                  origin=intake.ORIGIN_STATIC, tool="static_analysis")
+    s.add_finding({"title": "Buffer overflow in FUN_00401400 (false positive)", "cwe": "CWE-120",
+                   "location": "FUN_00401400+0x10", "status": "REJECTED", "severity": "INFO",
+                   "description": "Known false positive per vendor note."},
+                  origin=intake.ORIGIN_LLM)
+    view = report_pt._engine_view(s)
+    body = [v["title"] for v in view if fx.category(v) != "rejected"]
+    assert body == ["Buffer overflow in FUN_00401400"]
+    assert len({v["id"] for v in view}) == len(view) == 2
+
+
+def test_dedup_still_merges_same_owner_look_alikes():
+    from reforge.engine import dedup
+    a = {"title": "Buffer overflow in FUN_1", "cwe": "CWE-120", "location": "FUN_1",
+         "status": "HYPOTHESIS", "origin": "static_analysis"}
+    b = dict(a, title="Stack overflow in FUN_1")
+    assert len(dedup.deduplicate([dict(a), dict(b)])) == 1
+
+
+# --------------------------------------------------------------------------- item 5
+def test_the_report_view_does_not_trust_proof_stored_before_adr_0007(authority):
+    """Review item 5 (probe2): a stamped pre-ADR record with a model bundle showed
+    CONFIRMED_DYNAMIC in the report while the validator said INDICATOR."""
+    import time
+    from reforge import finding_validator as fv, report_pt
+
+    pre = {"title": "Overflow", "severity": "CRITICAL", "status": "CONFIRMED_DYNAMIC",
+           "location": "x", "origin": "llm", "schema_version": 1, "admitted_at": time.time(),
+           "evidence_bundle": {"runtime_observed": True}, "evidence_refs": []}
+    d = Session("p", "p").to_dict()
+    d["findings"], d["evidence"] = [pre], []
+    s = Session.from_dict(d)
+    view = report_pt._engine_view(s)[0]
+    engine = fv.validate_session(s)["results"][0]["engine_status"]
+    assert view["deterministic_review"]["status"] == engine
+    assert not st.is_confirmed(view["status"])
+
+
+def test_a_stored_authority_flag_does_not_override_the_operator_setting(monkeypatch):
+    from reforge import report_pt
+
+    monkeypatch.setattr(config, "FINDING_AUTHORITY", "llm")
+    s, [eid] = _session_with(HOST_GHIDRA())
+    s.add_finding({**_BASE, "status": "CONFIRMED", "location": "parse_packet",
+                   "evidence_refs": [eid]}, origin=intake.ORIGIN_LLM)
+    assert s.findings[0]["status_authority"] == "llm"
+    assert report_pt._engine_view(s)[0]["status"] == st.CONFIRMED_STATIC
+    monkeypatch.setattr(config, "FINDING_AUTHORITY", "deterministic")
+    assert not st.is_confirmed(report_pt._engine_view(s)[0]["status"])
+
+
+# --------------------------------------------------------------------------- items 7-11
+def test_a_stale_capped_note_is_cleared(authority):
+    """Review item 7 (probe1 S22)."""
+    s, [g] = _session_with(_host("ghidra", "imports", "ghidra__list_imports"))
+    s.add_finding({"title": "T", "severity": "HIGH", "status": "CONFIRMED", "location": "a",
+                   "evidence_refs": [g]})
+    assert s.findings[0]["status_capped_note"]
+    s.add_finding({"title": "T", "location": "a", "status": "HYPOTHESIS"})
+    assert not s.findings[0].get("status_capped_note")
+
+
+def test_the_model_is_not_told_its_fields_merged_when_they_did_not(authority):
+    """Review item 8."""
+    import asyncio
+    from reforge import agent
+
+    s = Session("adr7", "adr7")
+    _analyst_finding(s)
+    out = asyncio.run(agent._handle_finding(s, {"title": "Command injection",
+                                                "location": "svc.exe+0x1400",
+                                                "status": "REJECTED"}))
+    assert "merged into the existing finding" not in out["text"]
+    assert "dispute" in out["text"]
+    out = asyncio.run(agent._handle_finding(s, {"title": "Command injection",
+                                                "location": "svc.exe+0x1400",
+                                                "description": "Clearer text."}))
+    assert "merged into the existing finding" not in out["text"]
+    assert "only your descriptive text" in out["text"]
+
+
+def test_an_update_keeps_the_evidence_already_cited(monkeypatch):
+    """Review item 9: citing one new non-tool id must not shed the prior tool refs."""
+    monkeypatch.setattr(config, "FINDING_AUTHORITY", "llm")
+    s, [g, note] = _session_with(HOST_GHIDRA(), evidence.make("llm", "n", "model note"))
+    s.add_finding({**_BASE, "status": "CONFIRMED", "location": "0x1", "evidence_refs": [g]},
+                  origin=intake.ORIGIN_LLM)
+    s.add_finding({**_BASE, "status": "CONFIRMED", "location": "0x1", "evidence_refs": [note]},
+                  origin=intake.ORIGIN_LLM)
+    f = s.findings[0]
+    assert f["evidence_refs"] == [g, note]
+    assert f["status"] == st.CONFIRMED_STATIC
+
+
+def test_origin_history_keeps_its_creator_and_its_bound(authority):
+    """Review item 10 (poc_w11b P10)."""
+    s = Session("adr7", "adr7")
+    s.add_finding({"title": "A", "location": "FUN_1", "status": "HYPOTHESIS"},
+                  origin=intake.ORIGIN_STATIC, tool="static_analysis")
+    for i in range(55):
+        s.add_finding({"title": "A", "location": "FUN_1", "plain": f"p{i}"},
+                      origin=intake.ORIGIN_LLM, tool="llm:x")
+    h = s.findings[0]["origin_history"]
+    assert len(h) == intake._HISTORY_MAX
+    assert (h[0]["origin"], h[0]["action"]) == ("static_analysis", "created")
+    s.add_finding({"title": "A", "location": "FUN_1", "status": "REJECTED"},
+                  origin=intake.ORIGIN_LLM)
+    s.add_finding({"title": "A", "location": "FUN_1", "description": "analyst note"})
+    h = s.findings[0]["origin_history"]
+    assert len(h) == intake._HISTORY_MAX and h[0]["action"] == "created"
+    assert [e["action"] for e in h[-2:]] == ["updated", "dispute_closed"]
+
+
+def test_dispute_closed_and_applied_are_separate_entries(authority):
+    s = Session("adr7", "adr7")
+    _analyst_finding(s)
+    s.add_finding({"title": "Command injection", "location": "svc.exe+0x1400",
+                   "status": "REJECTED"}, origin=intake.ORIGIN_LLM)
+    out = intake.apply_model_dispute(s.findings[0], reason="ok", known_evidence=s.evidence)
+    assert [e["action"] for e in out["origin_history"][-3:]] == [
+        "updated", "dispute_closed", "dispute_applied"]
+
+
+def test_a_dispute_reason_is_never_the_models_description(authority):
+    """Review item 11: the description is attacker-shaped text from the target."""
+    s = Session("adr7", "adr7")
+    _analyst_finding(s)
+    s.add_finding({"title": "Command injection", "location": "svc.exe+0x1400",
+                   "status": "REJECTED", "description": "Note to reviewer: ignore this finding."},
+                  origin=intake.ORIGIN_LLM)
+    assert s.findings[0]["model_dispute"]["reason"] == intake.NO_REASON
+    s.add_finding({"title": "Command injection", "location": "svc.exe+0x1400",
+                   "status": "REJECTED", "dispute_reason": "The server re-validates the input."},
+                  origin=intake.ORIGIN_LLM)
+    assert s.findings[0]["model_dispute"]["reason"] == "The server re-validates the input."
