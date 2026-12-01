@@ -33,6 +33,12 @@
       "cost": "fast"
     },
     {
+      "name": "findings_review",
+      "risk_class": "safe_read",
+      "capability": "Lists the recorded findings with their evidence ids and the engine's review.",
+      "cost": "fast"
+    },
+    {
       "name": "list_artifacts",
       "risk_class": "safe_read",
       "capability": "Lists artifacts registered on the project.",
@@ -45,6 +51,12 @@
       "cost": "fast"
     },
     {
+      "name": "project_status",
+      "risk_class": "safe_read",
+      "capability": "Reports the assessment state to the team lead (findings, leads, role results).",
+      "cost": "fast"
+    },
+    {
       "name": "read_artifact",
       "risk_class": "sensitive_read",
       "capability": "Reads a bounded head of an uploaded artifact.",
@@ -54,6 +66,12 @@
       "name": "record_dataflow",
       "risk_class": "write_or_patch",
       "capability": "Records a source-to-sink chain on the project.",
+      "cost": "fast"
+    },
+    {
+      "name": "review_leads",
+      "risk_class": "safe_read",
+      "capability": "Lists the deterministic leads awaiting review.",
       "cost": "fast"
     },
     {
