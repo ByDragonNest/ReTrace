@@ -7,6 +7,7 @@ import logging
 import asyncio
 import re
 import secrets
+import time
 import traceback
 import unicodedata
 from typing import Any, Dict, List, Optional
@@ -1782,14 +1783,94 @@ async def _ensure_static(session: Session) -> None:
                        report=res.get("report_markdown", ""))
 
 
-def _enforce_budget(session: Session) -> None:
-    """Refuse a turn that would run past the project's spend ceiling.
+def _enforce_budget(session: Session, provider: str = "", model: str = "", *,
+                    sys_prompt: str = "", tools: Optional[List[Dict[str, Any]]] = None) -> None:
+    """Refuse the model call that would take the project past its spend ceiling
+    (`model_gateway.BudgetExceeded`).
 
-    Before the model is called, not after: a ceiling checked afterwards is an invoice.
+    Before the model is called, not after: a ceiling checked afterwards is an invoice. The spend
+    is the live session's (every role of a team run writes to the same `llm_usage`, so the budget
+    is shared across roles), and the next call is bounded from the request about to be sent
+    (`sys_prompt`, the session's messages and `tools`; `llm_cost.projected_call_usd`). A local
+    model costs nothing per token, so it is never refused here, whatever the project spent on a
+    cloud model before and whatever its price row says.
     """
+    from . import llm_cost
     from . import model_gateway as _mg
 
-    _mg.check_budget(getattr(session, "id", ""), config)
+    provider = provider or getattr(config, "LLM_PROVIDER", "")
+    if provider == "local":
+        return
+    model = model or config.active_model()
+    nxt = 0.0
+    if float(getattr(config, "PROJECT_BUDGET_USD", 0.0) or 0.0) > 0:   # 0: unlimited, skip sizing
+        nxt = llm_cost.projected_call_usd(
+            provider, model,
+            request_chars=_request_chars(sys_prompt, getattr(session, "messages", []), tools or []),
+            max_output_tokens=getattr(config, "MAX_TOKENS", 4096))
+    _mg.check_budget(getattr(session, "id", ""), config,
+                     spent=llm_cost.spent_usd(getattr(session, "llm_usage", []) or []),
+                     next_call_usd=nxt, model=model)
+
+
+def _run_role_name(session: Session) -> str:
+    """Who is making this model call: the active team role, the team lead, or a single agent."""
+    role = getattr(session, "active_role", None)
+    if role:
+        return str(role.get("name") or "role")
+    return "lead" if getattr(session, "_lead_mode", False) else "single"
+
+
+def _phase_key(session: Session) -> str:
+    try:
+        from . import workflow as _wf
+        return str(_wf.guidance(session).get("phase") or "")
+    except Exception:  # noqa: BLE001 - attribution must never break a turn
+        return ""
+
+
+def _request_chars(sys_prompt: str, messages: List[Dict[str, Any]], tools: List[Dict[str, Any]]) -> int:
+    """Size of the request about to be sent, as serialised text (an over-count, on purpose: it
+    bounds the cost of the call)."""
+    try:
+        return (len(sys_prompt or "") + len(json.dumps(messages, default=str))
+                + len(json.dumps(tools, default=str)))
+    except Exception:  # noqa: BLE001
+        return len(sys_prompt or "") + _history_tokens(messages) * 4
+
+
+def _account_tool_time(session: Session, row: Dict[str, Any], t_step: float, t_tools: float,
+                       rows_before: int) -> None:
+    """Add the step's tool time (`tool_ms`) and whole duration (`step_ms`) to its usage row.
+
+    A lead's `delegate` runs a whole role inside this step; the role's steps have rows of their
+    own (those added since `rows_before`), so their time is taken out here and is counted once.
+    """
+    if not row:
+        return
+    try:
+        now = time.perf_counter()
+        nested = sum(int(r.get("step_ms") or 0) for r in session.llm_usage[rows_before:])
+        row["tool_ms"] = max(0, int(round((now - t_tools) * 1000)) - nested)
+        row["step_ms"] = max(0, int(round((now - t_step) * 1000)) - nested)
+    except Exception:  # noqa: BLE001 - accounting must never break a turn
+        pass
+
+
+async def _budget_stop(session: Session, exc: Exception) -> None:
+    """Tell the analyst the spend ceiling stopped the run, once per turn: a role stopped by the
+    ceiling hands back to the lead, which stops on its next step without repeating it."""
+    if getattr(session, "_budget_refusal", None) is not None:
+        return
+    session._budget_refusal = exc
+    who = _run_role_name(session)
+    whom = "The analysis" if who in ("single", "lead") else f"The {who} role, and the analysis,"
+    log.warning("[%s] spend ceiling: model call refused before it was sent (%s)", session.id, who)
+    await session.emit("note", text=f"Spend ceiling reached. {whom} stopped before the next model "
+                                    f"call: {exc}.")
+    await session.emit("budget_exceeded", role=who, spent_usd=getattr(exc, "spent", None),
+                       ceiling_usd=getattr(exc, "ceiling", None),
+                       next_call_usd=getattr(exc, "next_call", None))
 
 
 async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
@@ -1807,7 +1888,12 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
     ctx_warned = False
     stagnation = 0
     session._call_counts = {}
+    if not getattr(session, "active_role", None):
+        session._budget_refusal = None      # a new turn; a role's refusal stops its lead's turn
     for step in range(1, max_steps + 1):
+        if getattr(session, "_budget_refusal", None) is not None:
+            break                           # a role hit the ceiling: the analyst was told
+        t_step = time.perf_counter()
         tools = build_tools(session, registry, provider=provider_name)
         # A search counts for the step after it and no longer: the list built above has used it,
         # so later steps go back to mode tools plus recency (a tool used meanwhile comes back).
@@ -1845,16 +1931,31 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
             sys_prompt = config.system_prompt(getattr(session, "mode", "auto"), provider=provider_name)
         if system_prompt is not None:
             sys_prompt = system_prompt(sys_prompt)
+        from . import model_gateway as _mg
+        try:
+            _enforce_budget(session, provider_name, model_name, sys_prompt=sys_prompt, tools=tools)
+        except _mg.BudgetExceeded as exc:
+            await _budget_stop(session, exc)
+            break
+        phase = _phase_key(session)
+        t_call = time.perf_counter()
         result = await llm.run(sys_prompt, session.messages, tools, _delta)
+        call_ms = (time.perf_counter() - t_call) * 1000
         last_text = result.text or last_text
-        if getattr(result, "usage", None):
-            try:
-                from . import llm_cost
-                usage_row = llm_cost.usage_entry(provider_name, model_name, result.usage, step)
-                session.add_llm_usage(usage_row)
-                await session.emit("usage", last=usage_row, summary=session.usage_summary())
-            except Exception as exc:
-                log.debug("[%s] LLM cost could not be estimated: %s", session.id, exc)
+        # Every call gets a row, with its duration, whether or not the provider reported tokens
+        # (a local server often does not): time is what a local run costs.
+        usage_row: Dict[str, Any] = {}
+        try:
+            from . import llm_cost
+            usage_row = llm_cost.usage_entry(provider_name, model_name,
+                                             getattr(result, "usage", None) or {}, step,
+                                             duration_ms=call_ms, role=_run_role_name(session),
+                                             phase=phase)
+            usage_row["step_ms"] = int(round((time.perf_counter() - t_step) * 1000))
+            session.add_llm_usage(usage_row)
+            await session.emit("usage", last=usage_row, summary=session.usage_summary())
+        except Exception as exc:
+            log.debug("[%s] LLM cost could not be estimated: %s", session.id, exc)
         await session.emit("assistant_end")
         log.info("[%s] 💬 reply %d chars | tool_calls=%d stop=%s", session.id,
                  len(result.text or ""), len(result.tool_calls), result.stop_reason)
@@ -1878,10 +1979,12 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
             f_before = len(session.findings)
             c_before = len(session._call_counts)
             offered = offered_tool_names(session, registry, tools, provider_name)
+            t_tools, rows_before = time.perf_counter(), len(session.llm_usage)
             # Every call gets a result bound to its own id, whatever the dispatcher returned.
             results = [_llm_mod.as_tool_result(c, await _dispatch(session, host, registry, c,
                                                                   offered=offered))
                        for c in result.tool_calls]
+            _account_tool_time(session, usage_row, t_step, t_tools, rows_before)
             _note_used(session, registry, result.tool_calls, offered)
             session.messages.append({"role": "tool", "results": results})
             # Dynamic analysis: the agent asked the operator to reload the binary. End the turn
