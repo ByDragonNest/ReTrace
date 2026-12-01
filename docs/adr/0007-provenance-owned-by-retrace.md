@@ -219,7 +219,7 @@ severity, and its CVSS vector.
   it, a host runtime record is cited, it is attached to another module (`mod+0x..`,
   `0x.. in mod`, `mod!0x..`; a module named elsewhere in the location does not count), or it
   has the shape of a 64-bit runtime address (4 GiB and up, user space) and is not within 4 GiB
-  above the preferred base (an invented `0x140099999` on a PE at 0x140000000 stays a failure).
+  of the preferred base, on either side (an invented `0x140099999` on a PE at 0x140000000 stays a failure).
 - `function_known` fails on a name only against a complete ELF `.symtab` (mangled names matched
   by their parts, Go `pkg.Func` names as written); a PE without debug symbols, a stripped ELF or
   a Rust v0 binary never fails. A name next to a grounded address is a label. A dotted word is a
@@ -229,14 +229,17 @@ severity, and its CVSS vector.
   static baseline's worker thread; import facts, record words and xref answers are cached by
   content; an admission reads only the xref answers about the sinks the finding names; the
   validator route runs in a worker thread. The cache is cleared when a project is deleted.
-- The anti-FP rule `overflow_from_strcpy_import` is satisfied, for a declared
-  CONFIRMED_DYNAMIC only, by a cited host runtime record bound to the sink: a breakpoint on the
-  API (`BreakAtApiAndInspect`), the arguments read at the call (`ReadCallArguments`) or a Frida
-  sink trace whose text names the sink, or a breakpoint (`BreakAndInspect`) at the claimed call
-  site. A `WaitForBreak` at the loader's breakpoint, `MemoryRead` or `ReadStringSmart` never is
-  (security re-check N1).
-- Caches: at most 32 record-facts entries and 16 MB of record text; at most 32 host records
-  read per finding; the cited records are read in a worker thread before admission
+- The anti-FP rule `overflow_from_strcpy_import` is not lifted by any runtime record (lead's
+  decision, fix round 3). Two attempts to lift it were bypassable because the model chooses both
+  the location and the cited records: any host runtime record, then a "sink-bound" one (a
+  BreakAtApiAndInspect hit by the CRT itself, a Frida hook list that only names the sink, a
+  breakpoint whose address the model copies into the location, any hex word in the output). The
+  follow-up that will lift it binds a runtime record to the call site: a caller or return
+  address rebased into the claimed function, a `stopped_at` resolved in the image to the claimed
+  call site, or Frida event counts for that call site. Until then the analyst confirms.
+- Caches: at most 32 record-facts entries and 16 MB of record text, all four caches behind one
+  lock; at most 32 host records read per finding, and a finding citing more is unverifiable
+  where a name or address could be in the rest; the cited records are read in a worker thread before admission
   (`grounding.prewarm`, from `add_finding` and the bridge); a deleted project's entries alone
   are dropped.
 - `severity.norm_severity` reads a numeric score through `cvss.band`. CVSS "NONE" is written

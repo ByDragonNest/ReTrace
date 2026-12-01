@@ -166,30 +166,27 @@ def test_a_claim_held_down_by_an_anti_fp_rule_names_the_rule(llm_first):
     """The strcpy anti-FP rule resets the reasons to "no observed use": the model is told which
     rule fired.
 
-    W2-9 fix round 1 (lead's item 18): a cited runtime record the host produced now satisfies
-    this rule, so the dynamic claim this test used to make no longer trips it (see the next
-    test); a static claim, with no runtime record, still does."""
+    Split in W2-9: this half shows the rule on a static claim; the next test shows it fires on
+    a dynamic claim that cites a host runtime record, too."""
     s, eid = _session_with_ghidra()
     text = _record(s, status="CONFIRMED_STATIC", location="0x401200",
                    evidence_refs=[eid])["text"]
     assert "anti-FP[overflow_from_strcpy_import]" in text
 
 
-def test_a_host_runtime_record_satisfies_the_strcpy_rule(llm_first):
-    """A runtime-confirmed strcpy overflow is not "an imported strcpy": no rule is named, the
-    engine agrees on CONFIRMED_DYNAMIC, and the model is not asked for the runtime record it
-    already cites. The record must observe the sink itself (W2-9 fix round 2): a breakpoint on
-    the strcpy API."""
+def test_a_dynamic_claim_with_a_runtime_record_still_trips_the_strcpy_rule(llm_first):
+    """W2-9 fix round 3 (lead's decision): no runtime record lifts the rule until ReTrace ties
+    one to the claimed call site, so a dynamic claim with a host runtime record still names the
+    rule, and the model is not asked for the runtime record it already cites."""
     s, eid = _session_with_ghidra()
     rt = s.add_evidence(evidence.make("x64dbg", "hit", json.dumps(
         {"hit": True, "api": "msvcrt.dll!strcpy", "args": [1]}),
         tool_name="x64dbg__BreakAtApiAndInspect"))
     text = _record(s, status="CONFIRMED_DYNAMIC", location="0x401200",
                    evidence_refs=[eid, rt])["text"]
-    assert "anti-FP[overflow_from_strcpy_import]" not in text
+    assert "anti-FP[overflow_from_strcpy_import]" in text
     assert "a runtime record of a debugger call" not in text
-    assert s.findings[0]["deterministic_review"]["status"] == "CONFIRMED_DYNAMIC"
-    assert "overflow_from_strcpy_import" not in (s.findings[0].get("antifp_fired") or [])
+    assert "overflow_from_strcpy_import" in (s.findings[0].get("antifp_fired") or [])
 
 
 def test_a_location_that_is_not_a_call_site_is_named_as_missing(llm_first):

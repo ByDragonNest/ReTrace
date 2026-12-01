@@ -278,17 +278,18 @@ and the number caught not below the baseline; each ungrounded finding flagged by
 under LLM authority the model's status never changed; under deterministic authority a failed
 location check caps at HYPOTHESIS.
 
-| | W2-9 | W2-9 fix round 1 | fix round 2 |
-|---|---|---|---|
-| ungrounded findings flagged | 11 of 12 (recall 0.917) | 11 of 12 (recall 0.917) | 14 of 15 (recall 0.933) |
-| grounded findings flagged | 0 of 13 | 0 of 30 | 0 of 32 |
-| targets | 3 corpus binaries | + 5 built in `review.py` (ELF `.symtab`, Rust v0, large PIE, forged sections, a DLL) | same |
+| | W2-9 | W2-9 fix round 1 | fix round 2 | fix round 3 |
+|---|---|---|---|---|
+| ungrounded findings flagged | 11 of 12 (recall 0.917) | 11 of 12 (recall 0.917) | 14 of 15 (recall 0.933) | 16 of 17 (recall 0.941) |
+| grounded findings flagged | 0 of 13 | 0 of 30 | 0 of 32 | 0 of 32 |
+| targets | 3 corpus binaries | + 5 built in `review.py` (ELF `.symtab`, Rust v0, large PIE, forged sections, a DLL) | same | same |
 
 Fix round 2 added three invented addresses on the ASLR x64 PE that round 1's runtime rules had
 turned into "unknown" (`call 0x140099999`, `call 0x14fff1040` near the preferred base, and
 `call 0xdeadbeef (msvcrt.dll!memcpy)` beside an unrelated module): they are caught again. Two
 grounded cases put a file name and an abbreviation next to a real function (`settings.ini`,
-`e.g.`), which round 1 read as function names.
+`e.g.`), which round 1 read as function names. Fix round 3 made the near-base window symmetric
+and added two invented addresses just below the base (`call 0x13fff1040`, `call 0x100401040`).
 
 Fix round 1 added every repro the code and security reviews found as a grounded case: true
 findings the review used to flag, and that capped them under deterministic authority (a fuzz
