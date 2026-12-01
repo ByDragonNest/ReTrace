@@ -611,16 +611,37 @@ Accounting is in US dollars, estimated locally from the configured model's price
 """
 
 
-class BudgetExceeded(PermissionError):
-    """The project has spent its allowance for the period."""
+def _usd(value: float) -> str:
+    """Dollars for a message: cents when they say something, four places for a single call."""
+    return f"${value:.2f}" if value >= 0.01 or value == 0 else f"${value:.4f}"
 
-    def __init__(self, project_id: str, spent: float, ceiling: float):
-        super().__init__(
-            f"project '{project_id}' has spent an estimated ${spent:.2f} of its ${ceiling:.2f} "
-            "allowance; further model requests are refused until the ceiling is raised")
+
+class BudgetExceeded(PermissionError):
+    """The project has spent its allowance, or the next request could take it past the ceiling,
+    or the next request cannot be priced while a ceiling is set (`next_call` None)."""
+
+    def __init__(self, project_id: str, spent: float, ceiling: float, *,
+                 next_call: Optional[float] = 0.0, model: str = ""):
+        if next_call is None:
+            text = (f"project '{project_id}' has a spend ceiling of {_usd(ceiling)}, but the model "
+                    f"{model or '(unnamed)'} has no price in ReTrace's table, so its cost cannot be "
+                    "checked against the ceiling; the request was not sent. Add the model's price "
+                    "or set the ceiling to 0 (unlimited) to continue")
+        elif spent >= ceiling:
+            text = (f"project '{project_id}' has spent an estimated {_usd(spent)} of its "
+                    f"{_usd(ceiling)} allowance; further model requests are refused until the "
+                    "ceiling is raised")
+        else:
+            text = (f"project '{project_id}' has spent an estimated {_usd(spent)} of its "
+                    f"{_usd(ceiling)} allowance, and the next model request could cost up to "
+                    f"{_usd(next_call)}, which would pass the ceiling; it was not sent. Raise the "
+                    "ceiling to continue")
+        super().__init__(text)
         self.project_id = project_id
         self.spent = spent
         self.ceiling = ceiling
+        self.next_call = next_call
+        self.model = model
 
 
 def project_spend(project_id: str) -> float:
@@ -642,18 +663,34 @@ def project_spend(project_id: str) -> float:
     return round(total, 4)
 
 
-def check_budget(project_id: str, cfg) -> Dict[str, Any]:
-    """Raise BudgetExceeded when the project is over its ceiling. Returns the accounting.
+def check_budget(project_id: str, cfg, *, spent: Optional[float] = None,
+                 next_call_usd: Optional[float] = 0.0, model: str = "") -> Dict[str, Any]:
+    """Raise BudgetExceeded when the project is over its ceiling, or when the next request could
+    take it past the ceiling. Returns the accounting.
+
+    `spent` is the spend recorded so far; when omitted it is read from the stored project
+    (`project_spend`), which lags a running turn, so the agent loop passes the live figure.
+    `next_call_usd` is an upper bound on the request about to be sent
+    (`llm_cost.projected_call_usd`); None means it cannot be priced, which a set ceiling refuses
+    rather than letting an unpriced model run past it unmeasured.
 
     A ceiling of 0 means unlimited, which is the workstation default: an analyst paying for their
     own key does not need the tool second-guessing them. A team deployment sets a number.
     """
     ceiling = float(getattr(cfg, "PROJECT_BUDGET_USD", 0.0) or 0.0)
-    spent = project_spend(project_id) if project_id else 0.0
+    if spent is None:
+        spent = project_spend(project_id) if project_id else 0.0
+    spent = round(float(spent), 4)
     status = {"project_id": project_id, "spent_usd": spent, "ceiling_usd": ceiling,
-              "unlimited": ceiling <= 0}
-    if ceiling > 0 and spent >= ceiling:
-        record(EgressDecision(False, active_profile(cfg), DataClass.METADATA, "budget", "",
-                              "budget_check", reason=f"spent {spent} of {ceiling}"))
-        raise BudgetExceeded(project_id, spent, ceiling)
-    return status
+              "next_call_usd": next_call_usd, "unlimited": ceiling <= 0}
+    if ceiling <= 0:
+        return status
+    if next_call_usd is None:
+        reason = f"model {model or '?'} has no price; ceiling {ceiling}"
+    elif spent >= ceiling or spent + float(next_call_usd) > ceiling:
+        reason = f"spent {spent} of {ceiling}, next call up to {next_call_usd}"
+    else:
+        return status
+    record(EgressDecision(False, active_profile(cfg), DataClass.METADATA, "budget", model,
+                          "budget_check", reason=reason))
+    raise BudgetExceeded(project_id, spent, ceiling, next_call=next_call_usd, model=model)
