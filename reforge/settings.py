@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 from pathlib import Path
@@ -324,8 +325,33 @@ class Settings(BaseModel):
     @field_validator("local_base_url")
     @classmethod
     def _url_shape(cls, v: str) -> str:
-        if v and not v.startswith(("http://", "https://")):
+        """Empty (no local model), or a well-formed http(s) URL with a real host. A value that is
+        not a URL (`inf`, `http://`, `http://:11434`) would otherwise reach the endpoint
+        classification as a host-less address."""
+        if not v:
+            return v
+        if not v.startswith(("http://", "https://")):
             raise ValueError("local_base_url must start with http:// or https://")
+        problem = url_host_problem(v)
+        if problem:
+            raise ValueError(f"local_base_url is not a usable URL: {problem}")
+        return v
+
+    @field_validator("project_budget_usd", mode="before")
+    @classmethod
+    def _budget_is_a_figure(cls, v: Any) -> Any:
+        """A finite number of dollars, 0 or more. `inf` would be a ceiling nothing can reach, and
+        NaN a ceiling no comparison can apply; neither is a limit."""
+        message = ("project_budget_usd must be a finite amount in US dollars, 0 or more "
+                   "(0 means unlimited)")
+        if isinstance(v, bool):
+            raise ValueError(message)
+        try:
+            figure = float(v)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(message) from None
+        if not math.isfinite(figure) or figure < 0:
+            raise ValueError(message)
         return v
 
     @field_validator("local_model_hosts", mode="before")
@@ -479,6 +505,34 @@ def normalise_model_host(raw: Any) -> str:
     except ValueError:
         pass
     return s if _HOSTNAME.match(s) else ""
+
+
+def url_host_problem(url: str) -> str:
+    """Why `url` is not a usable model endpoint URL, or "" when it is: an http(s) URL with a host
+    that is an IP address or a well-formed host name, a valid port if any, and no whitespace or
+    control characters."""
+    import ipaddress
+    from urllib.parse import urlsplit
+
+    s = str(url or "")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in s):
+        return "it contains whitespace or control characters"
+    try:
+        parts = urlsplit(s)
+        host = (parts.hostname or "").rstrip(".")
+        parts.port                                    # raises on a port that is not a number
+    except ValueError as exc:
+        return f"it cannot be parsed ({exc})"
+    if parts.scheme not in ("http", "https"):
+        return "the scheme must be http or https"
+    if not host:
+        return "it has no host"
+    try:
+        ipaddress.ip_address(host.split("%", 1)[0])
+        return ""
+    except ValueError:
+        pass
+    return "" if _HOSTNAME.match(host) else f"{host!r} is not a host name or an IP address"
 
 
 #: The narrowest a declared network may be broad: an IPv4 network shorter than /16 or an IPv6

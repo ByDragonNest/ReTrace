@@ -847,3 +847,85 @@ def test_each_tool_call_records_its_own_duration(monkeypatch, tmp_path):
     assert entry["tool"] == "ghidra__decompile_function" and entry["duration_ms"] >= 25
     s.log_tool("bridge__x", {}, "ok", False, None)           # callers that do not measure
     assert "duration_ms" not in s.investigation_log[-1]
+
+
+# --------------------------------------------------------------------------- W2-13 round 2
+@pytest.mark.parametrize("value", [float("inf"), "inf", 1e309, "1e309", float("nan"), "nan",
+                                   -1.0, "-0.5", True, "ten dollars", None])
+def test_a_ceiling_that_is_not_a_finite_amount_is_rejected(value):
+    from pydantic import ValidationError
+
+    from reforge.settings import Settings
+    with pytest.raises(ValidationError) as exc:
+        Settings(project_budget_usd=value)
+    assert "project_budget_usd must be a finite amount in US dollars, 0 or more" in str(exc.value)
+
+
+@pytest.mark.parametrize("value", [0, 0.0, 2.5, "3"])
+def test_a_finite_ceiling_is_accepted(value):
+    from reforge.settings import Settings
+    assert Settings(project_budget_usd=value).project_budget_usd == float(value)
+
+
+_BAD_URLS = ["inf", "http://", "https://", "http://:11434/v1", "http://exa mple/v1",
+             "http://gpu.lan:port/v1", "http://bad!host/v1", "http://gpu.lan\n/v1",
+             "http://[::1/v1"]
+
+
+@pytest.mark.parametrize("url", _BAD_URLS)
+def test_a_local_base_url_that_is_not_a_usable_url_is_rejected(url):
+    from pydantic import ValidationError
+
+    from reforge.settings import Settings
+    with pytest.raises(ValidationError) as exc:
+        Settings(local_base_url=url)
+    assert "local_base_url" in str(exc.value)
+
+
+@pytest.mark.parametrize("url", ["", "http://127.0.0.1:11434/v1", "http://localhost:1234/v1",
+                                 "https://gpu-box.lan:11434/v1", "http://[::1]:11434/v1",
+                                 "http://ollama_host:11434/v1", "https://10.1.2.3/v1"])
+def test_a_usable_local_base_url_is_accepted(url):
+    from reforge.settings import Settings
+    assert Settings(local_base_url=url).local_base_url == url
+
+
+@pytest.mark.parametrize("url", ["inf", "http://:11434/v1"])
+def test_the_settings_route_refuses_an_unusable_local_base_url(api, url):
+    before = config.SETTINGS
+    try:
+        resp = api.post("/api/settings", json={"local_base_url": url})
+        assert resp.status_code == 400, resp.text
+        assert "local_base_url" in resp.text and "invalid settings" in resp.text
+        assert config.SETTINGS.local_base_url == before.local_base_url
+        assert config.LOCAL_BASE_URL == before.local_base_url
+    finally:
+        config.SETTINGS = before
+        config._export()
+
+
+@pytest.mark.parametrize("url", ["inf", "http://", "http://:11434/v1", "", None])
+def test_an_unusable_endpoint_is_never_own_compute(monkeypatch, url):
+    """However an unusable URL reaches the running process (an older settings file, a direct
+    assignment), it has no host, so it is neither loopback nor declared: not own compute."""
+    from reforge import model_gateway as mg
+
+    class _Client:
+        provider_name = "local"
+
+    monkeypatch.setattr(config, "LOCAL_MODEL_HOSTS", ["127.0.0.1", "inf"])
+    monkeypatch.setattr(config, "LOCAL_BASE_URL", url)
+    assert mg.is_own_compute(_Client(), "local", config) is False         # from the config
+    client = _Client()
+    client._base_url = url
+    assert mg.is_own_compute(client, "local", config) is False             # from the client
+
+
+def test_an_unusable_local_endpoint_falls_on_the_unpriced_path_and_is_refused(monkeypatch,
+                                                                             tmp_path):
+    fake = _ScriptedModel(usage={})
+    _, events = _turn(monkeypatch, tmp_path, provider="local", model="qwen", ceiling=1.0,
+                      fake=fake, local_url="inf")
+    assert fake.calls == []
+    [note] = _budget_notes(events)
+    assert "qwen has no price" in note
