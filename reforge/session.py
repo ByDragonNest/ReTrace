@@ -259,6 +259,16 @@ class Session:
 
         Returns True if a brand-new finding was added, False if an existing one was updated.
         """
+        return self.admit_finding(finding, origin=origin, tool=tool, tool_version=tool_version)[0]
+
+    def admit_finding(self, finding: Dict[str, Any], *, origin: str = "human",
+                      tool: str = "", tool_version: str = "") -> tuple:
+        """`add_finding`, returning `(added, record)`: the stored record itself.
+
+        Intake normalises title and location (one line, control characters removed), so looking
+        the record up again by the caller's raw strings can miss it; the agent reports the
+        admission outcome to the model from this record.
+        """
         from .engine import intake as _intake
 
         key = self._finding_key(finding)
@@ -277,13 +287,17 @@ class Session:
             prior.clear()
             prior.update(admitted)
             prior["validated"] = True     # touched by an explicit add (e.g. AI validation)
-            return False
+            return False, prior
         self.findings.append(admitted)
-        return True
+        return True, admitted
 
     @staticmethod
     def _finding_key(f: Dict[str, Any]) -> tuple:
-        return ((f.get("title") or "").strip().lower(), (f.get("location") or "").strip().lower())
+        # Normalised as intake stores them (one line, no control characters), so a candidate
+        # whose title carries a newline updates the finding stored from it instead of adding a
+        # second copy.
+        from .engine.intake import _one_line
+        return (_one_line(f.get("title") or "").lower(), _one_line(f.get("location") or "").lower())
 
     def find_finding(self, title: str, location: str = "") -> Optional[Dict[str, Any]]:
         """The stored finding with this (title, location), as add_finding matches it."""

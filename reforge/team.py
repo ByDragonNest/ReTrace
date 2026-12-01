@@ -45,6 +45,9 @@ def _parse(path: Path) -> Optional[Dict[str, Any]]:
     except Exception as exc:  # noqa: BLE001 - a broken role file must not stop the app
         log.warning("role file %s ignored: %s", path, exc)
         return None
+    if not isinstance(meta, dict):
+        log.warning("role file %s ignored: its front matter is not a mapping", path)
+        return None
     name = str(meta.get("name") or "").strip()
     if not name:
         return None
@@ -53,7 +56,9 @@ def _parse(path: Path) -> Optional[Dict[str, Any]]:
         # Fail closed: a typo must not widen what the role may read.
         log.warning("role %s: unknown artifacts scope %r; using 'none'", name, scope)
         scope = "none"
-    servers = [str(s) for s in (meta.get("servers") or [])]
+    # Read outside the try above, so a malformed value must not raise: one bad role file would
+    # otherwise break load_roles() for every role.
+    servers = _str_list(meta, "servers", name)
     # A debugger without a decompiler is a dynamic role even when its file predates `mode:`.
     default_mode = "dynamic" if "x64dbg" in servers and "ghidra" not in servers else "static"
     mode = str(meta.get("mode") or default_mode).strip().lower()
@@ -71,12 +76,36 @@ def _parse(path: Path) -> Optional[Dict[str, Any]]:
         "mode": mode,
         "artifacts": scope,
         # Extra read-only meta tools (agent.ROLE_META_TOOLS); unknown names are ignored there.
-        "meta_tools": ([str(meta["meta_tools"])] if isinstance(meta.get("meta_tools"), str)
-                       else [str(t) for t in (meta.get("meta_tools") or [])]),
-        "max_steps": int(meta.get("max_steps") or 25),
+        "meta_tools": _str_list(meta, "meta_tools", name),
+        "max_steps": _max_steps(meta, name),
         "prompt": body.strip(),
         "source": str(path),
     }
+
+
+_MAX_STEPS_DEFAULT = 25
+
+
+def _str_list(meta: Dict[str, Any], key: str, role: str) -> List[str]:
+    """A front-matter list of names. Anything but a list or tuple is logged and taken as empty."""
+    value = meta.get(key)
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)):
+        log.warning("role %s: '%s' must be a list; ignored", role, key)
+        return []
+    return [str(v) for v in value]
+
+
+def _max_steps(meta: Dict[str, Any], role: str) -> int:
+    value = meta.get("max_steps")
+    if value is None:
+        return _MAX_STEPS_DEFAULT
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        log.warning("role %s: 'max_steps' must be a positive integer; using %d", role,
+                    _MAX_STEPS_DEFAULT)
+        return _MAX_STEPS_DEFAULT
+    return value
 
 
 #: What uploaded artifacts a role may read with read_artifact (front matter `artifacts:`).
