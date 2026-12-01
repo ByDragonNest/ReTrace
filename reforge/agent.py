@@ -854,6 +854,35 @@ _RUNTIME_ACCEPTED = ("Engine review: the cited runtime record was accepted, but 
                      "site.")
 
 
+#: What the model can do about a check of the grounded review (W2-9) that failed.
+_GROUNDING_FIX = {
+    "address_in_image": "Correct the location",
+    "function_known": "Correct the location",
+    "callsite_located": "Correct the location",
+    "evidence_relevant": "Cite the record that shows this location",
+    "evidence_is_tool_output": "Cite the tool record that shows it",
+    "cvss_consistent": "Correct the CVSS vector or the severity",
+    "cwe_matches_sink": "Correct the CWE or the location",
+}
+
+
+def _grounding_fixes(stored: Dict[str, Any]) -> List[str]:
+    """One correction per failed check of the grounded review, from its fixed-wording reason:
+    check names, numbers ReTrace formatted and E- ids only, never a name read from the target
+    (the check's `detail` can hold one and is never quoted here)."""
+    from .engine import grounding as _grounding
+    review = stored.get("deterministic_review") or {}
+    out: List[str] = []
+    for c in _grounding.failed(review.get("grounding")):
+        fix = _GROUNDING_FIX.get(str(c.get("check")))
+        if fix is None:
+            continue
+        line = f"{fix}: {_short(' '.join(_grounding.reason(c).split()), 200).rstrip('.')}."
+        if line not in out:
+            out.append(line)
+    return out[:_FEEDBACK_REASONS]
+
+
 def _admission_feedback(session, args, stored: Dict[str, Any], last: str, *,
                         noted: bool = False, not_applied: bool = False) -> str:
     """The outcome after "Finding recorded": ids not found and the engine's review when it
@@ -899,6 +928,13 @@ def _admission_feedback(session, args, stored: Dict[str, Any], last: str, *,
             parts.append(head + "the cited evidence holds this above INDICATOR, so the engine "
                          "does not see a false positive. Say in the description which check or "
                          "condition stops it.")
+    elif (disagrees and not capped and not applied and _grounding_fixes(stored)
+          and _st.rank(stored_status) <= _st.rank(review.get("status"))):
+        # The status is within what the evidence allows; what does not hold are facts the
+        # finding states about the binary (W2-9). Lowering the status would not fix them.
+        parts.append(head + "facts the finding states do not hold in the binary.")
+        parts.extend(_grounding_fixes(stored))
+        parts.append("Then record the corrected finding with add_finding.")
     elif disagrees or capped:
         if not (noted and applied):
             why = _reason_text(_engine_reasons(stored), declared)
