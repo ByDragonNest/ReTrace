@@ -258,9 +258,14 @@ def build_candidate_chains(sources: List[str], sinks: List[str],
     # are about distinct code locations and the distinction is real.
     groups: Dict[tuple, Dict[str, Any]] = {}
     dropped_implausible = 0
+    # Per class, not per sink: per sink it scanned the whole import list once per sink symbol,
+    # 3 s for a crafted table of 4,000 spellings (W2-4 review).
+    by_class: Dict[str, List[str]] = {}
     for snk in sinks or []:
         klass = sink_class(snk)
-        mitigations = mitigating_symbols(klass, all_symbols or [])
+        if klass not in by_class:
+            by_class[klass] = mitigating_symbols(klass, all_symbols or [])
+        mitigations = by_class[klass]
         for src in sources or []:
             link = linkage(src, snk)
             if not link:

@@ -113,17 +113,20 @@ _STUB_CATALOG = [
     _StubTool("get_xrefs_from", ["address", "offset", "limit"]),
     _StubTool("get_xrefs_to", ["address", "offset", "limit"]),
 ]
-#: Where the stub puts its decoys: a sink's own thunk (the jump into the import) and a function
-#: pointer taken elsewhere. Neither is a call site, and neither may be located.
+#: Where the stub puts its decoys: a sink's own thunk (the jump into the import), a function
+#: pointer taken elsewhere, and a DATA reference from `operator[]`. None is a call site, and none
+#: may be located.
 _DECOY_THUNK = "00405000"
 _DECOY_POINTER = ("00406010", "FUN_00406000")
+#: A DATA reference from a function whose name ends in `[]`: its type must still be read as DATA.
+_DECOY_OPERATOR = "00406020"
 
 
 class StubXrefHost:
     """Answers xref queries from a fixture's declared call sites, in GhidraMCP's line format
     (`From 00401234 in FUN_00401200 [UNCONDITIONAL_CALL]`, addresses without `0x`).
 
-    Every answer for a declared sink also carries the two decoys above, and any tool other than
+    Every answer for a declared sink also carries the three decoys above, and any tool other than
     `get_function_xrefs` answers with addresses from decompiled code. A located row that is not a
     declared call site is therefore a measured defect, not a guess.
     """
@@ -148,6 +151,7 @@ class StubXrefHost:
         lines = [f"From {addr[2:].zfill(8)} in {func} [UNCONDITIONAL_CALL]" for addr, func in sites]
         lines.append(f"From {_DECOY_THUNK} in {name} [UNCONDITIONAL_JUMP]")
         lines.append(f"From {_DECOY_POINTER[0]} in {_DECOY_POINTER[1]} [DATA]")
+        lines.append(f"From {_DECOY_OPERATOR} in operator[] [DATA]")
         return {"is_error": False, "text": "\n".join(lines)}
 
 
@@ -157,8 +161,7 @@ def _localize(fixture, emitted: List[Dict[str, Any]]) -> Dict[str, Any]:
 
     host = StubXrefHost(getattr(fixture, "callsites", None) or {})
     info = _xe._pick_xref_tool(host)
-    symbols = sorted({s for c in emitted if not c.get("_meta")
-                      for s in _xe.split_sinks(c.get("sink", ""))})
+    symbols, _ = _xe.sink_symbols(emitted)        # the job's own fan-out, not a copy of it
     results = asyncio.run(_xe.query_sinks(host, info, symbols,
                                           max_sites=_xe.DEFAULT_SITES_PER_SINK))
     return _xe.localize(emitted, results, xref_tool=info.qualified if info else "")
@@ -172,8 +175,9 @@ def _norm_addr(addr: str) -> str:
 def _score_callsites(fixture, emitted: List[Dict[str, Any]], has_source: bool) -> Dict[str, Any]:
     """Call-site localisation: located ÷ declared, and every located row must be a declared call
     site at `path` tier with a precise location and no invented source."""
+    import re
+
     from reforge import source_to_sink as _s2s
-    from reforge.engine import adapter as _adapter
 
     declared = {(sym, _norm_addr(addr), func)
                 for sym, sites in (getattr(fixture, "callsites", None) or {}).items()
@@ -193,8 +197,11 @@ def _score_callsites(fixture, emitted: List[Dict[str, Any]], has_source: bool) -
             violations.append(f"{key[0]} at {key[1]} claimed tier {row.get('tier')} from an xref")
         if row.get("confidence", 0.0) > _s2s._TIER_CEILING[_s2s.TIER_PATH] + 1e-9:
             violations.append(f"{key[0]} at {key[1]} exceeds the path-tier confidence ceiling")
-        if not _adapter._PRECISE_LOC.search(str(row.get("location") or "")):
-            violations.append(f"{key[0]} at {key[1]} has no precise location")
+        # The address is read from `callsite` only; `location` is display text built from it.
+        if not re.fullmatch(r"0x[0-9a-f]{1,16}", str(row.get("callsite") or "")):
+            violations.append(f"{key[0]} at {key[1]} has no well-formed call-site address")
+        if row.get("location") != (f"{key[2]} @ {key[1]}" if key[2] else key[1]):
+            violations.append(f"{key[0]} at {key[1]} has a location that does not match it")
         if not has_source and row.get("source"):
             violations.append(f"{key[0]} at {key[1]} names source {row['source']!r}, "
                               "but the binary imports none")
