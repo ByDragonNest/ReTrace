@@ -67,11 +67,14 @@ class _Sess:
 
 
 def test_enrich_with_host_localizes_chains():
-    host = _Host([_TI("ghidra", "get_xrefs")])
+    # W2-4: the job runs only a tool the Ghidra manifest declares (an undeclared one needs
+    # approval, and a background job never asks), and reads Ghidra's own line format.
+    host = _Host([_TI("ghidra", "get_function_xrefs")],
+                 reply="From 004012af in FUN_401200 [UNCONDITIONAL_CALL]")
     r = asyncio.run(xe.enrich_chains(_Sess(), host))
-    assert r["xref_tool"] == "ghidra__get_xrefs"
+    assert r["xref_tool"] == "ghidra__get_function_xrefs"
     assert r["total"] >= 1
-    assert r["localized"] >= 1
+    assert r["sinks_localized"] >= 1
     ch = r["chains"][0]
     assert ch["function"] == "FUN_401200"
     assert ch["callsite"] == "0x4012af"
@@ -88,7 +91,7 @@ def test_enrich_without_host_degrades():
     English-only. `xref_tool` must name no tool; which words say that is the UI's business.
     """
     r = asyncio.run(xe.enrich_chains(_Sess(), None))
-    assert r["localized"] == 0
+    assert r["sinks_localized"] == 0
     assert "none" in r["xref_tool"].lower()
     assert "ghidra_" not in r["xref_tool"], "no tool should be named when none was available"
     assert r["total"] >= 1  # the candidate chains are still there

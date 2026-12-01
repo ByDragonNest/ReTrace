@@ -147,25 +147,83 @@ class EvidenceGraph:
             c.commit()
 
     # ---- node/edge primitives -----------------------------------------------
-    def upsert_node(self, node_type: str, key: str, label: str = "",
-                    attrs: Optional[Dict[str, Any]] = None) -> str:
-        """Create or update a node (attributes are merged). Returns the node id."""
+    @staticmethod
+    def _upsert_in(c, node_type: str, key: str, label: str = "",
+                   attrs: Optional[Dict[str, Any]] = None,
+                   new_attrs: Optional[Dict[str, Any]] = None) -> str:
+        """`upsert_node` on an open connection, without committing. `new_attrs` are set only when
+        the node is created (a default that must not overwrite what is already recorded)."""
         node_id = nid(node_type, key)
         attrs = attrs or {}
         now = _now()
+        row = c.execute("SELECT attrs FROM node WHERE id=?", (node_id,)).fetchone()
+        if row:
+            merged = json.loads(row["attrs"] or "{}")
+            merged.update({k: v for k, v in attrs.items() if v not in (None, "")})
+            c.execute("UPDATE node SET label=COALESCE(NULLIF(?,''),label), attrs=?, updated=? "
+                      "WHERE id=?", (label, json.dumps(merged), now, node_id))
+        else:
+            c.execute("INSERT INTO node(id,type,label,attrs,created,updated) "
+                      "VALUES(?,?,?,?,?,?)",
+                      (node_id, node_type, label, json.dumps({**(new_attrs or {}), **attrs}),
+                       now, now))
+        return node_id
+
+    def upsert_node(self, node_type: str, key: str, label: str = "",
+                    attrs: Optional[Dict[str, Any]] = None) -> str:
+        """Create or update a node (attributes are merged). Returns the node id."""
         with closing(self._conn()) as c:
-            row = c.execute("SELECT attrs FROM node WHERE id=?", (node_id,)).fetchone()
-            if row:
-                merged = json.loads(row["attrs"] or "{}")
-                merged.update({k: v for k, v in attrs.items() if v not in (None, "")})
-                c.execute("UPDATE node SET label=COALESCE(NULLIF(?,''),label), attrs=?, updated=? "
-                          "WHERE id=?", (label, json.dumps(merged), now, node_id))
-            else:
-                c.execute("INSERT INTO node(id,type,label,attrs,created,updated) "
-                          "VALUES(?,?,?,?,?,?)",
-                          (node_id, node_type, label, json.dumps(attrs), now, now))
+            node_id = self._upsert_in(c, node_type, key, label, attrs)
             c.commit()
         return node_id
+
+    def record_callsites(self, binary_id: str, rows: List[Dict[str, Any]]) -> int:
+        """Persist located call sites (`xref_enrich`) in ONE transaction: function -> sink
+        `FUNCTION_CALLS_IMPORT` edges carrying the call sites.
+
+        A function node is keyed by its name when there is one (several call sites in one function
+        are one node), else by the call-site address. Call sites, reference types and evidence ids
+        accumulate on the edge. A sink node created here starts `validated: False`; an existing
+        one keeps its validation. No `SOURCE_FLOWS_TO_SINK` edge is written: a located call site
+        establishes no flow from any source. Returns the number of rows written.
+        """
+        written = 0
+        with closing(self._conn()) as c:
+            for row in rows or []:
+                sym = str(row.get("sink") or "")
+                cs = str(row.get("callsite") or "")
+                fn = str(row.get("function") or "")
+                if not sym or not cs:
+                    continue
+                snk = self._upsert_in(c, "sink", sym.lower(), sym, {"located": True},
+                                      new_attrs={"validated": False})
+                fnode = self._upsert_in(c, "function", fn or cs, fn or cs)
+                if binary_id:
+                    c.execute("INSERT OR IGNORE INTO edge(src,dst,type,attrs,created) "
+                              "VALUES(?,?,?,?,?)",
+                              (binary_id, fnode, "BINARY_HAS_FUNCTION", "{}", _now()))
+                edge = c.execute("SELECT attrs FROM edge WHERE src=? AND dst=? AND type=?",
+                                 (fnode, snk, "FUNCTION_CALLS_IMPORT")).fetchone()
+                attrs = json.loads(edge["attrs"] or "{}") if edge else {}
+
+                def add(key: str, values) -> None:
+                    have = list(attrs.get(key) or [])
+                    attrs[key] = have + [v for v in values if v and v not in have]
+
+                add("callsites", [cs])
+                add("ref_types", [row.get("ref_type", "")])
+                add("evidence_refs", list(row.get("evidence_refs") or []))
+                attrs["function"] = fn
+                attrs["tier"] = row.get("tier")
+                if edge:
+                    c.execute("UPDATE edge SET attrs=? WHERE src=? AND dst=? AND type=?",
+                              (json.dumps(attrs), fnode, snk, "FUNCTION_CALLS_IMPORT"))
+                else:
+                    c.execute("INSERT INTO edge(src,dst,type,attrs,created) VALUES(?,?,?,?,?)",
+                              (fnode, snk, "FUNCTION_CALLS_IMPORT", json.dumps(attrs), _now()))
+                written += 1
+            c.commit()
+        return written
 
     def add_edge(self, src_id: str, dst_id: str, edge_type: str,
                  attrs: Optional[Dict[str, Any]] = None) -> None:
