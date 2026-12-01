@@ -2870,6 +2870,7 @@ async function fetchProjects(){
    died with "Connection error". `llm_reachable` is null when the question does not apply. */
 function renderLlmBanner(st){
   const el=$("#llmBanner"); if(!el) return;
+  if(st.settings_problem){ el.textContent=st.settings_problem; el.hidden=false; return; }   // e.g. an unreadable spend ceiling
   if(!st.llm_available){ el.textContent=t("banner.noLlm"); el.hidden=false; return; }
   if(st.llm_reachable===false){
     el.textContent=t("banner.llmUnreachable").replace("{model}", st.model||"?").replace("{url}", st.llm_base_url||"");
@@ -3161,7 +3162,7 @@ $("#settingsBtn").addEventListener("click",async()=>{
   $("#setAnthModel").value=s.anthropic_model||""; $("#setAnthKey").value="";
   $("#setAnthKey").placeholder=s.has_anthropic_key?(s.anthropic_key_masked||"•••• (set)"):"sk-ant-…";
   const sm=document.querySelector(`input[name=safety][value="${s.safety_mode||"assisted"}"]`); if(sm) sm.checked=true;
-  showEndpointProblem([s.local_endpoint_problem, s.local_model_hosts_warning].filter(Boolean).join(" "), ""); $("#setPersist").checked=false; $("#settingsModal").hidden=false;
+  showEndpointProblem([s.local_endpoint_problem, s.local_model_hosts_warning, s.project_budget_problem].filter(Boolean).join(" "), ""); $("#setPersist").checked=false; $("#settingsModal").hidden=false;
 });
 $("#closeSettings").addEventListener("click",()=>$("#settingsModal").hidden=true);
 $("#closeSettings2").addEventListener("click",()=>$("#settingsModal").hidden=true);
@@ -3181,7 +3182,7 @@ $("#saveSettings").addEventListener("click",async()=>{
     const model=r.provider_resolved==="local"?r.local_model:r.anthropic_model;
     renderModel(r.provider_resolved,model); renderSafety(r.safety_mode); $("#llmBanner").hidden=r.provider_resolved!=="none"?true:false;
     if(r.persist_error) $("#setMsg").textContent="Error: "+r.persist_error;
-    else showEndpointProblem([r.local_endpoint_problem, r.local_model_hosts_warning].filter(Boolean).join(" "),
+    else showEndpointProblem([r.local_endpoint_problem, r.local_model_hosts_warning, r.project_budget_problem].filter(Boolean).join(" "),
                              body.persist?"Applied and saved":"Applied");
   } catch(e){ $("#setMsg").textContent="Error: "+e; }
   finally{ $("#saveSettings").textContent="Apply"; $("#saveSettings").disabled=false; }

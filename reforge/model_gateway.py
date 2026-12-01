@@ -508,6 +508,9 @@ async def attempt_hook(request) -> None:
     elif state["target"] != target:
         raise EgressMismatch(decision, "a second, different request rode on one egress decision")
     state["attempts"] += 1
+    metered = _TRANSPORT.get()
+    if metered is not None:
+        metered["attempts"] += 1             # passed every check: the request goes out now
     if state["attempts"] > 1:
         record(EgressDecision(decision.allowed, decision.profile, decision.data_class,
                               decision.provider, decision.model, decision.purpose,
@@ -527,13 +530,49 @@ def end_send() -> None:
     _SEND.set(None)
 
 
+# What the transport did for the model call being metered (`llm_cost.MeteredCall`): requests that
+# passed `attempt_hook` and went out, responses received, and responses that a provider bills (a
+# 2xx; a 4xx, a 429 or a 5xx is refused work). `MeteredCall.open` installs a fresh record, its
+# exit reads it: a call that never went out, or was only ever refused, costs nothing.
+_TRANSPORT: _contextvars.ContextVar = _contextvars.ContextVar("retrace_metered_transport",
+                                                              default=None)
+
+
+def begin_transport_record():
+    """Start recording the transport of one metered call. Returns (token, record)."""
+    record_ = {"attempts": 0, "responses": 0, "billable": 0}
+    return _TRANSPORT.set(record_), record_
+
+
+def end_transport_record(token) -> None:
+    try:
+        _TRANSPORT.reset(token)
+    except (ValueError, RuntimeError):       # reset from another context: forget it instead
+        _TRANSPORT.set(None)
+
+
+async def response_hook(response) -> None:
+    """httpx `response` event hook: counts the responses of the metered call, and the billable
+    (2xx) ones."""
+    metered = _TRANSPORT.get()
+    if metered is None:
+        return
+    metered["responses"] += 1
+    try:
+        if 200 <= int(response.status_code) < 300:
+            metered["billable"] += 1
+    except (TypeError, ValueError):
+        pass
+
+
 def http_client(*, timeout: float, trust_env: bool = False):
-    """The httpx client a provider sends with: no redirects, proxies only when `trust_env`, and
-    `attempt_hook` on every request."""
+    """The httpx client a provider sends with: no redirects, proxies only when `trust_env`,
+    `attempt_hook` on every request and `response_hook` on every response."""
     import httpx
 
     return httpx.AsyncClient(timeout=timeout, trust_env=trust_env, follow_redirects=False,
-                             event_hooks={"request": [attempt_hook]})
+                             event_hooks={"request": [attempt_hook],
+                                          "response": [response_hook]})
 
 
 def display_url(url: str) -> str:
@@ -721,6 +760,14 @@ def check_budget(project_id: str, cfg, *, spent: Optional[float] = None,
     A ceiling of 0 means unlimited, which is the workstation default: an analyst paying for their
     own key does not need the tool second-guessing them. A team deployment sets a number.
     """
+    unreadable = str(getattr(cfg, "PROJECT_BUDGET_UNREADABLE", "") or "")
+    if unreadable:
+        # A configured ceiling that could not be read is not "unlimited" (config.py).
+        record(EgressDecision(False, active_profile(cfg), DataClass.METADATA, "budget", model,
+                              "budget_check", reason="the configured ceiling could not be read"))
+        raise BudgetExceeded(project_id, 0.0, float("nan"), model=model,
+                             invalid="the configured ceiling (project_budget_usd) could not be "
+                                     "read at startup")
     ceiling = _as_float(getattr(cfg, "PROJECT_BUDGET_USD", 0.0) or 0.0)
     if spent is None:
         spent = project_spend(project_id) if project_id else 0.0

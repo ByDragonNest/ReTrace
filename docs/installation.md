@@ -251,9 +251,25 @@ ledger.
   loopback address, or on a host listed in `local_model_hosts`, runs on your own compute and
   costs nothing per token. A local model pointed anywhere else, and a cloud model missing from
   the price table, cannot be priced, so it is refused while a ceiling is set.
+- **A declared host is trusted to be yours.** ReTrace does not check whether a host listed in
+  `local_model_hosts` charges per token: declaring it is your statement that it is your own
+  compute, and its calls are then never counted or refused. Never declare a hosted, paid API
+  there (an OpenAI-compatible service, OpenRouter and the like): its spend would bypass the
+  ceiling entirely. Leave such a service undeclared, and a set ceiling refuses it.
 
-A call that fails or is cancelled after it was sent is counted at its bound, since the provider
-may have billed it.
+A call that fails or is cancelled after it went out is counted at its bound for each attempt
+the provider answered with success, or that was still running when it timed out or was
+cancelled, since the provider may have billed it. A call that never left the machine (refused
+by the egress gateway, connection refused, a DNS failure) or that the provider refused (4xx,
+429, 5xx) costs nothing. Every usage record is written to the project's journal as it changes,
+so a crash in the middle of a turn does not lose it.
+
+The ceiling must be a finite amount. If a configured value cannot be read at startup (`inf`,
+`nan`, a negative or a non-number, in `settings.json` or `REFORGE_PROJECT_BUDGET_USD`), ReTrace
+does not fall back to "unlimited": every call that is not on your own compute is refused until
+the value is corrected and ReTrace restarted, and the status banner and Settings say so. Other
+settings that could not be read fall back to their defaults one by one; the rest of the
+configuration is kept.
 
 ## MCP servers
 

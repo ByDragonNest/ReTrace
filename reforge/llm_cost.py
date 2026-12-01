@@ -11,6 +11,7 @@ import logging
 import math
 import re
 import time
+import uuid
 from typing import Any, Dict, Optional
 
 log = logging.getLogger("reforge.llm_cost")
@@ -275,6 +276,27 @@ def _usage_is_sane(usage: Dict[str, Any]) -> bool:
     return True
 
 
+_NEVER_CONNECTED = frozenset({"ConnectError", "ConnectTimeout", "PoolTimeout"})
+_MAY_HAVE_RUN = frozenset({"ReadTimeout", "WriteTimeout", "ReadError", "WriteError",
+                           "RemoteProtocolError", "TimeoutException", "APITimeoutError",
+                           "CancelledError", "TimeoutError"})
+
+
+def _in_flight_may_bill(exc_type, exc) -> bool:
+    """Whether a request that got no response may still have been processed (and billed): it
+    timed out or was cancelled after it was written. Not when it never connected (refused, DNS)."""
+    names = {exc_type.__name__}
+    seen = 0
+    cur = exc
+    while cur is not None and seen < 10:
+        names.add(type(cur).__name__)
+        cur = cur.__cause__ or cur.__context__
+        seen += 1
+    if names & _NEVER_CONNECTED:
+        return False
+    return bool(names & _MAY_HAVE_RUN)
+
+
 class MeteredCall:
     """One model call, accounted from before it is sent until it ends. The single place where a
     call meets the spend ceiling: the agent loop, `/api/local-assist`, the strings reclassify and
@@ -285,9 +307,11 @@ class MeteredCall:
     it bounds the call (`projected_call_usd`), checks the ceiling against the live spend of
     `session.llm_usage` (raising `model_gateway.BudgetExceeded`, nothing sent), and records a
     provisional row priced at the bound. `settle(usage)` replaces that row, in place, with the
-    real figure. A call that raises, `CancelledError` included, leaves the provisional row,
-    marked with what ended it: a stream dropped after the provider generated tokens is still
-    counted. A call on own compute writes its row only when it returns."""
+    real figure. A call that raises, `CancelledError` included, is accounted by what reached the
+    provider (`_account_failure`): a stream dropped after the provider generated tokens is still
+    counted, a request the gateway refused before sending is not. A call on own compute writes
+    its row only when it returns. Every row is also journalled as it changes
+    (`Session.journal_usage`), so a crash mid-turn does not lose it."""
 
     def __init__(self, session, *, llm, provider: str, model: str, payload: Any,
                  step: Optional[int] = None, role: Optional[str] = None,
@@ -299,12 +323,20 @@ class MeteredCall:
         self.payload = payload
         self.step, self.role, self.phase, self.purpose = step, role, phase, purpose
         self.cfg = cfg
+        # Priced by the model the client actually sends to (`AnthropicLLM._model`,
+        # `LocalLLM._model`) when it says, not by the configured name the caller passed.
+        sent_model = getattr(llm, "_model", None)
+        if isinstance(sent_model, str) and sent_model:
+            self.model = sent_model
+        self.call_id = uuid.uuid4().hex
         self.own_compute = False
         self.bound: Optional[float] = 0.0
         self.row: Optional[Dict[str, Any]] = None
         self._opened = False
         self._settled = False
         self._t0 = 0.0
+        self._transport: Optional[Dict[str, int]] = None
+        self._transport_token = None
 
     def _config(self):
         if self.cfg is None:
@@ -316,6 +348,7 @@ class MeteredCall:
         return _ms((time.perf_counter() - self._t0) * 1000) if self._t0 else 0
 
     def _stamp(self, row: Dict[str, Any]) -> Dict[str, Any]:
+        row["call_id"] = self.call_id
         if self.role:
             row["role"] = str(self.role)
         if self.phase:
@@ -359,12 +392,38 @@ class MeteredCall:
             self.row = self._bound_row(COST_PROVISIONAL)
             self.row["provisional"] = True
             self.session.add_llm_usage(self.row)
+            self._journal("open")
+        self._transport_token, self._transport = _mg.begin_transport_record()
         self._opened = True
         self._t0 = time.perf_counter()
         return self
 
     def __enter__(self) -> "MeteredCall":
         return self.open()
+
+    def _journal(self, op: str) -> None:
+        write = getattr(self.session, "journal_usage", None)
+        if callable(write) and self.row is not None:
+            write(op, self.row)
+
+    def _drop(self, reason: str) -> None:
+        """The call cost nothing: it never went out, or every response refused it."""
+        usage = getattr(self.session, "llm_usage", None)
+        if isinstance(usage, list):
+            for i, r in enumerate(usage):
+                if r is self.row:
+                    del usage[i]
+                    break
+        if self.row is not None:
+            self.row["dropped"] = reason
+            self._journal("drop")
+        self.row = None
+
+    def _end_transport(self) -> None:
+        if self._transport_token is not None:
+            from . import model_gateway as _mg
+            _mg.end_transport_record(self._transport_token)
+            self._transport_token = None
 
     def settle(self, usage: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         """Record the call's real figure; returns its row (the same dict the provisional row was)."""
@@ -388,13 +447,49 @@ class MeteredCall:
             self.row = real
             self.session.add_llm_usage(real)
         self._settled = True
+        self._journal("settle")
         return self.row
 
     def __exit__(self, exc_type, exc, tb) -> bool:
-        if exc_type is not None and not self._settled and self.row is not None:
-            self.row["duration_ms"] = self._elapsed_ms()
-            self.row["ended_by"] = exc_type.__name__
+        try:
+            if exc_type is not None and not self._settled and self.row is not None:
+                self._account_failure(exc_type, exc)
+        finally:
+            self._end_transport()
         return False
+
+    def _account_failure(self, exc_type, exc) -> None:
+        """A call that raised. What it cost depends on what reached the provider:
+
+        - refused by the gateway (`EgressDenied`, `EgressMismatch`) before a byte went out: nothing;
+        - requests went out (`attempt_hook` saw them): one bound per billable attempt, i.e. per 2xx
+          response, plus one for a request still in flight when it timed out or was cancelled
+          (the provider may have generated it). A connection refused, a DNS failure, a 4xx, a 429
+          or a 5xx is no billable attempt; if there is none, the row is dropped;
+        - the client does not report its transport (no `attempt_hook`): the bound, as before."""
+        from . import model_gateway as _mg
+
+        if issubclass(exc_type, _mg.EgressDenied):
+            self._drop("refused before sending")
+            return
+        rec = self._transport or {}
+        attempts = int(rec.get("attempts", 0))
+        self.row["duration_ms"] = self._elapsed_ms()
+        self.row["ended_by"] = exc_type.__name__
+        if attempts > 0:
+            in_flight = attempts > int(rec.get("responses", 0))
+            billed = int(rec.get("billable", 0)) + (
+                1 if in_flight and _in_flight_may_bill(exc_type, exc) else 0)
+            if billed == 0:
+                self._drop("not billed: no request was answered with a 2xx")
+                return
+            self.row["attempts"] = attempts
+            self.row["billed_attempts"] = billed
+            if self.bound is not None:
+                self.row["estimated_cost_usd"] = round(self.bound * billed, 8)
+        else:
+            self.row["transport"] = "unobserved"
+        self._journal("settle")
 
 
 class MeteredLLM:

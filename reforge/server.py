@@ -988,6 +988,8 @@ async def status():
         # None = not applicable (no provider, or a cloud one that is not probed from here)
         "llm_reachable": reachable,
         "llm_error": llm_error,
+        # A setting that could not be read and changes what may run (the spend ceiling).
+        "settings_problem": getattr(config, "PROJECT_BUDGET_UNREADABLE", ""),
         "llm_base_url": (model_gateway.display_url(config.LOCAL_BASE_URL)
                          if config.LLM_PROVIDER == "local" else ""),
         "model": config.active_model(),
@@ -1448,7 +1450,11 @@ async def update_settings(body: SettingsIn, request: Request):
             refuse_unusable_endpoint=(body.local_base_url is not None
                                       or body.local_model_hosts is not None))
     except Exception as exc:        # validation rejected the change; keep the running settings
-        raise HTTPException(400, f"invalid settings: {exc}")
+        # Field and reason only, never the rejected input: a URL can carry credentials.
+        from pydantic import ValidationError
+        from .settings import describe_errors
+        detail = describe_errors(exc) if isinstance(exc, ValidationError) else str(exc)
+        raise HTTPException(400, f"invalid settings: {detail}")
     llm.reset()
     if body.persist:
         vals = {k: v for k, v in {
