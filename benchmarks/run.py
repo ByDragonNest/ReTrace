@@ -13,8 +13,13 @@ Scope, stated plainly so the numbers are not read as more than they are:
   it is the one the product's precision claims rest on.
 * The corpus is synthetic (`benchmarks/corpus.py`). It exercises header mitigations, component
   fingerprinting, crypto markers, packing heuristics and parser robustness. It does **not**
-  exercise decompilation, call-graph reachability or source-to-sink, because those need a real
+  exercise decompilation, call-graph reachability or dataflow, because those need a real
   compiled program and a live Ghidra. Those numbers do not exist yet and are not implied here.
+* Call-site localisation is measured against a **stub-xref layer** (`StubXrefHost`): a fixture
+  declares its call sites, and the stub answers xref queries from that declaration in Ghidra's
+  own output format, with decoys. That measures what ReTrace does with xref output (which tool
+  it picks, per-symbol queries, which references count as call sites, what a located row claims);
+  it does not measure whether Ghidra finds the references in a real program.
 * Token, latency and cost per model are not measured: nothing in this path calls a model.
   The columns exist in the schema so the LLM-orchestrated path can be added without changing the
   report format.
@@ -22,6 +27,7 @@ Scope, stated plainly so the numbers are not read as more than they are:
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import platform
 import statistics
@@ -90,13 +96,137 @@ def run_once(directory: Path) -> Dict[str, Any]:
     return {"fixtures": per_fixture}
 
 
+# --------------------------------------------------------------------------- stub-xref layer
+class _StubTool:
+    def __init__(self, name: str, props: List[str]):
+        self.server = "ghidra"
+        self.name = name
+        self.qualified = f"ghidra__{name}"
+        self.schema = {"type": "object", "properties": {p: {"type": "string"} for p in props}}
+
+
+#: The xref-shaped tools of the bundled Ghidra bridge (`servers/bridge_mcp_ghidra.py`), so tool
+#: selection is measured as well: only `get_function_xrefs` answers "who references this symbol".
+_STUB_CATALOG = [
+    _StubTool("decompile_callers", ["name", "limit"]),
+    _StubTool("get_function_xrefs", ["name", "offset", "limit"]),
+    _StubTool("get_xrefs_from", ["address", "offset", "limit"]),
+    _StubTool("get_xrefs_to", ["address", "offset", "limit"]),
+]
+#: Where the stub puts its decoys: a sink's own thunk (the jump into the import), a function
+#: pointer taken elsewhere, and a DATA reference from `operator[]`. None is a call site, and none
+#: may be located.
+_DECOY_THUNK = "00405000"
+_DECOY_POINTER = ("00406010", "FUN_00406000")
+#: A DATA reference from a function whose name ends in `[]`: its type must still be read as DATA.
+_DECOY_OPERATOR = "00406020"
+
+
+class StubXrefHost:
+    """Answers xref queries from a fixture's declared call sites, in GhidraMCP's line format
+    (`From 00401234 in FUN_00401200 [UNCONDITIONAL_CALL]`, addresses without `0x`).
+
+    Every answer for a declared sink also carries the three decoys above, and any tool other than
+    `get_function_xrefs` answers with addresses from decompiled code. A located row that is not a
+    declared call site is therefore a measured defect, not a guess.
+    """
+
+    def __init__(self, callsites: Dict[str, List[Any]]):
+        self.callsites = callsites or {}
+        self.calls: List[Any] = []
+
+    def catalog(self):
+        return list(_STUB_CATALOG)
+
+    async def call(self, qualified: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        self.calls.append((qualified, dict(args)))
+        tool = qualified.split("__", 1)[-1]
+        if tool != "get_function_xrefs":
+            return {"is_error": False,
+                    "text": "## Caller @ 0xdead0000\n  uVar1 = 0x41414141;\n  FUN_0badf00d(0x7fff0000);"}
+        name = str(args.get("name") or "")
+        sites = self.callsites.get(name) or []
+        if not sites:
+            return {"is_error": False, "text": f"No references found to {name}"}
+        lines = [f"From {addr[2:].zfill(8)} in {func} [UNCONDITIONAL_CALL]" for addr, func in sites]
+        lines.append(f"From {_DECOY_THUNK} in {name} [UNCONDITIONAL_JUMP]")
+        lines.append(f"From {_DECOY_POINTER[0]} in {_DECOY_POINTER[1]} [DATA]")
+        lines.append(f"From {_DECOY_OPERATOR} in operator[] [DATA]")
+        return {"is_error": False, "text": "\n".join(lines)}
+
+
+def _localize(fixture, emitted: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Run the product's localisation (`xref_enrich.query_sinks` + `localize`) against the stub."""
+    from reforge import xref_enrich as _xe
+
+    host = StubXrefHost(getattr(fixture, "callsites", None) or {})
+    info = _xe._pick_xref_tool(host)
+    symbols, _ = _xe.sink_symbols(emitted)        # the job's own fan-out, not a copy of it
+    results = asyncio.run(_xe.query_sinks(host, info, symbols,
+                                          max_sites=_xe.DEFAULT_SITES_PER_SINK))
+    return _xe.localize(emitted, results, xref_tool=info.qualified if info else "")
+
+
+def _norm_addr(addr: str) -> str:
+    digits = addr[2:] if addr.lower().startswith("0x") else addr
+    return "0x" + (digits.lower().lstrip("0") or "0")
+
+
+def _score_callsites(fixture, emitted: List[Dict[str, Any]], has_source: bool) -> Dict[str, Any]:
+    """Call-site localisation: located ÷ declared, and every located row must be a declared call
+    site at `path` tier with a precise location and no invented source."""
+    import re
+
+    from reforge import source_to_sink as _s2s
+
+    declared = {(sym, _norm_addr(addr), func)
+                for sym, sites in (getattr(fixture, "callsites", None) or {}).items()
+                for addr, func in sites}
+    out = _localize(fixture, emitted) if emitted else {"located": []}
+    located = out["located"]
+    violations = []
+    hits = set()
+    for row in located:
+        key = (row.get("sink", ""), row.get("callsite", ""), row.get("function", ""))
+        if key not in declared:
+            violations.append(f"located a call site nothing declares: {key[0]} at {key[1]} "
+                              f"in {key[2] or '?'}")
+            continue
+        hits.add(key)
+        if row.get("tier") != _s2s.TIER_PATH:
+            violations.append(f"{key[0]} at {key[1]} claimed tier {row.get('tier')} from an xref")
+        if row.get("confidence", 0.0) > _s2s._TIER_CEILING[_s2s.TIER_PATH] + 1e-9:
+            violations.append(f"{key[0]} at {key[1]} exceeds the path-tier confidence ceiling")
+        # The address is read from `callsite` only; `location` is display text built from it.
+        if not re.fullmatch(r"0x[0-9a-f]{1,16}", str(row.get("callsite") or "")):
+            violations.append(f"{key[0]} at {key[1]} has no well-formed call-site address")
+        if row.get("location") != (f"{key[2]} @ {key[1]}" if key[2] else key[1]):
+            violations.append(f"{key[0]} at {key[1]} has a location that does not match it")
+        if not has_source and row.get("source"):
+            violations.append(f"{key[0]} at {key[1]} names source {row['source']!r}, "
+                              "but the binary imports none")
+    return {
+        "callsites_declared": len(declared),
+        "callsites_located": len(hits),
+        "callsite_rows": len(located),
+        "callsite_max_confidence": round(max((r.get("confidence", 0.0) for r in located),
+                                             default=0.0), 3),
+        "callsite_violations": violations,
+    }
+
+
 def _score_chains(fixture, result: Dict[str, Any]) -> Dict[str, Any]:
-    """Measure the source→sink output: how many rows, at what tier, at what confidence.
+    """Measure the source→sink output: how many rows, at what tier, at what confidence, and how
+    many declared call sites the localisation finds.
 
     Separate from finding precision on purpose. Candidate chains are not findings - they are where
     to look - so counting them as false positives would be wrong. But their volume *is* the cost
     the analyst pays, so it is measured in its own right instead of going unmeasured because it did
     not fit the existing metric.
+
+    The rows come from `source_to_sink.candidate_chains`, the function the product uses: a binary
+    with sinks and no imported source yields sink-only rows, and any row naming a source there is
+    a fabricated source and a violation.
     """
     from reforge import sinks as _sinks
     from reforge import source_to_sink as _s2s
@@ -105,18 +235,14 @@ def _score_chains(fixture, result: Dict[str, Any]) -> Dict[str, Any]:
     if expectation is None:
         return {}
     imports = result.get("imports") or []
-    if not imports:
-        return {"chain_rows": 0, "chain_violations": []}
-
-    inventory = _sinks.inventory(imports)
-    sink_names = [api for apis in (inventory.get("sinks") or {}).values() for api in apis]
-    source_names = list((inventory.get("sources") or {}).keys())
-    if not sink_names or not source_names:
-        return {"chain_rows": 0, "chain_violations": []}
-
-    emitted = _s2s.build_candidate_chains(source_names, sink_names, all_symbols=imports)
+    emitted = _s2s.candidate_chains(imports) if imports else []
     rows = [c for c in emitted if not c.get("_meta")]
     meta = next((c for c in emitted if c.get("_meta")), {})
+    has_source = bool(_sinks.inventory(imports).get("sources")) if imports else False
+    located = _score_callsites(fixture, emitted, has_source)
+    if not rows:
+        return {"chain_rows": 0, "chain_violations": located.pop("callsite_violations"),
+                **located}
 
     violations = []
     if len(rows) > expectation.max_rows:
@@ -131,13 +257,24 @@ def _score_chains(fixture, result: Dict[str, Any]) -> Dict[str, Any]:
         violations.append(f"confidence {worst} exceeds the cap {expectation.max_confidence}")
     if expectation.expect_mitigations and not any(row.get("mitigating_symbols") for row in rows):
         violations.append("bounded counterparts are imported but were not recorded")
+    if not has_source:
+        invented = sorted({row["source"] for row in rows if row.get("source")})
+        if invented:
+            violations.append(f"no input source is imported, yet rows name {invented}")
+    violations.extend(located.pop("callsite_violations"))
 
     return {
         "chain_rows": len(rows),
         "chain_pairings_considered": meta.get("pairings_considered", 0),
         "chain_max_confidence": round(worst, 3),
         "chain_violations": violations,
+        **located,
     }
+
+
+def _ratio(num: int, den: int) -> float:
+    """num ÷ den, and 1.0 when nothing was declared (nothing to miss)."""
+    return round(num / den, 4) if den else 1.0
 
 
 def aggregate(run: Dict[str, Any]) -> Dict[str, Any]:
@@ -165,6 +302,14 @@ def aggregate(run: Dict[str, Any]) -> Dict[str, Any]:
         "crashes": sum(1 for row in rows if row["crashed"]),
         "chain_rows_total": sum(row.get("chain_rows", 0) for row in rows),
         "chain_pairings_considered": sum(row.get("chain_pairings_considered", 0) for row in rows),
+        # Call-site localisation against the stub-xref layer: located ÷ declared. Before W2-4
+        # this was 0.0 (grouped sink names were sent to the xref tool as one symbol).
+        "callsites_declared": sum(row.get("callsites_declared", 0) for row in rows),
+        "callsites_located": sum(row.get("callsites_located", 0) for row in rows),
+        "callsite_rows_total": sum(row.get("callsite_rows", 0) for row in rows),
+        "callsite_localization_recall": _ratio(
+            sum(row.get("callsites_located", 0) for row in rows),
+            sum(row.get("callsites_declared", 0) for row in rows)),
         "chain_violations": [f"{row['fixture']}: {v}"
                              for row in rows for v in row.get("chain_violations", [])],
         "evidence_completeness": round(
@@ -190,7 +335,8 @@ def stability(directory: Path, repeats: int = REPEATS_FOR_STABILITY) -> Dict[str
         run = run_once(directory)
         signatures.append(json.dumps(
             [[row["fixture"], sorted(row["false_positives"]), sorted(row["false_negatives"]),
-              row["findings"]] for row in run["fixtures"]], sort_keys=True))
+              row["findings"], row.get("chain_rows", 0), row.get("callsite_rows", 0),
+              row.get("callsites_located", 0)] for row in run["fixtures"]], sort_keys=True))
     return {"repeats": repeats, "deterministic": len(set(signatures)) == 1}
 
 
@@ -210,6 +356,19 @@ def compare(current: Dict[str, Any], baseline: Dict[str, Any]) -> List[str]:
     if cur.get("chain_rows_total", 0) > base.get("chain_rows_total", 10 ** 9):
         problems.append(f"source->sink rows rose: {base['chain_rows_total']} -> "
                         f"{cur['chain_rows_total']}")
+    # Call-site localisation. A baseline recorded before W2-4 has no such keys, so nothing fails
+    # against it; from then on recall, the located count and the located-row volume are gated.
+    if "callsite_localization_recall" in base:
+        if cur.get("callsite_localization_recall", 0.0) < base["callsite_localization_recall"] - 1e-9:
+            problems.append(f"call-site localization recall regressed: "
+                            f"{base['callsite_localization_recall']} -> "
+                            f"{cur.get('callsite_localization_recall', 0.0)}")
+        if cur.get("callsites_located", 0) < base.get("callsites_located", 0):
+            problems.append(f"located call sites fell: {base.get('callsites_located', 0)} -> "
+                            f"{cur.get('callsites_located', 0)}")
+        if cur.get("callsite_rows_total", 0) > base.get("callsite_rows_total", 10 ** 9):
+            problems.append(f"located call-site rows rose: {base['callsite_rows_total']} -> "
+                            f"{cur.get('callsite_rows_total', 0)}")
     if not current["stability"]["deterministic"]:
         problems.append("results are no longer reproducible across identical runs")
     # Latency is a property of the machine as much as of the code: the committed baseline was
@@ -292,6 +451,10 @@ def _print(result: Dict[str, Any]) -> None:
     print(f"source->sink  {s.get('chain_rows_total', 0)} rows from "
           f"{s.get('chain_pairings_considered', 0)} pairings   "
           f"violations {len(s.get('chain_violations', []))}")
+    print(f"call sites    located {s.get('callsites_located', 0)}/"
+          f"{s.get('callsites_declared', 0)} declared (stub xref)   "
+          f"recall {s.get('callsite_localization_recall', 0.0):.3f}   "
+          f"located rows {s.get('callsite_rows_total', 0)}")
     lat = s["latency_ms"]
     print(f"latency  total {lat['total']:.1f} ms   p50 {lat['p50']:.2f}   p95 {lat['p95']:.2f}   "
           f"p99 {lat['p99']:.2f}   max {lat['max']:.2f}")

@@ -10,16 +10,34 @@ NOT: the catalogue's `risk_class` is one hint for a whole server, and filtering 
 told the model that `x64dbg__MemoryWrite` or `sbom__cve_lookup` was whatever the server's hint
 said. The filter and the listing use the class the gateway enforces (`policy.resolve_risk`: the
 manifest, raised by the name heuristic), and a tool the gateway refuses is not offered at all.
+
 Phase-aware ranking uses the workflow module: recommended tools for the current phase get a score
 bonus so the agent naturally picks the right tools at the right time without being told explicitly.
 """
+import logging
 import re
+import unicodedata
 from typing import List, Optional, Sequence
 
 from . import policy
 from .mcp_host import MCPHost
 
+log = logging.getLogger("reforge")
+
 _NAME_RE = re.compile(r"[^a-zA-Z0-9_-]")
+#: What a server-reported tool (or server) name may be. Names reach the model verbatim, outside any
+#: untrusted-data frame (search_tools replies, the tool list), so a name carrying a newline and a
+#: forged "[END UNTRUSTED DATA]" or "SYSTEM:" line must never get into the catalogue.
+VALID_TOOL_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+
+
+def clean_description(text: str) -> str:
+    """A server-written description on one line: control and format characters (newlines,
+    carriage returns, bidi overrides, zero-width marks) become spaces; runs of space collapse."""
+    out = []
+    for ch in str(text or ""):
+        out.append(" " if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") else ch)
+    return re.sub(r"\s+", " ", "".join(out)).strip()
 
 ALWAYS_ON_RE = re.compile(
     r"^(get_status|get_metadata|get_loaded_file_summary|getmemorymap|"
@@ -47,9 +65,16 @@ class ToolRegistry:
         self._info = {}
         self._san  = {}
         self._rev  = {}
+        self._desc = {}
         seen: set[str] = set()
         for info in self.host.catalog():
+            if not (VALID_TOOL_NAME.fullmatch(str(info.name or ""))
+                    and VALID_TOOL_NAME.fullmatch(str(info.server or ""))):
+                log.warning("MCP tool skipped: server %r reported an invalid tool name %r",
+                            str(info.server)[:64], str(info.name)[:64])
+                continue
             self._info[info.qualified] = info
+            self._desc[info.qualified] = clean_description(info.description)
             name = _NAME_RE.sub("_", info.qualified)[:64]
             while name in seen:
                 name = (name[:60] + "_" + str(len(seen)))[:64]
@@ -77,7 +102,7 @@ class ToolRegistry:
     def spec(self, qualified: str) -> dict:
         info = self._info[qualified]
         return {"name": self._san[qualified],
-                "description": f"[{info.server}] {info.description}",
+                "description": f"[{info.server}] {self._desc.get(qualified, '')}",
                 "input_schema": info.schema}
 
     def all_qualified(self) -> List[str]:
@@ -160,15 +185,15 @@ class ToolRegistry:
             i = self._info.get(q)
             if not i:
                 continue
-            first = (i.description or "").strip().splitlines()
+            first = [ln for ln in (i.description or "").strip().splitlines() if ln.strip()]
             tags = f" [{', '.join(i.tags[:4])}]" if i.tags else ""
-            out.append(f"- {q} [{self.risk_class(q)}/{i.cost}]{tags} — "
-                       f"{first[0][:80] if first else ''}")
+            line = clean_description(first[0])[:80] if first else ""
+            out.append(f"- {q} [{self.risk_class(q)}/{i.cost}]{tags} — {line}")
         return "\n".join(out)
 
     def metadata_summary(self) -> List[dict]:
         return [{"qualified": q, "server": i.server, "name": i.name,
                  "risk_class": self.risk_class(q), "catalogue_hint": i.risk_class,
                  "cost": i.cost, "tags": i.tags,
-                 "description": (i.description or "").strip()[:120]}
+                 "description": self._desc.get(q, "")[:120]}
                 for q, i in self._info.items()]

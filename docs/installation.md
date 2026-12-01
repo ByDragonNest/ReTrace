@@ -218,6 +218,20 @@ same-named files in `$REFORGE_STATE_DIR/roles/`. Besides `name`, `description`, 
 An unknown value means `none`. A role that may read nothing is not offered `read_artifact`. The
 scope is the role's, not the lead's: a brief written by the lead model cannot widen it.
 
+A role may also set `mode: static` or `mode: dynamic`. It decides which tools the role starts
+with and keeps in view on a local model, whose tool list is capped (`local_max_tools`):
+
+- `static` - the decompiler, cross-references, imports and strings (decompile_function,
+  get_xrefs_to, list_imports, list_strings);
+- `dynamic` - the debugger and the decompiler (ReadCallArguments, BreakAtApiAndInspect,
+  decompile_function, BreakAndInspect).
+
+Only tools of the role's own `servers` are used. Without `mode:`, a role whose servers include
+`x64dbg` and not `ghidra` is `dynamic`, any other role `static`; an unknown value falls back to
+that default. The built-in `dynamic` role sets `mode: dynamic`, and so must an override of it in
+`$REFORGE_STATE_DIR/roles/dynamic.md` that also lists `ghidra`: otherwise it gets the static
+tools, and ReTrace logs a warning when it loads the role.
+
 ## MCP servers
 
 `mcp.servers.json` declares which servers to connect to. Resolution order:
