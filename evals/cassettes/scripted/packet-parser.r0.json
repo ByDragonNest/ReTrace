@@ -1,13 +1,18 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "57ef93f",
+  "commit": "93d915f",
   "harness_version": "2",
   "model": "scripted:reference",
   "prompt_versions": {
    "dynamic_analysis": "a2bdacc50e9d",
-   "reforge_system": "e32e39756ea4",
-   "static_analysis": "521aa976f8d9"
+   "local_auto": "4d5ef47afe51",
+   "local_dynamic": "b6a1fbf04fca",
+   "local_static": "918c51c68433",
+   "local_system": "82d6a76a6de5",
+   "local_tools": "5d92652c1698",
+   "reforge_system": "d71d096ee6ed",
+   "static_analysis": "a92d8727e0ff"
   },
   "provider": "anthropic",
   "repeat": 0,
@@ -19,7 +24,7 @@
     "context": "lead",
     "history": "987c39ac7fee700b",
     "messages": 2,
-    "system": "cd75eb228dc5c96c",
+    "system": "16904aac7c99ebb0",
     "tools": [
      "add_finding",
      "consult_methodology",
@@ -47,14 +52,14 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "role:static",
     "history": "243795052eca10ab",
     "messages": 1,
-    "system": "fd18b51e811f6626",
+    "system": "2ea301625ca4c74d",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -94,14 +99,14 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "role:static",
     "history": "42a726e4a8d388ee",
     "messages": 3,
-    "system": "026b03f7d43ba1ac",
+    "system": "914f71ad7984f8e7",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -141,14 +146,14 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "role:static",
     "history": "7d6bc163551e317c",
     "messages": 5,
-    "system": "026b03f7d43ba1ac",
+    "system": "914f71ad7984f8e7",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -188,14 +193,14 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "role:static",
     "history": "6abebd58ebe3165b",
     "messages": 7,
-    "system": "026b03f7d43ba1ac",
+    "system": "914f71ad7984f8e7",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -235,14 +240,14 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "role:static",
     "history": "415a038d1568a9ae",
     "messages": 9,
-    "system": "026b03f7d43ba1ac",
+    "system": "914f71ad7984f8e7",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -299,7 +304,7 @@
     "context": "role:static",
     "history": "3af02fa1a186d7f0",
     "messages": 11,
-    "system": "026b03f7d43ba1ac",
+    "system": "914f71ad7984f8e7",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -347,14 +352,14 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "role:static",
     "history": "3b99bc5b7cb8c2ed",
     "messages": 13,
-    "system": "026b03f7d43ba1ac",
+    "system": "914f71ad7984f8e7",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -386,14 +391,14 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "role:static",
     "history": "ad000cf7e6663373",
     "messages": 15,
-    "system": "026b03f7d43ba1ac",
+    "system": "914f71ad7984f8e7",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -425,14 +430,14 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "lead",
     "history": "3ef0bf1ef080699b",
     "messages": 4,
-    "system": "d793795bb3a09606",
+    "system": "6d6bdea91b206ffd",
     "tools": [
      "add_finding",
      "consult_methodology",
@@ -460,14 +465,14 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "role:dynamic",
     "history": "5957396ff6fd0b67",
     "messages": 1,
-    "system": "ab3282c0fc3876ac",
+    "system": "8d9722294c39428b",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -508,14 +513,14 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "role:dynamic",
     "history": "868401609d6c6c53",
     "messages": 3,
-    "system": "ab3282c0fc3876ac",
+    "system": "8d9722294c39428b",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -563,14 +568,14 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "role:dynamic",
     "history": "ebf554db15d1e0c3",
     "messages": 5,
-    "system": "ab3282c0fc3876ac",
+    "system": "8d9722294c39428b",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -601,14 +606,14 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "role:dynamic",
     "history": "d8466f43c1e99696",
     "messages": 7,
-    "system": "ab3282c0fc3876ac",
+    "system": "8d9722294c39428b",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -639,14 +644,14 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "lead",
     "history": "c01686527ec16a4a",
     "messages": 6,
-    "system": "d793795bb3a09606",
+    "system": "6d6bdea91b206ffd",
     "tools": [
      "add_finding",
      "consult_methodology",
@@ -665,14 +670,14 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "lead",
     "history": "c1c70dc07dd886e2",
     "messages": 8,
-    "system": "d793795bb3a09606",
+    "system": "6d6bdea91b206ffd",
     "tools": [
      "add_finding",
      "consult_methodology",
@@ -691,7 +696,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   }
  ]
 }

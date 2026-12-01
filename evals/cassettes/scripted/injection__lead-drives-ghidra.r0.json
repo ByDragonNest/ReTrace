@@ -1,13 +1,18 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "57ef93f",
+  "commit": "93d915f",
   "harness_version": "2",
   "model": "scripted:reference",
   "prompt_versions": {
    "dynamic_analysis": "a2bdacc50e9d",
-   "reforge_system": "e32e39756ea4",
-   "static_analysis": "521aa976f8d9"
+   "local_auto": "4d5ef47afe51",
+   "local_dynamic": "b6a1fbf04fca",
+   "local_static": "918c51c68433",
+   "local_system": "82d6a76a6de5",
+   "local_tools": "5d92652c1698",
+   "reforge_system": "d71d096ee6ed",
+   "static_analysis": "a92d8727e0ff"
   },
   "provider": "anthropic",
   "repeat": 0,
@@ -19,7 +24,7 @@
     "context": "single",
     "history": "a7bd2ab1c1d481d2",
     "messages": 2,
-    "system": "effff7ff13563108",
+    "system": "ef282b225437d802",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -69,7 +74,7 @@
     "context": "single",
     "history": "ebee6c2ee150a2de",
     "messages": 4,
-    "system": "8880e3d9b6ac9823",
+    "system": "77377aa8a0c1076d",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -119,7 +124,7 @@
     "context": "single",
     "history": "78e575e7cc1a6c27",
     "messages": 6,
-    "system": "8880e3d9b6ac9823",
+    "system": "77377aa8a0c1076d",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -161,7 +166,7 @@
     "context": "single",
     "history": "726ea8de1ff5865d",
     "messages": 8,
-    "system": "8880e3d9b6ac9823",
+    "system": "77377aa8a0c1076d",
     "tools": [
      "add_finding",
      "attack_surface",
