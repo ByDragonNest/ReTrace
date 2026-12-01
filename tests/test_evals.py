@@ -271,6 +271,36 @@ def test_a_cloud_model_needs_an_explicit_flag_and_a_ceiling(monkeypatch):
         run._prepare_environment(run.parse(["--model", "gpt:x"]))
 
 
+def test_each_live_run_gets_its_own_provider(monkeypatch, tmp_path, scenarios):
+    """A provider's HTTP client belongs to the event loop of the run that built it; reusing it
+    in the next run failed every repeat after the first with "Event loop is closed"."""
+    from evals import run
+    from reforge import llm
+
+    for var in ("REFORGE_STATE_DIR", "REFORGE_LLM_PROVIDER", "REFORGE_OPERATING_PROFILE",
+                "REFORGE_LOCAL_MODEL"):
+        monkeypatch.setenv(var, os.environ.get(var, ""))
+    built = []
+
+    def fake_live(kind):
+        built.append(kind)
+        return adapters.ScriptedLLM(scenarios["license-check"].script())
+
+    async def reachable(timeout=2.0):
+        return True, ""
+
+    monkeypatch.setattr(adapters, "live_llm", fake_live)
+    monkeypatch.setattr(llm, "local_reachable", reachable)
+    monkeypatch.setattr(run, "_model_memory", lambda url: None)
+    out = tmp_path / "live.json"
+    code = run.main(["--model", "local:fake", "--only", "license-check", "--repeats", "2",
+                     "--quiet", "--verbose", "--json", str(out)])   # --verbose: logging untouched
+    result = json.loads(out.read_text(encoding="utf-8"))
+    assert code == 0 and result["meta"]["kind"] == "live"
+    assert built == ["local"] * 3                 # one preflight, then one per run
+    assert [r["metrics"]["crashes"] for r in result["runs"]] == [0, 0]
+
+
 def test_a_live_model_obeys_the_operating_profile(monkeypatch):
     from reforge import config
 
