@@ -12,8 +12,9 @@ provenance:
   binary_sha256: null
   recorded_with: null
   source_sha256: "05718bafcf5e9cbfd478f8f06b4d634e52ebe2cbde4b3b762f641e18e8a36d82"
-  spec_sha256: "56e556505434cdda336a99bfbe30e0e92de58e1d593a5f8f941d98488a4bc499"
+  spec_sha256: "bad2d858297f223262bc888183dc0f678574d43c402539997649414fbb79b3ae"
   output_shapes: "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it"
+  coverage: "the answers the author derived from target.yaml; any other query (a substring search, an address inside a function, a tool not taped) is a tape miss, not Ghidra's answer"
 calls:
   - tool: ghidra__list_functions
     match: any
@@ -682,6 +683,21 @@ calls:
   - tool: ghidra__get_xrefs_to
     args: {address: "0x402340"}
     text: "From 004017a7 in FUN_00401600 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x403000"}
+    text: |
+      From 004013e6 in FUN_004012a0 [READ]
+      From 004013f3 in FUN_004012a0 [WRITE]
+      From 00401533 in FUN_004014d0 [READ]
+      From 004015b8 in FUN_00401580 [READ]
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x403080"}
+    text: "From 004016cc in FUN_00401600 [READ]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x4030a0"}
+    text: |
+      From 004014b8 in FUN_00401480 [WRITE]
+      From 004014f7 in FUN_004014d0 [READ]
   - tool: ghidra__decompile_callers
     args: {name: "WinHttpOpen"}
     text: |

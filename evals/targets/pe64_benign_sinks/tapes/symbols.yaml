@@ -12,8 +12,9 @@ provenance:
   binary_sha256: null
   recorded_with: null
   source_sha256: "838bc0941d32b467618258d37749cdc38a6e78f1ad4ad89ff6beeb5e6b9c9316"
-  spec_sha256: "881b6e7f2bfa82a632f1f8d26415a51d0c4b13efc3118c3f10d72bb25ce12add"
+  spec_sha256: "b344f4ae68b9ee4f2aafd277a7cca0987818e18cf7614c8036f7a034678c320c"
   output_shapes: "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it"
+  coverage: "the answers the author derived from target.yaml; any other query (a substring search, an address inside a function, a tool not taped) is a tape miss, not Ghidra's answer"
 calls:
   - tool: ghidra__list_functions
     match: any
@@ -546,6 +547,12 @@ calls:
   - tool: ghidra__get_xrefs_to
     args: {address: "0x1400021fc"}
     text: "From 14000168c in main [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002210"}
+    text: |
+      From 140001375 in ship_export_channel [READ]
+      From 1400013c7 in ship_export_channel [READ]
+      From 1400013e4 in ship_export_channel [READ]
   - tool: ghidra__decompile_callers
     args: {name: "GetSystemTime"}
     text: |

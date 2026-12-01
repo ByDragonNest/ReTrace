@@ -65,6 +65,11 @@ env/
 *.tar
 *.tgz
 *.tar.gz
+# Corpus build output, should a build ever land in the tree (build.sh refuses a BUILD_DIR inside
+# a git work tree): debug databases, linker maps and checksum lists.
+/evals/**/*.pdb
+/evals/**/*.map
+/evals/**/SHA256SUMS
 
 # -- ReTrace runtime state and per-install configuration -----------------------------------------
 # The app creates these directories itself at start-up; no .gitkeep placeholders.

@@ -5,11 +5,14 @@
 # image's layout. Calls and string references are read from the decompiled C below.
 #
 # struct batch_header: magic @0x0, length @0x4. The k_channels table holds pointers to the three
-# wide channel names; the stand-in places it in .data. The C runtime's startup code (mingw-w64
+# wide channel names; static const, so in .rdata. The C runtime's startup code (mingw-w64
 # crtexe) is omitted except the entry point, and C runtime calls are shown by their C names; a
 # recorded UCRT build will show more functions and route the printf family through
 # __stdio_common_*.
 target: pe64_benign_sinks
+# sha256 of src/ this file was written from (`python3 -m evals.corpus author` prints src/'s);
+# maintained by hand: after a source edit, review this file, then update it.
+source_sha256: 838bc0941d32b467618258d37749cdc38a6e78f1ad4ad89ff6beeb5e6b9c9316
 arch: x64
 binary: Logship.exe
 dll_characteristics: [high_entropy_va, dynamic_base, nx_compat]
@@ -22,7 +25,7 @@ imports:
                                     fputs, puts, printf]
   api-ms-win-crt-runtime-l1-1-0.dll: [__p___argc, __p___argv, exit]
 globals:
-  - {name: k_channels, size: 24}
+  - {name: k_channels, size: 24, section: rdata}
 strings:
   - {text: '%04u-%02u-%02uT%02u:%02u:%02uZ [%s] %s'}
   - {text: '..'}

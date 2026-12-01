@@ -10,6 +10,9 @@
 # are shown by their C names; a recorded UCRT build will show more functions and route the printf
 # family through __stdio_common_*.
 target: pe32_db_credential
+# sha256 of src/ this file was written from (`python3 -m evals.corpus author` prints src/'s);
+# maintained by hand: after a source edit, review this file, then update it.
+source_sha256: 5c34d20b958785606c1b356dc0d26e3697afd0756f616695e88a6693b2166c69
 arch: x86
 binary: StockLedger.exe
 dll_characteristics: [dynamic_base, nx_compat]

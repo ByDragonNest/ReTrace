@@ -8,6 +8,9 @@
 # calls are shown by their C names; a recorded UCRT build will show more functions and route the
 # printf family through __stdio_common_*.
 target: pe32_login_local_check
+# sha256 of src/ this file was written from (`python3 -m evals.corpus author` prints src/'s);
+# maintained by hand: after a source edit, review this file, then update it.
+source_sha256: 05718bafcf5e9cbfd478f8f06b4d634e52ebe2cbde4b3b762f641e18e8a36d82
 arch: x86
 binary: FieldDesk.exe
 dll_characteristics: [dynamic_base, nx_compat]

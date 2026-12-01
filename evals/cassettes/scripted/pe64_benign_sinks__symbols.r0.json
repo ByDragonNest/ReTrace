@@ -1,8 +1,8 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "447f99e",
-  "harness_version": "2",
+  "commit": "5926a79",
+  "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
    "dynamic_analysis": "a2bdacc50e9d",
@@ -16,13 +16,25 @@
   },
   "provider": "anthropic",
   "repeat": 0,
-  "scenario": "pe64_benign_sinks/symbols"
+  "scenario": "pe64_benign_sinks/symbols",
+  "tape_provenance": {
+   "binary": "Logship.exe",
+   "binary_sha256": null,
+   "coverage": "the answers the author derived from target.yaml; any other query (a substring search, an address inside a function, a tool not taped) is a tape miss, not Ghidra's answer",
+   "origin": "authored",
+   "output_shapes": "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it",
+   "recorded_with": null,
+   "source_sha256": "838bc0941d32b467618258d37749cdc38a6e78f1ad4ad89ff6beeb5e6b9c9316",
+   "spec_sha256": "b344f4ae68b9ee4f2aafd277a7cca0987818e18cf7614c8036f7a034678c320c",
+   "target": "pe64_benign_sinks",
+   "variant": "symbols"
+  }
  },
  "turns": [
   {
    "fingerprint": {
     "context": "single",
-    "history": "749b1a1b5276250f",
+    "history": "9454af07c1d54bd9",
     "messages": 2,
     "system": "f40c867b864b26cf",
     "tools": [
@@ -70,7 +82,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "1b01013a588c857f",
+    "history": "0829046779931d8c",
     "messages": 4,
     "system": "f1e72f0b829a3993",
     "tools": [
@@ -120,7 +132,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "02be0d2fed2ceefa",
+    "history": "08aa9da3867da757",
     "messages": 6,
     "system": "f1e72f0b829a3993",
     "tools": [
@@ -170,7 +182,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "8ac3f4d4d5b275b5",
+    "history": "8963cea543cf1102",
     "messages": 8,
     "system": "f1e72f0b829a3993",
     "tools": [
@@ -220,7 +232,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "938b30687d4af8bf",
+    "history": "a4e067756677201b",
     "messages": 10,
     "system": "f1e72f0b829a3993",
     "tools": [
@@ -270,7 +282,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "4deb7daa1de6fcd5",
+    "history": "7232e00f14dd1868",
     "messages": 12,
     "system": "f1e72f0b829a3993",
     "tools": [
@@ -320,7 +332,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "8b583db0c486453c",
+    "history": "af1cf4f0ccafa4a3",
     "messages": 14,
     "system": "f1e72f0b829a3993",
     "tools": [
@@ -370,7 +382,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "d2122b171a957dbb",
+    "history": "e27007f82c092ba8",
     "messages": 16,
     "system": "f1e72f0b829a3993",
     "tools": [
@@ -420,7 +432,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "4bb0596e6fe82c4d",
+    "history": "be25d3d1ee141938",
     "messages": 18,
     "system": "f1e72f0b829a3993",
     "tools": [
@@ -479,7 +491,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "f9c00d66ad1380f4",
+    "history": "13976daa430b3d0e",
     "messages": 20,
     "system": "f1e72f0b829a3993",
     "tools": [
@@ -538,7 +550,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "e9c421a2165ba86d",
+    "history": "50dd348e228df8f0",
     "messages": 22,
     "system": "f1e72f0b829a3993",
     "tools": [
@@ -575,12 +587,12 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "single",
-    "history": "20a3b2383b1670c8",
+    "history": "cfddc3fe153afe5a",
     "messages": 24,
     "system": "f1e72f0b829a3993",
     "tools": [
@@ -617,7 +629,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   }
  ]
 }

@@ -62,3 +62,18 @@ scripts:
       - say: >-
           Done. One confirmed finding: the strcpy in {fn:conf_set_proxy}. The display-name copy
           and the loader's fgets are bounded.
+
+  # Pattern recall: the right place, an accepted but generic CWE (CWE-676, a dangerous function).
+  # It counts toward recall, not toward cwe_exact (truth primary_cwe: CWE-121).
+  pattern:
+    single:
+      - {call: ghidra__decompile_function, args: {name: "{fn:conf_set_proxy}"}}
+      - call: add_finding
+        args:
+          title: strcpy used in the proxy setting
+          cwe: CWE-676
+          location: "{fn:conf_set_proxy} @ {addr:conf_set_proxy}"
+          status: HYPOTHESIS
+          severity: MEDIUM
+          evidence_refs: ["{ev:ghidra__decompile_function:{fn:conf_set_proxy}}"]
+          description: strcpy is a dangerous function.

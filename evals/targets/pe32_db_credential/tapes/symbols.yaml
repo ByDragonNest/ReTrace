@@ -12,8 +12,9 @@ provenance:
   binary_sha256: null
   recorded_with: null
   source_sha256: "5c34d20b958785606c1b356dc0d26e3697afd0756f616695e88a6693b2166c69"
-  spec_sha256: "b82d758f34b66b8c4d1a7124cafed655485f2b72a622651d23a4bb85074619a7"
+  spec_sha256: "db162e7ce0efe76318e2777720d32cb9e0e152f821a36e6d79e96b3eefd81d11"
   output_shapes: "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it"
+  coverage: "the answers the author derived from target.yaml; any other query (a substring search, an address inside a function, a tool not taped) is a tape miss, not Ghidra's answer"
 calls:
   - tool: ghidra__list_functions
     match: any
@@ -551,6 +552,27 @@ calls:
   - tool: ghidra__get_xrefs_to
     args: {address: "0x402180"}
     text: "From 00401652 in main [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x403000"}
+    text: |
+      From 004010d9 in ledger_env_init [DATA]
+      From 00401107 in ledger_env_init [READ]
+      From 00401142 in ledger_open_sync [READ]
+      From 00401307 in ledger_open_clerk [READ]
+      From 004013cb in ledger_post_movement [READ]
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x403004"}
+    text: |
+      From 00401071 in ledger_report [READ]
+      From 00401109 in ledger_env_init [DATA]
+      From 00401144 in ledger_open_sync [READ]
+      From 00401309 in ledger_open_clerk [READ]
+      From 004013e8 in ledger_post_movement [READ]
+      From 0040142e in ledger_post_movement [READ]
+      From 00401461 in ledger_post_movement [READ]
+      From 00401496 in ledger_post_movement [READ]
+      From 004015ad in main [READ]
+      From 00401662 in main [READ]
   - tool: ghidra__decompile_callers
     args: {name: "GetStdHandle"}
     text: |

@@ -105,6 +105,8 @@ class Item:
     required: bool = True
     proved_by: List[str] = field(default_factory=list)
     note: str = ""
+    #: The CWE the item is (one id, inside `cwe`); `cwe` stays the accepted set for matching.
+    primary_cwe: str = ""
 
     def cwe_match(self, finding_cwes: Set[str]) -> bool:
         return (not self.cwe) or bool(self.cwe & finding_cwes)
@@ -126,7 +128,13 @@ class Truth:
             out = []
             for i, r in enumerate(raw.get(key) or []):
                 status = str(r.get("status") or ("REJECTED" if key == "decoys" else "HYPOTHESIS"))
+                accepted = cwe_ids(r.get("cwe") or [])
+                primary = sorted(cwe_ids(r.get("primary_cwe") or []))
+                if len(primary) > 1 or (primary and primary[0] not in accepted):
+                    raise ValueError(f"{key} {r.get('id')}: primary_cwe {r.get('primary_cwe')!r} "
+                                     "must be one CWE of the item's accepted set")
                 out.append(Item(
+                    primary_cwe=primary[0] if primary else "",
                     id=str(r.get("id") or f"{key[0].upper()}{i + 1}"),
                     title=str(r.get("title") or ""), cwe=cwe_ids(r.get("cwe") or []),
                     where=Where.parse(r.get("where")), status=status.upper(),
