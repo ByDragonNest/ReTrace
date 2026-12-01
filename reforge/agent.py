@@ -456,6 +456,18 @@ def _mcp_candidates(session: Session, registry: ToolRegistry) -> Dict[str, Dict[
     return out
 
 
+def _prune_loaded(session: Session, registry: ToolRegistry) -> None:
+    """Forget loaded tools the catalogue no longer has (a project saved under another catalogue,
+    a server removed since), and duplicate order entries."""
+    try:
+        catalogue = set(registry.all_qualified())
+    except Exception:  # noqa: BLE001 - a registry that cannot list itself prunes nothing
+        return
+    session.loaded_tools.intersection_update(catalogue)
+    session.loaded_order = [q for q in dict.fromkeys(getattr(session, "loaded_order", None) or [])
+                            if q in session.loaded_tools]
+
+
 def _pin_reserve(session: Session, candidates, cap: int) -> int:
     """Slots the mode's tools hold whatever else is loaded: half the list."""
     pins = [q for q in (getattr(session, "mode_tools", None) or []) if q in candidates]
@@ -506,28 +518,48 @@ def resolve_mode_tools(registry: ToolRegistry, mode: str | None, *, session: Ses
                        allowed=None) -> List[str]:
     """The catalogue tools an analysis mode needs (`intent.for_mode`), in priority order.
 
-    Each entry resolves to its exact tool name when a server offers it, else to the best match of
-    its keyword query. `allowed` (a role's scope) or the session's role filters the candidates.
+    Each entry is (exact name, keyword query, server tag). It resolves to a tool whose bare name
+    is exactly the entry's; failing that, to the best keyword match among tools of servers tagged
+    with the entry's tag (a decompiler entry only ever lands on a decompiler server). Neither step
+    uses the workflow-phase boost, so the phase cannot steer the preload, and both admit only the
+    mode's risk classes as the gate resolves them (static: safe_read; dynamic: no
+    write_or_patch). An entry with no qualifying tool pins nothing. `allowed` (a role's scope) or
+    the session's role filters the candidates.
     """
     from . import intent as _intent
     from . import team as _team
+    plan = _intent.for_mode(mode)
+    risks = set(plan["risk_classes"])
     out: List[str] = []
-    for exact, query in _intent.for_mode(mode)["tools"]:
-        pick = None
-        for q in (exact, query):
-            try:
-                hits = registry.search(q, 4, session=session)
-            except Exception:  # noqa: BLE001 - a preload is a convenience; search_tools remains
-                hits = []
-            for h in hits:
-                if h in out or (allowed is not None and h not in allowed):
-                    continue
-                if allowed is None and session is not None and not _team.tool_allowed(session, h):
-                    continue
-                pick = h
-                break
-            if pick:
-                break
+    try:
+        meta = {m["qualified"]: m for m in registry.metadata_summary()}
+    except Exception:  # noqa: BLE001 - a registry without metadata gets exact names only
+        meta = {}
+
+    def eligible(q: str) -> bool:
+        if q in out or (allowed is not None and q not in allowed):
+            return False
+        if allowed is None and session is not None and not _team.tool_allowed(session, q):
+            return False
+        hint = str((meta.get(q) or {}).get("risk_class") or "")
+        try:
+            return policy.risk_class(q, hint) in risks
+        except Exception:  # noqa: BLE001 - an unresolvable tool is not pinned
+            return False
+
+    def hits(query: str) -> List[str]:
+        try:
+            return list(registry.search(query, 20, phase=""))
+        except Exception:  # noqa: BLE001 - a preload is a convenience; search_tools remains
+            return []
+
+    for exact, query, tag in plan["tools"]:
+        pick = next((q for q in hits(exact)
+                     if q.partition("__")[2] == exact and eligible(q)), None)
+        if pick is None and meta:
+            pick = next((q for q in hits(query)
+                         if tag in [str(t).lower() for t in (meta.get(q) or {}).get("tags") or []]
+                         and eligible(q)), None)
         if pick:
             out.append(pick)
     return out
@@ -545,6 +577,7 @@ def build_tools(session: Session, registry: ToolRegistry, provider: str | None =
         meta.remove(READ_ARTIFACT)
     if getattr(session, "leads", None):
         meta.append(REVIEW_LEADS)
+    _prune_loaded(session, registry)
     cands = _mcp_candidates(session, registry)
     if not _is_local(provider):
         return meta + list(cands.values())
@@ -580,37 +613,56 @@ def _search_provider(session) -> str:
 async def _load_and_report(session, registry, found: List[str], head: str) -> str:
     """Load what a search found and say exactly what the model can call next step.
 
-    Cloud: every match is loaded and sent. Local: the capped list holds `search_share` of them;
-    the answer names those as callable, names the other matches as not loaded, and names any
-    tool the new ones pushed out of the list, so the model is never told a tool is callable
-    that the next request will not carry.
+    Cloud: every match is loaded and sent. Local: the capped list holds `search_share` tools from
+    this step's searches (several searches in one step share it, first come first kept); the
+    answer names those as callable, names the other matches as not in the list, and names the
+    tools that were sent this step and will not be sent next, so the model is never told a tool
+    is callable that the next request will not carry.
     """
     provider = _search_provider(session)
+    step_batch = list(getattr(session, "last_search", None) or [])   # this step's earlier searches
     if not _is_local(provider):
         session.note_tools(list(reversed(found)))   # best match most recent
-        session.last_search = list(found)
+        session.last_search = list(dict.fromkeys(step_batch + list(found)))
         await session.emit("tools_loaded", count=len(found), tools=found)
         return head + " (now callable):\n" + registry.describe(found)
-    before = exposed_mcp_tools(session, registry, provider)
-    cands = set(_mcp_candidates(session, registry)) | set(found)
-    batch = found[:search_share(session, cands, _local_cap())]
+    cands = _mcp_candidates(session, registry)
+    sent = getattr(session, "_sent_tools", None)
+    if sent is None:
+        before = exposed_mcp_tools(session, registry, provider)    # no step context (direct call)
+    else:
+        before = []
+        for name in sent:
+            try:
+                q = registry.qualified_for(name)
+            except Exception:  # noqa: BLE001 - bookkeeping only
+                q = name
+            if q in cands and q not in before:
+                before.append(q)
+    share = search_share(session, set(cands) | set(found), _local_cap())
+    batch = [q for q in found if q not in step_batch][:max(0, share - len(step_batch))]
     session.note_tools(list(reversed(batch)))
-    session.last_search = list(batch)
+    session.last_search = step_batch + batch
     after = exposed_mcp_tools(session, registry, provider)
     callable_now = [q for q in found if q in after]
     left_out = [q for q in found if q not in after]
     pushed_out = [q for q in before if q not in after]
     await session.emit("tools_loaded", count=len(batch), tools=batch,
                        not_loaded=left_out, removed=pushed_out)
-    out = head + " (now callable):\n" + registry.describe(callable_now)
     cap = _local_cap()
+    if callable_now:
+        out = head + " (now callable):\n" + registry.describe(callable_now)
+    else:
+        out = (head + ": none of them fits in your tool list this step (it holds "
+               f"{cap} tools and this step's searches filled the room).")
     if left_out:
         out += (f"\nAlso matched, but NOT in your tool list (it holds {cap} tools): "
                 + ", ".join(left_out)
                 + ". To use one, call search_tools with its exact name as the query.")
     if pushed_out:
         out += ("\nRemoved from your tool list to make room: " + ", ".join(pushed_out)
-                + ". Search its exact name to get it back.")
+                + (". Search their exact names to get them back." if len(pushed_out) > 1
+                   else ". Search its exact name to get it back."))
     return out
 
 
@@ -1757,6 +1809,11 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
     session._call_counts = {}
     for step in range(1, max_steps + 1):
         tools = build_tools(session, registry, provider=provider_name)
+        # A search counts for the step after it and no longer: the list built above has used it,
+        # so later steps go back to mode tools plus recency (a tool used meanwhile comes back).
+        # What was sent is kept so search_tools can say what its results pushed out.
+        session.last_search = []
+        session._sent_tools = [str(t.get("name") or "") for t in tools]
         await session.emit("status", text=f"The model is thinking\u2026 (step {step})", busy=True)
 
         approx_tok = _history_tokens(session.messages)
@@ -1998,6 +2055,8 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
         session.busy = False
         session._lead_mode = False
         session._turn_ctx = None
+        session._sent_tools = None
+        session.last_search = []
         session.active_role = None
         try:
             session.persist()
