@@ -47,6 +47,18 @@ class Session:
         self.active_role: Optional[Dict[str, Any]] = None   # transient: role currently running
         self._ev_seq = 0
         self.loaded_tools: set = set()
+        #: Load-or-use order of `loaded_tools`, oldest first. A local model's tool list is capped
+        #: (`config.LOCAL_MAX_TOOLS`); the cap keeps the most recent, not the last alphabetically.
+        #: A loaded tool missing from this list (set directly, or from an older project) counts
+        #: as the oldest. Write through `note_tools` so the two stay in step.
+        self.loaded_order: List[str] = []
+        #: Transient, recomputed each turn (and per role): the tools the analysis mode needs
+        #: (static: decompiler and xrefs; dynamic: debugger and decompiler), in priority order.
+        #: The local cap keeps them ahead of anything older.
+        self.mode_tools: List[str] = []
+        #: Transient: what the latest search_tools call loaded. The local cap never drops it in
+        #: the step that follows, because the model was just told it is callable.
+        self.last_search: List[str] = []
         # Events. `events` is the backlog: what was emitted while no stream was attached (and what
         # tests read). Each attached stream gets its own queue through subscribe(), because one
         # shared queue has one consumer: with the project open in two tabs, each event went to
@@ -70,6 +82,7 @@ class Session:
         # --- per-turn agent state. Declared here rather than grown onto the instance by the agent,
         # so the type checker can see them and a typo in `agent.py` is an error, not a new attribute.
         self._call_counts: Dict[str, int] = {}     # identical-call counter (anti-loop), reset per turn
+        self._sent_tools: Optional[List[str]] = None   # tool names sent in the current step
         self._dbg_state: str = "running"           # dbg_state.RUNNING; last verdict on the debuggee
         self._dbg_neg: int = 0                     # consecutive "not debugging" probes
 
@@ -205,6 +218,18 @@ class Session:
         return eid
 
 
+    def note_tools(self, qualifieds) -> None:
+        """Load `qualifieds` (or mark them used): they become the most recent, in the given order."""
+        names = [q for q in (qualifieds or []) if q]
+        if not names:
+            return
+        self.loaded_tools.update(names)
+        fresh = set(names)
+        self.loaded_order = [q for q in self.loaded_order if q not in fresh]
+        for q in names:
+            if q not in self.loaded_order:
+                self.loaded_order.append(q)
+
     def add_llm_usage(self, entry: Dict[str, Any]) -> None:
         """Store a per-model-call usage/cost estimate for this investigation."""
         if entry:
@@ -287,6 +312,7 @@ class Session:
             "llm_usage": self.llm_usage,
             "artifacts": self.artifacts,
             "loaded_tools": sorted(self.loaded_tools),
+            "loaded_order": [q for q in self.loaded_order if q in self.loaded_tools],
         }
 
     def persist(self, *, check_version: bool = True) -> None:
@@ -372,6 +398,11 @@ class Session:
         s.artifacts = d.get("artifacts", [])
         s._ev_seq = d.get("ev_seq", len(s.evidence))
         s.loaded_tools = set(d.get("loaded_tools", []))
+        # Deduplicated and limited to loaded tools. Names the current catalogue no longer has are
+        # dropped when the agent next builds a tool list (agent.build_tools), not here: the
+        # catalogue is not known at load time.
+        s.loaded_order = list(dict.fromkeys(q for q in (d.get("loaded_order") or [])
+                                            if isinstance(q, str) and q in s.loaded_tools))
         s.leads = list(d.get("leads", []) or [])
         s.agent_mode = d.get("agent_mode")
         s.role_reports = list(d.get("role_reports", []) or [])

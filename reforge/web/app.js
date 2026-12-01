@@ -1179,7 +1179,7 @@ async function loadGraph(){
     try{
       const s2s=await (await fetch(`/api/projects/${sessionId}/source-to-sink`)).json();
       chains.innerHTML=gtable(["Source","Sink","Argument","Call site","Confidence"],
-        (s2s.chains||[]).slice(0,100).map(c=>[esc(c.source),esc(c.sink),esc(c.argument||"—"),
+        (s2s.chains||[]).slice(0,100).map(c=>[esc(c.source||"none imported"),esc(c.sink),esc(c.argument||"—"),
           esc(c.callsite||"—"),`<span class="g-conf">${Math.round(Number(c.confidence||0)*100)}%</span>`]));
     }catch(e){ chains.innerHTML='<div class="findings-empty">Error loading the source→sink chains.</div>'; }
   }
@@ -2387,7 +2387,7 @@ function sourceSinkHtml(f, chains){
   return rows.map(c=>{
     const demonstrated=!!(c.function||c.callsite);
     const steps=[
-      {k:"Input source", v:c.source, kind:"src"},
+      {k:"Input source", v:c.source||"none imported", kind:"src"},
       c.function?{k:"Function", v:c.function, kind:"fn"}:null,
       c.callsite?{k:"Call site", v:c.callsite, kind:"cs"}:null,
       {k:"Dangerous sink", v:c.sink, kind:"sink"},

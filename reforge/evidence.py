@@ -43,10 +43,11 @@ ECHO_SERVERS = {"findings", "retrace"}
 # TODO(after W1-2): move the tool list to manifest metadata (an `observes_runtime` flag per tool)
 # once the manifest reclassification has merged; it lives here so the two branches do not collide.
 
-#: The start of a transport failure that an HTTP bridge (x64dbg's and GhidraMCP's
-#: `safe_get`/`safe_post`) returns as an ordinary string. Matched on a short, already stripped
-#: head only, so the check is linear in the reply whatever the server sends.
-_TRANSPORT_PREFIX = re.compile(r"(?:Request failed\b|Error \d{1,4}\b)", re.I)
+#: The start of a failure that an HTTP bridge (x64dbg's and GhidraMCP's `safe_get`/`safe_post`,
+#: or a plugin's own error prose) returns as an ordinary string: "Request failed: ...",
+#: "Error 503: ...", "Error: ...". Matched on a short, already stripped head only, so the check is
+#: linear in the reply whatever the server sends. `\b` keeps "ErrorHandler" or "Error_x" a result.
+_TRANSPORT_PREFIX = re.compile(r"(?:Request failed\b|Error\b)", re.I)
 
 
 def is_transport_failure(text: str) -> bool:

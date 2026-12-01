@@ -14,8 +14,9 @@ packing heuristic, and parser robustness on malformed input. No LLM, no MCP serv
 
 **Not measured, and not implied by any number here:**
 
-- decompilation, call-graph reachability, source→sink and exploitability — these need a real
-  compiled program and a live Ghidra, so no figure for them exists yet;
+- decompilation, call-graph reachability, source→sink dataflow and exploitability — these need a
+  real compiled program and a live Ghidra, so no figure for them exists yet (call-site
+  localisation is measured, but against a stub xref layer: see below);
 - anything LLM-orchestrated: token counts, cost and per-model latency are structurally zero in
   this report because nothing on this path calls a model. The fields are in the schema so that
   path can be added without changing the format;
@@ -95,9 +96,47 @@ would be wrong. But their *volume* is the cost the analyst pays, so it is measur
 right: rows emitted, maximum confidence, and whether anything claimed a tier its evidence does not
 support. Each fixture declares a ceiling (`ChainExpectation`).
 
-What this does **not** measure: whether a real chain is found. That needs a compiled program with
-a planted vulnerability and a live Ghidra, which this corpus deliberately avoids. Recall on real
-source→sink chains is unmeasured, and no number here implies otherwise.
+Rows come from `source_to_sink.candidate_chains`, the function the product uses. A binary with
+sinks and no imported input source gets **sink-only** rows (`source` empty, `source_kind:
+"unknown"`); any row naming a source on such a fixture is reported as a fabricated source.
+
+### Call-site localisation (stub-xref layer, W2-4)
+
+A fixture may declare its call sites (`Fixture.callsites`: sink → `[(address, function)]`).
+`StubXrefHost` in `run.py` answers xref queries from that declaration in GhidraMCP's own format
+(`From 00401234 in FUN_00401200 [UNCONDITIONAL_CALL]`) and offers the bundled bridge's four
+xref-shaped tools. Every answer also carries three decoys, the sink's own thunk jump, a DATA
+reference (a function pointer taken) and a DATA reference from `operator[]` (whose name ends in
+brackets), and every tool other than `get_function_xrefs` answers with constants from decompiled
+code. The product's `xref_enrich.sink_symbols` (the job's per-symbol fan-out), `query_sinks` and
+`localize` then run against it.
+
+Reported: `callsites_declared`, `callsites_located` (located rows matching a declared site),
+`callsite_rows_total` and **call-site localisation recall** (located ÷ declared). A located row
+that is not a declared site, is above `path` tier, exceeds the path ceiling (0.55), has a
+malformed `callsite` or a `location` that does not match it, or names a source on a binary that
+imports none is a violation. A fixture that
+declares nothing must yield zero located rows.
+
+| | before W2-4 | after |
+|---|---|---|
+| call-site localisation recall | **0.0** (0 of 5) | **1.0** (5 of 5) |
+| located rows that are not declared call sites | 19 | 0 |
+| source→sink capability rows | 18 | 24 |
+
+Before W2-4 three defects each sufficed to locate nothing: grouped rows sent `"memcpy, sprintf,
+strncpy"` to the tool as one symbol; addresses without `0x` (Ghidra's format) were not read; and
+on the bridge's catalogue the picker chose `decompile_callers`, whose constants became 19 "call
+sites" on 9 fixtures. The 6 new capability rows are the sink-only rows of the 4 fixtures that
+import sinks but no source (`pe_vulnerable_components` 2, `pe_patched_components` 2,
+`pe_crypto_word_in_prose` 1, `pe_packed` 1); they used to produce no row at all here, while the
+product invented `argv[1]`, `getenv` and `recv` for them.
+
+What this does **not** measure: whether Ghidra finds the references in a real program (for PE
+imports reached through the IAT, `get_function_xrefs` may return none), nor whether a real chain
+exists. That needs a compiled program with a planted vulnerability and a live Ghidra, which this
+corpus deliberately avoids. Recall on real source→sink chains is unmeasured, and no number here
+implies otherwise.
 
 ## Adding a fixture
 
