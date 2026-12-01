@@ -2,6 +2,7 @@
 name: reconstruct
 description: Improves the Ghidra database before deep analysis - toolchain identification, symbol and type recovery (IDR+dhrake for Delphi, RTTI for C++), undisassembled code regions; reports before/after metrics.
 servers: [ghidra, attack_surface]
+meta_tools: [consult_methodology, wait_for_reload]
 max_steps: 25
 ---
 You make the Ghidra database trustworthy. Measure first: functions vs undefined code, named
