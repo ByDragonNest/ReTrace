@@ -998,8 +998,10 @@ def test_cutting_never_splits_a_token():
 
 # --------------------------------------------------------------------------- local offered set
 def test_a_local_model_may_call_a_loaded_tool_its_list_was_trimmed_of(env, monkeypatch):
-    """probe3.py: build_tools trims a local model's MCP tools to LOCAL_MAX_TOOLS (alphabetically),
-    so ghidra__decompile_function was loaded, described to the model, and then refused."""
+    """probe3.py: build_tools trims a local model's MCP tools to LOCAL_MAX_TOOLS, so
+    ghidra__decompile_function was loaded, described to the model, and then refused. Since W2-1
+    the cap keeps the most recent tools (not the last alphabetically): here the decompiler was
+    loaded first, so it is the one left out, and the offered-tools rule still lets it through."""
     monkeypatch.setattr(config, "SAFETY_MODE", "autonomous")
     monkeypatch.setattr(config, "LOCAL_MAX_TOOLS", 6)
     names = ["ghidra__decompile_function"] + [f"x64dbg__{n}" for n in (
@@ -1011,9 +1013,9 @@ def test_a_local_model_may_call_a_loaded_tool_its_list_was_trimmed_of(env, monke
             "type": "object", "properties": {"name": {"type": "string"}}})
     reg = Registry(host)
     s = Session(name="t")
-    s.loaded_tools = set(names)
+    s.note_tools(names)                      # the decompiler is the oldest of seven
     tools = agent.build_tools(s, reg, provider="local")
-    assert "ghidra__decompile_function" not in [t["name"] for t in tools]   # trimmed (W2-1)
+    assert "ghidra__decompile_function" not in [t["name"] for t in tools]   # trimmed by the cap
     offered = agent.offered_tool_names(s, reg, tools, "local")
     out = asyncio.run(agent._dispatch(s, host, reg, ToolCall(
         "c", "ghidra__decompile_function", {"name": "main"}), offered=offered))

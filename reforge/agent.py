@@ -84,16 +84,19 @@ _KICKOFF = {
                "Work from the seeded leads and the attack surface: for each dangerous sink, trace a "
                "source→sink data-flow path from decompiled code, confirm or reject each seeded lead, "
                "and record every real defect with add_finding (CWE, exact function+offset, evidence, "
-               "reachability, remediation). Do not report the mere presence of an API as a finding."),
+               "reachability, remediation). The mere presence of an API is not a finding."),
     "dynamic": ("Begin the DYNAMIC vulnerability analysis now. Take the static hypotheses and confirm "
                 "or refute them at runtime with x64dbg: break precisely at each candidate sink, read "
                 "the real arguments/sizes/paths, and record the outcome with add_finding (CONFIRMED "
                 "with the runtime evidence, or REJECTED with the observed reason)."),
     "auto": ("Begin analysing the target for security vulnerabilities now, following the workflow: "
-             "static triage first (attack surface, source→sink), then dynamic confirmation where it "
-             "helps. Record every real defect with add_finding; never report a bare API/import as a "
-             "vulnerability."),
+             "static triage first (attack surface, source→sink), then runtime confirmation where it "
+             "helps. Record every real defect with add_finding; a bare API/import is never a "
+             "vulnerability by itself."),
 }
+# The kickoff is ReTrace's text, not the analyst's: run_turn takes the tool preload from the mode
+# (intent.for_mode), not from these words. They are still worded so that intent.detect would land
+# on the mode's own intent (no "report", no "dynamic" in the static/auto texts): a test holds it.
 _STALL_SIGNALS = ("<tool_response", "<tool_call", '"name"', "let me know", "would you like",
                   "if you'd like", "feel free", "which one", "let's start", "let's continue",
                   "i will now", "proceed with", "vuoi che", "fammi sapere", "se vuoi",
@@ -407,9 +410,9 @@ def offered_tool_names(session: Session, registry: ToolRegistry, tools: List[Dic
     """The names the model may call in this step.
 
     The tools sent, and for a local model also every loaded tool its role may use: `build_tools`
-    trims a local model's list to fit its context (alphabetically, until W2-1 fixes the order),
-    and refusing a tool the model loaded and was told about would leave it looping. The lead's
-    fixed list and the role scope still decide: a lead gets no extension, a role only its servers.
+    caps a local model's list to fit its context (`local_tool_plan`), and refusing a tool the
+    model loaded earlier would leave it looping. The lead's fixed list and the role scope still
+    decide: a lead gets no extension, a role only its servers.
     """
     from . import team as _team
     names = set(_llm_mod.offered_names(tools))
@@ -428,6 +431,140 @@ def offered_tool_names(session: Session, registry: ToolRegistry, tools: List[Dic
     return frozenset(names)
 
 
+def _is_local(provider: str | None) -> bool:
+    return (provider or getattr(config, "LLM_PROVIDER", "")) == "local"
+
+
+def _local_cap() -> int:
+    try:
+        return int(getattr(config, "LOCAL_MAX_TOOLS", 6))
+    except (TypeError, ValueError):
+        return 6
+
+
+def _mcp_candidates(session: Session, registry: ToolRegistry) -> Dict[str, Dict[str, Any]]:
+    """Loaded MCP tools this agent may use, with their specs, in name order."""
+    from . import team as _team
+    out: Dict[str, Dict[str, Any]] = {}
+    for qualified in sorted(session.loaded_tools):
+        if not _team.tool_allowed(session, qualified):
+            continue
+        try:
+            out[qualified] = registry.spec(qualified)
+        except KeyError:
+            continue
+    return out
+
+
+def _prune_loaded(session: Session, registry: ToolRegistry) -> None:
+    """Forget loaded tools the catalogue no longer has (a project saved under another catalogue,
+    a server removed since), and duplicate order entries."""
+    try:
+        catalogue = set(registry.all_qualified())
+    except Exception:  # noqa: BLE001 - a registry that cannot list itself prunes nothing
+        return
+    session.loaded_tools.intersection_update(catalogue)
+    session.loaded_order = [q for q in dict.fromkeys(getattr(session, "loaded_order", None) or [])
+                            if q in session.loaded_tools]
+
+
+def _pin_reserve(session: Session, candidates, cap: int) -> int:
+    """Slots the mode's tools hold whatever else is loaded: half the list."""
+    pins = [q for q in (getattr(session, "mode_tools", None) or []) if q in candidates]
+    return min(len(pins), cap // 2)
+
+
+def search_share(session: Session, candidates, cap: int) -> int:
+    """How many tools one search_tools call may put in a capped list (the rest is reserved)."""
+    return max(1, cap - _pin_reserve(session, candidates, cap))
+
+
+def local_tool_plan(session: Session, candidates, cap: int | None = None):
+    """Which loaded MCP tools a local model's capped list keeps: (kept, not_exposed).
+
+    In priority order: what the latest search_tools call loaded (the model was just told it is
+    callable), the tools the analysis mode needs (`session.mode_tools`; the first half of the list
+    is reserved for them), then the most recently loaded or used. A tool with no recorded order
+    counts as the oldest. Never alphabetical: `ghidra__*` sorting before `x64dbg__*` used to drop
+    every decompiler tool once six debugger tools were loaded.
+    """
+    cap = _local_cap() if cap is None else cap
+    cands = list(candidates)
+    if cap <= 0 or len(cands) <= cap:
+        return cands, []
+    present = set(cands)
+    rank = {q: i for i, q in enumerate(getattr(session, "loaded_order", None) or [])}
+    recent = sorted(present, key=lambda q: (-rank.get(q, -1), q))
+    pins = [q for q in (getattr(session, "mode_tools", None) or []) if q in present]
+    last = [q for q in (getattr(session, "last_search", None) or []) if q in present]
+    kept: List[str] = []
+    for q in last[:search_share(session, present, cap)] + pins + recent:
+        if q not in kept:
+            kept.append(q)
+        if len(kept) >= cap:
+            break
+    return kept, [q for q in recent if q not in kept]
+
+
+def exposed_mcp_tools(session: Session, registry: ToolRegistry, provider: str | None = None) -> List[str]:
+    """The MCP tools `build_tools` puts in the request for this agent and provider."""
+    cands = _mcp_candidates(session, registry)
+    if not _is_local(provider):
+        return list(cands)
+    return local_tool_plan(session, cands)[0]
+
+
+def resolve_mode_tools(registry: ToolRegistry, mode: str | None, *, session: Session | None = None,
+                       allowed=None) -> List[str]:
+    """The catalogue tools an analysis mode needs (`intent.for_mode`), in priority order.
+
+    Each entry is (exact name, keyword query, server tag). It resolves to a tool whose bare name
+    is exactly the entry's; failing that, to the best keyword match among tools of servers tagged
+    with the entry's tag (a decompiler entry only ever lands on a decompiler server). Neither step
+    uses the workflow-phase boost, so the phase cannot steer the preload, and both admit only the
+    mode's risk classes as the gate resolves them (static: safe_read; dynamic: no
+    write_or_patch). An entry with no qualifying tool pins nothing. `allowed` (a role's scope) or
+    the session's role filters the candidates.
+    """
+    from . import intent as _intent
+    from . import team as _team
+    plan = _intent.for_mode(mode)
+    risks = set(plan["risk_classes"])
+    out: List[str] = []
+    try:
+        meta = {m["qualified"]: m for m in registry.metadata_summary()}
+    except Exception:  # noqa: BLE001 - a registry without metadata gets exact names only
+        meta = {}
+
+    def eligible(q: str) -> bool:
+        if q in out or (allowed is not None and q not in allowed):
+            return False
+        if allowed is None and session is not None and not _team.tool_allowed(session, q):
+            return False
+        hint = str((meta.get(q) or {}).get("risk_class") or "")
+        try:
+            return policy.risk_class(q, hint) in risks
+        except Exception:  # noqa: BLE001 - an unresolvable tool is not pinned
+            return False
+
+    def hits(query: str) -> List[str]:
+        try:
+            return list(registry.search(query, 20, phase=""))
+        except Exception:  # noqa: BLE001 - a preload is a convenience; search_tools remains
+            return []
+
+    for exact, query, tag in plan["tools"]:
+        pick = next((q for q in hits(exact)
+                     if q.partition("__")[2] == exact and eligible(q)), None)
+        if pick is None and meta:
+            pick = next((q for q in hits(query)
+                         if tag in [str(t).lower() for t in (meta.get(q) or {}).get("tags") or []]
+                         and eligible(q)), None)
+        if pick:
+            out.append(pick)
+    return out
+
+
 def build_tools(session: Session, registry: ToolRegistry, provider: str | None = None) -> List[Dict[str, Any]]:
     from . import team as _team
     if getattr(session, "_lead_mode", False) and not getattr(session, "active_role", None):
@@ -440,20 +577,93 @@ def build_tools(session: Session, registry: ToolRegistry, provider: str | None =
         meta.remove(READ_ARTIFACT)
     if getattr(session, "leads", None):
         meta.append(REVIEW_LEADS)
-    mcp_tools = []
-    for qualified in sorted(session.loaded_tools):
-        if not _team.tool_allowed(session, qualified):
+    _prune_loaded(session, registry)
+    cands = _mcp_candidates(session, registry)
+    if not _is_local(provider):
+        return meta + list(cands.values())
+    # Local models (small context, weak function calling) get the meta tools and at most
+    # LOCAL_MAX_TOOLS MCP tools: the latest search, the mode's tools, then the most recent.
+    kept, not_exposed = local_tool_plan(session, cands)
+    if not_exposed:
+        log.info("[%s] tools not exposed (local cap %d): %d loaded, %d sent; left out: %s",
+                 session.id, _local_cap(), len(cands), len(kept), ", ".join(not_exposed))
+    return meta + [cands[q] for q in kept]
+
+
+def _note_used(session, registry, calls, offered) -> None:
+    """A loaded MCP tool the model called counts as recent: the local cap keeps it in view."""
+    used = []
+    for c in calls or []:
+        if offered is not None and c.name not in offered:
             continue
         try:
-            mcp_tools.append(registry.spec(qualified))
-        except KeyError:
-            continue
-    # Local models (small context / weak function-calling) receive a stripped-down tool set:
-    # only the meta-tools + the 4 most-recently-added MCP tools to avoid context overflow.
-    if (provider or getattr(config, "LLM_PROVIDER", "")) == "local":
-        max_mcp = getattr(config, "LOCAL_MAX_TOOLS", 6)
-        mcp_tools = mcp_tools[-max_mcp:]
-    return meta + mcp_tools
+            q = registry.qualified_for(c.name)
+        except Exception:  # noqa: BLE001 - bookkeeping only
+            q = c.name
+        if q in session.loaded_tools and q not in used:
+            used.append(q)
+    session.note_tools(used)
+
+
+def _search_provider(session) -> str:
+    ctx = getattr(session, "_turn_ctx", None) or {}
+    return ctx.get("provider_name") or getattr(config, "LLM_PROVIDER", "")
+
+
+async def _load_and_report(session, registry, found: List[str], head: str) -> str:
+    """Load what a search found and say exactly what the model can call next step.
+
+    Cloud: every match is loaded and sent. Local: the capped list holds `search_share` tools from
+    this step's searches (several searches in one step share it, first come first kept); the
+    answer names those as callable, names the other matches as not in the list, and names the
+    tools that were sent this step and will not be sent next, so the model is never told a tool
+    is callable that the next request will not carry.
+    """
+    provider = _search_provider(session)
+    step_batch = list(getattr(session, "last_search", None) or [])   # this step's earlier searches
+    if not _is_local(provider):
+        session.note_tools(list(reversed(found)))   # best match most recent
+        session.last_search = list(dict.fromkeys(step_batch + list(found)))
+        await session.emit("tools_loaded", count=len(found), tools=found)
+        return head + " (now callable):\n" + registry.describe(found)
+    cands = _mcp_candidates(session, registry)
+    sent = getattr(session, "_sent_tools", None)
+    if sent is None:
+        before = exposed_mcp_tools(session, registry, provider)    # no step context (direct call)
+    else:
+        before = []
+        for name in sent:
+            try:
+                q = registry.qualified_for(name)
+            except Exception:  # noqa: BLE001 - bookkeeping only
+                q = name
+            if q in cands and q not in before:
+                before.append(q)
+    share = search_share(session, set(cands) | set(found), _local_cap())
+    batch = [q for q in found if q not in step_batch][:max(0, share - len(step_batch))]
+    session.note_tools(list(reversed(batch)))
+    session.last_search = step_batch + batch
+    after = exposed_mcp_tools(session, registry, provider)
+    callable_now = [q for q in found if q in after]
+    left_out = [q for q in found if q not in after]
+    pushed_out = [q for q in before if q not in after]
+    await session.emit("tools_loaded", count=len(batch), tools=batch,
+                       not_loaded=left_out, removed=pushed_out)
+    cap = _local_cap()
+    if callable_now:
+        out = head + " (now callable):\n" + registry.describe(callable_now)
+    else:
+        out = (head + ": none of them fits in your tool list this step (it holds "
+               f"{cap} tools and this step's searches filled the room).")
+    if left_out:
+        out += (f"\nAlso matched, but NOT in your tool list (it holds {cap} tools): "
+                + ", ".join(left_out)
+                + ". To use one, call search_tools with its exact name as the query.")
+    if pushed_out:
+        out += ("\nRemoved from your tool list to make room: " + ", ".join(pushed_out)
+                + (". Search their exact names to get them back." if len(pushed_out) > 1
+                   else ". Search its exact name to get it back."))
+    return out
 
 
 async def _handle_search(session, registry, args) -> str:
@@ -465,6 +675,7 @@ async def _handle_search(session, registry, args) -> str:
              args.get("server"), args.get("risk_class"), len(qualifieds))
     content_log.info("[%s] search_tools query=%r", session.id,
                      _log_redact(str(args.get("query") or "")))
+    from . import team as _team
     if not qualifieds:
         # fallback: suggest phase-recommended tools
         try:
@@ -473,19 +684,17 @@ async def _handle_search(session, registry, args) -> str:
             suggested = registry.search_by_phase(phase, 4)
         except Exception:
             suggested = []
+        suggested = [q for q in suggested if _team.tool_allowed(session, q)]
         msg = "No tool found for this query."
         if suggested:
-            session.loaded_tools.update(suggested)
-            msg += f" Suggested tools for the current phase:\n{registry.describe(suggested)}"
+            msg += " " + await _load_and_report(session, registry, suggested,
+                                                "Suggested tools for the current phase")
         return msg
-    from . import team as _team
     qualifieds = [q for q in qualifieds if _team.tool_allowed(session, q)]
     if not qualifieds:
         return ("No tool of your role matches this query. Your servers: "
                 + ", ".join((getattr(session, "active_role", None) or {}).get("servers", [])))
-    session.loaded_tools.update(qualifieds)
-    await session.emit("tools_loaded", count=len(qualifieds), tools=qualifieds)
-    return "Tools loaded (now callable):\n" + registry.describe(qualifieds)
+    return await _load_and_report(session, registry, qualifieds, "Tools loaded")
 
 
 async def _handle_finding(session, args) -> Dict[str, Any]:
@@ -1347,8 +1556,7 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
             return {"id": tc.id, "content": out["content"], "is_error": True}
         # Make the procmon (or other) follow-up tools available to the agent now.
         try:
-            for q in registry.search(qualified.split("__", 1)[0], 6, session=session):
-                session.loaded_tools.add(q)
+            session.note_tools(registry.search(qualified.split("__", 1)[0], 6, session=session))
         except Exception:
             pass
         raw_text = str((out["raw"] or {}).get("text") or "")
@@ -1601,6 +1809,11 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
     session._call_counts = {}
     for step in range(1, max_steps + 1):
         tools = build_tools(session, registry, provider=provider_name)
+        # A search counts for the step after it and no longer: the list built above has used it,
+        # so later steps go back to mode tools plus recency (a tool used meanwhile comes back).
+        # What was sent is kept so search_tools can say what its results pushed out.
+        session.last_search = []
+        session._sent_tools = [str(t.get("name") or "") for t in tools]
         await session.emit("status", text=f"The model is thinking\u2026 (step {step})", busy=True)
 
         approx_tok = _history_tokens(session.messages)
@@ -1669,6 +1882,7 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
             results = [_llm_mod.as_tool_result(c, await _dispatch(session, host, registry, c,
                                                                   offered=offered))
                        for c in result.tool_calls]
+            _note_used(session, registry, result.tool_calls, offered)
             session.messages.append({"role": "tool", "results": results})
             # Dynamic analysis: the agent asked the operator to reload the binary. End the turn
             # cleanly and wait for the next user message before resuming.
@@ -1722,6 +1936,7 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
     # A button-launched analysis arrives with no typed text. Sending an empty user turn makes the
     # API reject the whole request, so substitute a clear, mode-appropriate kickoff directive.
     user_text = (user_text or "").strip()
+    typed = bool(user_text)
     if not user_text:
         user_text = _KICKOFF.get(getattr(session, "mode", "auto"), _KICKOFF["auto"])
     await _ensure_static(session)        # always-on static baseline, before anything else
@@ -1748,42 +1963,54 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
         await session.emit("done")
         return
 
-    # ---- Intent-based, cost-aware tool loading (replaces the old blind preload) ----------
-    # The old code seeded a FIXED query set on the first turn regardless of intent, wasting
-    # tokens and often missing the tools the user actually needed. Instead we detect intent from
-    # THIS message (+ uploaded artifact types) and load a small relevant set. search_tools always
-    # remains available so the model can pull anything that wasn't preloaded (never stuck).
+    # ---- Mode-scoped, then intent-based, cost-aware tool loading -------------------------
+    # The analysis mode decides first: a static run gets the decompiler and xrefs, a dynamic run
+    # the debugger and the decompiler (`intent.for_mode`). Those are `session.mode_tools`, which a
+    # local model's capped list keeps. Typed text (and uploaded artifact types) only add tools on
+    # top; a button-launched run has no text, so its kickoff (our own words) is not read for
+    # intent. search_tools always remains available for anything that was not preloaded.
     from . import intent as _intent
     first_turn = not session.loaded_tools
     if first_turn:
-        session.loaded_tools.update(registry.always_on())
+        session.note_tools(list(registry.always_on()))
+    mode = getattr(session, "mode", "auto")
+    plan = _intent.for_mode(mode)
+    session.mode_tools = resolve_mode_tools(registry, mode, session=session)
+    session.last_search = []
 
     cost_aware = getattr(config, "COST_AWARE_TOOL_LOADING", True)
     artifact_types = [a.get("type") for a in getattr(session, "artifacts", []) or []]
-    det = _intent.detect(user_text, artifact_types=artifact_types)
-    newly: set = set()
+    det = _intent.detect(user_text if typed else "", artifact_types=artifact_types)
+    if not typed and det["intent"] == _intent.GENERAL:
+        det = {"intent": plan["intent"], "queries": plan["queries"], "reason": plan["reason"]}
+    ordered: List[str] = []
     if not cost_aware and first_turn:
         # Legacy behaviour, opt-in: load the broad PRELOAD_QUERIES set.
         for q in getattr(config, "PRELOAD_QUERIES", []):
-            newly.update(registry.search(q, 2, session=session))
+            ordered.extend(registry.search(q, 2, session=session))
     else:
         # Cost-aware: load only tools relevant to the detected intent (few queries, few tools).
         budget = getattr(config, "INTENT_TOOL_BUDGET", 2)
         for q in det["queries"]:
-            newly.update(registry.search(q, budget, session=session))
-    newly -= session.loaded_tools
+            ordered.extend(registry.search(q, budget, session=session))
+    ordered.extend(session.mode_tools)
+    ordered = list(dict.fromkeys(ordered))
+    newly = set(ordered) - session.loaded_tools
+    # Noted lowest priority first, so the first query's best match ends up the most recent.
+    session.note_tools(list(reversed(ordered)))
     if newly:
-        session.loaded_tools.update(newly)
         log.info("[%s] 📦 intent=%s — loading %d tool(s) (%s): %s",
                  session.id, det["intent"], len(newly), det["reason"], ", ".join(sorted(newly)))
         await session.emit("tools_loaded", count=len(session.loaded_tools),
                            tools=sorted(session.loaded_tools), intent=det["intent"],
-                           reason=det["reason"], newly_loaded=sorted(newly))
+                           reason=det["reason"], newly_loaded=sorted(newly),
+                           mode_tools=list(session.mode_tools))
     elif first_turn:
         log.info("[%s] 📦 intent=%s — no extra tools (%s)", session.id, det["intent"], det["reason"])
         await session.emit("tools_loaded", count=len(session.loaded_tools),
                            tools=sorted(session.loaded_tools), intent=det["intent"],
-                           reason=det["reason"], newly_loaded=[])
+                           reason=det["reason"], newly_loaded=[],
+                           mode_tools=list(session.mode_tools))
     session.messages.append({"role": "user", "content": user_text})
     log.info("[%s] ▶ turn (%s/%s)", session.id, config.LLM_PROVIDER, config.active_model())
     content_log.info("[%s] operator message: %s", session.id,
@@ -1828,6 +2055,8 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
         session.busy = False
         session._lead_mode = False
         session._turn_ctx = None
+        session._sent_tools = None
+        session.last_search = []
         session.active_role = None
         try:
             session.persist()
