@@ -127,12 +127,19 @@ def analyze(path: str) -> Dict[str, Any]:
     can_assess_packing = parsed_image and enough_bytes
 
     # A packing *finding* needs at least two corroborating signals, or whole-image high entropy.
+    # It is INFO, an INDICATOR and carries no CWE: packing blocks analysis (the import table and
+    # the strings are not the program's), it is not a weakness in the client's software. As a
+    # MEDIUM HYPOTHESIS it sat among the unconfirmed vulnerability leads of the report and the
+    # dashboard; as an INFO INDICATOR it is an observation (`report_pt.bucket_of`), and the
+    # description still tells the analyst to unpack first.
     if can_assess_packing and (whole_image_high or len(packed_signals) >= 2):
         findings.insert(0, {
-            "title": "Likely packed / obfuscated", "severity": "MEDIUM", "status": "HYPOTHESIS",
+            "title": "Likely packed / obfuscated", "severity": "INFO", "status": "INDICATOR",
             "vuln_type": "packing", "evidence_source": "static entropy/section analysis",
             "evidence_type": "byte entropy", "description": "; ".join(packed_signals)
-                + ". Unpack before deeper static analysis.",
+                + ". Not a vulnerability by itself: it limits what static analysis can see. "
+                  "Unpack before deeper static analysis; until then the import table and strings "
+                  "describe the packer stub, not the program.",
         })
     elif can_assess_packing and high_ent_rsrc:
         # lone compressed-resource entropy: keep it as a low-noise indicator, not a MEDIUM finding.

@@ -8,6 +8,7 @@ Signature-based scan over the binary's bytes/strings (+ imports) for:
 Secrets are REDACTED in the output (only a short prefix + length), so the report never
 dumps a usable credential. As always, presence is a strong lead, not proof of misuse.
 """
+import bisect
 import re
 from typing import Any, Dict, List, Optional
 
@@ -46,6 +47,20 @@ _WEAK = [
 
 _RNG_SYMS = {"rand", "srand", "random", "drand48", "lrand48"}
 
+#: The value of a `password=` / `api_key=` pair: printable, no quote or delimiter. Control bytes
+#: (NUL above all) end it: a value never spans two C strings, and without this a "Password:" label
+#: followed by the next NUL-terminated UI string ("Password:\0Remember my password") read as a
+#: password with "\0Remember" as its value (benchmarks fixture `pe_password_ui_label.exe`).
+_VALUE = rb"[^\x00-\x20\x7f'\";<>]"
+#: One connection string, inside one C string: no control byte anywhere in it, and every part
+#: bounded. The previous `[^;]{2,};.*?` ran from each `server=` to the end of the line, so a
+#: hostile image of repeated `server=ab;` with no newline took 23 s of CPU per 200 KB (quadratic);
+#: bounded, each start scans at most ~1 KB. A real ODBC/ADO.NET string puts the password within a
+#: few hundred bytes of `Server=`.
+_CONNECTION_STRING = re.compile(
+    rb"(?i)(?:data source|server|initial catalog)=[^;\x00-\x1f\x7f]{2,256};"
+    rb"[^\x00-\x1f\x7f]{0,512}?(?:pwd|password)=[^;\x00-\x1f\x7f]{2,256}")
+
 # (label, byte-regex, cwe, severity)
 _SECRETS = [
     ("Private key", re.compile(rb"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----"),
@@ -58,12 +73,12 @@ _SECRETS = [
     ("JWT",            re.compile(rb"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
      "CWE-798", "MEDIUM"),
     ("Bearer token",   re.compile(rb"(?i)bearer [A-Za-z0-9._\-]{12,}"), "CWE-798", "MEDIUM"),
-    ("Plaintext password", re.compile(rb"(?i)(?:password|passwd|pwd)\s*[=:]\s*[^\s'\";<>]{4,}"),
+    ("Plaintext password",
+     re.compile(rb"(?i)(?:password|passwd|pwd)\s*[=:]\s*" + _VALUE + rb"{4,}"), "CWE-798", "MEDIUM"),
+    ("API/secret key",
+     re.compile(rb"(?i)(?:api[_-]?key|secret[_-]?key|access[_-]?token)\s*[=:]\s*" + _VALUE + rb"{6,}"),
      "CWE-798", "MEDIUM"),
-    ("API/secret key", re.compile(rb"(?i)(?:api[_-]?key|secret[_-]?key|access[_-]?token)\s*[=:]\s*[^\s'\";<>]{6,}"),
-     "CWE-798", "MEDIUM"),
-    ("Connection string", re.compile(rb"(?i)(?:data source|server|initial catalog)=[^;]{2,};.*?(?:pwd|password)=[^;]{2,}"),
-     "CWE-798", "MEDIUM"),
+    ("Connection string", _CONNECTION_STRING, "CWE-798", "MEDIUM"),
 ]
 
 
@@ -89,6 +104,21 @@ def _context(data: bytes, offset: int, span: int = 40) -> str:
     return f"…{printable}…"
 
 
+#: Loose key=value matches that restate a connection string's own password when they fall inside
+#: one (`Server=...;Uid=...;Pwd=...`): one credential, so one finding.
+_INSIDE_CONNECTION_STRING = {"Plaintext password"}
+
+
+def _inside(m: "re.Match[bytes]", starts: List[int], ends: List[int]) -> bool:
+    """True when match `m` starts inside one of the spans `[starts[i], ends[i])`.
+
+    `finditer` yields non-overlapping matches in order, so `starts` is sorted and so is `ends`:
+    the only candidate is the last span starting at or before `m` (a bisection, so the scan stays
+    linear however many connection strings an image carries)."""
+    i = bisect.bisect_right(starts, m.start()) - 1
+    return i >= 0 and m.start() < ends[i]
+
+
 def scan(data: bytes, imports: Optional[List[str]] = None) -> Dict[str, Any]:
     weak: List[Dict[str, Any]] = []
     for label, strong_pat, weak_pat, cwe, sev, note in _WEAK:
@@ -109,8 +139,18 @@ def scan(data: bytes, imports: Optional[List[str]] = None) -> Dict[str, Any]:
     rng = sorted({s for s in (imports or []) if s.lower() in _RNG_SYMS})
     secrets: List[Dict[str, Any]] = []
     seen = set()
-    for label, pat, cwe, sev in _SECRETS:
+    # Byte spans of every connection string scanned (reported, or a repeat of one reported): the
+    # `Pwd=` inside one is the same credential, not a second finding. Connection strings are
+    # scanned first for that; `secrets` keeps the `_SECRETS` order below.
+    conn_starts: List[int] = []
+    conn_ends: List[int] = []
+    for label, pat, cwe, sev in sorted(_SECRETS, key=lambda s: s[0] != "Connection string"):
         for m in pat.finditer(data):
+            if label == "Connection string":
+                conn_starts.append(m.start())
+                conn_ends.append(m.end())
+            elif label in _INSIDE_CONNECTION_STRING and _inside(m, conn_starts, conn_ends):
+                continue
             red = _redact(m.group(0))
             key = (label, red)
             if key in seen:
@@ -121,6 +161,8 @@ def scan(data: bytes, imports: Optional[List[str]] = None) -> Dict[str, Any]:
                             "context": _context(data, m.start()), "evidence": red})
             if sum(1 for s in secrets if s["type"] == label) >= 5:
                 break
+    order = {entry[0]: i for i, entry in enumerate(_SECRETS)}
+    secrets.sort(key=lambda s: order[s["type"]])          # stable: offsets stay in scan order
 
     findings: List[Dict[str, Any]] = []
     # Weak crypto: ONLY a real crypto-API/constant reference is a lead worth recording. Bare-name

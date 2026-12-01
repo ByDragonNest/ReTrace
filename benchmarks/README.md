@@ -133,6 +133,12 @@ Every finding under an expected key is graded. Severities are normalised by the 
 - a severity that normalises to no band (`"Severe"`, empty) → **unparseable severity**;
 - any finding under the key with another CWE → **CWE mismatch**.
 
+Every fixture also states its **architecture** (`Fixture.arch`, from the machine field it was
+built with; empty for an input that is not a parseable PE or ELF image). The mitigation audit's
+label (`hardening` profile `arch`, which the report prints in its mitigations heading) must
+equal it; anything else, including a label on a file that has none, is an **architecture
+mismatch** (W2-14).
+
 None of these changes whether it is a true positive: they are what an analyst would have to
 correct before a client sees the finding. Each is listed by name in `claim_defects`.
 
@@ -142,7 +148,7 @@ The gate (`metrics.compare_breakdown`), once the baseline records these blocks (
   rise; a group with ground truth may not disappear; a new group may not arrive with false
   positives;
 - false positives on negative fixtures, severity overclaims, understatements, unparseable
-  severities and CWE mismatches may not rise;
+  severities, CWE mismatches and architecture mismatches may not rise;
 - **by identity**: every false positive (`fixture::key`, `false_positive_ids`) and every claim
   defect not in the baseline fails by name. The baseline records known defects, and counts alone
   could not tell "one fixed, another introduced" from "nothing changed". A defect that disappears
@@ -151,7 +157,9 @@ The gate (`metrics.compare_breakdown`), once the baseline records these blocks (
 `tests/test_benchmarks.py` checks that a broken RC4 rule fails the gate while aggregate recall
 stays at 0.98, that a fix in one class cannot hide a loss in another, and the code review's
 three swap cases: a fixed false positive traded for a new one on another fixture, a fixed CWE
-traded for a wrong one elsewhere, and a new false positive on a negative fixture.
+traded for a wrong one elsewhere, and a new false positive on a negative fixture. Since W2-14 the
+committed baseline records no defect, so the swap cases run against a baseline recorded with
+the defects main recorded planted back.
 
 The printed class table lists hardening last, as `hardening (context)`: missing mitigations
 outnumber every other class and frame exploitability; they are not the headline.
@@ -196,8 +204,8 @@ measured them.
   (`_audit_elf` reads the ELF class, not `e_machine`), and that label reaches the report's
   mitigation heading.
 
-All of these are left for a separate fix item; the baseline records them by name, so a fix shows
-as an improvement and any new defect fails.
+All of these were left for a separate fix item (W2-14, below); the baseline recorded them by
+name, so each fix showed as an improvement and any new defect failed.
 
 Evidence completeness: unchanged on the original 15 fixtures (0.968); the rise to 0.978 is only
 the 7 new fixtures, whose findings are all complete. The gap is the two packing findings, which
@@ -208,6 +216,46 @@ attaching CWEs.
 The 4 new source→sink rows are capability or sink-only rows, one each for `pe32_unhardened`,
 `pe32_hardened`, `pe_hardcoded_db_password` and `sys_minimal_driver` (its `memcpy`, with no
 call site declared, so nothing is located); none violates a ceiling.
+
+### The defects fixed (W2-14)
+
+| | before | after |
+|---|---|---|
+| false positives | 2 | **0** |
+| precision | 0.969 | **1.000** |
+| F1 | 0.984 | **1.000** |
+| FP per artifact | 0.091 | **0.000** |
+| FP on negative fixtures | 1 | **0** |
+| severity overclaims | 1 | **0** |
+| CWE mismatches | 6 | **0** |
+| architecture mismatches | (not measured; 2 on main) | **0** |
+| `hardcoded-secret` / CWE-798 precision | 0.333 | **1.000** |
+| `hardcoded-secret` / CWE-798 false positives | 2 | **0** |
+
+Recall (1.000), true positives (62), evidence completeness (0.978), source→sink rows (28 from 43
+pairings) and call-site localisation (5 of 5) did not move.
+
+- **The UI label**: the `Plaintext password` and `API/secret key` values in
+  `reforge/cryptosec.py` exclude control bytes (`[^\x00-\x20\x7f'\";<>]`), so a value ends at
+  its C string's NUL. `pe_password_ui_label.exe` reports no secret.
+- **One credential, one finding**: connection strings are scanned first, and a `Plaintext
+  password` match that starts inside a connection-string match (reported, or a repeat of one
+  reported) is not reported again; the check is a bisection over the spans. The connection-string
+  rule itself no longer crosses a control byte and every part of it is bounded: the old
+  `[^;]{2,};.*?` was quadratic (23 s of CPU on 200 KB of `server=ab;`); 1 MB of the same now
+  takes under a second, and `tests/test_static_claim_fixes.py` checks every changed rule on 1 MB
+  of adversarial bytes.
+- **DEP/NX and NX (GNU_STACK) are CWE-693**, like every other missing mitigation. Nothing
+  consumed CWE-119 from them: deduplication keys mitigation gaps on the canonical root cause, and
+  the report, SARIF and exports print the CWE they are given.
+- **Architecture**: `_audit_elf` reads `e_machine` (offset 18, in the byte order EI_DATA
+  declares; x86, x86_64, ARM, ARM64, MIPS, PPC, PPC64, RISC-V, otherwise `unknown`, and
+  `unknown` for a short header or an EI_DATA that is neither 1 nor 2). The PE audit labels from
+  `FILE_HEADER.Machine` too (an ARM64 PE used to read `x86_64`). The label is graded: on main the
+  two ARM fixtures would have been 2 architecture mismatches.
+- **Packing is an INFO INDICATOR with no CWE**, and still tells the analyst to unpack first. At
+  MEDIUM the report (`report_pt.bucket_of`) and the dashboard (`assessment.classify`) counted it
+  as an unconfirmed vulnerability; it is now an observation.
 
 ## The source→sink dimension
 

@@ -34,6 +34,30 @@ def _f(name, sev, status, cwe, desc, reco=None):
                 "introduce a vulnerability, but it amplifies the exploitability of any memory corruption.")}
 
 
+#: Architecture labels, shared by the PE and ELF audits; they reach the report's mitigations
+#: heading, so a label is read from the machine field, never inferred from the word size (a 32-bit
+#: ARM ELF used to be reported as x86, an ARM64 PE as x86_64).
+UNKNOWN_ARCH = "unknown"
+#: IMAGE_FILE_HEADER.Machine -> label.
+_PE_ARCH = {0x014C: "x86", 0x8664: "x86_64", 0x01C0: "ARM", 0x01C2: "ARM", 0x01C4: "ARM",
+            0xAA64: "ARM64"}
+_PE_64BIT = {0x8664, 0xAA64}
+#: ELF e_machine -> label (System V gABI, "Machine" table).
+_ELF_ARCH = {3: "x86", 62: "x86_64", 40: "ARM", 183: "ARM64", 8: "MIPS", 10: "MIPS",
+             20: "PPC", 21: "PPC64", 243: "RISC-V"}
+
+
+def elf_arch(data: bytes) -> str:
+    """The architecture label of an ELF image from its `e_machine` (offset 18, 2 bytes, in the
+    byte order EI_DATA declares). `unknown` for a machine outside `_ELF_ARCH`, an EI_DATA that is
+    neither little- (1) nor big-endian (2), or a header too short to hold the field: the label is
+    read from hostile input and must not guess."""
+    if len(data) < 20 or data[:4] != b"\x7fELF" or data[5] not in (1, 2):
+        return UNKNOWN_ARCH
+    machine = struct.unpack_from("<H" if data[5] == 1 else ">H", data, 18)[0]
+    return _ELF_ARCH.get(machine, UNKNOWN_ARCH)
+
+
 # --------------------------------------------------------------------------
 def _audit_pe(data: bytes) -> Dict[str, Any]:
     import pefile
@@ -43,7 +67,7 @@ def _audit_pe(data: bytes) -> Dict[str, Any]:
         pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_SECURITY"]])
 
     machine = pe.FILE_HEADER.Machine
-    is64 = machine == 0x8664 or machine == 0xaa64
+    is64 = machine in _PE_64BIT
     dc = pe.OPTIONAL_HEADER.DllCharacteristics
     file_chars = pe.FILE_HEADER.Characteristics
     relocs_stripped = bool(file_chars & _RELOCS_STRIPPED)
@@ -84,7 +108,7 @@ def _audit_pe(data: bytes) -> Dict[str, Any]:
 
     add(dep, "DEP / NX", "Stack/heap are non-executable.",
         "DEP/NX absent: executable shellcode in stack/heap; increases the exploitability of overflows.",
-        "MEDIUM", "CWE-119")
+        "MEDIUM", "CWE-693")
     add(aslr_effective, "ASLR (DYNAMICBASE)", "Randomized loading.",
         ("ASLR absent: predictable addresses, ROP/ret2libc made easier."
          + (" (DYNAMICBASE is set but relocations are stripped → ASLR ineffective.)" if aslr and relocs_stripped else "")),
@@ -106,7 +130,7 @@ def _audit_pe(data: bytes) -> Dict[str, Any]:
     add(signed, "Authenticode signature", "A signature is present (validity not verified).",
         "Unsigned binary: no guarantee of integrity/origin.", "LOW", "CWE-347")
 
-    profile = {"format": "PE", "arch": "x86_64" if is64 else "x86",
+    profile = {"format": "PE", "arch": _PE_ARCH.get(machine, UNKNOWN_ARCH),
                "kind": "DLL" if is_dll else "EXE", "relocs_stripped": relocs_stripped}
     return {"profile": profile, "mitigations": mit, "findings": findings}
 
@@ -159,7 +183,7 @@ def _audit_elf(data: bytes) -> Dict[str, Any]:
             findings.append(_f(f"Missing mitigation: {label}", sev, "CONFIRMED", cwe, detail_off))
 
     add(nx, "NX (GNU_STACK)", "Stack is non-executable.",
-        "Executable stack or GNU_STACK absent: shellcode in stack is possible.", "MEDIUM", "CWE-119")
+        "Executable stack or GNU_STACK absent: shellcode in stack is possible.", "MEDIUM", "CWE-693")
     add(pie, "PIE", "Position-independent executable (full ASLR).",
         "No-PIE: code base at a fixed address, ROP made easier.", "MEDIUM", "CWE-693")
     add(relro, "RELRO", "GNU_RELRO segment present (at least partial).",
@@ -169,7 +193,8 @@ def _audit_elf(data: bytes) -> Dict[str, Any]:
     add(fortify, "FORTIFY_SOURCE", "*_chk functions detected.",
         "FORTIFY_SOURCE not detected: no bounds checks on libc str/mem functions.", "LOW", "CWE-693")
 
-    profile = {"format": "ELF", "arch": "x86_64" if is64 else "x86", "kind": "PIE" if pie else "EXEC",
+    profile = {"format": "ELF", "arch": elf_arch(data), "bits": 64 if is64 else 32,
+               "kind": "PIE" if pie else "EXEC",
                "note": "canary/FORTIFY detected heuristically from symbols"}
     return {"profile": profile, "mitigations": mit, "findings": findings}
 

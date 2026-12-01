@@ -94,6 +94,7 @@ def run_once(directory: Path) -> Dict[str, Any]:
             "evidence_completeness": round(metrics.evidence_completeness(findings), 4),
             **sc.as_dict(),
             **metrics.grade_claims(findings, fixture.expected, fixture.truth()),
+            **metrics.grade_arch(fixture.arch, result),
             **chain_report,
         })
     return {"fixtures": per_fixture}

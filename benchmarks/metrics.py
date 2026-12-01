@@ -214,6 +214,26 @@ def grade_claims(findings: List[Dict[str, Any]], expected: Iterable[str],
     }
 
 
+def reported_arch(result: Dict[str, Any]) -> str:
+    """The architecture label of the mitigation audit (`hardening.audit()["profile"]["arch"]`),
+    the one the report prints in its mitigations heading; "" when the audit produced no profile
+    (not a PE or ELF image, or one it could not parse)."""
+    hard = result.get("hardening") if isinstance(result, dict) else None
+    profile = hard.get("profile") if isinstance(hard, dict) else None
+    return str(profile.get("arch") or "") if isinstance(profile, dict) else ""
+
+
+def grade_arch(expected: str, result: Dict[str, Any]) -> Dict[str, Any]:
+    """The architecture label is a claim too: the report's mitigations heading reads it, and a
+    32-bit ARM image labelled x86 sends the analyst to the wrong instruction set. `expected` is
+    the fixture's own architecture ("" for an input that is not a PE or ELF image: no label may
+    be reported); anything else reported is an architecture mismatch."""
+    got = reported_arch(result)
+    want = expected or ""
+    return {"arch_mismatches": [] if got == want else
+            [f"reported {got or 'no label'}, expected {want or 'no label'}"]}
+
+
 def _group_scores(rows: List[Dict[str, Any]], group_of) -> Dict[str, Dict[str, Any]]:
     counts: Dict[str, Dict[str, int]] = {}
     for row in rows:
@@ -239,6 +259,7 @@ _CLAIM_DEFECTS = (
     ("severity_understatements", "severity understatement"),
     ("unparseable_severities", "unparseable severity"),
     ("cwe_mismatches", "CWE mismatch"),
+    ("arch_mismatches", "architecture mismatch"),
 )
 
 
@@ -300,7 +321,8 @@ def compare_breakdown(cur: Dict[str, Any], base: Dict[str, Any]) -> List[str]:
                           ("severity_overclaims", "severity overclaims"),
                           ("severity_understatements", "severity understatements"),
                           ("unparseable_severities", "unparseable severities"),
-                          ("cwe_mismatches", "CWE mismatches")):
+                          ("cwe_mismatches", "CWE mismatches"),
+                          ("arch_mismatches", "architecture mismatches")):
         if metric in base and cur.get(metric, 0) > base[metric]:
             problems.append(f"{label} rose: {base[metric]} -> {cur.get(metric, 0)}")
     if "false_positive_ids" in base:
@@ -337,6 +359,7 @@ def render_breakdown(summary: Dict[str, Any]) -> List[str]:
         lines.append(f"severity overclaims {summary['severity_overclaims']}   "
                      f"understatements {summary.get('severity_understatements', 0)}   "
                      f"unparseable {summary.get('unparseable_severities', 0)}   "
-                     f"CWE mismatches {summary.get('cwe_mismatches', 0)}")
+                     f"CWE mismatches {summary.get('cwe_mismatches', 0)}   "
+                     f"architecture mismatches {summary.get('arch_mismatches', 0)}")
         lines.extend(f"  - {d}" for d in summary.get("claim_defects", []))
     return lines
