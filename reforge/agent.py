@@ -484,13 +484,32 @@ def _mcp_candidates(session: Session, registry: ToolRegistry) -> Dict[str, Dict[
     from . import team as _team
     out: Dict[str, Dict[str, Any]] = {}
     for qualified in sorted(session.loaded_tools):
-        if not _team.tool_allowed(session, qualified):
+        if not _team.tool_allowed(session, qualified) or _refused_by_mode(session, registry,
+                                                                          qualified):
             continue
         try:
             out[qualified] = registry.spec(qualified)
         except KeyError:
             continue
     return out
+
+
+#: What search_tools adds when it left out tools that run the target, in a static project.
+STATIC_SEARCH_NOTE = ("This project is in static analysis mode: calls that run the target are "
+                      "refused. Use the decompiler and cross-references instead.")
+
+
+def _refused_by_mode(session: Session, registry: ToolRegistry, qualified: str) -> bool:
+    """A tool the project's analysis mode refuses at the gate (W2-16: a static project never
+    runs the target). Not offered, so it does not take one of a local model's few tool slots;
+    the gate (`execution.check`) is the control, this is only the offer."""
+    if getattr(session, "mode", None) != execution.STATIC_MODE:
+        return False
+    try:
+        rc = registry.risk_class(qualified)
+    except Exception:  # noqa: BLE001 - a registry without classes: the gateway's own answer
+        rc = policy.risk_class(qualified)
+    return execution.refused_in_mode(rc, session.mode)
 
 
 def _prune_loaded(session: Session, registry: ToolRegistry) -> None:
@@ -836,6 +855,15 @@ async def _search_catalogue(session, registry, args) -> str:
     content_log.info("[%s] search_tools query=%r", session.id,
                      _log_redact(str(args.get("query") or "")))
     from . import team as _team
+    # A static project never runs the target: tools that would are not loaded, and the model is
+    # told so once, in fixed words (W2-16).
+    refused = [q for q in qualifieds if _refused_by_mode(session, registry, q)]
+    qualifieds = [q for q in qualifieds if q not in refused]
+    note = (f"\nNot loaded: {', '.join(refused[:4])}"
+            + (f" and {len(refused) - 4} more" if len(refused) > 4 else "")
+            + f" (they run the target). {STATIC_SEARCH_NOTE}") if refused else ""
+    if refused and not qualifieds:
+        return note.strip()
     if not qualifieds:
         # fallback: suggest phase-recommended tools
         try:
@@ -844,17 +872,18 @@ async def _search_catalogue(session, registry, args) -> str:
             suggested = registry.search_by_phase(phase, 4)
         except Exception:
             suggested = []
-        suggested = [q for q in suggested if _team.tool_allowed(session, q)]
+        suggested = [q for q in suggested if _team.tool_allowed(session, q)
+                     and not _refused_by_mode(session, registry, q)]
         msg = "No tool found for this query."
         if suggested:
             msg += " " + await _load_and_report(session, registry, suggested,
                                                 "Suggested tools for the current phase")
-        return msg
+        return msg + note
     qualifieds = [q for q in qualifieds if _team.tool_allowed(session, q)]
     if not qualifieds:
         return ("No tool of your role matches this query. Your servers: "
                 + ", ".join((getattr(session, "active_role", None) or {}).get("servers", [])))
-    return await _load_and_report(session, registry, qualifieds, "Tools loaded")
+    return await _load_and_report(session, registry, qualifieds, "Tools loaded") + note
 
 
 # --------------------------------------------------------------------------- admission feedback
@@ -1901,14 +1930,20 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
         getattr(info, "risk_class", "") or "")
     # Where may this class of work run? Checked BEFORE the approval prompt: asking an operator to
     # authorise something the deployment must not do at all is not a decision they should be
-    # offered. On a shared deployment this refuses outright (threat T-3).
+    # offered. On a shared deployment this refuses outright (threat T-3). A static project
+    # refuses every call that runs the target (W2-16): the mode is the PROJECT's, read now (never
+    # a role's own `mode:`, never cached), and the refusal comes before any approval prompt.
     try:
-        _target = execution.check(rclass, config)
+        _target = execution.check(rclass, config, project_mode=getattr(session, "mode", None))
     except execution.ExecutionRefused as exc:
         log.error("[%s] ✋ %s refused: %s", session.id, qualified, exc)
+        static = isinstance(exc, execution.StaticModeRefused)
         if not probe:
+            if static:
+                session.log_tool(qualified, args, str(exc), True, False)
             await session.emit("tool_result", tool=qualified, is_error=True, text=str(exc))
-        return _refused(str(exc), execution_refused=True)
+        return _refused(str(exc), execution_refused=True,
+                        **({"static_mode": True} if static else {}))
     if probe and requires:
         return _refused(f"{qualified} needs approval ({reason}); the probe was skipped.")
 
@@ -1930,7 +1965,8 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
         log.info("[%s] ⏸ awaiting approval for %s (%s)", session.id, qualified, reason)
         approved = await session.request_approval(
             qualified, shown, reason, risk_class=rclass,
-            consequence=policy.consequence(rclass), risk_level=policy.risk_level(rclass),
+            consequence=policy.consequence(rclass, getattr(session, "target_path", "") or ""),
+            risk_level=policy.risk_level(rclass),
             provenance=approval_provenance(session))
         log.info("[%s] %s %s", session.id, "✓ approved" if approved else "✗ denied", qualified)
         if not approved:

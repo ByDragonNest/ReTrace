@@ -165,9 +165,25 @@ def is_allowed(qualified_tool: str, catalogue_hint: str = "") -> Tuple[bool, str
     return bool(decision.get("allowed", True)), str(decision.get("reason", ""))
 
 
+#: The approval reason for work that would run the target without the isolation it requires
+#: (owner decision 2026-12-01). Fixed text: the card adds the tool name and the arguments as for
+#: every other approval, and nothing else derived from the target.
+UNISOLATED_REASON = ("the target will run unisolated on this machine (no VM), with your "
+                     "privileges; running the target always asks, in every safety mode")
+
+
 def requires_approval(qualified_tool: str, safety_mode: str,
                       catalogue_hint: str = "") -> Tuple[bool, str, str]:
-    """Return (requires_approval, risk_class, reason) for the given tool under safety_mode."""
+    """Return (requires_approval, risk_class, reason) for the given tool under safety_mode.
+
+    Work that runs the target asks in every safety mode, `autonomous` included, while no
+    execution target gives it the isolation it requires (`execution.unisolated`; today every
+    `dynamic_execution` call, as nothing offers a VM). A string planted in the target can steer
+    the model to such a call, and in autonomous mode nobody else would see it before it ran on
+    the analyst's machine. With a VM target, autonomous runs it without asking, as before.
+    """
+    from . import execution
+
     decision = resolve_risk(qualified_tool, catalogue_hint)
     rc = decision["risk_class"]
     if not decision.get("allowed", True):
@@ -176,6 +192,8 @@ def requires_approval(qualified_tool: str, safety_mode: str,
         # A tool whose risk the class system understates - an irreversible action that happens to
         # read. The manifest can force the gate; it can never remove it.
         return True, rc, "the manifest marks this tool as always requiring approval"
+    if execution.runs_target(rc) and execution.unisolated(rc):
+        return True, rc, UNISOLATED_REASON
     if safety_mode == "autonomous":
         return False, rc, "autonomous mode"
     gated = _GATED_BY_MODE.get(safety_mode, _GATED_BY_MODE["assisted"])
@@ -210,9 +228,34 @@ _RISK_LEVEL = {
 }
 
 
-def consequence(risk_class: str) -> str:
-    """Plain-language statement of what approving a call of this class permits."""
-    return _CONSEQUENCE.get(risk_class, _CONSEQUENCE["safe_read"])
+def consequence(risk_class: str, target_name: str = "") -> str:
+    """Plain-language statement of what approving a call of this class permits.
+
+    Work that runs the target with no isolation available says so first, in fixed words, naming
+    the project's binary by its basename when the caller gives it (`target_name`)."""
+    from . import execution
+
+    text = _CONSEQUENCE.get(risk_class, _CONSEQUENCE["safe_read"])
+    if execution.runs_target(risk_class) and execution.unisolated(risk_class):
+        name = _basename(target_name)
+        return (UNISOLATED_CONSEQUENCE.format(target=f"The target ({name})" if name
+                                              else "The target")
+                + " " + _CONSEQUENCE["dynamic_execution"])
+    return text
+
+
+#: Fixed wording, first on the approval card when the target would run without a VM.
+UNISOLATED_CONSEQUENCE = ("{target} runs unisolated on this machine: no VM, with your "
+                          "privileges, beside your other files.")
+
+_SAFE_NAME = re.compile(r"[^\w.\- ]")
+
+
+def _basename(path: str) -> str:
+    """The binary's file name for the card: the last path component, letters, digits, `.`, `-`,
+    `_` and spaces only (no format or control characters), at most 80 characters."""
+    base = re.split(r"[\\/]", str(path or ""))[-1]
+    return _SAFE_NAME.sub("?", base)[:80].strip()
 
 
 def risk_level(risk_class: str) -> str:

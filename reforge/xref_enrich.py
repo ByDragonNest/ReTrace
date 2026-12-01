@@ -294,23 +294,24 @@ def _xref_args(info, symbol: str) -> Dict[str, Any]:
     return args
 
 
-def gate(info) -> Tuple[bool, str, str]:
+def gate(info, project_mode: Optional[str]) -> Tuple[bool, str, str]:
     """(may run, reason, risk class) for a tool this job would call without asking anyone.
 
-    The job never prompts: a tool that needs approval under the current safety mode is skipped,
-    with the reason. The isolation check runs as for every other tool call."""
+    The isolation and project-mode check runs first, as for every other tool call (a static
+    project refuses what runs the target, W2-16). The job never prompts: a tool that needs
+    approval under the current safety mode is skipped, with the reason."""
     from . import config, execution, policy
 
     requires, rclass, reason = policy.requires_approval(
         info.qualified, getattr(config, "SAFETY_MODE", "assisted"),
         getattr(info, "risk_class", "") or "")
+    try:
+        execution.check(rclass, config, project_mode=project_mode)
+    except execution.ExecutionRefused as exc:
+        return False, str(exc), rclass
     if requires:
         return False, (f"{info.qualified} needs approval ({reason}); this background job does "
                        "not ask, so it was not run"), rclass
-    try:
-        execution.check(rclass, config)
-    except execution.ExecutionRefused as exc:
-        return False, str(exc), rclass
     return True, "", rclass
 
 
@@ -563,6 +564,10 @@ def _logged_caller(session, host, rclass: str) -> Caller:
     investigation-log entry (`session.log_tool`) and a `tool_result` event. So every evidence
     record this job writes has a matching log entry."""
     async def call(info, args: Dict[str, Any]):
+        from . import config, execution
+        # Again on every call, not only at the job's start: the project's mode is read now, so
+        # a switch to static while the job runs refuses its next call (W2-16, no cached allow).
+        execution.check(rclass, config, project_mode=getattr(session, "mode", None))
         emit = getattr(session, "emit", None)
         if callable(emit):
             await emit("tool_call", tool=info.qualified, args=args, gated=False, risk=rclass,
@@ -611,7 +616,7 @@ async def enrich_chains(session, host, *,
     refused = ""
     caller: Optional[Caller] = None
     if info is not None:
-        ok, refused, rclass = gate(info)
+        ok, refused, rclass = gate(info, getattr(session, "mode", None))
         if ok:
             caller = _logged_caller(session, host, rclass)
     usable = info if (info is not None and not refused) else None

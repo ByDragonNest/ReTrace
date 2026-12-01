@@ -21,7 +21,7 @@ class Session:
         self.static_done = False                     # static analysis already run for this target
         # {file,format,arch,size,md5,sha256,import_count,mitigations}
         self.target_profile: Optional[Dict[str, Any]] = None
-        self.mode = "auto"                           # analysis mode: auto | static | dynamic (selects the prompt)
+        self.mode = "auto"                           # analysis mode: auto | static | dynamic (prompt; static never runs the target)
         self.phase: Optional[str] = None             # workflow phase manual override (None = auto)
         self.report_generated = False       # set once a report has been produced
         self.static_strings: List[str] = []
