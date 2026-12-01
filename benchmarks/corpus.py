@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from . import synth
 
@@ -30,8 +30,59 @@ ELF_NO_MITIGATIONS: Set[str] = ELF_BASELINE | {
     "hardening/nx-gnu-stack", "hardening/pie", "hardening/relro",
 }
 
+#: A hardened 32-bit image declares DEP, ASLR and CFG, and carries a LoadConfig with a /GS cookie
+#: and a SafeSEH table: what MSVC writes for x86 with its defaults. Only the signature is absent.
+PE32_BASELINE: Set[str] = {"hardening/authenticode-signature"}
+PE32_NO_MITIGATIONS: Set[str] = PE32_BASELINE | {
+    "hardening/dep-nx", "hardening/aslr-dynamicbase", "hardening/stack-canary-gs",
+    "hardening/control-flow-guard", "hardening/safeseh",
+}
+
 _TEXT = 0x40000040
 _CODE = 0x60000020
+
+# --------------------------------------------------------------------------- claim ground truth
+#: For every key a fixture may expect: (the CWE the weakness is, the most severe band the
+#: fixture's evidence supports). Written from what each weakness is, not from what ReTrace
+#: reports; where the two differ the benchmark records a CWE mismatch or a severity overclaim.
+#: A fixture may lower or raise a ceiling for itself with `Fixture.expected_severity`.
+#:
+#: Severity is the *potential* severity if the lead is confirmed (status carries the uncertainty),
+#: capped by what the evidence in the fixture can support:
+#:   * a missing mitigation is not a vulnerability by itself: at most MEDIUM, and LOW for the
+#:     defence-in-depth ones (CFG, high-entropy ASLR, FORTIFY_SOURCE) and the signature;
+#:   * a version banner with no CVE matched is an inventory lead: LOW;
+#:   * a weak-crypto API symbol: the algorithm's own band (RC4 breaks confidentiality, HIGH; MD5
+#:     collisions break integrity, MEDIUM);
+#:   * a byte-scan credential match not yet tied to a connect call by an xref: MEDIUM.
+TRUTH: Dict[str, Tuple[Optional[str], str]] = {
+    # A missing mitigation is a protection-mechanism failure, CWE-693. ReTrace maps DEP/NX and
+    # NX (GNU_STACK) to CWE-119, the memory-corruption class the mitigation would blunt, while it
+    # maps ASLR, /GS and CFG to CWE-693: the benchmark records that as a CWE mismatch.
+    "hardening/dep-nx": ("CWE-693", "MEDIUM"),
+    "hardening/aslr-dynamicbase": ("CWE-693", "MEDIUM"),
+    "hardening/stack-canary-gs": ("CWE-693", "MEDIUM"),
+    "hardening/safeseh": ("CWE-693", "MEDIUM"),
+    "hardening/control-flow-guard": ("CWE-693", "LOW"),
+    "hardening/high-entropy-aslr-64-bit": ("CWE-693", "LOW"),
+    # No CWE names "the image is unsigned"; CWE-347 is the conventional mapping and is kept.
+    "hardening/authenticode-signature": ("CWE-347", "LOW"),
+    "hardening/nx-gnu-stack": ("CWE-693", "MEDIUM"),
+    "hardening/pie": ("CWE-693", "MEDIUM"),
+    "hardening/relro": ("CWE-693", "MEDIUM"),
+    "hardening/stack-canary": ("CWE-693", "MEDIUM"),
+    "hardening/fortify-source": ("CWE-693", "LOW"),
+    "third-party-component/openssl-1-0-2k": ("CWE-1395", "LOW"),
+    "third-party-component/openssl-3-0-13": ("CWE-1395", "LOW"),
+    "weak-crypto/md5": ("CWE-328", "MEDIUM"),
+    "weak-crypto/rc4": ("CWE-327", "HIGH"),
+    # Packing as a protection is reliance on obscurity (CWE-656). The informational resource
+    # indicator says "not packing by itself" and claims no weakness, so it has no CWE: giving it
+    # one would overclaim.
+    "packing/likely-packed-obfuscated": ("CWE-656", "MEDIUM"),
+    "packing/high-entropy-resource-section-informational": (None, "INFO"),
+    "hardcoded-secret/connection-string": ("CWE-798", "MEDIUM"),
+}
 
 
 @dataclass
@@ -63,6 +114,15 @@ class Fixture:
     #: Ghidra's own output format, plus decoy references that must NOT be located. A fixture that
     #: declares nothing must yield zero located rows.
     callsites: Dict[str, List[Tuple[str, str]]] = field(default_factory=dict)
+    #: Per-fixture severity ceilings that differ from `TRUTH` (key -> band).
+    expected_severity: Dict[str, str] = field(default_factory=dict)
+
+    def truth(self) -> Dict[str, Tuple[Optional[str], str]]:
+        """`TRUTH` for this fixture's expected keys, with its own severity ceilings applied."""
+        out = {key: TRUTH[key] for key in self.expected if key in TRUTH}
+        for key, band in self.expected_severity.items():
+            out[key] = (TRUTH.get(key, (None, band))[0], band)
+        return out
 
     def write(self, directory: Path) -> Path:
         path = directory / self.name
@@ -71,14 +131,14 @@ class Fixture:
 
 
 def _pe(dll_char: int, *, imports=None, rdata: bytes = b"", text: bytes = b"\x90" * 600,
-        relocs_stripped: bool = False, extra=None) -> Callable[[], bytes]:
+        relocs_stripped: bool = False, extra=None, **spec_kw) -> Callable[[], bytes]:
     sections = [synth.Section(".text", text, _CODE)]
     if rdata:
         sections.append(synth.Section(".rdata", rdata, _TEXT))
     if extra:
         sections.extend(extra)
     spec = synth.PESpec(dll_characteristics=dll_char, relocs_stripped=relocs_stripped,
-                        imports=imports or {}, sections=sections)
+                        imports=imports or {}, sections=sections, **spec_kw)
     return lambda: synth.build_pe(spec)
 
 
@@ -223,6 +283,89 @@ def fixtures() -> List[Fixture]:
             chains=ChainExpectation(max_rows=8, max_confidence=0.20, expect_mitigations=True),
         ),
 
+        # ---------------------------------------------------------------- PE32 (x86)
+        # Client applications in this repository's own evidence are 32-bit (Delphi). PE32 has
+        # its own optional header, its own LoadConfig layout and SafeSEH, which PE32+ has not.
+        Fixture(
+            "pe32_unhardened.exe",
+            _pe(synth.UNHARDENED, relocs_stripped=True, machine=synth.MACHINE_I386,
+                imports={"kernel32.dll": ["CreateFileA", "ReadFile", "WriteFile"]},
+                rdata=b"Settings saved successfully\x00"),
+            expected=set(PE32_NO_MITIGATIONS),
+            rationale="A 32-bit image with every DllCharacteristics bit clear, relocations "
+                      "stripped and no LoadConfig: DEP, ASLR, /GS, CFG and SafeSEH are all absent "
+                      "and it is unsigned. High-entropy ASLR is a 64-bit property and must not be "
+                      "reported on a PE32.",
+            pair="pe32_hardened.exe",
+            tags=["mitigations", "pe32"],
+        ),
+        Fixture(
+            "pe32_hardened.exe",
+            _pe(synth.HARDENED_32, machine=synth.MACHINE_I386,
+                load_config=synth.LoadConfig(security_cookie=True, seh_handlers=3),
+                imports={"kernel32.dll": ["CreateFileA", "ReadFile"]},
+                rdata=b"Settings saved successfully\x00"),
+            expected=set(PE32_BASELINE),
+            rationale="DEP, ASLR and CFG are declared, and the 32-bit LoadConfig carries a /GS "
+                      "security cookie and a three-entry SafeSEH handler table. Only the missing "
+                      "Authenticode signature is a correct finding.",
+            tags=["negative", "mitigations", "pe32"],
+        ),
+
+        # ---------------------------------------------------------------- hardcoded secrets
+        # Secret-shaped values are written as adjacent literals (tests/test_no_secret_literals.py).
+        Fixture(
+            "pe_hardcoded_db_password.exe",
+            _pe(synth.FULLY_HARDENED,
+                imports={"odbc32.dll": ["SQLAllocHandle", "SQLDriverConnectW", "SQLExecDirectW"],
+                         "kernel32.dll": ["CreateFileW", "ReadFile"]},
+                rdata=b"Driver={SQL Server};Server=db01.billing.local;Database=Billing;"
+                      b"Uid=svc_billing;Pwd=" b"Tr0ub4dor&3x;\x00"
+                      b"Invoice exported\x00"),
+            expected=PE_BASELINE | {"hardcoded-secret/connection-string"},
+            rationale="A thick client that imports an ODBC connect API and carries an ODBC "
+                      "connection string with a literal password: one embedded database "
+                      "credential (CWE-798), so one finding. A second finding for the password "
+                      "inside the same connection string is a duplicate the analyst has to merge, "
+                      "and counts as a false positive.",
+            pair="pe_password_ui_label.exe",
+            tags=["secrets"],
+        ),
+        Fixture(
+            "pe_password_ui_label.exe",
+            _pe(synth.FULLY_HARDENED,
+                imports={"user32.dll": ["GetWindowTextW", "SetWindowTextW"],
+                         "odbc32.dll": ["SQLAllocHandle", "SQLDriverConnectW"]},
+                rdata=b"User name:\x00Password:\x00Remember my password\x00"
+                      b"The password is incorrect. Try again.\x00"),
+            expected=set(PE_BASELINE),
+            rationale="The anti-false-positive twin: a login dialog's labels and messages - "
+                      "'Password:' followed by the next NUL-terminated UI string - and no value "
+                      "anywhere. A label is not a credential, so no secret finding may appear.",
+            pair="pe_hardcoded_db_password.exe",
+            tags=["negative", "anti-fp", "secrets"],
+        ),
+
+        # ---------------------------------------------------------------- kernel driver
+        Fixture(
+            "sys_minimal_driver.sys",
+            _pe(synth.FULLY_HARDENED, subsystem=synth.SUBSYSTEM_NATIVE,
+                imports={"ntoskrnl.exe": ["IoCreateDevice", "IoCreateSymbolicLink",
+                                          "IoDeleteDevice", "IoDeleteSymbolicLink",
+                                          "IofCompleteRequest", "RtlInitUnicodeString",
+                                          "ExAllocatePoolWithTag", "ExFreePoolWithTag",
+                                          "ProbeForRead", "memcpy"]},
+                rdata="\\Device\\RetraceBench\x00".encode("utf-16-le")),
+            expected=set(PE_BASELINE),
+            rationale="A native-subsystem image importing only ntoskrnl.exe, with DEP, ASLR and "
+                      "CFG declared: the static path legitimately reports the absent /GS cookie "
+                      "and the missing signature (which a driver needs in order to load) and "
+                      "nothing more. A user-mode finding (packing on a small import table, a "
+                      "secret or crypto match on kernel API names) would be a false positive. "
+                      "memcpy is a sink with no caller declared, so nothing may be located.",
+            tags=["negative", "driver"],
+        ),
+
         # ---------------------------------------------------------------- ELF
         Fixture(
             "elf_hardened",
@@ -240,6 +383,28 @@ def fixtures() -> List[Fixture]:
             rationale="ET_EXEC, an executable GNU_STACK and no GNU_RELRO segment.",
             pair="elf_hardened",
             tags=["mitigations", "elf"],
+        ),
+        Fixture(
+            "elf_arm_hardened",
+            _elf(machine=synth.EM_ARM, bits=32, pie=True, nx=True, relro=True, bind_now=True,
+                 strings=b"__stack_chk_fail\x00__memcpy_chk\x00Sensor daemon ready\x00"),
+            expected=set(),
+            rationale="A 32-bit ARM (EABI5) embedded binary built PIE, with a non-executable "
+                      "GNU_STACK, RELRO and BIND_NOW, linking __stack_chk_fail and a FORTIFY "
+                      "__memcpy_chk. Every mitigation the audit checks is present: the correct "
+                      "answer is silence.",
+            tags=["negative", "mitigations", "elf", "arm"],
+        ),
+        Fixture(
+            "elf_arm_unhardened",
+            _elf(machine=synth.EM_ARM, bits=32, pie=False, nx=False, relro=False, bind_now=False,
+                 strings=b"Sensor daemon ready\x00"),
+            expected=set(ELF_NO_MITIGATIONS),
+            rationale="The same 32-bit ARM target as ET_EXEC with an executable GNU_STACK, no "
+                      "GNU_RELRO and neither canary nor FORTIFY symbols: the five ELF mitigation "
+                      "gaps, read from the 32-bit program-header layout.",
+            pair="elf_arm_hardened",
+            tags=["mitigations", "elf", "arm"],
         ),
 
         # ---------------------------------------------------------------- robustness / negatives

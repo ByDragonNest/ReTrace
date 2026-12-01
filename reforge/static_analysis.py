@@ -128,9 +128,13 @@ def analyze(path: str) -> Dict[str, Any]:
 
     # A packing *finding* needs at least two corroborating signals, or whole-image high entropy.
     if can_assess_packing and (whole_image_high or len(packed_signals) >= 2):
+        # CWE-656 (reliance on security through obscurity): packing protects the code only for as
+        # long as nobody unpacks it. The INFO resource indicator below claims no weakness and so
+        # carries no CWE.
         findings.insert(0, {
             "title": "Likely packed / obfuscated", "severity": "MEDIUM", "status": "HYPOTHESIS",
-            "vuln_type": "packing", "evidence_source": "static entropy/section analysis",
+            "vuln_type": "packing", "cwe": "CWE-656",
+            "evidence_source": "static entropy/section analysis",
             "evidence_type": "byte entropy", "description": "; ".join(packed_signals)
                 + ". Unpack before deeper static analysis.",
         })
