@@ -978,3 +978,286 @@ def test_an_unusable_local_endpoint_falls_on_the_unpriced_path_and_is_refused(mo
     assert fake.calls == []
     [note] = _budget_notes(events)
     assert "qwen has no price" in note
+
+
+# --------------------------------------------------------------------------- W2-13 round 3
+def _write_settings(tmp_path, values):
+    import json
+    (tmp_path / "settings.json").write_text(json.dumps(values), encoding="utf-8")
+
+
+def test_one_unreadable_setting_does_not_reset_the_others(tmp_path):
+    """R1, the security PoC: a shared install with a hybrid profile, declared hosts and a ceiling
+    in its file, and an environment ceiling of `inf`. Only the ceiling is lost."""
+    from reforge import settings as settings_mod
+    _write_settings(tmp_path, {"operating_profile": "hybrid", "local_model_hosts": ["gpu.lab"],
+                               "project_budget_usd": 25.0, "local_model": "qwen"})
+    s, notes, dropped = settings_mod.load_report(tmp_path, environ={
+        "REFORGE_DEPLOYMENT_PROFILE": "team", "REFORGE_PROJECT_BUDGET_USD": "inf"})
+    assert (s.deployment_profile, s.operating_profile) == ("team", "hybrid")
+    assert s.local_model_hosts == ["gpu.lab"] and s.local_model == "qwen"
+    assert dropped == ["project_budget_usd"]
+    assert any("project_budget_usd could not be read" in n and "other settings are kept" in n
+               for n in notes)
+    assert settings_mod.budget_unreadable_message(dropped)
+    # `load` (the two-value form every caller used) gives the same settings.
+    assert settings_mod.load(tmp_path, environ={"REFORGE_DEPLOYMENT_PROFILE": "team",
+                                                "REFORGE_PROJECT_BUDGET_USD": "inf"})[0] == s
+
+
+def test_a_bad_local_base_url_alone_does_not_reset_the_other_fields(tmp_path):
+    from reforge import settings as settings_mod
+    _write_settings(tmp_path, {"local_base_url": "inf", "deployment_profile": "team",
+                               "project_budget_usd": 5.0, "local_model_hosts": ["gpu.lab"],
+                               "local_model": "m"})
+    s, notes, dropped = settings_mod.load_report(tmp_path, environ={})
+    assert dropped == ["local_base_url"]
+    assert s.local_base_url == settings_mod.Settings().local_base_url
+    assert (s.deployment_profile, s.project_budget_usd, s.local_model_hosts, s.local_model) == (
+        "team", 5.0, ["gpu.lab"], "m")
+    assert settings_mod.budget_unreadable_message(dropped) == ""
+
+
+def test_a_partly_unreadable_configuration_keeps_tightening_and_drops_relaxing(tmp_path):
+    """The existing rule (a rejected file must not leave a partial relaxation applied) still holds
+    per field: `autonomous` goes back to the default; `safe`, a tightening, is kept."""
+    from reforge import settings as settings_mod
+    _write_settings(tmp_path, {"safety_mode": "safe", "port": 999999,
+                               "allow_outside_workspace": False})
+    s, _notes, dropped = settings_mod.load_report(tmp_path, environ={})
+    assert s.safety_mode == "safe" and dropped == ["port"]
+    _write_settings(tmp_path, {"safety_mode": "autonomous", "allow_outside_workspace": True,
+                               "port": 999999, "local_model": "kept"})
+    s, notes, _ = settings_mod.load_report(tmp_path, environ={})
+    assert (s.safety_mode, s.allow_outside_workspace, s.local_model) == ("assisted", False, "kept")
+    assert any("back at their fail-closed defaults" in n for n in notes)
+
+
+@pytest.mark.parametrize("raw", ["ten dollars", "nan", "-3"])
+def test_an_unconvertible_environment_ceiling_counts_as_unreadable(tmp_path, raw):
+    from reforge import settings as settings_mod
+    s, _notes, dropped = settings_mod.load_report(tmp_path,
+                                                  environ={"REFORGE_PROJECT_BUDGET_USD": raw})
+    assert "project_budget_usd" in dropped and s.project_budget_usd == 0.0
+
+
+def test_settings_errors_never_quote_the_rejected_input(tmp_path, api):
+    from reforge import settings as settings_mod
+    secret_url = "http://analyst:s3cr3t-token@bad!host/v1"
+    _write_settings(tmp_path, {"local_base_url": secret_url})
+    _s, notes, _ = settings_mod.load_report(tmp_path, environ={})
+    assert notes and not any("s3cr3t" in n for n in notes)
+    before = config.SETTINGS
+    try:
+        resp = api.post("/api/settings", json={"local_base_url": secret_url})
+        assert resp.status_code == 400 and "s3cr3t" not in resp.text
+        assert "local_base_url" in resp.text
+    finally:
+        config.SETTINGS = before
+        config._export()
+
+
+_UNREADABLE = "the configured spend ceiling (project_budget_usd) could not be read; test"
+
+
+def test_an_unreadable_ceiling_refuses_cloud_calls_and_spares_own_compute(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "PROJECT_BUDGET_UNREADABLE", _UNREADABLE, raising=False)
+    fake = _ScriptedModel(usage={"input_tokens": 1, "output_tokens": 1})
+    _, events = _turn(monkeypatch, tmp_path, provider="anthropic", model="claude-sonnet-4-5",
+                      ceiling=0.0, fake=fake)               # the field fell back to 0
+    assert fake.calls == []
+    [note] = _budget_notes(events)
+    assert "could not be read" in note
+    local = _ScriptedModel(usage=None)
+    _turn(monkeypatch, tmp_path, provider="local", model="qwen", ceiling=0.0, fake=local,
+          max_steps=2)
+    assert len(local.calls) == 2
+
+
+def test_an_unreadable_ceiling_is_shown_in_settings_and_status(monkeypatch, api):
+    monkeypatch.setattr(config, "PROJECT_BUDGET_UNREADABLE", _UNREADABLE, raising=False)
+    assert api.get("/api/settings").json()["project_budget_problem"] == _UNREADABLE
+    assert api.get("/api/status").json()["settings_problem"] == _UNREADABLE
+    monkeypatch.setattr(config, "PROJECT_BUDGET_UNREADABLE", "", raising=False)
+    assert api.get("/api/status").json()["settings_problem"] == ""
+
+
+class _Wire(_ScriptedModel):
+    """A client that goes through the gateway's real send hooks: `guard`, then `attempt_hook`
+    per request and `response_hook` per response (None: no response), then raises `exc`."""
+
+    def __init__(self, statuses, exc):
+        super().__init__()
+        self.statuses, self.exc = statuses, exc
+
+    async def run(self, system, messages, tools, delta):
+        import httpx
+
+        from reforge import model_gateway as mg
+        self.calls.append("lead")
+        mg.guard("payload", provider="anthropic", model="claude-sonnet-4-5",
+                 purpose="agent_turn", cfg=config,
+                 endpoint=mg.classify_endpoint("https://api.anthropic.com", provider="anthropic"))
+        try:
+            for status in self.statuses:
+                await mg.attempt_hook(httpx.Request("POST", "https://api.anthropic.com/v1/messages"))
+                if status is not None:
+                    await mg.response_hook(httpx.Response(status))
+        finally:
+            mg.end_send()
+        raise self.exc
+
+
+def test_a_call_refused_by_the_gateway_before_sending_costs_nothing(monkeypatch, tmp_path):
+    """R2, PoC B2: the bound used to stay booked for a request that never left the machine."""
+    from reforge import llm_cost
+
+    class _Denied(_ScriptedModel):
+        async def run(self, system, messages, tools, delta):
+            self.calls.append("lead")
+            raise model_gateway.EgressDenied(model_gateway.active_profile(config),
+                                             model_gateway.DataClass.METADATA, "anthropic",
+                                             "refused by profile")
+
+    fake = _Denied()
+    s, _ = _turn(monkeypatch, tmp_path, provider="anthropic", model="claude-opus-4-1",
+                 ceiling=2.0, fake=fake, max_steps=3)
+    assert len(fake.calls) == 1 and s.llm_usage == []
+    assert llm_cost.spent_usd(s.llm_usage) == 0.0
+
+
+@pytest.mark.parametrize("statuses,exc_name", [
+    ([429, 429, 429], "rate_limited"),            # refused three times: nothing billed
+    ([None], "connect"),                          # connection refused / DNS failure
+    ([400], "bad_request"),
+    ([503, 503], "unavailable"),
+])
+def test_a_call_the_provider_never_accepted_costs_nothing(monkeypatch, tmp_path, statuses,
+                                                          exc_name):
+    import httpx
+    exc = (httpx.ConnectError("connection refused") if exc_name == "connect"
+           else RuntimeError(exc_name))
+    fake = _Wire(statuses, exc)
+    s, _ = _turn(monkeypatch, tmp_path, provider="anthropic", model="claude-sonnet-4-5",
+                 ceiling=0.0, fake=fake, max_steps=1)
+    assert len(fake.calls) == 1 and s.llm_usage == []
+
+
+def test_a_kept_row_is_scaled_by_the_attempts_that_may_have_been_billed(monkeypatch, tmp_path):
+    """Two attempts answered 200 whose streams then dropped: two bounds. A third attempt that
+    timed out while in flight may also have been generated: three."""
+    import httpx
+
+    from reforge import llm_cost
+    fake = _Wire([200, 200], httpx.RemoteProtocolError("stream dropped"))
+    s, _ = _turn(monkeypatch, tmp_path, provider="anthropic", model="claude-sonnet-4-5",
+                 ceiling=0.0, fake=fake, max_steps=1)
+    [row] = s.llm_usage
+    bound = llm_cost.projected_call_usd(  # same bound as the one the row was opened with
+        "anthropic", "claude-sonnet-4-5", request_bytes=1, max_output_tokens=4096)
+    assert row["attempts"] == 2 and row["billed_attempts"] == 2 and row["provisional"]
+    assert row["estimated_cost_usd"] > 2 * bound * 0.99
+    fake = _Wire([200, 503, None], httpx.ReadTimeout("no answer"))
+    s, _ = _turn(monkeypatch, tmp_path, provider="anthropic", model="claude-sonnet-4-5",
+                 ceiling=0.0, fake=fake, max_steps=1)
+    [row] = s.llm_usage
+    assert (row["attempts"], row["billed_attempts"]) == (3, 2)
+
+
+def _persisted(name="journal"):
+    from reforge.session import Session
+    s = Session(name=name)
+    s.persist()
+    return s
+
+
+def _reload(pid):
+    from reforge.session import SessionStore
+    return SessionStore().load(pid)
+
+
+class _Client:
+    provider_name = "anthropic"
+
+
+def test_usage_rows_survive_a_crash_between_open_and_settle(monkeypatch, tmp_path):
+    """R3: the process dies while the model is answering. After a restart the provisional row is
+    there, so the ceiling does not allow the same spend again."""
+    from reforge import llm_cost
+    _configure(monkeypatch, tmp_path, provider="anthropic", model="claude-sonnet-4-5",
+               ceiling=0.0)
+    s = _persisted()
+    meter = llm_cost.MeteredCall(s, llm=_Client(), provider="anthropic",
+                                 model="claude-sonnet-4-5", payload="x" * 1000, cfg=config)
+    meter.open()                                          # ...and the process dies here
+    fresh = _reload(s.id)
+    [row] = fresh.llm_usage
+    assert row["call_id"] == meter.call_id and row["provisional"] is True
+    assert llm_cost.spent_usd(fresh.llm_usage) == pytest.approx(meter.bound)
+
+
+def test_a_settled_or_dropped_row_survives_a_crash_and_a_stale_write(monkeypatch, tmp_path):
+    from reforge import db, llm_cost
+    _configure(monkeypatch, tmp_path, provider="anthropic", model="claude-sonnet-4-5",
+               ceiling=0.0)
+    s = _persisted("stale")
+    with llm_cost.MeteredCall(s, llm=_Client(), provider="anthropic", model="claude-sonnet-4-5",
+                              payload="y", cfg=config) as meter:
+        meter.settle({"input_tokens": 1_000_000, "output_tokens": 0})
+    other = _reload(s.id)                                 # another writer saves first
+    other.name = "renamed"
+    other.persist()
+    with pytest.raises(db.StaleWrite):
+        s.persist()                                       # the turn's end-of-turn write
+    fresh = _reload(s.id)
+    [row] = fresh.llm_usage
+    assert row["call_id"] == meter.call_id and not row.get("provisional")
+    assert row["estimated_cost_usd"] == pytest.approx(3.0)
+    # A row dropped (never sent) after it was journalled as open is gone after a reload too.
+    s2 = _persisted("dropped")
+    m2 = llm_cost.MeteredCall(s2, llm=_Client(), provider="anthropic", model="claude-sonnet-4-5",
+                              payload="z", cfg=config)
+    with pytest.raises(model_gateway.EgressDenied):
+        with m2:
+            raise model_gateway.EgressDenied(model_gateway.active_profile(config),
+                                             model_gateway.DataClass.METADATA, "anthropic", "no")
+    assert _reload(s2.id).llm_usage == []
+
+
+def test_a_turn_only_releases_its_own_claim_on_the_session(monkeypatch, tmp_path):
+    """After /api/stop a newer turn may own the session: the old turn's end must not clear it."""
+    from reforge import agent
+    from reforge.session import Session
+    _configure(monkeypatch, tmp_path, provider="anthropic", model="claude-sonnet-4-5",
+               ceiling=0.0, max_steps=1)
+    fake = _ScriptedModel(usage={})
+    monkeypatch.setattr(agent, "get_llm", lambda route=None: fake)
+    s = Session(name="owner")
+
+    async def scenario():
+        newer = asyncio.ensure_future(asyncio.sleep(10))
+        s.task, s.busy = newer, True                     # the newer turn's claim
+        await agent.run_turn(s, host=None, registry=_Registry(), user_text="old turn")
+        newer.cancel()
+
+    asyncio.run(scenario())
+    assert s.busy is True
+    s.task = None
+    asyncio.run(agent.run_turn(s, host=None, registry=_Registry(), user_text="direct"))
+    assert s.busy is False
+
+
+def test_a_call_is_priced_by_the_model_the_client_sends(monkeypatch, tmp_path):
+    from reforge import llm_cost
+    _configure(monkeypatch, tmp_path, provider="anthropic", model="claude-sonnet-4-5",
+               ceiling=0.0)
+    from reforge.session import Session
+
+    class _Haiku(_Client):
+        _model = "claude-haiku-4-5"
+
+    s = Session(name="sent-model")
+    with llm_cost.MeteredCall(s, llm=_Haiku(), provider="anthropic", model="claude-sonnet-4-5",
+                              payload="p", cfg=config) as meter:
+        row = meter.settle({"input_tokens": 1_000_000})
+    assert row["model"] == "claude-haiku-4-5" and row["estimated_cost_usd"] == pytest.approx(1.0)

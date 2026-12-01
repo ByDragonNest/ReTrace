@@ -244,6 +244,89 @@ class Session:
         if entry:
             self.llm_usage.append(entry)
 
+    # ---- the usage journal ---------------------------------------------------------------
+    # The project row is written at the end of a turn. A crash mid-turn, or a StaleWrite at its
+    # end, used to lose the turn's usage rows, so after a restart the spend ceiling allowed the
+    # same spend again. Every metered row (`llm_cost.MeteredCall`, keyed by `call_id`) is also
+    # appended here when it is opened, settled or dropped, fsynced, apart from the project write.
+    # A load replays what the journal holds and the stored row does not (`_replay_usage_journal`,
+    # idempotent). The journal is not truncated on a project write: a write running in a worker
+    # thread could otherwise race an append; it is two short lines per model call, and it goes
+    # with the project directory when the project is deleted.
+    USAGE_JOURNAL = "usage.jsonl"
+
+    def _usage_journal_path(self, *, create: bool):
+        from . import workspace
+
+        if not workspace.is_project_id(self.id) or workspace.is_deleted(self.id):
+            return None
+        if create:
+            return workspace.project_dir(self.id) / self.USAGE_JOURNAL
+        return workspace.workspace_dir() / self.id / self.USAGE_JOURNAL
+
+    def journal_usage(self, op: str, row: Dict[str, Any]) -> None:
+        """Append one usage event (`open`, `settle`, `drop`) for the row's `call_id`. Never
+        raises: accounting must not take a model call down."""
+        if not isinstance(row, dict) or not row.get("call_id"):
+            return
+        try:
+            import os
+
+            path = self._usage_journal_path(create=True)
+            if path is None:
+                return
+            line = json.dumps({"op": op, "call_id": row["call_id"], "row": row},
+                              ensure_ascii=False, default=str)
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+        except Exception as exc:  # noqa: BLE001
+            import logging
+
+            logging.getLogger("reforge.session").warning(
+                "usage journal write failed for project %s (%s)", self.id, type(exc).__name__)
+
+    def _replay_usage_journal(self) -> int:
+        """Bring `llm_usage` up to date with the journal; returns the rows added or changed."""
+        try:
+            path = self._usage_journal_path(create=False)
+            if path is None or not path.is_file():
+                return 0
+            latest: Dict[str, Optional[Dict[str, Any]]] = {}
+            for raw in path.read_text(encoding="utf-8").splitlines():
+                try:
+                    ev = json.loads(raw)
+                except ValueError:
+                    continue                     # a line torn by the crash itself
+                cid = ev.get("call_id") if isinstance(ev, dict) else None
+                if not cid:
+                    continue
+                latest[cid] = None if ev.get("op") == "drop" else dict(ev.get("row") or {})
+        except Exception:  # noqa: BLE001 - a journal that cannot be read changes nothing
+            return 0
+        changed = 0
+        by_id = {r.get("call_id"): i for i, r in enumerate(self.llm_usage)
+                 if isinstance(r, dict) and r.get("call_id")}
+        for cid, row in latest.items():
+            if cid in by_id:
+                current = self.llm_usage[by_id[cid]]
+                if row is not None and current.get("provisional") and not row.get("provisional"):
+                    current.clear()
+                    current.update(row)
+                    changed += 1
+                continue
+            if row is not None:
+                self.llm_usage.append(row)
+                changed += 1
+        dropped = {cid for cid, row in latest.items() if row is None}
+        if dropped:
+            before = len(self.llm_usage)
+            self.llm_usage = [r for r in self.llm_usage
+                              if not (isinstance(r, dict) and r.get("call_id") in dropped)]
+            changed += before - len(self.llm_usage)
+        return changed
+
     def usage_summary(self) -> Dict[str, Any]:
         try:
             from .llm_cost import summarize
@@ -404,6 +487,7 @@ class Session:
         s.findings = [_intake.admit_legacy(f, binary_sha256=sha, known_evidence=s.evidence)
                       for f in d.get("findings", []) if isinstance(f, dict)]
         s.llm_usage = d.get("llm_usage", [])
+        s._replay_usage_journal()          # rows the last project write did not carry
         s.artifacts = d.get("artifacts", [])
         s._ev_seq = d.get("ev_seq", len(s.evidence))
         s.loaded_tools = set(d.get("loaded_tools", []))

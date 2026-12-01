@@ -2152,7 +2152,12 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
         except BaseException:
             pass
     finally:
-        session.busy = False
+        # Only this turn's claim is released (as `server._start_turn`'s done-callback does): after
+        # /api/stop a newer turn may own the session. A turn run directly, with no task recorded
+        # on the session, releases its own.
+        _owner = getattr(session, "task", None)
+        if _owner is None or _owner is asyncio.current_task():
+            session.busy = False
         session._lead_mode = False
         session._turn_ctx = None
         session._sent_tools = None

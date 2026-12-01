@@ -517,12 +517,13 @@ def url_host_problem(url: str) -> str:
     s = str(url or "")
     if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in s):
         return "it contains whitespace or control characters"
+    # The messages never quote the URL: it can carry credentials (`https://user:key@host`).
     try:
         parts = urlsplit(s)
         host = (parts.hostname or "").rstrip(".")
         parts.port                                    # raises on a port that is not a number
-    except ValueError as exc:
-        return f"it cannot be parsed ({exc})"
+    except ValueError:
+        return "it cannot be parsed (a malformed host or port)"
     if parts.scheme not in ("http", "https"):
         return "the scheme must be http or https"
     if not host:
@@ -532,7 +533,7 @@ def url_host_problem(url: str) -> str:
         return ""
     except ValueError:
         pass
-    return "" if _HOSTNAME.match(host) else f"{host!r} is not a host name or an IP address"
+    return "" if _HOSTNAME.match(host) else "the host is not a host name or an IP address"
 
 
 #: The narrowest a declared network may be broad: an IPv4 network shorter than /16 or an IPv6
@@ -699,6 +700,15 @@ def read_legacy_block(config_path: Path) -> Dict[str, Any]:
 def load(state_root: Path, legacy_config: Path | None = None,
          environ: Dict[str, str] | None = None) -> Tuple[Settings, List[str]]:
     """Build the effective Settings from all layers. Returns (settings, notes)."""
+    settings, notes, _dropped = load_report(state_root, legacy_config=legacy_config,
+                                            environ=environ)
+    return settings, notes
+
+
+def load_report(state_root: Path, legacy_config: Path | None = None,
+                environ: Dict[str, str] | None = None) -> Tuple[Settings, List[str], List[str]]:
+    """`load`, plus the configured keys that could not be read and fell back to their defaults
+    (`validate_per_field`). `config` uses it to know that a configured spend ceiling was lost."""
     notes: List[str] = []
     values: Dict[str, Any] = {}
 
@@ -725,6 +735,11 @@ def load(state_root: Path, legacy_config: Path | None = None,
     env_values, env_problems = env_overrides(environ)
     values.update(env_values)
     notes.extend(env_problems)
+    # An environment value that could not even be converted (`REFORGE_PROJECT_BUDGET_USD=ten`)
+    # was configured and is lost, like a value that fails validation.
+    env = dict(os.environ if environ is None else environ)
+    unconverted = [f for f in Settings.model_fields
+                   if f"REFORGE_{f.upper()}" in env and f not in values]
 
     if "local_model_hosts" in values:
         _kept, dropped = normalise_model_hosts(values["local_model_hosts"])
@@ -743,9 +758,92 @@ def load(state_root: Path, legacy_config: Path | None = None,
         notes.append(f"ignored unknown settings: {', '.join(unknown)}")
         values = {k: v for k, v in values.items() if k in known}
 
-    try:
-        settings = Settings(**values)
-    except Exception as exc:
-        notes.append(f"invalid configuration ({exc}); falling back to the safe defaults")
-        settings = Settings()
-    return settings, notes
+    settings, dropped = validate_per_field(values, notes)
+    return settings, notes, sorted(set(dropped) | set(unconverted))
+
+
+def budget_unreadable_message(dropped: List[str]) -> str:
+    """The operator-facing reason every non-own-compute call is refused, when a configured
+    `project_budget_usd` could not be read (`load_report`'s dropped keys); "" otherwise."""
+    if "project_budget_usd" not in (dropped or []):
+        return ""
+    return ("the configured spend ceiling (project_budget_usd) could not be read; until it is "
+            "corrected (a finite amount in US dollars, 0 or more) and ReTrace restarted, every "
+            "model call that is not on your own compute is refused")
+
+
+# The direction in which each safety setting relaxes the posture (see NEVER_MIGRATED).
+_SAFETY_RANK = {"safe": 0, "assisted": 1, "autonomous": 2}
+
+
+def _relaxes(field: str, value: Any, default: Any) -> bool:
+    """Whether `value` is more permissive than the shipped default for a safety setting."""
+    if field == "safety_mode":
+        return _SAFETY_RANK.get(str(value), 99) > _SAFETY_RANK.get(str(default), 0)
+    if field in ("allow_outside_workspace", "auth_trust_localhost"):
+        return bool(value) and not bool(default)
+    if field == "auth_required":
+        return not bool(value) and bool(default)
+    return False
+
+
+def describe_errors(exc: Exception) -> str:
+    """A validation error as `field: message` pairs, never quoting the rejected input (a URL with
+    credentials in it must not reach a log line or an HTTP response)."""
+    errors = getattr(exc, "errors", None)
+    if callable(errors):
+        try:
+            items = errors(include_input=False, include_url=False)
+            return "; ".join(f"{'.'.join(str(p) for p in e.get('loc') or ()) or '(settings)'}: "
+                             f"{e.get('msg', 'invalid')}" for e in items)
+        except TypeError:
+            pass
+    return type(exc).__name__
+
+
+def validate_per_field(values: Dict[str, Any], notes: List[str]) -> Tuple[Settings, List[str]]:
+    """Validate `values`, dropping only the keys that fail (each falls back to its default) and
+    keeping the rest: one unreadable field must not reset the deployment profile, the operating
+    profile, the declared model hosts or the spend ceiling to the workstation defaults.
+
+    When anything was dropped, a safety setting (NEVER_MIGRATED) that would RELAX the shipped
+    posture is dropped too: a configuration that is partly wrong does not get to apply a partial
+    relaxation. A setting that tightens it is kept. Returns (settings, dropped keys)."""
+    from pydantic import ValidationError
+
+    values = dict(values)
+    dropped: List[str] = []
+    for _attempt in range(len(values) + 1):
+        try:
+            settings = Settings(**values)
+            break
+        except ValidationError as exc:
+            fields = sorted({str(e["loc"][0]) for e in exc.errors(include_input=False,
+                                                                     include_url=False)
+                             if e.get("loc")} & set(values))
+            if not fields:
+                notes.append(f"invalid configuration ({describe_errors(exc)}); falling back to "
+                             "the safe defaults")
+                return Settings(), sorted(set(dropped) | set(values))
+            notes.append(f"invalid configuration: {', '.join(fields)} could not be read "
+                         f"({describe_errors(exc)}); "
+                         f"{'it falls' if len(fields) == 1 else 'they fall'} back to the "
+                         "default, the other settings are kept")
+            for f in fields:
+                values.pop(f, None)
+            dropped.extend(fields)
+    else:                                             # pragma: no cover - bounded by len(values)
+        notes.append("invalid configuration; falling back to the safe defaults")
+        return Settings(), sorted(set(dropped) | set(values))
+    if dropped:
+        defaults = Settings()
+        relaxing = sorted(f for f in NEVER_MIGRATED
+                          if f in values and _relaxes(f, values[f], getattr(defaults, f)))
+        if relaxing:
+            notes.append(f"invalid configuration: the safety settings {', '.join(relaxing)} are "
+                         "back at their fail-closed defaults, because a configuration that could "
+                         "not be read in full does not apply a partial relaxation")
+            for f in relaxing:
+                values.pop(f, None)
+            settings = Settings(**values)
+    return settings, dropped
