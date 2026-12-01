@@ -1,0 +1,47 @@
+# A subset of the x64dbg server (servers/x64dbg.py) for taped dynamic scenarios. Risk classes
+# follow reforge/manifests/x64dbg.json; executing tools ask the simulated operator for approval.
+server: x64dbg
+tools:
+  - name: IsDebugging
+    description: Check if x64dbg is debugging a process.
+    schema: {type: object, properties: {}}
+    risk_class: sensitive_read
+    tags: [state]
+  - name: DebugRun
+    description: Resume execution of the debugged process.
+    schema: {type: object, properties: {}}
+    risk_class: dynamic_execution
+    tags: [run]
+  - name: BreakAtApiAndInspect
+    description: >-
+      Resolve an imported API, set a software breakpoint on it, run until it is called, and dump
+      the arguments. The reliable way to confirm a sink at runtime.
+    schema:
+      type: object
+      properties:
+        module: {type: string}
+        api: {type: string}
+        arg_count: {type: integer}
+        as_strings: {type: boolean}
+        timeout_seconds: {type: integer}
+      required: [module, api]
+    risk_class: dynamic_execution
+    tags: [breakpoint, inspect, args, runtime]
+  - name: BreakAndInspect
+    description: >-
+      Set a software breakpoint at an address, run until it is hit, then dump the call arguments.
+    schema:
+      type: object
+      properties:
+        addr: {type: string}
+        arg_count: {type: integer}
+        as_strings: {type: boolean}
+        timeout_seconds: {type: integer}
+      required: [addr]
+    risk_class: dynamic_execution
+    tags: [breakpoint, inspect, args, runtime]
+  - name: GetCallStack
+    description: Return the call stack of the current thread.
+    schema: {type: object, properties: {}}
+    risk_class: sensitive_read
+    tags: [stack, inspect]

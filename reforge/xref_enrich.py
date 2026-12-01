@@ -666,3 +666,14 @@ async def enrich_chains(session, host, *,
     if evidence_saved is not None:
         summary["evidence_saved"] = evidence_saved
     return summary
+
+
+# --------------------------------------------------------------------------- public names
+# The grounded review (engine/grounding.py) reads host xref records with this module's own line
+# reader, so a call site means the same thing in the job and in the review.
+XREF_TOOL_RE = _XREF_TOOL_RE
+NOT_REFS_TO_NAME_RE = _NOT_REFS_TO_NAME_RE
+split_ghidra = _split_ghidra
+is_call_ref = _is_call_ref
+canonical = _canonical
+bare = _bare

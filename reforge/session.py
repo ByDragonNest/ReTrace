@@ -83,6 +83,8 @@ class Session:
         # so the type checker can see them and a typo in `agent.py` is an error, not a new attribute.
         self._call_counts: Dict[str, int] = {}     # identical-call counter (anti-loop), reset per turn
         self._sent_tools: Optional[List[str]] = None   # tool names sent in the current step
+        #: Meta tools a local model loaded by name with search_tools, per role ("" = no role).
+        self._meta_loaded: Dict[str, set] = {}
         self._dbg_state: str = "running"           # dbg_state.RUNNING; last verdict on the debuggee
         self._dbg_neg: int = 0                     # consecutive "not debugging" probes
 
@@ -419,7 +421,8 @@ class Session:
         sha = (self.target_profile or {}).get("sha256", "") if self.target_profile else ""
         admitted, _blocked = _intake.admit(finding, origin=origin, prior=prior,
                                            binary_sha256=sha, tool=tool, tool_version=tool_version,
-                                           known_evidence=self.evidence)
+                                           known_evidence=self.evidence,
+                                           grounding=self.grounding_context())
         try:
             from . import findings as _fx
             _fx.enrich(admitted)          # legacy read-side fields the report still consumes
@@ -433,6 +436,15 @@ class Session:
             return False, prior
         self.findings.append(admitted)
         return True, admitted
+
+    def grounding_context(self):
+        """What the grounded review reads (W2-9): the target's image map, imports and attack
+        surface. None when it cannot be built: the review is advice and never blocks a write."""
+        try:
+            from .engine import grounding as _grounding
+            return _grounding.context_for_session(self)
+        except Exception:  # noqa: BLE001
+            return None
 
     @staticmethod
     def _finding_key(f: Dict[str, Any]) -> tuple:
@@ -470,6 +482,8 @@ class Session:
             "artifacts": self.artifacts,
             "loaded_tools": sorted(self.loaded_tools),
             "loaded_order": [q for q in self.loaded_order if q in self.loaded_tools],
+            "meta_loaded": {str(k): sorted(str(n) for n in v)
+                            for k, v in (self._meta_loaded or {}).items() if v},
         }
 
     def persist(self, *, check_version: bool = True) -> None:
@@ -565,6 +579,11 @@ class Session:
         s.agent_mode = d.get("agent_mode")
         s.role_reports = list(d.get("role_reports", []) or [])
         s.role_threads = dict(d.get("role_threads", {}) or {})
+        # Names only: build_tools sends a loaded name only if this agent may use it.
+        meta = d.get("meta_loaded")
+        s._meta_loaded = ({str(k): {n for n in v if isinstance(n, str)}
+                           for k, v in meta.items() if isinstance(v, list)}
+                          if isinstance(meta, dict) else {})
         return s
 
 
@@ -840,6 +859,11 @@ class SessionStore:
         except Exception:
             pass
         remove_project_mirror(sid)
+        try:
+            from .engine import grounding as _grounding
+            _grounding.clear_cache(sid)    # nothing parsed from the project's files is kept
+        except Exception:  # noqa: BLE001
+            pass
         report["deleted"] = True
         # The deletion does not reach the pre-migration copies of the database (db.purge_expired).
         report["backups_not_purged"] = len(db.migration_backups())

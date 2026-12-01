@@ -163,13 +163,32 @@ def test_a_redirect_is_not_followed(ledger, monkeypatch):
     assert seen == [], "the redirect was followed"
 
 
+def _split_probe(seen):
+    """W2-15: a real LocalLLM first asks the server whether it is Ollama (`GET /api/version`).
+    That probe carries nothing: pin it, and return the requests that carried the payload."""
+    probes = [s for s in seen if s[:2] == ("GET", "/api/version")]
+    assert probes == [("GET", "/api/version", "")], seen
+    return [s for s in seen if s not in probes]
+
+
+def _payload_entries():
+    """Ledger sends of the payload, the detection probe apart (W2-15): it is pinned as metadata
+    with nothing sent."""
+    sends = [e for e in mg.ledger() if e["action"] == "llm.egress"]
+    probes = [e for e in sends if e["detail"]["purpose"] == "server_probe"]
+    assert len(probes) == 1 and probes[0]["detail"]["data_class"] == "metadata"
+    assert probes[0]["detail"]["sent_chars"] == 0
+    return [e for e in sends if e not in probes]
+
+
 def test_a_loopback_request_reaches_its_own_server(ledger, monkeypatch):
     capture, seen = _capture()
     provider = _real_local(monkeypatch, f"http://127.0.0.1:{capture.server_address[1]}/v1")
     assert asyncio.run(provider.complete("sys", [], PAYLOAD)) == "ok"
     capture.shutdown()
-    assert len(seen) == 1 and "CLIENTCODE_SENTINEL" in seen[0][2]
-    assert mg.ledger()[0]["detail"]["off_host"] is False
+    sent = _split_probe(seen)
+    assert len(sent) == 1 and "CLIENTCODE_SENTINEL" in sent[0][2]
+    assert _payload_entries()[0]["detail"]["off_host"] is False
 
 
 def test_every_sdk_retry_is_recorded(ledger, monkeypatch):
@@ -200,7 +219,7 @@ def test_every_sdk_retry_is_recorded(ledger, monkeypatch):
                            profile="frontier", retries=2)
     assert asyncio.run(provider.complete("s", [], "hello")) == "ok"
     srv.shutdown()
-    entries = [e for e in mg.ledger() if e["action"] == "llm.egress"]
+    entries = _payload_entries()
     assert len(hits) == 3 and len(entries) == 3
     assert sorted(e["detail"].get("attempt", 1) for e in entries) == [1, 2, 3]
 
@@ -232,7 +251,7 @@ def test_the_complete_json_fallback_is_recorded_as_a_second_send(ledger, monkeyp
     asyncio.run(provider.complete_json("s", "q"))
     srv.shutdown()
     assert len(hits) == 2
-    assert len([e for e in mg.ledger() if e["action"] == "llm.egress"]) == 2
+    assert len(_payload_entries()) == 2
 
 
 # --------------------------------------------------------------------------- send-time check
@@ -876,8 +895,9 @@ def test_a_later_unguarded_request_does_not_ride_on_an_old_decision(ledger, monk
 
     asyncio.run(scenario())
     capture.shutdown()
-    assert len(seen) == 1 and "UNGUARDED" not in seen[0][2]
-    assert len([e for e in mg.ledger() if e["action"] == "llm.egress"]) == 1
+    sent = _split_probe(seen)
+    assert len(sent) == 1 and "UNGUARDED" not in sent[0][2]
+    assert len(_payload_entries()) == 1
 
 
 def test_one_decision_covers_one_request_and_its_retries(ledger):

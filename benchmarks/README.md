@@ -318,6 +318,53 @@ exists. That needs a compiled program with a planted vulnerability and a live Gh
 corpus deliberately avoids. Recall on real source→sink chains is unmeasured, and no number here
 implies otherwise.
 
+The highest located-row confidence fell from 0.42 to 0.32 on `pe_vulnerable_components` with
+W2-9: "no validation seen" (+0.10) now needs a reviewed call site (`callsite_reviewed`), and an
+xref listing is not a review. `pe_ordinary_program` stays at the path ceiling, 0.55. The lead
+accepted both the flag and the move in the W2-9 review.
+
+## The review dimension (W2-9)
+
+`benchmarks/review.py` measures how the engine reviews a model's finding, not what it finds. Each
+case is one corpus binary, the evidence records a run would hold (Ghidra xref and decompilation
+records, an x64dbg module list and breakpoint, a model note, a bridge post), and model findings
+with ground truth: `grounded` (every fact it states holds for that binary) and, when not, which
+check must catch it. The findings go through `engine.adapter.review`, the function admission and
+the report use.
+
+Reported: **hallucination recall** (flagged ungrounded ÷ ungrounded) and the **review false-alarm
+rate** (flagged grounded ÷ grounded). Gated: zero false alarms whatever the baseline says; recall
+and the number caught not below the baseline; each ungrounded finding flagged by its named check;
+under LLM authority the model's status never changed; under deterministic authority a failed
+location check caps at HYPOTHESIS.
+
+| | W2-9 | W2-9 fix round 1 | fix round 2 | fix round 3 |
+|---|---|---|---|---|
+| ungrounded findings flagged | 11 of 12 (recall 0.917) | 11 of 12 (recall 0.917) | 14 of 15 (recall 0.933) | 16 of 17 (recall 0.941) |
+| grounded findings flagged | 0 of 13 | 0 of 30 | 0 of 32 | 0 of 32 |
+| targets | 3 corpus binaries | + 5 built in `review.py` (ELF `.symtab`, Rust v0, large PIE, forged sections, a DLL) | same | same |
+
+Fix round 2 added three invented addresses on the ASLR x64 PE that round 1's runtime rules had
+turned into "unknown" (`call 0x140099999`, `call 0x14fff1040` near the preferred base, and
+`call 0xdeadbeef (msvcrt.dll!memcpy)` beside an unrelated module): they are caught again. Two
+grounded cases put a file name and an abbreviation next to a real function (`settings.ini`,
+`e.g.`), which round 1 read as function names. Fix round 3 made the near-base window symmetric
+and added two invented addresses just below the base (`call 0x13fff1040`, `call 0x100401040`).
+
+Fix round 1 added every repro the code and security reviews found as a grounded case: true
+findings the review used to flag, and that capped them under deterministic authority (a fuzz
+triage's runtime address, a gdb-rebased PIE address, an address in a loaded DLL, the target's
+own `module+RVA`, a model's name for a grounded address, `main()` in a PE without symbols, a hex
+literal followed by prose or an offset, a bare file offset, two runtime bases, a forged section
+header, a large PIE `FUN_`, Go and Rust v0 names, AV:N on a DLL). The ungrounded "named method
+nothing knows" moved from a stripped PE, where a missing name proves nothing, to an ELF with a
+complete `.symtab`, where it does.
+
+The one miss is declared as a blind spot: a wrong CreateProcessW call site checked against an xref
+answer that also holds a DATA reference to the sink. Such a reference can hide indirect calls, so
+the engine does not know the list is complete and reports the check as unverifiable. The miss
+lowers recall on purpose, so it stays visible.
+
 ## Adding a fixture
 
 1. Add it to `benchmarks/corpus.py` with an `expected` set derived from the specification and a
