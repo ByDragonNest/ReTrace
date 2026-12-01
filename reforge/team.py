@@ -75,7 +75,8 @@ def _parse(path: Path) -> Optional[Dict[str, Any]]:
         # Which analysis-mode tools the role's preload pins (agent.resolve_mode_tools).
         "mode": mode,
         "artifacts": scope,
-        # Extra read-only meta tools (agent.ROLE_META_TOOLS); unknown names are ignored there.
+        # Extra meta tools: role-only ones (agent.ROLE_META_TOOLS), or ones a local model's mode
+        # set leaves out (agent.LOCAL_META_TOOLS); unknown names are ignored there.
         "meta_tools": _str_list(meta, "meta_tools", name),
         "max_steps": _max_steps(meta, name),
         "prompt": body.strip(),
@@ -287,6 +288,9 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
     await session.emit("role_start", role=role_name,
                        task=agent._cut(agent._evidence_redact(task, session), 500), resume=resume)
     paused = False
+    # The role's model calls are written to the run's own `llm_usage` (one budget for the lead
+    # and every role); the ones made from here on are this role's, for its report.
+    usage_from, t_role = len(getattr(session, "llm_usage", []) or []), time.perf_counter()
     try:
         text = await agent._loop(session, ctx, max_steps=min(role["max_steps"],
                                                               ctx.get("max_steps", 40)),
@@ -307,7 +311,8 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
     summary = agent._cut(agent._evidence_redact(full, session), _SUMMARY_CAP)
     added = len(session.findings) - findings_before
     report = {"role": role_name, "task": agent._cut(agent._evidence_redact(task, session), 1000),
-              "summary": summary, "ts": time.time(), "findings_added": added, "paused": paused}
+              "summary": summary, "ts": time.time(), "findings_added": added, "paused": paused,
+              **_role_usage(session, role_name, usage_from, t_role)}
     session.role_reports.append(report)
     await session.emit("role_end", **report)
     head = f"[{role_name} {'PAUSED - waiting for the operator' if paused else 'finished'}; " \
@@ -317,6 +322,22 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
     # outside the frame.
     return head + agent.frame_untrusted(f"role:{role_name}", full, max_chars=_SUMMARY_CAP,
                                        session=session)
+
+
+def _role_usage(session, role_name: str, usage_from: int, t_role: float) -> Dict[str, Any]:
+    """What one delegation cost: model calls (`steps`), tokens, estimated cost, model and tool
+    time, and the role's wall time (`duration_ms`); `budget_stopped` when the spend ceiling ended
+    it. Read from the usage rows the role's loop wrote (`agent._loop`)."""
+    from . import llm_cost
+
+    rows = [r for r in (getattr(session, "llm_usage", []) or [])[usage_from:]
+            if r.get("role") == role_name]
+    t = llm_cost.totals(rows)
+    return {"steps": t["calls"], "input_tokens": t["input_tokens"],
+            "output_tokens": t["output_tokens"], "estimated_cost_usd": t["estimated_cost_usd"],
+            "model_ms": t["model_ms"], "tool_ms": t["tool_ms"],
+            "duration_ms": int(round((time.perf_counter() - t_role) * 1000)),
+            "budget_stopped": getattr(session, "_budget_refusal", None) is not None}
 
 
 def _last_text(messages: List[Dict[str, Any]]) -> str:

@@ -178,6 +178,8 @@ def _cli_calls(text: str, valid: Optional[set]) -> List[Dict[str, Any]]:
 _NEVER_SALVAGED = {
     "add_finding", "approve", "deny", "set_workflow", "delete_project",
     "export_query_results", "parse_artifact",
+    # Pauses the whole turn for the operator: a JSON example quoted in the target must not.
+    "wait_for_reload",
 }
 
 

@@ -7,6 +7,7 @@ import logging
 import asyncio
 import re
 import secrets
+import time
 import traceback
 import unicodedata
 from typing import Any, Dict, List, Optional
@@ -67,12 +68,13 @@ AUTO_CONTINUE_MAX = 4
 _NUDGE = ("Continue now with the next concrete action using a real tool call. "
           "Do not write the tool results yourself and do not ask me which function to use: "
           "proceed until you have completed all the required steps.")
-_NUDGE_LOCAL = ('Call a tool IMMEDIATELY. Write ONLY the JSON, no additional text.\n'
-                'Example tool search: {"name": "search_tools", "arguments": {"query": "list imports"}}\n'
-                'Example finding: {"name": "add_finding", "arguments": {"title": "Command injection", '
-                '"status": "HYPOTHESIS", "severity": "HIGH", "cwe": "CWE-78", '
-                '"location": "0x416075", "evidence": "CreateProcessA imported"}}\n'
-                'Write ONLY the JSON.')
+#: The local nudge shows one safe example only. It used to show an add_finding written as JSON
+#: text, with "CreateProcessA imported" as its evidence: a bare-import finding as a template, in
+#: a form that is never executed (llm.salvage_split drops it and the model is told so).
+_NUDGE_LOCAL = ("Make your next step a real tool call through the tool-calling mechanism. JSON "
+                "written in your reply is not executed for add_finding or any tool that changes "
+                "state. If unsure what to do next, search for a tool, for example "
+                '{"name": "search_tools", "arguments": {"query": "list imports"}}.')
 _COMPLETION_CHECK = ("Check: have you completed ALL the steps requested by the user? "
                      "If even one is missing, perform the next action NOW with a real "
                      "tool call (no summaries, no questions). If you have truly "
@@ -352,6 +354,29 @@ EXPLOITABILITY = {
     }, "required": ["vuln_class"]},
 }
 
+# --------------------------------------------------------------------------- meta tools by mode
+#: Meta tools a local model is sent, by the mode it works in (a role's own `mode:`, otherwise the
+#: project's). A small model picks worse from nineteen tools than from ten, and every tool it does
+#: not need costs context on every step: the full set was ~2,900 tokens, before any output.
+#: A cloud model keeps the full set. Whatever a set leaves out, search_tools loads by exact name
+#: (`_load_meta`), so a tool the analyst asks for in chat is one search away.
+#:   static   leads, the attack-surface map, dataflow, and the exploitability verdict (it is the
+#:            only route by which missing /GS, DEP or ASLR reach a finding's severity);
+#:   dynamic  the same verdict and the debugger's reload pause instead of the attack-surface map;
+#:   auto     the static set, plus the reload pause once a debugger tool has been loaded.
+#: In every mode the artifact tools come with uploaded artifacts, review_leads with pending leads
+#: (build_tools), the meta tools the current workflow phase recommends (vuln_checklist while
+#: hunting), and a role's `meta_tools:`.
+LOCAL_META_TOOLS = {
+    "static": ("search_tools", "add_finding", "review_leads", "attack_surface",
+               "record_dataflow", "exploitability"),
+    "dynamic": ("search_tools", "add_finding", "review_leads", "exploitability",
+                "record_dataflow", "wait_for_reload"),
+}
+_LOCAL_DEBUGGER_META = ("exploitability", "wait_for_reload")
+_LOCAL_ARTIFACT_META = ("list_artifacts", "parse_artifact", "read_artifact")
+_DEBUGGER_SERVERS = ("x64dbg",)
+
 _CHECKLISTS = {
     "overview": [
         "1. Recon (format/arch, imports, strings) + hardening_audit of the file on disk.",
@@ -581,18 +606,75 @@ def resolve_mode_tools(registry: ToolRegistry, mode: str | None, *, session: Ses
     return out
 
 
-def build_tools(session: Session, registry: ToolRegistry, provider: str | None = None) -> List[Dict[str, Any]]:
+def _full_meta(session: Session) -> List[Dict[str, Any]]:
+    """Every meta tool this agent may use (what a cloud model is sent), role extras excluded."""
     from . import team as _team
-    if getattr(session, "_lead_mode", False) and not getattr(session, "active_role", None):
-        # Team-mode lead: plans and delegates, does not drive the analysis servers itself.
-        return [_team.delegate_spec(_team.load_roles()), _team.PROJECT_STATUS, WORKFLOW_STATUS,
-                CONSULT_TOOL, ADD_FINDING, LIST_ARTIFACTS]
     meta = [SEARCH_TOOL, ADD_FINDING, CONSULT_TOOL, ATTACK_SURFACE, VULN_CHECKLIST, EXPLOITABILITY, RECORD_DATAFLOW, WORKFLOW_STATUS, WAIT_FOR_RELOAD, LIST_ARTIFACTS, READ_ARTIFACT, PARSE_ARTIFACT]
     if not _team.reads_artifacts(getattr(session, "active_role", None)):
         # A role that may read no artifact is not offered the tool (and is refused if it calls it).
         meta.remove(READ_ARTIFACT)
     if getattr(session, "leads", None):
         meta.append(REVIEW_LEADS)
+    return meta
+
+
+def work_mode(session: Session) -> str:
+    """The analysis mode this agent works in: a role's own `mode:`, otherwise the project's."""
+    role = getattr(session, "active_role", None) or {}
+    return str(role.get("mode") or getattr(session, "mode", None) or "auto")
+
+
+def _meta_key(session: Session) -> str:
+    return str((getattr(session, "active_role", None) or {}).get("name") or "")
+
+
+def local_meta_names(session: Session, debugger: bool = False) -> set:
+    """The meta tools a local model is sent this step (`LOCAL_META_TOOLS`), before the scope
+    checks `_full_meta` applies (a name it does not hold is simply not sent). `debugger`: the
+    model has loaded a debugger tool (auto mode adds the dynamic extras then)."""
+    mode = work_mode(session)
+    names = set(LOCAL_META_TOOLS.get(mode, LOCAL_META_TOOLS["static"]))
+    if mode not in LOCAL_META_TOOLS and debugger:
+        names.update(_LOCAL_DEBUGGER_META)
+    if getattr(session, "artifacts", None):
+        names.update(_LOCAL_ARTIFACT_META)
+    # The phase guidance in the prompt names tools ("Call attack_surface"); a named tool the
+    # model is not sent would be refused.
+    names.update(_phase_meta(session))
+    # A role names what its mode's set leaves out but its work needs (reconstruct: the
+    # methodology and the operator pause).
+    names.update(str(n) for n in (getattr(session, "active_role", None) or {}).get("meta_tools")
+                 or [])
+    names.update((getattr(session, "_meta_loaded", None) or {}).get(_meta_key(session), ()))
+    return names
+
+
+#: Every meta tool name an agent with tools may be sent (the lead's `delegate` aside).
+_META_NAMES = {"search_tools", "add_finding", "consult_methodology", "attack_surface",
+               "vuln_checklist", "exploitability", "record_dataflow", "workflow_status",
+               "wait_for_reload", "list_artifacts", "read_artifact", "parse_artifact",
+               "review_leads"}
+
+
+def _phase_meta(session: Session) -> set:
+    """Meta tool names the current workflow phase recommends or names in its next steps."""
+    try:
+        from . import workflow as _wf
+        g = _wf.guidance(session)
+    except Exception:  # noqa: BLE001 - no guidance, no additions
+        return set()
+    text = " ".join([str(t) for t in g.get("recommended_tools") or []]
+                    + [str(t) for t in g.get("next_steps") or []]).lower()
+    return set(_META_WORD.findall(text)) & _META_NAMES
+
+
+def build_tools(session: Session, registry: ToolRegistry, provider: str | None = None) -> List[Dict[str, Any]]:
+    from . import team as _team
+    if getattr(session, "_lead_mode", False) and not getattr(session, "active_role", None):
+        # Team-mode lead: plans and delegates, does not drive the analysis servers itself.
+        return [_team.delegate_spec(_team.load_roles()), _team.PROJECT_STATUS, WORKFLOW_STATUS,
+                CONSULT_TOOL, ADD_FINDING, LIST_ARTIFACTS]
+    meta = _full_meta(session)
     for name in (getattr(session, "active_role", None) or {}).get("meta_tools") or []:
         if name in ROLE_META_TOOLS and ROLE_META_TOOLS[name] not in meta:
             meta.append(ROLE_META_TOOLS[name])
@@ -600,13 +682,29 @@ def build_tools(session: Session, registry: ToolRegistry, provider: str | None =
     cands = _mcp_candidates(session, registry)
     if not _is_local(provider):
         return meta + list(cands.values())
-    # Local models (small context, weak function calling) get the meta tools and at most
-    # LOCAL_MAX_TOOLS MCP tools: the latest search, the mode's tools, then the most recent.
+    # Local models (small context, weak function calling) get their mode's meta tools and at
+    # most LOCAL_MAX_TOOLS MCP tools: the latest search, the mode's tools, then the most recent.
+    # Meta tools are outside that cap: they never push the decompiler pins out.
     kept, not_exposed = local_tool_plan(session, cands)
     if not_exposed:
         log.info("[%s] tools not exposed (local cap %d): %d loaded, %d sent; left out: %s",
                  session.id, _local_cap(), len(cands), len(kept), ", ".join(not_exposed))
+    wanted = local_meta_names(session, debugger=_debugger_loaded(session, registry))
+    meta = [t for t in meta if t["name"] in wanted or t["name"] in ROLE_META_TOOLS]
     return meta + [cands[q] for q in kept]
+
+
+def _debugger_loaded(session: Session, registry: ToolRegistry) -> bool:
+    """The model loaded a debugger tool (searched for it, or the operator's text preloaded it).
+    The always-on probes (memory map, process state) are loaded on every run and do not count.
+    Read from what is loaded, not from the capped list: a debugger tool the cap left out this
+    step is still one the model is working with."""
+    try:
+        always = set(registry.always_on())
+    except Exception:  # noqa: BLE001 - a registry that cannot say counts every tool
+        always = set()
+    return any(q.partition("__")[0] in _DEBUGGER_SERVERS and q not in always
+               for q in getattr(session, "loaded_tools", ()) or ())
 
 
 def _note_used(session, registry, calls, offered) -> None:
@@ -685,7 +783,50 @@ async def _load_and_report(session, registry, found: List[str], head: str) -> st
     return out
 
 
+_META_WORD = re.compile(r"[a-z_]+")
+
+
+def _load_meta(session, query: str):
+    """search_tools naming meta tools: each named one this agent may use joins its list from
+    the next step. Returns (note for the model, whether the query named only meta tools and at
+    least one was new). A local model is sent only its mode's meta tools (`LOCAL_META_TOOLS`);
+    this is how it gets any other one. Only a query made of meta tool names alone skips the
+    catalogue search (its keyword matches would take room in a capped list); any other word, or
+    names already in the list, and the catalogue is searched as usual. The team lead has no
+    search_tools and gets nothing here, whatever reaches this function."""
+    if getattr(session, "_lead_mode", False) and not getattr(session, "active_role", None):
+        return "", False
+    allowed = {t["name"] for t in _full_meta(session)} - {"search_tools"}
+    words = list(dict.fromkeys(_META_WORD.findall(str(query or "").lower())))
+    named = [w for w in words if w in allowed]
+    if not named:
+        return "", False
+    sent = set(getattr(session, "_sent_tools", None) or ())
+    new = [n for n in named if n not in sent]
+    loaded = getattr(session, "_meta_loaded", None)
+    if not isinstance(loaded, dict):
+        loaded = session._meta_loaded = {}
+    loaded.setdefault(_meta_key(session), set()).update(new)
+    parts = []
+    if new:
+        parts.append("Loaded, callable from your next step: " + ", ".join(new) + ".")
+    if len(new) < len(named):
+        parts.append("Already in your tool list: "
+                     + ", ".join(n for n in named if n not in new) + ".")
+    return " ".join(parts), bool(new) and len(named) == len(words)
+
+
 async def _handle_search(session, registry, args) -> str:
+    note, only_meta = (("", False) if args.get("server")
+                       else _load_meta(session, args.get("query", "")))
+    if only_meta:
+        log.info("[%s] 🔎 search_tools named meta tools only", session.id)
+        return note + " To find analysis tools, search with keywords."
+    text = await _search_catalogue(session, registry, args)
+    return f"{note}\n{text}" if note else text
+
+
+async def _search_catalogue(session, registry, args) -> str:
     risk_classes = ([args["risk_class"]] if args.get("risk_class") else None)
     qualifieds = registry.search(
         args.get("query", ""), int(args.get("limit") or 8),
@@ -869,18 +1010,31 @@ def _admission_feedback(session, args, stored: Dict[str, Any], last: str, *,
     from .engine import status as _st
     if last not in ("created", "updated"):
         return ""                         # a dispute or an enrichment: not the model's verdict
+    # A local model gets one line each for the ids, the verdict and the next step (W2-6): a small
+    # model acts on a short list, not on a paragraph.
+    compact = _is_local(_search_provider(session))
+    sep = "\n" if compact else " "
     refs = _ref_check(session, args)
     parts: List[str] = []
-    if refs["missing"]:
+    if compact and (refs["missing"] or refs["not_tool"]):
+        line = []
+        if refs["missing"]:
+            line.append("Evidence ids not found, so not attached: " + _ids_text(refs["missing"])
+                        + ".")
+        if refs["not_tool"]:
+            line.append("Not tool output, so no support for CONFIRMED: "
+                        + _ids_text(refs["not_tool"]) + ".")
+        parts.append(" ".join(line) + " Cite the id in a tool result's '— evidence E-…' marker.")
+    if not compact and refs["missing"]:
         parts.append("Evidence ids not found, so not attached: " + _ids_text(refs["missing"])
                      + ". Cite only ids ReTrace gave you: the '— evidence E-…' part of the "
                      "[UNTRUSTED DATA …] marker on a tool result.")
-    if refs["not_tool"]:
+    if not compact and refs["not_tool"]:
         parts.append("Cited but not tool output, so it cannot support CONFIRMED: "
                      + _ids_text(refs["not_tool"]) + ".")
     review = stored.get("deterministic_review") or {}
     if not review:
-        return " ".join(parts)
+        return sep.join(parts)
     declared = _st.normalize(stored.get("declared_status") or stored.get("status"))
     stored_status = _st.normalize(stored.get("status"))
     applied = bool(review.get("applied"))
@@ -908,6 +1062,8 @@ def _admission_feedback(session, args, stored: Dict[str, Any], last: str, *,
             parts.append("Under deterministic authority the stored status is the engine's: "
                          "calling add_finding again on this finding changes only its "
                          "descriptive text.")
+        elif compact:
+            parts.append(_next_step(declared, _evidence_gaps(session, stored, refs)))
         else:
             if declared == _st.CONFIRMED_STATIC:
                 # The engine never derives a static source->sink for a model's finding (only
@@ -927,7 +1083,28 @@ def _admission_feedback(session, args, stored: Dict[str, Any], last: str, *,
         parts.append(_RUNTIME_ACCEPTED)
     elif not not_applied:
         parts.append("Engine review agrees.")
-    return " ".join(parts)
+    return sep.join(parts)
+
+
+def _next_step(declared: str, gaps: List[str]) -> str:
+    """The local model's next step after a review it can act on, as one line. Re-calling
+    add_finding is suggested only with something to fetch first."""
+    from .engine import status as _st
+    if declared == _st.CONFIRMED_STATIC:
+        # As in the full wording: a sound static proof reads as "disagrees" for now, so the
+        # call is the model's.
+        if gaps:
+            return ("A static proof is your call. Next: add " + "; ".join(gaps) + ", name in "
+                    "the description the ids that show source, sink and the missing check, then "
+                    "call add_finding again with the same title and location; otherwise lower "
+                    "the status.")
+        return ("A static proof is your call. Next: keep CONFIRMED only if the description "
+                "names the ids that show source, sink and the missing check; otherwise lower "
+                "the status.")
+    if gaps:
+        return ("Next: add " + "; ".join(gaps) + ". Then call add_finding again with the same "
+                "title and location, or lower the status to what the evidence shows.")
+    return "Next: lower the status to what the evidence shows, or cite the ids that support it."
 
 
 def _refusal_text(session, args, reason: str) -> str:
@@ -1064,7 +1241,7 @@ async def _handle_finding(session, args) -> Dict[str, Any]:
         feedback = _admission_feedback(session, args, stored, str(last or ""), noted=noted,
                                        not_applied=not_applied)
         if feedback:
-            text += " " + feedback
+            text += ("\n" if _is_local(_search_provider(session)) else " ") + feedback
     return {"is_error": False, "text": text}
 
 
@@ -1764,7 +1941,17 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
 
     if not probe:
         await session.emit("status", text=f"Running: {qualified}…", busy=True)
-    res = await host.call(qualified, args)
+    # The tool's own time: from here (after any approval wait), minus the time the host spent
+    # queueing for a server slot (`mcp_host.SLOT_WAIT_S`, W2-5).
+    from . import mcp_host as _mcp_host
+    _slot_token = _mcp_host.SLOT_WAIT_S.set(0.0)
+    t_tool = time.perf_counter()
+    try:
+        res = await host.call(qualified, args)
+        slot_wait_s = _mcp_host.SLOT_WAIT_S.get()
+    finally:
+        _mcp_host.SLOT_WAIT_S.reset(_slot_token)
+    tool_ms = max(0.0, (time.perf_counter() - t_tool - slot_wait_s) * 1000)
     if not isinstance(res, dict):
         res = {"is_error": False, "text": str(res)}
     is_err = bool(res.get("is_error"))
@@ -1774,7 +1961,7 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
         # Not logged as an investigation step: the workflow phase is computed from that log.
         return {"executed": True, "is_error": is_err, "content": out_text, "text": out_text,
                 "evidence_id": None, "raw": res}
-    session.log_tool(qualified, args, out_text, is_err, approved)
+    session.log_tool(qualified, args, out_text, is_err, approved, duration_ms=tool_ms)
     log.info("[%s] ← %s %s (%d char%s)", session.id, qualified, "ERR" if is_err else "ok",
              len(raw_text), ", truncated" if res.get("truncated") else "")
     content_log.debug("[%s] result(full)=%s", session.id, _log_redact(raw_text))
@@ -2265,14 +2452,102 @@ async def _ensure_static(session: Session) -> None:
                        report=res.get("report_markdown", ""))
 
 
-def _enforce_budget(session: Session) -> None:
-    """Refuse a turn that would run past the project's spend ceiling.
+def _metered_call(session: Session, llm, provider: str, model: str, *, sys_prompt: str,
+                  tools: List[Dict[str, Any]], step: int, phase: str):
+    """The accounting for one agent-loop model call (`llm_cost.MeteredCall`, shared with every
+    other call site). Opening it checks the spend ceiling before anything is sent (raising
+    `model_gateway.BudgetExceeded`) against the live session's spend: every role of a team run
+    writes to the same `llm_usage`, so the budget is shared across roles. The request is bounded
+    from exactly what is about to be sent (`sys_prompt`, the session's messages, `tools`). A call
+    on the analyst's own compute (loopback or a declared lab host, judged from the endpoint the
+    client `llm` calls) is never refused; a `local` provider pointed anywhere else is unpriced."""
+    from . import llm_cost
 
-    Before the model is called, not after: a ceiling checked afterwards is an invoice.
+    return llm_cost.MeteredCall(session, llm=llm, provider=provider, model=model,
+                                payload=[sys_prompt, session.messages, tools], step=step,
+                                role=_run_role_name(session), phase=phase, cfg=config)
+
+
+def _run_role_name(session: Session) -> str:
+    """Who is making this model call: the active team role, the team lead, or a single agent."""
+    role = getattr(session, "active_role", None)
+    if role:
+        return str(role.get("name") or "role")
+    return "lead" if getattr(session, "_lead_mode", False) else "single"
+
+
+def _phase_key(session: Session) -> str:
+    try:
+        from . import workflow as _wf
+        return str(_wf.guidance(session).get("phase") or "")
+    except Exception:  # noqa: BLE001 - attribution must never break a turn
+        return ""
+
+
+def _account_tool_time(session: Session, row: Dict[str, Any], t_step: float, t_tools: float,
+                       rows_before: int) -> None:
+    """Add the step's tool time (`tool_ms`) and whole duration (`step_ms`) to its usage row.
+
+    A lead's `delegate` runs a whole role inside this step; the role's steps have rows of their
+    own (those added since `rows_before`), so their time is taken out here and is counted once.
     """
-    from . import model_gateway as _mg
+    if not row:
+        return
+    try:
+        now = time.perf_counter()
+        nested = sum(int(r.get("step_ms") or 0) for r in session.llm_usage[rows_before:])
+        row["tool_ms"] = max(0, int(round((now - t_tools) * 1000)) - nested)
+        row["step_ms"] = max(0, int(round((now - t_step) * 1000)) - nested)
+    except Exception:  # noqa: BLE001 - accounting must never break a turn
+        pass
 
-    _mg.check_budget(getattr(session, "id", ""), config)
+
+async def _budget_stop(session: Session, exc: Exception) -> None:
+    """Tell the analyst the spend ceiling stopped the run, once per turn: a role stopped by the
+    ceiling hands back to the lead, which stops on its next step without repeating it."""
+    if getattr(session, "_budget_refusal", None) is not None:
+        return
+    session._budget_refusal = exc
+    who = _run_role_name(session)
+    whom = "The analysis" if who in ("single", "lead") else f"The {who} role, and the analysis,"
+    log.warning("[%s] spend ceiling: model call refused before it was sent (%s)", session.id, who)
+    await session.emit("note", text=f"Spend ceiling reached. {whom} stopped before the next model "
+                                    f"call: {exc}.")
+    await session.emit("budget_exceeded", role=who, spent_usd=getattr(exc, "spent", None),
+                       ceiling_usd=getattr(exc, "ceiling", None),
+                       next_call_usd=getattr(exc, "next_call", None))
+    # Same fallback as a run with no model or a failed model: when the model recorded nothing,
+    # the deterministic leads become findings rather than the assessment ending empty.
+    if getattr(session, "leads", None) and not any(
+            f.get("origin") == _intake.ORIGIN_LLM for f in session.findings):
+        n = promote_leads(session, "spend ceiling reached")
+        await session.emit("note", text=f"Deterministic fallback: {n} lead(s) recorded as findings.")
+
+
+#: The server a local role needs for its mode's workflow block: the block names its tools.
+_WORKFLOW_SERVER = {"static": "ghidra", "dynamic": "x64dbg"}
+
+
+def _prompt_mode(session: Session, provider: str | None) -> Optional[str]:
+    """Which mode's prompt this agent gets (`config.system_prompt`).
+
+    A role works in its own mode: a dynamic role on a static project used to be told never to run
+    the target. A cloud role on an auto project keeps the auto prompt (no appendix) as before.
+    Locally, a role gets its mode's workflow block only when it has the server the block names
+    tools of (ghidra for static, x64dbg for dynamic): the artifacts and deployment roles get
+    none (None). A local team lead runs no analysis tool and has no search_tools: it gets the
+    finding rules alone ("lead").
+    """
+    mode = getattr(session, "mode", "auto")
+    role = getattr(session, "active_role", None)
+    if role:
+        own = work_mode(session)
+        if _is_local(provider):
+            return own if _WORKFLOW_SERVER.get(own) in (role.get("servers") or []) else None
+        return own if mode in ("static", "dynamic") else mode
+    if getattr(session, "_lead_mode", False) and _is_local(provider):
+        return "lead"
+    return mode
 
 
 async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
@@ -2290,7 +2565,12 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
     ctx_warned = False
     stagnation = 0
     session._call_counts = {}
+    if not getattr(session, "active_role", None):
+        session._budget_refusal = None      # a new turn; a role's refusal stops its lead's turn
     for step in range(1, max_steps + 1):
+        if getattr(session, "_budget_refusal", None) is not None:
+            break                           # a role hit the ceiling: the analyst was told
+        t_step = time.perf_counter()
         tools = build_tools(session, registry, provider=provider_name)
         # A search counts for the step after it and no longer: the list built above has used it,
         # so later steps go back to mode tools plus recency (a tool used meanwhile comes back).
@@ -2314,6 +2594,7 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
             log.info("[%s] step %d/%d — calling the LLM (tools exposed=%d, context ~%d tok)",
                      session.id, step, max_steps, len(tools), approx_tok)
 
+        p_mode = _prompt_mode(session, provider_name)
         try:
             from . import workflow as _wf
             if provider_name == "local":
@@ -2321,23 +2602,33 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
                 g = _wf.guidance(session)
                 wf_block = (f"[Phase {g['index']+1}/8: {g['title']}] "
                             f"Next: {'; '.join(g['next_steps'][:2])}")
-                sys_prompt = config.system_prompt(getattr(session, "mode", "auto"), provider=provider_name) + "\n" + wf_block
+                sys_prompt = config.system_prompt(p_mode, provider=provider_name) + "\n" + wf_block
             else:
-                sys_prompt = config.system_prompt(getattr(session, "mode", "auto"), provider=provider_name) + "\n\n" + _wf.prompt_block(session)
+                sys_prompt = config.system_prompt(p_mode, provider=provider_name) + "\n\n" + _wf.prompt_block(session)
         except Exception:
-            sys_prompt = config.system_prompt(getattr(session, "mode", "auto"), provider=provider_name)
+            sys_prompt = config.system_prompt(p_mode, provider=provider_name)
         if system_prompt is not None:
             sys_prompt = system_prompt(sys_prompt)
-        result = await llm.run(sys_prompt, session.messages, tools, _delta)
+        from . import model_gateway as _mg
+        meter = _metered_call(session, llm, provider_name, model_name, sys_prompt=sys_prompt,
+                              tools=tools, step=step, phase=_phase_key(session))
+        try:
+            meter.open()                    # the ceiling, before anything is sent
+        except _mg.BudgetExceeded as exc:
+            await _budget_stop(session, exc)
+            break
+        # A call that raises or is cancelled keeps its provisional row (`MeteredCall.__exit__`):
+        # the provider may have billed it. Every call that returns gets a row with its duration,
+        # whether or not the provider reported tokens (a local server often does not).
+        with meter:
+            result = await llm.run(sys_prompt, session.messages, tools, _delta)
+            usage_row = meter.settle(getattr(result, "usage", None) or {})
         last_text = result.text or last_text
-        if getattr(result, "usage", None):
-            try:
-                from . import llm_cost
-                usage_row = llm_cost.usage_entry(provider_name, model_name, result.usage, step)
-                session.add_llm_usage(usage_row)
-                await session.emit("usage", last=usage_row, summary=session.usage_summary())
-            except Exception as exc:
-                log.debug("[%s] LLM cost could not be estimated: %s", session.id, exc)
+        usage_row["step_ms"] = int(round((time.perf_counter() - t_step) * 1000))
+        try:
+            await session.emit("usage", last=usage_row, summary=session.usage_summary())
+        except Exception as exc:  # noqa: BLE001
+            log.warning("[%s] usage event could not be sent (%s)", session.id, type(exc).__name__)
         await session.emit("assistant_end")
         log.info("[%s] 💬 reply %d chars | tool_calls=%d stop=%s", session.id,
                  len(result.text or ""), len(result.tool_calls), result.stop_reason)
@@ -2365,11 +2656,13 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
             f_before = len(session.findings)
             c_before = len(session._call_counts)
             offered = offered_tool_names(session, registry, tools, provider_name)
+            t_tools, rows_before = time.perf_counter(), len(session.llm_usage)
             # Every call gets a result bound to its own id, whatever the dispatcher returned.
             results = [_llm_mod.as_tool_result(c, await _dispatch(session, host, registry, c,
                                                                   offered=offered))
                        for c in result.tool_calls]
             results += [await _dropped_call_result(session, c) for c in dropped]
+            _account_tool_time(session, usage_row, t_step, t_tools, rows_before)
             _note_used(session, registry, result.tool_calls, offered)
             session.messages.append({"role": "tool", "results": results})
             # Dynamic analysis: the agent asked the operator to reload the binary. End the turn
@@ -2540,7 +2833,12 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
         except BaseException:
             pass
     finally:
-        session.busy = False
+        # Only this turn's claim is released (as `server._start_turn`'s done-callback does): after
+        # /api/stop a newer turn may own the session. A turn run directly, with no task recorded
+        # on the session, releases its own.
+        _owner = getattr(session, "task", None)
+        if _owner is None or _owner is asyncio.current_task():
+            session.busy = False
         session._lead_mode = False
         session._turn_ctx = None
         session._sent_tools = None

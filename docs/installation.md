@@ -261,7 +261,25 @@ that default. The built-in `dynamic` role sets `mode: dynamic`, and so must an o
 `$REFORGE_STATE_DIR/roles/dynamic.md` that also lists `ghidra`: otherwise it gets the static
 tools, and ReTrace logs a warning when it loads the role.
 
-A role may add read-only meta tools with `meta_tools:`. The only one today is `findings_review`,
+A local model gets only the meta tools its mode needs (`agent.LOCAL_META_TOOLS`):
+
+- `static` - search_tools, add_finding, attack_surface, record_dataflow and exploitability;
+- `dynamic` - search_tools, add_finding, exploitability, record_dataflow and wait_for_reload;
+- `auto` (a project's mode; roles are `static` or `dynamic`) - the static set, plus
+  wait_for_reload once the model has loaded a debugger tool other than the always-on probes.
+
+In every mode, review_leads comes only while deterministic leads are pending, uploaded artifacts
+add list_artifacts, parse_artifact and read_artifact (read_artifact within the role's
+`artifacts:` scope), and the meta tools the current workflow phase names are added (vuln_checklist
+while hunting, for example). The model can load any other meta tool it may use by calling
+search_tools with the tool's exact name. A cloud model gets them all.
+
+On a local model a role also gets its mode's short workflow in the prompt only when it has the
+server that workflow names: `ghidra` for `static`, `x64dbg` for `dynamic`.
+
+A role may add meta tools with `meta_tools:`. It names the ones its mode's local set leaves out
+but its work needs (the built-in `reconstruct` role: `consult_methodology`, `wait_for_reload`),
+or a role-only read-only tool. The only role-only tool today is `findings_review`,
 which lists the recorded findings with their cited evidence ids, the ids ReTrace could not find,
 and the engine's verdict where it disagrees. The built-in `validator` role sets
 `meta_tools: [findings_review]`; an override of it should too. Unknown names are ignored, and a
@@ -269,6 +287,45 @@ value that is not a list is ignored with a warning. Scope: `findings_review` sho
 finding's title and location in the project (redacted, as untrusted data) to the role that has
 it, whatever the role's `servers` or `artifacts` scope; give it only to roles meant to see all
 findings.
+
+## Spend ceiling
+
+`project_budget_usd` (default 0, unlimited) is the estimated model spend one project may reach.
+It must be a finite amount, 0 or more. It is checked before every model call: agent steps, team
+roles, the local-assist panel, the strings reclassification and the report's AI-assisted
+sections. A refused call is never sent. The analyst sees why, and the refusal is in the egress
+ledger.
+
+- **The bound is pessimistic.** A call is allowed only if the spend so far plus that call's
+  bound stays within the ceiling. The bound counts every UTF-8 byte of the request as an input
+  token and adds the full output allowance (`max_tokens`). A large Claude Sonnet request comes to
+  about $0.13, although such a call usually costs less.
+- **A run stops about one bound below the ceiling,** not exactly at it.
+- **A ceiling below one bound refuses the first call.** Set it to at least a few dollars for a
+  real assessment.
+- **Local calls on loopback or a declared host are never refused.** A model reached on a
+  loopback address, or on a host listed in `local_model_hosts`, runs on your own compute and
+  costs nothing per token. A local model pointed anywhere else, and a cloud model missing from
+  the price table, cannot be priced, so it is refused while a ceiling is set.
+- **A declared host is trusted to be yours.** ReTrace does not check whether a host listed in
+  `local_model_hosts` charges per token: declaring it is your statement that it is your own
+  compute, and its calls are then never counted or refused. Never declare a hosted, paid API
+  there (an OpenAI-compatible service, OpenRouter and the like): its spend would bypass the
+  ceiling entirely. Leave such a service undeclared, and a set ceiling refuses it.
+
+A call that fails or is cancelled after it went out is counted at its bound for each attempt
+the provider answered with success, or that was still running when it timed out or was
+cancelled, since the provider may have billed it. A call that never left the machine (refused
+by the egress gateway, connection refused, a DNS failure) or that the provider refused (4xx,
+429, 5xx) costs nothing. Every usage record is written to the project's journal as it changes,
+so a crash in the middle of a turn does not lose it.
+
+The ceiling must be a finite amount. If a configured value cannot be read at startup (`inf`,
+`nan`, a negative or a non-number, in `settings.json` or `REFORGE_PROJECT_BUDGET_USD`), ReTrace
+does not fall back to "unlimited": every call that is not on your own compute is refused until
+the value is corrected and ReTrace restarted, and the status banner and Settings say so. Other
+settings that could not be read fall back to their defaults one by one; the rest of the
+configuration is kept.
 
 ## MCP servers
 
