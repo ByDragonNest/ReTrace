@@ -27,6 +27,7 @@ from collections import Counter, defaultdict
 from typing import Any, Dict, List, Tuple
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 
 mcp = FastMCP("driver")
 CAP = 14000
@@ -36,18 +37,27 @@ IS_WIN = sys.platform.startswith("win")
 MAX_FILE_BYTES = 64 * 1024 * 1024
 
 
-def _unreadable(path: str) -> str:
-    """"" when `path` is a regular file the static tools may read, else the reason."""
+def _require_readable(path: str) -> None:
+    """Raise ToolError unless `path` is a regular file the static tools may read."""
     if not os.path.isfile(path):
-        return f"file not found: {path}"
+        raise ToolError(f"file not found: {path}. Pass the absolute path of the driver's .sys file.")
     try:
         size = os.path.getsize(path)
     except OSError as e:
-        return f"read error: {e}"
+        raise ToolError(f"read error: {e}") from None
     if size > MAX_FILE_BYTES:
-        return (f"refused: {path} is {size // (1024 * 1024)} MB, over the "
-                f"{MAX_FILE_BYTES // (1024 * 1024)} MB limit for a driver. Point at the .sys file.")
-    return ""
+        raise ToolError(f"refused: {path} is {size // (1024 * 1024)} MB, over the "
+                        f"{MAX_FILE_BYTES // (1024 * 1024)} MB limit for a driver. Point at the "
+                        ".sys file.")
+
+
+def _section(part) -> str:
+    """One part of a composite report: a part that cannot run says why, the others still run.
+    `part` is a lambda that calls the tool, so the call stays visible to the manifest scan."""
+    try:
+        return part()
+    except ToolError as e:
+        return f"(not available: {e})"
 
 METHODS = {
     0: ("METHOD_BUFFERED", "info",
@@ -199,7 +209,9 @@ def _pe_text_sections(path: str) -> List[Tuple[str, bytes, int]]:
         import pefile
     except ImportError:
         return []
-    if _unreadable(path):
+    try:
+        _require_readable(path)
+    except ToolError:
         return []
     try:
         pe = pefile.PE(path, fast_load=True)
@@ -332,12 +344,10 @@ def list_ioctls(path: str, strict: bool = True, limit: int = 60) -> str:
 
     strict=false widens the search when a driver hides its codes behind a jump table, at the cost
     of many more false positives."""
-    refused = _unreadable(path)
-    if refused:
-        return refused
+    _require_readable(path)
     res = extract_ioctls(path, strict=strict)
     if "error" in res:
-        return res["error"]
+        raise ToolError(res["error"])
     ioctls = res["ioctls"]
     if not ioctls:
         return ("No plausible IOCTL identified.\n"
@@ -396,7 +406,7 @@ def decode_ioctl_code(code: str) -> str:
     try:
         val = int(code, 16) if code.lower().startswith("0x") else int(code, 0)
     except ValueError:
-        return f"invalid code: {code}"
+        raise ToolError(f"invalid code: {code}. Give it in hex ('0x222000') or decimal.") from None
     d = decode_ioctl(val)
     m_name, _m_sev, m_desc = METHODS[d["method"]]
     a_name, _a_sev, a_desc = ACCESS[d["access"]]
@@ -420,17 +430,15 @@ def driver_imports_audit(path: str) -> str:
 
     Also checks for the ProbeForRead/ProbeForWrite pair: their absence in a driver that exposes
     METHOD_NEITHER IOCTLs is a strong indicator of unvalidated user-mode pointers."""
-    refused = _unreadable(path)
-    if refused:
-        return refused
+    _require_readable(path)
     try:
         import pefile
     except ImportError:
-        return "pefile is not installed. Install it with: pip install pefile"
+        raise ToolError("pefile is not installed. Install it with: pip install pefile") from None
     try:
         pe = pefile.PE(path, fast_load=False)
     except Exception as e:  # noqa: BLE001
-        return f"PE parsing error: {e}"
+        raise ToolError(f"PE parsing error: {e}. Check that this is a valid PE file.") from None
 
     subsystem = pe.OPTIONAL_HEADER.Subsystem
     if subsystem != 1:
@@ -481,14 +489,12 @@ def find_device_names(path: str, limit: int = 40) -> str:
     """Extract the device and symbolic-link names a driver creates (\\Device\\X, \\DosDevices\\X,
     \\??\\X). These are what a user-mode process opens with CreateFile, so they are the entry point
     to the whole IOCTL surface. Feed the result to device_access_check."""
-    refused = _unreadable(path)
-    if refused:
-        return refused
+    _require_readable(path)
     try:
         with open(path, "rb") as fh:
             data = fh.read(MAX_FILE_BYTES + 1)
     except OSError as e:
-        return f"read error: {e}"
+        raise ToolError(f"read error: {e}") from None
 
     names: Counter[str] = Counter()
     # Driver name strings are UNICODE_STRING, so UTF-16LE.
@@ -528,8 +534,8 @@ def device_access_check(device_path: str) -> str:
     Run this as an UNPRIVILEGED user — running it as administrator answers the wrong question.
     device_path example: '\\\\.\\MyDriver'."""
     if not IS_WIN:
-        return (f"device_access_check requires Windows (current platform: {sys.platform}). "
-                "Run it on the test machine, as an UNPRIVILEGED user.")
+        raise ToolError(f"device_access_check requires Windows (current platform: {sys.platform}). "
+                        "Run it on the test machine, as an UNPRIVILEGED user.")
 
     ps = f"""
     $ErrorActionPreference = 'Stop'
@@ -559,7 +565,7 @@ def device_access_check(device_path: str) -> str:
     """
     r = _powershell(ps)
     if not r.get("ok"):
-        return f"PowerShell error: {r.get('err')}"
+        raise ToolError(f"PowerShell error: {r.get('err')}")
     out = r["out"].strip().splitlines()
     status, err_code, user, is_admin = "?", "?", "?", "?"
     for line in out:
@@ -602,14 +608,14 @@ def find_installed_drivers(name_filter: str = "") -> str:
 
     Third-party drivers that start automatically and are loaded are the ones worth analysing."""
     if not IS_WIN:
-        return (f"find_installed_drivers requires Windows (current platform: {sys.platform}).\n"
-                "On the test machine you can also look for the .sys files by hand in the product's "
-                "installation directory.")
+        raise ToolError(f"find_installed_drivers requires Windows (current platform: "
+                        f"{sys.platform}). On the test machine you can also look for the .sys "
+                        "files by hand in the product's installation directory.")
     ps = (r"Get-CimInstance Win32_SystemDriver | ForEach-Object { "
           r'"$($_.Name)|$($_.PathName)|$($_.StartMode)|$($_.State)|$($_.ServiceType)" }')
     r = _powershell(ps)
     if not r.get("ok"):
-        return f"PowerShell error: {r.get('err')}"
+        raise ToolError(f"PowerShell error: {r.get('err')}")
     rows = []
     winroot = (os.environ.get("SystemRoot", r"C:\Windows")).lower()
     for line in r["out"].splitlines():
@@ -647,13 +653,11 @@ def driver_attack_surface(path: str, strict: bool = True) -> str:
     device names, and the reachability question spelled out.
 
     This is the right entry point when the target installs a .sys file."""
-    refused = _unreadable(path)
-    if refused:
-        return refused
+    _require_readable(path)
     blocks = [f"# Driver attack surface: {os.path.basename(path)}\n",
-              "## 1. Kernel imports\n" + driver_imports_audit(path),
-              "\n## 2. Exposed IOCTLs\n" + list_ioctls(path, strict=strict, limit=30),
-              "\n## 3. Device names\n" + find_device_names(path, limit=15),
+              "## 1. Kernel imports\n" + _section(lambda: driver_imports_audit(path)),
+              "\n## 2. Exposed IOCTLs\n" + _section(lambda: list_ioctls(path, strict=strict, limit=30)),
+              "\n## 3. Device names\n" + _section(lambda: find_device_names(path, limit=15)),
               "\n## 4. Mandatory next step\n"
               "Run `device_access_check` on the device name, **as an unprivileged user**. "
               "Everything else depends on that answer: without an obtainable handle, bugs in the "

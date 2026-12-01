@@ -12,9 +12,12 @@ import json
 import os
 import sys
 import threading
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Annotated, Any, Dict, List, Optional, Tuple
+
+from pydantic import Field
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 
 # Where a spawned or attached target may live: the confinement W1-2 built for fuzz triage (the
 # project workspace, ReTrace's external_roots or REFORGE_TARGET_ROOTS; native executables only;
@@ -310,11 +313,11 @@ def frida_list_processes(filter_name: str = "") -> str:
     """List running processes visible to Frida, to find the PID to attach to."""
     frida, err = _frida()
     if err:
-        return err
+        raise ToolError(err)
     try:
         procs = frida.enumerate_processes()
     except Exception as e:  # noqa: BLE001
-        return f"frida: {e}"
+        raise ToolError(f"frida: {e}") from None
     if filter_name:
         procs = [p for p in procs if filter_name.lower() in p.name.lower()]
     if not procs:
@@ -322,9 +325,14 @@ def frida_list_processes(filter_name: str = "") -> str:
     return _cap("\n".join(f"{p.pid:>8}  {p.name}" for p in sorted(procs, key=lambda x: x.name)))
 
 
+#: How long a trace observes the target. It stays well below the host's default timeout
+#: (config.TOOL_CALL_TIMEOUT, 120 s), which also covers spawning, attaching and detaching.
+Duration = Annotated[int, Field(ge=0, le=90, description="Seconds to observe (0-90).")]
+
+
 @mcp.tool()
 def trace_sinks(target: str, categories: str = "command_exec,library_load,file_ops",
-                duration: int = 20, spawn: bool = True, args: str = "",
+                duration: Duration = 20, spawn: bool = True, args: str = "",
                 backtrace: bool = False, max_events: int = 3000) -> str:
     """Trace the security-relevant APIs a program calls, with their actual string arguments.
 
@@ -339,13 +347,13 @@ def trace_sinks(target: str, categories: str = "command_exec,library_load,file_o
     duration: seconds to observe. backtrace: also record the calling stack (slower)."""
     frida, err = _frida()
     if err:
-        return err
+        raise ToolError(err)
 
     cats = [c.strip() for c in categories.split(",") if c.strip()]
     unknown = [c for c in cats if c not in SINK_PRESETS]
     if unknown:
-        return (f"unknown categories: {', '.join(unknown)}. "
-                f"Valid: {', '.join(sorted(SINK_PRESETS))}")
+        raise ToolError(f"unknown categories: {', '.join(unknown)}. "
+                        f"Valid: {', '.join(sorted(SINK_PRESETS))}")
     apis: List[str] = []
     for c in cats:
         apis.extend(SINK_PRESETS[c])
@@ -355,20 +363,22 @@ def trace_sinks(target: str, categories: str = "command_exec,library_load,file_o
            "backtrace": bool(backtrace), "max_events": int(max_events)}
     script_src = AGENT_JS.replace("%CONFIG%", json.dumps(cfg))
 
+    duration = max(0, min(int(duration), 90))
     try:
         result, refused = _instrument(frida, target, spawn, args, script_src, duration)
     except Exception as e:  # noqa: BLE001
-        return (f"frida: {e}\n"
-                "If the target is elevated, run this server as administrator. "
-                "If the process exits immediately, try spawn=false and attach to a running process.")
+        raise ToolError(f"frida: {e}\n"
+                        "If the target is elevated, run this server as administrator. If the "
+                        "process exits immediately, try spawn=false and attach to a running "
+                        "process.") from None
     if refused:
-        return refused
+        raise ToolError(refused)
 
     return _format(result, f"Trace sink: {os.path.basename(target)} ({', '.join(cats)})")
 
 
 @mcp.tool()
-def trace_custom_apis(target: str, apis: str, duration: int = 20, spawn: bool = True,
+def trace_custom_apis(target: str, apis: str, duration: Duration = 20, spawn: bool = True,
                       args: str = "", arg_count: int = 4, backtrace: bool = True) -> str:
     """Trace an arbitrary comma-separated list of exported functions. Use this after the decompiler
     has pointed you at a specific API, or to hook a function exported by the target itself.
@@ -377,19 +387,21 @@ def trace_custom_apis(target: str, apis: str, duration: int = 20, spawn: bool = 
     backtrace to see which of the target's own functions performed the call."""
     frida, err = _frida()
     if err:
-        return err
+        raise ToolError(err)
     api_list = [a.strip() for a in apis.split(",") if a.strip()]
     if not api_list:
-        return "No API specified."
+        raise ToolError("No API specified: pass a comma-separated list, e.g. "
+                        "apis='CreateFileW,ReadFile'.")
+    duration = max(0, min(int(duration), 90))
     cfg = {"hooks": _build_hooks(api_list), "arg_count": max(1, min(int(arg_count), 8)),
            "backtrace": bool(backtrace), "max_events": 3000}
     script_src = AGENT_JS.replace("%CONFIG%", json.dumps(cfg))
     try:
         result, refused = _instrument(frida, target, spawn, args, script_src, duration)
     except Exception as e:  # noqa: BLE001
-        return f"frida: {e}"
+        raise ToolError(f"frida: {e}") from None
     if refused:
-        return refused
+        raise ToolError(refused)
     return _format(result, f"Trace custom: {', '.join(api_list[:8])}")
 
 
