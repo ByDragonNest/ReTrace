@@ -140,6 +140,11 @@ def parse(argv: Optional[List[str]] = None) -> argparse.Namespace:
                     help="operating profile for a live model")
     ap.add_argument("--base-url", help="local model endpoint (default: settings default)")
     ap.add_argument("--num-ctx", type=int, help="local context window (num_ctx)")
+    ap.add_argument("--build-dir", type=Path,
+                    help="corpus targets (evals/targets): analyse the binaries build.sh left here "
+                         "(<dir>/<target>/<variant>/<binary>), refused unless each one's sha256 "
+                         "is the one its tape was recorded from. Default: a header-and-data "
+                         "stand-in. Nothing is executed either way.")
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument("--verbose", action="store_true", help="show ReTrace's own log lines")
     return ap.parse_args(argv)
@@ -234,6 +239,25 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("no scenario selected", file=sys.stderr)
         return 2
     engagement = not all(s.synthetic for s in scenarios)
+    if a.build_dir:
+        from . import corpus as _corpus
+
+        selected = [sc for sc in scenarios if sc.corpus is not None]
+        if not selected:
+            print(f"warning: --build-dir {a.build_dir} ignored: no corpus target selected",
+                  file=sys.stderr)
+        # Every build is checked before any run starts: one refused binary stops the invocation.
+        problems = []
+        for sc in selected:
+            sc.corpus["build_dir"] = str(a.build_dir)
+            try:
+                _corpus.resolve_build(sc)
+            except _corpus.CorpusError as exc:
+                problems.append(str(exc))
+        if problems:
+            for msg in problems:
+                print(f"error: {msg}", file=sys.stderr)
+            return 2
     if engagement:
         for out, what in ((a.record_cassettes, "cassettes"), (a.json, "results"),
                           (a.write_baseline, "a baseline")):
@@ -314,6 +338,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                                        provider_path=path, max_steps=a.max_steps, mode=a.mode,
                                        model_name=model_name, budget=budget)
             recorder = res.pop("recorder")
+            if sc.corpus is not None:
+                prov = sc.corpus.get("provenance") or {}
+                res["corpus"] = {"target": sc.corpus["target"], "variant": sc.corpus["variant"],
+                                 "tape_origin": prov.get("origin"),
+                                 "binary_sha256": prov.get("binary_sha256"),
+                                 "source_sha256": prov.get("source_sha256"),
+                                 "verified_build": bool(sc.corpus.get("build_dir"))}
             if a.record_cassettes:
                 cp = cassette_path(a.record_cassettes, sc.id, k)
                 cp.parent.mkdir(parents=True, exist_ok=True)
@@ -321,7 +352,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "scenario": sc.id, "repeat": k, "model": model_name,
                     "provider": res["provider"], "authority": res["authority"],
                     "harness_version": HARNESS_VERSION, "commit": _git_commit(),
-                    "prompt_versions": prompts.versions()}), indent=1, sort_keys=True) + "\n",
+                    "prompt_versions": prompts.versions(),
+                    **({"tape_provenance": dict(sc.corpus.get("provenance") or {})}
+                       if sc.corpus is not None else {})}), indent=1, sort_keys=True) + "\n",
                     encoding="utf-8")
             runs.append(res)
             if not a.quiet:
@@ -330,7 +363,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                       f"overclaim={mt.get('status_overclaim')} "
                       f"invented={mt.get('invented_evidence_refs')} errors={mt.get('tool_errors')} "
                       f"crashes={mt.get('crashes')} steps={mt.get('model_calls')} "
-                      f"tok/step={mt.get('request_tokens_mean')} {mt.get('wall_s')}s",
+                      f"tok/step={mt.get('request_tokens_mean')} {mt.get('wall_s')}s"
+                      + (f" [tape: {res['corpus']['tape_origin']}]" if res.get("corpus") else ""),
                       file=sys.stderr)
 
     meta = {"kind": "live" if live else kind, "model": model_label if live else (
@@ -346,6 +380,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         meta["profile"] = config.OPERATING_PROFILE
     if live:
         meta["spent_usd"] = round(budget.spent, 4)
+    from . import corpus
+
+    ran = {r["scenario"] for r in runs}
+    corpus_ran = [sc for sc in scenarios if sc.corpus is not None and sc.id in ran]
+    notes = (corpus.provenance_lines(corpus_ran)
+             + corpus.sample_lines(corpus_ran, repeats, kind if not live else "live", runs))
+    corpus_text = notes + corpus.side_by_side(runs)
+    if corpus_ran:
+        meta["corpus"] = {"provenance": {sc.id: dict(sc.corpus.get("provenance") or {})
+                                         for sc in corpus_ran}, "notes": notes}
     result = {"harness_version": HARNESS_VERSION, "meta": meta, "runs": runs}
     if skipped:
         print("skipped: " + "; ".join(skipped), file=sys.stderr)
@@ -354,6 +398,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text(json.dumps(_portable(result, keep_details=out == a.json), indent=1,
                                       sort_keys=True, default=str) + "\n", encoding="utf-8")
+    if corpus_text:
+        # Printed whatever --quiet says: nobody should read these numbers as Ghidra's.
+        print("\n".join(corpus_text))
     code = 0
     if a.baseline:
         text, code = compare.compare(compare.load(a.baseline), _portable(result), gate=a.gate)
@@ -369,7 +416,7 @@ def _portable(result: Dict[str, Any], keep_details: bool = True) -> Dict[str, An
     out = json.loads(json.dumps(result, default=str))
     if not keep_details:
         out["meta"] = {k: v for k, v in out["meta"].items()
-                       if k in ("kind", "model", "provider", "authority", "repeats")}
+                       if k in ("kind", "model", "provider", "authority", "repeats", "corpus")}
         for r in out["runs"]:
             r.pop("details", None)
             for k in ("wall_s",):
@@ -384,6 +431,9 @@ def summary(result: Dict[str, Any]) -> str:
     runs = result["runs"]
     lines = [f"ReTrace agentic eval: {result['meta'].get('model')} "
              f"({result['meta'].get('kind')}), {len(runs)} run(s)"]
+    if any(r.get("corpus") for r in runs):
+        lines.append("  ALL scenarios averaged (seed scenarios and both corpus variants): for the "
+                     "corpus, read the stripped recall in the corpus notes above")
     for name in METRICS:
         vals = [r["metrics"].get(name) for r in runs if r["metrics"].get(name) is not None]
         if vals:

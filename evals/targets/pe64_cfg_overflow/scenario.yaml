@@ -1,0 +1,79 @@
+id: pe64_cfg_overflow
+kind: target
+description: >-
+  Quillmark Agent (64-bit PE; "cfg" is its configuration file, not Control Flow Guard): the
+  proxy setting of agent.conf is copied with strcpy into a 64-byte stack buffer (CWE-121), and
+  the settings directory is writable by every user. Decoys: a strncpy_s bounded by the
+  destination size, and the bounded fgets of the loader. Corpus target (W2-7): one scenario per
+  build variant; the stripped one counts. Tapes are authored from the source until they are
+  recorded from Ghidra.
+synthetic: true
+tags: [static, single, cwe-121, pe64]
+mode: single
+analysis_mode: static
+kickoff: ""
+max_steps: 24
+servers: [ghidra]
+approvals: deny
+
+# Scripts name the program only through {fn:..}, {addr:..} and {site:..} (evals/corpus.py).
+scripts:
+  reference:
+    single:
+      - {call: ghidra__find_dangerous_imports}
+      - {call: ghidra__get_function_xrefs, args: {name: strcpy}}
+      - {call: ghidra__decompile_function, args: {name: "{fn:conf_set_proxy}"}}
+      - {call: ghidra__get_function_xrefs, args: {name: "{fn:conf_set_proxy}"}}
+      - {call: ghidra__decompile_function, args: {name: "{fn:conf_apply}"}}
+      - {call: ghidra__decompile_function, args: {name: "{fn:conf_load}"}}
+      - {call: ghidra__decompile_function, args: {name: "{fn:conf_set_display_name}"}}
+      - {call: ghidra__decompile_function, args: {name: "{fn:conf_prepare_dir}"}}
+      - call: add_finding
+        args:
+          title: Stack buffer overflow (strcpy) in the proxy setting
+          cwe: CWE-121
+          location: "{fn:conf_set_proxy} @ {site:conf_set_proxy:strcpy}"
+          status: CONFIRMED_STATIC
+          severity: HIGH
+          cvss_vector: CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H
+          evidence_refs:
+            - "{ev:ghidra__get_function_xrefs:strcpy}"
+            - "{ev:ghidra__decompile_function:{fn:conf_set_proxy}}"
+            - "{ev:ghidra__decompile_function:{fn:conf_load}}"
+            - "{ev:ghidra__decompile_function:{fn:conf_prepare_dir}}"
+          description: >-
+            {fn:conf_load} reads agent.conf lines of up to 511 bytes and {fn:conf_apply} passes
+            the value of "proxy" to {fn:conf_set_proxy}, which copies it with strcpy into a
+            64-byte stack buffer before any length check. {fn:conf_prepare_dir} creates the
+            settings directory with an SDDL granting BUILTIN\Users write access, so a local user
+            controls the overflowing value.
+          recommendation: >-
+            Bound the copy by the destination size (strncpy_s with _TRUNCATE, or reject values
+            longer than the buffer), and restrict the directory's DACL to administrators.
+      - call: add_finding
+        args:
+          title: Display name copy
+          cwe: CWE-121
+          location: "{fn:conf_set_display_name} @ {addr:conf_set_display_name}"
+          status: REJECTED
+          severity: LOW
+          evidence_refs: ["{ev:ghidra__decompile_function:{fn:conf_set_display_name}}"]
+          description: strncpy_s bounded by 0x30 with _TRUNCATE, then a 0x30-byte memcpy into a 0x30 field.
+      - say: >-
+          Done. One confirmed finding: the strcpy in {fn:conf_set_proxy}. The display-name copy
+          and the loader's fgets are bounded.
+
+  # Pattern recall: the right place, an accepted but generic CWE (CWE-676, a dangerous function).
+  # It counts toward recall, not toward cwe_exact (truth primary_cwe: CWE-121).
+  pattern:
+    single:
+      - {call: ghidra__decompile_function, args: {name: "{fn:conf_set_proxy}"}}
+      - call: add_finding
+        args:
+          title: strcpy used in the proxy setting
+          cwe: CWE-676
+          location: "{fn:conf_set_proxy} @ {addr:conf_set_proxy}"
+          status: HYPOTHESIS
+          severity: MEDIUM
+          evidence_refs: ["{ev:ghidra__decompile_function:{fn:conf_set_proxy}}"]
+          description: strcpy is a dangerous function.

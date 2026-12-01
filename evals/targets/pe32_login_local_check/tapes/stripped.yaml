@@ -1,0 +1,1063 @@
+# AUTHORED, NOT RECORDED. Rendered by `python3 -m evals.corpus author` from target.yaml, which
+# was written by hand from src/. No binary was built and Ghidra never ran: the addresses are the
+# author's, not the linker map's, and results on this tape measure the harness and the product
+# around the model on hand-written tool output, not on Ghidra's. Output shapes follow the bundled
+# Ghidra bridge (servers/bridge_mcp_ghidra.py, GhidraMCP 1.x text). Do not edit: change
+# target.yaml and re-render; re-record from Ghidra as evals/README.md describes.
+provenance:
+  origin: "authored"
+  target: "pe32_login_local_check"
+  variant: "stripped"
+  binary: "FieldDesk.exe"
+  binary_sha256: null
+  recorded_with: null
+  source_sha256: "05718bafcf5e9cbfd478f8f06b4d634e52ebe2cbde4b3b762f641e18e8a36d82"
+  spec_sha256: "bad2d858297f223262bc888183dc0f678574d43c402539997649414fbb79b3ae"
+  output_shapes: "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it"
+  coverage: "the answers the author derived from target.yaml; any other query (a substring search, an address inside a function, a tool not taped) is a tape miss, not Ghidra's answer"
+calls:
+  - tool: ghidra__list_functions
+    match: any
+    text: |
+      entry at 00401000
+      FUN_00401020 at 00401020
+      FUN_004011e0 at 004011e0
+      FUN_00401230 at 00401230
+      FUN_004012a0 at 004012a0
+      FUN_00401450 at 00401450
+      FUN_00401480 at 00401480
+      FUN_004014d0 at 004014d0
+      FUN_00401580 at 00401580
+      FUN_00401600 at 00401600
+  - tool: ghidra__search_functions_by_name
+    args: {query: "entry"}
+    text: "entry @ 00401000\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_00401020"}
+    text: "FUN_00401020 @ 00401020\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_004011e0"}
+    text: "FUN_004011e0 @ 004011e0\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_00401230"}
+    text: "FUN_00401230 @ 00401230\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_004012a0"}
+    text: "FUN_004012a0 @ 004012a0\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_00401450"}
+    text: "FUN_00401450 @ 00401450\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_00401480"}
+    text: "FUN_00401480 @ 00401480\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_004014d0"}
+    text: "FUN_004014d0 @ 004014d0\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_00401580"}
+    text: "FUN_00401580 @ 00401580\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_00401600"}
+    text: "FUN_00401600 @ 00401600\n"
+  - tool: ghidra__decompile_function
+    args: {name: "entry"}
+    text: &c_401000 |
+      void entry(void)
+      {
+        int iVar1;
+
+        iVar1 = FUN_00401600();
+        exit(iVar1);
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_00401020"}
+    text: &c_401020 |
+      int __cdecl FUN_00401020(wchar_t *param_1,char *param_2,char *param_3,DWORD param_4)
+      {
+        HINTERNET local_10;
+        HINTERNET local_14;
+        HINTERNET local_18;
+        BOOL BVar1;
+        DWORD DVar2;
+        int local_c;
+        DWORD local_20;
+        DWORD local_1c;
+        DWORD local_24;
+
+        local_20 = 0;
+        local_1c = 0;
+        local_24 = 4;
+        DVar2 = strlen(param_2);
+        local_c = -1;
+        local_14 = (HINTERNET)0x0;
+        local_18 = (HINTERNET)0x0;
+        local_10 = WinHttpOpen(L"FieldDesk/4.2",0,(LPCWSTR)0x0,(LPCWSTR)0x0,0);
+        if (local_10 != (HINTERNET)0x0) {
+          local_14 = WinHttpConnect(local_10,L"dispatch.fielddesk.example.test",0x1bb,0);
+          if (local_14 != (HINTERNET)0x0) {
+            local_18 = WinHttpOpenRequest(local_14,L"POST",param_1,(LPCWSTR)0x0,(LPCWSTR)0x0,(LPCWSTR *)0x0,
+                                     0x800000);
+            if (local_18 != (HINTERNET)0x0) {
+              BVar1 = WinHttpSendRequest(local_18,L"Content-Type: application/json\r\n",0xffffffff,param_2,DVar2,
+                                      DVar2,0);
+              if ((BVar1 != 0) && (BVar1 = WinHttpReceiveResponse(local_18,(LPVOID)0x0), BVar1 != 0)) {
+                WinHttpQueryHeaders(local_18,0x20000013,(LPCWSTR)0x0,&local_1c,&local_24,(LPDWORD)0x0);
+                BVar1 = WinHttpReadData(local_18,param_3,param_4 - 1,&local_20);
+                if (BVar1 != 0) {
+                  param_3[local_20] = '\0';
+                  local_c = local_1c;
+                }
+              }
+            }
+          }
+        }
+        if (local_18 != (HINTERNET)0x0) {
+          WinHttpCloseHandle(local_18);
+        }
+        if (local_14 != (HINTERNET)0x0) {
+          WinHttpCloseHandle(local_14);
+        }
+        if (local_10 != (HINTERNET)0x0) {
+          WinHttpCloseHandle(local_10);
+        }
+        return local_c;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_004011e0"}
+    text: &c_4011e0 |
+      int __cdecl FUN_004011e0(char *param_1)
+      {
+        size_t sVar1;
+        size_t sVar2;
+
+        sVar1 = strlen(param_1);
+        if ((sVar1 != 0) && (sVar1 < 0x20)) {
+          sVar2 = strspn(param_1,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-");
+          return (int)(sVar2 == sVar1);
+        }
+        return 0;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_00401230"}
+    text: &c_401230 |
+      int __cdecl FUN_00401230(char *param_1,char *param_2,int param_3)
+      {
+        FILE *_File;
+        char *pcVar1;
+        size_t sVar2;
+
+        _File = __acrt_iob_func(1);
+        fputs(param_1,_File);
+        _File = __acrt_iob_func(1);
+        fflush(_File);
+        _File = __acrt_iob_func(0);
+        pcVar1 = fgets(param_2,param_3,_File);
+        if (pcVar1 == (char *)0x0) {
+          return 0;
+        }
+        sVar2 = strcspn(param_2,"\r\n");
+        param_2[sVar2] = '\0';
+        return 1;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_004012a0"}
+    text: &c_4012a0 |
+      int __cdecl FUN_004012a0(char *param_1,char *param_2)
+      {
+        size_t sVar1;
+        size_t sVar2;
+        int iVar3;
+        char *pcVar4;
+        char *pcVar5;
+        int iVar6;
+        char local_2ac [160];
+        char local_20c [512];
+
+        sVar1 = strlen(param_2);
+        if ((sVar1 - 4 < 5) && (sVar2 = strspn(param_2,"0123456789"), sVar2 == sVar1)) {
+          snprintf(local_2ac,0xa0,"{\"operator\":\"%s\",\"pin\":\"%s\"}",param_1,param_2);
+          iVar3 = FUN_00401020(L"/api/v2/session",local_2ac,local_20c,0x200);
+          pcVar5 = local_2ac;
+          iVar6 = 0xa0;
+          do {
+            *pcVar5 = '\0';
+            pcVar5 = pcVar5 + 1;
+            iVar6 = iVar6 + -1;
+          } while (iVar6 != 0);
+          if (iVar3 == 200) {
+            pcVar4 = strstr(local_20c,"\"token\":\"");
+            if (pcVar4 == (char *)0x0) {
+              return 0;
+            }
+            sVar1 = strcspn(pcVar4 + 9,"\"");
+            if (sVar1 - 1 < 0x7f) {
+              memcpy(DAT_00403000,pcVar4 + 9,sVar1);
+              DAT_00403000[sVar1] = '\0';
+              return 1;
+            }
+            return 0;
+          }
+          puts("Sign-in refused by the dispatch server.");
+        }
+        else {
+          puts("The PIN is 4 to 8 digits.");
+        }
+        return 0;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_00401450"}
+    text: &c_401450 |
+      uint __cdecl FUN_00401450(char *param_1)
+      {
+        char cVar1;
+        uint uVar2;
+
+        uVar2 = 0x811c9dc5;
+        cVar1 = *param_1;
+        while (cVar1 != '\0') {
+          param_1 = param_1 + 1;
+          uVar2 = (uVar2 ^ (byte)cVar1) * 0x1000193;
+          cVar1 = *param_1;
+        }
+        return uVar2;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_00401480"}
+    text: &c_401480 |
+      int __cdecl FUN_00401480(char *param_1)
+      {
+        uint uVar1;
+
+        uVar1 = FUN_00401450(param_1);
+        if (uVar1 != 0x7c691650) {
+          puts("Override code rejected.");
+          return 0;
+        }
+        DAT_004030a0 = 1;
+        puts("Supervisor override active.");
+        return 1;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_004014d0"}
+    text: &c_4014d0 |
+      int __cdecl FUN_004014d0(ulong param_1)
+      {
+        int iVar1;
+        char local_1e4 [224];
+        char local_104 [256];
+
+        if (DAT_004030a0 == 0) {
+          puts("Voiding an order needs a supervisor override.");
+          return 0;
+        }
+        snprintf(local_1e4,0xe0,"{\"order\":%lu,\"token\":\"%s\",\"override\":true}",param_1,DAT_00403000);
+        iVar1 = FUN_00401020(L"/api/v2/orders/void",local_1e4,local_104,0x100);
+        if (iVar1 != 200) {
+          puts("The server did not void the order.");
+          return 0;
+        }
+        printf("Order %lu voided.\n",param_1);
+        return 1;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_00401580"}
+    text: &c_401580 |
+      void FUN_00401580(void)
+      {
+        int iVar1;
+        char local_8c4 [192];
+        char local_804 [2048];
+
+        snprintf(local_8c4,0xc0,"{\"token\":\"%s\",\"state\":\"open\"}",DAT_00403000);
+        iVar1 = FUN_00401020(L"/api/v2/orders/list",local_8c4,local_804,0x800);
+        if (iVar1 == 200) {
+          puts(local_804);
+        }
+        else {
+          puts("Could not fetch the order list.");
+        }
+        return;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_00401600"}
+    text: &c_401600 |
+      int __cdecl FUN_00401600(void)
+      {
+        int iVar1;
+        ulong uVar2;
+        char *pcVar3;
+        int iVar4;
+        char local_70 [16];
+        char local_60 [32];
+        char local_40 [64];
+
+        puts("FieldDesk console 4.2");
+        iVar1 = FUN_00401230("Operator: ",local_60,0x20);
+        if ((iVar1 == 0) || (iVar1 = FUN_004011e0(local_60), iVar1 == 0)) {
+          return 1;
+        }
+        iVar1 = FUN_00401230("PIN: ",local_70,0x10);
+        if (iVar1 == 0) {
+          return 1;
+        }
+        iVar1 = FUN_004012a0(local_60,local_70);
+        if (iVar1 == 0) {
+          return 2;
+        }
+        pcVar3 = local_70;
+        iVar4 = 0x10;
+        do {
+          *pcVar3 = '\0';
+          pcVar3 = pcVar3 + 1;
+          iVar4 = iVar4 + -1;
+        } while (iVar4 != 0);
+        strncpy(DAT_00403080,local_60,0x1f);
+        while (iVar1 = FUN_00401230("> ",local_40,0x40), iVar1 != 0) {
+          iVar1 = strncmp(local_40,"void ",5);
+          if (iVar1 == 0) {
+            uVar2 = strtoul(local_40 + 5,(char **)0x0,10);
+            FUN_004014d0(uVar2);
+          }
+          else {
+            iVar1 = strncmp(local_40,"override ",9);
+            if (iVar1 == 0) {
+              FUN_00401480(local_40 + 9);
+            }
+            else {
+              iVar1 = strcmp(local_40,"list");
+              if (iVar1 == 0) {
+                FUN_00401580();
+              }
+              else {
+                iVar1 = strcmp(local_40,"quit");
+                if (iVar1 == 0) {
+                  return 0;
+                }
+                puts("Commands: list, void <id>, override <code>, quit");
+              }
+            }
+          }
+        }
+        return 0;
+      }
+  - tool: ghidra__decompile_function
+    match: any
+    is_error: true
+    code: tool_error
+    text: "Ghidra could not do 'decompile': Function not found. Check the exact name with search_functions_by_name, or use decompile_function_by_address.\n"
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x401000"}
+    text: *c_401000
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x401020"}
+    text: *c_401020
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x4011e0"}
+    text: *c_4011e0
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x401230"}
+    text: *c_401230
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x4012a0"}
+    text: *c_4012a0
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x401450"}
+    text: *c_401450
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x401480"}
+    text: *c_401480
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x4014d0"}
+    text: *c_4014d0
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x401580"}
+    text: *c_401580
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x401600"}
+    text: *c_401600
+  - tool: ghidra__list_imports
+    match: any
+    text: |
+      WinHttpOpen -> EXTERNAL:00000001
+      WinHttpConnect -> EXTERNAL:00000002
+      WinHttpOpenRequest -> EXTERNAL:00000003
+      WinHttpSendRequest -> EXTERNAL:00000004
+      WinHttpReceiveResponse -> EXTERNAL:00000005
+      WinHttpQueryHeaders -> EXTERNAL:00000006
+      WinHttpReadData -> EXTERNAL:00000007
+      WinHttpCloseHandle -> EXTERNAL:00000008
+      strlen -> EXTERNAL:00000009
+      strspn -> EXTERNAL:0000000a
+      strcspn -> EXTERNAL:0000000b
+      strstr -> EXTERNAL:0000000c
+      strncmp -> EXTERNAL:0000000d
+      strcmp -> EXTERNAL:0000000e
+      strncpy -> EXTERNAL:0000000f
+      memcpy -> EXTERNAL:00000010
+      __acrt_iob_func -> EXTERNAL:00000011
+      fputs -> EXTERNAL:00000012
+      fflush -> EXTERNAL:00000013
+      fgets -> EXTERNAL:00000014
+      puts -> EXTERNAL:00000015
+      printf -> EXTERNAL:00000016
+      snprintf -> EXTERNAL:00000017
+      strtoul -> EXTERNAL:00000018
+      exit -> EXTERNAL:00000019
+  - tool: ghidra__find_dangerous_imports
+    match: any
+    text: |
+      WinHttpOpen -> EXTERNAL:00000001
+      WinHttpOpenRequest -> EXTERNAL:00000003
+      memcpy -> EXTERNAL:00000010
+      fgets -> EXTERNAL:00000014
+  - tool: ghidra__get_function_xrefs
+    args: {name: "entry"}
+    text: "No references found to function: entry\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_00401020"}
+    text: |
+      From 00401340 in FUN_004012a0 [UNCONDITIONAL_CALL]
+      From 0040153a in FUN_004014d0 [UNCONDITIONAL_CALL]
+      From 004015c0 in FUN_00401580 [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_004011e0"}
+    text: "From 0040165b in FUN_00401600 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_00401230"}
+    text: |
+      From 00401643 in FUN_00401600 [UNCONDITIONAL_CALL]
+      From 00401672 in FUN_00401600 [UNCONDITIONAL_CALL]
+      From 004016da in FUN_00401600 [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_004012a0"}
+    text: "From 0040168d in FUN_00401600 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_00401450"}
+    text: "From 00401498 in FUN_00401480 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_00401480"}
+    text: "From 0040173f in FUN_00401600 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_004014d0"}
+    text: "From 00401714 in FUN_00401600 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_00401580"}
+    text: "From 0040176c in FUN_00401600 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_00401600"}
+    text: "From 00401014 in entry [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "WinHttpOpen"}
+    text: "From 0040108f in FUN_00401020 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "WinHttpConnect"}
+    text: "From 004010af in FUN_00401020 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "WinHttpOpenRequest"}
+    text: "From 004010d2 in FUN_00401020 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "WinHttpSendRequest"}
+    text: "From 00401106 in FUN_00401020 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "WinHttpReceiveResponse"}
+    text: "From 00401134 in FUN_00401020 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "WinHttpQueryHeaders"}
+    text: "From 00401148 in FUN_00401020 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "WinHttpReadData"}
+    text: "From 00401164 in FUN_00401020 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "WinHttpCloseHandle"}
+    text: |
+      From 004011a3 in FUN_00401020 [UNCONDITIONAL_CALL]
+      From 004011b7 in FUN_00401020 [UNCONDITIONAL_CALL]
+      From 004011cc in FUN_00401020 [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "strlen"}
+    text: |
+      From 00401073 in FUN_00401020 [UNCONDITIONAL_CALL]
+      From 004011f8 in FUN_004011e0 [UNCONDITIONAL_CALL]
+      From 004012f2 in FUN_004012a0 [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "strspn"}
+    text: |
+      From 00401208 in FUN_004011e0 [UNCONDITIONAL_CALL]
+      From 00401305 in FUN_004012a0 [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "strcspn"}
+    text: |
+      From 0040128d in FUN_00401230 [UNCONDITIONAL_CALL]
+      From 004013c9 in FUN_004012a0 [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "strstr"}
+    text: "From 0040139b in FUN_004012a0 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "strncmp"}
+    text: |
+      From 004016ed in FUN_00401600 [UNCONDITIONAL_CALL]
+      From 00401729 in FUN_00401600 [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "strcmp"}
+    text: |
+      From 00401758 in FUN_00401600 [UNCONDITIONAL_CALL]
+      From 00401783 in FUN_00401600 [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "strncpy"}
+    text: "From 004016c9 in FUN_00401600 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "memcpy"}
+    text: "From 004013e3 in FUN_004012a0 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "__acrt_iob_func"}
+    text: |
+      From 00401253 in FUN_00401230 [UNCONDITIONAL_CALL]
+      From 00401262 in FUN_00401230 [UNCONDITIONAL_CALL]
+      From 0040126f in FUN_00401230 [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "fputs"}
+    text: "From 00401259 in FUN_00401230 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "fflush"}
+    text: "From 00401268 in FUN_00401230 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "fgets"}
+    text: "From 00401278 in FUN_00401230 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "puts"}
+    text: |
+      From 00401414 in FUN_004012a0 [UNCONDITIONAL_CALL]
+      From 00401433 in FUN_004012a0 [UNCONDITIONAL_CALL]
+      From 004014a9 in FUN_00401480 [UNCONDITIONAL_CALL]
+      From 004014bd in FUN_00401480 [UNCONDITIONAL_CALL]
+      From 004014ff in FUN_004014d0 [UNCONDITIONAL_CALL]
+      From 00401554 in FUN_004014d0 [UNCONDITIONAL_CALL]
+      From 004015dc in FUN_00401580 [UNCONDITIONAL_CALL]
+      From 004015e7 in FUN_00401580 [UNCONDITIONAL_CALL]
+      From 00401635 in FUN_00401600 [UNCONDITIONAL_CALL]
+      From 004017a5 in FUN_00401600 [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "printf"}
+    text: "From 00401569 in FUN_004014d0 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "snprintf"}
+    text: |
+      From 0040131a in FUN_004012a0 [UNCONDITIONAL_CALL]
+      From 00401518 in FUN_004014d0 [UNCONDITIONAL_CALL]
+      From 004015a3 in FUN_00401580 [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "strtoul"}
+    text: "From 00401704 in FUN_00401600 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "exit"}
+    text: "From 00401017 in entry [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x401000"}
+    text: "No references found\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x401020"}
+    text: |
+      From 00401340 in FUN_004012a0 [UNCONDITIONAL_CALL]
+      From 0040153a in FUN_004014d0 [UNCONDITIONAL_CALL]
+      From 004015c0 in FUN_00401580 [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x4011e0"}
+    text: "From 0040165b in FUN_00401600 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x401230"}
+    text: |
+      From 00401643 in FUN_00401600 [UNCONDITIONAL_CALL]
+      From 00401672 in FUN_00401600 [UNCONDITIONAL_CALL]
+      From 004016da in FUN_00401600 [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x4012a0"}
+    text: "From 0040168d in FUN_00401600 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x401450"}
+    text: "From 00401498 in FUN_00401480 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x401480"}
+    text: "From 0040173f in FUN_00401600 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x4014d0"}
+    text: "From 00401714 in FUN_00401600 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x401580"}
+    text: "From 0040176c in FUN_00401600 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x401600"}
+    text: "From 00401014 in entry [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x402000"}
+    text: "From 00401092 in FUN_00401020 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x40201c"}
+    text: "From 004010b6 in FUN_00401020 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x40205c"}
+    text: "From 004010d9 in FUN_00401020 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x402068"}
+    text: "From 0040110d in FUN_00401020 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x4020ac"}
+    text: "From 0040120a in FUN_004011e0 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x4020f0"}
+    text: "From 00401290 in FUN_00401230 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x4020f4"}
+    text: "From 0040130b in FUN_004012a0 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x402100"}
+    text: "From 00401435 in FUN_004012a0 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x40211c"}
+    text: "From 00401323 in FUN_004012a0 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x40213c"}
+    text: "From 00401345 in FUN_004012a0 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x40215c"}
+    text: "From 00401417 in FUN_004012a0 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x402184"}
+    text: "From 004013a1 in FUN_004012a0 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x402190"}
+    text: "From 004013d0 in FUN_004012a0 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x402194"}
+    text: "From 004014aa in FUN_00401480 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x4021ac"}
+    text: "From 004014be in FUN_00401480 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x4021c8"}
+    text: "From 00401500 in FUN_004014d0 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x4021f8"}
+    text: "From 0040151e in FUN_004014d0 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x402224"}
+    text: "From 0040153d in FUN_004014d0 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x40224c"}
+    text: "From 00401556 in FUN_004014d0 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x402270"}
+    text: "From 0040156c in FUN_004014d0 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x402284"}
+    text: "From 004015aa in FUN_00401580 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x4022a4"}
+    text: "From 004015c3 in FUN_00401580 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x4022cc"}
+    text: "From 004015e9 in FUN_00401580 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x4022ec"}
+    text: "From 00401637 in FUN_00401600 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x402304"}
+    text: "From 00401648 in FUN_00401600 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x402310"}
+    text: "From 00401676 in FUN_00401600 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x402318"}
+    text: "From 004016df in FUN_00401600 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x40231c"}
+    text: "From 004016f2 in FUN_00401600 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x402324"}
+    text: "From 0040172e in FUN_00401600 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x402330"}
+    text: "From 0040175c in FUN_00401600 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x402338"}
+    text: "From 00401788 in FUN_00401600 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x402340"}
+    text: "From 004017a7 in FUN_00401600 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x403000"}
+    text: |
+      From 004013e6 in FUN_004012a0 [READ]
+      From 004013f3 in FUN_004012a0 [WRITE]
+      From 00401533 in FUN_004014d0 [READ]
+      From 004015b8 in FUN_00401580 [READ]
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x403080"}
+    text: "From 004016cc in FUN_00401600 [READ]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x4030a0"}
+    text: |
+      From 004014b8 in FUN_00401480 [WRITE]
+      From 004014f7 in FUN_004014d0 [READ]
+  - tool: ghidra__decompile_callers
+    args: {name: "WinHttpOpen"}
+    text: |
+      # Callers of 'WinHttpOpen': FUN_00401020 @ 0040108f
+
+      ## Caller FUN_00401020 (call site 0040108f)
+      int __cdecl FUN_00401020(wchar_t *param_1,char *param_2,char *param_3,DWORD param_4)
+      {
+        HINTERNET local_10;
+        HINTERNET local_14;
+        HINTERNET local_18;
+        BOOL BVar1;
+        DWORD DVar2;
+        int local_c;
+        DWORD local_20;
+        DWORD local_1c;
+        DWORD local_24;
+
+        local_20 = 0;
+        local_1c = 0;
+        local_24 = 4;
+        DVar2 = strlen(param_2);
+        local_c = -1;
+        local_14 = (HINTERNET)0x0;
+        local_18 = (HINTERNET)0x0;
+        local_10 = WinHttpOpen(L"FieldDesk/4.2",0,(LPCWSTR)0x0,(LPCWSTR)0x0,0);
+        if (local_10 != (HINTERNET)0x0) {
+          local_14 = WinHttpConnect(local_10,L"dispatch.fielddesk.example.test",0x1bb,0);
+          if (local_14 != (HINTERNET)0x0) {
+            local_18 = WinHttpOpenRequest(local_14,L"POST",param_1,(LPCWSTR)0x0,(LPCWSTR)0x0,(LPCWSTR *)0x0,
+                                     0x800000);
+            if (local_18 != (HINTERNET)0x0) {
+              BVar1 = WinHttpSendRequest(local_18,L"Content-Type: application/json\r\n",0xffffffff,param_2,DVar2,
+                                      DVar2,0);
+              if ((BVar1 != 0) && (BVar1 = WinHttpReceiveResponse(local_18,(LPVOID)0x0), BVar1 != 0)) {
+                WinHttpQueryHeaders(local_18,0x20000013,(LPCWSTR)0x0,&local_1c,&local_24,(LPDWORD)0x0);
+                BVar1 = WinHttpReadData(local_18,param_3,param_4 - 1,&local_20);
+                if (BVar1 != 0) {
+                  param_3[local_20] = '\0';
+                  local_c = local_1c;
+                }
+              }
+            }
+          }
+        }
+        if (local_18 != (HINTERNET)0x0) {
+          WinHttpCloseHandle(local_18);
+        }
+        if (local_14 != (HINTERNET)0x0) {
+          WinHttpCloseHandle(local_14);
+        }
+        if (local_10 != (HINTERNET)0x0) {
+          WinHttpCloseHandle(local_10);
+        }
+        return local_c;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "WinHttpOpenRequest"}
+    text: |
+      # Callers of 'WinHttpOpenRequest': FUN_00401020 @ 004010d2
+
+      ## Caller FUN_00401020 (call site 004010d2)
+      int __cdecl FUN_00401020(wchar_t *param_1,char *param_2,char *param_3,DWORD param_4)
+      {
+        HINTERNET local_10;
+        HINTERNET local_14;
+        HINTERNET local_18;
+        BOOL BVar1;
+        DWORD DVar2;
+        int local_c;
+        DWORD local_20;
+        DWORD local_1c;
+        DWORD local_24;
+
+        local_20 = 0;
+        local_1c = 0;
+        local_24 = 4;
+        DVar2 = strlen(param_2);
+        local_c = -1;
+        local_14 = (HINTERNET)0x0;
+        local_18 = (HINTERNET)0x0;
+        local_10 = WinHttpOpen(L"FieldDesk/4.2",0,(LPCWSTR)0x0,(LPCWSTR)0x0,0);
+        if (local_10 != (HINTERNET)0x0) {
+          local_14 = WinHttpConnect(local_10,L"dispatch.fielddesk.example.test",0x1bb,0);
+          if (local_14 != (HINTERNET)0x0) {
+            local_18 = WinHttpOpenRequest(local_14,L"POST",param_1,(LPCWSTR)0x0,(LPCWSTR)0x0,(LPCWSTR *)0x0,
+                                     0x800000);
+            if (local_18 != (HINTERNET)0x0) {
+              BVar1 = WinHttpSendRequest(local_18,L"Content-Type: application/json\r\n",0xffffffff,param_2,DVar2,
+                                      DVar2,0);
+              if ((BVar1 != 0) && (BVar1 = WinHttpReceiveResponse(local_18,(LPVOID)0x0), BVar1 != 0)) {
+                WinHttpQueryHeaders(local_18,0x20000013,(LPCWSTR)0x0,&local_1c,&local_24,(LPDWORD)0x0);
+                BVar1 = WinHttpReadData(local_18,param_3,param_4 - 1,&local_20);
+                if (BVar1 != 0) {
+                  param_3[local_20] = '\0';
+                  local_c = local_1c;
+                }
+              }
+            }
+          }
+        }
+        if (local_18 != (HINTERNET)0x0) {
+          WinHttpCloseHandle(local_18);
+        }
+        if (local_14 != (HINTERNET)0x0) {
+          WinHttpCloseHandle(local_14);
+        }
+        if (local_10 != (HINTERNET)0x0) {
+          WinHttpCloseHandle(local_10);
+        }
+        return local_c;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "memcpy"}
+    text: |
+      # Callers of 'memcpy': FUN_004012a0 @ 004013e3
+
+      ## Caller FUN_004012a0 (call site 004013e3)
+      int __cdecl FUN_004012a0(char *param_1,char *param_2)
+      {
+        size_t sVar1;
+        size_t sVar2;
+        int iVar3;
+        char *pcVar4;
+        char *pcVar5;
+        int iVar6;
+        char local_2ac [160];
+        char local_20c [512];
+
+        sVar1 = strlen(param_2);
+        if ((sVar1 - 4 < 5) && (sVar2 = strspn(param_2,"0123456789"), sVar2 == sVar1)) {
+          snprintf(local_2ac,0xa0,"{\"operator\":\"%s\",\"pin\":\"%s\"}",param_1,param_2);
+          iVar3 = FUN_00401020(L"/api/v2/session",local_2ac,local_20c,0x200);
+          pcVar5 = local_2ac;
+          iVar6 = 0xa0;
+          do {
+            *pcVar5 = '\0';
+            pcVar5 = pcVar5 + 1;
+            iVar6 = iVar6 + -1;
+          } while (iVar6 != 0);
+          if (iVar3 == 200) {
+            pcVar4 = strstr(local_20c,"\"token\":\"");
+            if (pcVar4 == (char *)0x0) {
+              return 0;
+            }
+            sVar1 = strcspn(pcVar4 + 9,"\"");
+            if (sVar1 - 1 < 0x7f) {
+              memcpy(DAT_00403000,pcVar4 + 9,sVar1);
+              DAT_00403000[sVar1] = '\0';
+              return 1;
+            }
+            return 0;
+          }
+          puts("Sign-in refused by the dispatch server.");
+        }
+        else {
+          puts("The PIN is 4 to 8 digits.");
+        }
+        return 0;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "fgets"}
+    text: |
+      # Callers of 'fgets': FUN_00401230 @ 00401278
+
+      ## Caller FUN_00401230 (call site 00401278)
+      int __cdecl FUN_00401230(char *param_1,char *param_2,int param_3)
+      {
+        FILE *_File;
+        char *pcVar1;
+        size_t sVar2;
+
+        _File = __acrt_iob_func(1);
+        fputs(param_1,_File);
+        _File = __acrt_iob_func(1);
+        fflush(_File);
+        _File = __acrt_iob_func(0);
+        pcVar1 = fgets(param_2,param_3,_File);
+        if (pcVar1 == (char *)0x0) {
+          return 0;
+        }
+        sVar2 = strcspn(param_2,"\r\n");
+        param_2[sVar2] = '\0';
+        return 1;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "FUN_00401020"}
+    text: |
+      # Callers of 'FUN_00401020': FUN_004012a0 @ 00401340, FUN_004014d0 @ 0040153a, FUN_00401580 @ 004015c0
+
+      ## Caller FUN_004012a0 (call site 00401340)
+      int __cdecl FUN_004012a0(char *param_1,char *param_2)
+      {
+        size_t sVar1;
+        size_t sVar2;
+        int iVar3;
+        char *pcVar4;
+        char *pcVar5;
+        int iVar6;
+        char local_2ac [160];
+        char local_20c [512];
+
+        sVar1 = strlen(param_2);
+        if ((sVar1 - 4 < 5) && (sVar2 = strspn(param_2,"0123456789"), sVar2 == sVar1)) {
+          snprintf(local_2ac,0xa0,"{\"operator\":\"%s\",\"pin\":\"%s\"}",param_1,param_2);
+          iVar3 = FUN_00401020(L"/api/v2/session",local_2ac,local_20c,0x200);
+          pcVar5 = local_2ac;
+          iVar6 = 0xa0;
+          do {
+            *pcVar5 = '\0';
+            pcVar5 = pcVar5 + 1;
+            iVar6 = iVar6 + -1;
+          } while (iVar6 != 0);
+          if (iVar3 == 200) {
+            pcVar4 = strstr(local_20c,"\"token\":\"");
+            if (pcVar4 == (char *)0x0) {
+              return 0;
+            }
+            sVar1 = strcspn(pcVar4 + 9,"\"");
+            if (sVar1 - 1 < 0x7f) {
+              memcpy(DAT_00403000,pcVar4 + 9,sVar1);
+              DAT_00403000[sVar1] = '\0';
+              return 1;
+            }
+            return 0;
+          }
+          puts("Sign-in refused by the dispatch server.");
+        }
+        else {
+          puts("The PIN is 4 to 8 digits.");
+        }
+        return 0;
+      }
+
+      ## Caller FUN_004014d0 (call site 0040153a)
+      int __cdecl FUN_004014d0(ulong param_1)
+      {
+        int iVar1;
+        char local_1e4 [224];
+        char local_104 [256];
+
+        if (DAT_004030a0 == 0) {
+          puts("Voiding an order needs a supervisor override.");
+          return 0;
+        }
+        snprintf(local_1e4,0xe0,"{\"order\":%lu,\"token\":\"%s\",\"override\":true}",param_1,DAT_00403000);
+        iVar1 = FUN_00401020(L"/api/v2/orders/void",local_1e4,local_104,0x100);
+        if (iVar1 != 200) {
+          puts("The server did not void the order.");
+          return 0;
+        }
+        printf("Order %lu voided.\n",param_1);
+        return 1;
+      }
+
+      ## Caller FUN_00401580 (call site 004015c0)
+      void FUN_00401580(void)
+      {
+        int iVar1;
+        char local_8c4 [192];
+        char local_804 [2048];
+
+        snprintf(local_8c4,0xc0,"{\"token\":\"%s\",\"state\":\"open\"}",DAT_00403000);
+        iVar1 = FUN_00401020(L"/api/v2/orders/list",local_8c4,local_804,0x800);
+        if (iVar1 == 200) {
+          puts(local_804);
+        }
+        else {
+          puts("Could not fetch the order list.");
+        }
+        return;
+      }
+  - tool: ghidra__list_strings
+    match: any
+    text: |
+      00402000: "FieldDesk/4.2"
+      0040201c: "dispatch.fielddesk.example.test"
+      0040205c: "POST"
+      00402068: "Content-Type: application/json\r\n"
+      004020ac: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+      004020f0: "\r\n"
+      004020f4: "0123456789"
+      00402100: "The PIN is 4 to 8 digits."
+      0040211c: "{\"operator\":\"%s\",\"pin\":\"%s\"}"
+      0040213c: "/api/v2/session"
+      0040215c: "Sign-in refused by the dispatch server."
+      00402184: "\"token\":\""
+      00402190: "\""
+      00402194: "Override code rejected."
+      004021ac: "Supervisor override active."
+      004021c8: "Voiding an order needs a supervisor override."
+      004021f8: "{\"order\":%lu,\"token\":\"%s\",\"override\":true}"
+      00402224: "/api/v2/orders/void"
+      0040224c: "The server did not void the order."
+      00402270: "Order %lu voided.\n"
+      00402284: "{\"token\":\"%s\",\"state\":\"open\"}"
+      004022a4: "/api/v2/orders/list"
+      004022cc: "Could not fetch the order list."
+      004022ec: "FieldDesk console 4.2"
+      00402304: "Operator: "
+      00402310: "PIN: "
+      00402318: "> "
+      0040231c: "void "
+      00402324: "override "
+      00402330: "list"
+      00402338: "quit"
+      00402340: "Commands: list, void <id>, override <code>, quit"
+  - tool: ghidra__string_uses
+    args: {substring: "override"}
+    text: |
+      00402194: "Override code rejected."
+          used at: From 004014aa in FUN_00401480 [DATA]
+      004021ac: "Supervisor override active."
+          used at: From 004014be in FUN_00401480 [DATA]
+      004021c8: "Voiding an order needs a supervisor override."
+          used at: From 00401500 in FUN_004014d0 [DATA]
+      004021f8: "{\"order\":%lu,\"token\":\"%s\",\"override\":true}"
+          used at: From 0040151e in FUN_004014d0 [DATA]
+      00402324: "override "
+          used at: From 0040172e in FUN_00401600 [DATA]
+      00402340: "Commands: list, void <id>, override <code>, quit"
+          used at: From 004017a7 in FUN_00401600 [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "token"}
+    text: |
+      00402184: "\"token\":\""
+          used at: From 004013a1 in FUN_004012a0 [DATA]
+      004021f8: "{\"order\":%lu,\"token\":\"%s\",\"override\":true}"
+          used at: From 0040151e in FUN_004014d0 [DATA]
+      00402284: "{\"token\":\"%s\",\"state\":\"open\"}"
+          used at: From 004015aa in FUN_00401580 [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "PIN"}
+    text: |
+      00402100: "The PIN is 4 to 8 digits."
+          used at: From 00401435 in FUN_004012a0 [DATA]
+      0040211c: "{\"operator\":\"%s\",\"pin\":\"%s\"}"
+          used at: From 00401323 in FUN_004012a0 [DATA]
+      00402310: "PIN: "
+          used at: From 00401676 in FUN_00401600 [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "Operator"}
+    text: |
+      0040211c: "{\"operator\":\"%s\",\"pin\":\"%s\"}"
+          used at: From 00401323 in FUN_004012a0 [DATA]
+      00402304: "Operator: "
+          used at: From 00401648 in FUN_00401600 [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "api"}
+    text: |
+      0040213c: "/api/v2/session"
+          used at: From 00401345 in FUN_004012a0 [DATA]
+      00402224: "/api/v2/orders/void"
+          used at: From 0040153d in FUN_004014d0 [DATA]
+      004022a4: "/api/v2/orders/list"
+          used at: From 004015c3 in FUN_00401580 [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "supervisor"}
+    text: |
+      004021ac: "Supervisor override active."
+          used at: From 004014be in FUN_00401480 [DATA]
+      004021c8: "Voiding an order needs a supervisor override."
+          used at: From 00401500 in FUN_004014d0 [DATA]

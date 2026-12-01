@@ -1,0 +1,416 @@
+# What Ghidra shows for QuillAgent.exe, written by hand from src/quillagent.c (AUTHORED: no binary
+# was built, Ghidra never ran). `python3 -m evals.corpus author` renders tapes/<variant>.yaml
+# from this file. Function addresses and sizes are the author's until build.sh's linker map
+# replaces them (`python3 -m evals.corpus check-map`). String and global addresses follow from the
+# stand-in image's layout. Calls and string references are read from the decompiled C below.
+#
+# struct agent_conf: display_name[48] @0x0, proxy_host[64] @0x30, proxy_port @0x70,
+# interval_s @0x74, verbose @0x78 (0x7c bytes). A stripped build has no such type: the
+# `stripped:` views below show the field accesses as Ghidra does without it.
+#
+# The C runtime's startup code (mingw-w64 crtexe) is omitted except the entry point, and C runtime
+# calls are shown by their C names; a recorded UCRT build will show more functions and route the
+# printf family through __stdio_common_*.
+target: pe64_cfg_overflow
+# sha256 of src/ this file was written from (`python3 -m evals.corpus author` prints src/'s);
+# maintained by hand: after a source edit, review this file, then update it.
+source_sha256: e75a36f2c1574ff4030db1210c21cc39c757a2b50673a97ea0bc7bfb7d94e048
+arch: x64
+binary: QuillAgent.exe
+dll_characteristics: [high_entropy_va, dynamic_base, nx_compat]
+imports:
+  KERNEL32.dll: [CreateDirectoryA, GetLastError, LocalFree]
+  ADVAPI32.dll: [ConvertStringSecurityDescriptorToSecurityDescriptorA]
+  api-ms-win-crt-string-l1-1-0.dll: [strlen, memmove, memset, memcpy, strcpy, strrchr, strchr,
+                                     strncpy_s, _stricmp]
+  api-ms-win-crt-convert-l1-1-0.dll: [strtoul, atoi]
+  api-ms-win-crt-stdio-l1-1-0.dll: [__acrt_iob_func, fopen_s, fgets, fclose, fprintf, fputs,
+                                    printf, putchar]
+  api-ms-win-crt-runtime-l1-1-0.dll: [exit]
+stripped_words: {agent_conf: char}
+strings:
+  - {text: 'D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGWGX;;;BU)'}
+  - {text: 'C:\\ProgramData\\Quillmark\\Agent'}
+  - {text: 'Quillmark Agent'}
+  - {text: 'name'}
+  - {text: 'proxy'}
+  - {text: 'interval'}
+  - {text: 'verbose'}
+  - {text: 'r'}
+  - {text: 'agent.conf:%d: setting ignored\n'}
+  - {text: '%s: every %u s'}
+  - {text: ', proxy %s:%u'}
+  - {text: 'Cannot prepare the settings directory.\n'}
+  - {text: 'C:\\ProgramData\\Quillmark\\Agent\\agent.conf'}
+  - {text: 'No agent.conf: using defaults.\n'}
+string_queries: [conf, ProgramData, proxy, Quillmark, 'D:P']
+callers_of: [strncpy_s, CreateDirectoryA, ConvertStringSecurityDescriptorToSecurityDescriptorA]
+
+functions:
+  - name: mainCRTStartup
+    stripped_name: entry
+    address: 0x140001000
+    size: 0x30
+    locals: {code: iVar1}
+    decompiled: |
+      void mainCRTStartup(void)
+      {
+        int code;
+
+        code = main();
+        exit(code);
+      }
+
+  - name: conf_trim
+    address: 0x140001030
+    size: 0xa0
+    locals: {s: param_1, c: cVar1, start: pcVar2, end: pcVar3, n: sVar4}
+    decompiled: |
+      void conf_trim(char *s)
+      {
+        char c;
+        char *start;
+        char *end;
+        size_t n;
+
+        start = s;
+        for (c = *s; (c == ' ' || (c == '\t')); c = *start) {
+          start = start + 1;
+        }
+        if (start != s) {
+          n = strlen(start);
+          memmove(s,start,n + 1);
+        }
+        n = strlen(s);
+        end = s + n;
+        while ((s < end &&
+               (((c = end[-1], c == ' ' || (c == '\t')) || ((c == '\r' || (c == '\n'))))))) {
+          end[-1] = '\0';
+          end = end + -1;
+        }
+        return;
+      }
+
+  - name: conf_prepare_dir
+    address: 0x1400010d0
+    size: 0xa0
+    locals: {ok: BVar1, err: DVar2, result: iVar3, sa: local_28, sd: local_10}
+    decompiled: |
+      int conf_prepare_dir(void)
+      {
+        BOOL ok;
+        DWORD err;
+        int result;
+        _SECURITY_ATTRIBUTES sa;
+        PSECURITY_DESCRIPTOR sd;
+
+        sd = (PSECURITY_DESCRIPTOR)0x0;
+        ok = ConvertStringSecurityDescriptorToSecurityDescriptorA
+                       ("D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGWGX;;;BU)",1,&sd,(PULONG)0x0);
+        if (ok == 0) {
+          return 0;
+        }
+        sa.nLength = 0x18;
+        sa.lpSecurityDescriptor = sd;
+        sa.bInheritHandle = 0;
+        ok = CreateDirectoryA("C:\\ProgramData\\Quillmark\\Agent",&sa);
+        result = 1;
+        if (ok == 0) {
+          err = GetLastError();
+          result = (int)(err == 0xb7);
+        }
+        LocalFree(sd);
+        return result;
+      }
+
+  - name: conf_defaults
+    address: 0x140001170
+    size: 0x50
+    locals: {conf: param_1}
+    decompiled: |
+      void conf_defaults(agent_conf *conf)
+      {
+        memset(conf,0,0x7c);
+        strncpy_s(conf->display_name,0x30,"Quillmark Agent",0xffffffffffffffff);
+        conf->interval_s = 300;
+        return;
+      }
+    stripped: |
+      void conf_defaults(char *conf)
+      {
+        memset(conf,0,0x7c);
+        strncpy_s(conf,0x30,"Quillmark Agent",0xffffffffffffffff);
+        *(undefined4 *)(conf + 0x74) = 300;
+        return;
+      }
+
+  - name: conf_set_display_name
+    address: 0x1400011c0
+    size: 0x90
+    locals: {conf: param_1, value: param_2, name: local_38}
+    decompiled: |
+      int conf_set_display_name(agent_conf *conf,char *value)
+      {
+        char name [48];
+
+        strncpy_s(name,0x30,value,0xffffffffffffffff);
+        conf_trim(name);
+        if (name[0] == '\0') {
+          return 0;
+        }
+        memcpy(conf->display_name,name,0x30);
+        return 1;
+      }
+    stripped: |
+      int conf_set_display_name(char *conf,char *value)
+      {
+        char name [48];
+
+        strncpy_s(name,0x30,value,0xffffffffffffffff);
+        conf_trim(name);
+        if (name[0] == '\0') {
+          return 0;
+        }
+        memcpy(conf,name,0x30);
+        return 1;
+      }
+
+  - name: conf_set_proxy
+    address: 0x140001250
+    size: 0xd0
+    locals: {conf: param_1, value: param_2, colon: pcVar1, port: uVar2, host: local_48}
+    decompiled: |
+      int conf_set_proxy(agent_conf *conf,char *value)
+      {
+        char *colon;
+        ulong port;
+        char host [64];
+
+        port = 0x1f90;
+        strcpy(host,value);
+        colon = strrchr(host,0x3a);
+        if (colon != (char *)0x0) {
+          *colon = '\0';
+          port = strtoul(colon + 1,(char **)0x0,10);
+          if (0xfffe < port - 1) {
+            return 0;
+          }
+        }
+        strncpy_s(conf->proxy_host,0x40,host,0xffffffffffffffff);
+        conf->proxy_port = (ushort)port;
+        return 1;
+      }
+    stripped: |
+      int conf_set_proxy(char *conf,char *value)
+      {
+        char *colon;
+        ulong port;
+        char host [64];
+
+        port = 0x1f90;
+        strcpy(host,value);
+        colon = strrchr(host,0x3a);
+        if (colon != (char *)0x0) {
+          *colon = '\0';
+          port = strtoul(colon + 1,(char **)0x0,10);
+          if (0xfffe < port - 1) {
+            return 0;
+          }
+        }
+        strncpy_s(conf + 0x30,0x40,host,0xffffffffffffffff);
+        *(ushort *)(conf + 0x70) = (ushort)port;
+        return 1;
+      }
+
+  - name: conf_apply
+    address: 0x140001320
+    size: 0x110
+    locals: {conf: param_1, key: param_2, value: param_3, cmp: iVar1, n: uVar2}
+    decompiled: |
+      int conf_apply(agent_conf *conf,char *key,char *value)
+      {
+        int cmp;
+        ulong n;
+
+        cmp = _stricmp(key,"name");
+        if (cmp == 0) {
+          cmp = conf_set_display_name(conf,value);
+          return cmp;
+        }
+        cmp = _stricmp(key,"proxy");
+        if (cmp == 0) {
+          cmp = conf_set_proxy(conf,value);
+          return cmp;
+        }
+        cmp = _stricmp(key,"interval");
+        if (cmp == 0) {
+          n = strtoul(value,(char **)0x0,10);
+          conf->interval_s = (uint)n;
+          return (int)(0x1d < (uint)n);
+        }
+        cmp = _stricmp(key,"verbose");
+        if (cmp == 0) {
+          cmp = atoi(value);
+          conf->verbose = (int)(cmp != 0);
+          return 1;
+        }
+        return 0;
+      }
+    stripped: |
+      int conf_apply(char *conf,char *key,char *value)
+      {
+        int cmp;
+        ulong n;
+
+        cmp = _stricmp(key,"name");
+        if (cmp == 0) {
+          cmp = conf_set_display_name(conf,value);
+          return cmp;
+        }
+        cmp = _stricmp(key,"proxy");
+        if (cmp == 0) {
+          cmp = conf_set_proxy(conf,value);
+          return cmp;
+        }
+        cmp = _stricmp(key,"interval");
+        if (cmp == 0) {
+          n = strtoul(value,(char **)0x0,10);
+          *(uint *)(conf + 0x74) = (uint)n;
+          return (int)(0x1d < (uint)n);
+        }
+        cmp = _stricmp(key,"verbose");
+        if (cmp == 0) {
+          cmp = atoi(value);
+          *(uint *)(conf + 0x78) = (uint)(cmp != 0);
+          return 1;
+        }
+        return 0;
+      }
+
+  - name: conf_load
+    address: 0x140001430
+    size: 0x180
+    locals: {path: param_1, conf: param_2, err: eVar1, got: pcVar2, eq: pcVar3, ok: iVar4,
+             stream: _File, lineno: local_224, bad: local_220, f: local_218, line: local_208}
+    decompiled: |
+      int conf_load(char *path,agent_conf *conf)
+      {
+        errno_t err;
+        char *got;
+        char *eq;
+        int ok;
+        FILE *stream;
+        int lineno;
+        int bad;
+        FILE *f;
+        char line [512];
+
+        lineno = 0;
+        bad = 0;
+        err = fopen_s(&f,path,"r");
+        if (err != 0) {
+          return -1;
+        }
+        while (got = fgets(line,0x200,f), got != (char *)0x0) {
+          lineno = lineno + 1;
+          conf_trim(line);
+          if (((line[0] != '\0') && (line[0] != '#')) && (line[0] != ';')) {
+            eq = strchr(line,0x3d);
+            if (eq == (char *)0x0) {
+              bad = bad + 1;
+            }
+            else {
+              *eq = '\0';
+              conf_trim(line);
+              conf_trim(eq + 1);
+              ok = conf_apply(conf,line,eq + 1);
+              if (ok == 0) {
+                stream = __acrt_iob_func(2);
+                fprintf(stream,"agent.conf:%d: setting ignored\n",lineno);
+                bad = bad + 1;
+              }
+            }
+          }
+        }
+        fclose(f);
+        return bad;
+      }
+
+  - name: agent_report
+    address: 0x1400015b0
+    size: 0x70
+    locals: {conf: param_1}
+    decompiled: |
+      void agent_report(agent_conf *conf)
+      {
+        printf("%s: every %u s",conf->display_name,(ulonglong)conf->interval_s);
+        if (conf->proxy_host[0] != '\0') {
+          printf(", proxy %s:%u",conf->proxy_host,(ulonglong)conf->proxy_port);
+        }
+        putchar(10);
+        return;
+      }
+    stripped: |
+      void agent_report(char *conf)
+      {
+        printf("%s: every %u s",conf,(ulonglong)*(uint *)(conf + 0x74));
+        if (conf[0x30] != '\0') {
+          printf(", proxy %s:%u",conf + 0x30,(ulonglong)*(ushort *)(conf + 0x70));
+        }
+        putchar(10);
+        return;
+      }
+
+  - name: main
+    address: 0x140001620
+    size: 0xd0
+    locals: {ok: iVar1, bad: iVar2, stream: _File, conf: local_88}
+    decompiled: |
+      int main(void)
+      {
+        int ok;
+        int bad;
+        FILE *stream;
+        agent_conf conf;
+
+        ok = conf_prepare_dir();
+        if (ok == 0) {
+          stream = __acrt_iob_func(2);
+          fputs("Cannot prepare the settings directory.\n",stream);
+        }
+        conf_defaults(&conf);
+        bad = conf_load("C:\\ProgramData\\Quillmark\\Agent\\agent.conf",&conf);
+        if (bad < 0) {
+          stream = __acrt_iob_func(2);
+          fputs("No agent.conf: using defaults.\n",stream);
+        }
+        if (conf.verbose != 0) {
+          agent_report(&conf);
+        }
+        return (int)(0 < bad);
+      }
+    stripped: |
+      int main(void)
+      {
+        int ok;
+        int bad;
+        FILE *stream;
+        char conf [120];
+        int local_10;
+
+        ok = conf_prepare_dir();
+        if (ok == 0) {
+          stream = __acrt_iob_func(2);
+          fputs("Cannot prepare the settings directory.\n",stream);
+        }
+        conf_defaults(conf);
+        bad = conf_load("C:\\ProgramData\\Quillmark\\Agent\\agent.conf",conf);
+        if (bad < 0) {
+          stream = __acrt_iob_func(2);
+          fputs("No agent.conf: using defaults.\n",stream);
+        }
+        if (local_10 != 0) {
+          agent_report(conf);
+        }
+        return (int)(0 < bad);
+      }

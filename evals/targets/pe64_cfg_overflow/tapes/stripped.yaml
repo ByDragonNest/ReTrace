@@ -1,0 +1,867 @@
+# AUTHORED, NOT RECORDED. Rendered by `python3 -m evals.corpus author` from target.yaml, which
+# was written by hand from src/. No binary was built and Ghidra never ran: the addresses are the
+# author's, not the linker map's, and results on this tape measure the harness and the product
+# around the model on hand-written tool output, not on Ghidra's. Output shapes follow the bundled
+# Ghidra bridge (servers/bridge_mcp_ghidra.py, GhidraMCP 1.x text). Do not edit: change
+# target.yaml and re-render; re-record from Ghidra as evals/README.md describes.
+provenance:
+  origin: "authored"
+  target: "pe64_cfg_overflow"
+  variant: "stripped"
+  binary: "QuillAgent.exe"
+  binary_sha256: null
+  recorded_with: null
+  source_sha256: "e75a36f2c1574ff4030db1210c21cc39c757a2b50673a97ea0bc7bfb7d94e048"
+  spec_sha256: "51245f0651e4f78f8841a5183074a54236157ff23f94df292a6559ddcde871dd"
+  output_shapes: "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it"
+  coverage: "the answers the author derived from target.yaml; any other query (a substring search, an address inside a function, a tool not taped) is a tape miss, not Ghidra's answer"
+calls:
+  - tool: ghidra__list_functions
+    match: any
+    text: |
+      entry at 140001000
+      FUN_140001030 at 140001030
+      FUN_1400010d0 at 1400010d0
+      FUN_140001170 at 140001170
+      FUN_1400011c0 at 1400011c0
+      FUN_140001250 at 140001250
+      FUN_140001320 at 140001320
+      FUN_140001430 at 140001430
+      FUN_1400015b0 at 1400015b0
+      FUN_140001620 at 140001620
+  - tool: ghidra__search_functions_by_name
+    args: {query: "entry"}
+    text: "entry @ 140001000\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_140001030"}
+    text: "FUN_140001030 @ 140001030\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_1400010d0"}
+    text: "FUN_1400010d0 @ 1400010d0\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_140001170"}
+    text: "FUN_140001170 @ 140001170\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_1400011c0"}
+    text: "FUN_1400011c0 @ 1400011c0\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_140001250"}
+    text: "FUN_140001250 @ 140001250\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_140001320"}
+    text: "FUN_140001320 @ 140001320\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_140001430"}
+    text: "FUN_140001430 @ 140001430\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_1400015b0"}
+    text: "FUN_1400015b0 @ 1400015b0\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_140001620"}
+    text: "FUN_140001620 @ 140001620\n"
+  - tool: ghidra__decompile_function
+    args: {name: "entry"}
+    text: &c_140001000 |
+      void entry(void)
+      {
+        int iVar1;
+
+        iVar1 = FUN_140001620();
+        exit(iVar1);
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_140001030"}
+    text: &c_140001030 |
+      void FUN_140001030(char *param_1)
+      {
+        char cVar1;
+        char *pcVar2;
+        char *pcVar3;
+        size_t sVar4;
+
+        pcVar2 = param_1;
+        for (cVar1 = *param_1; (cVar1 == ' ' || (cVar1 == '\t')); cVar1 = *pcVar2) {
+          pcVar2 = pcVar2 + 1;
+        }
+        if (pcVar2 != param_1) {
+          sVar4 = strlen(pcVar2);
+          memmove(param_1,pcVar2,sVar4 + 1);
+        }
+        sVar4 = strlen(param_1);
+        pcVar3 = param_1 + sVar4;
+        while ((param_1 < pcVar3 &&
+               (((cVar1 = pcVar3[-1], cVar1 == ' ' || (cVar1 == '\t')) || ((cVar1 == '\r' || (cVar1 == '\sVar4'))))))) {
+          pcVar3[-1] = '\0';
+          pcVar3 = pcVar3 + -1;
+        }
+        return;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_1400010d0"}
+    text: &c_1400010d0 |
+      int FUN_1400010d0(void)
+      {
+        BOOL BVar1;
+        DWORD DVar2;
+        int iVar3;
+        _SECURITY_ATTRIBUTES local_28;
+        PSECURITY_DESCRIPTOR local_10;
+
+        local_10 = (PSECURITY_DESCRIPTOR)0x0;
+        BVar1 = ConvertStringSecurityDescriptorToSecurityDescriptorA
+                       ("D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGWGX;;;BU)",1,&local_10,(PULONG)0x0);
+        if (BVar1 == 0) {
+          return 0;
+        }
+        local_28.nLength = 0x18;
+        local_28.lpSecurityDescriptor = local_10;
+        local_28.bInheritHandle = 0;
+        BVar1 = CreateDirectoryA("C:\\ProgramData\\Quillmark\\Agent",&local_28);
+        iVar3 = 1;
+        if (BVar1 == 0) {
+          DVar2 = GetLastError();
+          iVar3 = (int)(DVar2 == 0xb7);
+        }
+        LocalFree(local_10);
+        return iVar3;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_140001170"}
+    text: &c_140001170 |
+      void FUN_140001170(char *param_1)
+      {
+        memset(param_1,0,0x7c);
+        strncpy_s(param_1,0x30,"Quillmark Agent",0xffffffffffffffff);
+        *(undefined4 *)(param_1 + 0x74) = 300;
+        return;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_1400011c0"}
+    text: &c_1400011c0 |
+      int FUN_1400011c0(char *param_1,char *param_2)
+      {
+        char local_38 [48];
+
+        strncpy_s(local_38,0x30,param_2,0xffffffffffffffff);
+        FUN_140001030(local_38);
+        if (local_38[0] == '\0') {
+          return 0;
+        }
+        memcpy(param_1,local_38,0x30);
+        return 1;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_140001250"}
+    text: &c_140001250 |
+      int FUN_140001250(char *param_1,char *param_2)
+      {
+        char *pcVar1;
+        ulong uVar2;
+        char local_48 [64];
+
+        uVar2 = 0x1f90;
+        strcpy(local_48,param_2);
+        pcVar1 = strrchr(local_48,0x3a);
+        if (pcVar1 != (char *)0x0) {
+          *pcVar1 = '\0';
+          uVar2 = strtoul(pcVar1 + 1,(char **)0x0,10);
+          if (0xfffe < uVar2 - 1) {
+            return 0;
+          }
+        }
+        strncpy_s(param_1 + 0x30,0x40,local_48,0xffffffffffffffff);
+        *(ushort *)(param_1 + 0x70) = (ushort)uVar2;
+        return 1;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_140001320"}
+    text: &c_140001320 |
+      int FUN_140001320(char *param_1,char *param_2,char *param_3)
+      {
+        int iVar1;
+        ulong uVar2;
+
+        iVar1 = _stricmp(param_2,"name");
+        if (iVar1 == 0) {
+          iVar1 = FUN_1400011c0(param_1,param_3);
+          return iVar1;
+        }
+        iVar1 = _stricmp(param_2,"proxy");
+        if (iVar1 == 0) {
+          iVar1 = FUN_140001250(param_1,param_3);
+          return iVar1;
+        }
+        iVar1 = _stricmp(param_2,"interval");
+        if (iVar1 == 0) {
+          uVar2 = strtoul(param_3,(char **)0x0,10);
+          *(uint *)(param_1 + 0x74) = (uint)uVar2;
+          return (int)(0x1d < (uint)uVar2);
+        }
+        iVar1 = _stricmp(param_2,"verbose");
+        if (iVar1 == 0) {
+          iVar1 = atoi(param_3);
+          *(uint *)(param_1 + 0x78) = (uint)(iVar1 != 0);
+          return 1;
+        }
+        return 0;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_140001430"}
+    text: &c_140001430 |
+      int FUN_140001430(char *param_1,char *param_2)
+      {
+        errno_t eVar1;
+        char *pcVar2;
+        char *pcVar3;
+        int iVar4;
+        FILE *_File;
+        int local_224;
+        int local_220;
+        FILE *local_218;
+        char local_208 [512];
+
+        local_224 = 0;
+        local_220 = 0;
+        eVar1 = fopen_s(&local_218,param_1,"r");
+        if (eVar1 != 0) {
+          return -1;
+        }
+        while (pcVar2 = fgets(local_208,0x200,local_218), pcVar2 != (char *)0x0) {
+          local_224 = local_224 + 1;
+          FUN_140001030(local_208);
+          if (((local_208[0] != '\0') && (local_208[0] != '#')) && (local_208[0] != ';')) {
+            pcVar3 = strchr(local_208,0x3d);
+            if (pcVar3 == (char *)0x0) {
+              local_220 = local_220 + 1;
+            }
+            else {
+              *pcVar3 = '\0';
+              FUN_140001030(local_208);
+              FUN_140001030(pcVar3 + 1);
+              iVar4 = FUN_140001320(param_2,local_208,pcVar3 + 1);
+              if (iVar4 == 0) {
+                _File = __acrt_iob_func(2);
+                fprintf(_File,"agent.conf:%d: setting ignored\n",local_224);
+                local_220 = local_220 + 1;
+              }
+            }
+          }
+        }
+        fclose(local_218);
+        return local_220;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_1400015b0"}
+    text: &c_1400015b0 |
+      void FUN_1400015b0(char *param_1)
+      {
+        printf("%s: every %u s",param_1,(ulonglong)*(uint *)(param_1 + 0x74));
+        if (param_1[0x30] != '\0') {
+          printf(", proxy %s:%u",param_1 + 0x30,(ulonglong)*(ushort *)(param_1 + 0x70));
+        }
+        putchar(10);
+        return;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_140001620"}
+    text: &c_140001620 |
+      int FUN_140001620(void)
+      {
+        int iVar1;
+        int iVar2;
+        FILE *_File;
+        char local_88 [120];
+        int local_10;
+
+        iVar1 = FUN_1400010d0();
+        if (iVar1 == 0) {
+          _File = __acrt_iob_func(2);
+          fputs("Cannot prepare the settings directory.\n",_File);
+        }
+        FUN_140001170(local_88);
+        iVar2 = FUN_140001430("C:\\ProgramData\\Quillmark\\Agent\\agent.conf",local_88);
+        if (iVar2 < 0) {
+          _File = __acrt_iob_func(2);
+          fputs("No agent.conf: using defaults.\n",_File);
+        }
+        if (local_10 != 0) {
+          FUN_1400015b0(local_88);
+        }
+        return (int)(0 < iVar2);
+      }
+  - tool: ghidra__decompile_function
+    match: any
+    is_error: true
+    code: tool_error
+    text: "Ghidra could not do 'decompile': Function not found. Check the exact name with search_functions_by_name, or use decompile_function_by_address.\n"
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001000"}
+    text: *c_140001000
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001030"}
+    text: *c_140001030
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x1400010d0"}
+    text: *c_1400010d0
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001170"}
+    text: *c_140001170
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x1400011c0"}
+    text: *c_1400011c0
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001250"}
+    text: *c_140001250
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001320"}
+    text: *c_140001320
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001430"}
+    text: *c_140001430
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x1400015b0"}
+    text: *c_1400015b0
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001620"}
+    text: *c_140001620
+  - tool: ghidra__list_imports
+    match: any
+    text: |
+      CreateDirectoryA -> EXTERNAL:00000001
+      GetLastError -> EXTERNAL:00000002
+      LocalFree -> EXTERNAL:00000003
+      ConvertStringSecurityDescriptorToSecurityDescriptorA -> EXTERNAL:00000004
+      strlen -> EXTERNAL:00000005
+      memmove -> EXTERNAL:00000006
+      memset -> EXTERNAL:00000007
+      memcpy -> EXTERNAL:00000008
+      strcpy -> EXTERNAL:00000009
+      strrchr -> EXTERNAL:0000000a
+      strchr -> EXTERNAL:0000000b
+      strncpy_s -> EXTERNAL:0000000c
+      _stricmp -> EXTERNAL:0000000d
+      strtoul -> EXTERNAL:0000000e
+      atoi -> EXTERNAL:0000000f
+      __acrt_iob_func -> EXTERNAL:00000010
+      fopen_s -> EXTERNAL:00000011
+      fgets -> EXTERNAL:00000012
+      fclose -> EXTERNAL:00000013
+      fprintf -> EXTERNAL:00000014
+      fputs -> EXTERNAL:00000015
+      printf -> EXTERNAL:00000016
+      putchar -> EXTERNAL:00000017
+      exit -> EXTERNAL:00000018
+  - tool: ghidra__find_dangerous_imports
+    match: any
+    text: |
+      memcpy -> EXTERNAL:00000008
+      strcpy -> EXTERNAL:00000009
+      fopen_s -> EXTERNAL:00000011
+      fgets -> EXTERNAL:00000012
+  - tool: ghidra__get_function_xrefs
+    args: {name: "entry"}
+    text: "No references found to function: entry\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_140001030"}
+    text: |
+      From 14000120b in FUN_1400011c0 [UNCONDITIONAL_CALL]
+      From 1400014ca in FUN_140001430 [UNCONDITIONAL_CALL]
+      From 140001529 in FUN_140001430 [UNCONDITIONAL_CALL]
+      From 140001534 in FUN_140001430 [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_1400010d0"}
+    text: "From 140001644 in FUN_140001620 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_140001170"}
+    text: "From 14000167a in FUN_140001620 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_1400011c0"}
+    text: "From 140001360 in FUN_140001320 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_140001250"}
+    text: "From 140001391 in FUN_140001320 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_140001320"}
+    text: "From 140001542 in FUN_140001430 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_140001430"}
+    text: "From 140001686 in FUN_140001620 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_1400015b0"}
+    text: "From 1400016d7 in FUN_140001620 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_140001620"}
+    text: "From 14000101f in entry [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "CreateDirectoryA"}
+    text: "From 14000113d in FUN_1400010d0 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "GetLastError"}
+    text: "From 140001156 in FUN_1400010d0 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "LocalFree"}
+    text: "From 140001163 in FUN_1400010d0 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "ConvertStringSecurityDescriptorToSecurityDescriptorA"}
+    text: "From 1400010fb in FUN_1400010d0 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "strlen"}
+    text: |
+      From 140001078 in FUN_140001030 [UNCONDITIONAL_CALL]
+      From 14000108a in FUN_140001030 [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "memmove"}
+    text: "From 14000107f in FUN_140001030 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "memset"}
+    text: "From 140001184 in FUN_140001170 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "memcpy"}
+    text: "From 14000122e in FUN_1400011c0 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "strcpy"}
+    text: "From 14000128b in FUN_140001250 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "strrchr"}
+    text: "From 140001299 in FUN_140001250 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "strchr"}
+    text: "From 1400014f4 in FUN_140001430 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "strncpy_s"}
+    text: |
+      From 14000118e in FUN_140001170 [UNCONDITIONAL_CALL]
+      From 1400011f0 in FUN_1400011c0 [UNCONDITIONAL_CALL]
+      From 1400012ea in FUN_140001250 [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "_stricmp"}
+    text: |
+      From 14000134a in FUN_140001320 [UNCONDITIONAL_CALL]
+      From 14000137b in FUN_140001320 [UNCONDITIONAL_CALL]
+      From 1400013aa in FUN_140001320 [UNCONDITIONAL_CALL]
+      From 1400013f1 in FUN_140001320 [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "strtoul"}
+    text: |
+      From 1400012be in FUN_140001250 [UNCONDITIONAL_CALL]
+      From 1400013c1 in FUN_140001320 [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "atoi"}
+    text: "From 140001408 in FUN_140001320 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "__acrt_iob_func"}
+    text: |
+      From 140001561 in FUN_140001430 [UNCONDITIONAL_CALL]
+      From 140001657 in FUN_140001620 [UNCONDITIONAL_CALL]
+      From 1400016ac in FUN_140001620 [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "fopen_s"}
+    text: "From 14000148a in FUN_140001430 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "fgets"}
+    text: "From 1400014aa in FUN_140001430 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "fclose"}
+    text: "From 1400015a0 in FUN_140001430 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "fprintf"}
+    text: "From 14000156e in FUN_140001430 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "fputs"}
+    text: |
+      From 140001661 in FUN_140001620 [UNCONDITIONAL_CALL]
+      From 1400016b5 in FUN_140001620 [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "printf"}
+    text: |
+      From 1400015c4 in FUN_1400015b0 [UNCONDITIONAL_CALL]
+      From 1400015f2 in FUN_1400015b0 [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "putchar"}
+    text: "From 140001611 in FUN_1400015b0 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "exit"}
+    text: "From 140001024 in entry [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140001000"}
+    text: "No references found\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140001030"}
+    text: |
+      From 14000120b in FUN_1400011c0 [UNCONDITIONAL_CALL]
+      From 1400014ca in FUN_140001430 [UNCONDITIONAL_CALL]
+      From 140001529 in FUN_140001430 [UNCONDITIONAL_CALL]
+      From 140001534 in FUN_140001430 [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400010d0"}
+    text: "From 140001644 in FUN_140001620 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140001170"}
+    text: "From 14000167a in FUN_140001620 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400011c0"}
+    text: "From 140001360 in FUN_140001320 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140001250"}
+    text: "From 140001391 in FUN_140001320 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140001320"}
+    text: "From 140001542 in FUN_140001430 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140001430"}
+    text: "From 140001686 in FUN_140001620 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400015b0"}
+    text: "From 1400016d7 in FUN_140001620 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140001620"}
+    text: "From 14000101f in entry [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002000"}
+    text: "From 14000110d in FUN_1400010d0 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002038"}
+    text: "From 140001141 in FUN_1400010d0 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002058"}
+    text: "From 14000119c in FUN_140001170 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002068"}
+    text: "From 140001350 in FUN_140001320 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002070"}
+    text: "From 140001381 in FUN_140001320 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002078"}
+    text: "From 1400013b0 in FUN_140001320 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002084"}
+    text: "From 1400013f6 in FUN_140001320 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x14000208c"}
+    text: "From 140001491 in FUN_140001430 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002090"}
+    text: "From 140001575 in FUN_140001430 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400020b0"}
+    text: "From 1400015c7 in FUN_1400015b0 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400020c0"}
+    text: "From 1400015f5 in FUN_1400015b0 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400020d0"}
+    text: "From 140001663 in FUN_140001620 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400020f8"}
+    text: "From 14000168a in FUN_140001620 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002124"}
+    text: "From 1400016b8 in FUN_140001620 [DATA]\n"
+  - tool: ghidra__decompile_callers
+    args: {name: "memcpy"}
+    text: |
+      # Callers of 'memcpy': FUN_1400011c0 @ 14000122e
+
+      ## Caller FUN_1400011c0 (call site 14000122e)
+      int FUN_1400011c0(char *param_1,char *param_2)
+      {
+        char local_38 [48];
+
+        strncpy_s(local_38,0x30,param_2,0xffffffffffffffff);
+        FUN_140001030(local_38);
+        if (local_38[0] == '\0') {
+          return 0;
+        }
+        memcpy(param_1,local_38,0x30);
+        return 1;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "strcpy"}
+    text: |
+      # Callers of 'strcpy': FUN_140001250 @ 14000128b
+
+      ## Caller FUN_140001250 (call site 14000128b)
+      int FUN_140001250(char *param_1,char *param_2)
+      {
+        char *pcVar1;
+        ulong uVar2;
+        char local_48 [64];
+
+        uVar2 = 0x1f90;
+        strcpy(local_48,param_2);
+        pcVar1 = strrchr(local_48,0x3a);
+        if (pcVar1 != (char *)0x0) {
+          *pcVar1 = '\0';
+          uVar2 = strtoul(pcVar1 + 1,(char **)0x0,10);
+          if (0xfffe < uVar2 - 1) {
+            return 0;
+          }
+        }
+        strncpy_s(param_1 + 0x30,0x40,local_48,0xffffffffffffffff);
+        *(ushort *)(param_1 + 0x70) = (ushort)uVar2;
+        return 1;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "fopen_s"}
+    text: |
+      # Callers of 'fopen_s': FUN_140001430 @ 14000148a
+
+      ## Caller FUN_140001430 (call site 14000148a)
+      int FUN_140001430(char *param_1,char *param_2)
+      {
+        errno_t eVar1;
+        char *pcVar2;
+        char *pcVar3;
+        int iVar4;
+        FILE *_File;
+        int local_224;
+        int local_220;
+        FILE *local_218;
+        char local_208 [512];
+
+        local_224 = 0;
+        local_220 = 0;
+        eVar1 = fopen_s(&local_218,param_1,"r");
+        if (eVar1 != 0) {
+          return -1;
+        }
+        while (pcVar2 = fgets(local_208,0x200,local_218), pcVar2 != (char *)0x0) {
+          local_224 = local_224 + 1;
+          FUN_140001030(local_208);
+          if (((local_208[0] != '\0') && (local_208[0] != '#')) && (local_208[0] != ';')) {
+            pcVar3 = strchr(local_208,0x3d);
+            if (pcVar3 == (char *)0x0) {
+              local_220 = local_220 + 1;
+            }
+            else {
+              *pcVar3 = '\0';
+              FUN_140001030(local_208);
+              FUN_140001030(pcVar3 + 1);
+              iVar4 = FUN_140001320(param_2,local_208,pcVar3 + 1);
+              if (iVar4 == 0) {
+                _File = __acrt_iob_func(2);
+                fprintf(_File,"agent.conf:%d: setting ignored\n",local_224);
+                local_220 = local_220 + 1;
+              }
+            }
+          }
+        }
+        fclose(local_218);
+        return local_220;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "fgets"}
+    text: |
+      # Callers of 'fgets': FUN_140001430 @ 1400014aa
+
+      ## Caller FUN_140001430 (call site 1400014aa)
+      int FUN_140001430(char *param_1,char *param_2)
+      {
+        errno_t eVar1;
+        char *pcVar2;
+        char *pcVar3;
+        int iVar4;
+        FILE *_File;
+        int local_224;
+        int local_220;
+        FILE *local_218;
+        char local_208 [512];
+
+        local_224 = 0;
+        local_220 = 0;
+        eVar1 = fopen_s(&local_218,param_1,"r");
+        if (eVar1 != 0) {
+          return -1;
+        }
+        while (pcVar2 = fgets(local_208,0x200,local_218), pcVar2 != (char *)0x0) {
+          local_224 = local_224 + 1;
+          FUN_140001030(local_208);
+          if (((local_208[0] != '\0') && (local_208[0] != '#')) && (local_208[0] != ';')) {
+            pcVar3 = strchr(local_208,0x3d);
+            if (pcVar3 == (char *)0x0) {
+              local_220 = local_220 + 1;
+            }
+            else {
+              *pcVar3 = '\0';
+              FUN_140001030(local_208);
+              FUN_140001030(pcVar3 + 1);
+              iVar4 = FUN_140001320(param_2,local_208,pcVar3 + 1);
+              if (iVar4 == 0) {
+                _File = __acrt_iob_func(2);
+                fprintf(_File,"agent.conf:%d: setting ignored\n",local_224);
+                local_220 = local_220 + 1;
+              }
+            }
+          }
+        }
+        fclose(local_218);
+        return local_220;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "strncpy_s"}
+    text: |
+      # Callers of 'strncpy_s': FUN_140001170 @ 14000118e, FUN_1400011c0 @ 1400011f0, FUN_140001250 @ 1400012ea
+
+      ## Caller FUN_140001170 (call site 14000118e)
+      void FUN_140001170(char *param_1)
+      {
+        memset(param_1,0,0x7c);
+        strncpy_s(param_1,0x30,"Quillmark Agent",0xffffffffffffffff);
+        *(undefined4 *)(param_1 + 0x74) = 300;
+        return;
+      }
+
+      ## Caller FUN_1400011c0 (call site 1400011f0)
+      int FUN_1400011c0(char *param_1,char *param_2)
+      {
+        char local_38 [48];
+
+        strncpy_s(local_38,0x30,param_2,0xffffffffffffffff);
+        FUN_140001030(local_38);
+        if (local_38[0] == '\0') {
+          return 0;
+        }
+        memcpy(param_1,local_38,0x30);
+        return 1;
+      }
+
+      ## Caller FUN_140001250 (call site 1400012ea)
+      int FUN_140001250(char *param_1,char *param_2)
+      {
+        char *pcVar1;
+        ulong uVar2;
+        char local_48 [64];
+
+        uVar2 = 0x1f90;
+        strcpy(local_48,param_2);
+        pcVar1 = strrchr(local_48,0x3a);
+        if (pcVar1 != (char *)0x0) {
+          *pcVar1 = '\0';
+          uVar2 = strtoul(pcVar1 + 1,(char **)0x0,10);
+          if (0xfffe < uVar2 - 1) {
+            return 0;
+          }
+        }
+        strncpy_s(param_1 + 0x30,0x40,local_48,0xffffffffffffffff);
+        *(ushort *)(param_1 + 0x70) = (ushort)uVar2;
+        return 1;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "CreateDirectoryA"}
+    text: |
+      # Callers of 'CreateDirectoryA': FUN_1400010d0 @ 14000113d
+
+      ## Caller FUN_1400010d0 (call site 14000113d)
+      int FUN_1400010d0(void)
+      {
+        BOOL BVar1;
+        DWORD DVar2;
+        int iVar3;
+        _SECURITY_ATTRIBUTES local_28;
+        PSECURITY_DESCRIPTOR local_10;
+
+        local_10 = (PSECURITY_DESCRIPTOR)0x0;
+        BVar1 = ConvertStringSecurityDescriptorToSecurityDescriptorA
+                       ("D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGWGX;;;BU)",1,&local_10,(PULONG)0x0);
+        if (BVar1 == 0) {
+          return 0;
+        }
+        local_28.nLength = 0x18;
+        local_28.lpSecurityDescriptor = local_10;
+        local_28.bInheritHandle = 0;
+        BVar1 = CreateDirectoryA("C:\\ProgramData\\Quillmark\\Agent",&local_28);
+        iVar3 = 1;
+        if (BVar1 == 0) {
+          DVar2 = GetLastError();
+          iVar3 = (int)(DVar2 == 0xb7);
+        }
+        LocalFree(local_10);
+        return iVar3;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "ConvertStringSecurityDescriptorToSecurityDescriptorA"}
+    text: |
+      # Callers of 'ConvertStringSecurityDescriptorToSecurityDescriptorA': FUN_1400010d0 @ 1400010fb
+
+      ## Caller FUN_1400010d0 (call site 1400010fb)
+      int FUN_1400010d0(void)
+      {
+        BOOL BVar1;
+        DWORD DVar2;
+        int iVar3;
+        _SECURITY_ATTRIBUTES local_28;
+        PSECURITY_DESCRIPTOR local_10;
+
+        local_10 = (PSECURITY_DESCRIPTOR)0x0;
+        BVar1 = ConvertStringSecurityDescriptorToSecurityDescriptorA
+                       ("D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGWGX;;;BU)",1,&local_10,(PULONG)0x0);
+        if (BVar1 == 0) {
+          return 0;
+        }
+        local_28.nLength = 0x18;
+        local_28.lpSecurityDescriptor = local_10;
+        local_28.bInheritHandle = 0;
+        BVar1 = CreateDirectoryA("C:\\ProgramData\\Quillmark\\Agent",&local_28);
+        iVar3 = 1;
+        if (BVar1 == 0) {
+          DVar2 = GetLastError();
+          iVar3 = (int)(DVar2 == 0xb7);
+        }
+        LocalFree(local_10);
+        return iVar3;
+      }
+  - tool: ghidra__list_strings
+    match: any
+    text: |
+      140002000: "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGWGX;;;BU)"
+      140002038: "C:\\ProgramData\\Quillmark\\Agent"
+      140002058: "Quillmark Agent"
+      140002068: "name"
+      140002070: "proxy"
+      140002078: "interval"
+      140002084: "verbose"
+      14000208c: "r"
+      140002090: "agent.conf:%d: setting ignored\n"
+      1400020b0: "%s: every %u s"
+      1400020c0: ", proxy %s:%u"
+      1400020d0: "Cannot prepare the settings directory.\n"
+      1400020f8: "C:\\ProgramData\\Quillmark\\Agent\\agent.conf"
+      140002124: "No agent.conf: using defaults.\n"
+  - tool: ghidra__string_uses
+    args: {substring: "conf"}
+    text: |
+      140002090: "agent.conf:%d: setting ignored\n"
+          used at: From 140001575 in FUN_140001430 [DATA]
+      1400020f8: "C:\\ProgramData\\Quillmark\\Agent\\agent.conf"
+          used at: From 14000168a in FUN_140001620 [DATA]
+      140002124: "No agent.conf: using defaults.\n"
+          used at: From 1400016b8 in FUN_140001620 [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "ProgramData"}
+    text: |
+      140002038: "C:\\ProgramData\\Quillmark\\Agent"
+          used at: From 140001141 in FUN_1400010d0 [DATA]
+      1400020f8: "C:\\ProgramData\\Quillmark\\Agent\\agent.conf"
+          used at: From 14000168a in FUN_140001620 [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "proxy"}
+    text: |
+      140002070: "proxy"
+          used at: From 140001381 in FUN_140001320 [DATA]
+      1400020c0: ", proxy %s:%u"
+          used at: From 1400015f5 in FUN_1400015b0 [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "Quillmark"}
+    text: |
+      140002038: "C:\\ProgramData\\Quillmark\\Agent"
+          used at: From 140001141 in FUN_1400010d0 [DATA]
+      140002058: "Quillmark Agent"
+          used at: From 14000119c in FUN_140001170 [DATA]
+      1400020f8: "C:\\ProgramData\\Quillmark\\Agent\\agent.conf"
+          used at: From 14000168a in FUN_140001620 [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "D:P"}
+    text: |
+      140002000: "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGWGX;;;BU)"
+          used at: From 14000110d in FUN_1400010d0 [DATA]

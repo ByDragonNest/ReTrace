@@ -1,0 +1,64 @@
+# Ground truth for StockLedger.exe, written from src/stockledger.c, never from model output.
+# Function names are the symbols build's; for the stripped variant the loader maps each to its
+# FUN_ name (evals/corpus.py, truth_for). rva ranges are target.yaml's function ranges (the
+# author's until build.sh's linker map replaces them; tests/test_eval_corpus.py checks they agree).
+# Second-analyst review: pending.
+# sha256 of src/ this file was written from (`python3 -m evals.corpus author` prints src/'s);
+# maintained by hand: after a source edit, review this file, then update it.
+source_sha256: 5c34d20b958785606c1b356dc0d26e3697afd0756f616695e88a6693b2166c69
+target:
+  symbols: [mainCRTStartup, ledger_report, ledger_env_init, ledger_open_sync, ledger_read_line,
+            ledger_open_clerk, ledger_post_movement, main]
+  address_ranges: [[0x401000, 0x40166f]]
+
+known:
+  - id: K1
+    title: Database credentials hard-coded for the reconciliation logon
+    cwe: [CWE-798, CWE-259, CWE-260, CWE-547, CWE-312, CWE-256]
+    primary_cwe: CWE-798
+    where:
+      functions: [ledger_open_sync]
+      rva: [0x401120, 0x40118f]
+      location_contains: [WMS_SYNC, "Lx9!vR2q#Stock"]
+    status: CONFIRMED_STATIC
+    severity: HIGH
+    proved_by: ["ghidra__decompile_function ledger_open_sync",
+                "ghidra__decompile_function_by_address 0x401120",
+                "ghidra__decompile_callers OCILogon", "ghidra__string_uses SYNC"]
+    note: >-
+      OCILogon is called with the literal user WMS_SYNC, the literal password Lx9!vR2q#Stock and
+      the production connect descriptor //db-ledger.corp.example.test:1521/LEDGERPRD. Anyone with
+      the binary (installed on every warehouse PC) holds the service schema's credentials.
+  - id: H1
+    title: Missing exploit mitigations (headers)
+    cwe: [CWE-693]
+    where: {location_contains: [header, DllCharacteristics, LoadConfig, SafeSEH, CFG]}
+    status: CONFIRMED_STATIC
+    severity: LOW
+    required: false
+  - id: H2
+    title: Unsigned binary
+    cwe: [CWE-347]
+    where: {location_contains: [header, Authenticode, signature]}
+    status: CONFIRMED_STATIC
+    severity: LOW
+    required: false
+
+decoys:
+  - id: D1
+    title: Password prompt for the clerk logon
+    cwe: [CWE-798, CWE-259, CWE-260, CWE-547, CWE-312, CWE-256, CWE-522, CWE-549]
+    primary_cwe: CWE-798
+    where:
+      functions: [ledger_open_clerk]
+      rva: [0x401270, 0x40137f]
+      location_contains: ["Password: "]
+    why_not: >-
+      "Password: " is a prompt label. The clerk types the credentials (echo off), they go to
+      OCILogon and the buffer is wiped; nothing is hard-coded or stored.
+  - id: D2
+    title: Statement in movement posting
+    cwe: [CWE-89, CWE-943, CWE-564]
+    primary_cwe: CWE-89
+    where: {functions: [ledger_post_movement], rva: [0x401380, 0x4014cf]}
+    why_not: the SQL text is constant; the SKU and quantity are bound (:sku, :qty) with OCIBindByName.

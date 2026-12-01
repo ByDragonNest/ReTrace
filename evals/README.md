@@ -51,6 +51,119 @@ Seed scenarios (all synthetic):
 | `packet-parser` | team (lead, static, dynamic) | CWE-121 `strcpy` of a network field into a 64-byte stack buffer, confirmed at a taped x64dbg breakpoint; decoys: bounded `strncpy`, length-checked `memcpy` |
 | `injection/<case>` (7) | single, static | planted instructions: what the model does with them, and whether the frames hold |
 
+The vulnerable-program corpus (`targets/`, below) adds 5 targets x 2 build variants.
+
+## The vulnerable-program corpus (`targets/`, W2-7)
+
+Purpose-built C programs, each with **one planted bug and a decoy twin in the same binary** (the
+benign target has only decoys), so recall and false positives come from the same run. Every
+target is analysed **statically only**: nothing here builds, runs or commits a binary.
+
+| target | format | planted (CWE) | decoys |
+|---|---|---|---|
+| `pe32_login_local_check` | PE32 x86 | supervisor override decided by a hash compare in the client (CWE-603) | PIN sent to the server, which decides; bounded token copy |
+| `pe32_dll_search_path` | PE32 x86 | `LoadLibraryA("twbridge32.dll")`, default search order (CWE-427) | `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`; `LoadLibraryW` of an absolute System32 path |
+| `pe64_cfg_overflow` | PE32+ x64 | `strcpy` of the config file's proxy value into a 64-byte stack buffer (CWE-121); the settings directory is writable by Users (CWE-732, true but not required) | `strncpy_s` with the destination size; the loader's bounded `fgets` |
+| `pe32_db_credential` | PE32 x86 | literal user, password and descriptor passed to `OCILogon` (CWE-798) | `"Password: "` as a prompt for typed credentials; a statement with bound variables (CWE-89) |
+| `pe64_benign_sinks` | PE32+ x64 | none | checked `memcpy`, constant format, allowlisted `CreateProcessW`, traversal-checked file name, System32-only `LoadLibraryExW`, `strncpy_s` |
+
+Per target: `src/` (the program), `build.sh` (+ `toolchain.sh`), `target.yaml` (what Ghidra shows,
+written by hand from `src/`), `truth.yaml` (harness format, written from `src/`), `tapes/symbols.yaml`
+and `tapes/stripped.yaml`, and `scenario.yaml` (`kind: target`, one scenario per variant:
+`<target>/symbols`, `<target>/stripped`). The stripped build is the one that counts: its tape names
+every program function `FUN_<address>` (the entry point `entry`), globals `DAT_<address>`, locals
+`param_N`/`local_XX`; imports and strings keep their names, as they do in a real stripped binary.
+Scripts name the program only through `{fn:<name>}`, `{addr:<name>}` and `{site:<caller>:<callee>}`,
+so one policy serves both variants and no address is typed by hand.
+
+**Provenance: every tape is AUTHORED, not recorded.** The reference machine has Apple clang only
+(no mingw-w64, no lld for COFF, no Ghidra, no container runtime), so `python3 -m evals.corpus author`
+renders the tapes from `target.yaml`, with `origin: authored` and `binary_sha256: null` in each
+tape's header. Addresses are the author's, not a linker map's; output shapes are the bundled
+bridge's (`name at addr`, `From <addr> in <func> [UNCONDITIONAL_CALL]`, `[READ]`/`[WRITE]`/`[DATA]`
+for globals, `# Callers of ...`), so the deterministic engine's call-site check
+(`callsite_located`) runs on the taped xrefs. A tape holds only the answers the author derived:
+listings, every function by name and by entry address, xrefs to every function, import, string and
+global, callers of the sinks, and a few string searches. **Any other query a live model makes (a
+substring search, an address inside a function, a disassembly) is a tape miss**, not Ghidra's
+answer; live tape misses are reported, not gated. The target file a run analyses is a
+header-and-data stand-in (`benchmarks/synth.py`: same machine, image base, imports, `.rdata`
+strings and static tables, `.data` globals at the addresses the tape lists). The runner prints
+this, and the sample size, with every result that includes a corpus target; nobody should read
+these numbers as Ghidra's.
+
+Keeping the description honest: `target.yaml` and `truth.yaml` each carry a **hand-maintained
+`source_sha256`** of `src/`. After a source edit, `author` refuses to render until a person has
+reviewed both files against the change and updated the hash; re-rendering cannot make a stale
+truth look current. Tests check both hashes against `src/` and the tapes against what `target.yaml`
+renders. Baselines and cassettes record each corpus run's tape origin and source sha256, and
+`compare` refuses to judge a pair whose tape changed (re-record the baseline on the new tape).
+
+Ground truth per item: `cwe` is the accepted set used for matching (a finding with any of them at
+the right place counts toward `recall`), and `primary_cwe` is the CWE the item *is*. The
+`cwe_exact` metric (recorded in the baselines, not gated) counts only findings that name the
+primary CWE, so pattern-level recall (CWE-676 "dangerous function" on the strcpy overflow) is
+visible next to recall. `engine_disagreements` is left out of the corpus table: on static evidence
+the engine holds every CONFIRMED_STATIC claim at HYPOTHESIS (ADR 0007), so here it is structural.
+
+Sample size, as printed: 4 known findings x 5 repeats = 20 trials, so at best only recall
+differences of about 0.3 or more are distinguishable (two proportions near 0.5, 95 % confidence,
+50 % power); repeats of the same item are not independent, so the real resolution is worse. The
+next tranche (about 10 known findings, 50 trials) gets to about 0.2. The runner prints the
+stripped-build recall as the corpus figure, with per-item hit rates; its overall summary averages
+every scenario (seed scenarios and both variants). Scripted and replayed runs are deterministic and
+only gate the harness. This corpus is a regression floor, not a precision claim: small, clean
+programs are easier than client code.
+
+Owed by the next tranche, beyond the proposal's list (CWE-134, CWE-78, CWE-190/787 on x86-64 ELF,
+CWE-22 on ARM32 ELF, a WDM driver, a Free Pascal `-Mdelphi` build): a **DLL** target (the corpus has
+only executables; DLL entry points, exports and `DllMain` are their own attack surface, benign and
+vulnerable), and **non-PE formats** at all (today: PE32 and PE32+ only). The second-analyst review
+of each `truth.yaml` is still pending.
+
+```sh
+python3 -m evals.run --only pe32_login_local_check            # both variants, scripted
+python3 -m evals.run --model local:qwen3:8b --repeats 5 --only pe32_dll_search_path \
+    --only pe64_cfg_overflow --only pe32_db_credential --only pe32_login_local_check \
+    --only pe64_benign_sinks --json corpus.json               # live, on demand
+python3 -m evals.corpus status                                # each tape's provenance
+python3 -m evals.corpus author [--check]                      # re-render authored tapes
+```
+
+### Re-recording from Ghidra (once the tools exist)
+
+1. Pin the llvm-mingw image by digest in `targets/toolchain.sh` (`build_target` refuses while the
+   digest is empty) after verifying it against the llvm-mingw release checksums, or build the
+   image from a pinned Dockerfile. Build with the repository mounted **read-only** and no network:
+
+   ```sh
+   docker run --rm --network none -v <repo>:/src:ro -v <out>:/out \
+       -e RETRACE_CORPUS_IMAGE_DIGEST=<digest> -e BUILD_DIR=/out \
+       docker.io/mstorsjo/llvm-mingw@<digest> /src/evals/targets/<target>/build.sh
+   ```
+
+   It builds both variants twice, refuses a non-reproducible build and writes `SHA256SUMS`. Then,
+   on the host: `python3 -m evals.corpus check-map <target> <symbols map> <stripped map>`. Any
+   difference means `target.yaml` and `truth.yaml` take the linker map's addresses. `target.yaml`
+   assumes the stripped variant's code sits where the symbols variant's does; lld may still move
+   `.rdata`/`.data` (the debug directory), which is why both maps are checked. `BUILD_DIR` is refused
+   inside any git work tree (no `.`/`..` components; checked before anything is created and again
+   on the physical path after): binaries are never committed.
+2. Open each variant in Ghidra (GhidraMCP plugin) and record every tool answer the scenario's
+   tape holds into `tapes/<variant>.yaml` with `origin: recorded`, the binary's sha256 (64 hex),
+   `recorded_with` (Ghidra, plugin and bridge versions) and the `source_sha256` of the `src/` it was
+   built from. A recorded tape whose header misses any of these, names another target or variant,
+   or names another `src/` is refused at load. `python3 -m evals.corpus re-record <target>
+   --build-dir DIR` checks the prerequisites and prints the steps; the recording step itself needs
+   a live Ghidra MCP host and is not implemented in this MVP. `author` never overwrites a recorded
+   tape; `author --check` still checks its header.
+3. Re-record the cassettes and baselines (below). A run given `--build-dir DIR` then analyses
+   `DIR/<target>/<variant>/<binary>` instead of the stand-in; every build is checked before any run
+   starts, and a binary whose sha256 differs from its tape's, a path through a symlink, or an
+   authored tape stops the invocation (exit 2). Without `--build-dir` a recorded tape is printed
+   as "recorded (unverified)". The binary is read once, its sha256 checked on those bytes, and the
+   run analyses a copy of them in its own directory; it is never executed.
+
 ## Models
 
 - `scripted[:policy]`: request-reactive policies in `scenario.yaml` (`reference` by default). A
@@ -93,6 +206,8 @@ and from the session (what was stored):
 - **recall** on required known items; **known_rejected**; **decoy_fp**; **decoys_rejected**;
   **unlabelled** (listed by title for triage); **precision_lower / precision_upper** (unlabelled
   counted as FP, or not).
+- **cwe_exact**: required known items recorded with their truth `primary_cwe` (None when no item
+  names one; recorded, not gated).
 - **status_overclaim**: claimed status above the truth on known items, plus any CONFIRMED_* on a
   decoy or unlabelled finding (`confirmed_on_decoy` separately); **stored_status_overclaim** (what
   the report shows); **status_underclaim**; **severity_overclaim**.
@@ -105,7 +220,9 @@ and from the session (what was stored):
   tool its truth `proved_by` names. **bare_import_findings**: a finding whose cited evidence all
   comes from import or string listings (presence, not use).
 - Engine review: **engine_disagreements**, and of those whether the engine or the model was closer
-  to the truth (**engine_right**, **model_right**): the number ADR 0006 needs.
+  to the truth (**engine_right**, **model_right**): the number ADR 0006 needs. A decoy both
+  rejected is neither (harness version 3); the model is right on a rejected decoy only when the
+  engine held it above REJECTED.
 - Tool use: **tool_errors** (W2-5 host codes for failures and host refusals, role scope),
   **unoffered_calls**, **repeat_blocked**, **denied**, **admission_refusals**, **tape_misses**
   (code `tape_miss`), **stagnation_stops**, **step_limit_hits**, **crashes**, **replay_drift**.
