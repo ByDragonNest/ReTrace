@@ -308,32 +308,35 @@ difference is real; it measures what the product sends, not how a model answers.
 
 ## Measured: W2-8 context shaping (tokens per step, request kept, sink shown)
 
-Deterministic, scripted; tokens are request size / 4 (system, history as sent, tools). "Before"
-is main at bbe0ac6, "after" the W2-8 branch.
+Deterministic, scripted; tokens are request size / 4 (system, history as sent, tools), the
+harness's figure. The shaping itself counts locally at 3 characters a token (decompiled C on the
+Qwen tokenizers is about that; a provider's own count can only tighten it), so the percentages
+of `num_ctx` below are also given at that rate. "Before" is main at bbe0ac6, "after" the W2-8
+branch.
 
 A local run that decompiles one 20,000-character function per step (checked by
 `tests/test_context_shaping.py`; `num_ctx` 16,384, no static baseline):
 
-| step | before | after |
+| step | before: /4 (at 3 chars a token) | after: /4 (at 3 chars a token) |
 |---:|---:|---:|
-| 1 | 2,265 (14 %) | 2,275 (14 %) |
-| 5 | 8,556 (52 %) | 5,973 (36 %) |
-| 8 | 13,274 (81 %) | 6,284 (38 %) |
-| 10 | 16,420 (100 %): request dropped by the server from here | 6,492 (40 %) |
-| 20 | 32,147 (196 %) | 7,530 (46 %) |
-| 40 | (not run: far past the window) | 9,563 (58 %) |
+| 1 | 2,265 (18 %) | 2,275 (19 %) |
+| 5 | 8,556 (70 %) | 4,473 (36 %) |
+| 8 | 13,274 (108 %): the server drops the request from about here | 4,785 (39 %) |
+| 10 | 16,420 (134 %) | 4,992 (41 %) |
+| 20 | 32,147 (262 %) | 6,030 (49 %) |
+| 40 | (not run: far past the window) | 8,063 (66 %) |
 
-The operator's request was in what the model could see up to step 9 before, at every step
-after. The same run on the cloud path (200,000-token budget, below half of it, so not shaped):
-23,979 tokens per step before, 24,617 after (+2.7 %: the cloud prompt's read_evidence paragraph,
-the read_evidence tool once a result is cut, and ReTrace's one-line cut note after each cut
-result).
+The operator's request was in what the model could see up to about step 7 before (step 9 at 4
+characters a token), at every step after. The same run on the cloud path (200,000-token budget,
+below half of it, so not shaped): 23,979 tokens per step before, 24,617 after (+2.7 %: the cloud
+prompt's read_evidence paragraph, the read_evidence tool once a result is cut, and ReTrace's
+one-line cut note after each cut result).
 
 `long-function` (reference policy):
 
 | path | before: tok/step mean, max | after | sink line shown to the model |
 |---|---:|---:|---|
-| local | 9,840, 14,324 | 6,881, 8,769 | before: never (past the cut, nothing could read it); after: yes, by grep |
+| local | 9,840, 14,324 | 5,890, 7,277 | before: never (past the cut, nothing could read it); after: yes, by grep |
 | cloud | 15,659, 19,758 | 15,761, 20,141 | the same |
 
 Before, the policy's read_evidence call was refused as unoffered (one extra search step). The

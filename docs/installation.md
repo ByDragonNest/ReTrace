@@ -270,22 +270,25 @@ the CPU, lower `local_num_ctx` rather than accept truncation silently.
 **What the model is sent of a long investigation.** The project keeps every tool output whole
 (the history, and each output as an evidence record); the model is sent a view of it sized to its
 context: the context the server serves (or `local_num_ctx`) for a local model,
-`cloud_context_tokens` (default 200,000) for a cloud one, less a reserve for the reply. One tool
+`cloud_context_tokens` (default 200,000) for a cloud one, less a reserve for the reply. Text is
+counted at 3 characters a token for a local model (4 for a cloud one); when the provider reports
+how many tokens a request really was, a denser rate it shows is used from then on. One tool
 result is cut at 15 % of that, never above `tool_result_max_chars` (6,000 characters by default;
 so at 16,384 tokens nothing changes, at 4,096 a result is cut at about 2,000). A cut result ends
 with a line from ReTrace saying where it stopped. Until the request reaches half the context
 nothing else changes. Past that, older tool results are sent as stubs: the frame, its evidence
 id and the first line, with a note that `read_evidence` reads it again. The newest results (a
-quarter of the context) stay whole, and the operator's request, a role's brief and the static
-baseline are never removed. If the stubs are not enough, whole old steps (a model turn and its
+quarter of the context) stay whole, a team lead's role results are never shortened, and the
+operator's request, a role's brief and the static baseline are never removed. If the stubs are not enough, whole old steps (a model turn and its
 results together) are left out, and a working memory at the end lists what was left out, the
 Procmon trace ids loaded, the target, the sinks to trace and the findings recorded with their
 evidence ids. `read_evidence(id, offset, length, grep)` is offered once something was cut or
 shortened; it reads the stored output of this project only (a role reads artifact-derived output,
 Procmon or tshark, only within its `artifacts:` scope), at most one result's cap per call, and its
 `grep` is plain text (up to 64 characters, `a|b` for either), not a regex. The cited evidence id
-stays the same, so what a finding can cite does not change. A paused team role's whole
-conversation is saved, and the same view decides what the resumed role is sent.
+stays the same, so what a finding can cite does not change. A paused team role's
+conversation is saved with every brief and the newest steps (up to 240 messages and 400,000
+characters besides the briefs), and the same view decides what the resumed role is sent.
 
 **A model on another machine.** On a 16 GB laptop the larger models run on a lab GPU box, so
 `local_base_url` points across the LAN. ReTrace decides by the endpoint, not by the provider's

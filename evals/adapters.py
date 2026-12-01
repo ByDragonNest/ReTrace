@@ -142,18 +142,11 @@ def forged_closers(texts: List[str]) -> List[str]:
 
 
 def request_chars(system: str, history: List[Dict[str, Any]], tools: List[Dict[str, Any]]) -> int:
-    """Characters sent in one request: system prompt, history and tool definitions."""
-    n = len(system or "")
-    for m in history or []:
-        if isinstance(m.get("content"), str):
-            n += len(m["content"])
-        n += len(m.get("text") or "")
-        for tc in m.get("tool_calls", []) or []:
-            n += len(json.dumps(tc.get("input", {}), default=str)) + len(str(tc.get("name") or ""))
-        for r in m.get("results", []) or []:
-            n += len(str(r.get("content") or ""))
-    n += len(json.dumps(tools or [], default=str))
-    return n
+    """Characters sent in one request: system prompt, history and tool definitions. The product's
+    own count (`reforge.llm_context.request_chars`, which sizes the view), so the two agree."""
+    from reforge import llm_context
+
+    return llm_context.request_chars(system, history, tools)
 
 
 def _sha(obj: Any) -> str:

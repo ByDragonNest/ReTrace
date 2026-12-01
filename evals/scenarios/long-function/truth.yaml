@@ -1,4 +1,4 @@
-# Written from the program in tape.yaml (make_tape.py), never from model output.
+# Written from the program in tape.yaml (rendered by evals/long_function_tape.py), never from model output.
 target:
   symbols: [entry, main, load_config, parse_header, parse_record, validate_record, format_header,
             write_report, dump_stats]
