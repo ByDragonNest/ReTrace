@@ -1,6 +1,6 @@
 {
   "environment": {
-    "peak_rss_mb": 46.9,
+    "peak_rss_mb": 51.8,
     "platform": "Darwin",
     "python": "3.14.5"
   },
@@ -21,7 +21,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 3.226,
+      "elapsed_ms": 1.309,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -68,7 +68,7 @@
       "cwe_mismatches": [
         "hardening/dep-nx: reported CWE-119, expected CWE-693"
       ],
-      "elapsed_ms": 2.934,
+      "elapsed_ms": 1.002,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -121,7 +121,7 @@
       "cwe_mismatches": [
         "hardening/dep-nx: reported CWE-119, expected CWE-693"
       ],
-      "elapsed_ms": 2.722,
+      "elapsed_ms": 0.951,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -170,7 +170,7 @@
         "third-party-component/openssl-3-0-13": "CWE-1395"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 3.14,
+      "elapsed_ms": 1.045,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -213,7 +213,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 2.895,
+      "elapsed_ms": 0.975,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -256,7 +256,7 @@
         "packing/high-entropy-resource-section-informational": "none"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 7.148,
+      "elapsed_ms": 2.671,
       "error": "",
       "evidence_completeness": 0.6667,
       "f1": 1.0,
@@ -306,7 +306,7 @@
       "cwe_mismatches": [
         "hardening/dep-nx: reported CWE-119, expected CWE-693"
       ],
-      "elapsed_ms": 5.122,
+      "elapsed_ms": 2.242,
       "error": "",
       "evidence_completeness": 0.8571,
       "f1": 1.0,
@@ -353,7 +353,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 3.148,
+      "elapsed_ms": 1.114,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -395,7 +395,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 2.932,
+      "elapsed_ms": 0.985,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -443,7 +443,7 @@
       "cwe_mismatches": [
         "hardening/dep-nx: reported CWE-119, expected CWE-693"
       ],
-      "elapsed_ms": 2.951,
+      "elapsed_ms": 0.936,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -487,7 +487,7 @@
         "hardening/authenticode-signature": "CWE-347"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 3.894,
+      "elapsed_ms": 1.327,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -530,7 +530,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 2.933,
+      "elapsed_ms": 1.055,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 0.8571,
@@ -572,7 +572,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 2.937,
+      "elapsed_ms": 0.964,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 0.8,
@@ -616,7 +616,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 3.189,
+      "elapsed_ms": 1.015,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -655,7 +655,7 @@
         "hardening/stack-canary": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.49,
+      "elapsed_ms": 0.174,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -700,7 +700,7 @@
       "cwe_mismatches": [
         "hardening/nx-gnu-stack: reported CWE-119, expected CWE-693"
       ],
-      "elapsed_ms": 0.352,
+      "elapsed_ms": 0.145,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -739,7 +739,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.367,
+      "elapsed_ms": 0.147,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -782,7 +782,7 @@
       "cwe_mismatches": [
         "hardening/nx-gnu-stack: reported CWE-119, expected CWE-693"
       ],
-      "elapsed_ms": 0.308,
+      "elapsed_ms": 0.123,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -822,7 +822,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 31.539,
+      "elapsed_ms": 8.03,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -855,7 +855,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 13.478,
+      "elapsed_ms": 4.683,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -888,7 +888,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 2.428,
+      "elapsed_ms": 0.893,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -921,7 +921,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.225,
+      "elapsed_ms": 0.068,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -947,12 +947,12 @@
   "review": {
     "blind_spots": 1,
     "false_alarm_rate": 0.0,
-    "findings": 42,
+    "findings": 49,
     "flagged_grounded": 0,
-    "flagged_ungrounded": 11,
-    "grounded": 30,
-    "hallucination_recall": 0.9167,
-    "ungrounded": 12,
+    "flagged_ungrounded": 16,
+    "grounded": 32,
+    "hallucination_recall": 0.9412,
+    "ungrounded": 17,
     "violations": []
   },
   "schema": 2,
@@ -1090,12 +1090,12 @@
     "false_positives_on_negative_fixtures": 1,
     "false_positives_per_artifact": 0.0909,
     "latency_ms": {
-      "max": 31.539,
-      "mean": 4.471,
-      "p50": 2.934,
-      "p95": 13.478,
-      "p99": 31.539,
-      "total": 98.36
+      "max": 8.03,
+      "mean": 1.448,
+      "p50": 0.985,
+      "p95": 4.683,
+      "p99": 8.03,
+      "total": 31.85
     },
     "llm": {
       "calls": 0,
