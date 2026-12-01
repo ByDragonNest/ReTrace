@@ -310,3 +310,499 @@ def test_the_benchmark_detects_an_unjustified_confidence_claim():
         assert any("confidence" in v for v in report["chain_violations"])
     finally:
         fixture.chains = corpus.ChainExpectation(max_rows=12, max_confidence=0.20)
+
+
+# --------------------------------------------------------------------------- per class and per CWE (W2-11)
+# On the 15-fixture corpus 37 of 43 true positives were hardening keys: losing weak-crypto recall
+# moved the aggregate by under 0.05, and a fix in one class could hide a regression in another.
+def _run_corpus(tmp_path):
+    from benchmarks import run as runner
+
+    run = runner.run_once(tmp_path)
+    return {"summary": runner.aggregate(run), "stability": {"deterministic": True},
+            "fixtures": run["fixtures"]}
+
+
+def _baseline():
+    return json.loads(BASELINE.read_text(encoding="utf-8"))
+
+
+def test_the_corpus_covers_the_formats_and_classes_clients_ship():
+    """32-bit PE (the Delphi thick clients), ARM ELF (embedded), a kernel driver, and hardcoded
+    secrets with an anti-false-positive twin."""
+    tags = {tag for f in corpus.fixtures() for tag in f.tags}
+    for required in ("pe32", "arm", "driver", "secrets"):
+        assert required in tags, f"the corpus has no {required} fixture"
+    secrets = [f for f in corpus.fixtures() if "secrets" in f.tags]
+    assert any("anti-fp" in f.tags for f in secrets), "no secret-shaped decoy"
+    assert any(any(k.startswith("hardcoded-secret/") for k in f.expected) for f in secrets)
+
+
+def test_every_expected_key_has_a_ground_truth_cwe_and_severity():
+    """A key with no truth could not be graded; `grade_claims` refuses it rather than skip it."""
+    for fixture in corpus.fixtures():
+        missing = sorted(fixture.expected - set(corpus.TRUTH))
+        assert not missing, f"{fixture.name}: no TRUTH entry for {missing}"
+    for key, entry in corpus.TRUTH.items():
+        assert len(entry) in (2, 3), key
+        cwe, band, floor = (tuple(entry) + (None,))[:3]
+        assert cwe is None or cwe.startswith("CWE-"), key
+        assert band in metrics.SEVERITY_BANDS, key
+        if floor is not None:
+            assert floor in metrics.SEVERITY_BANDS, key
+            assert metrics.SEVERITY_BANDS.index(floor) >= metrics.SEVERITY_BANDS.index(band), \
+                f"{key}: floor {floor} is above ceiling {band}"
+    # Floors exist where they are clear: every weak-crypto and hardcoded-secret key has one.
+    for key, entry in corpus.TRUTH.items():
+        if key.startswith(("weak-crypto/", "hardcoded-secret/")):
+            assert len(entry) == 3 and entry[2], f"{key} has no severity floor"
+    with pytest.raises(KeyError):
+        metrics.grade_claims([], {"hardening/made-up"}, {})
+
+
+def test_the_synthetic_pe32_is_read_as_pe32_with_its_load_config():
+    pefile = pytest.importorskip("pefile")
+    data = synth.build_pe(synth.PESpec(
+        machine=synth.MACHINE_I386, dll_characteristics=synth.HARDENED_32,
+        load_config=synth.LoadConfig(security_cookie=True, seh_handlers=3),
+        imports={"kernel32.dll": ["CreateFileA"], "msvcrt.dll": ["strcpy"]},
+        sections=[synth.Section(".text", b"\x90" * 600, 0x60000020)]))
+    pe = pefile.PE(data=data)
+    assert pe.PE_TYPE == pefile.OPTIONAL_HEADER_MAGIC_PE            # 0x10B, not PE32+
+    assert pe.FILE_HEADER.Machine == 0x14C
+    assert pe.OPTIONAL_HEADER.DllCharacteristics == synth.HARDENED_32
+    names = {i.name.decode() for e in pe.DIRECTORY_ENTRY_IMPORT for i in e.imports if i.name}
+    assert names == {"CreateFileA", "strcpy"}, "4-byte import thunks were not read"
+    lc = pe.DIRECTORY_ENTRY_LOAD_CONFIG.struct
+    assert lc.SecurityCookie and lc.SEHandlerTable and lc.SEHandlerCount == 3
+    # pefile warns about byte statistics on any tiny image; structural warnings are what matter.
+    structural = [w for w in pe.get_warnings() if "makes up" not in w]
+    assert not structural, structural
+
+
+def test_pe32_load_config_and_driver_subsystem_change_what_the_analyzer_sees(tmp_path):
+    from reforge import hardening
+
+    def keys(spec):
+        path = tmp_path / "x.exe"
+        path.write_bytes(synth.build_pe(spec))
+        return {metrics.finding_key(f) for f in hardening.audit(str(path)).get("findings", [])}
+
+    common = dict(machine=synth.MACHINE_I386, dll_characteristics=synth.HARDENED_32,
+                  imports={"kernel32.dll": ["CreateFileA"]},
+                  sections=[synth.Section(".text", b"\x90" * 600, 0x60000020)])
+    bare = keys(synth.PESpec(**common))
+    cookie = keys(synth.PESpec(**common, load_config=synth.LoadConfig(seh_handlers=2)))
+    assert {"hardening/stack-canary-gs", "hardening/safeseh"} <= bare
+    assert not cookie & {"hardening/stack-canary-gs", "hardening/safeseh"}
+    assert "hardening/high-entropy-aslr-64-bit" not in bare, "a 64-bit check ran on a PE32"
+
+    pefile = pytest.importorskip("pefile")
+    driver = synth.build_pe(synth.PESpec(subsystem=synth.SUBSYSTEM_NATIVE,
+                                         imports={"ntoskrnl.exe": ["IoCreateDevice"]},
+                                         sections=[synth.Section(".text", b"\x90" * 600,
+                                                                 0x60000020)]))
+    assert pefile.PE(data=driver).OPTIONAL_HEADER.Subsystem == 1
+
+
+def test_the_synthetic_arm_elf_is_32_bit_arm_and_discriminates(tmp_path):
+    import struct
+
+    from reforge import hardening
+
+    def build(**kw):
+        return synth.build_elf(synth.ELFSpec(machine=synth.EM_ARM, bits=32, **kw))
+
+    data = build()
+    assert data[4] == 1 and data[5] == 1, "not ELFCLASS32 little-endian"
+    assert struct.unpack_from("<H", data, 18)[0] == synth.EM_ARM
+    assert struct.unpack_from("<H", data, 40)[0] == 52, "e_ehsize of a 32-bit header"
+
+    def keys(**kw):
+        path = tmp_path / "arm"
+        path.write_bytes(build(**kw))
+        return {metrics.finding_key(f) for f in hardening.audit(str(path)).get("findings", [])}
+
+    weak = keys(pie=False, nx=False, relro=False, bind_now=False)
+    strong = keys(strings=b"__stack_chk_fail\x00__memcpy_chk\x00")
+    assert {"hardening/nx-gnu-stack", "hardening/pie", "hardening/relro"} <= weak
+    assert strong == set()
+
+
+#: SHA-256 prefixes of the fixtures as built on main (d64b9b3), before synth.py learned PE32,
+#: LoadConfig and ELF32. Changing a fixture's bytes changes what the baseline measured: do it
+#: deliberately, update the digest here and re-record the baseline.
+_FIXTURE_DIGESTS = {
+    "pe_hardened_benign.exe": "bbfb80bf1c199767",
+    "pe_unhardened.exe": "961eb4835be3a105",
+    "pe_vulnerable_components.exe": "c9756129a64afe45",
+    "pe_patched_components.exe": "02b08aacc9c2df74",
+    "pe_crypto_word_in_prose.exe": "7dac860b2269f9fb",
+    "pe_compressed_resources.exe": "77c211b7ce7070bd",
+    "pe_packed.exe": "5cdf23591428b3a5",
+    "pe_ordinary_program.exe": "3777b62a8e748f3c",
+    "pe_bounded_string_api.exe": "5afee7217397d829",
+    "elf_hardened": "be1d9d16e7fd5de9",
+    "elf_unhardened": "a873939ebc88828f",
+    "malformed_truncated_pe.exe": "a8910caf80440fbd",
+    "malformed_header_only.bin": "a0a894d0a4bb6389",
+    "negative_plain_text.txt": "5c55569318f61cca",
+    "negative_empty.bin": "e3b0c44298fc1c14",
+}
+
+
+def test_existing_fixtures_keep_their_bytes():
+    """The PE32 and ELF32 branches must not move a byte of the PE32+/ELF64 fixtures, or the
+    baseline's per-fixture numbers would change for reasons unrelated to the analyzers."""
+    import hashlib
+
+    digest = {f.name: hashlib.sha256(f.build()).hexdigest()[:16] for f in corpus.fixtures()}
+    moved = {name: (want, digest.get(name)) for name, want in _FIXTURE_DIGESTS.items()
+             if digest.get(name) != want}
+    assert not moved, f"fixture bytes changed (expected, now): {moved}"
+
+
+def test_by_class_and_by_cwe_sum_to_the_aggregate(tmp_path):
+    summary = _run_corpus(tmp_path)["summary"]
+    for block in ("by_class", "by_cwe"):
+        groups = summary[block]
+        assert sum(g["tp"] for g in groups.values()) == summary["true_positives"], block
+        assert sum(g["fp"] for g in groups.values()) == summary["false_positives"], block
+        assert sum(g["fn"] for g in groups.values()) == summary["false_negatives"], block
+    assert {"hardening", "weak-crypto", "hardcoded-secret", "packing",
+            "third-party-component"} <= set(summary["by_class"])
+
+
+def test_a_broken_weak_crypto_rule_fails_the_gate_while_the_aggregate_stays_high(
+        tmp_path, monkeypatch):
+    """The proposal's acceptance: RC4 detection removed; aggregate recall stays above 0.95, and
+    the per-class and per-CWE gates name what broke."""
+    from benchmarks import run as runner
+    from reforge import cryptosec
+
+    monkeypatch.setattr(cryptosec, "_WEAK", [w for w in cryptosec._WEAK if w[0] != "RC4"])
+    current = _run_corpus(tmp_path)
+    assert current["summary"]["recall"] >= 0.95
+    problems = runner.compare(current, _baseline())
+    assert any(p.startswith("class weak-crypto recall regressed") for p in problems), problems
+    assert any(p.startswith("CWE CWE-327 ") for p in problems), problems
+
+
+def _row(name, tp=(), fp=(), fn=(), cwe=None):
+    return {"fixture": name, "tags": [], "crashed": False, "elapsed_ms": 1.0,
+            "evidence_completeness": 1.0, "tp": len(tp), "tp_keys": sorted(tp),
+            "false_positives": sorted(fp), "false_negatives": sorted(fn),
+            "cwe": cwe or {}, "severity_overclaims": [], "cwe_mismatches": []}
+
+
+def test_a_fix_in_one_class_cannot_hide_a_regression_in_another():
+    """Same aggregate before and after - one hardening key fixed, one crypto key lost - so the
+    aggregate gate passes. The per-class gate must not."""
+    from benchmarks import run as runner
+
+    cwe = {"hardening/a": "CWE-693", "hardening/b": "CWE-693", "weak-crypto/rc4": "CWE-327"}
+    before = [_row("x", tp={"hardening/a"}, fn={"hardening/b"}, cwe=cwe),
+              _row("y", tp={"weak-crypto/rc4"}, cwe=cwe)]
+    after = [_row("x", tp={"hardening/a", "hardening/b"}, cwe=cwe),
+             _row("y", fn={"weak-crypto/rc4"}, cwe=cwe)]
+    base = {"summary": runner.aggregate({"fixtures": before})}
+    cur = {"summary": runner.aggregate({"fixtures": after}), "stability": {"deterministic": True}}
+    assert cur["summary"]["recall"] == base["summary"]["recall"]
+
+    problems = runner.compare(cur, base)
+    assert not any(p.startswith(("precision", "recall", "f1")) for p in problems)
+    assert "class weak-crypto recall regressed: 1.0 -> 0.0" in problems
+    assert "CWE CWE-327 recall regressed: 1.0 -> 0.0" in problems
+    # And the improvement is not reported as a problem.
+    assert not any("hardening" in p for p in problems)
+
+
+def test_a_vanished_class_and_a_new_noisy_class_fail_the_gate():
+    base = {"by_class": {"weak-crypto": {"tp": 2, "fp": 0, "fn": 0, "precision": 1.0,
+                                         "recall": 1.0}}}
+    cur = {"by_class": {"hardcoded-secret": {"tp": 0, "fp": 1, "fn": 0, "precision": 0.0,
+                                             "recall": 1.0}}}
+    problems = metrics.compare_breakdown(cur, base)
+    assert any("weak-crypto disappeared" in p for p in problems)
+    assert any("hardcoded-secret is new and has 1 false positive" in p for p in problems)
+
+
+def test_a_schema_1_baseline_does_not_fail_on_the_new_blocks():
+    """Per-class gates start from the first baseline that records them."""
+    assert metrics.compare_breakdown({"by_class": {}, "severity_overclaims": 9}, {}) == []
+
+
+def test_severity_and_cwe_are_graded_against_ground_truth():
+    truth = {"weak-crypto/rc4": ("CWE-327", "HIGH"),
+             "hardening/control-flow-guard": ("CWE-693", "LOW")}
+    findings = [
+        {"vuln_type": "weak_crypto", "title": "Weak crypto: RC4", "severity": "HIGH",
+         "cwe": "CWE-327"},
+        {"vuln_type": "hardening", "title": "Missing mitigation: Control Flow Guard",
+         "severity": "MEDIUM", "cwe": "CWE-119"},
+        {"vuln_type": "packing", "title": "Likely packed / obfuscated", "severity": "CRITICAL"},
+    ]
+    graded = metrics.grade_claims(findings, set(truth), truth)
+    assert graded["tp_keys"] == ["hardening/control-flow-guard", "weak-crypto/rc4"]
+    assert graded["severity_overclaims"] == ["hardening/control-flow-guard: MEDIUM above LOW"]
+    assert graded["cwe_mismatches"] == [
+        "hardening/control-flow-guard: reported CWE-119, expected CWE-693"]
+    # A false positive is not graded (it should not exist) but is filed under its own CWE.
+    assert graded["cwe"]["packing/likely-packed-obfuscated"] == metrics.NO_CWE
+    assert metrics.overclaims("HIGH", "MEDIUM") and not metrics.overclaims("LOW", "MEDIUM")
+    assert not metrics.overclaims("garbage", "INFO")
+
+    # A fixture can tighten a ceiling for itself without changing the CWE.
+    fx = corpus.Fixture("x", lambda: b"", expected={"weak-crypto/rc4"}, rationale="r" * 50,
+                        expected_severity={"weak-crypto/rc4": "MEDIUM"})
+    assert fx.truth() == {"weak-crypto/rc4": ("CWE-327", "MEDIUM", "MEDIUM")}
+    tightened = metrics.grade_claims(findings[:1], fx.expected, fx.truth())
+    assert tightened["severity_overclaims"] == ["weak-crypto/rc4: HIGH above MEDIUM"]
+
+
+def test_severity_is_normalised_by_the_product_and_unreadable_severity_is_a_defect():
+    """"8.1" is a CVSS score (HIGH) and must overclaim a MEDIUM ceiling; "Severe" is no band at
+    all and must not slip through as "below INFO"."""
+    truth = {"weak-crypto/md5": ("CWE-328", "MEDIUM", "LOW")}
+    md5 = {"vuln_type": "weak_crypto", "title": "Weak crypto: MD5", "cwe": "CWE-328"}
+
+    scored = metrics.grade_claims([{**md5, "severity": "8.1"}], set(truth), truth)
+    assert scored["severity_overclaims"] == ["weak-crypto/md5: HIGH above MEDIUM"]
+    assert scored["unparseable_severities"] == []
+
+    vague = metrics.grade_claims([{**md5, "severity": "Severe"}], set(truth), truth)
+    assert vague["unparseable_severities"] == ["weak-crypto/md5: 'Severe'"]
+    assert vague["severity_overclaims"] == [] and vague["severity_understatements"] == []
+    assert metrics.SEVERITY_BANDS == ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
+
+    row = {"fixture": "f", **vague}
+    summary = metrics.breakdown([row])
+    assert summary["unparseable_severities"] == 1
+    assert "f: unparseable severity weak-crypto/md5: 'Severe'" in summary["claim_defects"]
+
+
+def test_a_severity_below_its_floor_is_an_understatement(tmp_path, monkeypatch):
+    """RC4 dropping from HIGH to INFO kept precision and recall and used to pass."""
+    from benchmarks import run as runner
+    from reforge import static_analysis
+
+    truth = {"weak-crypto/rc4": ("CWE-327", "HIGH", "MEDIUM")}
+    rc4 = {"vuln_type": "weak_crypto", "title": "Weak crypto: RC4", "cwe": "CWE-327"}
+    assert metrics.grade_claims([{**rc4, "severity": "INFO"}], set(truth), truth)[
+        "severity_understatements"] == ["weak-crypto/rc4: INFO below MEDIUM"]
+    assert not metrics.grade_claims([{**rc4, "severity": "MEDIUM"}], set(truth), truth)[
+        "severity_understatements"]
+
+    real = static_analysis.analyze
+
+    def muted(path):
+        result = real(path)
+        for f in result.get("findings") or []:
+            if metrics.finding_key(f) == "weak-crypto/rc4":
+                f["severity"] = "INFO"
+        return result
+
+    monkeypatch.setattr(static_analysis, "analyze", muted)
+    current = _run_corpus(tmp_path)
+    assert current["summary"]["recall"] == _baseline()["summary"]["recall"]
+    problems = runner.compare(current, _baseline())
+    assert any(p.startswith("severity understatements rose") for p in problems), problems
+    assert ("new claim defect: pe_vulnerable_components.exe: severity understatement "
+            "weak-crypto/rc4: INFO below MEDIUM") in problems
+
+
+def test_every_finding_under_a_key_is_cwe_graded():
+    """A second finding under the same key with a wrong CWE used to go unnoticed."""
+    truth = {"weak-crypto/rc4": ("CWE-327", "HIGH", "MEDIUM")}
+    rc4 = {"vuln_type": "weak_crypto", "title": "Weak crypto: RC4", "severity": "HIGH"}
+    graded = metrics.grade_claims([{**rc4, "cwe": "CWE-327"}, {**rc4, "cwe": "CWE-326"}],
+                                  set(truth), truth)
+    assert graded["cwe_mismatches"] == ["weak-crypto/rc4: reported CWE-326, expected CWE-327"]
+    # And the severity checks see every finding too: the worst against the ceiling, the
+    # mildest against the floor.
+    mixed = metrics.grade_claims([{**rc4, "cwe": "CWE-327", "severity": "CRITICAL"},
+                                  {**rc4, "cwe": "CWE-327", "severity": "LOW"}],
+                                 set(truth), truth)
+    assert mixed["severity_overclaims"] == ["weak-crypto/rc4: CRITICAL above HIGH"]
+    assert mixed["severity_understatements"] == ["weak-crypto/rc4: LOW below MEDIUM"]
+
+
+# The baseline records known defects (2 false positives, CWE mismatches, a severity overclaim).
+# Counting them is not enough: fixing one and introducing another kept every count equal. These
+# are the code review's three reproductions; each must now fail by name.
+def _patched_analyze(monkeypatch, edit):
+    from reforge import static_analysis
+
+    real = static_analysis.analyze
+
+    def patched(path):
+        result = real(path)
+        result["findings"] = edit(Path(path).name, list(result.get("findings") or []))
+        return result
+
+    monkeypatch.setattr(static_analysis, "analyze", patched)
+
+
+_PLANTED_SECRET = {"title": "Hardcoded secret: Plaintext password", "severity": "LOW",
+                   "status": "INDICATOR", "vuln_type": "hardcoded_secret", "cwe": "CWE-798",
+                   "evidence_source": "string scan", "evidence_type": "redacted match"}
+
+
+def _drop_ui_label_fp(name, findings):
+    if name == "pe_password_ui_label.exe":
+        return [f for f in findings
+                if metrics.finding_key(f) != "hardcoded-secret/plaintext-password"]
+    return findings
+
+
+def test_review_b_a_fixed_fp_cannot_pay_for_a_new_one(tmp_path, monkeypatch):
+    from benchmarks import run as runner
+
+    def edit(name, findings):
+        findings = _drop_ui_label_fp(name, findings)
+        if name == "elf_arm_hardened":
+            findings.append(dict(_PLANTED_SECRET))
+        return findings
+
+    _patched_analyze(monkeypatch, edit)
+    current = _run_corpus(tmp_path)
+    base = _baseline()
+    assert current["summary"]["false_positives"] == base["summary"]["false_positives"]
+    problems = runner.compare(current, base)
+    assert "new false positive: elf_arm_hardened::hardcoded-secret/plaintext-password" in problems
+    # The fix is an improvement, not a problem.
+    assert not any("pe_password_ui_label" in p for p in problems), problems
+
+
+def test_review_c_a_fixed_cwe_cannot_pay_for_a_new_mismatch(tmp_path, monkeypatch):
+    from benchmarks import run as runner
+
+    def edit(name, findings):
+        for f in findings:
+            key = metrics.finding_key(f)
+            if name == "pe_unhardened.exe" and key == "hardening/dep-nx":
+                f["cwe"] = "CWE-693"
+            if name == "pe32_unhardened.exe" and key == "hardening/control-flow-guard":
+                f["cwe"] = "CWE-119"
+        return findings
+
+    _patched_analyze(monkeypatch, edit)
+    current = _run_corpus(tmp_path)
+    base = _baseline()
+    assert current["summary"]["cwe_mismatches"] == base["summary"]["cwe_mismatches"]
+    problems = runner.compare(current, base)
+    assert problems == [
+        "new claim defect: pe32_unhardened.exe: CWE mismatch hardening/control-flow-guard: "
+        "reported CWE-119, expected CWE-693"], problems
+
+
+def test_review_e_a_new_fp_on_a_negative_fixture_fails(tmp_path, monkeypatch):
+    from benchmarks import run as runner
+
+    def edit(name, findings):
+        findings = _drop_ui_label_fp(name, findings)
+        if name == "sys_minimal_driver.sys":
+            findings.append(dict(_PLANTED_SECRET))
+        return findings
+
+    _patched_analyze(monkeypatch, edit)
+    problems = runner.compare(_run_corpus(tmp_path), _baseline())
+    assert ("new false positive: sys_minimal_driver.sys::hardcoded-secret/plaintext-password"
+            in problems), problems
+
+    # And the negative-fixture count is gated in its own right: trade the duplicate on a
+    # positive fixture for a false positive on a negative one.
+    def trade(name, findings):
+        if name == "pe_hardcoded_db_password.exe":
+            return [f for f in findings
+                    if metrics.finding_key(f) != "hardcoded-secret/plaintext-password"]
+        if name == "sys_minimal_driver.sys":
+            findings.append(dict(_PLANTED_SECRET))
+        return findings
+
+    monkeypatch.undo()                                  # drop the first patch before the second
+    _patched_analyze(monkeypatch, trade)
+    (tmp_path / "trade").mkdir()
+    current = _run_corpus(tmp_path / "trade")
+    assert current["summary"]["false_positives"] == _baseline()["summary"]["false_positives"]
+    problems = runner.compare(current, _baseline())
+    assert any(p.startswith("false positives on negative fixtures rose: 1 -> 2")
+               for p in problems), problems
+
+
+def test_the_class_table_does_not_lead_with_hardening():
+    lines = metrics.render_breakdown({"by_class": {
+        "hardening": {"tp": 55, "fp": 0, "fn": 0, "precision": 1.0, "recall": 1.0},
+        "weak-crypto": {"tp": 2, "fp": 0, "fn": 0, "precision": 1.0, "recall": 1.0}}})
+    rows = [line.split()[0] for line in lines[1:]]
+    assert rows == ["weak-crypto", "hardening"]
+    assert "(context)" in lines[2]
+
+
+def test_a_planted_severity_drift_fails_the_gate(tmp_path, monkeypatch):
+    """A Control Flow Guard gap drifting from LOW to HIGH is still a true positive, so precision
+    and recall do not move; the severity gate must."""
+    from benchmarks import run as runner
+    from reforge import static_analysis
+
+    real = static_analysis.analyze
+
+    def drifted(path):
+        result = real(path)
+        for f in result.get("findings") or []:
+            if metrics.finding_key(f) == "hardening/control-flow-guard":
+                f["severity"] = "HIGH"
+        return result
+
+    monkeypatch.setattr(static_analysis, "analyze", drifted)
+    current = _run_corpus(tmp_path)
+    assert current["summary"]["precision"] == _baseline()["summary"]["precision"]
+    assert current["summary"]["severity_overclaims"] > 0
+    problems = runner.compare(current, _baseline())
+    assert any(p.startswith("severity overclaims rose") for p in problems), problems
+
+
+def test_a_cwe_drift_fails_the_gate(tmp_path, monkeypatch):
+    from benchmarks import run as runner
+    from reforge import static_analysis
+
+    real = static_analysis.analyze
+
+    def drifted(path):
+        result = real(path)
+        for f in result.get("findings") or []:
+            if f.get("cwe") == "CWE-328":
+                f["cwe"] = "CWE-327"
+        return result
+
+    monkeypatch.setattr(static_analysis, "analyze", drifted)
+    problems = runner.compare(_run_corpus(tmp_path), _baseline())
+    assert any(p.startswith("CWE mismatches rose") for p in problems), problems
+
+
+def test_the_committed_baseline_records_the_per_class_view():
+    data = _baseline()
+    assert data["schema"] >= 2
+    summary = data["summary"]
+    for field in ("by_class", "by_cwe", "severity_overclaims", "severity_understatements",
+                  "unparseable_severities", "cwe_mismatches", "claim_defects",
+                  "false_positive_ids", "false_positives_on_negative_fixtures"):
+        assert field in summary, f"the baseline does not record {field}"
+    for group in list(summary["by_class"].values()) + list(summary["by_cwe"].values()):
+        assert {"tp", "fp", "fn", "precision", "recall"} <= set(group)
+
+
+def test_packing_findings_carry_no_cwe(tmp_path):
+    """Packing blocks analysis; it is not a weakness in the client's software, so no CWE may be
+    attached to make the evidence-completeness number look better. Ground truth agrees."""
+    from reforge import static_analysis
+
+    for name in ("pe_packed.exe", "pe_compressed_resources.exe"):
+        fixture = next(f for f in corpus.fixtures() if f.name == name)
+        result = static_analysis.analyze(str(fixture.write(tmp_path)))
+        packed = [f for f in result["findings"] if f.get("vuln_type") == "packing"]
+        assert packed and all(not f.get("cwe") for f in packed), name
+    for key in ("packing/likely-packed-obfuscated",
+                "packing/high-entropy-resource-section-informational"):
+        assert corpus.TRUTH[key][0] is None
+        assert corpus.TRUTH[key][1] in ("INFO", "LOW")

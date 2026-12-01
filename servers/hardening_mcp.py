@@ -13,6 +13,7 @@ from _reforge_locator import ensure_reforge, missing_reforge_message
 _REFORGE_ROOT, _TRIED = ensure_reforge()
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 try:
     from reforge.hardening import audit
     _IMPORT_ERROR = ""
@@ -29,9 +30,12 @@ def hardening_audit(path: str) -> str:
     CFG, SafeSEH, RELRO, FORTIFY, Authenticode). Returns a mitigations table; missing ones
     raise the exploitability of memory-corruption bugs. `path` is the binary to check."""
     if audit is None:
-        return missing_reforge_message("hardening_audit", _TRIED, _IMPORT_ERROR)
+        raise ToolError(missing_reforge_message("hardening_audit", _TRIED, _IMPORT_ERROR))
     res = audit(path)
-    return res.get("text", res.get("error", "audit unavailable"))
+    if "error" in res:
+        raise ToolError(f"Hardening audit of {path}: {res['error']}. Pass the absolute path of a "
+                        "PE or ELF binary (list_artifacts shows the project's files).")
+    return res.get("text") or "Hardening audit produced no report."
 
 
 if __name__ == "__main__":

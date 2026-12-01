@@ -16,13 +16,17 @@ import json
 import os
 import sys
 import subprocess
+import time
 from collections import defaultdict
-from typing import Any, Dict, List
+from typing import Annotated, Any, Dict, List
+
+from pydantic import Field
 
 # Resolve external tools without depending on the PATH the MCP client happened to inherit.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _toolpath import resolve as _tool, missing_message as _tool_missing
 from _reforge_locator import ensure_reforge, missing_reforge_message
+from _contract import ToolError, offload
 
 _REFORGE_ROOT, _TRIED = ensure_reforge()
 
@@ -43,6 +47,14 @@ def _cap(s: str) -> str:
     return s[:CAP] + "\n…(truncated)" if len(s) > CAP else s
 
 
+#: syft's and grype's own limit, in total for one tool call. It stays below the host's
+#: `timeout_seconds` for these tools (manifests/sbom.json, 660 s), so this server's message, not
+#: the host's, says what happened.
+MAX_TIMEOUT = 600
+Timeout = Annotated[int, Field(ge=10, le=MAX_TIMEOUT,
+                               description="Seconds the scanner may run in total (10-600).")]
+
+
 #: syft and grype each check for a newer release of themselves on every run unless told not to.
 #: That is an outbound call nobody asked for; the vulnerability-DB update is a separate setting
 #: (GRYPE_DB_AUTO_UPDATE) and is described by the manifest's `network` class.
@@ -57,7 +69,7 @@ def _run(cmd: List[str], timeout: int = 300) -> Dict[str, Any]:
     except FileNotFoundError:
         return {"ok": False, "err": f"not found: {cmd[0]}"}
     except subprocess.TimeoutExpired:
-        return {"ok": False, "err": f"timeout after {timeout}s"}
+        return {"ok": False, "err": f"timeout after {timeout}s", "timeout": True}
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "err": str(e)}
 
@@ -73,13 +85,13 @@ def detect_components(path: str) -> str:
     Statically linked libraries are the usual source of the highest-severity findings on a
     closed-source executable, because nobody patches what they forgot they bundled."""
     if _scan_file is None:
-        return missing_reforge_message("detect_components", _TRIED, _IMPORT_ERROR)
+        raise ToolError(missing_reforge_message("detect_components", _TRIED, _IMPORT_ERROR))
     if not os.path.isfile(path):
-        return f"file not found: {path}. Pass the absolute path of the target binary."
+        raise ToolError(f"file not found: {path}. Pass the absolute path of the target binary.")
     try:
         res = _scan_file(path)
     except OSError as e:
-        return f"Cannot read {os.path.basename(path)} for fingerprinting: {e}."
+        raise ToolError(f"Cannot read {os.path.basename(path)} for fingerprinting: {e}.") from None
     found = res["components"]
     cut = ("\nTruncated: " + "; ".join(res["notes"]) + "." if res["truncated"] else "")
     if not found:
@@ -100,27 +112,35 @@ def detect_components(path: str) -> str:
 
 
 @mcp.tool()
-def generate_sbom(path: str, output_path: str = "", timeout: int = 600) -> str:
+@offload
+def generate_sbom(path: str, output_path: str = "", timeout: Timeout = 300) -> str:
     """Generate a CycloneDX SBOM with Syft. Syft detects far more than version banners: package
     metadata, .NET assemblies, Go module info, embedded archives. Requires syft on PATH
     (https://github.com/anchore/syft)."""
     if not os.path.exists(path):
-        return f"path not found: {path}"
+        raise ToolError(f"path not found: {path}. Pass the absolute path of the target.")
     syft = _tool("syft")
     if not syft:
-        return _tool_missing("syft",
+        raise ToolError(_tool_missing("syft",
             "Download syft_<version>_windows_amd64.zip from "
             "https://github.com/anchore/syft/releases\n"
-            "Without syft use `detect_components`, which needs no external tool.")
-    r = _run([syft, "scan", f"file:{path}", "-o", "cyclonedx-json"], timeout)
+            "Without syft use `detect_components`, which needs no external tool."))
+    budget = max(10, min(int(timeout), MAX_TIMEOUT))
+    deadline = time.monotonic() + budget
+    r = _run([syft, "scan", f"file:{path}", "-o", "cyclonedx-json"], budget)
+    remaining = int(deadline - time.monotonic())
+    if not r["ok"] and not r.get("timeout") and remaining >= 5:
+        # syft before 0.80 has no `scan` subcommand; the retry gets what is left of the budget.
+        r = _run([syft, f"file:{path}", "-o", "cyclonedx-json"], remaining)
     if not r["ok"]:
-        r = _run([syft, f"file:{path}", "-o", "cyclonedx-json"], timeout)
-    if not r["ok"]:
-        return f"Syft: error: {r.get('err', '')[:800]}"
+        if r.get("timeout"):
+            raise ToolError(f"syft did not finish within {budget}s. Retry with a larger `timeout` "
+                            f"(up to {MAX_TIMEOUT}), or use `detect_components`.")
+        raise ToolError(f"Syft: error: {r.get('err', '')[:800]}")
     try:
         sbom = json.loads(r["out"])
     except json.JSONDecodeError:
-        return f"Syft: non-JSON output:\n{r['out'][:1500]}"
+        raise ToolError(f"Syft: non-JSON output:\n{r['out'][:1500]}") from None
 
     comps = sbom.get("components", []) or []
     if output_path:
@@ -128,7 +148,8 @@ def generate_sbom(path: str, output_path: str = "", timeout: int = 600) -> str:
             with open(output_path, "w", encoding="utf-8") as fh:
                 json.dump(sbom, fh, indent=2)
         except OSError as e:
-            return f"error writing the SBOM: {e}"
+            raise ToolError(f"error writing the SBOM to {output_path}: {e}. Choose a writable "
+                            "output_path, or leave it empty to only list the components.") from None
     lines = [f"# SBOM: {os.path.basename(path)} — {len(comps)} components"]
     if output_path:
         lines.append(f"written to `{output_path}`")
@@ -143,26 +164,32 @@ def generate_sbom(path: str, output_path: str = "", timeout: int = 600) -> str:
 
 
 @mcp.tool()
-def scan_vulnerabilities(path: str, min_severity: str = "medium", timeout: int = 600) -> str:
+@offload
+def scan_vulnerabilities(path: str, min_severity: str = "medium", timeout: Timeout = 300) -> str:
     """Match the components of a binary against known CVEs using Grype, which matches on version
     RANGES rather than keywords, so the false-positive rate is far lower than an NVD keyword search.
     min_severity: negligible|low|medium|high|critical. Requires grype on PATH."""
     if not os.path.exists(path):
-        return f"path not found: {path}"
+        raise ToolError(f"path not found: {path}. Pass the absolute path of the target.")
     grype = _tool("grype")
     if not grype:
-        return _tool_missing("grype",
+        raise ToolError(_tool_missing("grype",
             "Download grype_<version>_windows_amd64.zip from "
             "https://github.com/anchore/grype/releases\n"
-            "Fallback with nothing to install: `detect_components` + `cve_lookup`.")
-    r = _run([grype, f"file:{path}", "-o", "json"], timeout)
+            "Fallback with nothing to install: `detect_components` + `cve_lookup`."))
+    budget = max(10, min(int(timeout), MAX_TIMEOUT))
+    r = _run([grype, f"file:{path}", "-o", "json"], budget)
+    if r.get("timeout"):
+        raise ToolError(f"grype did not finish within {budget}s (its first run downloads the "
+                        f"database). Retry with a larger `timeout` (up to {MAX_TIMEOUT}), or use "
+                        "`detect_components` + `cve_lookup`.")
     combined = (r.get("out") or "") + (r.get("err") or "")
 
     # Grype fails loudly and unhelpfully when its vulnerability DB is missing or unreachable.
     # That is by far the most common setup problem, so translate it instead of dumping the log.
     if "database does not exist" in combined or "failed to load vulnerability db" in combined:
         offline = "403" in combined or "no such host" in combined or "timeout" in combined
-        return ("Grype has no vulnerability database.\n\n"
+        raise ToolError("Grype has no vulnerability database.\n\n"
                 "Download it with:  `grype db update`  (the first time takes a few minutes)\n"
                 "Check with:       `grype db status`\n\n"
                 + ("⚠ The download was BLOCKED by the network (HTTP 403 / host unreachable). "
@@ -176,11 +203,12 @@ def scan_vulnerabilities(path: str, min_severity: str = "medium", timeout: int =
                 + "\nMeanwhile `detect_components` works with no network and no database.")
 
     if not r["ok"] and not r.get("out"):
-        return f"Grype: error: {(r.get('err') or '')[:800]}"
+        raise ToolError(f"Grype: error: {(r.get('err') or '')[:800]}")
     try:
         data = json.loads(r["out"])
     except json.JSONDecodeError:
-        return f"Grype: non-JSON output:\n{(r.get('out') or r.get('err', ''))[:1500]}"
+        raise ToolError(
+            f"Grype: non-JSON output:\n{(r.get('out') or r.get('err', ''))[:1500]}") from None
 
     floor = SEV_ORDER.get(min_severity.lower(), 2)
     matches = []
@@ -224,6 +252,7 @@ def scan_vulnerabilities(path: str, min_severity: str = "medium", timeout: int =
 
 
 @mcp.tool()
+@offload
 def check_sbom_setup() -> str:
     """Report whether syft and grype are installed, their versions, and the state and AGE of the
     grype vulnerability database.
@@ -313,7 +342,7 @@ def cve_lookup(product: str, version: str, ecosystem: str = "") -> str:
         import urllib.request
         import urllib.error
     except ImportError:
-        return "urllib unavailable."
+        raise ToolError("urllib is unavailable in this Python; cve_lookup cannot run.") from None
     payload: Dict[str, Any] = {"version": version, "package": {"name": product}}
     if ecosystem:
         payload["package"]["ecosystem"] = ecosystem
@@ -325,9 +354,9 @@ def cve_lookup(product: str, version: str, ecosystem: str = "") -> str:
         with urllib.request.urlopen(req, timeout=30) as resp:
             data = json.loads(resp.read().decode())
     except Exception as e:  # noqa: BLE001
-        return (f"OSV: query failed: {e}\n"
-                "Connectivity to api.osv.dev is required. Alternatively use Grype offline "
-                "with a pre-downloaded DB.")
+        raise ToolError(f"OSV: query failed: {e}\n"
+                        "Connectivity to api.osv.dev is required. Alternatively use Grype offline "
+                        "with a pre-downloaded DB.") from None
 
     vulns = data.get("vulns", []) or []
     if not vulns:

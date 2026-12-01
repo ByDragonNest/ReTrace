@@ -377,7 +377,38 @@ def strip_proof_fields(candidate: Dict[str, Any]) -> Tuple[Dict[str, Any], List[
         if field in out:
             if _present(out.pop(field)) and field in _AUTHORITY_FIELDS:
                 notes.append(f"ignored admission-owned field '{field}' supplied by the candidate")
+    if _present(out.pop("antifp_fired", None)):
+        # Which anti-FP rules fired is the engine's record (antifp.apply_rules), not a claim.
+        note("antifp_fired")
+    gaps = out.get("coverage_gaps")
+    if isinstance(gaps, (list, tuple)):
+        kept_gaps = [g for g in gaps if not _engine_gap(g)]
+        if len(kept_gaps) != len(gaps):
+            out["coverage_gaps"] = kept_gaps
+            notes.append(f"dropped {len(gaps) - len(kept_gaps)} coverage_gaps item(s) written in "
+                         "the engine's own format (anti-FP, evidence gate): only the engine "
+                         "writes those")
+    elif isinstance(gaps, str) and _engine_gap(gaps):
+        out.pop("coverage_gaps")
+        notes.append("dropped coverage_gaps written in the engine's own format")
     return out, notes
+
+
+#: Gap lines only the engine writes (antifp.apply_rules, evidence_gate.gate_finding, the
+#: pipeline's dynamic check, the ledger's penalties). The agent quotes engine reasons back to the
+#: model as ReTrace's own words, so a candidate must not be able to plant one of these.
+_ENGINE_GAP_PREFIXES = ("anti-fp[", "confidence reduced by ")
+
+
+def _engine_gap(value: Any) -> bool:
+    from . import evidence_gate
+    text = " ".join(str(value or "").split()).lower()
+    if text.startswith(_ENGINE_GAP_PREFIXES):
+        return True
+    exact = {f"missing: {label}".lower() for label in evidence_gate._LABEL.values()}
+    exact.add("no xrefs found -> reachability unknown (coverage gap, not confirmation)")
+    exact.add("dynamic confirmation claimed but no clean x64dbg/procmon observation")
+    return text in exact
 
 
 def provenance(refs: Iterable[Any], known: Optional[Mapping[str, Mapping[str, Any]]]
