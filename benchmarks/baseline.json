@@ -1,6 +1,6 @@
 {
   "environment": {
-    "peak_rss_mb": 44.9,
+    "peak_rss_mb": 45.1,
     "platform": "Darwin",
     "python": "3.14.5"
   },
@@ -22,7 +22,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 2.639,
+      "elapsed_ms": 1.246,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -68,7 +68,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 2.279,
+      "elapsed_ms": 1.069,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -120,7 +120,7 @@
         "weak-crypto/rc4": "CWE-327"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 2.063,
+      "elapsed_ms": 0.981,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -170,7 +170,7 @@
         "third-party-component/openssl-3-0-13": "CWE-1395"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 2.291,
+      "elapsed_ms": 1.074,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -214,7 +214,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 2.071,
+      "elapsed_ms": 1.055,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -258,7 +258,7 @@
         "packing/high-entropy-resource-section-informational": "none"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 5.551,
+      "elapsed_ms": 2.528,
       "error": "",
       "evidence_completeness": 0.6667,
       "f1": 1.0,
@@ -307,7 +307,7 @@
         "packing/likely-packed-obfuscated": "none"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 4.694,
+      "elapsed_ms": 1.976,
       "error": "",
       "evidence_completeness": 0.8571,
       "f1": 1.0,
@@ -353,7 +353,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 2.756,
+      "elapsed_ms": 1.255,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -396,7 +396,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 2.815,
+      "elapsed_ms": 1.02,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -443,7 +443,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 2.65,
+      "elapsed_ms": 0.943,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -488,7 +488,7 @@
         "hardening/authenticode-signature": "CWE-347"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 2.866,
+      "elapsed_ms": 1.213,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -531,7 +531,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 2.234,
+      "elapsed_ms": 1.014,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -571,7 +571,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 2.128,
+      "elapsed_ms": 0.955,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -614,7 +614,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 2.235,
+      "elapsed_ms": 1.015,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -654,7 +654,7 @@
         "hardening/stack-canary": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.346,
+      "elapsed_ms": 0.159,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -698,7 +698,7 @@
         "hardening/stack-canary": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.287,
+      "elapsed_ms": 0.131,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -738,7 +738,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.287,
+      "elapsed_ms": 0.131,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -780,7 +780,7 @@
         "hardening/stack-canary": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.242,
+      "elapsed_ms": 0.111,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -821,7 +821,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 10.741,
+      "elapsed_ms": 5.641,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -855,7 +855,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 8.973,
+      "elapsed_ms": 4.404,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -889,7 +889,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 1.95,
+      "elapsed_ms": 0.91,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -923,7 +923,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.148,
+      "elapsed_ms": 0.071,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1071,12 +1071,12 @@
     "false_positives_on_negative_fixtures": 0,
     "false_positives_per_artifact": 0.0,
     "latency_ms": {
-      "max": 10.741,
-      "mean": 2.829,
-      "p50": 2.235,
-      "p95": 8.973,
-      "p99": 10.741,
-      "total": 62.25
+      "max": 5.641,
+      "mean": 1.314,
+      "p50": 1.015,
+      "p95": 4.404,
+      "p99": 5.641,
+      "total": 28.9
     },
     "llm": {
       "calls": 0,
