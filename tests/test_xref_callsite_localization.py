@@ -261,6 +261,11 @@ def test_a_thunk_and_a_pointer_reference_are_not_call_sites_but_a_tail_call_is()
     {"is_error": True, "text": "From 00401234 in FUN_00401200 [UNCONDITIONAL_CALL]"},
     "Request failed: HTTPConnectionPool(host='127.0.0.1', port=8080) 0x401234",
     "Error 500: lookup failed at 0x401234",
+    # W2-5 host result codes: the server stopped mid-call, a ToolError, a host timeout.
+    {"is_error": True, "code": "server_stopped",
+     "text": "server 'ghidra' was stopped while the call was running. From 00401234 in f [CALL]"},
+    {"is_error": True, "code": "tool_error", "text": "Ghidra is not reachable at 0x401234"},
+    {"is_error": True, "code": "tool_timeout", "timeout": True, "text": "did not respond"},
 ])
 def test_a_failed_query_locates_nothing_and_says_so(answer):
     r = _run(xe.enrich_chains(_Sess(["recv", "memcpy"]), _Host({"memcpy": answer})))

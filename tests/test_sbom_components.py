@@ -49,7 +49,10 @@ def test_detect_components_says_what_to_do_when_nothing_matches(sbom, tmp_path):
     target = tmp_path / "plain.bin"
     target.write_bytes(b"\x00" * 64)
     assert "No version banner recognised" in sbom.detect_components(str(target))
-    missing = sbom.detect_components(str(tmp_path / "absent.bin"))
+    # A missing file is a failure, not a result (W2-5): it is raised, so it never becomes evidence.
+    with pytest.raises(sbom.ToolError) as exc:
+        sbom.detect_components(str(tmp_path / "absent.bin"))
+    missing = str(exc.value)
     assert missing.startswith("file not found") and "absolute path" in missing
 
 
