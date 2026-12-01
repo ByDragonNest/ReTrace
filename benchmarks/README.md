@@ -105,15 +105,17 @@ sinks and no imported input source gets **sink-only** rows (`source` empty, `sou
 A fixture may declare its call sites (`Fixture.callsites`: sink → `[(address, function)]`).
 `StubXrefHost` in `run.py` answers xref queries from that declaration in GhidraMCP's own format
 (`From 00401234 in FUN_00401200 [UNCONDITIONAL_CALL]`) and offers the bundled bridge's four
-xref-shaped tools. Every answer also carries two decoys, the sink's own thunk jump and a DATA
-reference (a function pointer taken), and every tool other than `get_function_xrefs` answers with
-constants from decompiled code. The product's `xref_enrich.query_sinks` + `localize` then run
-against it.
+xref-shaped tools. Every answer also carries three decoys, the sink's own thunk jump, a DATA
+reference (a function pointer taken) and a DATA reference from `operator[]` (whose name ends in
+brackets), and every tool other than `get_function_xrefs` answers with constants from decompiled
+code. The product's `xref_enrich.sink_symbols` (the job's per-symbol fan-out), `query_sinks` and
+`localize` then run against it.
 
 Reported: `callsites_declared`, `callsites_located` (located rows matching a declared site),
 `callsite_rows_total` and **call-site localisation recall** (located ÷ declared). A located row
-that is not a declared site, is above `path` tier, exceeds the path ceiling (0.55), lacks a
-precise location, or names a source on a binary that imports none is a violation. A fixture that
+that is not a declared site, is above `path` tier, exceeds the path ceiling (0.55), has a
+malformed `callsite` or a `location` that does not match it, or names a source on a binary that
+imports none is a violation. A fixture that
 declares nothing must yield zero located rows.
 
 | | before W2-4 | after |

@@ -470,9 +470,13 @@ truth):
   by GitHub code scanning / VS Code) and a **CycloneDX 1.5** SBOM of embedded third-party
   components, built offline from their version banners (no CVE lookup). API:
   `GET /api/projects/{pid}/export/sarif`, `…/export/cyclonedx`.
-- **Ghidra xref enrichment job** (`reforge/xref_enrich.py`) — discovers the Ghidra MCP xref tool,
-  queries real call sites for each candidate sink, and refines source→sink chains with the actual
-  function+address. Read-only; degrades cleanly when Ghidra isn't connected.
+- **Ghidra xref enrichment job** (`reforge/xref_enrich.py`) — asks the Ghidra server's
+  references-to-symbol tool (`get_function_xrefs`) for the callers of each imported sink, one
+  symbol at a time, and emits one `path`-tier lead per call site (function and address, citing a
+  host evidence record). A located call site is a place to look, not a finding: no dataflow is
+  traced and no input source is assumed. Bounded per sink and per job, logged like every tool
+  call, never run when the tool needs approval. Read-only; degrades cleanly when Ghidra isn't
+  connected.
 
 ## Additional analysis servers (MCP)
 
