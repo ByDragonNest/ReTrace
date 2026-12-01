@@ -424,7 +424,7 @@ async def query_sinks(host, info, symbols: List[str], *, max_sites: int = DEFAUL
         res["other_refs"] = other
         res["budget_cut"] = max(0, min(len(sites), max_sites) - keep)
         cut = len(sites) - len(res["sites"])
-        page_full = len(text.splitlines()) >= page
+        page_full = len(_lines(text)) >= page
         res["truncated"] = f"≥{cut}" if page_full and cut else cut
         remaining -= len(res["sites"])
         if res["sites"] and record and evidence_left > 0:

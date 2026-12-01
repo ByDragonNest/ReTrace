@@ -150,7 +150,9 @@ def _cli_calls(text: str, valid: Optional[set]) -> List[Dict[str, Any]]:
         found.setdefault((name, tuple(sorted(args.items()))), {"name": name, "args": args})
 
     for block in _FENCE.findall(text):                 # inside fences: bare names ok
-        for line in block.splitlines():
+        # Lines end at "\n" only: a U+2028 in model or echoed target text does not end a call's
+        # flags early or start a line of its own (W2-10 review).
+        for line in block.split("\n"):
             for m in _NAME.finditer(line):
                 name = m.group(1)
                 if valid is not None and name not in valid:

@@ -745,6 +745,10 @@ def _phase_meta(session: Session) -> set:
     return set(_META_WORD.findall(text)) & _META_NAMES
 
 
+#: A server name the search_tools enum may carry (the alphabet of `tool_registry._NAME_RE`).
+_SERVER_ENUM_NAME = re.compile(r"[a-zA-Z0-9_-]{1,64}")
+
+
 def search_tool_spec(session: Session, registry: ToolRegistry) -> Dict[str, Any]:
     """SEARCH_TOOL with `server` limited to the servers this agent can reach now: the connected
     ones in the effective catalogue (an operator's own mcp.servers.json included), inside a
@@ -754,8 +758,10 @@ def search_tool_spec(session: Session, registry: ToolRegistry) -> Dict[str, Any]
         names = registry.all_qualified()
     except Exception:  # noqa: BLE001 - a registry that cannot list itself offers no filter
         names = []
-    servers = sorted({q.split("__", 1)[0] for q in names
-                      if "__" in q and _team.tool_allowed(session, q)})
+    # Catalogue keys come from an operator file and reach the model outside any frame: only
+    # plain names (`tool_registry._NAME_RE`'s alphabet, at most 64 characters) are offered.
+    in_scope = {q.split("__", 1)[0] for q in names if "__" in q and _team.tool_allowed(session, q)}
+    servers = sorted(srv for srv in in_scope if _SERVER_ENUM_NAME.fullmatch(srv))
     spec = json.loads(json.dumps(SEARCH_TOOL))
     props = spec["input_schema"]["properties"]
     if servers:
