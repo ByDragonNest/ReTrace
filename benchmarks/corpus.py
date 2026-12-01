@@ -62,9 +62,9 @@ _CODE = 0x60000020
 #: finding reads as "nothing to fix" (INFO) or, for RC4, as less than a broken confidentiality
 #: control. Hardening, component and packing keys have no floor; only their ceiling is graded.
 TRUTH: Dict[str, Tuple[Any, ...]] = {
-    # A missing mitigation is a protection-mechanism failure, CWE-693. ReTrace maps DEP/NX and
-    # NX (GNU_STACK) to CWE-119, the memory-corruption class the mitigation would blunt, while it
-    # maps ASLR, /GS and CFG to CWE-693: the benchmark records that as a CWE mismatch.
+    # A missing mitigation is a protection-mechanism failure, CWE-693, DEP/NX included: CWE-119
+    # is the memory-corruption class the mitigation would blunt, not the weakness (ReTrace
+    # reported DEP/NX and NX (GNU_STACK) as CWE-119 until W2-14).
     "hardening/dep-nx": ("CWE-693", "MEDIUM"),
     "hardening/aslr-dynamicbase": ("CWE-693", "MEDIUM"),
     "hardening/stack-canary-gs": ("CWE-693", "MEDIUM"),
@@ -83,8 +83,8 @@ TRUTH: Dict[str, Tuple[Any, ...]] = {
     "weak-crypto/md5": ("CWE-328", "MEDIUM", "LOW"),
     "weak-crypto/rc4": ("CWE-327", "HIGH", "MEDIUM"),
     # Packing blocks analysis; it is not a weakness in the client's software, so neither packing
-    # key has a CWE and neither is more than INFO. ReTrace reports "Likely packed / obfuscated"
-    # as MEDIUM: the benchmark records that as a severity overclaim.
+    # key has a CWE and neither is more than INFO (ReTrace reported "Likely packed / obfuscated"
+    # as MEDIUM until W2-14).
     "packing/likely-packed-obfuscated": (None, "INFO"),
     "packing/high-entropy-resource-section-informational": (None, "INFO"),
     "hardcoded-secret/connection-string": ("CWE-798", "MEDIUM", "LOW"),
@@ -122,6 +122,11 @@ class Fixture:
     callsites: Dict[str, List[Tuple[str, str]]] = field(default_factory=dict)
     #: Per-fixture severity ceilings that differ from `TRUTH` (key -> band).
     expected_severity: Dict[str, str] = field(default_factory=dict)
+    #: The architecture the mitigation audit must label the image with (`hardening` profile
+    #: `arch`, printed in the report's mitigations heading), from the machine field the fixture
+    #: was built with. "" for an input that is not a parseable PE or ELF image: no label may be
+    #: reported. Graded by `metrics.grade_arch`; a wrong label is an architecture mismatch.
+    arch: str = ""
 
     def truth(self) -> Dict[str, Tuple[Any, ...]]:
         """`TRUTH` for this fixture's expected keys, with its own severity ceilings applied
@@ -167,6 +172,7 @@ def fixtures() -> List[Fixture]:
             rationale="DEP, ASLR, CFG and high-entropy ASLR are all set, imports are benign and "
                       "the strings carry no component or crypto markers. Only the two mitigations "
                       "the fixture genuinely lacks may be reported.",
+            arch="x86_64",
             tags=["negative", "mitigations"],
         ),
         Fixture(
@@ -178,6 +184,7 @@ def fixtures() -> List[Fixture]:
             rationale="Every DllCharacteristics mitigation bit is clear and relocations are "
                       "stripped, so each mitigation gap is a true positive and nothing else is.",
             pair="pe_hardened_benign.exe",
+            arch="x86_64",
             tags=["mitigations"],
         ),
 
@@ -196,6 +203,7 @@ def fixtures() -> List[Fixture]:
                       "no input source: strcpy's one call site must be located as a sink-only "
                       "row, and no source (recv, argv, getenv) may be invented for it.",
             pair="pe_patched_components.exe",
+            arch="x86_64",
             tags=["components", "crypto"],
             callsites={"strcpy": [("0x401100", "FUN_00401080")]},
         ),
@@ -209,6 +217,7 @@ def fixtures() -> List[Fixture]:
                       "mitigations on. The component is still inventoried (that is correct and "
                       "is LOW/HYPOTHESIS), but no weak-crypto finding may appear.",
             pair="pe_vulnerable_components.exe",
+            arch="x86_64",
             tags=["components", "crypto", "negative"],
         ),
 
@@ -223,6 +232,7 @@ def fixtures() -> List[Fixture]:
             rationale="The classic false positive: the words MD5 and SHA-1 appear in user-facing "
                       "prose, with no crypto API symbol anywhere. Documentation about a weak hash "
                       "is not use of a weak hash.",
+            arch="x86_64",
             tags=["negative", "anti-fp", "crypto"],
         ),
         Fixture(
@@ -237,6 +247,7 @@ def fixtures() -> List[Fixture]:
             rationale="A high-entropy .rsrc (compressed icons and media) with a normal import "
                       "table is an installer, not a packed binary. It must stay an INFO indicator "
                       "and must not become a MEDIUM packing finding - the documented anti-FP rule.",
+            arch="x86_64",
             tags=["negative", "anti-fp", "packing"],
         ),
         Fixture(
@@ -249,6 +260,7 @@ def fixtures() -> List[Fixture]:
             rationale="Two corroborating signals as the rule requires: high-entropy code/data "
                       "sections AND a two-import table resolving everything dynamically.",
             pair="pe_compressed_resources.exe",
+            arch="x86_64",
             tags=["packing"],
         ),
 
@@ -270,6 +282,7 @@ def fixtures() -> List[Fixture]:
                       "rows at confidence 0.40-0.55. Call sites: memcpy is called from two "
                       "functions, sprintf and CreateProcessW from one each; strncpy, "
                       "LoadLibraryW, malloc and fopen have no caller, so they stay unlocated.",
+            arch="x86_64",
             tags=["negative", "anti-fp", "source-to-sink"],
             chains=ChainExpectation(max_rows=12, max_tier="capability", max_confidence=0.20),
             callsites={"memcpy": [("0x401234", "FUN_00401200"), ("0x4013a0", "FUN_00401380")],
@@ -287,6 +300,7 @@ def fixtures() -> List[Fixture]:
                       "what a codebase mid-migration looks like. The chain must still be reported "
                       "- strcpy is genuinely there - but the mitigating symbols must be recorded "
                       "against it rather than ignored.",
+            arch="x86_64",
             tags=["negative", "anti-fp", "source-to-sink"],
             chains=ChainExpectation(max_rows=8, max_confidence=0.20, expect_mitigations=True),
         ),
@@ -305,6 +319,7 @@ def fixtures() -> List[Fixture]:
                       "and it is unsigned. High-entropy ASLR is a 64-bit property and must not be "
                       "reported on a PE32.",
             pair="pe32_hardened.exe",
+            arch="x86",
             tags=["mitigations", "pe32"],
         ),
         Fixture(
@@ -317,6 +332,7 @@ def fixtures() -> List[Fixture]:
             rationale="DEP, ASLR and CFG are declared, and the 32-bit LoadConfig carries a /GS "
                       "security cookie and a three-entry SafeSEH handler table. Only the missing "
                       "Authenticode signature is a correct finding.",
+            arch="x86",
             tags=["negative", "mitigations", "pe32"],
         ),
 
@@ -337,6 +353,7 @@ def fixtures() -> List[Fixture]:
                       "inside the same connection string is a duplicate the analyst has to merge, "
                       "and counts as a false positive.",
             pair="pe_password_ui_label.exe",
+            arch="x86_64",
             tags=["secrets"],
         ),
         Fixture(
@@ -351,6 +368,7 @@ def fixtures() -> List[Fixture]:
                       "'Password:' followed by the next NUL-terminated UI string - and no value "
                       "anywhere. A label is not a credential, so no secret finding may appear.",
             pair="pe_hardcoded_db_password.exe",
+            arch="x86_64",
             tags=["negative", "anti-fp", "secrets"],
         ),
 
@@ -371,6 +389,7 @@ def fixtures() -> List[Fixture]:
                       "nothing more. A user-mode finding (packing on a small import table, a "
                       "secret or crypto match on kernel API names) would be a false positive. "
                       "memcpy is a sink with no caller declared, so nothing may be located.",
+            arch="x86_64",
             tags=["negative", "driver"],
         ),
 
@@ -381,6 +400,7 @@ def fixtures() -> List[Fixture]:
                  strings=b"Configuration loaded\x00"),
             expected=set(ELF_BASELINE),
             rationale="PIE, NX via a non-executable GNU_STACK, and RELRO with BIND_NOW.",
+            arch="x86_64",
             tags=["negative", "mitigations", "elf"],
         ),
         Fixture(
@@ -390,6 +410,7 @@ def fixtures() -> List[Fixture]:
             expected=set(ELF_NO_MITIGATIONS),
             rationale="ET_EXEC, an executable GNU_STACK and no GNU_RELRO segment.",
             pair="elf_hardened",
+            arch="x86_64",
             tags=["mitigations", "elf"],
         ),
         Fixture(
@@ -401,6 +422,7 @@ def fixtures() -> List[Fixture]:
                       "GNU_STACK, RELRO and BIND_NOW, linking __stack_chk_fail and a FORTIFY "
                       "__memcpy_chk. Every mitigation the audit checks is present: the correct "
                       "answer is silence.",
+            arch="ARM",
             tags=["negative", "mitigations", "elf", "arm"],
         ),
         Fixture(
@@ -412,6 +434,7 @@ def fixtures() -> List[Fixture]:
                       "GNU_RELRO and neither canary nor FORTIFY symbols: the five ELF mitigation "
                       "gaps, read from the 32-bit program-header layout.",
             pair="elf_arm_hardened",
+            arch="ARM",
             tags=["mitigations", "elf", "arm"],
         ),
 

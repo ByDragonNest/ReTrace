@@ -627,9 +627,11 @@ def test_every_finding_under_a_key_is_cwe_graded():
     assert mixed["severity_understatements"] == ["weak-crypto/rc4: LOW below MEDIUM"]
 
 
-# The baseline records known defects (2 false positives, CWE mismatches, a severity overclaim).
-# Counting them is not enough: fixing one and introducing another kept every count equal. These
-# are the code review's three reproductions; each must now fail by name.
+# A baseline can record known defects (on main before W2-14: 2 false positives, 6 CWE mismatches,
+# a severity overclaim). Counting them is not enough: fixing one and introducing another kept
+# every count equal. These are the code review's three reproductions; each must fail by name.
+# W2-14 fixed them, so the committed baseline records none: the reproductions run against a
+# baseline recorded with those defects planted back, exactly as main's baseline recorded them.
 def _patched_analyze(monkeypatch, edit):
     from reforge import static_analysis
 
@@ -647,26 +649,57 @@ _PLANTED_SECRET = {"title": "Hardcoded secret: Plaintext password", "severity": 
                    "status": "INDICATOR", "vuln_type": "hardcoded_secret", "cwe": "CWE-798",
                    "evidence_source": "string scan", "evidence_type": "redacted match"}
 
+#: Where main (707fd89) reported the plaintext-password false positives fixed by W2-14.
+_PRE_W2_14_FP_FIXTURES = ("pe_hardcoded_db_password.exe", "pe_password_ui_label.exe")
 
-def _drop_ui_label_fp(name, findings):
-    if name == "pe_password_ui_label.exe":
-        return [f for f in findings
-                if metrics.finding_key(f) != "hardcoded-secret/plaintext-password"]
-    return findings
+
+def _pre_w2_14(name, findings, *, except_fp=(), except_cwe=()):
+    """The findings as main reported them before W2-14: the plaintext-password false positive on
+    the two secrets fixtures, DEP/NX and NX (GNU_STACK) as CWE-119, packing MEDIUM. `except_fp`
+    and `except_cwe` make a fixture's false positive or CWE mismatch fixed, whatever the product
+    reports, so each scenario is the same on any revision."""
+    out = []
+    for f in findings:
+        f = dict(f)
+        key = metrics.finding_key(f)
+        if key == "hardcoded-secret/plaintext-password" and name in _PRE_W2_14_FP_FIXTURES:
+            continue                                  # planted below, or fixed
+        if key in ("hardening/dep-nx", "hardening/nx-gnu-stack"):
+            f["cwe"] = "CWE-693" if name in except_cwe else "CWE-119"
+        if key == "packing/likely-packed-obfuscated":
+            f["severity"] = "MEDIUM"
+        out.append(f)
+    if name in _PRE_W2_14_FP_FIXTURES and name not in except_fp:
+        out.append(dict(_PLANTED_SECRET))
+    return out
+
+
+def _defective_baseline(tmp_path, monkeypatch):
+    """A baseline recorded with main's recorded defects planted back (and the patch removed)."""
+    _patched_analyze(monkeypatch, _pre_w2_14)
+    (tmp_path / "base").mkdir()
+    base = _run_corpus(tmp_path / "base")
+    monkeypatch.undo()
+    s = base["summary"]
+    # The planted defects are the ones main recorded, so these scenarios are the review's own.
+    assert (s["false_positives"], s["false_positives_on_negative_fixtures"],
+            s["cwe_mismatches"], s["severity_overclaims"]) == (2, 1, 6, 1), s
+    return base
 
 
 def test_review_b_a_fixed_fp_cannot_pay_for_a_new_one(tmp_path, monkeypatch):
     from benchmarks import run as runner
 
+    base = _defective_baseline(tmp_path, monkeypatch)
+
     def edit(name, findings):
-        findings = _drop_ui_label_fp(name, findings)
+        findings = _pre_w2_14(name, findings, except_fp=("pe_password_ui_label.exe",))
         if name == "elf_arm_hardened":
             findings.append(dict(_PLANTED_SECRET))
         return findings
 
     _patched_analyze(monkeypatch, edit)
     current = _run_corpus(tmp_path)
-    base = _baseline()
     assert current["summary"]["false_positives"] == base["summary"]["false_positives"]
     problems = runner.compare(current, base)
     assert "new false positive: elf_arm_hardened::hardcoded-secret/plaintext-password" in problems
@@ -677,18 +710,18 @@ def test_review_b_a_fixed_fp_cannot_pay_for_a_new_one(tmp_path, monkeypatch):
 def test_review_c_a_fixed_cwe_cannot_pay_for_a_new_mismatch(tmp_path, monkeypatch):
     from benchmarks import run as runner
 
+    base = _defective_baseline(tmp_path, monkeypatch)
+
     def edit(name, findings):
+        findings = _pre_w2_14(name, findings, except_cwe=("pe_unhardened.exe",))
         for f in findings:
-            key = metrics.finding_key(f)
-            if name == "pe_unhardened.exe" and key == "hardening/dep-nx":
-                f["cwe"] = "CWE-693"
-            if name == "pe32_unhardened.exe" and key == "hardening/control-flow-guard":
+            if (name == "pe32_unhardened.exe"
+                    and metrics.finding_key(f) == "hardening/control-flow-guard"):
                 f["cwe"] = "CWE-119"
         return findings
 
     _patched_analyze(monkeypatch, edit)
     current = _run_corpus(tmp_path)
-    base = _baseline()
     assert current["summary"]["cwe_mismatches"] == base["summary"]["cwe_mismatches"]
     problems = runner.compare(current, base)
     assert problems == [
@@ -699,23 +732,23 @@ def test_review_c_a_fixed_cwe_cannot_pay_for_a_new_mismatch(tmp_path, monkeypatc
 def test_review_e_a_new_fp_on_a_negative_fixture_fails(tmp_path, monkeypatch):
     from benchmarks import run as runner
 
+    base = _defective_baseline(tmp_path, monkeypatch)
+
     def edit(name, findings):
-        findings = _drop_ui_label_fp(name, findings)
+        findings = _pre_w2_14(name, findings, except_fp=("pe_password_ui_label.exe",))
         if name == "sys_minimal_driver.sys":
             findings.append(dict(_PLANTED_SECRET))
         return findings
 
     _patched_analyze(monkeypatch, edit)
-    problems = runner.compare(_run_corpus(tmp_path), _baseline())
+    problems = runner.compare(_run_corpus(tmp_path), base)
     assert ("new false positive: sys_minimal_driver.sys::hardcoded-secret/plaintext-password"
             in problems), problems
 
     # And the negative-fixture count is gated in its own right: trade the duplicate on a
     # positive fixture for a false positive on a negative one.
     def trade(name, findings):
-        if name == "pe_hardcoded_db_password.exe":
-            return [f for f in findings
-                    if metrics.finding_key(f) != "hardcoded-secret/plaintext-password"]
+        findings = _pre_w2_14(name, findings, except_fp=("pe_hardcoded_db_password.exe",))
         if name == "sys_minimal_driver.sys":
             findings.append(dict(_PLANTED_SECRET))
         return findings
@@ -724,10 +757,24 @@ def test_review_e_a_new_fp_on_a_negative_fixture_fails(tmp_path, monkeypatch):
     _patched_analyze(monkeypatch, trade)
     (tmp_path / "trade").mkdir()
     current = _run_corpus(tmp_path / "trade")
-    assert current["summary"]["false_positives"] == _baseline()["summary"]["false_positives"]
-    problems = runner.compare(current, _baseline())
+    assert current["summary"]["false_positives"] == base["summary"]["false_positives"]
+    problems = runner.compare(current, base)
     assert any(p.startswith("false positives on negative fixtures rose: 1 -> 2")
                for p in problems), problems
+
+
+def test_the_committed_baseline_no_longer_records_the_w2_14_defects():
+    """W2-14 fixed the five defects W2-11's fixtures found. A re-recorded baseline that carried
+    one of them again would turn it back into an accepted, known defect: it may not."""
+    summary = _baseline()["summary"]
+    assert not any(fp.endswith("::hardcoded-secret/plaintext-password")
+                   for fp in summary["false_positive_ids"]), summary["false_positive_ids"]
+    for defect in summary["claim_defects"]:
+        assert "reported CWE-119" not in defect, defect
+        assert "packing/likely-packed-obfuscated" not in defect, defect
+        assert "architecture mismatch" not in defect, defect
+    assert summary["arch_mismatches"] == 0
+    assert summary["by_cwe"]["CWE-798"]["fp"] == 0
 
 
 def test_the_class_table_does_not_lead_with_hardening():
@@ -785,8 +832,9 @@ def test_the_committed_baseline_records_the_per_class_view():
     assert data["schema"] >= 2
     summary = data["summary"]
     for field in ("by_class", "by_cwe", "severity_overclaims", "severity_understatements",
-                  "unparseable_severities", "cwe_mismatches", "claim_defects",
-                  "false_positive_ids", "false_positives_on_negative_fixtures"):
+                  "unparseable_severities", "cwe_mismatches", "arch_mismatches",
+                  "claim_defects", "false_positive_ids",
+                  "false_positives_on_negative_fixtures"):
         assert field in summary, f"the baseline does not record {field}"
     for group in list(summary["by_class"].values()) + list(summary["by_cwe"].values()):
         assert {"tp", "fp", "fn", "precision", "recall"} <= set(group)
