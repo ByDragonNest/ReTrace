@@ -588,16 +588,20 @@ def _lang_directive() -> str:
     return "\n\n## Response language\nAlways answer in English.\n"
 
 
-#: Local models get a short prompt built from `prompts/local_system.md` (what a finding is, how
-#: to act) and one workflow block for the mode they work in (`prompts/local_<mode>.md`). Both are
-#: versioned by `prompts.py`. Without a mode (the team lead, which runs no analysis tool) only
-#: the first part is sent.
+#: Local models get a short prompt built from `prompts/local_system.md` (what a finding is, the
+#: rules), `prompts/local_tools.md` (how to get a tool and read an uploaded file) and one workflow
+#: block for the mode they work in (`prompts/local_<mode>.md`). All are versioned by `prompts.py`.
+#: Without a mode (a role whose servers the workflow blocks do not name) there is no workflow
+#: block. Mode "lead" (the team lead: no search_tools, no analysis tools) gets the first part only.
 _LOCAL_MODES = ("static", "dynamic", "auto")
 
 
 def _local_prompt(mode: str | None) -> str:
     prompts = Path(__file__).parent / "prompts"
     text = (prompts / "local_system.md").read_text(encoding="utf-8")
+    if mode == "lead":
+        return text
+    text += (prompts / "local_tools.md").read_text(encoding="utf-8")
     if mode in _LOCAL_MODES:
         text += "\n" + (prompts / f"local_{mode}.md").read_text(encoding="utf-8")
     return text
