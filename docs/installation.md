@@ -232,7 +232,25 @@ that default. The built-in `dynamic` role sets `mode: dynamic`, and so must an o
 `$REFORGE_STATE_DIR/roles/dynamic.md` that also lists `ghidra`: otherwise it gets the static
 tools, and ReTrace logs a warning when it loads the role.
 
-A role may add read-only meta tools with `meta_tools:`. The only one today is `findings_review`,
+A local model gets only the meta tools its mode needs (`agent.LOCAL_META_TOOLS`):
+
+- `static` - search_tools, add_finding, attack_surface, record_dataflow and exploitability;
+- `dynamic` - search_tools, add_finding, exploitability, record_dataflow and wait_for_reload;
+- `auto` (a project's mode; roles are `static` or `dynamic`) - the static set, plus
+  wait_for_reload once the model has loaded a debugger tool other than the always-on probes.
+
+In every mode, review_leads comes only while deterministic leads are pending, uploaded artifacts
+add list_artifacts, parse_artifact and read_artifact (read_artifact within the role's
+`artifacts:` scope), and the meta tools the current workflow phase names are added (vuln_checklist
+while hunting, for example). The model can load any other meta tool it may use by calling
+search_tools with the tool's exact name. A cloud model gets them all.
+
+On a local model a role also gets its mode's short workflow in the prompt only when it has the
+server that workflow names: `ghidra` for `static`, `x64dbg` for `dynamic`.
+
+A role may add meta tools with `meta_tools:`. It names the ones its mode's local set leaves out
+but its work needs (the built-in `reconstruct` role: `consult_methodology`, `wait_for_reload`),
+or a role-only read-only tool. The only role-only tool today is `findings_review`,
 which lists the recorded findings with their cited evidence ids, the ids ReTrace could not find,
 and the engine's verdict where it disagrees. The built-in `validator` role sets
 `meta_tools: [findings_review]`; an override of it should too. Unknown names are ignored, and a

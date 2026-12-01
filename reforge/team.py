@@ -75,7 +75,8 @@ def _parse(path: Path) -> Optional[Dict[str, Any]]:
         # Which analysis-mode tools the role's preload pins (agent.resolve_mode_tools).
         "mode": mode,
         "artifacts": scope,
-        # Extra read-only meta tools (agent.ROLE_META_TOOLS); unknown names are ignored there.
+        # Extra meta tools: role-only ones (agent.ROLE_META_TOOLS), or ones a local model's mode
+        # set leaves out (agent.LOCAL_META_TOOLS); unknown names are ignored there.
         "meta_tools": _str_list(meta, "meta_tools", name),
         "max_steps": _max_steps(meta, name),
         "prompt": body.strip(),
