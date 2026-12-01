@@ -706,7 +706,7 @@ class SessionStore:
         remove_project_mirror(sid)
         try:
             from .engine import grounding as _grounding
-            _grounding.clear_cache()       # nothing parsed from the project's files is kept
+            _grounding.clear_cache(sid)    # nothing parsed from the project's files is kept
         except Exception:  # noqa: BLE001
             pass
         report["deleted"] = True

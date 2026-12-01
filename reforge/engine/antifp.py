@@ -62,9 +62,16 @@ def _text(f: Dict[str, Any]) -> str:
                      str(f.get("vuln_type") or ""), ev, str(f.get("location") or "")])
 
 
-#: Rules a host runtime observation corroborates: the sink was seen misbehaving at runtime,
-#: which is more than the reachable, unbounded call site the rule asks for.
+#: Rules a host runtime observation of the sink corroborates: the sink was seen at runtime,
+#: which is more than the reachable, unbounded call site the rule asks for. The caller decides
+#: whether the cited record observed the sink (`grounding.sink_bound_runtime`).
 RUNTIME_SATISFIES = frozenset({"overflow_from_strcpy_import"})
+_OVERFLOW_SINK = re.compile(r"(?i)\b(strcpy|strcat|memcpy|sprintf)\b")
+
+
+def overflow_sinks(f: Dict[str, Any]) -> List[str]:
+    """The sinks that trigger `overflow_from_strcpy_import` in this finding's text."""
+    return sorted({m.group(1).lower() for m in _OVERFLOW_SINK.finditer(_text(f))})
 
 
 def apply_rules(f: Dict[str, Any], *, runtime_proof: bool = False) -> Dict[str, Any]:

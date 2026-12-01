@@ -1041,6 +1041,9 @@ async def _handle_finding(session, args) -> Dict[str, Any]:
     try:
         role = getattr(session, "active_role", None)
         tool = f"llm:{role['name']}" if role else "llm:add_finding"
+        # Read the cited records for the grounded review off the event loop (W2-9).
+        from .engine import grounding as _grounding
+        await asyncio.to_thread(_grounding.prewarm, session, _cited_refs(args))
         added, record = session.admit_finding(args, origin=_intake.ORIGIN_LLM, tool=tool)
     except _intake.EvidenceRequired as exc:
         # ADR 0007 §2: the message names the evidence gap; nothing was stored.

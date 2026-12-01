@@ -178,9 +178,12 @@ def test_a_claim_held_down_by_an_anti_fp_rule_names_the_rule(llm_first):
 def test_a_host_runtime_record_satisfies_the_strcpy_rule(llm_first):
     """A runtime-confirmed strcpy overflow is not "an imported strcpy": no rule is named, the
     engine agrees on CONFIRMED_DYNAMIC, and the model is not asked for the runtime record it
-    already cites."""
+    already cites. The record must observe the sink itself (W2-9 fix round 2): a breakpoint on
+    the strcpy API."""
     s, eid = _session_with_ghidra()
-    rt = _runtime_record(s)
+    rt = s.add_evidence(evidence.make("x64dbg", "hit", json.dumps(
+        {"hit": True, "api": "msvcrt.dll!strcpy", "args": [1]}),
+        tool_name="x64dbg__BreakAtApiAndInspect"))
     text = _record(s, status="CONFIRMED_DYNAMIC", location="0x401200",
                    evidence_refs=[eid, rt])["text"]
     assert "anti-FP[overflow_from_strcpy_import]" not in text

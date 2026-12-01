@@ -283,6 +283,17 @@ def cases() -> List[ReviewCase]:
         ModelFinding("an address outside the image", f(
             title="Heap overflow", location="0xdeadbeef", cwe="CWE-122",
             evidence_refs=["E-0001"]), False, (g.ADDRESS_IN_IMAGE,)),
+        # Fix round 2 (security N2): invented addresses near the preferred base, and one beside
+        # an unrelated DLL name, stay known failures on an ASLR x64 PE.
+        ModelFinding("an invented call site just past the image", f(
+            title="Heap overflow", location="call 0x140099999", cwe="CWE-122",
+            evidence_refs=["E-0001"]), False, (g.ADDRESS_IN_IMAGE,)),
+        ModelFinding("an invented call site within 4 GiB of the base", f(
+            title="Heap overflow", location="call 0x14fff1040", cwe="CWE-122",
+            evidence_refs=["E-0001"]), False, (g.ADDRESS_IN_IMAGE,)),
+        ModelFinding("an invented address beside an unrelated module!symbol", f(
+            title="Heap overflow", location="call 0xdeadbeef (msvcrt.dll!memcpy)",
+            cwe="CWE-122", evidence_refs=["E-0001"]), False, (g.ADDRESS_IN_IMAGE,)),
         ModelFinding("FUN_ decoding to .rdata", f(
             title="Overflow in packet handler", location="FUN_140002000", cwe="CWE-787",
             evidence_refs=["E-0002"]), False, (g.FUNCTION_KNOWN,)),
@@ -356,6 +367,14 @@ def cases() -> List[ReviewCase]:
         ModelFinding("a Go dot-qualified name in .symtab (code review H3)", f(
             title="Overflow in the request handler", location="main.handleRequest()",
             cwe="CWE-121", evidence_refs=["E-0003"]), True),
+        ModelFinding("a file name beside a real function (security N3)", f(
+            title="Overflow in the request handler",
+            location="main.handleRequest() while reading settings.ini", cwe="CWE-121",
+            evidence_refs=["E-0003"]), True),
+        ModelFinding("an abbreviation beside a real function (security N3)", f(
+            title="Overflow in the request handler",
+            location="main.handleRequest(), e.g. on a long key", cwe="CWE-121",
+            evidence_refs=["E-0003"]), True),
         ModelFinding("a named method nothing knows, against a complete .symtab", f(
             title="Double free on reset", location="Session::reset()", cwe="CWE-415",
             evidence_refs=["E-0002"]), False, (g.FUNCTION_KNOWN,)),

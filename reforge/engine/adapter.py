@@ -220,11 +220,15 @@ def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
         if declared == st.CONFIRMED_DYNAMIC and not provenance.get("host_runtime"):
             why.append(NO_HOST_RUNTIME)
         why = list(dict.fromkeys(why))
-    # A cited runtime record the host produced is the corroboration the strcpy/memcpy rule
-    # asks for (ADR 0007 rule 3): a model's runtime-confirmed overflow is not "an import".
+    # A cited runtime record the host produced, bound to the sink (a breakpoint on the API, the
+    # arguments read at the call, a Frida sink trace naming it, or a breakpoint at the claimed
+    # call site), is the corroboration the strcpy/memcpy rule asks for, for a declared dynamic
+    # confirmation only. A WaitForBreak at the loader's breakpoint observes nothing of strcpy.
     antifp.apply_rules(g, runtime_proof=bool(
         provenance is not None and provenance.get("host_runtime")
-        and g["evidence_bundle"].get("runtime_observed")))
+        and declared == st.CONFIRMED_DYNAMIC
+        and g["evidence_bundle"].get("runtime_observed")
+        and _grounding.sink_bound_runtime(g, known or {}, antifp.overflow_sinks(g), grounding)))
     st.apply(g, declared)
     if why:
         g["status_reasons"] = list(g.get("status_reasons") or []) + why
