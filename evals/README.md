@@ -86,9 +86,16 @@ and from the session (what was stored):
 - **location_unresolved**: the location names no symbol or address of the target.
 - Engine review: **engine_disagreements**, and of those whether the engine or the model was closer
   to the truth (**engine_right**, **model_right**): the number ADR 0006 needs.
-- Tool use: **tool_errors**, **unoffered_calls**, **repeat_blocked**, **denied**,
-  **admission_refusals**, **tape_misses**, **stagnation_stops**, **step_limit_hits**, **crashes**,
-  **replay_drift**.
+- Tool use: **tool_errors** (W2-5 host codes for failures and host refusals, role scope),
+  **unoffered_calls**, **repeat_blocked**, **denied**, **admission_refusals**, **tape_misses**
+  (code `tape_miss`), **stagnation_stops**, **step_limit_hits**, **crashes**, **replay_drift**.
+  Each call's outcome is read from structure (the offered set, the repeat counter, the role
+  scope, the operator's answer, the host's `code`, the admission exception), never from the
+  text the model is shown; only the two loop ends are still read from the streamed text.
+- Feedback (W2-3): **dropped_text_calls** and **dropped_findings** (calls written as text that
+  the provider would not run, `TurnResult.dropped_calls`), **findings_feedback** (refusals and
+  dropped add_finding calls) and **findings_fixed_after_feedback** (followed by an admitted
+  add_finding of the same agent in the same run).
 - Cost: **model_calls**, **request_tokens_mean** (tokens per step, request size / 4: measured for
   scripted runs too), **request_tokens_max**, provider-reported **input/output_tokens**,
   **cost_usd**, **wall_s**; per workflow phase and per agent (lead, each role) in the details.
@@ -123,11 +130,15 @@ python3 -m evals.run --model replay --replay-mode strict --write-baseline evals/
 
 ## Live baseline (advisory)
 
+**Status: recorded at 4,096 served context; superseded after W2-15.** It is kept as the record
+of the pre-fix state and will be re-recorded once W2-15 makes Ollama serve the configured
+context.
+
 `baseline.local-qwen3-8b.json`: qwen3:8b on Ollama, `license-check`, 3 repeats, with the
 recorded trajectories in `cassettes/local-qwen3-8b/` (a real model's answers to a synthetic
-program; replaying them reproduces the baseline exactly). Its `meta.notes` say what to know
-before reading it, first of all that the model ran at a 4,096-token context. Compare a later live
-run with:
+program). They were recorded before W2-1, W2-3 and W2-5 changed what the model is shown, so a
+replay of them now drifts from the first request; its `meta.notes` say the rest. After W2-15,
+re-record it and compare a later live run with:
 
 ```sh
 python3 -m evals.run --model local:qwen3:8b --only license-check --repeats 3 \

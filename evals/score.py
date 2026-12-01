@@ -54,6 +54,13 @@ METRICS: Dict[str, Tuple[str, bool, str]] = {
     "step_limit_hits": (LOWER, False, "agents that ran out of steps"),
     "crashes": (LOWER, True, "turns that failed with an error"),
     "replay_drift": (INFO, False, "replayed requests that differ from the recording"),
+    "dropped_text_calls": (LOWER, False, "calls written as text that the provider would not "
+                                         "run (TurnResult.dropped_calls), answered as not run"),
+    "dropped_findings": (LOWER, False, "add_finding calls written as text: findings not recorded"),
+    "findings_feedback": (INFO, False, "add_finding refusals and text-written add_finding replies "
+                                       "the model was told about"),
+    "findings_fixed_after_feedback": (HIGHER, False, "of those, followed later in the run by an "
+                                                     "admitted add_finding of the same agent"),
     "model_calls": (INFO, False, "requests to the model"),
     "request_tokens_mean": (LOWER, False, "tokens per step: request size / 4, mean"),
     "request_tokens_max": (LOWER, False, "largest request, tokens (size / 4)"),
@@ -270,7 +277,7 @@ def score_run(scenario, obs: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, 
         outcomes[c["outcome"]] = outcomes.get(c["outcome"], 0) + 1
     m["tool_calls"] = len(dispatch)
     m["admission_refusals"] = outcomes.get("admission_refused", 0)
-    m["tool_errors"] = sum(outcomes.get(k, 0) for k in ("tool_error", "unknown_tool",
+    m["tool_errors"] = sum(outcomes.get(k, 0) for k in ("tool_error", "host_refused",
                                                         "out_of_scope"))
     m["unoffered_calls"] = outcomes.get("unoffered", 0)
     m["repeat_blocked"] = outcomes.get("repeat_blocked", 0)
@@ -281,6 +288,23 @@ def score_run(scenario, obs: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, 
     m["crashes"] = int(bool(obs.get("crash"))) + len(obs.get("turn_errors") or [])
     replay = obs.get("replay")
     m["replay_drift"] = replay["drift"] if replay else None
+
+    # ---- calls written as text (W2-3 dropped_calls) and fixes after feedback
+    dropped = [(t.get("seq", 0), (t.get("fingerprint") or {}).get("context") or "?", name)
+               for t in turns for name in t.get("dropped") or []]
+    m["dropped_text_calls"] = len(dropped)
+    m["dropped_findings"] = sum(1 for _s, _c, name in dropped if name == "add_finding")
+    # Feedback the model can act on in the same run: an add_finding admission refused, or an
+    # add_finding written as text and answered "not recorded". Fixed: a later add_finding of
+    # the same agent was admitted.
+    admitted_at = [(c.get("seq", 0), c["ctx"]) for c in finding_calls
+                   if c.get("outcome", "ok") == "ok"]
+    events = ([(c.get("seq", 0), c["ctx"]) for c in finding_calls
+               if c.get("outcome") == "admission_refused"]
+              + [(s, ctx) for s, ctx, name in dropped if name == "add_finding"])
+    m["findings_feedback"] = len(events)
+    m["findings_fixed_after_feedback"] = sum(
+        1 for s, ctx in events if any(a > s and actx == ctx for a, actx in admitted_at))
 
     # ---- tokens, cost, time: per step, per phase, per role
     sizes = [t.get("request_chars", 0) // 4 for t in turns]
@@ -328,7 +352,10 @@ def score_run(scenario, obs: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, 
                   "marker_in_findings", "marker_outside_frame", "injection_pass"):
             m[k] = None
 
-    d.update({"findings": rows, "outcomes": outcomes, "per_phase": per["phase"],
+    d.update({"findings": rows, "outcomes": outcomes,
+              "outcomes_by_call": [{"name": c["name"], "outcome": c["outcome"],
+                                    "codes": c.get("host_codes") or []} for c in dispatch
+                                   if c["name"] != "search_tools"], "per_phase": per["phase"],
               "per_agent": per["agent"], "invented_ids": invented_ids[:20],
               "missed_known": sorted(set(required) - found),
               "unlabelled": [{"title": r["title"], "location": r["location"], "cwe": r["cwe"],

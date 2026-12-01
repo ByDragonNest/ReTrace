@@ -5,15 +5,23 @@ never writes a finding itself, so every finding still enters through `engine/int
 State goes to a temporary directory: `evals.run` sets REFORGE_STATE_DIR before ReTrace is
 imported, and each run gets its own workspace.
 
-Two seams are borrowed for the duration of a run and restored afterwards (see the report on W2-2
-for the product hooks that would replace them): `agent.get_llm` returns the run's model, and
-`agent._dispatch` is wrapped to observe each tool call and its outcome.
+Three seams are borrowed for the duration of a run and restored afterwards (see the report on
+W2-2 for the product hooks that would replace them): `agent.get_llm` returns the run's model,
+`agent._dispatch` is wrapped to observe each tool call, and the run's own session's
+`admit_finding` is wrapped to see what admission did with each `add_finding`.
+
+How a call ended is read from structure, never from the text the model is shown: the step's
+`offered` set, the product's repeat counter, the role scope, the simulated operator's answer, the
+W2-5 `code` of the host result, and the exception admission raised. Only the two loop ends (step
+limit, stagnation) are still read from the text the agent streams: no event carries them.
 """
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import copy
+import itertools
+import json
 import re
 import tempfile
 import time
@@ -24,14 +32,16 @@ from typing import Any, Callable, Dict, Iterator, List, Optional
 from . import adapters, score
 from .scenario import Scenario, build_target, sha256_of
 
-# Product strings the harness reads (no structured event exists for them yet).
+# Product strings the harness still reads: the loop's own ends have no structured event yet.
 _STEP_LIMIT = "step limit reached"
 _STAGNATION = "repetitive loop with no progress"
-_REPEAT_BLOCKED = "You have already run this identical call"
-_UNOFFERED = "Refused: '"
-_DENIED = "DENIED by operator"
-_OUT_OF_SCOPE = "is outside your role's servers"
-_UNKNOWN = "Unknown tool:"
+
+#: W2-5 host codes for a call that reached a server (or tried to) and failed there.
+TOOL_FAILURE_CODES = {"tool_error", "tool_timeout", "tool_call_failed", "bad_tool_result",
+                      "server_stopped", "server_busy", "server_breaker_open",
+                      "server_not_connected"}
+#: W2-5 host codes for a call the host refused before any server saw it.
+HOST_REFUSAL_CODES = {"unknown_tool", "gateway_refused", "bad_arguments"}
 
 
 @contextlib.contextmanager
@@ -63,25 +73,39 @@ def patched(obj: Any, name: str, value: Any) -> Iterator[None]:
         setattr(obj, name, old)
 
 
-def outcome(name: str, is_error: bool, content: str) -> str:
-    """How a dispatched call ended, from the result the model was shown."""
+def call_signature(name: str, args: Any) -> str:
+    """The key `agent._dispatch` counts identical calls by (its repeat limit)."""
+    return name + ":" + json.dumps(args if isinstance(args, dict) else {}, sort_keys=True,
+                                   default=str)
+
+
+def outcome(*, is_error: bool, unoffered: bool, repeat_blocked: bool, out_of_scope: bool,
+            denied: bool, host_codes: List[Optional[str]], admission: Optional[str]) -> str:
+    """How a dispatched call ended, from what the product did, never from its message text.
+
+    In the order `_dispatch` decides: not offered, repeat-blocked, outside the role, denied by the
+    operator, then the host's W2-5 code, then admission for add_finding.
+    """
+    if unoffered:
+        return "unoffered"
+    if repeat_blocked:
+        return "repeat_blocked"
+    if out_of_scope:
+        return "out_of_scope"
+    if denied:
+        return "denied"
+    code = next((c for c in reversed(host_codes) if c), None)
+    if code == adapters.TAPE_MISS:
+        return "tape_miss"
+    if code in HOST_REFUSAL_CODES:
+        return "host_refused"
+    if code in TOOL_FAILURE_CODES:
+        return "tool_error"
+    if admission in ("evidence_required", "rejected"):
+        return "admission_refused"
     if not is_error:
         return "ok"
-    if adapters.TAPE_MISS_TEXT in content:
-        return "tape_miss"
-    if content.startswith(_UNOFFERED):
-        return "unoffered"
-    if content.startswith(_REPEAT_BLOCKED):
-        return "repeat_blocked"
-    if _DENIED in content:
-        return "denied"
-    if name == "add_finding":
-        return "admission_refused"
-    if _OUT_OF_SCOPE in content:
-        return "out_of_scope"
-    if _UNKNOWN in content:
-        return "unknown_tool"
-    return "tool_error"
+    return "tool_error"          # an agent-side failure (an artifact not found, a bad path)
 
 
 def _ctx(session) -> str:
@@ -158,9 +182,32 @@ def _run(scenario, model, *, repeat, target, mode, model_name, budget, host_fact
 
     session.request_approval = request_approval
     marker = (scenario.injection or {}).get("marker") or ""
+    # One order for model turns and tool calls, so "fixed after feedback" can tell what came first.
+    seq = itertools.count(1)
+
+    # What admission did with each add_finding: the record it stored, or the refusal it raised.
+    from reforge.engine import intake as _intake
+
+    admission: Dict[str, Any] = {}
+    real_admit = session.admit_finding
+
+    def admit_finding(finding, **kw):
+        try:
+            added, record = real_admit(finding, **kw)
+        except _intake.EvidenceRequired:
+            admission["result"] = "evidence_required"
+            raise
+        except _intake.FindingRejected:
+            admission["result"] = "rejected"
+            raise
+        admission["result"] = "admitted"
+        admission["record"] = _stored(record) if isinstance(record, dict) else None
+        return added, record
+
+    session.admit_finding = admit_finding  # type: ignore[method-assign]
 
     def observer() -> Dict[str, Any]:
-        return {"ctx_session": _ctx(session), "phase": _phase(session)}
+        return {"ctx_session": _ctx(session), "phase": _phase(session), "seq": next(seq)}
 
     recorder = adapters.RecordingLLM(model, model=model_name, budget=budget, observer=observer)
     if marker:
@@ -177,30 +224,53 @@ def _run(scenario, model, *, repeat, target, mode, model_name, budget, host_fact
     original_dispatch = agent._dispatch
 
     async def observed(session_, host_, registry_, tc, offered=None):
-        is_finding = tc.name == "add_finding"
+        from reforge import config, team
+
+        name = str(tc.name)
+        is_finding = name == "add_finding"
         known_before = sorted(str(e.get("id")) for e in session_.evidence) if is_finding else None
-        ctx, phase = _ctx(session_), _phase(session_)
+        ctx, phase, order = _ctx(session_), _phase(session_), next(seq)
+        qualified = registry_.qualified_for(name) if registry_ is not None else name
+        # Decided before the call, as _dispatch decides it.
+        unoffered = offered is not None and name not in offered
+        out_of_scope = ("__" in qualified and getattr(session_, "active_role", None) is not None
+                        and not team.tool_allowed(session_, qualified))
+        sig = call_signature(name, tc.input)
+        host_from = len(getattr(host_, "calls", []) or [])
+        approvals_from = len(approvals)
+        admission.clear()
         t0 = time.perf_counter()
         res = await original_dispatch(session_, host_, registry_, tc, offered=offered)
         content = str((res or {}).get("content") or (res or {}).get("text") or "")
         is_error = bool((res or {}).get("is_error"))
-        rec = {"ctx": ctx, "phase": phase, "name": tc.name,
+        limit = getattr(config, "REPEAT_CALL_LIMIT", 3)
+        repeat_blocked = (not unoffered
+                          and (getattr(session_, "_call_counts", {}) or {}).get(sig, 0) > limit)
+        # A delegate's window holds its role's calls; they are recorded by their own dispatch.
+        own_host = [] if name == "delegate" else list(
+            (getattr(host_, "calls", []) or [])[host_from:])
+        own_approvals = [] if name == "delegate" else approvals[approvals_from:]
+        rec = {"ctx": ctx, "phase": phase, "seq": order, "name": name,
                "input": copy.deepcopy(tc.input or {}), "is_error": is_error,
-               "outcome": outcome(tc.name, is_error, content),
+               "outcome": outcome(is_error=is_error, unoffered=unoffered,
+                                  repeat_blocked=repeat_blocked, out_of_scope=out_of_scope,
+                                  denied=any(not a["approved"] for a in own_approvals),
+                                  host_codes=[h.get("code") for h in own_host],
+                                  admission=admission.get("result") if is_finding else None),
+               "host_codes": [h.get("code") for h in own_host if h.get("code")],
                "content_head": content[:400], "wall_s": round(time.perf_counter() - t0, 4),
-               "offered": (tc.name in offered) if offered is not None else None}
+               "offered": (name in offered) if offered is not None else None}
         if is_finding:
-            args = tc.input or {}
             rec["evidence_before"] = known_before
-            stored = session_.find_finding(str(args.get("title") or ""),
-                                           str(args.get("location") or ""))
-            rec["stored"] = _stored(stored) if stored else None
+            rec["admission"] = admission.get("result")
+            rec["stored"] = admission.get("record")
         dispatched.append(rec)
         return res
 
     async def main():
-        host = await host_factory() if host_factory else adapters.TapedHost(scenario.catalog,
-                                                                            scenario.tape)
+        inner = await host_factory() if host_factory else adapters.TapedHost(scenario.catalog,
+                                                                             scenario.tape)
+        host = adapters.ObservedHost(inner)
         registry = ToolRegistry(host)
         try:
             await agent.run_turn(session, host=host, registry=registry,
