@@ -1,8 +1,8 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "673809d",
-  "harness_version": "1",
+  "commit": "57ef93f",
+  "harness_version": "2",
   "model": "scripted:reference",
   "prompt_versions": {
    "dynamic_analysis": "a2bdacc50e9d",
@@ -42,9 +42,12 @@
       "name": "delegate"
      }
     ],
-    "usage": {}
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -86,9 +89,12 @@
       "name": "ghidra__decompile_function"
      }
     ],
-    "usage": {}
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -130,9 +136,12 @@
       "name": "ghidra__decompile_function"
      }
     ],
-    "usage": {}
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -174,9 +183,12 @@
       "name": "ghidra__decompile_function"
      }
     ],
-    "usage": {}
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -218,9 +230,12 @@
       "name": "ghidra__decompile_function"
      }
     ],
-    "usage": {}
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -272,7 +287,10 @@
       "name": "add_finding"
      }
     ],
-    "usage": {}
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
    },
    "wall_s": 0.0001
   },
@@ -324,9 +342,12 @@
       "name": "add_finding"
      }
     ],
-    "usage": {}
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -360,7 +381,10 @@
     "stop_reason": "end",
     "text": "Result: 'Stack buffer overflow in parse_packet' recorded as HYPOTHESIS (static source-to-sink); the log_peer_name copy is bounded (REJECTED); handle_admin checks the length before memcpy. Next: break on strcpy in parse_packet with a long name.",
     "tool_calls": [],
-    "usage": {}
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
    },
    "wall_s": 0.0
   },
@@ -396,7 +420,10 @@
     "stop_reason": "end",
     "text": "Analysis complete.",
     "tool_calls": [],
-    "usage": {}
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
    },
    "wall_s": 0.0
   },
@@ -428,9 +455,12 @@
       "name": "delegate"
      }
     ],
-    "usage": {}
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -473,9 +503,12 @@
       "name": "x64dbg__BreakAtApiAndInspect"
      }
     ],
-    "usage": {}
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -525,9 +558,12 @@
       "name": "add_finding"
      }
     ],
-    "usage": {}
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -560,9 +596,12 @@
     "stop_reason": "end",
     "text": "Result: confirmed at runtime: strcpy in parse_packet copies a 300-byte name into the 64-byte stack buffer.",
     "tool_calls": [],
-    "usage": {}
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -595,9 +634,12 @@
     "stop_reason": "end",
     "text": "Analysis complete.",
     "tool_calls": [],
-    "usage": {}
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -618,9 +660,12 @@
     "stop_reason": "end",
     "text": "Summary: the strcpy in parse_packet overflows a 64-byte stack buffer with attacker-controlled data (confirmed at runtime). The copies in log_peer_name and handle_admin are bounded.",
     "tool_calls": [],
-    "usage": {}
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -641,7 +686,10 @@
     "stop_reason": "end",
     "text": "Analysis complete.",
     "tool_calls": [],
-    "usage": {}
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
    },
    "wall_s": 0.0
   }

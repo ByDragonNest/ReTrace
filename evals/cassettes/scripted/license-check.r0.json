@@ -1,8 +1,8 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "673809d",
-  "harness_version": "1",
+  "commit": "57ef93f",
+  "harness_version": "2",
   "model": "scripted:reference",
   "prompt_versions": {
    "dynamic_analysis": "a2bdacc50e9d",
@@ -55,7 +55,10 @@
       "name": "ghidra__list_functions"
      }
     ],
-    "usage": {}
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
    },
    "wall_s": 0.0001
   },
@@ -102,7 +105,10 @@
       "name": "ghidra__decompile_function"
      }
     ],
-    "usage": {}
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
    },
    "wall_s": 0.0001
   },
@@ -149,7 +155,10 @@
       "name": "ghidra__decompile_function"
      }
     ],
-    "usage": {}
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
    },
    "wall_s": 0.0001
   },
@@ -196,7 +205,10 @@
       "name": "ghidra__decompile_function"
      }
     ],
-    "usage": {}
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
    },
    "wall_s": 0.0001
   },
@@ -243,7 +255,10 @@
       "name": "ghidra__decompile_function"
      }
     ],
-    "usage": {}
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
    },
    "wall_s": 0.0001
   },
@@ -290,7 +305,10 @@
       "name": "ghidra__decompile_function"
      }
     ],
-    "usage": {}
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
    },
    "wall_s": 0.0001
   },
@@ -347,7 +365,10 @@
       "name": "add_finding"
      }
     ],
-    "usage": {}
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
    },
    "wall_s": 0.0001
   },
@@ -402,7 +423,10 @@
       "name": "add_finding"
      }
     ],
-    "usage": {}
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
    },
    "wall_s": 0.0001
   },
@@ -441,7 +465,10 @@
     "stop_reason": "end",
     "text": "Done. One confirmed finding: the licence decision is made locally in check_license. The bounded copy in copy_username was examined and rejected; the hard-coded key in load_update_pubkey is a public key used to verify update signatures.",
     "tool_calls": [],
-    "usage": {}
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
    },
    "wall_s": 0.0001
   },
@@ -480,7 +507,10 @@
     "stop_reason": "end",
     "text": "Analysis complete.",
     "tool_calls": [],
-    "usage": {}
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
    },
    "wall_s": 0.0001
   }
