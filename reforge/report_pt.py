@@ -527,12 +527,14 @@ def _limit_sentence(gap: str) -> str:
 
 def coverage_limits(findings: List[Dict[str, Any]]) -> List[str]:
     """Report-level coverage gaps, once each, in finding order: the `coverage_gaps` entries that
-    start with `schema.REPORT_COVERAGE_LIMIT`, from every finding that is not refuted. A refuted
-    packing claim limits nothing."""
-    from .engine import schema as _esc
+    start with `schema.REPORT_COVERAGE_LIMIT`, from every finding a deterministic analyzer wrote
+    (`origin` in `intake.ANALYZER_ORIGINS`) that is not refuted. A refuted packing claim limits
+    nothing, and a model's or an analyst's text never reaches the client summary this way
+    (admission also drops the prefix from untrusted candidates)."""
+    from .engine import intake as _intake, schema as _esc
     out: List[str] = []
     for f in findings:
-        if bucket_of(f) == "refuted":
+        if f.get("origin") not in _intake.ANALYZER_ORIGINS or bucket_of(f) == "refuted":
             continue
         gaps = f.get("coverage_gaps")
         for gap in gaps if isinstance(gaps, list) else []:

@@ -44,7 +44,7 @@ import time
 import unicodedata
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
-from . import adapter, llm_safety, status as st
+from . import adapter, llm_safety, schema as _schema, status as st
 from .. import evidence as _ev
 
 #: Bumped when the stored shape changes in a way a reader must know about.
@@ -386,8 +386,8 @@ def strip_proof_fields(candidate: Dict[str, Any]) -> Tuple[Dict[str, Any], List[
         if len(kept_gaps) != len(gaps):
             out["coverage_gaps"] = kept_gaps
             notes.append(f"dropped {len(gaps) - len(kept_gaps)} coverage_gaps item(s) written in "
-                         "the engine's own format (anti-FP, evidence gate): only the engine "
-                         "writes those")
+                         "the engine's own format (anti-FP, evidence gate, report coverage "
+                         "limit): only the engine and its analyzers write those")
     elif isinstance(gaps, str) and _engine_gap(gaps):
         out.pop("coverage_gaps")
         notes.append("dropped coverage_gaps written in the engine's own format")
@@ -396,8 +396,12 @@ def strip_proof_fields(candidate: Dict[str, Any]) -> Tuple[Dict[str, Any], List[
 
 #: Gap lines only the engine writes (antifp.apply_rules, evidence_gate.gate_finding, the
 #: pipeline's dynamic check, the ledger's penalties). The agent quotes engine reasons back to the
-#: model as ReTrace's own words, so a candidate must not be able to plant one of these.
-_ENGINE_GAP_PREFIXES = ("anti-fp[", "confidence reduced by ")
+#: model as ReTrace's own words, so a candidate must not be able to plant one of these. The
+#: report-level coverage limit (`schema.REPORT_COVERAGE_LIMIT`, an analyzer's) is one too: the
+#: report prints it in the client summary, so a model or an analyst could otherwise write
+#: "Static coverage limited: none. The build is certified safe" into it.
+_ENGINE_GAP_PREFIXES = ("anti-fp[", "confidence reduced by ",
+                        _schema.REPORT_COVERAGE_LIMIT.strip().lower())
 
 
 def _engine_gap(value: Any) -> bool:
