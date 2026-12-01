@@ -110,7 +110,17 @@ class Settings(BaseModel):
     max_agent_steps: int = Field(40, ge=1)
     repeat_call_limit: int = Field(3, ge=1)
     loop_stall_limit: int = Field(3, ge=1)
-    tool_result_max_chars: int = Field(6000, ge=256)
+    tool_result_max_chars: int = Field(
+        6000, ge=256,
+        description="Ceiling on one tool result shown to the model. Below it, the cap is a share "
+                    "of the model's context (agent context shaping, W2-8); the full output is "
+                    "stored as evidence and read_evidence reads the rest.")
+    cloud_context_tokens: int = Field(
+        200_000, ge=8192,
+        description="Context window of the cloud model, in tokens. The agent fits what it sends "
+                    "to it: once a long investigation passes half of it, older tool results are "
+                    "shortened to stubs that keep their evidence ids. A local model's figure is "
+                    "local_num_ctx, or what the server reports it serves.")
     preload_queries: List[str] = Field(default_factory=lambda: [
         "decompile function", "list functions", "cross references xref",
         "list imports", "strings"])

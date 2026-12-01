@@ -140,6 +140,12 @@ target's text. The
 engine's review disagrees and why; act on it while you can still fetch the evidence. To update a
 finding, call `add_finding` again with the SAME `title` and `location`.
 
+ReTrace stores every tool output whole, but you see a bounded part of it: a long result is cut
+(ReTrace's line after the frame says where), and on a long investigation older results become a
+stub that keeps the frame and its evidence id. The defect is often past the cut, deep in a long
+function, so call `read_evidence` with the id and `grep` for the sink (or an `offset`) rather than
+guessing or decompiling again; the id stays the one to cite.
+
 ## Knowledge references
 When you rely on `consult_methodology` or the knowledge base, cite the source in your text as
 (source: <document>, p. <page>), and include it in the finding's recommendation when it informed

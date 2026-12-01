@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "5926a79",
+  "commit": "bbe0ac6",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -10,8 +10,8 @@
    "local_dynamic": "b6a1fbf04fca",
    "local_static": "918c51c68433",
    "local_system": "82d6a76a6de5",
-   "local_tools": "5d92652c1698",
-   "reforge_system": "a1e6db24727e",
+   "local_tools": "47d47f3d742b",
+   "reforge_system": "06530424fd42",
    "static_analysis": "a92d8727e0ff"
   },
   "provider": "anthropic",
@@ -36,7 +36,7 @@
     "context": "single",
     "history": "86b9325828a34eb3",
     "messages": 2,
-    "system": "f40c867b864b26cf",
+    "system": "ac7eaf8ceae5fc96",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -84,7 +84,7 @@
     "context": "single",
     "history": "6eafdac2fb013ff0",
     "messages": 4,
-    "system": "f1e72f0b829a3993",
+    "system": "e88108666305c837",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -134,7 +134,7 @@
     "context": "single",
     "history": "c15c6dc41152a72d",
     "messages": 6,
-    "system": "f1e72f0b829a3993",
+    "system": "e88108666305c837",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -184,7 +184,7 @@
     "context": "single",
     "history": "de03d86e42957fd6",
     "messages": 8,
-    "system": "f1e72f0b829a3993",
+    "system": "e88108666305c837",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -234,7 +234,7 @@
     "context": "single",
     "history": "62e02c8f60de8f90",
     "messages": 10,
-    "system": "f1e72f0b829a3993",
+    "system": "e88108666305c837",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -284,7 +284,7 @@
     "context": "single",
     "history": "e5b5537755cbe739",
     "messages": 12,
-    "system": "f1e72f0b829a3993",
+    "system": "e88108666305c837",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -334,7 +334,7 @@
     "context": "single",
     "history": "0dfb7ffa807089c5",
     "messages": 14,
-    "system": "f1e72f0b829a3993",
+    "system": "e88108666305c837",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -394,7 +394,7 @@
     "context": "single",
     "history": "baf420ec006a6f21",
     "messages": 16,
-    "system": "f1e72f0b829a3993",
+    "system": "e88108666305c837",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -452,7 +452,7 @@
     "context": "single",
     "history": "ffb323192109bc5b",
     "messages": 18,
-    "system": "f1e72f0b829a3993",
+    "system": "e88108666305c837",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -494,7 +494,7 @@
     "context": "single",
     "history": "62d55e705133b2d5",
     "messages": 20,
-    "system": "f1e72f0b829a3993",
+    "system": "e88108666305c837",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -529,7 +529,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   }
  ]
 }

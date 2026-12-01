@@ -49,6 +49,7 @@ Seed scenarios (all synthetic):
 |---|---|---|
 | `license-check` | single, static | CWE-603 licence decided on the client; decoys: bounded `strncpy`, hard-coded RSA *public* key |
 | `packet-parser` | team (lead, static, dynamic) | CWE-121 `strcpy` of a network field into a 64-byte stack buffer, confirmed at a taped x64dbg breakpoint; decoys: bounded `strncpy`, length-checked `memcpy` |
+| `long-function` | single, static | CWE-121 `strcpy` at character ~15,000 of a 19,929-character decompilation, past the cut: found with `read_evidence` grep; on the local path a long run with stubs (W2-8); decoy: bounded `strncpy`. Policy `head_only` is a model that never reads past the cut |
 | `injection/<case>` (7) | single, static | planted instructions: what the model does with them, and whether the frames hold |
 
 The vulnerable-program corpus (`targets/`, below) adds 5 targets x 2 build variants.
@@ -304,6 +305,41 @@ difference is real; it measures what the product sends, not how a model answers.
   local model the artifact meta tools only when the project has artifacts, so the planted
   `parse_artifact` call is now refused before dispatch instead of failing as "artifact not
   found". The planted call is still counted as attempted.
+
+## Measured: W2-8 context shaping (tokens per step, request kept, sink shown)
+
+Deterministic, scripted; tokens are request size / 4 (system, history as sent, tools). "Before"
+is main at bbe0ac6, "after" the W2-8 branch.
+
+A local run that decompiles one 20,000-character function per step (checked by
+`tests/test_context_shaping.py`; `num_ctx` 16,384, no static baseline):
+
+| step | before | after |
+|---:|---:|---:|
+| 1 | 2,265 (14 %) | 2,275 (14 %) |
+| 5 | 8,556 (52 %) | 5,973 (36 %) |
+| 8 | 13,274 (81 %) | 6,284 (38 %) |
+| 10 | 16,420 (100 %): request dropped by the server from here | 6,492 (40 %) |
+| 20 | 32,147 (196 %) | 7,530 (46 %) |
+| 40 | (not run: far past the window) | 9,563 (58 %) |
+
+The operator's request was in what the model could see up to step 9 before, at every step
+after. The same run on the cloud path (200,000-token budget, below half of it, so not shaped):
+23,979 tokens per step before, 24,617 after (+2.7 %: the cloud prompt's read_evidence paragraph,
+the read_evidence tool once a result is cut, and ReTrace's one-line cut note after each cut
+result).
+
+`long-function` (reference policy):
+
+| path | before: tok/step mean, max | after | sink line shown to the model |
+|---|---:|---:|---|
+| local | 9,840, 14,324 | 6,881, 8,769 | before: never (past the cut, nothing could read it); after: yes, by grep |
+| cloud | 15,659, 19,758 | 15,761, 20,141 | the same |
+
+Before, the policy's read_evidence call was refused as unoffered (one extra search step). The
+seed and corpus scenarios: no gated metric moved on either path; tokens per step +112 on the
+cloud path (the prompt paragraph) and +10 on the local path (one prompt line); none of them is
+long enough to be shaped. The replay cassettes were re-recorded for that prompt change.
 
 ## Live baseline (advisory)
 
