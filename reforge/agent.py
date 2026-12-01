@@ -807,13 +807,19 @@ def _host_runtime_cited(session, stored: Dict[str, Any]) -> bool:
 def _engine_reasons(stored: Dict[str, Any]) -> List[str]:
     """The review's reasons plus the anti-FP rules that fired. A fired rule resets the status
     reasons (antifp.apply_rules re-runs the state model), so without it the model reads "no
-    observed use" and never learns which rule held the finding down."""
+    observed use" and never learns which rule held the finding down.
+
+    Built from the rule names in `antifp_fired` and the rule's own text in `antifp.RULES`, never
+    from `coverage_gaps`: that list also holds what the candidate wrote, so an "anti-FP[rule]: …"
+    line there can be the model's (or the target's) text dressed as the engine's.
+    """
+    from .engine import antifp as _antifp
     reasons = list((stored.get("deterministic_review") or {}).get("reasons") or [])
-    fired = set(stored.get("antifp_fired") or [])
-    for note in stored.get("coverage_gaps") or []:
-        m = re.match(r"anti-FP\[([a-z_]+)\]: ", str(note))
-        if m and m.group(1) in fired:
-            reasons.append(str(note))
+    why = {name: text for name, _trigger, _required, text in _antifp.RULES}
+    fired = stored.get("antifp_fired")
+    for name in (fired if isinstance(fired, list) else []):
+        if isinstance(name, str) and name in why:
+            reasons.append(f"anti-FP[{name}]: {why[name]}")
     return reasons
 
 

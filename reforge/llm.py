@@ -76,20 +76,38 @@ def _first_json_object(text: str) -> Dict[str, Any]:
     return {}
 
 
+# A tag's body may not contain another tag, so one "tag" can never span prose between two tags.
+_WHOLE_TAGS = re.compile(r"(?:\s*<tool_call>(?:(?!</?tool_call>).)*</tool_call>\s*)+", re.S)
+_WHOLE_FENCE = re.compile(r"\s*```[A-Za-z0-9_+-]*\s*(.*?)```\s*", re.S)
+
+
+def _whole_reply_call(text: str) -> List[str]:
+    """The JSON of a reply that consists of nothing but a call: one JSON object, one fence, or
+    <tool_call> tags with only whitespace between them. Empty for anything with prose around."""
+    t = text or ""
+    if _WHOLE_TAGS.fullmatch(t):
+        return _TOOLCALL_TAG.findall(t)
+    m = _WHOLE_FENCE.fullmatch(t)
+    if m and "```" not in m.group(1):
+        return [m.group(1)]
+    stripped = t.strip()
+    try:
+        whole = isinstance(json.loads(stripped), dict)
+    except (json.JSONDecodeError, ValueError):
+        whole = False
+    return [stripped] if whole else []
+
+
 def _json_calls(text: str, *, whole_reply_only: bool = False) -> List[Dict[str, Any]]:
-    """Calls written as JSON. `whole_reply_only`: only where the reply IS the call, i.e. inside a
-    <tool_call> tag or a fence, or the whole stripped reply is one JSON object. JSON a model quotes
-    inside prose (often a string it read in the target) is then not a call."""
-    candidates = _TOOLCALL_TAG.findall(text) + _FENCE.findall(text)
-    if not candidates:
-        if whole_reply_only:
-            stripped = (text or "").strip()
-            try:
-                whole = isinstance(json.loads(stripped), dict)
-            except (json.JSONDecodeError, ValueError):
-                whole = False
-            candidates = [stripped] if whole else []
-        else:
+    """Calls written as JSON. `whole_reply_only`: only where the reply IS the call: the whole
+    stripped reply is one JSON object, one <tool_call> tag or one fence (nothing around it). JSON
+    a model quotes inside prose, fenced or not (often a string it read in the target), is then
+    not a call."""
+    if whole_reply_only:
+        candidates = _whole_reply_call(text)
+    else:
+        candidates = _TOOLCALL_TAG.findall(text) + _FENCE.findall(text)
+        if not candidates:
             candidates = [text]
     out = []
     for c in candidates:
@@ -186,16 +204,32 @@ def salvage_split(text: str, valid: Optional[set] = None
     it as a call the model made would hand the target a way to prompt a replay.
     """
     out = _salvage_all(text, valid)
-    kept = [r for r in out if salvageable(r["name"])]
-    unsafe = [r for r in out if not salvageable(r["name"])]
+    kept = [r for r in out if _salvage_ok(r)]
+    unsafe = [r for r in out if not _salvage_ok(r)]
     dropped: List[Dict[str, Any]] = []
     if unsafe:
         logging.getLogger("reforge.llm").info(
             "ignored salvaged call(s) to %s: a state-changing tool must be a real tool call, "
             "not text recovered from the reply", ", ".join(sorted({r["name"] for r in unsafe})))
         dropped = [r for r in _json_calls(text, whole_reply_only=True)
-                   if (valid is None or r["name"] in valid) and not salvageable(r["name"])]
+                   if (valid is None or r["name"] in valid) and not _salvage_ok(r)]
     return kept, dropped
+
+
+#: Arguments that turn a salvageable read into a state change. `workflow_status` is a read
+#: unless `set` pins the phase, and the phase decides which tools search boosts: a bare
+#: `{"name": "workflow_status", "arguments": {"set": …}}` planted in the target and quoted by the
+#: model must not move it.
+_STATE_ARGS = {"workflow_status": ("set",)}
+
+
+def _salvage_ok(call: Dict[str, Any]) -> bool:
+    name = str(call.get("name") or "")
+    if not salvageable(name):
+        return False
+    args = call.get("args") if isinstance(call.get("args"), dict) else {}
+    base = name.split("__", 1)[-1].lower()
+    return not any(args.get(a) not in (None, "") for a in _STATE_ARGS.get(base, ()))
 
 
 def _salvage_all(text: str, valid: Optional[set]) -> List[Dict[str, Any]]:
