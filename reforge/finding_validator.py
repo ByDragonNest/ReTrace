@@ -68,8 +68,8 @@ def _category(stored: str, engine: str, bundle: Mapping[str, Any], sev: str) -> 
 
 
 def validate_finding(f: Dict[str, Any],
-                     known_evidence: Optional[Iterable[Mapping[str, Any]]] = None
-                     ) -> Dict[str, Any]:
+                     known_evidence: Optional[Iterable[Mapping[str, Any]]] = None,
+                     grounding: Optional[Any] = None) -> Dict[str, Any]:
     """Evaluate a single finding and return the structured verdict.
 
     `known_evidence` is the project's evidence store. Without it no cited id resolves, so a
@@ -78,7 +78,7 @@ def validate_finding(f: Dict[str, Any],
     """
     fx.enrich(f)
     sev = (f.get("severity") or "INFO").upper()
-    reviewed = _intake.engine_review(f, known_evidence=known_evidence)
+    reviewed = _intake.engine_review(f, known_evidence=known_evidence, grounding=grounding)
     review = reviewed.get("deterministic_review") or {}
     engine = st.normalize(review.get("status") or reviewed.get("status"))
     bundle = reviewed.get("evidence_bundle") or {}
@@ -129,6 +129,8 @@ def validate_finding(f: Dict[str, Any],
         "status": status,
         "engine_status": engine,
         "engine_reasons": list(review.get("reasons") or []),
+        "engine_agrees": review.get("agrees"),
+        "grounding": list(review.get("grounding") or []),
         "confidence": round(conf, 2),
         "exportable_as_confirmed": status == CONFIRMED,
         "warnings": warnings,
@@ -138,7 +140,9 @@ def validate_finding(f: Dict[str, Any],
 def validate_session(session) -> Dict[str, Any]:
     """Validate every finding of a session. Returns verdicts plus a summary."""
     known = getattr(session, "evidence", None) or []
-    results = [validate_finding(f, known) for f in (getattr(session, "findings", []) or [])]
+    ctx = session.grounding_context() if callable(getattr(session, "grounding_context", None)) \
+        else None
+    results = [validate_finding(f, known, ctx) for f in (getattr(session, "findings", []) or [])]
     summary = {
         "total": len(results),
         "confirmed": sum(1 for r in results if r["status"] == CONFIRMED),

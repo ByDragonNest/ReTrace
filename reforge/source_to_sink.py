@@ -126,6 +126,11 @@ class Chain:
     callsite: str = ""
     argument: str = ""
     validation_seen: bool = False
+    #: True only when someone has actually reviewed the code at the call site for a bounds or
+    #: sanitisation check (the model's `record_dataflow` with an explicit `validation_seen`). A
+    #: located call site is not a review: an xref listing says where the sink is called, not
+    #: what the code around it checks.
+    callsite_reviewed: bool = False
     confidence: float = 0.0
     notes: str = ""
     confirmed_dynamic: bool = False
@@ -210,6 +215,10 @@ def compute_confidence(chain: Chain) -> float:
     The cap is the point. Before it, a capability-tier chain could accumulate 0.55 from source
     weight plus "no validation seen" - where "not seen" meant nobody had looked, and absence of
     evidence was being scored as evidence of absence.
+
+    The same applies at a call site (W2-9): `validation_seen=False` on a row the xref job located
+    means nobody has read the code there yet, so "no validation seen" adds nothing until the call
+    site has been reviewed (`callsite_reviewed`).
     """
     tier = infer_tier(chain)
     c = _source_weight(chain.source)
@@ -219,8 +228,9 @@ def compute_confidence(chain: Chain) -> float:
         c += 0.07
     if chain.argument:
         c += 0.05
-    # "No validation seen" only counts once somebody has actually looked at the call site.
-    if not chain.validation_seen and chain.callsite:
+    # "No validation seen" only counts once somebody has actually reviewed the call site. A call
+    # site that is merely located (an xref) has not been looked at.
+    if chain.callsite and chain.callsite_reviewed and not chain.validation_seen:
         c += 0.10
     if chain.dataflow_traced:
         c += 0.10
@@ -334,7 +344,7 @@ def _candidate_note(ch: Chain) -> str:
 
 
 _CHAIN_FIELDS = ("source", "sink", "function", "callsite", "argument", "validation_seen",
-                 "confidence", "notes", "confirmed_dynamic", "evidence_refs", "tier",
+                 "callsite_reviewed", "confidence", "notes", "confirmed_dynamic", "evidence_refs", "tier",
                  "sink_class", "source_kind", "linkage", "dataflow_traced", "mitigating_symbols")
 
 
@@ -353,8 +363,12 @@ def _rehydrate(chain: Dict[str, Any]) -> Chain:
 
 def refine_chain(chain: Dict[str, Any], *, function: str = "", callsite: str = "",
                  argument: str = "", validation_seen: Optional[bool] = None,
-                 dataflow_traced: Optional[bool] = None) -> Dict[str, Any]:
-    """Enrich a chain with the observed call site / function / argument (static)."""
+                 dataflow_traced: Optional[bool] = None,
+                 callsite_reviewed: Optional[bool] = None) -> Dict[str, Any]:
+    """Enrich a chain with the observed call site / function / argument (static).
+
+    `validation_seen` alone is not a review: pass `callsite_reviewed=True` only when the code at
+    the call site was actually read for a check (a located call site is not)."""
     ch = _rehydrate(chain)
     if function:
         ch.function = function
@@ -364,6 +378,8 @@ def refine_chain(chain: Dict[str, Any], *, function: str = "", callsite: str = "
         ch.argument = argument
     if validation_seen is not None:
         ch.validation_seen = validation_seen
+    if callsite_reviewed is not None:
+        ch.callsite_reviewed = callsite_reviewed
     if dataflow_traced is not None:
         ch.dataflow_traced = dataflow_traced
     ch.tier = infer_tier(ch)

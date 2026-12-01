@@ -982,12 +982,19 @@ async def status():
     # An SDK that is not installed trumps everything the probe can say: the server may be fine
     # and the model pulled, and no turn will ever reach it.
     llm_error = llm.provider_problem() or llm_error
+    # Last: a server that answers, with the model, but serving less context than configured.
+    from . import llm_ollama
+    llm_context = llm_ollama.context_status()
+    llm_error = llm_error or llm_context.get("warning", "")
     return {
         "provider": config.LLM_PROVIDER,
         "llm_available": config.LLM_PROVIDER != "none",
         # None = not applicable (no provider, or a cloud one that is not probed from here)
         "llm_reachable": reachable,
         "llm_error": llm_error,
+        # Local provider: configured context, what Ollama serves (once a call has been made), and
+        # the warning when it is lower (W2-15). {} for other providers.
+        "llm_context": llm_context,
         # A setting that could not be read and changes what may run (the spend ceiling).
         "settings_problem": getattr(config, "PROJECT_BUDGET_UNREADABLE", ""),
         "llm_base_url": (model_gateway.display_url(config.LOCAL_BASE_URL)
@@ -2151,7 +2158,8 @@ async def validate_findings(pid: str):
     if not s:
         raise HTTPException(404, "project not found")
     from . import finding_validator as _fv
-    return _fv.validate_session(s)
+    # The grounded review reads the target and the evidence records: off the event loop.
+    return await asyncio.to_thread(_fv.validate_session, s)
 
 
 @app.get("/api/projects/{pid}/source-to-sink")

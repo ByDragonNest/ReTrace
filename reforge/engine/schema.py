@@ -93,8 +93,9 @@ def justified_cvss(f: Dict[str, Any],
       ReTrace host produced (`evidence.is_tool_record` and `evidence.is_host_produced`).
     Model text (`llm`), analyst notes (`user`), echo servers (`findings`) and bridge-posted
     records never justify a metric: a bridge record is output an external agent chose to post,
-    so citing it is the same self-certification as citing the model's own words (W2-9 decides
-    when a bridge record may ground a claim). A record stored before ADR 0007 has no producer
+    so citing it is the same self-certification as citing the model's own words (and the
+    grounded review, W2-9, never lets a bridge record ground a claim alone: it reports it as
+    unverifiable). A record stored before ADR 0007 has no producer
     label and is not counted either, because a bridge post and a host record looked the same
     then. Without `known` nothing can be checked, so nothing is justified.
 
