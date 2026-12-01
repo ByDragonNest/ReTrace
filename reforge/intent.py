@@ -53,7 +53,7 @@ _PATTERNS = [
     (DYNAMIC_ANALYSIS, re.compile(
         r"\bx64dbg\b|\bdebugger?\b|\bbreakpoint\b|\bbreak\b|\bregistri?\b|\bregisters?\b|"
         r"\bstep\b|\bdynamic\b|\bdinamic\w*|\bprocess(?:o)?\b.*\b(run|esegu|avvi)|"
-        r"\bmemoria\b|\bstack\b|\btrace\b", re.I)),
+        r"\bmemoria\b|\bstack\b", re.I)),
     (NETWORK_ANALYSIS, re.compile(
         r"\bpcap\b|\bwireshark\b|\btshark\b|\btraffic\w*|\bpacchett|\bnetwork\b|\bdns\b|\bhttp\b", re.I)),
     (REPORT_GENERATION, re.compile(
@@ -65,6 +65,42 @@ _PATTERNS = [
         r"\bdecompil\w*|\bdisassembl\w*|\bghidra\b|\bxref\b|\bcross[- ]reference|"
         r"\bimport\w*|\bfunzion\w*|\bfunction\w*|\bstatic\w*|\bstatica\b", re.I)),
 ]
+
+# ---- Mode-scoped preload ------------------------------------------------------------------
+# The analysis mode (the Static / Dynamic / Auto buttons) says what the run needs before any
+# text does: a static run reads decompiled code at the call sites of sinks, a dynamic run breaks
+# at those sinks and reads the real arguments. The tools below are loaded for the mode first and
+# a local model's capped tool list keeps them (agent.build_tools); text intent only adds tools on
+# top. Each entry is (exact tool name, fallback keyword query), so another decompiler or debugger
+# server with different names still resolves to its closest tool. Priority order: under a tight
+# cap the first ones are the ones that stay.
+_DECOMPILE = ("decompile_function", "decompile function")
+_MODE_TOOLS: Dict[str, List[tuple]] = {
+    "static": [_DECOMPILE,
+               ("get_xrefs_to", "references to address xref"),
+               ("list_imports", "list imports"),
+               ("list_strings", "list strings")],
+    "dynamic": [("ReadCallArguments", "read call arguments"),
+                ("BreakAtApiAndInspect", "breakpoint api inspect"),
+                _DECOMPILE,
+                ("BreakAndInspect", "breakpoint address inspect")],
+}
+_MODE_TOOLS["auto"] = _MODE_TOOLS["static"]      # auto starts with static triage
+_MODE_INTENT = {"static": STATIC_RE, "auto": STATIC_RE, "dynamic": DYNAMIC_ANALYSIS}
+
+
+def for_mode(mode: Optional[str]) -> Dict[str, Any]:
+    """The preload an analysis mode needs: {intent, tools: [(exact, query)], queries, reason}.
+
+    Unknown modes are treated as "auto". `queries` are the mode intent's retrieval queries, used
+    for a button-launched run (no typed text) on top of the pinned `tools`.
+    """
+    key = mode if mode in _MODE_TOOLS else "auto"
+    intent = _MODE_INTENT[key]
+    return {"intent": intent, "tools": list(_MODE_TOOLS[key]),
+            "queries": list(_INTENT_QUERIES[intent]),
+            "reason": f"analysis mode '{key}' → intent {intent}"}
+
 
 # Artifact-type → intent (an uploaded Procmon XML strongly implies procmon_import).
 _ARTIFACT_INTENT = {
