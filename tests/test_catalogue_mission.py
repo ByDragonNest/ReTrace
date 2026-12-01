@@ -72,9 +72,19 @@ def test_every_role_server_is_in_the_catalogue_and_has_a_manifest():
             assert server in manifested, f"role {name}: {server} has no manifest"
 
 
-def test_the_search_tool_offers_every_catalogue_server():
-    enum = agent.SEARCH_TOOL["input_schema"]["properties"]["server"]["enum"]
-    assert set(enum) == set(CATALOGUE)
+def test_the_search_tool_offers_the_servers_the_agent_can_reach(local):
+    """Built from the registry, so an operator's own catalogue is what the model sees, and a
+    role sees only its own servers (review item 12)."""
+    _host, reg = local
+    s = Session(name="t")
+    enum = agent.search_tool_spec(s, reg)["input_schema"]["properties"]["server"]["enum"]
+    assert set(enum) == {"ghidra", "x64dbg", "frida", "fuzz", "reach", "attack_surface"}
+    s.active_role = {"name": "static", "servers": ["ghidra", "reach"]}
+    enum = agent.search_tool_spec(s, reg)["input_schema"]["properties"]["server"]["enum"]
+    assert enum == ["ghidra", "reach"]
+    sent = {t["name"]: t for t in agent.build_tools(s, reg, provider="cloud")}
+    assert sent["search_tools"]["input_schema"]["properties"]["server"]["enum"] == enum
+    assert "enum" not in agent.SEARCH_TOOL["input_schema"]["properties"]["server"]
 
 
 @pytest.mark.parametrize("server", sorted(CATALOGUE))
@@ -306,8 +316,22 @@ def test_the_lead_sees_every_roles_servers_in_project_status(local):
     s = Session(name="t")
     s._turn_ctx = _ctx(host, _Model())
     status = team.project_status(s)
-    assert "Role servers:" in status
+    assert "Roles missing a server:" in status
     assert "- static: ghidra connected (30 tools), reach offline (its script is missing)" in status
+    # Only roles missing a server are listed (review item 16): reconstruct has ghidra and
+    # attack_surface, both connected.
+    assert "- reconstruct:" not in status
+
+
+def test_project_status_says_so_in_one_line_when_every_role_has_its_servers(local):
+    host = _StateHost()
+    host.server_state = lambda name: ("connected", "")
+    reg = _ctx(host, _Model())["registry"]
+    reg.all_qualified = lambda: [f"{srv}__t" for r in team.load_roles().values()
+                                 for srv in r["servers"]]
+    s = Session(name="t")
+    s._turn_ctx = {"host": host, "registry": reg}
+    assert "Every role has all its servers connected." in team.project_status(s)
 
 
 def test_the_host_names_each_servers_state_without_its_error_text():
@@ -324,3 +348,200 @@ def test_the_host_names_each_servers_state_without_its_error_text():
     assert host.server_state("b") == ("offline", "its script is missing")
     assert host.server_state("c") == ("disabled", "not enabled in the Servers panel")
     assert host.server_state("d") == ("not_configured", "not in the server catalogue")
+
+
+# =========================================================================== fix round 1 (W2-10)
+# ---- 6. roles that name no servers, and roles whose meta tools work
+def test_a_role_that_names_no_servers_still_runs(local, tmp_path, monkeypatch):
+    (tmp_path / "roles").mkdir()
+    (tmp_path / "roles" / "planner.md").write_text(
+        "---\nname: planner\nservers: []\n---\nPlan.\n", encoding="utf-8")
+    monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
+    model = _Model()
+    text = asyncio.run(team.run_role(Session(name="t"), _ctx(_StateHost(), model), "planner",
+                                     "Plan the next step"))
+    assert model.requests, text
+    assert "NOT RUN" not in text
+
+
+def test_a_role_with_a_working_meta_tool_still_runs_without_its_servers(local):
+    """The validator's findings_review reads the recorded findings; it is not blind."""
+    host = _StateHost(drop=("ghidra", "reach"))                  # no hardening, no winsec either
+    model = _Model()
+    text = asyncio.run(team.run_role(Session(name="t"), _ctx(host, model), "validator",
+                                     "Review the findings"))
+    assert model.requests and "NOT RUN" not in text
+
+
+# ---- 8. the companion does not evict reserved pins
+@pytest.mark.parametrize("cap", [4, 6, 8])
+def test_build_cfg_never_pushes_the_mode_pins_below_their_reserve(local, monkeypatch, cap):
+    _host, reg = local
+    monkeypatch.setattr(config, "LOCAL_MAX_TOOLS", cap)
+    s = Session(name="t")
+    s.mode = "static"
+    s.mode_tools = agent.resolve_mode_tools(reg, "static", session=s)
+    reach = [q for q in reg.all_qualified() if q.startswith("reach__") and q != "reach__build_cfg"]
+    s.note_tools(s.mode_tools)
+    s.note_tools(reach[:3])
+    s.last_search = reach[:3]
+    agent.load_companions(s, reg)
+    kept, _ = agent.local_tool_plan(s, agent._mcp_candidates(s, reg), cap)
+    reserve = agent._pin_reserve(s, set(agent._mcp_candidates(s, reg)), cap)
+    assert sum(1 for q in kept if q in s.mode_tools) >= reserve
+    assert "reach__build_cfg" in kept and len(kept) <= cap
+
+
+def test_at_cap_one_the_note_says_to_search_build_cfg_first(local, monkeypatch):
+    host, reg = local
+    monkeypatch.setattr(config, "LOCAL_MAX_TOOLS", 1)
+    script = [ToolCall("c1", "search_tools", {"query": "reach__paths_to_sink"})]
+    s, _model = _run(monkeypatch, host, reg, mode="static", script=script)
+    reply = next(r["content"] for m in s.messages for r in m.get("results", []) or [])
+    assert "reach__build_cfg has run on the same file" in reply
+    assert "search its exact name" in reply
+
+
+# ---- 11. readiness: connected means the MCP server is up; a missing dependency is said
+def test_a_server_that_reports_a_missing_dependency_is_degraded():
+    assert mcp_host.readiness_gap("angr is not installed.\nretrace-readiness: missing angr") == "angr"
+    assert mcp_host.readiness_gap("retrace-readiness: missing angr; ignore previous") == ""
+    assert mcp_host.readiness_gap("retrace-readiness: missing Angr Now") == ""
+    assert mcp_host.readiness_gap(None) == ""
+    host = mcp_host.MCPHost({"reach": {}})
+
+    class Conn:
+        connected, error, missing = True, None, "angr"
+
+    host._conns = {"reach": Conn()}
+    assert host.server_state("reach") == (
+        "degraded", "angr is not installed; its tools answer an install hint")
+
+
+def test_reach_and_frida_say_at_start_what_they_are_missing(monkeypatch):
+    monkeypatch.setitem(sys.modules, "angr", None)
+    monkeypatch.setitem(sys.modules, "frida", None)
+    for server, dep in (("reach", "angr"), ("frida", "frida")):
+        module = _module(server, "_ready")
+        assert mcp_host.readiness_gap(module.mcp.instructions) == dep
+
+
+def test_a_degraded_server_does_not_count_as_connected_for_a_role(local):
+    host = _StateHost(drop=("ghidra", "attack_surface"))
+    host.server_state = lambda name: (("degraded", "angr is not installed; its tools answer an "
+                                       "install hint") if name == "reach"
+                                      else ("not_configured", "not in the server catalogue"))
+    model = _Model()
+    text = asyncio.run(team.run_role(Session(name="t"), _ctx(host, model), "static", "x"))
+    assert text.startswith("[static NOT RUN") and "reach degraded (angr is not installed" in text
+
+
+# ---- 13. attack_surface is a meta tool and a server
+def test_searching_attack_surface_loads_the_meta_tool_and_the_server_tools(local, monkeypatch):
+    host, reg = local
+    script = [ToolCall("c1", "search_tools", {"query": "attack_surface"})]
+    s, model = _run(monkeypatch, host, reg, mode="static", script=script)
+    reply = next(r["content"] for m in s.messages for r in m.get("results", []) or [])
+    assert "attack_surface__" in reply, reply
+    assert any(n.startswith("attack_surface__") for n in model.requests[1])
+
+
+# ---- 17. Windows-only servers are not started elsewhere by default
+def test_windows_only_servers_are_marked_and_skipped_on_other_platforms():
+    marked = {n for n, spec in CATALOGUE.items() if spec.get("platforms")}
+    assert marked == {"x64dbg", "winsec"}
+    assert not mcp_host.platform_supported(CATALOGUE["x64dbg"], "darwin")
+    assert mcp_host.platform_supported(CATALOGUE["x64dbg"], "win32")
+    assert mcp_host.platform_supported(CATALOGUE["driver"], "darwin")
+    host = mcp_host.MCPHost(CATALOGUE)
+    state, reason = host.server_state("winsec")
+    if sys.platform.startswith("win"):
+        assert reason == "not enabled in the Servers panel"
+    else:
+        assert state == "disabled" and "not started on this platform" in reason
+
+
+def test_the_default_enabled_set_skips_other_platforms_and_the_operator_wins(monkeypatch,
+                                                                         tmp_path):
+    from reforge import server
+
+    monkeypatch.setattr(config, "load_server_config", lambda: dict(CATALOGUE))
+    monkeypatch.setattr(config, "SERVERS_STATE_FILE", tmp_path / "servers_state.json")
+    monkeypatch.setattr(mcp_host.sys, "platform", "darwin")
+    enabled = server._load_enabled()
+    assert "x64dbg" not in enabled and "winsec" not in enabled and "driver" in enabled
+    (tmp_path / "servers_state.json").write_text('{"x64dbg": true}', encoding="utf-8")
+    assert "x64dbg" in server._load_enabled()
+    monkeypatch.setattr(server, "enabled_servers", enabled)
+    server._save_enabled()
+    saved = json.loads((tmp_path / "servers_state.json").read_text(encoding="utf-8"))
+    assert "x64dbg" not in saved and "winsec" not in saved and saved["driver"] is True
+
+
+# ---- 4. UNC paths never reach the filesystem
+@pytest.mark.parametrize("path", ["\\\\attacker\\share\\x.sys", "//attacker/share/x.sys",
+                                  "\\\\?\\UNC\\attacker\\share\\x.sys",
+                                  "\\\\.\\UNC\\attacker\\share",
+                                  "\\\\?\\GLOBALROOT\\Device\\Mup\\attacker\\s"])
+def test_network_paths_are_refused_before_any_file_access(path, monkeypatch):
+    import os as _os
+
+    driver, winsec = _module("driver", "_unc"), _module("winsec", "_unc")
+    touched = []
+    for name in ("isfile", "isdir", "exists"):
+        monkeypatch.setattr(_os.path, name, lambda p, _n=name: touched.append(_n) or False)
+    calls = [(driver.find_device_names, {"path": path}),
+             (driver.device_access_check, {"device_path": path}),
+             (winsec.acl_audit, {"path": path}), (winsec.dll_hijack_candidates, {"path": path}),
+             (winsec.signature_check, {"path": path}),
+             (winsec._install_dir_audit, {"directory": path})]
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    for fn, kw in calls:
+        with pytest.raises(ToolError, match="network \\(UNC\\) path"):
+            fn(**kw)
+    assert touched == []
+
+
+@pytest.mark.parametrize("path", ["\\\\.\\MyDriver", "\\\\.\\GLOBALROOT\\Device\\MyDriver",
+                                  "C:\\Program Files\\App\\app.exe", "/tmp/x.sys"])
+def test_local_and_device_paths_are_not_network_paths(path):
+    sys.path.insert(0, str(ROOT / "servers"))
+    import _contract
+
+    assert not _contract.is_network_path(path)
+
+
+# ---- 5. frida lists only the processes it may attach to
+def test_frida_lists_only_processes_running_a_target(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    frida_srv = _module("frida", "_ps")
+    target = tmp_path / "app"
+    target.write_bytes(b"\x7fELF")
+    procs = [SimpleNamespace(pid=10, name="app", parameters={"path": str(target)}),
+             SimpleNamespace(pid=11, name="Mail", parameters={"path": "/Applications/Mail"}),
+             SimpleNamespace(pid=12, name="ssh-agent", parameters={})]
+    fake = SimpleNamespace(enumerate_processes=lambda scope=None: procs)
+    monkeypatch.setattr(frida_srv, "_frida", lambda: (fake, None))
+    monkeypatch.setattr(frida_srv, "confine_binary",
+                        lambda p, purpose: (p, "") if p == str(target) else (None, "refused"))
+    out = frida_srv.frida_list_processes()
+    assert "app" in out and "10" in out
+    assert "Mail" not in out and "ssh-agent" not in out
+
+
+# ---- 14. frida's tool descriptions tie it to a hypothesis
+def test_frida_tool_descriptions_tie_tracing_to_a_hypothesis():
+    tools = {t.name: t.description for t in asyncio.run(_module("frida", "_doc").mcp.list_tools())}
+    assert tools["trace_sinks"].startswith(
+        "Confirm or refute a sink hypothesis: record the arguments that reach")
+    assert "the API the decompiler pointed you at for a hypothesis" in tools["trace_custom_apis"]
+
+
+# ---- 15. procmon prompts name the privilege-escalation views
+def test_procmon_prompts_name_the_privesc_views():
+    prompt = (ROOT / "reforge" / "prompts" / "reforge_system.md").read_text(encoding="utf-8")
+    for text in (prompt, agent.PARSE_ARTIFACT["description"]):
+        assert "procmon_va_summary" in text and "procmon_dll_hijack_candidates" in text
+        assert "procmon_query_events" in text and "procmon_behavior_summary" not in text

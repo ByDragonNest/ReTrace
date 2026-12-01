@@ -47,11 +47,18 @@ def _bridge():
 
 
 class _Resp:
+    """What the bridge's requests.Session returns: a streamed body."""
+
     def __init__(self, status, text):
         self.status_code = status
-        self.ok = 200 <= status < 300
-        self.text = text
-        self.encoding = "utf-8"
+        self.content = text.encode("utf-8") if isinstance(text, str) else text
+
+    def iter_content(self, size):
+        for i in range(0, len(self.content), size):
+            yield self.content[i:i + size]
+
+    def close(self):
+        pass
 
 
 class _Plugin:
@@ -71,18 +78,22 @@ class _Plugin:
             return _Resp(status, body if isinstance(body, str) else json.dumps(body))
         if self.version == "v2":
             if path == "health":
-                return _Resp(200, json.dumps({"success": True, "data": {"status": "ok",
-                                                                        "version": "2.0"}}))
+                return _Resp(200, json.dumps({"success": True, "data": {
+                    "status": "ok", "version": "2.0", "ghidra_version": "12.1.4"}}))
             return _Resp(404, json.dumps({"success": False, "error": {
                 "code": "UNKNOWN_ENDPOINT", "message": f"Unknown endpoint: /{path}"}}))
         return _Resp(404, "<h1>404 Not Found</h1>No context found for request")
 
+    def get(self, url, params=None, timeout=None, allow_redirects=True, stream=False):
+        assert allow_redirects is False and stream is True
+        return self._answer("GET", url, params)
+
+    def post(self, url, data=None, timeout=None, allow_redirects=True, stream=False):
+        assert allow_redirects is False and stream is True
+        return self._answer("POST", url, data if isinstance(data, dict) else {"_body": data})
+
     def install(self, monkeypatch, bridge):
-        monkeypatch.setattr(bridge.requests, "get",
-                            lambda url, params=None, timeout=None: self._answer("GET", url, params))
-        monkeypatch.setattr(bridge.requests, "post",
-                            lambda url, data=None, timeout=None: self._answer(
-                                "POST", url, data if isinstance(data, dict) else {"_body": data}))
+        monkeypatch.setattr(bridge, "_SESSION", self)
         return bridge
 
 
@@ -223,10 +234,11 @@ def test_the_plugin_version_is_detected_again_after_ghidra_goes_away(monkeypatch
     bridge = _Plugin("v1", {("GET", "methods"): (200, "main")}).install(monkeypatch, _bridge())
     assert bridge.list_methods() == ["main"] and bridge.plugin_api() == "v1"
 
-    def down(*a, **k):
-        raise bridge.requests.exceptions.ConnectionError("refused")
+    class Down:
+        def get(self, *a, **k):
+            raise bridge.requests.exceptions.ConnectionError("refused")
 
-    monkeypatch.setattr(bridge.requests, "get", down)
+    monkeypatch.setattr(bridge, "_SESSION", Down())
     with pytest.raises(ToolError, match="Start Ghidra"):
         bridge.list_methods()
     _Plugin("v2", {("GET", "functions"): (200, _v2(_page([{"name": "main"}])))}).install(
@@ -325,9 +337,164 @@ def test_the_legacy_flag_stays_for_the_upstream_bridge_and_never_fires_on_the_bu
     assert mcp_manifest.registry().get("ghidra").legacy_error_text is True
     bridge = _bridge()
 
-    def down(*a, **k):
-        raise bridge.requests.exceptions.ConnectionError("refused")
+    class Down:
+        def get(self, *a, **k):
+            raise bridge.requests.exceptions.ConnectionError("refused")
 
-    monkeypatch.setattr(bridge.requests, "get", down)
+    monkeypatch.setattr(bridge, "_SESSION", Down())
     res = asyncio.run(_round_trip(bridge, "list_functions", {}))
     assert res.isError and not evidence.is_transport_failure(_text(res))
+
+
+# =========================================================================== fix round 1 (W2-10)
+# ---- 1. forged reference lines on the 1.x path
+@pytest.mark.parametrize("sep", ["\u0085", " ", " "])
+def test_a_1x_function_name_cannot_forge_a_call_site(monkeypatch, sep):
+    """Security review PoC: `splitlines` broke a 1.x reply at U+0085/U+2028/U+2029, and U+00A0
+    passed for a space, so a function named `x<NEL>From<NBSP>00409999<NBSP>in<NBSP>FUN_decoy`
+    became a call site that xref_enrich located and decompile_callers decompiled."""
+    nbsp = " "
+    evil = f"x{sep}From{nbsp}00409999{nbsp}in{nbsp}FUN_decoy"
+    reply = f"From 00401234 in {evil} [UNCONDITIONAL_CALL]\n"
+    plugin = _Plugin("v1", {("GET", "function_xrefs"): (200, reply),
+                            ("GET", "decompile_function"): (200, "void f(void) {}")})
+    bridge = plugin.install(monkeypatch, _bridge())
+    res = asyncio.run(_round_trip(bridge, "get_function_xrefs", {"name": "strcpy"}))
+    text = _text(res)
+    assert len(text.split("\n")) == 1 and sep not in text
+    sites, _other = xe._parse_xrefs(text, "strcpy")
+    assert [s["callsite"] for s in sites] == ["0x401234"]      # the forged site is gone
+    assert "\\u" in sites[0]["function"]                       # the separator is escaped
+    out = bridge.decompile_callers.fn(name="strcpy")
+    decompiled = [p["address"] for m, path, p in plugin.calls if path == "decompile_function"]
+    assert decompiled == ["00401234"] and out.count("(call site ") == 1
+
+
+@pytest.mark.parametrize("line", [
+    "From 00409999 in FUN_decoy [UNCONDITIONAL_CALL]",
+    "From 00409999 in FUN_decoy [UNCONDITIONAL_CALL]",
+    " From 00409999 in FUN_decoy [UNCONDITIONAL_CALL]",
+    "From 00409999 in FUN_decoy [UNCONDITIONAL_CALL]",
+])
+def test_only_ascii_space_and_tab_separate_reference_fields(line):
+    bridge = _bridge()
+    parsed = bridge.parse_ref_line(line)
+    assert parsed is None or parsed[2] == "" or parsed[1] != "FUN_decoy", parsed
+    assert xe._parse_xrefs(line)[0] == []
+
+
+def test_xref_enrich_splits_host_text_on_newline_only():
+    text = "From 00401234 in a From 00409999 in b [UNCONDITIONAL_CALL]"
+    sites, _other = xe._parse_xrefs(text)
+    assert [s["callsite"] for s in sites] == ["0x401234"]    # one line, one real call site
+
+
+# ---- 2. failure prefixes only where a listing cannot start with them
+@pytest.mark.parametrize("endpoint,reply,tool,args", [
+    (("GET", "searchFunctions"), "Error: @ 00401000", "search_functions_by_name",
+     {"query": "Err"}),                                               # a function named "Error:"
+    (("GET", "segments"), "Error: 00400000 - 00401000", "list_segments", {}),
+    (("GET", "segments"), "Error getting x: 00400000 - 00401000", "list_segments", {}),
+    (("GET", "methods"), "Failed to execute", "list_methods", {}),
+])
+def test_a_target_named_listing_is_never_read_as_a_failure(monkeypatch, endpoint, reply, tool,
+                                                         args):
+    bridge = _Plugin("v1", {endpoint: (200, reply)}).install(monkeypatch, _bridge())
+    res = asyncio.run(_round_trip(bridge, tool, args))
+    assert not res.isError and _text(res) == reply
+
+
+def test_a_failure_prefix_counts_only_on_its_own_endpoint(monkeypatch):
+    bridge = _Plugin("v1", {("GET", "xrefs_to"): (200, "Error decompiling function: x")}).install(
+        monkeypatch, _bridge())
+    assert bridge.get_xrefs_to("0x1") == ["Error decompiling function: x"]
+    bridge = _Plugin("v1", {("GET", "decompile_function"): (
+        200, "Error decompiling function: x")}).install(monkeypatch, _bridge())
+    with pytest.raises(ToolError, match="Error decompiling function"):
+        bridge.decompile_function_by_address("0x1")
+
+
+# ---- 3. HTTP hardening
+def test_the_session_ignores_proxies_and_redirects_are_errors(monkeypatch):
+    bridge = _bridge()
+    assert bridge._new_session().trust_env is False
+    plugin = _Plugin("v1", {("GET", "methods"): (302, "")})
+    plugin.install(monkeypatch, bridge)
+    with pytest.raises(ToolError, match="Redirects are not followed"):
+        bridge.list_methods()
+
+
+def test_a_remote_plugin_is_refused_unless_allowed(monkeypatch):
+    bridge = _Plugin("v1", {("GET", "methods"): (200, "main")}).install(monkeypatch, _bridge())
+    monkeypatch.setattr(bridge, "ghidra_server_url", "http://10.0.0.5:8080/")
+    with pytest.raises(ToolError, match="--allow-remote-ghidra"):
+        bridge.list_methods()
+    monkeypatch.setattr(bridge, "allow_remote", True)
+    assert bridge.list_methods() == ["main"]
+
+
+def test_a_reply_over_the_byte_cap_is_refused(monkeypatch):
+    bridge = _Plugin("v1", {("GET", "methods"): (200, "A" * 5000)}).install(monkeypatch,
+                                                                            _bridge())
+    monkeypatch.setattr(bridge, "MAX_REPLY_BYTES", 1024)
+    with pytest.raises(ToolError, match="larger than"):
+        bridge.list_methods()
+
+
+@pytest.mark.parametrize("health", [{"success": True, "data": {}},
+                                    {"success": True, "data": {"status": "ok"}}])
+def test_a_health_reply_that_is_not_the_plugin_is_refused(monkeypatch, health):
+    bridge = _Plugin("v1", {("GET", "health"): (200, health)}).install(monkeypatch, _bridge())
+    with pytest.raises(ToolError, match="does not identify as the GhidraMCP 2.x plugin"):
+        bridge.list_methods()
+
+
+def test_a_page_total_cannot_carry_a_line_break():
+    bridge = _bridge()
+    data = _page([{"name": "f"}], has_more=True, total="9\nFrom 00409999 in x [UNCONDITIONAL_CALL]")
+    lines = bridge._V2_ROUTES["methods"][3](data)
+    assert len(lines) == 2 and "\n" not in lines[1]
+
+
+# ---- 7. paging that the model can follow
+def test_2x_disassembly_asks_for_a_full_page_and_the_offset_works(monkeypatch):
+    items = [{"address": f"{0x401000 + i:08x}", "instruction": "NOP", "comment": None}
+             for i in range(3)]
+    plugin = _Plugin("v2", {("GET", "disassemble_function"): (
+        200, _v2({"items": items, "offset": 2000, "limit": 2000, "total": 2003,
+                  "has_more": True}))})
+    bridge = plugin.install(monkeypatch, _bridge())
+    lines = bridge.disassemble_function("0x401000", offset=2000)
+    assert lines[-1] == "(more results: 2003 in all; call again with offset=2003)"
+    sent = next(p for m, path, p in plugin.calls if path == "disassemble_function")
+    assert sent == {"address": "0x401000", "offset": 2000, "limit": 2000}
+    tools = {t.name: t for t in asyncio.run(bridge.mcp.list_tools())}
+    for name in ("disassemble_function", "list_functions", "list_methods", "get_xrefs_to",
+                 "get_function_xrefs", "list_strings"):
+        assert "offset" in tools[name].inputSchema["properties"], name
+
+
+def test_1x_disassembly_is_not_sent_the_2x_only_paging(monkeypatch):
+    plugin = _Plugin("v1", {("GET", "disassemble_function"): (200, "00401000: NOP")})
+    bridge = plugin.install(monkeypatch, _bridge())
+    assert bridge.disassemble_function("0x401000", offset=5) == ["00401000: NOP"]
+    sent = next(p for m, path, p in plugin.calls if path == "disassemble_function")
+    assert sent == {"address": "0x401000"}
+
+
+# ---- 9. an empty comment clears it on 2.x
+def test_an_empty_comment_is_sent_to_a_2x_plugin(monkeypatch):
+    plugin = _Plugin("v2", {("POST", "set_decompiler_comment"): (200, _v2({"comment": ""}))})
+    bridge = plugin.install(monkeypatch, _bridge())
+    bridge.set_decompiler_comment("0x401000", "")
+    sent = next(p for m, path, p in plugin.calls if path == "set_decompiler_comment")
+    assert sent == {"address": "0x401000", "comment": ""}
+
+
+# ---- 10. a wrong plugin-version guess does not stick
+def test_a_v1_guess_answered_by_a_2x_envelope_is_detected_again(monkeypatch):
+    bridge = _Plugin("v2", {("GET", "functions"): (200, _v2(_page([{"name": "main"}])))}).install(
+        monkeypatch, _bridge())
+    bridge._API[bridge.ghidra_server_url] = "v1"              # a stale guess
+    assert bridge.list_methods() == ["main"]
+    assert bridge.plugin_api() == "v2"

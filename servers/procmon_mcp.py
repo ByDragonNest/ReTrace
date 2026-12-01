@@ -341,11 +341,10 @@ def procmon_query_events(trace_id: str = "", operation: str = "", path_contains:
 @mcp.tool()
 def procmon_behavior_summary(trace_id: str = "", process_name: str = "",
                              limit_paths: int = 25) -> str:
-    """Summarize behavior from a loaded Procmon trace: process start, loaded images, files,
-    registry. `trace_id` comes from procmon_load_xml.
-
-    This is intentionally analytical and compact, better for LLM consumption than dumping all events.
-    """
+    """Context for a privilege-escalation hypothesis: which images, files and registry keys a
+    process of the loaded Procmon trace touched, compactly. Start with procmon_va_summary or
+    procmon_dll_hijack_candidates; use this when a candidate needs its surroundings.
+    `trace_id` comes from procmon_load_xml."""
     trace = _trace(trace_id)
     evs = [e for e in trace["events"] if _match(e.get("Process_Name", ""), process_name)]
     ops = Counter(e.get("Operation", "") for e in evs)

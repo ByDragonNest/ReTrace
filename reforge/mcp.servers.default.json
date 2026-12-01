@@ -145,7 +145,7 @@
       "args": [
         "servers/winsec_mcp.py"
       ],
-      "comment": "Deployment privilege escalation on Windows: install-directory and file ACLs writable by standard users, services (unquoted paths, weak DACLs), DLL search-order hijacking, Authenticode signatures. dll_hijack_candidates is static and works on any OS; the ACL, service and signature checks need Windows and answer with an error that says so on other systems.",
+      "comment": "Deployment privilege escalation on Windows: install-directory and file ACLs writable by standard users, services (unquoted paths, weak DACLs), DLL search-order hijacking, Authenticode signatures. dll_hijack_candidates is static and works on any OS; the ACL, service and signature checks need Windows and answer with an error that says so on other systems. Not started by default on macOS or Linux; enable it in the Servers panel for the static DLL-hijack check there.",
       "tags": [
         "privesc",
         "acl",
@@ -157,7 +157,10 @@
         "windows"
       ],
       "risk_class": "sensitive_read",
-      "cost": "medium"
+      "cost": "medium",
+      "platforms": [
+        "windows"
+      ]
     },
     "frida": {
       "transport": "stdio",
@@ -200,7 +203,7 @@
       "args": [
         "servers/x64dbg.py"
       ],
-      "comment": "Start x64dbg with the HTTP plugin and the target loaded. This wrapper also exposes x64dbg_process_state / x64dbg_check_consistent_state: use them before declaring a process terminated.",
+      "comment": "Start x64dbg with the HTTP plugin and the target loaded. This wrapper also exposes x64dbg_process_state / x64dbg_check_consistent_state: use them before declaring a process terminated. Windows only: not started by default on macOS or Linux; enable it in the Servers panel to drive x64dbg on a remote Windows machine (point the bridge at its plugin).",
       "tags": [
         "debug",
         "dynamic",
@@ -215,7 +218,10 @@
         "debuggee-liveness"
       ],
       "risk_class": "dynamic_execution",
-      "cost": "high"
+      "cost": "high",
+      "platforms": [
+        "windows"
+      ]
     },
     "procmon": {
       "transport": "stdio",

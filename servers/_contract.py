@@ -28,7 +28,31 @@ from typing import Any, Callable, Optional
 
 from mcp.server.fastmcp.exceptions import ToolError
 
-__all__ = ["ToolError", "offload"]
+__all__ = ["ToolError", "offload", "is_network_path", "refuse_network_path"]
+
+
+def is_network_path(path: str) -> bool:
+    """Whether `path` names a file on another machine (UNC). On Windows, opening one - even
+    checking that it exists - sends the analyst's NTLM credentials to that machine, so a path the
+    model chose (or the target planted) must never be one. Covers `\\\\host\\share`, `//host`,
+    `\\\\?\\UNC\\`, `\\\\.\\UNC\\` and the redirector devices behind GLOBALROOT."""
+    p = str(path or "").strip().replace("/", "\\").upper()
+    if not p.startswith("\\\\"):
+        return False
+    if p.startswith(("\\\\?\\UNC\\", "\\\\.\\UNC\\")):
+        return True
+    if p.startswith(("\\\\?\\", "\\\\.\\")):
+        return any(dev in p for dev in ("\\DEVICE\\MUP", "\\??\\UNC\\",
+                                        "\\DEVICE\\LANMANREDIRECTOR", "\\DEVICE\\WEBDAVREDIRECTOR"))
+    return True                                              # \\host\share
+
+
+def refuse_network_path(path: str, what: str = "path") -> None:
+    """Raise ToolError when `path` is a network (UNC) path."""
+    if is_network_path(path):
+        raise ToolError(f"{what} {path!r} is a network (UNC) path and was refused: opening it "
+                        "would send this machine's Windows credentials to another host. Copy the "
+                        "file to a local folder and pass that path.")
 
 #: Worker threads one offloaded tool may hold at a time, running or abandoned.
 DEFAULT_SLOTS = 2

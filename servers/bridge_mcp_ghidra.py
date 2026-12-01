@@ -44,7 +44,7 @@ import threading
 import time
 import unicodedata
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import requests
 from mcp.server.fastmcp import FastMCP
@@ -61,7 +61,7 @@ except ImportError:  # pragma: no cover - the bridge copied without servers/_con
 
 #: This bridge's version, recorded into evidence through manifests/ghidra.json (kept equal by a
 #: test). Bump it with any change to a tool's output.
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 DEFAULT_GHIDRA_SERVER = "http://127.0.0.1:8080/"
 
@@ -73,8 +73,11 @@ SLOW_TIMEOUT = 60
 _SLOW_ENDPOINTS = {"decompile", "decompile_function", "disassemble_function"}
 # The composite helpers below make several plugin calls; they stop at this budget and say so.
 COMPOSITE_BUDGET = 180   # below their timeout_seconds (240) in manifests/ghidra.json
-#: Functions asked for when `list_functions` talks to a 2.x plugin, which pages every list.
-_ALL_FUNCTIONS = 20000
+#: The most a 2.x plugin returns per page (it caps `limit` there); asked for by the listings that
+#: have no limit of their own (list_functions, disassemble_function).
+_V2_MAX_PAGE = 2000
+#: The largest reply read from the plugin. Past it the reply is refused, not held in memory.
+MAX_REPLY_BYTES = 16 * 1024 * 1024
 
 logger = logging.getLogger(__name__)
 
@@ -82,22 +85,50 @@ mcp = FastMCP("ghidra-mcp")
 
 # Initialize ghidra_server_url with default value
 ghidra_server_url = DEFAULT_GHIDRA_SERVER
+#: Set by --allow-remote-ghidra. Off: the bridge talks to a plugin on this machine only.
+allow_remote = False
+_LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 
-#: Plugin URL -> "v1" or "v2". Detected on first use; forgotten when the plugin stops answering,
-#: so a Ghidra restarted with the other plugin version is detected again.
+#: Plugin URL -> "v1" or "v2". Detected on first use; forgotten when the plugin stops answering
+#: or answers in the other API, so a Ghidra restarted with the other plugin is detected again.
 _API: Dict[str, str] = {}
 _API_LOCK = threading.Lock()
+
+
+def _new_session() -> requests.Session:
+    session = requests.Session()
+    # No proxy from the environment or the OS settings (the macOS system proxy applied before):
+    # the plugin is on this machine, and its replies must not pass through anything else.
+    session.trust_env = False
+    return session
+
+
+#: One HTTP session for every call to the plugin, made on first use.
+_SESSION: Optional[requests.Session] = None
+_SESSION_LOCK = threading.Lock()
+
+
+def _session() -> requests.Session:
+    global _SESSION
+    with _SESSION_LOCK:
+        if _SESSION is None:
+            _SESSION = _new_session()
+        return _SESSION
 
 
 def _timeout(endpoint: str) -> int:
     return SLOW_TIMEOUT if endpoint in _SLOW_ENDPOINTS else TIMEOUT
 
 
+def _forget_api() -> None:
+    with _API_LOCK:
+        _API.pop(ghidra_server_url, None)
+
+
 def _unreachable(endpoint: str, exc: Exception) -> ToolError:
     # The error contract (W2-5): a call that did not happen raises, so the MCP client sees
     # `isError` and ReTrace never records "Request failed" as evidence.
-    with _API_LOCK:
-        _API.pop(ghidra_server_url, None)
+    _forget_api()
     if isinstance(exc, requests.exceptions.Timeout):
         return ToolError(f"Ghidra did not answer '{endpoint}' within {_timeout(endpoint)}s. "
                          "Retry once; for a very large function, read it in parts with "
@@ -106,24 +137,99 @@ def _unreachable(endpoint: str, exc: Exception) -> ToolError:
                      "the GhidraMCP plugin enabled and the target program open, then retry.")
 
 
-def _http_error(endpoint: str, response) -> ToolError:
+def _http_error(endpoint: str, reply: "_Reply") -> ToolError:
     hint = ""
-    if response.status_code == 404:
+    if reply.status_code == 404:
         hint = (" The plugin does not have this endpoint: check that the GhidraMCP plugin "
                 "(release 1.x or 2.x) is the one listening at " + ghidra_server_url + ".")
-    return ToolError(f"Ghidra answered '{endpoint}' with HTTP {response.status_code}: "
-                     f"{response.text.strip()[:400]}{hint}")
+    elif 300 <= reply.status_code < 400:
+        hint = " Redirects are not followed: point --ghidra-server at the plugin itself."
+    return ToolError(f"Ghidra answered '{endpoint}' with HTTP {reply.status_code}: "
+                     f"{_one_line(reply.text)[:400]}{hint}")
+
+
+def _check_target() -> None:
+    """Refuse a plugin URL that is not on this machine unless --allow-remote-ghidra was given."""
+    try:
+        host = (urlparse(ghidra_server_url).hostname or "").lower()
+    except ValueError:
+        host = ""
+    if host not in _LOOPBACK and not allow_remote:
+        raise ToolError(f"Refusing to talk to a Ghidra plugin at {ghidra_server_url}: the bridge "
+                        "only talks to a plugin on this machine (127.0.0.1). To use a remote "
+                        "Ghidra on purpose, add --allow-remote-ghidra to the ghidra entry.")
+
+
+class _Reply:
+    """A plugin reply read whole, within MAX_REPLY_BYTES."""
+
+    __slots__ = ("status_code", "ok", "text")
+
+    def __init__(self, status_code: int, text: str):
+        self.status_code = int(status_code)
+        self.ok = 200 <= self.status_code < 300          # a 3xx is not success here
+        self.text = text
+
+
+def _request(method: str, endpoint: str, *, params: Optional[dict] = None,
+             data: Any = None) -> _Reply:
+    """One HTTP request to the plugin: no proxy, no redirects, at most MAX_REPLY_BYTES read."""
+    _check_target()
+    url = urljoin(ghidra_server_url, endpoint)
+    try:
+        if method == "GET":
+            response = _session().get(url, params=params, timeout=_timeout(endpoint),
+                                    allow_redirects=False, stream=True)
+        else:
+            response = _session().post(url, data=data, timeout=_timeout(endpoint),
+                                     allow_redirects=False, stream=True)
+        try:
+            chunks, size = [], 0
+            for chunk in response.iter_content(64 * 1024):
+                size += len(chunk)
+                if size > MAX_REPLY_BYTES:
+                    raise ToolError(f"Ghidra's reply to '{endpoint}' is larger than "
+                                    f"{MAX_REPLY_BYTES // (1024 * 1024)} MB and was not read. "
+                                    "Ask for less: a smaller limit, an offset, one function.")
+                chunks.append(chunk)
+        finally:
+            response.close()
+    except requests.exceptions.RequestException as e:
+        raise _unreachable(endpoint, e) from None
+    return _Reply(response.status_code, b"".join(chunks).decode("utf-8", errors="replace"))
 
 
 # --------------------------------------------------------------------------- text hygiene
+_HIDDEN = ("Cc", "Cf", "Zl", "Zp")
+
+
 def _one_line(value: Any) -> str:
     """A field from the program (a name, a label) on one line: control and format characters
-    (newlines, bidi overrides, zero-width marks) become spaces. A function name must not be able
-    to start a line of its own, such as a forged `From ... [UNCONDITIONAL_CALL]`."""
+    (newlines, NEL, line and paragraph separators, bidi overrides, zero-width marks) become
+    spaces. A function name must not be able to start a line of its own, such as a forged
+    `From ... [UNCONDITIONAL_CALL]`."""
     if value is None:
         return ""
-    out = [" " if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") else ch for ch in str(value)]
+    out = [" " if unicodedata.category(ch) in _HIDDEN else ch for ch in str(value)]
     return " ".join("".join(out).split())
+
+
+def _visible(line: str) -> str:
+    """One line of a 1.x reply with every control and format character except the tab escaped
+    as `\\uXXXX`: U+0085, U+2028 and U+2029 can no longer end a line further down the pipeline
+    (Python's `splitlines` breaks on them), and a bidi override cannot reorder what is shown."""
+    if line.isascii() and line.isprintable():
+        return line
+    return "".join(f"\\u{ord(ch):04x}" if ch != "\t" and unicodedata.category(ch) in _HIDDEN
+                   else ch for ch in line)
+
+
+def _v1_lines(text: str) -> List[str]:
+    """A 1.x reply's lines. Split on "\\n" only, a trailing "\\r" dropped, then `_visible`."""
+    lines = (text or "").split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [_visible(line[:-1] if line.endswith("\r") else line) for line in lines]
 
 
 def _escape(value: Any) -> str:
@@ -161,70 +267,104 @@ def _ref_type(value: Any) -> str:
 
 
 # --------------------------------------------------------------------------- 1.x in-band failures
-#: Whole replies of the 1.x plugin that say the call failed (GhidraMCPPlugin.java 1.4, sent with
-#: HTTP 200). Matched against a one-line reply only: Ghidra names cannot contain spaces, and a
-#: listing line always starts with an address or a name, so no listing reads as one of these.
-_V1_FAILED_EXACT = {
-    "No program loaded": "Open the target program in Ghidra's CodeBrowser, then retry.",
-    "Address is required": "Pass the address in hex, e.g. 0x401000.",
-    "Function name is required": "Pass the function name.",
-    "Search term is required": "Pass a non-empty query.",
+#: The 1.x plugin's failure replies (GhidraMCPPlugin.java 1.4, sent with HTTP 200), per endpoint:
+#: (exact replies, prefixes). Only a one-line reply is tested, and only against what THAT
+#: endpoint can answer. Listings (names, segments, strings) get exact replies only, which contain
+#: spaces that Ghidra names cannot; prefixes are kept for endpoints whose success never starts
+#: like them (an xref line starts "From ", a function description "Function: ", C code with a
+#: type). A function named "Error:" therefore lists normally (W2-10 review).
+_NO_PROGRAM = "No program loaded"
+_V1_FAILURES: Dict[str, Tuple[frozenset, Tuple[str, ...]]] = {
+    "searchFunctions": (frozenset({"Search term is required"}), ()),
+    "decompile": (frozenset({"Function not found", "Decompilation failed"}), ()),
+    "renameFunction": (frozenset({"Rename failed"}), ()),
+    "renameVariable": (frozenset({"Function not found", "Decompilation failed",
+                                  "Decompilation failed (no high function)",
+                                  "Decompilation failed (no local symbol map)",
+                                  "Variable not found", "Failed to rename variable"}),
+                       ("Error: A variable with name ",
+                        "Failed to execute rename on Swing thread: ")),
+    "get_function_by_address": (frozenset({"Address is required"}),
+                                ("No function found at address ", "Error getting function: ")),
+    "get_current_address": (frozenset({"Code viewer service not available"}), ()),
+    "get_current_function": (frozenset({"Code viewer service not available",
+                                        "No current location"}),
+                             ("No function at current location: ",)),
+    "decompile_function": (frozenset({"Address is required"}),
+                           ("No function found at or containing address ",
+                            "Error decompiling function: ")),
+    "disassemble_function": (frozenset({"Address is required"}),
+                             ("No function found at or containing address ",
+                              "Error disassembling function: ")),
+    "xrefs_to": (frozenset({"Address is required"}), ("Error getting references to address: ",)),
+    "xrefs_from": (frozenset({"Address is required"}),
+                   ("Error getting references from address: ",)),
+    "function_xrefs": (frozenset({"Function name is required"}),
+                       ("Error getting function references: ",)),
+    "set_decompiler_comment": (frozenset({"Failed to set comment"}), ()),
+    "set_disassembly_comment": (frozenset({"Failed to set comment"}), ()),
+    "rename_function_by_address": (frozenset({"Failed to rename function"}), ()),
+    "set_function_prototype": (frozenset({"Failed to parse function prototype"}),
+                               ("Failed to set function prototype: ",
+                                "Failed to set function prototype on Swing thread: ")),
+    "set_local_variable_type": (frozenset({"Failed to set variable type"}), ()),
+}
+_V1_HINTS = {
+    _NO_PROGRAM: "Open the target program in Ghidra's CodeBrowser, then retry.",
     "Function not found": "Check the exact name with search_functions_by_name, or use "
                           "decompile_function_by_address.",
-    "Decompilation failed": "Try disassemble_function on the same address.",
-    "Decompilation failed (no high function)": "Try disassemble_function on the same address.",
-    "Decompilation failed (no local symbol map)": "Try disassemble_function on the same address.",
-    "Variable not found": "Decompile the function to read the variable's current name.",
     "No current location": "Select an address in the Ghidra listing first.",
     "Code viewer service not available": "Open the program in Ghidra's CodeBrowser.",
-    "Rename failed": "Check the old name with search_functions_by_name.",
-    "Failed to rename function": "Check the address with get_function_by_address.",
-    "Failed to rename variable": "Decompile the function to read the variable's current name.",
-    "Failed to set comment": "Check that the address is inside the program.",
-    "Failed to set variable type": "Check the type name (e.g. 'char *', 'DWORD').",
 }
-_V1_FAILED_PREFIX = (
-    "Error getting ", "Error decompiling function: ", "Error disassembling function: ",
-    "No function found at address ", "No function found at or containing address ",
-    "No function at current location: ", "Failed to set function prototype: ",
-    "Failed to execute ", "Error: ",
-)
 
 
 def _v1_failure(endpoint: str, text: str) -> None:
-    """Raise ToolError when a 1.x reply is one of the plugin's failure messages."""
+    """Raise ToolError when a one-line 1.x reply is one of THIS endpoint's failure messages."""
     line = (text or "").strip()
     if not line or "\n" in line:
         return
-    hint = _V1_FAILED_EXACT.get(line)
-    if hint is None and line.startswith(_V1_FAILED_PREFIX):
-        hint = "Check the argument and retry; Ghidra's message is above."
-    if hint is not None:
-        raise ToolError(f"Ghidra could not do '{endpoint}': {line[:400]}. {hint}")
+    exact, prefixes = _V1_FAILURES.get(endpoint, (frozenset(), ()))
+    if line == _NO_PROGRAM or line in exact or (prefixes and line.startswith(prefixes)):
+        hint = _V1_HINTS.get(line, "Check the argument and retry; Ghidra's message is above.")
+        raise ToolError(f"Ghidra could not do '{endpoint}': {_visible(line)[:400]}. {hint}")
 
 
 # --------------------------------------------------------------------------- which plugin API
-def _envelope(response) -> Optional[Dict[str, Any]]:
-    """The 2.x JSON envelope of a response, or None when it is not one."""
+def _envelope(text: str) -> Optional[Dict[str, Any]]:
+    """The 2.x JSON envelope in a reply's text, or None when it is not one."""
     try:
-        body = json.loads(response.text)
+        body = json.loads(text)
     except (ValueError, TypeError):
         return None
     return body if isinstance(body, dict) and isinstance(body.get("success"), bool) else None
 
 
 def plugin_api() -> str:
-    """'v1' or 'v2': which GhidraMCP plugin API answers at `ghidra_server_url`."""
+    """'v1' or 'v2': which GhidraMCP plugin API answers at `ghidra_server_url`.
+
+    2.x answers `GET /health` with `{"success": true, "data": {"status": "ok", "ghidra_version":
+    ...}}`; 1.x has no such endpoint and answers 404. Anything else is not a GhidraMCP plugin,
+    and the bridge says so instead of guessing."""
     url = ghidra_server_url
     with _API_LOCK:
         known = _API.get(url)
     if known:
         return known
-    try:
-        response = requests.get(urljoin(url, "health"), timeout=TIMEOUT)
-    except requests.exceptions.RequestException as e:
-        raise _unreachable("health", e) from None
-    api = "v2" if response.ok and _envelope(response) is not None else "v1"
+    reply = _request("GET", "health")
+    env = _envelope(reply.text)
+    if reply.ok and env is not None:
+        data = env.get("data") if env.get("success") else None
+        if not (isinstance(data, dict) and data.get("status") == "ok"
+                and isinstance(data.get("ghidra_version"), str)):
+            raise ToolError(f"The service at {url} answers /health but does not identify as the "
+                            "GhidraMCP 2.x plugin. Check --ghidra-server in the ghidra entry.")
+        api = "v2"
+    elif reply.status_code == 404:
+        api = "v1"
+    else:
+        raise ToolError(f"The service at {url} answered /health with HTTP {reply.status_code}; "
+                        "it is not a GhidraMCP plugin (1.x answers 404, 2.x a health report). "
+                        "Check --ghidra-server in the ghidra entry.")
     with _API_LOCK:
         _API[url] = api
     return api
@@ -243,23 +383,16 @@ _V2_HINTS = {
 
 
 def _v2_call(method: str, path: str, params: Dict[str, Any]) -> Any:
-    """One 2.x request; the envelope's `data`, or ToolError with the plugin's error."""
-    url = urljoin(ghidra_server_url, path)
-    sent = {k: v for k, v in params.items() if v is not None and v != ""}
-    try:
-        if method == "GET":
-            response = requests.get(url, params=sent, timeout=_timeout(path))
-        else:
-            response = requests.post(url, data=sent, timeout=_timeout(path))
-    except requests.exceptions.RequestException as e:
-        raise _unreachable(path, e) from None
-    response.encoding = "utf-8"
-    env = _envelope(response)
+    """One 2.x request; the envelope's `data`, or ToolError with the plugin's error. An empty
+    string is sent as such: it is how a comment is cleared."""
+    sent = {k: v for k, v in params.items() if v is not None}
+    reply = (_request("GET", path, params=sent) if method == "GET"
+             else _request("POST", path, data=sent))
+    env = _envelope(reply.text)
     if env is None:
-        if not response.ok:
-            raise _http_error(path, response)
-        with _API_LOCK:
-            _API.pop(ghidra_server_url, None)
+        if not reply.ok:
+            raise _http_error(path, reply)
+        _forget_api()
         raise ToolError(f"Ghidra answered '{path}' with a reply that is not GhidraMCP 2.x JSON. "
                         "Retry: the bridge detects the plugin version again.")
     if not env["success"]:
@@ -273,15 +406,19 @@ def _v2_call(method: str, path: str, params: Dict[str, Any]) -> Any:
 
 # --------------------------------------------------------------------------- 2.x -> 1.x text
 def _items(data: Any) -> Tuple[List[Any], str]:
-    """(items, paging note) of a 2.x page; the note says when there is more."""
+    """(items, paging note) of a 2.x page; the note says when there is more and the offset
+    that reads it (every paged tool takes `offset`)."""
     if not isinstance(data, dict) or not isinstance(data.get("items"), list):
         return ([] if data is None else [data]), ""
     items = data["items"]
     note = ""
     if data.get("has_more"):
-        nxt = int(data.get("offset") or 0) + len(items)
-        note = (f"(more results: {data.get('total', '?')} in all; call again with "
-                f"offset={nxt})")
+        try:
+            nxt = int(data.get("offset") or 0) + len(items)
+        except (TypeError, ValueError):
+            nxt = len(items)
+        total = _one_line(data.get("total"))[:20] or "?"
+        note = f"(more results: {total} in all; call again with offset={nxt})"
     return items, note
 
 
@@ -329,10 +466,9 @@ def _fmt_function(data: Any) -> List[str]:
 
 
 def _fmt_decompile(data: Any) -> List[str]:
-    if not isinstance(data, dict):
-        return [str(data)]
-    lines = str(data.get("code") or "").splitlines()
-    if data.get("truncated"):
+    code = data.get("code") if isinstance(data, dict) else data
+    lines = _v1_lines(str(code or ""))
+    if isinstance(data, dict) and data.get("truncated"):
         lines.append("(decompilation truncated by Ghidra; read the rest with disassemble_function)")
     return lines
 
@@ -389,6 +525,8 @@ _V2_ROUTES: Dict[str, Tuple[str, str, Dict[str, str], Callable[[Any], List[str]]
     "set_function_prototype": ("POST", "set_function_prototype", {}, _fmt_done),
     "set_local_variable_type": ("POST", "set_local_variable_type", {}, _fmt_done),
 }
+#: Parameters only the 2.x plugin understands; never sent to a 1.x plugin.
+_V2_ONLY = {"list_functions": ("offset", "limit"), "disassemble_function": ("offset", "limit")}
 
 
 def _via_v2(endpoint: str, params: Dict[str, Any]) -> List[str]:
@@ -396,47 +534,53 @@ def _via_v2(endpoint: str, params: Dict[str, Any]) -> List[str]:
     if route is None:
         raise ToolError(f"'{endpoint}' has no GhidraMCP 2.x equivalent in this bridge.")
     method, path, rename, render = route
+    if endpoint in _V2_ONLY:
+        params.setdefault("limit", _V2_MAX_PAGE)
     data = _v2_call(method, path, {rename.get(k, k): v for k, v in params.items()})
     return render(data)
 
 
 # --------------------------------------------------------------------------- the two primitives
-def safe_get(endpoint: str, params: dict = None) -> list:
+def _v1_reply(endpoint: str, reply: _Reply) -> Optional[str]:
+    """A 1.x reply's text, or None when it is a 2.x envelope (the cached version was wrong: it is
+    forgotten and the caller retries once with the version detected again)."""
+    if _envelope(reply.text) is not None:
+        _forget_api()
+        return None
+    if not reply.ok:
+        raise _http_error(endpoint, reply)
+    _v1_failure(endpoint, reply.text)
+    return reply.text
+
+
+def safe_get(endpoint: str, params: dict = None, _retry: bool = True) -> list:
     """GET a 1.x endpoint (translated for a 2.x plugin). The reply's lines; ToolError on failure."""
     params = dict(params or {})
     if plugin_api() == "v2":
-        if endpoint == "list_functions":
-            params.setdefault("limit", _ALL_FUNCTIONS)
         return _via_v2(endpoint, params)
-    url = urljoin(ghidra_server_url, endpoint)
-    try:
-        response = requests.get(url, params=params, timeout=_timeout(endpoint))
-    except requests.exceptions.RequestException as e:
-        raise _unreachable(endpoint, e) from None
-    response.encoding = 'utf-8'
-    if not response.ok:
-        raise _http_error(endpoint, response)
-    _v1_failure(endpoint, response.text)
-    return response.text.splitlines()
+    for key in _V2_ONLY.get(endpoint, ()):
+        params.pop(key, None)
+    text = _v1_reply(endpoint, _request("GET", endpoint, params=params))
+    if text is None:
+        if not _retry:
+            raise ToolError(f"Ghidra's plugin changed API while answering '{endpoint}'. Retry.")
+        return safe_get(endpoint, params, _retry=False)
+    return _v1_lines(text)
 
 
-def safe_post(endpoint: str, data: dict | str) -> str:
+def safe_post(endpoint: str, data: dict | str, _retry: bool = True) -> str:
     """POST to a 1.x endpoint (translated for a 2.x plugin). A str `data` is the raw body (the
     1.x `/decompile` takes the function name that way)."""
     if plugin_api() == "v2":
-        params = data if isinstance(data, dict) else {"name": data}
+        params = dict(data) if isinstance(data, dict) else {"name": data}
         return "\n".join(_via_v2(endpoint, params))
-    url = urljoin(ghidra_server_url, endpoint)
     body = data if isinstance(data, dict) else data.encode("utf-8")
-    try:
-        response = requests.post(url, data=body, timeout=_timeout(endpoint))
-    except requests.exceptions.RequestException as e:
-        raise _unreachable(endpoint, e) from None
-    response.encoding = 'utf-8'
-    if not response.ok:
-        raise _http_error(endpoint, response)
-    _v1_failure(endpoint, response.text)
-    return response.text.strip()
+    text = _v1_reply(endpoint, _request("POST", endpoint, data=body))
+    if text is None:
+        if not _retry:
+            raise ToolError(f"Ghidra's plugin changed API while answering '{endpoint}'. Retry.")
+        return safe_post(endpoint, data, _retry=False)
+    return "\n".join(_v1_lines(text)).strip()
 
 
 # --------------------------------------------------------------------------- tools
@@ -552,11 +696,13 @@ def get_current_function() -> str:
     return "\n".join(safe_get("get_current_function"))
 
 @mcp.tool()
-def list_functions() -> list:
+def list_functions(offset: int = 0) -> list:
     """
-    List all functions in the database.
+    List all functions in the database, one `<name> at <address>` per line. A 2.x plugin
+    returns them in pages of 2000: a last line `(more results: ... offset=N)` says how to read
+    the next one (a 1.x plugin returns them all and ignores `offset`).
     """
-    return safe_get("list_functions")
+    return safe_get("list_functions", {"offset": offset})
 
 @mcp.tool()
 def decompile_function_by_address(address: str) -> str:
@@ -566,11 +712,13 @@ def decompile_function_by_address(address: str) -> str:
     return "\n".join(safe_get("decompile_function", {"address": address}))
 
 @mcp.tool()
-def disassemble_function(address: str) -> list:
+def disassemble_function(address: str, offset: int = 0) -> list:
     """
-    Get assembly code (address: instruction; comment) for a function.
+    Get assembly code (address: instruction; comment) for a function. A 2.x plugin returns at
+    most 2000 instructions per call: a last line `(more results: ... offset=N)` says how to read
+    the rest (a 1.x plugin returns the whole function and ignores `offset`).
     """
-    return safe_get("disassemble_function", {"address": address})
+    return safe_get("disassemble_function", {"address": address, "offset": offset})
 
 @mcp.tool()
 def set_decompiler_comment(address: str, comment: str) -> str:
@@ -680,9 +828,12 @@ _DANGEROUS_APIS = (
 
 #: A reference line, `From <address>[ in <function>] [<TYPE>]`. The head is a regex; the type is
 #: read from the end of the line with string operations (linear on any input).
-_FROM_HEAD = _re.compile(r"\s*From\s+((?:[A-Za-z_]\w{0,31}:)?(?:0x)?[0-9a-fA-F]{1,16})(?=\s|$)")
+#: Only ASCII space and tab separate the fields: U+00A0 and other Unicode spaces are part of a
+#: (target-chosen) name, never a separator (W2-10 review).
+_FROM_HEAD = _re.compile(r"[ \t]*From[ \t]+((?:[A-Za-z_][A-Za-z0-9_]{0,31}:)?(?:0x)?[0-9a-fA-F]{1,16})"
+                         r"(?=[ \t]|$)")
 #: The address at the start of a 1.x string line, `<address>: "<content>"`.
-_STRING_ADDR = _re.compile(r"\s*((?:[A-Za-z_]\w{0,31}:)?(?:0x)?[0-9a-fA-F]{1,16}):\s")
+_STRING_ADDR = _re.compile(r"[ \t]*((?:[A-Za-z_][A-Za-z0-9_]{0,31}:)?(?:0x)?[0-9a-fA-F]{1,16}):[ \t]")
 
 
 def parse_ref_line(line: str) -> Optional[Tuple[str, str, str]]:
@@ -691,14 +842,14 @@ def parse_ref_line(line: str) -> Optional[Tuple[str, str, str]]:
     m = _FROM_HEAD.match(line or "")
     if not m:
         return None
-    rest = line[m.end():].rstrip()
+    rest = line[m.end():].rstrip(" \t")
     rtype = ""
     if rest.endswith("]"):
         i = rest.rfind("[")
         if i >= 0 and _RTYPE.fullmatch(rest[i + 1:-1]):
             rtype, rest = rest[i + 1:-1].upper(), rest[:i]
-    body = rest.strip()
-    func = body[2:].strip() if body[:3] == "in " else ""
+    body = rest.strip(" \t")
+    func = body[3:].strip(" \t") if body[:3] in ("in ", "in\t") else ""
     return m.group(1), func, rtype
 
 
@@ -803,12 +954,15 @@ def main():
                         help="Port to run MCP server on (only used for sse), default: 8081")
     parser.add_argument("--transport", type=str, default="stdio", choices=["stdio", "sse"],
                         help="Transport protocol for MCP, default: stdio")
+    parser.add_argument("--allow-remote-ghidra", action="store_true",
+                        help="Allow a --ghidra-server that is not on this machine (off by default)")
     args = parser.parse_args()
 
     # Use the global variable to ensure it's properly updated
-    global ghidra_server_url
+    global ghidra_server_url, allow_remote
     if args.ghidra_server:
         ghidra_server_url = args.ghidra_server
+    allow_remote = bool(args.allow_remote_ghidra)
 
     if args.transport == "sse":
         try:

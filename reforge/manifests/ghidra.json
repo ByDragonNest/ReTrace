@@ -1,7 +1,7 @@
 {
   "manifest_version": 1,
   "server": "ghidra",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "ReTrace (servers/bridge_mcp_ghidra.py, vendored from LaurieWired/GhidraMCP's 1.x bridge, Apache-2.0)",
   "description": "Static analysis through the bundled Ghidra bridge (servers/bridge_mcp_ghidra.py), which speaks the GhidraMCP plugin's 1.x and 2.x HTTP APIs and returns one text format. This manifest ALLOW-LISTS the bundled bridge's 30 tools: a tool it does not declare is refused. An operator who points the 'ghidra' entry at the upstream GhidraMCP server keeps every tool the two share; tools only upstream has are refused until they are reviewed here. legacy_error_text stays on for the upstream 1.x bridge, which reports a failed HTTP call as ordinary text; the bundled bridge raises ToolError instead and never answers in those shapes.",
   "default_risk_class": "write_or_patch",

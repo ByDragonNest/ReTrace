@@ -21,7 +21,7 @@ from typing import Any, Dict, List
 from mcp.server.fastmcp import FastMCP
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _contract import ToolError, offload  # noqa: E402
+from _contract import ToolError, offload, is_network_path, refuse_network_path  # noqa: E402
 
 mcp = FastMCP("winsec")
 CAP = 12000
@@ -179,6 +179,7 @@ def acl_audit(path: str) -> str:
     (Users, Everyone, Authenticated Users). If a low-privileged user can overwrite a binary that
     runs elevated — or any file in its directory — that is a direct privilege escalation,
     typically CWE-732."""
+    refuse_network_path(path)
     if not IS_WIN:
         raise _need_windows("acl_audit")
     if not os.path.exists(path):
@@ -209,7 +210,7 @@ def install_dir_audit(directory: str, max_items: int = 400) -> str:
 
 
 def _install_dir_audit(directory: str, max_items: int = 400) -> str:
-
+    refuse_network_path(directory, "directory")
     if not IS_WIN:
         raise _need_windows("install_dir_audit")
     if not os.path.isdir(directory):
@@ -336,6 +337,11 @@ def _service_audit(service_name: str = "") -> str:
             exe = m.group(1) if m else path
 
         exe = os.path.expandvars(exe.strip().strip('"'))
+        if is_network_path(exe):
+            findings.append({"service": svc["name"], "type": "network_image_path",
+                             "cwe": "CWE-427", "detail": exe, "privileged": privileged,
+                             "note": "image path is a network (UNC) path; not opened"})
+            continue
         if os.path.isfile(exe):
             acl = _audit_acl(exe, timeout=20)
             if acl.get("weak_aces"):
@@ -389,6 +395,7 @@ def dll_hijack_candidates(path: str) -> str:
 
     Cross-check the result with Procmon (`procmon_dll_hijack_candidates`) for the runtime view,
     and with `acl_audit` on the application directory to confirm exploitability."""
+    refuse_network_path(path)
     if not os.path.isfile(path):
         raise ToolError(f"file not found: {path}. Pass the absolute path of the PE binary.")
     try:
@@ -463,6 +470,7 @@ def signature_check(path: str) -> str:
     """Verify the Authenticode signature of a binary: present, valid, trusted chain, timestamped,
     and which certificate signed it. An unsigned or invalidly signed binary means tampering cannot
     be detected, and it weakens every 'replace the binary' finding into a trivially exploitable one."""
+    refuse_network_path(path)
     if not os.path.isfile(path):
         raise ToolError(f"file not found: {path}. Pass the absolute path of the PE binary.")
     with open(path, "rb") as fh:
@@ -521,6 +529,9 @@ def full_deployment_audit(exe_path: str, install_dir: str = "", service_name: st
     install directory, DLL hijack candidates and (if given) the service configuration. This is the
     fastest way to get the local-privesc findings for a report. install_dir defaults to the
     directory containing exe_path."""
+    refuse_network_path(exe_path, "exe_path")
+    if install_dir:
+        refuse_network_path(install_dir, "install_dir")
     if not os.path.isfile(exe_path):
         raise ToolError(f"file not found: {exe_path}. Pass the absolute path of the installed "
                         "executable.")
