@@ -1,12 +1,16 @@
 import sys
 import os
+import functools
 import inspect
 import json
+import re
 import time
 from typing import Any, Callable, Dict, List, Optional
 import requests
 
 from mcp.server.fastmcp import FastMCP
+# Private name: the CLI lists capitalised module globals as tools.
+from mcp.server.fastmcp.exceptions import ToolError as _ToolError
 
 DEFAULT_X64DBG_SERVER = "http://127.0.0.1:8888/"
 
@@ -27,6 +31,57 @@ def set_x64dbg_server_url(url: str) -> None:
         x64dbg_server_url = url
 
 mcp = FastMCP("x64dbg-mcp")
+
+# ============================================================================
+#  ERROR CONTRACT (W2-5)
+#  `safe_get` / `safe_post` answer a failed bridge call as text ("Request failed: ...",
+#  "Error 503: ...") and several tools turn that into {"error": ...}. The state probes below read
+#  those strings, so the helpers keep them. Only what an MCP CLIENT receives changes: every tool
+#  is registered through `_tool_with_contract`, which raises ToolError for a failed call, so the
+#  client sees `isError` and ReTrace never records "Request failed" as evidence. The module-level
+#  functions stay the plain ones, for the CLI and for `_invoke_tool_by_name`.
+# ============================================================================
+_BRIDGE_FAILURE = re.compile(r"\A\s*(Request failed: |Error \d{3}: )")
+_ERROR_ONLY_KEYS = {"error", "detail", "raw"}
+
+
+def _bridge_failure(result: Any) -> str:
+    """The failure text when `result` is the bridge saying the call did not happen, else ""."""
+    if isinstance(result, str):
+        return result.strip() if _BRIDGE_FAILURE.match(result) else ""
+    if isinstance(result, list) and len(result) == 1:
+        result = result[0]
+    if isinstance(result, dict) and result.get("error") and set(result) <= _ERROR_ONLY_KEYS:
+        detail = result.get("detail") or result.get("raw") or ""
+        return f"{result['error']}" + (f": {str(detail)[:600]}" if detail else "")
+    return ""
+
+
+_register_tool = mcp.tool
+
+
+def _tool_with_contract(*dargs: Any, **dkwargs: Any) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    register = _register_tool(*dargs, **dkwargs)
+
+    def decorate(fn: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(fn)
+        def checked(*args: Any, **kwargs: Any) -> Any:
+            result = fn(*args, **kwargs)
+            why = _bridge_failure(result)
+            if why:
+                raise _ToolError(
+                    f"{why[:800]}. The x64dbg bridge did not complete the call: check that x64dbg "
+                    f"is running with the HTTP plugin on {x64dbg_server_url} and the target is "
+                    "loaded. 'Error 404' means this plugin build lacks the endpoint.")
+            return result
+
+        register(checked)
+        return fn
+
+    return decorate
+
+
+mcp.tool = _tool_with_contract  # type: ignore[method-assign]
 
 # ============================================================================
 #  MCP SURFACE NOTE

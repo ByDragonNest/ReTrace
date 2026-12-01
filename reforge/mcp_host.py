@@ -4,8 +4,35 @@ are never torn down across tasks). Connections are isolated: a server that is
 offline or misbehaving records an error and never blocks startup or the others.
 
 Tools are namespaced "<server>__<tool>".
+
+**Requests run concurrently (W2-5).** The owning task starts one child task per request. The
+MCP `ClientSession` multiplexes requests by JSON-RPC id, so a slow call (an angr CFG, a grype
+scan) no longer holds every later call to the same server in a queue until they all time out and
+open the circuit breaker. When the host gives up on a call, the child task is cancelled, which
+drops the SDK's wait for the reply, and a `notifications/cancelled` for that request id tells a
+well-behaved server to stop the work.
+
+**Timeouts.** Per tool from its manifest (`timeout_seconds`), else the server's catalogue
+`timeout`, else `config.TOOL_CALL_TIMEOUT`. The breaker counts failures of the call itself (a
+timeout, a dead connection, a non-conforming reply); a tool that answers with an error is a
+working server and resets it.
+
+**The error contract.** `MCPHost.call` returns one dict shape. A failure always has
+`is_error: True`, a `code`, and a `text` that says what to do next:
+
+- `tool_error`: the server answered that it could not do the job. A bundled server raises
+  `mcp.server.fastmcp.exceptions.ToolError`, which the SDK turns into an `isError` result. A
+  third-party bridge that still answers a transport failure as ordinary text (`Request failed:
+  ...`, `Error 503: ...`, alone on one line) is recognised and marked the same way.
+- `tool_timeout`, `tool_call_failed`, `server_breaker_open`, `server_not_connected`,
+  `unknown_tool`, `gateway_refused`, `bad_arguments`, `bad_tool_result`: the host's own refusals
+  and failures.
+
+An error result is never evidence: `agent._gated_mcp_call` records an evidence object only when
+`is_error` is false, so a failed call cannot receive an id a finding could cite.
 """
 import asyncio
+import re
 import sys
 import shutil
 import os
@@ -26,6 +53,11 @@ CONNECT_TIMEOUT = 8  # seconds to wait for a server before marking it offline
 
 
 _PYTHON_NAMES = {"python", "python3", "py"}
+
+#: A whole reply that is one line of transport failure, the way the upstream GhidraMCP and
+#: x64dbg bridges report "could not reach the plugin". Anchored on both ends and single-line on
+#: purpose: a decompiled function that mentions "Request failed" somewhere is not an error.
+_LEGACY_ERROR = re.compile(r"\A\s*(Request failed: |Error \d{3}: )[^\n]*\s*\Z")
 
 
 class ServerSpecError(RuntimeError):
@@ -99,8 +131,33 @@ class ToolInfo:
         self.schema = schema or {"type": "object", "properties": {}}
         m = server_meta or {}
         self.tags: List[str] = m.get("tags") or []           # topic tags from mcp.servers.json
+        # The CATALOGUE HINT, one class for the whole server, from mcp.servers.json. It is an
+        # input to `policy.resolve_risk`, never the class itself: what the gateway enforces is
+        # `resolved_risk_class()` (the manifest, raised by the name heuristic).
         self.risk_class: str = m.get("risk_class") or "safe_read"
         self.cost: str = m.get("cost") or "medium"           # fast | medium | high | slow
+
+    def resolved_risk(self) -> Dict[str, Any]:
+        """The gateway's decision for this tool (manifest first, name heuristic as a floor)."""
+        from . import policy as _policy
+
+        return _policy.resolve_risk(self.qualified, self.risk_class or "")
+
+    def resolved_risk_class(self) -> str:
+        return str(self.resolved_risk().get("risk_class") or "")
+
+
+class _Request:
+    """One tool call on its way through a connection."""
+
+    __slots__ = ("tool", "args", "fut", "task", "request_id")
+
+    def __init__(self, tool: str, args: Dict[str, Any], fut: asyncio.Future):
+        self.tool = tool
+        self.args = args
+        self.fut = fut
+        self.task: Optional[asyncio.Task] = None
+        self.request_id: Optional[Any] = None     # the JSON-RPC id, once the request is sent
 
 
 class _Connection:
@@ -114,6 +171,9 @@ class _Connection:
         self._requests: asyncio.Queue = asyncio.Queue()
         self._ready = asyncio.Event()
         self._task: Optional[asyncio.Task] = None
+        self._session: Optional[ClientSession] = None
+        self._inflight: set = set()     # request tasks, children of the owning task
+        self._aux: set = set()          # cancellation notices being sent
 
     @asynccontextmanager
     async def _open(self):
@@ -148,25 +208,87 @@ class _Connection:
                         info = ToolInfo(self.name, t.name, t.description or "", schema,
                                        server_meta=self.spec)
                         self.tools[info.qualified] = info
+                    self._session = session
                     self._ready.set()
                     logger.info("Connected MCP server '%s' (%d tools)", self.name, len(self.tools))
-                    while True:
-                        req = await self._requests.get()
-                        if req is None:                       # shutdown sentinel
-                            break
-                        fut, tool_name, args = req
-                        try:
-                            res = await session.call_tool(tool_name, args or {})
-                            if not fut.done():
-                                fut.set_result(res)
-                        except Exception as exc:              # one bad call mustn't kill the session
-                            if not fut.done():
-                                fut.set_exception(exc)
+                    try:
+                        while True:
+                            req = await self._requests.get()
+                            if req is None:                   # shutdown sentinel
+                                break
+                            if req.fut.done():                # abandoned before it was sent
+                                continue
+                            # Each request is its own task: the session multiplexes by request
+                            # id, so a slow call does not hold the ones behind it.
+                            task = asyncio.create_task(self._serve(session, req))
+                            req.task = task
+                            self._inflight.add(task)
+                            task.add_done_callback(self._inflight.discard)
+                    finally:
+                        # Requests still running are children of this task: end them before the
+                        # session they write to is closed.
+                        self._session = None
+                        await self._cancel_inflight()
         except BaseException as exc:  # noqa: BLE001 - includes Cancelled during failed connect
             self.error = "cancelled" if isinstance(exc, asyncio.CancelledError) else f"{type(exc).__name__}: {exc}"
             logger.warning("MCP server '%s' unavailable: %s", self.name, self.error)
         finally:
             self._ready.set()  # always unblock start()
+
+    @staticmethod
+    async def _serve(session: ClientSession, req: _Request) -> None:
+        # The SDK numbers requests from a counter it reads at the start of `send_request`, with
+        # no suspension point between here and there: reading it now gives the id this call
+        # will carry, which is what a cancellation notice has to name.
+        req.request_id = getattr(session, "_request_id", None)
+        try:
+            res = await session.call_tool(req.tool, req.args or {})
+        except asyncio.CancelledError:
+            if not req.fut.done():
+                req.fut.cancel()
+            raise
+        except Exception as exc:                              # one bad call mustn't kill the session
+            if not req.fut.done():
+                req.fut.set_exception(exc)
+        else:
+            if not req.fut.done():
+                req.fut.set_result(res)
+
+    async def _cancel_inflight(self) -> None:
+        tasks = [t for t in self._inflight if not t.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _abandon(self, req: _Request) -> None:
+        """The caller stopped waiting (its timeout, or shutdown): stop waiting here too, and ask
+        the server to stop working on the request."""
+        task = req.task
+        if task is None or task.done():
+            return                       # never sent (the loop skips it), or already answered
+        task.cancel()                    # drops the SDK's wait for the reply
+        session, rid = self._session, req.request_id
+        if session is None or rid is None:
+            return
+        notice = asyncio.ensure_future(self._notify_cancelled(session, rid))
+        self._aux.add(notice)
+        notice.add_done_callback(self._aux.discard)
+
+    async def _notify_cancelled(self, session: ClientSession, request_id: Any) -> None:
+        try:
+            from mcp import types as _types
+
+            await session.send_notification(_types.ClientNotification(
+                _types.CancelledNotification(
+                    method="notifications/cancelled",
+                    params=_types.CancelledNotificationParams(
+                        requestId=request_id,
+                        reason="the ReTrace host stopped waiting for this call"))))
+            logger.info("sent notifications/cancelled for request %s to server '%s'",
+                        request_id, self.name)
+        except Exception as exc:  # noqa: BLE001 - best effort: the server may already be gone
+            logger.debug("could not send a cancellation to '%s': %s", self.name, exc)
 
     async def start(self) -> None:
         self._task = asyncio.create_task(self._run())
@@ -181,11 +303,17 @@ class _Connection:
         return bool(self.tools) and self.error is None
 
     async def call(self, tool_name: str, args: Dict[str, Any]):
+        """Send one request and wait for its reply. Cancelling the wait (the host's timeout)
+        cancels the request: see `_abandon`."""
         if not self.connected:
             raise RuntimeError(f"server '{self.name}' not connected")
-        fut: asyncio.Future = asyncio.get_event_loop().create_future()
-        await self._requests.put((fut, tool_name, args))
-        return await fut
+        req = _Request(tool_name, args, asyncio.get_running_loop().create_future())
+        await self._requests.put(req)
+        try:
+            return await req.fut
+        except asyncio.CancelledError:
+            self._abandon(req)
+            raise
 
     async def stop(self) -> None:
         if not self._task:
@@ -277,10 +405,13 @@ class MCPHost:
     async def call(self, qualified: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         info = self.tools.get(qualified)
         if not info:
-            return {"is_error": True, "text": f"Unknown tool: {qualified}"}
+            return {"is_error": True, "code": "unknown_tool",
+                    "text": f"Unknown tool: {qualified}. Use search_tools to find the right one."}
         conn = self._conns.get(info.server)
         if not conn:
-            return {"is_error": True, "text": f"Server '{info.server}' not connected"}
+            return {"is_error": True, "code": "server_not_connected", "server": info.server,
+                    "text": (f"Server '{info.server}' is not connected. Enable it from the "
+                             "Servers panel, or use another server's tools.")}
         # Circuit breaker: a repeatedly-failing server is short-circuited for a cooldown window.
         if self._open_until.get(info.server, 0) > time.monotonic():
             return {"is_error": True, "breaker": True, "code": "server_breaker_open",
@@ -295,7 +426,7 @@ class MCPHost:
         allowed, why = _policy.is_allowed(qualified, getattr(info, "risk_class", "") or "")
         if not allowed:
             logger.warning("tool %s refused by the MCP gateway: %s", qualified, why)
-            return {"is_error": True, "gateway_refused": True,
+            return {"is_error": True, "gateway_refused": True, "code": "gateway_refused",
                     "text": f"Refused by the MCP gateway: {why}"}
 
         # Validate the arguments against the tool's declared schema before they reach the server.
@@ -312,30 +443,42 @@ class MCPHost:
             logger.warning("tool %s refused: arguments do not match its schema", qualified)
             logging.getLogger("reforge.content.mcp_host").warning("tool %s refused: %s",
                                                                   qualified, exc)
-            return {"is_error": True, "schema_violation": True, "text": str(exc)}
+            return {"is_error": True, "schema_violation": True, "code": "bad_arguments",
+                    "text": str(exc)}
 
-        spec = self._servers.get(info.server, {})
-        timeout = spec.get("timeout") or getattr(config, "TOOL_CALL_TIMEOUT", 120)
+        _decision = _policy.resolve_risk(qualified, getattr(info, "risk_class", "") or "")
+        timeout = self.timeout_for(qualified, _decision)
         t0 = time.monotonic()
         try:
+            # On expiry `wait_for` cancels `conn.call`, which cancels the request and tells the
+            # server to stop (`_Connection._abandon`). Later calls to the server are unaffected.
             result = await asyncio.wait_for(conn.call(info.name, arguments or {}), timeout=timeout)
         except asyncio.TimeoutError:
             self._record_fail(info.server)
             logger.warning("tool %s TIMEOUT after %ss (server=%s)", qualified, timeout, info.server)
             return {"is_error": True, "timeout": True, "code": "tool_timeout",
                     "tool": qualified, "timeout_seconds": timeout,
-                    "text": f"Tool '{qualified}' did not respond within {timeout}s."}
+                    "text": (f"Tool '{qualified}' did not respond within {timeout}s and was "
+                             "cancelled. Nothing it might have found is recorded. Retry with a "
+                             "narrower request (one function, a smaller limit), or continue "
+                             "with other tools.")}
         except Exception as exc:  # noqa: BLE001
             self._record_fail(info.server)
-            return {"is_error": True, "text": f"Tool call failed: {exc}"}
-        self._fail[info.server] = 0               # success resets the breaker
+            return {"is_error": True, "code": "tool_call_failed", "tool": qualified,
+                    "text": (f"Tool call failed: {exc}. The '{info.server}' server may have "
+                             "stopped; its state is in the Servers panel.")}
+        self._fail[info.server] = 0               # an answer, even an error, resets the breaker
         text = self._flatten(result)
+        # The contract: a server that could not do the job says so with `isError`. A transport
+        # failure a third-party bridge still reports as plain text is recognised too, so
+        # "Request failed: Read timed out" never becomes a citable result.
+        server_error = bool(getattr(result, "isError", False)) or bool(_LEGACY_ERROR.match(text))
 
         # Validate the REPLY, not only the call. The arguments came from us; the reply came from
         # the server, and it is the reply that flows on into evidence, into the model's context
         # and into a report. A server that is wrong - or hostile - is wrong here (ADR 0003, T-4).
-        _decision = _policy.resolve_risk(qualified, getattr(info, "risk_class", "") or "")
-        _out_schema = _decision.get("output_schema")
+        # An error reply is not checked against the success shape: it never becomes evidence.
+        _out_schema = None if server_error else _decision.get("output_schema")
         if _out_schema:
             import json as _json
 
@@ -365,7 +508,7 @@ class MCPHost:
         if cap and len(text) > cap:
             text = text[:cap] + f"\n…(output truncated to {cap} characters; {len(text)} total)"
             truncated = True
-        is_error = bool(getattr(result, "isError", False))
+        is_error = server_error
         dur = time.monotonic() - t0
         # The correlation id goes on the tool-call line too: without it, the one log entry that
         # says what a request actually DID cannot be tied back to the request that caused it.
@@ -386,11 +529,27 @@ class MCPHost:
             server=info.server, outcome="error" if is_error else "ok")
         _obs.METRICS.observe("retrace_tool_call_seconds", dur,
                              help="MCP tool call duration in seconds.", server=info.server)
-        return {"is_error": is_error, "text": text, "truncated": truncated, "duration": dur,
-                "tool": qualified, "server": info.server,
-                "server_version": decision.get("server_version", ""),
-                "risk_class": decision.get("risk_class", ""),
-                "risk_source": decision.get("source", "")}
+        out = {"is_error": is_error, "text": text, "truncated": truncated, "duration": dur,
+               "tool": qualified, "server": info.server,
+               "server_version": decision.get("server_version", ""),
+               "risk_class": decision.get("risk_class", ""),
+               "risk_source": decision.get("source", "")}
+        if is_error:
+            out["code"] = "tool_error"
+        return out
+
+    def timeout_for(self, qualified: str, decision: Optional[Dict[str, Any]] = None) -> float:
+        """Seconds the host waits for one call: the tool's manifest `timeout_seconds`, else the
+        server's catalogue `timeout`, else `config.TOOL_CALL_TIMEOUT`."""
+        if decision is None:
+            from . import policy as _policy
+
+            info = self.tools.get(qualified)
+            decision = _policy.resolve_risk(qualified, getattr(info, "risk_class", "") or "")
+        server = qualified.split(NS_SEP, 1)[0]
+        return (decision.get("timeout_seconds")
+                or self._servers.get(server, {}).get("timeout")
+                or getattr(config, "TOOL_CALL_TIMEOUT", 120))
 
     @staticmethod
     def _flatten(result: Any) -> str:

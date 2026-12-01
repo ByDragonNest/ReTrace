@@ -48,8 +48,13 @@ def test_sbom_ships_in_the_default_catalogue_in_place_of_libs():
     cfg = json.loads((ROOT / "reforge" / "mcp.servers.default.json").read_text(encoding="utf-8"))
     servers = cfg["mcpServers"]
     assert servers["sbom"]["args"] == ["servers/sbom_mcp.py"]
-    assert servers["sbom"]["timeout"] > 600, "generate_sbom/scan_vulnerabilities default to 600 s"
-    from reforge import mcp_manifest
+    # The long sbom tools get their time per tool (W2-5): above their own 600 s ceiling, while the
+    # quick ones keep the default instead of inheriting a server-wide 660 s.
+    from reforge import config, mcp_host, mcp_manifest
+    host = mcp_host.MCPHost(servers)
+    for tool in ("generate_sbom", "scan_vulnerabilities"):
+        assert host.timeout_for(f"sbom__{tool}") > 600, tool
+    assert host.timeout_for("sbom__detect_components") == config.TOOL_CALL_TIMEOUT
     reg = mcp_manifest.registry()
     for tool in ("cve_lookup", "scan_vulnerabilities"):
         assert reg.resolve("sbom", tool)["risk_class"] == "network", tool
