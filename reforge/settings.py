@@ -464,7 +464,24 @@ class Settings(BaseModel):
         path = Path(state_root) / SETTINGS_FILENAME
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = self.model_dump(mode="json")
-        path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+        # Atomic: a crash mid-write must not leave a truncated file, which `load` cannot read
+        # (and an unreadable file refuses every cloud call: `budget_unreadable_message`).
+        import tempfile
+
+        fd, tmp = tempfile.mkstemp(prefix=".settings.", suffix=".tmp", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
         return path
 
 
@@ -726,11 +743,20 @@ def load_report(state_root: Path, legacy_config: Path | None = None,
                 f"Safety settings were NOT carried over ({', '.join(sorted(NEVER_MIGRATED))}) "
                 "and are back at their fail-closed defaults.")
 
+    file_unreadable = False
     if settings_file.is_file():
         try:
-            values.update(json.loads(settings_file.read_text(encoding="utf-8")))
-        except (OSError, json.JSONDecodeError) as exc:
-            notes.append(f"settings file {settings_file} is unreadable ({exc}); using defaults")
+            parsed = json.loads(settings_file.read_text(encoding="utf-8"))
+            if not isinstance(parsed, dict):
+                raise ValueError("it is not a JSON object")
+            values.update(parsed)
+        except (OSError, ValueError) as exc:
+            # The position of the error, never the content (it can hold a URL with credentials).
+            where = (f"line {exc.lineno}, column {exc.colno}"
+                     if isinstance(exc, json.JSONDecodeError) else type(exc).__name__
+                     if isinstance(exc, OSError) else str(exc))
+            notes.append(f"settings file {settings_file} is unreadable ({where}); using defaults")
+            file_unreadable = True
 
     env_values, env_problems = env_overrides(environ)
     values.update(env_values)
@@ -759,13 +785,21 @@ def load_report(state_root: Path, legacy_config: Path | None = None,
         values = {k: v for k, v in values.items() if k in known}
 
     settings, dropped = validate_per_field(values, notes)
-    return settings, notes, sorted(set(dropped) | set(unconverted))
+    dropped = sorted(set(dropped) | set(unconverted))
+    if file_unreadable:
+        dropped.append(SETTINGS_FILENAME)        # whatever it held, the ceiling included, is lost
+    return settings, notes, dropped
 
 
 def budget_unreadable_message(dropped: List[str]) -> str:
     """The operator-facing reason every non-own-compute call is refused, when a configured
     `project_budget_usd` could not be read (`load_report`'s dropped keys); "" otherwise."""
-    if "project_budget_usd" not in (dropped or []):
+    dropped = list(dropped or [])
+    if SETTINGS_FILENAME in dropped:
+        return ("settings.json could not be read; whatever spend ceiling it set is unknown, so "
+                "until the file is corrected and ReTrace restarted, every model call that is not "
+                "on your own compute is refused")
+    if "project_budget_usd" not in dropped:
         return ""
     return ("the configured spend ceiling (project_budget_usd) could not be read; until it is "
             "corrected (a finite amount in US dollars, 0 or more) and ReTrace restarted, every "

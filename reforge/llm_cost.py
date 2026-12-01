@@ -276,25 +276,89 @@ def _usage_is_sane(usage: Dict[str, Any]) -> bool:
     return True
 
 
-_NEVER_CONNECTED = frozenset({"ConnectError", "ConnectTimeout", "PoolTimeout"})
-_MAY_HAVE_RUN = frozenset({"ReadTimeout", "WriteTimeout", "ReadError", "WriteError",
-                           "RemoteProtocolError", "TimeoutException", "APITimeoutError",
-                           "CancelledError", "TimeoutError"})
+# --------------------------------------------------------------------------- journal rows
+# What a usage row read back from the journal may hold (`Session._replay_usage_journal`). The
+# journal is a trust input to the ceiling: a row with any other key, or a value outside these
+# shapes, is rejected whole.
+_JOURNAL_ID = re.compile(r"^[0-9a-f]{32}$")
+_JOURNAL_MODEL = re.compile(r"^[A-Za-z0-9._:/@+-]{1,128}$")
+_JOURNAL_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_JOURNAL_PHASE = re.compile(r"^[a-z_]{1,32}$")
+_JOURNAL_HOST = re.compile(r"^[A-Za-z0-9._:\[\]()-]{0,262}$")
+_JOURNAL_PROFILE = re.compile(r"^[a-z_]{0,32}$")
+_JOURNAL_EXC = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_JOURNAL_PROVIDERS = frozenset({"anthropic", "local"})
+_JOURNAL_PURPOSES = frozenset({"report enrichment", "local assist", "strings reclassify"})
+_JOURNAL_EGRESS = frozenset({"cloud", "loopback", "declared", "network", "unknown"})
+_JOURNAL_INTS = ("step", "duration_ms", "step_ms", "tool_ms", "attempts", "billed_attempts")
 
 
-def _in_flight_may_bill(exc_type, exc) -> bool:
-    """Whether a request that got no response may still have been processed (and billed): it
-    timed out or was cancelled after it was written. Not when it never connected (refused, DNS)."""
-    names = {exc_type.__name__}
-    seen = 0
-    cur = exc
-    while cur is not None and seen < 10:
-        names.add(type(cur).__name__)
-        cur = cur.__cause__ or cur.__context__
-        seen += 1
-    if names & _NEVER_CONNECTED:
-        return False
-    return bool(names & _MAY_HAVE_RUN)
+def _journal_int(value: Any) -> bool:
+    return (isinstance(value, int) and not isinstance(value, bool)
+            and 0 <= value <= 10 ** 9)
+
+
+def journal_row(raw: Any) -> Optional[Dict[str, Any]]:
+    """A usage row from the journal, checked, or None. Fixed keys only; the id, provider, model,
+    role, phase and purpose drawn from known shapes or values; the cost through `_cost`; the
+    token counters finite and non-negative. Anything else rejects the row."""
+    if not isinstance(raw, dict):
+        return None
+    allowed = {"call_id", "ts", "provider", "model", "step", "usage", "estimated_cost_usd",
+               "cost_note", "egress", "endpoint_host", "profile", "role", "phase", "purpose",
+               "provisional", "ended_by", "usage_error", "transport", "dropped",
+               *_JOURNAL_INTS}
+    if set(raw) - allowed:
+        return None
+    checks = (
+        isinstance(raw.get("call_id"), str) and bool(_JOURNAL_ID.match(raw["call_id"])),
+        raw.get("provider") in _JOURNAL_PROVIDERS,
+        isinstance(raw.get("model"), str) and bool(_JOURNAL_MODEL.match(raw["model"])),
+        raw.get("cost_note") in {COST_FIRST_PARTY, COST_LOCAL_COMPUTE, COST_UNPRICED,
+                                 COST_PROVISIONAL, COST_FALLBACK},
+        raw.get("estimated_cost_usd") is None
+        or (isinstance(raw["estimated_cost_usd"], (int, float))
+            and not isinstance(raw["estimated_cost_usd"], bool)
+            and _cost(raw["estimated_cost_usd"]) is not None),
+        isinstance(raw.get("ts"), (int, float)) and not isinstance(raw.get("ts"), bool)
+        and math.isfinite(raw["ts"]) and raw["ts"] >= 0,
+        raw.get("egress", "unknown") in _JOURNAL_EGRESS,
+        isinstance(raw.get("endpoint_host", ""), str)
+        and bool(_JOURNAL_HOST.match(raw.get("endpoint_host", ""))),
+        isinstance(raw.get("profile", ""), str)
+        and bool(_JOURNAL_PROFILE.match(raw.get("profile", ""))),
+        "role" not in raw or (isinstance(raw["role"], str)
+                              and bool(_JOURNAL_NAME.match(raw["role"]))),
+        "phase" not in raw or (isinstance(raw["phase"], str)
+                               and bool(_JOURNAL_PHASE.match(raw["phase"]))),
+        "purpose" not in raw or raw["purpose"] in _JOURNAL_PURPOSES,
+        "provisional" not in raw or isinstance(raw["provisional"], bool),
+        all(k not in raw or (isinstance(raw[k], str) and bool(_JOURNAL_EXC.match(raw[k])))
+            for k in ("ended_by", "usage_error")),
+        "transport" not in raw or raw["transport"] == "unobserved",
+        "dropped" not in raw or (isinstance(raw["dropped"], str) and len(raw["dropped"]) <= 128),
+        all(k not in raw or _journal_int(raw[k]) or (k == "step" and raw[k] is None)
+            for k in _JOURNAL_INTS),
+        isinstance(raw.get("usage", {}), dict),
+    )
+    if not all(checks):
+        return None
+    # The token counters only (a provider's other usage fields are not kept from the journal).
+    usage = {k: v for k, v in (raw.get("usage") or {}).items() if k in _COUNTERS and v is not None}
+    if not _usage_is_sane(usage) or not all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and _journal_int(int(v))
+            for v in usage.values()):
+        return None
+    row = dict(raw)
+    row["usage"] = {k: int(v) for k, v in usage.items()}
+    if row.get("estimated_cost_usd") is not None:
+        row["estimated_cost_usd"] = _cost(row["estimated_cost_usd"])
+    return row
+
+
+def _billed(record_: Optional[Dict[str, int]]) -> Optional[int]:
+    from . import model_gateway as _mg
+    return _mg.billed_attempts(record_)
 
 
 class MeteredCall:
@@ -432,6 +496,11 @@ class MeteredCall:
         try:
             if not _usage_is_sane(usage):
                 raise ValueError("token counters are not finite non-negative numbers")
+            if (not self.own_compute and self.bound is not None
+                    and not any(usage.get(k) is not None for k in ("input_tokens",
+                                                                    "output_tokens"))):
+                # A priced provider answered without saying what it used: not $0.
+                raise LookupError("the provider reported no token counters")
             real = self._stamp(usage_entry(self.provider, self.model, usage, self.step,
                                            duration_ms=ms, role=self.role, phase=self.phase,
                                            own_compute=self.own_compute))
@@ -440,6 +509,16 @@ class MeteredCall:
                         type(exc).__name__)
             real = self._bound_row(COST_FALLBACK, duration_ms=ms)
             real["usage_error"] = type(exc).__name__
+        # Attempts before the one that answered may have been billed too (a read timeout, then a
+        # retry that succeeded): each is counted at the bound, on top of the real figure.
+        billed = _billed(self._transport)
+        if billed is not None:
+            real["attempts"] = int((self._transport or {}).get("attempts", 0))
+            real["billed_attempts"] = max(billed, 1)
+            extra = max(0, billed - 1)
+            if extra and self.bound is not None and real.get("estimated_cost_usd") is not None:
+                real["estimated_cost_usd"] = round(real["estimated_cost_usd"]
+                                                   + extra * self.bound, 8)
         if self.row is not None:
             self.row.clear()
             self.row.update(real)
@@ -462,10 +541,11 @@ class MeteredCall:
         """A call that raised. What it cost depends on what reached the provider:
 
         - refused by the gateway (`EgressDenied`, `EgressMismatch`) before a byte went out: nothing;
-        - requests went out (`attempt_hook` saw them): one bound per billable attempt, i.e. per 2xx
-          response, plus one for a request still in flight when it timed out or was cancelled
-          (the provider may have generated it). A connection refused, a DNS failure, a 4xx, a 429
-          or a 5xx is no billable attempt; if there is none, the row is dropped;
+        - requests went out (`attempt_hook` saw them): one bound per attempt the provider may
+          bill (`model_gateway.billed_attempts`): every 2xx, and every attempt that connected and
+          got no response (a read timeout, a cancellation in flight: it may have been generated).
+          A connection refused, a DNS failure, a 4xx, a 429 or a 5xx is not; if no attempt is,
+          the row is dropped;
         - the client does not report its transport (no `attempt_hook`): the bound, as before."""
         from . import model_gateway as _mg
 
@@ -477,9 +557,7 @@ class MeteredCall:
         self.row["duration_ms"] = self._elapsed_ms()
         self.row["ended_by"] = exc_type.__name__
         if attempts > 0:
-            in_flight = attempts > int(rec.get("responses", 0))
-            billed = int(rec.get("billable", 0)) + (
-                1 if in_flight and _in_flight_may_bill(exc_type, exc) else 0)
+            billed = _billed(rec) or 0
             if billed == 0:
                 self._drop("not billed: no request was answered with a 2xx")
                 return

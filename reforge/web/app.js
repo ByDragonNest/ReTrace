@@ -3150,8 +3150,12 @@ function ensureLocalHostsField(){
     `<span class="faint-note">${esc("Lab machines you control that count as local. Any other non-loopback URL is egress; requests to a listed host are still redacted.")}</span>`;
   url.closest(".field").after(field);
 }
-function showEndpointProblem(problem, prefix){
-  $("#setMsg").textContent=(prefix||"")+(problem?`${prefix?" - ":""}Local model endpoint: ${problem}`:"");
+function showEndpointProblem(problem, prefix, budgetProblem){
+  const parts=[];
+  if(prefix) parts.push(prefix);
+  if(problem) parts.push(`Local model endpoint: ${problem}`);
+  if(budgetProblem) parts.push(`Spend ceiling: ${budgetProblem}`);
+  $("#setMsg").textContent=parts.join(" - ");
 }
 $("#settingsBtn").addEventListener("click",async()=>{
   const s=await (await fetch("/api/settings")).json();
@@ -3162,7 +3166,7 @@ $("#settingsBtn").addEventListener("click",async()=>{
   $("#setAnthModel").value=s.anthropic_model||""; $("#setAnthKey").value="";
   $("#setAnthKey").placeholder=s.has_anthropic_key?(s.anthropic_key_masked||"•••• (set)"):"sk-ant-…";
   const sm=document.querySelector(`input[name=safety][value="${s.safety_mode||"assisted"}"]`); if(sm) sm.checked=true;
-  showEndpointProblem([s.local_endpoint_problem, s.local_model_hosts_warning, s.project_budget_problem].filter(Boolean).join(" "), ""); $("#setPersist").checked=false; $("#settingsModal").hidden=false;
+  showEndpointProblem([s.local_endpoint_problem, s.local_model_hosts_warning].filter(Boolean).join(" "), "", s.project_budget_problem); $("#setPersist").checked=false; $("#settingsModal").hidden=false;
 });
 $("#closeSettings").addEventListener("click",()=>$("#settingsModal").hidden=true);
 $("#closeSettings2").addEventListener("click",()=>$("#settingsModal").hidden=true);
@@ -3182,8 +3186,8 @@ $("#saveSettings").addEventListener("click",async()=>{
     const model=r.provider_resolved==="local"?r.local_model:r.anthropic_model;
     renderModel(r.provider_resolved,model); renderSafety(r.safety_mode); $("#llmBanner").hidden=r.provider_resolved!=="none"?true:false;
     if(r.persist_error) $("#setMsg").textContent="Error: "+r.persist_error;
-    else showEndpointProblem([r.local_endpoint_problem, r.local_model_hosts_warning, r.project_budget_problem].filter(Boolean).join(" "),
-                             body.persist?"Applied and saved":"Applied");
+    else showEndpointProblem([r.local_endpoint_problem, r.local_model_hosts_warning].filter(Boolean).join(" "),
+                             body.persist?"Applied and saved":"Applied", r.project_budget_problem);
   } catch(e){ $("#setMsg").textContent="Error: "+e; }
   finally{ $("#saveSettings").textContent="Apply"; $("#saveSettings").disabled=false; }
 });

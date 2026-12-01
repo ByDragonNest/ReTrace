@@ -539,9 +539,51 @@ _TRANSPORT: _contextvars.ContextVar = _contextvars.ContextVar("retrace_metered_t
 
 
 def begin_transport_record():
-    """Start recording the transport of one metered call. Returns (token, record)."""
-    record_ = {"attempts": 0, "responses": 0, "billable": 0}
+    """Start recording the transport of one metered call. Returns (token, record).
+
+    `attempts`: requests that passed `attempt_hook`; `responses` and `billable` (2xx): from
+    `response_hook`; `connect_failed`: attempts that never reached the provider (refused, DNS,
+    connect or pool timeout, proxy refusal), from `_AttemptTransport`. An attempt that connected
+    and got no response (a read timeout, a cancellation in flight) may have been processed."""
+    record_ = {"attempts": 0, "responses": 0, "billable": 0, "connect_failed": 0}
     return _TRANSPORT.set(record_), record_
+
+
+def billed_attempts(record_: Optional[Dict[str, int]]) -> Optional[int]:
+    """Attempts a provider may bill: every 2xx, plus every attempt that connected and got no
+    response. None when nothing was recorded (a client that does not use `http_client`)."""
+    if not record_ or int(record_.get("attempts", 0)) <= 0:
+        return None
+    unanswered = (int(record_.get("attempts", 0)) - int(record_.get("responses", 0))
+                  - int(record_.get("connect_failed", 0)))
+    return int(record_.get("billable", 0)) + max(0, unanswered)
+
+
+def _attempt_transport_class():
+    import httpx
+
+    never_connected = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout,
+                       httpx.ProxyError, httpx.UnsupportedProtocol, httpx.LocalProtocolError)
+
+    class _AttemptTransport(httpx.AsyncBaseTransport):
+        """Marks, for the metered call, an attempt that never reached the provider."""
+
+        def __init__(self, inner):
+            self._inner = inner
+
+        async def handle_async_request(self, request):
+            try:
+                return await self._inner.handle_async_request(request)
+            except never_connected:
+                metered = _TRANSPORT.get()
+                if metered is not None:
+                    metered["connect_failed"] = int(metered.get("connect_failed", 0)) + 1
+                raise
+
+        async def aclose(self) -> None:
+            await self._inner.aclose()
+
+    return _AttemptTransport
 
 
 def end_transport_record(token) -> None:
@@ -570,9 +612,20 @@ def http_client(*, timeout: float, trust_env: bool = False):
     `attempt_hook` on every request and `response_hook` on every response."""
     import httpx
 
-    return httpx.AsyncClient(timeout=timeout, trust_env=trust_env, follow_redirects=False,
-                             event_hooks={"request": [attempt_hook],
-                                          "response": [response_hook]})
+    client = httpx.AsyncClient(timeout=timeout, trust_env=trust_env, follow_redirects=False,
+                               event_hooks={"request": [attempt_hook],
+                                            "response": [response_hook]})
+    # The transports are wrapped after construction, not passed in: a `transport=` argument would
+    # make httpx ignore the environment's proxies, which the cloud client must keep (`trust_env`).
+    wrap = _attempt_transport_class()
+    try:
+        client._transport = wrap(client._transport)
+        client._mounts = {pattern: (wrap(t) if t is not None else None)
+                          for pattern, t in client._mounts.items()}
+    except AttributeError:                   # an httpx without these internals: hooks only
+        logging.getLogger("reforge.model_gateway").warning(
+            "httpx internals changed: connect failures are not told apart from in-flight ones")
+    return client
 
 
 def display_url(url: str) -> str:
