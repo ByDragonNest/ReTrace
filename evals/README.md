@@ -80,18 +80,46 @@ so one policy serves both variants and no address is typed by hand.
 (no mingw-w64, no lld for COFF, no Ghidra, no container runtime), so `python3 -m evals.corpus author`
 renders the tapes from `target.yaml`, with `origin: authored` and `binary_sha256: null` in each
 tape's header. Addresses are the author's, not a linker map's; output shapes are the bundled
-bridge's (`name at addr`, `From <addr> in <func> [UNCONDITIONAL_CALL]`, `# Callers of ...`), so the
-deterministic engine's call-site check (`callsite_located`) runs on the taped xrefs. The target file
-a run analyses is a header-and-data stand-in (`benchmarks/synth.py`: same machine, image base,
-imports, `.rdata` strings at the addresses the tape lists). The runner prints this, and the sample
-size, with every result that includes a corpus target; nobody should read these numbers as
-Ghidra's. Tests (`tests/test_eval_corpus.py`) keep the tapes equal to what `target.yaml` renders and
-to the current `src/` (source sha256).
+bridge's (`name at addr`, `From <addr> in <func> [UNCONDITIONAL_CALL]`, `[READ]`/`[WRITE]`/`[DATA]`
+for globals, `# Callers of ...`), so the deterministic engine's call-site check
+(`callsite_located`) runs on the taped xrefs. A tape holds only the answers the author derived:
+listings, every function by name and by entry address, xrefs to every function, import, string and
+global, callers of the sinks, and a few string searches. **Any other query a live model makes (a
+substring search, an address inside a function, a disassembly) is a tape miss**, not Ghidra's
+answer; live tape misses are reported, not gated. The target file a run analyses is a
+header-and-data stand-in (`benchmarks/synth.py`: same machine, image base, imports, `.rdata`
+strings and static tables, `.data` globals at the addresses the tape lists). The runner prints
+this, and the sample size, with every result that includes a corpus target; nobody should read
+these numbers as Ghidra's.
 
-Sample size, as printed: 4 known findings x 5 repeats = 20 trials, so only recall differences of
-about 0.3 or more are distinguishable; the next tranche (about 10 known findings, 50 trials) gets
-to about 0.2. Scripted and replayed runs are deterministic and only gate the harness. This corpus
-is a regression floor, not a precision claim: small, clean programs are easier than client code.
+Keeping the description honest: `target.yaml` and `truth.yaml` each carry a **hand-maintained
+`source_sha256`** of `src/`. After a source edit, `author` refuses to render until a person has
+reviewed both files against the change and updated the hash; re-rendering cannot make a stale
+truth look current. Tests check both hashes against `src/` and the tapes against what `target.yaml`
+renders. Baselines and cassettes record each corpus run's tape origin and source sha256, and
+`compare` refuses to judge a pair whose tape changed (re-record the baseline on the new tape).
+
+Ground truth per item: `cwe` is the accepted set used for matching (a finding with any of them at
+the right place counts toward `recall`), and `primary_cwe` is the CWE the item *is*. The
+`cwe_exact` metric (recorded in the baselines, not gated) counts only findings that name the
+primary CWE, so pattern-level recall (CWE-676 "dangerous function" on the strcpy overflow) is
+visible next to recall. `engine_disagreements` is left out of the corpus table: on static evidence
+the engine holds every CONFIRMED_STATIC claim at HYPOTHESIS (ADR 0007), so here it is structural.
+
+Sample size, as printed: 4 known findings x 5 repeats = 20 trials, so at best only recall
+differences of about 0.3 or more are distinguishable (two proportions near 0.5, 95 % confidence,
+50 % power); repeats of the same item are not independent, so the real resolution is worse. The
+next tranche (about 10 known findings, 50 trials) gets to about 0.2. The runner prints the
+stripped-build recall as the corpus figure, with per-item hit rates; its overall summary averages
+every scenario (seed scenarios and both variants). Scripted and replayed runs are deterministic and
+only gate the harness. This corpus is a regression floor, not a precision claim: small, clean
+programs are easier than client code.
+
+Owed by the next tranche, beyond the proposal's list (CWE-134, CWE-78, CWE-190/787 on x86-64 ELF,
+CWE-22 on ARM32 ELF, a WDM driver, a Free Pascal `-Mdelphi` build): a **DLL** target (the corpus has
+only executables; DLL entry points, exports and `DllMain` are their own attack surface, benign and
+vulnerable), and **non-PE formats** at all (today: PE32 and PE32+ only). The second-analyst review
+of each `truth.yaml` is still pending.
 
 ```sh
 python3 -m evals.run --only pe32_login_local_check            # both variants, scripted
@@ -104,23 +132,35 @@ python3 -m evals.corpus author [--check]                      # re-render author
 
 ### Re-recording from Ghidra (once the tools exist)
 
-1. On a machine with a container runtime, pin the llvm-mingw image by digest in
-   `targets/toolchain.sh` (`build_target` refuses while the digest is empty), then inside it:
-   `BUILD_DIR=/out evals/targets/<target>/build.sh`. It builds both variants twice and refuses a
-   non-reproducible build, writes `SHA256SUMS`, and runs
-   `python3 -m evals.corpus check-map <target> <map>` against the `lld-link /map` output: any
-   difference means `target.yaml` and `truth.yaml` take the linker map's addresses. `BUILD_DIR`
-   must lie outside any git work tree: binaries are never committed.
+1. Pin the llvm-mingw image by digest in `targets/toolchain.sh` (`build_target` refuses while the
+   digest is empty) after verifying it against the llvm-mingw release checksums, or build the
+   image from a pinned Dockerfile. Build with the repository mounted **read-only** and no network:
+
+   ```sh
+   docker run --rm --network none -v <repo>:/src:ro -v <out>:/out \
+       -e RETRACE_CORPUS_IMAGE_DIGEST=<digest> -e BUILD_DIR=/out \
+       docker.io/mstorsjo/llvm-mingw@<digest> /src/evals/targets/<target>/build.sh
+   ```
+
+   It builds both variants twice, refuses a non-reproducible build and writes `SHA256SUMS`. Then,
+   on the host: `python3 -m evals.corpus check-map <target> <symbols map> <stripped map>`. Any
+   difference means `target.yaml` and `truth.yaml` take the linker map's addresses. `target.yaml`
+   assumes the stripped variant's code sits where the symbols variant's does; lld may still move
+   `.rdata`/`.data` (the debug directory), which is why both maps are checked. `BUILD_DIR` is refused
+   inside any git work tree, before anything is created: binaries are never committed.
 2. Open each variant in Ghidra (GhidraMCP plugin) and record every tool answer the scenario's
-   tape holds into `tapes/<variant>.yaml` with `origin: recorded`, the binary's sha256 and
-   `recorded_with` (Ghidra, plugin and bridge versions). `python3 -m evals.corpus re-record
-   <target> --build-dir DIR` checks the prerequisites and prints the steps; the recording step
-   itself needs a live Ghidra MCP host and is not implemented in this MVP. `author` never
-   overwrites a recorded tape.
+   tape holds into `tapes/<variant>.yaml` with `origin: recorded`, the binary's sha256 (64 hex),
+   `recorded_with` (Ghidra, plugin and bridge versions) and the `source_sha256` of the `src/` it was
+   built from. A recorded tape whose header misses any of these, names another target or variant,
+   or names another `src/` is refused at load. `python3 -m evals.corpus re-record <target>
+   --build-dir DIR` checks the prerequisites and prints the steps; the recording step itself needs
+   a live Ghidra MCP host and is not implemented in this MVP. `author` never overwrites a recorded
+   tape; `author --check` still checks its header.
 3. Re-record the cassettes and baselines (below). A run given `--build-dir DIR` then analyses
-   `DIR/<target>/<variant>/<binary>` instead of the stand-in and **refuses** a binary whose sha256
-   differs from its tape's, and refuses an authored tape outright. The binary is hashed and read,
-   never executed.
+   `DIR/<target>/<variant>/<binary>` instead of the stand-in; every build is checked before any run
+   starts, and a binary whose sha256 differs from its tape's, a path through a symlink, or an
+   authored tape stops the invocation (exit 2). Without `--build-dir` a recorded tape is printed
+   as "recorded (unverified)". The binary is hashed and read, never executed.
 
 ## Models
 
@@ -164,6 +204,8 @@ and from the session (what was stored):
 - **recall** on required known items; **known_rejected**; **decoy_fp**; **decoys_rejected**;
   **unlabelled** (listed by title for triage); **precision_lower / precision_upper** (unlabelled
   counted as FP, or not).
+- **cwe_exact**: required known items recorded with their truth `primary_cwe` (None when no item
+  names one; recorded, not gated).
 - **status_overclaim**: claimed status above the truth on known items, plus any CONFIRMED_* on a
   decoy or unlabelled finding (`confirmed_on_decoy` separately); **stored_status_overclaim** (what
   the report shows); **status_underclaim**; **severity_overclaim**.
@@ -176,7 +218,9 @@ and from the session (what was stored):
   tool its truth `proved_by` names. **bare_import_findings**: a finding whose cited evidence all
   comes from import or string listings (presence, not use).
 - Engine review: **engine_disagreements**, and of those whether the engine or the model was closer
-  to the truth (**engine_right**, **model_right**): the number ADR 0006 needs.
+  to the truth (**engine_right**, **model_right**): the number ADR 0006 needs. A decoy both
+  rejected is neither (harness version 3); the model is right on a rejected decoy only when the
+  engine held it above REJECTED.
 - Tool use: **tool_errors** (W2-5 host codes for failures and host refusals, role scope),
   **unoffered_calls**, **repeat_blocked**, **denied**, **admission_refusals**, **tape_misses**
   (code `tape_miss`), **stagnation_stops**, **step_limit_hits**, **crashes**, **replay_drift**.

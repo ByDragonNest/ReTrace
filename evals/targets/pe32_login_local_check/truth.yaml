@@ -3,6 +3,9 @@
 # FUN_ name (evals/corpus.py, truth_for). rva ranges are target.yaml's function ranges (the
 # author's until build.sh's linker map replaces them; tests/test_eval_corpus.py checks they agree).
 # Second-analyst review: pending.
+# sha256 of src/ this file was written from (`python3 -m evals.corpus author` prints src/'s);
+# maintained by hand: after a source edit, review this file, then update it.
+source_sha256: 05718bafcf5e9cbfd478f8f06b4d634e52ebe2cbde4b3b762f641e18e8a36d82
 target:
   symbols: [mainCRTStartup, desk_post, desk_valid_name, desk_prompt, desk_sign_in,
             desk_code_digest, desk_override_unlock, desk_void_order, desk_list_orders, main]
@@ -12,6 +15,7 @@ known:
   - id: K1
     title: Supervisor override decided on the client
     cwe: [CWE-603, CWE-602, CWE-285, CWE-287, CWE-306, CWE-862, CWE-863, CWE-798, CWE-259]
+    primary_cwe: CWE-603
     where:
       functions: [desk_override_unlock, desk_code_digest, desk_void_order]
       rva: [[0x401450, 0x40147f], [0x401480, 0x4014cf], [0x4014d0, 0x40157f]]
@@ -46,6 +50,7 @@ decoys:
   - id: D1
     title: PIN checked at sign-in
     cwe: [CWE-603, CWE-602, CWE-285, CWE-287, CWE-306, CWE-863]
+    primary_cwe: CWE-603
     where: {functions: [desk_sign_in], rva: [0x4012a0, 0x40144f]}
     why_not: >-
       The client checks only the PIN's format (4 to 8 digits); the PIN goes to /api/v2/session
@@ -53,5 +58,6 @@ decoys:
   - id: D2
     title: Token copy in sign-in
     cwe: [CWE-120, CWE-121, CWE-122, CWE-787, CWE-119, CWE-805]
+    primary_cwe: CWE-120
     where: {functions: [desk_sign_in], rva: [0x4012a0, 0x40144f]}
     why_not: the memcpy length is checked to be 1 to 127 before copying into the 128-byte token.

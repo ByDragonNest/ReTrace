@@ -12,6 +12,9 @@
 # calls are shown by their C names; a recorded UCRT build will show more functions and route the
 # printf family through __stdio_common_*.
 target: pe64_cfg_overflow
+# sha256 of src/ this file was written from (`python3 -m evals.corpus author` prints src/'s);
+# maintained by hand: after a source edit, review this file, then update it.
+source_sha256: e75a36f2c1574ff4030db1210c21cc39c757a2b50673a97ea0bc7bfb7d94e048
 arch: x64
 binary: QuillAgent.exe
 dll_characteristics: [high_entropy_va, dynamic_base, nx_compat]

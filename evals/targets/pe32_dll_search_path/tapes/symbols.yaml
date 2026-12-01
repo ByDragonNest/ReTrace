@@ -12,8 +12,9 @@ provenance:
   binary_sha256: null
   recorded_with: null
   source_sha256: "6e16618e6d6c27139d85204c29f6d6ec9bb180ad014fa07dcc696eaf78ae315a"
-  spec_sha256: "4afe184a55dbc01e17296f9ec56446734ac5363428f008f1db92778115563e76"
+  spec_sha256: "2eba28f77ff0c7a9c9a5c9e2d695c116816ab419333de8ef9cca76dde12e5c9c"
   output_shapes: "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it"
+  coverage: "the answers the author derived from target.yaml; any other query (a substring search, an address inside a function, a tool not taped) is a tape miss, not Ghidra's answer"
 calls:
   - tool: ghidra__list_functions
     match: any
@@ -519,6 +520,25 @@ calls:
   - tool: ghidra__get_xrefs_to
     args: {address: "0x402198"}
     text: "From 00401540 in main [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x403000"}
+    text: |
+      From 00401046 in scan_open_driver [WRITE]
+      From 00401054 in scan_open_driver [READ]
+      From 004012be in scan_acquire [READ]
+      From 004012ce in scan_acquire [READ]
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x403004"}
+    text: |
+      From 004010a4 in scan_open_codecs [WRITE]
+      From 004010b8 in scan_open_codecs [READ]
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x403008"}
+    text: |
+      From 00401141 in scan_open_color [WRITE]
+      From 00401157 in scan_open_color [READ]
+      From 0040118b in scan_color_profile [READ]
+      From 00401198 in scan_color_profile [READ]
   - tool: ghidra__decompile_callers
     args: {name: "LoadLibraryA"}
     text: |

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build StockLedger.exe (PE32, i686), symbols and stripped, with the pinned toolchain
-# (../toolchain.sh). WRITTEN, NOT YET RUN: see toolchain.sh. Usage, inside the pinned image:
-#   BUILD_DIR=/out evals/targets/pe32_db_credential/build.sh
+# (../toolchain.sh). WRITTEN, NOT YET RUN. Run it only as toolchain.sh's header shows: in the
+# image pinned by digest, repository mounted read-only, no network, BUILD_DIR=/out; then run
+# check-map on the host.
 # oci.dll is not redistributable and not needed: llvm-dlltool makes an import library from
 # src/oci.def, so the binary imports the OCI entry points without any Oracle file. The result is
 # analysed statically and never executed.

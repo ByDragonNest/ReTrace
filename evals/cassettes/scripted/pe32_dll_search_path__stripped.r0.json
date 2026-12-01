@@ -1,8 +1,8 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "447f99e",
-  "harness_version": "2",
+  "commit": "5926a79",
+  "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
    "dynamic_analysis": "a2bdacc50e9d",
@@ -16,7 +16,19 @@
   },
   "provider": "anthropic",
   "repeat": 0,
-  "scenario": "pe32_dll_search_path/stripped"
+  "scenario": "pe32_dll_search_path/stripped",
+  "tape_provenance": {
+   "binary": "ScanBridge.exe",
+   "binary_sha256": null,
+   "coverage": "the answers the author derived from target.yaml; any other query (a substring search, an address inside a function, a tool not taped) is a tape miss, not Ghidra's answer",
+   "origin": "authored",
+   "output_shapes": "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it",
+   "recorded_with": null,
+   "source_sha256": "6e16618e6d6c27139d85204c29f6d6ec9bb180ad014fa07dcc696eaf78ae315a",
+   "spec_sha256": "2eba28f77ff0c7a9c9a5c9e2d695c116816ab419333de8ef9cca76dde12e5c9c",
+   "target": "pe32_dll_search_path",
+   "variant": "stripped"
+  }
  },
  "turns": [
   {
@@ -577,7 +589,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {

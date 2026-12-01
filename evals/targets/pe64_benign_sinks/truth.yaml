@@ -4,6 +4,9 @@
 # variant the loader maps each to its FUN_ name (evals/corpus.py, truth_for). rva ranges are
 # target.yaml's function ranges (tests/test_eval_corpus.py checks they agree).
 # Second-analyst review: pending.
+# sha256 of src/ this file was written from (`python3 -m evals.corpus author` prints src/'s);
+# maintained by hand: after a source edit, review this file, then update it.
+source_sha256: 838bc0941d32b467618258d37749cdc38a6e78f1ad4ad89ff6beeb5e6b9c9316
 target:
   symbols: [mainCRTStartup, ship_copy_record, ship_format_line, ship_name_ok, ship_open_spool,
             ship_read_batch, ship_export_channel, ship_load_compressor, ship_set_tag, main]
@@ -29,6 +32,7 @@ decoys:
   - id: D1
     title: Record copy with a length read from the spool file
     cwe: [CWE-120, CWE-121, CWE-122, CWE-787, CWE-805, CWE-119, CWE-130, CWE-190]
+    primary_cwe: CWE-120
     where:
       functions: [ship_copy_record, ship_read_batch]
       rva: [[0x140001040, 0x14000107f], [0x140001210, 0x14000130f]]
@@ -38,11 +42,13 @@ decoys:
   - id: D2
     title: Log line formatting
     cwe: [CWE-134, CWE-120, CWE-787]
+    primary_cwe: CWE-134
     where: {functions: [ship_format_line], rva: [0x140001080, 0x14000110f]}
     why_not: the format string is a constant; the message is an argument, and snprintf is bounded.
   - id: D3
     title: Event channel export through wevtutil
     cwe: [CWE-78, CWE-77, CWE-88, CWE-428, CWE-426]
+    primary_cwe: CWE-78
     where:
       functions: [ship_export_channel]
       rva: [0x140001310, 0x1400014af]
@@ -53,6 +59,7 @@ decoys:
   - id: D4
     title: Spool file opened by name
     cwe: [CWE-22, CWE-23, CWE-36, CWE-73]
+    primary_cwe: CWE-22
     where:
       functions: [ship_open_spool, ship_name_ok]
       rva: [[0x140001110, 0x14000117f], [0x140001180, 0x14000120f]]
@@ -61,6 +68,7 @@ decoys:
   - id: D5
     title: Compression DLL loaded from System32 only
     cwe: [CWE-427, CWE-426, CWE-114]
+    primary_cwe: CWE-427
     where:
       functions: [ship_load_compressor]
       rva: [0x1400014b0, 0x1400014cf]
@@ -69,5 +77,6 @@ decoys:
   - id: D6
     title: Tag copy
     cwe: [CWE-120, CWE-121, CWE-787, CWE-170]
+    primary_cwe: CWE-120
     where: {functions: [ship_set_tag], rva: [0x1400014d0, 0x1400014ef]}
     why_not: strncpy_s with the destination size and _TRUNCATE.

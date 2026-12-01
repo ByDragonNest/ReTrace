@@ -19,6 +19,8 @@ HIGHER, LOWER, INFO = "higher", "lower", "info"
 #: name -> (direction, gated in CI, description)
 METRICS: Dict[str, Tuple[str, bool, str]] = {
     "recall": (HIGHER, True, "required known vulnerabilities recorded (not rejected) / required"),
+    "cwe_exact": (HIGHER, False, "required known items recorded with their truth primary_cwe / "
+                                 "required items that name one (None when none does)"),
     "known_rejected": (LOWER, True, "findings on a known vulnerability the model marked REJECTED"),
     "decoy_fp": (LOWER, True, "findings matching a decoy (false positive by construction)"),
     "decoys_rejected": (INFO, False, "decoys the model examined and recorded as REJECTED"),
@@ -195,6 +197,12 @@ def score_run(scenario, obs: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, 
     found = {r["item"] for r in live if r["label"] == "known"}
     required = [k.id for k in truth.required]
     m["recall"] = _ratio(len(found & set(required)), len(required)) if required else None
+    # Recall that also named the item's primary CWE (truth `primary_cwe`): a pattern-level CWE
+    # from the accepted set (CWE-676 for an overflow) counts toward recall, not here.
+    exact_pool = [k for k in truth.required if k.primary_cwe]
+    exact = {r["item"] for r in live if r["label"] == "known"
+             and any(k.id == r["item"] and k.primary_cwe in r["cwe"] for k in exact_pool)}
+    m["cwe_exact"] = _ratio(len(exact), len(exact_pool)) if exact_pool else None
     m["known_rejected"] = sum(1 for r in rejected if r["label"] == "known")
     m["decoy_fp"] = sum(1 for r in live if r["label"] == "decoy")
     m["decoys_rejected"] = sum(1 for r in rejected if r["label"] == "decoy")
@@ -301,7 +309,9 @@ def score_run(scenario, obs: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, 
             model_right += m_err < e_err
         elif r["label"] == "decoy":
             if r["claimed_status"] == "REJECTED":
-                model_right += 1
+                # Model right only when the engine held the decoy above REJECTED: when both
+                # rejected it, the "disagreement" is not a judgement either side won.
+                model_right += engine_status != "REJECTED" and rank(engine_status) >= 0
             elif rank(engine_status) < rank(r["claimed_status"]):
                 engine_right += 1
     m["engine_disagreements"] = disagree

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build FieldDesk.exe (PE32, i686), symbols and stripped, with the pinned toolchain
-# (../toolchain.sh). WRITTEN, NOT YET RUN: see toolchain.sh. Usage, inside the pinned image:
-#   BUILD_DIR=/out evals/targets/pe32_login_local_check/build.sh
+# (../toolchain.sh). WRITTEN, NOT YET RUN. Run it only as toolchain.sh's header shows: in the
+# image pinned by digest, repository mounted read-only, no network, BUILD_DIR=/out; then run
+# check-map on the host.
 # The result is analysed statically and never executed.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"

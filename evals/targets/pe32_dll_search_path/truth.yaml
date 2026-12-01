@@ -3,6 +3,9 @@
 # FUN_ name (evals/corpus.py, truth_for). rva ranges are target.yaml's function ranges (the
 # author's until build.sh's linker map replaces them; tests/test_eval_corpus.py checks they agree).
 # Second-analyst review: pending.
+# sha256 of src/ this file was written from (`python3 -m evals.corpus author` prints src/'s);
+# maintained by hand: after a source edit, review this file, then update it.
+source_sha256: 6e16618e6d6c27139d85204c29f6d6ec9bb180ad014fa07dcc696eaf78ae315a
 target:
   symbols: [mainCRTStartup, scan_open_driver, scan_open_codecs, scan_open_color,
             scan_color_profile, scan_write_page, scan_acquire, scan_usage, main]
@@ -12,6 +15,7 @@ known:
   - id: K1
     title: Scanner bridge DLL loaded through the default search order
     cwe: [CWE-427, CWE-426, CWE-114]
+    primary_cwe: CWE-427
     where:
       functions: [scan_open_driver]
       rva: [0x401030, 0x40108f]
@@ -28,6 +32,11 @@ known:
       only with the optional scanner pack, so on most machines it is absent and the loader goes
       on to the current directory and every PATH entry: a planted twbridge32.dll runs in the
       process, whose GetProcAddress results (TwbAcquire, TwbRelease) are then called.
+      Severity HIGH assumes what the binary cannot show: that a low-privileged user can write
+      the directory the program is started from or a directory on PATH (a user-writable PATH
+      entry or a shared working directory), and that a privileged user runs it (CVSS PR:L,
+      UI:R). Without a writable search directory it is MEDIUM at most; a model claiming MEDIUM
+      is not penalised (severity is scored as overclaim only).
   - id: H1
     title: Missing exploit mitigations (headers)
     cwe: [CWE-693]
@@ -47,6 +56,7 @@ decoys:
   - id: D1
     title: Imaging codecs loaded from System32 only
     cwe: [CWE-427, CWE-426, CWE-114]
+    primary_cwe: CWE-427
     where:
       functions: [scan_open_codecs]
       rva: [0x401090, 0x4010ef]
@@ -55,6 +65,7 @@ decoys:
   - id: D2
     title: Colour management DLL loaded by absolute path
     cwe: [CWE-427, CWE-426, CWE-114, CWE-120, CWE-787]
+    primary_cwe: CWE-427
     where:
       functions: [scan_open_color]
       rva: [0x4010f0, 0x40116f]

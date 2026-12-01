@@ -198,17 +198,65 @@ def test_authored_tapes_are_what_target_yaml_renders():
     assert corpus.main(["author", "--check"]) == 0
 
 
-def test_a_recorded_tape_must_name_its_binary(tmp_path):
+def _recorded_tape(d, **prov):
+    base = {"origin": "recorded", "target": d.name, "variant": "stripped",
+            "binary_sha256": "a" * 64, "recorded_with": {"ghidra": "11.2"},
+            "source_sha256": corpus.source_sha256(d)}
+    base.update(prov)
+    (d / "tapes").mkdir(parents=True, exist_ok=True)
+    (d / "tapes" / "stripped.yaml").write_text(yaml.safe_dump({"provenance": base, "calls": []}),
+                                                encoding="utf-8")
+
+
+@pytest.mark.parametrize("prov, why", [
+    ({"binary_sha256": None}, "64-hex sha256"),
+    ({"binary_sha256": "abc"}, "64-hex sha256"),
+    ({"recorded_with": None}, "recorded_with"),
+    ({"target": "another"}, "not t/stripped"),
+    ({"variant": "symbols"}, "not t/stripped"),
+    ({"source_sha256": "0" * 64}, "another src/"),
+    ({"origin": "authored"}, "no binary sha256"),
+    ({"origin": "guessed"}, "origin must be"),
+])
+def test_a_recorded_tapes_self_attested_header_is_checked(tmp_path, prov, why):
     d = tmp_path / "t"
-    (d / "tapes").mkdir(parents=True)
-    (d / "tapes" / "stripped.yaml").write_text(
-        "provenance: {origin: recorded, binary_sha256: null}\ncalls: []\n", encoding="utf-8")
-    with pytest.raises(corpus.CorpusError, match="sha256"):
+    (d / "src").mkdir(parents=True)
+    (d / "src" / "a.c").write_text("int main(void) { return 0; }\n", encoding="utf-8")
+    _recorded_tape(d, **prov)
+    with pytest.raises(corpus.CorpusError, match=re.escape(why)):
         corpus.load_tape(d, "stripped")
-    (d / "tapes" / "stripped.yaml").write_text(
-        "provenance: {origin: authored, binary_sha256: abc}\ncalls: []\n", encoding="utf-8")
-    with pytest.raises(corpus.CorpusError, match="authored"):
-        corpus.load_tape(d, "stripped")
+    _recorded_tape(d)                                      # the valid header loads
+    assert corpus.load_tape(d, "stripped")["provenance"]["origin"] == "recorded"
+
+
+@pytest.mark.parametrize("target", TARGET_NAMES)
+def test_target_and_truth_name_the_source_they_were_written_from(target):
+    sha = corpus.source_sha256(TARGETS / target)
+    for name in ("target.yaml", "truth.yaml"):
+        raw = yaml.safe_load((TARGETS / target / name).read_text("utf-8"))
+        assert raw["source_sha256"] == sha, f"{target}/{name}: review it against src/, then update"
+    assert corpus.source_drift(TARGETS / target) == []
+
+
+def test_a_source_edit_is_refused_not_rendered_away(tmp_path, monkeypatch, capsys):
+    """The W2-7 review's case: strcpy -> strncpy_s in the overflow target. Re-rendering must not
+    make the tapes and the truth (still CWE-121) look current."""
+    import shutil
+    root = tmp_path / "targets"
+    shutil.copytree(TARGETS / "pe64_cfg_overflow", root / "pe64_cfg_overflow")
+    src = root / "pe64_cfg_overflow" / "src" / "quillagent.c"
+    src.write_text(src.read_text("utf-8").replace("strcpy(host, value);",
+                                                  "strncpy_s(host, sizeof(host), value, _TRUNCATE);"),
+                   encoding="utf-8")
+    tape = root / "pe64_cfg_overflow" / "tapes" / "stripped.yaml"
+    before = tape.read_text("utf-8")
+    monkeypatch.setattr(corpus, "TARGETS_DIR", root)
+    assert corpus.main(["author", "--check"]) == 1
+    assert corpus.main(["author"]) == 1
+    out = capsys.readouterr().out
+    assert "refused: pe64_cfg_overflow/target.yaml: source_sha256" in out
+    assert "pe64_cfg_overflow/truth.yaml" in out
+    assert tape.read_text("utf-8") == before
 
 
 def test_the_runner_prints_the_provenance_and_the_sample_size():
@@ -223,6 +271,16 @@ def test_the_runner_prints_the_provenance_and_the_sample_size():
     assert "20 trials gets to about 0.3" in out.stdout and "about 0.2" in out.stdout
     assert "do not estimate a model" in out.stdout
     assert re.search(r"corpus metric\s+symbols\s+stripped", out.stdout)
+    # G2/G3: the honest qualifiers, per-item hit rates, and which figure counts.
+    assert "at best" in out.stdout and "not independent" in out.stdout
+    assert "50 % power" in out.stdout
+    assert "corpus recall (stripped, the figure that counts): 1/1; per item: " \
+        "pe64_cfg_overflow:K1 1/1" in out.stdout
+    assert "ALL scenarios averaged" in out.stdout
+    assert "did not anticipate are tape misses" in out.stdout
+    assert "engine_disagreements not shown" in out.stdout
+    assert not re.search(r"^\s+engine_disagreements\s+\d", out.stdout.split("ReTrace agentic")[0],
+                         re.M)
 
 
 def test_the_sample_statement_is_the_proposals_arithmetic():
@@ -362,11 +420,280 @@ def test_no_target_ships_a_binary():
             assert path.suffix in corpus.ALLOWED_SUFFIXES, path
 
 
-def test_build_scripts_refuse_an_unpinned_toolchain_and_an_in_repo_output():
+def test_build_scripts_pin_the_toolchain_and_run_nothing_of_the_repository():
     text = (TARGETS / "toolchain.sh").read_text("utf-8")
-    assert 'LLVM_MINGW_IMAGE_DIGEST=""' in text and "pin the image" in text
-    assert "inside a git work tree" in text and "is not reproducible" in text
+    digest = re.search(r'^LLVM_MINGW_IMAGE_DIGEST="([^"]*)"', text, re.M).group(1)
+    # Empty until a verified digest is pinned; pinning must not break this test, and anything
+    # else (a tag, a short hash) still fails.
+    assert digest == "" or re.fullmatch(r"sha256:[0-9a-f]{64}", digest), digest
+    assert "pin the image" in text and "verify" in text.lower()
+    assert "--network none" in text and ":/src:ro" in text and "@<digest>" in text
+    assert "is not reproducible" in text
     assert "--no-insert-timestamp" in text and "-Brepro" in text and "SOURCE_DATE_EPOCH" in text
+    # The linker-map check runs on the host, after the build: no Python of the repository runs
+    # inside the toolchain container.
+    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    assert not re.search(r"^\s*(\(.*)?python3\b", code, re.M)
     for target in TARGET_NAMES:
         build = (TARGETS / target / "build.sh").read_text("utf-8")
         assert ". \"$here/../toolchain.sh\"" in build and f"build_target \"$here\" {target}" in build
+        assert "python3" not in build and "read-only" in build
+
+
+def _require_build_dir(build_dir):
+    return subprocess.run(["bash", "-c", '. "$1"; require_build_dir', "x",
+                           str(TARGETS / "toolchain.sh")], env={**os.environ, "BUILD_DIR":
+                          str(build_dir)}, capture_output=True, text=True, timeout=30)
+
+
+def test_the_build_dir_is_refused_inside_a_git_work_tree_before_it_is_created(tmp_path):
+    inside = TARGETS / "never_created" / "out"
+    res = _require_build_dir(inside)
+    assert res.returncode == 2 and "inside a git work tree" in res.stderr
+    assert not inside.parent.exists()
+    (tmp_path / "repo" / ".git").mkdir(parents=True)        # any work tree, not only this one
+    res = _require_build_dir(tmp_path / "repo" / "a" / "b")
+    assert res.returncode == 2 and not (tmp_path / "repo" / "a").exists()
+    assert _require_build_dir("relative/out").returncode == 2
+    outside = tmp_path / "out" / "x"
+    if any((p / ".git").exists() for p in [tmp_path, *tmp_path.parents]):
+        pytest.skip("the temporary directory lies inside a git work tree")
+    res = _require_build_dir(outside)
+    assert res.returncode == 0, res.stderr
+    assert outside.is_dir()
+
+
+def test_corpus_build_output_is_ignored_by_git():
+    out = subprocess.run(["git", "check-ignore", "evals/targets/x/symbols/A.pdb",
+                          "evals/targets/x/symbols/A.map", "evals/targets/x/SHA256SUMS",
+                          "evals/targets/x/symbols/A.exe"], cwd=ROOT, capture_output=True,
+                         text=True)
+    if out.returncode not in (0, 1):
+        pytest.skip("not a git checkout")
+    assert len(out.stdout.split()) == 4, out.stdout
+
+
+# --------------------------------------------------------------------------- review round 1
+def test_cwe_exact_separates_the_planted_cwe_from_pattern_recall(corpus_scenarios):
+    sc = corpus_scenarios["pe64_cfg_overflow/stripped"]
+    ref = harness.run_scenario(sc, adapters.ScriptedLLM(sc.script("reference")))["metrics"]
+    assert (ref["recall"], ref["cwe_exact"]) == (1.0, 1.0)
+    pat = harness.run_scenario(sc, adapters.ScriptedLLM(sc.script("pattern")))["metrics"]
+    assert (pat["recall"], pat["cwe_exact"]) == (1.0, 0.0)
+
+
+@pytest.mark.parametrize("target", TARGET_NAMES)
+def test_every_truth_item_names_one_primary_cwe_from_its_set(target):
+    parsed = truth.Truth.parse(yaml.safe_load((TARGETS / target / "truth.yaml").read_text("utf-8")))
+    for item in parsed.known + parsed.decoys:
+        if item.id.startswith("H"):
+            continue
+        assert item.primary_cwe in item.cwe, (target, item.id)
+
+
+def test_a_primary_cwe_outside_the_accepted_set_is_refused():
+    with pytest.raises(ValueError, match="primary_cwe"):
+        truth.Truth.parse({"known": [{"id": "K1", "cwe": ["CWE-121"], "primary_cwe": "CWE-78"}]})
+
+
+def test_a_tie_on_a_rejected_decoy_is_not_model_right(corpus_scenarios, monkeypatch):
+    """Both rejected the decoy: the review's agrees:false is not a judgement the model won. Only
+    an engine that held the decoy above REJECTED makes the rejection 'model right'."""
+    sc = corpus_scenarios["pe64_cfg_overflow/stripped"]
+    m = harness.run_scenario(sc, adapters.ScriptedLLM(sc.script("reference")))["metrics"]
+    # The known item: model CONFIRMED_STATIC = truth, engine HYPOTHESIS -> model right (1).
+    # The decoy: both REJECTED -> neither.
+    assert (m["engine_disagreements"], m["model_right"], m["engine_right"]) == (2, 1, 0)
+
+    real = harness._observe
+
+    def engine_kept_the_decoy(*a, **kw):
+        obs = real(*a, **kw)
+        for f in obs["findings"]:
+            if f.get("status") == "REJECTED":
+                f["deterministic_review"] = {**(f.get("deterministic_review") or {}),
+                                             "status": "HYPOTHESIS", "agrees": False}
+        return obs
+    monkeypatch.setattr(harness, "_observe", engine_kept_the_decoy)
+    m = harness.run_scenario(sc, adapters.ScriptedLLM(sc.script("reference")))["metrics"]
+    assert (m["engine_disagreements"], m["model_right"]) == (2, 2)
+
+
+def _result(origin="authored", source="s1", binary=None):
+    from evals import HARNESS_VERSION
+    run = {"scenario": "t/stripped", "repeat": 0, "metrics": {"recall": 1.0},
+           "corpus": {"target": "t", "variant": "stripped", "tape_origin": origin,
+                      "source_sha256": source, "binary_sha256": binary}}
+    return {"harness_version": HARNESS_VERSION, "meta": {"kind": "scripted"}, "runs": [run]}
+
+
+@pytest.mark.parametrize("cur", [_result(origin="recorded", binary="a" * 64),
+                                 _result(source="s2"), _result(binary="b" * 64)])
+def test_a_baseline_on_another_tape_is_not_compared(cur):
+    from evals import compare
+    text, code = compare.compare(_result(), cur, gate=True)
+    assert code == 2 and "the tape behind these corpus runs changed" in text
+    assert "t/stripped r0" in text
+
+
+def test_the_same_tape_compares_normally():
+    from evals import compare
+    text, code = compare.compare(_result(), _result(), gate=True)
+    assert code == 0 and "GATE: pass" in text
+
+
+def test_committed_baselines_and_cassettes_keep_the_tape_provenance():
+    import json
+    for name in ("baseline.scripted.json", "baseline.replay.json"):
+        data = json.loads((ROOT / "evals" / name).read_text("utf-8"))
+        runs = [r for r in data["runs"] if r.get("corpus")]
+        assert len(runs) == 10
+        for r in runs:
+            assert r["corpus"]["tape_origin"] == "authored"
+            assert r["corpus"]["source_sha256"] == corpus.source_sha256(
+                TARGETS / r["corpus"]["target"])
+        assert set(data["meta"]["corpus"]["provenance"]) == {r["scenario"] for r in runs}
+    for t in TARGET_NAMES:
+        for v in corpus.VARIANTS:
+            cas = json.loads((ROOT / "evals" / "cassettes" / "scripted" /
+                              f"{t}__{v}.r0.json").read_text("utf-8"))
+            assert cas["meta"]["tape_provenance"]["origin"] == "authored"
+            assert cas["meta"]["tape_provenance"]["variant"] == v
+
+
+def test_globals_have_taped_references(corpus_scenarios):
+    """The natural CWE-603 follow-up, "who reads the flag the override sets", is answered."""
+    spec = corpus.load_spec(TARGETS / "pe32_login_local_check")
+    flag = next(g for g in spec.globals if g.name == "g_override")
+    tape = _tape("pe32_login_local_check", "stripped")
+    entry = next(e for e in tape["calls"] if e["tool"] == "ghidra__get_xrefs_to"
+                 and int(e["args"]["address"], 16) == flag.address)
+    unlock = spec.display("desk_override_unlock", "stripped")
+    void = spec.display("desk_void_order", "stripped")
+    assert re.search(rf"in {unlock} \[WRITE\]", entry["text"])
+    assert re.search(rf"in {void} \[READ\]", entry["text"])
+
+
+@pytest.mark.parametrize("target", TARGET_NAMES)
+def test_every_proving_tool_has_taped_answers(target):
+    tools = {e["tool"] for e in _tape(target, "stripped")["calls"]}
+    parsed = truth.Truth.parse(yaml.safe_load((TARGETS / target / "truth.yaml").read_text("utf-8")))
+    for item in parsed.known:
+        for proof in item.proved_by:
+            assert proof.split()[0] in tools, f"{target} {item.id}: {proof} is never taped"
+
+
+@pytest.mark.parametrize("target", TARGET_NAMES)
+def test_stripped_tapes_give_no_local_or_parameter_name_away(target):
+    """Inside each stripped decompilation, no identifier (outside string literals) is a source
+    parameter or local of that function: they are param_N / local_XX / Ghidra's own names."""
+    spec = corpus.load_spec(TARGETS / target)
+    tape = _tape(target, "stripped")
+    code = {e["args"]["name"]: e["text"] for e in tape["calls"]
+            if e["tool"] == "ghidra__decompile_function" and "args" in e}
+    params = _source_params(target)
+    checked = 0
+    for f in spec.functions:
+        names = (set(f.locals) | params.get(f.name, set())) - {"void"}
+        text = code[spec.display(f.name, "stripped")]
+        idents = set(re.findall(r"[A-Za-z_]\w*", re.sub(r'L?"(?:\\.|[^"\\\n])*"', '""', text)))
+        leaked = sorted(names & idents)
+        assert not leaked, f"{target} {f.name}: {leaked}"
+        checked += len(names)
+    assert checked > 10
+
+
+def _source_params(target):
+    out = {}
+    for path in (TARGETS / target / "src").glob("*.c"):
+        for m in re.finditer(r"^(?:static\s+)?[A-Za-z_][\w \t\*]*?\b([A-Za-z_]\w*)\s*"
+                             r"\(([^;{]*)\)\s*\{", path.read_text("utf-8"), re.M | re.S):
+            names = set()
+            for param in m.group(2).split(","):
+                words = re.findall(r"[A-Za-z_]\w*", param)
+                if words and words[-1] != "void":
+                    names.add(words[-1])
+            out[m.group(1)] = names
+    return out
+
+
+def test_a_static_const_table_lives_in_rdata():
+    spec = corpus.load_spec(TARGETS / BENIGN)
+    table = next(g for g in spec.globals if g.name == "k_channels")
+    rdata_rva, size = corpus.section_table(spec.standin())[".rdata"]
+    assert table.section == "rdata"
+    assert spec.image_base + rdata_rva <= table.address < spec.image_base + rdata_rva + size
+
+
+def _cli(*args):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("REFORGE_")}
+    return subprocess.run([sys.executable, "-m", "evals.run", "--quiet", *args], cwd=ROOT,
+                          env=env, capture_output=True, text=True, timeout=300)
+
+
+def test_a_refused_build_dir_stops_before_any_run_with_a_message(tmp_path):
+    out = _cli("--only", "pe32_dll_search_path", "--build-dir", str(tmp_path))
+    assert out.returncode == 2
+    assert "error: pe32_dll_search_path/stripped: the tape is authored" in out.stderr
+    assert "error: pe32_dll_search_path/symbols: the tape is authored" in out.stderr
+    assert "Traceback" not in out.stderr and " r0: " not in out.stderr
+    warn = _cli("--only", "license-check", "--build-dir", str(tmp_path))
+    assert warn.returncode == 0
+    assert "--build-dir" in warn.stderr and "no corpus target selected" in warn.stderr
+
+
+def test_recorded_but_unchecked_tapes_are_printed_as_unverified(corpus_scenarios):
+    import copy
+    sc = copy.deepcopy(corpus_scenarios["pe32_dll_search_path/stripped"])
+    sc.corpus["provenance"] = {**sc.corpus["provenance"], "origin": "recorded"}
+    lines = "\n".join(corpus.provenance_lines([sc]))
+    assert "recorded (unverified: no --build-dir): 1 of 1" in lines
+    sc.corpus["build_dir"] = "/somewhere"
+    assert "checked against its tape" in "\n".join(corpus.provenance_lines([sc]))
+
+
+def test_only_the_repositorys_own_targets_are_synthetic(tmp_path, monkeypatch):
+    import shutil
+    copy_dir = tmp_path / "pe32_dll_search_path"
+    shutil.copytree(TARGETS / "pe32_dll_search_path", copy_dir)
+    assert not any(s.synthetic for s in scenario.load(copy_dir))     # outside the repository
+    monkeypatch.setattr(corpus, "TARGETS_DIR", tmp_path)              # in the repo, not a target
+    assert not any(s.synthetic for s in scenario.load(TARGETS / "pe32_dll_search_path"))
+    monkeypatch.undo()
+    assert all(s.synthetic for s in scenario.load(TARGETS / "pe32_dll_search_path"))
+
+
+def _spec(**over):
+    raw = yaml.safe_load((TARGETS / "pe32_dll_search_path" / "target.yaml").read_text("utf-8"))
+    raw.update(over)
+    return raw
+
+
+@pytest.mark.parametrize("change, why", [
+    (lambda r: r["functions"][-1].update(size=0x7fffffff), "at most"),
+    (lambda r: r["functions"][-1].update(address=0x1_0000_0000), "32-bit"),
+    (lambda r: r.update(globals=[{"name": "g", "size": 0x40000000}]), "size"),
+    (lambda r: r.update(globals=[{"name": f"g{i}", "size": 4} for i in range(5000)]),
+     "more than"),
+    (lambda r: r["functions"].append({**r["functions"][-1], "name": "far",
+                                      "address": 0x401000 + 0x2000000}), ".text would be"),
+])
+def test_a_target_yaml_cannot_make_discovery_allocate_without_bound(change, why, tmp_path):
+    import time
+    raw = _spec()
+    change(raw)
+    t0 = time.perf_counter()
+    with pytest.raises(corpus.CorpusError, match=re.escape(why)):
+        corpus.Spec(raw, tmp_path)
+    assert time.perf_counter() - t0 < 2
+
+
+def test_a_build_path_stays_inside_the_build_dir(tmp_path):
+    p = corpus.built_binary(tmp_path, "../../etc", "stripped", "../x.exe")
+    assert p == tmp_path / "etc" / "stripped" / "x.exe"
+    with pytest.raises(corpus.CorpusError, match="variant"):
+        corpus.built_binary(tmp_path, "t", "../stripped", "x.exe")
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "t").symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(corpus.CorpusError, match="symlink"):
+        corpus.built_binary(tmp_path, "t", "stripped", "x.exe")

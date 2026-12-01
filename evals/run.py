@@ -240,9 +240,24 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
     engagement = not all(s.synthetic for s in scenarios)
     if a.build_dir:
-        for sc in scenarios:
-            if sc.corpus is not None:
-                sc.corpus["build_dir"] = str(a.build_dir)
+        from . import corpus as _corpus
+
+        selected = [sc for sc in scenarios if sc.corpus is not None]
+        if not selected:
+            print(f"warning: --build-dir {a.build_dir} ignored: no corpus target selected",
+                  file=sys.stderr)
+        # Every build is checked before any run starts: one refused binary stops the invocation.
+        problems = []
+        for sc in selected:
+            sc.corpus["build_dir"] = str(a.build_dir)
+            try:
+                _corpus.resolve_build(sc)
+            except _corpus.CorpusError as exc:
+                problems.append(str(exc))
+        if problems:
+            for msg in problems:
+                print(f"error: {msg}", file=sys.stderr)
+            return 2
     if engagement:
         for out, what in ((a.record_cassettes, "cassettes"), (a.json, "results"),
                           (a.write_baseline, "a baseline")):
@@ -327,7 +342,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 prov = sc.corpus.get("provenance") or {}
                 res["corpus"] = {"target": sc.corpus["target"], "variant": sc.corpus["variant"],
                                  "tape_origin": prov.get("origin"),
-                                 "binary_sha256": prov.get("binary_sha256")}
+                                 "binary_sha256": prov.get("binary_sha256"),
+                                 "source_sha256": prov.get("source_sha256"),
+                                 "verified_build": bool(sc.corpus.get("build_dir"))}
             if a.record_cassettes:
                 cp = cassette_path(a.record_cassettes, sc.id, k)
                 cp.parent.mkdir(parents=True, exist_ok=True)
@@ -335,7 +352,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "scenario": sc.id, "repeat": k, "model": model_name,
                     "provider": res["provider"], "authority": res["authority"],
                     "harness_version": HARNESS_VERSION, "commit": _git_commit(),
-                    "prompt_versions": prompts.versions()}), indent=1, sort_keys=True) + "\n",
+                    "prompt_versions": prompts.versions(),
+                    **({"tape_provenance": dict(sc.corpus.get("provenance") or {})}
+                       if sc.corpus is not None else {})}), indent=1, sort_keys=True) + "\n",
                     encoding="utf-8")
             runs.append(res)
             if not a.quiet:
@@ -366,7 +385,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ran = {r["scenario"] for r in runs}
     corpus_ran = [sc for sc in scenarios if sc.corpus is not None and sc.id in ran]
     notes = (corpus.provenance_lines(corpus_ran)
-             + corpus.sample_lines(corpus_ran, repeats, kind if not live else "live"))
+             + corpus.sample_lines(corpus_ran, repeats, kind if not live else "live", runs))
     corpus_text = notes + corpus.side_by_side(runs)
     if corpus_ran:
         meta["corpus"] = {"provenance": {sc.id: dict(sc.corpus.get("provenance") or {})
@@ -397,7 +416,7 @@ def _portable(result: Dict[str, Any], keep_details: bool = True) -> Dict[str, An
     out = json.loads(json.dumps(result, default=str))
     if not keep_details:
         out["meta"] = {k: v for k, v in out["meta"].items()
-                       if k in ("kind", "model", "provider", "authority", "repeats")}
+                       if k in ("kind", "model", "provider", "authority", "repeats", "corpus")}
         for r in out["runs"]:
             r.pop("details", None)
             for k in ("wall_s",):
@@ -412,6 +431,9 @@ def summary(result: Dict[str, Any]) -> str:
     runs = result["runs"]
     lines = [f"ReTrace agentic eval: {result['meta'].get('model')} "
              f"({result['meta'].get('kind')}), {len(runs)} run(s)"]
+    if any(r.get("corpus") for r in runs):
+        lines.append("  ALL scenarios averaged (seed scenarios and both corpus variants): for the "
+                     "corpus, read the stripped recall in the corpus notes above")
     for name in METRICS:
         vals = [r["metrics"].get(name) for r in runs if r["metrics"].get(name) is not None]
         if vals:

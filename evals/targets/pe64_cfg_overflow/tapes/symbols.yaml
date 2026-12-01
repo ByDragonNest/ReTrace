@@ -12,8 +12,9 @@ provenance:
   binary_sha256: null
   recorded_with: null
   source_sha256: "e75a36f2c1574ff4030db1210c21cc39c757a2b50673a97ea0bc7bfb7d94e048"
-  spec_sha256: "3b1334a85c9d0cf2426b3770f1121b48c9827cc60c5dac30246d07a427f8246f"
+  spec_sha256: "51245f0651e4f78f8841a5183074a54236157ff23f94df292a6559ddcde871dd"
   output_shapes: "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it"
+  coverage: "the answers the author derived from target.yaml; any other query (a substring search, an address inside a function, a tool not taped) is a tape miss, not Ghidra's answer"
 calls:
   - tool: ghidra__list_functions
     match: any

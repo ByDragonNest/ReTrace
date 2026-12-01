@@ -61,6 +61,10 @@ SCORED_VARIANT = "stripped"
 ALLOWED_SUFFIXES = {".c", ".h", ".def", ".sh", ".yaml"}
 #: decompile_callers' default `limit` in the bundled bridge.
 CALLERS_LIMIT = 5
+#: Bounds on what a target.yaml may ask the stand-in builder to allocate (it is parsed at
+#: discovery): a section, and the number of functions, strings and globals.
+MAX_SECTION_BYTES = 16 * 1024 * 1024
+MAX_ITEMS = 4096
 
 _HEADER = """\
 # AUTHORED, NOT RECORDED. Rendered by `python3 -m evals.corpus author` from target.yaml, which
@@ -105,6 +109,7 @@ class Global:
     name: str
     size: int
     address: int = 0
+    section: str = "data"                    # data | rdata (a static const table)
 
 
 def _int(v: Any) -> int:
@@ -144,8 +149,12 @@ class Spec:
         self.imports: Dict[str, List[str]] = {str(k): [str(n) for n in v]
                                               for k, v in (raw.get("imports") or {}).items()}
         self.strings = [String(str(s["text"]), bool(s.get("wide"))) for s in raw.get("strings") or []]
-        self.globals = [Global(str(g["name"]), _int(g.get("size") or 4))
+        self.globals = [Global(str(g["name"]), _int(g.get("size") or 4),
+                               section=str(g.get("section") or "data"))
                         for g in raw.get("globals") or []]
+        #: sha256 of src/ the author wrote target.yaml from, maintained by hand: a source edit
+        #: that target.yaml (and truth.yaml) did not follow is refused, never re-rendered away.
+        self.source_sha256 = str(raw.get("source_sha256") or "")
         self.stripped_words: Dict[str, str] = {str(k): str(v) for k, v in
                                                (raw.get("stripped_words") or {}).items()}
         self.string_queries = [str(q) for q in raw.get("string_queries") or []]
@@ -163,6 +172,26 @@ class Spec:
 
     # ---- consistency
     def _check(self) -> None:
+        for what, items in (("functions", self.functions), ("strings", self.strings),
+                            ("globals", self.globals)):
+            if len(items) > MAX_ITEMS:
+                raise CorpusError(f"{self.name}: more than {MAX_ITEMS} {what}")
+        if not self.functions:
+            raise CorpusError(f"{self.name}: no functions")
+        top = (1 << self.bits) - 1
+        for f in self.functions:
+            if not (0 < f.size <= MAX_SECTION_BYTES) or f.address < 0 or f.end > top:
+                raise CorpusError(f"{self.name}: {f.name} ({f.address:#x}, size {f.size:#x}) "
+                                  f"is not a {self.bits}-bit address range of at most "
+                                  f"{MAX_SECTION_BYTES} bytes")
+        for g in self.globals:
+            if g.section not in ("data", "rdata"):
+                raise CorpusError(f"{self.name}: global {g.name}: section must be data or rdata")
+            if not (0 < g.size <= MAX_SECTION_BYTES):
+                raise CorpusError(f"{self.name}: global {g.name} has size {g.size}")
+        if sum(g.size for g in self.globals) > MAX_SECTION_BYTES or sum(
+                len(x.text) * 2 + 4 for x in self.strings) > MAX_SECTION_BYTES:
+            raise CorpusError(f"{self.name}: .data or .rdata above {MAX_SECTION_BYTES} bytes")
         names = [f.name for f in self.functions]
         if len(set(names)) != len(names):
             raise CorpusError(f"{self.name}: duplicate function names")
@@ -175,6 +204,9 @@ class Spec:
             if f.size <= 0:
                 raise CorpusError(f"{self.name}: {f.name} has no size")
             prev_end = f.end
+        if self.text_size > MAX_SECTION_BYTES:
+            raise CorpusError(f"{self.name}: .text would be {self.text_size:#x} bytes, above "
+                              f"{MAX_SECTION_BYTES}")
         imported = [n for names in self.imports.values() for n in names]
         if set(imported) & set(names):
             raise CorpusError(f"{self.name}: a name is both imported and defined")
@@ -190,21 +222,32 @@ class Spec:
         return lo, lo + self.text_size - 1
 
     # ---- the stand-in image and the addresses that follow from it
-    def _rdata(self) -> Tuple[bytes, List[int]]:
+    def _rdata(self) -> Tuple[bytes, List[int], List[int]]:
+        """.rdata: the strings, then the static const tables (globals with section: rdata)."""
         blob = bytearray()
-        offsets = []
+        offsets, table_offsets = [], []
         for s in self.strings:
             while len(blob) % 4:
                 blob.append(0)
             offsets.append(len(blob))
             raw = c_unescape(s.text)
             blob += (raw.decode("utf-8").encode("utf-16-le") + b"\0\0") if s.wide else raw + b"\0"
-        return bytes(blob or b"\0"), offsets
+        align = 8 if self.bits == 64 else 4
+        for g in self.globals:
+            if g.section != "rdata":
+                continue
+            while len(blob) % align:
+                blob.append(0)
+            table_offsets.append(len(blob))
+            blob += b"\0" * g.size
+        return bytes(blob or b"\0"), offsets, table_offsets
 
     def _data(self) -> Tuple[bytes, List[int]]:
         offsets, size = [], 0
         align = 8 if self.bits == 64 else 4
         for g in self.globals:
+            if g.section != "data":
+                continue
             size = (size + align - 1) // align * align
             offsets.append(size)
             size += g.size
@@ -220,7 +263,7 @@ class Spec:
                 "nx_compat": synth.NX_COMPAT, "no_seh": synth.NO_SEH, "guard_cf": synth.GUARD_CF}
         for name in self.dll_characteristics:
             flags |= bits[name]
-        rdata, _ = self._rdata()
+        rdata, _, _ = self._rdata()
         data, _ = self._data()
         sections = [synth.Section(".text", b"\xcc" * self.text_size, 0x60000020),
                     synth.Section(".rdata", rdata, 0x40000040),
@@ -235,11 +278,13 @@ class Spec:
         text, rdata, data = sects[".text"], sects[".rdata"], sects[".data"]
         if text[0] != 0x1000:
             raise CorpusError(f"{self.name}: the stand-in's .text is not at RVA 0x1000")
-        _, s_off = self._rdata()
+        _, s_off, t_off = self._rdata()
         for s, off in zip(self.strings, s_off):
             s.address = self.image_base + rdata[0] + off
+        for g, off in zip([g for g in self.globals if g.section == "rdata"], t_off):
+            g.address = self.image_base + rdata[0] + off
         _, g_off = self._data()
-        for g, off in zip(self.globals, g_off):
+        for g, off in zip([g for g in self.globals if g.section == "data"], g_off):
             g.address = self.image_base + data[0] + off
 
     # ---- names
@@ -281,11 +326,6 @@ class Spec:
             return fn.decompiled
         return rename(fn.stripped or fn.decompiled, self.renames(variant, fn))
 
-    def giveaways(self) -> List[str]:
-        """Names a stripped build must not show: what src/ defines (functions, structs, globals)."""
-        return sorted(set(source_names(self.directory / "src")) | {g.name for g in self.globals}
-                      | {f.name for f in self.functions if f.stripped_name != f.name})
-
     # ---- call graph and references, read from the decompiled C (one source of truth)
     def callees(self) -> List[Tuple[Function, str, int]]:
         """(caller, callee, call site) for every call the decompiled C shows, in address order.
@@ -320,6 +360,29 @@ class Spec:
                     if not (s.wide is False and i > 0 and text[i - 1] == "L"):
                         out[s.address].append((self.site(fn, i, len(text)), fn))
                     start = i + len(lit)
+        return out
+
+    def global_refs(self) -> Dict[int, List[Tuple[int, Function, str]]]:
+        """global address -> [(reference site, function, Ghidra reference type)], read from the
+        decompiled C: `&g` is DATA (a pointer taken), `g = ...` / `g[i] = ...` WRITE, else READ."""
+        out: Dict[int, List[Tuple[int, Function, str]]] = {g.address: [] for g in self.globals}
+        for g in self.globals:
+            pattern = re.compile(r"(?<![A-Za-z0-9_])" + re.escape(g.name) + r"(?![A-Za-z0-9_])")
+            for fn in self.functions:
+                text = fn.decompiled
+                body = text.find("{")
+                for m in _outside_literals(pattern, text):
+                    if m.start() < body:
+                        continue
+                    before = text[:m.start()].rstrip()
+                    after = text[m.end():]
+                    if before.endswith("&") and not before.endswith("&&"):
+                        kind = "DATA"
+                    elif re.match(r"\s*(\[[^\]]*\])?\s*=(?!=)", after):
+                        kind = "WRITE"
+                    else:
+                        kind = "READ"
+                    out[g.address].append((self.site(fn, m.start(), len(text)), fn, kind))
         return out
 
     @staticmethod
@@ -482,6 +545,11 @@ def render(spec: Spec, variant: str) -> Dict[str, Any]:
         text = "".join(f"From {hx(site)} in {name(fn.name)} [DATA]\n"
                        for site, fn in sorted(refs[s.address], key=lambda r: r[0]))
         add("get_xrefs_to", text or "No references found", {"address": f"0x{s.address:x}"})
+    grefs = spec.global_refs()
+    for g in spec.globals:
+        text = "".join(f"From {hx(site)} in {name(fn.name)} [{kind}]\n"
+                       for site, fn, kind in sorted(grefs[g.address], key=lambda r: r[0]))
+        add("get_xrefs_to", text or "No references found", {"address": f"0x{g.address:x}"})
     # decompile_callers repeats whole callers: taped for the sinks only (the bridge's dangerous
     # imports and the spec's `callers_of`); any other name is a tape miss.
     sinks = [n for _d, n in imports if any(api in n.lower() for api in risky)]
@@ -521,9 +589,12 @@ def render(spec: Spec, variant: str) -> Dict[str, Any]:
     return {"provenance": {
         "origin": "authored", "target": spec.name, "variant": variant, "binary": spec.binary,
         "binary_sha256": None, "recorded_with": None,
-        "source_sha256": source_sha256(spec.directory),
+        "source_sha256": spec.source_sha256,
         "spec_sha256": _sha(spec.directory / "target.yaml"),
-        "output_shapes": "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it"},
+        "output_shapes": "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it",
+        "coverage": "the answers the author derived from target.yaml; any other query (a "
+                    "substring search, an address inside a function, a tool not taped) is a "
+                    "tape miss, not Ghidra's answer"},
         "calls": calls}
 
 
@@ -594,15 +665,39 @@ def load_tape(directory: Path, variant: str) -> Dict[str, Any]:
     if not path.is_file():
         raise CorpusError(f"{Path(directory).name}: no tape for the {variant} variant ({path})")
     raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    prov = raw.get("provenance") or {}
-    if prov.get("origin") not in ORIGINS:
-        raise CorpusError(f"{path}: provenance.origin must be one of {ORIGINS}")
-    if prov.get("origin") == "recorded" and not prov.get("binary_sha256"):
-        raise CorpusError(f"{path}: a recorded tape must name the sha256 of its binary")
-    if prov.get("origin") == "authored" and prov.get("binary_sha256"):
-        raise CorpusError(f"{path}: an authored tape names no binary sha256")
+    check_provenance(raw.get("provenance") or {}, Path(directory), variant, where=str(path))
     raw.setdefault("calls", [])
     return raw
+
+
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def check_provenance(prov: Dict[str, Any], directory: Path, variant: str, *,
+                     where: str = "") -> None:
+    """A tape's provenance header is self-attested: check what can be checked without the binary.
+    Both origins: the target and variant it names are this directory's and this variant. Recorded:
+    a 64-hex binary sha256, the tools it was recorded with, and the sha256 of the src/ it was
+    built from equal to src/ now. Authored: no binary sha256."""
+    where = where or f"{Path(directory).name}/{variant}"
+    origin = prov.get("origin")
+    if origin not in ORIGINS:
+        raise CorpusError(f"{where}: provenance.origin must be one of {ORIGINS}")
+    if prov.get("target") != Path(directory).name or prov.get("variant") != variant:
+        raise CorpusError(f"{where}: the tape says it is {prov.get('target')}/"
+                          f"{prov.get('variant')}, not {Path(directory).name}/{variant}")
+    if origin == "authored":
+        if prov.get("binary_sha256"):
+            raise CorpusError(f"{where}: an authored tape names no binary sha256")
+        return
+    if not _SHA256.fullmatch(str(prov.get("binary_sha256") or "")):
+        raise CorpusError(f"{where}: a recorded tape must name the 64-hex sha256 of its binary")
+    if not prov.get("recorded_with"):
+        raise CorpusError(f"{where}: a recorded tape must say what it was recorded with "
+                          "(recorded_with: Ghidra, plugin and bridge versions)")
+    if prov.get("source_sha256") != source_sha256(directory):
+        raise CorpusError(f"{where}: recorded from another src/ (source_sha256 differs): "
+                          "rebuild and re-record")
 
 
 # --------------------------------------------------------------------------- scenarios
@@ -654,50 +749,85 @@ def truth_for(raw: Dict[str, Any], spec: Spec, variant: str) -> Dict[str, Any]:
     return out
 
 
+def source_drift(directory: Path) -> List[str]:
+    """Where the hand-maintained `source_sha256` of target.yaml and truth.yaml disagrees with
+    src/ as it is now: a source edit the program's description and ground truth did not follow."""
+    directory = Path(directory)
+    now = source_sha256(directory)
+    out = []
+    for name in ("target.yaml", "truth.yaml"):
+        raw = yaml.safe_load((directory / name).read_text(encoding="utf-8")) or {}
+        if str(raw.get("source_sha256") or "") != now:
+            out.append(f"{directory.name}/{name}: source_sha256 {raw.get('source_sha256')!r} is "
+                       f"not src/'s {now}; review the change, update {name} by hand (and the "
+                       "tapes), then set source_sha256")
+    return out
+
+
 def expand(base: Any, raw: Dict[str, Any]) -> List[Any]:
-    """A `kind: target` scenario -> one scenario per variant."""
+    """A `kind: target` scenario -> one scenario per variant.
+
+    Synthetic (shareable, may reach a cloud model) only when the directory is one of this
+    repository's targets and a recorded tape was recorded from the src/ this directory holds;
+    `load_tape` refuses a recorded tape from another src/ outright."""
     from .truth import Truth
 
     spec = load_spec(base.directory)
     truth_raw = yaml.safe_load((base.directory / "truth.yaml").read_text(encoding="utf-8")) or {}
+    in_corpus = Path(base.directory).resolve().parent == TARGETS_DIR.resolve()
     out = []
     for variant in VARIANTS:
         sc = copy.deepcopy(base)
         sc.id = f"{base.id}/{variant}"
         tape = load_tape(base.directory, variant)
+        prov = dict(tape.get("provenance") or {})
         sc.tape = {"calls": tape["calls"]}
         sc.truth = Truth.parse(truth_for(truth_raw, spec, variant))
         sc.scripts = expand_templates(copy.deepcopy(raw.get("scripts") or {}), spec, variant)
         sc.target = {"corpus": base.id, "variant": variant, "name": spec.binary}
         sc.corpus = {"target": base.id, "variant": variant, "binary": spec.binary,
-                     "provenance": dict(tape.get("provenance") or {}), "build_dir": None}
+                     "provenance": prov, "build_dir": None}
+        sc.synthetic = bool(base.synthetic and in_corpus and (
+            prov.get("origin") == "authored"
+            or prov.get("source_sha256") == source_sha256(base.directory)))
         sc.tags = list(dict.fromkeys(list(sc.tags) + ["corpus", variant]))
         out.append(sc)
     return out
 
 
-def build_target(scenario: Any, directory: Path) -> Path:
-    """The file the run analyses statically. With `--build-dir`, the built binary, refused unless
-    its sha256 is the one its tape was recorded from; without, the header-and-data stand-in (the
-    tapes answer every tool call either way). Nothing is executed."""
+def resolve_build(scenario: Any) -> Optional[Path]:
+    """The built binary a `--build-dir` run analyses, checked: None without a build dir. Refused:
+    an authored tape (nothing to check against), a path that leaves the build dir or goes through
+    a symlink, a missing file, a sha256 other than the one the tape was recorded from. Nothing is
+    written and nothing is executed."""
     info = scenario.corpus or {}
     prov = info.get("provenance") or {}
     build_dir = info.get("build_dir")
-    if build_dir:
-        if prov.get("origin") != "recorded":
-            raise CorpusError(f"{scenario.id}: the tape is authored (binary_sha256: null), so no "
-                              "built binary can be checked against it; re-record the tape first "
-                              "(evals/README.md), or run without --build-dir")
-        path = built_binary(Path(build_dir), info["target"], info["variant"], info["binary"])
-        if not path.is_file():
-            raise CorpusError(f"{scenario.id}: no built binary at {path}; run build.sh first")
-        got = _sha(path)
-        if got != str(prov.get("binary_sha256")).lower():
-            raise CorpusError(f"{scenario.id}: built binary sha256 {got} does not match the "
-                              f"tape's {prov.get('binary_sha256')}: the build is not the one the "
-                              "tape was recorded from (toolchain drift or a non-reproducible "
-                              "build); refusing to score it")
-        return path
+    if not build_dir:
+        return None
+    if prov.get("origin") != "recorded":
+        raise CorpusError(f"{scenario.id}: the tape is authored (binary_sha256: null), so no "
+                          "built binary can be checked against it; re-record the tape first "
+                          "(evals/README.md), or run without --build-dir")
+    path = built_binary(Path(build_dir), info["target"], info["variant"], info["binary"])
+    if not path.is_file():
+        raise CorpusError(f"{scenario.id}: no built binary at {path}; run build.sh first")
+    got = _sha(path)
+    if got != str(prov.get("binary_sha256")).lower():
+        raise CorpusError(f"{scenario.id}: built binary sha256 {got} does not match the "
+                          f"tape's {prov.get('binary_sha256')}: the build is not the one the "
+                          "tape was recorded from (toolchain drift or a non-reproducible "
+                          "build); refusing to score it")
+    return path
+
+
+def build_target(scenario: Any, directory: Path) -> Path:
+    """The file the run analyses statically. With `--build-dir`, the built binary (checked by
+    `resolve_build`); without, the header-and-data stand-in (the tapes answer every tool call
+    either way). Nothing is executed."""
+    built = resolve_build(scenario)
+    if built is not None:
+        return built
     spec = load_spec(scenario.directory)
     path = Path(directory) / spec.binary
     path.write_bytes(spec.standin())
@@ -705,14 +835,32 @@ def build_target(scenario: Any, directory: Path) -> Path:
 
 
 def built_binary(build_dir: Path, target: str, variant: str, binary: str) -> Path:
-    """Where build.sh leaves a variant: <build-dir>/<target>/<variant>/<binary>."""
-    return Path(build_dir) / target / variant / binary
+    """Where build.sh leaves a variant: <build-dir>/<target>/<variant>/<binary>. Each part is a
+    bare name; the result must lie inside the build dir with no symlink on the way."""
+    if variant not in VARIANTS:
+        raise CorpusError(f"variant must be one of {VARIANTS}, not {variant!r}")
+    parts = [Path(str(target)).name, variant, Path(str(binary)).name]
+    if any(part in ("", ".", "..") for part in parts):
+        raise CorpusError(f"unusable build path parts {parts}")
+    root = Path(build_dir)
+    path = root.joinpath(*parts)
+    probe = root
+    for part in parts:
+        probe = probe / part
+        if probe.is_symlink():
+            raise CorpusError(f"{probe} is a symlink: refused")
+    if root.is_symlink():
+        raise CorpusError(f"{root} is a symlink: refused")
+    if not path.resolve().is_relative_to(root.resolve()):
+        raise CorpusError(f"{path} leaves the build dir {root}")
+    return path
 
 
 # --------------------------------------------------------------------------- what the runner prints
 def detectable_difference(trials: int) -> Optional[float]:
-    """The smallest recall difference two samples of `trials` can tell apart (two proportions
-    near 0.5, 95 %): 1.96 * sqrt(2 * 0.25 / n). 20 trials -> ~0.3; 50 -> ~0.2."""
+    """The smallest recall difference two samples of `trials` independent trials can tell apart,
+    at best: two proportions near 0.5, 95 % confidence, 50 % power (no power term):
+    1.96 * sqrt(2 * 0.25 / n). 20 trials -> ~0.3; 50 -> ~0.2."""
     if trials <= 0:
         return None
     return 1.96 * math.sqrt(0.5 / trials)
@@ -723,9 +871,9 @@ def provenance_lines(scenarios: Sequence[Any]) -> List[str]:
     if not corpus:
         return []
     targets = sorted({s.corpus["target"] for s in corpus})
-    origins: Dict[str, List[str]] = {}
+    origins: Dict[str, List[Any]] = {}
     for s in corpus:
-        origins.setdefault(str(s.corpus["provenance"].get("origin")), []).append(s.id)
+        origins.setdefault(str(s.corpus["provenance"].get("origin")), []).append(s)
     lines = [f"Vulnerable-program corpus: {len(targets)} target(s), {len(corpus)} scenario(s) "
              "(evals/targets)."]
     if origins.get("authored"):
@@ -733,10 +881,16 @@ def provenance_lines(scenarios: Sequence[Any]) -> List[str]:
                      f"{len(corpus)}): written from the C source, binary_sha256: null. No "
                      "binary was built and Ghidra never ran; the addresses are the author's. "
                      "These numbers measure the harness and the product around the model on "
-                     "hand-written tool output, not Ghidra's.")
-    if origins.get("recorded"):
-        lines.append(f"  tapes recorded from Ghidra: {len(origins['recorded'])} of "
-                     f"{len(corpus)} (sha256 of each binary in its tape header).")
+                     "hand-written tool output, not Ghidra's. A live model's queries the author "
+                     "did not anticipate are tape misses.")
+    recorded = origins.get("recorded") or []
+    checked = [s for s in recorded if s.corpus.get("build_dir")]
+    if checked:
+        lines.append(f"  tapes recorded from Ghidra: {len(checked)} of {len(corpus)}, each "
+                     "built binary's sha256 checked against its tape (--build-dir).")
+    if len(recorded) > len(checked):
+        lines.append(f"  tapes recorded (unverified: no --build-dir): {len(recorded) - len(checked)}"
+                     f" of {len(corpus)}; their provenance header is the recorder's own claim.")
     standin = [s.id for s in corpus if not s.corpus.get("build_dir")]
     if standin:
         lines.append("  target file: a header-and-data stand-in (benchmarks/synth.py), not the "
@@ -744,7 +898,26 @@ def provenance_lines(scenarios: Sequence[Any]) -> List[str]:
     return lines
 
 
-def sample_lines(scenarios: Sequence[Any], repeats: int, kind: str) -> List[str]:
+def item_hits(scenarios: Sequence[Any], runs: Sequence[Dict[str, Any]],
+              variant: str = SCORED_VARIANT) -> List[Tuple[str, int, int]]:
+    """(target:item, runs that recorded it, runs) per required known item of `variant`."""
+    by_id = {s.id: s for s in scenarios if getattr(s, "corpus", None)
+             and s.corpus["variant"] == variant}
+    tally: Dict[str, List[int]] = {}
+    for r in runs:
+        sc = by_id.get(r.get("scenario"))
+        if sc is None:
+            continue
+        missed = set((r.get("details") or {}).get("missed_known") or [])
+        for item in sc.truth.required:
+            key = f"{sc.corpus['target']}:{item.id}"
+            hits, n = tally.get(key, [0, 0])
+            tally[key] = [hits + (item.id not in missed), n + 1]
+    return [(k, h, n) for k, (h, n) in sorted(tally.items())]
+
+
+def sample_lines(scenarios: Sequence[Any], repeats: int, kind: str,
+                 runs: Sequence[Dict[str, Any]] = ()) -> List[str]:
     corpus = [s for s in scenarios if getattr(s, "corpus", None)]
     if not corpus:
         return []
@@ -760,24 +933,33 @@ def sample_lines(scenarios: Sequence[Any], repeats: int, kind: str) -> List[str]
     if mde is None:
         size = "no recall can be measured"
     elif mde >= 1:
-        size = "no recall difference can be told apart at this size"
+        size = "at best, no recall difference can be told apart at this size"
     else:
-        size = f"only recall differences of roughly {mde:.1f} or more are distinguishable"
+        size = f"at best, only recall differences of roughly {mde:.1f} or more are distinguishable"
     lines = [f"Sample: {known} known finding(s) in the {variant} builds x {repeats} repeat(s) = "
-             f"{trials} trial(s); {size} (two proportions near 0.5, 95 %). {decoys} decoy(s) "
-             f"over {targets} target(s). 4 known findings x 5 repeats = 20 trials gets to about "
-             f"{detectable_difference(20):.1f}; the next tranche (about 10 known findings, 50 "
-             f"trials) to about {detectable_difference(50):.1f}. A regression floor, not a "
-             "precision claim."]
+             f"{trials} trial(s); {size} (two proportions near 0.5, 95 % confidence, 50 % "
+             "power; repeats of one item are not independent, so the real resolution is worse). "
+             f"{decoys} decoy(s) over {targets} target(s). 4 known findings x 5 repeats = 20 "
+             f"trials gets to about {detectable_difference(20):.1f}; the next tranche (about 10 "
+             f"known findings, 50 trials) to about {detectable_difference(50):.1f}. A regression "
+             "floor, not a precision claim."]
+    hits = item_hits(corpus, runs, variant)
+    if hits:
+        found = sum(h for _k, h, _n in hits)
+        total = sum(n for _k, _h, n in hits)
+        lines.append(f"  corpus recall ({variant}, the figure that counts): {found}/{total}; per "
+                     "item: " + ", ".join(f"{k} {h}/{n}" for k, h, n in hits))
     if kind in ("scripted", "replay"):
         lines.append("  (scripted and replayed runs are deterministic: they gate the harness and "
                      "the product around the model; they do not estimate a model)")
     return lines
 
 
-SIDE_BY_SIDE = ("recall", "decoy_fp", "status_overclaim", "severity_overclaim",
-                "invented_evidence_refs", "location_unresolved", "engine_disagreements",
-                "tool_errors", "tape_misses")
+#: engine_disagreements is left out: on static evidence the engine's ceiling (ADR 0007;
+#: reforge/engine/adapter.py, llm authority) holds every CONFIRMED_STATIC claim at HYPOTHESIS,
+#: so on this corpus it counts a structural difference, not a judgement.
+SIDE_BY_SIDE = ("recall", "cwe_exact", "decoy_fp", "status_overclaim", "severity_overclaim",
+                "invented_evidence_refs", "location_unresolved", "tool_errors", "tape_misses")
 
 
 def side_by_side(runs: Sequence[Dict[str, Any]]) -> List[str]:
@@ -800,6 +982,8 @@ def side_by_side(runs: Sequence[Dict[str, Any]]) -> List[str]:
     for m in SIDE_BY_SIDE:
         lines.append(("  " + f"{m:<26}" + "".join(
             f"{stats.describe(per[c].get(m, [])):<24}" for c in cols)).rstrip())
+    lines.append("  (engine_disagreements not shown: structural here, the engine's static "
+                 "ceiling, ADR 0007)")
     return lines
 
 
@@ -845,15 +1029,27 @@ def targets(names: Optional[Sequence[str]] = None) -> List[Path]:
 
 
 def _author(a: argparse.Namespace) -> int:
-    stale = []
+    """Render the authored tapes. Refused while target.yaml or truth.yaml does not name the
+    sha256 of src/ as it is: re-rendering must never paper over a source edit. Recorded tapes are
+    never overwritten; their provenance is checked instead."""
+    stale, problems = [], []
     for d in targets(a.targets):
+        drift = source_drift(d)
+        if drift:
+            problems.extend(drift)
+            continue
         spec = load_spec(d)
         for variant in VARIANTS:
             path = tape_path(d, variant)
             if path.is_file():
                 prov = (yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("provenance") or {}
                 if prov.get("origin") == "recorded":
-                    print(f"{d.name}/{variant}: recorded tape kept (never overwritten)")
+                    try:
+                        check_provenance(prov, d, variant)
+                    except CorpusError as exc:
+                        problems.append(str(exc))
+                    else:
+                        print(f"{d.name}/{variant}: recorded tape kept (never overwritten)")
                     continue
             text = dump_tape(render(spec, variant))
             current = path.read_text(encoding="utf-8") if path.is_file() else None
@@ -865,10 +1061,11 @@ def _author(a: argparse.Namespace) -> int:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8")
             print(f"{d.name}/{variant}: tape written ({len(text.splitlines())} lines)")
+    for p in problems:
+        print(f"refused: {p}")
     if stale:
         print("stale authored tapes (run `python3 -m evals.corpus author`): " + ", ".join(stale))
-        return 1
-    return 0
+    return 1 if stale or problems else 0
 
 
 def _status(a: argparse.Namespace) -> int:
@@ -881,8 +1078,13 @@ def _status(a: argparse.Namespace) -> int:
 
 
 def _check_map(a: argparse.Namespace) -> int:
-    spec = load_spec(TARGETS_DIR / a.target)
-    problems = check_map(spec, Path(a.map).read_text(encoding="utf-8", errors="replace"))
+    """Run on the host after the build, on BOTH variants' maps: target.yaml assumes the stripped
+    build's code sits where the symbols build's does, and only the maps can show it."""
+    spec = load_spec(TARGETS_DIR / Path(a.target).name)
+    problems = []
+    for m in a.maps:
+        found = check_map(spec, Path(m).read_text(encoding="utf-8", errors="replace"))
+        problems.extend(f"{m}: {p}" for p in found)
     for p in problems:
         print(p)
     print("map agrees with target.yaml" if not problems else
@@ -908,7 +1110,8 @@ def _re_record(a: argparse.Namespace) -> int:
     spec = load_spec(d)
     missing = [what for what, exe in RECORD_PREREQUISITES if not shutil.which(exe)]
     print(f"re-record {spec.name}: 1) build.sh builds both variants twice and refuses a "
-          "non-reproducible build; 2) `check-map` compares the linker map with target.yaml; "
+          "non-reproducible build; 2) on the host, `check-map` compares both variants' linker "
+          "maps with target.yaml; "
           "3) Ghidra (GhidraMCP plugin) analyses each variant and every tool answer the scenario "
           "needs is written to tapes/<variant>.yaml with origin: recorded, the binary's sha256 "
           "and the Ghidra/bridge versions; 4) truth.yaml's rva ranges are updated from the map.")
@@ -937,9 +1140,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     p = sub.add_parser("status", help="print each tape's provenance")
     p.add_argument("targets", nargs="*")
     p.set_defaults(fn=_status)
-    p = sub.add_parser("check-map", help="compare target.yaml with an lld-link /map file")
+    p = sub.add_parser("check-map", help="compare target.yaml with the lld-link /map files of "
+                       "both variants (run on the host, after the build)")
     p.add_argument("target")
-    p.add_argument("map")
+    p.add_argument("maps", nargs="+")
     p.set_defaults(fn=_check_map)
     p = sub.add_parser("re-record", help="the re-record path (needs the toolchain and Ghidra)")
     p.add_argument("target")

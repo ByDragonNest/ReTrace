@@ -1,8 +1,8 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "447f99e",
-  "harness_version": "2",
+  "commit": "5926a79",
+  "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
    "dynamic_analysis": "a2bdacc50e9d",
@@ -16,7 +16,19 @@
   },
   "provider": "anthropic",
   "repeat": 0,
-  "scenario": "pe32_login_local_check/symbols"
+  "scenario": "pe32_login_local_check/symbols",
+  "tape_provenance": {
+   "binary": "FieldDesk.exe",
+   "binary_sha256": null,
+   "coverage": "the answers the author derived from target.yaml; any other query (a substring search, an address inside a function, a tool not taped) is a tape miss, not Ghidra's answer",
+   "origin": "authored",
+   "output_shapes": "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it",
+   "recorded_with": null,
+   "source_sha256": "05718bafcf5e9cbfd478f8f06b4d634e52ebe2cbde4b3b762f641e18e8a36d82",
+   "spec_sha256": "bad2d858297f223262bc888183dc0f678574d43c402539997649414fbb79b3ae",
+   "target": "pe32_login_local_check",
+   "variant": "symbols"
+  }
  },
  "turns": [
   {
@@ -517,7 +529,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   }
  ]
 }
