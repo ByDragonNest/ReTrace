@@ -22,16 +22,22 @@ the log and for as long as it holds in `/api/status` (the existing banner), with
 Every request here, probes included, passes the model gateway like a chat call: classified by the
 endpoint (loopback / declared lab host / remote), recorded in the egress ledger, refused where the
 profile refuses the endpoint, and sent by `model_gateway.http_client` (no proxy, no redirect,
-`attempt_hook` on every attempt). A probe carries no project data: it is declared metadata.
+`attempt_hook` on every attempt). A probe carries no project data: it is declared metadata, and
+it is not part of the metered model call around it (`model_gateway.unmetered`).
+
+**The server is not trusted.** Whatever answers on the configured port may be something else, or
+hostile: every answer is read with a size cap, parsed defensively (deep nesting, wrong shapes) and
+checked for type before use; a probe has a total deadline; nothing it says reaches a log unquoted.
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 from . import config
 
@@ -43,9 +49,14 @@ OPENAI = "openai"
 #: Purpose recorded in the egress ledger for the requests that carry no project data.
 PROBE_PURPOSE = "server_probe"
 
-#: How long a probe may take. They are cheap on a server that is up; a slow one is not Ollama
-#: answering, and the chat call that follows has its own (long) ceiling.
+#: Total deadline of the detection probe. Cheap on a server that is up; a server slower than this
+#: is not answering like Ollama, and the chat call that follows has its own (long) ceiling.
 _PROBE_TIMEOUT_S = 10.0
+#: Total deadline of the context check after a call. It runs after the reply is complete, so it
+#: must not hold the turn: on loopback `/api/ps` answers in milliseconds.
+_VERIFY_DEADLINE_S = 2.0
+#: A server whose detection was not conclusive (down, 5xx, timeout) is asked again after this.
+_UNDECIDED_RETRY_S = 60.0
 #: First backoff of the chat call's own retries (doubled each time, capped at 8 s, as the OpenAI
 #: SDK does on `/v1`).
 _RETRY_BASE_S = 0.5
@@ -54,11 +65,23 @@ _RETRY_BASE_S = 0.5
 _RECHECK_S = 120.0
 _RETRY_STATUS = frozenset({408, 409, 429})
 
+#: Size caps on what the server sends back.
+_PROBE_MAX_BYTES = 64 * 1024
+_LINE_MAX_BYTES = 1024 * 1024
+_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+_ERROR_TEXT_MAX = 300
+#: A token counter above this is not a count.
+_MAX_TOKEN_COUNT = 100_000_000
+_VERSION_RE = re.compile(r"^[0-9A-Za-z.+-]{1,32}$")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f  ]+")
+
 
 class OllamaError(RuntimeError):
-    """A non-2xx answer from Ollama's native API, with the server's own error text."""
+    """A failed answer from Ollama's native API, with the server's own error text (cleaned and
+    capped). `status` is the HTTP status of a non-2xx answer, 0 for an error inside a 2xx one."""
 
     def __init__(self, status: int, message: str):
+        message = _clean(message)
         super().__init__(f"HTTP {status}: {message}" if status else message)
         self.status = status
 
@@ -66,6 +89,11 @@ class OllamaError(RuntimeError):
 class NotFoundError(OllamaError):
     """404 from `/api/chat`: the model is not pulled. Named as the OpenAI SDK names it, so
     `llm.explain_error` gives the same advice on both paths."""
+
+
+def _clean(text: Any, limit: int = _ERROR_TEXT_MAX) -> str:
+    """Server-supplied text as it may appear in an error or a log: one line, capped."""
+    return _CONTROL.sub(" ", str(text or ""))[:limit].strip()
 
 
 # --------------------------------------------------------------------------- where and how
@@ -81,6 +109,8 @@ def _base_url(provider) -> str:
 
 
 def _headers() -> Dict[str, str]:
+    """The `local_api_key` bearer, as the OpenAI SDK sends it on `/v1` - probes included, so it
+    goes to the configured host only (no redirect is followed)."""
     key = getattr(config, "LOCAL_API_KEY", "") or ""
     return {"Authorization": f"Bearer {key}"} if key else {}
 
@@ -90,6 +120,51 @@ def _client(timeout: float):
     loopback server costs a connect. Built by the gateway: no proxy, no redirect, attempt_hook."""
     from . import model_gateway
     return model_gateway.http_client(timeout=timeout, trust_env=False)
+
+
+def _loads(raw: bytes) -> Tuple[bool, Any]:
+    """(parsed, value). A body that is not JSON, or nests deeper than the parser can follow, is
+    (False, None)."""
+    try:
+        return True, json.loads(raw.decode("utf-8", "replace"))
+    except (ValueError, RecursionError):
+        return False, None
+
+
+async def _read_capped(resp, cap: int, what: str) -> bytes:
+    buf = bytearray()
+    async for chunk in resp.aiter_bytes():
+        buf += chunk
+        if len(buf) > cap:
+            raise OllamaError(0, f"{what} is larger than {cap} bytes")
+    return bytes(buf)
+
+
+async def _lines(resp) -> AsyncIterator[bytes]:
+    """The NDJSON lines of a streamed reply: at most `_LINE_MAX_BYTES` each (a line that never
+    ends is refused when it passes the cap, not buffered), `_MAX_RESPONSE_BYTES` in all."""
+    buf = bytearray()
+    total = 0
+    async for chunk in resp.aiter_bytes():
+        total += len(chunk)
+        if total > _MAX_RESPONSE_BYTES:
+            raise OllamaError(0, f"the streamed reply is larger than {_MAX_RESPONSE_BYTES} bytes")
+        start = len(buf)
+        buf += chunk
+        while True:
+            i = buf.find(b"\n", start)
+            if i < 0:
+                break
+            line = bytes(buf[:i])
+            del buf[:i + 1]
+            start = 0
+            if len(line) > _LINE_MAX_BYTES:
+                raise OllamaError(0, f"a streamed line is longer than {_LINE_MAX_BYTES} bytes")
+            yield line
+        if len(buf) > _LINE_MAX_BYTES:
+            raise OllamaError(0, f"a streamed line is longer than {_LINE_MAX_BYTES} bytes")
+    if buf:
+        yield bytes(buf)
 
 
 def _may_probe(provider) -> bool:
@@ -106,13 +181,8 @@ def _may_probe(provider) -> bool:
     return decision.allowed
 
 
-async def _probe(provider, method: str, path: str,
-                 body: Optional[Dict[str, Any]] = None) -> Tuple[int, Any]:
-    """One gated request without project data. Returns (status, parsed JSON or None).
-
-    Raises on transport failure (the caller decides what that means) and EgressDenied when the
-    gateway refuses at send time. Never retried: a probe is advisory.
-    """
+async def _probe_once(provider, method: str, path: str,
+                      body: Optional[Dict[str, Any]]) -> Tuple[int, Any]:
     from . import model_gateway
 
     model_gateway.guard("", provider="local", model=getattr(provider, "_model", ""),
@@ -123,14 +193,47 @@ async def _probe(provider, method: str, path: str,
     timeout = min(float(getattr(config, "LOCAL_TIMEOUT_S", 600) or 600), _PROBE_TIMEOUT_S)
     try:
         async with _client(timeout) as client:
-            resp = await client.request(method, url, json=body, headers=_headers())
-            try:
-                data = resp.json() if resp.content else None
-            except ValueError:
-                data = None
-            return resp.status_code, data
+            async with client.stream(method, url, json=body, headers=_headers()) as resp:
+                raw = await _read_capped(resp, _PROBE_MAX_BYTES, "the probe answer")
+                return resp.status_code, (_loads(raw)[1] if raw else None)
     finally:
         model_gateway.end_send()
+
+
+async def _probe(provider, method: str, path: str, body: Optional[Dict[str, Any]] = None, *,
+                 deadline: Optional[float] = None) -> Tuple[int, Any]:
+    """One gated request without project data. Returns (status, parsed JSON or None).
+
+    `deadline` bounds the whole request (connect, every read), not each read. Outside the metered
+    call around it. Raises on transport failure, on an oversized answer and at the deadline (the
+    caller decides what that means), and EgressDenied when the gateway refuses at send time.
+    Never retried: a probe is advisory.
+    """
+    from . import model_gateway
+    with model_gateway.unmetered():
+        return await asyncio.wait_for(_probe_once(provider, method, path, body),
+                                      _PROBE_TIMEOUT_S if deadline is None else deadline)
+
+
+def _detected(status: int, data: Any) -> Tuple[Optional[str], str]:
+    """(kind, version) from an `/api/version` answer; kind None when the answer is not conclusive.
+
+    Ollama: a 2xx whose `version` is a plain version string. Not Ollama: 404 or 405 (no such
+    route), or a 2xx with no `version` string. Anything else (a redirect, 401/403, 408, 409, 429,
+    5xx, or a `version` that is not a version) decides nothing.
+    """
+    if 200 <= status < 300:
+        version = data.get("version") if isinstance(data, dict) else None
+        if not isinstance(version, str):
+            return OPENAI, ""
+        if _VERSION_RE.match(version):
+            return OLLAMA, version
+        log.info("local model server answered /api/version with %r; not treated as Ollama",
+                 version[:40])
+        return None, ""
+    if status in (404, 405):
+        return OPENAI, ""
+    return None, ""
 
 
 async def server_kind(provider) -> str:
@@ -138,28 +241,31 @@ async def server_kind(provider) -> str:
 
     An instance that was not built by `LocalLLM.__init__` (no `_server` attribute) is OPENAI:
     detection is armed by the constructor, together with the client it would use.
-    A server that cannot be reached is not decided: the call goes to `/v1` this time, fails there
-    with the usual "not reachable" advice, and the next call asks again.
+    A server that gives no conclusive answer (down, timing out, 5xx) is not decided: the call goes
+    to `/v1` this time (and fails there with the usual advice if the server is down), and the
+    server is asked again after `_UNDECIDED_RETRY_S`.
     """
     kind = getattr(provider, "_server", OPENAI)
     if kind in (OLLAMA, OPENAI):
         return kind
+    now = time.monotonic()
+    if now < float(getattr(provider, "_server_retry_at", 0.0) or 0.0):
+        return OPENAI
     if not _may_probe(provider):
         return OPENAI
-    from .model_gateway import EgressDenied
     try:
         status, data = await _probe(provider, "GET", "/api/version")
-    except EgressDenied:
+        kind, version = _detected(status, data)
+    except Exception as exc:  # noqa: BLE001 - transport, deadline, refusal: undecided
+        log.debug("local server detection failed: %s", type(exc).__name__)
+        kind, version = None, ""
+    if kind is None:
+        provider._server_retry_at = now + _UNDECIDED_RETRY_S
         return OPENAI
-    except Exception as exc:  # noqa: BLE001 - transport failure: undecided, not "not Ollama"
-        log.debug("local server detection failed: %s", exc)
-        return OPENAI
-    version = data.get("version") if isinstance(data, dict) else None
-    kind = OLLAMA if status == 200 and isinstance(version, str) and version else OPENAI
     provider._server = kind
-    provider._server_version = version if kind == OLLAMA else ""
+    provider._server_version = version
     if kind == OLLAMA:
-        log.info("local model server is Ollama %s: using its native chat API so local_num_ctx "
+        log.info("local model server is Ollama %r: using its native chat API so local_num_ctx "
                  "applies", version)
     return kind
 
@@ -195,7 +301,7 @@ def to_native_messages(msgs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 raw = fn.get("arguments")
                 try:
                     args = json.loads(raw) if isinstance(raw, str) else (raw or {})
-                except ValueError:
+                except (ValueError, RecursionError):
                     args = {}
                 if not isinstance(args, dict):
                     args = {}
@@ -246,47 +352,65 @@ def request_body(model: str, msgs: List[Dict[str, Any]], tools: Optional[List[Di
     return body
 
 
-def _usage(data: Dict[str, Any]) -> Dict[str, Any]:
-    """Ollama's counts under the names `/v1` reports them (Ollama's own translation)."""
-    prompt, completion = data.get("prompt_eval_count"), data.get("eval_count")
-    if not isinstance(prompt, int) and not isinstance(completion, int):
+def _count(value: Any) -> Optional[int]:
+    """A token counter: a non-negative int (not a bool) below `_MAX_TOKEN_COUNT`, else None."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 0 <= value <= _MAX_TOKEN_COUNT else None
+
+
+def _usage(data: Any) -> Dict[str, Any]:
+    """Ollama's counts under the names `/v1` reports them (Ollama's own translation). Counters
+    that are not counts are left out; with neither, no usage."""
+    if not isinstance(data, dict):
         return {}
-    prompt = prompt if isinstance(prompt, int) else 0
-    completion = completion if isinstance(completion, int) else 0
+    prompt, completion = _count(data.get("prompt_eval_count")), _count(data.get("eval_count"))
+    if prompt is None and completion is None:
+        return {}
+    prompt, completion = prompt or 0, completion or 0
     return {"prompt_tokens": prompt, "completion_tokens": completion,
             "total_tokens": prompt + completion}
 
 
 def _calls(raw_calls: Any) -> List[Tuple[str, str, Dict[str, Any]]]:
+    """Tool calls from a reply, each checked for shape; a call without a name is dropped."""
     out = []
-    for tc in raw_calls or []:
-        fn = (tc or {}).get("function") or {}
+    if not isinstance(raw_calls, list):
+        return out
+    for tc in raw_calls:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function")
+        if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"]:
+            continue
         args = fn.get("arguments")
         if isinstance(args, str):
             try:
                 args = json.loads(args or "{}")
-            except ValueError:
+            except (ValueError, RecursionError):
                 args = {}
         if not isinstance(args, dict):
             args = {}
-        out.append((str(tc.get("id") or ("call_" + uuid.uuid4().hex[:8])),
-                    str(fn.get("name") or ""), args))
+        call_id = tc.get("id")
+        call_id = call_id if isinstance(call_id, str) and call_id else (
+            "call_" + uuid.uuid4().hex[:8])
+        out.append((call_id[:128], fn["name"], args))
     return out
 
 
 def _error_of(status: int, body: bytes) -> OllamaError:
-    try:
-        message = str((json.loads(body.decode("utf-8", "replace")) or {}).get("error") or "")
-    except (ValueError, AttributeError):
-        message = ""
-    message = message or body.decode("utf-8", "replace")[:300] or "no detail"
+    ok, data = _loads(body)
+    message = data.get("error") if ok and isinstance(data, dict) else None
+    if not isinstance(message, str) or not message:
+        message = body.decode("utf-8", "replace") or "no detail"
     return (NotFoundError if status == 404 else OllamaError)(status, message)
 
 
-async def _send(client, url: str, body: Dict[str, Any], stream: bool):
-    """POST with the retries the OpenAI SDK makes on `/v1` (`llm_max_retries`): connection
-    errors, timeouts, 408/409/429 and 5xx. Each attempt passes `attempt_hook`, which records it.
-    Returns an open response (the caller closes it)."""
+async def _send(client, url: str, body: Dict[str, Any]):
+    """POST with the retries the OpenAI SDK makes on `/v1` (`llm_max_retries`): transport errors,
+    timeouts, 408/409/429 and 5xx. Each attempt passes `attempt_hook`, which records it.
+    Returns an open, streamed 2xx response (the caller closes it); anything else raises: a 3xx is
+    not followed and not a reply."""
     import httpx
 
     retries = max(0, int(getattr(config, "LLM_MAX_RETRIES", 2) or 0))
@@ -294,22 +418,39 @@ async def _send(client, url: str, body: Dict[str, Any], stream: bool):
     while True:
         try:
             request = client.build_request("POST", url, json=body, headers=_headers())
-            resp = await client.send(request, stream=stream)
-        except (httpx.TransportError,) as exc:
+            resp = await client.send(request, stream=True)
+        except httpx.TransportError as exc:
             if attempt >= retries:
                 raise
             log.debug("local model request failed (%s); retrying", type(exc).__name__)
         else:
-            if resp.status_code < 400:
+            if 200 <= resp.status_code < 300:
                 return resp
-            if attempt >= retries or not (resp.status_code in _RETRY_STATUS
-                                          or resp.status_code >= 500):
-                content = await resp.aread()
-                await resp.aclose()
+            retry = resp.status_code in _RETRY_STATUS or resp.status_code >= 500
+            if attempt >= retries or not retry:
+                try:
+                    content = await _read_capped(resp, _PROBE_MAX_BYTES, "the error answer")
+                except OllamaError:
+                    content = b""
+                finally:
+                    await resp.aclose()
                 raise _error_of(resp.status_code, content)
             await resp.aclose()
         await asyncio.sleep(min(_RETRY_BASE_S * (2 ** attempt), 8.0))
         attempt += 1
+
+
+def _message_of(data: Any) -> Dict[str, Any]:
+    """The `message` of a non-streamed reply. A reply that is not an object, carries an `error`,
+    or has no message object is an error, not an empty turn."""
+    if not isinstance(data, dict):
+        raise OllamaError(0, "the reply is not a JSON object")
+    if data.get("error"):
+        raise OllamaError(0, str(data["error"]))
+    msg = data.get("message")
+    if not isinstance(msg, dict):
+        raise OllamaError(0, "the reply has no message")
+    return msg
 
 
 async def chat(provider, msgs: List[Dict[str, Any]], tools: Optional[List[Dict]] = None, *,
@@ -325,36 +466,38 @@ async def chat(provider, msgs: List[Dict[str, Any]], tools: Optional[List[Dict]]
                         json_format=json_format)
     timeout = float(getattr(config, "LOCAL_TIMEOUT_S", 600) or 600)
     async with _client(timeout) as client:
-        resp = await _send(client, url, body, stream)
+        resp = await _send(client, url, body)
         try:
             if not stream:
-                data = json.loads((await resp.aread()).decode("utf-8", "replace") or "{}")
-                if isinstance(data, dict) and data.get("error"):
-                    raise OllamaError(resp.status_code, str(data["error"]))
-                msg = (data or {}).get("message") or {}
+                ok, data = _loads(await _read_capped(resp, _MAX_RESPONSE_BYTES, "the reply"))
+                if not ok:
+                    raise OllamaError(0, "the reply is not JSON")
+                msg = _message_of(data)
                 return _text(msg.get("content")), _calls(msg.get("tool_calls")), _usage(data)
             parts: List[str] = []
             raw_calls: List[Dict[str, Any]] = []
             usage: Dict[str, Any] = {}
-            async for line in resp.aiter_lines():
+            async for line in _lines(resp):
                 if not line.strip():
                     continue
-                try:
-                    chunk = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(chunk, dict):
+                ok, chunk = _loads(line)
+                if not ok or not isinstance(chunk, dict):
+                    log.debug("skipped a streamed line that is not a JSON object (%d bytes)",
+                              len(line))
                     continue
                 if chunk.get("error"):
-                    raise OllamaError(resp.status_code, str(chunk["error"]))
-                msg = chunk.get("message") or {}
-                piece = msg.get("content")
-                if isinstance(piece, str) and piece:
-                    parts.append(piece)
-                    if on_delta is not None:
-                        await on_delta(piece)
-                raw_calls.extend(msg.get("tool_calls") or [])
-                if chunk.get("done"):
+                    raise OllamaError(0, str(chunk["error"]))
+                msg = chunk.get("message")
+                if isinstance(msg, dict):
+                    piece = msg.get("content")
+                    if isinstance(piece, str) and piece:
+                        parts.append(piece)
+                        if on_delta is not None:
+                            await on_delta(piece)
+                    calls = msg.get("tool_calls")
+                    if isinstance(calls, list):
+                        raw_calls.extend(c for c in calls if isinstance(c, dict))
+                if chunk.get("done") is True:
                     usage = _usage(chunk)
             return "".join(parts), _calls(raw_calls), usage
         finally:
@@ -376,15 +519,14 @@ def _key(base_url: str, model: str, configured: int) -> Tuple[str, str, int]:
 def _served_context(ps: Any, model: str) -> Optional[int]:
     """`context_length` of `model` in an `/api/ps` answer; None when absent (not loaded, or an
     Ollama too old to report it)."""
-    if not isinstance(ps, dict):
+    if not isinstance(ps, dict) or not isinstance(ps.get("models"), list):
         return None
     wanted = {model} | ({model + ":latest"} if ":" not in model else set())
-    for entry in ps.get("models") or []:
+    for entry in ps["models"]:
         if not isinstance(entry, dict):
             continue
         if str(entry.get("name") or "") in wanted or str(entry.get("model") or "") in wanted:
-            value = entry.get("context_length")
-            return int(value) if isinstance(value, int) and value > 0 else None
+            return _count(entry.get("context_length")) or None
     return None
 
 
@@ -394,7 +536,7 @@ def _trained_context(show: Any) -> Optional[int]:
     if not isinstance(info, dict):
         return None
     for name, value in info.items():
-        if str(name).endswith(".context_length") and isinstance(value, int) and value > 0:
+        if str(name).endswith(".context_length") and _count(value):
             return value
     return None
 
@@ -408,8 +550,10 @@ def shortfall_message(model: str, served: int, configured: int,
                 f"local_num_ctx to {served} or choose a model with a longer context.")
     return (f"Ollama serves {model} with a {served}-token context, but local_num_ctx is "
             f"{configured}: longer prompts are truncated and the model loses the start of the "
-            f"investigation. Restart Ollama with OLLAMA_CONTEXT_LENGTH={configured} "
-            f"(`OLLAMA_CONTEXT_LENGTH={configured} ollama serve`; for the macOS app, "
+            f"investigation. ReTrace asks for {configured} on every request, so this usually "
+            f"means another client (the Ollama app, another tool) loaded the model at Ollama's "
+            f"default. Restart Ollama with OLLAMA_CONTEXT_LENGTH={configured} so every client "
+            f"gets it (`OLLAMA_CONTEXT_LENGTH={configured} ollama serve`; for the macOS app, "
             f"`launchctl setenv OLLAMA_CONTEXT_LENGTH {configured}` and quit and reopen Ollama), "
             f"or lower local_num_ctx to {served}.")
 
@@ -431,12 +575,45 @@ def _warn(key, message: str) -> None:
         log.warning("local model context: %s", message)
 
 
+async def _check(provider, key, configured: int, model: str, now: float) -> Dict[str, Any]:
+    status, ps = await _probe(provider, "GET", "/api/ps", deadline=_VERIFY_DEADLINE_S)
+    state = {"at": now, "configured": configured, "served": None, "message": "",
+             "final": False, "server": OLLAMA,
+             "version": getattr(provider, "_server_version", "")}
+    models = ps.get("models") if status == 200 and isinstance(ps, dict) else None
+    if isinstance(models, list) and models and not any(
+            isinstance(e, dict) and "context_length" in e for e in models):
+        state["final"] = True        # an Ollama that does not report it: nothing to compare
+        log.info("local model context: this Ollama does not report context_length in /api/ps;"
+                 " the served context cannot be verified")
+    served = _served_context(ps, model) if status == 200 else None
+    if served is None:
+        return state
+    state["served"] = served
+    if served >= configured:
+        state["final"] = True
+        return state
+    trained = None
+    try:
+        s_status, show = await _probe(provider, "POST", "/api/show", {"model": model},
+                                      deadline=_VERIFY_DEADLINE_S)
+        trained = _trained_context(show) if s_status == 200 else None
+    except Exception as exc:  # noqa: BLE001 - the remedy falls back to the generic one
+        log.debug("model details unavailable: %s", type(exc).__name__)
+    state["message"] = shortfall_message(model, served, configured, trained)
+    _warn(key, state["message"])
+    return state
+
+
 async def verify_context(provider) -> None:
     """After a native call: compare the context Ollama serves with `local_num_ctx`. Never raises.
 
     Checked on the first call per model; looked at again (at most every `_RECHECK_S`) only while
-    the answer is unknown or short, so a fixed server clears the warning.
+    the answer is unknown or short, so a fixed server clears the warning. Bounded by
+    `_VERIFY_DEADLINE_S` in all and outside the metered call: it never holds a finished turn for
+    long and is never counted as the model's work.
     """
+    from . import model_gateway
     try:
         configured = int(getattr(config, "LOCAL_NUM_CTX", 0) or 0)
         model = str(getattr(provider, "_model", "") or "")
@@ -451,32 +628,19 @@ async def verify_context(provider) -> None:
             return
         if not _may_probe(provider):
             return
-        status, ps = await _probe(provider, "GET", "/api/ps")
-        state = {"at": now, "configured": configured, "served": None, "message": "",
-                 "final": False, "server": OLLAMA,
-                 "version": getattr(provider, "_server_version", "")}
-        if status == 200 and isinstance(ps, dict) and ps.get("models") and not any(
-                isinstance(e, dict) and "context_length" in e for e in ps["models"]):
-            state["final"] = True        # an Ollama that does not report it: nothing to compare
-            log.info("local model context: this Ollama does not report context_length in /api/ps;"
-                     " the served context cannot be verified")
-        served = _served_context(ps, model) if status == 200 else None
-        if served is not None:
-            state["served"] = served
-            if served >= configured:
-                state["final"] = True
-            else:
-                trained = None
-                try:
-                    s_status, show = await _probe(provider, "POST", "/api/show", {"model": model})
-                    trained = _trained_context(show) if s_status == 200 else None
-                except Exception as exc:  # noqa: BLE001 - the remedy falls back to the generic one
-                    log.debug("model details unavailable: %s", exc)
-                state["message"] = shortfall_message(model, served, configured, trained)
-                _warn(key, state["message"])
-        _CHECKS[key] = state
+        try:
+            with model_gateway.unmetered():
+                _CHECKS[key] = await asyncio.wait_for(
+                    _check(provider, key, configured, model, now), _VERIFY_DEADLINE_S)
+        except Exception as exc:  # noqa: BLE001 - transport, deadline: try again later
+            log.debug("local model context check failed: %s", type(exc).__name__)
+            previous = state if state and state.get("server") == OLLAMA else {}
+            _CHECKS[key] = {"at": now, "configured": configured,
+                            "served": previous.get("served"),
+                            "message": previous.get("message", ""), "final": False,
+                            "server": OLLAMA, "version": getattr(provider, "_server_version", "")}
     except Exception as exc:  # noqa: BLE001 - a check must never take a turn down
-        log.debug("local model context check failed: %s", exc)
+        log.debug("local model context check failed: %s", type(exc).__name__)
 
 
 def note_openai_endpoint(provider, response: Any) -> None:
@@ -499,21 +663,34 @@ def note_openai_endpoint(provider, response: Any) -> None:
                         "message": message, "final": True, "server": OPENAI, "version": ""}
         _warn(key, message)
     except Exception as exc:  # noqa: BLE001
-        log.debug("could not note the endpoint: %s", exc)
+        log.debug("could not note the endpoint: %s", type(exc).__name__)
 
 
-def context_status() -> Dict[str, Any]:
-    """For `/api/status`: the configured context, what Ollama serves (when known) and the warning
-    to show, for the provider as configured now. Empty when it does not apply."""
-    if getattr(config, "LLM_PROVIDER", "") != "local":
-        return {}
-    configured = int(getattr(config, "LOCAL_NUM_CTX", 0) or 0)
-    state = _CHECKS.get(_key(config.LOCAL_BASE_URL, config.LOCAL_MODEL, configured))
+def _status_of(state: Optional[Dict[str, Any]], configured: int) -> Dict[str, Any]:
     if not state:
-        return {"configured": configured, "served": None, "verified": False, "warning": ""}
+        return {"configured": configured, "served": None, "verified": False, "server": "",
+                "warning": ""}
     return {"configured": configured, "served": state.get("served"),
             "verified": state.get("served") is not None,
             "server": state.get("server", ""), "warning": state.get("message", "")}
+
+
+def provider_context(provider) -> Dict[str, Any]:
+    """The context of one provider instance: configured, served (when known), whether verified,
+    the server kind and the warning. For `LocalLLM.served_context()` (the W2-2 harness)."""
+    configured = int(getattr(config, "LOCAL_NUM_CTX", 0) or 0)
+    model = str(getattr(provider, "_model", "") or "")
+    return _status_of(_CHECKS.get(_key(_base_url(provider), model, configured)), configured)
+
+
+def context_status() -> Dict[str, Any]:
+    """For `/api/status`: the same, for the provider as configured now. Empty when it does not
+    apply."""
+    if getattr(config, "LLM_PROVIDER", "") != "local":
+        return {}
+    configured = int(getattr(config, "LOCAL_NUM_CTX", 0) or 0)
+    return _status_of(_CHECKS.get(_key(config.LOCAL_BASE_URL, config.LOCAL_MODEL, configured)),
+                      configured)
 
 
 def context_warning() -> str:

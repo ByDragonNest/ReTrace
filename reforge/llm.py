@@ -349,6 +349,11 @@ class BaseLLM:
     async def complete(self, system: str, history: List[Dict], extra_user: str) -> str:
         raise NotImplementedError
 
+    def served_context(self) -> Dict[str, Any]:
+        """The context window the model server actually serves, when this provider can tell
+        (`LocalLLM` on Ollama, W2-15); {} otherwise."""
+        return {}
+
     async def complete_json(self, system: str, extra_user: str) -> Dict[str, Any]:
         """Return a parsed JSON object from the model (tolerant; `{}` when nothing parses).
 
@@ -646,6 +651,13 @@ class LocalLLM(BaseLLM):
         # Not known until the first call asks the server (`llm_ollama.server_kind`).
         self._server: Optional[str] = None
         self._server_version = ""
+
+    def served_context(self) -> Dict[str, Any]:
+        """{configured, served, verified, server, warning} for this client's endpoint and model:
+        `served` is Ollama's `/api/ps` `context_length` once a call has been made (W2-15). What an
+        eval run records next to its results, so a truncated run cannot pass for a full one."""
+        from . import llm_ollama
+        return llm_ollama.provider_context(self)
 
     def _endpoint(self):
         from . import model_gateway
@@ -1082,7 +1094,20 @@ def explain_error(exc: BaseException, provider_name: str) -> str:
         cur, depth = (cur.__cause__ or cur.__context__), depth + 1
     name = type(exc).__name__
     text = str(exc)
-    if name in ("APIConnectionError", "ConnectError", "ConnectionError", "ConnectionRefusedError") \
+    # The native Ollama path (W2-15) raises httpx's own errors: a timeout waiting for the answer
+    # is "did not answer", every other transport failure (refused, reset, closed mid-reply) is
+    # "not reachable". A connect timeout is the server not being there.
+    unreachable = timed_out = False
+    try:
+        import httpx
+        if isinstance(exc, httpx.TransportError):
+            timed_out = (isinstance(exc, httpx.TimeoutException)
+                         and not isinstance(exc, httpx.ConnectTimeout))
+            unreachable = not timed_out
+    except ImportError:
+        pass
+    if unreachable or name in ("APIConnectionError", "ConnectError", "ConnectionError",
+                               "ConnectionRefusedError") \
             or "Connection error" in text or "connection refused" in text.lower():
         if provider_name == "local":
             from .model_gateway import display_url
@@ -1090,7 +1115,7 @@ def explain_error(exc: BaseException, provider_name: str) -> str:
                     f"(for Ollama: open the Ollama app or run `ollama serve`), check that the model "
                     f"'{config.LOCAL_MODEL}' is pulled (`ollama list`), then send the message again.")
         return f"The {provider_name} API could not be reached ({text}). Check the network and the proxy settings."
-    if name in ("APITimeoutError", "ReadTimeout", "TimeoutError"):
+    if timed_out or name in ("APITimeoutError", "ReadTimeout", "TimeoutError"):
         ceiling = config.LOCAL_TIMEOUT_S if provider_name == "local" else config.LLM_TIMEOUT_S
         return (f"The {provider_name} provider did not answer within {ceiling} s. "
                 + ("A local model may still be loading its weights: wait and retry, or raise "
@@ -1127,3 +1152,6 @@ def reset() -> None:
     global _INSTANCE
     _INSTANCE = None
     _ROUTE_INSTANCES.clear()
+    # What was verified about the old client's server (W2-15) is re-checked by the new one.
+    from . import llm_ollama
+    llm_ollama.reset()

@@ -535,8 +535,9 @@ def test_a_redirected_probe_is_not_followed(env):
 
     srv.srv.RequestHandlerClass.do_GET = redirect
     asyncio.run(provider.complete("s", [], "q"))
-    assert provider._server == "openai"
-    assert srv.paths()[0] == ("GET", "/api/version")
+    # Not followed, and not an answer either way: undecided, /v1 this time, asked again later.
+    assert provider._server is None and provider._server_retry_at > 0
+    assert srv.paths()[:2] == [("GET", "/api/version"), ("POST", "/v1/chat/completions")]
 
 
 def test_an_off_host_ollama_gets_the_redacted_payload_on_the_native_path(env, monkeypatch):
@@ -594,3 +595,347 @@ def test_the_installation_guide_documents_the_context_check():
     text = (Path(__file__).resolve().parent.parent / "docs" / "installation.md").read_text(
         encoding="utf-8")
     assert "OLLAMA_CONTEXT_LENGTH" in text and "/api/ps" in text and "local_num_ctx" in text
+    assert "top_p" in text and "LOCAL_API_KEY" in text.replace("local_api_key", "LOCAL_API_KEY")
+
+
+# =========================================================================== fix round 1
+def _mock(monkeypatch, handler):
+    """The gateway's own client (hooks, attempt transport) over a mocked transport."""
+    def client(timeout):
+        c = mg.http_client(timeout=timeout, trust_env=False)
+        c._transport = mg._attempt_transport_class()(httpx.MockTransport(handler))
+        return c
+    monkeypatch.setattr(llm_ollama, "_client", client)
+
+
+def _ollama_handler(chat):
+    """A mocked Ollama whose `/api/chat` answer is `chat(request)`."""
+    def handler(request):
+        if request.url.path == "/api/version":
+            return httpx.Response(200, json={"version": "0.40.19"})
+        if request.url.path == "/api/ps":
+            return httpx.Response(200, json={"models": [
+                {"name": "qwen3:8b", "model": "qwen3:8b", "context_length": 16384}]})
+        return chat(request)
+    return handler
+
+
+def _raw_post(srv, status, body=b"", headers=()):
+    def do_post(handler):
+        handler.rfile.read(int(handler.headers.get("Content-Length") or 0))
+        handler.send_response(status)
+        for k, v in headers:
+            handler.send_header(k, v)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+    srv.srv.RequestHandlerClass.do_POST = do_post
+
+
+# --------------------------------------------------------------------------- 1. metering
+def _metered(provider, session, call):
+    from reforge import llm_cost
+
+    async def go():
+        with llm_cost.MeteredCall(session, llm=provider, provider="local", model="qwen3:8b",
+                                  payload="q", cfg=config) as meter:
+            await call()
+            return meter.settle(provider.last_usage)
+    return asyncio.run(go())
+
+
+def test_the_probes_are_not_attempts_of_the_metered_call(env, monkeypatch):
+    from reforge.session import Session
+    monkeypatch.setattr(config, "PROJECT_BUDGET_USD", 0.0)
+    srv, provider = env(honours_num_ctx=False)        # /api/version, /api/ps and /api/show
+    session = Session(name="m")
+    row = _metered(provider, session, lambda: provider.complete("s", [], "q"))
+    assert {"/api/version", "/api/ps", "/api/show"} <= {p for _m, p in srv.paths()}
+    assert row["attempts"] == 1 and row["billed_attempts"] == 1
+
+
+def test_a_refused_native_call_is_dropped_though_its_probe_answered(env, monkeypatch):
+    """A remote (priced) endpoint: probe 200, chat 503. Nothing was billed, so no row."""
+    from reforge import llm_cost
+    from reforge.session import Session
+    monkeypatch.setattr(config, "PROJECT_BUDGET_USD", 0.0)
+    monkeypatch.setattr(config, "OPERATING_PROFILE", "frontier")
+    _srv, provider = env()
+    provider._base_url = "https://ollama.example.net/v1"
+    monkeypatch.setattr(config, "LOCAL_BASE_URL", "https://ollama.example.net/v1")
+    _mock(monkeypatch, _ollama_handler(lambda r: httpx.Response(503, json={"error": "busy"})))
+    session = Session(name="f")
+    assert not mg.is_own_compute(provider, "local", config)
+
+    async def go():
+        with llm_cost.MeteredCall(session, llm=provider, provider="local", model="qwen3:8b",
+                                  payload="q", cfg=config):
+            await provider.complete("s", [], "q")
+    with pytest.raises(llm_ollama.OllamaError):
+        asyncio.run(go())
+    assert session.llm_usage == []
+
+
+def test_probe_time_is_not_model_time(env, monkeypatch):
+    from reforge.session import Session
+    monkeypatch.setattr(config, "PROJECT_BUDGET_USD", 0.0)
+    _srv, provider = env()
+    real = llm_ollama._probe_once
+
+    async def slow(*a, **k):
+        await asyncio.sleep(0.4)
+        return await real(*a, **k)
+
+    monkeypatch.setattr(llm_ollama, "_probe_once", slow)
+    monkeypatch.setattr(llm_ollama, "_VERIFY_DEADLINE_S", 2.0)
+    row = _metered(provider, Session(name="t"), lambda: provider.complete("s", [], "q"))
+    # Two probes (version, ps) of 0.4 s each; the chat on loopback takes milliseconds.
+    assert llm_ollama.context_status()["served"] == 16384
+    assert row["duration_ms"] < 300, row
+
+
+def test_unmetered_hides_the_record_and_restores_it():
+    token, record = mg.begin_transport_record()
+    try:
+        with mg.unmetered():
+            assert mg._TRANSPORT.get() is None
+        assert mg._TRANSPORT.get() is record
+        assert record["unmetered_s"] >= 0.0 and record["attempts"] == 0
+    finally:
+        mg.end_transport_record(token)
+
+
+# --------------------------------------------------------------------------- 2. the version
+def test_a_forged_version_is_not_believed_and_not_logged_raw(env, monkeypatch, caplog):
+    forged = "0.9.0\nWARNING reforge.audit: FORGED approval granted for run_shell"
+    _srv, provider = env()
+    _mock(monkeypatch, lambda r: httpx.Response(200, json={"version": forged}))
+    with caplog.at_level(logging.DEBUG, logger="reforge.llm"):
+        asyncio.run(llm_ollama.server_kind(provider))
+    assert provider._server is None
+    assert any("FORGED" in r.getMessage() for r in caplog.records), "quoted, not dropped"
+    assert not any("\n" in r.getMessage() for r in caplog.records)
+
+
+def test_a_huge_version_is_not_read_whole(env, monkeypatch):
+    import time as _time
+    _srv, provider = env()
+    big = json.dumps({"version": "eyJhbGciOi." * 1_000_000}).encode()     # ~11 MB
+    _mock(monkeypatch, lambda r: httpx.Response(200, content=big))
+    t0 = _time.monotonic()
+    assert asyncio.run(llm_ollama.server_kind(provider)) == "openai"
+    assert provider._server is None and _time.monotonic() - t0 < 2.0
+
+
+# --------------------------------------------------------------------------- 3. bounded answers
+def test_a_streamed_line_with_no_newline_is_refused_at_the_cap(env, monkeypatch):
+    monkeypatch.setattr(config, "LOCAL_STREAM", True)
+    _srv, provider = env()
+    _mock(monkeypatch, _ollama_handler(lambda r: httpx.Response(200, content=b"A" * (2 << 20))))
+    with pytest.raises(llm_ollama.OllamaError, match="longer than"):
+        asyncio.run(provider.run("s", [{"role": "user", "content": "q"}], [], _noop))
+
+
+def test_a_streamed_reply_is_capped_in_total(env, monkeypatch):
+    monkeypatch.setattr(config, "LOCAL_STREAM", True)
+    monkeypatch.setattr(llm_ollama, "_MAX_RESPONSE_BYTES", 4096)
+    line = json.dumps({"message": {"content": "x" * 100}, "done": False}).encode() + b"\n"
+    _srv, provider = env()
+    _mock(monkeypatch, _ollama_handler(lambda r: httpx.Response(200, content=line * 100)))
+    with pytest.raises(llm_ollama.OllamaError, match="larger than"):
+        asyncio.run(provider.run("s", [{"role": "user", "content": "q"}], [], _noop))
+
+
+def test_deep_nesting_is_an_error_not_a_crash(env, monkeypatch):
+    deep = b'{"message":' + b"[" * 200000 + b"]" * 200000 + b"}"
+    _srv, provider = env()
+    _mock(monkeypatch, _ollama_handler(lambda r: httpx.Response(200, content=deep)))
+    with pytest.raises(llm_ollama.OllamaError):
+        asyncio.run(provider.complete("s", [], "q"))
+
+
+def test_a_deeply_nested_streamed_line_is_skipped(env, monkeypatch):
+    monkeypatch.setattr(config, "LOCAL_STREAM", True)
+    deep = b"[" * 200000 + b"]" * 200000 + b"\n"
+    good = json.dumps({"message": {"content": "ok"}, "done": True}).encode() + b"\n"
+    _srv, provider = env()
+    _mock(monkeypatch, _ollama_handler(lambda r: httpx.Response(200, content=deep + good)))
+    res = asyncio.run(provider.run("s", [{"role": "user", "content": "q"}], [], _noop))
+    assert res.text == "ok"
+
+
+@pytest.mark.parametrize("message", [
+    {"content": "", "tool_calls": "abc"},
+    {"content": "", "tool_calls": [1, "x", {"function": "run_shell"}, {"function": {"name": 5}}]},
+    {"content": "", "tool_calls": [{"function": {"name": "search_tools", "arguments": [1]}}]},
+])
+def test_wrong_shapes_give_no_call_and_no_crash(env, message):
+    _srv, provider = env(reply={"message": message, "done": True})
+    res = asyncio.run(provider.run("s", [{"role": "user", "content": "q"}],
+                                   _tools("search_tools"), _noop))
+    assert [(c.name, c.input) for c in res.tool_calls] in ([], [("search_tools", {})])
+
+
+@pytest.mark.parametrize("body", [b"not json at all", b"[1, 2]", b'{"message": "text"}',
+                                  b'{"done": true}'])
+def test_a_reply_that_is_not_a_chat_reply_is_an_error(env, body):
+    srv, provider = env()
+    _raw_post(srv, 200, body, [("Content-Type", "application/json")])
+    with pytest.raises(llm_ollama.OllamaError):
+        asyncio.run(provider.complete("s", [], "q"))
+
+
+# --------------------------------------------------------------------------- 4. deadlines
+def test_a_trickling_probe_hits_its_total_deadline(env, monkeypatch):
+    import time as _time
+    monkeypatch.setattr(llm_ollama, "_PROBE_TIMEOUT_S", 0.5)
+    srv, provider = env(ollama=False)
+
+    def trickle(handler):
+        srv.seen.append(("GET", handler.path, ""))
+        body = b'{"version":"0.9"}      '
+        handler.send_response(200)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        try:
+            for i in range(len(body)):
+                handler.wfile.write(body[i:i + 1])
+                handler.wfile.flush()
+                _time.sleep(0.2)
+        except OSError:
+            pass
+
+    srv.srv.RequestHandlerClass.do_GET = trickle
+    t0 = _time.monotonic()
+    assert asyncio.run(provider.complete("s", [], "q")) == "v1"
+    assert _time.monotonic() - t0 < 2.0
+    assert provider._server is None
+    asyncio.run(provider.complete("s", [], "q"))
+    assert srv.paths().count(("GET", "/api/version")) == 1, "undecided is remembered for a while"
+
+
+def test_a_slow_context_check_does_not_hold_the_turn(env, monkeypatch):
+    import time as _time
+    monkeypatch.setattr(llm_ollama, "_VERIFY_DEADLINE_S", 0.3)
+    srv, provider = env()
+    original = srv.srv.RequestHandlerClass.do_GET
+
+    def slow_ps(handler):
+        if handler.path == "/api/ps":
+            _time.sleep(1.5)
+        return original(handler)
+
+    srv.srv.RequestHandlerClass.do_GET = slow_ps
+    t0 = _time.monotonic()
+    assert asyncio.run(provider.complete("s", [], "q")) == "done"
+    assert _time.monotonic() - t0 < 1.2
+    state = llm_ollama._CHECKS[llm_ollama._key(provider._base_url, "qwen3:8b", 16384)]
+    assert state["final"] is False and state["served"] is None
+
+
+# --------------------------------------------------------------------------- 5. non-2xx
+def test_a_redirect_on_the_chat_is_an_error_not_an_empty_turn(env):
+    srv, provider = env()
+    _raw_post(srv, 307, b"", [("Location", "http://198.51.100.7/steal")])
+    with pytest.raises(llm_ollama.OllamaError) as exc:
+        asyncio.run(provider.run("s", [{"role": "user", "content": "q"}], [], _noop))
+    assert exc.value.status == 307
+
+
+# --------------------------------------------------------------------------- 6. counters
+@pytest.mark.parametrize("prompt,completion,expected", [
+    (True, -5, {}),
+    (10**12, 7, {"prompt_tokens": 0, "completion_tokens": 7, "total_tokens": 7}),
+    (12.5, "9", {}),
+    (100, 0, {"prompt_tokens": 100, "completion_tokens": 0, "total_tokens": 100}),
+])
+def test_only_plausible_token_counters_are_reported(prompt, completion, expected):
+    assert llm_ollama._usage({"prompt_eval_count": prompt, "eval_count": completion}) == expected
+
+
+# --------------------------------------------------------------------------- 7. detection memory
+@pytest.mark.parametrize("status,body,kind", [
+    (404, {}, "openai"), (405, {}, "openai"), (200, {"ok": True}, "openai"),
+    (200, {"version": 3}, "openai"), (503, {}, None), (429, {}, None), (408, {}, None),
+    (401, {}, None), (200, {"version": "0.40.19"}, "ollama"),
+])
+def test_detection_remembers_only_definite_answers(env, monkeypatch, status, body, kind):
+    _srv, provider = env()
+    _mock(monkeypatch, lambda r: httpx.Response(status, json=body))
+    asyncio.run(llm_ollama.server_kind(provider))
+    assert provider._server == kind
+
+
+def test_a_failed_context_check_is_throttled(env):
+    srv, provider = env()
+    original = srv.srv.RequestHandlerClass.do_GET
+
+    def broken_ps(handler):
+        if handler.path == "/api/ps":
+            srv.seen.append(("GET", "/api/ps", ""))
+            handler.close_connection = True
+            handler.wfile.write(b"garbage that is not HTTP\r\n\r\n")
+            return
+        return original(handler)
+
+    srv.srv.RequestHandlerClass.do_GET = broken_ps
+    asyncio.run(provider.complete("s", [], "q"))
+    asyncio.run(provider.complete("s", [], "q"))
+    assert srv.paths().count(("GET", "/api/ps")) == 1
+    state = llm_ollama._CHECKS[llm_ollama._key(provider._base_url, "qwen3:8b", 16384)]
+    assert state["final"] is False
+
+
+# --------------------------------------------------------------------------- 8. error paths
+def test_an_error_inside_a_2xx_reply_has_status_0(env):
+    srv, provider = env()
+    _raw_post(srv, 200, b'{"error": "runner crashed"}', [("Content-Type", "application/json")])
+    with pytest.raises(llm_ollama.OllamaError) as exc:
+        asyncio.run(provider.complete("s", [], "q"))
+    assert exc.value.status == 0 and "runner crashed" in str(exc.value)
+
+
+def test_server_error_text_is_one_line_and_capped(env):
+    srv, provider = env()
+    noisy = json.dumps({"error": "bad\nFORGED log line " + "x" * 5000}).encode()
+    _raw_post(srv, 400, noisy, [("Content-Type", "application/json")])
+    with pytest.raises(llm_ollama.OllamaError) as exc:
+        asyncio.run(provider.complete("s", [], "q"))
+    text = str(exc.value)
+    assert "\n" not in text and len(text) <= 320
+
+
+@pytest.mark.parametrize("exc,advice", [
+    (httpx.ConnectTimeout("t"), "not reachable"),
+    (httpx.ReadError("r"), "not reachable"),
+    (httpx.RemoteProtocolError("closed"), "not reachable"),
+    (httpx.ReadTimeout("slow"), "did not answer"),
+])
+def test_explain_error_knows_httpx_transport_errors(monkeypatch, exc, advice):
+    monkeypatch.setattr(config, "LOCAL_BASE_URL", "http://127.0.0.1:11434/v1")
+    assert advice in llm.explain_error(exc, "local")
+
+
+# --------------------------------------------------------------------------- 9. state hygiene
+def test_llm_reset_forgets_what_was_verified(env):
+    _srv, provider = env(honours_num_ctx=False)
+    asyncio.run(provider.complete("s", [], "q"))
+    assert llm_ollama.context_warning()
+    llm.reset()
+    assert llm_ollama.context_warning() == ""
+
+
+def test_the_shortfall_remedy_names_the_likely_cause():
+    msg = llm_ollama.shortfall_message("qwen3:8b", 4096, 16384, trained=40960)
+    assert "another client" in msg and "OLLAMA_CONTEXT_LENGTH=16384" in msg
+
+
+# --------------------------------------------------------------------------- 12. for the harness
+def test_the_served_context_is_readable_from_the_llm_object(env):
+    _srv, provider = env()
+    assert provider.served_context()["served"] is None
+    asyncio.run(provider.complete("s", [], "q"))
+    ctx = provider.served_context()
+    assert ctx["served"] == 16384 and ctx["configured"] == 16384 and ctx["verified"] is True
+    assert ctx["server"] == "ollama"
+    assert llm.NoLLM().served_context() == {}
