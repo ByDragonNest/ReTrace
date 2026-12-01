@@ -125,6 +125,13 @@ class ServerManifest(BaseModel):
                     "`default_risk_class` instead of being refused. Inventing an allow-list for a "
                     "server you cannot enumerate would refuse legitimate tools, which operators "
                     "fix by turning the whole mechanism off.")
+    legacy_error_text: bool = Field(
+        False,
+        description="The server is an HTTP bridge that predates the ToolError contract and reports "
+                    "a failed call as ordinary text (`Request failed: ...`, `Error 503: ...`). "
+                    "The host then treats such a reply as an error (evidence.is_failed_reply). "
+                    "Set only in a shipped manifest: an operator's catalogue cannot turn it on, "
+                    "and no other server's one-line success is ever downgraded.")
     default_risk_class: str = Field(
         "write_or_patch",
         description="Applied to a declared tool that omits its own class. Defaults to the most "

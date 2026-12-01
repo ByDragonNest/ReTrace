@@ -8,6 +8,7 @@
   "prerequisites": [
     "Ghidra with the GhidraMCP plugin on :8080"
   ],
+  "legacy_error_text": true,
   "allow_undeclared_tools": true,
   "tools": [
     {

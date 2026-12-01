@@ -252,6 +252,7 @@ def scan_vulnerabilities(path: str, min_severity: str = "medium", timeout: Timeo
 
 
 @mcp.tool()
+@offload
 def check_sbom_setup() -> str:
     """Report whether syft and grype are installed, their versions, and the state and AGE of the
     grype vulnerability database.

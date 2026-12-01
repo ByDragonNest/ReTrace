@@ -59,6 +59,24 @@ def test_error_output_is_logged_not_kept_as_evidence(api, pid):
     assert r.status_code == 200 and r.json()["recorded"] is False
 
 
+@pytest.mark.parametrize("output", [
+    "Request failed: HTTPConnectionPool(host='127.0.0.1', port=8080): Read timed out.",
+    "Error 503: Service Unavailable",
+])
+def test_a_legacy_bridge_failure_posted_as_text_is_not_evidence(api, pid, output):
+    """W2-5: the harness's own GhidraMCP bridge reports a failed call as text, not is_error. The
+    same test the MCP host applies keeps it from becoming a citable id."""
+    r = _evidence(api, pid, output=output)
+    assert r.status_code == 200 and r.json()["recorded"] is False
+    assert r.json()["evidence_id"] is None
+
+
+def test_the_same_text_from_another_tool_is_still_evidence(api, pid):
+    r = _evidence(api, pid, output="Error 503: Service Unavailable",
+                  tool="mcp__attack_surface__attack_surface_summary")
+    assert r.json()["recorded"] is True
+
+
 def test_secrets_in_tool_output_are_redacted(api, pid):
     secret = "sk-ant-api03-" + "A" * 80
     eid = _evidence(api, pid, output=f"Password={secret}\nnext line").json()["evidence_id"]

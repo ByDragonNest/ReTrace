@@ -43,8 +43,33 @@ ECHO_SERVERS = {"findings", "retrace"}
 # TODO(after W1-2): move the tool list to manifest metadata (an `observes_runtime` flag per tool)
 # once the manifest reclassification has merged; it lives here so the two branches do not collide.
 
-#: x64dbg's HTTP helpers return transport failures as ordinary strings (`safe_get`/`safe_post`).
-_TRANSPORT_FAILURE = re.compile(r"^\s*(?:Request failed\b|Error \d+\b)", re.I)
+#: The start of a transport failure that an HTTP bridge (x64dbg's and GhidraMCP's
+#: `safe_get`/`safe_post`) returns as an ordinary string. Matched on a short, already stripped
+#: head only, so the check is linear in the reply whatever the server sends.
+_TRANSPORT_PREFIX = re.compile(r"(?:Request failed\b|Error \d{1,4}\b)", re.I)
+
+
+def is_transport_failure(text: str) -> bool:
+    """Whether `text` begins (after leading whitespace) with a bridge's transport failure.
+
+    The one test for "this plain-text reply is a failed call": the runtime-success predicates
+    below, the MCP host (`is_failed_reply`) and harness-submitted evidence all use it.
+    """
+    return bool(_TRANSPORT_PREFIX.match((text or "").lstrip()[:64]))
+
+
+def is_failed_reply(server: str, text: str) -> bool:
+    """Whether a reply from `server` is a failure reported as text.
+
+    Only for servers whose SHIPPED manifest sets `legacy_error_text` (the HTTP bridges that
+    predate the ToolError contract). Any other server reports a failure with `isError`, so a
+    one-line success from it that happens to start with "Error 500:" is not downgraded. The flag
+    comes from the manifest, never from the operator's catalogue.
+    """
+    from . import mcp_manifest
+
+    manifest = mcp_manifest.registry().get(server)
+    return bool(manifest and manifest.legacy_error_text) and is_transport_failure(text)
 
 
 def _as_json(text: str) -> Optional[Dict[str, Any]]:
@@ -65,7 +90,7 @@ def _field(text: str, key: str) -> Any:
 
 
 def _no_error(text: str) -> bool:
-    return not _TRANSPORT_FAILURE.search(text) and _field(text, "error") is None
+    return not is_transport_failure(text) and _field(text, "error") is None
 
 
 def _positive(value: Any) -> bool:
@@ -145,7 +170,7 @@ RUNTIME_SUCCESS = {
     ("x64dbg", "ReadStringSmart"):
         lambda t: _no_error(t) and _nonempty(_field(t, "string")),
     ("x64dbg", "MemoryRead"):
-        lambda t: not _TRANSPORT_FAILURE.search(t) and bool(_HEX_DUMP.match(_first_line(t))),
+        lambda t: not is_transport_failure(t) and bool(_HEX_DUMP.match(_first_line(t))),
     # Frida: at least one call intercepted inside the running process.
     ("frida", "trace_sinks"):
         lambda t: _first_line(t).startswith("# Trace")

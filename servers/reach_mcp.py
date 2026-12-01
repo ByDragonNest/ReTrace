@@ -16,13 +16,20 @@ Requires angr (`pip install angr`). It is a heavy dependency — a venv is stron
 so the server keeps answering while angr works, and the host gives it a long timeout
 (manifests/reach.json). Every other tool answers from the cache, and without a CFG it says to call
 `build_cfg` first, instead of starting a build of its own that no default timeout could cover.
+
+Builds are bounded three ways. One build runs at a time on this server (a second is refused, not
+queued, and a build the host gave up on keeps its slot until angr returns). A build stops at
+`BUILD_BUDGET` seconds through angr's progress callback, below the host's timeout. And the cache
+keeps the last `MAX_CFGS` graphs, keyed by the file's identity (device and inode), so a case
+variant, a symlink or a second name for the same file is one entry, not another build.
 """
 from __future__ import annotations
 
 import os
 import sys
 import threading
-from collections import defaultdict, deque
+import time
+from collections import OrderedDict, defaultdict, deque
 from typing import Any, Dict, List, Set, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -33,12 +40,21 @@ from mcp.server.fastmcp import FastMCP
 mcp = FastMCP("reach")
 CAP = 14000
 
-# Cache CFGs: building one on a mid-sized binary takes minutes, and every tool here needs it.
-_CACHE: Dict[str, Any] = {}
-#: One build lock per binary: a second build_cfg of the same file waits for the running build
-#: and reuses its result instead of starting another angr run.
-_BUILD_LOCKS: Dict[str, threading.Lock] = {}
+#: Cached CFGs, least recently used first, keyed by (st_dev, st_ino). A CFG of a large binary
+#: holds hundreds of MB, so only the last few are kept.
+MAX_CFGS = 2
+_CACHE: "OrderedDict[Tuple[int, int], Dict[str, Any]]" = OrderedDict()
+#: Builds running now (file identity -> start time), for the "still being built" answer.
+_BUILDING: Dict[Tuple[int, int], float] = {}
 _GUARD = threading.Lock()
+#: One angr build at a time on this server, abandoned ones included.
+_BUILD_SLOT = threading.BoundedSemaphore(1)
+#: Wall-clock limit of one build, below build_cfg's timeout_seconds (900) in manifests/reach.json.
+BUILD_BUDGET = 840
+
+
+class _BudgetExceeded(Exception):
+    """Raised from angr's progress callback to stop a build that ran past BUILD_BUDGET."""
 
 DANGEROUS = {
     "strcpy": "CWE-120", "strcat": "CWE-120", "sprintf": "CWE-120", "vsprintf": "CWE-120",
@@ -74,52 +90,94 @@ def _angr():
                         "On Windows it may need the Visual C++ Build Tools.") from None
 
 
-def _existing(path: str) -> str:
+def _identity(path: str) -> Tuple[Tuple[int, int], str]:
+    """(device, inode) of the file `path` names, and its resolved path."""
     if not os.path.isfile(path):
         raise ToolError(f"file not found: {path}. Pass the absolute path of the target binary.")
-    return os.path.abspath(path)
+    real = os.path.realpath(path)
+    try:
+        st = os.stat(real)
+    except OSError as e:
+        raise ToolError(f"cannot read {path}: {e}") from None
+    return (st.st_dev, st.st_ino), real
 
 
-def _build_lock(key: str) -> threading.Lock:
+def _from_cache(key: Tuple[int, int]):
     with _GUARD:
-        return _BUILD_LOCKS.setdefault(key, threading.Lock())
+        entry = _CACHE.get(key)
+        if entry is not None:
+            _CACHE.move_to_end(key)
+        return entry
 
 
 def _load(path: str, force: bool = False) -> Dict[str, Any]:
     """Build (and cache) the project and a fast CFG. Only build_cfg calls this."""
     angr = _angr()
-    key = _existing(path)
-    with _build_lock(key):
-        if not force and key in _CACHE:
-            return _CACHE[key]
+    key, real = _identity(path)
+    if not force:
+        entry = _from_cache(key)
+        if entry is not None:
+            return entry
+    if not _BUILD_SLOT.acquire(blocking=False):
+        raise ToolError("A CFG build is already running on the reach server (possibly for a call "
+                        "that timed out and is still finishing); only one runs at a time. Wait "
+                        "for it, then call the reach server's build_cfg tool again.")
+    try:
+        if not force:
+            entry = _from_cache(key)          # the build that just released the slot was this one
+            if entry is not None:
+                return entry
+        _BUILDING[key] = time.monotonic()
+        deadline = time.monotonic() + BUILD_BUDGET
+
+        def progress(*_args: Any, **_kwargs: Any) -> None:
+            if time.monotonic() > deadline:
+                raise _BudgetExceeded()
+
         try:
-            proj = angr.Project(path, auto_load_libs=False)
-            cfg = proj.analyses.CFGFast(normalize=True, show_progressbar=False)
+            proj = angr.Project(real, auto_load_libs=False)
+            try:
+                cfg = proj.analyses.CFGFast(normalize=True, show_progressbar=False,
+                                            progress_callback=progress)
+            except TypeError as e:            # an angr without progress callbacks: unbounded
+                if "progress_callback" not in str(e):
+                    raise
+                cfg = proj.analyses.CFGFast(normalize=True, show_progressbar=False)
+        except _BudgetExceeded:
+            raise ToolError(f"angr did not finish the CFG within {BUILD_BUDGET}s and the build was "
+                            "stopped. The binary is too large or too obfuscated for a whole-program "
+                            "CFG: work from Ghidra's xrefs on the sinks instead.") from None
         except Exception as e:  # noqa: BLE001
             raise ToolError(f"angr: could not build the CFG: {e}\n"
                             "Typical causes: packed binary, unsupported format, or an exotic "
                             "architecture. If the binary is packed, unpack it first.") from None
-        entry = {"proj": proj, "cfg": cfg, "path": key}
-        _CACHE[key] = entry
+        entry = {"proj": proj, "cfg": cfg, "path": real}
+        with _GUARD:
+            _CACHE[key] = entry
+            _CACHE.move_to_end(key)
+            while len(_CACHE) > MAX_CFGS:
+                _CACHE.popitem(last=False)
         return entry
+    finally:
+        _BUILDING.pop(key, None)
+        _BUILD_SLOT.release()
 
 
 def _cached(path: str) -> Dict[str, Any]:
     """The cached CFG of `path`, or a ToolError that says how to get one."""
-    key = os.path.abspath(path)
-    entry = _CACHE.get(key)
+    _angr()
+    key, _real = _identity(path)
+    entry = _from_cache(key)
     if entry is not None:
         return entry
-    _angr()
-    _existing(path)
-    lock = _BUILD_LOCKS.get(key)
     name = os.path.basename(path)
-    if lock is not None and lock.locked():
-        raise ToolError(f"The CFG of {name} is still being built. Call build_cfg(path=...) again: "
-                        "it waits for the running build and returns when the CFG is ready.")
-    raise ToolError(f"No CFG for {name} yet. Call build_cfg(path=...) with this path first; it "
-                    "takes minutes on a mid-sized binary, and every reach tool then answers from "
-                    "its cache.")
+    if key in _BUILDING:
+        raise ToolError(f"The CFG of {name} is still being built. Wait, then call the reach "
+                        "server's build_cfg tool again with this path: it returns at once when "
+                        "the CFG is ready.")
+    raise ToolError(f"No CFG for {name} yet. First call the reach server's build_cfg tool with "
+                    "this path; it takes minutes on a mid-sized binary, and every reach tool then "
+                    f"answers from its cache (the last {MAX_CFGS} binaries are kept).")
 
 
 def _func_name(proj, addr) -> str:

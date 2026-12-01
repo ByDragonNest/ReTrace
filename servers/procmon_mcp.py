@@ -9,9 +9,11 @@ This parser uses streaming ElementTree (`iterparse`) so large UTF-8/UTF-8-BOM XM
 loaded without reading the whole file into memory.
 
 **Traces are addressed by id (W2-5).** One ReTrace host serves every project, and calls to a
-server now run concurrently. A single "currently loaded" trace meant one project's query could
-read another project's export, or the one loaded a moment ago by a parallel call. Each load now
-returns a `trace_id`, and every query names the trace it reads.
+server now run concurrently. A single "currently loaded" trace meant a query read whichever
+export was loaded last, by any project or by a parallel call. Each load returns a `trace_id`
+derived from the file version AND the load options, and every query names the trace it reads, so
+a reload with other options never changes what an existing id points to. The id is a name, not a
+secret or an access control: anyone who can call this server and knows an id can read that trace.
 """
 from __future__ import annotations
 
@@ -19,12 +21,17 @@ import hashlib
 import json
 import os
 import re
+import sys
+import threading
+import time
 import xml.etree.ElementTree as ET
 from collections import Counter, OrderedDict, defaultdict
 from typing import Any, Dict, List, Tuple
 
 from mcp.server.fastmcp import FastMCP
-from mcp.server.fastmcp.exceptions import ToolError
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _contract import ToolError, offload  # noqa: E402
 
 mcp = FastMCP("procmon")
 
@@ -35,34 +42,64 @@ mcp = FastMCP("procmon")
 #
 # Duplicated from reforge/safe_xml.py on purpose: this server is deliberately standalone (see
 # servers/_reforge_locator.py on why a missing `reforge` import kills a server before the MCP
-# handshake). Six lines of duplication beat a dependency that can take the server down.
-_XML_PROLOG_SCAN = 64 * 1024
-_XML_DANGEROUS = re.compile(rb"<!\s*(DOCTYPE|ENTITY)\b", re.IGNORECASE)
+# handshake). A few lines of duplication beat a dependency that can take the server down.
+#
+# Not a scan of the first bytes: a comment of any length can come before the DOCTYPE. expat reads
+# the prolog (streaming, linear) and refuses at the first DOCTYPE or ENTITY declaration; it stops
+# at the root element, after which XML allows no DTD.
+
+
+class _RootReached(Exception):
+    pass
 
 
 def _assert_safe_xml(path: str) -> None:
+    import xml.parsers.expat as expat
+
+    def refuse(what: str):
+        def handler(*_args: Any) -> None:
+            raise ToolError(f"XML declares a {what}; refused before parsing (entity expansion can "
+                            "exhaust memory). Re-export without a DTD.")
+        return handler
+
+    def root(*_args: Any) -> None:
+        raise _RootReached()
+
+    parser = expat.ParserCreate()
+    parser.StartDoctypeDeclHandler = refuse("DOCTYPE")
+    parser.EntityDeclHandler = refuse("ENTITY")
+    parser.StartElementHandler = root
     try:
         with open(path, "rb") as fh:
-            head = fh.read(_XML_PROLOG_SCAN)
-    except OSError:
+            while True:
+                chunk = fh.read(64 * 1024)
+                parser.Parse(chunk, not chunk)
+                if not chunk:
+                    return
+    except _RootReached:
         return
-    hit = _XML_DANGEROUS.search(head)
-    if hit:
-        raise ToolError(
-            f"XML declares a {hit.group(1).decode('ascii').upper()}; refused before parsing "
-            "(entity expansion can exhaust memory). Re-export without a DTD.")
+    except (OSError, expat.ExpatError):
+        return            # unreadable or malformed: the real parse raises the useful error
+
 
 CAP = 12000
 #: Loaded traces by id, least recently used first. Each keeps up to `max_events` events, so the
 #: count is bounded too: the oldest is dropped, and a query for it says to load it again.
 MAX_TRACES = 4
 _TRACES: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+_TRACES_LOCK = threading.Lock()          # loads run in worker threads, queries on the loop
+#: Longest value kept per event field. A field is attacker-controlled text from the export.
+MAX_FIELD_CHARS = 2048
+#: Wall-clock limit of one load, below procmon_load_xml's timeout_seconds (300) in
+#: manifests/procmon.json. A load that runs out says how far it got.
+LOAD_BUDGET = 240
 
 
-def _trace_id(path: str) -> str:
-    """Stable for one file version: the same export loaded twice gets the same id."""
+def _trace_id(path: str, process_name: str, max_events: int) -> str:
+    """Stable for one file version and one set of load options, different for any other."""
     st = os.stat(path)
-    seed = f"{os.path.realpath(path)}|{st.st_size}|{st.st_mtime_ns}"
+    seed = json.dumps([os.path.realpath(path), st.st_size, st.st_mtime_ns, process_name,
+                       max_events])
     return "pm-" + hashlib.sha256(seed.encode("utf-8", "replace")).hexdigest()[:12]
 
 
@@ -70,19 +107,17 @@ def _trace(trace_id: str) -> Dict[str, Any]:
     """The loaded trace `trace_id` names, or a ToolError that says how to get one."""
     wanted = (trace_id or "").strip()
     if not wanted:
-        raise ToolError("Pass trace_id: procmon_load_xml returns it in its summary "
-                        "(\"trace_id\"). Load the export first with procmon_load_xml(path=...) "
-                        "or parse_artifact.")
-    trace = _TRACES.get(wanted)
+        raise ToolError("Pass trace_id: procmon_load_xml (or parse_artifact) returns it in its "
+                        "summary as \"trace_id\". Load the export first if you have no id.")
+    with _TRACES_LOCK:
+        trace = _TRACES.get(wanted)
+        if trace is not None:
+            _TRACES.move_to_end(wanted)
     if trace is None:
-        # Lenient: the path the trace was loaded from also names it.
-        trace = next((t for t in _TRACES.values() if t["path"] == wanted), None)
-    if trace is None:
-        raise ToolError(f"No loaded Procmon trace has id {wanted!r}. Traces are dropped after "
-                        f"{MAX_TRACES} newer loads or a server restart: load the export again "
-                        "with procmon_load_xml(path=...) or parse_artifact, and use the trace_id "
-                        "it returns.")
-    _TRACES.move_to_end(trace["id"])
+        raise ToolError(f"No loaded Procmon trace has id {wanted[:40]!r}. Traces are dropped "
+                        f"after {MAX_TRACES} newer loads or a server restart: load the export "
+                        "again with parse_artifact (or procmon_load_xml) and use the trace_id it "
+                        "returns.")
     return trace
 
 
@@ -122,7 +157,11 @@ def _txt(elem: ET.Element, tag: str) -> str:
 
 
 def _event_to_dict(elem: ET.Element) -> Dict[str, str]:
-    return {k: _txt(elem, k) for k in _FIELDS}
+    out = {}
+    for k in _FIELDS:
+        value = _txt(elem, k)
+        out[k] = value if len(value) <= MAX_FIELD_CHARS else value[:MAX_FIELD_CHARS] + "…"
+    return out
 
 
 def _cap(s: str) -> str:
@@ -147,23 +186,15 @@ def _path_kind(path: str, operation: str = "") -> str:
     return "other"
 
 
-@mcp.tool()
-def procmon_load_xml(path: str, process_name: str = "", max_events: int = 60000) -> str:
-    """Load a Procmon XML export and build an in-memory searchable event index.
-
-    Returns a JSON summary whose "trace_id" every other procmon tool takes: pass it as
-    `trace_id` to query this trace.
-
-    Args:
-      path: Procmon XML export path. Supports standard Sysinternals XML with UTF-8 BOM.
-      process_name: optional process-name substring filter while loading, e.g. "BimGrp24.exe".
-      max_events: maximum events to keep in memory. Summary counters are computed for kept events.
-    """
+def _load_xml(path: str, process_name: str = "", max_events: int = 60000) -> str:
     if not os.path.isfile(path):
         raise ToolError(f"Procmon XML not found: {path}. Load an uploaded export with "
                         "parse_artifact, or pass the absolute path of the XML file.")
     max_events = max(1, min(int(max_events or 60000), 500000))
-    trace_id = _trace_id(path)
+    process_name = (process_name or "")[:256]
+    trace_id = _trace_id(path, process_name, max_events)
+    deadline = time.monotonic() + LOAD_BUDGET
+    out_of_time = False
     events: List[Dict[str, str]] = []
     ops: Counter[str] = Counter()
     results: Counter[str] = Counter()
@@ -203,6 +234,9 @@ def procmon_load_xml(path: str, process_name: str = "", max_events: int = 60000)
                         events.append(ev)
                         kept += 1
                 elem.clear()
+                if total_seen % 1000 == 0 and time.monotonic() > deadline:
+                    out_of_time = True
+                    break
     except ET.ParseError as e:
         raise ToolError(f"Error parsing the Procmon XML: {e}. Export it again from Procmon as "
                         "XML (File > Save > XML).") from None
@@ -226,14 +260,36 @@ def procmon_load_xml(path: str, process_name: str = "", max_events: int = 60000)
         "top_registry_paths": regs.most_common(20),
         "top_network": net.most_common(20),
     }
-    _TRACES[trace_id] = {"id": trace_id, "path": path, "events": events, "summary": summary}
-    _TRACES.move_to_end(trace_id)
-    while len(_TRACES) > MAX_TRACES:
-        _TRACES.popitem(last=False)
+    if out_of_time:
+        summary["scan_complete"] = False
+        summary["note"] = (f"Stopped after {LOAD_BUDGET}s with {total_seen} events read: the "
+                           "counts cover that part of the export only. Load it again with a "
+                           "process_name filter, or export a shorter capture.")
+    with _TRACES_LOCK:
+        _TRACES[trace_id] = {"id": trace_id, "path": path, "events": events, "summary": summary}
+        _TRACES.move_to_end(trace_id)
+        while len(_TRACES) > MAX_TRACES:
+            _TRACES.popitem(last=False)
     if kept == 0:
         return (json.dumps(summary, indent=2, ensure_ascii=False)
                 + "\nNo events loaded: check the process_name filter or the XML format.")
     return json.dumps(summary, indent=2, ensure_ascii=False)
+
+
+@mcp.tool()
+@offload
+def procmon_load_xml(path: str, process_name: str = "", max_events: int = 60000) -> str:
+    """Load a Procmon XML export and build an in-memory searchable event index.
+
+    Returns a JSON summary whose "trace_id" every other procmon tool takes: pass it as
+    `trace_id` to query this trace.
+
+    Args:
+      path: Procmon XML export path. Supports standard Sysinternals XML with UTF-8 BOM.
+      process_name: optional process-name substring filter while loading, e.g. "BimGrp24.exe".
+      max_events: maximum events to keep in memory. Summary counters are computed for kept events.
+    """
+    return _load_xml(path, process_name, max_events)
 
 
 @mcp.tool()
@@ -243,9 +299,11 @@ def procmon_summary(trace_id: str = "") -> str:
 
 
 @mcp.tool()
+@offload
 def procmon_load_artifact(path: str, process_name: str = "", max_events: int = 60000) -> str:
-    """Alias for procmon_load_xml used by artifact routers that pass a resolved workspace path."""
-    return procmon_load_xml(path=path, process_name=process_name, max_events=max_events)
+    """Alias for procmon_load_xml used by artifact routers that pass a resolved workspace path.
+    Returns the same summary, with the "trace_id" to pass to every other procmon tool."""
+    return _load_xml(path, process_name, max_events)
 
 
 @mcp.tool()

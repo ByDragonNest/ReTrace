@@ -2,14 +2,20 @@
 
 * One slow call does not disable its server: requests run concurrently, the host cancels the one
   it gave up on (and tells the server), and the breaker counts that call once.
-* Timeouts are per tool, from the manifest, and every server's own limit sits below the host's.
+* Stopping or losing a server mid-call answers the caller; it never cancels the caller's turn.
+* Timeouts are per tool, from the manifest (capped by the operator's catalogue), and every
+  server's own limit sits below the host's.
 * A tool that could not do the job says so in one recognisable way (`ToolError` -> `isError` ->
   `code: tool_error`), and an error never receives an evidence id.
-* Procmon traces are addressed by id, not "the last one loaded".
+* Abandoned worker threads cannot pile up; reach builds are bounded and keyed by file identity.
+* Procmon traces are addressed by an id that includes the load options; a DTD anywhere in the
+  prolog is refused.
 * `search_tools` filters and lists on the class the gateway enforces, not the catalogue hint.
 
 Nothing here executes an untrusted binary: the stub MCP server is a script written by the test,
 and every "target" is a file that does not exist or a synthetic fixture that is never run.
+Timing assertions use CPU time and a linearity ratio, or generous wall-clock bounds against
+sleeps an order of magnitude longer.
 """
 from __future__ import annotations
 
@@ -17,6 +23,7 @@ import asyncio
 import importlib.util
 import json
 import os
+import shutil
 import socket
 import sys
 import threading
@@ -32,8 +39,8 @@ from mcp import types as mcp_types  # noqa: E402
 from mcp.server.fastmcp.exceptions import ToolError  # noqa: E402
 from mcp.shared.memory import create_connected_server_and_client_session  # noqa: E402
 
-from reforge import agent, config, mcp_manifest, policy  # noqa: E402
-from reforge.mcp_host import MCPHost, ToolInfo, _LEGACY_ERROR  # noqa: E402
+from reforge import agent, config, evidence, mcp_manifest, policy, safe_xml  # noqa: E402
+from reforge.mcp_host import MCPHost, ToolInfo  # noqa: E402
 from reforge.session import Session  # noqa: E402
 from reforge.tool_registry import ToolRegistry  # noqa: E402
 
@@ -54,6 +61,25 @@ def _closed_port() -> int:
         return s.getsockname()[1]
 
 
+def _cpu_seconds(fn) -> float:
+    t0 = time.process_time()
+    fn()
+    return time.process_time() - t0
+
+
+_LINEAR_RATIO, _RATIO_FLOOR_S, _CEILING_S = 8.0, 0.05, 3.0
+
+
+def _assert_linear(run, make, label: str) -> None:
+    """`run(make(n))` costs about four times `run(make(n // 4))`, never the square of it."""
+    quarter_input, full_input = make(250_000), make(1_000_000)
+    quarter = _cpu_seconds(lambda: run(quarter_input))
+    full = _cpu_seconds(lambda: run(full_input))
+    assert full < _CEILING_S, f"{label}: {full:.2f}s CPU"
+    assert full < _LINEAR_RATIO * max(quarter, _RATIO_FLOOR_S), (
+        f"{label}: {quarter:.3f}s on 1/4 of the input but {full:.3f}s on all of it")
+
+
 async def _call_in_memory(module, tool: str, args: dict) -> mcp_types.CallToolResult:
     """A real MCP round trip, in process: what any client, ReTrace's host included, receives."""
     async with create_connected_server_and_client_session(module.mcp._mcp_server) as client:
@@ -68,18 +94,34 @@ from mcp.server.fastmcp import FastMCP
 from _contract import ToolError, offload
 
 mcp = FastMCP("stub")
-MARK = os.environ["STUB_MARK"]
+LOG = os.environ["STUB_LOG"]
+
+
+def _log(line):
+    with open(LOG, "a") as fh:
+        fh.write(line + "\\n")
 
 
 @mcp.tool()
-async def slow(seconds: int = 60) -> str:
+async def slow(tag: str = "slow", seconds: int = 60) -> str:
     try:
         await asyncio.sleep(seconds)
     except asyncio.CancelledError:
-        with open(MARK, "w") as fh:
-            fh.write("cancelled")
+        _log("cancelled " + tag)
         raise
-    return "slow done"
+    _log("done " + tag)
+    return "slow done " + tag
+
+
+@mcp.tool()
+async def slow_ok(tag: str = "ok", seconds: int = 2) -> str:
+    try:
+        await asyncio.sleep(seconds)
+    except asyncio.CancelledError:
+        _log("cancelled " + tag)
+        raise
+    _log("done " + tag)
+    return "slow_ok done " + tag
 
 
 @mcp.tool()
@@ -95,6 +137,12 @@ def fast() -> str:
 
 
 @mcp.tool()
+async def die() -> str:
+    await asyncio.sleep(0.2)
+    os._exit(1)
+
+
+@mcp.tool()
 def broken(path: str) -> str:
     raise ToolError(f"file not found: {{path}}. Pass the absolute path.")
 
@@ -106,7 +154,7 @@ mcp.run()
 @pytest.fixture()
 def stub_host(tmp_path, monkeypatch):
     """An MCPHost connected to a real stdio server, with a manifest that gives `slow` and
-    `slow_sync` a 1 s timeout and leaves the rest on the default."""
+    `slow_sync` a 1 s timeout, `slow_ok` 10 s, and leaves the rest on the default."""
     script = tmp_path / "stub_server.py"
     script.write_text(STUB.format(servers=str(SERVERS)), encoding="utf-8")
     manifests = tmp_path / "manifests"
@@ -114,26 +162,36 @@ def stub_host(tmp_path, monkeypatch):
     (manifests / "stub.json").write_text(json.dumps({
         "server": "stub", "version": "1.0.0", "default_risk_class": "safe_read",
         "tools": [{"name": "slow", "risk_class": "safe_read", "timeout_seconds": 1},
+                  {"name": "slow_ok", "risk_class": "safe_read", "timeout_seconds": 10},
                   {"name": "slow_sync", "risk_class": "safe_read", "timeout_seconds": 1},
                   {"name": "fast", "risk_class": "safe_read"},
+                  {"name": "die", "risk_class": "safe_read"},
                   {"name": "broken", "risk_class": "safe_read",
                    "output_schema": {"type": "object", "required": ["ok"]}}]}),
         encoding="utf-8")
     monkeypatch.setattr(mcp_manifest, "_registry", mcp_manifest.ManifestRegistry(manifests))
-    mark = tmp_path / "cancelled.mark"
+    log = tmp_path / "stub.log"
+    log.write_text("", encoding="utf-8")
     servers = {"stub": {"command": sys.executable, "args": [str(script)],
-                        "env": {"STUB_MARK": str(mark)}}}
-    return MCPHost(servers), mark
+                        "env": {"STUB_LOG": str(log)}}}
+    return MCPHost(servers), log
+
+
+async def _wait_for_line(log: Path, line: str, seconds: float = 5.0) -> None:
+    for _ in range(int(seconds * 10)):
+        if line in log.read_text(encoding="utf-8").splitlines():
+            return
+        await asyncio.sleep(0.1)
 
 
 def test_a_timed_out_call_does_not_block_the_next_one_and_is_cancelled_on_the_server(stub_host):
-    host, mark = stub_host
+    host, log = stub_host
 
     async def scenario():
         await host.connect_all()
         assert "stub__slow" in host.tools, host.errors
         try:
-            slow = await host.call("stub__slow", {"seconds": 60})
+            slow = await host.call("stub__slow", {"tag": "A", "seconds": 60})
             assert slow["is_error"] and slow["code"] == "tool_timeout", slow
             assert slow["timeout_seconds"] == 1, "the manifest's per-tool timeout applies"
             assert host.health()["stub"]["consecutive_failures"] == 1
@@ -144,11 +202,32 @@ def test_a_timed_out_call_does_not_block_the_next_one_and_is_cancelled_on_the_se
             # Before W2-5 this call queued behind the abandoned 60 s one and timed out as well.
             assert waited < 5, f"the call after a timeout waited {waited:.1f}s"
             assert host.health()["stub"]["consecutive_failures"] == 0
-            for _ in range(50):                     # the cancellation notice reached the server
-                if mark.exists():
-                    break
-                await asyncio.sleep(0.1)
-            assert mark.read_text() == "cancelled"
+            await _wait_for_line(log, "cancelled A")
+            assert "cancelled A" in log.read_text(encoding="utf-8").splitlines()
+        finally:
+            await host.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_only_the_timed_out_call_of_two_overlapping_ones_is_cancelled(stub_host):
+    """Guards the request id the cancellation names (read from the SDK's private counter): with
+    two calls in flight, a wrong id would cancel the call that is still wanted."""
+    host, log = stub_host
+
+    async def scenario():
+        await host.connect_all()
+        try:
+            keep = asyncio.ensure_future(host.call("stub__slow_ok", {"tag": "KEEP", "seconds": 2}))
+            await asyncio.sleep(0.2)                        # KEEP is sent first, then DROP
+            drop = await host.call("stub__slow", {"tag": "DROP", "seconds": 30})
+            kept = await keep
+            assert drop["code"] == "tool_timeout", drop
+            assert not kept["is_error"] and "slow_ok done KEEP" in kept["text"], kept
+            await _wait_for_line(log, "cancelled DROP")
+            lines = log.read_text(encoding="utf-8").splitlines()
+            assert "cancelled DROP" in lines and "done KEEP" in lines, lines
+            assert "cancelled KEEP" not in lines
         finally:
             await host.aclose()
 
@@ -158,7 +237,7 @@ def test_a_timed_out_call_does_not_block_the_next_one_and_is_cancelled_on_the_se
 def test_an_offloaded_slow_tool_leaves_its_server_responsive(stub_host):
     """A plain `def` tool would hold the server's event loop for its whole run; `offload` moves
     it to a worker thread, so the server reads the next request at once."""
-    host, _mark = stub_host
+    host, _log = stub_host
 
     async def scenario():
         await host.connect_all()
@@ -177,7 +256,7 @@ def test_an_offloaded_slow_tool_leaves_its_server_responsive(stub_host):
 
 
 def test_a_tool_error_is_marked_and_does_not_trip_the_breaker(stub_host):
-    host, _mark = stub_host
+    host, _log = stub_host
 
     async def scenario():
         await host.connect_all()
@@ -187,7 +266,48 @@ def test_a_tool_error_is_marked_and_does_not_trip_the_breaker(stub_host):
             assert "file not found" in res["text"]
             # The declared output schema describes success; an error reply is not checked
             # against it (it would otherwise come back as `bad_tool_result` and count).
-            assert host.health()["stub"]["consecutive_failures"] == 0
+            assert host.health()["stub"]["recent_failures"] == 0
+        finally:
+            await host.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_stopping_a_server_mid_call_answers_the_caller(stub_host):
+    """Before the fix the pending call was cancelled, and the agent ended the analyst's whole
+    turn as 'interrupted by the operator'. Stopping a server is not a failure of it either."""
+    host, _log = stub_host
+
+    async def scenario():
+        await host.connect_all()
+
+        async def stop_later():
+            await asyncio.sleep(0.3)
+            await host.disconnect_one("stub")
+
+        stopper = asyncio.ensure_future(stop_later())
+        res = await host.call("stub__slow_ok", {"tag": "S", "seconds": 30})
+        await stopper
+        assert isinstance(res, dict) and res["is_error"] and res["code"] == "server_stopped", res
+        assert "stopped while the call was running" in res["text"]
+        assert host.health()["stub"]["recent_failures"] == 0
+
+    asyncio.run(scenario())
+
+
+def test_a_server_that_dies_is_reported_and_stops_looking_connected(stub_host):
+    host, _log = stub_host
+
+    async def scenario():
+        await host.connect_all()
+        try:
+            died = await host.call("stub__die", {})
+            assert died["code"] == "tool_call_failed" and died["text"].split(":")[1].strip(), died
+            after = await host.call("stub__fast", {})
+            assert after["code"] == "server_not_connected", after
+            assert "exited or closed" in after["text"]
+            status = host.server_status({"stub": {}}, {"stub"})[0]
+            assert status["connected"] is False and status["error"]
         finally:
             await host.aclose()
 
@@ -200,6 +320,10 @@ class _Conn:
         self.result = result
 
     async def call(self, name, args):
+        if isinstance(self.result, BaseException):
+            raise self.result
+        if callable(self.result):
+            return await self.result()
         return self.result
 
 
@@ -208,34 +332,71 @@ def _result(text: str, is_error: bool = False):
                                     isError=is_error)
 
 
-def _host_returning(result, server="stub", tool="t"):
-    host = MCPHost({server: {}})
+def _host_returning(result, server="stub", tool="t", servers=None):
+    host = MCPHost(servers or {server: {}})
     host.tools[f"{server}__{tool}"] = ToolInfo(server, tool, "", {})
     host._conns[server] = _Conn(result)
     return host
 
 
-@pytest.mark.parametrize("text", [
+_TRANSPORT_TEXTS = [
     "Request failed: HTTPConnectionPool(host='127.0.0.1', port=8080): Read timed out.",
     "Error 503: Service Unavailable",
     "  Request failed: Connection refused\n",
-])
-def test_a_bridge_transport_failure_reported_as_text_is_an_error(text):
-    """The upstream GhidraMCP bridge (the one the catalogue points at until W2-10 bundles ours)
-    still answers 'could not reach Ghidra' as ordinary text."""
-    res = asyncio.run(_host_returning(_result(text)).call("stub__t", {}))
+    "Error 500: <html>\n<body>Internal error</body>\n</html>",
+]
+
+
+@pytest.mark.parametrize("text", _TRANSPORT_TEXTS)
+def test_a_legacy_bridge_failure_reported_as_text_is_an_error(text):
+    """ghidra and x64dbg (`legacy_error_text` in their shipped manifests) still answer 'could
+    not reach the plugin' as ordinary text, the upstream GhidraMCP bridge included."""
+    res = asyncio.run(_host_returning(_result(text), server="ghidra",
+                                      tool="list_functions").call("ghidra__list_functions", {}))
     assert res["is_error"] and res["code"] == "tool_error"
+
+
+@pytest.mark.parametrize("text", _TRANSPORT_TEXTS)
+def test_the_same_text_from_any_other_server_is_a_result(text):
+    """A server that is not a flagged bridge reports failures with isError: its one-line
+    success that happens to start with 'Error 500:' is never downgraded."""
+    res = asyncio.run(_host_returning(_result(text)).call("stub__t", {}))
+    assert not res["is_error"] and "code" not in res
 
 
 @pytest.mark.parametrize("text", [
     "void f(void) {\n  log(\"Request failed: %s\", e);\n}",
-    "Error 404: x\nError 405: y",
     "Decompilation of main\nRequest failed: is a string in this binary",
+    "0x401000: \"Error 404: not found\"",
 ])
-def test_ordinary_output_mentioning_an_error_is_not_an_error(text):
-    res = asyncio.run(_host_returning(_result(text)).call("stub__t", {}))
-    assert not res["is_error"] and "code" not in res
-    assert not _LEGACY_ERROR.match(text)
+def test_bridge_output_mentioning_an_error_is_not_an_error(text):
+    res = asyncio.run(_host_returning(_result(text), server="ghidra",
+                                      tool="list_functions").call("ghidra__list_functions", {}))
+    assert not res["is_error"]
+
+
+def test_the_legacy_flag_comes_only_from_shipped_manifests():
+    flagged = {s for s in mcp_manifest.registry().servers()
+               if mcp_manifest.registry().get(s).legacy_error_text}
+    assert flagged == {"ghidra", "x64dbg"}
+    # The catalogue cannot switch it on: an operator entry is not read at all.
+    host = _host_returning(_result("Error 500: boom"), servers={
+        "stub": {"legacy_error_text": True}})
+    assert not asyncio.run(host.call("stub__t", {}))["is_error"]
+
+
+def test_the_failure_test_is_linear():
+    """M1: `\\A\\s*(...)[^\\n]*\\s*\\Z` took 11.5 s on 60 000 spaces, on the host's event loop."""
+    _assert_linear(evidence.is_transport_failure,
+                   lambda n: "Error 500: " + " " * n + "\nX", "is_transport_failure")
+    _assert_linear(evidence.is_transport_failure, lambda n: " " * n + "Error 500: x",
+                   "is_transport_failure, leading space")
+
+    def through_the_host(text):
+        host = _host_returning(_result(text), server="ghidra", tool="list_functions")
+        asyncio.run(host.call("ghidra__list_functions", {}))
+
+    _assert_linear(through_the_host, lambda n: "Error 500: " + " " * n + "\nX", "MCPHost.call")
 
 
 def test_every_host_refusal_carries_a_code():
@@ -248,12 +409,68 @@ def test_every_host_refusal_carries_a_code():
     assert asyncio.run(host.call("x64dbg__NotDeclaredAnywhere", {}))["code"] == "gateway_refused"
 
 
-def test_timeouts_come_from_the_manifest_then_the_catalogue_then_the_default():
+def test_timeouts_come_from_the_manifest_capped_by_the_operator():
     host = MCPHost({"reach": {}, "sbom": {}, "custom": {"timeout": 77}})
     assert host.timeout_for("reach__build_cfg") == 900
     assert host.timeout_for("sbom__generate_sbom") == 660
     assert host.timeout_for("reach__paths_to_sink") == config.TOOL_CALL_TIMEOUT
     assert host.timeout_for("custom__anything") == 77
+    # The operator's catalogue caps a manifest value; it never lifts one.
+    assert MCPHost({"reach": {"timeout": 300}}).timeout_for("reach__build_cfg") == 300
+    assert MCPHost({"reach": {"timeout": 5000}}).timeout_for("reach__build_cfg") == 900
+    assert MCPHost({"reach": {"timeout": 300}}).timeout_for("reach__paths_to_sink") == 300
+
+
+def test_a_cheap_success_between_failures_does_not_keep_the_breaker_closed(monkeypatch):
+    """L3: one success reset a consecutive count, so timeout, success, timeout, ... never opened."""
+    monkeypatch.setattr(config, "TOOL_BREAKER_THRESHOLD", 4)
+    outcomes = iter([RuntimeError("boom"), _result("ok")] * 10)
+
+    class Alternating:
+        async def call(self, name, args):
+            nxt = next(outcomes)
+            if isinstance(nxt, BaseException):
+                raise nxt
+            return nxt
+
+    host = MCPHost({"stub": {}})
+    host.tools["stub__t"] = ToolInfo("stub", "t", "", {})
+    host._conns["stub"] = Alternating()
+    codes = [asyncio.run(host.call("stub__t", {})).get("code") for _ in range(12)]
+    assert "server_breaker_open" in codes, codes
+
+
+def test_non_conforming_replies_reach_the_breaker(tmp_path, monkeypatch):
+    """A reply that fails the declared output schema used to be followed by a reset."""
+    manifests = tmp_path / "m"
+    manifests.mkdir()
+    (manifests / "stub.json").write_text(json.dumps({
+        "server": "stub", "version": "1", "default_risk_class": "safe_read",
+        "tools": [{"name": "t", "risk_class": "safe_read",
+                   "output_schema": {"type": "object", "required": ["ok"]}}]}), encoding="utf-8")
+    monkeypatch.setattr(mcp_manifest, "_registry", mcp_manifest.ManifestRegistry(manifests))
+    monkeypatch.setattr(config, "TOOL_BREAKER_THRESHOLD", 3)
+    host = _host_returning(_result('{"nope": 1}'))
+    codes = [asyncio.run(host.call("stub__t", {}))["code"] for _ in range(4)]
+    assert codes == ["bad_tool_result"] * 3 + ["server_breaker_open"], codes
+
+
+def test_calls_in_flight_per_server_are_bounded(monkeypatch):
+    monkeypatch.setattr(config, "TOOL_CALL_TIMEOUT", 0.3)
+
+    async def scenario():
+        host = _host_returning(_result("ok"))
+        slots = host._conns["stub"].slots = asyncio.Semaphore(1)
+        await slots.acquire()                       # another call holds the only slot
+        busy = await host.call("stub__t", {})
+        slots.release()
+        free = await host.call("stub__t", {})
+        return host, busy, free
+
+    host, second, free = asyncio.run(scenario())
+    assert second["code"] == "server_busy", second
+    assert not free["is_error"], "the slot is released after each call"
+    assert host.health()["stub"]["recent_failures"] == 0, "waiting for a slot is not a failure"
 
 
 # =========================================================================== failures are not evidence
@@ -266,14 +483,15 @@ def agent_env(monkeypatch, tmp_path):
     return tmp_path
 
 
-@pytest.mark.parametrize("result", [
-    _result("Error executing tool t: file not found: C:\\x.exe. Pass the absolute path.", True),
-    _result("Request failed: HTTPConnectionPool(host='127.0.0.1'): Read timed out."),
+@pytest.mark.parametrize("server,result", [
+    ("stub", _result("Error executing tool t: file not found: C:\\x.exe. Pass the path.", True)),
+    ("ghidra", _result("Request failed: HTTPConnectionPool(host='127.0.0.1'): Read timed out.")),
 ], ids=["tool-error", "bridge-text"])
-def test_a_failed_call_gets_no_evidence_id(agent_env, result):
+def test_a_failed_call_gets_no_evidence_id(agent_env, server, result):
     session = Session(name="w25")
-    host = _host_returning(result)
-    out = asyncio.run(agent._gated_mcp_call(session, host, None, "stub__t", {}))
+    tool = "t" if server == "stub" else "list_functions"
+    host = _host_returning(result, server=server, tool=tool)
+    out = asyncio.run(agent._gated_mcp_call(session, host, None, f"{server}__{tool}", {}))
     assert out["executed"] and out["is_error"]
     assert out["evidence_id"] is None
     assert session.evidence == []
@@ -338,7 +556,7 @@ def test_the_ghidra_bridge_raises_when_ghidra_is_unreachable(monkeypatch):
     bridge = _load("bridge_mcp_ghidra.py", "w25_ghidra")
     monkeypatch.setattr(bridge, "ghidra_server_url", f"http://127.0.0.1:{_closed_port()}/")
     for tool, args in (("list_functions", {}), ("decompile_function", {"name": "main"}),
-                       ("find_dangerous_imports", {})):
+                       ("find_dangerous_imports", {}), ("decompile_callers", {"name": "strcpy"})):
         res = asyncio.run(_call_in_memory(bridge, tool, args))
         assert res.isError, tool
         text = res.content[0].text
@@ -395,9 +613,41 @@ def test_x64dbg_error_shapes():
     assert not x64._bridge_failure("0x401000 mov eax, 1")
 
 
+# =========================================================================== offload slots
+def test_abandoned_offload_threads_cannot_pile_up():
+    """M2: anyio frees its limiter when an abandoned wait is cancelled, but the thread runs on;
+    12 timeouts left 12 live threads. A tool's slot is held until its thread really ends."""
+    contract = _load("_contract.py", "w25_contract")
+    release = threading.Event()
+
+    @contract.offload(slots=1, busy="busy: wait for it")
+    def blocking() -> str:
+        release.wait(5)
+        return "done"
+
+    async def scenario():
+        first = asyncio.ensure_future(blocking())
+        await asyncio.sleep(0.2)
+        first.cancel()                                  # the host gave up on it
+        with pytest.raises(ToolError, match="busy: wait for it"):
+            await blocking()                            # its thread still holds the slot
+        release.set()
+        for _ in range(50):
+            await asyncio.sleep(0.05)
+            if blocking.slots.acquire(blocking=False):
+                blocking.slots.release()
+                break
+        assert await blocking() == "done"
+
+    asyncio.run(scenario())
+
+
 # =========================================================================== limits below the host
 #: Module-level budgets that bound a tool's total running time, per (manifest server, tool).
 _BUDGETS = {
+    ("reach", "build_cfg"): ("reach_mcp.py", lambda m: m.BUILD_BUDGET),
+    ("procmon", "procmon_load_xml"): ("procmon_mcp.py", lambda m: m.LOAD_BUDGET),
+    ("procmon", "procmon_load_artifact"): ("procmon_mcp.py", lambda m: m.LOAD_BUDGET),
     ("sbom", "generate_sbom"): ("sbom_mcp.py", lambda m: m.MAX_TIMEOUT),
     ("sbom", "scan_vulnerabilities"): ("sbom_mcp.py", lambda m: m.MAX_TIMEOUT),
     # `syft version` 30 s + `grype version` 30 s + `grype db status` 60 s, in check_sbom_setup.
@@ -405,6 +655,9 @@ _BUDGETS = {
     ("fuzz", "triage_crash"): ("fuzz_mcp.py", lambda m: m.MAX_RUN_TIMEOUT),
     ("fuzz", "dedup_crashes"): ("fuzz_mcp.py", lambda m: m.DEDUP_BUDGET),
     ("tshark", "tshark_protocols"): ("tshark_mcp.py", lambda m: m.MAX_TIMEOUT),
+    ("tshark", "tshark_http"): ("tshark_mcp.py", lambda m: m.MAX_TIMEOUT),
+    ("tshark", "tshark_dns"): ("tshark_mcp.py", lambda m: m.MAX_TIMEOUT),
+    ("tshark", "tshark_conversations"): ("tshark_mcp.py", lambda m: m.MAX_TIMEOUT),
     ("winsec", "install_dir_audit"): ("winsec_mcp.py", lambda m: m.INSTALL_DIR_BUDGET),
     ("winsec", "service_audit"): ("winsec_mcp.py", lambda m: m.SERVICE_BUDGET),
     # signature (PowerShell, 90 s) + ACL of the binary (icacls, 60 s) + the two walks.
@@ -441,22 +694,21 @@ def test_a_tool_s_own_time_limit_sits_below_the_host_s(server):
                 f"{server}.{tool.name}.{name}: default {spec.get('default')}, max " \
                 f"{spec['maximum']}, host timeout {host}"
         if (server, tool.name) in _BUDGETS:
-            filename, budget = _BUDGETS[(server, tool.name)]
+            _filename, budget = _BUDGETS[(server, tool.name)]
             assert budget(module) < host, f"{server}.{tool.name}: budget {budget(module)} >= {host}"
 
 
-def test_every_declared_timeout_names_a_budget_or_a_bounded_parameter():
-    """A manifest timeout is a claim that the tool is slow on purpose and bounded below it."""
+def test_every_declared_timeout_names_a_budget():
+    """A manifest timeout is a claim that the tool is slow on purpose AND bounded below it: every
+    one names the module budget that bounds it, checked above."""
     registry = mcp_manifest.ManifestRegistry()
     for server in registry.servers():
         for tool in registry.get(server).tools:
             if tool.timeout_seconds is None:
                 continue
             assert tool.timeout_seconds > config.TOOL_CALL_TIMEOUT, (server, tool.name)
-            bounded = (server, tool.name) in _BUDGETS or server == "tshark" \
-                or (server, tool.name) in {("reach", "build_cfg"), ("procmon", "procmon_load_xml"),
-                                           ("procmon", "procmon_load_artifact")}
-            assert bounded, f"{server}.{tool.name} declares a timeout with no bound under it"
+            assert (server, tool.name) in _BUDGETS, \
+                f"{server}.{tool.name} declares a timeout with no bound under it"
 
 
 # =========================================================================== reach
@@ -464,52 +716,101 @@ def test_every_declared_timeout_names_a_budget_or_a_bounded_parameter():
 def reach(monkeypatch):
     module = _load("reach_mcp.py", "w25_reach")
     builds = []
+    gate = threading.Event()
 
     class Project:
         def __init__(self, path, auto_load_libs=False):
             self.analyses = SimpleNamespace(CFGFast=self._cfg)
 
-        def _cfg(self, **kwargs):
+        def _cfg(self, progress_callback=None, **kwargs):
             builds.append(1)
-            time.sleep(0.2)
+            gate.wait(2)
+            for pct in (10, 50, 90):
+                if progress_callback:
+                    progress_callback(pct)
             return SimpleNamespace(functions={})
 
     monkeypatch.setattr(module, "_angr", lambda: SimpleNamespace(Project=Project))
-    module.builds = builds
+    module.builds, module.gate = builds, gate
     return module
 
 
-def test_reach_analysis_says_to_build_the_cfg_first(reach, tmp_path):
-    target = tmp_path / "t.bin"
+def _target(tmp_path, name="t.bin"):
+    target = tmp_path / name
     target.write_bytes(b"\x7fELF synthetic")
-    with pytest.raises(ToolError, match="build_cfg"):
+    return target
+
+
+def test_reach_analysis_says_to_build_the_cfg_first(reach, tmp_path):
+    target = _target(tmp_path)
+    with pytest.raises(ToolError, match="build_cfg tool") as exc:
         reach.reachable_sinks(str(target))
-    lock = reach._build_lock(os.path.abspath(target))
-    with lock:
+    assert "build_cfg(path=" not in str(exc.value), "names a call the model cannot make"
+    key, _real = reach._identity(str(target))
+    reach._BUILDING[key] = time.monotonic()
+    try:
         with pytest.raises(ToolError, match="still being built"):
             reach.paths_to_sink(str(target), "strcpy")
+    finally:
+        reach._BUILDING.pop(key)
     assert reach.builds == [], "an analysis tool started a CFG build of its own"
 
 
-def test_two_builds_of_the_same_binary_run_angr_once(reach, tmp_path):
-    target = tmp_path / "t.bin"
-    target.write_bytes(b"\x7fELF synthetic")
-    got = []
-    threads = [threading.Thread(target=lambda: got.append(reach._load(str(target))))
-               for _ in range(2)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
+def test_one_reach_build_at_a_time_and_a_second_name_is_the_same_file(reach, tmp_path):
+    target = _target(tmp_path)
+    link = tmp_path / "other-name.bin"
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+    copy = _target(tmp_path, "copy.bin")
+    got, refused = [], []
+
+    def build(path):
+        try:
+            got.append(reach._load(str(path)))
+        except ToolError as e:
+            refused.append(str(e))
+
+    first = threading.Thread(target=build, args=(target,))
+    first.start()
+    time.sleep(0.2)
+    build(copy)                                   # another file while a build runs: refused
+    reach.gate.set()
+    first.join()
+    assert refused and "only one runs at a time" in refused[0]
+    build(link)                                   # the same inode under another name: cached
     assert len(reach.builds) == 1 and got[0] is got[1]
 
 
+def test_reach_keeps_a_bounded_number_of_cfgs(reach, tmp_path):
+    reach.gate.set()
+    for i in range(reach.MAX_CFGS + 2):
+        reach._load(str(_target(tmp_path, f"b{i}.bin")))
+    assert len(reach._CACHE) == reach.MAX_CFGS
+
+
+def test_a_reach_build_stops_at_its_budget(reach, tmp_path, monkeypatch):
+    reach.gate.set()
+    monkeypatch.setattr(reach, "BUILD_BUDGET", -1)          # already past it at the first tick
+    with pytest.raises(ToolError, match="did not finish the CFG"):
+        reach._load(str(_target(tmp_path)))
+    assert reach._CACHE == {} and reach._BUILDING == {}
+    assert reach._BUILD_SLOT.acquire(blocking=False), "the build slot was not released"
+    reach._BUILD_SLOT.release()
+
+
 # =========================================================================== procmon
-def _procmon_xml(process: str, operation: str) -> str:
-    return (f'<?xml version="1.0" encoding="UTF-8"?><procmon><eventlist><event>'
-            f"<Process_Name>{process}</Process_Name><PID>1</PID>"
-            f"<Operation>{operation}</Operation><Path>C:\\x</Path><Result>SUCCESS</Result>"
-            f"<Detail></Detail></event></eventlist></procmon>")
+def _procmon_xml(process: str, operation: str, events: int = 1, prolog: str = "") -> str:
+    one = (f"<event><Process_Name>{process}</Process_Name><PID>1</PID>"
+           f"<Operation>{operation}</Operation><Path>C:\\x</Path><Result>SUCCESS</Result>"
+           f"<Detail></Detail></event>")
+    return (f'<?xml version="1.0" encoding="UTF-8"?>{prolog}<procmon><eventlist>'
+            + one * events + "</eventlist></procmon>")
+
+
+def _load_trace(procmon, path, **kw) -> dict:
+    return json.loads(procmon.procmon_load_xml.fn(str(path), **kw).split("\nNo events")[0])
 
 
 def test_procmon_traces_are_addressed_by_id(tmp_path):
@@ -517,20 +818,51 @@ def test_procmon_traces_are_addressed_by_id(tmp_path):
     a, b = tmp_path / "a.xml", tmp_path / "b.xml"
     a.write_text(_procmon_xml("alpha.exe", "RegOpenKey"), encoding="utf-8")
     b.write_text(_procmon_xml("beta.exe", "CreateFile"), encoding="utf-8")
-    id_a = json.loads(procmon.procmon_load_xml(str(a)))["trace_id"]
-    id_b = json.loads(procmon.procmon_load_xml(str(b)))["trace_id"]
+    id_a = _load_trace(procmon, a)["trace_id"]
+    id_b = _load_trace(procmon, b)["trace_id"]
     assert id_a != id_b
     # The trace loaded first is still the one its id names, after another load.
     events = json.loads(procmon.procmon_query_events(id_a))["events"]
     assert [e["Process_Name"] for e in events] == ["alpha.exe"]
     events = json.loads(procmon.procmon_query_events(trace_id=id_b))["events"]
     assert [e["Process_Name"] for e in events] == ["beta.exe"]
-    assert json.loads(procmon.procmon_summary(str(a)))["trace_id"] == id_a   # by path too
+    with pytest.raises(ToolError, match="No loaded Procmon trace"):
+        procmon.procmon_summary(str(a))                      # a path is not an id
     with pytest.raises(ToolError, match="Pass trace_id"):
         procmon.procmon_va_summary()
     with pytest.raises(ToolError, match="No loaded Procmon trace"):
         procmon.procmon_summary("pm-000000000000")
-    assert json.loads(procmon.procmon_load_xml(str(a)))["trace_id"] == id_a, "stable id"
+    assert _load_trace(procmon, a)["trace_id"] == id_a, "stable id"
+
+
+def test_a_reload_with_other_options_never_changes_an_existing_id(tmp_path):
+    procmon = _load("procmon_mcp.py", "w25_procmon_opts")
+    p = tmp_path / "x.xml"
+    p.write_text(_procmon_xml("alpha.exe", "ReadFile", 3), encoding="utf-8")
+    full = _load_trace(procmon, p)["trace_id"]
+    filtered = _load_trace(procmon, p, process_name="nomatch.exe")["trace_id"]
+    capped = _load_trace(procmon, p, max_events=1)["trace_id"]
+    assert len({full, filtered, capped}) == 3
+    assert json.loads(procmon.procmon_query_events(full))["count"] == 3
+
+
+def test_procmon_caps_each_field(tmp_path):
+    procmon = _load("procmon_mcp.py", "w25_procmon_cap")
+    p = tmp_path / "long.xml"
+    p.write_text(_procmon_xml("x" * 50_000, "ReadFile"), encoding="utf-8")
+    tid = _load_trace(procmon, p)["trace_id"]
+    ev = json.loads(procmon.procmon_query_events(tid))["events"][0]
+    assert len(ev["Process_Name"]) <= procmon.MAX_FIELD_CHARS + 1
+
+
+def test_a_procmon_load_stops_at_its_budget(tmp_path, monkeypatch):
+    procmon = _load("procmon_mcp.py", "w25_procmon_budget")
+    monkeypatch.setattr(procmon, "LOAD_BUDGET", -1)
+    p = tmp_path / "big.xml"
+    p.write_text(_procmon_xml("a.exe", "ReadFile", 2500), encoding="utf-8")
+    summary = _load_trace(procmon, p)
+    assert summary["scan_complete"] is False and "Stopped after" in summary["note"]
+    assert summary["total_events_seen"] < 2500
 
 
 def test_procmon_keeps_a_bounded_number_of_traces(tmp_path):
@@ -539,20 +871,36 @@ def test_procmon_keeps_a_bounded_number_of_traces(tmp_path):
     for i in range(procmon.MAX_TRACES + 1):
         p = tmp_path / f"t{i}.xml"
         p.write_text(_procmon_xml(f"p{i}.exe", "ReadFile"), encoding="utf-8")
-        ids.append(json.loads(procmon.procmon_load_xml(str(p)))["trace_id"])
+        ids.append(_load_trace(procmon, p)["trace_id"])
     assert len(procmon._TRACES) == procmon.MAX_TRACES
     with pytest.raises(ToolError, match="load the export again"):
         procmon.procmon_summary(ids[0])
     procmon.procmon_summary(ids[-1])
 
 
-def test_procmon_refuses_a_dtd_as_a_tool_error(tmp_path):
-    procmon = _load("procmon_mcp.py", "w25_procmon_dtd")
+_ENTITIES = '<!DOCTYPE r [<!ENTITY a "AAAAAAAAAA"><!ENTITY b "&a;&a;&a;&a;&a;">]>'
+
+
+@pytest.mark.parametrize("padding", [0, 70_000], ids=["at-the-start", "after-a-70KB-comment"])
+def test_a_dtd_anywhere_in_the_prolog_is_refused(tmp_path, padding):
+    """P1: the guard read only the first 64 KB, so a long comment walked a DTD past it."""
+    prolog = ("<!--" + "x" * padding + "-->\n" if padding else "") + _ENTITIES
     p = tmp_path / "bomb.xml"
-    p.write_text('<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "a">]><procmon/>',
-                 encoding="utf-8")
+    p.write_text(_procmon_xml("&b;", "CreateFile", prolog=prolog), encoding="utf-8")
+    procmon = _load("procmon_mcp.py", f"w25_procmon_dtd_{padding}")
     with pytest.raises(ToolError, match="DOCTYPE"):
-        procmon.procmon_load_xml(str(p))
+        procmon.procmon_load_xml.fn(str(p))
+    with pytest.raises(safe_xml.UnsafeXMLError, match="DOCTYPE"):
+        list(safe_xml.iterparse(p))
+
+
+def test_a_clean_export_with_a_long_prolog_still_loads(tmp_path):
+    p = tmp_path / "ok.xml"
+    p.write_text(_procmon_xml("ok.exe", "ReadFile", prolog="<!--" + "x" * 70_000 + "-->"),
+                 encoding="utf-8")
+    procmon = _load("procmon_mcp.py", "w25_procmon_clean")
+    assert _load_trace(procmon, p)["events_loaded"] == 1
+    assert sum(1 for _ in safe_xml.iterparse(p)) > 0
 
 
 # =========================================================================== search_tools
