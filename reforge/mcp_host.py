@@ -150,6 +150,8 @@ class ServerStopped(ConnectionError):
 #: one within its timeout comes back as `server_busy` (not counted by the breaker). Bounds what
 #: one caller - or a model in a loop - can pile onto a single server process.
 MAX_INFLIGHT_PER_SERVER = 4
+#: A call that waited for a slot is sent only if at least this much of its timeout is left.
+MIN_RUN_SECONDS = 1.0
 
 
 def _closed_transport(exc: BaseException) -> bool:
@@ -510,15 +512,22 @@ class MCPHost:
         slots = getattr(conn, "slots", None)
         if slots is not None:
             # A bounded number of calls in flight per server. Waiting for a slot is queueing, not
-            # a failure of the server: it is not counted by the breaker.
+            # a failure of the server: it is not counted by the breaker. A call that had to wait
+            # and is left with less than MIN_RUN_SECONDS is not sent either: it would time out at
+            # once and be counted against the server.
+            busy = {"is_error": True, "code": "server_busy", "server": info.server,
+                    "tool": qualified,
+                    "text": (f"Server '{info.server}' already has {MAX_INFLIGHT_PER_SERVER} calls "
+                             f"running and no slot freed in time within {timeout}s. Wait for "
+                             "them, or use another server.")}
+            had_to_wait = slots.locked()
             try:
                 await asyncio.wait_for(slots.acquire(), timeout=timeout)
             except asyncio.TimeoutError:
-                return {"is_error": True, "code": "server_busy", "server": info.server,
-                        "tool": qualified,
-                        "text": (f"Server '{info.server}' already has "
-                                 f"{MAX_INFLIGHT_PER_SERVER} calls running and none finished "
-                                 f"within {timeout}s. Wait for them, or use another server.")}
+                return busy
+            if had_to_wait and timeout - (time.monotonic() - t0) < MIN_RUN_SECONDS:
+                slots.release()
+                return busy
         try:
             remaining = max(0.001, timeout - (time.monotonic() - t0))
             # On expiry `wait_for` cancels `conn.call`, which cancels the request and tells the

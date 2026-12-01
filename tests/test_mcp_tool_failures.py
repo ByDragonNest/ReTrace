@@ -343,7 +343,6 @@ _TRANSPORT_TEXTS = [
     "Request failed: HTTPConnectionPool(host='127.0.0.1', port=8080): Read timed out.",
     "Error 503: Service Unavailable",
     "  Request failed: Connection refused\n",
-    "Error 500: <html>\n<body>Internal error</body>\n</html>",
 ]
 
 
@@ -362,6 +361,40 @@ def test_the_same_text_from_any_other_server_is_a_result(text):
     success that happens to start with 'Error 500:' is never downgraded."""
     res = asyncio.run(_host_returning(_result(text)).call("stub__t", {}))
     assert not res["is_error"] and "code" not in res
+
+
+#: Real Ghidra results that open with the word "error" (fix round 2): each was flagged a failure
+#: by a broad "starts with Error" test, and lost its evidence id. A target can name its symbols
+#: this way on purpose; ordinary binaries do it anyway (glibc's `error` is often first).
+_GHIDRA_RESULTS_THAT_SAY_ERROR = {
+    "list_functions": "error at 00401000\nmain at 00401100\nparse_request at 00401200",
+    "search_functions_by_name": "error @ 00401000\nerror_at_line @ 00401050",
+    "list_imports": "error -> EXTERNAL:00000010\nstrcpy -> EXTERNAL:00000011",
+    "list_methods": "Error\nmain\nhandle_packet",
+    "decompile_function": "\nError FUN_00401000(char *param_1)\n{\n  strcpy(local_48,param_1);\n}",
+}
+
+
+@pytest.mark.parametrize("tool", sorted(_GHIDRA_RESULTS_THAT_SAY_ERROR))
+def test_a_ghidra_result_that_opens_with_error_keeps_its_evidence_id(agent_env, tool):
+    session = Session(name="w25-r2")
+    host = _host_returning(_result(_GHIDRA_RESULTS_THAT_SAY_ERROR[tool]), server="ghidra",
+                           tool=tool)
+    out = asyncio.run(agent._gated_mcp_call(session, host, None, f"ghidra__{tool}", {}))
+    assert not out["is_error"] and out["evidence_id"], out
+    assert [e["id"] for e in session.evidence] == [out["evidence_id"]]
+
+
+@pytest.mark.parametrize("text", [
+    "Error 500: <html>\n<body>Internal error</body>\n</html>",   # not one line
+    "error 500: lower case is not what the bridges print",
+    "Error 50: two digits",
+    "Error \u0665\u0660\u0660: not ASCII digits",
+    "Request failed without the colon",
+    "ERROR",
+])
+def test_only_the_exact_bridge_shapes_are_failures(text):
+    assert not evidence.is_transport_failure(text)
 
 
 @pytest.mark.parametrize("text", [
@@ -453,6 +486,40 @@ def test_non_conforming_replies_reach_the_breaker(tmp_path, monkeypatch):
     host = _host_returning(_result('{"nope": 1}'))
     codes = [asyncio.run(host.call("stub__t", {}))["code"] for _ in range(4)]
     assert codes == ["bad_tool_result"] * 3 + ["server_breaker_open"], codes
+
+
+def test_a_call_left_without_time_after_waiting_for_a_slot_is_not_sent(monkeypatch):
+    """Fix round 2: a call that waited for a slot and had ~0 s left timed out at once and was
+    counted against the server. It now comes back as server_busy, uncounted, unsent."""
+    monkeypatch.setattr(config, "TOOL_CALL_TIMEOUT", 1.5)
+    sent = []
+
+    class Conn:
+        async def call(self, name, args):
+            sent.append(name)
+            return _result("ok")
+
+    async def scenario():
+        host = MCPHost({"stub": {}})
+        host.tools["stub__t"] = ToolInfo("stub", "t", "", {})
+        host._conns["stub"] = Conn()
+        slots = host._conns["stub"].slots = asyncio.Semaphore(1)
+        await slots.acquire()                       # another call holds the only slot...
+
+        async def free_late():
+            await asyncio.sleep(1.0)                # ...and frees it with 0.5 s of 1.5 s left
+            slots.release()
+
+        freer = asyncio.ensure_future(free_late())
+        res = await host.call("stub__t", {})
+        await freer
+        return host, res, slots
+
+    host, res, slots = asyncio.run(scenario())
+    assert res["code"] == "server_busy", res
+    assert sent == [], "a call with no time left was sent"
+    assert host.health()["stub"]["recent_failures"] == 0
+    assert not slots.locked(), "the slot was given back"
 
 
 def test_calls_in_flight_per_server_are_bounded(monkeypatch):
@@ -781,6 +848,21 @@ def test_one_reach_build_at_a_time_and_a_second_name_is_the_same_file(reach, tmp
     assert refused and "only one runs at a time" in refused[0]
     build(link)                                   # the same inode under another name: cached
     assert len(reach.builds) == 1 and got[0] is got[1]
+
+
+def test_a_file_rewritten_in_place_does_not_get_the_old_cfg(reach, tmp_path):
+    """Fix round 2: the key was (device, inode) only, so a binary replaced in place - or another
+    project's file on a reused inode - answered from the CFG of what used to be there."""
+    reach.gate.set()
+    target = _target(tmp_path)
+    reach._load(str(target))
+    reach._cached(str(target))                              # cached for this version
+    with open(target, "r+b") as fh:                         # same inode, new content
+        fh.seek(0, 2)
+        fh.write(b"\x90" * 64)
+    os.utime(target, ns=(time.time_ns(), time.time_ns() + 1_000_000_000))
+    with pytest.raises(ToolError, match="No CFG"):
+        reach._cached(str(target))
 
 
 def test_reach_keeps_a_bounded_number_of_cfgs(reach, tmp_path):

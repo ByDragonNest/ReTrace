@@ -20,8 +20,9 @@ so the server keeps answering while angr works, and the host gives it a long tim
 Builds are bounded three ways. One build runs at a time on this server (a second is refused, not
 queued, and a build the host gave up on keeps its slot until angr returns). A build stops at
 `BUILD_BUDGET` seconds through angr's progress callback, below the host's timeout. And the cache
-keeps the last `MAX_CFGS` graphs, keyed by the file's identity (device and inode), so a case
-variant, a symlink or a second name for the same file is one entry, not another build.
+keeps the last `MAX_CFGS` graphs, keyed by the file's identity (device, inode, size, mtime), so a
+case variant, a symlink or a second name for the same file is one entry, not another build, and a
+file rewritten in place is a new one.
 """
 from __future__ import annotations
 
@@ -40,12 +41,12 @@ from mcp.server.fastmcp import FastMCP
 mcp = FastMCP("reach")
 CAP = 14000
 
-#: Cached CFGs, least recently used first, keyed by (st_dev, st_ino). A CFG of a large binary
+#: Cached CFGs, least recently used first, keyed by (st_dev, st_ino, st_size, st_mtime_ns). A CFG of a large binary
 #: holds hundreds of MB, so only the last few are kept.
 MAX_CFGS = 2
-_CACHE: "OrderedDict[Tuple[int, int], Dict[str, Any]]" = OrderedDict()
+_CACHE: "OrderedDict[Tuple[int, ...], Dict[str, Any]]" = OrderedDict()
 #: Builds running now (file identity -> start time), for the "still being built" answer.
-_BUILDING: Dict[Tuple[int, int], float] = {}
+_BUILDING: Dict[Tuple[int, ...], float] = {}
 _GUARD = threading.Lock()
 #: One angr build at a time on this server, abandoned ones included.
 _BUILD_SLOT = threading.BoundedSemaphore(1)
@@ -90,8 +91,10 @@ def _angr():
                         "On Windows it may need the Visual C++ Build Tools.") from None
 
 
-def _identity(path: str) -> Tuple[Tuple[int, int], str]:
-    """(device, inode) of the file `path` names, and its resolved path."""
+def _identity(path: str) -> Tuple[Tuple[int, ...], str]:
+    """The identity of the file `path` names - device, inode, size and modification time - and
+    its resolved path. Size and mtime matter: a file replaced in place, or an inode reused for
+    another project's binary, must not get the CFG of what used to be there."""
     if not os.path.isfile(path):
         raise ToolError(f"file not found: {path}. Pass the absolute path of the target binary.")
     real = os.path.realpath(path)
@@ -99,10 +102,10 @@ def _identity(path: str) -> Tuple[Tuple[int, int], str]:
         st = os.stat(real)
     except OSError as e:
         raise ToolError(f"cannot read {path}: {e}") from None
-    return (st.st_dev, st.st_ino), real
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns), real
 
 
-def _from_cache(key: Tuple[int, int]):
+def _from_cache(key: Tuple[int, ...]):
     with _GUARD:
         entry = _CACHE.get(key)
         if entry is not None:
