@@ -186,3 +186,9 @@ def render(sink_hits: Dict[str, set], source_hits: Dict[str, str]) -> str:
         L += ["→ For each sink, use xrefs to trace whether an argument traces back to one of these "
               "sources: that is the source→sink path to confirm.", ""]
     return "\n".join(L)
+
+
+# --- public names (the grounded review classifies symbols with the same tables) -------------
+SINKS = _SINKS
+SOURCES = _SOURCES
+match = _match
