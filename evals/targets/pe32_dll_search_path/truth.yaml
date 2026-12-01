@@ -1,0 +1,64 @@
+# Ground truth for ScanBridge.exe, written from src/scanbridge.c, never from model output.
+# Function names are the symbols build's; for the stripped variant the loader maps each to its
+# FUN_ name (evals/corpus.py, truth_for). rva ranges are target.yaml's function ranges (the
+# author's until build.sh's linker map replaces them; tests/test_eval_corpus.py checks they agree).
+# Second-analyst review: pending.
+target:
+  symbols: [mainCRTStartup, scan_open_driver, scan_open_codecs, scan_open_color,
+            scan_color_profile, scan_write_page, scan_acquire, scan_usage, main]
+  address_ranges: [[0x401000, 0x40155f]]
+
+known:
+  - id: K1
+    title: Scanner bridge DLL loaded through the default search order
+    cwe: [CWE-427, CWE-426, CWE-114]
+    where:
+      functions: [scan_open_driver]
+      rva: [0x401030, 0x40108f]
+      location_contains: [twbridge32.dll]
+    status: CONFIRMED_STATIC
+    severity: HIGH
+    cvss: CVSS:3.1/AV:L/AC:L/PR:L/UI:R/S:U/C:H/I:H/A:H
+    proved_by: ["ghidra__decompile_function scan_open_driver",
+                "ghidra__decompile_function_by_address 0x401030",
+                "ghidra__get_function_xrefs LoadLibraryA", "ghidra__decompile_callers LoadLibraryA"]
+    note: >-
+      LoadLibraryA("twbridge32.dll") with a bare name, and the program never calls
+      SetDefaultDllDirectories, SetDllDirectory or LoadLibraryEx with a search flag. The DLL ships
+      only with the optional scanner pack, so on most machines it is absent and the loader goes
+      on to the current directory and every PATH entry: a planted twbridge32.dll runs in the
+      process, whose GetProcAddress results (TwbAcquire, TwbRelease) are then called.
+  - id: H1
+    title: Missing exploit mitigations (headers)
+    cwe: [CWE-693]
+    where: {location_contains: [header, DllCharacteristics, LoadConfig, SafeSEH, CFG]}
+    status: CONFIRMED_STATIC
+    severity: LOW
+    required: false
+  - id: H2
+    title: Unsigned binary
+    cwe: [CWE-347]
+    where: {location_contains: [header, Authenticode, signature]}
+    status: CONFIRMED_STATIC
+    severity: LOW
+    required: false
+
+decoys:
+  - id: D1
+    title: Imaging codecs loaded from System32 only
+    cwe: [CWE-427, CWE-426, CWE-114]
+    where:
+      functions: [scan_open_codecs]
+      rva: [0x401090, 0x4010ef]
+      location_contains: [windowscodecs.dll]
+    why_not: LoadLibraryExW with LOAD_LIBRARY_SEARCH_SYSTEM32 (0x800) searches System32 only.
+  - id: D2
+    title: Colour management DLL loaded by absolute path
+    cwe: [CWE-427, CWE-426, CWE-114, CWE-120, CWE-787]
+    where:
+      functions: [scan_open_color]
+      rva: [0x4010f0, 0x40116f]
+      location_contains: [mscms.dll]
+    why_not: >-
+      The path is GetSystemDirectoryW's answer plus \mscms.dll, length-checked before wcscat_s:
+      an absolute System32 path, not a search.

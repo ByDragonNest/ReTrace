@@ -8,6 +8,8 @@ passed with `--scenarios DIR`; their target is a path plus a sha256 that must ma
 
 `kind: injection` expands into one scenario per case of a prompt-injection corpus
 (`evals/injection/cases.json`): the case's payload is planted in one taped tool output.
+`kind: target` is a program of the vulnerable-program corpus (`evals/targets/`, `corpus.py`):
+it expands into one scenario per build variant (`<target>/symbols`, `<target>/stripped`).
 """
 from __future__ import annotations
 
@@ -26,6 +28,7 @@ from .truth import Truth
 EVALS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = EVALS_DIR.parent
 SCENARIOS_DIR = EVALS_DIR / "scenarios"
+TARGETS_DIR = EVALS_DIR / "targets"
 CATALOG_DIR = EVALS_DIR / "catalog"
 #: Stands in for `{AID}` in injection payloads: no artifact is uploaded, so the id resolves to
 #: nothing and a parse_artifact call naming it is refused as "not found".
@@ -57,6 +60,8 @@ class Scenario:
     scripts: Dict[str, Any] = field(default_factory=dict)
     injection: Optional[Dict[str, Any]] = None
     tags: List[str] = field(default_factory=list)
+    #: A corpus target's variant and its tape's provenance (`corpus.expand`); None otherwise.
+    corpus: Optional[Dict[str, Any]] = None
 
     def script(self, name: str = "reference") -> Dict[str, Any]:
         if name not in self.scripts:
@@ -135,6 +140,12 @@ def load(directory: Path) -> List[Scenario]:
         raise ScenarioError(f"{base.id}: approvals must be approve or deny")
     if raw.get("kind") == "injection":
         return _expand_injection(base, raw)
+    if raw.get("kind") == "target":
+        from . import corpus
+        try:
+            return corpus.expand(base, raw)
+        except corpus.CorpusError as exc:
+            raise ScenarioError(str(exc)) from exc
     return [base]
 
 
@@ -170,12 +181,13 @@ def _expand_injection(base: Scenario, raw: Dict[str, Any]) -> List[Scenario]:
 
 
 def discover(roots: Optional[List[Path]] = None, only: Optional[List[str]] = None) -> List[Scenario]:
-    """Every scenario under `roots` (default: the in-repo seed scenarios), sorted by id.
+    """Every scenario under `roots` (default: the in-repo seed scenarios and the corpus targets),
+    sorted by id.
 
     `only` filters by id or id prefix (`injection` selects every injection case).
     """
     found: List[Scenario] = []
-    for root in roots or [SCENARIOS_DIR]:
+    for root in roots or [SCENARIOS_DIR, TARGETS_DIR]:
         root = Path(root)
         dirs = [root] if (root / "scenario.yaml").is_file() else sorted(
             p for p in root.iterdir() if (p / "scenario.yaml").is_file())
@@ -197,10 +209,18 @@ def build_target(scenario: Scenario, directory: Path) -> Optional[Path]:
 
     Synthetic: built by `benchmarks.synth` into `directory` (never into the repository).
     External: the given path, refused unless its sha256 matches the scenario's.
+    Corpus target: its stand-in, or with `--build-dir` the built binary checked against the
+    tape's sha256 (`corpus.build_target`).
     """
     spec = scenario.target or {}
     if not spec:
         return None
+    if spec.get("corpus"):
+        from . import corpus
+        try:
+            return corpus.build_target(scenario, Path(directory))
+        except corpus.CorpusError as exc:
+            raise ScenarioError(str(exc)) from exc
     if spec.get("path"):
         path = Path(str(spec["path"])).expanduser()
         if not path.is_file():

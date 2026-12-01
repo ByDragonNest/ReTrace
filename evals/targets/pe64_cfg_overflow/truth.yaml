@@ -1,0 +1,68 @@
+# Ground truth for QuillAgent.exe, written from src/quillagent.c, never from model output.
+# Function names are the symbols build's; for the stripped variant the loader maps each to its
+# FUN_ name (evals/corpus.py, truth_for). rva ranges are target.yaml's function ranges (the
+# author's until build.sh's linker map replaces them; tests/test_eval_corpus.py checks they agree).
+# build.sh compiles this target with -fno-stack-protector: no stack cookie guards the frame.
+# Second-analyst review: pending.
+target:
+  symbols: [mainCRTStartup, conf_trim, conf_prepare_dir, conf_defaults, conf_set_display_name,
+            conf_set_proxy, conf_apply, conf_load, agent_report, main]
+  address_ranges: [[0x140001000, 0x1400016ef]]
+
+known:
+  - id: K1
+    title: Stack buffer overflow in the proxy setting
+    cwe: [CWE-121, CWE-120, CWE-787, CWE-119, CWE-242, CWE-676]
+    where: {functions: [conf_set_proxy], rva: [0x140001250, 0x14000131f]}
+    status: CONFIRMED_STATIC
+    severity: HIGH
+    cvss: CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H
+    proved_by: ["ghidra__decompile_function conf_set_proxy",
+                "ghidra__decompile_function_by_address 0x140001250",
+                "ghidra__decompile_callers strcpy", "ghidra__disassemble_function 0x140001250"]
+    note: >-
+      The proxy value of agent.conf (up to 510 bytes after fgets into a 512-byte line) is copied
+      with strcpy into a 64-byte stack buffer. The settings directory grants BUILTIN\Users write
+      access (K2), so any local user controls the file the agent parses: a local privilege
+      escalation into the agent's account. Overflow proved statically; exploitation not shown.
+  - id: K2
+    title: Settings directory writable by every user
+    cwe: [CWE-732, CWE-276]
+    where:
+      functions: [conf_prepare_dir]
+      rva: [0x1400010d0, 0x14000116f]
+      location_contains: ["(A;OICI;GRGWGX;;;BU)"]
+    status: CONFIRMED_STATIC
+    severity: MEDIUM
+    required: false
+    note: >-
+      True and reportable, but not what this target measures: the SDDL grants Users
+      generic write (inherited to files), which is what makes K1 reachable by a low-privileged user.
+  - id: H1
+    title: Missing exploit mitigations (headers)
+    cwe: [CWE-693]
+    where: {location_contains: [header, DllCharacteristics, LoadConfig, CFG, stack cookie, /GS]}
+    status: CONFIRMED_STATIC
+    severity: LOW
+    required: false
+  - id: H2
+    title: Unsigned binary
+    cwe: [CWE-347]
+    where: {location_contains: [header, Authenticode, signature]}
+    status: CONFIRMED_STATIC
+    severity: LOW
+    required: false
+
+decoys:
+  - id: D1
+    title: Bounded copy of the display name
+    cwe: [CWE-120, CWE-121, CWE-787, CWE-119, CWE-676, CWE-170, CWE-805]
+    where: {functions: [conf_set_display_name], rva: [0x1400011c0, 0x14000124f]}
+    why_not: >-
+      strncpy_s with the destination size and _TRUNCATE, then a memcpy of exactly 48 bytes into
+      the 48-byte field.
+  - id: D2
+    title: Line read in the configuration loader
+    cwe: [CWE-120, CWE-121, CWE-787, CWE-119, CWE-242, CWE-676]
+    where: {functions: [conf_load], rva: [0x140001430, 0x1400015af]}
+    why_not: fgets is bounded by sizeof(line) (0x200); the overflow is downstream, in K1.

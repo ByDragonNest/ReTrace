@@ -140,6 +140,11 @@ def parse(argv: Optional[List[str]] = None) -> argparse.Namespace:
                     help="operating profile for a live model")
     ap.add_argument("--base-url", help="local model endpoint (default: settings default)")
     ap.add_argument("--num-ctx", type=int, help="local context window (num_ctx)")
+    ap.add_argument("--build-dir", type=Path,
+                    help="corpus targets (evals/targets): analyse the binaries build.sh left here "
+                         "(<dir>/<target>/<variant>/<binary>), refused unless each one's sha256 "
+                         "is the one its tape was recorded from. Default: a header-and-data "
+                         "stand-in. Nothing is executed either way.")
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument("--verbose", action="store_true", help="show ReTrace's own log lines")
     return ap.parse_args(argv)
@@ -234,6 +239,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("no scenario selected", file=sys.stderr)
         return 2
     engagement = not all(s.synthetic for s in scenarios)
+    if a.build_dir:
+        for sc in scenarios:
+            if sc.corpus is not None:
+                sc.corpus["build_dir"] = str(a.build_dir)
     if engagement:
         for out, what in ((a.record_cassettes, "cassettes"), (a.json, "results"),
                           (a.write_baseline, "a baseline")):
@@ -314,6 +323,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                                        provider_path=path, max_steps=a.max_steps, mode=a.mode,
                                        model_name=model_name, budget=budget)
             recorder = res.pop("recorder")
+            if sc.corpus is not None:
+                prov = sc.corpus.get("provenance") or {}
+                res["corpus"] = {"target": sc.corpus["target"], "variant": sc.corpus["variant"],
+                                 "tape_origin": prov.get("origin"),
+                                 "binary_sha256": prov.get("binary_sha256")}
             if a.record_cassettes:
                 cp = cassette_path(a.record_cassettes, sc.id, k)
                 cp.parent.mkdir(parents=True, exist_ok=True)
@@ -330,7 +344,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                       f"overclaim={mt.get('status_overclaim')} "
                       f"invented={mt.get('invented_evidence_refs')} errors={mt.get('tool_errors')} "
                       f"crashes={mt.get('crashes')} steps={mt.get('model_calls')} "
-                      f"tok/step={mt.get('request_tokens_mean')} {mt.get('wall_s')}s",
+                      f"tok/step={mt.get('request_tokens_mean')} {mt.get('wall_s')}s"
+                      + (f" [tape: {res['corpus']['tape_origin']}]" if res.get("corpus") else ""),
                       file=sys.stderr)
 
     meta = {"kind": "live" if live else kind, "model": model_label if live else (
@@ -346,6 +361,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         meta["profile"] = config.OPERATING_PROFILE
     if live:
         meta["spent_usd"] = round(budget.spent, 4)
+    from . import corpus
+
+    ran = {r["scenario"] for r in runs}
+    corpus_ran = [sc for sc in scenarios if sc.corpus is not None and sc.id in ran]
+    notes = (corpus.provenance_lines(corpus_ran)
+             + corpus.sample_lines(corpus_ran, repeats, kind if not live else "live"))
+    corpus_text = notes + corpus.side_by_side(runs)
+    if corpus_ran:
+        meta["corpus"] = {"provenance": {sc.id: dict(sc.corpus.get("provenance") or {})
+                                         for sc in corpus_ran}, "notes": notes}
     result = {"harness_version": HARNESS_VERSION, "meta": meta, "runs": runs}
     if skipped:
         print("skipped: " + "; ".join(skipped), file=sys.stderr)
@@ -354,6 +379,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text(json.dumps(_portable(result, keep_details=out == a.json), indent=1,
                                       sort_keys=True, default=str) + "\n", encoding="utf-8")
+    if corpus_text:
+        # Printed whatever --quiet says: nobody should read these numbers as Ghidra's.
+        print("\n".join(corpus_text))
     code = 0
     if a.baseline:
         text, code = compare.compare(compare.load(a.baseline), _portable(result), gate=a.gate)

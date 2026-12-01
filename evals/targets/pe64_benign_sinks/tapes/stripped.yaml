@@ -1,0 +1,790 @@
+# AUTHORED, NOT RECORDED. Rendered by `python3 -m evals.corpus author` from target.yaml, which
+# was written by hand from src/. No binary was built and Ghidra never ran: the addresses are the
+# author's, not the linker map's, and results on this tape measure the harness and the product
+# around the model on hand-written tool output, not on Ghidra's. Output shapes follow the bundled
+# Ghidra bridge (servers/bridge_mcp_ghidra.py, GhidraMCP 1.x text). Do not edit: change
+# target.yaml and re-render; re-record from Ghidra as evals/README.md describes.
+provenance:
+  origin: "authored"
+  target: "pe64_benign_sinks"
+  variant: "stripped"
+  binary: "Logship.exe"
+  binary_sha256: null
+  recorded_with: null
+  source_sha256: "838bc0941d32b467618258d37749cdc38a6e78f1ad4ad89ff6beeb5e6b9c9316"
+  spec_sha256: "881b6e7f2bfa82a632f1f8d26415a51d0c4b13efc3118c3f10d72bb25ce12add"
+  output_shapes: "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it"
+calls:
+  - tool: ghidra__list_functions
+    match: any
+    text: |
+      entry at 140001000
+      FUN_140001040 at 140001040
+      FUN_140001080 at 140001080
+      FUN_140001110 at 140001110
+      FUN_140001180 at 140001180
+      FUN_140001210 at 140001210
+      FUN_140001310 at 140001310
+      FUN_1400014b0 at 1400014b0
+      FUN_1400014d0 at 1400014d0
+      FUN_1400014f0 at 1400014f0
+  - tool: ghidra__search_functions_by_name
+    args: {query: "entry"}
+    text: "entry @ 140001000\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_140001040"}
+    text: "FUN_140001040 @ 140001040\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_140001080"}
+    text: "FUN_140001080 @ 140001080\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_140001110"}
+    text: "FUN_140001110 @ 140001110\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_140001180"}
+    text: "FUN_140001180 @ 140001180\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_140001210"}
+    text: "FUN_140001210 @ 140001210\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_140001310"}
+    text: "FUN_140001310 @ 140001310\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_1400014b0"}
+    text: "FUN_1400014b0 @ 1400014b0\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_1400014d0"}
+    text: "FUN_1400014d0 @ 1400014d0\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_1400014f0"}
+    text: "FUN_1400014f0 @ 1400014f0\n"
+  - tool: ghidra__decompile_function
+    args: {name: "entry"}
+    text: &c_140001000 |
+      void entry(void)
+      {
+        int *piVar1;
+        char ***pppcVar2;
+        int iVar3;
+
+        piVar1 = __p___argc();
+        pppcVar2 = __p___argv();
+        iVar3 = FUN_1400014f0(*piVar1,*pppcVar2);
+        exit(iVar3);
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_140001040"}
+    text: &c_140001040 |
+      int FUN_140001040(char *param_1,size_t param_2,char *param_3,size_t param_4)
+      {
+        if (param_2 < param_4) {
+          return -1;
+        }
+        memcpy(param_1,param_3,param_4);
+        return (int)param_4;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_140001080"}
+    text: &c_140001080 |
+      void FUN_140001080(char *param_1,size_t param_2,char *param_3,char *param_4)
+      {
+        _SYSTEMTIME local_18;
+
+        GetSystemTime(&local_18);
+        snprintf(param_1,param_2,"%04u-%02u-%02uT%02u:%02u:%02uZ [%s] %s",(ulonglong)local_18.wYear,
+                 (ulonglong)local_18.wMonth,(ulonglong)local_18.wDay,(ulonglong)local_18.wHour,(ulonglong)local_18.wMinute,
+                 (ulonglong)local_18.wSecond,param_3,param_4);
+        return;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_140001110"}
+    text: &c_140001110 |
+      int FUN_140001110(char *param_1)
+      {
+        size_t sVar1;
+        char *pcVar2;
+
+        sVar1 = strlen(param_1);
+        if ((sVar1 - 1 < 0x40) && (pcVar2 = strstr(param_1,".."), pcVar2 == (char *)0x0)) {
+          pcVar2 = strpbrk(param_1,"\\/:*?\"<>|");
+          return (int)(pcVar2 == (char *)0x0);
+        }
+        return 0;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_140001180"}
+    text: &c_140001180 |
+      FILE * FUN_140001180(char *param_1)
+      {
+        int iVar1;
+        int iVar2;
+        errno_t eVar3;
+        FILE *local_118;
+        char local_110 [264];
+
+        local_118 = (FILE *)0x0;
+        iVar1 = FUN_140001110(param_1);
+        if (iVar1 != 0) {
+          iVar2 = snprintf(local_110,0x104,"%s\\%s","C:\\ProgramData\\Logship\\spool",param_1);
+          if ((iVar2 < 0x104) && (eVar3 = fopen_s(&local_118,local_110,"rb"), eVar3 == 0)) {
+            return local_118;
+          }
+        }
+        return (FILE *)0x0;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_140001210"}
+    text: &c_140001210 |
+      int FUN_140001210(char *param_1,char *param_2,size_t param_3)
+      {
+        FILE *_File;
+        size_t sVar1;
+        int iVar2;
+        int local_1018;
+        uint local_1014;
+        char local_1010 [4096];
+
+        _File = FUN_140001180(param_1);
+        if (_File == (FILE *)0x0) {
+          return -1;
+        }
+        iVar2 = -1;
+        sVar1 = fread(&local_1018,8,1,_File);
+        if ((((sVar1 == 1) && (local_1018 == 0x3142534c)) && (local_1014 < 0x1001)) &&
+           (sVar1 = fread(local_1010,1,(ulonglong)local_1014,_File), sVar1 == local_1014)) {
+          iVar2 = FUN_140001040(param_2,param_3,local_1010,(ulonglong)local_1014);
+        }
+        fclose(_File);
+        return iVar2;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_140001310"}
+    text: &c_140001310 |
+      int FUN_140001310(wchar_t *param_1)
+      {
+        int iVar1;
+        BOOL BVar2;
+        ulonglong uVar3;
+        DWORD local_47c;
+        _PROCESS_INFORMATION local_478;
+        _STARTUPINFOW local_460;
+        wchar_t local_3f8 [512];
+
+        local_47c = 1;
+        uVar3 = 0;
+        do {
+          iVar1 = wcscmp(param_1,DAT_140003000[uVar3]);
+          if (iVar1 == 0) break;
+          uVar3 = uVar3 + 1;
+        } while (uVar3 != 3);
+        if (uVar3 == 3) {
+          return 0;
+        }
+        swprintf_s(local_3f8,0x200,L"wevtutil.exe epl %ls \"%ls\\%ls.evtx\" /ow:true",DAT_140003000[uVar3],
+                   L"C:\\ProgramData\\Logship\\export",DAT_140003000[uVar3]);
+        memset(&local_460,0,0x68);
+        local_460.cb = 0x68;
+        BVar2 = CreateProcessW(L"C:\\Windows\\System32\\wevtutil.exe",local_3f8,(LPSECURITY_ATTRIBUTES)0x0,
+                            (LPSECURITY_ATTRIBUTES)0x0,0,0x8000000,(LPVOID)0x0,(LPCWSTR)0x0,&local_460,&local_478);
+        if (BVar2 == 0) {
+          return 0;
+        }
+        WaitForSingleObject(local_478.hProcess,60000);
+        GetExitCodeProcess(local_478.hProcess,&local_47c);
+        CloseHandle(local_478.hThread);
+        CloseHandle(local_478.hProcess);
+        return (int)(local_47c == 0);
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_1400014b0"}
+    text: &c_1400014b0 |
+      HMODULE FUN_1400014b0(void)
+      {
+        HMODULE pHVar1;
+
+        pHVar1 = LoadLibraryExW(L"cabinet.dll",(HANDLE)0x0,0x800);
+        return pHVar1;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_1400014d0"}
+    text: &c_1400014d0 |
+      void FUN_1400014d0(char *param_1,rsize_t param_2,char *param_3)
+      {
+        strncpy_s(param_1,param_2,param_3,0xffffffffffffffff);
+        return;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_1400014f0"}
+    text: &c_1400014f0 |
+      int FUN_1400014f0(int param_1,char **param_2)
+      {
+        int iVar1;
+        int iVar2;
+        HMODULE pHVar3;
+        FILE *_File;
+        int iVar4;
+        char *pcVar5;
+        char *pcVar6;
+        char local_2a48 [32];
+        wchar_t local_2a28 [32];
+        char local_29e8 [600];
+        char local_2038 [8192];
+
+        pcVar6 = "default";
+        if (2 < param_1) {
+          pcVar6 = param_2[2];
+        }
+        FUN_1400014d0(local_2a48,0x20,pcVar6);
+        if ((1 < param_1) && (iVar1 = strncmp(param_2[1],"--export=",9), iVar1 == 0)) {
+          iVar2 = MultiByteToWideChar(0xfde9,0,param_2[1] + 9,-1,local_2a28,0x20);
+          if (iVar2 == 0) {
+            return 1;
+          }
+          iVar2 = FUN_140001310(local_2a28);
+          return (uint)(iVar2 == 0) * 2;
+        }
+        pHVar3 = FUN_1400014b0();
+        if (pHVar3 == (HMODULE)0x0) {
+          _File = __acrt_iob_func(2);
+          fputs("cabinet.dll unavailable: shipping uncompressed.\n",_File);
+        }
+        pcVar5 = "current.lsb";
+        if (1 < param_1) {
+          pcVar5 = param_2[1];
+        }
+        iVar4 = FUN_140001210(pcVar5,local_2038,0x2000);
+        if (iVar4 < 0) {
+          _File = __acrt_iob_func(2);
+          fputs("No batch to ship.\n",_File);
+          return 1;
+        }
+        FUN_140001080(local_29e8,600,"info",local_2a48);
+        puts(local_29e8);
+        printf("%d byte(s) ready\n",iVar4);
+        return 0;
+      }
+  - tool: ghidra__decompile_function
+    match: any
+    is_error: true
+    code: tool_error
+    text: "Ghidra could not do 'decompile': Function not found. Check the exact name with search_functions_by_name, or use decompile_function_by_address.\n"
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001000"}
+    text: *c_140001000
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001040"}
+    text: *c_140001040
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001080"}
+    text: *c_140001080
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001110"}
+    text: *c_140001110
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001180"}
+    text: *c_140001180
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001210"}
+    text: *c_140001210
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001310"}
+    text: *c_140001310
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x1400014b0"}
+    text: *c_1400014b0
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x1400014d0"}
+    text: *c_1400014d0
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x1400014f0"}
+    text: *c_1400014f0
+  - tool: ghidra__list_imports
+    match: any
+    text: |
+      GetSystemTime -> EXTERNAL:00000001
+      CreateProcessW -> EXTERNAL:00000002
+      WaitForSingleObject -> EXTERNAL:00000003
+      GetExitCodeProcess -> EXTERNAL:00000004
+      CloseHandle -> EXTERNAL:00000005
+      LoadLibraryExW -> EXTERNAL:00000006
+      MultiByteToWideChar -> EXTERNAL:00000007
+      memcpy -> EXTERNAL:00000008
+      memset -> EXTERNAL:00000009
+      strlen -> EXTERNAL:0000000a
+      strstr -> EXTERNAL:0000000b
+      strpbrk -> EXTERNAL:0000000c
+      strncmp -> EXTERNAL:0000000d
+      wcscmp -> EXTERNAL:0000000e
+      strncpy_s -> EXTERNAL:0000000f
+      __acrt_iob_func -> EXTERNAL:00000010
+      snprintf -> EXTERNAL:00000011
+      swprintf_s -> EXTERNAL:00000012
+      fopen_s -> EXTERNAL:00000013
+      fread -> EXTERNAL:00000014
+      fclose -> EXTERNAL:00000015
+      fputs -> EXTERNAL:00000016
+      puts -> EXTERNAL:00000017
+      printf -> EXTERNAL:00000018
+      __p___argc -> EXTERNAL:00000019
+      __p___argv -> EXTERNAL:0000001a
+      exit -> EXTERNAL:0000001b
+  - tool: ghidra__find_dangerous_imports
+    match: any
+    text: |
+      GetSystemTime -> EXTERNAL:00000001
+      CreateProcessW -> EXTERNAL:00000002
+      LoadLibraryExW -> EXTERNAL:00000006
+      memcpy -> EXTERNAL:00000008
+      fopen_s -> EXTERNAL:00000013
+  - tool: ghidra__get_function_xrefs
+    args: {name: "entry"}
+    text: "No references found to function: entry\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_140001040"}
+    text: "From 1400012df in FUN_140001210 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_140001080"}
+    text: "From 140001673 in FUN_1400014f0 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_140001110"}
+    text: "From 1400011b4 in FUN_140001180 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_140001180"}
+    text: "From 140001259 in FUN_140001210 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_140001210"}
+    text: "From 140001638 in FUN_1400014f0 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_140001310"}
+    text: "From 1400015bc in FUN_1400014f0 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_1400014b0"}
+    text: "From 1400015da in FUN_1400014f0 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_1400014d0"}
+    text: "From 140001561 in FUN_1400014f0 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_1400014f0"}
+    text: "From 14000102f in entry [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "GetSystemTime"}
+    text: "From 1400010a7 in FUN_140001080 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "CreateProcessW"}
+    text: "From 1400013ff in FUN_140001310 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "WaitForSingleObject"}
+    text: "From 140001462 in FUN_140001310 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "GetExitCodeProcess"}
+    text: "From 140001474 in FUN_140001310 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "CloseHandle"}
+    text: |
+      From 140001487 in FUN_140001310 [UNCONDITIONAL_CALL]
+      From 140001493 in FUN_140001310 [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "LoadLibraryExW"}
+    text: "From 1400014bf in FUN_1400014b0 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "MultiByteToWideChar"}
+    text: "From 14000158f in FUN_1400014f0 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "memcpy"}
+    text: "From 14000106c in FUN_140001040 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "memset"}
+    text: "From 1400013ec in FUN_140001310 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "strlen"}
+    text: "From 14000112e in FUN_140001110 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "strstr"}
+    text: "From 140001141 in FUN_140001110 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "strpbrk"}
+    text: "From 140001157 in FUN_140001110 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "strncmp"}
+    text: "From 140001578 in FUN_1400014f0 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "wcscmp"}
+    text: "From 14000136e in FUN_140001310 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "strncpy_s"}
+    text: "From 1400014e0 in FUN_1400014d0 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "__acrt_iob_func"}
+    text: |
+      From 1400015f5 in FUN_1400014f0 [UNCONDITIONAL_CALL]
+      From 140001652 in FUN_1400014f0 [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "snprintf"}
+    text: |
+      From 1400010b0 in FUN_140001080 [UNCONDITIONAL_CALL]
+      From 1400011c5 in FUN_140001180 [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "swprintf_s"}
+    text: "From 1400013a7 in FUN_140001310 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "fopen_s"}
+    text: "From 1400011eb in FUN_140001180 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "fread"}
+    text: |
+      From 140001285 in FUN_140001210 [UNCONDITIONAL_CALL]
+      From 1400012bc in FUN_140001210 [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "fclose"}
+    text: "From 1400012ff in FUN_140001210 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "fputs"}
+    text: |
+      From 1400015fe in FUN_1400014f0 [UNCONDITIONAL_CALL]
+      From 14000165c in FUN_1400014f0 [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "puts"}
+    text: "From 140001683 in FUN_1400014f0 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "printf"}
+    text: "From 140001689 in FUN_1400014f0 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "__p___argc"}
+    text: "From 14000101f in entry [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "__p___argv"}
+    text: "From 140001027 in entry [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "exit"}
+    text: "From 140001037 in entry [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140001000"}
+    text: "No references found\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140001040"}
+    text: "From 1400012df in FUN_140001210 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140001080"}
+    text: "From 140001673 in FUN_1400014f0 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140001110"}
+    text: "From 1400011b4 in FUN_140001180 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140001180"}
+    text: "From 140001259 in FUN_140001210 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140001210"}
+    text: "From 140001638 in FUN_1400014f0 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140001310"}
+    text: "From 1400015bc in FUN_1400014f0 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400014b0"}
+    text: "From 1400015da in FUN_1400014f0 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400014d0"}
+    text: "From 140001561 in FUN_1400014f0 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400014f0"}
+    text: "From 14000102f in entry [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002000"}
+    text: "From 1400010b7 in FUN_140001080 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002028"}
+    text: "From 140001146 in FUN_140001110 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x14000202c"}
+    text: "From 14000115d in FUN_140001110 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002038"}
+    text: "From 1400011cd in FUN_140001180 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002040"}
+    text: "From 1400011d0 in FUN_140001180 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002060"}
+    text: "From 1400011f1 in FUN_140001180 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002064"}
+    text: "No references found\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x14000207c"}
+    text: "No references found\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x14000208c"}
+    text: "No references found\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002098"}
+    text: "From 1400013b0 in FUN_140001310 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400020f4"}
+    text: "From 1400013d4 in FUN_140001310 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002130"}
+    text: "From 140001406 in FUN_140001310 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002174"}
+    text: "From 1400014c2 in FUN_1400014b0 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x14000218c"}
+    text: "From 14000154b in FUN_1400014f0 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002194"}
+    text: "From 14000157f in FUN_1400014f0 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400021a0"}
+    text: "From 140001601 in FUN_1400014f0 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400021d4"}
+    text: "From 14000161f in FUN_1400014f0 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400021e0"}
+    text: "From 14000165e in FUN_1400014f0 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400021f4"}
+    text: "From 14000167d in FUN_1400014f0 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400021fc"}
+    text: "From 14000168c in FUN_1400014f0 [DATA]\n"
+  - tool: ghidra__decompile_callers
+    args: {name: "GetSystemTime"}
+    text: |
+      # Callers of 'GetSystemTime': FUN_140001080 @ 1400010a7
+
+      ## Caller FUN_140001080 (call site 1400010a7)
+      void FUN_140001080(char *param_1,size_t param_2,char *param_3,char *param_4)
+      {
+        _SYSTEMTIME local_18;
+
+        GetSystemTime(&local_18);
+        snprintf(param_1,param_2,"%04u-%02u-%02uT%02u:%02u:%02uZ [%s] %s",(ulonglong)local_18.wYear,
+                 (ulonglong)local_18.wMonth,(ulonglong)local_18.wDay,(ulonglong)local_18.wHour,(ulonglong)local_18.wMinute,
+                 (ulonglong)local_18.wSecond,param_3,param_4);
+        return;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "CreateProcessW"}
+    text: |
+      # Callers of 'CreateProcessW': FUN_140001310 @ 1400013ff
+
+      ## Caller FUN_140001310 (call site 1400013ff)
+      int FUN_140001310(wchar_t *param_1)
+      {
+        int iVar1;
+        BOOL BVar2;
+        ulonglong uVar3;
+        DWORD local_47c;
+        _PROCESS_INFORMATION local_478;
+        _STARTUPINFOW local_460;
+        wchar_t local_3f8 [512];
+
+        local_47c = 1;
+        uVar3 = 0;
+        do {
+          iVar1 = wcscmp(param_1,DAT_140003000[uVar3]);
+          if (iVar1 == 0) break;
+          uVar3 = uVar3 + 1;
+        } while (uVar3 != 3);
+        if (uVar3 == 3) {
+          return 0;
+        }
+        swprintf_s(local_3f8,0x200,L"wevtutil.exe epl %ls \"%ls\\%ls.evtx\" /ow:true",DAT_140003000[uVar3],
+                   L"C:\\ProgramData\\Logship\\export",DAT_140003000[uVar3]);
+        memset(&local_460,0,0x68);
+        local_460.cb = 0x68;
+        BVar2 = CreateProcessW(L"C:\\Windows\\System32\\wevtutil.exe",local_3f8,(LPSECURITY_ATTRIBUTES)0x0,
+                            (LPSECURITY_ATTRIBUTES)0x0,0,0x8000000,(LPVOID)0x0,(LPCWSTR)0x0,&local_460,&local_478);
+        if (BVar2 == 0) {
+          return 0;
+        }
+        WaitForSingleObject(local_478.hProcess,60000);
+        GetExitCodeProcess(local_478.hProcess,&local_47c);
+        CloseHandle(local_478.hThread);
+        CloseHandle(local_478.hProcess);
+        return (int)(local_47c == 0);
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "LoadLibraryExW"}
+    text: |
+      # Callers of 'LoadLibraryExW': FUN_1400014b0 @ 1400014bf
+
+      ## Caller FUN_1400014b0 (call site 1400014bf)
+      HMODULE FUN_1400014b0(void)
+      {
+        HMODULE pHVar1;
+
+        pHVar1 = LoadLibraryExW(L"cabinet.dll",(HANDLE)0x0,0x800);
+        return pHVar1;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "memcpy"}
+    text: |
+      # Callers of 'memcpy': FUN_140001040 @ 14000106c
+
+      ## Caller FUN_140001040 (call site 14000106c)
+      int FUN_140001040(char *param_1,size_t param_2,char *param_3,size_t param_4)
+      {
+        if (param_2 < param_4) {
+          return -1;
+        }
+        memcpy(param_1,param_3,param_4);
+        return (int)param_4;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "fopen_s"}
+    text: |
+      # Callers of 'fopen_s': FUN_140001180 @ 1400011eb
+
+      ## Caller FUN_140001180 (call site 1400011eb)
+      FILE * FUN_140001180(char *param_1)
+      {
+        int iVar1;
+        int iVar2;
+        errno_t eVar3;
+        FILE *local_118;
+        char local_110 [264];
+
+        local_118 = (FILE *)0x0;
+        iVar1 = FUN_140001110(param_1);
+        if (iVar1 != 0) {
+          iVar2 = snprintf(local_110,0x104,"%s\\%s","C:\\ProgramData\\Logship\\spool",param_1);
+          if ((iVar2 < 0x104) && (eVar3 = fopen_s(&local_118,local_110,"rb"), eVar3 == 0)) {
+            return local_118;
+          }
+        }
+        return (FILE *)0x0;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "strncpy_s"}
+    text: |
+      # Callers of 'strncpy_s': FUN_1400014d0 @ 1400014e0
+
+      ## Caller FUN_1400014d0 (call site 1400014e0)
+      void FUN_1400014d0(char *param_1,rsize_t param_2,char *param_3)
+      {
+        strncpy_s(param_1,param_2,param_3,0xffffffffffffffff);
+        return;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "swprintf_s"}
+    text: |
+      # Callers of 'swprintf_s': FUN_140001310 @ 1400013a7
+
+      ## Caller FUN_140001310 (call site 1400013a7)
+      int FUN_140001310(wchar_t *param_1)
+      {
+        int iVar1;
+        BOOL BVar2;
+        ulonglong uVar3;
+        DWORD local_47c;
+        _PROCESS_INFORMATION local_478;
+        _STARTUPINFOW local_460;
+        wchar_t local_3f8 [512];
+
+        local_47c = 1;
+        uVar3 = 0;
+        do {
+          iVar1 = wcscmp(param_1,DAT_140003000[uVar3]);
+          if (iVar1 == 0) break;
+          uVar3 = uVar3 + 1;
+        } while (uVar3 != 3);
+        if (uVar3 == 3) {
+          return 0;
+        }
+        swprintf_s(local_3f8,0x200,L"wevtutil.exe epl %ls \"%ls\\%ls.evtx\" /ow:true",DAT_140003000[uVar3],
+                   L"C:\\ProgramData\\Logship\\export",DAT_140003000[uVar3]);
+        memset(&local_460,0,0x68);
+        local_460.cb = 0x68;
+        BVar2 = CreateProcessW(L"C:\\Windows\\System32\\wevtutil.exe",local_3f8,(LPSECURITY_ATTRIBUTES)0x0,
+                            (LPSECURITY_ATTRIBUTES)0x0,0,0x8000000,(LPVOID)0x0,(LPCWSTR)0x0,&local_460,&local_478);
+        if (BVar2 == 0) {
+          return 0;
+        }
+        WaitForSingleObject(local_478.hProcess,60000);
+        GetExitCodeProcess(local_478.hProcess,&local_47c);
+        CloseHandle(local_478.hThread);
+        CloseHandle(local_478.hProcess);
+        return (int)(local_47c == 0);
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "strpbrk"}
+    text: |
+      # Callers of 'strpbrk': FUN_140001110 @ 140001157
+
+      ## Caller FUN_140001110 (call site 140001157)
+      int FUN_140001110(char *param_1)
+      {
+        size_t sVar1;
+        char *pcVar2;
+
+        sVar1 = strlen(param_1);
+        if ((sVar1 - 1 < 0x40) && (pcVar2 = strstr(param_1,".."), pcVar2 == (char *)0x0)) {
+          pcVar2 = strpbrk(param_1,"\\/:*?\"<>|");
+          return (int)(pcVar2 == (char *)0x0);
+        }
+        return 0;
+      }
+  - tool: ghidra__list_strings
+    match: any
+    text: |
+      140002000: "%04u-%02u-%02uT%02u:%02u:%02uZ [%s] %s"
+      140002028: ".."
+      14000202c: "\\/:*?\"<>|"
+      140002038: "%s\\%s"
+      140002040: "C:\\ProgramData\\Logship\\spool"
+      140002060: "rb"
+      140002064: "Application"
+      14000207c: "System"
+      14000208c: "Setup"
+      140002098: "wevtutil.exe epl %ls \"%ls\\%ls.evtx\" /ow:true"
+      1400020f4: "C:\\ProgramData\\Logship\\export"
+      140002130: "C:\\Windows\\System32\\wevtutil.exe"
+      140002174: "cabinet.dll"
+      14000218c: "default"
+      140002194: "--export="
+      1400021a0: "cabinet.dll unavailable: shipping uncompressed.\n"
+      1400021d4: "current.lsb"
+      1400021e0: "No batch to ship.\n"
+      1400021f4: "info"
+      1400021fc: "%d byte(s) ready\n"
+  - tool: ghidra__string_uses
+    args: {substring: "wevtutil"}
+    text: |
+      140002098: "wevtutil.exe epl %ls \"%ls\\%ls.evtx\" /ow:true"
+          used at: From 1400013b0 in FUN_140001310 [DATA]
+      140002130: "C:\\Windows\\System32\\wevtutil.exe"
+          used at: From 140001406 in FUN_140001310 [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "spool"}
+    text: |
+      140002040: "C:\\ProgramData\\Logship\\spool"
+          used at: From 1400011d0 in FUN_140001180 [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "dll"}
+    text: |
+      140002174: "cabinet.dll"
+          used at: From 1400014c2 in FUN_1400014b0 [DATA]
+      1400021a0: "cabinet.dll unavailable: shipping uncompressed.\n"
+          used at: From 140001601 in FUN_1400014f0 [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "export"}
+    text: |
+      1400020f4: "C:\\ProgramData\\Logship\\export"
+          used at: From 1400013d4 in FUN_140001310 [DATA]
+      140002194: "--export="
+          used at: From 14000157f in FUN_1400014f0 [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "ProgramData"}
+    text: |
+      140002040: "C:\\ProgramData\\Logship\\spool"
+          used at: From 1400011d0 in FUN_140001180 [DATA]
+      1400020f4: "C:\\ProgramData\\Logship\\export"
+          used at: From 1400013d4 in FUN_140001310 [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "%s"}
+    text: |
+      140002000: "%04u-%02u-%02uT%02u:%02u:%02uZ [%s] %s"
+          used at: From 1400010b7 in FUN_140001080 [DATA]
+      140002038: "%s\\%s"
+          used at: From 1400011cd in FUN_140001180 [DATA]
