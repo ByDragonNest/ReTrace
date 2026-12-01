@@ -11,13 +11,23 @@
 State: a fresh temporary REFORGE_STATE_DIR is set BEFORE ReTrace is imported, whatever the
 environment says, so no run touches the operator's projects or reforge.db. A live model goes
 through `reforge.llm` and `model_gateway` like any model call, under the operating profile given
-with --profile (local default: local_only). Cloud needs --allow-cloud and a --max-usd ceiling.
+with --profile (local default: local_only), and through W2-13's `MeteredCall` under the ceiling.
+
+Cloud is decided by the endpoint, not the provider's name: an `anthropic:` model, or a `local:`
+model whose endpoint is neither this machine nor a host declared with --local-model-host, needs
+--allow-cloud and a finite --max-usd, and must be priced. A `local:` model under
+`--profile frontier` needs --allow-cloud too. An engagement scenario (not synthetic) goes to a
+cloud model only with an explicit --profile and --engagement-to-cloud.
+
+Writes: results, baselines and cassettes of an engagement scenario are refused anywhere inside a
+git work tree (any repository, not only this one).
 """
 from __future__ import annotations
 
 import argparse
 import atexit
 import json
+import math
 import os
 import platform
 import shutil
@@ -43,10 +53,55 @@ def cassette_path(directory: Path, scenario_id: str, repeat: int) -> Path:
 
 
 def _inside_repo(path: Path) -> bool:
+    """True when `path` lies inside ANY git work tree: it or an ancestor holds `.git` (a
+    directory, or the file a worktree has). The check walks the filesystem, so it follows the
+    filesystem's case rules (macOS is case-insensitive: `/USERS/x/repo` is the same tree)."""
     try:
-        return Path(path).resolve().is_relative_to(REPO_ROOT)
+        p = Path(os.path.abspath(os.path.expanduser(str(path))))
     except (OSError, ValueError):
-        return False
+        return True                          # cannot tell: refuse
+    for ancestor in (p, *p.parents):
+        if os.path.lexists(os.path.join(str(ancestor), ".git")):
+            return True
+    return os.path.normcase(str(p)).startswith(os.path.normcase(str(REPO_ROOT)))
+
+
+STATE_PREFIX = "retrace-evals-state-"
+STALE_AFTER_S = 24 * 3600
+
+
+def clean_stale_state(root: Optional[Path] = None, *, now: Optional[float] = None) -> int:
+    """Remove state directories earlier runs left behind (a killed run skips its atexit
+    cleanup) once they are a day old. Returns how many were removed."""
+    root = Path(root or tempfile.gettempdir())
+    now = time.time() if now is None else now
+    removed = 0
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return 0
+    for d in entries:
+        if not d.name.startswith(STATE_PREFIX) or d.is_symlink() or not d.is_dir():
+            continue
+        try:
+            age = now - d.stat().st_mtime
+        except OSError:
+            age = 0.0                        # vanished meanwhile: nothing to remove
+        if age > STALE_AFTER_S:
+            shutil.rmtree(d, ignore_errors=True)
+            removed += 1
+    return removed
+
+
+def _real_settings() -> Dict[str, Any]:
+    """The operator's settings file, read only (never written), from the state root ReTrace would
+    use outside the harness. {} when there is none or it cannot be read."""
+    root = os.environ.get("REFORGE_STATE_DIR") or str(REPO_ROOT)
+    try:
+        data = json.loads((Path(root) / "settings.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def parse(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -71,8 +126,16 @@ def parse(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--gate", action="store_true", help="exit 1 when a gated metric got worse")
     ap.add_argument("--write-baseline", type=Path, help="write the results as a baseline")
     ap.add_argument("--record-cassettes", type=Path, help="write one cassette per run here")
-    ap.add_argument("--allow-cloud", action="store_true", help="permit a cloud model")
-    ap.add_argument("--max-usd", type=float, help="spend ceiling for the whole invocation")
+    ap.add_argument("--allow-cloud", action="store_true",
+                    help="permit a model whose endpoint is a third party")
+    ap.add_argument("--max-usd", type=float, help="spend ceiling for the whole invocation; each "
+                    "run gets the remainder as its per-request ceiling")
+    ap.add_argument("--local-model-host", action="append", default=[],
+                    help="declare a lab machine you control as own compute (repeatable); "
+                         "otherwise REFORGE_LOCAL_MODEL_HOSTS")
+    ap.add_argument("--engagement-to-cloud", action="store_true",
+                    help="permit an engagement (non-synthetic) scenario to reach a cloud model; "
+                         "needs an explicit --profile")
     ap.add_argument("--profile", choices=("local_only", "hybrid", "frontier"),
                     help="operating profile for a live model")
     ap.add_argument("--base-url", help="local model endpoint (default: settings default)")
@@ -82,16 +145,40 @@ def parse(argv: Optional[List[str]] = None) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
-def _prepare_environment(a: argparse.Namespace) -> Dict[str, Any]:
-    """Environment for ReTrace, set before it is imported. Returns the model description."""
-    state = tempfile.mkdtemp(prefix="retrace-evals-state-")
+def _prepare_environment(a: argparse.Namespace, *, engagement: bool = False) -> Dict[str, Any]:
+    """Environment for ReTrace, set before it is imported. Returns the model description.
+
+    `engagement`: a selected scenario is not synthetic (client data)."""
+    kind, _, rest = a.model.partition(":")
+    if kind not in ("local", "anthropic", "scripted", "replay"):
+        raise SystemExit(f"unknown --model {a.model!r}")
+    if a.max_usd is not None and not (math.isfinite(a.max_usd) and a.max_usd > 0):
+        raise SystemExit(f"--max-usd must be a finite number above 0, not {a.max_usd!r}")
+    live = kind in ("local", "anthropic")
+    if live and not rest:
+        raise SystemExit(f"--model {kind}:<model> needs a model name")
+    if kind == "local" and a.profile == "frontier" and not a.allow_cloud:
+        raise SystemExit("--profile frontier lets a local: model's requests reach a third-party "
+                         "endpoint: it needs --allow-cloud and --max-usd")
+    if kind == "anthropic":
+        if not a.allow_cloud or a.max_usd is None:
+            raise SystemExit("a cloud model needs --allow-cloud and a --max-usd ceiling")
+        if engagement and not (a.profile and a.engagement_to_cloud):
+            raise SystemExit("an engagement scenario (not synthetic) goes to a cloud model only "
+                             "with an explicit --profile and --engagement-to-cloud")
+    real = _real_settings() if engagement else {}
+
+    state = tempfile.mkdtemp(prefix=STATE_PREFIX)
     atexit.register(shutil.rmtree, state, True)
     os.environ["REFORGE_STATE_DIR"] = state
-    kind, _, rest = a.model.partition(":")
     desc: Dict[str, Any] = {"kind": kind, "spec": a.model, "state_dir": state}
-    if kind in ("local", "anthropic"):
-        if not rest:
-            raise SystemExit(f"--model {kind}:<model> needs a model name")
+    hosts = list(a.local_model_host or [])
+    if not hosts and real.get("local_model_hosts"):
+        # An engagement run keeps the lab hosts the operator declared (read-only, never copied).
+        hosts = [str(h) for h in real.get("local_model_hosts") or []]
+    if hosts:
+        os.environ["REFORGE_LOCAL_MODEL_HOSTS"] = json.dumps(hosts)
+    if live:
         os.environ["REFORGE_LLM_PROVIDER"] = kind
         if kind == "local":
             os.environ["REFORGE_LOCAL_MODEL"] = rest
@@ -101,15 +188,9 @@ def _prepare_environment(a: argparse.Namespace) -> Dict[str, Any]:
                 os.environ["REFORGE_LOCAL_NUM_CTX"] = str(a.num_ctx)
             os.environ["REFORGE_OPERATING_PROFILE"] = a.profile or "local_only"
         else:
-            if not a.allow_cloud:
-                raise SystemExit("a cloud model needs --allow-cloud (and --max-usd)")
-            if a.max_usd is None:
-                raise SystemExit("a cloud model needs a spend ceiling: --max-usd")
             os.environ["REFORGE_ANTHROPIC_MODEL"] = rest
             os.environ["REFORGE_OPERATING_PROFILE"] = a.profile or "frontier"
         desc["model"] = rest
-    elif kind not in ("scripted", "replay"):
-        raise SystemExit(f"unknown --model {a.model!r}")
     return desc
 
 
@@ -143,36 +224,40 @@ def _model_memory(base_url: str) -> Optional[Dict[str, Any]]:
 
 def main(argv: Optional[List[str]] = None) -> int:
     a = parse(argv)
-    desc = _prepare_environment(a)
+    clean_stale_state()
+    # Scenario files are read without ReTrace (scenario.py imports none of it), so whether the
+    # selection holds engagement data is known before the environment is prepared.
+    from .scenario import discover
+
+    scenarios = discover(a.scenarios, a.only)
+    if not scenarios:
+        print("no scenario selected", file=sys.stderr)
+        return 2
+    engagement = not all(s.synthetic for s in scenarios)
+    if engagement:
+        for out, what in ((a.record_cassettes, "cassettes"), (a.json, "results"),
+                          (a.write_baseline, "a baseline")):
+            if out and _inside_repo(out):
+                raise SystemExit(f"refusing to write {what} of an engagement scenario inside a "
+                                 f"git work tree ({out})")
+    desc = _prepare_environment(a, engagement=engagement)
     if not a.verbose:
         import logging
         # The product logs each step for the analyst's terminal; here the results say it.
         logging.getLogger("reforge").setLevel(logging.ERROR)
     # ReTrace is imported only now, after REFORGE_STATE_DIR points at the temporary directory.
     from reforge import config, prompts
+    from reforge.model_gateway import BudgetExceeded
 
     from . import adapters, compare, harness
-    from .scenario import discover
 
     kind = desc["kind"]
     live = kind in ("local", "anthropic")
-    scenarios = discover(a.scenarios, a.only)
-    if not scenarios:
-        print("no scenario selected", file=sys.stderr)
-        return 2
     repeats = a.repeats or (5 if live else 1)
-    if a.record_cassettes and _inside_repo(a.record_cassettes) and not all(
-            s.synthetic for s in scenarios):
-        raise SystemExit("refusing to write cassettes of a non-synthetic (engagement) scenario "
-                         "inside the repository")
-    for out in (a.json, a.write_baseline):
-        if out and _inside_repo(out) and not all(s.synthetic for s in scenarios):
-            raise SystemExit("refusing to write results of an engagement scenario inside the "
-                             "repository")
-
     budget = adapters.Budget(a.max_usd)
+    cloud = {"allow_cloud": a.allow_cloud, "max_usd": a.max_usd}
     if live:
-        adapters.live_llm(kind)                  # refuses early: profile, endpoint, key
+        adapters.live_llm(kind, **cloud)          # refuses early: profile, endpoint, key, price
         if kind == "local":
             import asyncio
 
@@ -190,8 +275,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     skipped: List[str] = []
     model_label = desc.get("model") or desc["spec"]
     started = time.time()
+    stopped = ""
     for sc in scenarios:
+        if stopped:
+            skipped.append(f"{sc.id} (not started: {stopped})")
+            continue
         for k in range(repeats):
+            try:
+                budget.check()
+            except BudgetExceeded as exc:
+                stopped = f"--max-usd reached ({exc})"
+                skipped.append(f"{sc.id} r{k}+ (not started: {stopped})")
+                break
             path = provider_path
             if kind == "scripted":
                 policy = desc["spec"].partition(":")[2] or "reference"
@@ -213,7 +308,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             else:
                 # A fresh provider per run: its HTTP client belongs to the event loop of the run
                 # that built it, and each run has its own loop ("Event loop is closed" otherwise).
-                model = adapters.live_llm(kind)
+                model = adapters.live_llm(kind, **cloud)
                 model_name = str(config.active_model())
             res = harness.run_scenario(sc, model, repeat=k, authority=a.authority,
                                        provider_path=path, max_steps=a.max_steps, mode=a.mode,
@@ -277,7 +372,7 @@ def _portable(result: Dict[str, Any], keep_details: bool = True) -> Dict[str, An
                        if k in ("kind", "model", "provider", "authority", "repeats")}
         for r in out["runs"]:
             r.pop("details", None)
-            for k in ("wall_s", "cpu_s"):
+            for k in ("wall_s",):
                 r["metrics"].pop(k, None)
     return out
 

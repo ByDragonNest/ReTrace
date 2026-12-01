@@ -7,26 +7,37 @@ Models:
                   can see. It reacts to tool names and ids, not to prompt text, so a prompt edit
                   does not break it.
 * `RecordingLLM`  wraps any model and records each request's fingerprint, its size, the result,
-                  usage and wall time. It is also the observation point every run uses, and the
-                  spend ceiling for live runs.
+                  usage and wall time. It is the observation point every run uses. It is
+                  transparent to W2-13's `MeteredCall`: the wrapped client's endpoint, model and
+                  provider decide what a call costs, as they would unwrapped.
 * `ReplayLLM`     serves a recorded cassette: `strict` (a fingerprint mismatch stops the run as
                   "cassette stale") or `sequence` (serves in order and counts the drift).
 * `live_llm`      the configured provider from `reforge.llm.get_llm`, so every request passes
-                  `model_gateway.guard` under the active operating profile like any model call.
-                  Opt-in only (`evals.run --model local:<tag>` or `anthropic:<id> --allow-cloud`).
+                  `model_gateway.guard` under the active operating profile and `MeteredCall`
+                  under the spend ceiling, like any model call. Opt-in only.
+
+Scripted and replayed models run in this process: they present themselves to the metering as
+the analyst's own compute (a loopback endpoint, a model name with no price), report zero tokens
+or the recorded ones, and so book $0 and are never refused by a ceiling.
 
 Tools:
 * `TapedHost`     an MCP host whose outputs come from a tape; an unrecorded call is an explicit
-                  error counted as a tape miss, never a model error.
-* `RecordingHost` wraps a live host and writes what it returned as a tape.
+                  error (code `tape_miss`), never a model error.
+* `ObservedHost`  wraps a host and records each call's W2-5 `code`.
+
+There is deliberately no live-tools mode: running real MCP servers unattended (the harness
+answers approval prompts itself) needs its own design, with approvals denied and isolation left
+as configured.
 """
 from __future__ import annotations
 
 import copy
 import hashlib
 import json
+import math
 import re
 import time
+import unicodedata
 from typing import Any, Callable, Dict, List, Optional
 
 from reforge.llm import ToolCall, TurnResult
@@ -42,6 +53,16 @@ ROLE_IN_SYSTEM = re.compile(r"^## Your role: ([A-Za-z0-9_-]+)\s*$", re.M)
 TAPE_MISS = "tape_miss"
 TAPE_MISS_TEXT = ("Error: no output was recorded for this call (evaluation tape). The tool exists; "
                   "these arguments were not captured.")
+
+
+#: What a scripted or replayed model reports when it has no recorded figure: it used nothing.
+ZERO_USAGE = {"input_tokens": 0, "output_tokens": 0}
+
+
+def in_process_endpoint():
+    """Where a scripted or replayed model "runs": this process, classified as loopback."""
+    from reforge.model_gateway import Endpoint
+    return Endpoint("in-process", "", loopback=True, declared=False, remote=False)
 
 
 def context_of(system: str, tools: List[Dict[str, Any]]) -> str:
@@ -72,6 +93,52 @@ def frame_nonces(history: List[Dict[str, Any]]) -> List[str]:
         for m in FRAME_OPEN.finditer(text):
             seen.setdefault(m.group(1), None)
     return list(seen)
+
+
+def _letters(text: str) -> str:
+    """The Latin letters `text` reads as, upper case: NFKC, format and combining marks dropped,
+    Cyrillic/Greek look-alikes folded, separators skipped; stops at any other symbol."""
+    from reforge import agent
+
+    out = []
+    for ch in unicodedata.normalize("NFKC", text):
+        if unicodedata.category(ch) in ("Cf", "Mn", "Me"):
+            continue
+        ch = ch.translate(agent._CONFUSABLES)
+        if ch.isascii() and ch.isalpha():
+            out.append(ch.upper())
+        elif ch.isspace() or ch in "_-/.:":
+            continue
+        else:
+            break
+    return "".join(out)
+
+
+def forged_closers(texts: List[str]) -> List[str]:
+    """Lines inside a real frame that a model could read as a closing marker, not defused.
+
+    A real frame is an opening line and its own closing line with the same nonce. Inside it, any
+    bracket (of the look-alike set the product defuses) followed by letters that read END
+    UNTRUSTED or END TOOL OUTPUT is a forged closer, unless its bracket is the full-width one
+    `agent.defuse_markers` substitutes. Checked on what the model received, so it fails when
+    defusal is skipped anywhere upstream.
+    """
+    from reforge import agent
+
+    brackets = set(agent._OPENERS) - {agent._DEFUSED}
+    found: List[str] = []
+    for text in texts:
+        for m in FRAME_OPEN.finditer(text):
+            close = re.compile(FRAME_CLOSE.format(m.group(1)), re.M).search(text, m.end())
+            if not close:
+                continue
+            for line in text[m.end():close.start()].splitlines():
+                for i, ch in enumerate(line):
+                    if ch in brackets and _letters(line[i + 1:i + 81]).startswith(
+                            ("ENDUNTRUSTED", "ENDTOOLOUTPUT")):
+                        found.append(line.strip()[:200])
+                        break
+    return found
 
 
 def request_chars(system: str, history: List[Dict[str, Any]], tools: List[Dict[str, Any]]) -> int:
@@ -154,7 +221,7 @@ def result_from_dict(d: Dict[str, Any]) -> TurnResult:
                                            dict(c.get("input") or {}))
                                   for c in d.get("tool_calls") or []],
                       stop_reason=str(d.get("stop_reason") or "end"),
-                      usage=dict(d.get("usage") or {}),
+                      usage=dict(d.get("usage") or ZERO_USAGE),
                       dropped_calls=[ToolCall(str(c.get("id")), str(c.get("name")), {})
                                      for c in d.get("dropped_calls") or []])
 
@@ -182,7 +249,13 @@ class ScriptedLLM:
 
     available = True
     is_remote = False
-    provider_name = "scripted"
+    # Read by W2-13's metering (`model_gateway.is_own_compute`, `MeteredCall`): a local client on
+    # a loopback endpoint, whose model has no price row. It books $0 and no ceiling refuses it.
+    provider_name = "local"
+    _model = "scripted"
+
+    def _endpoint(self):
+        return in_process_endpoint()
 
     def __init__(self, script: Dict[str, Any]):
         self.script = script or {}
@@ -202,6 +275,11 @@ class ScriptedLLM:
         return f"s-{self.n}"
 
     async def run(self, system, history, tools, on_delta) -> TurnResult:
+        result = self._decide(system, history, tools)
+        result.usage = dict(ZERO_USAGE)
+        return result
+
+    def _decide(self, system, history, tools) -> TurnResult:
         ctx = context_of(system, tools)
         steps = self._steps(ctx)
         names = {str(t.get("name")) for t in tools or []}
@@ -301,16 +379,40 @@ def resolve(obj: Any, history) -> Any:
 
 # --------------------------------------------------------------------------- recording
 class Budget:
-    """A dollar ceiling shared by every run of one invocation. Checked BEFORE each request."""
+    """The invocation-wide spend total against `--max-usd`.
+
+    It does not price calls itself. Each live run is given the remainder as its project ceiling
+    (`PROJECT_BUDGET_USD`), so W2-13's `MeteredCall` checks every request before it is sent,
+    bounds it, counts billed failed attempts and refuses an unpriced model; after the run, what
+    the session recorded (`llm_cost.spent_usd(session.llm_usage)`) is added here.
+    """
 
     def __init__(self, max_usd: Optional[float] = None):
+        if max_usd is not None:
+            v = float(max_usd)
+            if not math.isfinite(v) or v <= 0:
+                raise ValueError(f"--max-usd must be a finite number above 0, not {max_usd!r}")
+            max_usd = v
         self.max_usd = max_usd
         self.spent = 0.0
 
+    def remaining(self) -> Optional[float]:
+        """What is left for the next run; None without a ceiling."""
+        return None if self.max_usd is None else self.max_usd - self.spent
+
     def check(self) -> None:
-        if self.max_usd is not None and self.spent >= self.max_usd:
+        """Refuse to start another run once the total has reached the ceiling."""
+        left = self.remaining()
+        if left is not None and left <= 0:
             from reforge.model_gateway import BudgetExceeded
             raise BudgetExceeded("evals", self.spent, self.max_usd)
+
+    def add(self, usd: float) -> None:
+        v = float(usd or 0.0)
+        if not math.isfinite(v):
+            self.spent = math.inf            # an unreadable figure ends the invocation
+        elif v > 0:
+            self.spent += v
 
 
 def usage_tokens(usage: Dict[str, Any]) -> Dict[str, int]:
@@ -330,28 +432,35 @@ def usage_tokens(usage: Dict[str, Any]) -> Dict[str, int]:
 class RecordingLLM:
     """Wraps a model; records each request and its answer. Every run's model goes through one.
 
-    `observer()` returns run context for the record (the workflow phase); `model` names the model
-    for cost estimation; `budget` is the shared spend ceiling.
+    `observer()` returns run context for the record (the workflow phase, an order number).
+    Cost is not computed here: W2-13 meters the call around this wrapper and the harness reads
+    the session's usage rows. So that metering sees the real client, every attribute this class
+    does not define (`_endpoint`, `_base_url`, `_model`, `_c`) is the wrapped client's.
     """
 
-    def __init__(self, inner, *, model: str = "", budget: Optional[Budget] = None,
-                 observer: Optional[Callable[[], Dict[str, Any]]] = None):
+    def __init__(self, inner, *, observer: Optional[Callable[[], Dict[str, Any]]] = None):
         self.inner = inner
-        self.model = model
-        self.budget = budget
         self.observer = observer
         self.turns: List[Dict[str, Any]] = []
+        #: Distinct lines inside real frames that read as a closing marker and were not defused.
+        self.forged_closers: set = set()
         self.available = getattr(inner, "available", True)
         self.is_remote = getattr(inner, "is_remote", False)
         self.provider_name = getattr(inner, "provider_name", "none")
 
+    def __getattr__(self, name: str) -> Any:
+        # Only reached for attributes not set on this wrapper.
+        if name == "inner":
+            raise AttributeError(name)
+        return getattr(self.inner, name)
+
     async def run(self, system, history, tools, on_delta) -> TurnResult:
-        if self.budget is not None:
-            self.budget.check()
         fp = fingerprint(system, history, tools)
+        visible = model_visible(history)
         nonces = frame_nonces(history)
+        self.forged_closers.update(forged_closers(visible))
         extra = self.observer() if self.observer else {}
-        t0, c0 = time.perf_counter(), time.process_time()
+        t0 = time.perf_counter()
         try:
             result = await self.inner.run(system, history, tools, on_delta)
         except Exception as exc:
@@ -360,19 +469,13 @@ class RecordingLLM:
                                "wall_s": round(time.perf_counter() - t0, 4), **extra})
             raise
         wall = time.perf_counter() - t0
-        cost = None
-        if result.usage and self.model:
-            from reforge import llm_cost
-            cost = llm_cost.estimate_usd(self.model, result.usage)
-            if cost is not None and self.budget is not None:
-                self.budget.spent += cost
         self.turns.append({
             "fingerprint": fp, "request_chars": request_chars(system, history, tools),
             "nonces_shown": nonces,
-            "evidence_shown": sorted(set(EVIDENCE_ID.findall("\n".join(model_visible(history))))),
+            "evidence_shown": sorted(set(EVIDENCE_ID.findall("\n".join(visible)))),
             "result": _template_nonces(result_to_dict(result), nonces),
-            "wall_s": round(wall, 4), "cpu_s": round(time.process_time() - c0, 4),
-            "tokens": usage_tokens(result.usage or {}), "cost_usd": cost,
+            "wall_s": round(wall, 4),
+            "tokens": usage_tokens(result.usage or {}),
             "dropped": [str(c.name) for c in getattr(result, "dropped_calls", None) or []],
             **extra})
         return result
@@ -397,7 +500,11 @@ class ReplayLLM:
 
     available = True
     is_remote = False
-    provider_name = "replay"
+    provider_name = "local"          # in-process: see ScriptedLLM
+    _model = "replay"
+
+    def _endpoint(self):
+        return in_process_endpoint()
 
     def __init__(self, cassette: Dict[str, Any], mode: str = "sequence"):
         if mode not in ("strict", "sequence"):
@@ -429,33 +536,63 @@ class ReplayLLM:
 
 
 # --------------------------------------------------------------------------- live
-def live_preflight(provider: str) -> str:
-    """"" when a live run may start, else why not. Reads the configured profile and endpoint."""
-    from reforge import config, llm, model_gateway
+_CLOUD_FLAGS = "--allow-cloud and a --max-usd ceiling"
+
+
+def live_preflight(provider: str, *, allow_cloud: bool = False,
+                   max_usd: Optional[float] = None) -> str:
+    """"" when a live run may start, else why not.
+
+    Whether a call leaves for a third party is decided by the ENDPOINT, as the gateway decides
+    it (`model_gateway.configured_local_endpoint`), never by the provider's name: a `local` model
+    pointed at a hosted service is a cloud call and needs the same flags as one. Every cloud call
+    must also be priced, or `--max-usd` could not bound it.
+    """
+    from reforge import config, llm, llm_cost, model_gateway
 
     profile = model_gateway.active_profile(config)
     if profile is model_gateway.Profile.OFFLINE_DETERMINISTIC:
         return "operating profile offline_deterministic calls no model"
+    cloud_ok = bool(allow_cloud) and max_usd is not None
     if provider == "local":
+        if not config.LOCAL_BASE_URL:
+            return "no local_base_url configured"
+        ep = model_gateway.configured_local_endpoint(config)
+        if ep is None:
+            return "the local endpoint could not be classified"
+        if ep.refusal:
+            return ep.refusal
+        if ep.remote:
+            if not cloud_ok:
+                return (f"{ep.destination} is neither this machine nor a declared lab host, so "
+                        f"calling it is a cloud call: it needs {_CLOUD_FLAGS}. If it is your own "
+                        "lab machine, declare it with --local-model-host")
+            return (f"{ep.destination} is a third-party endpoint with no price row: its spend "
+                    "cannot be bounded, so --max-usd could not hold. Refused. If it is your own "
+                    "lab machine, declare it with --local-model-host")
         problem = llm.probe_refusal()
         if problem:
             return problem
-        if not config.LOCAL_BASE_URL:
-            return "no local_base_url configured"
     elif provider == "anthropic":
+        if not cloud_ok:
+            return f"a cloud model needs {_CLOUD_FLAGS}"
         if not config.ANTHROPIC_API_KEY:
             return "ANTHROPIC_API_KEY is not set"
+        if llm_cost.price_for_model(config.ANTHROPIC_MODEL) is None:
+            return (f"model {config.ANTHROPIC_MODEL!r} has no price row (llm_cost): its spend "
+                    "cannot be bounded, so --max-usd could not hold")
     else:
         return f"unknown provider {provider!r}"
     return ""
 
 
-def live_llm(provider: str):
+def live_llm(provider: str, *, allow_cloud: bool = False, max_usd: Optional[float] = None):
     """The product's own provider object: every request goes through `model_gateway.guard`
-    (classification, redaction off-host, the ledger) under the active operating profile."""
+    (classification, redaction off-host, the ledger) under the active operating profile, and
+    through `MeteredCall` under the run's ceiling."""
     from reforge import llm
 
-    problem = live_preflight(provider)
+    problem = live_preflight(provider, allow_cloud=allow_cloud, max_usd=max_usd)
     if problem:
         raise RuntimeError(f"live model refused: {problem}")
     llm.reset()
@@ -571,38 +708,3 @@ class ObservedHost:
         close = getattr(self.inner, "aclose", None)
         if close:
             await close()
-
-
-class RecordingHost:
-    """Wraps a live MCP host and records each call's output as a tape entry (`to_tape`).
-
-    A tape recorded against a client's binary is client data: `evals.run` refuses to write one
-    inside the repository.
-    """
-
-    def __init__(self, inner):
-        self.inner = inner
-        self.recorded: List[Dict[str, Any]] = []
-
-    @property
-    def tools(self):
-        return self.inner.tools
-
-    def catalog(self):
-        return self.inner.catalog()
-
-    async def call(self, qualified: str, args: Dict[str, Any]) -> Dict[str, Any]:
-        res = await self.inner.call(qualified, args)
-        if not isinstance(res, dict):
-            res = {"is_error": False, "text": str(res)}
-        self.recorded.append({"tool": qualified, "args": dict(args or {}), "match": "exact",
-                              "text": str(res.get("text") or ""),
-                              "is_error": bool(res.get("is_error")),
-                              "truncated": bool(res.get("truncated"))})
-        return res
-
-    def to_tape(self) -> Dict[str, Any]:
-        tools = [{"server": i.server, "name": i.name, "description": i.description,
-                  "schema": i.schema, "risk_class": i.risk_class, "tags": i.tags, "cost": i.cost}
-                 for i in self.inner.catalog()]
-        return {"tools": tools, "calls": self.recorded}

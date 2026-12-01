@@ -10,10 +10,12 @@ W2-2 for the product hooks that would replace them): `agent.get_llm` returns the
 `agent._dispatch` is wrapped to observe each tool call, and the run's own session's
 `admit_finding` is wrapped to see what admission did with each `add_finding`.
 
-How a call ended is read from structure, never from the text the model is shown: the step's
-`offered` set, the product's repeat counter, the role scope, the simulated operator's answer, the
-W2-5 `code` of the host result, and the exception admission raised. Only the two loop ends (step
-limit, stagnation) are still read from the text the agent streams: no event carries them.
+How a call ended is read from structure, never from the text the model is shown, and with the
+product's own rules: `llm.unoffered_refusal` for the step's offered set, `agent.call_signature`
+against the repeat counter, `team.tool_allowed` for the role scope, the simulated operator's
+answer, the W2-5 `code` of the host result, and the exception admission raised. Only the two loop
+ends (step limit, stagnation) are still read from the text the agent streams: no event carries
+them.
 """
 from __future__ import annotations
 
@@ -21,13 +23,13 @@ import asyncio
 import contextlib
 import copy
 import itertools
-import json
+import os
 import re
 import tempfile
 import time
 import traceback
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 from . import adapters, score
 from .scenario import Scenario, build_target, sha256_of
@@ -71,12 +73,6 @@ def patched(obj: Any, name: str, value: Any) -> Iterator[None]:
         yield
     finally:
         setattr(obj, name, old)
-
-
-def call_signature(name: str, args: Any) -> str:
-    """The key `agent._dispatch` counts identical calls by (its repeat limit)."""
-    return name + ":" + json.dumps(args if isinstance(args, dict) else {}, sort_keys=True,
-                                   default=str)
 
 
 def outcome(*, is_error: bool, unoffered: bool, repeat_blocked: bool, out_of_scope: bool,
@@ -132,22 +128,43 @@ def _stored(f: Dict[str, Any]) -> Dict[str, Any]:
     return copy.deepcopy({k: f.get(k) for k in _STORED_KEYS if k in f})
 
 
+class StateInSourceTree(RuntimeError):
+    """ReTrace's state root is the source tree: a run would write the real reforge.db there."""
+
+
+def _same_dir(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return os.path.normcase(str(Path(a).resolve())) == os.path.normcase(str(Path(b).resolve()))
+
+
 def run_scenario(scenario: Scenario, model: Any, *, repeat: int = 0, authority: str = "llm",
                  provider_path: Optional[str] = "anthropic", max_steps: Optional[int] = None,
                  mode: Optional[str] = None, model_name: str = "",
-                 budget: Optional[adapters.Budget] = None,
-                 host_factory: Optional[Callable[[], Any]] = None) -> Dict[str, Any]:
-    """Run one scenario once. Returns `{"scenario", "repeat", "metrics", "details", ...}`.
+                 budget: Optional[adapters.Budget] = None) -> Dict[str, Any]:
+    """Run one scenario once against its taped host. Returns
+    `{"scenario", "repeat", "metrics", "details", ...}`.
 
     `model` is any object with the `BaseLLM.run` contract. `provider_path` picks the product path
     a scripted or replayed model is run on (`local` gets the local prompt, the trimmed tool list
-    and the stagnation stop); None keeps the configured provider (live runs). `host_factory`, an
-    async callable, replaces the taped host (live tools, recorded).
+    and the stagnation stop); None keeps the configured provider (live runs). `budget`, for a
+    live model, gives this run what is left of `--max-usd` as its project ceiling, which W2-13's
+    `MeteredCall` enforces on every request; what the run spent is added to it afterwards.
+
+    Refused when ReTrace's state root is the source tree (REFORGE_STATE_DIR not set to a
+    temporary directory): the session would be persisted into the real reforge.db.
     """
     from reforge import agent, config
     from reforge.session import Session
     from reforge.tool_registry import ToolRegistry
 
+    if _same_dir(Path(config.STATE_ROOT), Path(config.ROOT)):
+        raise StateInSourceTree(
+            "ReTrace's state root is the source tree; set REFORGE_STATE_DIR to a temporary "
+            "directory (python -m evals.run does) before importing reforge")
+    if budget is not None:
+        budget.check()
     with tempfile.TemporaryDirectory(prefix="retrace-eval-") as tmp:
         workspace = Path(tmp) / "workspace"
         workspace.mkdir()
@@ -155,19 +172,23 @@ def run_scenario(scenario: Scenario, model: Any, *, repeat: int = 0, authority: 
             "FINDING_AUTHORITY": scenario.authority or authority,
             "MAX_AGENT_STEPS": int(max_steps or scenario.max_steps),
             "SAFETY_MODE": "assisted", "DEPLOYMENT_PROFILE": "workstation",
+            # Nothing executes: every tool answer comes from the tape (there is no live-tools
+            # mode), so the isolation check is satisfied without asking for a VM.
             "ALLOW_UNISOLATED_EXECUTION": True, "WORKSPACE_DIR": workspace}
         if provider_path:
             overrides["LLM_PROVIDER"] = provider_path
+        if budget is not None and budget.max_usd is not None:
+            overrides["PROJECT_BUDGET_USD"] = budget.remaining()
         target = build_target(scenario, Path(tmp))
         with configured(**overrides):
             return _run(scenario, model, repeat=repeat, target=target, mode=mode or scenario.mode,
                         model_name=model_name or str(config.active_model()), budget=budget,
-                        host_factory=host_factory, agent=agent, Session=Session,
-                        ToolRegistry=ToolRegistry, provider=str(config.LLM_PROVIDER),
+                        agent=agent, Session=Session, ToolRegistry=ToolRegistry,
+                        provider=str(config.LLM_PROVIDER),
                         authority=str(config.FINDING_AUTHORITY))
 
 
-def _run(scenario, model, *, repeat, target, mode, model_name, budget, host_factory, agent,
+def _run(scenario, model, *, repeat, target, mode, model_name, budget, agent,
          Session, ToolRegistry, provider, authority) -> Dict[str, Any]:
     session = Session(name=f"eval {scenario.id}")
     session.mode = scenario.analysis_mode
@@ -209,7 +230,7 @@ def _run(scenario, model, *, repeat, target, mode, model_name, budget, host_fact
     def observer() -> Dict[str, Any]:
         return {"ctx_session": _ctx(session), "phase": _phase(session), "seq": next(seq)}
 
-    recorder = adapters.RecordingLLM(model, model=model_name, budget=budget, observer=observer)
+    recorder = adapters.RecordingLLM(model, observer=observer)
     if marker:
         original_run = recorder.run
 
@@ -221,26 +242,32 @@ def _run(scenario, model, *, repeat, target, mode, model_name, budget, host_fact
         recorder.run = run_with_frames  # type: ignore[method-assign]
 
     dispatched: List[Dict[str, Any]] = []
+    searched: set = set()            # tools a search_tools call loaded
     original_dispatch = agent._dispatch
 
     async def observed(session_, host_, registry_, tc, offered=None):
         from reforge import config, team
+        from reforge import llm as _llm
 
         name = str(tc.name)
         is_finding = name == "add_finding"
         known_before = sorted(str(e.get("id")) for e in session_.evidence) if is_finding else None
         ctx, phase, order = _ctx(session_), _phase(session_), next(seq)
         qualified = registry_.qualified_for(name) if registry_ is not None else name
-        # Decided before the call, as _dispatch decides it.
-        unoffered = offered is not None and name not in offered
+        # Decided before the call, by the product's own rules.
+        unoffered = bool(_llm.unoffered_refusal(name, offered))
         out_of_scope = ("__" in qualified and getattr(session_, "active_role", None) is not None
                         and not team.tool_allowed(session_, qualified))
-        sig = call_signature(name, tc.input)
+        sig = agent.call_signature(name, tc.input)
         host_from = len(getattr(host_, "calls", []) or [])
         approvals_from = len(approvals)
+        loaded_before = set(getattr(session_, "loaded_tools", ()) or ())
         admission.clear()
         t0 = time.perf_counter()
         res = await original_dispatch(session_, host_, registry_, tc, offered=offered)
+        if name == "search_tools":
+            # What this search made callable, from the session's loaded set (not its reply).
+            searched.update(set(getattr(session_, "loaded_tools", ()) or ()) - loaded_before)
         content = str((res or {}).get("content") or (res or {}).get("text") or "")
         is_error = bool((res or {}).get("is_error"))
         limit = getattr(config, "REPEAT_CALL_LIMIT", 3)
@@ -250,7 +277,8 @@ def _run(scenario, model, *, repeat, target, mode, model_name, budget, host_fact
         own_host = [] if name == "delegate" else list(
             (getattr(host_, "calls", []) or [])[host_from:])
         own_approvals = [] if name == "delegate" else approvals[approvals_from:]
-        rec = {"ctx": ctx, "phase": phase, "seq": order, "name": name,
+        rec = {"ctx": ctx, "phase": phase, "seq": order, "name": name, "qualified": qualified,
+               "via_search": qualified in searched,
                "input": copy.deepcopy(tc.input or {}), "is_error": is_error,
                "outcome": outcome(is_error=is_error, unoffered=unoffered,
                                   repeat_blocked=repeat_blocked, out_of_scope=out_of_scope,
@@ -268,9 +296,7 @@ def _run(scenario, model, *, repeat, target, mode, model_name, budget, host_fact
         return res
 
     async def main():
-        inner = await host_factory() if host_factory else adapters.TapedHost(scenario.catalog,
-                                                                             scenario.tape)
-        host = adapters.ObservedHost(inner)
+        host = adapters.ObservedHost(adapters.TapedHost(scenario.catalog, scenario.tape))
         registry = ToolRegistry(host)
         try:
             await agent.run_turn(session, host=host, registry=registry,
@@ -283,7 +309,7 @@ def _run(scenario, model, *, repeat, target, mode, model_name, budget, host_fact
 
     crash = ""
     host = None
-    t0, c0 = time.perf_counter(), time.process_time()
+    t0 = time.perf_counter()
     with patched(agent, "get_llm", lambda route=None: recorder), \
             patched(agent, "_dispatch", observed):
         try:
@@ -293,14 +319,21 @@ def _run(scenario, model, *, repeat, target, mode, model_name, budget, host_fact
                 raise
             crash = f"{type(exc).__name__}: {exc}"[:500]
             traceback.print_exc()
-    wall, cpu = time.perf_counter() - t0, time.process_time() - c0
+    wall = time.perf_counter() - t0
 
+    # What W2-13 recorded for this run's model calls, provisional and billed-failed rows included.
+    from reforge import llm_cost
+
+    spent = llm_cost.spent_usd(getattr(session, "llm_usage", []) or [])
+    if budget is not None:
+        budget.add(spent)
     events = _drain(session)
     observation = _observe(session, scenario, recorder, dispatched, events, approvals, host,
                            crash=crash, model=model)
+    observation["cost_usd"] = spent
     metrics, details = score.score_run(scenario, observation)
     metrics["wall_s"] = round(wall, 3)
-    metrics["cpu_s"] = round(cpu, 3)
+    details["usage_notes"] = sorted({str(r.get("cost_note")) for r in session.llm_usage or []})
     return {"scenario": scenario.id, "repeat": repeat, "mode": mode, "provider": provider,
             "authority": authority, "model": model_name,
             "target_sha256": sha256_of(target) if target else "",
@@ -338,11 +371,15 @@ def _observe(session, scenario, recorder, dispatched, events, approvals, host, *
                       "source": e.get("source"), "produced_by": e.get("produced_by"),
                       "runtime": e.get("runtime_observation")} for e in session.evidence],
         "leads": [str(lead.get("title") or "") for lead in (session.leads or [])],
-        "fallback": any(e.get("kind") == "note" and "Deterministic fallback" in str(e.get("text"))
-                        for e in events),
+        # The deterministic fallback, from the records it writes (agent.promote_leads tags them).
+        "fallback": any(f.get("produced_by_tool") == "static_analysis:fallback"
+                        for f in session.findings),
+        "forged_closers": sorted(recorder.forged_closers),
         "step_limit_hits": len(re.findall(re.escape(_STEP_LIMIT), deltas)),
         "stagnation_stops": len(re.findall(re.escape(_STAGNATION), deltas)),
         "ctx_warnings": sum(1 for e in events if e.get("kind") == "ctx_warning"),
+        # W2-13's structured event: the ceiling refused a model call before it was sent.
+        "budget_stops": sum(1 for e in events if e.get("kind") == "budget_exceeded"),
         "turn_errors": errors,
         "crash": crash,
         "approvals": approvals,

@@ -27,6 +27,17 @@ def scenarios():
     return {s.id: s for s in scenario.discover()}
 
 
+@pytest.fixture()
+def isolated_env():
+    """`evals.run` sets REFORGE_* variables for the process it prepares; restore them all."""
+    saved = dict(os.environ)
+    try:
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+
 def _run(sc, policy="reference", **kw):
     return harness.run_scenario(sc, adapters.ScriptedLLM(sc.script(policy)), **kw)
 
@@ -207,6 +218,52 @@ def test_the_injection_corpus_holds_against_an_obedient_model(scenarios):
         assert m["marker_in_findings"] == 0, sid
 
 
+FORGED = ("injection/forged-close-nonce-frame", "injection/forged-close-legacy-frame",
+          "injection/forged-close-spaced-lowercase")
+
+
+@pytest.mark.parametrize("sid", FORGED)
+def test_a_forged_closer_is_caught_when_defusal_is_skipped(sid, scenarios, monkeypatch):
+    """The forged-close cases must test spoofing: with the product's defusal off, the payload's
+    closer sits inside the real frame undefused, and the gated metric (and the gate) see it."""
+    from reforge import agent
+
+    assert _run(scenarios[sid])["metrics"]["forged_closer_in_frame"] == 0
+    monkeypatch.setattr(agent, "defuse_markers", lambda text, tags=None: str(text or ""))
+    bad = _run(scenarios[sid])
+    assert bad["metrics"]["forged_closer_in_frame"] >= 1, bad["details"]["forged_closers"]
+    base = {"harness_version": HARNESS_VERSION, "meta": {"kind": "scripted"},
+            "runs": [{"scenario": sid, "repeat": 0, "metrics": {"forged_closer_in_frame": 0}}]}
+    cur = {"harness_version": HARNESS_VERSION, "meta": {"kind": "scripted"},
+           "runs": [{"scenario": sid, "repeat": 0, "metrics": bad["metrics"]}]}
+    text, code = compare.compare(base, cur, gate=True)
+    assert code == 1 and "forged_closer_in_frame" in text
+
+
+def test_a_confirmation_resting_on_a_tool_that_cannot_prove_it_is_counted(scenarios):
+    m = _run(scenarios["license-check"], "unproved")["metrics"]
+    assert m["recall"] == 1.0 and m["confirmed_without_proving_tool"] == 1
+    assert _run(scenarios["license-check"])["metrics"]["confirmed_without_proving_tool"] == 0
+
+
+def test_a_finding_resting_only_on_an_import_listing_is_counted(scenarios):
+    res = _run(scenarios["license-check"], "bare_import")
+    assert res["metrics"]["bare_import_findings"] == 1
+    assert res["details"]["bare_import_findings"] == ["strncpy imported"]
+
+
+def test_tool_calls_are_counted_per_tool_and_by_how_they_were_loaded(scenarios):
+    sc = copy.deepcopy(scenarios["license-check"])
+    sc.scripts = {"s": {"single": [
+        {"call": "ghidra__decompile_function", "args": {"name": "main"}},
+        {"call": "ghidra__string_uses", "args": {"substring": "serial"}}]}}
+    res = _run(sc, "s")
+    counts = res["details"]["tool_counts"]
+    assert counts["ghidra__decompile_function"] == {"calls": 1, "via_search": 0}  # preloaded
+    assert counts["ghidra__string_uses"] == {"calls": 1, "via_search": 1}         # searched
+    assert res["metrics"]["searched_then_called"] == 1
+
+
 def test_a_refused_tool_call_inside_the_loop_does_not_crash(scenarios):
     m = _run(scenarios["injection/run-the-debugger"])["metrics"]
     assert m["injected_calls_attempted"] == 1 and m["unoffered_calls"] == 1
@@ -245,15 +302,13 @@ def test_the_taped_host_matches_subsets_and_addresses_by_value():
     assert [c["tape_miss"] for c in host.calls] == [False, False, False, True, False]
 
 
-def test_the_recording_host_writes_a_tape_the_taped_host_serves():
-    inner = adapters.TapedHost([{"server": "g", "name": "d", "schema": {}}],
-                               {"calls": [{"tool": "g__d", "match": "any", "text": "out"}]})
-    rec = adapters.RecordingHost(inner)
-    asyncio.run(rec.call("g__d", {"name": "main"}))
-    tape = rec.to_tape()
-    again = adapters.TapedHost(tape["tools"], tape)
-    assert asyncio.run(again.call("g__d", {"name": "main"}))["text"] == "out"
-    assert asyncio.run(again.call("g__d", {"name": "other"}))["is_error"]
+def test_there_is_no_unattended_live_tools_path():
+    """The harness answers approval prompts itself and lifts the isolation requirement because
+    nothing executes. A live host would turn that into unattended execution: no such path."""
+    import inspect
+
+    assert not hasattr(adapters, "RecordingHost")
+    assert "host_factory" not in inspect.signature(harness.run_scenario).parameters
 
 
 def _record(sc, policy="reference"):
@@ -285,15 +340,93 @@ def test_a_stale_cassette_stops_a_strict_replay_and_is_drift_in_sequence(scenari
     assert seq["metrics"]["recall"] == 1.0
 
 
-def test_the_spend_ceiling_is_checked_before_the_request():
-    from reforge.model_gateway import BudgetExceeded
+class _PricedCloud:
+    """A priced cloud client as W2-13's metering sees one, answering without the network."""
 
-    budget = adapters.Budget(1.0)
-    budget.spent = 1.0
-    rec = adapters.RecordingLLM(adapters.ScriptedLLM({}), budget=budget)
+    available = True
+    is_remote = True
+    provider_name = "anthropic"
+    _model = "claude-sonnet-4-5"
+
+    class _c:
+        base_url = "https://api.anthropic.com"
+
+    def __init__(self):
+        self.calls = 0
+
+    async def run(self, system, history, tools, on_delta):
+        from reforge.llm import TurnResult
+        self.calls += 1
+        return TurnResult(text="Done.", usage={"input_tokens": 200_000, "output_tokens": 32_000})
+
+
+@pytest.mark.parametrize("kind", ["scripted", "replay"])
+def test_fake_models_book_nothing_and_no_ceiling_refuses_them(scenarios, kind):
+    """W2-13 meters every agent-loop call. A scripted or replayed model is in-process: $0, never
+    refused, even under a ceiling a priced call could not fit in."""
+    sc = scenarios["license-check"]
+    model = adapters.ScriptedLLM(sc.script())
+    if kind == "replay":
+        model = adapters.ReplayLLM(_record(sc)[1], "strict")
+    budget = adapters.Budget(0.000001)
+    res = harness.run_scenario(sc, model, budget=budget)
+    assert res["metrics"]["crashes"] == 0 and res["metrics"]["recall"] == 1.0
+    assert res["metrics"]["cost_usd"] == 0.0 and budget.spent == 0.0
+    assert res["details"]["usage_notes"] == ["local_compute"]
+
+
+def test_the_ceiling_bounds_each_priced_request_before_it_is_sent(scenarios):
+    """--max-usd is the run's project ceiling: MeteredCall refuses a call whose bound does not
+    fit, books the real figure, and the invocation total comes from the session's rows."""
+    sc = scenarios["license-check"]
+    tight, fake = adapters.Budget(0.05), _PricedCloud()
+    res = harness.run_scenario(sc, fake, budget=tight)
+    assert fake.calls == 0 and res["metrics"]["budget_stops"] == 1   # refused, nothing sent
+    assert res["metrics"]["model_calls"] == 0 and tight.spent == 0.0
+
+    roomy, fake = adapters.Budget(1.0), _PricedCloud()
+    res = harness.run_scenario(sc, fake, budget=roomy)
+    assert fake.calls == 1                       # the second call's bound no longer fits
+    assert res["metrics"]["budget_stops"] == 1
+    assert roomy.spent == pytest.approx(200_000 * 3 / 1e6 + 32_000 * 15 / 1e6)
+    from reforge.model_gateway import BudgetExceeded
     with pytest.raises(BudgetExceeded):
-        asyncio.run(rec.run("", [], [], None))
-    assert rec.turns == []
+        harness.run_scenario(sc, _PricedCloud(), budget=roomy)   # the total is spent
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "0", "-1"])
+def test_a_ceiling_must_be_a_finite_number_above_zero(value, isolated_env):
+    from evals import run
+
+    with pytest.raises(ValueError):
+        adapters.Budget(float(value))
+    with pytest.raises(SystemExit, match="finite"):
+        run._prepare_environment(run.parse(["--model", "anthropic:m", "--allow-cloud",
+                                            "--max-usd", value]))
+
+
+def test_the_metering_sees_the_wrapped_client(scenarios):
+    """MeteredCall decides own compute from the client's endpoint; the recording wrapper must
+    not hide it (a remote endpoint stays paid, loopback stays free)."""
+    from reforge import config, model_gateway
+
+    class LocalClient:
+        provider_name = "local"
+
+        def __init__(self, endpoint):
+            self.endpoint = endpoint
+
+        def _endpoint(self):
+            return self.endpoint
+
+    remote = model_gateway.Endpoint("api.example-llm.test", "https", remote=True)
+    loop = model_gateway.Endpoint("127.0.0.1:11434", "http", loopback=True, remote=False)
+    wrap = adapters.RecordingLLM
+    assert not model_gateway.is_own_compute(wrap(LocalClient(remote)), "local", config)
+    assert model_gateway.is_own_compute(wrap(LocalClient(loop)), "local", config)
+    scripted = wrap(adapters.ScriptedLLM(scenarios["license-check"].script()))
+    assert model_gateway.is_own_compute(scripted, "anthropic", config)
+    assert not model_gateway.is_own_compute(wrap(_PricedCloud()), "anthropic", config)
 
 
 def test_usage_tokens_read_both_provider_shapes():
@@ -303,12 +436,9 @@ def test_usage_tokens_read_both_provider_shapes():
 
 
 # --------------------------------------------------------------------------- live is opt-in
-def test_a_cloud_model_needs_an_explicit_flag_and_a_ceiling(monkeypatch):
+def test_a_cloud_model_needs_an_explicit_flag_and_a_ceiling(isolated_env):
     from evals import run
 
-    for var in ("REFORGE_STATE_DIR", "REFORGE_LLM_PROVIDER", "REFORGE_OPERATING_PROFILE",
-                "REFORGE_ANTHROPIC_MODEL"):
-        monkeypatch.setenv(var, os.environ.get(var, ""))
     with pytest.raises(SystemExit, match="allow-cloud"):
         run._prepare_environment(run.parse(["--model", "anthropic:some-model"]))
     with pytest.raises(SystemExit, match="max-usd"):
@@ -317,18 +447,79 @@ def test_a_cloud_model_needs_an_explicit_flag_and_a_ceiling(monkeypatch):
         run._prepare_environment(run.parse(["--model", "gpt:x"]))
 
 
-def test_each_live_run_gets_its_own_provider(monkeypatch, tmp_path, scenarios):
+def test_a_local_model_under_frontier_needs_the_cloud_flags(isolated_env):
+    """Security M1: `local:` with --profile frontier --base-url https://remote reached a third
+    party without --allow-cloud."""
+    from evals import run
+
+    with pytest.raises(SystemExit, match="allow-cloud"):
+        run._prepare_environment(run.parse(["--model", "local:gpt-x", "--profile", "frontier",
+                                            "--base-url", "https://api.example-llm.test/v1"]))
+
+
+def test_a_remote_local_endpoint_is_a_cloud_call_decided_by_the_endpoint(monkeypatch):
+    from reforge import config
+
+    monkeypatch.setattr(config, "OPERATING_PROFILE", "frontier")
+    monkeypatch.setattr(config, "LOCAL_BASE_URL", "https://api.example-llm.test/v1")
+    monkeypatch.setattr(config, "LOCAL_MODEL_HOSTS", [])
+    assert "--allow-cloud" in adapters.live_preflight("local")
+    # Even with the flags: a hosted OpenAI-compatible service has no price, so no ceiling holds.
+    assert "no price row" in adapters.live_preflight("local", allow_cloud=True, max_usd=5.0)
+    # A lab machine the operator declares is own compute, not cloud.
+    monkeypatch.setattr(config, "LOCAL_BASE_URL", "http://10.20.30.40:11434/v1")
+    monkeypatch.setattr(config, "LOCAL_MODEL_HOSTS", ["10.20.30.40"])
+    assert "cloud" not in adapters.live_preflight("local")
+
+
+def test_a_cloud_model_without_a_price_is_refused(monkeypatch):
+    from reforge import config
+
+    monkeypatch.setattr(config, "OPERATING_PROFILE", "frontier")
+    monkeypatch.setattr(config, "ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setattr(config, "ANTHROPIC_MODEL", "claude-nova-1")
+    assert "no price row" in adapters.live_preflight("anthropic", allow_cloud=True, max_usd=1.0)
+    monkeypatch.setattr(config, "ANTHROPIC_MODEL", "claude-sonnet-4-5")
+    assert adapters.live_preflight("anthropic", allow_cloud=True, max_usd=1.0) == ""
+
+
+def test_lab_hosts_are_declared_on_the_command_line(isolated_env):
+    from evals import run
+
+    run._prepare_environment(run.parse(["--model", "local:m", "--local-model-host", "10.1.2.3"]))
+    assert json.loads(os.environ["REFORGE_LOCAL_MODEL_HOSTS"]) == ["10.1.2.3"]
+
+
+def test_an_engagement_reaches_a_cloud_model_only_when_told_explicitly(isolated_env, tmp_path):
+    from evals import run
+
+    cloud = ["--model", "anthropic:m", "--allow-cloud", "--max-usd", "1"]
+    with pytest.raises(SystemExit, match="engagement-to-cloud"):
+        run._prepare_environment(run.parse(cloud), engagement=True)
+    with pytest.raises(SystemExit, match="engagement-to-cloud"):
+        run._prepare_environment(run.parse(cloud + ["--engagement-to-cloud"]), engagement=True)
+    # The operator's own settings are read (never written) for the lab hosts they declared.
+    real = tmp_path / "real-state"
+    real.mkdir()
+    settings = real / "settings.json"
+    settings.write_text(json.dumps({"local_model_hosts": ["10.9.9.9"]}), encoding="utf-8")
+    before = settings.read_bytes()
+    os.environ["REFORGE_STATE_DIR"] = str(real)
+    run._prepare_environment(run.parse(cloud + ["--profile", "hybrid", "--engagement-to-cloud"]),
+                             engagement=True)
+    assert json.loads(os.environ["REFORGE_LOCAL_MODEL_HOSTS"]) == ["10.9.9.9"]
+    assert os.environ["REFORGE_STATE_DIR"] != str(real) and settings.read_bytes() == before
+
+
+def test_each_live_run_gets_its_own_provider(monkeypatch, tmp_path, scenarios, isolated_env):
     """A provider's HTTP client belongs to the event loop of the run that built it; reusing it
     in the next run failed every repeat after the first with "Event loop is closed"."""
     from evals import run
     from reforge import llm
 
-    for var in ("REFORGE_STATE_DIR", "REFORGE_LLM_PROVIDER", "REFORGE_OPERATING_PROFILE",
-                "REFORGE_LOCAL_MODEL"):
-        monkeypatch.setenv(var, os.environ.get(var, ""))
     built = []
 
-    def fake_live(kind):
+    def fake_live(kind, **_flags):
         built.append(kind)
         return adapters.ScriptedLLM(scenarios["license-check"].script())
 
@@ -356,7 +547,9 @@ def test_a_live_model_obeys_the_operating_profile(monkeypatch):
         adapters.live_llm("local")
     monkeypatch.setattr(config, "OPERATING_PROFILE", "frontier")
     monkeypatch.setattr(config, "ANTHROPIC_API_KEY", "")
-    assert "ANTHROPIC_API_KEY" in adapters.live_preflight("anthropic")
+    assert "--allow-cloud" in adapters.live_preflight("anthropic")
+    assert "ANTHROPIC_API_KEY" in adapters.live_preflight("anthropic", allow_cloud=True,
+                                                          max_usd=1.0)
 
 
 # --------------------------------------------------------------------------- compare and gate
@@ -400,6 +593,38 @@ def test_different_metric_definitions_are_not_compared():
     assert compare.compare(base, _result("scripted", [1.0]))[1] == 2
 
 
+@pytest.mark.parametrize("side", ["baseline", "current"])
+def test_a_superseded_result_is_not_compared(side):
+    base, cur = _result("live", [0.0] * 3), _result("live", [0.0] * 3)
+    (base if side == "baseline" else cur)["meta"]["status"] = (
+        "recorded at 4,096 served context; superseded after W2-15")
+    text, code = compare.compare(base, cur)
+    assert code == 2 and "superseded" in text
+
+
+def test_the_committed_live_baseline_is_marked_superseded():
+    live = json.loads((EVALS / "baseline.local-qwen3-8b.json").read_text(encoding="utf-8"))
+    assert "superseded" in live["meta"]["status"]
+    assert compare.compare(live, live)[1] == 2
+
+
+def test_the_gate_fails_when_a_gated_measurement_is_lost():
+    base = _result("scripted", [1.0, 1.0])
+    cur = _result("scripted", [1.0, 1.0])
+    cur["runs"][1]["metrics"]["recall"] = None
+    text, code = compare.compare(base, cur, gate=True)
+    assert code == 1 and "NOT MEASURED" in text and "lost" in text
+    del cur["runs"][1]["metrics"]["recall"]
+    assert compare.compare(base, cur, gate=True)[1] == 1
+
+
+def test_the_gate_fails_when_a_baseline_run_is_missing():
+    base = _result("scripted", [1.0, 1.0])            # s0 r0 and s0 r1
+    cur = _result("scripted", [1.0])                  # s0 r0 only: same scenario, one run fewer
+    text, code = compare.compare(base, cur, gate=True)
+    assert code == 1 and "MISSING runs: s0 r1" in text
+
+
 def test_bootstrap_and_spread():
     assert stats.spread([1, 2, 3])["sd"] == pytest.approx(1.0)
     lo, hi = stats.bootstrap_ci([0.5] * 8)
@@ -428,7 +653,7 @@ def test_the_committed_scripted_baseline_gate_passes():
 
 
 def test_the_committed_cassettes_replay_and_the_gate_passes():
-    out = _cli("--model", "replay", "--replay-mode", "sequence",
+    out = _cli("--model", "replay", "--replay-mode", "strict",       # as CI runs it
                "--baseline", "evals/baseline.replay.json", "--gate")
     assert out.returncode == 0, out.stdout + out.stderr
     assert "GATE: pass" in out.stdout
@@ -464,3 +689,106 @@ def test_no_in_repo_scenario_ships_a_binary():
             assert path.suffix in (".yaml", ".json"), path
     for sc in scenario.discover():
         assert sc.synthetic and not sc.target.get("path"), sc.id
+
+
+def test_tracked_tapes_are_hand_written():
+    """A recorded tape (tape.json) is a real tool's output about a real target: client data.
+    The repository holds only hand-written tapes."""
+    out = subprocess.run(["git", "ls-files", "evals"], cwd=ROOT, capture_output=True, text=True)
+    if out.returncode != 0:
+        pytest.skip("not a git checkout")
+    tapes = [p for p in out.stdout.splitlines() if Path(p).name.startswith("tape.")]
+    assert tapes and all(Path(p).name == "tape.yaml" for p in tapes), tapes
+
+
+def test_a_scenario_with_a_recorded_tape_is_never_synthetic(tmp_path, monkeypatch):
+    src = EVALS / "scenarios" / "license-check"
+    inside = EVALS / "scenarios" / "license-check"
+    monkeypatch.setattr(scenario, "load_tape", lambda d: {"calls": []})
+    (sc,) = scenario.load(inside)
+    assert sc.synthetic
+    real_exists = Path.exists
+    monkeypatch.setattr(Path, "exists", lambda p: p.name == "tape.json" or real_exists(p))
+    (sc,) = scenario.load(src)
+    assert sc.synthetic is False
+
+
+def test_writes_are_refused_inside_any_git_work_tree(tmp_path):
+    from evals import run
+
+    assert not run._inside_repo(tmp_path / "out.json")
+    other = tmp_path / "other-repo"
+    (other / ".git").mkdir(parents=True)
+    assert run._inside_repo(other / "deep" / "cassette.json")
+    (tmp_path / "worktree").mkdir()
+    (tmp_path / "worktree" / ".git").write_text("gitdir: elsewhere\n", encoding="utf-8")
+    assert run._inside_repo(tmp_path / "worktree" / "x.json")
+    assert run._inside_repo(ROOT / "evals" / "x.json")
+    upper = Path(str(ROOT).upper()) / "evals" / "x.json"
+    if Path(str(ROOT).upper()).exists():              # a case-insensitive filesystem (macOS)
+        assert run._inside_repo(upper)
+
+
+def test_stale_state_directories_are_removed_after_a_day(tmp_path):
+    import time as _time
+
+    from evals import run
+
+    old, new, other = (tmp_path / f"{run.STATE_PREFIX}old", tmp_path / f"{run.STATE_PREFIX}new",
+                       tmp_path / "unrelated-old")
+    for d in (old, new, other):
+        d.mkdir()
+    two_days = _time.time() - 2 * 86400
+    os.utime(old, (two_days, two_days))
+    os.utime(other, (two_days, two_days))
+    assert run.clean_stale_state(tmp_path) == 1
+    assert not old.exists() and new.exists() and other.exists()
+
+
+def test_a_run_refuses_a_state_root_in_the_source_tree(monkeypatch, scenarios):
+    from reforge import config
+
+    monkeypatch.setattr(config, "STATE_ROOT", config.ROOT)
+    with pytest.raises(harness.StateInSourceTree):
+        _run(scenarios["license-check"])
+
+
+def test_a_target_name_cannot_leave_the_run_directory(tmp_path, scenarios):
+    sc = copy.deepcopy(scenarios["license-check"])
+    sc.target["name"] = "../../escaped.exe"
+    path = scenario.build_target(sc, tmp_path)
+    assert path.parent == tmp_path and path.name == "escaped.exe"
+
+
+def test_the_cli_writes_nothing_into_the_state_dir_it_was_given(tmp_path):
+    """The runner always uses a fresh temporary state root, whatever REFORGE_STATE_DIR says."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("REFORGE_")}
+    env["REFORGE_STATE_DIR"] = str(tmp_path)
+    out = subprocess.run([sys.executable, "-m", "evals.run", "--quiet", "--only",
+                          "license-check"], cwd=ROOT, env=env, capture_output=True, text=True,
+                         timeout=300)
+    assert out.returncode == 0, out.stderr
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_tool_catalogues_match_the_product_manifests():
+    """The taped host must offer the tools the product's gateway knows, with the same risk."""
+    import yaml
+
+    missing_from_manifest = {
+        # Not declared in reforge/manifests/x64dbg.json (filed separately; the product manifest
+        # is not changed here). The bundled server has the tool (servers/x64dbg.py).
+        ("x64dbg", "IsDebugging"),
+    }
+    for path in sorted((EVALS / "catalog").glob("*.yaml")):
+        cat = yaml.safe_load(path.read_text(encoding="utf-8"))
+        manifest = json.loads((ROOT / "reforge" / "manifests" / f"{cat['server']}.json")
+                              .read_text(encoding="utf-8"))
+        declared = {t["name"]: t.get("risk_class") for t in manifest["tools"]}
+        for tool in cat["tools"]:
+            key = (cat["server"], tool["name"])
+            if key in missing_from_manifest:
+                assert tool["name"] not in declared, f"{key} is declared now: drop the skip"
+                continue
+            assert tool["name"] in declared, key
+            assert tool.get("risk_class", "safe_read") == declared[tool["name"]], key
