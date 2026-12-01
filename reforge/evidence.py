@@ -43,20 +43,28 @@ ECHO_SERVERS = {"findings", "retrace"}
 # TODO(after W1-2): move the tool list to manifest metadata (an `observes_runtime` flag per tool)
 # once the manifest reclassification has merged; it lives here so the two branches do not collide.
 
-#: The start of a failure that an HTTP bridge (x64dbg's and GhidraMCP's `safe_get`/`safe_post`,
-#: or a plugin's own error prose) returns as an ordinary string: "Request failed: ...",
-#: "Error 503: ...", "Error: ...". Matched on a short, already stripped head only, so the check is
-#: linear in the reply whatever the server sends. `\b` keeps "ErrorHandler" or "Error_x" a result.
-_TRANSPORT_PREFIX = re.compile(r"(?:Request failed\b|Error\b)", re.I)
-
-
 def is_transport_failure(text: str) -> bool:
-    """Whether `text` begins (after leading whitespace) with a bridge's transport failure.
+    """Whether `text` is, in full, one line of an HTTP bridge's transport failure.
+
+    The shape x64dbg's and GhidraMCP's `safe_get`/`safe_post` print, exactly and case-sensitive:
+    `Request failed: <reason>` or `Error <3 digits>: <body>`, alone on a single line once stripped.
+    Anything else is a result. A broader test ("starts with error", any case) discarded real
+    results: a function list that begins with glibc's `error`, an import `error -> EXTERNAL:...`,
+    a class named `Error`, a decompilation returning a type `Error`. A target can also name its
+    own symbols that way on purpose.
 
     The one test for "this plain-text reply is a failed call": the runtime-success predicates
-    below, the MCP host (`is_failed_reply`) and harness-submitted evidence all use it.
+    below, the MCP host (`is_failed_reply`) and harness-submitted evidence all use it. Linear: a
+    strip, a substring check and two prefix checks; no regex.
     """
-    return bool(_TRANSPORT_PREFIX.match((text or "").lstrip()[:64]))
+    s = (text or "").strip()
+    if not s or "\n" in s:
+        return False
+    if s.startswith("Request failed: "):
+        return True
+    code = s[6:9]
+    return (s.startswith("Error ") and len(code) == 3 and code.isascii() and code.isdigit()
+            and s[9:11] == ": ")
 
 
 def is_failed_reply(server: str, text: str) -> bool:

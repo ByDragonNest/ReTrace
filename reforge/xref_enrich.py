@@ -55,6 +55,16 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from .evidence import is_transport_failure as _is_transport_failure
 
+#: An xref reply whose text OPENS with failure prose ("Error: function not found near 0x401000",
+#: any case) fails the query here, beyond the shared bridge-failure test. Safe only in this job,
+#: where nothing but a `From <addr> in <function> [<type>]` line can become a call site, so the
+#: broader check costs no real result. Matched on a short stripped head: linear.
+_XREF_FAILURE_HEAD = re.compile(r"(?:Request failed\b|Error\b)", re.IGNORECASE)
+
+
+def _xref_failed(text: str) -> bool:
+    return _is_transport_failure(text) or bool(_XREF_FAILURE_HEAD.match(text.lstrip()[:64]))
+
 #: Call sites kept per sink symbol. A sink with 40 callers shows 10 and says 30 were omitted.
 DEFAULT_SITES_PER_SINK = 10
 #: Spellings of one canonical sink that are queried (`strcpy`, `_strcpy`): the rest are reported.
@@ -393,8 +403,8 @@ async def query_sinks(host, info, symbols: List[str], *, max_sites: int = DEFAUL
         text = text if isinstance(text, str) else str(text)
         # A failed query never becomes a site or evidence: the host's error contract
         # (`is_error`, any `code`: tool_error, server_stopped, ...) or a failure returned as
-        # ordinary text, read with the one shared test (evidence.is_transport_failure).
-        if (isinstance(out, dict) and out.get("is_error")) or _is_transport_failure(text):
+        # ordinary text: the shared bridge test plus this job's own failure-prose head.
+        if (isinstance(out, dict) and out.get("is_error")) or _xref_failed(text):
             res["error"] = True
             continue
         sites, other = _parse_xrefs(text, sym)
