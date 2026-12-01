@@ -988,6 +988,8 @@ async def status():
         # None = not applicable (no provider, or a cloud one that is not probed from here)
         "llm_reachable": reachable,
         "llm_error": llm_error,
+        # A setting that could not be read and changes what may run (the spend ceiling).
+        "settings_problem": getattr(config, "PROJECT_BUDGET_UNREADABLE", ""),
         "llm_base_url": (model_gateway.display_url(config.LOCAL_BASE_URL)
                          if config.LLM_PROVIDER == "local" else ""),
         "model": config.active_model(),
@@ -1392,15 +1394,18 @@ async def local_assist(body: LocalAssistIn, request: Request):
     ctx = agent.frame_untrusted("local-assist context", _compact_json(body.context, 6500),
                                 session=session)
     system, user = _local_assist_prompt((body.kind or "graph").lower(), body.question or "", ctx)
+    from . import llm_cost
+    # Metered like every model call: free on the analyst's own compute, otherwise bounded and
+    # checked against the spend ceiling before it is sent, and recorded even when it fails.
+    metered = llm_cost.MeteredLLM(local, session, provider="local", model=config.LOCAL_MODEL,
+                                  purpose="local assist", cfg=config)
     try:
-        text = await local.complete(system, [], user)
-        usage = getattr(local, "last_usage", None)
-        if usage:
+        try:
+            text = await metered.complete(system, [], user)
+        finally:
             try:
-                from . import llm_cost
-                session.add_llm_usage(llm_cost.usage_entry("local", config.LOCAL_MODEL, usage, None))
                 session.persist()
-            except Exception:
+            except Exception:  # noqa: BLE001
                 pass
         out = {"ok": True, "provider": "local", "model": config.LOCAL_MODEL,
                "text": (text or "").strip()[:2400]}
@@ -1414,6 +1419,8 @@ async def local_assist(body: LocalAssistIn, request: Request):
             except Exception as exc:  # noqa: BLE001 - reassignment must never break the assist reply
                 out["reassignments"] = {"applied": [], "skipped": [], "error": str(exc)}
         return out
+    except model_gateway.BudgetExceeded as exc:
+        raise HTTPException(402, f"spend ceiling reached: {exc}")
     except Exception as exc:
         raise HTTPException(502, f"local LLM error: {exc}")
 
@@ -1443,7 +1450,11 @@ async def update_settings(body: SettingsIn, request: Request):
             refuse_unusable_endpoint=(body.local_base_url is not None
                                       or body.local_model_hosts is not None))
     except Exception as exc:        # validation rejected the change; keep the running settings
-        raise HTTPException(400, f"invalid settings: {exc}")
+        # Field and reason only, never the rejected input: a URL can carry credentials.
+        from pydantic import ValidationError
+        from .settings import describe_errors
+        detail = describe_errors(exc) if isinstance(exc, ValidationError) else str(exc)
+        raise HTTPException(400, f"invalid settings: {detail}")
     llm.reset()
     if body.persist:
         vals = {k: v for k, v in {
@@ -1752,19 +1763,23 @@ async def reclassify_strings(pid: str, body: StringReclassifyIn | None = None):
     if not local.available:
         raise HTTPException(503, "Local LLM not configured (Settings → local model).")
     body = body or StringReclassifyIn()
+    from . import llm_cost
+    # Every model request the reclassification makes (a corrective retry included) is metered:
+    # checked against the spend ceiling before it is sent unless it runs on the analyst's own
+    # compute, and recorded, even when it fails.
+    metered = llm_cost.MeteredLLM(local, s, provider="local", model=config.LOCAL_MODEL,
+                                  purpose="strings reclassify", cfg=config)
     try:
-        res = await string_signal.llm_reclassify(s, local, query=body.query or "",
+        res = await string_signal.llm_reclassify(s, metered, query=body.query or "",
                                                  limit=int(body.limit or 160))
+    except model_gateway.BudgetExceeded as exc:
+        raise HTTPException(402, f"spend ceiling reached: {exc}")
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(502, f"local LLM error: {exc}")
-    # Record token usage like the other local-assist paths.
-    usage = getattr(local, "last_usage", None)
-    if usage:
+    finally:
         try:
-            from . import llm_cost
-            s.add_llm_usage(llm_cost.usage_entry("local", config.LOCAL_MODEL, usage, None))
             s.persist()
-        except Exception:
+        except Exception:  # noqa: BLE001
             pass
     return {"ok": True, **res, "overrides": dict(getattr(s, "string_overrides", {}) or {})}
 async def get_imports(pid: str):
@@ -1835,6 +1850,32 @@ def _is_busy(session) -> bool:
     return bool(getattr(session, "busy", False)) or (task is not None and not task.done())
 
 
+def _start_turn(session, make_turn) -> None:
+    """Start an agent turn on `session`, or refuse with 409 if one is running.
+
+    `busy` is claimed here, before the task exists: `run_turn` only sets it once the task first
+    runs, so two requests arriving back to back both saw a free session and started two turns on
+    one project (each passing the spend check against the same spend). If the turn cannot be
+    created (no MCP host, no registry), the claim is released."""
+    if session.busy:
+        raise HTTPException(409, "session busy")
+    session.busy = True
+    try:
+        task = asyncio.create_task(make_turn())
+    except BaseException:
+        session.busy = False
+        raise
+    session.task = task
+
+    def _release(done, s=session):
+        # A task cancelled before its first step never reaches run_turn's own `finally`. Only
+        # this turn's claim is released: after /api/stop a newer turn may own the session.
+        if getattr(s, "task", None) is done:
+            s.busy = False
+
+    task.add_done_callback(_release)
+
+
 @app.post("/api/message")
 async def message(body: MessageIn, request: Request):
     _actor, sessions = require_body_project(request, body)
@@ -1845,9 +1886,9 @@ async def message(body: MessageIn, request: Request):
         session.mode = body.mode
     if body.agent_mode in ("single", "team"):
         session.agent_mode = body.agent_mode
-    session.task = asyncio.create_task(agent.run_turn(session, _require_host(), _require_registry(),
-                                                      body.text, llm_route=body.llm_route,
-                                                      agent_mode=body.agent_mode))
+    _start_turn(session, lambda: agent.run_turn(session, _require_host(), _require_registry(),
+                                                body.text, llm_route=body.llm_route,
+                                                agent_mode=body.agent_mode))
     return {"ok": True}
 
 
@@ -2223,12 +2264,10 @@ async def run_playbook(body: PlaybookRunIn, request: Request):
     if pb.get("requires_dynamic") and config.SAFETY_MODE == "safe":
         raise HTTPException(400, "This playbook requires dynamic actions: use "
                                  "'assisted' or 'autonomous' mode.")
-    if s.busy:
-        raise HTTPException(409, "session busy")
     steps = ", ".join(pb.get("steps", []))
     task = (f"Run the playbook \u201c{pb['name']}\u201d. Suggested steps, in order: {steps}. "
             f"{pb.get('system_prompt', '')}")
-    s.task = asyncio.create_task(agent.run_turn(s, _require_host(), _require_registry(), task))
+    _start_turn(s, lambda: agent.run_turn(s, _require_host(), _require_registry(), task))
     return {"ok": True, "playbook": pb["id"], "steps": pb.get("steps", [])}
 
 
