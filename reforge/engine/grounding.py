@@ -109,6 +109,7 @@ MAX_NAME = 512              # bytes scanned for one name
 MAX_STORED_NAME = 128       # characters of a name kept
 MAX_IMAGE_READ = 256 * 1024 * 1024   # bytes of the target read for the image map
 MAX_LISTED = 5              # call sites listed in a detail
+MAX_CITED = 32              # host records read per finding (the rest are not read: unknown)
 #: Lines in one xref answer at which the tool's page is assumed full (the bridge's default
 #: limit is 100): a full page may hide more call sites.
 _XREF_PAGE = 100
@@ -118,6 +119,9 @@ _GHIDRA_PIE_BASES = (0x100000, 0x10000)
 #: an ASLR runtime address (Linux PIE 0x55.., Windows 0x7ff6.., a DLL at 0x18..), not a fact the
 #: engine can refute without the runtime base.
 _RUNTIME_LOW, _RUNTIME_HIGH = 0x100000000, 0x800000000000
+#: An address this close above the preferred base is a claim about the image, not a runtime
+#: address: an invented `0x140099999` on a PE at 0x140000000 stays a known failure.
+_NEAR_BASE = 0x100000000
 
 #: Servers whose static output names code addresses and functions. `evidence_relevant` fails
 #: only on records from these. A runtime record (x64dbg, Frida, Procmon, a capture) is not
@@ -440,9 +444,12 @@ def parse_image(buf: bytes, file_size: Optional[int] = None) -> Optional[ImageMa
     return None
 
 
-@functools.lru_cache(maxsize=8)
-def _cached_map(path: str, size: int, mtime_ns: int) -> Optional[ImageMap]:
-    del mtime_ns                            # part of the cache key only
+#: (path, size, mtime) -> (image map, projects that read it). Bounded.
+_IMAGE_CACHE: "OrderedDict[Any, Tuple[Optional[ImageMap], Set[str]]]" = OrderedDict()
+_IMAGE_CACHE_MAX = 8
+
+
+def _read_map(path: str, size: int) -> Optional[ImageMap]:
     try:
         with open(path, "rb") as fh:
             # A bounded read, not an mmap: a target truncated while it is parsed would raise
@@ -453,7 +460,7 @@ def _cached_map(path: str, size: int, mtime_ns: int) -> Optional[ImageMap]:
     return parse_image(data, size)
 
 
-def image_map(path: Optional[str]) -> Optional[ImageMap]:
+def image_map(path: Optional[str], project: str = "") -> Optional[ImageMap]:
     """The target's image map, cached per (path, size, mtime). Never executes anything."""
     if not path:
         return None
@@ -463,15 +470,34 @@ def image_map(path: Optional[str]) -> Optional[ImageMap]:
         return None
     if not os.path.isfile(path) or st.st_size == 0:
         return None
-    return _cached_map(os.path.abspath(path), st.st_size, st.st_mtime_ns)
+    key = (os.path.abspath(path), st.st_size, st.st_mtime_ns)
+    hit = _IMAGE_CACHE.get(key)
+    if hit is None:
+        hit = (_read_map(key[0], st.st_size), set())
+        _IMAGE_CACHE[key] = hit
+        while len(_IMAGE_CACHE) > _IMAGE_CACHE_MAX:
+            _IMAGE_CACHE.popitem(last=False)
+    _IMAGE_CACHE.move_to_end(key)
+    hit[1].add(project)
+    return hit[0]
 
 
-def clear_cache() -> None:
-    """Forget every parsed target, record and xref answer (a project was deleted)."""
-    _cached_map.cache_clear()
-    _import_info.cache_clear()
-    _RECORD_CACHE.clear()
-    _XREF_CACHE.clear()
+def clear_cache(project: Optional[str] = None) -> None:
+    """Forget what was parsed for `project` (a deleted project): its target's image map, its
+    records' facts, its xref answers and import facts. Everything when `project` is None."""
+    if project is None:
+        _IMAGE_CACHE.clear()
+        _IMPORT_CACHE.clear()
+        _RECORD_CACHE.clear()
+        _XREF_CACHE.clear()
+        return
+    for key, (_img, owners) in list(_IMAGE_CACHE.items()):
+        owners.discard(project)
+        if not owners:
+            del _IMAGE_CACHE[key]
+    for cache in (_IMPORT_CACHE, _RECORD_CACHE, _XREF_CACHE):
+        for key in [k for k in cache if k[0] == project]:
+            del cache[key]
 
 
 # --------------------------------------------------------------------------- import facts
@@ -485,8 +511,22 @@ class ImportInfo:
     sources: Mapping[str, str]
 
 
-@functools.lru_cache(maxsize=8)
-def _import_info(imports: FrozenSet[str]) -> ImportInfo:
+#: (project, import set) -> ImportInfo. Bounded.
+_IMPORT_CACHE: "OrderedDict[Any, ImportInfo]" = OrderedDict()
+_IMPORT_CACHE_MAX = 8
+
+
+def _import_info(imports: FrozenSet[str], project: str = "") -> ImportInfo:
+    key = (project, imports)
+    hit = _IMPORT_CACHE.get(key)
+    if hit is None:
+        hit = _IMPORT_CACHE[key] = _compute_import_info(imports)
+        while len(_IMPORT_CACHE) > _IMPORT_CACHE_MAX:
+            _IMPORT_CACHE.popitem(last=False)
+    return hit
+
+
+def _compute_import_info(imports: FrozenSet[str]) -> ImportInfo:
     from .. import sinks as _sinks
 
     classes: Dict[str, FrozenSet[str]] = {}
@@ -521,11 +561,13 @@ class Context:
     sources: Mapping[str, str] = field(default_factory=dict)
     target_name: str = ""
     read_raw: Optional[Callable[[Mapping[str, Any]], Optional[str]]] = None
+    #: The project id the caches tag entries with (dropped when the project is deleted).
+    project: str = ""
     _raw: Dict[Any, Optional[str]] = field(default_factory=dict, repr=False)
 
     @property
     def info(self) -> ImportInfo:
-        return _import_info(self.imports)
+        return _import_info(self.imports, self.project)
 
     def full_text(self, rec: Mapping[str, Any]) -> Optional[str]:
         """The record's full output through `read_raw`, memoised; None when unavailable."""
@@ -543,10 +585,10 @@ class Context:
 
 def build_context(*, target_path: Optional[str] = None, image: Optional[ImageMap] = None,
                   imports: Iterable[str] = (), attack_surface: Optional[Mapping[str, Any]] = None,
-                  read_raw: Optional[Callable[[Mapping[str, Any]], Optional[str]]] = None
-                  ) -> Context:
+                  read_raw: Optional[Callable[[Mapping[str, Any]], Optional[str]]] = None,
+                  project: str = "") -> Context:
     """A Context from a target path (parsed and cached) and what the session already knows."""
-    img = image if image is not None else image_map(target_path)
+    img = image if image is not None else image_map(target_path, project)
     names = {str(i) for i in imports or () if isinstance(i, str) and i}
     if img is not None:
         names |= set(img.imports)
@@ -554,9 +596,10 @@ def build_context(*, target_path: Optional[str] = None, image: Optional[ImageMap
     surface = attack_surface if isinstance(attack_surface, Mapping) else {}
     sources = surface.get("sources") if isinstance(surface.get("sources"), Mapping) else {}
     if not sources and frozen:
-        sources = _import_info(frozen).sources
+        sources = _import_info(frozen, project).sources
     return Context(image=img, imports=frozen, sources=dict(sources),
-                   target_name=os.path.basename(target_path or ""), read_raw=read_raw)
+                   target_name=os.path.basename(target_path or ""), read_raw=read_raw,
+                   project=project)
 
 
 def context_for_session(session: Any) -> Context:
@@ -569,7 +612,19 @@ def context_for_session(session: Any) -> Context:
     return build_context(target_path=getattr(session, "target_path", None),
                          imports=getattr(session, "static_imports", None) or (),
                          attack_surface=getattr(session, "attack_surface", None) or {},
-                         read_raw=reader)
+                         read_raw=reader, project=str(sid or ""))
+
+
+def prewarm(session: Any, refs: Iterable[Any]) -> None:
+    """Read the cited host records (and the target's image map) into the caches, so that the
+    synchronous admission that follows finds them there. Meant for a worker thread."""
+    try:
+        ctx = context_for_session(session)
+        known = _ev.index(getattr(session, "evidence", None)) or {}
+        for _r, rec in _host_cited({"evidence_refs": list(refs or [])}, known):
+            record_facts(rec, ctx)
+    except Exception:  # noqa: BLE001 - a cache warm-up never fails anything
+        pass
 
 
 def _read_raw_ref(sid: str, rec: Mapping[str, Any]) -> Optional[str]:
@@ -622,9 +677,10 @@ def _ids(refs: Iterable[str]) -> str:
 
 def _host_cited(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]]
                 ) -> List[Tuple[str, Mapping[str, Any]]]:
-    """Cited tool records ReTrace's own host produced: the only ones that ground a claim."""
+    """Cited tool records ReTrace's own host produced: the only ones that ground a claim. At
+    most MAX_CITED are read per finding."""
     return [(r, rec) for r, rec in _cited(finding, known)
-            if _ev.is_tool_record(rec) and _ev.is_host_produced(rec)]
+            if _ev.is_tool_record(rec) and _ev.is_host_produced(rec)][:MAX_CITED]
 
 
 def _cited(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]]
@@ -665,8 +721,11 @@ class RecordFacts:
 
 
 #: (content key) -> RecordFacts, across contexts. Bounded; evidence records are immutable.
-_RECORD_CACHE: "OrderedDict[Any, RecordFacts]" = OrderedDict()
-_RECORD_CACHE_MAX = 256
+_RECORD_CACHE: "OrderedDict[Any, Tuple[RecordFacts, int]]" = OrderedDict()
+_RECORD_CACHE_MAX = 32
+#: Characters of record text behind the cached facts, in all (the facts take a few times that).
+_RECORD_CACHE_BYTES = 16 * 1024 * 1024
+_record_cache_bytes = 0
 
 
 def _record_text(rec: Mapping[str, Any], ctx: Context) -> Tuple[str, bool]:
@@ -686,21 +745,25 @@ def _record_text(rec: Mapping[str, Any], ctx: Context) -> Tuple[str, bool]:
 def record_facts(rec: Mapping[str, Any], ctx: Context) -> RecordFacts:
     """Words and hex values of a record, computed once per record content."""
     loc = rec.get("location") if isinstance(rec.get("location"), Mapping) else {}
-    key = (rec.get("hash"), rec.get("raw_ref"), bool(rec.get("truncated")),
+    global _record_cache_bytes
+    key = (ctx.project, rec.get("hash"), rec.get("raw_ref"), bool(rec.get("truncated")),
            str(rec.get("summary") or "")[:300], tuple(sorted((str(k), str(v)[:200])
                                                              for k, v in loc.items())),
            ctx.read_raw is not None)
     hit = _RECORD_CACHE.get(key) if rec.get("hash") else None
     if hit is not None:
         _RECORD_CACHE.move_to_end(key)
-        return hit
+        return hit[0]
     text, complete = _record_text(rec, ctx)
     hexes = {int(m.group(1), 16) for rx in (_HEXWORD_RE, _LABEL_RE) for m in rx.finditer(text)}
     facts = RecordFacts(_words_of(text), frozenset(hexes), complete)
     if rec.get("hash"):
-        _RECORD_CACHE[key] = facts
-        while len(_RECORD_CACHE) > _RECORD_CACHE_MAX:
-            _RECORD_CACHE.popitem(last=False)
+        _RECORD_CACHE[key] = (facts, len(text))
+        _record_cache_bytes += len(text)
+        while _RECORD_CACHE and (len(_RECORD_CACHE) > _RECORD_CACHE_MAX
+                                 or _record_cache_bytes > _RECORD_CACHE_BYTES):
+            _k, (_f, size) = _RECORD_CACHE.popitem(last=False)
+            _record_cache_bytes -= size
     return facts
 
 
@@ -731,14 +794,19 @@ class Claims:
     modules: List[str] = field(default_factory=list)
     #: `module.ext+0xNN` of a module that is not the target: not an address of the target.
     foreign: List[str] = field(default_factory=list)
+    #: address text -> the module it is attached to (`0x.. in vuln.dll`, `vuln.dll!0x..`).
+    attached: Dict[str, str] = field(default_factory=dict)
 
     def names(self) -> List[str]:
         return self.named + [n for n in self.labels if n not in self.named]
 
 
-def location_claims(location: Any, target_name: str = "") -> Claims:
+def location_claims(location: Any, target_name: str = "",
+                    known_names: FrozenSet[str] = frozenset()) -> Claims:
     """The addresses and functions a location names, read with bounded regexes and string
-    operations (linear in the location's length; the location is capped at admission)."""
+    operations (linear in the location's length; the location is capped at admission).
+    `known_names` are the target's symbols: a dotted word that is one of them (a Go
+    `pkg.Func`) is a function claim even without a call."""
     loc = str(location or "")[:2000]
     target = (target_name or "").lower()
     out = Claims()
@@ -784,6 +852,15 @@ def location_claims(location: Any, target_name: str = "") -> Claims:
                                        or before.endswith("callsite")
                                        or before.endswith("call at"))
         out.addresses.append((value, kind, needs_code, m.group(0)))
+        # The module this address is attached to, if any: `0x.. in mod`, `mod!0x..`, `mod:0x..`.
+        after = loc[m.end():m.end() + 4]
+        for a, b in module_spans:
+            between_after = loc[m.end():a]
+            if (a >= m.end() and a - m.end() <= 8 and between_after.strip().lower() == "in"
+                    and after.lstrip().lower().startswith("in")):
+                out.attached[m.group(0)] = loc[a:b]
+            elif b <= m.start() and loc[b:m.start()] in ("!", ":"):
+                out.attached[m.group(0)] = loc[a:b]
     for m in _IDENT_RE.finditer(loc):
         if len(out.named) + len(out.labels) >= MAX_CLAIMS:
             break
@@ -800,7 +877,9 @@ def location_claims(location: Any, target_name: str = "") -> Claims:
             if name not in out.labels:
                 out.labels.append(name)
         elif (rest.startswith("(") or rest.startswith("+0x") or rest.startswith("+ 0x")
-                or "::" in name or "." in name or prev == "!"):
+                or "::" in name or prev == "!" or ("." in name and name in known_names)):
+            # A bare dotted word (`settings.ini`, `e.g`, `v1.2`) is not a function claim unless
+            # it is called, offset, or one of the target's own symbols (a Go `pkg.Func`).
             if name not in out.named:
                 out.named.append(name)
     return out
@@ -1013,12 +1092,13 @@ def check_address_in_image(finding: Mapping[str, Any], known: Mapping[str, Mappi
     refs = [str(r) for r in finding.get("evidence_refs") or []]
     bases, ambiguous_base = runtime_bases(known, refs, ctx.target_name, ctx)
     target = (ctx.target_name or "").lower()
-    other_module = next((m for m in claims.modules if m.lower() != target), "")
     seen: List[str] = []
     unknown: List[str] = []
     for value, kind, needs_code, text in claims.addresses:
         verdict = judge(readings(img, value, kind, bases), needs_code)
         if verdict.state == "out":
+            module = claims.attached.get(text, "")
+            other_module = module if module and module.lower() != target else ""
             why = _outside_unknown(finding, known, ctx, value, kind, other_module,
                                    ambiguous_base, bool(bases))
             if why:
@@ -1068,7 +1148,8 @@ def _outside_unknown(finding: Mapping[str, Any], known: Mapping[str, Mapping[str
     if _runtime_cited(finding, known):
         return ("it may be a runtime (ASLR) address, and no cited x64dbg GetModuleList record "
                 "gives the target's base")
-    if img.bits == 64 and _RUNTIME_LOW <= value < _RUNTIME_HIGH:
+    near = img.base <= value < img.base + _NEAR_BASE
+    if img.bits == 64 and _RUNTIME_LOW <= value < _RUNTIME_HIGH and not near:
         return "it has the shape of a 64-bit runtime (ASLR) address"
     return ""
 
@@ -1099,7 +1180,7 @@ def _parse_answer(rec: Mapping[str, Any], sym: str, ctx: Context
                   ) -> Tuple[List[Dict[str, str]], bool, str]:
     from .. import xref_enrich as _xe
 
-    key = (rec.get("hash"), rec.get("raw_ref"), bool(rec.get("truncated")), sym,
+    key = (ctx.project, rec.get("hash"), rec.get("raw_ref"), bool(rec.get("truncated")), sym,
            ctx.read_raw is not None)
     hit = _XREF_CACHE.get(key) if rec.get("hash") else None
     if hit is not None:
@@ -1755,7 +1836,8 @@ def review(finding: Mapping[str, Any], known: Optional[Mapping[str, Mapping[str,
     unexpectedly reports itself as unverifiable."""
     known = known or {}
     ctx = ctx or Context()
-    claims = location_claims(finding.get("location"), ctx.target_name)
+    claims = location_claims(finding.get("location"), ctx.target_name,
+                             ctx.image.symbols if ctx.image is not None else frozenset())
     answers: Optional[List[XrefAnswer]] = None
     out: List[Dict[str, Any]] = []
     for name in CHECKS:
@@ -1799,3 +1881,38 @@ def reason(check: Mapping[str, Any]) -> str:
 def caps(checks: Optional[Iterable[Mapping[str, Any]]]) -> bool:
     """True when a failed check caps the status under deterministic authority."""
     return any(c.get("check") in CAPPING for c in failed(checks))
+
+
+# --------------------------------------------------------------------------- runtime proof of a sink
+#: Host runtime tools whose output is bound to a sink call: a breakpoint on the API itself, the
+#: arguments read at a call, a Frida trace of sink calls. WaitForBreak (the loader's system
+#: breakpoint), MemoryRead, ReadStringSmart and stack listings observe the process, not the sink.
+SINK_BOUND_TOOLS = frozenset({("x64dbg", "BreakAtApiAndInspect"), ("x64dbg", "ReadCallArguments"),
+                              ("frida", "trace_sinks"), ("frida", "trace_custom_apis")})
+#: A breakpoint at an address is bound to the claim only when it is at the claimed call site.
+ADDRESS_BOUND_TOOLS = frozenset({("x64dbg", "BreakAndInspect")})
+
+
+def sink_bound_runtime(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]],
+                       sinks: Iterable[str], ctx: Optional[Context] = None) -> str:
+    """The id of a cited host runtime record that observed one of `sinks` (by name) or the
+    claimed call site (by address), or "". What the strcpy/memcpy anti-FP rule accepts as
+    runtime corroboration (ADR 0007 rule 3, W2-9 fix round 2)."""
+    ctx = ctx or Context()
+    wanted = {_canon(s) for s in sinks}
+    claims = location_claims(finding.get("location"), ctx.target_name)
+    addrs = {v for v, kind, _c, _t in claims.addresses if kind == "va"}
+    addrs |= {v for _n, v in claims.coded}
+    for ref, rec in _host_cited(finding, known):
+        if not _ev.is_runtime_record(rec):
+            continue
+        tool = (_ev.server_of(rec), _ev.tool_of(rec))
+        if tool not in SINK_BOUND_TOOLS and tool not in ADDRESS_BOUND_TOOLS:
+            continue
+        facts = record_facts(rec, ctx)
+        if addrs & facts.hexes:
+            return ref
+        if tool in SINK_BOUND_TOOLS and any(
+                _canon(w) in wanted for w in facts.words if len(w) <= 64):
+            return ref
+    return ""

@@ -216,18 +216,29 @@ severity, and its CVSS vector.
   cited host x64dbg `GetModuleList` naming the target once); readings that disagree, and a bare
   number that maps only as a file offset, are unknown. On a relocatable image (PE DYNAMICBASE or
   relocations, ELF ET_DYN) an address outside it is unknown when a cited host record contains
-  it, a host runtime record is cited, the location names another module, or it has the shape of
-  a 64-bit runtime address (4 GiB and up, user space).
+  it, a host runtime record is cited, it is attached to another module (`mod+0x..`,
+  `0x.. in mod`, `mod!0x..`; a module named elsewhere in the location does not count), or it
+  has the shape of a 64-bit runtime address (4 GiB and up, user space) and is not within 4 GiB
+  above the preferred base (an invented `0x140099999` on a PE at 0x140000000 stays a failure).
 - `function_known` fails on a name only against a complete ELF `.symtab` (mangled names matched
   by their parts, Go `pkg.Func` names as written); a PE without debug symbols, a stripped ELF or
-  a Rust v0 binary never fails. A name next to a grounded address is a label.
+  a Rust v0 binary never fails. A name next to a grounded address is a label. A dotted word is a
+  claim only when it is called (`a.b(`), offset (`a.b+0x`) or one of the target's symbols:
+  `settings.ini`, `e.g.` and `v1.2` are not functions.
 - Cost: the image map is parsed once per file (a bounded read, never an mmap) and warmed in the
   static baseline's worker thread; import facts, record words and xref answers are cached by
   content; an admission reads only the xref answers about the sinks the finding names; the
   validator route runs in a worker thread. The cache is cleared when a project is deleted.
-- The anti-FP rule `overflow_from_strcpy_import` is satisfied by a cited runtime record the
-  host produced (rule 3), so a model's runtime-confirmed strcpy/memcpy overflow is no longer
-  read as "an import".
+- The anti-FP rule `overflow_from_strcpy_import` is satisfied, for a declared
+  CONFIRMED_DYNAMIC only, by a cited host runtime record bound to the sink: a breakpoint on the
+  API (`BreakAtApiAndInspect`), the arguments read at the call (`ReadCallArguments`) or a Frida
+  sink trace whose text names the sink, or a breakpoint (`BreakAndInspect`) at the claimed call
+  site. A `WaitForBreak` at the loader's breakpoint, `MemoryRead` or `ReadStringSmart` never is
+  (security re-check N1).
+- Caches: at most 32 record-facts entries and 16 MB of record text; at most 32 host records
+  read per finding; the cited records are read in a worker thread before admission
+  (`grounding.prewarm`, from `add_finding` and the bridge); a deleted project's entries alone
+  are dropped.
 - `severity.norm_severity` reads a numeric score through `cvss.band`. CVSS "NONE" is written
   "INFO", ReTrace's name for 0.0 everywhere (`severity.cvss_band_name`).
 - `source_to_sink.compute_confidence` adds "no validation seen" (+0.10) only for a reviewed call
