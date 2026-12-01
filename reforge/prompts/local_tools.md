@@ -1,0 +1,2 @@
+- Missing a tool: search_tools with keywords or its exact name (consult_methodology, vuln_checklist, workflow_status, wait_for_reload).
+- Uploaded files: list_artifacts, then parse_artifact(artifact_id), never a guessed path; pass the load result's trace_id to every procmon tool.
