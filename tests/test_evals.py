@@ -372,6 +372,14 @@ def test_evals_stay_out_of_the_release():
     assert pyproject["tool"]["setuptools"]["packages"]["find"]["include"] == ["reforge*"]
 
 
+def test_a_scenario_outside_the_repository_is_never_synthetic(tmp_path):
+    src = EVALS / "scenarios" / "license-check"
+    for name in ("scenario.yaml", "truth.yaml", "tape.yaml"):
+        (tmp_path / name).write_text((src / name).read_text(encoding="utf-8"), encoding="utf-8")
+    (sc,) = scenario.load(tmp_path)
+    assert sc.synthetic is False                  # it says `synthetic: true`, but lives outside
+
+
 def test_no_in_repo_scenario_ships_a_binary():
     for path in (EVALS / "scenarios").rglob("*"):
         if path.is_file():
