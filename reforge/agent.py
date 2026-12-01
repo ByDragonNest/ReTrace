@@ -7,6 +7,7 @@ import logging
 import asyncio
 import re
 import secrets
+import time
 import traceback
 import unicodedata
 from typing import Any, Dict, List, Optional
@@ -1764,7 +1765,17 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
 
     if not probe:
         await session.emit("status", text=f"Running: {qualified}…", busy=True)
-    res = await host.call(qualified, args)
+    # The tool's own time: from here (after any approval wait), minus the time the host spent
+    # queueing for a server slot (`mcp_host.SLOT_WAIT_S`, W2-5).
+    from . import mcp_host as _mcp_host
+    _slot_token = _mcp_host.SLOT_WAIT_S.set(0.0)
+    t_tool = time.perf_counter()
+    try:
+        res = await host.call(qualified, args)
+        slot_wait_s = _mcp_host.SLOT_WAIT_S.get()
+    finally:
+        _mcp_host.SLOT_WAIT_S.reset(_slot_token)
+    tool_ms = max(0.0, (time.perf_counter() - t_tool - slot_wait_s) * 1000)
     if not isinstance(res, dict):
         res = {"is_error": False, "text": str(res)}
     is_err = bool(res.get("is_error"))
@@ -1774,7 +1785,7 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
         # Not logged as an investigation step: the workflow phase is computed from that log.
         return {"executed": True, "is_error": is_err, "content": out_text, "text": out_text,
                 "evidence_id": None, "raw": res}
-    session.log_tool(qualified, args, out_text, is_err, approved)
+    session.log_tool(qualified, args, out_text, is_err, approved, duration_ms=tool_ms)
     log.info("[%s] ← %s %s (%d char%s)", session.id, qualified, "ERR" if is_err else "ok",
              len(raw_text), ", truncated" if res.get("truncated") else "")
     content_log.debug("[%s] result(full)=%s", session.id, _log_redact(raw_text))
@@ -2265,14 +2276,76 @@ async def _ensure_static(session: Session) -> None:
                        report=res.get("report_markdown", ""))
 
 
-def _enforce_budget(session: Session) -> None:
-    """Refuse a turn that would run past the project's spend ceiling.
+def _metered_call(session: Session, llm, provider: str, model: str, *, sys_prompt: str,
+                  tools: List[Dict[str, Any]], step: int, phase: str):
+    """The accounting for one agent-loop model call (`llm_cost.MeteredCall`, shared with every
+    other call site). Opening it checks the spend ceiling before anything is sent (raising
+    `model_gateway.BudgetExceeded`) against the live session's spend: every role of a team run
+    writes to the same `llm_usage`, so the budget is shared across roles. The request is bounded
+    from exactly what is about to be sent (`sys_prompt`, the session's messages, `tools`). A call
+    on the analyst's own compute (loopback or a declared lab host, judged from the endpoint the
+    client `llm` calls) is never refused; a `local` provider pointed anywhere else is unpriced."""
+    from . import llm_cost
 
-    Before the model is called, not after: a ceiling checked afterwards is an invoice.
+    return llm_cost.MeteredCall(session, llm=llm, provider=provider, model=model,
+                                payload=[sys_prompt, session.messages, tools], step=step,
+                                role=_run_role_name(session), phase=phase, cfg=config)
+
+
+def _run_role_name(session: Session) -> str:
+    """Who is making this model call: the active team role, the team lead, or a single agent."""
+    role = getattr(session, "active_role", None)
+    if role:
+        return str(role.get("name") or "role")
+    return "lead" if getattr(session, "_lead_mode", False) else "single"
+
+
+def _phase_key(session: Session) -> str:
+    try:
+        from . import workflow as _wf
+        return str(_wf.guidance(session).get("phase") or "")
+    except Exception:  # noqa: BLE001 - attribution must never break a turn
+        return ""
+
+
+def _account_tool_time(session: Session, row: Dict[str, Any], t_step: float, t_tools: float,
+                       rows_before: int) -> None:
+    """Add the step's tool time (`tool_ms`) and whole duration (`step_ms`) to its usage row.
+
+    A lead's `delegate` runs a whole role inside this step; the role's steps have rows of their
+    own (those added since `rows_before`), so their time is taken out here and is counted once.
     """
-    from . import model_gateway as _mg
+    if not row:
+        return
+    try:
+        now = time.perf_counter()
+        nested = sum(int(r.get("step_ms") or 0) for r in session.llm_usage[rows_before:])
+        row["tool_ms"] = max(0, int(round((now - t_tools) * 1000)) - nested)
+        row["step_ms"] = max(0, int(round((now - t_step) * 1000)) - nested)
+    except Exception:  # noqa: BLE001 - accounting must never break a turn
+        pass
 
-    _mg.check_budget(getattr(session, "id", ""), config)
+
+async def _budget_stop(session: Session, exc: Exception) -> None:
+    """Tell the analyst the spend ceiling stopped the run, once per turn: a role stopped by the
+    ceiling hands back to the lead, which stops on its next step without repeating it."""
+    if getattr(session, "_budget_refusal", None) is not None:
+        return
+    session._budget_refusal = exc
+    who = _run_role_name(session)
+    whom = "The analysis" if who in ("single", "lead") else f"The {who} role, and the analysis,"
+    log.warning("[%s] spend ceiling: model call refused before it was sent (%s)", session.id, who)
+    await session.emit("note", text=f"Spend ceiling reached. {whom} stopped before the next model "
+                                    f"call: {exc}.")
+    await session.emit("budget_exceeded", role=who, spent_usd=getattr(exc, "spent", None),
+                       ceiling_usd=getattr(exc, "ceiling", None),
+                       next_call_usd=getattr(exc, "next_call", None))
+    # Same fallback as a run with no model or a failed model: when the model recorded nothing,
+    # the deterministic leads become findings rather than the assessment ending empty.
+    if getattr(session, "leads", None) and not any(
+            f.get("origin") == _intake.ORIGIN_LLM for f in session.findings):
+        n = promote_leads(session, "spend ceiling reached")
+        await session.emit("note", text=f"Deterministic fallback: {n} lead(s) recorded as findings.")
 
 
 async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
@@ -2290,7 +2363,12 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
     ctx_warned = False
     stagnation = 0
     session._call_counts = {}
+    if not getattr(session, "active_role", None):
+        session._budget_refusal = None      # a new turn; a role's refusal stops its lead's turn
     for step in range(1, max_steps + 1):
+        if getattr(session, "_budget_refusal", None) is not None:
+            break                           # a role hit the ceiling: the analyst was told
+        t_step = time.perf_counter()
         tools = build_tools(session, registry, provider=provider_name)
         # A search counts for the step after it and no longer: the list built above has used it,
         # so later steps go back to mode tools plus recency (a tool used meanwhile comes back).
@@ -2328,16 +2406,26 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
             sys_prompt = config.system_prompt(getattr(session, "mode", "auto"), provider=provider_name)
         if system_prompt is not None:
             sys_prompt = system_prompt(sys_prompt)
-        result = await llm.run(sys_prompt, session.messages, tools, _delta)
+        from . import model_gateway as _mg
+        meter = _metered_call(session, llm, provider_name, model_name, sys_prompt=sys_prompt,
+                              tools=tools, step=step, phase=_phase_key(session))
+        try:
+            meter.open()                    # the ceiling, before anything is sent
+        except _mg.BudgetExceeded as exc:
+            await _budget_stop(session, exc)
+            break
+        # A call that raises or is cancelled keeps its provisional row (`MeteredCall.__exit__`):
+        # the provider may have billed it. Every call that returns gets a row with its duration,
+        # whether or not the provider reported tokens (a local server often does not).
+        with meter:
+            result = await llm.run(sys_prompt, session.messages, tools, _delta)
+            usage_row = meter.settle(getattr(result, "usage", None) or {})
         last_text = result.text or last_text
-        if getattr(result, "usage", None):
-            try:
-                from . import llm_cost
-                usage_row = llm_cost.usage_entry(provider_name, model_name, result.usage, step)
-                session.add_llm_usage(usage_row)
-                await session.emit("usage", last=usage_row, summary=session.usage_summary())
-            except Exception as exc:
-                log.debug("[%s] LLM cost could not be estimated: %s", session.id, exc)
+        usage_row["step_ms"] = int(round((time.perf_counter() - t_step) * 1000))
+        try:
+            await session.emit("usage", last=usage_row, summary=session.usage_summary())
+        except Exception as exc:  # noqa: BLE001
+            log.warning("[%s] usage event could not be sent (%s)", session.id, type(exc).__name__)
         await session.emit("assistant_end")
         log.info("[%s] 💬 reply %d chars | tool_calls=%d stop=%s", session.id,
                  len(result.text or ""), len(result.tool_calls), result.stop_reason)
@@ -2365,11 +2453,13 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
             f_before = len(session.findings)
             c_before = len(session._call_counts)
             offered = offered_tool_names(session, registry, tools, provider_name)
+            t_tools, rows_before = time.perf_counter(), len(session.llm_usage)
             # Every call gets a result bound to its own id, whatever the dispatcher returned.
             results = [_llm_mod.as_tool_result(c, await _dispatch(session, host, registry, c,
                                                                   offered=offered))
                        for c in result.tool_calls]
             results += [await _dropped_call_result(session, c) for c in dropped]
+            _account_tool_time(session, usage_row, t_step, t_tools, rows_before)
             _note_used(session, registry, result.tool_calls, offered)
             session.messages.append({"role": "tool", "results": results})
             # Dynamic analysis: the agent asked the operator to reload the binary. End the turn
@@ -2540,7 +2630,12 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
         except BaseException:
             pass
     finally:
-        session.busy = False
+        # Only this turn's claim is released (as `server._start_turn`'s done-callback does): after
+        # /api/stop a newer turn may own the session. A turn run directly, with no task recorded
+        # on the session, releases its own.
+        _owner = getattr(session, "task", None)
+        if _owner is None or _owner is asyncio.current_task():
+            session.busy = False
         session._lead_mode = False
         session._turn_ctx = None
         session._sent_tools = None
