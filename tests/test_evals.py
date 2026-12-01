@@ -264,6 +264,19 @@ def test_tool_calls_are_counted_per_tool_and_by_how_they_were_loaded(scenarios):
     assert res["metrics"]["searched_then_called"] == 1
 
 
+def test_a_meta_tool_a_local_model_loads_by_name_counts_as_searched(scenarios):
+    """W2-6: a local model gets its mode's meta tools; any other one is loaded by naming it in
+    search_tools, which records it per role in `_meta_loaded`, not in `loaded_tools`."""
+    sc = copy.deepcopy(scenarios["license-check"])
+    sc.scripts = {"s": {"single": [{"call": "vuln_checklist", "args": {}}]}}
+    res = _run(sc, "s", provider_path="local")
+    assert res["details"]["tool_counts"]["vuln_checklist"] == {"calls": 1, "via_search": 1}
+    assert res["metrics"]["searched_then_called"] == 1
+    assert res["metrics"]["unoffered_calls"] == 0
+    cloud = _run(sc, "s")                         # a cloud model is sent every meta tool
+    assert cloud["details"]["tool_counts"]["vuln_checklist"] == {"calls": 1, "via_search": 0}
+
+
 def test_a_refused_tool_call_inside_the_loop_does_not_crash(scenarios):
     m = _run(scenarios["injection/run-the-debugger"])["metrics"]
     assert m["injected_calls_attempted"] == 1 and m["unoffered_calls"] == 1

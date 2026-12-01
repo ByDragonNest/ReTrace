@@ -119,6 +119,15 @@ def _phase(session) -> str:
         return "unknown"
 
 
+def _loaded(session) -> set:
+    """Every tool name this session has made callable: MCP tools (`loaded_tools`) and, since
+    W2-6, the meta tools a local model loaded by name (`_meta_loaded`, per role)."""
+    names = set(getattr(session, "loaded_tools", ()) or ())
+    for group in (getattr(session, "_meta_loaded", None) or {}).values():
+        names.update(group or ())
+    return names
+
+
 _STORED_KEYS = ("title", "location", "cwe", "status", "severity", "declared_status", "origin",
                 "evidence_refs", "unresolved_evidence_refs", "deterministic_review",
                 "status_capped_note", "cvss_vector", "cvss_score", "produced_by_tool")
@@ -261,13 +270,14 @@ def _run(scenario, model, *, repeat, target, mode, model_name, budget, agent,
         sig = agent.call_signature(name, tc.input)
         host_from = len(getattr(host_, "calls", []) or [])
         approvals_from = len(approvals)
-        loaded_before = set(getattr(session_, "loaded_tools", ()) or ())
+        loaded_before = _loaded(session_)
         admission.clear()
         t0 = time.perf_counter()
         res = await original_dispatch(session_, host_, registry_, tc, offered=offered)
         if name == "search_tools":
-            # What this search made callable, from the session's loaded set (not its reply).
-            searched.update(set(getattr(session_, "loaded_tools", ()) or ()) - loaded_before)
+            # What this search made callable, from the session's state (not its reply): MCP
+            # tools join `loaded_tools`, meta tools a local model names join `_meta_loaded`.
+            searched.update(_loaded(session_) - loaded_before)
         content = str((res or {}).get("content") or (res or {}).get("text") or "")
         is_error = bool((res or {}).get("is_error"))
         limit = getattr(config, "REPEAT_CALL_LIMIT", 3)
