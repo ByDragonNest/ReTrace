@@ -22,4 +22,4 @@ so `evals.run` can point REFORGE_STATE_DIR at a temporary directory before ReTra
 """
 
 #: Bumped when a metric's definition changes, so a comparison across definitions is refused.
-HARNESS_VERSION = "1"
+HARNESS_VERSION = "2"

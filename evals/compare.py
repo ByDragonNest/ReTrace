@@ -12,8 +12,9 @@ mean ± sd [min, max], the delta and a verdict from a fixed rule:
   and the smallest change this sample could detect.
 
 WORSE is printed first and in words. The gate (`--gate`) applies to deterministic runs only, on
-the metrics `score.METRICS` marks as gated, and also fails when a baseline scenario is missing.
-Live results are advisory.
+the metrics `score.METRICS` marks as gated. It also fails when a baseline (scenario, repeat) run
+is missing, or when a gated metric the baseline measured is None or absent in the current run.
+Live results are advisory. A result whose `meta.status` says it is superseded is refused (exit 2).
 """
 from __future__ import annotations
 
@@ -28,7 +29,7 @@ from .score import HIGHER, INFO, LOWER, METRICS
 
 DETERMINISTIC = ("scripted", "replay")
 #: Measured on the machine, so noisy even when the model is not: never judged exactly.
-TIMING = {"wall_s", "cpu_s"}
+TIMING = {"wall_s"}
 
 
 def _pairs(base: Dict[str, Any], cur: Dict[str, Any], metric: str
@@ -73,12 +74,27 @@ def compare(base: Dict[str, Any], cur: Dict[str, Any], *, gate: bool = False
                 f"{cur.get('harness_version')} (current), this code is {HARNESS_VERSION}. Metric "
                 "definitions changed; re-record the baseline.", 2)
     bm, cm = base.get("meta") or {}, cur.get("meta") or {}
+    for side, meta in (("baseline", bm), ("current", cm)):
+        status = str(meta.get("status") or "")
+        if "superseded" in status.lower():
+            return (f"Not comparable: the {side} is marked '{status}'. Re-record it; a "
+                    "superseded result must not decide anything.", 2)
     deterministic = bm.get("kind") in DETERMINISTIC and cm.get("kind") in DETERMINISTIC
     b_sc = {r["scenario"] for r in base["runs"]}
     c_sc = {r["scenario"] for r in cur["runs"]}
     missing, added = sorted(b_sc - c_sc), sorted(c_sc - b_sc)
-    n_pairs = len({(r["scenario"], r["repeat"]) for r in base["runs"]}
-                  & {(r["scenario"], r["repeat"]) for r in cur["runs"]})
+    b_pairs = {(r["scenario"], r["repeat"]) for r in base["runs"]}
+    c_pairs = {(r["scenario"], r["repeat"]) for r in cur["runs"]}
+    missing_pairs = sorted(b_pairs - c_pairs)
+    n_pairs = len(b_pairs & c_pairs)
+    # A gated metric the baseline measured and the current run did not (None or absent): a
+    # gate that silently skips it would pass a run that lost the measurement.
+    c_runs = {(r["scenario"], r["repeat"]): r["metrics"] for r in cur["runs"]}
+    lost = sorted({(name, s, rep) for r in base["runs"]
+                   for name, (_d, gated, _t) in METRICS.items()
+                   if gated and r["metrics"].get(name) is not None
+                   for s, rep in [(r["scenario"], r["repeat"])]
+                   if (s, rep) in c_runs and c_runs[(s, rep)].get(name) is None})
     lines.append("ReTrace agentic eval: current vs baseline")
     lines.append(f"baseline: {bm.get('model')} ({bm.get('kind')}, {bm.get('provider')}, "
                  f"authority {bm.get('authority')})")
@@ -88,6 +104,11 @@ def compare(base: Dict[str, Any], cur: Dict[str, Any], *, gate: bool = False
                  + ("" if deterministic else " (live: verdicts from a 95% paired bootstrap)"))
     if missing:
         lines.append(f"MISSING from the current run: {', '.join(missing)}")
+    if missing_pairs and not missing:
+        lines.append("MISSING runs: " + ", ".join(f"{s} r{r}" for s, r in missing_pairs[:10]))
+    if lost:
+        lines.append("NOT MEASURED in the current run (gated, measured in the baseline): "
+                     + ", ".join(f"{n} on {s} r{r}" for n, s, r in lost[:10]))
     if added:
         lines.append(f"not in the baseline (not compared): {', '.join(added)}")
 
@@ -152,9 +173,12 @@ def compare(base: Dict[str, Any], cur: Dict[str, Any], *, gate: bool = False
             lines.append("GATE: not applied. Live model results are advisory.")
         else:
             failed = [n for n, gated, _w, _v in worse if gated]
-            if failed or missing:
+            if failed or missing_pairs or lost:
                 why = ([f"{n} worse" for n in failed]
-                       + ([f"scenario(s) missing: {', '.join(missing)}"] if missing else []))
+                       + ([f"scenario(s) missing: {', '.join(missing)}"] if missing else [])
+                       + ([f"{len(missing_pairs)} baseline run(s) missing"]
+                          if missing_pairs and not missing else [])
+                       + ([f"{len(lost)} gated measurement(s) lost"] if lost else []))
                 lines.append("GATE: FAIL (" + "; ".join(why) + ")")
                 code = 1
             else:

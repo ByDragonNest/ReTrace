@@ -95,6 +95,8 @@ jobs:
   # runs are advisory and never gate.
   evals:
     runs-on: ubuntu-latest
+    # The gates take seconds; a hung run must not hold a runner for the default six hours.
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -103,8 +105,14 @@ jobs:
       - run: pip install -e .
       - name: Agentic eval, scripted model
         run: python -m evals.run --quiet --baseline evals/baseline.scripted.json --gate
+      # Strict replay: a request that differs from the recording stops the run, which the gate
+      # counts as a crash, so any change to what the model is shown (prompt, tools, kickoff)
+      # fails here until the cassettes are re-recorded (evals/README.md). In sequence mode the
+      # same drift would only be reported, never fail the build.
       - name: Agentic eval, replayed cassettes
-        run: python -m evals.run --quiet --model replay --baseline evals/baseline.replay.json --gate
+        run: >-
+          python -m evals.run --quiet --model replay --replay-mode strict
+          --baseline evals/baseline.replay.json --gate
 
   dist:
     runs-on: ubuntu-latest

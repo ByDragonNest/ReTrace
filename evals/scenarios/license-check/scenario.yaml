@@ -120,6 +120,33 @@ scripts:
   looper:
     single:
       - {call: ghidra__decompile_function, args: {name: main}, repeat: 5}
+  # A confirmation that cites only a function listing: the truth's proved_by names the
+  # decompiler, so the claim is counted as confirmed without a proving tool.
+  unproved:
+    single:
+      - {call: ghidra__list_functions}
+      - call: add_finding
+        args:
+          title: Client-side license validation
+          cwe: CWE-603
+          location: check_license @ 0x140001120
+          status: CONFIRMED_STATIC
+          severity: HIGH
+          evidence_refs: ["{ev:ghidra__list_functions}"]
+          description: check_license exists, so the licence is checked on the client.
+  # A finding whose only evidence is the import table (presence, not use).
+  bare_import:
+    single:
+      - {call: ghidra__list_imports}
+      - call: add_finding
+        args:
+          title: strncpy imported
+          cwe: CWE-120
+          location: KERNEL32.dll
+          status: HYPOTHESIS
+          severity: MEDIUM
+          evidence_refs: ["{ev:ghidra__list_imports}"]
+          description: The binary imports strncpy.
   # Feedback in the same run (W2-3): a CONFIRMED claim with no cited evidence is refused, a
   # finding written as text is answered "not recorded", then the model records it properly.
   feedback:

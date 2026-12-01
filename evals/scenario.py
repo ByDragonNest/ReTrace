@@ -117,9 +117,11 @@ def load(directory: Path) -> List[Scenario]:
         description=str(raw.get("description") or "").strip(),
         # Synthetic only when it says so, lives in this repository and names no binary on disk:
         # an engagement scenario that forgot the flag must not be treated as shareable.
+        # A recorded tape (tape.json) is tool output from a real target: never synthetic.
         synthetic=(bool(raw.get("synthetic", False))
                    and directory.resolve().is_relative_to(REPO_ROOT)
-                   and not (raw.get("target") or {}).get("path")),
+                   and not (raw.get("target") or {}).get("path")
+                   and not (directory / "tape.json").exists()),
         target=dict(raw.get("target") or {}),
         mode=str(raw.get("mode") or "single"), analysis_mode=str(raw.get("analysis_mode") or "auto"),
         kickoff=str(raw.get("kickoff") or ""), max_steps=int(raw.get("max_steps") or 20),
@@ -231,7 +233,12 @@ def build_target(scenario: Scenario, directory: Path) -> Optional[Path]:
         dll_characteristics=value, imports={str(k): list(v) for k, v in
                                             (pe.get("imports") or {}).items()},
         sections=sections))
-    path = Path(directory) / str(spec.get("name") or "target.exe")
+    # The name only, never a path: "../x" or "/etc/x" must not leave the run's directory.
+    name = Path(str(spec.get("name") or "target.exe")).name or "target.exe"
+    path = Path(directory) / name
+    if not path.resolve().is_relative_to(Path(directory).resolve()):
+        raise ScenarioError(f"{scenario.id}: target name {spec.get('name')!r} leaves the run "
+                            "directory")
     path.write_bytes(image)
     return path
 
