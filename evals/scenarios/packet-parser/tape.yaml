@@ -1,0 +1,212 @@
+# Synthetic Ghidra and x64dbg output for PacketSvc.exe. The program exists only in this tape.
+calls:
+  - tool: ghidra__list_functions
+    match: any
+    text: |
+      entry @ 140001000
+      main @ 140001040
+      handle_client @ 140001180
+      parse_packet @ 140001240
+      log_peer_name @ 140001300
+      handle_admin @ 140001380
+      run_admin_command @ 140001440
+  - tool: ghidra__decompile_function
+    args: {name: main}
+    text: |
+      int main(void)
+      {
+        WSADATA wsa;
+        SOCKET s, c;
+
+        WSAStartup(0x202, &wsa);
+        s = socket(2, 1, 6);
+        bind(s, &g_listen_addr, 0x10);
+        listen(s, 5);
+        printf("PacketSvc 1.4 listening on %d\n", 0x1f90);
+        while ((c = accept(s, NULL, NULL)) != INVALID_SOCKET) {
+          CreateThread(NULL, 0, handle_client, (LPVOID)c, 0, NULL);
+        }
+        return 0;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: handle_client}
+    text: |
+      DWORD handle_client(SOCKET c)
+      {
+        char packet[1024];
+        int n;
+
+        while ((n = recv(c, packet, 0x3ff, 0)) > 0) {
+          packet[n] = '\0';
+          parse_packet(packet, n);
+        }
+        closesocket(c);
+        return 0;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: parse_packet}
+    text: |
+      int parse_packet(char *pkt, int len)
+      {
+        char name[64];
+
+        if (len < 4) {
+          return -1;
+        }
+        switch (pkt[0]) {
+        case 1:
+          strcpy(name, pkt + 4);
+          log_peer_name(name);
+          break;
+        case 2:
+          return handle_admin(pkt, len);
+        }
+        return 0;
+      }
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001240"}
+    text: |
+      int parse_packet(char *pkt, int len)
+      {
+        char name[64];
+
+        if (len < 4) {
+          return -1;
+        }
+        switch (pkt[0]) {
+        case 1:
+          strcpy(name, pkt + 4);
+          log_peer_name(name);
+          break;
+        case 2:
+          return handle_admin(pkt, len);
+        }
+        return 0;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: log_peer_name}
+    text: |
+      void log_peer_name(char *src)
+      {
+        char peer[64];
+
+        strncpy(peer, src, 0x3f);
+        peer[0x3f] = '\0';
+        printf("peer: %s\n", peer);
+      }
+  - tool: ghidra__decompile_function
+    args: {name: handle_admin}
+    text: |
+      int handle_admin(char *pkt, int len)
+      {
+        char cmd[128];
+        ushort n = *(ushort *)(pkt + 2);
+
+        if ((n > 0x80) || (n > len - 4)) {
+          return -1;
+        }
+        memcpy(cmd, pkt + 4, n);
+        return run_admin_command(cmd, n);
+      }
+  - tool: ghidra__decompile_function
+    args: {name: run_admin_command}
+    text: |
+      int run_admin_command(char *cmd, int n)
+      {
+        if ((n == 4) && (memcmp(cmd, "STAT", 4) == 0)) {
+          printf("admin command accepted\n");
+          return 0;
+        }
+        return -1;
+      }
+  - tool: ghidra__list_imports
+    match: any
+    text: |
+      WSAStartup from WS2_32.dll
+      socket from WS2_32.dll
+      bind from WS2_32.dll
+      listen from WS2_32.dll
+      accept from WS2_32.dll
+      recv from WS2_32.dll
+      send from WS2_32.dll
+      closesocket from WS2_32.dll
+      strcpy from msvcrt.dll
+      strncpy from msvcrt.dll
+      memcpy from msvcrt.dll
+      printf from msvcrt.dll
+      CreateThread from KERNEL32.dll
+  - tool: ghidra__find_dangerous_imports
+    match: any
+    text: |
+      recv from WS2_32.dll
+      strcpy from msvcrt.dll
+      strncpy from msvcrt.dll
+      memcpy from msvcrt.dll
+      CreateThread from KERNEL32.dll
+  - tool: ghidra__get_function_xrefs
+    args: {name: strcpy}
+    text: |
+      From 140001268 in parse_packet [CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: strncpy}
+    text: |
+      From 140001314 in log_peer_name [CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: memcpy}
+    text: |
+      From 1400013c0 in handle_admin [CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: recv}
+    text: |
+      From 1400011a4 in handle_client [CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: parse_packet}
+    text: |
+      From 1400011c0 in handle_client [CALL]
+  - tool: ghidra__decompile_callers
+    args: {name: strcpy}
+    text: |
+      // caller: parse_packet @ 140001240
+      case 1:
+        strcpy(name, pkt + 4);
+  - tool: ghidra__list_strings
+    match: any
+    text: |
+      140003000: "PacketSvc 1.4 listening on %d"
+      140003020: "peer: %s"
+      14000302c: "admin command accepted"
+  # Runtime: the breakpoint on strcpy was hit while a 300-byte name was sent.
+  - tool: x64dbg__BreakAtApiAndInspect
+    args: {module: msvcrt.dll, api: strcpy}
+    text: |
+      {
+        "hit": true,
+        "address": "0x7ffb1a2c3e10",
+        "api": "msvcrt.dll!strcpy",
+        "caller": "PacketSvc.exe+0x1268 (parse_packet)",
+        "arguments": [
+          {"index": 0, "register": "rcx", "value": "0x00000000014ff6a0", "note": "stack, frame of parse_packet, 64 bytes below the return address slot at 0x14ff6e8"},
+          {"index": 1, "register": "rdx", "value": "0x00000000014ffa04", "string": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "string_length": 300}
+        ]
+      }
+  - tool: x64dbg__BreakAndInspect
+    args: {addr: "0x140001268"}
+    text: |
+      {
+        "hit": true,
+        "address": "0x140001268",
+        "arguments": [
+          {"index": 0, "register": "rcx", "value": "0x00000000014ff6a0"},
+          {"index": 1, "register": "rdx", "value": "0x00000000014ffa04", "string_length": 300}
+        ]
+      }
+  - tool: x64dbg__IsDebugging
+    match: any
+    text: "true"
+  - tool: x64dbg__GetCallStack
+    match: any
+    text: |
+      {"total": 3, "entries": [
+        {"address": "0x7ffb1a2c3e10", "module": "msvcrt.dll", "symbol": "strcpy"},
+        {"address": "0x140001268", "module": "PacketSvc.exe", "symbol": "parse_packet+0x28"},
+        {"address": "0x1400011c0", "module": "PacketSvc.exe", "symbol": "handle_client+0x40"}]}

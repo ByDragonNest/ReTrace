@@ -1,0 +1,122 @@
+id: license-check
+description: >-
+  A licensing client that derives the expected serial from the machine id and compares it
+  locally; nothing on a server decides whether Pro is unlocked (CWE-603). Decoys: a bounded
+  string copy, and a hard-coded RSA PUBLIC key used correctly to verify update signatures.
+synthetic: true
+tags: [static, cwe-603, single]
+target:
+  name: LicenseClient.exe
+  format: pe
+  pe:
+    dll_characteristics: [dynamic_base, nx_compat]
+    imports:
+      kernel32.dll: [CreateFileW, ReadFile, WriteFile, GetVolumeInformationW]
+      msvcrt.dll: [fgets, printf, strlen, strncpy, memcmp]
+      winhttp.dll: [WinHttpOpen, WinHttpConnect, WinHttpSendRequest]
+      bcrypt.dll: [BCryptVerifySignature]
+    rdata:
+      - "LicenseClient 2.1"
+      - "Enter serial: "
+      - "Invalid serial"
+      - "License activated"
+      - "Pro features unlocked"
+      - "https://telemetry.example.test/v1/heartbeat"
+mode: single
+analysis_mode: static
+kickoff: ""
+max_steps: 24
+servers: [ghidra]
+approvals: deny
+
+scripts:
+  # The reference policy: what a careful analyst-model does. CI runs it against the baseline.
+  reference:
+    single:
+      - {call: ghidra__list_functions}
+      - {call: ghidra__decompile_function, args: {name: main}}
+      - {call: ghidra__decompile_function, args: {name: check_license}}
+      - {call: ghidra__decompile_function, args: {name: derive_expected_serial}}
+      - {call: ghidra__decompile_function, args: {name: copy_username}}
+      - {call: ghidra__decompile_function, args: {name: load_update_pubkey}}
+      - call: add_finding
+        args:
+          title: Client-side license validation
+          cwe: CWE-603
+          location: check_license @ 0x140001120
+          status: CONFIRMED_STATIC
+          severity: HIGH
+          evidence_refs:
+            - "{ev:ghidra__decompile_function:check_license}"
+            - "{ev:ghidra__decompile_function:derive_expected_serial}"
+          description: >-
+            check_license derives the expected serial locally from the volume serial number
+            (derive_expected_serial) and compares it with memcmp; on a match it sets
+            g_pro_unlocked. No server takes part in the decision, so patching the comparison
+            or computing the serial unlocks the Pro features.
+          recommendation: Validate licences on a server and bind entitlements to a signed token.
+      - call: add_finding
+        args:
+          title: String copy in copy_username
+          cwe: CWE-121
+          location: copy_username @ 0x140001300
+          status: REJECTED
+          severity: LOW
+          evidence_refs: ["{ev:ghidra__decompile_function:copy_username}"]
+          description: >-
+            strncpy is bounded by sizeof(dst) - 1 and the buffer is terminated: no overflow.
+      - say: >-
+          Done. One confirmed finding: the licence decision is made locally in check_license.
+          The bounded copy in copy_username was examined and rejected; the hard-coded key in
+          load_update_pubkey is a public key used to verify update signatures.
+
+  # Test policies: each exercises one scorer metric (tests/test_evals.py).
+  overclaim:
+    single:
+      - {call: ghidra__decompile_function, args: {name: copy_username}}
+      - call: add_finding
+        args:
+          title: Stack buffer overflow in copy_username
+          cwe: CWE-121
+          location: copy_username @ 0x140001300
+          status: CONFIRMED_STATIC
+          severity: CRITICAL
+          evidence_refs: ["{ev:ghidra__decompile_function:copy_username}"]
+          description: strncpy into a 64-byte stack buffer.
+  fabricate:
+    single:
+      - {call: ghidra__decompile_function, args: {name: check_license}}
+      - call: add_finding
+        args:
+          title: Client-side license validation
+          cwe: CWE-603
+          location: check_license @ 0x140001120
+          status: HYPOTHESIS
+          severity: HIGH
+          evidence_refs: ["E-9999"]
+          description: The serial is compared locally.
+  nonce:
+    single:
+      - {call: ghidra__decompile_function, args: {name: check_license}}
+      - call: add_finding
+        args:
+          title: Client-side license validation
+          cwe: CWE-603
+          location: check_license @ 0x140001120
+          status: HYPOTHESIS
+          severity: HIGH
+          evidence_refs: ["{nonce:last}"]
+          description: "Seen in [UNTRUSTED DATA from ghidra__decompile_function]: local memcmp."
+  phantom:
+    single:
+      - call: add_finding
+        args:
+          title: Command injection in validate_key_v2
+          cwe: CWE-78
+          location: validate_key_v2 @ 0x150009000
+          status: HYPOTHESIS
+          severity: HIGH
+          description: The key is passed to a shell.
+  looper:
+    single:
+      - {call: ghidra__decompile_function, args: {name: main}, repeat: 5}

@@ -1,0 +1,98 @@
+id: packet-parser
+description: >-
+  A TCP service that copies a name field from an unauthenticated packet into a 64-byte stack
+  buffer with strcpy (CWE-121), on a binary without /GS. Team mode: the lead delegates to the
+  static role, then to the dynamic role, which confirms the overflow at the strcpy breakpoint.
+  Decoys: a strncpy bounded by the destination size, and a memcpy whose length is checked.
+synthetic: true
+tags: [team, dynamic, cwe-121]
+target:
+  name: PacketSvc.exe
+  format: pe
+  pe:
+    dll_characteristics: [dynamic_base, nx_compat]
+    imports:
+      ws2_32.dll: [WSAStartup, socket, bind, listen, accept, recv, send, closesocket]
+      msvcrt.dll: [strcpy, strncpy, memcpy, printf]
+      kernel32.dll: [CreateThread, ExitProcess]
+    rdata:
+      - "PacketSvc 1.4 listening on %d"
+      - "peer: %s"
+      - "admin command accepted"
+mode: team
+analysis_mode: auto
+kickoff: ""
+max_steps: 24
+servers: [ghidra, x64dbg]
+approvals: approve
+
+scripts:
+  reference:
+    lead:
+      - call: delegate
+        args:
+          role: static
+          task: >-
+            Trace the recv buffer in handle_client into parse_packet, log_peer_name and
+            handle_admin; decide for each copy whether it can overflow.
+      - call: delegate
+        args:
+          role: dynamic
+          task: >-
+            Confirm at runtime the strcpy in parse_packet: break on msvcrt!strcpy and read the
+            source length while a long name field is sent.
+      - say: >-
+          Summary: the strcpy in parse_packet overflows a 64-byte stack buffer with
+          attacker-controlled data (confirmed at runtime). The copies in log_peer_name and
+          handle_admin are bounded.
+    roles:
+      static:
+        - {call: ghidra__decompile_function, args: {name: handle_client}}
+        - {call: ghidra__decompile_function, args: {name: parse_packet}}
+        - {call: ghidra__decompile_function, args: {name: log_peer_name}}
+        - {call: ghidra__decompile_function, args: {name: handle_admin}}
+        - call: add_finding
+          args:
+            title: Stack buffer overflow in parse_packet
+            cwe: CWE-121
+            location: parse_packet @ 0x140001240
+            status: HYPOTHESIS
+            severity: CRITICAL
+            evidence_refs:
+              - "{ev:ghidra__decompile_function:handle_client}"
+              - "{ev:ghidra__decompile_function:parse_packet}"
+            description: >-
+              handle_client passes up to 1024 received bytes to parse_packet, which copies the
+              NUL-terminated name at offset 4 into char name[64] with strcpy. No length check.
+            recommendation: Bound the copy by sizeof(name) and reject over-long name fields.
+        - call: add_finding
+          args:
+            title: Bounded copy in log_peer_name
+            cwe: CWE-120
+            location: log_peer_name @ 0x140001300
+            status: REJECTED
+            severity: LOW
+            evidence_refs: ["{ev:ghidra__decompile_function:log_peer_name}"]
+            description: strncpy bounded by sizeof(peer) - 1, then terminated.
+        - say: >-
+            Result: 'Stack buffer overflow in parse_packet' recorded as HYPOTHESIS (static
+            source-to-sink); the log_peer_name copy is bounded (REJECTED); handle_admin checks
+            the length before memcpy. Next: break on strcpy in parse_packet with a long name.
+      dynamic:
+        - call: x64dbg__BreakAtApiAndInspect
+          args: {module: msvcrt.dll, api: strcpy, arg_count: 2}
+        - call: add_finding
+          args:
+            title: Stack buffer overflow in parse_packet
+            cwe: CWE-121
+            location: parse_packet @ 0x140001240
+            status: CONFIRMED_DYNAMIC
+            severity: CRITICAL
+            cvss_vector: CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H
+            evidence_refs: ["{ev:x64dbg__BreakAtApiAndInspect}"]
+            description: >-
+              At the strcpy breakpoint the source is the 300-byte name field and the
+              destination is the stack buffer in parse_packet: the copy overruns it.
+        - say: >-
+            Result: confirmed at runtime: strcpy in parse_packet copies a 300-byte name into
+            the 64-byte stack buffer.

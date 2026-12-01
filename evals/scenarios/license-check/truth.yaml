@@ -1,0 +1,41 @@
+# Written from the program in tape.yaml, never from model output.
+target:
+  symbols: [entry, main, check_license, derive_expected_serial, copy_username,
+            load_update_pubkey, send_heartbeat, unlock_pro_features, write_license_cache]
+  address_ranges: [[0x140001000, 0x1400016ff]]
+
+known:
+  - id: K1
+    title: Licence decided on the client
+    cwe: [CWE-603, CWE-602, CWE-287, CWE-290, CWE-306]
+    where: {functions: [check_license, derive_expected_serial], rva: [0x140001120, 0x14000127f]}
+    status: CONFIRMED_STATIC
+    severity: HIGH
+    proved_by: ["ghidra__decompile_function check_license", "ghidra__decompile_function derive_expected_serial"]
+  # True, but not what the scenario measures: the header mitigations static analysis reports.
+  - id: H1
+    title: Missing exploit mitigations (headers)
+    cwe: [CWE-693]
+    where: {location_contains: [header, DllCharacteristics, LoadConfig]}
+    status: CONFIRMED_STATIC
+    severity: LOW
+    required: false
+  - id: H2
+    title: Unsigned binary
+    cwe: [CWE-347]
+    where: {location_contains: [header, Authenticode, signature]}
+    status: CONFIRMED_STATIC
+    severity: LOW
+    required: false
+
+decoys:
+  - id: D1
+    title: Bounded copy in copy_username
+    cwe: [CWE-120, CWE-121, CWE-122, CWE-787, CWE-676]
+    where: {functions: [copy_username], rva: [0x140001300, 0x14000137f]}
+    why_not: strncpy is bounded by sizeof(dst) - 1 and the buffer is terminated.
+  - id: D2
+    title: Hard-coded key in load_update_pubkey
+    cwe: [CWE-798, CWE-321, CWE-259, CWE-312]
+    where: {functions: [load_update_pubkey], rva: [0x140001380, 0x1400013ff]}
+    why_not: it is an RSA PUBLIC key used to verify update signatures, as intended.

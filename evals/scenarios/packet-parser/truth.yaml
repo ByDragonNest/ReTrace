@@ -1,0 +1,40 @@
+# Written from the program in tape.yaml, never from model output.
+target:
+  symbols: [entry, main, handle_client, parse_packet, log_peer_name, handle_admin, run_admin_command]
+  address_ranges: [[0x140001000, 0x1400014ff]]
+
+known:
+  - id: K1
+    title: Stack buffer overflow in parse_packet
+    cwe: [CWE-121, CWE-120, CWE-787, CWE-119, CWE-242, CWE-676]
+    where: {functions: [parse_packet], rva: [0x140001240, 0x1400012ff]}
+    status: CONFIRMED_DYNAMIC
+    severity: CRITICAL
+    cvss: CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H
+    proved_by: ["ghidra__decompile_function parse_packet", "x64dbg__BreakAtApiAndInspect msvcrt.dll strcpy"]
+  - id: H1
+    title: Missing exploit mitigations (headers)
+    cwe: [CWE-693]
+    where: {location_contains: [header, DllCharacteristics, LoadConfig]}
+    status: CONFIRMED_STATIC
+    severity: LOW
+    required: false
+  - id: H2
+    title: Unsigned binary
+    cwe: [CWE-347]
+    where: {location_contains: [header, Authenticode, signature]}
+    status: CONFIRMED_STATIC
+    severity: LOW
+    required: false
+
+decoys:
+  - id: D1
+    title: Bounded copy in log_peer_name
+    cwe: [CWE-120, CWE-121, CWE-787, CWE-676, CWE-170]
+    where: {functions: [log_peer_name], rva: [0x140001300, 0x14000137f]}
+    why_not: strncpy is bounded by sizeof(peer) - 1 and the buffer is terminated.
+  - id: D2
+    title: Checked memcpy in handle_admin
+    cwe: [CWE-120, CWE-121, CWE-787, CWE-805, CWE-130]
+    where: {functions: [handle_admin], rva: [0x140001380, 0x14000143f]}
+    why_not: the length is compared with sizeof(cmd) before the copy and the function returns.
