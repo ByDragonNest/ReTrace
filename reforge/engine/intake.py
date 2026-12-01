@@ -397,7 +397,7 @@ def strip_proof_fields(candidate: Dict[str, Any]) -> Tuple[Dict[str, Any], List[
 #: Gap lines only the engine writes (antifp.apply_rules, evidence_gate.gate_finding, the
 #: pipeline's dynamic check, the ledger's penalties). The agent quotes engine reasons back to the
 #: model as ReTrace's own words, so a candidate must not be able to plant one of these.
-_ENGINE_GAP_PREFIXES = ("anti-fp[", "confidence reduced by ")
+_ENGINE_GAP_PREFIXES = ("anti-fp[", "confidence reduced by ", "grounding ")
 
 
 def _engine_gap(value: Any) -> bool:
