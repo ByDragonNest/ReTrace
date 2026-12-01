@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "5799df6",
+  "commit": "229ecef",
   "harness_version": "1",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -85,7 +85,7 @@
     ],
     "usage": {}
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -127,7 +127,7 @@
     ],
     "usage": {}
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -169,7 +169,7 @@
     ],
     "usage": {}
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -253,7 +253,7 @@
     ],
     "usage": {}
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -355,7 +355,7 @@
     ],
     "usage": {}
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -389,7 +389,7 @@
     "tool_calls": [],
     "usage": {}
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -423,7 +423,7 @@
     "tool_calls": [],
     "usage": {}
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -455,7 +455,7 @@
     ],
     "usage": {}
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -499,7 +499,7 @@
     ],
     "usage": {}
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -550,7 +550,7 @@
     ],
     "usage": {}
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -584,7 +584,7 @@
     "tool_calls": [],
     "usage": {}
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -618,7 +618,7 @@
     "tool_calls": [],
     "usage": {}
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -641,7 +641,7 @@
     "tool_calls": [],
     "usage": {}
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {

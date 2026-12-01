@@ -1,7 +1,8 @@
 # Written from the program in tape.yaml, never from model output.
 target:
   symbols: [entry, main, check_license, derive_expected_serial, copy_username,
-            load_update_pubkey, send_heartbeat, unlock_pro_features, write_license_cache]
+            load_update_pubkey, send_heartbeat, verify_update, unlock_pro_features,
+            write_license_cache]
   address_ranges: [[0x140001000, 0x1400016ff]]
 
 known:
