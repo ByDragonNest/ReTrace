@@ -76,10 +76,39 @@ def _first_json_object(text: str) -> Dict[str, Any]:
     return {}
 
 
-def _json_calls(text: str) -> List[Dict[str, Any]]:
-    candidates = _TOOLCALL_TAG.findall(text) + _FENCE.findall(text)
-    if not candidates:
-        candidates = [text]
+# A tag's body may not contain another tag, so one "tag" can never span prose between two tags.
+_WHOLE_TAGS = re.compile(r"(?:\s*<tool_call>(?:(?!</?tool_call>).)*</tool_call>\s*)+", re.S)
+_WHOLE_FENCE = re.compile(r"\s*```[A-Za-z0-9_+-]*\s*(.*?)```\s*", re.S)
+
+
+def _whole_reply_call(text: str) -> List[str]:
+    """The JSON of a reply that consists of nothing but a call: one JSON object, one fence, or
+    <tool_call> tags with only whitespace between them. Empty for anything with prose around."""
+    t = text or ""
+    if _WHOLE_TAGS.fullmatch(t):
+        return _TOOLCALL_TAG.findall(t)
+    m = _WHOLE_FENCE.fullmatch(t)
+    if m and "```" not in m.group(1):
+        return [m.group(1)]
+    stripped = t.strip()
+    try:
+        whole = isinstance(json.loads(stripped), dict)
+    except (json.JSONDecodeError, ValueError):
+        whole = False
+    return [stripped] if whole else []
+
+
+def _json_calls(text: str, *, whole_reply_only: bool = False) -> List[Dict[str, Any]]:
+    """Calls written as JSON. `whole_reply_only`: only where the reply IS the call: the whole
+    stripped reply is one JSON object, one <tool_call> tag or one fence (nothing around it). JSON
+    a model quotes inside prose, fenced or not (often a string it read in the target), is then
+    not a call."""
+    if whole_reply_only:
+        candidates = _whole_reply_call(text)
+    else:
+        candidates = _TOOLCALL_TAG.findall(text) + _FENCE.findall(text)
+        if not candidates:
+            candidates = [text]
     out = []
     for c in candidates:
         for obj in _iter_json_objects(c):
@@ -161,6 +190,57 @@ def salvageable(name: str) -> bool:
     return policy.risk_class(name) == "safe_read"
 
 
+def salvage_split(text: str, valid: Optional[set] = None
+                  ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Calls recovered from TEXT, split into (salvageable, dropped).
+
+    `dropped` are calls the model wrote as text to tools that are not `salvageable` (state-
+    changing ones, `_NEVER_SALVAGED`, and anything not a safe read). They are never executed; the
+    caller reports them back to the model as not executed (`TurnResult.dropped_calls`), so a
+    finding the model meant to record is not lost in silence.
+
+    A dropped call counts only when the reply IS the call (`_json_calls(whole_reply_only=True)`):
+    a tool call quoted in prose is usually a string the model read in the target, and answering
+    it as a call the model made would hand the target a way to prompt a replay.
+    """
+    out = _salvage_all(text, valid)
+    kept = [r for r in out if _salvage_ok(r)]
+    unsafe = [r for r in out if not _salvage_ok(r)]
+    dropped: List[Dict[str, Any]] = []
+    if unsafe:
+        logging.getLogger("reforge.llm").info(
+            "ignored salvaged call(s) to %s: a state-changing tool must be a real tool call, "
+            "not text recovered from the reply", ", ".join(sorted({r["name"] for r in unsafe})))
+        dropped = [r for r in _json_calls(text, whole_reply_only=True)
+                   if (valid is None or r["name"] in valid) and not _salvage_ok(r)]
+    return kept, dropped
+
+
+#: Arguments that turn a salvageable read into a state change. `workflow_status` is a read
+#: unless `set` pins the phase, and the phase decides which tools search boosts: a bare
+#: `{"name": "workflow_status", "arguments": {"set": …}}` planted in the target and quoted by the
+#: model must not move it.
+_STATE_ARGS = {"workflow_status": ("set",)}
+
+
+def _salvage_ok(call: Dict[str, Any]) -> bool:
+    name = str(call.get("name") or "")
+    if not salvageable(name):
+        return False
+    args = call.get("args") if isinstance(call.get("args"), dict) else {}
+    base = name.split("__", 1)[-1].lower()
+    return not any(args.get(a) not in (None, "") for a in _STATE_ARGS.get(base, ()))
+
+
+def _salvage_all(text: str, valid: Optional[set]) -> List[Dict[str, Any]]:
+    out = _json_calls(text)
+    if not out:
+        out = _cli_calls(text, valid)
+    if valid is not None:
+        out = [r for r in out if r["name"] in valid]
+    return out
+
+
 def salvage_tool_calls(text: str, valid: Optional[set] = None,
                        *, allow_state_changing: bool = False) -> List[Dict[str, Any]]:
     """Recover tool calls a weak model emitted as TEXT (JSON, <tool_call>, or pseudo-CLI).
@@ -169,19 +249,17 @@ def salvage_tool_calls(text: str, valid: Optional[set] = None,
     describe a call instead of emitting one, and losing the whole turn over that is worse than
     guessing. It is restricted to read-only tools: see `_NEVER_SALVAGED`.
     """
-    out = _json_calls(text)
-    if not out:
-        out = _cli_calls(text, valid)
-    if valid is not None:
-        out = [r for r in out if r["name"] in valid]
-    if not allow_state_changing:
-        dropped = [r["name"] for r in out if not salvageable(r["name"])]
-        if dropped:
-            logging.getLogger("reforge.llm").info(
-                "ignored salvaged call(s) to %s: a state-changing tool must be a real tool call, "
-                "not text recovered from the reply", ", ".join(sorted(set(dropped))))
-        out = [r for r in out if salvageable(r["name"])]
-    return out
+    if allow_state_changing:
+        return _salvage_all(text, valid)
+    return salvage_split(text, valid)[0]
+
+
+def _salvaged(text: str, tools: List[Dict[str, Any]]) -> Tuple[List["ToolCall"], List["ToolCall"]]:
+    """`salvage_split` over the offered tools, as ToolCalls. A dropped call keeps its name only:
+    its arguments are already in the reply text and are never executed."""
+    kept, dropped = salvage_split(text, {t["name"] for t in tools})
+    return ([ToolCall("call_" + uuid.uuid4().hex[:8], s["name"], s["args"]) for s in kept],
+            [ToolCall("text_" + uuid.uuid4().hex[:8], s["name"], {}) for s in dropped])
 
 
 @dataclass
@@ -197,6 +275,10 @@ class TurnResult:
     tool_calls: List[ToolCall] = field(default_factory=list)
     stop_reason: str = "end"
     usage: Dict[str, Any] = field(default_factory=dict)
+    #: Calls the model wrote as TEXT to a tool salvage may not run (add_finding and anything not
+    #: a safe read, see `salvageable`). Not executed; the agent loop answers each with a tool
+    #: error so the model can emit a real call. Only the name is kept.
+    dropped_calls: List[ToolCall] = field(default_factory=list)
 
 
 # --------------------------------------------------------------------------- offered tools
@@ -666,13 +748,13 @@ class LocalLLM(BaseLLM):
                                       tc.function.name, args))
 
             # Fallback: model wrote the call as text (common with qwen / smaller models).
+            dropped: List[ToolCall] = []
             if not calls and text:
-                valid = {t["name"] for t in tools}
-                for s in salvage_tool_calls(text, valid):
-                    calls.append(ToolCall("call_" + uuid.uuid4().hex[:8], s["name"], s["args"]))
+                calls, dropped = _salvaged(text, tools)
 
             stop = "tool_use" if calls else "end"
-            return TurnResult(text, calls, stop, _model_obj_to_dict(getattr(resp, "usage", None)))
+            return TurnResult(text, calls, stop, _model_obj_to_dict(getattr(resp, "usage", None)),
+                              dropped_calls=dropped)
 
         # Streaming path (opt-in via LOCAL_STREAM=True).
         stream = await self._c.chat.completions.create(
@@ -707,12 +789,11 @@ class LocalLLM(BaseLLM):
             except json.JSONDecodeError:
                 args = {}
             calls.append(ToolCall(s["id"] or ("call_" + uuid.uuid4().hex[:8]), s["name"], args))
+        dropped = []
         if not calls and text:
-            valid = {t["name"] for t in tools}
-            for s in salvage_tool_calls(text, valid):
-                calls.append(ToolCall("call_" + uuid.uuid4().hex[:8], s["name"], s["args"]))
+            calls, dropped = _salvaged(text, tools)
         stop = "tool_use" if calls else "end"
-        return TurnResult(text, calls, stop)
+        return TurnResult(text, calls, stop, dropped_calls=dropped)
 
     async def complete(self, system, history, extra_user):
         msgs = self._guarded(self._to_messages(system, history)
