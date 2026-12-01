@@ -1464,11 +1464,15 @@ def _engine_review_line(f: Dict[str, Any]) -> str:
                     f"evidence it cites supports up to {ceiling} ({_neutral('; '.join(why))}). "
                     "The rejection stands as the model's judgement (LLM-first).")
         if wrong:
-            # The grounded review (W2-9): facts the engine checked against the binary.
+            # The grounded review (W2-9): facts the engine checked against the binary and knows
+            # to be wrong (checks that could not tell are not counted). "At most" is said only
+            # when the engine's status is below the declared one.
             facts = _neutral("; ".join(f"{c.get('check')}: {c.get('detail')}" for c in wrong))
+            lower = _st.rank(engine) < _st.rank(_st.normalize(status))
             return (f"**Engine review: disagrees.** Checked against the binary, "
-                    f"{len(wrong)} stated fact(s) do not hold: {facts}. The engine would allow "
-                    f"at most {engine}. Status kept as declared by the AI model (LLM-first).")
+                    f"{len(wrong)} stated fact(s) do not hold: {facts}."
+                    + (f" The engine would allow at most {engine}." if lower else "")
+                    + " Status kept as declared by the AI model (LLM-first).")
         return (f"**Engine review: disagrees.** The deterministic engine would allow at most "
                 f"{engine}: {reasons}. Status kept as declared by the AI model (LLM-first).")
     if dr.get("applied"):

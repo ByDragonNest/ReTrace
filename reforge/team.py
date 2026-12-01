@@ -168,8 +168,9 @@ def project_status(session) -> str:
                      if isinstance(c, dict) and c.get("ok") is False]
             if wrong:
                 # The grounded review (W2-9): which fact the engine found wrong in the binary.
+                from .engine import grounding as _grounding
                 flag = " [engine: " + "; ".join(
-                    f"{c.get('check')}: {str(c.get('detail') or '')[:120]}" for c in wrong[:2]) + "]"
+                    _grounding.reason(c)[:160] for c in wrong[:2]) + "]"
             else:
                 flag = ("" if review.get("agrees", True)
                         else f" [engine suggests {review.get('status')}]")

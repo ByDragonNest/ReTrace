@@ -690,6 +690,11 @@ class SessionStore:
         except Exception:
             pass
         remove_project_mirror(sid)
+        try:
+            from .engine import grounding as _grounding
+            _grounding.clear_cache()       # nothing parsed from the project's files is kept
+        except Exception:  # noqa: BLE001
+            pass
         report["deleted"] = True
         # The deletion does not reach the pre-migration copies of the database (db.purge_expired).
         report["backups_not_purged"] = len(db.migration_backups())

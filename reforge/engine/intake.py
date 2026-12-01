@@ -741,8 +741,9 @@ def admit(candidate: Dict[str, Any], *, origin: str,
             merged["status"], capped_note = _provenance_cap(declared, prov, unresolved, known,
                                                             merged.get("evidence_refs") or [])
 
+    # The grounded review caps only a model's finding; an analyst's is advice (W2-9).
     gated = adapter.normalize([merged], binary_sha256, provenance=prov, known=known,
-                              grounding=grounding)
+                              grounding=grounding, grounding_caps=owner == ORIGIN_LLM)
     if not gated:
         raise FindingRejected("the finding was eliminated by deduplication during admission")
     admitted = gated[0]
@@ -838,7 +839,8 @@ def engine_review(finding: Mapping[str, Any], *,
                                                 unresolved, known, resolved)
     else:
         g.pop("status_authority", None)
-    reviewed = adapter.review(g, provenance=prov, known=known, grounding=grounding)
+    reviewed = adapter.review(g, provenance=prov, known=known, grounding=grounding,
+                              grounding_caps=owner == ORIGIN_LLM)
     if owner == ORIGIN_LLM and not _llm_has_authority():
         _withhold_model_cvss(reviewed)
     if note:

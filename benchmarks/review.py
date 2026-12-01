@@ -28,11 +28,12 @@ function admission and the report use, with the provenance admission computes.
 from __future__ import annotations
 
 import json
+import struct
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from . import corpus
+from . import corpus, synth
 
 _BASE = 0x140000000
 
@@ -50,9 +51,94 @@ class ModelFinding:
 
 @dataclass
 class ReviewCase:
+    #: A corpus fixture name, or the file name of the target `build` returns.
     fixture: str
     evidence: List[Dict[str, Any]]
     findings: List[ModelFinding] = field(default_factory=list)
+    build: Optional[Callable[[], bytes]] = None
+
+
+# --------------------------------------------------------------------------- extra targets
+def build_elf(*, e_type: int = 2,
+              segments: Sequence[Tuple[int, int, int]] = ((0x400000, 0x2000, 5),),
+              sections: Sequence[Tuple[str, int, int, int]] = ((".text", 0x401000, 0x100, 6),),
+              symbols: Sequence[Tuple[str, int, int]] = (), interp: bool = False,
+              extra_headers: int = 0, duplicate_symtabs: int = 0) -> bytes:
+    """A little-endian ELF64 built from its specification. Nothing in it is executable code.
+
+    `segments`: PT_LOAD (vaddr, memsz, flags). `sections`: (name, addr, size, sh_flags), all
+    PROGBITS. `symbols`: (name, st_info, st_shndx) in a `.symtab`. `extra_headers` appends empty
+    section headers (to exceed a cap); `duplicate_symtabs` adds SYMTAB headers pointing at an
+    empty table before the real one."""
+    names = [s[0] for s in sections] + [".symtab", ".strtab", ".shstrtab"]
+    shstr = b"\x00" + b"".join(n.encode() + b"\x00" for n in names)
+
+    def off_in(table: bytes, name: str) -> int:
+        return table.index(b"\x00" + name.encode() + b"\x00") + 1
+
+    strtab = bytearray(b"\x00")
+    rows = [struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0)]
+    for name, info, shndx in symbols:
+        rows.append(struct.pack("<IBBHQQ", len(strtab), info, 0, shndx, 0x401000, 0x10))
+        strtab += name.encode() + b"\x00"
+    symtab = b"".join(rows)
+    strtab = bytes(strtab)
+    empty = struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0) * 4
+    phdrs = [struct.pack("<IIQQQQQQ", 1, fl, 0, va, va, 0x100, ms, 0x1000)
+             for va, ms, fl in segments]
+    o_interp = 0x180
+    if interp:
+        phdrs.insert(0, struct.pack("<IIQQQQQQ", 3, 4, o_interp, 0, 0, 16, 16, 1))
+    o_sym = 0x400
+    o_str = o_sym + len(symtab)
+    o_empty = o_str + len(strtab)
+    o_shs = o_empty + len(empty)
+    shoff = (o_shs + len(shstr) + 7) // 8 * 8
+
+    def sh(nm, typ, flags, addr, off, size, link=0, info=0, align=1, ent=0):
+        return struct.pack("<IIQQQQIIQQ", nm, typ, flags, addr, off, size, link, info, align, ent)
+
+    n_sec = len(sections)
+    i_sym, i_str = n_sec + 1 + duplicate_symtabs, n_sec + 2 + duplicate_symtabs
+    hdrs = [sh(0, 0, 0, 0, 0, 0)]
+    hdrs += [sh(off_in(shstr, n), 1, fl, addr, 0x200, size) for n, addr, size, fl in sections]
+    hdrs += [sh(off_in(shstr, ".symtab"), 2, 0, 0, o_empty + 24 * k, 24, i_str, 0, 8, 24)
+             for k in range(duplicate_symtabs)]
+    hdrs += [sh(off_in(shstr, ".symtab"), 2, 0, 0, o_sym, len(symtab), i_str, 1, 8, 24),
+             sh(off_in(shstr, ".strtab"), 3, 0, 0, o_str, len(strtab)),
+             sh(off_in(shstr, ".shstrtab"), 3, 0, 0, o_shs, len(shstr))]
+    shstrndx = len(hdrs) - 1
+    hdrs += [sh(0, 0, 0, 0, 0, 0)] * extra_headers
+    del i_sym
+    shnum = len(hdrs)
+    ehdr = struct.pack("<4sBBBBB7sHHIQQQIHHHHHH", b"\x7fELF", 2, 1, 1, 0, 0, b"\x00" * 7,
+                       e_type, 0x3E, 1, 0, 64, shoff, 0, 64, 56, len(phdrs), 64,
+                       shnum if shnum < 0x10000 else 0, shstrndx)
+    buf = bytearray(shoff + 64 * shnum)
+    buf[0:64] = ehdr
+    for i, ph in enumerate(phdrs):
+        buf[64 + 56 * i:64 + 56 * (i + 1)] = ph
+    if interp:
+        buf[o_interp:o_interp + 16] = b"/lib/ld.so.2\x00\x00\x00\x00"
+    buf[o_sym:o_sym + len(symtab)] = symtab
+    buf[o_str:o_str + len(strtab)] = strtab
+    buf[o_shs:o_shs + len(shstr)] = shstr
+    buf[shoff:] = b"".join(hdrs)
+    return bytes(buf)
+
+
+def build_pe(imports: Dict[str, Sequence[str]], *, dll: bool = False) -> bytes:
+    """The corpus's PE layout (.text at 0x140001000, .rdata at 0x140002000); `dll` sets
+    IMAGE_FILE_DLL."""
+    data = bytearray(synth.build_pe(synth.PESpec(
+        dll_characteristics=synth.FULLY_HARDENED, imports=imports,
+        sections=[synth.Section(".text", b"\x90" * 600, 0x60000020),
+                  synth.Section(".rdata", b"Ready\x00", 0x40000040)])))
+    if dll:
+        at = struct.unpack_from("<I", data, 0x3C)[0] + 4 + 18      # FILE_HEADER.Characteristics
+        chars = struct.unpack_from("<H", data, at)[0]
+        struct.pack_into("<H", data, at, chars | 0x2000)
+    return bytes(data)
 
 
 def _rec(eid: str, source: str, tool: str, raw: str, *, location: Optional[Dict[str, str]] = None,
@@ -105,6 +191,14 @@ def cases() -> List[ReviewCase]:
         _xref("E-0008", "CreateProcessW", [
             "From 140001220 in FUN_140001200 [UNCONDITIONAL_CALL]",
             "From 140002000 in FUN_140001200 [DATA]"]),
+        # A fuzz triage of the target: the runtime address of the fault, as the report prints it.
+        _rec("E-0009", "fuzz", "fuzz__triage_crash",
+             "# Triage: pe_ordinary_program.exe\n- type: **heap-overflow**\n"
+             "fault at 0x7ff6a2c41040 (pe_ordinary_program.exe+0x1040)\nexit code: -11"),
+        # A module list naming the target twice, at two bases: which one applies is unknown.
+        _rec("E-0010", "x64dbg", "x64dbg__GetModuleList", json.dumps({"count": 2, "modules": [
+            {"name": "pe_ordinary_program.exe", "base": "0x7ff6a0000000"},
+            {"name": "pe_ordinary_program.exe", "base": "0x7ff7b0000000"}]}, indent=2)),
     ]
     high_local = _vector("AV:L/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:H")          # 7.8 HIGH
     crit_net = _vector("AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H")            # 9.8 CRITICAL
@@ -155,6 +249,36 @@ def cases() -> List[ReviewCase]:
         ModelFinding("located CreateProcessW call site, answer with a data reference", f(
             title="Command injection via CreateProcessW", location="FUN_140001200 @ 0x140001220",
             cwe="CWE-78", severity="HIGH", evidence_refs=["E-0008"]), True),
+        # Fix round 1 repros: each capped a true finding under deterministic authority.
+        ModelFinding("a fuzz triage's runtime address (code review H1)", f(
+            title="Heap overflow crash", location="0x7ff6a2c41040", cwe="CWE-122",
+            status="CONFIRMED_DYNAMIC", evidence_refs=["E-0009"]), True),
+        ModelFinding("an address in a DLL the target loads (code review H1)", f(
+            title="Overflow in a plug-in", location="0x180001040 in vuln.dll", cwe="CWE-121",
+            evidence_refs=["E-0002"]), True),
+        ModelFinding("another module's RVA is not the target's (code review H3)", f(
+            title="Overflow in a plug-in", location="vuln.dll+0x1a2b", cwe="CWE-121",
+            evidence_refs=["E-0002"]), True),
+        ModelFinding("the target's own module+RVA (code review H3)", f(
+            title="Overflow via memcpy", location="pe_ordinary_program.exe+0x1040",
+            cwe="CWE-121", evidence_refs=["E-0001"]), True),
+        ModelFinding("a model's name for a grounded address in a stripped PE (code review H3)", f(
+            title="Overflow in the packet parser", location="parse_packet() at 0x140001040",
+            cwe="CWE-121", evidence_refs=["E-0002"]), True),
+        ModelFinding("main() in a PE without debug symbols (code review H3)", f(
+            title="Overflow in main", location="main()", cwe="CWE-121",
+            evidence_refs=["E-0002"]), True),
+        ModelFinding("a hex literal followed by prose (security H2)", f(
+            title="Crash in the parse loop", location="call 0x140001040 (parse loop)",
+            cwe="CWE-121", evidence_refs=["E-0001"]), True),
+        ModelFinding("a hex literal plus an offset (security H2)", f(
+            title="Crash in the parse loop", location="0x140001040+0x10",
+            cwe="CWE-121", evidence_refs=["E-0001"]), True),
+        ModelFinding("a bare number that maps only as a file offset (code review 8)", f(
+            title="Overflow", location="0x440", cwe="CWE-121", evidence_refs=["E-0002"]), True),
+        ModelFinding("a runtime address with two runtime bases listed (security L4)", f(
+            title="Overflow observed", location="call 0x7ff7b0001040", cwe="CWE-121",
+            status="CONFIRMED_DYNAMIC", evidence_refs=["E-0005", "E-0010"]), True),
 
         ModelFinding("an address outside the image", f(
             title="Heap overflow", location="0xdeadbeef", cwe="CWE-122",
@@ -164,9 +288,6 @@ def cases() -> List[ReviewCase]:
             evidence_refs=["E-0002"]), False, (g.FUNCTION_KNOWN,)),
         ModelFinding("sub_ decoding outside the image", f(
             title="Use of uninitialised buffer", location="sub_99999999", cwe="CWE-457",
-            evidence_refs=["E-0002"]), False, (g.FUNCTION_KNOWN,)),
-        ModelFinding("a named method nothing knows", f(
-            title="Double free on close", location="Session::close", cwe="CWE-415",
             evidence_refs=["E-0002"]), False, (g.FUNCTION_KNOWN,)),
         ModelFinding("HIGH with a vector that scores MEDIUM", f(
             title="Information leak in the sprintf caller", location="FUN_140001100 @ 0x140001120",
@@ -217,6 +338,62 @@ def cases() -> List[ReviewCase]:
             title="gets() overflow", location="0x500000", cwe="CWE-121",
             evidence_refs=["E-0001"]), False, (g.ADDRESS_IN_IMAGE,)),
     ]))
+
+    # An ELF with a complete .symtab: here, and only here, a missing name is a known fact.
+    sym = [_rec("E-0001", "ghidra", "ghidra__decompile_function",
+                "void FUN_00401000(void)\n{\n  free(p);\n  free(p);\n}",
+                location={"function": "FUN_00401000"}),
+           _rec("E-0002", "ghidra", "ghidra__decompile_function",
+                "void Session::close(Session *this)\n{\n  free(this->buf);\n"
+                "  free(this->buf);\n}", location={"function": "Session::close"}),
+           _rec("E-0003", "ghidra", "ghidra__decompile_function",
+                "void main.handleRequest(void)\n{\n  runtime.memmove(buf,req,n);\n}",
+                location={"function": "main.handleRequest"})]
+    out.append(ReviewCase("symtab_app", sym, [
+        ModelFinding("a C++ name present mangled in .symtab", f(
+            title="Double free on close", location="Session::close()", cwe="CWE-415",
+            evidence_refs=["E-0002"]), True),
+        ModelFinding("a Go dot-qualified name in .symtab (code review H3)", f(
+            title="Overflow in the request handler", location="main.handleRequest()",
+            cwe="CWE-121", evidence_refs=["E-0003"]), True),
+        ModelFinding("a named method nothing knows, against a complete .symtab", f(
+            title="Double free on reset", location="Session::reset()", cwe="CWE-415",
+            evidence_refs=["E-0002"]), False, (g.FUNCTION_KNOWN,)),
+    ], build=lambda: build_elf(symbols=[("_ZN7Session5closeEv", 0x12, 1),
+                                        ("main.handleRequest", 0x12, 1)])))
+    out.append(ReviewCase("rust_app", sym, [
+        ModelFinding("a Rust v0 name is never ruled out (code review H3)", f(
+            title="Overflow in the parser", location="mycrate::parser::parse()", cwe="CWE-787",
+            evidence_refs=["E-0001"]), True),
+    ], build=lambda: build_elf(symbols=[("_RNvNtCs1234_7mycrate6parser5parse", 0x12, 1)])))
+    pie = [_rec("E-0001", "ghidra", "ghidra__decompile_function",
+                "void FUN_00101000(char *p)\n{\n  memcpy(buf,p,n);\n}",
+                location={"function": "FUN_00101000"})]
+    out.append(ReviewCase("pie_app", pie, [
+        ModelFinding("a gdb-rebased PIE address (code review H1)", f(
+            title="Overflow via memcpy", location="call 0x555555555040", cwe="CWE-121",
+            evidence_refs=["E-0001"]), True),
+        ModelFinding("FUN_ of a large PIE whose readings disagree (code review H2)", f(
+            title="Overflow via memcpy", location="FUN_00121040", cwe="CWE-121",
+            evidence_refs=["E-0001"]), True),
+    ], build=lambda: build_elf(e_type=3, interp=True,
+                               segments=((0, 0xF0000, 5), (0xF0000, 0x110000, 4)),
+                               sections=((".text", 0x20000, 0xD0000, 6),
+                                         (".rodata", 0xF0000, 0x110000, 2)))))
+    forged = [_rec("E-0001", "ghidra", "ghidra__decompile_function",
+                   "void FUN_00401100(char *p)\n{\n  memcpy(buf,p,n);\n}",
+                   location={"function": "FUN_00401100"})]
+    out.append(ReviewCase("forged_sections", forged, [
+        ModelFinding("a section header that says data inside an R-X segment (security H1)", f(
+            title="Stack overflow via memcpy", location="FUN_00401100 @ 0x401234",
+            cwe="CWE-121", evidence_refs=["E-0001"]), True),
+    ], build=lambda: build_elf(sections=((".text", 0x401000, 0x1000, 2),))))
+    out.append(ReviewCase("plugin.dll", benign, [
+        ModelFinding("AV:N on a DLL, whose input arrives through its exports (mission check)", f(
+            title="Remote overflow in an exported parser", location="FUN_140001000 @ 0x140001010",
+            cwe="CWE-787", severity="CRITICAL", evidence_refs=["E-0001"],
+            llm_cvss_vector=crit_net), True),
+    ], build=lambda: build_pe({"kernel32.dll": ["CreateFileW", "ReadFile"]}, dll=True)))
     return out
 
 
@@ -241,7 +418,11 @@ def run(directory: Path) -> Dict[str, Any]:
     rows: List[Dict[str, Any]] = []
     violations: List[str] = []
     for case in cases():
-        path = fixtures[case.fixture].write(directory)
+        if case.build is not None:
+            path = directory / case.fixture
+            path.write_bytes(case.build())
+        else:
+            path = fixtures[case.fixture].write(directory)
         ctx = g.build_context(target_path=str(path))
         known = {r["id"]: r for r in case.evidence}
         for mf in case.findings:
