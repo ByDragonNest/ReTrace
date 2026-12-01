@@ -6,8 +6,14 @@ Anthropic changes prices or when you use a negotiated/marketplace plan.
 """
 from __future__ import annotations
 
+import json
+import logging
+import math
+import re
 import time
 from typing import Any, Dict, Optional
+
+log = logging.getLogger("reforge.llm_cost")
 
 MTOK = 1_000_000
 
@@ -33,18 +39,44 @@ _MODEL_PRICES = {
 def _num(value: Any) -> int:
     try:
         return int(value or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
-def price_for_model(model: str) -> Optional[Dict[str, float]]:
-    """Return the closest first-party Claude API price row for a model id."""
+_FAMILIES = ("opus", "sonnet", "haiku", "fable", "mythos")
+# A version right after the family name: `opus-4-5`, `opus-4.5`, `opus-4`, `opus-4-5-20251101`,
+# `opus-4-20250514`. One or two digits each, so an 8-digit date suffix is never read as a version.
+_VERSION_AFTER = re.compile(r"^[-.]?(\d{1,2})(?!\d)(?:[-.](\d{1,2})(?!\d))?")
+# The older naming puts the version first: `claude-3-5-haiku-20241022`.
+_VERSION_BEFORE = re.compile(r"(?:^|[-.])(\d{1,2})(?:[-.](\d{1,2}))?[-.]?$")
+
+
+def _price_key(model: str) -> Optional[str]:
+    """The price-table key for a model id, or None.
+
+    Reads the family and its version, whatever the separators: `claude-haiku-4-5`,
+    `claude-haiku-4.5` and `claude-haiku-4-5-20251001` all read `haiku-4.5`;
+    `claude-opus-4-20250514` reads `opus-4`; `claude-3-5-haiku-20241022` reads `haiku-3.5`.
+    A version the table does not list gives None, never a neighbour's price: `opus-4.5` costs a
+    third of `opus-4`, so falling back to the major version misprices in either direction."""
     m = (model or "").lower().replace("_", "-")
-    # Prefer the most specific keys first, e.g. opus-4.8 before opus-4.
-    for key in sorted(_MODEL_PRICES, key=len, reverse=True):
-        if key in m:
-            return _MODEL_PRICES[key]
-    return None
+    fam = next(((f, m.find(f)) for f in _FAMILIES if f in m), None)
+    if fam is None:
+        return None
+    name, at = fam
+    after = _VERSION_AFTER.match(m[at + len(name):])
+    found = after or _VERSION_BEFORE.search(m[:at])
+    if not found:
+        return None
+    major, minor = found.group(1), found.group(2)
+    key = f"{name}-{int(major)}" + (f".{int(minor)}" if minor is not None else "")
+    return key if key in _MODEL_PRICES else None
+
+
+def price_for_model(model: str) -> Optional[Dict[str, float]]:
+    """Return the first-party Claude API price row for a model id (`_price_key`), or None."""
+    key = _price_key(model)
+    return _MODEL_PRICES[key] if key else None
 
 
 def estimate_usd(model: str, usage: Dict[str, Any]) -> Optional[float]:
@@ -93,29 +125,40 @@ def egress_at_call(provider: str) -> Dict[str, str]:
 COST_FIRST_PARTY = "first_party_token_estimate"
 COST_LOCAL_COMPUTE = "local_compute"
 COST_UNPRICED = "no_price_table_match"
+# A row written BEFORE the call was sent, priced at its bound (`MeteredCall`). It is replaced by the
+# real figure when the call returns, and kept, `provisional: true`, when the call fails or is
+# cancelled: the provider may have billed a request that never came back.
+COST_PROVISIONAL = "provisional_bound"
+# The real row could not be built (`usage_entry` failed, or the provider's counters were not
+# finite, non-negative numbers): the call is recorded at its bound instead of being lost.
+COST_FALLBACK = "fallback_bound"
 
-# Pessimistic characters per token, used only to bound the cost of a request before it is sent
-# (`projected_call_usd`). The display estimate elsewhere uses ~4; for a ceiling an underestimate is
-# the failure that matters, so the bound assumes denser text.
-_BOUND_CHARS_PER_TOKEN = 3
+# Tokens added to every bound for what the provider wraps around the payload ReTrace holds (role
+# markers, tool-use framing). An allowance, not a guarantee: see `projected_call_usd`.
+_FRAMING_TOKENS = 1024
 
 
 def usage_entry(provider: str, model: str, usage: Dict[str, Any], step: int | None = None, *,
                 duration_ms: float | None = None, role: str | None = None,
-                phase: str | None = None) -> Dict[str, Any]:
+                phase: str | None = None, own_compute: Optional[bool] = None) -> Dict[str, Any]:
     """Build a persistable usage row for the current model call, with where it went
     (`egress_at_call`).
 
     `duration_ms` is the wall time of the model call itself, `role` who made it (a team role,
     `lead` or `single`), `phase` the workflow phase key when it was made. They are added only when
     given, so rows written by other callers keep their shape. The agent loop later adds `tool_ms`
-    and `step_ms` to its own rows (`agent._loop`)."""
+    and `step_ms` to its own rows (`agent._loop`). `own_compute` is the caller's decision from the
+    endpoint actually called (`model_gateway.is_own_compute`); without it, the configured local
+    endpoint decides."""
     usage = dict(usage or {})
     where = egress_at_call(provider)
     cost = estimate_usd(model, usage) if provider == "anthropic" else None
+    if own_compute is None:
+        own_compute = (str(provider or "") == "local"
+                       and where.get("egress") in ("loopback", "declared"))
     if cost is not None:
         note = COST_FIRST_PARTY
-    elif str(provider or "") == "local" and where.get("egress") in ("loopback", "declared"):
+    elif own_compute:
         note = COST_LOCAL_COMPUTE
     else:
         note = COST_UNPRICED
@@ -138,37 +181,68 @@ def usage_entry(provider: str, model: str, usage: Dict[str, Any], step: int | No
     return row
 
 
+def _cost(value: Any) -> Optional[float]:
+    """A recorded cost as a finite, non-negative float, or None (absent, NaN, infinite, negative,
+    not a number)."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return v if math.isfinite(v) and v >= 0 else None
+
+
 def spent_usd(entries: list[Dict[str, Any]]) -> float:
-    """Estimated spend recorded in these usage rows (local and unpriced rows count as 0)."""
+    """Estimated spend recorded in these usage rows. Local and unpriced rows count as 0; a value
+    that is not a finite, non-negative number is skipped (a negative figure must not lower the
+    spend). The total can still overflow to infinity, which `check_budget` refuses."""
     total = 0.0
     for e in entries or []:
         try:
-            total += float(e.get("estimated_cost_usd") or 0.0)
-        except (TypeError, ValueError, AttributeError):
+            c = _cost(e.get("estimated_cost_usd"))
+        except AttributeError:
             continue
-    return round(total, 8)
+        if c is not None:
+            total += c
+    return round(total, 8) if math.isfinite(total) else total
 
 
-def projected_call_usd(provider: str, model: str, *, request_chars: int,
-                       max_output_tokens: int) -> Optional[float]:
+def request_bytes(payload: Any) -> int:
+    """UTF-8 size of a request payload as ReTrace holds it, serialised with `ensure_ascii=False`
+    (so non-ASCII text is counted at its real byte length, not as six-byte `\\uXXXX` escapes)."""
+    try:
+        text = json.dumps(payload, ensure_ascii=False, default=str)
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        text = str(payload)
+    return len(text.encode("utf-8", errors="surrogatepass"))
+
+
+def projected_call_usd(provider: str, model: str, *, request_bytes: int, max_output_tokens: int,
+                       own_compute: bool = False) -> Optional[float]:
     """Upper bound, in USD, on what one model request may cost, judged BEFORE it is sent.
 
-    The input is priced from the size of the request (`request_chars`, at a pessimistic
-    characters-per-token ratio) and the output at the full `max_output_tokens` allowance, so a
-    call allowed under a ceiling cannot take the project past it on the estimate's own terms.
+    What is guaranteed: for a tokenizer that is byte-level BPE (every token covers at least one
+    byte), a payload of N UTF-8 bytes is at most N input tokens. The bound prices
+    `request_bytes` + `_FRAMING_TOKENS` input tokens at the input rate and the whole
+    `max_output_tokens` allowance at the output rate, so it is at least the real cost of a call
+    whose provider-side additions (role markers, tool-use framing) fit in the framing allowance,
+    and whose payload is not lengthened after sizing (redaction placeholders are). It is not a
+    guarantee against a provider that prices differently from the table (`_MODEL_PRICES`).
 
-    0.0 for a `local` provider: local compute costs nothing per token, and a missing price must
-    never block a local run. None for a cloud model with no row in the price table: its cost
-    cannot be bounded, and the caller decides what that means for a ceiling."""
-    if str(provider or "") == "local":
+    0.0 when `own_compute`: a model on the analyst's own compute (loopback, or a host declared in
+    `local_model_hosts`, decided from the endpoint called: `model_gateway.is_own_compute`) costs
+    nothing per token. None for anything else that has no price row: a cloud model missing from
+    the table, or a `local` provider pointed at a host nobody declared (a paid service). Its cost
+    cannot be bounded, and a set ceiling refuses it (`model_gateway.check_budget`)."""
+    if own_compute:
         return 0.0
     if provider != "anthropic":
         return None
     price = price_for_model(model)
     if not price:
         return None
-    chars = max(0, _num(request_chars))
-    input_tokens = -(-chars // _BOUND_CHARS_PER_TOKEN)          # ceiling division
+    input_tokens = max(0, _num(request_bytes)) + _FRAMING_TOKENS
     output_tokens = max(0, _num(max_output_tokens))
     return round((input_tokens * price["input"] + output_tokens * price["output"]) / MTOK, 8)
 
@@ -176,8 +250,186 @@ def projected_call_usd(provider: str, model: str, *, request_chars: int,
 def _ms(value: Any) -> int:
     try:
         return max(0, int(round(float(value or 0))))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
+
+
+_COUNTERS = ("input_tokens", "output_tokens", "cache_creation_input_tokens",
+             "cache_read_input_tokens")
+
+
+def _usage_is_sane(usage: Dict[str, Any]) -> bool:
+    """Whether every token counter the provider reported is a finite, non-negative number."""
+    for key in _COUNTERS:
+        if key not in usage or usage[key] is None:
+            continue
+        v = usage[key]
+        if isinstance(v, bool):
+            return False
+        try:
+            f = float(v)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if not math.isfinite(f) or f < 0:
+            return False
+    return True
+
+
+class MeteredCall:
+    """One model call, accounted from before it is sent until it ends. The single place where a
+    call meets the spend ceiling: the agent loop, `/api/local-assist`, the strings reclassify and
+    the report enrichment all go through it (directly, or through `MeteredLLM`).
+
+    `open()` (or entering the `with` block) decides from the endpoint actually called whether
+    the call runs on the analyst's own compute (`model_gateway.is_own_compute`). If it does not,
+    it bounds the call (`projected_call_usd`), checks the ceiling against the live spend of
+    `session.llm_usage` (raising `model_gateway.BudgetExceeded`, nothing sent), and records a
+    provisional row priced at the bound. `settle(usage)` replaces that row, in place, with the
+    real figure. A call that raises, `CancelledError` included, leaves the provisional row,
+    marked with what ended it: a stream dropped after the provider generated tokens is still
+    counted. A call on own compute writes its row only when it returns."""
+
+    def __init__(self, session, *, llm, provider: str, model: str, payload: Any,
+                 step: Optional[int] = None, role: Optional[str] = None,
+                 phase: Optional[str] = None, purpose: Optional[str] = None, cfg=None):
+        self.session = session
+        self.llm = llm
+        self.provider = provider
+        self.model = model
+        self.payload = payload
+        self.step, self.role, self.phase, self.purpose = step, role, phase, purpose
+        self.cfg = cfg
+        self.own_compute = False
+        self.bound: Optional[float] = 0.0
+        self.row: Optional[Dict[str, Any]] = None
+        self._opened = False
+        self._settled = False
+        self._t0 = 0.0
+
+    def _config(self):
+        if self.cfg is None:
+            from . import config
+            self.cfg = config
+        return self.cfg
+
+    def _elapsed_ms(self) -> int:
+        return _ms((time.perf_counter() - self._t0) * 1000) if self._t0 else 0
+
+    def _stamp(self, row: Dict[str, Any]) -> Dict[str, Any]:
+        if self.role:
+            row["role"] = str(self.role)
+        if self.phase:
+            row["phase"] = str(self.phase)
+        if self.purpose:
+            row["purpose"] = self.purpose
+        return row
+
+    def _bound_row(self, note: str, *, duration_ms: Optional[int] = None) -> Dict[str, Any]:
+        """A row priced at the bound, built without anything that can fail."""
+        try:
+            where = egress_at_call(self.provider)
+        except Exception:  # noqa: BLE001
+            where = {"egress": "unknown", "endpoint_host": "", "profile": ""}
+        row: Dict[str, Any] = {
+            "ts": time.time(), "provider": self.provider, "model": self.model,
+            "step": self.step, "usage": {},
+            "estimated_cost_usd": None if self.own_compute else self.bound,
+            "cost_note": (COST_LOCAL_COMPUTE if self.own_compute
+                          else COST_UNPRICED if self.bound is None else note),
+            **where,
+        }
+        if duration_ms is not None:
+            row["duration_ms"] = duration_ms
+        return self._stamp(row)
+
+    def open(self) -> "MeteredCall":
+        if self._opened:
+            return self
+        from . import model_gateway as _mg
+
+        cfg = self._config()
+        self.own_compute = _mg.is_own_compute(self.llm, self.provider, cfg)
+        if not self.own_compute:
+            self.bound = projected_call_usd(
+                self.provider, self.model, request_bytes=request_bytes(self.payload),
+                max_output_tokens=getattr(cfg, "MAX_TOKENS", 4096))
+            _mg.check_budget(getattr(self.session, "id", ""), cfg,
+                             spent=spent_usd(getattr(self.session, "llm_usage", []) or []),
+                             next_call_usd=self.bound, model=self.model)
+            self.row = self._bound_row(COST_PROVISIONAL)
+            self.row["provisional"] = True
+            self.session.add_llm_usage(self.row)
+        self._opened = True
+        self._t0 = time.perf_counter()
+        return self
+
+    def __enter__(self) -> "MeteredCall":
+        return self.open()
+
+    def settle(self, usage: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """Record the call's real figure; returns its row (the same dict the provisional row was)."""
+        ms = self._elapsed_ms()
+        usage = dict(usage or {}) if isinstance(usage, dict) or usage is None else {}
+        try:
+            if not _usage_is_sane(usage):
+                raise ValueError("token counters are not finite non-negative numbers")
+            real = self._stamp(usage_entry(self.provider, self.model, usage, self.step,
+                                           duration_ms=ms, role=self.role, phase=self.phase,
+                                           own_compute=self.own_compute))
+        except Exception as exc:  # noqa: BLE001 - a call that happened is never left unrecorded
+            log.warning("usage row could not be built (%s); the call is recorded at its bound",
+                        type(exc).__name__)
+            real = self._bound_row(COST_FALLBACK, duration_ms=ms)
+            real["usage_error"] = type(exc).__name__
+        if self.row is not None:
+            self.row.clear()
+            self.row.update(real)
+        else:
+            self.row = real
+            self.session.add_llm_usage(real)
+        self._settled = True
+        return self.row
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        if exc_type is not None and not self._settled and self.row is not None:
+            self.row["duration_ms"] = self._elapsed_ms()
+            self.row["ended_by"] = exc_type.__name__
+        return False
+
+
+class MeteredLLM:
+    """A model client whose `complete` and `complete_json` go through `MeteredCall`, for call sites
+    outside the agent loop. Everything else is the wrapped client's. `last_row` is the usage row of
+    the last call."""
+
+    def __init__(self, llm, session, *, provider: str, model: str, purpose: str, cfg=None):
+        self._llm = llm
+        self._session = session
+        self._provider = provider
+        self._model = model
+        self._purpose = purpose
+        self._cfg = cfg
+        self.last_row: Optional[Dict[str, Any]] = None
+
+    def _meter(self, payload: Any) -> MeteredCall:
+        return MeteredCall(self._session, llm=self._llm, provider=self._provider,
+                           model=self._model, payload=payload, purpose=self._purpose,
+                           cfg=self._cfg)
+
+    async def complete(self, system: str, history, extra_user: str) -> str:
+        with self._meter([system, history, extra_user]) as meter:
+            text = await self._llm.complete(system, history, extra_user)
+            self.last_row = meter.settle(getattr(self._llm, "last_usage", None) or {})
+        return text
+
+    async def complete_json(self, system: str, extra_user: str) -> Dict[str, Any]:
+        with self._meter([system, extra_user]) as meter:
+            out = await self._llm.complete_json(system, extra_user)
+            self.last_row = meter.settle(getattr(self._llm, "last_usage", None) or {})
+        return out
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._llm, name)
 
 
 def totals(entries: list[Dict[str, Any]]) -> Dict[str, Any]:
@@ -185,8 +437,11 @@ def totals(entries: list[Dict[str, Any]]) -> Dict[str, Any]:
 
     `estimated_cost_usd` is None when no row carries a price. `local_calls` ran on local compute
     (no per-token cost); `unpriced_calls` went somewhere ReTrace cannot price, so a non-zero count
-    means the cost total is partial. `model_ms` is time spent waiting for the model, `tool_ms` time
-    spent running the tools it asked for, `wall_ms` the agent steps end to end (a lead's step
+    means the cost total is partial (a cost that is not a finite, non-negative number counts as
+    unpriced). `provisional_calls` were counted at their bound because they failed, were
+    cancelled or are still running (`MeteredCall`). `model_ms` is time spent waiting for the
+    model, `tool_ms` time spent running the tools it asked for, `wall_ms` the agent steps end to
+    end (a lead's step
     excludes the steps of the role it delegated to, so nothing is counted twice). `timed_calls`
     says how many rows carry a duration: rows written before timing existed, or outside the agent
     loop, do not."""
@@ -194,14 +449,20 @@ def totals(entries: list[Dict[str, Any]]) -> Dict[str, Any]:
     input_tokens = output_tokens = cache_write = cache_read = 0
     cost = 0.0
     has_cost = False
-    local_calls = unpriced_calls = timed_calls = 0
+    local_calls = unpriced_calls = timed_calls = provisional_calls = 0
     model_ms = tool_ms = wall_ms = 0
     for e in entries:
-        if e.get("estimated_cost_usd") is None:
+        c = _cost(e.get("estimated_cost_usd"))
+        if c is None:
             if e.get("cost_note") == COST_LOCAL_COMPUTE:
                 local_calls += 1
             else:
                 unpriced_calls += 1
+        else:
+            has_cost = True
+            cost += c
+        if e.get("provisional"):
+            provisional_calls += 1
         if e.get("duration_ms") is not None:
             timed_calls += 1
         model_ms += _ms(e.get("duration_ms"))
@@ -212,13 +473,6 @@ def totals(entries: list[Dict[str, Any]]) -> Dict[str, Any]:
         output_tokens += _num(u.get("output_tokens"))
         cache_write += _num(u.get("cache_creation_input_tokens"))
         cache_read += _num(u.get("cache_read_input_tokens"))
-        c = e.get("estimated_cost_usd")
-        if c is not None:
-            has_cost = True
-            try:
-                cost += float(c)
-            except (TypeError, ValueError):
-                pass
     return {
         "calls": len(entries),
         "input_tokens": input_tokens,
@@ -228,6 +482,7 @@ def totals(entries: list[Dict[str, Any]]) -> Dict[str, Any]:
         "estimated_cost_usd": round(cost, 6) if has_cost else None,
         "local_calls": local_calls,
         "unpriced_calls": unpriced_calls,
+        "provisional_calls": provisional_calls,
         "timed_calls": timed_calls,
         "model_ms": model_ms,
         "tool_ms": tool_ms,
