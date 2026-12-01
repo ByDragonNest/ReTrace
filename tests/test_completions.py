@@ -849,6 +849,55 @@ def test_each_tool_call_records_its_own_duration(monkeypatch, tmp_path):
     assert "duration_ms" not in s.investigation_log[-1]
 
 
+def test_a_tools_duration_excludes_the_wait_for_a_server_slot(monkeypatch, tmp_path):
+    """W2-5 bounds the calls in flight per server. Queueing behind another call is not the
+    tool's own time: a 50 ms tool that waited 300 ms for a slot records about 50 ms."""
+    import mcp.types as mcp_types
+
+    from reforge import agent
+    from reforge.mcp_host import MCPHost, ToolInfo
+    from reforge.session import Session
+
+    monkeypatch.setattr(config, "WORKSPACE_DIR", tmp_path)
+    monkeypatch.setattr(config, "SAFETY_MODE", "assisted")
+    monkeypatch.setattr(config, "DEPLOYMENT_PROFILE", "workstation")
+    monkeypatch.setattr(config, "ALLOW_UNISOLATED_EXECUTION", True)
+    monkeypatch.setattr(config, "TOOL_CALL_TIMEOUT", 5.0)
+
+    class _Conn:
+        async def call(self, name, args):
+            await asyncio.sleep(0.05)
+            return mcp_types.CallToolResult(
+                content=[mcp_types.TextContent(type="text", text="int f(void) { return 0; }")],
+                isError=False)
+
+    s = Session(name="slot-wait")
+
+    async def scenario():
+        host = MCPHost({"ghidra": {}})
+        host.tools["ghidra__decompile_function"] = ToolInfo("ghidra", "decompile_function", "",
+                                                            {})
+        host._conns["ghidra"] = _Conn()
+        slots = host._conns["ghidra"].slots = asyncio.Semaphore(1)
+        await slots.acquire()                         # another call holds the only slot
+
+        async def free_later():
+            await asyncio.sleep(0.3)
+            slots.release()
+
+        freer = asyncio.ensure_future(free_later())
+        t0 = asyncio.get_running_loop().time()
+        await agent._gated_mcp_call(s, host, _Registry(), "ghidra__decompile_function",
+                                    {"name": "f"})
+        await freer
+        return (asyncio.get_running_loop().time() - t0) * 1000
+
+    elapsed_ms = asyncio.run(scenario())
+    [entry] = s.investigation_log
+    assert elapsed_ms >= 300
+    assert 40 <= entry["duration_ms"] < 200, (entry["duration_ms"], elapsed_ms)
+
+
 # --------------------------------------------------------------------------- W2-13 round 2
 @pytest.mark.parametrize("value", [float("inf"), "inf", 1e309, "1e309", float("nan"), "nan",
                                    -1.0, "-0.5", True, "ten dollars", None])
