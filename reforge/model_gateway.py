@@ -32,6 +32,7 @@ you have to redact before showing it is not evidence of anything.
 from __future__ import annotations
 
 import logging
+import math
 import re
 from dataclasses import dataclass, field
 from enum import Enum
@@ -261,6 +262,47 @@ def configured_local_endpoint(cfg) -> Optional[Endpoint]:
     return classify_endpoint(url, getattr(cfg, "LOCAL_MODEL_HOSTS", None) or [])
 
 
+def _client_provider(llm, provider: str) -> str:
+    name = str(getattr(llm, "provider_name", "") or "")
+    return name if name and name != "none" else str(provider or "")
+
+
+def call_endpoint(llm, provider: str, cfg) -> Endpoint:
+    """Where a call through the client `llm` actually goes, classified by the same rule as the
+    egress gate (`classify_endpoint`). The client's own endpoint first (`LocalLLM._endpoint`, the
+    URL it was built with), then its base URL, then the configured local endpoint."""
+    name = _client_provider(llm, provider)
+    if is_remote(name):
+        base = str(getattr(getattr(llm, "_c", None), "base_url", "") or "")
+        return classify_endpoint(base, provider=name)
+    probe = getattr(llm, "_endpoint", None)
+    if callable(probe):
+        try:
+            ep = probe()
+            if isinstance(ep, Endpoint):
+                return ep
+        except Exception:                    # noqa: BLE001 - fall back to the configuration
+            pass
+    base = getattr(llm, "_base_url", None)
+    if base is None:
+        base = getattr(cfg, "LOCAL_BASE_URL", "")
+    return classify_endpoint(str(base or ""), getattr(cfg, "LOCAL_MODEL_HOSTS", None) or [])
+
+
+def is_own_compute(llm, provider: str, cfg) -> bool:
+    """Whether a call through `llm` runs on the analyst's own compute, and so costs nothing per
+    token: a `local` provider whose endpoint is loopback, or a host the operator declared in
+    `local_model_hosts` (a lab machine they vouched for). Decided from the endpoint, never from
+    the provider's name: a `local` provider pointed at a hosted service is a paid, unpriced call."""
+    if _client_provider(llm, provider) != "local":
+        return False
+    try:
+        ep = call_endpoint(llm, provider, cfg)
+    except Exception:                        # noqa: BLE001 - unknown is not free
+        return False
+    return bool(ep.loopback or ep.declared)
+
+
 # --------------------------------------------------------------------------- the decision
 @dataclass
 class EgressDecision:
@@ -466,6 +508,9 @@ async def attempt_hook(request) -> None:
     elif state["target"] != target:
         raise EgressMismatch(decision, "a second, different request rode on one egress decision")
     state["attempts"] += 1
+    metered = _TRANSPORT.get()
+    if metered is not None:
+        metered["attempts"] += 1             # passed every check: the request goes out now
     if state["attempts"] > 1:
         record(EgressDecision(decision.allowed, decision.profile, decision.data_class,
                               decision.provider, decision.model, decision.purpose,
@@ -485,13 +530,102 @@ def end_send() -> None:
     _SEND.set(None)
 
 
-def http_client(*, timeout: float, trust_env: bool = False):
-    """The httpx client a provider sends with: no redirects, proxies only when `trust_env`, and
-    `attempt_hook` on every request."""
+# What the transport did for the model call being metered (`llm_cost.MeteredCall`): requests that
+# passed `attempt_hook` and went out, responses received, and responses that a provider bills (a
+# 2xx; a 4xx, a 429 or a 5xx is refused work). `MeteredCall.open` installs a fresh record, its
+# exit reads it: a call that never went out, or was only ever refused, costs nothing.
+_TRANSPORT: _contextvars.ContextVar = _contextvars.ContextVar("retrace_metered_transport",
+                                                              default=None)
+
+
+def begin_transport_record():
+    """Start recording the transport of one metered call. Returns (token, record).
+
+    `attempts`: requests that passed `attempt_hook`; `responses` and `billable` (2xx): from
+    `response_hook`; `connect_failed`: attempts that never reached the provider (refused, DNS,
+    connect or pool timeout, proxy refusal), from `_AttemptTransport`. An attempt that connected
+    and got no response (a read timeout, a cancellation in flight) may have been processed."""
+    record_ = {"attempts": 0, "responses": 0, "billable": 0, "connect_failed": 0}
+    return _TRANSPORT.set(record_), record_
+
+
+def billed_attempts(record_: Optional[Dict[str, int]]) -> Optional[int]:
+    """Attempts a provider may bill: every 2xx, plus every attempt that connected and got no
+    response. None when nothing was recorded (a client that does not use `http_client`)."""
+    if not record_ or int(record_.get("attempts", 0)) <= 0:
+        return None
+    unanswered = (int(record_.get("attempts", 0)) - int(record_.get("responses", 0))
+                  - int(record_.get("connect_failed", 0)))
+    return int(record_.get("billable", 0)) + max(0, unanswered)
+
+
+def _attempt_transport_class():
     import httpx
 
-    return httpx.AsyncClient(timeout=timeout, trust_env=trust_env, follow_redirects=False,
-                             event_hooks={"request": [attempt_hook]})
+    never_connected = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout,
+                       httpx.ProxyError, httpx.UnsupportedProtocol, httpx.LocalProtocolError)
+
+    class _AttemptTransport(httpx.AsyncBaseTransport):
+        """Marks, for the metered call, an attempt that never reached the provider."""
+
+        def __init__(self, inner):
+            self._inner = inner
+
+        async def handle_async_request(self, request):
+            try:
+                return await self._inner.handle_async_request(request)
+            except never_connected:
+                metered = _TRANSPORT.get()
+                if metered is not None:
+                    metered["connect_failed"] = int(metered.get("connect_failed", 0)) + 1
+                raise
+
+        async def aclose(self) -> None:
+            await self._inner.aclose()
+
+    return _AttemptTransport
+
+
+def end_transport_record(token) -> None:
+    try:
+        _TRANSPORT.reset(token)
+    except (ValueError, RuntimeError):       # reset from another context: forget it instead
+        _TRANSPORT.set(None)
+
+
+async def response_hook(response) -> None:
+    """httpx `response` event hook: counts the responses of the metered call, and the billable
+    (2xx) ones."""
+    metered = _TRANSPORT.get()
+    if metered is None:
+        return
+    metered["responses"] += 1
+    try:
+        if 200 <= int(response.status_code) < 300:
+            metered["billable"] += 1
+    except (TypeError, ValueError):
+        pass
+
+
+def http_client(*, timeout: float, trust_env: bool = False):
+    """The httpx client a provider sends with: no redirects, proxies only when `trust_env`,
+    `attempt_hook` on every request and `response_hook` on every response."""
+    import httpx
+
+    client = httpx.AsyncClient(timeout=timeout, trust_env=trust_env, follow_redirects=False,
+                               event_hooks={"request": [attempt_hook],
+                                            "response": [response_hook]})
+    # The transports are wrapped after construction, not passed in: a `transport=` argument would
+    # make httpx ignore the environment's proxies, which the cloud client must keep (`trust_env`).
+    wrap = _attempt_transport_class()
+    try:
+        client._transport = wrap(client._transport)
+        client._mounts = {pattern: (wrap(t) if t is not None else None)
+                          for pattern, t in client._mounts.items()}
+    except AttributeError:                   # an httpx without these internals: hooks only
+        logging.getLogger("reforge.model_gateway").warning(
+            "httpx internals changed: connect failures are not told apart from in-flight ones")
+    return client
 
 
 def display_url(url: str) -> str:
@@ -611,16 +745,40 @@ Accounting is in US dollars, estimated locally from the configured model's price
 """
 
 
-class BudgetExceeded(PermissionError):
-    """The project has spent its allowance for the period."""
+def _usd(value: float) -> str:
+    """Dollars for a message: cents when they say something, four places for a single call."""
+    return f"${value:.2f}" if value >= 0.01 or value == 0 else f"${value:.4f}"
 
-    def __init__(self, project_id: str, spent: float, ceiling: float):
-        super().__init__(
-            f"project '{project_id}' has spent an estimated ${spent:.2f} of its ${ceiling:.2f} "
-            "allowance; further model requests are refused until the ceiling is raised")
+
+class BudgetExceeded(PermissionError):
+    """The project has spent its allowance, or the next request could take it past the ceiling,
+    or the next request cannot be priced while a ceiling is set (`next_call` None)."""
+
+    def __init__(self, project_id: str, spent: float, ceiling: float, *,
+                 next_call: Optional[float] = 0.0, model: str = "", invalid: str = ""):
+        if invalid:
+            text = (f"project '{project_id}' has a spend ceiling, but {invalid}, so the spend "
+                    "cannot be checked against it; the request was not sent")
+        elif next_call is None:
+            text = (f"project '{project_id}' has a spend ceiling of {_usd(ceiling)}, but the model "
+                    f"{model or '(unnamed)'} has no price in ReTrace's table, so its cost cannot be "
+                    "checked against the ceiling; the request was not sent. Add the model's price "
+                    "or set the ceiling to 0 (unlimited) to continue")
+        elif spent >= ceiling:
+            text = (f"project '{project_id}' has spent an estimated {_usd(spent)} of its "
+                    f"{_usd(ceiling)} allowance; further model requests are refused until the "
+                    "ceiling is raised")
+        else:
+            text = (f"project '{project_id}' has spent an estimated {_usd(spent)} of its "
+                    f"{_usd(ceiling)} allowance, and the next model request could cost up to "
+                    f"{_usd(next_call)}, which would pass the ceiling; it was not sent. Raise the "
+                    "ceiling to continue")
+        super().__init__(text)
         self.project_id = project_id
         self.spent = spent
         self.ceiling = ceiling
+        self.next_call = next_call
+        self.model = model
 
 
 def project_spend(project_id: str) -> float:
@@ -633,27 +791,71 @@ def project_spend(project_id: str) -> float:
         return 0.0
     if session is None:
         return 0.0
-    total = 0.0
-    for entry in (getattr(session, "llm_usage", []) or []):
-        try:
-            total += float(entry.get("estimated_cost_usd") or 0.0)
-        except (TypeError, ValueError):
-            continue
-    return round(total, 4)
+    from .llm_cost import spent_usd
+
+    # Values that are not finite, non-negative numbers are skipped (`llm_cost.spent_usd`); an
+    # overflowing total stays infinite, which `check_budget` refuses.
+    total = spent_usd(getattr(session, "llm_usage", []) or [])
+    return round(total, 4) if math.isfinite(total) else total
 
 
-def check_budget(project_id: str, cfg) -> Dict[str, Any]:
-    """Raise BudgetExceeded when the project is over its ceiling. Returns the accounting.
+def check_budget(project_id: str, cfg, *, spent: Optional[float] = None,
+                 next_call_usd: Optional[float] = 0.0, model: str = "") -> Dict[str, Any]:
+    """Raise BudgetExceeded when the project is over its ceiling, or when the next request could
+    take it past the ceiling. Returns the accounting.
+
+    `spent` is the spend recorded so far; when omitted it is read from the stored project
+    (`project_spend`), which lags a running turn, so the agent loop passes the live figure.
+    `next_call_usd` is an upper bound on the request about to be sent
+    (`llm_cost.projected_call_usd`); None means it cannot be priced, which a set ceiling refuses
+    rather than letting an unpriced model run past it unmeasured.
 
     A ceiling of 0 means unlimited, which is the workstation default: an analyst paying for their
     own key does not need the tool second-guessing them. A team deployment sets a number.
     """
-    ceiling = float(getattr(cfg, "PROJECT_BUDGET_USD", 0.0) or 0.0)
-    spent = project_spend(project_id) if project_id else 0.0
+    unreadable = str(getattr(cfg, "PROJECT_BUDGET_UNREADABLE", "") or "")
+    if unreadable:
+        # A configured ceiling that could not be read is not "unlimited" (config.py).
+        record(EgressDecision(False, active_profile(cfg), DataClass.METADATA, "budget", model,
+                              "budget_check", reason="the configured ceiling could not be read"))
+        raise BudgetExceeded(project_id, 0.0, float("nan"), model=model,
+                             invalid="the configured ceiling (project_budget_usd) could not be "
+                                     "read at startup")
+    ceiling = _as_float(getattr(cfg, "PROJECT_BUDGET_USD", 0.0) or 0.0)
+    if spent is None:
+        spent = project_spend(project_id) if project_id else 0.0
+    spent = _as_float(spent)
+    if math.isfinite(spent):
+        spent = round(spent, 4)
+    if next_call_usd is not None:
+        next_call_usd = _as_float(next_call_usd)
+        if not math.isfinite(next_call_usd) or next_call_usd < 0:
+            next_call_usd = None                 # a bound that is not a number bounds nothing
     status = {"project_id": project_id, "spent_usd": spent, "ceiling_usd": ceiling,
-              "unlimited": ceiling <= 0}
-    if ceiling > 0 and spent >= ceiling:
-        record(EgressDecision(False, active_profile(cfg), DataClass.METADATA, "budget", "",
-                              "budget_check", reason=f"spent {spent} of {ceiling}"))
-        raise BudgetExceeded(project_id, spent, ceiling)
-    return status
+              "next_call_usd": next_call_usd, "unlimited": ceiling <= 0}
+    if ceiling <= 0:                         # 0 (or a negative): unlimited; NaN is not <= 0
+        return status
+    if math.isnan(ceiling):
+        reason = "the ceiling is not a number"
+    elif not math.isfinite(spent) or spent < 0:
+        reason = f"the recorded spend is not a valid figure ({spent})"
+    elif next_call_usd is None:
+        reason = f"model {model or '?'} has no price; ceiling {ceiling}"
+    elif spent >= ceiling or spent + next_call_usd > ceiling:
+        reason = f"spent {spent} of {ceiling}, next call up to {next_call_usd}"
+    else:
+        return status
+    record(EgressDecision(False, active_profile(cfg), DataClass.METADATA, "budget", model,
+                          "budget_check", reason=reason))
+    invalid = math.isnan(ceiling) or not math.isfinite(spent) or spent < 0
+    raise BudgetExceeded(project_id, spent, ceiling, next_call=next_call_usd, model=model,
+                         invalid=reason if invalid else "")
+
+
+def _as_float(value: Any) -> float:
+    """A configured or recorded figure as a float; anything unreadable is NaN, which every check
+    above treats as a refusal rather than as zero."""
+    try:
+        return float(value)
+    except (TypeError, ValueError, OverflowError):
+        return float("nan")
