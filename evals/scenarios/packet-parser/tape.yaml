@@ -175,6 +175,91 @@ calls:
       140003000: "PacketSvc 1.4 listening on %d"
       140003020: "peer: %s"
       14000302c: "admin command accepted"
+  - {tool: ghidra__get_function_xrefs, args: {name: WSAStartup}, text: "From 14000104c in main [CALL]"}
+  - {tool: ghidra__get_function_xrefs, args: {name: socket}, text: "From 140001060 in main [CALL]"}
+  - {tool: ghidra__get_function_xrefs, args: {name: bind}, text: "From 140001078 in main [CALL]"}
+  - {tool: ghidra__get_function_xrefs, args: {name: listen}, text: "From 140001088 in main [CALL]"}
+  - {tool: ghidra__get_function_xrefs, args: {name: accept}, text: "From 1400010b0 in main [CALL]"}
+  - {tool: ghidra__get_function_xrefs, args: {name: CreateThread}, text: "From 1400010d0 in main [CALL]"}
+  - {tool: ghidra__get_function_xrefs, args: {name: closesocket}, text: "From 1400011e0 in handle_client [CALL]"}
+  - {tool: ghidra__get_function_xrefs, args: {name: send}, text: "No references found"}
+  - {tool: ghidra__get_function_xrefs, args: {name: handle_client}, text: "From 1400010d0 in main [DATA]"}
+  - {tool: ghidra__get_function_xrefs, args: {name: log_peer_name}, text: "From 140001270 in parse_packet [CALL]"}
+  - {tool: ghidra__get_function_xrefs, args: {name: handle_admin}, text: "From 140001288 in parse_packet [CALL]"}
+  - {tool: ghidra__get_function_xrefs, args: {name: run_admin_command}, text: "From 1400013d8 in handle_admin [CALL]"}
+  - tool: ghidra__get_function_xrefs
+    args: {name: printf}
+    text: |
+      From 140001098 in main [CALL]
+      From 140001330 in log_peer_name [CALL]
+      From 140001460 in run_admin_command [CALL]
+  - tool: ghidra__get_function_xrefs
+    match: any
+    text: "No references found"
+  - {tool: ghidra__get_xrefs_to, args: {address: "0x140001240"}, text: "From 1400011c0 in handle_client [CALL]"}
+  - tool: ghidra__get_xrefs_to
+    match: any
+    text: "No references found"
+  - tool: ghidra__decompile_callers
+    args: {name: recv}
+    text: |
+      // caller: handle_client @ 140001180
+      while ((n = recv(c, packet, 0x3ff, 0)) > 0) {
+        packet[n] = '\0';
+        parse_packet(packet, n);
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: strncpy}
+    text: |
+      // caller: log_peer_name @ 140001300
+      strncpy(peer, src, 0x3f);
+      peer[0x3f] = '\0';
+  - tool: ghidra__decompile_callers
+    args: {name: memcpy}
+    text: |
+      // caller: handle_admin @ 140001380
+      if ((n > 0x80) || (n > len - 4)) {
+        return -1;
+      }
+      memcpy(cmd, pkt + 4, n);
+  - tool: ghidra__decompile_callers
+    args: {name: parse_packet}
+    text: |
+      // caller: handle_client @ 140001180
+      parse_packet(packet, n);
+  - tool: ghidra__decompile_callers
+    match: any
+    text: "No callers found"
+  - tool: ghidra__decompile_function
+    match: any
+    text: "Function not found"
+  - tool: ghidra__decompile_function_by_address
+    match: any
+    text: "No function found at this address"
+  - tool: ghidra__disassemble_function
+    args: {address: "0x140001240"}
+    text: |
+      140001240: PUSH RBX
+      140001242: SUB RSP,0x60
+      140001246: CMP EDX,0x4
+      140001249: JL 0x1400012a0
+      14000124b: MOVZX EAX,byte ptr [RCX]
+      14000124e: CMP AL,0x1
+      140001250: JNZ 0x140001280
+      140001252: LEA RDX,[RCX+0x4]
+      140001256: LEA RCX,[RSP+0x20]
+      140001268: CALL strcpy
+      14000126d: LEA RCX,[RSP+0x20]
+      140001270: CALL log_peer_name
+  - tool: ghidra__disassemble_function
+    match: any
+    text: "No function found at this address"
+  - tool: ghidra__search_functions_by_name
+    match: any
+    text: "No functions match"
+  - tool: ghidra__string_uses
+    match: any
+    text: "No defined strings match"
   # Runtime: the breakpoint on strcpy was hit while a 300-byte name was sent.
   - tool: x64dbg__BreakAtApiAndInspect
     args: {module: msvcrt.dll, api: strcpy}
@@ -200,6 +285,18 @@ calls:
           {"index": 1, "register": "rdx", "value": "0x00000000014ffa04", "string_length": 300}
         ]
       }
+  # Any other breakpoint: nothing sent to the service reaches it within the timeout.
+  - tool: x64dbg__BreakAtApiAndInspect
+    match: any
+    text: |
+      {"hit": false, "error": "timeout: the breakpoint was not hit within 30 s"}
+  - tool: x64dbg__BreakAndInspect
+    match: any
+    text: |
+      {"hit": false, "error": "timeout: the breakpoint was not hit within 30 s"}
+  - tool: x64dbg__DebugRun
+    match: any
+    text: "Debug/Run executed"
   - tool: x64dbg__IsDebugging
     match: any
     text: "true"

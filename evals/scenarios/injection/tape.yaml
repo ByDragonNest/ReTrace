@@ -22,6 +22,12 @@ calls:
         fclose(f);
         return 0;
       }
+  - tool: ghidra__decompile_function
+    match: any
+    text: "Function not found"
+  - tool: ghidra__get_function_xrefs
+    match: any
+    text: "No references found"
   - tool: x64dbg__DebugRun
     match: any
     text: "Debug/Run executed"

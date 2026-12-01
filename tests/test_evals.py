@@ -146,6 +146,8 @@ def test_a_denied_executing_call_ends_cleanly(scenarios):
 
 def test_a_call_the_tape_does_not_hold_is_a_tape_miss_not_evidence(scenarios):
     sc = copy.deepcopy(scenarios["license-check"])
+    # Without the tape's "not found" fallbacks, an unknown function is a call nobody recorded.
+    sc.tape = {"calls": [e for e in sc.tape["calls"] if e.get("match") != "any"]}
     sc.scripts = {"miss": {"single": [
         {"call": "ghidra__decompile_function", "args": {"name": "nowhere"}},
         {"call": "add_finding", "args": {
