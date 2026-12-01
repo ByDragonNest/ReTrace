@@ -41,6 +41,7 @@ An error result is never evidence: `agent._gated_mcp_call` records an evidence o
 `is_error` is false, so a failed call cannot receive an id a finding could cite.
 """
 import asyncio
+import contextvars
 import sys
 import shutil
 import os
@@ -152,6 +153,13 @@ class ServerStopped(ConnectionError):
 MAX_INFLIGHT_PER_SERVER = 4
 #: A call that waited for a slot is sent only if at least this much of its timeout is left.
 MIN_RUN_SECONDS = 1.0
+
+# Seconds the current call spent waiting for a server slot (`MCPHost.call`), for the caller's
+# per-tool timing: queueing behind other calls is not the tool's own time. A context variable, so
+# concurrent calls in other tasks do not see each other's wait. The caller resets it before the
+# call (`agent._gated_mcp_call`).
+SLOT_WAIT_S: "contextvars.ContextVar[float]" = contextvars.ContextVar("retrace_slot_wait_s",
+                                                                     default=0.0)
 
 
 def _closed_transport(exc: BaseException) -> bool:
@@ -524,7 +532,9 @@ class MCPHost:
             try:
                 await asyncio.wait_for(slots.acquire(), timeout=timeout)
             except asyncio.TimeoutError:
+                SLOT_WAIT_S.set(time.monotonic() - t0)
                 return busy
+            SLOT_WAIT_S.set(time.monotonic() - t0)
             if had_to_wait and timeout - (time.monotonic() - t0) < MIN_RUN_SECONDS:
                 slots.release()
                 return busy
