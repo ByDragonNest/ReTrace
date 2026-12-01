@@ -82,6 +82,8 @@ ROUTE_PERMISSIONS: Dict[Tuple[str, str], Policy] = {
     # `target` chooses which binary is analysed. It was unguarded.
     ("POST", "/api/projects/{pid}/target"): Permission.ANALYSIS_RUN.value,
     ("POST", "/api/message"): Permission.ANALYSIS_RUN.value,
+    # Leaving static also needs approval:grant, checked in the handler (W2-16).
+    ("POST", "/api/projects/{pid}/mode"): Permission.ANALYSIS_RUN.value,
     ("POST", "/api/analyze"): Permission.ANALYSIS_RUN.value,
     ("POST", "/api/local-assist"): Permission.ANALYSIS_RUN.value,
     ("POST", "/api/stop"): Permission.ANALYSIS_RUN.value,

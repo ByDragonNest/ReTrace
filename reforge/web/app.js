@@ -109,7 +109,7 @@ Object.assign(I18N.en, {
   "banner.llmUnreachable":"Local LLM configured ({model}) but {url} is not reachable - start the local server (Ollama: open the app or run `ollama serve`), then retry. Offline static analysis still works.",
   "banner.llmProblem":"Local LLM at {url}: {error}",
   "chat.empty.body":"Open or create a project, set the target binary, then use the buttons to start an analysis or ask a question. You will see the agent reasoning in real time.",
-  "launcher.static":"Static analysis","launcher.dynamic":"Dynamic analysis","launcher.modeLabel":"manual chat messages use:",
+  "launcher.static":"Static analysis","launcher.dynamic":"Dynamic analysis","launcher.modeLabel":"Project analysis mode:",
   "launcher.mode.auto":"auto","launcher.mode.static":"static","launcher.mode.dynamic":"dynamic",
   "findings.validate":"Validate with AI","findings.validate.title":"Ask the AI to confirm or refute findings discovered offline",
   "findings.empty":"No findings yet.","findings.ask":"Ask AI for details",
@@ -156,7 +156,7 @@ Object.assign(I18N.en, {
   "projects.diffA.placeholder":"A: C:\\path\\to\\old.exe","projects.diffB.placeholder":"B: C:\\path\\to\\new.exe",
   "settings.title":"Settings","settings.provider":"LLM provider","settings.local":"Local (Ollama / OpenAI-compatible)",
   "settings.model":"Model","settings.baseUrl":"Base URL","settings.apiKey":"API key","settings.safety":"Safety mode",
-  "settings.none":"None","settings.safeNote":"Safe = approve every non-read action - Assisted = approve run/patch/write/network - Autonomous = no approvals (not recommended).",
+  "settings.none":"None","settings.safeNote":"Safe = approve every non-read action - Assisted = approve run/patch/write/network - Autonomous = no approvals, except running the target without VM isolation (not recommended).",
   "settings.persist":"Save in config.py","finding.detail":"Vulnerability case file"
 });
 /* English only. The product is English-only by design (see the README); the bilingual machinery
@@ -671,7 +671,7 @@ function renderSafety(mode){
     + `<span>${"Safety"}</span>&nbsp;<b>${esc(label)}</b>`;
   el.className="safety-badge "+m.c;
   el.title = mode==="autonomous"
-    ? "Autonomous mode: risky actions (run/patch/write/network) run WITHOUT approval."
+    ? "Autonomous mode: patch/write/network actions run WITHOUT approval. Running the target still asks unless a VM isolates it."
     : (mode==="safe" ? "Safe mode: every non-read action requires approval."
                      : "Assisted mode: risky actions require your approval.");
 }
@@ -1536,7 +1536,7 @@ function renderPlaybooks(){
       ${mods?`<div class="pb-mods"><span class="pb-meta-k">${esc("Modules:")}</span> ${mods}</div>`:""}
       ${p.requires_dynamic?`<p class="pb-warn">
         <strong>${esc("Runs dynamic analysis.")}</strong>
-        ${esc("This playbook can perform actions that change the state of the target process. Each risky action asks for your approval unless the safety mode is set to autonomous.")}</p>`:""}
+        ${esc("This playbook can perform actions that change the state of the target process. Each risky action asks for your approval; in autonomous mode, running the target still asks unless a VM isolates it. A project in static mode never runs the target.")}</p>`:""}
       <div class="pb-card-actions">
         <button class="solid-btn pb-run" data-pb="${esc(id)}" type="button">${esc(t("playbooks.run"))}</button>
         ${p.custom?`<button class="btn-sm pb-del" data-pb="${esc(id)}" type="button">${esc("Delete")}</button>`:""}
@@ -2042,7 +2042,11 @@ function renderToollog(filter){
       ? `<span class="tl-err">${icon("alert")}${esc("failed")}</span>`
       : `<span class="tl-ok">${icon("check")}${esc("ok")}</span>`;
     // Approval is only worth showing when a human actually made the call.
-    const appr = e.approved===true
+    // A refusal is a rule's decision (static mode, the denial limit), not an operator's.
+    const appr = e.refused
+      ? `<span class="tl-deny">${icon("x")}${esc(e.refused==="static_mode" ? "refused: static mode"
+          : e.refused==="denial_limit" ? "refused: denied 3 times" : "refused")}</span>`
+      : e.approved===true
       ? `<span class="tl-appr">${icon("check")}${esc("approved")}</span>`
       : (e.approved===false ? `<span class="tl-deny">${icon("x")}${esc("denied")}</span>` : "");
     return `<div class="tl-row ${e.is_error?'err':''}"><div class="tl-top"><span class="tl-n">#${i+1}</span>`+
@@ -2643,6 +2647,7 @@ function handle(e){
       break;
     }
     case "awaiting_approval": renderApproval(e); break;
+    case "mode": if(["auto","static","dynamic"].includes(e.mode)) setMode(e.mode); break;
     case "awaiting_reload": renderReloadWait(e); break;
     case "status": { const b=$("#status"); b.hidden=false; $("#statusText").textContent=e.text; b.classList.toggle("busy",!!e.busy); break; }
     case "error": addMsg("assistant",e.text); setIdle(); break;
@@ -2806,6 +2811,7 @@ function renderApproval(e){
       ${e.risk_class?`<span class="ap-class">${esc(String(e.risk_class).replace(/_/g," "))}</span>`:""}
     </div>
     <dl class="ap-grid">
+      ${e.target_name?`<dt>Binary that will run</dt><dd><code class="mono">${esc(visibleText(e.target_name))}</code></dd>`:""}
       ${target?`<dt>Target</dt><dd class="mono">${esc(visibleText(target.value))}</dd>`:""}
       <dt>Operation</dt><dd>${esc(visibleText(operation))}</dd>
       ${payloads.map(p=>`<dt>${esc(p.label)}</dt><dd class="mono ap-command" style="white-space:pre-wrap">${p.long?`<strong>Long ${esc(p.label.toLowerCase())} (${p.text.length} characters): read all of it before approving.</strong><br>`:""}${esc(visibleText(p.text))}</dd>`).join("")}
@@ -3052,7 +3058,7 @@ async function sendMessage(text){
   setBusy("Sending\u2026");
   let r;
   try{
-    r=await fetch("/api/message",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({session_id:sessionId,text,mode:currentMode,agent_mode:currentAgentMode,llm_route:null})});
+    r=await fetch("/api/message",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({session_id:sessionId,text,agent_mode:currentAgentMode,llm_route:null})});
   }catch(e){ pendingEcho=null; addNote("Could not reach the server: "+(e.message||e),"warn"); setIdle(); return; }
   if(!r.ok){
     // The envelope carries a code and a message; 409 is "a turn is still running".
@@ -3068,14 +3074,35 @@ const CANNED = {
   validate: "Validate the findings discovered by offline deterministic analysis. For each HYPOTHESIS finding, use tools to decide whether it is real: decompile call sites, trace source-to-sink arguments with xrefs, and confirm at runtime when needed. Then update the same finding with status, description, impact, evidence, and recommendation. Show your reasoning step by step."
 };
 function cannedPrompt(mode){ return CANNED[mode] || ""; }
-function launch(mode){ setMode(mode); sendMessage(cannedPrompt(mode)); }
+/* The project's analysis mode is changed on the server, audited, and only there: static never
+   runs the target (W2-16). The pills show the mode the server holds. */
+async function changeMode(m){
+  if(m===currentMode) return true;
+  // Leaving static makes running the target possible again: ask first (pills and launch buttons).
+  if(currentMode==="static" && m!=="static"
+     && !window.confirm(`Leave static mode for ${m}? Tools that run the target become available again.`)) return false;
+  if(!sessionId){ setMode(m); return true; }
+  try{
+    const r=await fetch(`/api/projects/${sessionId}/mode`,{method:"POST",
+      headers:{"Content-Type":"application/json"},body:JSON.stringify({mode:m})});
+    if(!r.ok){
+      let d=""; try{ const j=await r.json(); d=(j.error&&j.error.message)||j.detail||""; }catch(e){}
+      addNote(`Analysis mode not changed (HTTP ${r.status}${d?": "+d:""}).`,"warn"); return false;
+    }
+    setMode(m); return true;
+  }catch(e){ addNote("Could not reach the server: "+(e.message||e),"warn"); return false; }
+}
+async function launch(mode){
+  if(["auto","static","dynamic"].includes(mode) && !(await changeMode(mode))) return;
+  sendMessage(cannedPrompt(mode));
+}
 $("#composer").addEventListener("submit",ev=>{
   ev.preventDefault();
   const text=$("#input").value.trim(); if(!text) return;
   $("#input").value=""; $("#input").style.height="auto"; sendMessage(text);
 });
 document.querySelectorAll(".launch-btn").forEach(b=>b.addEventListener("click",()=>launch(b.dataset.launch)));
-document.querySelectorAll(".modepill[data-mode]").forEach(b=>b.addEventListener("click",()=>setMode(b.dataset.mode)));
+document.querySelectorAll(".modepill[data-mode]").forEach(b=>b.addEventListener("click",()=>changeMode(b.dataset.mode)));
 document.querySelectorAll(".modepill[data-agent]").forEach(b=>b.addEventListener("click",()=>setAgentMode(b.dataset.agent)));
 $("#validateAll").addEventListener("click",()=>{ if(!findingsData.length){ alert(t("findings.noValidate")); return; } sendMessage(cannedPrompt("validate")); });
 $("#input").addEventListener("input",e=>{e.target.style.height="auto";e.target.style.height=e.target.scrollHeight+"px";});
