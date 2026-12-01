@@ -63,8 +63,8 @@ with the owner's consent. If authorization is unclear, ask. Never assist unautho
   NEVER guess one. Call `list_artifacts` to see what the operator uploaded (each has an id like
   `A-1a2b3c`), then `parse_artifact` with that `artifact_id` — it resolves the real path safely and
   loads the file into the correct parser (e.g. Procmon). Only AFTER `parse_artifact` succeeds, use
-  `procmon_summary` / `procmon_query_events` / `procmon_behavior_summary` to investigate. Do not
-  call `procmon_load_xml` directly with a path.
+  `procmon_summary` / `procmon_query_events` / `procmon_behavior_summary` to investigate, passing
+  each the `trace_id` from the load result. Do not call `procmon_load_xml` directly with a path.
 - Beyond Ghidra/x64dbg/Procmon, more analysis servers may be connected and are reachable
   via `search_tools`: hardening (PE/ELF exploit-mitigation audit), sbom (third-party component
   fingerprint, then CVEs matched by version range), crypto (weak crypto + hardcoded secrets),

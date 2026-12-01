@@ -13,6 +13,7 @@ from _reforge_locator import ensure_reforge, missing_reforge_message
 _REFORGE_ROOT, _TRIED = ensure_reforge()
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 try:
     from reforge.bindiff import diff
     _IMPORT_ERROR = ""
@@ -29,9 +30,11 @@ def binary_diff(path_a: str, path_b: str) -> str:
     imports, dangerous sinks, third-party library versions, weak crypto, hardcoded secrets and
     strings. Surfaces the security-relevant delta to triage a patch. Not a basic-block BinDiff."""
     if diff is None:
-        return missing_reforge_message("binary_diff", _TRIED, _IMPORT_ERROR)
+        raise ToolError(missing_reforge_message("binary_diff", _TRIED, _IMPORT_ERROR))
     res = diff(path_a, path_b)
-    return res.get("text", res.get("error", "diff unavailable"))
+    if "error" in res:
+        raise ToolError(f"Binary diff: {res['error']}. Pass the absolute paths of both versions.")
+    return res.get("text") or "The diff produced no report."
 
 
 if __name__ == "__main__":

@@ -12,28 +12,32 @@
       "risk_class": "sensitive_read",
       "capability": "TCP conversations (endpoints, packets, bytes) in a capture file.",
       "cost": "medium",
-      "parser": true
+      "parser": true,
+      "timeout_seconds": 330
     },
     {
       "name": "tshark_dns",
       "risk_class": "sensitive_read",
       "capability": "DNS queries in a capture file.",
       "cost": "medium",
-      "parser": true
+      "parser": true,
+      "timeout_seconds": 330
     },
     {
       "name": "tshark_http",
       "risk_class": "sensitive_read",
       "capability": "HTTP requests recorded in a local capture file: destination IP, host, method, URI, user-agent. Reads the pcap only; contacts nothing.",
       "cost": "medium",
-      "parser": true
+      "parser": true,
+      "timeout_seconds": 330
     },
     {
       "name": "tshark_protocols",
       "risk_class": "sensitive_read",
       "capability": "Protocol hierarchy of a capture file (which protocols and volumes are present).",
       "cost": "medium",
-      "parser": true
+      "parser": true,
+      "timeout_seconds": 330
     }
   ]
 }

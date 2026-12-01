@@ -5,7 +5,12 @@ Three layers, in decreasing precision:
   2. Keyword search: terms scored on name (×4), tags (×2), description (×1).
   3. Structural filters: risk_class whitelist, phase-aware tag boost, cost penalty.
 
-Server metadata (tags, risk_class, cost) flows from mcp.servers.json -> ToolInfo -> here.
+Server metadata (tags, cost) flows from mcp.servers.json -> ToolInfo -> here. The risk class does
+NOT: the catalogue's `risk_class` is one hint for a whole server, and filtering or listing on it
+told the model that `x64dbg__MemoryWrite` or `sbom__cve_lookup` was whatever the server's hint
+said. The filter and the listing use the class the gateway enforces (`policy.resolve_risk`: the
+manifest, raised by the name heuristic), and a tool the gateway refuses is not offered at all.
+
 Phase-aware ranking uses the workflow module: recommended tools for the current phase get a score
 bonus so the agent naturally picks the right tools at the right time without being told explicitly.
 """
@@ -14,6 +19,7 @@ import re
 import unicodedata
 from typing import List, Optional, Sequence
 
+from . import policy
 from .mcp_host import MCPHost
 
 log = logging.getLogger("reforge")
@@ -76,6 +82,20 @@ class ToolRegistry:
             self._san[info.qualified] = name
             self._rev[name] = info.qualified
 
+    def _decision(self, qualified: str) -> dict:
+        info = self._info.get(qualified)
+        return policy.resolve_risk(qualified, getattr(info, "risk_class", "") or "")
+
+    def risk_class(self, qualified: str) -> str:
+        """The class the gateway enforces for this tool, not the catalogue hint."""
+        return str(self._decision(qualified).get("risk_class") or "")
+
+    def _offerable(self, qualified: str, risk_classes: Optional[Sequence[str]]) -> bool:
+        decision = self._decision(qualified)
+        if not decision.get("allowed", True):
+            return False                  # the gateway refuses it: listing it wastes a turn
+        return not risk_classes or decision.get("risk_class") in risk_classes
+
     def qualified_for(self, sanitized: str) -> str:
         return self._rev.get(sanitized, sanitized)
 
@@ -114,7 +134,7 @@ class ToolRegistry:
         for q, i in self._info.items():
             if server and i.server != server:
                 continue
-            if risk_classes and i.risk_class not in risk_classes:
+            if not self._offerable(q, risk_classes):
                 continue
             if q_lower in (q.lower(), self._san[q].lower(), i.name.lower()):
                 exact.append(q)
@@ -126,7 +146,7 @@ class ToolRegistry:
         for q, i in self._info.items():
             if server and i.server != server:
                 continue
-            if risk_classes and i.risk_class not in risk_classes:
+            if not self._offerable(q, risk_classes):
                 continue
             name_l = i.name.lower()
             tags_l = " ".join(i.tags).lower()
@@ -155,7 +175,9 @@ class ToolRegistry:
         return self.search(" ".join(hints), limit, phase=phase) if hints else []
 
     def filter_by_risk(self, risk_classes: Sequence[str], limit: int = 20) -> List[str]:
-        return [q for q, i in self._info.items() if i.risk_class in risk_classes][:limit]
+        if not risk_classes:
+            return []
+        return [q for q in self._info if self._offerable(q, risk_classes)][:limit]
 
     def describe(self, qualifieds: List[str]) -> str:
         out = []
@@ -166,11 +188,12 @@ class ToolRegistry:
             first = [ln for ln in (i.description or "").strip().splitlines() if ln.strip()]
             tags = f" [{', '.join(i.tags[:4])}]" if i.tags else ""
             line = clean_description(first[0])[:80] if first else ""
-            out.append(f"- {q} [{i.risk_class}/{i.cost}]{tags} — {line}")
+            out.append(f"- {q} [{self.risk_class(q)}/{i.cost}]{tags} — {line}")
         return "\n".join(out)
 
     def metadata_summary(self) -> List[dict]:
         return [{"qualified": q, "server": i.server, "name": i.name,
-                 "risk_class": i.risk_class, "cost": i.cost, "tags": i.tags,
+                 "risk_class": self.risk_class(q), "catalogue_hint": i.risk_class,
+                 "cost": i.cost, "tags": i.tags,
                  "description": self._desc.get(q, "")[:120]}
                 for q, i in self._info.items()]
