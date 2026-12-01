@@ -1304,9 +1304,17 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
 
     if not probe:
         await session.emit("status", text=f"Running: {qualified}…", busy=True)
+    # The tool's own time: from here (after any approval wait), minus the time the host spent
+    # queueing for a server slot (`mcp_host.SLOT_WAIT_S`, W2-5).
+    from . import mcp_host as _mcp_host
+    _slot_token = _mcp_host.SLOT_WAIT_S.set(0.0)
     t_tool = time.perf_counter()
-    res = await host.call(qualified, args)
-    tool_ms = (time.perf_counter() - t_tool) * 1000
+    try:
+        res = await host.call(qualified, args)
+        slot_wait_s = _mcp_host.SLOT_WAIT_S.get()
+    finally:
+        _mcp_host.SLOT_WAIT_S.reset(_slot_token)
+    tool_ms = max(0.0, (time.perf_counter() - t_tool - slot_wait_s) * 1000)
     if not isinstance(res, dict):
         res = {"is_error": False, "text": str(res)}
     is_err = bool(res.get("is_error"))
