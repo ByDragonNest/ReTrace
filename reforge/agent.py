@@ -2038,6 +2038,13 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
                                                    max_chars=cap, session=session)}
 
 
+def call_signature(name: str, args: Any) -> str:
+    """The key identical calls are counted by (`session._call_counts`, REPEAT_CALL_LIMIT).
+    Public so the eval harness reads the same rule instead of restating it."""
+    return str(name) + ":" + json.dumps(args if isinstance(args, dict) else {}, sort_keys=True,
+                                        default=str)
+
+
 async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc: ToolCall,
                     offered=None) -> Dict[str, Any]:
     """Run one tool call. `offered` is the set of tool names sent to the model for this step
@@ -2054,7 +2061,7 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
         args = {}
 
     # Anti-loop: block an identical call repeated too many times in this turn.
-    sig = tc.name + ":" + json.dumps(args, sort_keys=True, default=str)
+    sig = call_signature(tc.name, args)
     counts = getattr(session, "_call_counts", None)
     if counts is None:
         counts = session._call_counts = {}

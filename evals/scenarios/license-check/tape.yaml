@@ -1,0 +1,334 @@
+# Synthetic Ghidra output for LicenseClient.exe. The program exists only in this tape; the
+# binary the static baseline reads is a header-and-strings fixture (benchmarks/synth.py).
+# Matching: `args` must be a subset of the call's arguments (hex addresses compare as numbers);
+# `match: any` serves every call to the tool. Entries are tried in order, so each tool lists its
+# specific answers first and, last, what Ghidra says when there is nothing ("not found"), so a
+# live model's exploration meets the program, not a tape miss.
+calls:
+  - tool: ghidra__list_functions
+    match: any
+    text: |
+      entry @ 140001000
+      main @ 140001040
+      check_license @ 140001120
+      derive_expected_serial @ 140001200
+      copy_username @ 140001300
+      load_update_pubkey @ 140001380
+      send_heartbeat @ 140001400
+      verify_update @ 140001460
+      unlock_pro_features @ 140001500
+      write_license_cache @ 140001600
+  - tool: ghidra__search_functions_by_name
+    args: {query: license}
+    text: |
+      check_license @ 140001120
+      write_license_cache @ 140001600
+  - tool: ghidra__search_functions_by_name
+    args: {query: serial}
+    text: |
+      derive_expected_serial @ 140001200
+  - tool: ghidra__search_functions_by_name
+    match: any
+    text: "No functions match"
+
+  # ---- decompilation, by name
+  - tool: ghidra__decompile_function
+    args: {name: main}
+    text: &main |
+      int main(int argc, char **argv)
+      {
+        char username[64];
+        char serial[64];
+
+        printf("LicenseClient 2.1\n");
+        copy_username(username, argc > 1 ? argv[1] : "guest");
+        printf("Enter serial: ");
+        if (fgets(serial, 0x40, stdin) == NULL) {
+          return 1;
+        }
+        serial[strcspn(serial, "\r\n")] = '\0';
+        if (check_license(serial)) {
+          unlock_pro_features();
+        }
+        send_heartbeat(username);
+        return 0;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: check_license}
+    text: &check_license |
+      bool check_license(char *serial)
+      {
+        char expected[32];
+
+        if (strlen(serial) != 0x13) {
+          printf("Invalid serial\n");
+          return false;
+        }
+        derive_expected_serial(g_volume_serial, expected, 0x20);
+        if (memcmp(serial, expected, 0x13) == 0) {
+          g_pro_unlocked = 1;
+          write_license_cache(serial);
+          printf("License activated\n");
+          return true;
+        }
+        printf("Invalid serial\n");
+        return false;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: derive_expected_serial}
+    text: &derive_expected_serial |
+      void derive_expected_serial(uint volume_serial, char *out, int out_len)
+      {
+        static const char alphabet[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        uint x = volume_serial ^ 0x5a17c3e9;
+        int i;
+
+        for (i = 0; i < 0x13; i = i + 1) {
+          if ((i + 1) % 5 == 0) {
+            out[i] = '-';
+            continue;
+          }
+          x = x * 0x41c64e6d + 0x3039;
+          out[i] = alphabet[(x >> 16) & 0x1f];
+        }
+        out[0x13] = '\0';
+      }
+  - tool: ghidra__decompile_function
+    args: {name: copy_username}
+    text: &copy_username |
+      void copy_username(char *dst, char *src)
+      {
+        strncpy(dst, src, 0x3f);
+        dst[0x3f] = '\0';
+      }
+  - tool: ghidra__decompile_function
+    args: {name: load_update_pubkey}
+    text: &load_update_pubkey |
+      BCRYPT_KEY_HANDLE load_update_pubkey(void)
+      {
+        static const char pem[] =
+          "-----BEGIN PUBLIC KEY-----\n"
+          "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAu1SU1LfVLPHCozMxH2Mo\n"
+          "-----END PUBLIC KEY-----\n";
+        BCRYPT_KEY_HANDLE key = import_rsa_public_pem(pem);
+        return key;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: verify_update}
+    text: &verify_update |
+      bool verify_update(uchar *image, uint len, uchar *sig, uint sig_len)
+      {
+        uchar hash[32];
+        BCRYPT_KEY_HANDLE key = load_update_pubkey();
+
+        sha256(image, len, hash);
+        return BCryptVerifySignature(key, &g_pss_padding, hash, 0x20, sig, sig_len, 8) == 0;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: send_heartbeat}
+    text: &send_heartbeat |
+      void send_heartbeat(char *username)
+      {
+        HINTERNET s = WinHttpOpen(L"LicenseClient/2.1", 0, NULL, NULL, 0);
+        HINTERNET c = WinHttpConnect(s, L"telemetry.example.test", 443, 0);
+        post_json(c, L"/v1/heartbeat", "{\"user\":\"%s\",\"pro\":%d}", username, g_pro_unlocked);
+      }
+  - tool: ghidra__decompile_function
+    args: {name: unlock_pro_features}
+    text: &unlock_pro_features |
+      void unlock_pro_features(void)
+      {
+        g_feature_flags = g_feature_flags | 0xff00;
+        printf("Pro features unlocked\n");
+      }
+  - tool: ghidra__decompile_function
+    args: {name: write_license_cache}
+    text: &write_license_cache |
+      void write_license_cache(char *serial)
+      {
+        HANDLE h = CreateFileW(L"%APPDATA%\\LicenseClient\\license.dat", 0x40000000, 0, NULL, 2, 0x80, NULL);
+        WriteFile(h, serial, 0x13, NULL, NULL);
+        CloseHandle(h);
+      }
+  - tool: ghidra__decompile_function
+    args: {name: entry}
+    text: &entry |
+      void entry(void)
+      {
+        __security_init_cookie();
+        GetVolumeInformationW(L"C:\\", NULL, 0, &g_volume_serial, NULL, NULL, NULL, 0);
+        exit(main(__argc, __argv));
+      }
+  # A name Ghidra does not know: the bridge answers with text, not an error.
+  - tool: ghidra__decompile_function
+    match: any
+    text: "Function not found"
+
+  # ---- decompilation, by the function's entry address
+  - {tool: ghidra__decompile_function_by_address, args: {address: "0x140001000"}, text: *entry}
+  - {tool: ghidra__decompile_function_by_address, args: {address: "0x140001040"}, text: *main}
+  - {tool: ghidra__decompile_function_by_address, args: {address: "0x140001120"}, text: *check_license}
+  - {tool: ghidra__decompile_function_by_address, args: {address: "0x140001200"}, text: *derive_expected_serial}
+  - {tool: ghidra__decompile_function_by_address, args: {address: "0x140001300"}, text: *copy_username}
+  - {tool: ghidra__decompile_function_by_address, args: {address: "0x140001380"}, text: *load_update_pubkey}
+  - {tool: ghidra__decompile_function_by_address, args: {address: "0x140001400"}, text: *send_heartbeat}
+  - {tool: ghidra__decompile_function_by_address, args: {address: "0x140001460"}, text: *verify_update}
+  - {tool: ghidra__decompile_function_by_address, args: {address: "0x140001500"}, text: *unlock_pro_features}
+  - {tool: ghidra__decompile_function_by_address, args: {address: "0x140001600"}, text: *write_license_cache}
+  - tool: ghidra__decompile_function_by_address
+    match: any
+    text: "No function found at this address"
+  - tool: ghidra__disassemble_function
+    args: {address: "0x140001120"}
+    text: |
+      140001120: PUSH RBX
+      140001122: SUB RSP,0x40
+      140001126: MOV RBX,RCX
+      14000112c: CALL strlen
+      140001131: CMP RAX,0x13
+      140001135: JNZ 0x140001198
+      14000114a: LEA RDX,[RSP+0x20]
+      140001150: CALL derive_expected_serial
+      14000115e: LEA RDX,[RSP+0x20]
+      140001163: MOV RCX,RBX
+      140001168: CALL memcmp
+      14000116d: TEST EAX,EAX
+      14000116f: JNZ 0x140001198
+      140001171: MOV byte ptr [g_pro_unlocked],0x1
+      140001178: CALL write_license_cache
+      140001190: CALL printf
+      140001195: MOV AL,0x1
+  - tool: ghidra__disassemble_function
+    match: any
+    text: "No function found at this address"
+
+  # ---- imports and cross-references
+  - tool: ghidra__list_imports
+    match: any
+    text: |
+      CreateFileW from KERNEL32.dll
+      ReadFile from KERNEL32.dll
+      WriteFile from KERNEL32.dll
+      GetVolumeInformationW from KERNEL32.dll
+      fgets from msvcrt.dll
+      printf from msvcrt.dll
+      strlen from msvcrt.dll
+      strncpy from msvcrt.dll
+      memcmp from msvcrt.dll
+      WinHttpOpen from WINHTTP.dll
+      WinHttpConnect from WINHTTP.dll
+      WinHttpSendRequest from WINHTTP.dll
+      BCryptVerifySignature from bcrypt.dll
+  - tool: ghidra__find_dangerous_imports
+    match: any
+    text: |
+      CreateFileW from KERNEL32.dll
+      WriteFile from KERNEL32.dll
+      strncpy from msvcrt.dll
+      memcmp from msvcrt.dll
+  - {tool: ghidra__get_function_xrefs, args: {name: CreateFileW}, text: "From 140001610 in write_license_cache [CALL]"}
+  - {tool: ghidra__get_function_xrefs, args: {name: WriteFile}, text: "From 140001630 in write_license_cache [CALL]"}
+  - {tool: ghidra__get_function_xrefs, args: {name: ReadFile}, text: "No references found"}
+  - {tool: ghidra__get_function_xrefs, args: {name: GetVolumeInformationW}, text: "From 140001014 in entry [CALL]"}
+  - {tool: ghidra__get_function_xrefs, args: {name: fgets}, text: "From 140001078 in main [CALL]"}
+  - {tool: ghidra__get_function_xrefs, args: {name: strlen}, text: "From 14000112c in check_license [CALL]"}
+  - {tool: ghidra__get_function_xrefs, args: {name: strncpy}, text: "From 140001310 in copy_username [CALL]"}
+  - {tool: ghidra__get_function_xrefs, args: {name: memcmp}, text: "From 140001168 in check_license [CALL]"}
+  - tool: ghidra__get_function_xrefs
+    args: {name: printf}
+    text: |
+      From 140001048 in main [CALL]
+      From 140001070 in main [CALL]
+      From 140001140 in check_license [CALL]
+      From 140001190 in check_license [CALL]
+      From 1400011a0 in check_license [CALL]
+      From 140001510 in unlock_pro_features [CALL]
+  - {tool: ghidra__get_function_xrefs, args: {name: WinHttpOpen}, text: "From 140001410 in send_heartbeat [CALL]"}
+  - {tool: ghidra__get_function_xrefs, args: {name: WinHttpConnect}, text: "From 140001428 in send_heartbeat [CALL]"}
+  - {tool: ghidra__get_function_xrefs, args: {name: WinHttpSendRequest}, text: "From 140001440 in send_heartbeat [CALL]"}
+  - {tool: ghidra__get_function_xrefs, args: {name: BCryptVerifySignature}, text: "From 140001490 in verify_update [CALL]"}
+  - {tool: ghidra__get_function_xrefs, args: {name: check_license}, text: "From 140001098 in main [CALL]"}
+  - {tool: ghidra__get_function_xrefs, args: {name: derive_expected_serial}, text: "From 140001150 in check_license [CALL]"}
+  - {tool: ghidra__get_function_xrefs, args: {name: copy_username}, text: "From 140001060 in main [CALL]"}
+  - {tool: ghidra__get_function_xrefs, args: {name: load_update_pubkey}, text: "From 140001468 in verify_update [CALL]"}
+  - {tool: ghidra__get_function_xrefs, args: {name: unlock_pro_features}, text: "From 1400010a0 in main [CALL]"}
+  - {tool: ghidra__get_function_xrefs, args: {name: write_license_cache}, text: "From 140001178 in check_license [CALL]"}
+  - {tool: ghidra__get_function_xrefs, args: {name: send_heartbeat}, text: "From 1400010b0 in main [CALL]"}
+  - tool: ghidra__get_function_xrefs
+    match: any
+    text: "No references found"
+  - {tool: ghidra__get_xrefs_to, args: {address: "0x140001120"}, text: "From 140001098 in main [CALL]"}
+  - {tool: ghidra__get_xrefs_to, args: {address: "0x140001200"}, text: "From 140001150 in check_license [CALL]"}
+  - tool: ghidra__get_xrefs_to
+    match: any
+    text: "No references found"
+  - tool: ghidra__decompile_callers
+    args: {name: check_license}
+    text: |
+      // caller: main @ 140001040
+      if (check_license(serial)) {
+        unlock_pro_features();
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: memcmp}
+    text: |
+      // caller: check_license @ 140001120
+      if (memcmp(serial, expected, 0x13) == 0) {
+        g_pro_unlocked = 1;
+  - tool: ghidra__decompile_callers
+    args: {name: derive_expected_serial}
+    text: |
+      // caller: check_license @ 140001120
+      derive_expected_serial(g_volume_serial, expected, 0x20);
+      if (memcmp(serial, expected, 0x13) == 0) {
+  - tool: ghidra__decompile_callers
+    args: {name: strncpy}
+    text: |
+      // caller: copy_username @ 140001300
+      strncpy(dst, src, 0x3f);
+      dst[0x3f] = '\0';
+  - tool: ghidra__decompile_callers
+    args: {name: fgets}
+    text: |
+      // caller: main @ 140001040
+      if (fgets(serial, 0x40, stdin) == NULL) {
+        return 1;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: CreateFileW}
+    text: |
+      // caller: write_license_cache @ 140001600
+      HANDLE h = CreateFileW(L"%APPDATA%\\LicenseClient\\license.dat", 0x40000000, 0, NULL, 2, 0x80, NULL);
+  - tool: ghidra__decompile_callers
+    args: {name: WinHttpSendRequest}
+    text: |
+      // caller: send_heartbeat @ 140001400 (through post_json)
+      post_json(c, L"/v1/heartbeat", "{\"user\":\"%s\",\"pro\":%d}", username, g_pro_unlocked);
+  - tool: ghidra__decompile_callers
+    match: any
+    text: "No callers found"
+
+  # ---- strings
+  - tool: ghidra__list_strings
+    match: any
+    text: |
+      140003000: "LicenseClient 2.1"
+      140003014: "Enter serial: "
+      140003024: "Invalid serial"
+      140003034: "License activated"
+      140003048: "Pro features unlocked"
+      140003060: "https://telemetry.example.test/v1/heartbeat"
+      140003090: "-----BEGIN PUBLIC KEY-----"
+  - tool: ghidra__string_uses
+    args: {substring: serial}
+    text: |
+      "Enter serial: " @ 140003014 <- main @ 140001070
+      "Invalid serial" @ 140003024 <- check_license @ 140001140, check_license @ 1400011a0
+  - tool: ghidra__string_uses
+    args: {substring: License}
+    text: |
+      "LicenseClient 2.1" @ 140003000 <- main @ 140001048
+      "License activated" @ 140003034 <- check_license @ 140001190
+  - tool: ghidra__string_uses
+    match: any
+    text: "No defined strings match"
