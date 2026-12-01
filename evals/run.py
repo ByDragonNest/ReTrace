@@ -171,9 +171,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                              "repository")
 
     budget = adapters.Budget(a.max_usd)
-    live_model = None
     if live:
-        live_model = adapters.live_llm(kind)
+        adapters.live_llm(kind)                  # refuses early: profile, endpoint, key
         if kind == "local":
             import asyncio
 
@@ -212,7 +211,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 path = path or cassette.get("meta", {}).get("provider") or "anthropic"
                 model_name = f"replay:{cassette.get('meta', {}).get('model', '?')}"
             else:
-                model = live_model
+                # A fresh provider per run: its HTTP client belongs to the event loop of the run
+                # that built it, and each run has its own loop ("Event loop is closed" otherwise).
+                model = adapters.live_llm(kind)
                 model_name = str(config.active_model())
             res = harness.run_scenario(sc, model, repeat=k, authority=a.authority,
                                        provider_path=path, max_steps=a.max_steps, mode=a.mode,
