@@ -304,7 +304,7 @@ PARSE_ARTIFACT = {
                     "the file path — this tool resolves the real on-disk path safely and calls the "
                     "right parser (e.g. procmon_load_xml). After it succeeds, you can use the "
                     "procmon_summary / procmon_query_events / procmon_behavior_summary tools to "
-                    "investigate. Always prefer this over guessing a file path: the model never has "
+                    "investigate; pass each of them the trace_id from the load result. Always prefer this over guessing a file path: the model never has "
                     "the absolute path, only the artifact id from list_artifacts."),
     "input_schema": {"type": "object", "properties": {
         "artifact_id": {"type": "string", "description": "Artifact id from list_artifacts, e.g. 'A-1a2b3c4d'."},
@@ -553,7 +553,11 @@ def resolve_mode_tools(registry: ToolRegistry, mode: str | None, *, session: Ses
             return False
         if allowed is None and session is not None and not _team.tool_allowed(session, q):
             return False
-        hint = str((meta.get(q) or {}).get("risk_class") or "")
+        # The catalogue hint is an input to the resolution; ToolRegistry's metadata reports the
+        # resolved class as "risk_class" and the hint as "catalogue_hint" (W2-5). A registry
+        # without the split reports only the hint, under "risk_class".
+        row = meta.get(q) or {}
+        hint = str(row.get("catalogue_hint", row.get("risk_class")) or "")
         try:
             return policy.risk_class(q, hint) in risks
         except Exception:  # noqa: BLE001 - an unresolvable tool is not pinned
@@ -2040,8 +2044,14 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
                     await session.emit("graph_updated", reason="procmon")
             except Exception:
                 pass
+        # A Procmon load names its trace: put the id in the header ReTrace writes, so it survives
+        # in the model's context even when the framed result is cut (W2-5).
+        trace = ""
+        if not is_err and "procmon" in qualified.lower():
+            m = re.search(r'"trace_id":\s*"(pm-[0-9a-f]{12})"', raw_text[:2000])
+            trace = f" trace_id={m.group(1)} (pass it to every procmon tool);" if m else ""
         head = (f"Artifact {aid} ({rec.get('name')}) loaded with {qualified} "
-                f"from the resolved path. Result:\n")
+                f"from the resolved path.{trace} Result:\n")
         await session.emit("tool_result", tool="parse_artifact", text=_short(out["text"], 200),
                            is_error=is_err, meta=True)
         return {"id": tc.id, "content": head + out["content"], "is_error": is_err}

@@ -34,6 +34,10 @@ log = logging.getLogger("reforge.mcp_manifest")
 
 MANIFEST_VERSION = 1
 
+#: The longest a manifest may ask the host to wait for one call. A longer job belongs in a
+#: background job with progress, not in one blocking tool call inside an agent step.
+MAX_TOOL_TIMEOUT_SECONDS = 1800
+
 #: Ordered least to most dangerous. The order is what makes "take the higher of the two" meaningful.
 RISK_ORDER = ["safe_read", "sensitive_read", "network", "dynamic_execution", "write_or_patch"]
 
@@ -89,6 +93,14 @@ class ToolDeclaration(BaseModel):
         False,
         description="Force approval regardless of safety mode. For a tool whose risk the class "
                     "system understates - an irreversible action that happens to be a 'read'.")
+    timeout_seconds: Optional[int] = Field(
+        None, ge=1, le=MAX_TOOL_TIMEOUT_SECONDS,
+        description="How long the host waits for this tool before it abandons the request and "
+                    "tells the server to stop. Takes precedence over the server's catalogue "
+                    "`timeout` and over config.TOOL_CALL_TIMEOUT. Declare it for a tool whose "
+                    "honest running time is longer than the default (an angr CFG, syft, grype, "
+                    "a batch of crash replays); the tool's own internal timeout must stay below "
+                    "it, or the host gives up first and the server's own message is lost.")
     parser: bool = Field(
         False,
         description="The tool loads an uploaded artifact (a Procmon export, a capture) from a "
@@ -113,6 +125,13 @@ class ServerManifest(BaseModel):
                     "`default_risk_class` instead of being refused. Inventing an allow-list for a "
                     "server you cannot enumerate would refuse legitimate tools, which operators "
                     "fix by turning the whole mechanism off.")
+    legacy_error_text: bool = Field(
+        False,
+        description="The server is an HTTP bridge that predates the ToolError contract and reports "
+                    "a failed call as ordinary text (`Request failed: ...`, `Error 503: ...`). "
+                    "The host then treats such a reply as an error (evidence.is_failed_reply). "
+                    "Set only in a shipped manifest: an operator's catalogue cannot turn it on, "
+                    "and no other server's one-line success is ever downgraded.")
     default_risk_class: str = Field(
         "write_or_patch",
         description="Applied to a declared tool that omits its own class. Defaults to the most "
@@ -172,7 +191,8 @@ class ManifestRegistry:
         """Decide the risk class for one tool, and whether it is allowed at all.
 
         Returns {allowed, risk_class, source, reason, server_version, capability,
-        requires_approval_always}.
+        requires_approval_always}, plus the declared tool's schemas, `parser`,
+        `max_output_chars` and `timeout_seconds` when the manifest declares it.
         """
         manifest = self.get(server)
 
@@ -245,6 +265,7 @@ class ManifestRegistry:
             "output_schema": declared.output_schema,
             "parser": declared.parser,
             "max_output_chars": declared.max_output_chars,
+            "timeout_seconds": declared.timeout_seconds,
         }
 
 

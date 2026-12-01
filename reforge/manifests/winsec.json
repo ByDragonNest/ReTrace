@@ -23,19 +23,22 @@
       "name": "full_deployment_audit",
       "risk_class": "sensitive_read",
       "capability": "Run the whole deployment-side checklist in one call: signature, ACL of the binary, ACL of the",
-      "cost": "medium"
+      "cost": "medium",
+      "timeout_seconds": 900
     },
     {
       "name": "install_dir_audit",
       "risk_class": "sensitive_read",
       "capability": "Walk an installation directory and report every file and subdirectory whose ACL grants write",
-      "cost": "medium"
+      "cost": "medium",
+      "timeout_seconds": 300
     },
     {
       "name": "service_audit",
       "risk_class": "sensitive_read",
       "capability": "Audit Windows services for the classic privesc primitives: unquoted service path with spaces",
-      "cost": "medium"
+      "cost": "medium",
+      "timeout_seconds": 480
     },
     {
       "name": "signature_check",

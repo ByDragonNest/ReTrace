@@ -17,18 +17,33 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 from collections import Counter, defaultdict
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Annotated, Any, Dict, List, Optional, Tuple
+
+from pydantic import Field
 
 # Resolve external tools without depending on the PATH the MCP client happened to inherit.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _toolpath import resolve as _tool
+from _contract import ToolError, offload
 
 from mcp.server.fastmcp import FastMCP
 
 mcp = FastMCP("fuzz")
 CAP = 14000
 IS_WIN = sys.platform.startswith("win")
+
+#: The limits of the tools that run the target. Each stays below the host's `timeout_seconds`
+#: for its tool (manifests/fuzz.json: triage_crash 330 s, dedup_crashes 660 s), so this server's
+#: own report, not the host's timeout, says what happened.
+MAX_RUN_TIMEOUT = 300
+DEDUP_BUDGET = 600
+RunTimeout = Annotated[int, Field(ge=1, le=MAX_RUN_TIMEOUT,
+                                  description="Seconds one run of the target may take (1-300).")]
+PerFileTimeout = Annotated[int, Field(ge=1, le=120,
+                                      description="Seconds per crash file (1-120).")]
+MaxFiles = Annotated[int, Field(ge=1, le=2000, description="Crash files to replay (1-2000).")]
 
 
 def _cap(s: str) -> str:
@@ -356,7 +371,8 @@ def corpus_stats(corpus_dir: str) -> str:
     """Summarise a fuzzing corpus: file count, size distribution, exact duplicates, and the mix of
     file magics. A corpus full of duplicates or of a single size wastes fuzzing cycles."""
     if not os.path.isdir(corpus_dir):
-        return f"directory not found: {corpus_dir}"
+        raise ToolError(f"directory not found: {corpus_dir}. Pass the absolute path of the "
+                        "corpus folder.")
     files = [os.path.join(corpus_dir, f) for f in os.listdir(corpus_dir)
              if os.path.isfile(os.path.join(corpus_dir, f))]
     if not files:
@@ -403,7 +419,8 @@ def corpus_minimize(corpus_dir: str, output_dir: str = "", max_size_kb: int = 0,
     dry_run=true (default) only reports what would change. Set output_dir to copy the minimized
     corpus elsewhere instead of deleting in place."""
     if not os.path.isdir(corpus_dir):
-        return f"directory not found: {corpus_dir}"
+        raise ToolError(f"directory not found: {corpus_dir}. Pass the absolute path of the "
+                        "corpus folder.")
     files = [os.path.join(corpus_dir, f) for f in os.listdir(corpus_dir)
              if os.path.isfile(os.path.join(corpus_dir, f))]
     groups: Dict[str, List[str]] = defaultdict(list)
@@ -432,11 +449,11 @@ def corpus_minimize(corpus_dir: str, output_dir: str = "", max_size_kb: int = 0,
     # and triage_crash runs it, or deletes files anywhere.
     _, refused = confine_path(corpus_dir, "corpus folder")
     if refused:
-        return refused
+        raise ToolError(refused)
     if output_dir:
         output_dir, refused = confine_path(output_dir, "output folder")
         if refused:
-            return refused
+            raise ToolError(refused)
         os.makedirs(output_dir, exist_ok=True)
         for f in keep:
             # copyfile, not copy2: contents only, no permission bits, so no executable is staged.
@@ -455,8 +472,9 @@ def corpus_minimize(corpus_dir: str, output_dir: str = "", max_size_kb: int = 0,
 
 
 @mcp.tool()
+@offload
 def triage_crash(binary: str, crash_file: str, args_template: str = "@@",
-                 timeout: int = 30) -> str:
+                 timeout: RunTimeout = 30) -> str:
     """Run one crash input against the target under a debugger and classify the resulting fault:
     what kind of memory error, which CWE, and how severe it is for reporting purposes.
 
@@ -468,15 +486,17 @@ def triage_crash(binary: str, crash_file: str, args_template: str = "@@",
     ReTrace's external_roots, or REFORGE_TARGET_ROOTS; anything else is refused with the fix."""
     binary, refused = confine_binary(binary)
     if refused:
-        return refused
+        raise ToolError(refused)
     if not os.path.isfile(crash_file):
-        return f"crash file not found: {crash_file}"
+        raise ToolError(f"crash file not found: {crash_file}. Pass the absolute path of one "
+                        "crash input.")
     crash_file, refused = confine_path(crash_file, "crash file")
     if refused:
-        return refused
+        raise ToolError(refused)
     refused = check_args_template(args_template)
     if refused:
-        return refused
+        raise ToolError(refused)
+    timeout = max(1, min(int(timeout), MAX_RUN_TIMEOUT))
 
     stdin_data = None
     if args_template.strip() == "-":
@@ -545,27 +565,32 @@ def triage_crash(binary: str, crash_file: str, args_template: str = "@@",
 
 
 @mcp.tool()
+@offload
 def dedup_crashes(binary: str, crashes_dir: str, args_template: str = "@@",
-                  timeout: int = 20, max_files: int = 200) -> str:
+                  timeout: PerFileTimeout = 20, max_files: MaxFiles = 200) -> str:
     """Group a directory of crash files into distinct bugs by stack hash, and report one
     representative per group with its classification.
 
     This is the step that turns '3000 crashes' into 'four bugs, here they are, ranked'. Run it
-    before doing any manual analysis.
+    before doing any manual analysis. It replays files for at most 600 s in total and says how
+    many it reached.
 
     The target RUNS once per file. binary must be inside the ReTrace project workspace, a folder
     listed in ReTrace's external_roots, or REFORGE_TARGET_ROOTS."""
     binary, refused = confine_binary(binary)
     if refused:
-        return refused
+        raise ToolError(refused)
     if not os.path.isdir(crashes_dir):
-        return f"directory not found: {crashes_dir}"
+        raise ToolError(f"directory not found: {crashes_dir}. Pass the absolute path of the "
+                        "crashes folder.")
     crashes_dir, refused = confine_path(crashes_dir, "crashes folder")
     if refused:
-        return refused
+        raise ToolError(refused)
     refused = check_args_template(args_template)
     if refused:
-        return refused
+        raise ToolError(refused)
+    timeout = max(1, min(int(timeout), 120))
+    max_files = max(1, min(int(max_files), 2000))
     files = sorted(os.path.join(crashes_dir, f) for f in os.listdir(crashes_dir)
                    if os.path.isfile(os.path.join(crashes_dir, f))
                    and not f.startswith(("README", ".")))
@@ -576,7 +601,14 @@ def dedup_crashes(binary: str, crashes_dir: str, args_template: str = "@@",
 
     groups: Dict[str, Dict[str, Any]] = {}
     unclassified = 0
+    deadline = time.monotonic() + DEDUP_BUDGET
+    replayed = 0
     for f in files:
+        remaining = deadline - time.monotonic()
+        if remaining < 1:
+            break
+        per_file = max(1, int(min(timeout, remaining)))
+        replayed += 1
         stdin_data = None
         if args_template.strip() == "-":
             argv = [binary]
@@ -588,9 +620,9 @@ def dedup_crashes(binary: str, crashes_dir: str, args_template: str = "@@",
             cmd = [_tool("gdb"), "-batch", "-nx", "-ex", "set confirm off",
                    "-ex", "set startup-with-shell off", "-ex", "run",
                    "-ex", "bt 15", "-ex", "quit", "--args"] + argv
-            r = _run(cmd, timeout, stdin_data)
+            r = _run(cmd, per_file, stdin_data)
         else:
-            r = _run(argv, timeout, stdin_data)
+            r = _run(argv, per_file, stdin_data)
         out = r.get("out", "") + r.get("err", "")
         cls = _classify_output(out)
         h = _stack_hash(out) or f"nostack:{cls['class']}"
@@ -608,7 +640,11 @@ def dedup_crashes(binary: str, crashes_dir: str, args_template: str = "@@",
     ranked = sorted(groups.items(), key=lambda kv: -order.get(kv[1]["class"]["severity"], 0))
 
     lines = [f"# Crash deduplication: {crashes_dir}",
-             f"{len(files)} files → **{len(groups)} distinct bugs**"]
+             f"{replayed} files → **{len(groups)} distinct bugs**"]
+    if replayed < len(files):
+        lines.append(f"⚠ stopped after {DEDUP_BUDGET}s: {replayed} of {len(files)} files "
+                     f"replayed, the rest from {os.path.basename(files[replayed])} on were not. "
+                     "Lower `timeout` per file, or move the replayed files out and run again.")
     if truncated:
         lines.append(f"⚠ only the first {max_files} files were analysed (raise max_files)")
     if unclassified:
