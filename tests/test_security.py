@@ -67,9 +67,17 @@ def test_risk_classes():
     assert policy.risk_class("ghidra__list_imports") == "safe_read"
 
 
-def test_gating_by_mode():
+def test_gating_by_mode(monkeypatch):
+    from reforge import execution
+
     assert policy.requires_approval("x64dbg__DebugRun", "assisted")[0] is True
+    # Owner decision 2026-12-01: running the target asks even in autonomous mode while no VM
+    # isolates it (today: always); with a VM target, autonomous runs it without asking.
+    assert policy.requires_approval("x64dbg__DebugRun", "autonomous")[0] is True
+    vm = execution.ExecutionTarget(name="vm", isolation=execution.Isolation.VM)
+    monkeypatch.setattr(execution, "targets", lambda: [execution.IN_PROCESS, vm])
     assert policy.requires_approval("x64dbg__DebugRun", "autonomous")[0] is False
+    monkeypatch.undo()
     assert policy.requires_approval("ghidra__list_imports", "assisted")[0] is False
     assert policy.requires_approval("ghidra__list_imports", "safe")[0] is False
     # safe mode gates even a sensitive read

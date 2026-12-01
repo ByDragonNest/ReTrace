@@ -156,7 +156,7 @@ Object.assign(I18N.en, {
   "projects.diffA.placeholder":"A: C:\\path\\to\\old.exe","projects.diffB.placeholder":"B: C:\\path\\to\\new.exe",
   "settings.title":"Settings","settings.provider":"LLM provider","settings.local":"Local (Ollama / OpenAI-compatible)",
   "settings.model":"Model","settings.baseUrl":"Base URL","settings.apiKey":"API key","settings.safety":"Safety mode",
-  "settings.none":"None","settings.safeNote":"Safe = approve every non-read action - Assisted = approve run/patch/write/network - Autonomous = no approvals (not recommended).",
+  "settings.none":"None","settings.safeNote":"Safe = approve every non-read action - Assisted = approve run/patch/write/network - Autonomous = no approvals, except running the target without VM isolation (not recommended).",
   "settings.persist":"Save in config.py","finding.detail":"Vulnerability case file"
 });
 /* English only. The product is English-only by design (see the README); the bilingual machinery
@@ -671,7 +671,7 @@ function renderSafety(mode){
     + `<span>${"Safety"}</span>&nbsp;<b>${esc(label)}</b>`;
   el.className="safety-badge "+m.c;
   el.title = mode==="autonomous"
-    ? "Autonomous mode: risky actions (run/patch/write/network) run WITHOUT approval."
+    ? "Autonomous mode: patch/write/network actions run WITHOUT approval. Running the target still asks unless a VM isolates it."
     : (mode==="safe" ? "Safe mode: every non-read action requires approval."
                      : "Assisted mode: risky actions require your approval.");
 }

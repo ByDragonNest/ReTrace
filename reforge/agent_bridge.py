@@ -89,8 +89,9 @@ def _server_of(tool: str) -> str:
 
 async def post_evidence(pid: str, body: EvidenceIn, request: Request):
     """Record one external tool call as evidence. Returns its stable id (E-NNNN) to cite in findings."""
-    from . import evidence
+    from . import evidence, execution, policy
     from .redact import project_key, redact
+    from .server import APIError
 
     _actor, session = _project(request, pid, Permission.ANALYSIS_RUN, write=True)
     # Ingest profile (W1-5): this output becomes evidence, so digests, byte runs and hex dumps are
@@ -100,8 +101,16 @@ async def post_evidence(pid: str, body: EvidenceIn, request: Request):
     # text sent to a remote model is redacted again, with the outbound profile.
     out = redact((body.output or "")[:_MAX_RAW], profile="ingest", fp_key=project_key(pid))
     server = _server_of(body.tool)
-    session.log_tool(f"{server}__{body.tool.split('__')[-1]}", body.args, out, body.is_error,
-                     True)
+    qualified = f"{server}__{body.tool.split('__')[-1]}"
+    # A static project never runs the target (W2-16). The harness calls its own MCP servers, so
+    # ReTrace cannot stop the run; what it controls is the project: the call is logged as
+    # refused, its output is not kept, and the harness is told why. The class is the gateway's.
+    if execution.refused_in_mode(policy.risk_class(qualified), getattr(session, "mode", None)):
+        text = execution.STATIC_MODE_REFUSAL + " The output was not recorded as evidence."
+        session.log_tool(qualified, body.args, text, True, False)
+        _persist(session)
+        raise APIError("static_mode", text, status=409)
+    session.log_tool(qualified, body.args, out, body.is_error, True)
     # A legacy HTTP bridge (ghidra, x64dbg) reports a failed call as text, not `isError`: the
     # same test the MCP host uses keeps "Request failed: ..." from becoming citable (W2-5).
     if body.is_error or not out.strip() or evidence.is_failed_reply(server, out):

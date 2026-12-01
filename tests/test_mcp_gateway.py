@@ -382,7 +382,7 @@ def test_a_tool_named_to_run_code_keeps_the_vm_requirement(tool):
     assert policy.risk_class(tool) == "dynamic_execution"
     team = SimpleNamespace(DEPLOYMENT_PROFILE="team", ALLOW_UNISOLATED_EXECUTION=False)
     with pytest.raises(execution.ExecutionRefused):
-        execution.check(policy.risk_class(tool), team)
+        execution.check(policy.risk_class(tool), team, project_mode="auto")
     assert "Runs code" in policy.consequence(policy.risk_class(tool))
 
 

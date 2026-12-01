@@ -125,6 +125,47 @@ class ExecutionRefused(PermissionError):
         self.available = available
 
 
+#: The analysis mode of a project that never runs its target (W2-16, owner decision 2026-12-01).
+STATIC_MODE = "static"
+
+#: What every caller is told when a static project asks to run the target: the agent loop, a team
+#: role, a server route, a background job. Fixed text, nothing from the target or the model in
+#: it, so it reads the same in the model's tool result, the investigation log and an HTTP error.
+STATIC_MODE_REFUSAL = (
+    "Refused: this project is in static analysis mode, and a static project never runs the "
+    "target. Continue with static analysis; if runtime proof is needed, say so in your result. "
+    "To run the target, the analyst switches the project's analysis mode to dynamic or auto.")
+
+
+class StaticModeRefused(ExecutionRefused):
+    """The project is in static mode and this work would run the target."""
+
+    def __init__(self, risk_class: str):
+        PermissionError.__init__(self, STATIC_MODE_REFUSAL)
+        self.risk_class = risk_class
+        self.required = REQUIRED_ISOLATION.get(risk_class, Isolation.VM)
+        self.available = self.required
+
+
+def runs_target(risk_class: str) -> bool:
+    """Whether this class of work runs code from the target: `dynamic_execution`, and any class
+    this module does not know (treated like execution, as `REQUIRED_ISOLATION` does)."""
+    return REQUIRED_ISOLATION.get(risk_class, Isolation.VM) is Isolation.VM
+
+
+def refused_in_mode(risk_class: str, project_mode: Optional[str]) -> bool:
+    """A static project refuses every call that runs the target, whatever the safety mode, the
+    role, the provider or the caller. `auto` and `dynamic` refuse nothing here."""
+    return str(project_mode or "") == STATIC_MODE and runs_target(risk_class)
+
+
+def unisolated(risk_class: str) -> bool:
+    """True when no available target gives this work the isolation it requires, so `check` can
+    only run it in-process (the permissive workstation case) or refuse it. Today that is every
+    `dynamic_execution` call: no target offers a VM (ADR 0004)."""
+    return best_target_for(risk_class) is None
+
+
 def targets() -> List[ExecutionTarget]:
     """Execution targets available to this deployment.
 
@@ -146,8 +187,14 @@ def best_target_for(risk_class: str) -> Optional[ExecutionTarget]:
     return min(candidates, key=lambda t: _STRENGTH[t.isolation]) if candidates else None
 
 
-def check(risk_class: str, cfg) -> ExecutionTarget:
+def check(risk_class: str, cfg, *, project_mode: Optional[str]) -> ExecutionTarget:
     """Where this class of work may run. Raises ExecutionRefused when nowhere will do.
+
+    `project_mode` is the project's analysis mode (`session.mode`), read by the caller at the
+    time of the call: there is no cached allow, so a project switched to static refuses the next
+    call. It is a required keyword so a new caller cannot leave it out and skip the check. A
+    static project refuses work that runs the target (`StaticModeRefused`) before anything else:
+    no isolation question and no approval prompt are reached.
 
     The workstation profile is allowed to accept weaker isolation than the work asks for: it is
     one analyst, on their own machine, who has chosen to debug a sample there, and refusing would
@@ -157,6 +204,9 @@ def check(risk_class: str, cfg) -> ExecutionTarget:
     A `team` install gets no such latitude: running a client's binary in the same process that
     serves everyone else is not a tradeoff, it is a defect.
     """
+    if refused_in_mode(risk_class, project_mode):
+        log.warning("STATIC MODE: %s refused; a static project never runs the target", risk_class)
+        raise StaticModeRefused(risk_class)
     required = REQUIRED_ISOLATION.get(risk_class, Isolation.VM)
     target = best_target_for(risk_class)
     if target is not None:

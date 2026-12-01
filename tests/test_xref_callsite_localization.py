@@ -615,7 +615,7 @@ def test_a_tool_that_needs_approval_is_not_run_and_the_reason_is_given():
 def test_an_isolation_refusal_stops_the_job(monkeypatch):
     from reforge import execution
 
-    def refuse(rclass, cfg):
+    def refuse(rclass, cfg, **_):          # W2-16: check() takes project_mode
         raise execution.ExecutionRefused(rclass, execution.Isolation.VM,
                                          execution.Isolation.NONE, "team")
 

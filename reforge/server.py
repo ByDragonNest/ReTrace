@@ -262,8 +262,9 @@ async def lifespan(app: FastAPI):
                          "declared in local_model_hosts" if _ep.declared else "treated as egress")
             _named.warning("Local model endpoint: %s", _ep.destination)
     if config.SAFETY_MODE == "autonomous":
-        _log.warning("safety_mode=autonomous - risky actions run WITHOUT approval. "
-                     "This was explicitly configured; it is not the default.")
+        _log.warning("safety_mode=autonomous - risky actions run WITHOUT approval (running "
+                     "the target still asks while no VM isolates it). This was explicitly "
+                     "configured; it is not the default.")
     if config.ALLOW_OUTSIDE_WORKSPACE:
         _log.warning("allow_outside_workspace=true - files outside %s can be analyzed, and path "
                      "confinement degrades to an incomplete deny-list.", config.WORKSPACE_DIR)
@@ -1263,13 +1264,16 @@ async def parse_artifact(pid: str, aid: str, body: ArtifactParseIn | None = None
         raise HTTPException(403, why)
     requires, rclass, reason = _policy.requires_approval(
         qualified, getattr(config, "SAFETY_MODE", "assisted"), hint)
-    if requires and _policy.resolve_risk(qualified, hint).get("requires_approval_always"):
-        raise HTTPException(403, f"'{qualified}' always requires approval ({reason}); "
-                                 "run it from the agent, where the approval card is shown")
+    # Isolation and the project's mode first, as in the agent: a static project refuses a parser
+    # that would run the target (W2-16) before any approval question.
     try:
-        execution.check(rclass, config)
+        execution.check(rclass, config, project_mode=getattr(session, "mode", None))
     except execution.ExecutionRefused as exc:
         raise HTTPException(403, str(exc))
+    if requires and (_policy.resolve_risk(qualified, hint).get("requires_approval_always")
+                     or reason == _policy.UNISOLATED_REASON):
+        raise HTTPException(403, f"'{qualified}' always requires approval ({reason}); "
+                                 "run it from the agent, where the approval card is shown")
     # The resolved artifact path is the only file the parser gets, under the argument the tool
     # declares for it (tshark takes `pcap`); the caller may add a few bounded options, nothing
     # that names a file.

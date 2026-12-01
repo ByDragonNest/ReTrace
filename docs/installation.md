@@ -147,6 +147,40 @@ reach it is write contention, not data loss.
 Run it on a machine the team already trusts with client binaries — the same reasoning as the RE VM
 in the README's isolation section. ReTrace does not isolate dynamic analysis from its own host.
 
+## Safety modes, analysis modes and running the target
+
+Two settings decide whether a tool call that runs the target (`dynamic_execution`: x64dbg
+`DebugRun` and the break-and-inspect tools, Frida, `fuzz__triage_crash`) goes ahead:
+
+- the **project's analysis mode** (`auto`, `static`, `dynamic`, the pills above the chat). A
+  project in `static` mode **never runs the target**: every `dynamic_execution` call is refused
+  with a fixed message, whatever the safety mode, the role, the model provider or the caller (the
+  agent, a team role, a server route, a background job). There is no approval prompt to accept;
+  switch the project to `dynamic` or `auto` to run it. The refusal is in the investigation log.
+  The mode is read on every call, so switching a project to static refuses its next call.
+  In static mode those tools are not offered to the model either, and `search_tools` says why.
+  Writes (`write_or_patch`, such as a Ghidra rename or comment) are annotation, not execution,
+  and behave as in the other modes. In team mode the lead may still delegate to the `dynamic`
+  role, which can read state and say what runtime check would confirm a hypothesis; the lead and
+  the role are told that running the target is refused.
+  An external harness (Claude Code through `retrace_mcp`) runs its own MCP servers, so ReTrace
+  cannot stop it; in a static project ReTrace refuses to record such a run as evidence (HTTP 409,
+  `static_mode`) and logs the attempt.
+- the **safety mode** (`safety_mode`): `safe` asks before every non-read call, `assisted` before
+  running, writing, network and sensitive reads, `autonomous` asks before nothing **except**
+  running the target while no VM isolates it. Today no execution target offers a VM
+  (`execution.targets()`), so in every safety mode a `dynamic_execution` call asks, and its
+  approval card says the target will run unisolated on this machine. With a VM target,
+  `autonomous` runs it without asking.
+
+| project mode | safe | assisted | autonomous, no VM (today) | autonomous, VM |
+|---|---|---|---|---|
+| `static` | refused | refused | refused | refused |
+| `auto` / `dynamic` | asks | asks | asks | runs |
+
+A shared install (`team` profile, `allow_unisolated_execution=false`) refuses unisolated
+execution outright, before any of this.
+
 ## Local model (Ollama or any OpenAI-compatible server)
 
 ReTrace talks to a local model through the OpenAI-compatible API, which needs the `local` extra
