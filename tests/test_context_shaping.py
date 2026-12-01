@@ -848,3 +848,31 @@ def test_a_bad_cloud_context_in_the_settings_file_falls_back_to_the_defaults(tmp
     (tmp_path / "settings.json").write_text(json.dumps({"cloud_context_tokens": 500_000}),
                                             encoding="utf-8")
     assert load(tmp_path)[0].cloud_context_tokens == 500_000
+
+
+@pytest.mark.parametrize("copies", [1, 5])
+@pytest.mark.parametrize("lead", [0, 5, 17, 23, 34, 39, 40, 63])
+def test_the_frame_cap_never_ends_inside_a_secret(env, lead, copies):
+    """R1: the first result's own cut. With no whitespace near the cap, a long hex run straddling
+    it is shown whole or not at all, so neither the result nor read_evidence from `cut["at"]`
+    carries a part the outbound mask lets through."""
+    cap = llm_context.budget_for("local").result_chars
+    # No whitespace anywhere near the cap (";" separates, and is no token character either).
+    text = ("x;" * 5000)[:cap - lead - 1] + ";" + _HEX64 * copies + (";y" * 500)
+    s, res = _one_result(env, text=text)
+    assert res.get("cut")
+    shown = res["content"]
+    assert _hex_run(_sent(shown)) < 40, lead
+    assert _hex_run(shown) % 64 == 0 or _hex_run(shown) < 17, lead
+    at = int(re.search(r"and offset ([0-9]+) reads on", shown).group(1))
+    rest, err = agent.read_evidence(s, {"id": s.evidence[0]["id"], "offset": at, "length": 300})
+    assert not err and _hex_run(_sent(rest)) < 40
+
+
+def test_a_rate_below_the_floor_is_clamped_not_dropped():
+    """R2: text denser than the floor (CJK, emoji, escaped bytes) is clamped to it: dropping the
+    count would put a local estimate back at 3 characters a token and overflow the context."""
+    s = Session(name="dense")
+    assert llm_context.calibrate(s, "local", 1000, {"prompt_tokens": 1000}) == llm_context._RATE_FLOOR
+    assert s._ctx_calibration["chars_per_token"] == llm_context._RATE_FLOOR
+    assert llm_context.budget_for("local", session=s).chars_per_token == llm_context._RATE_FLOOR

@@ -49,7 +49,8 @@ CHARS_PER_TOKEN = 4
 #: estimate puts at 85 % of `num_ctx` reach about 113 % of it.
 LOCAL_CHARS_PER_TOKEN = 3.0
 CLOUD_CHARS_PER_TOKEN = 4.0
-#: A reported rate outside this is not believed (a cached prefix not counted, a broken counter).
+#: The densest rate used: a lower reported one is taken as this (a rate at or above the default
+#: is not believed: a cached prefix not counted).
 _RATE_FLOOR = 1.5
 #: Shares of the usable context (the context less the reply reserve).
 RESULT_SHARE = 0.15     # one tool result, as framed for the model (ceiling: tool_result_max_chars)
@@ -190,8 +191,10 @@ def calibrate(session: Any, provider: Optional[str], sent_chars: int,
     if not counted or sent_chars <= 0:
         return None
     default = LOCAL_CHARS_PER_TOKEN if (provider or "") == "local" else CLOUD_CHARS_PER_TOKEN
-    rate = sent_chars / counted
-    if rate < _RATE_FLOOR or rate >= default:
+    # Clamped, not discarded: text denser than the floor (CJK, emoji, escaped bytes the target
+    # chose) is real, and dropping the count would put the estimate back at the default.
+    rate = max(sent_chars / counted, _RATE_FLOOR)
+    if rate >= default:
         return None
     key = _calib_key(provider, cfg)
     prev = session._ctx_calibration

@@ -2097,7 +2097,11 @@ def frame_untrusted(source: str, text: str, *, evidence_id: Optional[str] = None
     payload = _frame_redact(text if masks_defused else defuse_markers(text, _MASK_TAGS), session)
     if max_chars and len(payload) > max_chars:
         total = len(payload)
-        payload = _cut(payload, max_chars)
+        # At whitespace when there is some near the cap, and never inside a run of token
+        # characters (a long hex or base64 value is shown whole or not at all), so the part
+        # read_evidence returns from `cut["at"]` cannot complete a secret's first half.
+        _start, end = llm_context.safe_bounds(payload, 0, len(_cut(payload, max_chars)))
+        payload = payload[:end]
         if cut is not None:
             cut.update(at=len(payload), total=total)
         payload += f"\n…(output truncated: {total} total characters)"
