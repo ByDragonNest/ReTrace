@@ -11,8 +11,10 @@ Scope, stated plainly so the numbers are not read as more than they are:
 * This measures the **deterministic** analysis path - `static_analysis.analyze()` and everything
   under it. No LLM, no MCP server, no network. That path is the one that must be reproducible, and
   it is the one the product's precision claims rest on.
-* The corpus is synthetic (`benchmarks/corpus.py`). It exercises header mitigations, component
-  fingerprinting, crypto markers, packing heuristics and parser robustness. It does **not**
+* The corpus is synthetic (`benchmarks/corpus.py`). It exercises header mitigations (PE32, PE32+,
+  ELF64 x86-64, ELF32 ARM, a kernel driver), component fingerprinting, crypto markers, hardcoded
+  secrets, packing heuristics and parser robustness, and it is scored per class and per CWE as
+  well as in aggregate, with each true positive's severity and CWE graded. It does **not**
   exercise decompilation, call-graph reachability or dataflow, because those need a real
   compiled program and a live Ghidra. Those numbers do not exist yet and are not implied here.
 * Call-site localisation is measured against a **stub-xref layer** (`StubXrefHost`): a fixture
@@ -91,6 +93,7 @@ def run_once(directory: Path) -> Dict[str, Any]:
             "findings": len(findings),
             "evidence_completeness": round(metrics.evidence_completeness(findings), 4),
             **sc.as_dict(),
+            **metrics.grade_claims(findings, fixture.expected, fixture.truth()),
             **chain_report,
         })
     return {"fixtures": per_fixture}
@@ -325,6 +328,8 @@ def aggregate(run: Dict[str, Any]) -> Dict[str, Any]:
         # Deterministic path: no model is called, so these are structurally zero rather than
         # unmeasured. Stated explicitly so the absence is not mistaken for an omission.
         "llm": {"calls": 0, "input_tokens": 0, "output_tokens": 0, "estimated_cost_usd": 0.0},
+        # Per class and per CWE, severity overclaims and CWE mismatches (W2-11).
+        **metrics.breakdown(rows),
     }
 
 
@@ -336,7 +341,8 @@ def stability(directory: Path, repeats: int = REPEATS_FOR_STABILITY) -> Dict[str
         signatures.append(json.dumps(
             [[row["fixture"], sorted(row["false_positives"]), sorted(row["false_negatives"]),
               row["findings"], row.get("chain_rows", 0), row.get("callsite_rows", 0),
-              row.get("callsites_located", 0)] for row in run["fixtures"]], sort_keys=True))
+              row.get("callsites_located", 0), row.get("severity_overclaims", []),
+              row.get("cwe_mismatches", [])] for row in run["fixtures"]], sort_keys=True))
     return {"repeats": repeats, "deterministic": len(set(signatures)) == 1}
 
 
@@ -369,6 +375,9 @@ def compare(current: Dict[str, Any], baseline: Dict[str, Any]) -> List[str]:
         if cur.get("callsite_rows_total", 0) > base.get("callsite_rows_total", 10 ** 9):
             problems.append(f"located call-site rows rose: {base['callsite_rows_total']} -> "
                             f"{cur.get('callsite_rows_total', 0)}")
+    # Per class and per CWE: a regression in a small class (weak crypto, secrets) fails on its
+    # own instead of hiding inside an aggregate that is mostly hardening keys.
+    problems.extend(metrics.compare_breakdown(cur, base))
     if not current["stability"]["deterministic"]:
         problems.append("results are no longer reproducible across identical runs")
     # Latency is a property of the machine as much as of the code: the committed baseline was
@@ -397,7 +406,7 @@ def main() -> int:
         directory = Path(tmp)
         run = run_once(directory)
         result = {
-            "schema": 1,
+            "schema": 2,                  # 2: by_class, by_cwe, severity overclaims (W2-11)
             "summary": aggregate(run),
             "stability": stability(directory),
             "fixtures": run["fixtures"],
@@ -455,6 +464,8 @@ def _print(result: Dict[str, Any]) -> None:
           f"{s.get('callsites_declared', 0)} declared (stub xref)   "
           f"recall {s.get('callsite_localization_recall', 0.0):.3f}   "
           f"located rows {s.get('callsite_rows_total', 0)}")
+    for line in metrics.render_breakdown(s):
+        print(line)
     lat = s["latency_ms"]
     print(f"latency  total {lat['total']:.1f} ms   p50 {lat['p50']:.2f}   p95 {lat['p95']:.2f}   "
           f"p99 {lat['p99']:.2f}   max {lat['max']:.2f}")

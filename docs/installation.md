@@ -232,6 +232,15 @@ that default. The built-in `dynamic` role sets `mode: dynamic`, and so must an o
 `$REFORGE_STATE_DIR/roles/dynamic.md` that also lists `ghidra`: otherwise it gets the static
 tools, and ReTrace logs a warning when it loads the role.
 
+A role may add read-only meta tools with `meta_tools:`. The only one today is `findings_review`,
+which lists the recorded findings with their cited evidence ids, the ids ReTrace could not find,
+and the engine's verdict where it disagrees. The built-in `validator` role sets
+`meta_tools: [findings_review]`; an override of it should too. Unknown names are ignored, and a
+value that is not a list is ignored with a warning. Scope: `findings_review` shows every
+finding's title and location in the project (redacted, as untrusted data) to the role that has
+it, whatever the role's `servers` or `artifacts` scope; give it only to roles meant to see all
+findings.
+
 ## Spend ceiling
 
 `project_budget_usd` (default 0, unlimited) is the estimated model spend one project may reach.
