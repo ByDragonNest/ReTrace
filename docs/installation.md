@@ -156,8 +156,17 @@ Two settings decide whether a tool call that runs the target (`dynamic_execution
   above the chat, which call `POST /api/projects/{pid}/mode`: the change is audited
   (`project.mode`) and announced to every open tab. A chat message cannot change it (an
   `/api/message` naming another mode gets HTTP 409). Switching to `static` needs `analysis:run`
-  and applies to the next tool call; leaving `static` also needs `approval:grant` and waits for a
-  running turn to end. A stored mode outside the three values reads as `static`.
+  and applies to the next tool call, and it denies every open approval card for a call that
+  would run the target; leaving `static` also needs `approval:grant`, waits for a running turn to
+  end, and the SPA asks for confirmation first. The audit record is written before the change
+  takes effect, and a change that cannot be saved is rolled back. A stored mode outside the three
+  values reads as `static`.
+  **On the `workstation` profile `approval:grant` does not tell people apart.** Every local
+  caller resolves to the local operator, including an agent harness with shell access on the
+  same machine (it can read the token file and call the API). So the permission records who
+  is meant to leave static mode; it does not stop a local process from doing so. The audit
+  record and the mode event in every open tab are what make such a switch visible. On the
+  `team` profile, with authentication on and loopback not trusted, it is a real check.
   A project in `static` mode **never runs the target**: every call whose resolved class is
   `dynamic_execution` is refused with a fixed message, whatever the safety mode, the role, the
   model provider or the caller (the agent, a team role, a server route, a background job). There
@@ -176,6 +185,10 @@ Two settings decide whether a tool call that runs the target (`dynamic_execution
   cannot stop it; in a static project ReTrace refuses to record such a run as evidence (HTTP 409,
   `static_mode`) and logs the attempt. A posted tool name must be letters, digits, `_` and `-`
   (or `manual:<label>` for pasted output), so a case or whitespace variant cannot slip past.
+  Pasted output (`manual:<label>`) is refused outright in a static project; elsewhere its label
+  may not contain `__` or name a server (`manual:x64dbg_args` is refused), it is stored with a
+  `pasted` flag, and it never counts as runtime evidence or as dynamic work in the workflow. In a
+  static project, debugger reads a harness posts do not count as dynamic work either.
 - the **safety mode** (`safety_mode`): `safe` asks before every non-read call, `assisted` before
   running, writing, network and sensitive reads, `autonomous` asks before nothing **except**
   running the target while no VM isolates it. Today no execution target offers a VM

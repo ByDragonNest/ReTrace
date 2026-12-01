@@ -246,17 +246,19 @@ def consequence(risk_class: str) -> str:
 UNISOLATED_CONSEQUENCE = ("The target runs unisolated on this machine: no VM, with your "
                           "privileges, beside your other files.")
 
-_CARD_NAME_DROP = re.compile(r"[^A-Za-z0-9._-]")
+_CARD_NAME_UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
 CARD_NAME_MAX = 40
 
 
 def card_basename(path: str) -> str:
     """The binary's file name for the approval card's own element: the last path component,
-    ASCII letters, digits, `.`, `-` and `_` only (spaces, look-alike letters, format and control
-    characters dropped), at most CARD_NAME_MAX characters (W2-16 F5). A file name is chosen
-    by whoever supplied the binary; it is shown, never woven into a sentence."""
+    ASCII letters, digits, `.`, `-` and `_` only, at most CARD_NAME_MAX characters (W2-16 F5).
+    Every other character (a space, a look-alike letter, a format or control character) becomes
+    `_`, so the operator sees that the name was changed rather than a plausible clean name
+    (R5). A file name is chosen by whoever supplied the binary; it is shown, never woven into a
+    sentence."""
     base = re.split(r"[\\/]", str(path or ""))[-1]
-    return _CARD_NAME_DROP.sub("", base)[:CARD_NAME_MAX]
+    return _CARD_NAME_UNSAFE.sub("_", base)[:CARD_NAME_MAX]
 
 
 def risk_level(risk_class: str) -> str:

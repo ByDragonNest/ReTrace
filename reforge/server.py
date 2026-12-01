@@ -1922,8 +1922,11 @@ async def set_project_mode(pid: str, body: ModeIn, request: Request):
 
     Leaving static lets the target run (after approval), so it also needs `approval:grant`, the
     permission that authorises a run, and waits for a running turn to end: that turn was briefed
-    as static. Switching to static is allowed at any time and applies to the next tool call."""
+    as static. Switching to static is allowed at any time and applies to the next tool call; it
+    also denies every open approval card for a call that would run the target (R2).
 
+    The audit record is written before the change takes effect, and the change is rolled back
+    if it cannot be saved: a mode is never in effect without its record (R3)."""
     actor, session = require_project(request, pid, Permission.ANALYSIS_RUN)
     old = session.mode
     if body.mode == old:
@@ -1933,11 +1936,25 @@ async def set_project_mode(pid: str, body: ModeIn, request: Request):
         if session.busy:
             raise APIError("session_busy", "A turn is running on this project; leave static mode "
                                            "when it ends.", status=409)
-    session.mode = body.mode
-    session.persist()
     audit.record("project.mode", principal=actor, project_id=pid, previous=old, mode=body.mode)
+    session.mode = body.mode
+    try:
+        session.persist()
+    except Exception as exc:  # noqa: BLE001 - whatever failed, the change must not stand
+        session.mode = old
+        audit.record("project.mode", principal=actor, project_id=pid, outcome="rolled_back",
+                     previous=old, mode=body.mode, error=type(exc).__name__)
+        logging.getLogger("reforge").error(
+            "project %s: mode change to %s not saved (%s); kept %s", pid, body.mode,
+            type(exc).__name__, old)
+        raise APIError("mode_not_saved", f"The analysis mode could not be saved; it is still "
+                                         f"{old}. Try again.", status=503) from None
+    denied: list = []
+    if body.mode == execution.STATIC_MODE:
+        denied = session.deny_pending(
+            lambda meta: execution.runs_target(str(meta.get("risk_class") or "")))
     await session.emit("mode", mode=body.mode, previous=old)
-    return {"ok": True, "mode": body.mode, "changed": True}
+    return {"ok": True, "mode": body.mode, "changed": True, "denied_approvals": len(denied)}
 
 
 class StopIn(BaseModel):
