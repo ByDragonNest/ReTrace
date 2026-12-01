@@ -232,6 +232,29 @@ that default. The built-in `dynamic` role sets `mode: dynamic`, and so must an o
 `$REFORGE_STATE_DIR/roles/dynamic.md` that also lists `ghidra`: otherwise it gets the static
 tools, and ReTrace logs a warning when it loads the role.
 
+## Spend ceiling
+
+`project_budget_usd` (default 0, unlimited) is the estimated model spend one project may reach.
+It must be a finite amount, 0 or more. It is checked before every model call: agent steps, team
+roles, the local-assist panel, the strings reclassification and the report's AI-assisted
+sections. A refused call is never sent. The analyst sees why, and the refusal is in the egress
+ledger.
+
+- **The bound is pessimistic.** A call is allowed only if the spend so far plus that call's
+  bound stays within the ceiling. The bound counts every UTF-8 byte of the request as an input
+  token and adds the full output allowance (`max_tokens`). A large Claude Sonnet request comes to
+  about $0.13, although such a call usually costs less.
+- **A run stops about one bound below the ceiling,** not exactly at it.
+- **A ceiling below one bound refuses the first call.** Set it to at least a few dollars for a
+  real assessment.
+- **Local calls on loopback or a declared host are never refused.** A model reached on a
+  loopback address, or on a host listed in `local_model_hosts`, runs on your own compute and
+  costs nothing per token. A local model pointed anywhere else, and a cloud model missing from
+  the price table, cannot be priced, so it is refused while a ceiling is set.
+
+A call that fails or is cancelled after it was sent is counted at its bound, since the provider
+may have billed it.
+
 ## MCP servers
 
 `mcp.servers.json` declares which servers to connect to. Resolution order:
