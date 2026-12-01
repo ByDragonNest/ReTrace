@@ -82,6 +82,7 @@ class Session:
         # --- per-turn agent state. Declared here rather than grown onto the instance by the agent,
         # so the type checker can see them and a typo in `agent.py` is an error, not a new attribute.
         self._call_counts: Dict[str, int] = {}     # identical-call counter (anti-loop), reset per turn
+        self._sent_tools: Optional[List[str]] = None   # tool names sent in the current step
         self._dbg_state: str = "running"           # dbg_state.RUNNING; last verdict on the debuggee
         self._dbg_neg: int = 0                     # consecutive "not debugging" probes
 
@@ -397,8 +398,11 @@ class Session:
         s.artifacts = d.get("artifacts", [])
         s._ev_seq = d.get("ev_seq", len(s.evidence))
         s.loaded_tools = set(d.get("loaded_tools", []))
-        s.loaded_order = [q for q in (d.get("loaded_order") or []) if isinstance(q, str)
-                          and q in s.loaded_tools]
+        # Deduplicated and limited to loaded tools. Names the current catalogue no longer has are
+        # dropped when the agent next builds a tool list (agent.build_tools), not here: the
+        # catalogue is not known at load time.
+        s.loaded_order = list(dict.fromkeys(q for q in (d.get("loaded_order") or [])
+                                            if isinstance(q, str) and q in s.loaded_tools))
         s.leads = list(d.get("leads", []) or [])
         s.agent_mode = d.get("agent_mode")
         s.role_reports = list(d.get("role_reports", []) or [])
