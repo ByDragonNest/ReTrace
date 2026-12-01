@@ -9,6 +9,7 @@ import uuid
 from typing import Any, Dict, List, Optional
 
 from . import config
+from . import execution as _execution
 
 
 class Session:
@@ -21,7 +22,7 @@ class Session:
         self.static_done = False                     # static analysis already run for this target
         # {file,format,arch,size,md5,sha256,import_count,mitigations}
         self.target_profile: Optional[Dict[str, Any]] = None
-        self.mode = "auto"                           # analysis mode: auto | static | dynamic (selects the prompt)
+        self.mode = "auto"                           # analysis mode: auto | static | dynamic (prompt; static never runs the target)
         self.phase: Optional[str] = None             # workflow phase manual override (None = auto)
         self.report_generated = False       # set once a report has been produced
         self.static_strings: List[str] = []
@@ -66,6 +67,9 @@ class Session:
         self.events: asyncio.Queue = asyncio.Queue()
         self._subscribers: List[asyncio.Queue] = []
         self.pending: Dict[str, asyncio.Future] = {}
+        #: What each pending approval is for (tool, risk class), so a switch to static can deny
+        #: the open cards of calls that would run the target (W2-16 R2).
+        self.pending_meta: Dict[str, Dict[str, str]] = {}
         # --- ownership (slice P2-S1) -----------------------------------------------------
         # Who created the project, and who else may see it. Empty `owner` means a project from
         # before ownership existed: those stay visible to everyone who can read projects at all,
@@ -131,7 +135,8 @@ class Session:
     async def request_approval(self, tool: str, args: Dict[str, Any], reason: str,
                                risk_class: str = "", consequence: str = "",
                                risk_level: str = "",
-                               provenance: Optional[Dict[str, Any]] = None) -> bool:
+                               provenance: Optional[Dict[str, Any]] = None,
+                               target_name: str = "") -> bool:
         """Pause the turn until the operator decides.
 
         The risk metadata travels with the event so the UI can present *informed* consent — which
@@ -139,17 +144,30 @@ class Session:
         bare Approve/Deny over a JSON blob. All three fields are optional and default to empty so
         older callers keep working unchanged. `provenance` says which model (and, in team mode,
         which role, briefed by the lead model) proposed the call (`agent.approval_provenance`).
+        `target_name` is the binary's cleaned basename (`policy.card_basename`) when the call
+        would run it unisolated; the card shows it in its own element.
         """
         approval_id = uuid.uuid4().hex[:8]
         fut: asyncio.Future = asyncio.get_event_loop().create_future()
         self.pending[approval_id] = fut
+        self.pending_meta[approval_id] = {"tool": tool, "risk_class": risk_class}
         await self.emit("awaiting_approval", approval_id=approval_id, tool=tool, args=args,
                         reason=reason, risk_class=risk_class, consequence=consequence,
-                        risk_level=risk_level, provenance=dict(provenance or {}))
+                        risk_level=risk_level, provenance=dict(provenance or {}),
+                        **({"target_name": target_name} if target_name else {}))
         try:
             return await fut
         finally:
             self.pending.pop(approval_id, None)
+            self.pending_meta.pop(approval_id, None)
+
+    def deny_pending(self, predicate) -> List[str]:
+        """Deny every open approval whose metadata satisfies `predicate`; returns their ids."""
+        denied = []
+        for approval_id, meta in list(self.pending_meta.items()):
+            if predicate(meta) and self.resolve_approval(approval_id, False):
+                denied.append(approval_id)
+        return denied
 
     def resolve_approval(self, approval_id: str, approved: bool) -> bool:
         fut = self.pending.get(approval_id)
@@ -160,13 +178,25 @@ class Session:
 
     def log_tool(self, tool: str, args: Dict[str, Any], result: str,
                  is_error: bool, approved: Optional[bool],
-                 duration_ms: Optional[float] = None) -> None:
+                 duration_ms: Optional[float] = None, refused: Optional[str] = None,
+                 produced_by: Optional[str] = None, pasted: bool = False) -> None:
         """Record one tool call. `duration_ms` is the time the tool itself took (not the wait for
-        an operator's approval), when the caller measured it."""
+        an operator's approval), when the caller measured it. `refused` names the rule that
+        stopped the call before anyone was asked (`static_mode`, `denial_limit`): no operator
+        decided, so `approved` is None, and the call did not run. `produced_by="bridge"` marks a
+        call an external harness ran and posted, `pasted` output the analyst pasted
+        (`manual:<label>`); neither is ReTrace's own observation (ADR 0007), which the workflow
+        reads (W2-16 R1/R5)."""
         entry = {
             "ts": time.time(), "tool": tool, "args": args,
             "result_preview": (result or "")[:500], "is_error": is_error, "approved": approved,
         }
+        if refused:
+            entry["refused"] = str(refused)
+        if produced_by:
+            entry["produced_by"] = str(produced_by)
+        if pasted:
+            entry["pasted"] = True
         if duration_ms is not None:
             try:
                 entry["duration_ms"] = max(0, int(round(float(duration_ms))))
@@ -536,7 +566,7 @@ class Session:
         s.target_path = d.get("target_path")
         s.static_done = d.get("static_done", False)
         s.target_profile = d.get("target_profile")
-        s.mode = d.get("mode", "auto")
+        s.mode = _execution.normalise_mode(d.get("mode"))   # unknown or missing: static (W2-16)
         s.phase = d.get("phase")
         s.report_generated = d.get("report_generated", False)
         s.static_strings = d.get("static_strings", [])

@@ -13,6 +13,8 @@ from fastapi import FastAPI, HTTPException, Response, Request, UploadFile, File
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from typing import Literal
+
 from pydantic import BaseModel
 
 from . import agent, audit, config, execution, model_gateway, observability, support_bundle, static_analysis, llm, bindiff, report_export, workspace
@@ -262,8 +264,9 @@ async def lifespan(app: FastAPI):
                          "declared in local_model_hosts" if _ep.declared else "treated as egress")
             _named.warning("Local model endpoint: %s", _ep.destination)
     if config.SAFETY_MODE == "autonomous":
-        _log.warning("safety_mode=autonomous - risky actions run WITHOUT approval. "
-                     "This was explicitly configured; it is not the default.")
+        _log.warning("safety_mode=autonomous - risky actions run WITHOUT approval (running "
+                     "the target still asks while no VM isolates it). This was explicitly "
+                     "configured; it is not the default.")
     if config.ALLOW_OUTSIDE_WORKSPACE:
         _log.warning("allow_outside_workspace=true - files outside %s can be analyzed, and path "
                      "confinement degrades to an incomplete deny-list.", config.WORKSPACE_DIR)
@@ -1270,13 +1273,17 @@ async def parse_artifact(pid: str, aid: str, body: ArtifactParseIn | None = None
         raise HTTPException(403, why)
     requires, rclass, reason = _policy.requires_approval(
         qualified, getattr(config, "SAFETY_MODE", "assisted"), hint)
-    if requires and _policy.resolve_risk(qualified, hint).get("requires_approval_always"):
-        raise HTTPException(403, f"'{qualified}' always requires approval ({reason}); "
-                                 "run it from the agent, where the approval card is shown")
+    # Isolation and the project's mode first, as in the agent: a static project refuses a parser
+    # that would run the target (W2-16) before any approval question.
     try:
-        execution.check(rclass, config)
+        execution.check(rclass, config, project_mode=getattr(session, "mode", None),
+                        tool=qualified)
     except execution.ExecutionRefused as exc:
         raise HTTPException(403, str(exc))
+    if requires and (_policy.resolve_risk(qualified, hint).get("requires_approval_always")
+                     or reason == _policy.UNISOLATED_REASON):
+        raise HTTPException(403, f"'{qualified}' always requires approval ({reason}); "
+                                 "run it from the agent, where the approval card is shown")
     # The resolved artifact path is the only file the parser gets, under the argument the tool
     # declares for it (tshark takes `pcap`); the caller may add a few bounded options, nothing
     # that names a file.
@@ -1892,14 +1899,65 @@ async def message(body: MessageIn, request: Request):
     session = sessions["session_id"]
     if session.busy:
         raise HTTPException(409, "session busy")
-    if body.mode in ("auto", "static", "dynamic"):
-        session.mode = body.mode
+    # The analysis mode decides whether the target may run (W2-16), so it is changed only by
+    # POST /api/projects/{pid}/mode, audited, never as a side effect of a chat message. The
+    # field stays for older clients and must name the current mode.
+    if body.mode is not None and body.mode.strip().lower() != session.mode:
+        raise APIError("mode_mismatch",
+                       f"This project's analysis mode is {session.mode}. Change it with "
+                       "POST /api/projects/{pid}/mode (the mode pills), then send again.",
+                       status=409)
     if body.agent_mode in ("single", "team"):
         session.agent_mode = body.agent_mode
     _start_turn(session, lambda: agent.run_turn(session, _require_host(), _require_registry(),
                                                 body.text, llm_route=body.llm_route,
                                                 agent_mode=body.agent_mode))
     return {"ok": True}
+
+
+class ModeIn(BaseModel):
+    mode: Literal["auto", "static", "dynamic"]
+
+
+@app.post("/api/projects/{pid}/mode")
+async def set_project_mode(pid: str, body: ModeIn, request: Request):
+    """Set a project's analysis mode. `static` never runs the target (W2-16).
+
+    Leaving static lets the target run (after approval), so it also needs `approval:grant`, the
+    permission that authorises a run, and waits for a running turn to end: that turn was briefed
+    as static. Switching to static is allowed at any time and applies to the next tool call; it
+    also denies every open approval card for a call that would run the target (R2).
+
+    The audit record is written before the change takes effect, and the change is rolled back
+    if it cannot be saved: a mode is never in effect without its record (R3)."""
+    actor, session = require_project(request, pid, Permission.ANALYSIS_RUN)
+    old = session.mode
+    if body.mode == old:
+        return {"ok": True, "mode": old, "changed": False}
+    if body.mode != execution.STATIC_MODE:
+        require(request, Permission.APPROVAL_GRANT, pid)
+        if session.busy:
+            raise APIError("session_busy", "A turn is running on this project; leave static mode "
+                                           "when it ends.", status=409)
+    audit.record("project.mode", principal=actor, project_id=pid, previous=old, mode=body.mode)
+    session.mode = body.mode
+    try:
+        session.persist()
+    except Exception as exc:  # noqa: BLE001 - whatever failed, the change must not stand
+        session.mode = old
+        audit.record("project.mode", principal=actor, project_id=pid, outcome="rolled_back",
+                     previous=old, mode=body.mode, error=type(exc).__name__)
+        logging.getLogger("reforge").error(
+            "project %s: mode change to %s not saved (%s); kept %s", pid, body.mode,
+            type(exc).__name__, old)
+        raise APIError("mode_not_saved", f"The analysis mode could not be saved; it is still "
+                                         f"{old}. Try again.", status=503) from None
+    denied: list = []
+    if body.mode == execution.STATIC_MODE:
+        denied = session.deny_pending(
+            lambda meta: execution.runs_target(str(meta.get("risk_class") or "")))
+    await session.emit("mode", mode=body.mode, previous=old)
+    return {"ok": True, "mode": body.mode, "changed": True, "denied_approvals": len(denied)}
 
 
 class StopIn(BaseModel):

@@ -125,6 +125,106 @@ class ExecutionRefused(PermissionError):
         self.available = available
 
 
+#: The analysis mode of a project that never runs its target (W2-16, owner decision 2026-12-01).
+STATIC_MODE = "static"
+ANALYSIS_MODES = ("auto", "static", "dynamic")
+
+#: What every caller is told when a static project asks to run the target: the agent loop, a team
+#: role, a server route, a background job. Fixed text, nothing from the target or the model in
+#: it, so it reads the same in the model's tool result, the investigation log and an HTTP error.
+STATIC_MODE_REFUSAL = (
+    "Refused: this project is in static analysis mode, and a static project never runs the "
+    "target. Continue with static analysis; if runtime proof is needed, say so in your result. "
+    "To run the target, the analyst switches the project's analysis mode to dynamic or auto.")
+#: The same refusal for a tool ReTrace cannot vouch for: its server ships no manifest and it is
+#: not a plain read, or its manifest does not declare it (W2-16 F2/F7). Such a tool might run
+#: the target under a name no heuristic recognises (`run_command`, `start_process`).
+STATIC_UNREVIEWED_REFUSAL = (
+    "Refused: this project is in static analysis mode, and ReTrace cannot establish that this "
+    "tool does not run the target (its server ships no manifest, or its manifest does not "
+    "declare it). Continue with reviewed static tools. The analyst can switch the project to "
+    "dynamic or auto.")
+
+
+#: Decision sources (`mcp_manifest.ManifestRegistry.resolve`) for a tool no manifest declares.
+_UNREVIEWED_SOURCES = ("unmanifested", "manifest_default")
+
+
+class StaticModeRefused(ExecutionRefused):
+    """The project is in static mode and this work would (or might) run the target."""
+
+    def __init__(self, risk_class: str, text: str = STATIC_MODE_REFUSAL):
+        PermissionError.__init__(self, text)
+        self.risk_class = risk_class
+        self.required = REQUIRED_ISOLATION.get(risk_class, Isolation.VM)
+        self.available = self.required
+
+
+_odd_modes_logged: set = set()
+
+
+def normalise_mode(value: Any) -> str:
+    """A project's analysis mode, stripped and lowercased. Anything outside ANALYSIS_MODES -
+    None, a missing key, `paranoid` - is `static`, the mode that runs nothing, and is logged
+    (once per value): failing open would run the target on a typo (W2-16 F3)."""
+    text = value.strip().lower() if isinstance(value, str) else ""
+    if text in ANALYSIS_MODES:
+        return text
+    key = repr(value)[:40]
+    if key not in _odd_modes_logged:
+        _odd_modes_logged.add(key)
+        log.warning("analysis mode %s is not one of %s: treated as static", key,
+                    ", ".join(ANALYSIS_MODES))
+    return STATIC_MODE
+
+
+def runs_target(risk_class: str) -> bool:
+    """Whether this class of work runs code from the target: `dynamic_execution`, and any class
+    this module does not know (treated like execution, as `REQUIRED_ISOLATION` does)."""
+    return REQUIRED_ISOLATION.get(risk_class, Isolation.VM) is Isolation.VM
+
+
+def refused_in_mode(risk_class: str, project_mode: Any) -> bool:
+    """A static project refuses every call that runs the target, whatever the safety mode, the
+    role, the provider or the caller. `auto` and `dynamic` refuse nothing here."""
+    return normalise_mode(project_mode) == STATIC_MODE and runs_target(risk_class)
+
+
+def static_refusal(risk_class: str, project_mode: Any, tool: Optional[str]) -> str:
+    """"" when the project's mode allows this call, else the fixed refusal text.
+
+    In a static project a tool is refused when its resolved class runs the target, when the
+    gateway does not allow it at all (`allowed=False`: an undeclared tool of an allow-list
+    manifest), or when nobody reviewed the tool and it is anything but `safe_read`: its server
+    ships no manifest, or a classifying manifest does not declare it (`ghidra__run_target` gets
+    the server's write_or_patch default). An unreviewed tool's name proves nothing (W2-16 F7).
+    `tool` is the qualified name; None for work that is not a tool call, which only the class
+    decides."""
+    if normalise_mode(project_mode) != STATIC_MODE:
+        return ""
+    if runs_target(risk_class):
+        return STATIC_MODE_REFUSAL
+    if tool is None:
+        return ""
+    from . import policy
+
+    decision = policy.resolve_risk(tool)
+    if runs_target(str(decision.get("risk_class") or "")):
+        return STATIC_MODE_REFUSAL
+    if not decision.get("allowed", True):
+        return STATIC_UNREVIEWED_REFUSAL
+    if decision.get("source") in _UNREVIEWED_SOURCES and risk_class != "safe_read":
+        return STATIC_UNREVIEWED_REFUSAL
+    return ""
+
+
+def unisolated(risk_class: str) -> bool:
+    """True when no available target gives this work the isolation it requires, so `check` can
+    only run it in-process (the permissive workstation case) or refuse it. Today that is every
+    `dynamic_execution` call: no target offers a VM (ADR 0004)."""
+    return best_target_for(risk_class) is None
+
+
 def targets() -> List[ExecutionTarget]:
     """Execution targets available to this deployment.
 
@@ -146,8 +246,16 @@ def best_target_for(risk_class: str) -> Optional[ExecutionTarget]:
     return min(candidates, key=lambda t: _STRENGTH[t.isolation]) if candidates else None
 
 
-def check(risk_class: str, cfg) -> ExecutionTarget:
+def check(risk_class: str, cfg, *, project_mode: Optional[str],
+          tool: Optional[str]) -> ExecutionTarget:
     """Where this class of work may run. Raises ExecutionRefused when nowhere will do.
+
+    `project_mode` is the project's analysis mode (`session.mode`), read by the caller at the
+    time of the call: there is no cached allow, so a project switched to static refuses the next
+    call. `tool` is the qualified tool name (None for work that is not a tool call). Both are
+    required keywords so a new caller cannot leave them out and skip the check. A static project
+    refuses work that runs, or might run, the target (`static_refusal`, raised as
+    `StaticModeRefused`) before anything else: no isolation question and no approval prompt.
 
     The workstation profile is allowed to accept weaker isolation than the work asks for: it is
     one analyst, on their own machine, who has chosen to debug a sample there, and refusing would
@@ -157,6 +265,11 @@ def check(risk_class: str, cfg) -> ExecutionTarget:
     A `team` install gets no such latitude: running a client's binary in the same process that
     serves everyone else is not a tradeoff, it is a defect.
     """
+    refusal = static_refusal(risk_class, project_mode, tool)
+    if refusal:
+        log.warning("STATIC MODE: %s (%s) refused; a static project never runs the target",
+                    tool or "work", risk_class)
+        raise StaticModeRefused(risk_class, refusal)
     required = REQUIRED_ISOLATION.get(risk_class, Isolation.VM)
     target = best_target_for(risk_class)
     if target is not None:

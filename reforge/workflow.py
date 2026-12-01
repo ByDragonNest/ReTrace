@@ -29,9 +29,26 @@ def snapshot(session) -> Dict[str, Any]:
     E = getattr(session, "evidence", []) or []
     ev_sources = {(e.get("source") or "").lower() for e in E}
     ev_tools = " ".join((e.get("tool_name") or "") + " " + (e.get("summary") or "") for e in E).lower()
+    # Dynamic work is what ReTrace observed (ADR 0007): never pasted output, and in a static
+    # project not what an external harness posted either, since that project runs nothing
+    # (W2-16 R1/R5).
+    from . import execution as _execution
+    static = _execution.normalise_mode(getattr(session, "mode", "auto")) == _execution.STATIC_MODE
+
+    def _observed(rec) -> bool:
+        if rec.get("pasted"):
+            return False
+        return not (static and rec.get("produced_by") == "bridge")
+
+    dyn_sources = {(e.get("source") or "").lower() for e in E if _observed(e)}
     vuln = [f for f in F if f.get("vuln_type") not in (None, "hardening", "third_party_component")]
-    log = getattr(session, "investigation_log", []) or []
+    # Only calls that ran: a refused call (`refused`, e.g. a static project's) or one the
+    # operator denied (`approved is False`) did no work, and a refused x64dbg__DebugRun must not
+    # mark the dynamic phase done (W2-16).
+    log = [e for e in (getattr(session, "investigation_log", []) or [])
+           if not e.get("refused") and e.get("approved") is not False]
     tool_names = " ".join((e.get("tool") or "") for e in log).lower()
+    dyn_tool_names = " ".join((e.get("tool") or "") for e in log if _observed(e)).lower()
     # "Real work" = the agent actually ran tools or the user investigated, not just the auto static baseline.
     any_tool_run = len(log) > 0
     # Findings authored by the LLM/investigation (not the automatic static baseline).
@@ -49,8 +66,8 @@ def snapshot(session) -> Dict[str, Any]:
         "vuln_candidates": [f for f in F if fx.category(f) in ("tentative", "confirmed")
                             and f.get("vuln_type") not in ("hardening",)],
         "confirmed": [f for f in F if fx.category(f) == "confirmed"],
-        "dynamic_evidence": bool(ev_sources & {"x64dbg", "dynamic_analysis", "procmon"})
-                            or any(s in tool_names for s in ("x64dbg", "procmon")),
+        "dynamic_evidence": bool(dyn_sources & {"x64dbg", "dynamic_analysis", "procmon"})
+                            or any(s in dyn_tool_names for s in ("x64dbg", "procmon")),
         "tentative": [f for f in F if fx.category(f) == "tentative"],
         "report_generated": bool(getattr(session, "report_generated", False)),
         "n_vuln": len(vuln),

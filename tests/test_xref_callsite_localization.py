@@ -56,6 +56,8 @@ class _Host:
 class _Sess:
     target_profile = None
     target_path = None
+    # A real Session always has a mode; a missing one is read as static (W2-16 F3).
+    mode = "auto"
 
     def __init__(self, imports, sid="xref-w24"):
         self.id = sid
@@ -463,7 +465,7 @@ def test_query_sinks_is_bounded_even_when_given_every_spelling():
     assert len(syms) > 2000
     host = _FullPageHost()
     recs = []
-    res = _run(xe.query_sinks(host, BRIDGE[1], syms,
+    res = _run(xe.query_sinks(BRIDGE[1], syms, call=lambda i, a: host.call(i.qualified, a),
                               record=lambda *a: recs.append(a) or f"E-{len(recs):04d}"))
     located = sum(len(v["sites"]) for v in res.values())
     assert len(host.calls) <= 5 * xe.MAX_VARIANTS_PER_SINK
@@ -615,7 +617,7 @@ def test_a_tool_that_needs_approval_is_not_run_and_the_reason_is_given():
 def test_an_isolation_refusal_stops_the_job(monkeypatch):
     from reforge import execution
 
-    def refuse(rclass, cfg):
+    def refuse(rclass, cfg, **_):          # W2-16: check() takes project_mode
         raise execution.ExecutionRefused(rclass, execution.Isolation.VM,
                                          execution.Isolation.NONE, "team")
 
