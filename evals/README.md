@@ -121,10 +121,31 @@ python3 -m evals.run --record-cassettes evals/cassettes/scripted --write-baselin
 python3 -m evals.run --model replay --replay-mode strict --write-baseline evals/baseline.replay.json
 ```
 
+## Live baseline (advisory)
+
+`baseline.local-qwen3-8b.json`: qwen3:8b on Ollama, `license-check`, 3 repeats, with the
+recorded trajectories in `cassettes/local-qwen3-8b/` (a real model's answers to a synthetic
+program; replaying them reproduces the baseline exactly). Its `meta.notes` say what to know
+before reading it, first of all that the model ran at a 4,096-token context. Compare a later live
+run with:
+
+```sh
+python3 -m evals.run --model local:qwen3:8b --only license-check --repeats 3 \
+    --baseline evals/baseline.local-qwen3-8b.json
+```
+
+Not gated, not in CI: three repeats cannot show a small change, and the compare output says so.
+
 ## Local models on a 16 GB Apple-silicon Mac
 
 Measured with `--json`: `meta.model_memory` is Ollama's own report (`/api/ps`) of the loaded
-model's size and context. Weights at Q4 plus an fp16 KV cache must fit in the 8-10 GB left
-free: 7-9B models at `num_ctx` 16384 fit; a 14B model needs the context halved or a quantised
-KV cache; 30B does not fit. A fanless machine throttles on long runs, so time is reported with
-its spread, never as one number.
+model's size and context. Check its `context_length` before reading any local number: ReTrace
+passes `local_num_ctx` as an option Ollama's OpenAI-compatible endpoint does not apply, so the
+model runs at Ollama's default (4,096 on Ollama 0.40) unless the server is started with
+`OLLAMA_CONTEXT_LENGTH=16384` or the model is a Modelfile variant with `PARAMETER num_ctx 16384`.
+
+Weights at Q4 plus an fp16 KV cache must fit in the 8-10 GB left free: qwen3:8b is 5.1 GB at
+4,096 context (measured) and about 7.5 GB at 16,384 (the KV cache adds about 0.14 MB per token);
+9B models fit at 16k; a 14B model needs the context halved or a quantised KV cache; 30B does not
+fit. One 24-step scenario took 32-40 minutes per repeat with qwen3:8b; a fanless machine
+throttles on long runs, so time is reported with its spread, never as one number.
