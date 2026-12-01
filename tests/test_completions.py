@@ -1083,29 +1083,49 @@ def test_an_unreadable_ceiling_is_shown_in_settings_and_status(monkeypatch, api)
 
 
 class _Wire(_ScriptedModel):
-    """A client that goes through the gateway's real send hooks: `guard`, then `attempt_hook`
-    per request and `response_hook` per response (None: no response), then raises `exc`."""
+    """A client that sends through the gateway's real HTTP client (`model_gateway.http_client`:
+    `attempt_hook`, `response_hook`, the attempt transport) over a mock network. One request per
+    outcome, like an SDK retrying: a status code is a response, "connect" a connection that never
+    opened (refused, DNS), "timeout" a request that went out and got no answer. Then it raises
+    `exc`, or returns `usage` as a successful call."""
 
-    def __init__(self, statuses, exc):
+    def __init__(self, outcomes, exc=None, usage=None):
         super().__init__()
-        self.statuses, self.exc = statuses, exc
+        self.outcomes, self.exc, self.wire_usage = list(outcomes), exc, usage
 
     async def run(self, system, messages, tools, delta):
         import httpx
 
         from reforge import model_gateway as mg
+        from reforge.llm import TurnResult
         self.calls.append("lead")
+        pending = iter(self.outcomes)
+
+        def network(request):
+            outcome = next(pending)
+            if outcome == "connect":
+                raise httpx.ConnectError("connection refused", request=request)
+            if outcome == "timeout":
+                raise httpx.ReadTimeout("no answer", request=request)
+            return httpx.Response(outcome)
+
+        client = mg.http_client(timeout=5)
+        client._transport._inner = httpx.MockTransport(network)
         mg.guard("payload", provider="anthropic", model="claude-sonnet-4-5",
                  purpose="agent_turn", cfg=config,
                  endpoint=mg.classify_endpoint("https://api.anthropic.com", provider="anthropic"))
         try:
-            for status in self.statuses:
-                await mg.attempt_hook(httpx.Request("POST", "https://api.anthropic.com/v1/messages"))
-                if status is not None:
-                    await mg.response_hook(httpx.Response(status))
+            async with client:
+                for _ in self.outcomes:
+                    try:
+                        await client.post("https://api.anthropic.com/v1/messages", content=b"x")
+                    except httpx.HTTPError:
+                        pass
         finally:
             mg.end_send()
-        raise self.exc
+        if self.exc is not None:
+            raise self.exc
+        return TurnResult(text="Done.", usage=dict(self.wire_usage or {}))
 
 
 def test_a_call_refused_by_the_gateway_before_sending_costs_nothing(monkeypatch, tmp_path):
@@ -1128,7 +1148,8 @@ def test_a_call_refused_by_the_gateway_before_sending_costs_nothing(monkeypatch,
 
 @pytest.mark.parametrize("statuses,exc_name", [
     ([429, 429, 429], "rate_limited"),            # refused three times: nothing billed
-    ([None], "connect"),                          # connection refused / DNS failure
+    (["connect"], "connect"),                     # connection refused / DNS failure
+    (["connect", "connect", "connect"], "connect"),
     ([400], "bad_request"),
     ([503, 503], "unavailable"),
 ])
@@ -1157,7 +1178,7 @@ def test_a_kept_row_is_scaled_by_the_attempts_that_may_have_been_billed(monkeypa
         "anthropic", "claude-sonnet-4-5", request_bytes=1, max_output_tokens=4096)
     assert row["attempts"] == 2 and row["billed_attempts"] == 2 and row["provisional"]
     assert row["estimated_cost_usd"] > 2 * bound * 0.99
-    fake = _Wire([200, 503, None], httpx.ReadTimeout("no answer"))
+    fake = _Wire([200, 503, "timeout"], httpx.ReadTimeout("no answer"))
     s, _ = _turn(monkeypatch, tmp_path, provider="anthropic", model="claude-sonnet-4-5",
                  ceiling=0.0, fake=fake, max_steps=1)
     [row] = s.llm_usage
@@ -1301,3 +1322,238 @@ def test_both_local_llm_paths_are_metered_and_timed(monkeypatch, tmp_path, strea
         assert r["cost_note"] == llm_cost.COST_LOCAL_COMPUTE and r["duration_ms"] >= 15
         assert r["model"] == "qwen2.5-coder:7b" and r["role"] == "single"
         assert not r.get("provisional")
+
+
+# --------------------------------------------------------------------------- W2-13 round 4
+def test_a_timeout_then_a_success_counts_both_attempts(monkeypatch, tmp_path):
+    """N4: the first attempt connected and got no answer (it may have been generated), the retry
+    answered 200 with its usage. Real figure plus one bound."""
+    from reforge import llm_cost
+    usage = {"input_tokens": 1_000_000, "output_tokens": 0}          # $3.00
+    fake = _Wire(["timeout", 200], usage=usage)
+    s, _ = _turn(monkeypatch, tmp_path, provider="anthropic", model="claude-sonnet-4-5",
+                 ceiling=0.0, fake=fake, max_steps=1)
+    [row] = s.llm_usage
+    assert (row["attempts"], row["billed_attempts"]) == (2, 2) and not row.get("provisional")
+    extra = row["estimated_cost_usd"] - 3.0
+    assert 0.06 < extra < 1.0                                         # one bound on top
+    assert row["cost_note"] == llm_cost.COST_FIRST_PARTY
+
+
+def test_a_refused_connection_then_a_success_counts_one_attempt(monkeypatch, tmp_path):
+    fake = _Wire(["connect", 200], usage={"input_tokens": 1_000_000, "output_tokens": 0})
+    s, _ = _turn(monkeypatch, tmp_path, provider="anthropic", model="claude-sonnet-4-5",
+                 ceiling=0.0, fake=fake, max_steps=1)
+    [row] = s.llm_usage
+    assert (row["attempts"], row["billed_attempts"]) == (2, 1)
+    assert row["estimated_cost_usd"] == pytest.approx(3.0)
+
+
+def test_three_read_timeouts_count_three_attempts(monkeypatch, tmp_path):
+    import httpx
+    fake = _Wire(["timeout", "timeout", "timeout"], exc=httpx.ReadTimeout("no answer"))
+    s, _ = _turn(monkeypatch, tmp_path, provider="anthropic", model="claude-sonnet-4-5",
+                 ceiling=0.0, fake=fake, max_steps=1)
+    [row] = s.llm_usage
+    assert (row["attempts"], row["billed_attempts"]) == (3, 3) and row["provisional"]
+    assert row["estimated_cost_usd"] / 3 > 0.06                       # three bounds
+
+
+def test_a_success_without_token_counters_is_settled_at_the_bound(monkeypatch, tmp_path):
+    """N4: a priced provider answered 200 and reported no usage: the call is not free."""
+    from reforge import llm_cost
+    fake = _Wire([200], usage={})
+    s, _ = _turn(monkeypatch, tmp_path, provider="anthropic", model="claude-sonnet-4-5",
+                 ceiling=0.0, fake=fake, max_steps=1)
+    [row] = s.llm_usage
+    assert row["cost_note"] == llm_cost.COST_FALLBACK and row["usage_error"] == "LookupError"
+    assert row["estimated_cost_usd"] > 0.06
+
+
+def test_the_attempt_transport_keeps_the_environment_proxies(monkeypatch):
+    """The wrapper goes on after construction: a cloud client built with `trust_env` still has
+    its proxy mounts, each wrapped."""
+    from reforge import model_gateway as mg
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.lab:3128")
+    client = mg.http_client(timeout=5, trust_env=True)
+    try:
+        assert client._mounts, "the environment proxy was dropped"
+        assert all(type(t).__name__ == "_AttemptTransport" for t in client._mounts.values()
+                   if t is not None)
+        assert type(client._transport).__name__ == "_AttemptTransport"
+    finally:
+        asyncio.run(client.aclose())
+
+
+# ---- the journal: out of the workspace, never lowering a settled row, validated, bounded
+def _settled(pid_session, usd=40.0):
+    from reforge import llm_cost
+    row = llm_cost.usage_entry("anthropic", "claude-sonnet-4-5", {})
+    row.update(call_id="a" * 32, estimated_cost_usd=usd)
+    pid_session.llm_usage = [row]
+    return row
+
+
+def test_a_journal_planted_in_the_workspace_is_ignored(tmp_path, monkeypatch):
+    """N3, the PoC: a tool that can write into workspace/<pid>/ plants a drop of a settled $40 row
+    and a junk row. The workspace file is not the journal."""
+    import json
+    from pathlib import Path
+
+    from reforge import llm_cost, workspace
+    from reforge.session import Session
+    s = Session(name="j")
+    _settled(s)
+    planted = workspace.project_dir(s.id) / Session.USAGE_JOURNAL
+    planted.write_text(json.dumps({"op": "drop", "call_id": "a" * 32}) + "\n", encoding="utf-8")
+    s2 = Session.from_dict(s.to_dict())
+    assert llm_cost.spent_usd(s2.llm_usage) == 40.0
+    assert Session.usage_journal_path(s.id).parent == Path(config.STATE_ROOT) / "usage"
+    assert workspace.project_dir(s.id) not in Session.usage_journal_path(s.id).parents
+
+
+def _journal(s, *events):
+    import json
+    path = s.usage_journal_path(s.id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as fh:
+        for ev in events:
+            fh.write((ev if isinstance(ev, str) else json.dumps(ev)) + "\n")
+    return path
+
+
+def test_the_journal_never_lowers_or_erases_a_settled_row(tmp_path):
+    from reforge import llm_cost
+    from reforge.session import Session
+    s = Session(name="settled")
+    row = _settled(s)
+    cheaper = dict(row, estimated_cost_usd=0.01)
+    _journal(s, {"op": "drop", "call_id": row["call_id"]},
+             {"op": "settle", "call_id": row["call_id"], "row": cheaper})
+    s2 = Session.from_dict(s.to_dict())
+    assert llm_cost.spent_usd(s2.llm_usage) == 40.0
+    # A drop still removes a row the store holds only as provisional (a call never sent).
+    s3 = Session(name="provisional")
+    prov = _settled(s3, usd=0.5)
+    prov.update(provisional=True, cost_note=llm_cost.COST_PROVISIONAL)
+    _journal(s3, {"op": "drop", "call_id": prov["call_id"]})
+    assert Session.from_dict(s3.to_dict()).llm_usage == []
+
+
+@pytest.mark.parametrize("bad", [
+    {"model": "<img src=x onerror=alert(1)>"},
+    {"estimated_cost_usd": -5},
+    {"estimated_cost_usd": float("inf")},
+    {"estimated_cost_usd": "40"},
+    {"role": "x" * 65},
+    {"role": "<script>"},
+    {"purpose": "anything the planter likes"},
+    {"provider": "openrouter"},
+    {"cost_note": "free"},
+    {"call_id": "not-an-id"},
+    {"extra_key": 1},
+    {"usage": {"input_tokens": -1}},
+    {"duration_ms": "fast"},
+    {"step": -1},
+])
+def test_a_journal_row_outside_the_known_shape_is_rejected(tmp_path, bad):
+    from reforge import llm_cost
+    from reforge.session import Session
+    s = Session(name="junk")
+    good = llm_cost.usage_entry("anthropic", "claude-sonnet-4-5", {"input_tokens": 10}, 1,
+                                duration_ms=5, role="static", phase="imports")
+    good["call_id"] = "b" * 32
+    assert llm_cost.journal_row(good) is not None                  # the shape a real row has
+    row = dict(good, **bad)
+    _journal(s, {"op": "open", "call_id": row.get("call_id") if isinstance(
+        row.get("call_id"), str) else "b" * 32, "row": row})
+    assert Session.from_dict(s.to_dict()).llm_usage == []
+
+
+def test_the_journal_is_read_within_a_bound(tmp_path, monkeypatch, caplog):
+    """An oversized journal is read from its tail, at most `_JOURNAL_MAX_BYTES`, and a line
+    longer than `_JOURNAL_MAX_LINE` is skipped, not parsed."""
+    import logging
+
+    from reforge import llm_cost
+    from reforge.session import Session
+    monkeypatch.setattr(Session, "_JOURNAL_MAX_BYTES", 64 * 1024)
+    monkeypatch.setattr(Session, "_JOURNAL_MAX_LINE", 4 * 1024)
+    s = Session(name="big")
+    early = llm_cost.usage_entry("anthropic", "claude-sonnet-4-5", {"input_tokens": 1})
+    early["call_id"] = "c" * 32
+    late = dict(early, call_id="d" * 32)
+    huge = "x" * (8 * 1024)
+    path = _journal(s, {"op": "open", "call_id": early["call_id"], "row": early},
+                    *([huge] * 20),                              # 160 KiB of oversized junk
+                    {"op": "open", "call_id": late["call_id"], "row": late})
+    assert path.stat().st_size > 64 * 1024
+    caplog.set_level(logging.WARNING, logger="reforge.session")
+    rows = Session.from_dict(s.to_dict()).llm_usage
+    assert [r["call_id"] for r in rows] == [late["call_id"]]       # the tail, not the head
+    assert "only its last" in caplog.text
+    # Oversized lines inside the window are skipped, not parsed: a window of nothing but junk
+    # yields nothing.
+    path.write_text("\n".join([huge] * 20) + "\n", encoding="utf-8")
+    assert Session.from_dict(s.to_dict()).llm_usage == []
+
+
+def test_the_journal_goes_with_the_project_and_stays_out_of_exports(tmp_path, monkeypatch):
+    from reforge import llm_cost, support_bundle
+    from reforge.session import Session, remove_project_mirror
+    s = Session(name="deleted")
+    s.persist()
+    meter = llm_cost.MeteredCall(s, llm=_Client(), provider="anthropic",
+                                 model="claude-sonnet-4-5", payload="p", cfg=config)
+    meter.open()
+    path = Session.usage_journal_path(s.id)
+    assert path.is_file()
+    assert meter.call_id.encode() not in support_bundle.build(recent_logs=[])
+    remove_project_mirror(s.id)
+    assert not path.exists()
+
+
+# ---- settings.json: atomic save, and an unreadable file refuses cloud calls
+def test_settings_are_saved_atomically(tmp_path, monkeypatch):
+    import os
+
+    from reforge import settings as settings_mod
+    path = settings_mod.Settings(local_model="first").save(tmp_path)
+    before = path.read_text(encoding="utf-8")
+
+    def crash(src, dst):
+        raise OSError("disk full at the worst moment")
+
+    monkeypatch.setattr(os, "replace", crash)
+    with pytest.raises(OSError):
+        settings_mod.Settings(local_model="second").save(tmp_path)
+    assert path.read_text(encoding="utf-8") == before                 # intact, never truncated
+    assert [p.name for p in tmp_path.iterdir()] == [settings_mod.SETTINGS_FILENAME]
+
+
+@pytest.mark.parametrize("content", ['{"local_model": "m",}', "[1, 2]", '"text"', "{not json"])
+def test_an_unreadable_settings_file_refuses_cloud_calls(tmp_path, content):
+    """N1: a trailing comma used to reset everything silently, the ceiling to unlimited."""
+    from reforge import settings as settings_mod
+    (tmp_path / settings_mod.SETTINGS_FILENAME).write_text(content, encoding="utf-8")
+    _s, notes, dropped = settings_mod.load_report(tmp_path, environ={})
+    assert settings_mod.SETTINGS_FILENAME in dropped
+    message = settings_mod.budget_unreadable_message(dropped)
+    assert message.startswith("settings.json could not be read")
+    assert any("unreadable" in n for n in notes)
+    assert not any("local_model" in n and '"m"' in n for n in notes)  # no content echoed
+    # A readable file sets nothing of the kind.
+    (tmp_path / settings_mod.SETTINGS_FILENAME).write_text('{"local_model": "m"}', "utf-8")
+    assert settings_mod.budget_unreadable_message(settings_mod.load_report(
+        tmp_path, environ={})[2]) == ""
+
+
+def test_an_unreadable_settings_file_is_shown_and_refuses(monkeypatch, tmp_path, api):
+    from reforge import settings as settings_mod
+    message = settings_mod.budget_unreadable_message([settings_mod.SETTINGS_FILENAME])
+    monkeypatch.setattr(config, "PROJECT_BUDGET_UNREADABLE", message, raising=False)
+    assert api.get("/api/status").json()["settings_problem"] == message
+    fake = _ScriptedModel(usage={"input_tokens": 1, "output_tokens": 1})
+    _, events = _turn(monkeypatch, tmp_path, provider="anthropic", model="claude-sonnet-4-5",
+                      ceiling=0.0, fake=fake)
+    assert fake.calls == [] and _budget_notes(events)

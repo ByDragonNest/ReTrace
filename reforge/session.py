@@ -248,78 +248,129 @@ class Session:
     # The project row is written at the end of a turn. A crash mid-turn, or a StaleWrite at its
     # end, used to lose the turn's usage rows, so after a restart the spend ceiling allowed the
     # same spend again. Every metered row (`llm_cost.MeteredCall`, keyed by `call_id`) is also
-    # appended here when it is opened, settled or dropped, fsynced, apart from the project write.
-    # A load replays what the journal holds and the stored row does not (`_replay_usage_journal`,
-    # idempotent). The journal is not truncated on a project write: a write running in a worker
-    # thread could otherwise race an append; it is two short lines per model call, and it goes
-    # with the project directory when the project is deleted.
-    USAGE_JOURNAL = "usage.jsonl"
+    # appended, fsynced, to `<state>/usage/<pid>.jsonl` when it is opened, settled or dropped.
+    #
+    # The journal is a trust input to the ceiling, so it lives in the state directory, which no
+    # tool can write (the project workspace is: a tool given an output directory there could
+    # plant lines), it is deleted with the project (`remove_project_mirror`), and replay
+    # (`_replay_usage_journal`) never lowers what the stored row says: a `drop` only removes a row
+    # the store does not hold or holds as provisional, a journal row never replaces a settled
+    # one, and an appended row must pass `llm_cost.journal_row` (fixed keys, checked values). It
+    # is read from its tail, at most `_JOURNAL_MAX_BYTES`. It is not truncated on a project write:
+    # a write in a worker thread could race an append; it is two short lines per model call.
+    USAGE_JOURNAL = "usage.jsonl"   # the file name; a file of that name in the workspace is ignored
+    _JOURNAL_MAX_BYTES = 16 * 1024 * 1024
+    _JOURNAL_MAX_LINE = 64 * 1024
 
-    def _usage_journal_path(self, *, create: bool):
+    @staticmethod
+    def usage_journal_path(pid: str):
+        """`<state>/usage/<pid>.jsonl`, or None for an id outside the project-id grammar."""
+        from pathlib import Path
+
         from . import workspace
 
-        if not workspace.is_project_id(self.id) or workspace.is_deleted(self.id):
+        if not workspace.is_project_id(pid):
             return None
-        if create:
-            return workspace.project_dir(self.id) / self.USAGE_JOURNAL
-        return workspace.workspace_dir() / self.id / self.USAGE_JOURNAL
+        return Path(config.STATE_ROOT) / "usage" / f"{pid}.jsonl"
 
     def journal_usage(self, op: str, row: Dict[str, Any]) -> None:
         """Append one usage event (`open`, `settle`, `drop`) for the row's `call_id`. Never
         raises: accounting must not take a model call down."""
-        if not isinstance(row, dict) or not row.get("call_id"):
+        if (not isinstance(row, dict) or not row.get("call_id")
+                or op not in ("open", "settle", "drop")):
             return
         try:
             import os
 
-            path = self._usage_journal_path(create=True)
-            if path is None:
+            from . import workspace
+
+            path = self.usage_journal_path(self.id)
+            if path is None or workspace.is_deleted(self.id):
                 return
+            path.parent.mkdir(parents=True, exist_ok=True)
             line = json.dumps({"op": op, "call_id": row["call_id"], "row": row},
-                              ensure_ascii=False, default=str)
-            with open(path, "a", encoding="utf-8") as fh:
-                fh.write(line + "\n")
-                fh.flush()
-                os.fsync(fh.fileno())
+                              ensure_ascii=False, default=str) + "\n"
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            try:
+                os.write(fd, line.encode("utf-8"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
         except Exception as exc:  # noqa: BLE001
             import logging
 
             logging.getLogger("reforge.session").warning(
                 "usage journal write failed for project %s (%s)", self.id, type(exc).__name__)
 
-    def _replay_usage_journal(self) -> int:
-        """Bring `llm_usage` up to date with the journal; returns the rows added or changed."""
-        try:
-            path = self._usage_journal_path(create=False)
-            if path is None or not path.is_file():
-                return 0
-            latest: Dict[str, Optional[Dict[str, Any]]] = {}
-            for raw in path.read_text(encoding="utf-8").splitlines():
+    def _read_usage_journal(self) -> Dict[str, Optional[Dict[str, Any]]]:
+        """The last event per call id, from the journal's tail (bounded): a row, or None for a
+        drop. Lines that are torn, oversized or not an event are skipped."""
+        import logging
+
+        path = self.usage_journal_path(self.id)
+        latest: Dict[str, Optional[Dict[str, Any]]] = {}
+        if path is None or not path.is_file():
+            return latest
+        size = path.stat().st_size
+        with open(path, "rb") as fh:
+            if size > self._JOURNAL_MAX_BYTES:
+                logging.getLogger("reforge.session").warning(
+                    "usage journal of project %s is %d bytes; only its last %d are read",
+                    self.id, size, self._JOURNAL_MAX_BYTES)
+                fh.seek(size - self._JOURNAL_MAX_BYTES)
+                fh.readline(self._JOURNAL_MAX_LINE + 1)      # a partial first line
+            read = 0
+            while read < self._JOURNAL_MAX_BYTES:
+                raw = fh.readline(self._JOURNAL_MAX_LINE + 1)
+                if not raw:
+                    break
+                read += len(raw)
+                if len(raw) > self._JOURNAL_MAX_LINE:
+                    while raw and not raw.endswith(b"\n") and read < self._JOURNAL_MAX_BYTES:
+                        raw = fh.readline(self._JOURNAL_MAX_LINE + 1)     # skip the rest
+                        read += len(raw)
+                    continue
                 try:
-                    ev = json.loads(raw)
+                    ev = json.loads(raw.decode("utf-8"))
                 except ValueError:
                     continue                     # a line torn by the crash itself
-                cid = ev.get("call_id") if isinstance(ev, dict) else None
-                if not cid:
+                if not isinstance(ev, dict):
                     continue
-                latest[cid] = None if ev.get("op") == "drop" else dict(ev.get("row") or {})
+                cid, op = ev.get("call_id"), ev.get("op")
+                if not isinstance(cid, str) or op not in ("open", "settle", "drop"):
+                    continue
+                latest[cid] = None if op == "drop" else ev.get("row")
+        return latest
+
+    def _replay_usage_journal(self) -> int:
+        """Bring `llm_usage` up to date with the journal; returns the rows added or changed."""
+        from .llm_cost import journal_row
+
+        try:
+            latest = self._read_usage_journal()
         except Exception:  # noqa: BLE001 - a journal that cannot be read changes nothing
             return 0
         changed = 0
-        by_id = {r.get("call_id"): i for i, r in enumerate(self.llm_usage)
+        by_id = {r.get("call_id"): r for r in self.llm_usage
                  if isinstance(r, dict) and r.get("call_id")}
-        for cid, row in latest.items():
-            if cid in by_id:
-                current = self.llm_usage[by_id[cid]]
-                if row is not None and current.get("provisional") and not row.get("provisional"):
-                    current.clear()
-                    current.update(row)
-                    changed += 1
+        dropped = set()
+        for cid, raw in latest.items():
+            current = by_id.get(cid)
+            if raw is None:
+                # Only what the store does not hold as settled: a journal must not erase spend.
+                if current is None or current.get("provisional"):
+                    dropped.add(cid)
                 continue
-            if row is not None:
+            row = journal_row(raw)
+            if row is None or row["call_id"] != cid:
+                continue
+            if current is None:
                 self.llm_usage.append(row)
                 changed += 1
-        dropped = {cid for cid, row in latest.items() if row is None}
+            elif current.get("provisional") and not row.get("provisional"):
+                current.clear()                  # the call was settled after the last write
+                current.update(row)
+                changed += 1
         if dropped:
             before = len(self.llm_usage)
             self.llm_usage = [r for r in self.llm_usage
@@ -500,7 +551,7 @@ class Session:
         s.evidence = d.get("evidence", [])
         s.findings = [_intake.admit_legacy(f, binary_sha256=sha, known_evidence=s.evidence)
                       for f in d.get("findings", []) if isinstance(f, dict)]
-        s.llm_usage = d.get("llm_usage", [])
+        s.llm_usage = list(d.get("llm_usage", []) or [])   # replay must not touch the caller's list
         s._replay_usage_journal()          # rows the last project write did not carry
         s.artifacts = d.get("artifacts", [])
         s._ev_seq = d.get("ev_seq", len(s.evidence))
@@ -589,7 +640,9 @@ def remove_project_mirror(pid: str) -> None:
 
     if not workspace.is_project_id(pid):
         return
-    for path in (config.PROJECTS_DIR / f"{pid}.json", config.PROJECTS_DIR / f"{pid}.json.tmp"):
+    # The usage journal (`Session.usage_journal_path`) goes with it.
+    for path in (config.PROJECTS_DIR / f"{pid}.json", config.PROJECTS_DIR / f"{pid}.json.tmp",
+                 Session.usage_journal_path(pid)):
         try:
             path.unlink()
         except OSError:
