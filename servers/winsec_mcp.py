@@ -19,7 +19,9 @@ import time
 from typing import Any, Dict, List
 
 from mcp.server.fastmcp import FastMCP
-from mcp.server.fastmcp.exceptions import ToolError
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _contract import ToolError, offload  # noqa: E402
 
 mcp = FastMCP("winsec")
 CAP = 12000
@@ -198,10 +200,16 @@ def acl_audit(path: str) -> str:
 
 
 @mcp.tool()
+@offload
 def install_dir_audit(directory: str, max_items: int = 400) -> str:
     """Walk an installation directory and report every file and subdirectory whose ACL grants write
     access to untrusted principals. This is the check that finds 'any user can replace the EXE that
     the service runs as SYSTEM'. Run it against the whole install root, not just the main binary."""
+    return _install_dir_audit(directory=directory, max_items=max_items)
+
+
+def _install_dir_audit(directory: str, max_items: int = 400) -> str:
+
     if not IS_WIN:
         raise _need_windows("install_dir_audit")
     if not os.path.isdir(directory):
@@ -261,11 +269,17 @@ def install_dir_audit(directory: str, max_items: int = 400) -> str:
 
 
 @mcp.tool()
+@offload
 def service_audit(service_name: str = "") -> str:
     """Audit Windows services for the classic privesc primitives: unquoted service path with spaces
     (CWE-428), binary or binary directory writable by untrusted users, and a service DACL that lets
     non-admins reconfigure the service. Empty service_name audits every service, which is slower
     but is how you find the ones belonging to your target."""
+    return _service_audit(service_name=service_name)
+
+
+def _service_audit(service_name: str = "") -> str:
+
     if not IS_WIN:
         raise _need_windows("service_audit")
 
@@ -501,6 +515,7 @@ def signature_check(path: str) -> str:
 
 
 @mcp.tool()
+@offload
 def full_deployment_audit(exe_path: str, install_dir: str = "", service_name: str = "") -> str:
     """Run the whole deployment-side checklist in one call: signature, ACL of the binary, ACL of the
     install directory, DLL hijack candidates and (if given) the service configuration. This is the
@@ -516,9 +531,9 @@ def full_deployment_audit(exe_path: str, install_dir: str = "", service_name: st
     if IS_WIN:
         blocks.append("\n## 3. ACL of the binary\n" + _section(lambda: acl_audit(exe_path)))
         blocks.append("\n## 4. ACL of the install directory\n"
-                      + _section(lambda: install_dir_audit(install_dir, max_items=250)))
+                      + _section(lambda: _install_dir_audit(install_dir, max_items=250)))
         if service_name:
-            blocks.append("\n## 5. Service\n" + _section(lambda: service_audit(service_name)))
+            blocks.append("\n## 5. Service\n" + _section(lambda: _service_audit(service_name)))
     else:
         blocks.append("\n⚠ ACL/service checks skipped: not on Windows.")
     return _cap("\n".join(blocks))

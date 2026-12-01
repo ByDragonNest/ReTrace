@@ -12,38 +12,61 @@ product reads carry neither, so nothing is lost by refusing them, and refusing i
 mitigation that does not depend on getting expansion accounting right.
 
 No new dependency: `defusedxml` would also work, but it is one more thing to ship, pin, scan and
-keep current for a check that is six lines.
+keep current for a check that is a few lines of the standard library's expat.
 """
 from __future__ import annotations
 
-import re
 import xml.etree.ElementTree as _ET
 from pathlib import Path
 from typing import Any, Iterator, Literal, Tuple
 
-# A DOCTYPE must appear in the prolog, so scanning the head is sufficient and bounded.
-PROLOG_SCAN_BYTES = 64 * 1024
-
-_DANGEROUS = re.compile(rb"<!\s*(DOCTYPE|ENTITY)\b", re.IGNORECASE)
+#: Read size of the prolog check. The check streams the whole prolog, whatever its length.
+_CHUNK = 64 * 1024
 
 
 class UnsafeXMLError(ValueError):
     """The document declares a DTD or entities and is refused before parsing."""
 
 
-def assert_safe(path: str | Path, *, scan_bytes: int = PROLOG_SCAN_BYTES) -> None:
-    """Refuse XML that declares a DTD or entities. Raises UnsafeXMLError."""
+class _RootReached(Exception):
+    pass
+
+
+def assert_safe(path: str | Path) -> None:
+    """Refuse XML that declares a DTD or entities. Raises UnsafeXMLError.
+
+    Not a scan of the first bytes: a comment or processing instruction of any length may come
+    before the DOCTYPE (a 70 KB comment walked past the old 64 KB head scan). expat reads the
+    prolog, streaming and in linear time, refuses at the first DOCTYPE or ENTITY declaration, and
+    stops at the root element: XML allows no DTD after it.
+    """
+    import xml.parsers.expat as expat
+
+    def refuse(what: str):
+        def handler(*_args: Any) -> None:
+            raise UnsafeXMLError(
+                f"XML declares a {what}; refused before parsing (entity expansion can exhaust "
+                "memory). Re-export the file without a DTD.")
+        return handler
+
+    def root(*_args: Any) -> None:
+        raise _RootReached()
+
+    parser = expat.ParserCreate()
+    parser.StartDoctypeDeclHandler = refuse("DOCTYPE")
+    parser.EntityDeclHandler = refuse("ENTITY")
+    parser.StartElementHandler = root
     try:
         with open(path, "rb") as fh:
-            head = fh.read(scan_bytes)
-    except OSError:
+            while True:
+                chunk = fh.read(_CHUNK)
+                parser.Parse(chunk, not chunk)
+                if not chunk:
+                    return
+    except _RootReached:
+        return
+    except (OSError, expat.ExpatError):
         return                      # the parser below will raise a more useful error
-    match = _DANGEROUS.search(head)
-    if match:
-        raise UnsafeXMLError(
-            f"XML declares a {match.group(1).decode('ascii').upper()}; refused before parsing "
-            "(entity expansion can exhaust memory). Re-export the file without a DTD."
-        )
 
 
 _Event = Literal["start", "end", "comment", "pi", "start-ns", "end-ns"]

@@ -15,6 +15,18 @@ from urllib.parse import urljoin
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 
+try:
+    # Run the multi-call helpers in a worker thread, so a slow decompilation does not hold the
+    # server's event loop (W2-5). Optional: a copy of this bridge outside servers/ still runs.
+    import os as _os
+    import sys as _sys
+
+    _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+    from _contract import offload
+except ImportError:  # pragma: no cover - the bridge copied without servers/_contract.py
+    def offload(fn=None, **_kwargs):
+        return fn if fn is not None else (lambda f: f)
+
 DEFAULT_GHIDRA_SERVER = "http://127.0.0.1:8080/"
 
 # Seconds to wait for the Ghidra plugin. Decompiling or disassembling a large function takes far
@@ -340,6 +352,7 @@ def find_dangerous_imports() -> list:
 
 
 @mcp.tool()
+@offload
 def decompile_callers(name: str, limit: int = 5) -> str:
     """Vuln-audit helper: find the call sites (xrefs) of a function/import `name` and decompile each
     CALLER. This is the sink->caller step: see how a dangerous sink is invoked and whether its
@@ -368,6 +381,7 @@ def decompile_callers(name: str, limit: int = 5) -> str:
 
 
 @mcp.tool()
+@offload
 def string_uses(substring: str, limit: int = 20) -> str:
     """Vuln-audit helper: find defined strings containing `substring` and, for each, the code
     locations that reference it (xrefs to the string address). Useful to locate where a hardcoded
