@@ -64,6 +64,30 @@ def verdict(direction: str, diffs: List[float], deterministic: bool) -> Dict[str
     return {"verdict": "INCONCLUSIVE", **out}
 
 
+#: What identifies the tape a corpus run was scored on (run["corpus"], evals/run.py).
+TAPE_KEYS = ("tape_origin", "source_sha256", "binary_sha256")
+
+
+def provenance_changes(base: Dict[str, Any], cur: Dict[str, Any]) -> List[str]:
+    """Paired runs whose corpus tape differs between the two results: an authored tape against a
+    recorded one, or a tape from another src/ or another binary. Such a pair is not a change of
+    the model or the product, and must not be judged as one."""
+    b = {(r["scenario"], r["repeat"]): r.get("corpus") for r in base["runs"]}
+    out = []
+    for r in cur["runs"]:
+        key = (r["scenario"], r["repeat"])
+        if key not in b:
+            continue
+        old, new = b[key] or {}, r.get("corpus") or {}
+        if not old and not new:
+            continue
+        diff = [k for k in TAPE_KEYS if old.get(k) != new.get(k)]
+        if diff:
+            out.append(f"{key[0]} r{key[1]}: " + ", ".join(
+                f"{k} {old.get(k)!r} -> {new.get(k)!r}" for k in diff))
+    return out
+
+
 def compare(base: Dict[str, Any], cur: Dict[str, Any], *, gate: bool = False
             ) -> Tuple[str, int]:
     """(report text, exit code). Exit 1: the gate failed; 2: the files cannot be compared."""
@@ -79,6 +103,12 @@ def compare(base: Dict[str, Any], cur: Dict[str, Any], *, gate: bool = False
         if "superseded" in status.lower():
             return (f"Not comparable: the {side} is marked '{status}'. Re-record it; a "
                     "superseded result must not decide anything.", 2)
+    changed = provenance_changes(base, cur)
+    if changed:
+        return ("Not comparable: the tape behind these corpus runs changed (origin, source or "
+                "binary sha256), so their numbers come from different tool output:\n"
+                + "\n".join(f"  {c}" for c in changed[:10])
+                + "\nRe-record the baseline on the new tapes.", 2)
     deterministic = bm.get("kind") in DETERMINISTIC and cm.get("kind") in DETERMINISTIC
     b_sc = {r["scenario"] for r in base["runs"]}
     c_sc = {r["scenario"] for r in cur["runs"]}

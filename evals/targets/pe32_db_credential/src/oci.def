@@ -1,0 +1,13 @@
+; Import library definition for oci.dll (Oracle Instant Client 19c, 32-bit): only the entry
+; points StockLedger calls. build.sh turns it into liboci.a with llvm-dlltool.
+LIBRARY oci.dll
+EXPORTS
+OCIEnvCreate
+OCIHandleAlloc
+OCIHandleFree
+OCILogon
+OCILogoff
+OCIErrorGet
+OCIStmtPrepare
+OCIBindByName
+OCIStmtExecute

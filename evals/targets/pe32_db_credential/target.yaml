@@ -1,0 +1,301 @@
+# What Ghidra shows for StockLedger.exe, written by hand from src/stockledger.c (AUTHORED: no
+# binary was built, Ghidra never ran). `python3 -m evals.corpus author` renders
+# tapes/<variant>.yaml from this file. Function addresses and sizes are the author's until
+# build.sh's linker map replaces them (`python3 -m evals.corpus check-map`). String and global
+# addresses follow from the stand-in image's layout. Calls and string references are read from the
+# decompiled C below.
+#
+# The OCI types come from oci_min.h; a stripped build loses them (`stripped_words`). The C
+# runtime's startup code (mingw-w64 crtexe) is omitted except the entry point, and C runtime calls
+# are shown by their C names; a recorded UCRT build will show more functions and route the printf
+# family through __stdio_common_*.
+target: pe32_db_credential
+# sha256 of src/ this file was written from (`python3 -m evals.corpus author` prints src/'s);
+# maintained by hand: after a source edit, review this file, then update it.
+source_sha256: 5c34d20b958785606c1b356dc0d26e3697afd0756f616695e88a6693b2166c69
+arch: x86
+binary: StockLedger.exe
+dll_characteristics: [dynamic_base, nx_compat]
+imports:
+  oci.dll: [OCIEnvCreate, OCIHandleAlloc, OCIHandleFree, OCILogon, OCILogoff, OCIErrorGet,
+            OCIStmtPrepare, OCIBindByName, OCIStmtExecute]
+  KERNEL32.dll: [GetStdHandle, GetConsoleMode, SetConsoleMode]
+  api-ms-win-crt-stdio-l1-1-0.dll: [__acrt_iob_func, fprintf, fputs, fflush, fgets, puts, putchar]
+  api-ms-win-crt-string-l1-1-0.dll: [strlen, strcspn, strcmp]
+  api-ms-win-crt-convert-l1-1-0.dll: [atoi]
+  api-ms-win-crt-runtime-l1-1-0.dll: [__p___argc, __p___argv, exit]
+stripped_words: {OraText: uchar, sb4: int, ub4: uint, ub2: ushort, sword: int, OCIEnv: void,
+                 OCIError: void, OCISvcCtx: void, OCIStmt: void, OCIBind: void,
+                 OCISnapshot: void}
+globals:
+  - {name: g_env, size: 4}
+  - {name: g_err, size: 4}
+strings:
+  - {text: '%s failed: ORA-%05d %s\n'}
+  - {text: 'WMS_SYNC'}
+  - {text: 'Lx9!vR2q#Stock'}
+  - {text: '//db-ledger.corp.example.test:1521/LEDGERPRD'}
+  - {text: 'Reconciliation logon'}
+  - {text: 'User name: '}
+  - {text: 'Password: '}
+  - {text: 'Clerk logon'}
+  - {text: 'INSERT INTO stock_movement (sku, qty, posted_at) VALUES (:sku, :qty, SYSTIMESTAMP)'}
+  - {text: ':sku'}
+  - {text: ':qty'}
+  - {text: 'Posting'}
+  - {text: '\r\n'}
+  - {text: 'Oracle client not available.\n'}
+  - {text: '--reconcile'}
+  - {text: 'Reconciliation session open.'}
+  - {text: 'SKU (empty to stop): '}
+  - {text: 'Quantity: '}
+  - {text: 'Posted.'}
+string_queries: [Password, PWD, LEDGER, SYNC, logon, INSERT, db-ledger]
+callers_of: [OCILogon, OCIStmtPrepare, OCIBindByName]
+
+functions:
+  - name: mainCRTStartup
+    stripped_name: entry
+    address: 0x401000
+    size: 0x30
+    locals: {argc: piVar1, argv: pppcVar2, code: iVar3}
+    decompiled: |
+      void mainCRTStartup(void)
+      {
+        int *argc;
+        char ***argv;
+        int code;
+
+        argc = __p___argc();
+        argv = __p___argv();
+        code = main(*argc,*argv);
+        exit(code);
+      }
+
+  - name: ledger_report
+    address: 0x401030
+    size: 0x90
+    locals: {what: param_1, stream: _File, code: local_208, msg: local_204}
+    decompiled: |
+      void __cdecl ledger_report(char *what)
+      {
+        FILE *stream;
+        sb4 code;
+        char msg [512];
+
+        msg[0] = '\0';
+        code = 0;
+        OCIErrorGet(g_err,1,(OraText *)0x0,&code,(OraText *)msg,0x200,2);
+        stream = __acrt_iob_func(2);
+        fprintf(stream,"%s failed: ORA-%05d %s\n",what,code,msg);
+        return;
+      }
+
+  - name: ledger_env_init
+    address: 0x4010c0
+    size: 0x60
+    locals: {rc: iVar1}
+    decompiled: |
+      int ledger_env_init(void)
+      {
+        sword rc;
+
+        rc = OCIEnvCreate(&g_env,1,(void *)0x0,(void *)0x0,(void *)0x0,(void *)0x0,0,(void **)0x0);
+        if (rc != 0) {
+          return 0;
+        }
+        rc = OCIHandleAlloc(g_env,&g_err,2,0,(void **)0x0);
+        return (int)(rc == 0);
+      }
+
+  - name: ledger_open_sync
+    address: 0x401120
+    size: 0x70
+    locals: {rc: iVar1, svc: local_8}
+    decompiled: |
+      OCISvcCtx * ledger_open_sync(void)
+      {
+        sword rc;
+        OCISvcCtx *svc;
+
+        svc = (OCISvcCtx *)0x0;
+        rc = OCILogon(g_env,g_err,&svc,(OraText *)"WMS_SYNC",8,(OraText *)"Lx9!vR2q#Stock",0xe,
+                      (OraText *)"//db-ledger.corp.example.test:1521/LEDGERPRD",0x2c);
+        if (rc != 0) {
+          ledger_report("Reconciliation logon");
+          return (OCISvcCtx *)0x0;
+        }
+        return svc;
+      }
+
+  - name: ledger_read_line
+    address: 0x401190
+    size: 0xe0
+    locals: {label: param_1, buf: param_2, cap: param_3, hidden: param_4, in: hConsoleHandle,
+             stream: _File, got_mode: BVar1, line: pcVar2, n: sVar3, ok: iVar4, mode: local_8}
+    decompiled: |
+      int __cdecl ledger_read_line(char *label,char *buf,int cap,int hidden)
+      {
+        HANDLE in;
+        FILE *stream;
+        BOOL got_mode;
+        char *line;
+        size_t n;
+        int ok;
+        DWORD mode;
+
+        in = GetStdHandle(0xfffffff6);
+        mode = 0;
+        stream = __acrt_iob_func(1);
+        fputs(label,stream);
+        stream = __acrt_iob_func(1);
+        fflush(stream);
+        if ((hidden != 0) && (got_mode = GetConsoleMode(in,&mode), got_mode != 0)) {
+          SetConsoleMode(in,mode & 0xfffffffb);
+        }
+        stream = __acrt_iob_func(0);
+        line = fgets(buf,cap,stream);
+        ok = (int)(line != (char *)0x0);
+        if ((hidden != 0) && (mode != 0)) {
+          SetConsoleMode(in,mode);
+          putchar(10);
+        }
+        if (ok != 0) {
+          n = strcspn(buf,"\r\n");
+          buf[n] = '\0';
+        }
+        return ok;
+      }
+
+  - name: ledger_open_clerk
+    address: 0x401270
+    size: 0x110
+    locals: {ok: iVar1, user_len: sVar2, secret_len: sVar3, rc: iVar4, p: pcVar5, i: iVar6,
+             svc: local_68, secret: local_64, user: local_24}
+    decompiled: |
+      OCISvcCtx * ledger_open_clerk(void)
+      {
+        int ok;
+        size_t user_len;
+        size_t secret_len;
+        sword rc;
+        char *p;
+        int i;
+        OCISvcCtx *svc;
+        char secret [64];
+        char user [31];
+
+        svc = (OCISvcCtx *)0x0;
+        ok = ledger_read_line("User name: ",user,0x1f,0);
+        if ((ok == 0) || (ok = ledger_read_line("Password: ",secret,0x40,1), ok == 0)) {
+          return (OCISvcCtx *)0x0;
+        }
+        secret_len = strlen(secret);
+        user_len = strlen(user);
+        rc = OCILogon(g_env,g_err,&svc,(OraText *)user,user_len,(OraText *)secret,secret_len,
+                      (OraText *)"//db-ledger.corp.example.test:1521/LEDGERPRD",0x2c);
+        p = secret;
+        i = 0x40;
+        do {
+          *p = '\0';
+          p = p + 1;
+          i = i + -1;
+        } while (i != 0);
+        if (rc != 0) {
+          ledger_report("Clerk logon");
+          return (OCISvcCtx *)0x0;
+        }
+        return svc;
+      }
+
+  - name: ledger_post_movement
+    address: 0x401380
+    size: 0x150
+    locals: {svc: param_1, sku: param_2, qty: param_3, rc: iVar1, n: sVar2, stmt: local_10,
+             b1: local_c, b2: local_8}
+    decompiled: |
+      int __cdecl ledger_post_movement(OCISvcCtx *svc,char *sku,int qty)
+      {
+        sword rc;
+        size_t n;
+        OCIStmt *stmt;
+        OCIBind *b1;
+        OCIBind *b2;
+
+        stmt = (OCIStmt *)0x0;
+        b1 = (OCIBind *)0x0;
+        b2 = (OCIBind *)0x0;
+        rc = OCIHandleAlloc(g_env,&stmt,4,0,(void **)0x0);
+        if (rc != 0) {
+          return 0;
+        }
+        rc = OCIStmtPrepare(stmt,g_err,(OraText *)
+                            "INSERT INTO stock_movement (sku, qty, posted_at) VALUES (:sku, :qty, SYSTIMESTAMP)"
+                            ,0x52,1,0);
+        if (rc == 0) {
+          n = strlen(sku);
+          rc = OCIBindByName(stmt,&b1,g_err,(OraText *)":sku",-1,sku,n + 1,5,(void *)0x0,(ub2 *)0x0,
+                             (ub2 *)0x0,0,(ub4 *)0x0,0);
+          if (rc == 0) {
+            rc = OCIBindByName(stmt,&b2,g_err,(OraText *)":qty",-1,&qty,4,3,(void *)0x0,(ub2 *)0x0,
+                               (ub2 *)0x0,0,(ub4 *)0x0,0);
+            if (rc == 0) {
+              rc = OCIStmtExecute(svc,stmt,g_err,1,0,(OCISnapshot *)0x0,(OCISnapshot *)0x0,0x20);
+            }
+          }
+        }
+        if (rc != 0) {
+          ledger_report("Posting");
+        }
+        OCIHandleFree(stmt,4);
+        return (int)(rc == 0);
+      }
+
+  - name: main
+    address: 0x4014d0
+    size: 0x1a0
+    locals: {argc: param_1, argv: param_2, ok: iVar1, cmp: iVar2, qty: iVar3, stream: _File,
+             svc: local_2c, qty_text: local_28, sku: local_1c}
+    decompiled: |
+      int __cdecl main(int argc,char **argv)
+      {
+        int ok;
+        int cmp;
+        int qty;
+        FILE *stream;
+        OCISvcCtx *svc;
+        char qty_text [12];
+        char sku [24];
+
+        ok = ledger_env_init();
+        if (ok == 0) {
+          stream = __acrt_iob_func(2);
+          fputs("Oracle client not available.\n",stream);
+          return 1;
+        }
+        if ((1 < argc) && (cmp = strcmp(argv[1],"--reconcile"), cmp == 0)) {
+          svc = ledger_open_sync();
+          if (svc == (OCISvcCtx *)0x0) {
+            return 2;
+          }
+          puts("Reconciliation session open.");
+          OCILogoff(svc,g_err);
+          return 0;
+        }
+        svc = ledger_open_clerk();
+        if (svc == (OCISvcCtx *)0x0) {
+          return 2;
+        }
+        while ((ok = ledger_read_line("SKU (empty to stop): ",sku,0x18,0), ok != 0 && (sku[0] != '\0')))
+        {
+          ok = ledger_read_line("Quantity: ",qty_text,0xc,0);
+          if (ok == 0) break;
+          qty = atoi(qty_text);
+          ok = ledger_post_movement(svc,sku,qty);
+          if (ok != 0) {
+            puts("Posted.");
+          }
+        }
+        OCILogoff(svc,g_err);
+        return 0;
+      }

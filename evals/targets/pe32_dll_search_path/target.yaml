@@ -1,0 +1,290 @@
+# What Ghidra shows for ScanBridge.exe, written by hand from src/scanbridge.c (AUTHORED: no binary
+# was built, Ghidra never ran). `python3 -m evals.corpus author` renders tapes/<variant>.yaml
+# from this file. Function addresses and sizes are the author's until build.sh's linker map
+# replaces them (`python3 -m evals.corpus check-map`). String and global addresses follow from the
+# stand-in image's layout. Calls and string references are read from the decompiled C below.
+#
+# The C runtime's startup code (mingw-w64 crtexe) is omitted except the entry point, and C runtime
+# calls are shown by their C names; a recorded UCRT build will show more functions and route the
+# printf family through __stdio_common_*.
+target: pe32_dll_search_path
+# sha256 of src/ this file was written from (`python3 -m evals.corpus author` prints src/'s);
+# maintained by hand: after a source edit, review this file, then update it.
+source_sha256: 6e16618e6d6c27139d85204c29f6d6ec9bb180ad014fa07dcc696eaf78ae315a
+arch: x86
+binary: ScanBridge.exe
+dll_characteristics: [dynamic_base, nx_compat]
+imports:
+  KERNEL32.dll: [LoadLibraryA, LoadLibraryExW, LoadLibraryW, GetSystemDirectoryW, GetProcAddress,
+                 GetLastError]
+  api-ms-win-crt-stdio-l1-1-0.dll: [__acrt_iob_func, fprintf, fputs, puts, printf, wprintf,
+                                    snprintf, fopen, fwrite, fclose]
+  api-ms-win-crt-string-l1-1-0.dll: [strcmp, wcscat_s]
+  api-ms-win-crt-convert-l1-1-0.dll: [strtoul, atoi]
+  api-ms-win-crt-runtime-l1-1-0.dll: [__p___argc, __p___argv, exit]
+globals:
+  - {name: g_driver, size: 4}
+  - {name: g_codecs, size: 4}
+  - {name: g_color, size: 4}
+strings:
+  - {text: 'twbridge32.dll'}
+  - {text: 'Scanner pack not installed (error %lu).\n'}
+  - {text: 'windowscodecs.dll', wide: true}
+  - {text: 'Imaging codecs unavailable (error %lu).\n'}
+  - {text: '\\mscms.dll', wide: true}
+  - {text: 'GetColorDirectoryW'}
+  - {text: '%s\\page%03d.tif'}
+  - {text: 'wb'}
+  - {text: 'TwbAcquire'}
+  - {text: 'TwbRelease'}
+  - {text: 'The scanner pack is too old.\n'}
+  - {text: 'usage: scanbridge [--profile NAME] [--dpi N] [--pages N] OUTPUT_DIR'}
+  - {text: 'Default'}
+  - {text: '--profile'}
+  - {text: '--dpi'}
+  - {text: '--pages'}
+  - {text: 'Colour profiles: %ls\n', wide: true}
+  - {text: '%d page(s) written to %s\n'}
+string_queries: [dll, twbridge, scanner, Twb, mscms, tif]
+callers_of: [GetSystemDirectoryW]
+
+functions:
+  - name: mainCRTStartup
+    stripped_name: entry
+    address: 0x401000
+    size: 0x30
+    locals: {argc: piVar1, argv: pppcVar2, code: iVar3}
+    decompiled: |
+      void mainCRTStartup(void)
+      {
+        int *argc;
+        char ***argv;
+        int code;
+
+        argc = __p___argc();
+        argv = __p___argv();
+        code = main(*argc,*argv);
+        exit(code);
+      }
+
+  - name: scan_open_driver
+    address: 0x401030
+    size: 0x60
+    locals: {err: DVar1, stream: _File}
+    decompiled: |
+      int scan_open_driver(void)
+      {
+        DWORD err;
+        FILE *stream;
+
+        g_driver = LoadLibraryA("twbridge32.dll");
+        if (g_driver == (HMODULE)0x0) {
+          err = GetLastError();
+          stream = __acrt_iob_func(2);
+          fprintf(stream,"Scanner pack not installed (error %lu).\n",err);
+          return 0;
+        }
+        return 1;
+      }
+
+  - name: scan_open_codecs
+    address: 0x401090
+    size: 0x60
+    locals: {err: DVar1, stream: _File}
+    decompiled: |
+      int scan_open_codecs(void)
+      {
+        DWORD err;
+        FILE *stream;
+
+        g_codecs = LoadLibraryExW(L"windowscodecs.dll",(HANDLE)0x0,0x800);
+        if (g_codecs == (HMODULE)0x0) {
+          err = GetLastError();
+          stream = __acrt_iob_func(2);
+          fprintf(stream,"Imaging codecs unavailable (error %lu).\n",err);
+          return 0;
+        }
+        return 1;
+      }
+
+  - name: scan_open_color
+    address: 0x4010f0
+    size: 0x80
+    locals: {n: UVar1, path: local_20c}
+    decompiled: |
+      int scan_open_color(void)
+      {
+        UINT n;
+        wchar_t path [260];
+
+        n = GetSystemDirectoryW(path,0x104);
+        if (n - 1 < 0xf8) {
+          wcscat_s(path,0x104,L"\\mscms.dll");
+          g_color = LoadLibraryW(path);
+          return (int)(g_color != (HMODULE)0x0);
+        }
+        return 0;
+      }
+
+  - name: scan_color_profile
+    address: 0x401170
+    size: 0x50
+    locals: {out: param_1, cap: param_2, get_dir: pFVar1, ok: iVar2}
+    decompiled: |
+      int __cdecl scan_color_profile(wchar_t *out,DWORD cap)
+      {
+        FARPROC get_dir;
+        int ok;
+
+        if (g_color != (HMODULE)0x0) {
+          get_dir = GetProcAddress(g_color,"GetColorDirectoryW");
+          if (get_dir != (FARPROC)0x0) {
+            ok = (*get_dir)(0,out,&cap);
+            return ok;
+          }
+        }
+        return 0;
+      }
+
+  - name: scan_write_page
+    address: 0x4011c0
+    size: 0xb0
+    locals: {dir: param_1, index: param_2, data: param_3, len: param_4, n: iVar1, f: _File,
+             put: sVar2, path: local_108}
+    decompiled: |
+      int __cdecl scan_write_page(char *dir,int index,void *data,uint len)
+      {
+        int n;
+        FILE *f;
+        size_t put;
+        char path [260];
+
+        n = snprintf(path,0x104,"%s\\page%03d.tif",dir,index);
+        if (n < 0x104) {
+          f = fopen(path,"wb");
+          if (f != (FILE *)0x0) {
+            put = fwrite(data,1,len,f);
+            fclose(f);
+            return (int)(put == len);
+          }
+        }
+        return 0;
+      }
+
+  - name: scan_acquire
+    address: 0x401270
+    size: 0x100
+    locals: {profile: param_1, dpi: param_2, dir: param_3, pages: param_4, acquire: pFVar1,
+             release: pFVar2, rc: iVar3, ok: iVar4, i: iVar5, done: local_14, stream: _File,
+             page_len: local_c, page: local_8}
+    decompiled: |
+      int __cdecl scan_acquire(char *profile,uint dpi,char *dir,int pages)
+      {
+        FARPROC acquire;
+        FARPROC release;
+        int rc;
+        int ok;
+        int i;
+        int done;
+        FILE *stream;
+        uint page_len;
+        void *page;
+
+        acquire = GetProcAddress(g_driver,"TwbAcquire");
+        release = GetProcAddress(g_driver,"TwbRelease");
+        if ((acquire == (FARPROC)0x0) || (release == (FARPROC)0x0)) {
+          stream = __acrt_iob_func(2);
+          fputs("The scanner pack is too old.\n",stream);
+          return 0;
+        }
+        done = 0;
+        for (i = 0; i < pages; i = i + 1) {
+          rc = (*acquire)(profile,dpi,&page,&page_len);
+          if (rc != 0) {
+            return done;
+          }
+          ok = scan_write_page(dir,i + 1,page,page_len);
+          if (ok != 0) {
+            done = done + 1;
+          }
+          (*release)(page);
+        }
+        return done;
+      }
+
+  - name: scan_usage
+    address: 0x401370
+    size: 0x10
+    decompiled: |
+      void scan_usage(void)
+      {
+        puts("usage: scanbridge [--profile NAME] [--dpi N] [--pages N] OUTPUT_DIR");
+        return;
+      }
+
+  - name: main
+    address: 0x401380
+    size: 0x1e0
+    locals: {argc: param_1, argv: param_2, cmp: iVar1, ok: iVar2, got: iVar3, value: uVar4,
+             dir: local_220, profile: local_21c, dpi: local_218, pages: local_214, i: local_210,
+             icc: local_20c}
+    decompiled: |
+      int __cdecl main(int argc,char **argv)
+      {
+        int cmp;
+        int ok;
+        int got;
+        ulong value;
+        char *dir;
+        char *profile;
+        uint dpi;
+        int pages;
+        int i;
+        wchar_t icc [260];
+
+        profile = "Default";
+        dir = (char *)0x0;
+        dpi = 300;
+        pages = 1;
+        for (i = 1; i < argc; i = i + 1) {
+          cmp = strcmp(argv[i],"--profile");
+          if ((cmp == 0) && (i + 1 < argc)) {
+            i = i + 1;
+            profile = argv[i];
+          }
+          else {
+            cmp = strcmp(argv[i],"--dpi");
+            if ((cmp == 0) && (i + 1 < argc)) {
+              i = i + 1;
+              value = strtoul(argv[i],(char **)0x0,10);
+              dpi = value;
+            }
+            else {
+              cmp = strcmp(argv[i],"--pages");
+              if ((cmp == 0) && (i + 1 < argc)) {
+                i = i + 1;
+                pages = atoi(argv[i]);
+              }
+              else {
+                dir = argv[i];
+              }
+            }
+          }
+        }
+        if (((dir == (char *)0x0) || (0x465 < dpi - 0x4b)) || (0x1f3 < pages - 1U)) {
+          scan_usage();
+          return 1;
+        }
+        ok = scan_open_driver();
+        if (ok == 0) {
+          return 2;
+        }
+        scan_open_codecs();
+        ok = scan_open_color();
+        if ((ok != 0) && (ok = scan_color_profile(icc,0x104), ok != 0)) {
+          wprintf(L"Colour profiles: %ls\n",icc);
+        }
+        got = scan_acquire(profile,dpi,dir,pages);
+        printf("%d page(s) written to %s\n",got,dir);
+        return (uint)(got != pages) * 3;
+      }

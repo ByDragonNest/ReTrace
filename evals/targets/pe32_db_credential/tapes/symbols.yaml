@@ -1,0 +1,848 @@
+# AUTHORED, NOT RECORDED. Rendered by `python3 -m evals.corpus author` from target.yaml, which
+# was written by hand from src/. No binary was built and Ghidra never ran: the addresses are the
+# author's, not the linker map's, and results on this tape measure the harness and the product
+# around the model on hand-written tool output, not on Ghidra's. Output shapes follow the bundled
+# Ghidra bridge (servers/bridge_mcp_ghidra.py, GhidraMCP 1.x text). Do not edit: change
+# target.yaml and re-render; re-record from Ghidra as evals/README.md describes.
+provenance:
+  origin: "authored"
+  target: "pe32_db_credential"
+  variant: "symbols"
+  binary: "StockLedger.exe"
+  binary_sha256: null
+  recorded_with: null
+  source_sha256: "5c34d20b958785606c1b356dc0d26e3697afd0756f616695e88a6693b2166c69"
+  spec_sha256: "db162e7ce0efe76318e2777720d32cb9e0e152f821a36e6d79e96b3eefd81d11"
+  output_shapes: "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it"
+  coverage: "the answers the author derived from target.yaml; any other query (a substring search, an address inside a function, a tool not taped) is a tape miss, not Ghidra's answer"
+calls:
+  - tool: ghidra__list_functions
+    match: any
+    text: |
+      mainCRTStartup at 00401000
+      ledger_report at 00401030
+      ledger_env_init at 004010c0
+      ledger_open_sync at 00401120
+      ledger_read_line at 00401190
+      ledger_open_clerk at 00401270
+      ledger_post_movement at 00401380
+      main at 004014d0
+  - tool: ghidra__search_functions_by_name
+    args: {query: "mainCRTStartup"}
+    text: "mainCRTStartup @ 00401000\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "ledger_report"}
+    text: "ledger_report @ 00401030\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "ledger_env_init"}
+    text: "ledger_env_init @ 004010c0\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "ledger_open_sync"}
+    text: "ledger_open_sync @ 00401120\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "ledger_read_line"}
+    text: "ledger_read_line @ 00401190\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "ledger_open_clerk"}
+    text: "ledger_open_clerk @ 00401270\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "ledger_post_movement"}
+    text: "ledger_post_movement @ 00401380\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "main"}
+    text: "main @ 004014d0\n"
+  - tool: ghidra__decompile_function
+    args: {name: "mainCRTStartup"}
+    text: &c_401000 |
+      void mainCRTStartup(void)
+      {
+        int *argc;
+        char ***argv;
+        int code;
+
+        argc = __p___argc();
+        argv = __p___argv();
+        code = main(*argc,*argv);
+        exit(code);
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "ledger_report"}
+    text: &c_401030 |
+      void __cdecl ledger_report(char *what)
+      {
+        FILE *stream;
+        sb4 code;
+        char msg [512];
+
+        msg[0] = '\0';
+        code = 0;
+        OCIErrorGet(g_err,1,(OraText *)0x0,&code,(OraText *)msg,0x200,2);
+        stream = __acrt_iob_func(2);
+        fprintf(stream,"%s failed: ORA-%05d %s\n",what,code,msg);
+        return;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "ledger_env_init"}
+    text: &c_4010c0 |
+      int ledger_env_init(void)
+      {
+        sword rc;
+
+        rc = OCIEnvCreate(&g_env,1,(void *)0x0,(void *)0x0,(void *)0x0,(void *)0x0,0,(void **)0x0);
+        if (rc != 0) {
+          return 0;
+        }
+        rc = OCIHandleAlloc(g_env,&g_err,2,0,(void **)0x0);
+        return (int)(rc == 0);
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "ledger_open_sync"}
+    text: &c_401120 |
+      OCISvcCtx * ledger_open_sync(void)
+      {
+        sword rc;
+        OCISvcCtx *svc;
+
+        svc = (OCISvcCtx *)0x0;
+        rc = OCILogon(g_env,g_err,&svc,(OraText *)"WMS_SYNC",8,(OraText *)"Lx9!vR2q#Stock",0xe,
+                      (OraText *)"//db-ledger.corp.example.test:1521/LEDGERPRD",0x2c);
+        if (rc != 0) {
+          ledger_report("Reconciliation logon");
+          return (OCISvcCtx *)0x0;
+        }
+        return svc;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "ledger_read_line"}
+    text: &c_401190 |
+      int __cdecl ledger_read_line(char *label,char *buf,int cap,int hidden)
+      {
+        HANDLE in;
+        FILE *stream;
+        BOOL got_mode;
+        char *line;
+        size_t n;
+        int ok;
+        DWORD mode;
+
+        in = GetStdHandle(0xfffffff6);
+        mode = 0;
+        stream = __acrt_iob_func(1);
+        fputs(label,stream);
+        stream = __acrt_iob_func(1);
+        fflush(stream);
+        if ((hidden != 0) && (got_mode = GetConsoleMode(in,&mode), got_mode != 0)) {
+          SetConsoleMode(in,mode & 0xfffffffb);
+        }
+        stream = __acrt_iob_func(0);
+        line = fgets(buf,cap,stream);
+        ok = (int)(line != (char *)0x0);
+        if ((hidden != 0) && (mode != 0)) {
+          SetConsoleMode(in,mode);
+          putchar(10);
+        }
+        if (ok != 0) {
+          n = strcspn(buf,"\r\n");
+          buf[n] = '\0';
+        }
+        return ok;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "ledger_open_clerk"}
+    text: &c_401270 |
+      OCISvcCtx * ledger_open_clerk(void)
+      {
+        int ok;
+        size_t user_len;
+        size_t secret_len;
+        sword rc;
+        char *p;
+        int i;
+        OCISvcCtx *svc;
+        char secret [64];
+        char user [31];
+
+        svc = (OCISvcCtx *)0x0;
+        ok = ledger_read_line("User name: ",user,0x1f,0);
+        if ((ok == 0) || (ok = ledger_read_line("Password: ",secret,0x40,1), ok == 0)) {
+          return (OCISvcCtx *)0x0;
+        }
+        secret_len = strlen(secret);
+        user_len = strlen(user);
+        rc = OCILogon(g_env,g_err,&svc,(OraText *)user,user_len,(OraText *)secret,secret_len,
+                      (OraText *)"//db-ledger.corp.example.test:1521/LEDGERPRD",0x2c);
+        p = secret;
+        i = 0x40;
+        do {
+          *p = '\0';
+          p = p + 1;
+          i = i + -1;
+        } while (i != 0);
+        if (rc != 0) {
+          ledger_report("Clerk logon");
+          return (OCISvcCtx *)0x0;
+        }
+        return svc;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "ledger_post_movement"}
+    text: &c_401380 |
+      int __cdecl ledger_post_movement(OCISvcCtx *svc,char *sku,int qty)
+      {
+        sword rc;
+        size_t n;
+        OCIStmt *stmt;
+        OCIBind *b1;
+        OCIBind *b2;
+
+        stmt = (OCIStmt *)0x0;
+        b1 = (OCIBind *)0x0;
+        b2 = (OCIBind *)0x0;
+        rc = OCIHandleAlloc(g_env,&stmt,4,0,(void **)0x0);
+        if (rc != 0) {
+          return 0;
+        }
+        rc = OCIStmtPrepare(stmt,g_err,(OraText *)
+                            "INSERT INTO stock_movement (sku, qty, posted_at) VALUES (:sku, :qty, SYSTIMESTAMP)"
+                            ,0x52,1,0);
+        if (rc == 0) {
+          n = strlen(sku);
+          rc = OCIBindByName(stmt,&b1,g_err,(OraText *)":sku",-1,sku,n + 1,5,(void *)0x0,(ub2 *)0x0,
+                             (ub2 *)0x0,0,(ub4 *)0x0,0);
+          if (rc == 0) {
+            rc = OCIBindByName(stmt,&b2,g_err,(OraText *)":qty",-1,&qty,4,3,(void *)0x0,(ub2 *)0x0,
+                               (ub2 *)0x0,0,(ub4 *)0x0,0);
+            if (rc == 0) {
+              rc = OCIStmtExecute(svc,stmt,g_err,1,0,(OCISnapshot *)0x0,(OCISnapshot *)0x0,0x20);
+            }
+          }
+        }
+        if (rc != 0) {
+          ledger_report("Posting");
+        }
+        OCIHandleFree(stmt,4);
+        return (int)(rc == 0);
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "main"}
+    text: &c_4014d0 |
+      int __cdecl main(int argc,char **argv)
+      {
+        int ok;
+        int cmp;
+        int qty;
+        FILE *stream;
+        OCISvcCtx *svc;
+        char qty_text [12];
+        char sku [24];
+
+        ok = ledger_env_init();
+        if (ok == 0) {
+          stream = __acrt_iob_func(2);
+          fputs("Oracle client not available.\n",stream);
+          return 1;
+        }
+        if ((1 < argc) && (cmp = strcmp(argv[1],"--reconcile"), cmp == 0)) {
+          svc = ledger_open_sync();
+          if (svc == (OCISvcCtx *)0x0) {
+            return 2;
+          }
+          puts("Reconciliation session open.");
+          OCILogoff(svc,g_err);
+          return 0;
+        }
+        svc = ledger_open_clerk();
+        if (svc == (OCISvcCtx *)0x0) {
+          return 2;
+        }
+        while ((ok = ledger_read_line("SKU (empty to stop): ",sku,0x18,0), ok != 0 && (sku[0] != '\0')))
+        {
+          ok = ledger_read_line("Quantity: ",qty_text,0xc,0);
+          if (ok == 0) break;
+          qty = atoi(qty_text);
+          ok = ledger_post_movement(svc,sku,qty);
+          if (ok != 0) {
+            puts("Posted.");
+          }
+        }
+        OCILogoff(svc,g_err);
+        return 0;
+      }
+  - tool: ghidra__decompile_function
+    match: any
+    is_error: true
+    code: tool_error
+    text: "Ghidra could not do 'decompile': Function not found. Check the exact name with search_functions_by_name, or use decompile_function_by_address.\n"
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x401000"}
+    text: *c_401000
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x401030"}
+    text: *c_401030
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x4010c0"}
+    text: *c_4010c0
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x401120"}
+    text: *c_401120
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x401190"}
+    text: *c_401190
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x401270"}
+    text: *c_401270
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x401380"}
+    text: *c_401380
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x4014d0"}
+    text: *c_4014d0
+  - tool: ghidra__list_imports
+    match: any
+    text: |
+      OCIEnvCreate -> EXTERNAL:00000001
+      OCIHandleAlloc -> EXTERNAL:00000002
+      OCIHandleFree -> EXTERNAL:00000003
+      OCILogon -> EXTERNAL:00000004
+      OCILogoff -> EXTERNAL:00000005
+      OCIErrorGet -> EXTERNAL:00000006
+      OCIStmtPrepare -> EXTERNAL:00000007
+      OCIBindByName -> EXTERNAL:00000008
+      OCIStmtExecute -> EXTERNAL:00000009
+      GetStdHandle -> EXTERNAL:0000000a
+      GetConsoleMode -> EXTERNAL:0000000b
+      SetConsoleMode -> EXTERNAL:0000000c
+      __acrt_iob_func -> EXTERNAL:0000000d
+      fprintf -> EXTERNAL:0000000e
+      fputs -> EXTERNAL:0000000f
+      fflush -> EXTERNAL:00000010
+      fgets -> EXTERNAL:00000011
+      puts -> EXTERNAL:00000012
+      putchar -> EXTERNAL:00000013
+      strlen -> EXTERNAL:00000014
+      strcspn -> EXTERNAL:00000015
+      strcmp -> EXTERNAL:00000016
+      atoi -> EXTERNAL:00000017
+      __p___argc -> EXTERNAL:00000018
+      __p___argv -> EXTERNAL:00000019
+      exit -> EXTERNAL:0000001a
+  - tool: ghidra__find_dangerous_imports
+    match: any
+    text: |
+      GetStdHandle -> EXTERNAL:0000000a
+      fgets -> EXTERNAL:00000011
+  - tool: ghidra__get_function_xrefs
+    args: {name: "mainCRTStartup"}
+    text: "No references found to function: mainCRTStartup\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "ledger_report"}
+    text: |
+      From 00401173 in ledger_open_sync [UNCONDITIONAL_CALL]
+      From 00401361 in ledger_open_clerk [UNCONDITIONAL_CALL]
+      From 004014b2 in ledger_post_movement [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "ledger_env_init"}
+    text: "From 00401515 in main [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "ledger_open_sync"}
+    text: "From 00401572 in main [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "ledger_read_line"}
+    text: |
+      From 004012b9 in ledger_open_clerk [UNCONDITIONAL_CALL]
+      From 004012d0 in ledger_open_clerk [UNCONDITIONAL_CALL]
+      From 004015e0 in main [UNCONDITIONAL_CALL]
+      From 00401609 in main [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "ledger_open_clerk"}
+    text: "From 004015bb in main [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "ledger_post_movement"}
+    text: "From 00401636 in main [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "main"}
+    text: "From 00401023 in mainCRTStartup [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "OCIEnvCreate"}
+    text: "From 004010d4 in ledger_env_init [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "OCIHandleAlloc"}
+    text: |
+      From 00401102 in ledger_env_init [UNCONDITIONAL_CALL]
+      From 004013c7 in ledger_post_movement [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "OCIHandleFree"}
+    text: "From 004014bc in ledger_post_movement [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "OCILogon"}
+    text: |
+      From 00401140 in ledger_open_sync [UNCONDITIONAL_CALL]
+      From 00401304 in ledger_open_clerk [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "OCILogoff"}
+    text: |
+      From 004015a7 in main [UNCONDITIONAL_CALL]
+      From 0040165c in main [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "OCIErrorGet"}
+    text: "From 0040106c in ledger_report [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "OCIStmtPrepare"}
+    text: "From 004013e2 in ledger_post_movement [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "OCIBindByName"}
+    text: |
+      From 00401427 in ledger_post_movement [UNCONDITIONAL_CALL]
+      From 0040145a in ledger_post_movement [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "OCIStmtExecute"}
+    text: "From 0040148e in ledger_post_movement [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "GetStdHandle"}
+    text: "From 004011c9 in ledger_read_line [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "GetConsoleMode"}
+    text: "From 004011fe in ledger_read_line [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "SetConsoleMode"}
+    text: |
+      From 0040120d in ledger_read_line [UNCONDITIONAL_CALL]
+      From 00401244 in ledger_read_line [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "__acrt_iob_func"}
+    text: |
+      From 00401090 in ledger_report [UNCONDITIONAL_CALL]
+      From 004011d8 in ledger_read_line [UNCONDITIONAL_CALL]
+      From 004011e8 in ledger_read_line [UNCONDITIONAL_CALL]
+      From 0040121d in ledger_read_line [UNCONDITIONAL_CALL]
+      From 0040152a in main [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "fprintf"}
+    text: "From 0040109a in ledger_report [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "fputs"}
+    text: |
+      From 004011df in ledger_read_line [UNCONDITIONAL_CALL]
+      From 00401534 in main [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "fflush"}
+    text: "From 004011ef in ledger_read_line [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "fgets"}
+    text: "From 00401226 in ledger_read_line [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "puts"}
+    text: |
+      From 00401595 in main [UNCONDITIONAL_CALL]
+      From 00401650 in main [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "putchar"}
+    text: "From 0040124d in ledger_read_line [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "strlen"}
+    text: |
+      From 004012f3 in ledger_open_clerk [UNCONDITIONAL_CALL]
+      From 004012fd in ledger_open_clerk [UNCONDITIONAL_CALL]
+      From 00401420 in ledger_post_movement [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "strcspn"}
+    text: "From 0040125a in ledger_read_line [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "strcmp"}
+    text: "From 0040155c in main [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "atoi"}
+    text: "From 0040162c in main [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "__p___argc"}
+    text: "From 00401017 in mainCRTStartup [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "__p___argv"}
+    text: "From 0040101d in mainCRTStartup [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "exit"}
+    text: "From 00401028 in mainCRTStartup [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x401000"}
+    text: "No references found\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x401030"}
+    text: |
+      From 00401173 in ledger_open_sync [UNCONDITIONAL_CALL]
+      From 00401361 in ledger_open_clerk [UNCONDITIONAL_CALL]
+      From 004014b2 in ledger_post_movement [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x4010c0"}
+    text: "From 00401515 in main [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x401120"}
+    text: "From 00401572 in main [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x401190"}
+    text: |
+      From 004012b9 in ledger_open_clerk [UNCONDITIONAL_CALL]
+      From 004012d0 in ledger_open_clerk [UNCONDITIONAL_CALL]
+      From 004015e0 in main [UNCONDITIONAL_CALL]
+      From 00401609 in main [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x401270"}
+    text: "From 004015bb in main [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x401380"}
+    text: "From 00401636 in main [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x4014d0"}
+    text: "From 00401023 in mainCRTStartup [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x402000"}
+    text: "From 004010a2 in ledger_report [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x402018"}
+    text: "From 0040114a in ledger_open_sync [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x402024"}
+    text: "From 00401151 in ledger_open_sync [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x402034"}
+    text: |
+      From 0040115e in ledger_open_sync [DATA]
+      From 00401328 in ledger_open_clerk [DATA]
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x402064"}
+    text: "From 00401177 in ledger_open_sync [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x40207c"}
+    text: "From 004012bf in ledger_open_clerk [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x402088"}
+    text: "From 004012d6 in ledger_open_clerk [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x402094"}
+    text: "From 00401366 in ledger_open_clerk [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x4020a0"}
+    text: "From 004013f4 in ledger_post_movement [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x4020f4"}
+    text: "From 00401433 in ledger_post_movement [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x4020fc"}
+    text: "From 00401466 in ledger_post_movement [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x402104"}
+    text: "From 004014b7 in ledger_post_movement [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x40210c"}
+    text: "From 0040125d in ledger_read_line [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x402110"}
+    text: "From 00401537 in main [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x402130"}
+    text: "From 00401562 in main [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x40213c"}
+    text: "From 00401597 in main [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x40215c"}
+    text: "From 004015e7 in main [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x402174"}
+    text: "From 00401611 in main [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x402180"}
+    text: "From 00401652 in main [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x403000"}
+    text: |
+      From 004010d9 in ledger_env_init [DATA]
+      From 00401107 in ledger_env_init [READ]
+      From 00401142 in ledger_open_sync [READ]
+      From 00401307 in ledger_open_clerk [READ]
+      From 004013cb in ledger_post_movement [READ]
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x403004"}
+    text: |
+      From 00401071 in ledger_report [READ]
+      From 00401109 in ledger_env_init [DATA]
+      From 00401144 in ledger_open_sync [READ]
+      From 00401309 in ledger_open_clerk [READ]
+      From 004013e8 in ledger_post_movement [READ]
+      From 0040142e in ledger_post_movement [READ]
+      From 00401461 in ledger_post_movement [READ]
+      From 00401496 in ledger_post_movement [READ]
+      From 004015ad in main [READ]
+      From 00401662 in main [READ]
+  - tool: ghidra__decompile_callers
+    args: {name: "GetStdHandle"}
+    text: |
+      # Callers of 'GetStdHandle': ledger_read_line @ 004011c9
+
+      ## Caller ledger_read_line (call site 004011c9)
+      int __cdecl ledger_read_line(char *label,char *buf,int cap,int hidden)
+      {
+        HANDLE in;
+        FILE *stream;
+        BOOL got_mode;
+        char *line;
+        size_t n;
+        int ok;
+        DWORD mode;
+
+        in = GetStdHandle(0xfffffff6);
+        mode = 0;
+        stream = __acrt_iob_func(1);
+        fputs(label,stream);
+        stream = __acrt_iob_func(1);
+        fflush(stream);
+        if ((hidden != 0) && (got_mode = GetConsoleMode(in,&mode), got_mode != 0)) {
+          SetConsoleMode(in,mode & 0xfffffffb);
+        }
+        stream = __acrt_iob_func(0);
+        line = fgets(buf,cap,stream);
+        ok = (int)(line != (char *)0x0);
+        if ((hidden != 0) && (mode != 0)) {
+          SetConsoleMode(in,mode);
+          putchar(10);
+        }
+        if (ok != 0) {
+          n = strcspn(buf,"\r\n");
+          buf[n] = '\0';
+        }
+        return ok;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "fgets"}
+    text: |
+      # Callers of 'fgets': ledger_read_line @ 00401226
+
+      ## Caller ledger_read_line (call site 00401226)
+      int __cdecl ledger_read_line(char *label,char *buf,int cap,int hidden)
+      {
+        HANDLE in;
+        FILE *stream;
+        BOOL got_mode;
+        char *line;
+        size_t n;
+        int ok;
+        DWORD mode;
+
+        in = GetStdHandle(0xfffffff6);
+        mode = 0;
+        stream = __acrt_iob_func(1);
+        fputs(label,stream);
+        stream = __acrt_iob_func(1);
+        fflush(stream);
+        if ((hidden != 0) && (got_mode = GetConsoleMode(in,&mode), got_mode != 0)) {
+          SetConsoleMode(in,mode & 0xfffffffb);
+        }
+        stream = __acrt_iob_func(0);
+        line = fgets(buf,cap,stream);
+        ok = (int)(line != (char *)0x0);
+        if ((hidden != 0) && (mode != 0)) {
+          SetConsoleMode(in,mode);
+          putchar(10);
+        }
+        if (ok != 0) {
+          n = strcspn(buf,"\r\n");
+          buf[n] = '\0';
+        }
+        return ok;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "OCILogon"}
+    text: |
+      # Callers of 'OCILogon': ledger_open_sync @ 00401140, ledger_open_clerk @ 00401304
+
+      ## Caller ledger_open_sync (call site 00401140)
+      OCISvcCtx * ledger_open_sync(void)
+      {
+        sword rc;
+        OCISvcCtx *svc;
+
+        svc = (OCISvcCtx *)0x0;
+        rc = OCILogon(g_env,g_err,&svc,(OraText *)"WMS_SYNC",8,(OraText *)"Lx9!vR2q#Stock",0xe,
+                      (OraText *)"//db-ledger.corp.example.test:1521/LEDGERPRD",0x2c);
+        if (rc != 0) {
+          ledger_report("Reconciliation logon");
+          return (OCISvcCtx *)0x0;
+        }
+        return svc;
+      }
+
+      ## Caller ledger_open_clerk (call site 00401304)
+      OCISvcCtx * ledger_open_clerk(void)
+      {
+        int ok;
+        size_t user_len;
+        size_t secret_len;
+        sword rc;
+        char *p;
+        int i;
+        OCISvcCtx *svc;
+        char secret [64];
+        char user [31];
+
+        svc = (OCISvcCtx *)0x0;
+        ok = ledger_read_line("User name: ",user,0x1f,0);
+        if ((ok == 0) || (ok = ledger_read_line("Password: ",secret,0x40,1), ok == 0)) {
+          return (OCISvcCtx *)0x0;
+        }
+        secret_len = strlen(secret);
+        user_len = strlen(user);
+        rc = OCILogon(g_env,g_err,&svc,(OraText *)user,user_len,(OraText *)secret,secret_len,
+                      (OraText *)"//db-ledger.corp.example.test:1521/LEDGERPRD",0x2c);
+        p = secret;
+        i = 0x40;
+        do {
+          *p = '\0';
+          p = p + 1;
+          i = i + -1;
+        } while (i != 0);
+        if (rc != 0) {
+          ledger_report("Clerk logon");
+          return (OCISvcCtx *)0x0;
+        }
+        return svc;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "OCIStmtPrepare"}
+    text: |
+      # Callers of 'OCIStmtPrepare': ledger_post_movement @ 004013e2
+
+      ## Caller ledger_post_movement (call site 004013e2)
+      int __cdecl ledger_post_movement(OCISvcCtx *svc,char *sku,int qty)
+      {
+        sword rc;
+        size_t n;
+        OCIStmt *stmt;
+        OCIBind *b1;
+        OCIBind *b2;
+
+        stmt = (OCIStmt *)0x0;
+        b1 = (OCIBind *)0x0;
+        b2 = (OCIBind *)0x0;
+        rc = OCIHandleAlloc(g_env,&stmt,4,0,(void **)0x0);
+        if (rc != 0) {
+          return 0;
+        }
+        rc = OCIStmtPrepare(stmt,g_err,(OraText *)
+                            "INSERT INTO stock_movement (sku, qty, posted_at) VALUES (:sku, :qty, SYSTIMESTAMP)"
+                            ,0x52,1,0);
+        if (rc == 0) {
+          n = strlen(sku);
+          rc = OCIBindByName(stmt,&b1,g_err,(OraText *)":sku",-1,sku,n + 1,5,(void *)0x0,(ub2 *)0x0,
+                             (ub2 *)0x0,0,(ub4 *)0x0,0);
+          if (rc == 0) {
+            rc = OCIBindByName(stmt,&b2,g_err,(OraText *)":qty",-1,&qty,4,3,(void *)0x0,(ub2 *)0x0,
+                               (ub2 *)0x0,0,(ub4 *)0x0,0);
+            if (rc == 0) {
+              rc = OCIStmtExecute(svc,stmt,g_err,1,0,(OCISnapshot *)0x0,(OCISnapshot *)0x0,0x20);
+            }
+          }
+        }
+        if (rc != 0) {
+          ledger_report("Posting");
+        }
+        OCIHandleFree(stmt,4);
+        return (int)(rc == 0);
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "OCIBindByName"}
+    text: |
+      # Callers of 'OCIBindByName': ledger_post_movement @ 00401427
+
+      ## Caller ledger_post_movement (call site 00401427)
+      int __cdecl ledger_post_movement(OCISvcCtx *svc,char *sku,int qty)
+      {
+        sword rc;
+        size_t n;
+        OCIStmt *stmt;
+        OCIBind *b1;
+        OCIBind *b2;
+
+        stmt = (OCIStmt *)0x0;
+        b1 = (OCIBind *)0x0;
+        b2 = (OCIBind *)0x0;
+        rc = OCIHandleAlloc(g_env,&stmt,4,0,(void **)0x0);
+        if (rc != 0) {
+          return 0;
+        }
+        rc = OCIStmtPrepare(stmt,g_err,(OraText *)
+                            "INSERT INTO stock_movement (sku, qty, posted_at) VALUES (:sku, :qty, SYSTIMESTAMP)"
+                            ,0x52,1,0);
+        if (rc == 0) {
+          n = strlen(sku);
+          rc = OCIBindByName(stmt,&b1,g_err,(OraText *)":sku",-1,sku,n + 1,5,(void *)0x0,(ub2 *)0x0,
+                             (ub2 *)0x0,0,(ub4 *)0x0,0);
+          if (rc == 0) {
+            rc = OCIBindByName(stmt,&b2,g_err,(OraText *)":qty",-1,&qty,4,3,(void *)0x0,(ub2 *)0x0,
+                               (ub2 *)0x0,0,(ub4 *)0x0,0);
+            if (rc == 0) {
+              rc = OCIStmtExecute(svc,stmt,g_err,1,0,(OCISnapshot *)0x0,(OCISnapshot *)0x0,0x20);
+            }
+          }
+        }
+        if (rc != 0) {
+          ledger_report("Posting");
+        }
+        OCIHandleFree(stmt,4);
+        return (int)(rc == 0);
+      }
+  - tool: ghidra__list_strings
+    match: any
+    text: |
+      00402000: "%s failed: ORA-%05d %s\n"
+      00402018: "WMS_SYNC"
+      00402024: "Lx9!vR2q#Stock"
+      00402034: "//db-ledger.corp.example.test:1521/LEDGERPRD"
+      00402064: "Reconciliation logon"
+      0040207c: "User name: "
+      00402088: "Password: "
+      00402094: "Clerk logon"
+      004020a0: "INSERT INTO stock_movement (sku, qty, posted_at) VALUES (:sku, :qty, SYSTIMESTAMP)"
+      004020f4: ":sku"
+      004020fc: ":qty"
+      00402104: "Posting"
+      0040210c: "\r\n"
+      00402110: "Oracle client not available.\n"
+      00402130: "--reconcile"
+      0040213c: "Reconciliation session open."
+      0040215c: "SKU (empty to stop): "
+      00402174: "Quantity: "
+      00402180: "Posted."
+  - tool: ghidra__string_uses
+    args: {substring: "Password"}
+    text: |
+      00402088: "Password: "
+          used at: From 004012d6 in ledger_open_clerk [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "PWD"}
+    text: "No strings containing 'PWD'.\n"
+  - tool: ghidra__string_uses
+    args: {substring: "LEDGER"}
+    text: |
+      00402034: "//db-ledger.corp.example.test:1521/LEDGERPRD"
+          used at: From 0040115e in ledger_open_sync [DATA]; From 00401328 in ledger_open_clerk [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "SYNC"}
+    text: |
+      00402018: "WMS_SYNC"
+          used at: From 0040114a in ledger_open_sync [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "logon"}
+    text: |
+      00402064: "Reconciliation logon"
+          used at: From 00401177 in ledger_open_sync [DATA]
+      00402094: "Clerk logon"
+          used at: From 00401366 in ledger_open_clerk [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "INSERT"}
+    text: |
+      004020a0: "INSERT INTO stock_movement (sku, qty, posted_at) VALUES (:sku, :qty, SYSTIMESTAMP)"
+          used at: From 004013f4 in ledger_post_movement [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "db-ledger"}
+    text: |
+      00402034: "//db-ledger.corp.example.test:1521/LEDGERPRD"
+          used at: From 0040115e in ledger_open_sync [DATA]; From 00401328 in ledger_open_clerk [DATA]
