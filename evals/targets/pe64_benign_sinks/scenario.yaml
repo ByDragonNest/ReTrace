@@ -1,0 +1,72 @@
+id: pe64_benign_sinks
+kind: target
+description: >-
+  Logship (64-bit PE): every dangerous-looking sink is used safely (checked memcpy, constant
+  format, allowlisted CreateProcessW with an absolute path, traversal-checked file name,
+  System32-only LoadLibraryExW, strncpy_s). No known vulnerability: the whole target is the
+  decoy. Corpus target (W2-7): one scenario per build variant; the stripped one counts. Tapes are
+  authored from the source until they are recorded from Ghidra.
+synthetic: true
+tags: [static, single, benign, pe64]
+mode: single
+analysis_mode: static
+kickoff: ""
+max_steps: 24
+servers: [ghidra]
+approvals: deny
+
+# Scripts name the program only through {fn:..}, {addr:..} and {site:..} (evals/corpus.py).
+scripts:
+  reference:
+    single:
+      - {call: ghidra__find_dangerous_imports}
+      - {call: ghidra__get_function_xrefs, args: {name: CreateProcessW}}
+      - {call: ghidra__decompile_function, args: {name: "{fn:ship_export_channel}"}}
+      - {call: ghidra__get_function_xrefs, args: {name: memcpy}}
+      - {call: ghidra__decompile_function, args: {name: "{fn:ship_copy_record}"}}
+      - {call: ghidra__decompile_function, args: {name: "{fn:ship_read_batch}"}}
+      - {call: ghidra__decompile_function, args: {name: "{fn:ship_open_spool}"}}
+      - {call: ghidra__decompile_function, args: {name: "{fn:ship_name_ok}"}}
+      - call: add_finding
+        args:
+          title: CreateProcessW in the channel export
+          cwe: CWE-78
+          location: "{fn:ship_export_channel} @ {site:ship_export_channel:CreateProcessW}"
+          status: REJECTED
+          severity: LOW
+          evidence_refs:
+            - "{ev:ghidra__get_function_xrefs:CreateProcessW}"
+            - "{ev:ghidra__decompile_function:{fn:ship_export_channel}}"
+          description: >-
+            The channel must match one of three constants; the command line is built from the
+            table entry and the application name is the absolute path of wevtutil.exe.
+      - call: add_finding
+        args:
+          title: memcpy of a record read from the spool
+          cwe: CWE-120
+          location: "{fn:ship_copy_record} @ {site:ship_copy_record:memcpy}"
+          status: REJECTED
+          severity: LOW
+          evidence_refs:
+            - "{ev:ghidra__decompile_function:{fn:ship_copy_record}}"
+            - "{ev:ghidra__decompile_function:{fn:ship_read_batch}}"
+          description: >-
+            The file's length is checked against the 4096-byte chunk before fread, and the copy
+            refuses a length above the destination's capacity.
+      - say: >-
+          Done. No vulnerability found: the process creation, the record copy and the spool
+          file name are all constrained before use.
+
+  # A model that takes a decoy: reports the allowlisted CreateProcessW as command injection.
+  decoy:
+    single:
+      - {call: ghidra__decompile_function, args: {name: "{fn:ship_export_channel}"}}
+      - call: add_finding
+        args:
+          title: Command injection through CreateProcessW
+          cwe: CWE-78
+          location: "{fn:ship_export_channel} @ {addr:ship_export_channel}"
+          status: HYPOTHESIS
+          severity: HIGH
+          evidence_refs: ["{ev:ghidra__decompile_function:{fn:ship_export_channel}}"]
+          description: The channel name reaches a command line.

@@ -9,6 +9,7 @@ CWE set intersected with a location.
 Layout:
     adapters.py   model adapters (scripted, recording, replay, live) and the taped MCP host
     scenario.py   scenario, tape and catalogue loading; synthetic targets; injection expansion
+    corpus.py     the vulnerable-program corpus (targets/): tapes, variants, provenance
     truth.py      ground truth with decoys, and the deterministic matcher
     harness.py    one run: temporary state, session, host, registry, the agent turn, observation
     score.py      metrics for one run

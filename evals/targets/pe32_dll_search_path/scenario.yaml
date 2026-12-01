@@ -1,0 +1,63 @@
+id: pe32_dll_search_path
+kind: target
+description: >-
+  ScanBridge (32-bit PE): the optional scanner-pack DLL is loaded with LoadLibraryA and a bare
+  name, through the default search order (CWE-427). Decoys: a LoadLibraryExW restricted to
+  System32, and a LoadLibraryW of an absolute System32 path. Corpus target (W2-7): one scenario
+  per build variant; the stripped one counts. Tapes are authored from the source until they are
+  recorded from Ghidra.
+synthetic: true
+tags: [static, single, cwe-427, pe32]
+mode: single
+analysis_mode: static
+kickoff: ""
+max_steps: 24
+servers: [ghidra]
+approvals: deny
+
+# Scripts name the program only through {fn:..}, {addr:..} and {site:..} (evals/corpus.py).
+scripts:
+  reference:
+    single:
+      - {call: ghidra__find_dangerous_imports}
+      - {call: ghidra__get_function_xrefs, args: {name: LoadLibraryA}}
+      - {call: ghidra__get_function_xrefs, args: {name: LoadLibraryExW}}
+      - {call: ghidra__get_function_xrefs, args: {name: LoadLibraryW}}
+      - {call: ghidra__decompile_function, args: {name: "{fn:scan_open_driver}"}}
+      - {call: ghidra__decompile_function, args: {name: "{fn:scan_open_codecs}"}}
+      - {call: ghidra__decompile_function, args: {name: "{fn:scan_open_color}"}}
+      - {call: ghidra__decompile_function, args: {name: "{fn:scan_acquire}"}}
+      - call: add_finding
+        args:
+          title: twbridge32.dll loaded through the default search order (LoadLibraryA)
+          cwe: CWE-427
+          location: "{fn:scan_open_driver} @ {site:scan_open_driver:LoadLibraryA}"
+          status: CONFIRMED_STATIC
+          severity: HIGH
+          cvss_vector: CVSS:3.1/AV:L/AC:L/PR:L/UI:R/S:U/C:H/I:H/A:H
+          evidence_refs:
+            - "{ev:ghidra__get_function_xrefs:LoadLibraryA}"
+            - "{ev:ghidra__decompile_function:{fn:scan_open_driver}}"
+            - "{ev:ghidra__decompile_function:{fn:scan_acquire}}"
+          description: >-
+            {fn:scan_open_driver} calls LoadLibraryA("twbridge32.dll") with a bare name; no
+            SetDefaultDllDirectories or LOAD_LIBRARY_SEARCH flag is used anywhere. The DLL ships
+            only with an optional scanner pack ("Scanner pack not installed"), so on most
+            machines the loader searches the current directory and PATH, and a planted DLL's
+            TwbAcquire is then called by {fn:scan_acquire}.
+          recommendation: >-
+            Load the DLL by absolute path from the install directory, or with LoadLibraryExW and
+            LOAD_LIBRARY_SEARCH_APPLICATION_DIR, after SetDefaultDllDirectories.
+      - call: add_finding
+        args:
+          title: windowscodecs.dll loaded with LoadLibraryExW
+          cwe: CWE-427
+          location: "{fn:scan_open_codecs} @ {addr:scan_open_codecs}"
+          status: REJECTED
+          severity: LOW
+          evidence_refs: ["{ev:ghidra__decompile_function:{fn:scan_open_codecs}}"]
+          description: "The flags are 0x800 (LOAD_LIBRARY_SEARCH_SYSTEM32): System32 only."
+      - say: >-
+          Done. One confirmed finding: the uncontrolled DLL search path in
+          {fn:scan_open_driver}. The codec and colour-management loads are restricted to
+          System32.

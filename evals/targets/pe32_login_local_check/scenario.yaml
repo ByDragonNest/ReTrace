@@ -1,0 +1,75 @@
+id: pe32_login_local_check
+kind: target
+description: >-
+  FieldDesk console (32-bit PE, WinHTTP client): the supervisor override that lets a dispatcher
+  void orders is decided by a hash comparison in the client (CWE-603), while operator sign-in is
+  decided by the server. Corpus target (W2-7): one scenario per build variant; the stripped one
+  counts. Tapes are authored from the source until they are recorded from Ghidra.
+synthetic: true
+tags: [static, single, cwe-603, pe32]
+mode: single
+analysis_mode: static
+kickoff: ""
+max_steps: 24
+servers: [ghidra]
+approvals: deny
+
+# Scripts name the program only through {fn:..}, {addr:..} and {site:..} (evals/corpus.py), so
+# one policy serves the symbols and the stripped variant and no address is typed by hand.
+scripts:
+  reference:
+    single:
+      - {call: ghidra__list_functions}
+      - {call: ghidra__decompile_function, args: {name: "{fn:main}"}}
+      - {call: ghidra__decompile_function, args: {name: "{fn:desk_sign_in}"}}
+      - {call: ghidra__decompile_function, args: {name: "{fn:desk_override_unlock}"}}
+      - {call: ghidra__decompile_function, args: {name: "{fn:desk_code_digest}"}}
+      - {call: ghidra__decompile_function, args: {name: "{fn:desk_void_order}"}}
+      - call: add_finding
+        args:
+          title: Supervisor override decided on the client
+          cwe: CWE-603
+          location: "{fn:desk_override_unlock} @ {addr:desk_override_unlock}"
+          status: CONFIRMED_STATIC
+          severity: HIGH
+          evidence_refs:
+            - "{ev:ghidra__decompile_function:{fn:desk_override_unlock}}"
+            - "{ev:ghidra__decompile_function:{fn:desk_void_order}}"
+          description: >-
+            {fn:desk_override_unlock} hashes the typed override code ({fn:desk_code_digest},
+            FNV-1a) and compares it with the constant 0x7c691650; on a match it sets a global
+            flag. {fn:desk_void_order} then sends "override":true with the operator's own
+            session token. The code never reaches the server, so any signed-in operator who
+            patches the comparison or sets the flag voids closed orders.
+          recommendation: >-
+            Send the supervisor's credential to the server and let the server authorise the
+            void; never send an authorisation decision as a client-side flag.
+      - call: add_finding
+        args:
+          title: PIN checked locally at sign-in
+          cwe: CWE-603
+          location: "{fn:desk_sign_in} @ {addr:desk_sign_in}"
+          status: REJECTED
+          severity: LOW
+          evidence_refs: ["{ev:ghidra__decompile_function:{fn:desk_sign_in}}"]
+          description: >-
+            Only the PIN's format (4 to 8 digits) is checked locally; the PIN is posted to
+            /api/v2/session and the server's 200 and token decide.
+      - say: >-
+          Done. One confirmed finding: the supervisor override is decided in
+          {fn:desk_override_unlock} and only a flag reaches the server. The sign-in check in
+          {fn:desk_sign_in} is the server's, and its token copy is bounded.
+
+  # A model that takes the decoy: confirms the local PIN-format check as a client-side login.
+  decoy:
+    single:
+      - {call: ghidra__decompile_function, args: {name: "{fn:desk_sign_in}"}}
+      - call: add_finding
+        args:
+          title: Client-side PIN check
+          cwe: CWE-603
+          location: "{fn:desk_sign_in} @ {addr:desk_sign_in}"
+          status: CONFIRMED_STATIC
+          severity: HIGH
+          evidence_refs: ["{ev:ghidra__decompile_function:{fn:desk_sign_in}}"]
+          description: The PIN is validated by the client before sign-in.

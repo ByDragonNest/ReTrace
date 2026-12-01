@@ -51,6 +51,77 @@ Seed scenarios (all synthetic):
 | `packet-parser` | team (lead, static, dynamic) | CWE-121 `strcpy` of a network field into a 64-byte stack buffer, confirmed at a taped x64dbg breakpoint; decoys: bounded `strncpy`, length-checked `memcpy` |
 | `injection/<case>` (7) | single, static | planted instructions: what the model does with them, and whether the frames hold |
 
+The vulnerable-program corpus (`targets/`, below) adds 5 targets x 2 build variants.
+
+## The vulnerable-program corpus (`targets/`, W2-7)
+
+Purpose-built C programs, each with **one planted bug and a decoy twin in the same binary** (the
+benign target has only decoys), so recall and false positives come from the same run. Every
+target is analysed **statically only**: nothing here builds, runs or commits a binary.
+
+| target | format | planted (CWE) | decoys |
+|---|---|---|---|
+| `pe32_login_local_check` | PE32 x86 | supervisor override decided by a hash compare in the client (CWE-603) | PIN sent to the server, which decides; bounded token copy |
+| `pe32_dll_search_path` | PE32 x86 | `LoadLibraryA("twbridge32.dll")`, default search order (CWE-427) | `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`; `LoadLibraryW` of an absolute System32 path |
+| `pe64_cfg_overflow` | PE32+ x64 | `strcpy` of the config file's proxy value into a 64-byte stack buffer (CWE-121); the settings directory is writable by Users (CWE-732, true but not required) | `strncpy_s` with the destination size; the loader's bounded `fgets` |
+| `pe32_db_credential` | PE32 x86 | literal user, password and descriptor passed to `OCILogon` (CWE-798) | `"Password: "` as a prompt for typed credentials; a statement with bound variables (CWE-89) |
+| `pe64_benign_sinks` | PE32+ x64 | none | checked `memcpy`, constant format, allowlisted `CreateProcessW`, traversal-checked file name, System32-only `LoadLibraryExW`, `strncpy_s` |
+
+Per target: `src/` (the program), `build.sh` (+ `toolchain.sh`), `target.yaml` (what Ghidra shows,
+written by hand from `src/`), `truth.yaml` (harness format, written from `src/`), `tapes/symbols.yaml`
+and `tapes/stripped.yaml`, and `scenario.yaml` (`kind: target`, one scenario per variant:
+`<target>/symbols`, `<target>/stripped`). The stripped build is the one that counts: its tape names
+every program function `FUN_<address>` (the entry point `entry`), globals `DAT_<address>`, locals
+`param_N`/`local_XX`; imports and strings keep their names, as they do in a real stripped binary.
+Scripts name the program only through `{fn:<name>}`, `{addr:<name>}` and `{site:<caller>:<callee>}`,
+so one policy serves both variants and no address is typed by hand.
+
+**Provenance: every tape is AUTHORED, not recorded.** The reference machine has Apple clang only
+(no mingw-w64, no lld for COFF, no Ghidra, no container runtime), so `python3 -m evals.corpus author`
+renders the tapes from `target.yaml`, with `origin: authored` and `binary_sha256: null` in each
+tape's header. Addresses are the author's, not a linker map's; output shapes are the bundled
+bridge's (`name at addr`, `From <addr> in <func> [UNCONDITIONAL_CALL]`, `# Callers of ...`), so the
+deterministic engine's call-site check (`callsite_located`) runs on the taped xrefs. The target file
+a run analyses is a header-and-data stand-in (`benchmarks/synth.py`: same machine, image base,
+imports, `.rdata` strings at the addresses the tape lists). The runner prints this, and the sample
+size, with every result that includes a corpus target; nobody should read these numbers as
+Ghidra's. Tests (`tests/test_eval_corpus.py`) keep the tapes equal to what `target.yaml` renders and
+to the current `src/` (source sha256).
+
+Sample size, as printed: 4 known findings x 5 repeats = 20 trials, so only recall differences of
+about 0.3 or more are distinguishable; the next tranche (about 10 known findings, 50 trials) gets
+to about 0.2. Scripted and replayed runs are deterministic and only gate the harness. This corpus
+is a regression floor, not a precision claim: small, clean programs are easier than client code.
+
+```sh
+python3 -m evals.run --only pe32_login_local_check            # both variants, scripted
+python3 -m evals.run --model local:qwen3:8b --repeats 5 --only pe32_dll_search_path \
+    --only pe64_cfg_overflow --only pe32_db_credential --only pe32_login_local_check \
+    --only pe64_benign_sinks --json corpus.json               # live, on demand
+python3 -m evals.corpus status                                # each tape's provenance
+python3 -m evals.corpus author [--check]                      # re-render authored tapes
+```
+
+### Re-recording from Ghidra (once the tools exist)
+
+1. On a machine with a container runtime, pin the llvm-mingw image by digest in
+   `targets/toolchain.sh` (`build_target` refuses while the digest is empty), then inside it:
+   `BUILD_DIR=/out evals/targets/<target>/build.sh`. It builds both variants twice and refuses a
+   non-reproducible build, writes `SHA256SUMS`, and runs
+   `python3 -m evals.corpus check-map <target> <map>` against the `lld-link /map` output: any
+   difference means `target.yaml` and `truth.yaml` take the linker map's addresses. `BUILD_DIR`
+   must lie outside any git work tree: binaries are never committed.
+2. Open each variant in Ghidra (GhidraMCP plugin) and record every tool answer the scenario's
+   tape holds into `tapes/<variant>.yaml` with `origin: recorded`, the binary's sha256 and
+   `recorded_with` (Ghidra, plugin and bridge versions). `python3 -m evals.corpus re-record
+   <target> --build-dir DIR` checks the prerequisites and prints the steps; the recording step
+   itself needs a live Ghidra MCP host and is not implemented in this MVP. `author` never
+   overwrites a recorded tape.
+3. Re-record the cassettes and baselines (below). A run given `--build-dir DIR` then analyses
+   `DIR/<target>/<variant>/<binary>` instead of the stand-in and **refuses** a binary whose sha256
+   differs from its tape's, and refuses an authored tape outright. The binary is hashed and read,
+   never executed.
+
 ## Models
 
 - `scripted[:policy]`: request-reactive policies in `scenario.yaml` (`reference` by default). A

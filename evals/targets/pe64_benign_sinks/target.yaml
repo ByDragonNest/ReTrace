@@ -1,0 +1,311 @@
+# What Ghidra shows for Logship.exe, written by hand from src/logship.c (AUTHORED: no binary was
+# built, Ghidra never ran). `python3 -m evals.corpus author` renders tapes/<variant>.yaml from
+# this file. Function addresses and sizes are the author's until build.sh's linker map replaces
+# them (`python3 -m evals.corpus check-map`). String and global addresses follow from the stand-in
+# image's layout. Calls and string references are read from the decompiled C below.
+#
+# struct batch_header: magic @0x0, length @0x4. The k_channels table holds pointers to the three
+# wide channel names; the stand-in places it in .data. The C runtime's startup code (mingw-w64
+# crtexe) is omitted except the entry point, and C runtime calls are shown by their C names; a
+# recorded UCRT build will show more functions and route the printf family through
+# __stdio_common_*.
+target: pe64_benign_sinks
+arch: x64
+binary: Logship.exe
+dll_characteristics: [high_entropy_va, dynamic_base, nx_compat]
+imports:
+  KERNEL32.dll: [GetSystemTime, CreateProcessW, WaitForSingleObject, GetExitCodeProcess,
+                 CloseHandle, LoadLibraryExW, MultiByteToWideChar]
+  api-ms-win-crt-string-l1-1-0.dll: [memcpy, memset, strlen, strstr, strpbrk, strncmp, wcscmp,
+                                     strncpy_s]
+  api-ms-win-crt-stdio-l1-1-0.dll: [__acrt_iob_func, snprintf, swprintf_s, fopen_s, fread, fclose,
+                                    fputs, puts, printf]
+  api-ms-win-crt-runtime-l1-1-0.dll: [__p___argc, __p___argv, exit]
+globals:
+  - {name: k_channels, size: 24}
+strings:
+  - {text: '%04u-%02u-%02uT%02u:%02u:%02uZ [%s] %s'}
+  - {text: '..'}
+  - {text: '\\/:*?\"<>|'}
+  - {text: '%s\\%s'}
+  - {text: 'C:\\ProgramData\\Logship\\spool'}
+  - {text: 'rb'}
+  - {text: 'Application', wide: true}
+  - {text: 'System', wide: true}
+  - {text: 'Setup', wide: true}
+  - {text: 'wevtutil.exe epl %ls \"%ls\\%ls.evtx\" /ow:true', wide: true}
+  - {text: 'C:\\ProgramData\\Logship\\export', wide: true}
+  - {text: 'C:\\Windows\\System32\\wevtutil.exe', wide: true}
+  - {text: 'cabinet.dll', wide: true}
+  - {text: 'default'}
+  - {text: '--export='}
+  - {text: 'cabinet.dll unavailable: shipping uncompressed.\n'}
+  - {text: 'current.lsb'}
+  - {text: 'No batch to ship.\n'}
+  - {text: 'info'}
+  - {text: '%d byte(s) ready\n'}
+string_queries: [wevtutil, spool, dll, export, ProgramData, '%s']
+callers_of: [strncpy_s, swprintf_s, LoadLibraryExW, strpbrk]
+
+functions:
+  - name: mainCRTStartup
+    stripped_name: entry
+    address: 0x140001000
+    size: 0x40
+    locals: {argc: piVar1, argv: pppcVar2, code: iVar3}
+    decompiled: |
+      void mainCRTStartup(void)
+      {
+        int *argc;
+        char ***argv;
+        int code;
+
+        argc = __p___argc();
+        argv = __p___argv();
+        code = main(*argc,*argv);
+        exit(code);
+      }
+
+  - name: ship_copy_record
+    address: 0x140001040
+    size: 0x40
+    locals: {dst: param_1, cap: param_2, src: param_3, len: param_4}
+    decompiled: |
+      int ship_copy_record(char *dst,size_t cap,char *src,size_t len)
+      {
+        if (cap < len) {
+          return -1;
+        }
+        memcpy(dst,src,len);
+        return (int)len;
+      }
+
+  - name: ship_format_line
+    address: 0x140001080
+    size: 0x90
+    locals: {out: param_1, cap: param_2, level: param_3, msg: param_4, st: local_18}
+    decompiled: |
+      void ship_format_line(char *out,size_t cap,char *level,char *msg)
+      {
+        _SYSTEMTIME st;
+
+        GetSystemTime(&st);
+        snprintf(out,cap,"%04u-%02u-%02uT%02u:%02u:%02uZ [%s] %s",(ulonglong)st.wYear,
+                 (ulonglong)st.wMonth,(ulonglong)st.wDay,(ulonglong)st.wHour,(ulonglong)st.wMinute,
+                 (ulonglong)st.wSecond,level,msg);
+        return;
+      }
+
+  - name: ship_name_ok
+    address: 0x140001110
+    size: 0x70
+    locals: {name: param_1, n: sVar1, hit: pcVar2}
+    decompiled: |
+      int ship_name_ok(char *name)
+      {
+        size_t n;
+        char *hit;
+
+        n = strlen(name);
+        if ((n - 1 < 0x40) && (hit = strstr(name,".."), hit == (char *)0x0)) {
+          hit = strpbrk(name,"\\/:*?\"<>|");
+          return (int)(hit == (char *)0x0);
+        }
+        return 0;
+      }
+
+  - name: ship_open_spool
+    address: 0x140001180
+    size: 0x90
+    locals: {name: param_1, ok: iVar1, n: iVar2, err: eVar3, f: local_118, path: local_110}
+    decompiled: |
+      FILE * ship_open_spool(char *name)
+      {
+        int ok;
+        int n;
+        errno_t err;
+        FILE *f;
+        char path [264];
+
+        f = (FILE *)0x0;
+        ok = ship_name_ok(name);
+        if (ok != 0) {
+          n = snprintf(path,0x104,"%s\\%s","C:\\ProgramData\\Logship\\spool",name);
+          if ((n < 0x104) && (err = fopen_s(&f,path,"rb"), err == 0)) {
+            return f;
+          }
+        }
+        return (FILE *)0x0;
+      }
+
+  - name: ship_read_batch
+    address: 0x140001210
+    size: 0x100
+    locals: {name: param_1, body: param_2, cap: param_3, f: _File, got: sVar1, n: iVar2,
+             magic: local_1018, length: local_1014, chunk: local_1010}
+    decompiled: |
+      int ship_read_batch(char *name,char *body,size_t cap)
+      {
+        FILE *f;
+        size_t got;
+        int n;
+        batch_header hdr;
+        char chunk [4096];
+
+        f = ship_open_spool(name);
+        if (f == (FILE *)0x0) {
+          return -1;
+        }
+        n = -1;
+        got = fread(&hdr,8,1,f);
+        if ((((got == 1) && (hdr.magic == 0x3142534c)) && (hdr.length < 0x1001)) &&
+           (got = fread(chunk,1,(ulonglong)hdr.length,f), got == hdr.length)) {
+          n = ship_copy_record(body,cap,chunk,(ulonglong)hdr.length);
+        }
+        fclose(f);
+        return n;
+      }
+    stripped: |
+      int ship_read_batch(char *name,char *body,size_t cap)
+      {
+        FILE *f;
+        size_t got;
+        int n;
+        int magic;
+        uint length;
+        char chunk [4096];
+
+        f = ship_open_spool(name);
+        if (f == (FILE *)0x0) {
+          return -1;
+        }
+        n = -1;
+        got = fread(&magic,8,1,f);
+        if ((((got == 1) && (magic == 0x3142534c)) && (length < 0x1001)) &&
+           (got = fread(chunk,1,(ulonglong)length,f), got == length)) {
+          n = ship_copy_record(body,cap,chunk,(ulonglong)length);
+        }
+        fclose(f);
+        return n;
+      }
+
+  - name: ship_export_channel
+    address: 0x140001310
+    size: 0x1a0
+    locals: {channel: param_1, cmp: iVar1, ok: BVar2, i: uVar3, code: local_47c, pi: local_478,
+             si: local_460, cmd: local_3f8}
+    decompiled: |
+      int ship_export_channel(wchar_t *channel)
+      {
+        int cmp;
+        BOOL ok;
+        ulonglong i;
+        DWORD code;
+        _PROCESS_INFORMATION pi;
+        _STARTUPINFOW si;
+        wchar_t cmd [512];
+
+        code = 1;
+        i = 0;
+        do {
+          cmp = wcscmp(channel,k_channels[i]);
+          if (cmp == 0) break;
+          i = i + 1;
+        } while (i != 3);
+        if (i == 3) {
+          return 0;
+        }
+        swprintf_s(cmd,0x200,L"wevtutil.exe epl %ls \"%ls\\%ls.evtx\" /ow:true",k_channels[i],
+                   L"C:\\ProgramData\\Logship\\export",k_channels[i]);
+        memset(&si,0,0x68);
+        si.cb = 0x68;
+        ok = CreateProcessW(L"C:\\Windows\\System32\\wevtutil.exe",cmd,(LPSECURITY_ATTRIBUTES)0x0,
+                            (LPSECURITY_ATTRIBUTES)0x0,0,0x8000000,(LPVOID)0x0,(LPCWSTR)0x0,&si,&pi);
+        if (ok == 0) {
+          return 0;
+        }
+        WaitForSingleObject(pi.hProcess,60000);
+        GetExitCodeProcess(pi.hProcess,&code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return (int)(code == 0);
+      }
+
+  - name: ship_load_compressor
+    address: 0x1400014b0
+    size: 0x20
+    locals: {mod: pHVar1}
+    decompiled: |
+      HMODULE ship_load_compressor(void)
+      {
+        HMODULE mod;
+
+        mod = LoadLibraryExW(L"cabinet.dll",(HANDLE)0x0,0x800);
+        return mod;
+      }
+
+  - name: ship_set_tag
+    address: 0x1400014d0
+    size: 0x20
+    locals: {tag: param_1, cap: param_2, value: param_3}
+    decompiled: |
+      void ship_set_tag(char *tag,rsize_t cap,char *value)
+      {
+        strncpy_s(tag,cap,value,0xffffffffffffffff);
+        return;
+      }
+
+  - name: main
+    address: 0x1400014f0
+    size: 0x1b0
+    locals: {argc: param_1, argv: param_2, cmp: iVar1, got: iVar2, mod: pHVar3, stream: _File,
+             n: iVar4, name: pcVar5, value: pcVar6, tag: local_2a48, channel: local_2a28,
+             line: local_29e8, body: local_2038}
+    decompiled: |
+      int main(int argc,char **argv)
+      {
+        int cmp;
+        int got;
+        HMODULE mod;
+        FILE *stream;
+        int n;
+        char *name;
+        char *value;
+        char tag [32];
+        wchar_t channel [32];
+        char line [600];
+        char body [8192];
+
+        value = "default";
+        if (2 < argc) {
+          value = argv[2];
+        }
+        ship_set_tag(tag,0x20,value);
+        if ((1 < argc) && (cmp = strncmp(argv[1],"--export=",9), cmp == 0)) {
+          got = MultiByteToWideChar(0xfde9,0,argv[1] + 9,-1,channel,0x20);
+          if (got == 0) {
+            return 1;
+          }
+          got = ship_export_channel(channel);
+          return (uint)(got == 0) * 2;
+        }
+        mod = ship_load_compressor();
+        if (mod == (HMODULE)0x0) {
+          stream = __acrt_iob_func(2);
+          fputs("cabinet.dll unavailable: shipping uncompressed.\n",stream);
+        }
+        name = "current.lsb";
+        if (1 < argc) {
+          name = argv[1];
+        }
+        n = ship_read_batch(name,body,0x2000);
+        if (n < 0) {
+          stream = __acrt_iob_func(2);
+          fputs("No batch to ship.\n",stream);
+          return 1;
+        }
+        ship_format_line(line,600,"info",tag);
+        puts(line);
+        printf("%d byte(s) ready\n",n);
+        return 0;
+      }

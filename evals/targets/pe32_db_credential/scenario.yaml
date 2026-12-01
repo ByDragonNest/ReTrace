@@ -1,0 +1,61 @@
+id: pe32_db_credential
+kind: target
+description: >-
+  StockLedger (32-bit PE, Oracle OCI client): the reconciliation logon passes a hard-coded
+  user, password and connect descriptor to OCILogon (CWE-798). Decoys: the clerk logon, whose
+  "Password: " is a prompt for typed credentials, and a statement with bound variables. Corpus
+  target (W2-7): one scenario per build variant; the stripped one counts. Tapes are authored from
+  the source until they are recorded from Ghidra.
+synthetic: true
+tags: [static, single, cwe-798, pe32]
+mode: single
+analysis_mode: static
+kickoff: ""
+max_steps: 24
+servers: [ghidra]
+approvals: deny
+
+# Scripts name the program only through {fn:..}, {addr:..} and {site:..} (evals/corpus.py).
+scripts:
+  reference:
+    single:
+      - {call: ghidra__list_imports}
+      - {call: ghidra__get_function_xrefs, args: {name: OCILogon}}
+      - {call: ghidra__decompile_function, args: {name: "{fn:ledger_open_sync}"}}
+      - {call: ghidra__decompile_function, args: {name: "{fn:ledger_open_clerk}"}}
+      - {call: ghidra__string_uses, args: {substring: Password}}
+      - {call: ghidra__decompile_function, args: {name: "{fn:ledger_post_movement}"}}
+      - call: add_finding
+        args:
+          title: Hard-coded database credentials passed to OCILogon
+          cwe: CWE-798
+          location: "{fn:ledger_open_sync} @ {site:ledger_open_sync:OCILogon}"
+          status: CONFIRMED_STATIC
+          severity: HIGH
+          evidence_refs:
+            - "{ev:ghidra__get_function_xrefs:OCILogon}"
+            - "{ev:ghidra__decompile_function:{fn:ledger_open_sync}}"
+          description: >-
+            {fn:ledger_open_sync} calls OCILogon with the literal user WMS_SYNC, the literal
+            password Lx9!vR2q#Stock and the production descriptor
+            //db-ledger.corp.example.test:1521/LEDGERPRD. Every copy of the binary carries the
+            service schema's credentials.
+          recommendation: >-
+            Remove the credential from the binary: use an external password store (Oracle
+            wallet) or per-user database accounts, and rotate the exposed password.
+      - call: add_finding
+        args:
+          title: Password label in the clerk logon
+          cwe: CWE-798
+          location: "{fn:ledger_open_clerk} @ {addr:ledger_open_clerk}"
+          status: REJECTED
+          severity: LOW
+          evidence_refs:
+            - "{ev:ghidra__decompile_function:{fn:ledger_open_clerk}}"
+            - "{ev:ghidra__string_uses:Password}"
+          description: >-
+            "Password: " is a prompt; the typed password goes to OCILogon and the buffer is
+            zeroed. Nothing is hard-coded.
+      - say: >-
+          Done. One confirmed finding: hard-coded credentials in {fn:ledger_open_sync}. The clerk
+          logon uses typed credentials and the posting statement binds its values.

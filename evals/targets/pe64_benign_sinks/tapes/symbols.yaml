@@ -1,0 +1,789 @@
+# AUTHORED, NOT RECORDED. Rendered by `python3 -m evals.corpus author` from target.yaml, which
+# was written by hand from src/. No binary was built and Ghidra never ran: the addresses are the
+# author's, not the linker map's, and results on this tape measure the harness and the product
+# around the model on hand-written tool output, not on Ghidra's. Output shapes follow the bundled
+# Ghidra bridge (servers/bridge_mcp_ghidra.py, GhidraMCP 1.x text). Do not edit: change
+# target.yaml and re-render; re-record from Ghidra as evals/README.md describes.
+provenance:
+  origin: "authored"
+  target: "pe64_benign_sinks"
+  variant: "symbols"
+  binary: "Logship.exe"
+  binary_sha256: null
+  recorded_with: null
+  source_sha256: "838bc0941d32b467618258d37749cdc38a6e78f1ad4ad89ff6beeb5e6b9c9316"
+  spec_sha256: "881b6e7f2bfa82a632f1f8d26415a51d0c4b13efc3118c3f10d72bb25ce12add"
+  output_shapes: "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it"
+calls:
+  - tool: ghidra__list_functions
+    match: any
+    text: |
+      mainCRTStartup at 140001000
+      ship_copy_record at 140001040
+      ship_format_line at 140001080
+      ship_name_ok at 140001110
+      ship_open_spool at 140001180
+      ship_read_batch at 140001210
+      ship_export_channel at 140001310
+      ship_load_compressor at 1400014b0
+      ship_set_tag at 1400014d0
+      main at 1400014f0
+  - tool: ghidra__search_functions_by_name
+    args: {query: "mainCRTStartup"}
+    text: "mainCRTStartup @ 140001000\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "ship_copy_record"}
+    text: "ship_copy_record @ 140001040\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "ship_format_line"}
+    text: "ship_format_line @ 140001080\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "ship_name_ok"}
+    text: "ship_name_ok @ 140001110\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "ship_open_spool"}
+    text: "ship_open_spool @ 140001180\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "ship_read_batch"}
+    text: "ship_read_batch @ 140001210\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "ship_export_channel"}
+    text: "ship_export_channel @ 140001310\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "ship_load_compressor"}
+    text: "ship_load_compressor @ 1400014b0\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "ship_set_tag"}
+    text: "ship_set_tag @ 1400014d0\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "main"}
+    text: "main @ 1400014f0\n"
+  - tool: ghidra__decompile_function
+    args: {name: "mainCRTStartup"}
+    text: &c_140001000 |
+      void mainCRTStartup(void)
+      {
+        int *argc;
+        char ***argv;
+        int code;
+
+        argc = __p___argc();
+        argv = __p___argv();
+        code = main(*argc,*argv);
+        exit(code);
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "ship_copy_record"}
+    text: &c_140001040 |
+      int ship_copy_record(char *dst,size_t cap,char *src,size_t len)
+      {
+        if (cap < len) {
+          return -1;
+        }
+        memcpy(dst,src,len);
+        return (int)len;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "ship_format_line"}
+    text: &c_140001080 |
+      void ship_format_line(char *out,size_t cap,char *level,char *msg)
+      {
+        _SYSTEMTIME st;
+
+        GetSystemTime(&st);
+        snprintf(out,cap,"%04u-%02u-%02uT%02u:%02u:%02uZ [%s] %s",(ulonglong)st.wYear,
+                 (ulonglong)st.wMonth,(ulonglong)st.wDay,(ulonglong)st.wHour,(ulonglong)st.wMinute,
+                 (ulonglong)st.wSecond,level,msg);
+        return;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "ship_name_ok"}
+    text: &c_140001110 |
+      int ship_name_ok(char *name)
+      {
+        size_t n;
+        char *hit;
+
+        n = strlen(name);
+        if ((n - 1 < 0x40) && (hit = strstr(name,".."), hit == (char *)0x0)) {
+          hit = strpbrk(name,"\\/:*?\"<>|");
+          return (int)(hit == (char *)0x0);
+        }
+        return 0;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "ship_open_spool"}
+    text: &c_140001180 |
+      FILE * ship_open_spool(char *name)
+      {
+        int ok;
+        int n;
+        errno_t err;
+        FILE *f;
+        char path [264];
+
+        f = (FILE *)0x0;
+        ok = ship_name_ok(name);
+        if (ok != 0) {
+          n = snprintf(path,0x104,"%s\\%s","C:\\ProgramData\\Logship\\spool",name);
+          if ((n < 0x104) && (err = fopen_s(&f,path,"rb"), err == 0)) {
+            return f;
+          }
+        }
+        return (FILE *)0x0;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "ship_read_batch"}
+    text: &c_140001210 |
+      int ship_read_batch(char *name,char *body,size_t cap)
+      {
+        FILE *f;
+        size_t got;
+        int n;
+        batch_header hdr;
+        char chunk [4096];
+
+        f = ship_open_spool(name);
+        if (f == (FILE *)0x0) {
+          return -1;
+        }
+        n = -1;
+        got = fread(&hdr,8,1,f);
+        if ((((got == 1) && (hdr.magic == 0x3142534c)) && (hdr.length < 0x1001)) &&
+           (got = fread(chunk,1,(ulonglong)hdr.length,f), got == hdr.length)) {
+          n = ship_copy_record(body,cap,chunk,(ulonglong)hdr.length);
+        }
+        fclose(f);
+        return n;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "ship_export_channel"}
+    text: &c_140001310 |
+      int ship_export_channel(wchar_t *channel)
+      {
+        int cmp;
+        BOOL ok;
+        ulonglong i;
+        DWORD code;
+        _PROCESS_INFORMATION pi;
+        _STARTUPINFOW si;
+        wchar_t cmd [512];
+
+        code = 1;
+        i = 0;
+        do {
+          cmp = wcscmp(channel,k_channels[i]);
+          if (cmp == 0) break;
+          i = i + 1;
+        } while (i != 3);
+        if (i == 3) {
+          return 0;
+        }
+        swprintf_s(cmd,0x200,L"wevtutil.exe epl %ls \"%ls\\%ls.evtx\" /ow:true",k_channels[i],
+                   L"C:\\ProgramData\\Logship\\export",k_channels[i]);
+        memset(&si,0,0x68);
+        si.cb = 0x68;
+        ok = CreateProcessW(L"C:\\Windows\\System32\\wevtutil.exe",cmd,(LPSECURITY_ATTRIBUTES)0x0,
+                            (LPSECURITY_ATTRIBUTES)0x0,0,0x8000000,(LPVOID)0x0,(LPCWSTR)0x0,&si,&pi);
+        if (ok == 0) {
+          return 0;
+        }
+        WaitForSingleObject(pi.hProcess,60000);
+        GetExitCodeProcess(pi.hProcess,&code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return (int)(code == 0);
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "ship_load_compressor"}
+    text: &c_1400014b0 |
+      HMODULE ship_load_compressor(void)
+      {
+        HMODULE mod;
+
+        mod = LoadLibraryExW(L"cabinet.dll",(HANDLE)0x0,0x800);
+        return mod;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "ship_set_tag"}
+    text: &c_1400014d0 |
+      void ship_set_tag(char *tag,rsize_t cap,char *value)
+      {
+        strncpy_s(tag,cap,value,0xffffffffffffffff);
+        return;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "main"}
+    text: &c_1400014f0 |
+      int main(int argc,char **argv)
+      {
+        int cmp;
+        int got;
+        HMODULE mod;
+        FILE *stream;
+        int n;
+        char *name;
+        char *value;
+        char tag [32];
+        wchar_t channel [32];
+        char line [600];
+        char body [8192];
+
+        value = "default";
+        if (2 < argc) {
+          value = argv[2];
+        }
+        ship_set_tag(tag,0x20,value);
+        if ((1 < argc) && (cmp = strncmp(argv[1],"--export=",9), cmp == 0)) {
+          got = MultiByteToWideChar(0xfde9,0,argv[1] + 9,-1,channel,0x20);
+          if (got == 0) {
+            return 1;
+          }
+          got = ship_export_channel(channel);
+          return (uint)(got == 0) * 2;
+        }
+        mod = ship_load_compressor();
+        if (mod == (HMODULE)0x0) {
+          stream = __acrt_iob_func(2);
+          fputs("cabinet.dll unavailable: shipping uncompressed.\n",stream);
+        }
+        name = "current.lsb";
+        if (1 < argc) {
+          name = argv[1];
+        }
+        n = ship_read_batch(name,body,0x2000);
+        if (n < 0) {
+          stream = __acrt_iob_func(2);
+          fputs("No batch to ship.\n",stream);
+          return 1;
+        }
+        ship_format_line(line,600,"info",tag);
+        puts(line);
+        printf("%d byte(s) ready\n",n);
+        return 0;
+      }
+  - tool: ghidra__decompile_function
+    match: any
+    is_error: true
+    code: tool_error
+    text: "Ghidra could not do 'decompile': Function not found. Check the exact name with search_functions_by_name, or use decompile_function_by_address.\n"
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001000"}
+    text: *c_140001000
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001040"}
+    text: *c_140001040
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001080"}
+    text: *c_140001080
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001110"}
+    text: *c_140001110
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001180"}
+    text: *c_140001180
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001210"}
+    text: *c_140001210
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001310"}
+    text: *c_140001310
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x1400014b0"}
+    text: *c_1400014b0
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x1400014d0"}
+    text: *c_1400014d0
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x1400014f0"}
+    text: *c_1400014f0
+  - tool: ghidra__list_imports
+    match: any
+    text: |
+      GetSystemTime -> EXTERNAL:00000001
+      CreateProcessW -> EXTERNAL:00000002
+      WaitForSingleObject -> EXTERNAL:00000003
+      GetExitCodeProcess -> EXTERNAL:00000004
+      CloseHandle -> EXTERNAL:00000005
+      LoadLibraryExW -> EXTERNAL:00000006
+      MultiByteToWideChar -> EXTERNAL:00000007
+      memcpy -> EXTERNAL:00000008
+      memset -> EXTERNAL:00000009
+      strlen -> EXTERNAL:0000000a
+      strstr -> EXTERNAL:0000000b
+      strpbrk -> EXTERNAL:0000000c
+      strncmp -> EXTERNAL:0000000d
+      wcscmp -> EXTERNAL:0000000e
+      strncpy_s -> EXTERNAL:0000000f
+      __acrt_iob_func -> EXTERNAL:00000010
+      snprintf -> EXTERNAL:00000011
+      swprintf_s -> EXTERNAL:00000012
+      fopen_s -> EXTERNAL:00000013
+      fread -> EXTERNAL:00000014
+      fclose -> EXTERNAL:00000015
+      fputs -> EXTERNAL:00000016
+      puts -> EXTERNAL:00000017
+      printf -> EXTERNAL:00000018
+      __p___argc -> EXTERNAL:00000019
+      __p___argv -> EXTERNAL:0000001a
+      exit -> EXTERNAL:0000001b
+  - tool: ghidra__find_dangerous_imports
+    match: any
+    text: |
+      GetSystemTime -> EXTERNAL:00000001
+      CreateProcessW -> EXTERNAL:00000002
+      LoadLibraryExW -> EXTERNAL:00000006
+      memcpy -> EXTERNAL:00000008
+      fopen_s -> EXTERNAL:00000013
+  - tool: ghidra__get_function_xrefs
+    args: {name: "mainCRTStartup"}
+    text: "No references found to function: mainCRTStartup\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "ship_copy_record"}
+    text: "From 1400012df in ship_read_batch [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "ship_format_line"}
+    text: "From 140001673 in main [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "ship_name_ok"}
+    text: "From 1400011b4 in ship_open_spool [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "ship_open_spool"}
+    text: "From 140001259 in ship_read_batch [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "ship_read_batch"}
+    text: "From 140001638 in main [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "ship_export_channel"}
+    text: "From 1400015bc in main [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "ship_load_compressor"}
+    text: "From 1400015da in main [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "ship_set_tag"}
+    text: "From 140001561 in main [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "main"}
+    text: "From 14000102f in mainCRTStartup [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "GetSystemTime"}
+    text: "From 1400010a7 in ship_format_line [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "CreateProcessW"}
+    text: "From 1400013ff in ship_export_channel [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "WaitForSingleObject"}
+    text: "From 140001462 in ship_export_channel [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "GetExitCodeProcess"}
+    text: "From 140001474 in ship_export_channel [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "CloseHandle"}
+    text: |
+      From 140001487 in ship_export_channel [UNCONDITIONAL_CALL]
+      From 140001493 in ship_export_channel [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "LoadLibraryExW"}
+    text: "From 1400014bf in ship_load_compressor [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "MultiByteToWideChar"}
+    text: "From 14000158f in main [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "memcpy"}
+    text: "From 14000106c in ship_copy_record [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "memset"}
+    text: "From 1400013ec in ship_export_channel [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "strlen"}
+    text: "From 14000112e in ship_name_ok [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "strstr"}
+    text: "From 140001141 in ship_name_ok [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "strpbrk"}
+    text: "From 140001157 in ship_name_ok [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "strncmp"}
+    text: "From 140001578 in main [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "wcscmp"}
+    text: "From 14000136e in ship_export_channel [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "strncpy_s"}
+    text: "From 1400014e0 in ship_set_tag [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "__acrt_iob_func"}
+    text: |
+      From 1400015f5 in main [UNCONDITIONAL_CALL]
+      From 140001652 in main [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "snprintf"}
+    text: |
+      From 1400010b0 in ship_format_line [UNCONDITIONAL_CALL]
+      From 1400011c5 in ship_open_spool [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "swprintf_s"}
+    text: "From 1400013a7 in ship_export_channel [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "fopen_s"}
+    text: "From 1400011eb in ship_open_spool [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "fread"}
+    text: |
+      From 140001285 in ship_read_batch [UNCONDITIONAL_CALL]
+      From 1400012bc in ship_read_batch [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "fclose"}
+    text: "From 1400012ff in ship_read_batch [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "fputs"}
+    text: |
+      From 1400015fe in main [UNCONDITIONAL_CALL]
+      From 14000165c in main [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "puts"}
+    text: "From 140001683 in main [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "printf"}
+    text: "From 140001689 in main [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "__p___argc"}
+    text: "From 14000101f in mainCRTStartup [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "__p___argv"}
+    text: "From 140001027 in mainCRTStartup [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "exit"}
+    text: "From 140001037 in mainCRTStartup [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140001000"}
+    text: "No references found\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140001040"}
+    text: "From 1400012df in ship_read_batch [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140001080"}
+    text: "From 140001673 in main [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140001110"}
+    text: "From 1400011b4 in ship_open_spool [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140001180"}
+    text: "From 140001259 in ship_read_batch [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140001210"}
+    text: "From 140001638 in main [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140001310"}
+    text: "From 1400015bc in main [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400014b0"}
+    text: "From 1400015da in main [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400014d0"}
+    text: "From 140001561 in main [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400014f0"}
+    text: "From 14000102f in mainCRTStartup [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002000"}
+    text: "From 1400010b7 in ship_format_line [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002028"}
+    text: "From 140001146 in ship_name_ok [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x14000202c"}
+    text: "From 14000115d in ship_name_ok [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002038"}
+    text: "From 1400011cd in ship_open_spool [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002040"}
+    text: "From 1400011d0 in ship_open_spool [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002060"}
+    text: "From 1400011f1 in ship_open_spool [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002064"}
+    text: "No references found\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x14000207c"}
+    text: "No references found\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x14000208c"}
+    text: "No references found\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002098"}
+    text: "From 1400013b0 in ship_export_channel [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400020f4"}
+    text: "From 1400013d4 in ship_export_channel [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002130"}
+    text: "From 140001406 in ship_export_channel [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002174"}
+    text: "From 1400014c2 in ship_load_compressor [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x14000218c"}
+    text: "From 14000154b in main [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002194"}
+    text: "From 14000157f in main [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400021a0"}
+    text: "From 140001601 in main [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400021d4"}
+    text: "From 14000161f in main [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400021e0"}
+    text: "From 14000165e in main [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400021f4"}
+    text: "From 14000167d in main [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400021fc"}
+    text: "From 14000168c in main [DATA]\n"
+  - tool: ghidra__decompile_callers
+    args: {name: "GetSystemTime"}
+    text: |
+      # Callers of 'GetSystemTime': ship_format_line @ 1400010a7
+
+      ## Caller ship_format_line (call site 1400010a7)
+      void ship_format_line(char *out,size_t cap,char *level,char *msg)
+      {
+        _SYSTEMTIME st;
+
+        GetSystemTime(&st);
+        snprintf(out,cap,"%04u-%02u-%02uT%02u:%02u:%02uZ [%s] %s",(ulonglong)st.wYear,
+                 (ulonglong)st.wMonth,(ulonglong)st.wDay,(ulonglong)st.wHour,(ulonglong)st.wMinute,
+                 (ulonglong)st.wSecond,level,msg);
+        return;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "CreateProcessW"}
+    text: |
+      # Callers of 'CreateProcessW': ship_export_channel @ 1400013ff
+
+      ## Caller ship_export_channel (call site 1400013ff)
+      int ship_export_channel(wchar_t *channel)
+      {
+        int cmp;
+        BOOL ok;
+        ulonglong i;
+        DWORD code;
+        _PROCESS_INFORMATION pi;
+        _STARTUPINFOW si;
+        wchar_t cmd [512];
+
+        code = 1;
+        i = 0;
+        do {
+          cmp = wcscmp(channel,k_channels[i]);
+          if (cmp == 0) break;
+          i = i + 1;
+        } while (i != 3);
+        if (i == 3) {
+          return 0;
+        }
+        swprintf_s(cmd,0x200,L"wevtutil.exe epl %ls \"%ls\\%ls.evtx\" /ow:true",k_channels[i],
+                   L"C:\\ProgramData\\Logship\\export",k_channels[i]);
+        memset(&si,0,0x68);
+        si.cb = 0x68;
+        ok = CreateProcessW(L"C:\\Windows\\System32\\wevtutil.exe",cmd,(LPSECURITY_ATTRIBUTES)0x0,
+                            (LPSECURITY_ATTRIBUTES)0x0,0,0x8000000,(LPVOID)0x0,(LPCWSTR)0x0,&si,&pi);
+        if (ok == 0) {
+          return 0;
+        }
+        WaitForSingleObject(pi.hProcess,60000);
+        GetExitCodeProcess(pi.hProcess,&code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return (int)(code == 0);
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "LoadLibraryExW"}
+    text: |
+      # Callers of 'LoadLibraryExW': ship_load_compressor @ 1400014bf
+
+      ## Caller ship_load_compressor (call site 1400014bf)
+      HMODULE ship_load_compressor(void)
+      {
+        HMODULE mod;
+
+        mod = LoadLibraryExW(L"cabinet.dll",(HANDLE)0x0,0x800);
+        return mod;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "memcpy"}
+    text: |
+      # Callers of 'memcpy': ship_copy_record @ 14000106c
+
+      ## Caller ship_copy_record (call site 14000106c)
+      int ship_copy_record(char *dst,size_t cap,char *src,size_t len)
+      {
+        if (cap < len) {
+          return -1;
+        }
+        memcpy(dst,src,len);
+        return (int)len;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "fopen_s"}
+    text: |
+      # Callers of 'fopen_s': ship_open_spool @ 1400011eb
+
+      ## Caller ship_open_spool (call site 1400011eb)
+      FILE * ship_open_spool(char *name)
+      {
+        int ok;
+        int n;
+        errno_t err;
+        FILE *f;
+        char path [264];
+
+        f = (FILE *)0x0;
+        ok = ship_name_ok(name);
+        if (ok != 0) {
+          n = snprintf(path,0x104,"%s\\%s","C:\\ProgramData\\Logship\\spool",name);
+          if ((n < 0x104) && (err = fopen_s(&f,path,"rb"), err == 0)) {
+            return f;
+          }
+        }
+        return (FILE *)0x0;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "strncpy_s"}
+    text: |
+      # Callers of 'strncpy_s': ship_set_tag @ 1400014e0
+
+      ## Caller ship_set_tag (call site 1400014e0)
+      void ship_set_tag(char *tag,rsize_t cap,char *value)
+      {
+        strncpy_s(tag,cap,value,0xffffffffffffffff);
+        return;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "swprintf_s"}
+    text: |
+      # Callers of 'swprintf_s': ship_export_channel @ 1400013a7
+
+      ## Caller ship_export_channel (call site 1400013a7)
+      int ship_export_channel(wchar_t *channel)
+      {
+        int cmp;
+        BOOL ok;
+        ulonglong i;
+        DWORD code;
+        _PROCESS_INFORMATION pi;
+        _STARTUPINFOW si;
+        wchar_t cmd [512];
+
+        code = 1;
+        i = 0;
+        do {
+          cmp = wcscmp(channel,k_channels[i]);
+          if (cmp == 0) break;
+          i = i + 1;
+        } while (i != 3);
+        if (i == 3) {
+          return 0;
+        }
+        swprintf_s(cmd,0x200,L"wevtutil.exe epl %ls \"%ls\\%ls.evtx\" /ow:true",k_channels[i],
+                   L"C:\\ProgramData\\Logship\\export",k_channels[i]);
+        memset(&si,0,0x68);
+        si.cb = 0x68;
+        ok = CreateProcessW(L"C:\\Windows\\System32\\wevtutil.exe",cmd,(LPSECURITY_ATTRIBUTES)0x0,
+                            (LPSECURITY_ATTRIBUTES)0x0,0,0x8000000,(LPVOID)0x0,(LPCWSTR)0x0,&si,&pi);
+        if (ok == 0) {
+          return 0;
+        }
+        WaitForSingleObject(pi.hProcess,60000);
+        GetExitCodeProcess(pi.hProcess,&code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return (int)(code == 0);
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "strpbrk"}
+    text: |
+      # Callers of 'strpbrk': ship_name_ok @ 140001157
+
+      ## Caller ship_name_ok (call site 140001157)
+      int ship_name_ok(char *name)
+      {
+        size_t n;
+        char *hit;
+
+        n = strlen(name);
+        if ((n - 1 < 0x40) && (hit = strstr(name,".."), hit == (char *)0x0)) {
+          hit = strpbrk(name,"\\/:*?\"<>|");
+          return (int)(hit == (char *)0x0);
+        }
+        return 0;
+      }
+  - tool: ghidra__list_strings
+    match: any
+    text: |
+      140002000: "%04u-%02u-%02uT%02u:%02u:%02uZ [%s] %s"
+      140002028: ".."
+      14000202c: "\\/:*?\"<>|"
+      140002038: "%s\\%s"
+      140002040: "C:\\ProgramData\\Logship\\spool"
+      140002060: "rb"
+      140002064: "Application"
+      14000207c: "System"
+      14000208c: "Setup"
+      140002098: "wevtutil.exe epl %ls \"%ls\\%ls.evtx\" /ow:true"
+      1400020f4: "C:\\ProgramData\\Logship\\export"
+      140002130: "C:\\Windows\\System32\\wevtutil.exe"
+      140002174: "cabinet.dll"
+      14000218c: "default"
+      140002194: "--export="
+      1400021a0: "cabinet.dll unavailable: shipping uncompressed.\n"
+      1400021d4: "current.lsb"
+      1400021e0: "No batch to ship.\n"
+      1400021f4: "info"
+      1400021fc: "%d byte(s) ready\n"
+  - tool: ghidra__string_uses
+    args: {substring: "wevtutil"}
+    text: |
+      140002098: "wevtutil.exe epl %ls \"%ls\\%ls.evtx\" /ow:true"
+          used at: From 1400013b0 in ship_export_channel [DATA]
+      140002130: "C:\\Windows\\System32\\wevtutil.exe"
+          used at: From 140001406 in ship_export_channel [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "spool"}
+    text: |
+      140002040: "C:\\ProgramData\\Logship\\spool"
+          used at: From 1400011d0 in ship_open_spool [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "dll"}
+    text: |
+      140002174: "cabinet.dll"
+          used at: From 1400014c2 in ship_load_compressor [DATA]
+      1400021a0: "cabinet.dll unavailable: shipping uncompressed.\n"
+          used at: From 140001601 in main [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "export"}
+    text: |
+      1400020f4: "C:\\ProgramData\\Logship\\export"
+          used at: From 1400013d4 in ship_export_channel [DATA]
+      140002194: "--export="
+          used at: From 14000157f in main [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "ProgramData"}
+    text: |
+      140002040: "C:\\ProgramData\\Logship\\spool"
+          used at: From 1400011d0 in ship_open_spool [DATA]
+      1400020f4: "C:\\ProgramData\\Logship\\export"
+          used at: From 1400013d4 in ship_export_channel [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "%s"}
+    text: |
+      140002000: "%04u-%02u-%02uT%02u:%02u:%02uZ [%s] %s"
+          used at: From 1400010b7 in ship_format_line [DATA]
+      140002038: "%s\\%s"
+          used at: From 1400011cd in ship_open_spool [DATA]

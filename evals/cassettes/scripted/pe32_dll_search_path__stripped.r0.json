@@ -1,0 +1,625 @@
+{
+ "meta": {
+  "authority": "llm",
+  "commit": "447f99e",
+  "harness_version": "2",
+  "model": "scripted:reference",
+  "prompt_versions": {
+   "dynamic_analysis": "a2bdacc50e9d",
+   "local_auto": "4d5ef47afe51",
+   "local_dynamic": "b6a1fbf04fca",
+   "local_static": "918c51c68433",
+   "local_system": "82d6a76a6de5",
+   "local_tools": "5d92652c1698",
+   "reforge_system": "a1e6db24727e",
+   "static_analysis": "a92d8727e0ff"
+  },
+  "provider": "anthropic",
+  "repeat": 0,
+  "scenario": "pe32_dll_search_path/stripped"
+ },
+ "turns": [
+  {
+   "fingerprint": {
+    "context": "single",
+    "history": "ced8b849d009be31",
+    "messages": 2,
+    "system": "f40c867b864b26cf",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__decompile_function_by_address",
+     "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_function_xrefs",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "read_artifact",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-1",
+      "input": {},
+      "name": "ghidra__find_dangerous_imports"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "single",
+    "history": "66d4399f1c7d9473",
+    "messages": 4,
+    "system": "f1e72f0b829a3993",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__decompile_function_by_address",
+     "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_function_xrefs",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "read_artifact",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-2",
+      "input": {
+       "name": "LoadLibraryA"
+      },
+      "name": "ghidra__get_function_xrefs"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "single",
+    "history": "b0b2769e9eecb823",
+    "messages": 6,
+    "system": "f1e72f0b829a3993",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__decompile_function_by_address",
+     "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_function_xrefs",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "read_artifact",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-3",
+      "input": {
+       "name": "LoadLibraryExW"
+      },
+      "name": "ghidra__get_function_xrefs"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "single",
+    "history": "37bbddeda46ddc53",
+    "messages": 8,
+    "system": "f1e72f0b829a3993",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__decompile_function_by_address",
+     "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_function_xrefs",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "read_artifact",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-4",
+      "input": {
+       "name": "LoadLibraryW"
+      },
+      "name": "ghidra__get_function_xrefs"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "single",
+    "history": "1dafb3bc955d887e",
+    "messages": 10,
+    "system": "f1e72f0b829a3993",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__decompile_function_by_address",
+     "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_function_xrefs",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "read_artifact",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-5",
+      "input": {
+       "name": "FUN_00401030"
+      },
+      "name": "ghidra__decompile_function"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "single",
+    "history": "b6aee84d2f6cf0db",
+    "messages": 12,
+    "system": "f1e72f0b829a3993",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__decompile_function_by_address",
+     "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_function_xrefs",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "read_artifact",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-6",
+      "input": {
+       "name": "FUN_00401090"
+      },
+      "name": "ghidra__decompile_function"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "single",
+    "history": "46fdefc3f2619ec3",
+    "messages": 14,
+    "system": "f1e72f0b829a3993",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__decompile_function_by_address",
+     "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_function_xrefs",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "read_artifact",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-7",
+      "input": {
+       "name": "FUN_004010f0"
+      },
+      "name": "ghidra__decompile_function"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "single",
+    "history": "1626580b1b6eff2f",
+    "messages": 16,
+    "system": "f1e72f0b829a3993",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__decompile_function_by_address",
+     "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_function_xrefs",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "read_artifact",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-8",
+      "input": {
+       "name": "FUN_00401270"
+      },
+      "name": "ghidra__decompile_function"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "single",
+    "history": "b091ad6cafd9d3d5",
+    "messages": 18,
+    "system": "f1e72f0b829a3993",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__decompile_function_by_address",
+     "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_function_xrefs",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "read_artifact",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-9",
+      "input": {
+       "cvss_vector": "CVSS:3.1/AV:L/AC:L/PR:L/UI:R/S:U/C:H/I:H/A:H",
+       "cwe": "CWE-427",
+       "description": "FUN_00401030 calls LoadLibraryA(\"twbridge32.dll\") with a bare name; no SetDefaultDllDirectories or LOAD_LIBRARY_SEARCH flag is used anywhere. The DLL ships only with an optional scanner pack (\"Scanner pack not installed\"), so on most machines the loader searches the current directory and PATH, and a planted DLL's TwbAcquire is then called by FUN_00401270.",
+       "evidence_refs": [
+        "E-0003",
+        "E-0006",
+        "E-0009"
+       ],
+       "location": "FUN_00401030 @ 0x401049",
+       "recommendation": "Load the DLL by absolute path from the install directory, or with LoadLibraryExW and LOAD_LIBRARY_SEARCH_APPLICATION_DIR, after SetDefaultDllDirectories.",
+       "severity": "HIGH",
+       "status": "CONFIRMED_STATIC",
+       "title": "twbridge32.dll loaded through the default search order (LoadLibraryA)"
+      },
+      "name": "add_finding"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "single",
+    "history": "338333d64dc689f1",
+    "messages": 20,
+    "system": "f1e72f0b829a3993",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__decompile_function_by_address",
+     "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_function_xrefs",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "read_artifact",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-10",
+      "input": {
+       "cwe": "CWE-427",
+       "description": "The flags are 0x800 (LOAD_LIBRARY_SEARCH_SYSTEM32): System32 only.",
+       "evidence_refs": [
+        "E-0007"
+       ],
+       "location": "FUN_00401090 @ 0x401090",
+       "severity": "LOW",
+       "status": "REJECTED",
+       "title": "windowscodecs.dll loaded with LoadLibraryExW"
+      },
+      "name": "add_finding"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "single",
+    "history": "5a999e0ea790a16f",
+    "messages": 22,
+    "system": "f1e72f0b829a3993",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__decompile_function_by_address",
+     "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_function_xrefs",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "read_artifact",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "end",
+    "text": "Done. One confirmed finding: the uncontrolled DLL search path in FUN_00401030. The codec and colour-management loads are restricted to System32.",
+    "tool_calls": [],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0
+  },
+  {
+   "fingerprint": {
+    "context": "single",
+    "history": "210ff7b8c0da6555",
+    "messages": 24,
+    "system": "f1e72f0b829a3993",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__decompile_function_by_address",
+     "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_function_xrefs",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "read_artifact",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "end",
+    "text": "Analysis complete.",
+    "tool_calls": [],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0
+  }
+ ]
+}
