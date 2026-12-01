@@ -164,7 +164,15 @@ def project_status(session) -> str:
         lines.append(f"Findings ({len(session.findings)}):")
         for f in session.findings[:40]:
             review = (f.get("deterministic_review") or {})
-            flag = "" if review.get("agrees", True) else f" [engine suggests {review.get('status')}]"
+            wrong = [c for c in review.get("grounding") or []
+                     if isinstance(c, dict) and c.get("ok") is False]
+            if wrong:
+                # The grounded review (W2-9): which fact the engine found wrong in the binary.
+                flag = " [engine: " + "; ".join(
+                    f"{c.get('check')}: {str(c.get('detail') or '')[:120]}" for c in wrong[:2]) + "]"
+            else:
+                flag = ("" if review.get("agrees", True)
+                        else f" [engine suggests {review.get('status')}]")
             lines.append(f"- [{f.get('status')}/{f.get('severity')}] {f.get('title')} @ "
                          f"{f.get('location') or '?'}{flag}")
     else:

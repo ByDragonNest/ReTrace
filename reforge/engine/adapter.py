@@ -20,7 +20,7 @@ records, never by what the finding says about itself:
 * source->sink, reachability and an absent control written by the author (a `source_to_sink`
   dict, or prose such as "no validation") are kept for display but never promote, so the engine
   does not reach CONFIRMED_STATIC on an untrusted author's own words (deriving source->sink from
-  evidence records is W2-9);
+  evidence records is not done yet: W2-9 added the grounded review of the facts, not that);
 * nothing promotes on `evidence_source`, a declared status, or a bundle the candidate supplied.
 
 `provenance=None` means a trusted deterministic origin, whose inference is unchanged.
@@ -30,7 +30,7 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-from . import antifp, cvss, dedup, evidence_gate, schema, status as st
+from . import antifp, cvss, dedup, evidence_gate, grounding as _grounding, schema, status as st
 
 # `@` used to count as a precise location on its own, so "parse_packet @ main" was a call site.
 _PRECISE_LOC = re.compile(r"0x[0-9a-f]+|\bfun_[0-9a-f]+|\bsub_[0-9a-f]+", re.I)
@@ -173,17 +173,30 @@ def bound(bundle: Dict[str, Any], provenance: Optional[Dict[str, Any]], location
 
 
 def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
-           known: Optional[Mapping[str, Mapping[str, Any]]] = None) -> Dict[str, Any]:
+           known: Optional[Mapping[str, Mapping[str, Any]]] = None,
+           grounding: Optional["_grounding.Context"] = None) -> Dict[str, Any]:
     """Gate ONE finding: a copy carrying the engine's verdict. The only place a verdict is made.
 
     The copy's `status` is the engine-capped status; `deterministic_review` records it next to
     the status that is actually stored. Under LLM authority (`status_authority == "llm"`) the
     stored status is the model's, and the review is advice; otherwise the stored status IS the
     review. `finding_validator` and the report read this verdict; they do not make their own.
+
+    Grounded review (W2-9). With a `grounding` context, a finding from an untrusted author
+    (`provenance` set) is also checked against the binary (`engine.grounding`): the checks are
+    stored as `deterministic_review.grounding`, and every failed one leads `reasons`. Under LLM
+    authority a failed check is a disagreement (`agrees: False`) and the model's status stands;
+    under deterministic authority a failed `address_in_image` or `function_known` caps the
+    engine's status at HYPOTHESIS, and the cap note says why. Engine-authored findings
+    (`provenance=None`) are not reviewed against the engine's own facts.
     """
     g = dict(f)
     declared = st.normalize(g.get("status"))
     g["declared_status"] = declared
+    checks: Optional[List[Dict[str, Any]]] = None
+    if grounding is not None and provenance is not None:
+        checks = _grounding.review(g, known or {}, grounding, status=declared)
+    failed = _grounding.failed(checks)
     location = str(g.get("location") or "")
     bundle, why = bound(infer_bundle(g, provenance=provenance), provenance, location)
     g["evidence_bundle"] = bundle
@@ -207,8 +220,19 @@ def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
     st.apply(g, declared)
     if why:
         g["status_reasons"] = list(g.get("status_reasons") or []) + why
-    engine_status = g["status"]
     llm_authority = g.get("status_authority") == "llm"
+    if failed:
+        # The facts the engine found wrong lead the reasons, before the lattice's own.
+        g["status_reasons"] = ([_grounding.reason(c) for c in failed]
+                               + list(g.get("status_reasons") or []))
+        if (not llm_authority and _grounding.caps(checks)
+                and st.rank(g["status"]) > st.rank(st.HYPOTHESIS)
+                and g["status"] != st.REJECTED):
+            # Deterministic authority: a location that is not in the target cannot be the
+            # location of a confirmed vulnerability.
+            g["status"] = st.HYPOTHESIS
+            g["status_capped"] = True
+    engine_status = g["status"]
     if llm_authority:
         # LLM-first (settings.finding_authority = "llm"): the deterministic verdict is kept
         # as advice for the analyst and the report, and the model's declared status stands.
@@ -218,7 +242,9 @@ def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
             evidence_ceiling, _ = st.max_attainable(g)
             agrees = st.rank(evidence_ceiling) <= st.rank(st.INDICATOR)
         else:
-            agrees = st.rank(declared) <= st.rank(engine_status)
+            # A fact the engine found wrong in the binary is a disagreement even when the
+            # status itself is within what the evidence allows.
+            agrees = st.rank(declared) <= st.rank(engine_status) and not failed
         g["status"] = declared
         g["status_capped"] = False
         g.pop("status_capped_note", None)
@@ -233,6 +259,8 @@ def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
         "agrees": agrees, "applied": not llm_authority,
         "reasons": list(g.get("status_reasons") or []),
     }
+    if checks is not None:
+        g["deterministic_review"]["grounding"] = checks
     # `known` ({id: record}) lets the CVSS justification check that each metric's evidence id is
     # a host tool record, not model text or a bridge post (ADR 0007 rule 7).
     schema.enrich_risk(g, known)
@@ -256,7 +284,9 @@ def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
 
 def normalize(findings: List[Dict[str, Any]], binary_sha256: str = "", *,
               provenance: Optional[Dict[str, Any]] = None,
-              known: Optional[Mapping[str, Mapping[str, Any]]] = None) -> List[Dict[str, Any]]:
+              known: Optional[Mapping[str, Mapping[str, Any]]] = None,
+              grounding: Optional["_grounding.Context"] = None) -> List[Dict[str, Any]]:
     """Return gated + risk-scored + deduplicated COPIES of `findings` for the report/agent view."""
-    work = [review(f, provenance=provenance, known=known) for f in findings or []]
+    work = [review(f, provenance=provenance, known=known, grounding=grounding)
+            for f in findings or []]
     return dedup.deduplicate(work, binary_sha256)

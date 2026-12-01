@@ -165,6 +165,50 @@ severity, and its CVSS vector.
   invisible format characters removed, for the eight base metrics only; anything dropped or
   clipped is recorded in `blocked_enrichment`. A bare `cvss` number is dropped and recorded.
 
+## Implementation notes (W2-9)
+- `reforge/engine/grounding.py` checks the facts a finding states against the binary and the
+  project's evidence: `address_in_image`, `function_known`, `callsite_located`,
+  `evidence_is_tool_output`, `evidence_relevant`, `cvss_consistent`, `cwe_matches_sink`. Each
+  result is `{check, ok, detail}` with the value seen. `ok: None` means not applicable or
+  unverifiable (no target, a truncated record, runtime API resolution, managed code, an
+  incomplete xref answer). Only what the engine knows to be wrong is `ok: False`.
+- Rule 6: the checks are part of `deterministic_review` (`grounding`), computed by
+  `adapter.review` for `llm` and `human` owners at admission (`Session.add_finding`), in the
+  report view and in the validator (`Session.grounding_context`). Failed checks lead `reasons`.
+  Under LLM authority a failed check sets `agrees: False` and the model's status stands. The
+  report prints the failed facts in the engine-review line, and the lead's `project_status` names
+  them. Under deterministic authority a failed `address_in_image` or `function_known` caps the
+  engine's status at HYPOTHESIS, explained in `status_capped_note`. CVSS, CWE and relevance
+  failures never cap. Analyzer-owned findings are not reviewed against the engine's own facts.
+  A candidate's own `deterministic_review` is stripped at admission, as before.
+- The gap "a host record counts as rule-2 tool evidence even when the model never read it"
+  (W1-1 notes) is addressed by relevance, not by reading. Rule 2 is unchanged. `evidence_relevant`
+  fails when every cited record is static code-tool output (Ghidra, the static baseline), read
+  whole, and none mentions the claimed address (in any of its forms: as written, preferred
+  base, RVA, rebased, Ghidra PIE base), the claimed function or the named sink. ReTrace cannot
+  know what a model read: a record that supports the claim is evidence whoever triggered it, and
+  one that does not is reported. A runtime record (x64dbg, Frida, Procmon, a capture) is not
+  judged by address, because a breakpoint at a function's entry supports a bug deeper in it and
+  function bounds are not known. A decompilation is taken to cover addresses up to 0x10000 past
+  its function's entry. A bridge-posted or unlabelled record never grounds a claim alone:
+  `evidence_is_tool_output` reports it as unverifiable.
+- Located call sites (W2-4) are read from the host Ghidra xref evidence records, not from the
+  graph's `FUNCTION_CALLS_IMPORT` edges, because `record_dataflow` writes those edges from the
+  model's own claims too. A claimed call site contradicts an answer only when that answer was
+  read whole, lists at least one call, did not fill a page, and holds no DATA or other
+  non-call reference to the sink.
+- Runtime addresses are rebased with a cited host x64dbg `GetModuleList` record that names the
+  target. Without one, an address outside an ASLR image is unverifiable when a runtime record is
+  cited.
+- `severity.norm_severity` reads a numeric score through `cvss.band`. CVSS "NONE" is written
+  "INFO", ReTrace's name for 0.0 everywhere (`severity.cvss_band_name`).
+- `source_to_sink.compute_confidence` adds "no validation seen" (+0.10) only for a reviewed call
+  site (`Chain.callsite_reviewed`). A located xref row is not reviewed. `record_dataflow` counts
+  as a review only when the model states `validation_seen` explicitly.
+- Still open: deriving source-to-sink from evidence records (the Consequences below still
+  apply), and tying a runtime record to the claimed function by its bounds, a Procmon record to
+  the target process, a Frida trace to its target, and a capture to where it came from.
+
 ## Consequences
 - Some stored findings will be re-derived on their next update and may drop in status. No
   migration is run on load: findings already carrying the admission stamp are left as stored

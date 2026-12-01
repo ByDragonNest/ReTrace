@@ -1284,6 +1284,10 @@ def _engine_cell(f: Dict[str, Any]) -> str:
         if _status_label(f) == "REJECTED":
             ceiling, _why = _evidence_ceiling(f)
             return f"**disagrees**: evidence supports {ceiling}"
+        wrong = [c for c in dr.get("grounding") or []
+                 if isinstance(c, dict) and c.get("ok") is False]
+        if wrong:
+            return f"**disagrees**: {len(wrong)} fact check(s) failed"
         return f"**disagrees**: at most {dr.get('status')}"
     return "engine verdict" if dr.get("applied") else "agrees"
 
@@ -1451,12 +1455,20 @@ def _engine_review_line(f: Dict[str, Any]) -> str:
     status = _status_label(f)
     engine = _st.normalize(dr.get("status"))
     reasons = _neutral("; ".join(str(r) for r in dr.get("reasons") or [])) or "no reason recorded"
+    wrong = [c for c in dr.get("grounding") or []
+             if isinstance(c, dict) and c.get("ok") is False]
     if dr.get("agrees") is False:
         if status == "REJECTED":
             ceiling, why = _evidence_ceiling(f)
             return (f"**Engine review: disagrees.** The AI model rejected this finding, but the "
                     f"evidence it cites supports up to {ceiling} ({_neutral('; '.join(why))}). "
                     "The rejection stands as the model's judgement (LLM-first).")
+        if wrong:
+            # The grounded review (W2-9): facts the engine checked against the binary.
+            facts = _neutral("; ".join(f"{c.get('check')}: {c.get('detail')}" for c in wrong))
+            return (f"**Engine review: disagrees.** Checked against the binary, "
+                    f"{len(wrong)} stated fact(s) do not hold: {facts}. The engine would allow "
+                    f"at most {engine}. Status kept as declared by the AI model (LLM-first).")
         return (f"**Engine review: disagrees.** The deterministic engine would allow at most "
                 f"{engine}: {reasons}. Status kept as declared by the AI model (LLM-first).")
     if dr.get("applied"):
@@ -2022,9 +2034,12 @@ def _engine_view(session: Session) -> List[Dict[str, Any]]:
     copies = [{**copy.deepcopy(f), "declared_at_admission": f.get("declared_status"),
                "admission_capped_note": f.get("status_capped_note")}
               for f in (session.findings or []) if isinstance(f, dict)]
+    ctx = None
+    if callable(getattr(session, "grounding_context", None)):
+        ctx = session.grounding_context()      # the grounded review (W2-9), as at admission
     return _intake.engine_view(copies,
                                known_evidence=getattr(session, "evidence", None) or [],
-                               binary_sha256=sha)
+                               binary_sha256=sha, grounding=ctx)
 
 
 def _deterministic(session: Session, enrichment: Any = None) -> str:

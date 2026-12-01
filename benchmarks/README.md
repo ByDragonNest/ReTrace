@@ -138,6 +138,35 @@ exists. That needs a compiled program with a planted vulnerability and a live Gh
 corpus deliberately avoids. Recall on real source→sink chains is unmeasured, and no number here
 implies otherwise.
 
+The highest located-row confidence fell from 0.42 to 0.32 on `pe_vulnerable_components` with
+W2-9: "no validation seen" (+0.10) now needs a reviewed call site (`callsite_reviewed`), and an
+xref listing is not a review. `pe_ordinary_program` stays at the path ceiling, 0.55.
+
+## The review dimension (W2-9)
+
+`benchmarks/review.py` measures how the engine reviews a model's finding, not what it finds. Each
+case is one corpus binary, the evidence records a run would hold (Ghidra xref and decompilation
+records, an x64dbg module list and breakpoint, a model note, a bridge post), and model findings
+with ground truth: `grounded` (every fact it states holds for that binary) and, when not, which
+check must catch it. The findings go through `engine.adapter.review`, the function admission and
+the report use.
+
+Reported: **hallucination recall** (flagged ungrounded ÷ ungrounded) and the **review false-alarm
+rate** (flagged grounded ÷ grounded). Gated: zero false alarms whatever the baseline says; recall
+and the number caught not below the baseline; each ungrounded finding flagged by its named check;
+under LLM authority the model's status never changed; under deterministic authority a failed
+location check caps at HYPOTHESIS.
+
+| | W2-9 |
+|---|---|
+| ungrounded findings flagged | 11 of 12 (recall 0.917) |
+| grounded findings flagged | 0 of 13 |
+
+The one miss is declared as a blind spot: a wrong CreateProcessW call site checked against an xref
+answer that also holds a DATA reference to the sink. Such a reference can hide indirect calls, so
+the engine does not know the list is complete and reports the check as unverifiable. The miss
+lowers recall on purpose, so it stays visible.
+
 ## Adding a fixture
 
 1. Add it to `benchmarks/corpus.py` with an `expected` set derived from the specification and a

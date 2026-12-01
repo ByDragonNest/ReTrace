@@ -750,12 +750,16 @@ async def _handle_record_dataflow(session, args) -> str:
         "callsite": args.get("callsite", ""),
         "argument": args.get("argument", ""),
         "validation_seen": bool(args.get("validation_seen")),
+        # The model has reviewed the call site only when it states `validation_seen` explicitly;
+        # an omitted value is not a review (W2-9).
+        "callsite_reviewed": isinstance(args.get("validation_seen"), bool),
         "confirmed_dynamic": bool(args.get("confirmed_dynamic")),
         "evidence_refs": args.get("evidence_refs", []),
     }
     chain["confidence"] = _s2s.compute_confidence(_s2s.Chain(**{
         k: chain[k] for k in ("source", "sink", "function", "callsite", "argument",
-                              "validation_seen", "confirmed_dynamic", "evidence_refs")}))
+                              "validation_seen", "callsite_reviewed", "confirmed_dynamic",
+                              "evidence_refs")}))
     try:
         g = _eg.for_session(session)
         binary_id = ""

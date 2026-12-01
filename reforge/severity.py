@@ -84,16 +84,19 @@ def norm_severity(v: Any, default: str = "INFO") -> str:
     if f is not None:
         # Treat 0..1 as a fraction of 10 (some callers store normalized scores).
         score = f * 10.0 if 0.0 < f <= 1.0 else f
-        if score >= 9.0:
-            return "CRITICAL"
-        if score >= 7.0:
-            return "HIGH"
-        if score >= 4.0:
-            return "MEDIUM"
-        if score > 0.0:
-            return "LOW"
-        return "INFO"
+        if score != score:                       # NaN: no band
+            return "INFO"
+        return cvss_band_name(min(max(score, 0.0), 10.0))
     return default
+
+
+def cvss_band_name(score: float) -> str:
+    """The band of a CVSS base score, in ReTrace's names: CVSS 3.1 Table 14 (`engine.cvss.band`)
+    with its "NONE" written "INFO", the name every finding, report and export uses for 0.0."""
+    from .engine import cvss as _cvss
+
+    band = _cvss.band(score)
+    return "INFO" if band == "NONE" else band
 
 
 def severity_rank(v: Any) -> int:
