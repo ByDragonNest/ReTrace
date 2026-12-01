@@ -1,0 +1,82 @@
+# Tool definitions of the Ghidra bridge (servers/bridge_mcp_ghidra.py) as the taped host offers
+# them. Names, arguments and risk classes follow the bridge and reforge/manifests/ghidra.json; the
+# gateway still classifies each call from the manifest, not from this file.
+server: ghidra
+tools:
+  - name: list_functions
+    description: List all functions in the database.
+    schema: {type: object, properties: {}}
+    tags: [functions, triage]
+  - name: search_functions_by_name
+    description: Search for functions whose name contains the given substring.
+    schema:
+      type: object
+      properties: {query: {type: string}, offset: {type: integer}, limit: {type: integer}}
+      required: [query]
+    tags: [functions, search]
+  - name: decompile_function
+    description: Decompile a specific function by name and return the decompiled C code.
+    schema: {type: object, properties: {name: {type: string}}, required: [name]}
+    tags: [decompile, code]
+  - name: decompile_function_by_address
+    description: Decompile a function at the given address.
+    schema: {type: object, properties: {address: {type: string}}, required: [address]}
+    tags: [decompile, code]
+  - name: disassemble_function
+    description: "Get assembly code (address: instruction; comment) for a function."
+    schema: {type: object, properties: {address: {type: string}}, required: [address]}
+    tags: [disassemble, asm]
+  - name: list_imports
+    description: List imported symbols in the program with pagination.
+    schema: {type: object, properties: {offset: {type: integer}, limit: {type: integer}}}
+    tags: [imports, triage]
+  - name: find_dangerous_imports
+    description: >-
+      Vuln-audit helper: list imported symbols filtered to a built-in set of dangerous APIs
+      (command/exec, memory copy, library load, file/registry, allocation).
+    schema: {type: object, properties: {}}
+    tags: [imports, sinks, attack_surface]
+  - name: get_function_xrefs
+    description: Get all references to the specified function by name.
+    schema:
+      type: object
+      properties: {name: {type: string}, offset: {type: integer}, limit: {type: integer}}
+      required: [name]
+    tags: [xref, callers]
+  - name: get_xrefs_to
+    description: Get all references to the specified address (xref to).
+    schema:
+      type: object
+      properties: {address: {type: string}, offset: {type: integer}, limit: {type: integer}}
+      required: [address]
+    tags: [xref]
+  - name: decompile_callers
+    description: Decompile up to `limit` functions that call the named function.
+    schema:
+      type: object
+      properties: {name: {type: string}, limit: {type: integer}}
+      required: [name]
+    tags: [xref, callers, decompile]
+  - name: list_strings
+    description: List all defined strings in the program with their addresses.
+    schema:
+      type: object
+      properties: {offset: {type: integer}, limit: {type: integer}, filter: {type: string}}
+    tags: [strings]
+  - name: string_uses
+    description: >-
+      Vuln-audit helper: find defined strings containing `substring` and the code locations
+      that reference them.
+    schema:
+      type: object
+      properties: {substring: {type: string}, limit: {type: integer}}
+      required: [substring]
+    tags: [strings, xref]
+  - name: rename_function
+    description: Rename a function by its current name to a new user-defined name.
+    schema:
+      type: object
+      properties: {old_name: {type: string}, new_name: {type: string}}
+      required: [old_name, new_name]
+    risk_class: write_or_patch
+    tags: [rename]

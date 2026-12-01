@@ -133,6 +133,12 @@ Every finding under an expected key is graded. Severities are normalised by the 
 - a severity that normalises to no band (`"Severe"`, empty) → **unparseable severity**;
 - any finding under the key with another CWE → **CWE mismatch**.
 
+Every fixture also states its **architecture** (`Fixture.arch`, from the machine field it was
+built with; empty for an input that is not a parseable PE or ELF image). The mitigation audit's
+label (`hardening` profile `arch`, which the report prints in its mitigations heading) must
+equal it; anything else, including a label on a file that has none, is an **architecture
+mismatch** (W2-14).
+
 None of these changes whether it is a true positive: they are what an analyst would have to
 correct before a client sees the finding. Each is listed by name in `claim_defects`.
 
@@ -142,7 +148,7 @@ The gate (`metrics.compare_breakdown`), once the baseline records these blocks (
   rise; a group with ground truth may not disappear; a new group may not arrive with false
   positives;
 - false positives on negative fixtures, severity overclaims, understatements, unparseable
-  severities and CWE mismatches may not rise;
+  severities, CWE mismatches and architecture mismatches may not rise;
 - **by identity**: every false positive (`fixture::key`, `false_positive_ids`) and every claim
   defect not in the baseline fails by name. The baseline records known defects, and counts alone
   could not tell "one fixed, another introduced" from "nothing changed". A defect that disappears
@@ -151,7 +157,9 @@ The gate (`metrics.compare_breakdown`), once the baseline records these blocks (
 `tests/test_benchmarks.py` checks that a broken RC4 rule fails the gate while aggregate recall
 stays at 0.98, that a fix in one class cannot hide a loss in another, and the code review's
 three swap cases: a fixed false positive traded for a new one on another fixture, a fixed CWE
-traded for a wrong one elsewhere, and a new false positive on a negative fixture.
+traded for a wrong one elsewhere, and a new false positive on a negative fixture. Since W2-14 the
+committed baseline records no defect, so the swap cases run against a baseline recorded with
+the defects main recorded planted back.
 
 The printed class table lists hardening last, as `hardening (context)`: missing mitigations
 outnumber every other class and frame exploitability; they are not the headline.
@@ -196,8 +204,8 @@ measured them.
   (`_audit_elf` reads the ELF class, not `e_machine`), and that label reaches the report's
   mitigation heading.
 
-All of these are left for a separate fix item; the baseline records them by name, so a fix shows
-as an improvement and any new defect fails.
+All of these were left for a separate fix item (W2-14, below); the baseline recorded them by
+name, so each fix showed as an improvement and any new defect failed.
 
 Evidence completeness: unchanged on the original 15 fixtures (0.968); the rise to 0.978 is only
 the 7 new fixtures, whose findings are all complete. The gap is the two packing findings, which
@@ -208,6 +216,58 @@ attaching CWEs.
 The 4 new source→sink rows are capability or sink-only rows, one each for `pe32_unhardened`,
 `pe32_hardened`, `pe_hardcoded_db_password` and `sys_minimal_driver` (its `memcpy`, with no
 call site declared, so nothing is located); none violates a ceiling.
+
+### The defects fixed (W2-14)
+
+| | before | after |
+|---|---|---|
+| false positives | 2 | **0** |
+| precision | 0.969 | **1.000** |
+| F1 | 0.984 | **1.000** |
+| FP per artifact | 0.091 | **0.000** |
+| FP on negative fixtures | 1 | **0** |
+| severity overclaims | 1 | **0** |
+| CWE mismatches | 6 | **0** |
+| architecture mismatches | (not measured; 2 on main) | **0** |
+| `hardcoded-secret` / CWE-798 precision | 0.333 | **1.000** |
+| `hardcoded-secret` / CWE-798 false positives | 2 | **0** |
+
+Recall (1.000), true positives (62), evidence completeness (0.978), source→sink rows (28 from 43
+pairings) and call-site localisation (5 of 5) did not move.
+
+- **The UI label**: the `Plaintext password` and `API/secret key` values in
+  `reforge/cryptosec.py` exclude control bytes (`[^\x00-\x20\x7f'\";<>]`), so a value ends at
+  its C string's NUL, and only spaces or tabs may separate a key from its value (a newline used
+  to). A quoted value (`Password="..."`) may hold spaces. `pe_password_ui_label.exe` reports no
+  secret. Known limit: "Password: must be at least 8 characters" still matches (LOW INDICATOR).
+- **One credential, one finding**: the connection-string matches are walked alongside the
+  `Plaintext password` matches, and a password match that starts exactly at a connection
+  string's own `Pwd=` is not reported again; any other password match, even one inside a
+  connection string's pairs, is. Identity is a digest of the whole match, not its redaction, so
+  two credentials sharing a prefix and a length stay two findings. The reported offset is the
+  `Pwd=`. Past 5 distinct matches of a type the scan keeps counting: `secrets_truncated` and one
+  INFO note name the rest and their first offsets ("at least" past 4096 tracked matches, so
+  memory stays bounded whatever the image holds). Only a deterministic analyzer can put a
+  report-level coverage limit in the client summary: admission drops the prefix from model,
+  bridge and analyst candidates. The connection-string rule no longer crosses a control byte,
+  its key must follow a separator, and every part is bounded (server part 1024 bytes for Oracle
+  TNS, then up to 10 `key=value;` pairs of 128 bytes): the old `[^;]{2,};.*?` was quadratic (40 s
+  of CPU on 256 KB of `server=ab;`); the worst shape measured now costs under 1 s of CPU per MB,
+  and `tests/test_static_claim_fixes.py` checks every changed rule on 256 KB of adversarial bytes.
+- **DEP/NX and NX (GNU_STACK) are CWE-693**, like every other missing mitigation. Nothing
+  consumed CWE-119 from them: deduplication keys mitigation gaps on the canonical root cause, and
+  the report, SARIF and exports print the CWE they are given.
+- **Architecture**: `_audit_elf` reads `e_machine` (offset 18, in the byte order EI_DATA
+  declares; x86, x86_64, ARM, ARM64, MIPS, PPC, PPC64, RISC-V, otherwise `unknown`, and
+  `unknown` for a short header or an EI_DATA that is neither 1 nor 2). The PE audit labels from
+  `FILE_HEADER.Machine` too (an ARM64 PE used to read `x86_64`). The label is graded: on main the
+  two ARM fixtures would have been 2 architecture mismatches.
+- **Packing is an INFO INDICATOR with no CWE**, and still tells the analyst to unpack first. At
+  MEDIUM the report (`report_pt.bucket_of`) and the dashboard (`assessment.classify`) counted it
+  as an unconfirmed vulnerability; it is now an observation. It also carries a report-level
+  coverage limit (`schema.REPORT_COVERAGE_LIMIT`) and a recommendation: the report lists the limit
+  in its executive summary and conclusions, and never prints the clean-result sentence or "No
+  unconfirmed lead remains open" while it stands.
 
 ## The source→sink dimension
 
@@ -257,6 +317,53 @@ imports reached through the IAT, `get_function_xrefs` may return none), nor whet
 exists. That needs a compiled program with a planted vulnerability and a live Ghidra, which this
 corpus deliberately avoids. Recall on real source→sink chains is unmeasured, and no number here
 implies otherwise.
+
+The highest located-row confidence fell from 0.42 to 0.32 on `pe_vulnerable_components` with
+W2-9: "no validation seen" (+0.10) now needs a reviewed call site (`callsite_reviewed`), and an
+xref listing is not a review. `pe_ordinary_program` stays at the path ceiling, 0.55. The lead
+accepted both the flag and the move in the W2-9 review.
+
+## The review dimension (W2-9)
+
+`benchmarks/review.py` measures how the engine reviews a model's finding, not what it finds. Each
+case is one corpus binary, the evidence records a run would hold (Ghidra xref and decompilation
+records, an x64dbg module list and breakpoint, a model note, a bridge post), and model findings
+with ground truth: `grounded` (every fact it states holds for that binary) and, when not, which
+check must catch it. The findings go through `engine.adapter.review`, the function admission and
+the report use.
+
+Reported: **hallucination recall** (flagged ungrounded ÷ ungrounded) and the **review false-alarm
+rate** (flagged grounded ÷ grounded). Gated: zero false alarms whatever the baseline says; recall
+and the number caught not below the baseline; each ungrounded finding flagged by its named check;
+under LLM authority the model's status never changed; under deterministic authority a failed
+location check caps at HYPOTHESIS.
+
+| | W2-9 | W2-9 fix round 1 | fix round 2 | fix round 3 |
+|---|---|---|---|---|
+| ungrounded findings flagged | 11 of 12 (recall 0.917) | 11 of 12 (recall 0.917) | 14 of 15 (recall 0.933) | 16 of 17 (recall 0.941) |
+| grounded findings flagged | 0 of 13 | 0 of 30 | 0 of 32 | 0 of 32 |
+| targets | 3 corpus binaries | + 5 built in `review.py` (ELF `.symtab`, Rust v0, large PIE, forged sections, a DLL) | same | same |
+
+Fix round 2 added three invented addresses on the ASLR x64 PE that round 1's runtime rules had
+turned into "unknown" (`call 0x140099999`, `call 0x14fff1040` near the preferred base, and
+`call 0xdeadbeef (msvcrt.dll!memcpy)` beside an unrelated module): they are caught again. Two
+grounded cases put a file name and an abbreviation next to a real function (`settings.ini`,
+`e.g.`), which round 1 read as function names. Fix round 3 made the near-base window symmetric
+and added two invented addresses just below the base (`call 0x13fff1040`, `call 0x100401040`).
+
+Fix round 1 added every repro the code and security reviews found as a grounded case: true
+findings the review used to flag, and that capped them under deterministic authority (a fuzz
+triage's runtime address, a gdb-rebased PIE address, an address in a loaded DLL, the target's
+own `module+RVA`, a model's name for a grounded address, `main()` in a PE without symbols, a hex
+literal followed by prose or an offset, a bare file offset, two runtime bases, a forged section
+header, a large PIE `FUN_`, Go and Rust v0 names, AV:N on a DLL). The ungrounded "named method
+nothing knows" moved from a stripped PE, where a missing name proves nothing, to an ELF with a
+complete `.symtab`, where it does.
+
+The one miss is declared as a blind spot: a wrong CreateProcessW call site checked against an xref
+answer that also holds a DATA reference to the sink. Such a reference can hide indirect calls, so
+the engine does not know the list is complete and reports the check as unverifiable. The miss
+lowers recall on purpose, so it stays visible.
 
 ## Adding a fixture
 

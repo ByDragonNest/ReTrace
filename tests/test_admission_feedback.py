@@ -182,15 +182,32 @@ def test_an_accepted_dynamic_confirmation_is_not_called_agreement(llm_first):
 
 
 @pytest.mark.usefixtures("provider")
-def test_a_dynamic_claim_held_down_by_an_anti_fp_rule_names_the_rule(llm_first):
+def test_a_claim_held_down_by_an_anti_fp_rule_names_the_rule(llm_first):
     """The strcpy anti-FP rule resets the reasons to "no observed use": the model is told which
-    rule fired, and is not asked for the runtime record it already cites."""
+    rule fired.
+
+    Split in W2-9: this half shows the rule on a static claim; the next test shows it fires on
+    a dynamic claim that cites a host runtime record, too."""
     s, eid = _session_with_ghidra()
-    rt = _runtime_record(s)
+    text = _record(s, status="CONFIRMED_STATIC", location="0x401200",
+                   evidence_refs=[eid])["text"]
+    assert "anti-FP[overflow_from_strcpy_import]" in text
+
+
+@pytest.mark.usefixtures("provider")
+def test_a_dynamic_claim_with_a_runtime_record_still_trips_the_strcpy_rule(llm_first):
+    """W2-9 fix round 3 (lead's decision): no runtime record lifts the rule until ReTrace ties
+    one to the claimed call site, so a dynamic claim with a host runtime record still names the
+    rule, and the model is not asked for the runtime record it already cites."""
+    s, eid = _session_with_ghidra()
+    rt = s.add_evidence(evidence.make("x64dbg", "hit", json.dumps(
+        {"hit": True, "api": "msvcrt.dll!strcpy", "args": [1]}),
+        tool_name="x64dbg__BreakAtApiAndInspect"))
     text = _record(s, status="CONFIRMED_DYNAMIC", location="0x401200",
                    evidence_refs=[eid, rt])["text"]
     assert "anti-FP[overflow_from_strcpy_import]" in text
     assert "a runtime record of a debugger call" not in text
+    assert "overflow_from_strcpy_import" in (s.findings[0].get("antifp_fired") or [])
 
 
 @pytest.mark.usefixtures("provider")

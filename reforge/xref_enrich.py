@@ -304,23 +304,24 @@ def _xref_args(info, symbol: str) -> Dict[str, Any]:
     return args
 
 
-def gate(info) -> Tuple[bool, str, str]:
+def gate(info, project_mode: Optional[str]) -> Tuple[bool, str, str]:
     """(may run, reason, risk class) for a tool this job would call without asking anyone.
 
-    The job never prompts: a tool that needs approval under the current safety mode is skipped,
-    with the reason. The isolation check runs as for every other tool call."""
+    The isolation and project-mode check runs first, as for every other tool call (a static
+    project refuses what runs the target, W2-16). The job never prompts: a tool that needs
+    approval under the current safety mode is skipped, with the reason."""
     from . import config, execution, policy
 
     requires, rclass, reason = policy.requires_approval(
         info.qualified, getattr(config, "SAFETY_MODE", "assisted"),
         getattr(info, "risk_class", "") or "")
+    try:
+        execution.check(rclass, config, project_mode=project_mode, tool=info.qualified)
+    except execution.ExecutionRefused as exc:
+        return False, str(exc), rclass
     if requires:
         return False, (f"{info.qualified} needs approval ({reason}); this background job does "
                        "not ask, so it was not run"), rclass
-    try:
-        execution.check(rclass, config)
-    except execution.ExecutionRefused as exc:
-        return False, str(exc), rclass
     return True, "", rclass
 
 
@@ -379,14 +380,19 @@ Recorder = Callable[[str, str, str, List[Dict[str, str]]], str]
 Caller = Callable[[Any, Dict[str, Any]], Awaitable[Any]]
 
 
-async def query_sinks(host, info, symbols: List[str], *, max_sites: int = DEFAULT_SITES_PER_SINK,
-                      record: Optional[Recorder] = None, call: Optional[Caller] = None,
+async def query_sinks(info, symbols: List[str], *, call: Optional[Caller],
+                      max_sites: int = DEFAULT_SITES_PER_SINK,
+                      record: Optional[Recorder] = None,
                       max_located: int = MAX_LOCATED_ROWS,
                       max_evidence: int = MAX_EVIDENCE_RECORDS) -> Dict[str, Dict[str, Any]]:
     """Ask the xref tool about each symbol once, within every budget. Returns `{symbol: result}`
     with `sites` (kept), `found`, `truncated` (an int, or "≥N" when the tool's page was full),
     `budget_cut`, `other_refs`, `error`, `evidence_id`, and `skipped` with a reason for a symbol
-    that was not queried. `symbols` is bounded again here (`select_symbols`)."""
+    that was not queried. `symbols` is bounded again here (`select_symbols`).
+
+    `call` is how each query reaches the tool, and it is required: this function never calls a
+    host itself, so the only way to it is a caller that passed the gate (`enrich_chains` builds
+    one with `_logged_caller` after `gate`). None means no usable tool."""
     queried, not_queried = select_symbols(list(symbols or []))
     results: Dict[str, Dict[str, Any]] = {}
     for sym in not_queried:
@@ -397,7 +403,7 @@ async def query_sinks(host, info, symbols: List[str], *, max_sites: int = DEFAUL
     for sym in queried:
         res = _empty()
         results[sym] = res
-        if not info:
+        if not info or call is None:
             res["skipped"] = "no usable xref tool"
             continue
         if remaining <= 0:
@@ -405,7 +411,7 @@ async def query_sinks(host, info, symbols: List[str], *, max_sites: int = DEFAUL
             continue
         try:
             args = _xref_args(info, sym)
-            out = await (call(info, args) if call else host.call(info.qualified, args))
+            out = await call(info, args)
         except Exception:  # noqa: BLE001
             res["error"] = True
             continue
@@ -573,6 +579,11 @@ def _logged_caller(session, host, rclass: str) -> Caller:
     investigation-log entry (`session.log_tool`) and a `tool_result` event. So every evidence
     record this job writes has a matching log entry."""
     async def call(info, args: Dict[str, Any]):
+        from . import config, execution
+        # Again on every call, not only at the job's start: the project's mode is read now, so
+        # a switch to static while the job runs refuses its next call (W2-16, no cached allow).
+        execution.check(rclass, config, project_mode=getattr(session, "mode", None),
+                        tool=info.qualified)
         emit = getattr(session, "emit", None)
         if callable(emit):
             await emit("tool_call", tool=info.qualified, args=args, gated=False, risk=rclass,
@@ -621,14 +632,14 @@ async def enrich_chains(session, host, *,
     refused = ""
     caller: Optional[Caller] = None
     if info is not None:
-        ok, refused, rclass = gate(info)
+        ok, refused, rclass = gate(info, getattr(session, "mode", None))
         if ok:
             caller = _logged_caller(session, host, rclass)
     usable = info if (info is not None and not refused) else None
     symbols, over_budget = sink_symbols(chains)
     record = _evidence_recorder(session) if usable else None
-    results = await query_sinks(host, usable, symbols, max_sites=max_sites_per_sink,
-                                record=record, call=caller)
+    results = await query_sinks(usable, symbols,
+                                call=caller, max_sites=max_sites_per_sink, record=record)
     out = localize(chains, results, xref_tool=usable.qualified if usable else "")
 
     evidence_saved = None
@@ -676,3 +687,14 @@ async def enrich_chains(session, host, *,
     if evidence_saved is not None:
         summary["evidence_saved"] = evidence_saved
     return summary
+
+
+# --------------------------------------------------------------------------- public names
+# The grounded review (engine/grounding.py) reads host xref records with this module's own line
+# reader, so a call site means the same thing in the job and in the review.
+XREF_TOOL_RE = _XREF_TOOL_RE
+NOT_REFS_TO_NAME_RE = _NOT_REFS_TO_NAME_RE
+split_ghidra = _split_ghidra
+is_call_ref = _is_call_ref
+canonical = _canonical
+bare = _bare

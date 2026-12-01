@@ -35,6 +35,12 @@ BANDS = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]
 _BAND_RANGE = {"CRITICAL": (9.0, 10.0), "HIGH": (7.0, 8.9), "MEDIUM": (4.0, 6.9),
                "LOW": (0.1, 3.9), "INFO": (0.0, 0.0)}
 
+#: A `coverage_gaps` entry starting with this is a limit on the whole analysis, not on one finding
+#: (a packed image: static analysis may not have seen the program). `report_pt.report_view`
+#: collects such entries from every finding not refuted, and the report then never calls the
+#: result clean.
+REPORT_COVERAGE_LIMIT = "Static coverage limited: "
+
 RISK_FIELDS = [
     "status", "confidence", "potential_severity", "confirmed_severity",
     "remediation_priority", "cvss_score", "cvss_vector", "evidence_refs",
@@ -87,8 +93,9 @@ def justified_cvss(f: Dict[str, Any],
       ReTrace host produced (`evidence.is_tool_record` and `evidence.is_host_produced`).
     Model text (`llm`), analyst notes (`user`), echo servers (`findings`) and bridge-posted
     records never justify a metric: a bridge record is output an external agent chose to post,
-    so citing it is the same self-certification as citing the model's own words (W2-9 decides
-    when a bridge record may ground a claim). A record stored before ADR 0007 has no producer
+    so citing it is the same self-certification as citing the model's own words (and the
+    grounded review, W2-9, never lets a bridge record ground a claim alone: it reports it as
+    unverifiable). A record stored before ADR 0007 has no producer
     label and is not counted either, because a bridge post and a host record looked the same
     then. Without `known` nothing can be checked, so nothing is justified.
 

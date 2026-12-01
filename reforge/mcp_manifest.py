@@ -42,20 +42,40 @@ MAX_TOOL_TIMEOUT_SECONDS = 1800
 RISK_ORDER = ["safe_read", "sensitive_read", "network", "dynamic_execution", "write_or_patch"]
 
 
+#: What a class string nobody recognises resolves to. Running the target is the one class that
+#: asks for a VM, is refused in a static project and asks in every safety mode while unisolated
+#: (W2-16), so an unrecognised class - a typo, `execution`, a future value - is treated as it.
+UNKNOWN_CLASS = "dynamic_execution"
+
+
+def normalise_class(value: Any) -> str:
+    """A risk class string as written by anyone (a catalogue, a manifest, a setting): stripped and
+    casefolded; one RISK_ORDER does not know becomes UNKNOWN_CLASS. Empty stays empty."""
+    text = str(value or "").strip().casefold()
+    if not text:
+        return ""
+    return text if text in RISK_ORDER else UNKNOWN_CLASS
+
+
 def unmanifested_floor() -> str:
     """Minimum risk class for a server that ships no manifest. Configurable, fail-closed default."""
     from . import config
 
-    value = getattr(config, "UNMANIFESTED_RISK_FLOOR", "sensitive_read")
+    value = str(getattr(config, "UNMANIFESTED_RISK_FLOOR", "sensitive_read") or "").strip().casefold()
     return value if value in RISK_ORDER else "sensitive_read"
 
 
 def higher_risk(a: str, b: str) -> str:
-    """The more dangerous of two classes. Unknown values are treated as the most dangerous."""
-    ia = RISK_ORDER.index(a) if a in RISK_ORDER else len(RISK_ORDER)
-    ib = RISK_ORDER.index(b) if b in RISK_ORDER else len(RISK_ORDER)
-    pick = a if ia >= ib else b
-    return pick if pick in RISK_ORDER else RISK_ORDER[-1]
+    """The more dangerous of two classes.
+
+    `dynamic_execution` is sticky: if either side is it, so is the result. `RISK_ORDER` ranks
+    write_or_patch above it for the approval card's sake, but only running the target asks for a
+    VM, is refused in a static project and asks in autonomous mode; "the higher" of the two must
+    never be the one that loses those controls (W2-16 F1). Unknown values count as execution."""
+    a, b = normalise_class(a) or "safe_read", normalise_class(b) or "safe_read"
+    if UNKNOWN_CLASS in (a, b):
+        return UNKNOWN_CLASS
+    return a if RISK_ORDER.index(a) >= RISK_ORDER.index(b) else b
 
 
 def with_name_floor(base: str, name_heuristic: str) -> str:
@@ -67,8 +87,6 @@ def with_name_floor(base: str, name_heuristic: str) -> str:
     isolation on `team` instead of the VM refusal, and an approval card saying "Modifies state".
     When the name says the tool runs code, the resolved class says so too.
     """
-    if name_heuristic == "dynamic_execution":
-        return "dynamic_execution"
     return higher_risk(base, name_heuristic or "safe_read")
 
 
@@ -140,8 +158,11 @@ class ServerManifest(BaseModel):
     tools: List[ToolDeclaration] = Field(default_factory=list)
 
     def tool(self, name: str) -> Optional[ToolDeclaration]:
+        """The declaration for `name`, matched after strip and casefold: `debugrun ` is DebugRun,
+        not an undeclared tool that a heuristic or a default could class lower (W2-16 F2)."""
+        key = str(name or "").strip().casefold()
         for declared in self.tools:
-            if declared.name == name:
+            if declared.name.strip().casefold() == key:
                 return declared
         return None
 
@@ -176,7 +197,12 @@ class ManifestRegistry:
             self._manifests[manifest.server] = manifest
 
     def get(self, server: str) -> Optional[ServerManifest]:
-        return self._manifests.get(server)
+        """The manifest of `server`, matched exactly, then after strip and casefold (`X64DBG`)."""
+        exact = self._manifests.get(server)
+        if exact is not None:
+            return exact
+        key = str(server or "").strip().casefold()
+        return next((m for name, m in self._manifests.items() if name.casefold() == key), None)
 
     @property
     def errors(self) -> Dict[str, str]:

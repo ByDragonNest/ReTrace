@@ -626,7 +626,12 @@ confine analysis strictly to `WORKSPACE_DIR`. Upload samples via
 `safe_read`, `sensitive_read`, `dynamic_execution`, `write_or_patch`, `network`):
 - `safe` — approve every non-read action.
 - `assisted` *(default)* — approve dynamic execution, writes/patches, network, sensitive reads.
-- `autonomous` — no prompts (shown with a red badge).
+- `autonomous` — no prompts (shown with a red badge), except one: a `dynamic_execution` call asks
+  while no VM isolates the target (today, always), because a string planted in the target could
+  otherwise steer the model into running it on this machine unseen.
+
+Independently of the safety mode, a project in **static** analysis mode never runs the target:
+every `dynamic_execution` call is refused, with no approval prompt (see `docs/installation.md`).
 
 The current mode is shown in the top bar and in `GET /api/status`.
 
