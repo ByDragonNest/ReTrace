@@ -13,6 +13,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
+from reforge import severity as _severity
+
 _SLUG = re.compile(r"[^a-z0-9]+")
 
 
@@ -114,8 +116,8 @@ def evidence_completeness(findings: List[Dict[str, Any]]) -> float:
 # all. Everything below scores each class and each CWE on its own, and grades what a finding
 # *claims* (its severity and its CWE) against the corpus's ground truth.
 
-#: Most to least severe. `INFO` is the floor; an unknown band ranks below it.
-SEVERITY_BANDS = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
+#: Most to least severe: the product's own bands (`reforge/severity.py`), not a copy of them.
+SEVERITY_BANDS = tuple(_severity.BANDS)
 NO_CWE = "none"
 
 
@@ -124,61 +126,90 @@ def finding_class(key: str) -> str:
     return key.split("/", 1)[0]
 
 
-def severity_rank(band: Any) -> int:
-    """0 for CRITICAL .. 4 for INFO; 5 for anything unrecognised (it claims nothing)."""
-    text = str(band or "").strip().upper()
-    return SEVERITY_BANDS.index(text) if text in SEVERITY_BANDS else len(SEVERITY_BANDS)
+def band_of(severity: Any) -> str:
+    """The canonical band of a reported severity, through the product's single normaliser
+    (`reforge.severity.norm_severity`: labels, CVSS numbers such as "8.1", aliases). "" when the
+    value cannot be read as a severity at all ("Severe", empty): that is a claim defect in its own
+    right, not a band that ranks below INFO and so can never overclaim."""
+    return _severity.norm_severity(severity, default="")
 
 
 def overclaims(reported: Any, ceiling: str) -> bool:
-    """True when `reported` is a more severe band than `ceiling` allows."""
-    return severity_rank(reported) < severity_rank(ceiling)
+    """True when `reported` is a more severe band than `ceiling` allows. An unreadable severity
+    is not an overclaim; `grade_claims` records it as an unparseable severity instead."""
+    band = band_of(reported)
+    return bool(band) and _severity.severity_rank(band) < _severity.severity_rank(ceiling)
+
+
+def understates(reported: Any, floor: Optional[str]) -> bool:
+    """True when `reported` is a less severe band than `floor` (when a floor is set)."""
+    band = band_of(reported)
+    return bool(band and floor) and _severity.severity_rank(band) > _severity.severity_rank(floor)
 
 
 def grade_claims(findings: List[Dict[str, Any]], expected: Iterable[str],
-                 truth: Dict[str, Tuple[Optional[str], str]]) -> Dict[str, Any]:
+                 truth: Dict[str, Tuple[Any, ...]]) -> Dict[str, Any]:
     """Per-fixture claim grading, stored on the fixture's row.
 
-    `truth` maps a finding key to `(cwe, severity ceiling)`: the CWE the weakness is, and the most
-    severe band the fixture's evidence supports. A true positive reported above its ceiling is a
-    severity overclaim; one reported under another CWE is a CWE mismatch. Both are defects an
-    analyst would have to correct before the finding reaches a client, and neither changes
-    whether the finding is a true positive.
+    `truth` maps a finding key to `(cwe, severity ceiling[, severity floor])`: the CWE the
+    weakness is, the most severe band the fixture's evidence supports and, where it is clear, the
+    least severe band that still states the weakness. For a true positive:
+
+    * reported above its ceiling -> severity overclaim;
+    * reported below its floor -> severity understatement;
+    * a severity that does not normalise to a band -> unparseable severity;
+    * any finding under the key reporting another CWE -> CWE mismatch.
+
+    These are defects an analyst would have to correct before the finding reaches a client; none
+    changes whether the finding is a true positive. Every finding under a key is graded: the most
+    severe readable band against the ceiling, the least severe against the floor, and every
+    reported CWE against the truth.
 
     The row also records the CWE each key counts under in the per-CWE breakdown: the ground-truth
     CWE for an expected key (found or missed), the reported CWE for a false positive (there is no
     truth for something that should not exist).
     """
     exp = set(expected)
-    reported: Dict[str, Dict[str, Any]] = {}
+    reported: Dict[str, List[Dict[str, Any]]] = {}
     for f in findings:
-        key = finding_key(f)
-        seen = reported.setdefault(key, {"severity": f.get("severity"), "cwe": f.get("cwe")})
-        if severity_rank(f.get("severity")) < severity_rank(seen["severity"]):
-            seen["severity"] = f.get("severity")         # the worst claim made under this key
+        reported.setdefault(finding_key(f), []).append(f)
     over: List[str] = []
+    under: List[str] = []
+    unreadable: List[str] = []
     mismatched: List[str] = []
     cwe_of: Dict[str, str] = {}
     for key in sorted(exp | set(reported)):
         if key not in exp:
-            cwe_of[key] = reported[key]["cwe"] or NO_CWE
+            cwe_of[key] = reported[key][0].get("cwe") or NO_CWE
             continue
         if key not in truth:
             raise KeyError(f"no ground-truth CWE and severity for expected key {key!r}")
-        want_cwe, ceiling = truth[key]
+        want_cwe, ceiling, floor = (tuple(truth[key]) + (None,))[:3]
         cwe_of[key] = want_cwe or NO_CWE
         got = reported.get(key)
-        if got is None:
+        if not got:
             continue
-        if overclaims(got["severity"], ceiling):
-            over.append(f"{key}: {str(got['severity']).upper()} above {ceiling}")
-        if (got["cwe"] or None) != (want_cwe or None):
-            mismatched.append(f"{key}: reported {got['cwe'] or NO_CWE}, "
-                              f"expected {want_cwe or NO_CWE}")
+        bands = [band_of(f.get("severity")) for f in got]
+        for f, band in zip(got, bands):
+            if not band:
+                unreadable.append(f"{key}: {f.get('severity')!r}")
+        readable = [b for b in bands if b]
+        if readable:
+            worst = min(readable, key=_severity.severity_rank)
+            mildest = max(readable, key=_severity.severity_rank)
+            if overclaims(worst, ceiling):
+                over.append(f"{key}: {worst} above {ceiling}")
+            if understates(mildest, floor):
+                under.append(f"{key}: {mildest} below {floor}")
+        wrong = sorted({f.get("cwe") or NO_CWE for f in got} - {want_cwe or NO_CWE})
+        if wrong:
+            mismatched.append(f"{key}: reported {', '.join(wrong)}, expected {want_cwe or NO_CWE}")
     return {
         "tp_keys": sorted(exp & set(reported)),
         "cwe": cwe_of,
         "severity_overclaims": over,
+        "severity_understatements": under,
+        "unparseable_severities": unreadable,
         "cwe_mismatches": mismatched,
     }
 
@@ -202,28 +233,46 @@ def _group_scores(rows: List[Dict[str, Any]], group_of) -> Dict[str, Dict[str, A
     return out
 
 
+#: Row field -> how its entries read in `claim_defects`.
+_CLAIM_DEFECTS = (
+    ("severity_overclaims", "severity overclaim"),
+    ("severity_understatements", "severity understatement"),
+    ("unparseable_severities", "unparseable severity"),
+    ("cwe_mismatches", "CWE mismatch"),
+)
+
+
 def breakdown(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """The per-class and per-CWE blocks of the summary, plus the claim-grading totals."""
-    defects = [f"{row['fixture']}: severity overclaim {v}"
-               for row in rows for v in row.get("severity_overclaims", [])]
-    defects += [f"{row['fixture']}: CWE mismatch {v}"
-                for row in rows for v in row.get("cwe_mismatches", [])]
-    return {
+    """The per-class and per-CWE blocks of the summary, the claim-grading totals, and the
+    identity of every false positive and claim defect (so the gate can tell a fixed defect
+    swapped for a new one from no change at all)."""
+    out: Dict[str, Any] = {
         "by_class": _group_scores(rows, lambda row, key: finding_class(key)),
         "by_cwe": _group_scores(rows, lambda row, key: row.get("cwe", {}).get(key, NO_CWE)),
-        "severity_overclaims": sum(len(row.get("severity_overclaims", [])) for row in rows),
-        "cwe_mismatches": sum(len(row.get("cwe_mismatches", [])) for row in rows),
-        "claim_defects": defects,
     }
+    for field_name, _label in _CLAIM_DEFECTS:
+        out[field_name] = sum(len(row.get(field_name, [])) for row in rows)
+    out["claim_defects"] = [f"{row['fixture']}: {label} {v}"
+                            for field_name, label in _CLAIM_DEFECTS
+                            for row in rows for v in row.get(field_name, [])]
+    out["false_positive_ids"] = sorted(f"{row['fixture']}::{key}"
+                                       for row in rows for key in row.get("false_positives", []))
+    return out
 
 
 def compare_breakdown(cur: Dict[str, Any], base: Dict[str, Any]) -> List[str]:
-    """Per-class and per-CWE regressions, and claim-grading regressions.
+    """Per-class, per-CWE, claim-grading and identity regressions.
 
-    A baseline recorded before per-class scoring (schema 1) has no `by_class`, so nothing here
-    fails against it. From then on each class and each CWE is gated on its own: precision and
-    recall may not fall and false positives may not rise in any group, a group with ground truth
-    may not disappear, and a group that did not exist may not arrive with false positives.
+    Counts alone cannot tell "a defect was fixed and another appeared" from "nothing changed",
+    and the baseline records known defects, so identities are gated too: every false positive
+    (`fixture::key`) and every claim defect that is not in the baseline fails by name, while one
+    that disappears is an improvement and fails nothing.
+
+    A baseline recorded before per-class scoring (schema 1) has none of these blocks, so only the
+    gates whose keys it has apply. From then on each class and each CWE is gated on its own:
+    precision and recall may not fall and false positives may not rise in any group, a group with
+    ground truth may not disappear, and a group that did not exist may not arrive with false
+    positives.
     """
     problems: List[str] = []
     for block, label in (("by_class", "class"), ("by_cwe", "CWE")):
@@ -246,11 +295,27 @@ def compare_breakdown(cur: Dict[str, Any], base: Dict[str, Any]) -> List[str]:
         for group, c in now.items():
             if group not in then and c.get("fp"):
                 problems.append(f"{label} {group} is new and has {c['fp']} false positive(s)")
-    for metric, label in (("severity_overclaims", "severity overclaims"),
+    for metric, label in (("false_positives_on_negative_fixtures", "false positives on negative "
+                                                                   "fixtures"),
+                          ("severity_overclaims", "severity overclaims"),
+                          ("severity_understatements", "severity understatements"),
+                          ("unparseable_severities", "unparseable severities"),
                           ("cwe_mismatches", "CWE mismatches")):
         if metric in base and cur.get(metric, 0) > base[metric]:
             problems.append(f"{label} rose: {base[metric]} -> {cur.get(metric, 0)}")
+    if "false_positive_ids" in base:
+        for fp in sorted(set(cur.get("false_positive_ids", [])) - set(base["false_positive_ids"])):
+            problems.append(f"new false positive: {fp}")
+    if "claim_defects" in base:
+        for defect in sorted(set(cur.get("claim_defects", [])) - set(base["claim_defects"])):
+            problems.append(f"new claim defect: {defect}")
     return problems
+
+
+#: Missing-mitigation keys outnumber every other class by an order of magnitude and frame
+#: exploitability rather than being vulnerabilities, so the class table prints them last, as
+#: context, instead of as the headline.
+CONTEXT_CLASSES = ("hardening",)
 
 
 def render_breakdown(summary: Dict[str, Any]) -> List[str]:
@@ -261,11 +326,17 @@ def render_breakdown(summary: Dict[str, Any]) -> List[str]:
         if not groups:
             continue
         lines.append(f"{title:<26} {'tp':>4} {'fp':>4} {'fn':>4} {'precision':>10} {'recall':>8}")
-        for group, g in groups.items():
-            lines.append(f"  {group:<24} {g['tp']:>4} {g['fp']:>4} {g['fn']:>4} "
+        order = sorted(groups, key=lambda g: (block == "by_class" and g in CONTEXT_CLASSES, g))
+        for group in order:
+            g = groups[group]
+            name = f"{group} (context)" if block == "by_class" and group in CONTEXT_CLASSES \
+                else group
+            lines.append(f"  {name:<24} {g['tp']:>4} {g['fp']:>4} {g['fn']:>4} "
                          f"{g['precision']:>10.3f} {g['recall']:>8.3f}")
     if "severity_overclaims" in summary:
         lines.append(f"severity overclaims {summary['severity_overclaims']}   "
+                     f"understatements {summary.get('severity_understatements', 0)}   "
+                     f"unparseable {summary.get('unparseable_severities', 0)}   "
                      f"CWE mismatches {summary.get('cwe_mismatches', 0)}")
         lines.extend(f"  - {d}" for d in summary.get("claim_defects", []))
     return lines

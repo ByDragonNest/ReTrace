@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Set, Tuple
 
 from . import synth
 
@@ -43,19 +43,25 @@ _CODE = 0x60000020
 
 # --------------------------------------------------------------------------- claim ground truth
 #: For every key a fixture may expect: (the CWE the weakness is, the most severe band the
-#: fixture's evidence supports). Written from what each weakness is, not from what ReTrace
-#: reports; where the two differ the benchmark records a CWE mismatch or a severity overclaim.
-#: A fixture may lower or raise a ceiling for itself with `Fixture.expected_severity`.
+#: fixture's evidence supports[, the least severe band that still states the weakness]).
+#: Written from what each weakness is, not from what ReTrace reports; where the two differ the
+#: benchmark records a CWE mismatch, a severity overclaim or a severity understatement. A fixture
+#: may lower or raise a ceiling for itself with `Fixture.expected_severity`.
 #:
-#: Severity is the *potential* severity if the lead is confirmed (status carries the uncertainty),
-#: capped by what the evidence in the fixture can support:
+#: The ceiling is the *potential* severity if the lead is confirmed (status carries the
+#: uncertainty), capped by what the evidence in the fixture can support:
 #:   * a missing mitigation is not a vulnerability by itself: at most MEDIUM, and LOW for the
 #:     defence-in-depth ones (CFG, high-entropy ASLR, FORTIFY_SOURCE) and the signature;
 #:   * a version banner with no CVE matched is an inventory lead: LOW;
 #:   * a weak-crypto API symbol: the algorithm's own band (RC4 breaks confidentiality, HIGH; MD5
 #:     collisions break integrity, MEDIUM);
-#:   * a byte-scan credential match not yet tied to a connect call by an xref: MEDIUM.
-TRUTH: Dict[str, Tuple[Optional[str], str]] = {
+#:   * a byte-scan credential match not yet tied to a connect call by an xref: MEDIUM;
+#:   * packing is an obstacle to analysis, not a weakness: INFO.
+#:
+#: A floor is set only where it is clear, for weak crypto and hardcoded secrets: below it the
+#: finding reads as "nothing to fix" (INFO) or, for RC4, as less than a broken confidentiality
+#: control. Hardening, component and packing keys have no floor; only their ceiling is graded.
+TRUTH: Dict[str, Tuple[Any, ...]] = {
     # A missing mitigation is a protection-mechanism failure, CWE-693. ReTrace maps DEP/NX and
     # NX (GNU_STACK) to CWE-119, the memory-corruption class the mitigation would blunt, while it
     # maps ASLR, /GS and CFG to CWE-693: the benchmark records that as a CWE mismatch.
@@ -74,14 +80,14 @@ TRUTH: Dict[str, Tuple[Optional[str], str]] = {
     "hardening/fortify-source": ("CWE-693", "LOW"),
     "third-party-component/openssl-1-0-2k": ("CWE-1395", "LOW"),
     "third-party-component/openssl-3-0-13": ("CWE-1395", "LOW"),
-    "weak-crypto/md5": ("CWE-328", "MEDIUM"),
-    "weak-crypto/rc4": ("CWE-327", "HIGH"),
-    # Packing as a protection is reliance on obscurity (CWE-656). The informational resource
-    # indicator says "not packing by itself" and claims no weakness, so it has no CWE: giving it
-    # one would overclaim.
-    "packing/likely-packed-obfuscated": ("CWE-656", "MEDIUM"),
+    "weak-crypto/md5": ("CWE-328", "MEDIUM", "LOW"),
+    "weak-crypto/rc4": ("CWE-327", "HIGH", "MEDIUM"),
+    # Packing blocks analysis; it is not a weakness in the client's software, so neither packing
+    # key has a CWE and neither is more than INFO. ReTrace reports "Likely packed / obfuscated"
+    # as MEDIUM: the benchmark records that as a severity overclaim.
+    "packing/likely-packed-obfuscated": (None, "INFO"),
     "packing/high-entropy-resource-section-informational": (None, "INFO"),
-    "hardcoded-secret/connection-string": ("CWE-798", "MEDIUM"),
+    "hardcoded-secret/connection-string": ("CWE-798", "MEDIUM", "LOW"),
 }
 
 
@@ -117,11 +123,13 @@ class Fixture:
     #: Per-fixture severity ceilings that differ from `TRUTH` (key -> band).
     expected_severity: Dict[str, str] = field(default_factory=dict)
 
-    def truth(self) -> Dict[str, Tuple[Optional[str], str]]:
-        """`TRUTH` for this fixture's expected keys, with its own severity ceilings applied."""
+    def truth(self) -> Dict[str, Tuple[Any, ...]]:
+        """`TRUTH` for this fixture's expected keys, with its own severity ceilings applied
+        (the CWE and any floor are kept)."""
         out = {key: TRUTH[key] for key in self.expected if key in TRUTH}
         for key, band in self.expected_severity.items():
-            out[key] = (TRUTH.get(key, (None, band))[0], band)
+            cwe, _ceiling, floor = (tuple(TRUTH.get(key, (None, band))) + (None,))[:3]
+            out[key] = (cwe, band, floor)
         return out
 
     def write(self, directory: Path) -> Path:

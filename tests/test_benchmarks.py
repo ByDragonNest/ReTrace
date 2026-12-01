@@ -343,9 +343,19 @@ def test_every_expected_key_has_a_ground_truth_cwe_and_severity():
     for fixture in corpus.fixtures():
         missing = sorted(fixture.expected - set(corpus.TRUTH))
         assert not missing, f"{fixture.name}: no TRUTH entry for {missing}"
-    for key, (cwe, band) in corpus.TRUTH.items():
+    for key, entry in corpus.TRUTH.items():
+        assert len(entry) in (2, 3), key
+        cwe, band, floor = (tuple(entry) + (None,))[:3]
         assert cwe is None or cwe.startswith("CWE-"), key
         assert band in metrics.SEVERITY_BANDS, key
+        if floor is not None:
+            assert floor in metrics.SEVERITY_BANDS, key
+            assert metrics.SEVERITY_BANDS.index(floor) >= metrics.SEVERITY_BANDS.index(band), \
+                f"{key}: floor {floor} is above ceiling {band}"
+    # Floors exist where they are clear: every weak-crypto and hardcoded-secret key has one.
+    for key, entry in corpus.TRUTH.items():
+        if key.startswith(("weak-crypto/", "hardcoded-secret/")):
+            assert len(entry) == 3 and entry[2], f"{key} has no severity floor"
     with pytest.raises(KeyError):
         metrics.grade_claims([], {"hardening/made-up"}, {})
 
@@ -545,9 +555,188 @@ def test_severity_and_cwe_are_graded_against_ground_truth():
     # A fixture can tighten a ceiling for itself without changing the CWE.
     fx = corpus.Fixture("x", lambda: b"", expected={"weak-crypto/rc4"}, rationale="r" * 50,
                         expected_severity={"weak-crypto/rc4": "MEDIUM"})
-    assert fx.truth() == {"weak-crypto/rc4": ("CWE-327", "MEDIUM")}
+    assert fx.truth() == {"weak-crypto/rc4": ("CWE-327", "MEDIUM", "MEDIUM")}
     tightened = metrics.grade_claims(findings[:1], fx.expected, fx.truth())
     assert tightened["severity_overclaims"] == ["weak-crypto/rc4: HIGH above MEDIUM"]
+
+
+def test_severity_is_normalised_by_the_product_and_unreadable_severity_is_a_defect():
+    """"8.1" is a CVSS score (HIGH) and must overclaim a MEDIUM ceiling; "Severe" is no band at
+    all and must not slip through as "below INFO"."""
+    truth = {"weak-crypto/md5": ("CWE-328", "MEDIUM", "LOW")}
+    md5 = {"vuln_type": "weak_crypto", "title": "Weak crypto: MD5", "cwe": "CWE-328"}
+
+    scored = metrics.grade_claims([{**md5, "severity": "8.1"}], set(truth), truth)
+    assert scored["severity_overclaims"] == ["weak-crypto/md5: HIGH above MEDIUM"]
+    assert scored["unparseable_severities"] == []
+
+    vague = metrics.grade_claims([{**md5, "severity": "Severe"}], set(truth), truth)
+    assert vague["unparseable_severities"] == ["weak-crypto/md5: 'Severe'"]
+    assert vague["severity_overclaims"] == [] and vague["severity_understatements"] == []
+    assert metrics.SEVERITY_BANDS == ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
+
+    row = {"fixture": "f", **vague}
+    summary = metrics.breakdown([row])
+    assert summary["unparseable_severities"] == 1
+    assert "f: unparseable severity weak-crypto/md5: 'Severe'" in summary["claim_defects"]
+
+
+def test_a_severity_below_its_floor_is_an_understatement(tmp_path, monkeypatch):
+    """RC4 dropping from HIGH to INFO kept precision and recall and used to pass."""
+    from benchmarks import run as runner
+    from reforge import static_analysis
+
+    truth = {"weak-crypto/rc4": ("CWE-327", "HIGH", "MEDIUM")}
+    rc4 = {"vuln_type": "weak_crypto", "title": "Weak crypto: RC4", "cwe": "CWE-327"}
+    assert metrics.grade_claims([{**rc4, "severity": "INFO"}], set(truth), truth)[
+        "severity_understatements"] == ["weak-crypto/rc4: INFO below MEDIUM"]
+    assert not metrics.grade_claims([{**rc4, "severity": "MEDIUM"}], set(truth), truth)[
+        "severity_understatements"]
+
+    real = static_analysis.analyze
+
+    def muted(path):
+        result = real(path)
+        for f in result.get("findings") or []:
+            if metrics.finding_key(f) == "weak-crypto/rc4":
+                f["severity"] = "INFO"
+        return result
+
+    monkeypatch.setattr(static_analysis, "analyze", muted)
+    current = _run_corpus(tmp_path)
+    assert current["summary"]["recall"] == _baseline()["summary"]["recall"]
+    problems = runner.compare(current, _baseline())
+    assert any(p.startswith("severity understatements rose") for p in problems), problems
+    assert ("new claim defect: pe_vulnerable_components.exe: severity understatement "
+            "weak-crypto/rc4: INFO below MEDIUM") in problems
+
+
+def test_every_finding_under_a_key_is_cwe_graded():
+    """A second finding under the same key with a wrong CWE used to go unnoticed."""
+    truth = {"weak-crypto/rc4": ("CWE-327", "HIGH", "MEDIUM")}
+    rc4 = {"vuln_type": "weak_crypto", "title": "Weak crypto: RC4", "severity": "HIGH"}
+    graded = metrics.grade_claims([{**rc4, "cwe": "CWE-327"}, {**rc4, "cwe": "CWE-326"}],
+                                  set(truth), truth)
+    assert graded["cwe_mismatches"] == ["weak-crypto/rc4: reported CWE-326, expected CWE-327"]
+    # And the severity checks see every finding too: the worst against the ceiling, the
+    # mildest against the floor.
+    mixed = metrics.grade_claims([{**rc4, "cwe": "CWE-327", "severity": "CRITICAL"},
+                                  {**rc4, "cwe": "CWE-327", "severity": "LOW"}],
+                                 set(truth), truth)
+    assert mixed["severity_overclaims"] == ["weak-crypto/rc4: CRITICAL above HIGH"]
+    assert mixed["severity_understatements"] == ["weak-crypto/rc4: LOW below MEDIUM"]
+
+
+# The baseline records known defects (2 false positives, CWE mismatches, a severity overclaim).
+# Counting them is not enough: fixing one and introducing another kept every count equal. These
+# are the code review's three reproductions; each must now fail by name.
+def _patched_analyze(monkeypatch, edit):
+    from reforge import static_analysis
+
+    real = static_analysis.analyze
+
+    def patched(path):
+        result = real(path)
+        result["findings"] = edit(Path(path).name, list(result.get("findings") or []))
+        return result
+
+    monkeypatch.setattr(static_analysis, "analyze", patched)
+
+
+_PLANTED_SECRET = {"title": "Hardcoded secret: Plaintext password", "severity": "LOW",
+                   "status": "INDICATOR", "vuln_type": "hardcoded_secret", "cwe": "CWE-798",
+                   "evidence_source": "string scan", "evidence_type": "redacted match"}
+
+
+def _drop_ui_label_fp(name, findings):
+    if name == "pe_password_ui_label.exe":
+        return [f for f in findings
+                if metrics.finding_key(f) != "hardcoded-secret/plaintext-password"]
+    return findings
+
+
+def test_review_b_a_fixed_fp_cannot_pay_for_a_new_one(tmp_path, monkeypatch):
+    from benchmarks import run as runner
+
+    def edit(name, findings):
+        findings = _drop_ui_label_fp(name, findings)
+        if name == "elf_arm_hardened":
+            findings.append(dict(_PLANTED_SECRET))
+        return findings
+
+    _patched_analyze(monkeypatch, edit)
+    current = _run_corpus(tmp_path)
+    base = _baseline()
+    assert current["summary"]["false_positives"] == base["summary"]["false_positives"]
+    problems = runner.compare(current, base)
+    assert "new false positive: elf_arm_hardened::hardcoded-secret/plaintext-password" in problems
+    # The fix is an improvement, not a problem.
+    assert not any("pe_password_ui_label" in p for p in problems), problems
+
+
+def test_review_c_a_fixed_cwe_cannot_pay_for_a_new_mismatch(tmp_path, monkeypatch):
+    from benchmarks import run as runner
+
+    def edit(name, findings):
+        for f in findings:
+            key = metrics.finding_key(f)
+            if name == "pe_unhardened.exe" and key == "hardening/dep-nx":
+                f["cwe"] = "CWE-693"
+            if name == "pe32_unhardened.exe" and key == "hardening/control-flow-guard":
+                f["cwe"] = "CWE-119"
+        return findings
+
+    _patched_analyze(monkeypatch, edit)
+    current = _run_corpus(tmp_path)
+    base = _baseline()
+    assert current["summary"]["cwe_mismatches"] == base["summary"]["cwe_mismatches"]
+    problems = runner.compare(current, base)
+    assert problems == [
+        "new claim defect: pe32_unhardened.exe: CWE mismatch hardening/control-flow-guard: "
+        "reported CWE-119, expected CWE-693"], problems
+
+
+def test_review_e_a_new_fp_on_a_negative_fixture_fails(tmp_path, monkeypatch):
+    from benchmarks import run as runner
+
+    def edit(name, findings):
+        findings = _drop_ui_label_fp(name, findings)
+        if name == "sys_minimal_driver.sys":
+            findings.append(dict(_PLANTED_SECRET))
+        return findings
+
+    _patched_analyze(monkeypatch, edit)
+    problems = runner.compare(_run_corpus(tmp_path), _baseline())
+    assert ("new false positive: sys_minimal_driver.sys::hardcoded-secret/plaintext-password"
+            in problems), problems
+
+    # And the negative-fixture count is gated in its own right: trade the duplicate on a
+    # positive fixture for a false positive on a negative one.
+    def trade(name, findings):
+        if name == "pe_hardcoded_db_password.exe":
+            return [f for f in findings
+                    if metrics.finding_key(f) != "hardcoded-secret/plaintext-password"]
+        if name == "sys_minimal_driver.sys":
+            findings.append(dict(_PLANTED_SECRET))
+        return findings
+
+    monkeypatch.undo()                                  # drop the first patch before the second
+    _patched_analyze(monkeypatch, trade)
+    (tmp_path / "trade").mkdir()
+    current = _run_corpus(tmp_path / "trade")
+    assert current["summary"]["false_positives"] == _baseline()["summary"]["false_positives"]
+    problems = runner.compare(current, _baseline())
+    assert any(p.startswith("false positives on negative fixtures rose: 1 -> 2")
+               for p in problems), problems
+
+
+def test_the_class_table_does_not_lead_with_hardening():
+    lines = metrics.render_breakdown({"by_class": {
+        "hardening": {"tp": 55, "fp": 0, "fn": 0, "precision": 1.0, "recall": 1.0},
+        "weak-crypto": {"tp": 2, "fp": 0, "fn": 0, "precision": 1.0, "recall": 1.0}}})
+    rows = [line.split()[0] for line in lines[1:]]
+    assert rows == ["weak-crypto", "hardening"]
+    assert "(context)" in lines[2]
 
 
 def test_a_planted_severity_drift_fails_the_gate(tmp_path, monkeypatch):
@@ -595,17 +784,25 @@ def test_the_committed_baseline_records_the_per_class_view():
     data = _baseline()
     assert data["schema"] >= 2
     summary = data["summary"]
-    for field in ("by_class", "by_cwe", "severity_overclaims", "cwe_mismatches"):
+    for field in ("by_class", "by_cwe", "severity_overclaims", "severity_understatements",
+                  "unparseable_severities", "cwe_mismatches", "claim_defects",
+                  "false_positive_ids", "false_positives_on_negative_fixtures"):
         assert field in summary, f"the baseline does not record {field}"
     for group in list(summary["by_class"].values()) + list(summary["by_cwe"].values()):
         assert {"tp", "fp", "fn", "precision", "recall"} <= set(group)
 
 
-def test_the_packing_finding_carries_a_cwe(tmp_path):
-    """The two packing findings were the whole evidence-completeness gap (0.968)."""
+def test_packing_findings_carry_no_cwe(tmp_path):
+    """Packing blocks analysis; it is not a weakness in the client's software, so no CWE may be
+    attached to make the evidence-completeness number look better. Ground truth agrees."""
     from reforge import static_analysis
 
-    fixture = next(f for f in corpus.fixtures() if f.name == "pe_packed.exe")
-    result = static_analysis.analyze(str(fixture.write(tmp_path)))
-    packed = [f for f in result["findings"] if f.get("vuln_type") == "packing"]
-    assert packed and all(f.get("cwe") == "CWE-656" for f in packed)
+    for name in ("pe_packed.exe", "pe_compressed_resources.exe"):
+        fixture = next(f for f in corpus.fixtures() if f.name == name)
+        result = static_analysis.analyze(str(fixture.write(tmp_path)))
+        packed = [f for f in result["findings"] if f.get("vuln_type") == "packing"]
+        assert packed and all(not f.get("cwe") for f in packed), name
+    for key in ("packing/likely-packed-obfuscated",
+                "packing/high-entropy-resource-section-informational"):
+        assert corpus.TRUTH[key][0] is None
+        assert corpus.TRUTH[key][1] in ("INFO", "LOW")
