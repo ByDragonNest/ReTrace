@@ -373,7 +373,14 @@ def test_a_recorded_tape_refuses_a_binary_with_another_sha256(tmp_path, corpus_s
     with pytest.raises(scenario.ScenarioError, match="does not match"):
         scenario.build_target(rec, tmp_path)
     ok = _with(sc, build_dir=str(tmp_path), origin="recorded", sha=good)
-    assert scenario.build_target(ok, tmp_path) == built
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    analysed = scenario.build_target(ok, run_dir)
+    # The run analyses a copy of the bytes whose sha256 was checked, in its own directory: a
+    # build dir swapped after the check does not change what is scored.
+    assert analysed == run_dir / "ScanBridge.exe" and analysed.read_bytes() == b"MZ not a program"
+    built.write_bytes(b"MZ swapped after the check")
+    assert analysed.read_bytes() == b"MZ not a program"
     missing = _with(sc, build_dir=str(tmp_path / "none"), origin="recorded", sha=good)
     with pytest.raises(scenario.ScenarioError, match="no built binary"):
         scenario.build_target(missing, tmp_path)
@@ -441,16 +448,31 @@ def test_build_scripts_pin_the_toolchain_and_run_nothing_of_the_repository():
 
 
 def _require_build_dir(build_dir):
-    return subprocess.run(["bash", "-c", '. "$1"; require_build_dir', "x",
-                           str(TARGETS / "toolchain.sh")], env={**os.environ, "BUILD_DIR":
-                          str(build_dir)}, capture_output=True, text=True, timeout=30)
+    # A minimal environment (no inherited BASH_ENV) and no start-up files: only toolchain.sh runs.
+    return subprocess.run(["bash", "--norc", "--noprofile", "-c", '. "$1"; require_build_dir',
+                           "x", str(TARGETS / "toolchain.sh")],
+                          env={"PATH": "/usr/bin:/bin", "BUILD_DIR": str(build_dir)},
+                          capture_output=True, text=True, timeout=30)
 
 
 def test_the_build_dir_is_refused_inside_a_git_work_tree_before_it_is_created(tmp_path):
-    inside = TARGETS / "never_created" / "out"
-    res = _require_build_dir(inside)
-    assert res.returncode == 2 and "inside a git work tree" in res.stderr
-    assert not inside.parent.exists()
+    if (ROOT / ".git").exists():          # only in a git checkout: never create it in a tarball
+        inside = TARGETS / "never_created" / "out"
+        res = _require_build_dir(inside)
+        assert res.returncode == 2 and "inside a git work tree" in res.stderr
+        assert not inside.parent.exists()
+    # `..` would be resolved by mkdir after a textual check: refused outright (R1, fix round 2).
+    sneaky = f"{tmp_path}/nonexist/..{TARGETS}/never_created/out"
+    res = _require_build_dir(sneaky)
+    assert res.returncode == 2 and ". or .. components" in res.stderr
+    assert not (TARGETS / "never_created").exists() and not (tmp_path / "nonexist").exists()
+    assert _require_build_dir(f"{tmp_path}/./out").returncode == 2
+    # A symlink into a work tree is caught on the physical path after creation, and what the
+    # call created is removed again.
+    (tmp_path / "wt" / ".git").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "wt")
+    res = _require_build_dir(tmp_path / "link" / "new" / "out")
+    assert res.returncode == 2 and not (tmp_path / "wt" / "new").exists()
     (tmp_path / "repo" / ".git").mkdir(parents=True)        # any work tree, not only this one
     res = _require_build_dir(tmp_path / "repo" / "a" / "b")
     assert res.returncode == 2 and not (tmp_path / "repo" / "a").exists()
@@ -697,3 +719,28 @@ def test_a_build_path_stays_inside_the_build_dir(tmp_path):
     (tmp_path / "t").symlink_to(tmp_path / "elsewhere")
     with pytest.raises(corpus.CorpusError, match="symlink"):
         corpus.built_binary(tmp_path, "t", "stripped", "x.exe")
+
+
+def test_a_huge_decompiled_body_is_refused_quickly(tmp_path):
+    """R2 (fix round 2): a multi-megabyte body would make discovery quadratic; it is refused,
+    and a body just under the cap still loads fast (bisect over literal spans, one call graph)."""
+    import time
+    raw = _spec()
+    body = raw["functions"][-1]["decompiled"]
+    raw["functions"][-1]["decompiled"] = body + "\n".join(
+        '  puts("x"); scan_usage();' for _ in range(20000))
+    t0 = time.perf_counter()
+    with pytest.raises(corpus.CorpusError, match="decompiled text above"):
+        corpus.Spec(raw, tmp_path)
+    assert time.perf_counter() - t0 < 2
+    raw = _spec()
+    filler = '  puts("x"); scan_usage(); value = strtoul("1",(char **)0x0,10);\n'
+    room = corpus.MAX_CODE_BYTES - len(raw["functions"][-1]["decompiled"]) - 64
+    raw["functions"][-1]["decompiled"] = raw["functions"][-1]["decompiled"].replace(
+        "  return (uint)", filler * (room // len(filler)) + "  return (uint)")
+    t0 = time.perf_counter()
+    spec = corpus.Spec(raw, tmp_path)
+    graph = spec.callees()
+    corpus.expand_templates({"x": ["{site:main:scan_usage}"] * 200}, spec, "stripped")
+    assert len(graph) > 10000
+    assert time.perf_counter() - t0 < 5

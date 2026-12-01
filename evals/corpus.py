@@ -65,6 +65,8 @@ CALLERS_LIMIT = 5
 #: discovery): a section, and the number of functions, strings and globals.
 MAX_SECTION_BYTES = 16 * 1024 * 1024
 MAX_ITEMS = 4096
+#: Decompiled C per function (each view): the call graph and the references are read from it.
+MAX_CODE_BYTES = 256 * 1024
 
 _HEADER = """\
 # AUTHORED, NOT RECORDED. Rendered by `python3 -m evals.corpus author` from target.yaml, which
@@ -180,6 +182,9 @@ class Spec:
             raise CorpusError(f"{self.name}: no functions")
         top = (1 << self.bits) - 1
         for f in self.functions:
+            if max(len(f.decompiled), len(f.stripped), len(f.disassembly)) > MAX_CODE_BYTES:
+                raise CorpusError(f"{self.name}: {f.name}: decompiled text above "
+                                  f"{MAX_CODE_BYTES} bytes")
             if not (0 < f.size <= MAX_SECTION_BYTES) or f.address < 0 or f.end > top:
                 raise CorpusError(f"{self.name}: {f.name} ({f.address:#x}, size {f.size:#x}) "
                                   f"is not a {self.bits}-bit address range of at most "
@@ -331,7 +336,13 @@ class Spec:
         """(caller, callee, call site) for every call the decompiled C shows, in address order.
 
         A call site is placed inside the caller in proportion to where the call appears in its
-        text: authored, but always inside the function and in order."""
+        text: authored, but always inside the function and in order. Computed once per spec."""
+        cached = getattr(self, "_callees", None)
+        if cached is None:
+            cached = self._callees = self._compute_callees()
+        return list(cached)
+
+    def _compute_callees(self) -> List[Tuple[Function, str, int]]:
         known = [f.name for f in self.functions] + [n for v in self.imports.values() for n in v]
         pattern = re.compile(r"(?<![A-Za-z0-9_])(" + "|".join(map(re.escape, sorted(
             known, key=len, reverse=True))) + r")\s*\(")
@@ -392,9 +403,18 @@ class Spec:
 
 
 def _outside_literals(pattern: "re.Pattern[str]", text: str) -> Iterable["re.Match[str]"]:
-    literals = [(m.start(), m.end()) for m in _LITERAL.finditer(text)]
+    """Matches of `pattern` that do not start inside a string literal. The literal spans are
+    sorted and disjoint, so each match is placed with a binary search (linearithmic, not
+    matches x literals)."""
+    import bisect
+
+    starts, ends = [], []
+    for m in _LITERAL.finditer(text):
+        starts.append(m.start())
+        ends.append(m.end())
     for m in pattern.finditer(text):
-        if not any(lo <= m.start() < hi for lo, hi in literals):
+        i = bisect.bisect_right(starts, m.start()) - 1
+        if i < 0 or m.start() >= ends[i]:
             yield m
 
 
@@ -717,7 +737,7 @@ def expand_templates(obj: Any, spec: Spec, variant: str) -> Any:
                 return spec.display(f.name, variant)
             if kind == "addr":
                 return f"0x{f.address:x}"
-            sites = [site for caller, name, site in spec.callees()
+            sites = [site for caller, name, site in spec.callees()   # cached per spec
                      if caller.name == f.name and name == callee]
             if not sites:
                 raise CorpusError(f"{spec.name}: {fn_name} never calls {callee}")
@@ -795,11 +815,12 @@ def expand(base: Any, raw: Dict[str, Any]) -> List[Any]:
     return out
 
 
-def resolve_build(scenario: Any) -> Optional[Path]:
-    """The built binary a `--build-dir` run analyses, checked: None without a build dir. Refused:
-    an authored tape (nothing to check against), a path that leaves the build dir or goes through
-    a symlink, a missing file, a sha256 other than the one the tape was recorded from. Nothing is
-    written and nothing is executed."""
+def resolve_build(scenario: Any) -> Optional[bytes]:
+    """The bytes of the built binary a `--build-dir` run analyses, checked: None without a build
+    dir. Refused: an authored tape (nothing to check against), a path that leaves the build dir
+    or goes through a symlink, a missing file, a sha256 other than the one the tape was recorded
+    from. The file is read ONCE and the sha256 is taken of those bytes, so what is checked is
+    what is analysed (`build_target` analyses a copy of them). Nothing is executed."""
     info = scenario.corpus or {}
     prov = info.get("provenance") or {}
     build_dir = info.get("build_dir")
@@ -812,22 +833,27 @@ def resolve_build(scenario: Any) -> Optional[Path]:
     path = built_binary(Path(build_dir), info["target"], info["variant"], info["binary"])
     if not path.is_file():
         raise CorpusError(f"{scenario.id}: no built binary at {path}; run build.sh first")
-    got = _sha(path)
+    data = path.read_bytes()
+    got = hashlib.sha256(data).hexdigest()
     if got != str(prov.get("binary_sha256")).lower():
         raise CorpusError(f"{scenario.id}: built binary sha256 {got} does not match the "
                           f"tape's {prov.get('binary_sha256')}: the build is not the one the "
                           "tape was recorded from (toolchain drift or a non-reproducible "
                           "build); refusing to score it")
-    return path
+    return data
 
 
 def build_target(scenario: Any, directory: Path) -> Path:
-    """The file the run analyses statically. With `--build-dir`, the built binary (checked by
-    `resolve_build`); without, the header-and-data stand-in (the tapes answer every tool call
-    either way). Nothing is executed."""
+    """The file the run analyses statically, written into the run's directory. With
+    `--build-dir`, a copy of the checked bytes of the built binary (`resolve_build`), so the
+    build dir can change afterwards without changing what is scored; without, the
+    header-and-data stand-in (the tapes answer every tool call either way). Nothing is
+    executed."""
     built = resolve_build(scenario)
     if built is not None:
-        return built
+        path = Path(directory) / Path(str((scenario.corpus or {}).get("binary") or "target.exe")).name
+        path.write_bytes(built)
+        return path
     spec = load_spec(scenario.directory)
     path = Path(directory) / spec.binary
     path.write_bytes(spec.standin())

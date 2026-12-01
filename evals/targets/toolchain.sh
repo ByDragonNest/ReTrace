@@ -61,26 +61,44 @@ require_toolchain() {
 # Refuse a BUILD_DIR inside any git work tree, decided BEFORE anything is created: walk from the
 # directory (or its nearest existing ancestor) up to /, looking for .git (a directory, or the file
 # a worktree has). Anything that cannot be decided is refused.
+_inside_work_tree() {           # $1: a physical (pwd -P) directory; true when any ancestor has .git
+    local d="$1"
+    while :; do
+        [ -e "$d/.git" ] && return 0
+        [ "$d" = "/" ] && return 1
+        d="$(dirname "$d")"
+    done
+}
+
 require_build_dir() {
     [ -n "${BUILD_DIR:-}" ] || die "set BUILD_DIR to a directory outside any git work tree"
     case "$BUILD_DIR" in
         /*) ;;
         *) die "BUILD_DIR must be an absolute path" ;;
     esac
-    local probe="$BUILD_DIR"
+    # No `.` or `..` component: mkdir resolves them after a textual check would have passed.
+    case "/$BUILD_DIR/" in
+        */../*|*/./*) die "BUILD_DIR must not contain . or .. components" ;;
+    esac
+    # 1) Before anything is created: the nearest existing ancestor, physically resolved.
+    local probe="$BUILD_DIR" first_new=""
     while [ ! -d "$probe" ]; do
         [ -e "$probe" ] && die "BUILD_DIR ($BUILD_DIR) leads through a non-directory"
+        first_new="$probe"
         probe="$(dirname "$probe")"
     done
     local d
     d="$(cd "$probe" 2>/dev/null && pwd -P)" || die "cannot resolve $probe: refusing BUILD_DIR"
     [ -n "$d" ] || die "cannot resolve $probe: refusing BUILD_DIR"
-    while :; do
-        [ -e "$d/.git" ] && die "BUILD_DIR ($BUILD_DIR) is inside a git work tree ($d): binaries are never committed"
-        [ "$d" = "/" ] && break
-        d="$(dirname "$d")"
-    done
-    mkdir -p "$BUILD_DIR"
+    _inside_work_tree "$d" && die "BUILD_DIR ($BUILD_DIR) is inside a git work tree ($d): binaries are never committed"
+    # 2) After creation: the directory itself, physically resolved (symlinks followed). Refused:
+    # what this call created is removed again.
+    mkdir -p "$BUILD_DIR" || die "cannot create $BUILD_DIR"
+    d="$(cd "$BUILD_DIR" 2>/dev/null && pwd -P)" || d=""
+    if [ -z "$d" ] || _inside_work_tree "$d"; then
+        [ -n "$first_new" ] && rm -rf -- "$first_new"
+        die "BUILD_DIR ($BUILD_DIR) resolves inside a git work tree or cannot be resolved: binaries are never committed"
+    fi
 }
 
 # compile_link <srcdir> <outdir> <arch> <variant> <binary> <extra cflags> <libs> <sources...>

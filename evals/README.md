@@ -147,7 +147,8 @@ python3 -m evals.corpus author [--check]                      # re-render author
    difference means `target.yaml` and `truth.yaml` take the linker map's addresses. `target.yaml`
    assumes the stripped variant's code sits where the symbols variant's does; lld may still move
    `.rdata`/`.data` (the debug directory), which is why both maps are checked. `BUILD_DIR` is refused
-   inside any git work tree, before anything is created: binaries are never committed.
+   inside any git work tree (no `.`/`..` components; checked before anything is created and again
+   on the physical path after): binaries are never committed.
 2. Open each variant in Ghidra (GhidraMCP plugin) and record every tool answer the scenario's
    tape holds into `tapes/<variant>.yaml` with `origin: recorded`, the binary's sha256 (64 hex),
    `recorded_with` (Ghidra, plugin and bridge versions) and the `source_sha256` of the `src/` it was
@@ -160,7 +161,8 @@ python3 -m evals.corpus author [--check]                      # re-render author
    `DIR/<target>/<variant>/<binary>` instead of the stand-in; every build is checked before any run
    starts, and a binary whose sha256 differs from its tape's, a path through a symlink, or an
    authored tape stops the invocation (exit 2). Without `--build-dir` a recorded tape is printed
-   as "recorded (unverified)". The binary is hashed and read, never executed.
+   as "recorded (unverified)". The binary is read once, its sha256 checked on those bytes, and the
+   run analyses a copy of them in its own directory; it is never executed.
 
 ## Models
 
