@@ -593,6 +593,35 @@ def end_transport_record(token) -> None:
         _TRANSPORT.set(None)
 
 
+class unmetered:
+    """`with unmetered():` - requests made inside are not part of the metered model call around
+    them (W2-15: the local provider's server probes, `/api/version`, `/api/ps`, `/api/show`).
+
+    They still pass `attempt_hook` and the egress ledger; only the call's transport record is
+    hidden from them, so they are neither attempts nor billed responses of the call. The time
+    spent inside is added to the record's `unmetered_s`, which `MeteredCall` takes off the
+    call's duration: a probe is not time spent waiting for the model.
+    """
+
+    def __enter__(self):
+        import time as _time
+        self._record = _TRANSPORT.get()
+        self._token = _TRANSPORT.set(None)
+        self._t0 = _time.perf_counter()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        import time as _time
+        try:
+            _TRANSPORT.reset(self._token)
+        except (ValueError, RuntimeError):   # exited in another context: put the record back
+            _TRANSPORT.set(self._record)
+        if self._record is not None:
+            self._record["unmetered_s"] = (float(self._record.get("unmetered_s", 0.0) or 0.0)
+                                           + (_time.perf_counter() - self._t0))
+        return False
+
+
 async def response_hook(response) -> None:
     """httpx `response` event hook: counts the responses of the metered call, and the billable
     (2xx) ones."""

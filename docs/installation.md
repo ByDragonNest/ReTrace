@@ -178,7 +178,11 @@ than it is truncated, and the model silently loses the start of the conversation
 OpenAI-compatible endpoint (`/v1`) ignores any per-request context size, and Ollama's own default
 is small (4,096 tokens on a 16 GB Mac). So on the first call ReTrace asks the server
 `GET /api/version`; when it is Ollama, every request goes to Ollama's native `/api/chat` with
-`options.num_ctx` set to `local_num_ctx` (same tools, same model, same settings). Other
+`options.num_ctx` set to `local_num_ctx` (same tools, same model, same temperature). On the
+native API `top_p` is the one in the model's Modelfile and `local_keep_alive` (default 30 minutes)
+always applies, so the model stays loaded between steps; older Ollama releases filled in
+`top_p=1.0` on `/v1` and dropped `keep_alive` there, so on those the sampling moves to the
+model's own defaults. Other
 OpenAI-compatible servers (llama.cpp, LM Studio, vLLM) keep the `/v1` path; set their context on
 the server itself (for example `llama-server -c 16384`).
 
@@ -197,7 +201,10 @@ minutes while it is short). If Ollama is reachable only through `/v1` (a proxy t
 nothing else), ReTrace recognises Ollama by its answers, cannot set or read the context, and says
 so: set `OLLAMA_CONTEXT_LENGTH` on the server. The probes (`/api/version`, `/api/ps`, and
 `/api/show` when the served context is short) carry no project data; they pass the same gate as
-the model requests and appear in the egress ledger with purpose `server_probe`. A larger window
+the model requests and appear in the egress ledger with purpose `server_probe`. Like the model
+requests, they carry `local_api_key` as a bearer token, to the configured host only (no redirect
+is followed). They are not part of the model call's accounting (attempts, cost, model time). The
+served context is also in the provider's `served_context()`, which an evaluation run records. A larger window
 costs memory: on a 16 GB machine `qwen3:8b` at 16,384 tokens fits; if Ollama starts spilling to
 the CPU, lower `local_num_ctx` rather than accept truncation silently.
 

@@ -188,7 +188,7 @@ def test_a_loopback_request_reaches_its_own_server(ledger, monkeypatch):
     capture.shutdown()
     sent = _split_probe(seen)
     assert len(sent) == 1 and "CLIENTCODE_SENTINEL" in sent[0][2]
-    assert mg.ledger()[0]["detail"]["off_host"] is False
+    assert _payload_entries()[0]["detail"]["off_host"] is False
 
 
 def test_every_sdk_retry_is_recorded(ledger, monkeypatch):
