@@ -105,8 +105,12 @@ _NAME_ARGS = ("name", "symbol", "function", "function_name", "symbol_name", "fun
 # GhidraMCP's reference line: `From <addr>` (no `0x`; an address-space prefix may precede it),
 # then ` in <function>` and a trailing `[<REFTYPE>]`. Only the head is a regex; the tail is
 # split with string operations (linear on any input).
-_GHIDRA_HEAD_RE = re.compile(r"\s*from\s+(?:[A-Za-z_]\w{0,31}:)?(?:0x)?(?P<addr>[0-9a-fA-F]{6,16})"
-                             r"(?=\s|$)", re.IGNORECASE)
+# Separators are ASCII space and tab only, and lines end at "\n" only (`_lines`): U+0085,
+# U+2028/U+2029 and U+00A0 inside a target-chosen function name must not start or shape a
+# forged reference line (W2-10 review).
+_GHIDRA_HEAD_RE = re.compile(r"[ \t]*from[ \t]+(?:[A-Za-z_][A-Za-z0-9_]{0,31}:)?(?:0x)?"
+                             r"(?P<addr>[0-9a-fA-F]{6,16})(?=[ \t]|$)", re.IGNORECASE)
+_SEP = " \t"
 _RTYPE_RE = re.compile(r"[A-Za-z_]{1,40}")
 
 # Legacy generic parser (`_parse_callsites` only; the job never uses it).
@@ -155,6 +159,12 @@ def _is_call_ref(rtype: str) -> bool:
     return "CALL" in t or "JUMP" in t
 
 
+def _lines(text: str) -> List[str]:
+    """Lines split at "\n" only (a trailing "\r" dropped): `str.splitlines` also breaks at
+    U+0085, U+2028 and U+2029, which a function name from the target can contain."""
+    return [ln[:-1] if ln.endswith("\r") else ln for ln in (text or "").split("\n")]
+
+
 def _split_ghidra(line: str) -> Optional[Tuple[str, str, str]]:
     """(address, function, reftype) of a GhidraMCP reference line; reftype "" when it cannot be
     read from the end of the line. None when the line is not in that shape at all."""
@@ -162,17 +172,17 @@ def _split_ghidra(line: str) -> Optional[Tuple[str, str, str]]:
     if not m:
         return None
     addr = _norm_addr(m.group("addr"))
-    rest = line[m.end():].rstrip()
+    rest = line[m.end():].rstrip(_SEP)
     rtype = ""
     if rest.endswith("]"):
         i = rest.rfind("[")
-        if i >= 0 and _RTYPE_RE.fullmatch(rest[i + 1:-1]) and (i == 0 or rest[i - 1].isspace()):
+        if i >= 0 and _RTYPE_RE.fullmatch(rest[i + 1:-1]) and (i == 0 or rest[i - 1] in _SEP):
             rtype = rest[i + 1:-1].upper()
-            rest = rest[:i].rstrip()
+            rest = rest[:i].rstrip(_SEP)
     func = ""
-    body = rest.lstrip()
-    if body[:2].lower() == "in" and (len(body) == 2 or body[2].isspace()):
-        func = body[2:].strip()
+    body = rest.lstrip(_SEP)
+    if body[:2].lower() == "in" and (len(body) == 2 or body[2] in _SEP):
+        func = body[2:].strip(_SEP)
     elif body:
         rtype = ""                         # unknown text after the address: not our shape
     return addr, func, rtype
@@ -185,7 +195,7 @@ def _parse_xrefs(text: str, symbol: str = "") -> Tuple[List[Dict[str, str]], int
     out: List[Dict[str, str]] = []
     seen = set()
     other = 0
-    for line in (text or "").splitlines():
+    for line in _lines(text):
         parts = _split_ghidra(line)
         if parts is None:
             continue
@@ -209,7 +219,7 @@ def _parse_callsites(text: str, max_sites: int = 5) -> List[Dict[str, str]]:
     sites = [{"function": s["function"], "callsite": s["callsite"]}
              for s in _parse_xrefs(text)[0]]
     seen = {(s["function"], s["callsite"]) for s in sites}
-    for line in (text or "").splitlines():
+    for line in _lines(text):
         if len(sites) >= max_sites:
             break
         if _split_ghidra(line) is not None or _ERROR_LINE.match(line):
@@ -420,7 +430,7 @@ async def query_sinks(info, symbols: List[str], *, call: Optional[Caller],
         res["other_refs"] = other
         res["budget_cut"] = max(0, min(len(sites), max_sites) - keep)
         cut = len(sites) - len(res["sites"])
-        page_full = len(text.splitlines()) >= page
+        page_full = len(_lines(text)) >= page
         res["truncated"] = f"≥{cut}" if page_full and cut else cut
         remaining -= len(res["sites"])
         if res["sites"] and record and evidence_left > 0:

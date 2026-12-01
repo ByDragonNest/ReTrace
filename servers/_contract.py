@@ -23,12 +23,84 @@ Only `mcp` is imported here, so a server that uses this module stays as standalo
 from __future__ import annotations
 
 import functools
+import re
 import threading
 from typing import Any, Callable, Optional
 
 from mcp.server.fastmcp.exceptions import ToolError
 
-__all__ = ["ToolError", "offload"]
+__all__ = ["ToolError", "offload", "local_path_problem", "is_network_path", "refuse_network_path"]
+
+#: `X:` - a drive letter, mapped network drives included (the operator mapped them).
+_DRIVE = re.compile(r"[A-Za-z]:(?:\\|$)")
+#: A device name in `\\.\<name>`: one component, nothing that walks further.
+_DEVICE_NAME = re.compile(r"[A-Za-z0-9_.$ {}-]{1,128}")
+#: Device objects that are, or front, a network or remote file system. `\\.\GLOBALROOT\Device\X`
+#: is accepted for one of these never, and their names are also matched loosely (any name with
+#: one of these words), so a redirector this list does not know by name is still refused.
+_REDIRECTOR_WORDS = ("mup", "redirector", "rdr", "rdpdr", "lanman", "webdav", "smb", "dfs",
+                     "nfs", "hgfs", "prlfs", "9p", "csc", "mailslot", "tsclient", "vmsmb")
+
+
+def _is_redirector(name: str) -> bool:
+    low = name.lower()
+    return any(word in low for word in _REDIRECTOR_WORDS)
+
+
+def local_path_problem(path: str, *, device: bool = False) -> str:
+    """Why `path` may NOT be opened on Windows, or "" when it may (W2-10, an allow-list).
+
+    On Windows, opening a path that reaches the network redirector - even checking that it
+    exists - sends the analyst's NTLM credentials to another host. The spellings that get there
+    are many (`\\\\host`, `\\\\?\\UNC\\`, `\\??\\UNC\\`, `\\\\?\\GLOBAL\\UNC\\`, GLOBALROOT with
+    `GLOBAL??`, `DosDevices`, `Device\\Mup`, `Device\\RdpDr`...), so a deny-list always misses
+    one. Accepted, after turning `/` into `\\`:
+
+    * a path that does not start with two separators or `\\??\\`: a drive path (`C:\\...`, a
+      mapped drive included), a POSIX path, a relative path or an 8.3 name;
+    * `\\\\?\\X:\\...` and `\\??\\X:\\...` (the same drive path in the NT namespace; service
+      image paths are often written so);
+    * with `device=True` (device_access_check only): `\\\\.\\<name>`, one component, and
+      `\\\\.\\GLOBALROOT\\Device\\<name>`, one component that is not a redirector. Kernel drivers
+      often create only `\\Device\\X`, with no `\\\\.\\X` link, and an unprivileged user reaches
+      them through GLOBALROOT, which is exactly what this check must test.
+
+    Everything else that starts with `\\\\`, `\\??\\` (or their `/` spellings) is refused.
+    """
+    raw = str(path or "").strip()
+    p = raw.replace("/", "\\")
+    if not (p.startswith("\\\\") or p.upper().startswith("\\??\\")):
+        return ""
+    for prefix in ("\\\\?\\", "\\??\\"):
+        if p.startswith(prefix) and _DRIVE.match(p[len(prefix):]):
+            return ""
+    if device and p.startswith("\\\\.\\"):
+        rest = p[4:]
+        if _DEVICE_NAME.fullmatch(rest) and rest.upper() not in ("UNC", "GLOBALROOT", "GLOBAL") \
+                and not _is_redirector(rest):
+            return ""
+        parts = rest.split("\\")
+        if (len(parts) == 3 and parts[0].upper() == "GLOBALROOT" and parts[1].upper() == "DEVICE"
+                and _DEVICE_NAME.fullmatch(parts[2]) and not _is_redirector(parts[2])):
+            return ""
+        return ("only \\\\.\\<device> or \\\\.\\GLOBALROOT\\Device\\<device> naming a local "
+                "device is accepted")
+    return "it is a network (UNC) or object-manager path, not a local drive path"
+
+
+def is_network_path(path: str) -> bool:
+    """Whether `path` may reach another machine (anything `local_path_problem` refuses)."""
+    return bool(local_path_problem(path))
+
+
+def refuse_network_path(path: str, what: str = "path", *, device: bool = False) -> None:
+    """Raise ToolError when `path` is not a local path this server may open."""
+    why = local_path_problem(path, device=device)
+    if why:
+        raise ToolError(f"{what} {path!r} was refused: {why}. Opening a network path would send "
+                        "this machine's Windows credentials to another host. Copy the file to a "
+                        "local drive and pass that path (C:\\...).")
+
 
 #: Worker threads one offloaded tool may hold at a time, running or abandoned.
 DEFAULT_SLOTS = 2

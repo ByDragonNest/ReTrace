@@ -29,6 +29,9 @@ from typing import Any, Dict, List, Tuple
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _contract import refuse_network_path  # noqa: E402
+
 mcp = FastMCP("driver")
 CAP = 14000
 IS_WIN = sys.platform.startswith("win")
@@ -38,7 +41,9 @@ MAX_FILE_BYTES = 64 * 1024 * 1024
 
 
 def _require_readable(path: str) -> None:
-    """Raise ToolError unless `path` is a regular file the static tools may read."""
+    """Raise ToolError unless `path` is a regular file the static tools may read. A network
+    (UNC) path is refused before it is touched: checking it sends Windows credentials out."""
+    refuse_network_path(path)
     if not os.path.isfile(path):
         raise ToolError(f"file not found: {path}. Pass the absolute path of the driver's .sys file.")
     try:
@@ -532,7 +537,9 @@ def device_access_check(device_path: str) -> str:
     authenticated user can, the same bug is a local privilege escalation.
 
     Run this as an UNPRIVILEGED user — running it as administrator answers the wrong question.
-    device_path example: '\\\\.\\MyDriver'."""
+    device_path example: '\\\\.\\MyDriver'. A network (UNC) path is refused: opening one sends
+    this machine's Windows credentials to another host."""
+    refuse_network_path(device_path, "device_path", device=True)
     if not IS_WIN:
         raise ToolError(f"device_access_check requires Windows (current platform: {sys.platform}). "
                         "Run it on the test machine, as an UNPRIVILEGED user.")

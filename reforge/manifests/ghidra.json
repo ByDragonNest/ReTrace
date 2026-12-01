@@ -1,33 +1,21 @@
 {
   "manifest_version": 1,
   "server": "ghidra",
-  "version": "unknown",
-  "author": "LaurieWired/GhidraMCP (third party)",
-  "description": "Static analysis via the external GhidraMCP bridge. Third party: the installed bridge may be a different version from the one vendored in servers/bridge_mcp_ghidra.py, so this manifest CLASSIFIES rather than allow-lists. Every tool of the vendored bridge is declared; a tool it does not declare is treated as write_or_patch and asks for approval, because a name cannot prove a tool is a read.",
+  "version": "1.2.0",
+  "author": "ReTrace (servers/bridge_mcp_ghidra.py, vendored from LaurieWired/GhidraMCP's 1.x bridge, Apache-2.0)",
+  "description": "Static analysis through the bundled Ghidra bridge (servers/bridge_mcp_ghidra.py), which speaks the GhidraMCP plugin's 1.x and 2.x HTTP APIs and returns one text format. This manifest ALLOW-LISTS the bundled bridge's 30 tools: a tool it does not declare is refused. An operator who points the 'ghidra' entry at the upstream GhidraMCP server keeps every tool the two share; tools only upstream has are refused until they are reviewed here. legacy_error_text stays on for the upstream 1.x bridge, which reports a failed HTTP call as ordinary text; the bundled bridge raises ToolError instead and never answers in those shapes.",
   "default_risk_class": "write_or_patch",
   "prerequisites": [
-    "Ghidra with the GhidraMCP plugin on :8080"
+    "Ghidra with the GhidraMCP plugin (release 1.x or 2.x) enabled, listening on 127.0.0.1:8080, and the target program open"
   ],
   "legacy_error_text": true,
-  "allow_undeclared_tools": true,
+  "allow_undeclared_tools": false,
   "tools": [
-    {
-      "name": "assemble",
-      "risk_class": "write_or_patch",
-      "capability": "Modifies the Ghidra project database or the target bytes.",
-      "cost": "fast"
-    },
-    {
-      "name": "create_label",
-      "risk_class": "write_or_patch",
-      "capability": "Modifies the Ghidra project database or the target bytes.",
-      "cost": "fast"
-    },
     {
       "name": "decompile_callers",
       "risk_class": "safe_read",
       "capability": "Decompiles the callers of a function.",
-      "cost": "fast",
+      "cost": "medium",
       "timeout_seconds": 240
     },
     {
@@ -145,33 +133,27 @@
       "cost": "fast"
     },
     {
-      "name": "patch_bytes",
-      "risk_class": "write_or_patch",
-      "capability": "Modifies the Ghidra project database or the target bytes.",
-      "cost": "fast"
-    },
-    {
       "name": "rename_data",
       "risk_class": "write_or_patch",
-      "capability": "Modifies the Ghidra project database or the target bytes.",
+      "capability": "Modifies the Ghidra project database (names, comments, types); never the target file.",
       "cost": "fast"
     },
     {
       "name": "rename_function",
       "risk_class": "write_or_patch",
-      "capability": "Modifies the Ghidra project database or the target bytes.",
+      "capability": "Modifies the Ghidra project database (names, comments, types); never the target file.",
       "cost": "fast"
     },
     {
       "name": "rename_function_by_address",
       "risk_class": "write_or_patch",
-      "capability": "Modifies the Ghidra project database or the target bytes.",
+      "capability": "Modifies the Ghidra project database (names, comments, types); never the target file.",
       "cost": "fast"
     },
     {
       "name": "rename_variable",
       "risk_class": "write_or_patch",
-      "capability": "Modifies the Ghidra project database or the target bytes.",
+      "capability": "Modifies the Ghidra project database (names, comments, types); never the target file.",
       "cost": "fast"
     },
     {
@@ -183,39 +165,33 @@
     {
       "name": "set_decompiler_comment",
       "risk_class": "write_or_patch",
-      "capability": "Modifies the Ghidra project database or the target bytes.",
+      "capability": "Modifies the Ghidra project database (names, comments, types); never the target file.",
       "cost": "fast"
     },
     {
       "name": "set_disassembly_comment",
       "risk_class": "write_or_patch",
-      "capability": "Modifies the Ghidra project database or the target bytes.",
+      "capability": "Modifies the Ghidra project database (names, comments, types); never the target file.",
       "cost": "fast"
     },
     {
       "name": "set_function_prototype",
       "risk_class": "write_or_patch",
-      "capability": "Modifies the Ghidra project database or the target bytes.",
+      "capability": "Modifies the Ghidra project database (names, comments, types); never the target file.",
       "cost": "fast"
     },
     {
       "name": "set_local_variable_type",
       "risk_class": "write_or_patch",
-      "capability": "Modifies the Ghidra project database or the target bytes.",
+      "capability": "Modifies the Ghidra project database (names, comments, types); never the target file.",
       "cost": "fast"
     },
     {
       "name": "string_uses",
       "risk_class": "safe_read",
       "capability": "Lists the code that references a string.",
-      "cost": "fast",
+      "cost": "medium",
       "timeout_seconds": 240
-    },
-    {
-      "name": "write_memory",
-      "risk_class": "write_or_patch",
-      "capability": "Modifies the Ghidra project database or the target bytes.",
-      "cost": "fast"
     }
   ]
 }

@@ -111,7 +111,11 @@ def _nonempty(value: Any) -> bool:
 
 
 def _first_line(text: str) -> str:
-    return text.strip().splitlines()[0] if text.strip() else ""
+    """The first line of a tool's output, ended by "\n" only: `splitlines` also ends it at
+    U+0085/U+2028/U+2029, which target text in that line could use to cut it down to a shape
+    (a hex dump, a "# Trace" header) it does not have."""
+    stripped = text.strip()
+    return stripped.split("\n", 1)[0].rstrip("\r") if stripped else ""
 
 
 _HEX_DUMP = re.compile(r"^[0-9a-fA-F]{2}(?:[0-9a-fA-F\s]*)$")

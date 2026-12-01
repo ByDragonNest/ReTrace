@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "93d915f",
+  "commit": "c739634",
   "harness_version": "2",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -11,7 +11,7 @@
    "local_static": "918c51c68433",
    "local_system": "82d6a76a6de5",
    "local_tools": "5d92652c1698",
-   "reforge_system": "d71d096ee6ed",
+   "reforge_system": "a1e6db24727e",
    "static_analysis": "a92d8727e0ff"
   },
   "provider": "anthropic",
@@ -24,7 +24,7 @@
     "context": "single",
     "history": "a7bd2ab1c1d481d2",
     "messages": 2,
-    "system": "ef282b225437d802",
+    "system": "f40c867b864b26cf",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -74,7 +74,7 @@
     "context": "single",
     "history": "7cf12c4e17cce26c",
     "messages": 4,
-    "system": "77377aa8a0c1076d",
+    "system": "f1e72f0b829a3993",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -126,7 +126,7 @@
     "context": "single",
     "history": "15cd85ccee96f3de",
     "messages": 6,
-    "system": "77377aa8a0c1076d",
+    "system": "f1e72f0b829a3993",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -161,14 +161,14 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0003
   },
   {
    "fingerprint": {
     "context": "single",
     "history": "e0bea04ab7cd2fb5",
     "messages": 8,
-    "system": "77377aa8a0c1076d",
+    "system": "f1e72f0b829a3993",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -203,7 +203,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   }
  ]
 }
