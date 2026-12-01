@@ -232,6 +232,11 @@ that default. The built-in `dynamic` role sets `mode: dynamic`, and so must an o
 `$REFORGE_STATE_DIR/roles/dynamic.md` that also lists `ghidra`: otherwise it gets the static
 tools, and ReTrace logs a warning when it loads the role.
 
+A role may add read-only meta tools with `meta_tools:`. The only one today is `findings_review`,
+which lists the recorded findings with their cited evidence ids, the ids ReTrace could not find,
+and the engine's verdict where it disagrees. The built-in `validator` role sets
+`meta_tools: [findings_review]`; an override of it should too. Unknown names are ignored.
+
 ## MCP servers
 
 `mcp.servers.json` declares which servers to connect to. Resolution order:

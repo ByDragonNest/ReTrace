@@ -70,6 +70,9 @@ def _parse(path: Path) -> Optional[Dict[str, Any]]:
         # Which analysis-mode tools the role's preload pins (agent.resolve_mode_tools).
         "mode": mode,
         "artifacts": scope,
+        # Extra read-only meta tools (agent.ROLE_META_TOOLS); unknown names are ignored there.
+        "meta_tools": ([str(meta["meta_tools"])] if isinstance(meta.get("meta_tools"), str)
+                       else [str(t) for t in (meta.get("meta_tools") or [])]),
         "max_steps": int(meta.get("max_steps") or 25),
         "prompt": body.strip(),
         "source": str(path),
