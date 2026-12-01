@@ -83,6 +83,8 @@ class Session:
         # so the type checker can see them and a typo in `agent.py` is an error, not a new attribute.
         self._call_counts: Dict[str, int] = {}     # identical-call counter (anti-loop), reset per turn
         self._sent_tools: Optional[List[str]] = None   # tool names sent in the current step
+        #: Meta tools a local model loaded by name with search_tools, per role ("" = no role).
+        self._meta_loaded: Dict[str, set] = {}
         self._dbg_state: str = "running"           # dbg_state.RUNNING; last verdict on the debuggee
         self._dbg_neg: int = 0                     # consecutive "not debugging" probes
 

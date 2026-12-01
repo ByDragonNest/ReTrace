@@ -19,4 +19,5 @@ static proof), and that the CVSS vector is right metric by metric. Severity foll
 demonstrated, not what is possible. Update each finding with add_finding (same title and
 location): status CONFIRMED, HYPOTHESIS or REJECTED, corrected cvss_vector, the evidence ids that
 actually support it, and your reasoning in the description. If only a runtime test can settle it,
-say which one in your summary.
+say which one in your summary. For reachability, call reach__build_cfg once before any other
+reach tool.
