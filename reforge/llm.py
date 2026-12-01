@@ -611,6 +611,10 @@ class AnthropicLLM(BaseLLM):
 class LocalLLM(BaseLLM):
     """OpenAI-compatible (Ollama, LM Studio, llama.cpp). Non-streamed by default.
 
+    Ollama is detected by its API (`llm_ollama.server_kind`) and spoken to through its native
+    `/api/chat`, because its `/v1` endpoint ignores `num_ctx` (W2-15); every other server keeps
+    the OpenAI-compatible path below.
+
     `is_remote` is False because the provider is not a third-party service by name. Whether a
     request to it is egress is decided per request by its ENDPOINT (`model_gateway.
     classify_endpoint`): loopback stays here; a host in `local_model_hosts` is a declared lab
@@ -637,6 +641,9 @@ class LocalLLM(BaseLLM):
                               http_client=model_gateway.http_client(timeout=timeout,
                                                                     trust_env=False))
         self._model = config.LOCAL_MODEL
+        # Not known until the first call asks the server (`llm_ollama.server_kind`).
+        self._server: Optional[str] = None
+        self._server_version = ""
 
     def _endpoint(self):
         from . import model_gateway
@@ -713,13 +720,33 @@ class LocalLLM(BaseLLM):
         # reliably detect both native tool_calls and text-embedded calls.
         use_stream = getattr(config, "LOCAL_STREAM", False)
         kw = self._opts()
+        from . import llm_ollama
+        # Before the payload's own decision: the detection probe is a request of its own.
+        native = await llm_ollama.server_kind(self) == llm_ollama.OLLAMA
         msgs = self._guarded(self._to_messages(system, history), purpose="agent_turn")
         local_tools = self._to_tools(tools) if tools else []
         from .model_gateway import end_send
         try:
-            return await self._run_sent(msgs, local_tools, tools, use_stream, kw, on_delta)
+            if not native:
+                return await self._run_sent(msgs, local_tools, tools, use_stream, kw, on_delta)
+            text, raw, usage = await llm_ollama.chat(self, msgs, local_tools, stream=use_stream,
+                                                     on_delta=on_delta)
         finally:
             end_send()
+        if text and not use_stream:
+            await on_delta(text)        # one delta, as on /v1, so the UI still shows it
+        await llm_ollama.verify_context(self)
+        return self._native_turn(text, raw, usage, tools)
+
+    @staticmethod
+    def _native_turn(text, raw, usage, tools) -> TurnResult:
+        """The TurnResult of a native Ollama reply, built as `_run_sent` builds one from /v1."""
+        calls = [ToolCall(cid, name, args) for cid, name, args in raw]
+        dropped: List[ToolCall] = []
+        if not calls and text:
+            calls, dropped = _salvaged(text, tools)
+        return TurnResult(text, calls, "tool_use" if calls else "end", usage,
+                          dropped_calls=dropped)
 
     async def _run_sent(self, msgs, local_tools, tools, use_stream, kw, on_delta):
         """`run` after the gateway: the one SDK call (and its stream) the decision covers."""
@@ -753,6 +780,8 @@ class LocalLLM(BaseLLM):
                 calls, dropped = _salvaged(text, tools)
 
             stop = "tool_use" if calls else "end"
+            from . import llm_ollama
+            llm_ollama.note_openai_endpoint(self, resp)
             return TurnResult(text, calls, stop, _model_obj_to_dict(getattr(resp, "usage", None)),
                               dropped_calls=dropped)
 
@@ -796,14 +825,23 @@ class LocalLLM(BaseLLM):
         return TurnResult(text, calls, stop, dropped_calls=dropped)
 
     async def complete(self, system, history, extra_user):
+        from . import llm_ollama
+        native = await llm_ollama.server_kind(self) == llm_ollama.OLLAMA
         msgs = self._guarded(self._to_messages(system, history)
                              + [{"role": "user", "content": extra_user}], purpose="completion")
         from .model_gateway import end_send
         try:
-            resp = await self._c.chat.completions.create(model=self._model, messages=msgs,
-                                                         **self._opts())
+            if native:
+                text, _raw, self.last_usage = await llm_ollama.chat(self, msgs)
+            else:
+                resp = await self._c.chat.completions.create(model=self._model, messages=msgs,
+                                                             **self._opts())
         finally:
             end_send()
+        if native:
+            await llm_ollama.verify_context(self)
+            return text
+        llm_ollama.note_openai_endpoint(self, resp)
         self.last_usage = _model_obj_to_dict(getattr(resp, "usage", None))
         return resp.choices[0].message.content or ""
 
@@ -813,14 +851,32 @@ class LocalLLM(BaseLLM):
         Ollama and LM Studio honour {"type":"json_object"}; some llama.cpp servers reject it, so on
         any error we retry without it and brace-extract the JSON from the reply.
         """
+        from . import llm_ollama
+        native = await llm_ollama.server_kind(self) == llm_ollama.OLLAMA
         msgs = self._guarded([{"role": "system", "content": system},
                               {"role": "user", "content": extra_user}], purpose="completion_json")
         opts = self._opts()
         from .model_gateway import end_send
         try:
-            return await self._json_sent(msgs, opts)
+            if not native:
+                return await self._json_sent(msgs, opts)
+            result = await self._json_native(msgs)
         finally:
             end_send()          # after the fallback too: it re-sends the same payload
+        await llm_ollama.verify_context(self)
+        return result
+
+    async def _json_native(self, msgs):
+        """`_json_sent` on Ollama's native API: `format: "json"`, then without it, then `{}`."""
+        from . import llm_ollama
+        for json_format in (True, False):
+            try:
+                text, _raw, self.last_usage = await llm_ollama.chat(self, msgs,
+                                                                     json_format=json_format)
+                return _first_json_object(text)
+            except Exception:
+                continue
+        return {}
 
     async def _json_sent(self, msgs, opts):
         try:
