@@ -30,7 +30,11 @@ def snapshot(session) -> Dict[str, Any]:
     ev_sources = {(e.get("source") or "").lower() for e in E}
     ev_tools = " ".join((e.get("tool_name") or "") + " " + (e.get("summary") or "") for e in E).lower()
     vuln = [f for f in F if f.get("vuln_type") not in (None, "hardening", "third_party_component")]
-    log = getattr(session, "investigation_log", []) or []
+    # Only calls that ran: a refused call (`refused`, e.g. a static project's) or one the
+    # operator denied (`approved is False`) did no work, and a refused x64dbg__DebugRun must not
+    # mark the dynamic phase done (W2-16).
+    log = [e for e in (getattr(session, "investigation_log", []) or [])
+           if not e.get("refused") and e.get("approved") is not False]
     tool_names = " ".join((e.get("tool") or "") for e in log).lower()
     # "Real work" = the agent actually ran tools or the user investigated, not just the auto static baseline.
     any_tool_run = len(log) > 0

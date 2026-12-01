@@ -51,13 +51,14 @@ def test_running_sample_code_asks_for_a_separate_kernel():
 def test_reading_data_needs_no_isolation():
     """The gate must not become a wall: static analysis of untrusted DATA is the normal case."""
     for low_risk in ("safe_read", "sensitive_read", "network"):
-        assert execution.check(low_risk, _Cfg(), project_mode="auto") is execution.IN_PROCESS
+        assert execution.check(low_risk, _Cfg(), project_mode="auto", tool=None) is execution.IN_PROCESS
 
 
 def test_the_weakest_sufficient_target_is_chosen_not_the_strongest():
     """Isolation costs a spawn. Paying it where it buys nothing is how a control gets turned off."""
-    assert execution.check("safe_read", _Cfg(), project_mode="auto") is execution.IN_PROCESS
-    assert execution.check("write_or_patch", _Cfg(), project_mode="auto") is execution.SUBPROCESS_TARGET
+    assert execution.check("safe_read", _Cfg(), project_mode="auto", tool=None) is execution.IN_PROCESS
+    assert execution.check("write_or_patch", _Cfg(),
+                           project_mode="auto", tool=None) is execution.SUBPROCESS_TARGET
 
 
 # --------------------------------------------------------------------------- the decision
@@ -65,7 +66,8 @@ def test_a_shared_deployment_refuses_to_run_sample_code_in_the_control_plane():
     """Not a tradeoff on a shared install - a defect."""
     for shared in ("team",):
         with pytest.raises(ExecutionRefused) as exc:
-            execution.check("dynamic_execution", _Cfg(shared, permissive=False), project_mode="auto")
+            execution.check("dynamic_execution", _Cfg(shared, permissive=False),
+                            project_mode="auto", tool=None)
         assert exc.value.required is Isolation.VM
         # The best on offer is a child process since the subprocess target landed. Still not a
         # privilege boundary, so still refused.
@@ -77,7 +79,8 @@ def test_a_workstation_may_accept_it_and_is_told_every_time(caplog):
     import logging
 
     with caplog.at_level(logging.WARNING, logger="reforge.execution"):
-        target = execution.check("dynamic_execution", _Cfg("workstation", permissive=True), project_mode="auto")
+        target = execution.check("dynamic_execution", _Cfg("workstation", permissive=True),
+                                 project_mode="auto", tool=None)
     assert target is execution.IN_PROCESS
     assert "UNISOLATED EXECUTION" in caplog.text
     assert "with your privileges" in caplog.text
@@ -85,7 +88,8 @@ def test_a_workstation_may_accept_it_and_is_told_every_time(caplog):
 
 def test_a_workstation_can_refuse_too():
     with pytest.raises(ExecutionRefused):
-        execution.check("dynamic_execution", _Cfg("workstation", permissive=False), project_mode="auto")
+        execution.check("dynamic_execution", _Cfg("workstation", permissive=False),
+                        project_mode="auto", tool=None)
 
 
 def test_the_shared_profiles_cannot_opt_back_in():
@@ -101,7 +105,8 @@ def test_the_shared_profiles_cannot_opt_back_in():
 def test_an_unknown_risk_class_asks_for_the_strongest_isolation():
     """Unrecognised means unassessed, which must not mean unrestricted."""
     with pytest.raises(ExecutionRefused):
-        execution.check("something_new", _Cfg("team", permissive=False), project_mode="auto")
+        execution.check("something_new", _Cfg("team", permissive=False),
+                        project_mode="auto", tool=None)
 
 
 def test_the_posture_is_reportable():
@@ -297,4 +302,5 @@ def test_a_subprocess_still_does_not_satisfy_dynamic_execution():
     """Calling it more than it is would be the mislabelling this module exists to avoid."""
     assert not execution.SUBPROCESS_TARGET.can_host(Isolation.VM)
     with pytest.raises(ExecutionRefused):
-        execution.check("dynamic_execution", _Cfg("team", permissive=False), project_mode="auto")
+        execution.check("dynamic_execution", _Cfg("team", permissive=False),
+                        project_mode="auto", tool=None)

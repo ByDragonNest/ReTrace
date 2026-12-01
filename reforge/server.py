@@ -13,6 +13,8 @@ from fastapi import FastAPI, HTTPException, Response, Request, UploadFile, File
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from typing import Literal
+
 from pydantic import BaseModel
 
 from . import agent, audit, config, execution, model_gateway, observability, support_bundle, static_analysis, llm, bindiff, report_export, workspace
@@ -1267,7 +1269,8 @@ async def parse_artifact(pid: str, aid: str, body: ArtifactParseIn | None = None
     # Isolation and the project's mode first, as in the agent: a static project refuses a parser
     # that would run the target (W2-16) before any approval question.
     try:
-        execution.check(rclass, config, project_mode=getattr(session, "mode", None))
+        execution.check(rclass, config, project_mode=getattr(session, "mode", None),
+                        tool=qualified)
     except execution.ExecutionRefused as exc:
         raise HTTPException(403, str(exc))
     if requires and (_policy.resolve_risk(qualified, hint).get("requires_approval_always")
@@ -1886,14 +1889,48 @@ async def message(body: MessageIn, request: Request):
     session = sessions["session_id"]
     if session.busy:
         raise HTTPException(409, "session busy")
-    if body.mode in ("auto", "static", "dynamic"):
-        session.mode = body.mode
+    # The analysis mode decides whether the target may run (W2-16), so it is changed only by
+    # POST /api/projects/{pid}/mode, audited, never as a side effect of a chat message. The
+    # field stays for older clients and must name the current mode.
+    if body.mode is not None and body.mode.strip().lower() != session.mode:
+        raise APIError("mode_mismatch",
+                       f"This project's analysis mode is {session.mode}. Change it with "
+                       "POST /api/projects/{pid}/mode (the mode pills), then send again.",
+                       status=409)
     if body.agent_mode in ("single", "team"):
         session.agent_mode = body.agent_mode
     _start_turn(session, lambda: agent.run_turn(session, _require_host(), _require_registry(),
                                                 body.text, llm_route=body.llm_route,
                                                 agent_mode=body.agent_mode))
     return {"ok": True}
+
+
+class ModeIn(BaseModel):
+    mode: Literal["auto", "static", "dynamic"]
+
+
+@app.post("/api/projects/{pid}/mode")
+async def set_project_mode(pid: str, body: ModeIn, request: Request):
+    """Set a project's analysis mode. `static` never runs the target (W2-16).
+
+    Leaving static lets the target run (after approval), so it also needs `approval:grant`, the
+    permission that authorises a run, and waits for a running turn to end: that turn was briefed
+    as static. Switching to static is allowed at any time and applies to the next tool call."""
+
+    actor, session = require_project(request, pid, Permission.ANALYSIS_RUN)
+    old = session.mode
+    if body.mode == old:
+        return {"ok": True, "mode": old, "changed": False}
+    if body.mode != execution.STATIC_MODE:
+        require(request, Permission.APPROVAL_GRANT, pid)
+        if session.busy:
+            raise APIError("session_busy", "A turn is running on this project; leave static mode "
+                                           "when it ends.", status=409)
+    session.mode = body.mode
+    session.persist()
+    audit.record("project.mode", principal=actor, project_id=pid, previous=old, mode=body.mode)
+    await session.emit("mode", mode=body.mode, previous=old)
+    return {"ok": True, "mode": body.mode, "changed": True}
 
 
 class StopIn(BaseModel):

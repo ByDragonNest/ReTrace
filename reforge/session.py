@@ -9,6 +9,7 @@ import uuid
 from typing import Any, Dict, List, Optional
 
 from . import config
+from . import execution as _execution
 
 
 class Session:
@@ -131,7 +132,8 @@ class Session:
     async def request_approval(self, tool: str, args: Dict[str, Any], reason: str,
                                risk_class: str = "", consequence: str = "",
                                risk_level: str = "",
-                               provenance: Optional[Dict[str, Any]] = None) -> bool:
+                               provenance: Optional[Dict[str, Any]] = None,
+                               target_name: str = "") -> bool:
         """Pause the turn until the operator decides.
 
         The risk metadata travels with the event so the UI can present *informed* consent — which
@@ -139,13 +141,16 @@ class Session:
         bare Approve/Deny over a JSON blob. All three fields are optional and default to empty so
         older callers keep working unchanged. `provenance` says which model (and, in team mode,
         which role, briefed by the lead model) proposed the call (`agent.approval_provenance`).
+        `target_name` is the binary's cleaned basename (`policy.card_basename`) when the call
+        would run it unisolated; the card shows it in its own element.
         """
         approval_id = uuid.uuid4().hex[:8]
         fut: asyncio.Future = asyncio.get_event_loop().create_future()
         self.pending[approval_id] = fut
         await self.emit("awaiting_approval", approval_id=approval_id, tool=tool, args=args,
                         reason=reason, risk_class=risk_class, consequence=consequence,
-                        risk_level=risk_level, provenance=dict(provenance or {}))
+                        risk_level=risk_level, provenance=dict(provenance or {}),
+                        **({"target_name": target_name} if target_name else {}))
         try:
             return await fut
         finally:
@@ -160,13 +165,17 @@ class Session:
 
     def log_tool(self, tool: str, args: Dict[str, Any], result: str,
                  is_error: bool, approved: Optional[bool],
-                 duration_ms: Optional[float] = None) -> None:
+                 duration_ms: Optional[float] = None, refused: Optional[str] = None) -> None:
         """Record one tool call. `duration_ms` is the time the tool itself took (not the wait for
-        an operator's approval), when the caller measured it."""
+        an operator's approval), when the caller measured it. `refused` names the rule that
+        stopped the call before anyone was asked (`static_mode`, `denial_limit`): no operator
+        decided, so `approved` is None, and the call did not run."""
         entry = {
             "ts": time.time(), "tool": tool, "args": args,
             "result_preview": (result or "")[:500], "is_error": is_error, "approved": approved,
         }
+        if refused:
+            entry["refused"] = str(refused)
         if duration_ms is not None:
             try:
                 entry["duration_ms"] = max(0, int(round(float(duration_ms))))
@@ -526,7 +535,7 @@ class Session:
         s.target_path = d.get("target_path")
         s.static_done = d.get("static_done", False)
         s.target_profile = d.get("target_profile")
-        s.mode = d.get("mode", "auto")
+        s.mode = _execution.normalise_mode(d.get("mode"))   # unknown or missing: static (W2-16)
         s.phase = d.get("phase")
         s.report_generated = d.get("report_generated", False)
         s.static_strings = d.get("static_strings", [])

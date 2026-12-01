@@ -411,8 +411,8 @@ def test_the_static_breakpoint_search_reply_is_exact(local, monkeypatch):
             "x64dbg__GetBreakpointList, x64dbg__SetHardwareBreakpoint, "
             "x64dbg__WaitForBreak. To use one, call search_tools "
             "with its exact name as the query.") in reply
-    assert reply.endswith("\nNot loaded: x64dbg__BreakAndInspect, x64dbg__BreakAtApiAndInspect "
-                          "(they run the target). " + agent.STATIC_SEARCH_NOTE)
+    assert reply.endswith("\nNot loaded in this static project: x64dbg__BreakAndInspect, "
+                          "x64dbg__BreakAtApiAndInspect. " + agent.STATIC_SEARCH_NOTE)
     for gone in ("ghidra__list_strings", "ghidra__decompile_function_by_address",
                  "ghidra__get_function_xrefs"):
         assert gone in model.requests[0] and gone not in model.requests[1]

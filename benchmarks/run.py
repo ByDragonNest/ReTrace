@@ -165,7 +165,9 @@ def _localize(fixture, emitted: List[Dict[str, Any]]) -> Dict[str, Any]:
     host = StubXrefHost(getattr(fixture, "callsites", None) or {})
     info = _xe._pick_xref_tool(host)
     symbols, _ = _xe.sink_symbols(emitted)        # the job's own fan-out, not a copy of it
-    results = asyncio.run(_xe.query_sinks(host, info, symbols,
+    # The stub host runs nothing; the benchmark measures localisation, not the gate.
+    results = asyncio.run(_xe.query_sinks(info, symbols,
+                                          call=lambda i, a: host.call(i.qualified, a),
                                           max_sites=_xe.DEFAULT_SITES_PER_SINK))
     return _xe.localize(emitted, results, xref_tool=info.qualified if info else "")
 
