@@ -174,7 +174,8 @@ def bound(bundle: Dict[str, Any], provenance: Optional[Dict[str, Any]], location
 
 def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
            known: Optional[Mapping[str, Mapping[str, Any]]] = None,
-           grounding: Optional["_grounding.Context"] = None) -> Dict[str, Any]:
+           grounding: Optional["_grounding.Context"] = None,
+           grounding_caps: bool = True) -> Dict[str, Any]:
     """Gate ONE finding: a copy carrying the engine's verdict. The only place a verdict is made.
 
     The copy's `status` is the engine-capped status; `deterministic_review` records it next to
@@ -187,8 +188,11 @@ def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
     stored as `deterministic_review.grounding`, and every failed one leads `reasons`. Under LLM
     authority a failed check is a disagreement (`agrees: False`) and the model's status stands;
     under deterministic authority a failed `address_in_image` or `function_known` caps the
-    engine's status at HYPOTHESIS, and the cap note says why. Engine-authored findings
-    (`provenance=None`) are not reviewed against the engine's own facts.
+    engine's status at HYPOTHESIS when `grounding_caps` is set (a model's finding; an analyst's
+    is never capped, since analysts take runtime addresses outside ReTrace), and the cap note
+    says why. The reasons carry fixed wording only (`grounding.reason`); names read from the
+    target stay in the check details. Engine-authored findings (`provenance=None`) are not
+    reviewed against the engine's own facts.
     """
     g = dict(f)
     declared = st.normalize(g.get("status"))
@@ -216,7 +220,11 @@ def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
         if declared == st.CONFIRMED_DYNAMIC and not provenance.get("host_runtime"):
             why.append(NO_HOST_RUNTIME)
         why = list(dict.fromkeys(why))
-    antifp.apply_rules(g)
+    # A cited runtime record the host produced is the corroboration the strcpy/memcpy rule
+    # asks for (ADR 0007 rule 3): a model's runtime-confirmed overflow is not "an import".
+    antifp.apply_rules(g, runtime_proof=bool(
+        provenance is not None and provenance.get("host_runtime")
+        and g["evidence_bundle"].get("runtime_observed")))
     st.apply(g, declared)
     if why:
         g["status_reasons"] = list(g.get("status_reasons") or []) + why
@@ -225,7 +233,7 @@ def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
         # The facts the engine found wrong lead the reasons, before the lattice's own.
         g["status_reasons"] = ([_grounding.reason(c) for c in failed]
                                + list(g.get("status_reasons") or []))
-        if (not llm_authority and _grounding.caps(checks)
+        if (not llm_authority and grounding_caps and _grounding.caps(checks)
                 and st.rank(g["status"]) > st.rank(st.HYPOTHESIS)
                 and g["status"] != st.REJECTED):
             # Deterministic authority: a location that is not in the target cannot be the
@@ -285,8 +293,10 @@ def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
 def normalize(findings: List[Dict[str, Any]], binary_sha256: str = "", *,
               provenance: Optional[Dict[str, Any]] = None,
               known: Optional[Mapping[str, Mapping[str, Any]]] = None,
-              grounding: Optional["_grounding.Context"] = None) -> List[Dict[str, Any]]:
+              grounding: Optional["_grounding.Context"] = None,
+              grounding_caps: bool = True) -> List[Dict[str, Any]]:
     """Return gated + risk-scored + deduplicated COPIES of `findings` for the report/agent view."""
-    work = [review(f, provenance=provenance, known=known, grounding=grounding)
+    work = [review(f, provenance=provenance, known=known, grounding=grounding,
+                   grounding_caps=grounding_caps)
             for f in findings or []]
     return dedup.deduplicate(work, binary_sha256)

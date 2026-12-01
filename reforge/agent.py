@@ -1693,6 +1693,10 @@ async def _ensure_static(session: Session) -> None:
     await session.emit("status", text="Running static analysis on the target…", busy=True)
     try:
         res = await asyncio.to_thread(static_analysis.analyze, session.target_path)
+        # Parse the image map for the grounded review now, off the event loop (W2-9): every
+        # later admission then reads it from the cache.
+        from .engine import grounding as _grounding
+        await asyncio.to_thread(_grounding.image_map, session.target_path)
     except Exception as exc:  # noqa: BLE001
         log.warning("[%s] static analysis failed (%s)", session.id, type(exc).__name__)
         content_log.warning("[%s] static analysis failed: %s", session.id, _log_redact(str(exc)))

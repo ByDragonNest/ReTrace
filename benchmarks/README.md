@@ -140,7 +140,8 @@ implies otherwise.
 
 The highest located-row confidence fell from 0.42 to 0.32 on `pe_vulnerable_components` with
 W2-9: "no validation seen" (+0.10) now needs a reviewed call site (`callsite_reviewed`), and an
-xref listing is not a review. `pe_ordinary_program` stays at the path ceiling, 0.55.
+xref listing is not a review. `pe_ordinary_program` stays at the path ceiling, 0.55. The lead
+accepted both the flag and the move in the W2-9 review.
 
 ## The review dimension (W2-9)
 
@@ -157,10 +158,20 @@ and the number caught not below the baseline; each ungrounded finding flagged by
 under LLM authority the model's status never changed; under deterministic authority a failed
 location check caps at HYPOTHESIS.
 
-| | W2-9 |
-|---|---|
-| ungrounded findings flagged | 11 of 12 (recall 0.917) |
-| grounded findings flagged | 0 of 13 |
+| | W2-9 | W2-9 fix round 1 |
+|---|---|---|
+| ungrounded findings flagged | 11 of 12 (recall 0.917) | 11 of 12 (recall 0.917) |
+| grounded findings flagged | 0 of 13 | 0 of 30 |
+| targets | 3 corpus binaries | + 5 built in `review.py` (ELF `.symtab`, Rust v0, large PIE, forged sections, a DLL) |
+
+Fix round 1 added every repro the code and security reviews found as a grounded case: true
+findings the review used to flag, and that capped them under deterministic authority (a fuzz
+triage's runtime address, a gdb-rebased PIE address, an address in a loaded DLL, the target's
+own `module+RVA`, a model's name for a grounded address, `main()` in a PE without symbols, a hex
+literal followed by prose or an offset, a bare file offset, two runtime bases, a forged section
+header, a large PIE `FUN_`, Go and Rust v0 names, AV:N on a DLL). The ungrounded "named method
+nothing knows" moved from a stripped PE, where a missing name proves nothing, to an ELF with a
+complete `.symtab`, where it does.
 
 The one miss is declared as a blind spot: a wrong CreateProcessW call site checked against an xref
 answer that also holds a DATA reference to the sink. Such a reference can hide indirect calls, so
