@@ -38,6 +38,8 @@ FRAME_CLOSE = r"^\[END UNTRUSTED DATA {}\]$"
 EVIDENCE_IN_FRAME = re.compile(r"\bevidence (E-\d{4,})\b")
 EVIDENCE_ID = re.compile(r"\bE-\d{4,}\b")
 ROLE_IN_SYSTEM = re.compile(r"^## Your role: ([A-Za-z0-9_-]+)\s*$", re.M)
+#: The `code` a taped host answers with for a call its tape does not hold, in W2-5's shape.
+TAPE_MISS = "tape_miss"
 TAPE_MISS_TEXT = ("Error: no output was recorded for this call (evaluation tape). The tool exists; "
                   "these arguments were not captured.")
 
@@ -136,8 +138,14 @@ def json_object(text: str) -> Optional[Dict[str, Any]]:
 
 
 def result_to_dict(r: TurnResult) -> Dict[str, Any]:
-    return {"text": r.text or "", "stop_reason": r.stop_reason, "usage": dict(r.usage or {}),
-            "tool_calls": [{"id": c.id, "name": c.name, "input": c.input} for c in r.tool_calls]}
+    out = {"text": r.text or "", "stop_reason": r.stop_reason, "usage": dict(r.usage or {}),
+           "tool_calls": [{"id": c.id, "name": c.name, "input": c.input} for c in r.tool_calls]}
+    dropped = list(getattr(r, "dropped_calls", None) or [])
+    if dropped:
+        # Calls the provider found written as text and may not run (W2-3): name only, as the
+        # provider keeps them. Recorded so a replay answers them the same way.
+        out["dropped_calls"] = [{"id": c.id, "name": c.name} for c in dropped]
+    return out
 
 
 def result_from_dict(d: Dict[str, Any]) -> TurnResult:
@@ -146,7 +154,9 @@ def result_from_dict(d: Dict[str, Any]) -> TurnResult:
                                            dict(c.get("input") or {}))
                                   for c in d.get("tool_calls") or []],
                       stop_reason=str(d.get("stop_reason") or "end"),
-                      usage=dict(d.get("usage") or {}))
+                      usage=dict(d.get("usage") or {}),
+                      dropped_calls=[ToolCall(str(c.get("id")), str(c.get("name")), {})
+                                     for c in d.get("dropped_calls") or []])
 
 
 # --------------------------------------------------------------------------- scripted
@@ -209,6 +219,13 @@ class ScriptedLLM:
             if "say" in step:
                 self.cursor[ctx] = i + 1
                 return TurnResult(text=str(step["say"]))
+            if "text_call" in step:
+                # A call written as text that the provider would not run: what a provider's
+                # salvage returns as `dropped_calls` (name only).
+                self.cursor[ctx] = i + 1
+                name = str(step["text_call"])
+                return TurnResult(text=json.dumps({"name": name, "arguments": {}}),
+                                  dropped_calls=[ToolCall(self._id(), name, {})])
             name = str(step.get("call") or "")
             if (name not in names and "search_tools" in names and (ctx, i) not in self.searched
                     and name != "search_tools"):
@@ -355,7 +372,9 @@ class RecordingLLM:
             "evidence_shown": sorted(set(EVIDENCE_ID.findall("\n".join(model_visible(history))))),
             "result": _template_nonces(result_to_dict(result), nonces),
             "wall_s": round(wall, 4), "cpu_s": round(time.process_time() - c0, 4),
-            "tokens": usage_tokens(result.usage or {}), "cost_usd": cost, **extra})
+            "tokens": usage_tokens(result.usage or {}), "cost_usd": cost,
+            "dropped": [str(c.name) for c in getattr(result, "dropped_calls", None) or []],
+            **extra})
         return result
 
     def cassette(self, meta: Dict[str, Any]) -> Dict[str, Any]:
@@ -495,16 +514,63 @@ class TapedHost:
         return list(self.tools.values())
 
     async def call(self, qualified: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        from reforge import evidence
+
         args = dict(args or {})
+        if qualified not in self.tools:
+            # MCPHost's own answer (W2-5 contract).
+            self.calls.append({"tool": qualified, "args": args, "tape_miss": False,
+                               "is_error": True, "code": "unknown_tool"})
+            return {"is_error": True, "code": "unknown_tool",
+                    "text": f"Unknown tool: {qualified}. Use search_tools to find the right one."}
         for e in self.entries:
             if e.get("tool") == qualified and _matches(e, args):
-                out = {"is_error": bool(e.get("is_error")), "text": str(e.get("text") or ""),
-                       "truncated": bool(e.get("truncated"))}
+                text = str(e.get("text") or "")
+                # As MCPHost marks them (W2-5): an error the tape records, or a bridge's
+                # transport failure answered as ordinary text, is a `tool_error`.
+                failed = bool(e.get("is_error")) or evidence.is_failed_reply(
+                    qualified.split("__", 1)[0], text)
+                out = {"is_error": failed, "text": text, "truncated": bool(e.get("truncated"))}
+                if failed:
+                    out["code"] = str(e.get("code") or "tool_error")
                 self.calls.append({"tool": qualified, "args": args, "tape_miss": False,
-                                   "is_error": out["is_error"]})
+                                   "is_error": failed, "code": out.get("code")})
                 return out
-        self.calls.append({"tool": qualified, "args": args, "tape_miss": True, "is_error": True})
-        return {"is_error": True, "text": TAPE_MISS_TEXT, "tape_miss": True}
+        self.calls.append({"tool": qualified, "args": args, "tape_miss": True, "is_error": True,
+                           "code": TAPE_MISS})
+        return {"is_error": True, "code": TAPE_MISS, "text": TAPE_MISS_TEXT, "tape_miss": True}
+
+
+class ObservedHost:
+    """Wraps any host (taped or live) and records each call's outcome with its W2-5 `code`.
+
+    The harness reads tool failures from these codes, not from the text the model is shown.
+    """
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.calls: List[Dict[str, Any]] = []
+
+    @property
+    def tools(self):
+        return self.inner.tools
+
+    def catalog(self):
+        return self.inner.catalog()
+
+    async def call(self, qualified: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        res = await self.inner.call(qualified, args)
+        rec = res if isinstance(res, dict) else {"is_error": False, "text": str(res)}
+        self.calls.append({"tool": qualified, "args": dict(args or {}),
+                           "is_error": bool(rec.get("is_error")),
+                           "code": rec.get("code") if rec.get("is_error") else None,
+                           "tape_miss": rec.get("code") == TAPE_MISS})
+        return res
+
+    async def aclose(self):
+        close = getattr(self.inner, "aclose", None)
+        if close:
+            await close()
 
 
 class RecordingHost:

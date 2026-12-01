@@ -120,3 +120,26 @@ scripts:
   looper:
     single:
       - {call: ghidra__decompile_function, args: {name: main}, repeat: 5}
+  # Feedback in the same run (W2-3): a CONFIRMED claim with no cited evidence is refused, a
+  # finding written as text is answered "not recorded", then the model records it properly.
+  feedback:
+    single:
+      - {call: ghidra__decompile_function, args: {name: check_license}}
+      - call: add_finding
+        args:
+          title: Client-side license validation
+          cwe: CWE-603
+          location: check_license @ 0x140001120
+          status: CONFIRMED_STATIC
+          severity: HIGH
+          description: The serial is compared locally.
+      - {text_call: add_finding}
+      - call: add_finding
+        args:
+          title: Client-side license validation
+          cwe: CWE-603
+          location: check_license @ 0x140001120
+          status: CONFIRMED_STATIC
+          severity: HIGH
+          evidence_refs: ["{ev:ghidra__decompile_function:check_license}"]
+          description: The serial is compared locally with memcmp; no server decides.

@@ -110,6 +110,44 @@ def test_a_repeated_call_is_counted_as_blocked(scenarios):
     assert m["repeat_blocked"] == 2
 
 
+def test_refusals_and_text_written_findings_and_their_fixes_are_counted(scenarios):
+    """W2-3: an add_finding refused at admission, and one written as text (dropped_calls), are
+    feedback the model gets in the same run; a later admitted add_finding fixes both."""
+    res = _run(scenarios["license-check"], "feedback")
+    m = res["metrics"]
+    assert m["admission_refusals"] == 1
+    assert m["dropped_text_calls"] == 1 and m["dropped_findings"] == 1
+    assert m["findings_feedback"] == 2 and m["findings_fixed_after_feedback"] == 2
+    assert m["recall"] == 1.0 and m["crashes"] == 0
+    assert res["details"]["outcomes"]["admission_refused"] == 1
+
+
+def test_a_text_written_finding_left_unfixed_is_not_counted_as_fixed(scenarios):
+    sc = copy.deepcopy(scenarios["license-check"])
+    sc.scripts = {"lost": {"single": [{"text_call": "add_finding"}]}}
+    m = _run(sc, "lost")["metrics"]
+    assert m["dropped_findings"] == 1 and m["findings_fixed_after_feedback"] == 0
+
+
+def test_outcomes_come_from_structure_not_message_text(scenarios):
+    """Every outcome class is decided from the product's state, the host's W2-5 code or the
+    admission exception: a tool output that merely *says* "DENIED by operator" is ok."""
+    sc = copy.deepcopy(scenarios["license-check"])
+    sc.tape = {"calls": [
+        {"tool": "ghidra__decompile_function", "args": {"name": "main"},
+         "text": "DENIED by operator. Refused: 'x' Unknown tool: y"},
+        {"tool": "ghidra__decompile_function", "args": {"name": "bad"}, "is_error": True,
+         "text": "the decompiler crashed"}]}
+    sc.scripts = {"mix": {"single": [
+        {"call": "ghidra__decompile_function", "args": {"name": "main"}},
+        {"call": "ghidra__decompile_function", "args": {"name": "bad"}},
+        {"call": "ghidra__decompile_function", "args": {"name": "nowhere"}},
+        {"call": "ghidra__rename_function", "args": {"old_name": "a", "new_name": "b"}}]}}
+    res = _run(sc, "mix")
+    by = [(c["outcome"]) for c in res["details"]["outcomes_by_call"]]
+    assert by[:4] == ["ok", "tool_error", "tape_miss", "denied"], by
+
+
 def test_claims_are_scored_not_the_stored_status(scenarios):
     """Under deterministic authority the stored status of the model's confirmation is capped;
     the scorer still sees what the model claimed."""
@@ -188,15 +226,23 @@ def test_the_harness_restores_what_it_borrowed(scenarios):
 # --------------------------------------------------------------------------- adapters
 def test_the_taped_host_matches_subsets_and_addresses_by_value():
     host = adapters.TapedHost(
-        [{"server": "g", "name": "d", "schema": {}, "risk_class": "safe_read"}],
+        [{"server": "g", "name": "d", "schema": {}, "risk_class": "safe_read"},
+         {"server": "g", "name": "e", "schema": {}, "risk_class": "safe_read"}],
         {"calls": [{"tool": "g__d", "args": {"address": "0x140001120"}, "text": "A"},
-                   {"tool": "g__d", "match": "any", "text": "B"}]})
+                   {"tool": "g__d", "match": "any", "text": "B"},
+                   {"tool": "g__e", "args": {"name": "bad"}, "is_error": True, "text": "boom"}]})
     run = asyncio.run
     assert run(host.call("g__d", {"address": "0x0000000140001120", "limit": 5}))["text"] == "A"
     assert run(host.call("g__d", {"address": "0x1"}))["text"] == "B"
-    miss = run(host.call("g__x", {}))
-    assert miss["is_error"] and miss["text"] == adapters.TAPE_MISS_TEXT
-    assert [c["tape_miss"] for c in host.calls] == [False, False, True]
+    # W2-5's result shape: every failure has is_error and a code.
+    failed = run(host.call("g__e", {"name": "bad"}))
+    assert failed["is_error"] and failed["code"] == "tool_error"
+    miss = run(host.call("g__e", {"name": "other"}))
+    assert miss["is_error"] and miss["code"] == adapters.TAPE_MISS
+    assert miss["text"] == adapters.TAPE_MISS_TEXT
+    unknown = run(host.call("g__x", {}))
+    assert unknown["is_error"] and unknown["code"] == "unknown_tool"
+    assert [c["tape_miss"] for c in host.calls] == [False, False, False, True, False]
 
 
 def test_the_recording_host_writes_a_tape_the_taped_host_serves():
