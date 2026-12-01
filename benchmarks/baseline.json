@@ -1,6 +1,6 @@
 {
   "environment": {
-    "peak_rss_mb": 44.2,
+    "peak_rss_mb": 44.3,
     "platform": "Darwin",
     "python": "3.14.5"
   },
@@ -21,7 +21,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 2.025,
+      "elapsed_ms": 1.209,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -34,6 +34,7 @@
       "precision": 1.0,
       "recall": 1.0,
       "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "negative",
         "mitigations"
@@ -42,7 +43,8 @@
       "tp_keys": [
         "hardening/authenticode-signature",
         "hardening/stack-canary-gs"
-      ]
+      ],
+      "unparseable_severities": []
     },
     {
       "bytes": 2560,
@@ -66,7 +68,7 @@
       "cwe_mismatches": [
         "hardening/dep-nx: reported CWE-119, expected CWE-693"
       ],
-      "elapsed_ms": 1.706,
+      "elapsed_ms": 1.027,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -79,6 +81,7 @@
       "precision": 1.0,
       "recall": 1.0,
       "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "mitigations"
       ],
@@ -90,7 +93,8 @@
         "hardening/dep-nx",
         "hardening/high-entropy-aslr-64-bit",
         "hardening/stack-canary-gs"
-      ]
+      ],
+      "unparseable_severities": []
     },
     {
       "bytes": 2560,
@@ -117,7 +121,7 @@
       "cwe_mismatches": [
         "hardening/dep-nx: reported CWE-119, expected CWE-693"
       ],
-      "elapsed_ms": 1.602,
+      "elapsed_ms": 0.945,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -130,6 +134,7 @@
       "precision": 1.0,
       "recall": 1.0,
       "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "components",
         "crypto"
@@ -145,7 +150,8 @@
         "third-party-component/openssl-1-0-2k",
         "weak-crypto/md5",
         "weak-crypto/rc4"
-      ]
+      ],
+      "unparseable_severities": []
     },
     {
       "bytes": 2560,
@@ -164,7 +170,7 @@
         "third-party-component/openssl-3-0-13": "CWE-1395"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.963,
+      "elapsed_ms": 1.045,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -177,6 +183,7 @@
       "precision": 1.0,
       "recall": 1.0,
       "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "components",
         "crypto",
@@ -187,7 +194,8 @@
         "hardening/authenticode-signature",
         "hardening/stack-canary-gs",
         "third-party-component/openssl-3-0-13"
-      ]
+      ],
+      "unparseable_severities": []
     },
     {
       "bytes": 2560,
@@ -205,7 +213,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.546,
+      "elapsed_ms": 0.945,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -218,6 +226,7 @@
       "precision": 1.0,
       "recall": 1.0,
       "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "negative",
         "anti-fp",
@@ -227,7 +236,8 @@
       "tp_keys": [
         "hardening/authenticode-signature",
         "hardening/stack-canary-gs"
-      ]
+      ],
+      "unparseable_severities": []
     },
     {
       "bytes": 9216,
@@ -246,7 +256,7 @@
         "packing/high-entropy-resource-section-informational": "none"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 4.197,
+      "elapsed_ms": 2.464,
       "error": "",
       "evidence_completeness": 0.6667,
       "f1": 1.0,
@@ -259,6 +269,7 @@
       "precision": 1.0,
       "recall": 1.0,
       "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "negative",
         "anti-fp",
@@ -269,7 +280,8 @@
         "hardening/authenticode-signature",
         "hardening/stack-canary-gs",
         "packing/high-entropy-resource-section-informational"
-      ]
+      ],
+      "unparseable_severities": []
     },
     {
       "bytes": 7168,
@@ -289,14 +301,14 @@
         "hardening/dep-nx": "CWE-693",
         "hardening/high-entropy-aslr-64-bit": "CWE-693",
         "hardening/stack-canary-gs": "CWE-693",
-        "packing/likely-packed-obfuscated": "CWE-656"
+        "packing/likely-packed-obfuscated": "none"
       },
       "cwe_mismatches": [
         "hardening/dep-nx: reported CWE-119, expected CWE-693"
       ],
-      "elapsed_ms": 3.251,
+      "elapsed_ms": 1.956,
       "error": "",
-      "evidence_completeness": 1.0,
+      "evidence_completeness": 0.8571,
       "f1": 1.0,
       "false_negatives": [],
       "false_positives": [],
@@ -306,7 +318,10 @@
       "fp": 0,
       "precision": 1.0,
       "recall": 1.0,
-      "severity_overclaims": [],
+      "severity_overclaims": [
+        "packing/likely-packed-obfuscated: MEDIUM above INFO"
+      ],
+      "severity_understatements": [],
       "tags": [
         "packing"
       ],
@@ -319,7 +334,8 @@
         "hardening/high-entropy-aslr-64-bit",
         "hardening/stack-canary-gs",
         "packing/likely-packed-obfuscated"
-      ]
+      ],
+      "unparseable_severities": []
     },
     {
       "bytes": 2560,
@@ -337,7 +353,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 2.14,
+      "elapsed_ms": 1.26,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -350,6 +366,7 @@
       "precision": 1.0,
       "recall": 1.0,
       "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "negative",
         "anti-fp",
@@ -359,7 +376,8 @@
       "tp_keys": [
         "hardening/authenticode-signature",
         "hardening/stack-canary-gs"
-      ]
+      ],
+      "unparseable_severities": []
     },
     {
       "bytes": 2560,
@@ -377,7 +395,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.635,
+      "elapsed_ms": 0.97,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -390,6 +408,7 @@
       "precision": 1.0,
       "recall": 1.0,
       "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "negative",
         "anti-fp",
@@ -399,7 +418,8 @@
       "tp_keys": [
         "hardening/authenticode-signature",
         "hardening/stack-canary-gs"
-      ]
+      ],
+      "unparseable_severities": []
     },
     {
       "bytes": 2560,
@@ -423,7 +443,7 @@
       "cwe_mismatches": [
         "hardening/dep-nx: reported CWE-119, expected CWE-693"
       ],
-      "elapsed_ms": 1.582,
+      "elapsed_ms": 0.93,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -436,6 +456,7 @@
       "precision": 1.0,
       "recall": 1.0,
       "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "mitigations",
         "pe32"
@@ -448,7 +469,8 @@
         "hardening/dep-nx",
         "hardening/safeseh",
         "hardening/stack-canary-gs"
-      ]
+      ],
+      "unparseable_severities": []
     },
     {
       "bytes": 3584,
@@ -465,7 +487,7 @@
         "hardening/authenticode-signature": "CWE-347"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 2.11,
+      "elapsed_ms": 1.164,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -478,6 +500,7 @@
       "precision": 1.0,
       "recall": 1.0,
       "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "negative",
         "mitigations",
@@ -486,7 +509,8 @@
       "tp": 1,
       "tp_keys": [
         "hardening/authenticode-signature"
-      ]
+      ],
+      "unparseable_severities": []
     },
     {
       "bytes": 2560,
@@ -506,7 +530,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.711,
+      "elapsed_ms": 0.975,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 0.8571,
@@ -521,6 +545,7 @@
       "precision": 0.75,
       "recall": 1.0,
       "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "secrets"
       ],
@@ -529,7 +554,8 @@
         "hardcoded-secret/connection-string",
         "hardening/authenticode-signature",
         "hardening/stack-canary-gs"
-      ]
+      ],
+      "unparseable_severities": []
     },
     {
       "bytes": 2560,
@@ -546,7 +572,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.6,
+      "elapsed_ms": 0.948,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 0.8,
@@ -561,6 +587,7 @@
       "precision": 0.6667,
       "recall": 1.0,
       "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "negative",
         "anti-fp",
@@ -570,7 +597,8 @@
       "tp_keys": [
         "hardening/authenticode-signature",
         "hardening/stack-canary-gs"
-      ]
+      ],
+      "unparseable_severities": []
     },
     {
       "bytes": 2560,
@@ -588,7 +616,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.685,
+      "elapsed_ms": 0.999,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -601,6 +629,7 @@
       "precision": 1.0,
       "recall": 1.0,
       "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "negative",
         "driver"
@@ -609,7 +638,8 @@
       "tp_keys": [
         "hardening/authenticode-signature",
         "hardening/stack-canary-gs"
-      ]
+      ],
+      "unparseable_severities": []
     },
     {
       "bytes": 278,
@@ -625,7 +655,7 @@
         "hardening/stack-canary": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.253,
+      "elapsed_ms": 0.152,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -638,6 +668,7 @@
       "precision": 1.0,
       "recall": 1.0,
       "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "negative",
         "mitigations",
@@ -647,7 +678,8 @@
       "tp_keys": [
         "hardening/fortify-source",
         "hardening/stack-canary"
-      ]
+      ],
+      "unparseable_severities": []
     },
     {
       "bytes": 197,
@@ -668,7 +700,7 @@
       "cwe_mismatches": [
         "hardening/nx-gnu-stack: reported CWE-119, expected CWE-693"
       ],
-      "elapsed_ms": 0.208,
+      "elapsed_ms": 0.126,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -681,6 +713,7 @@
       "precision": 1.0,
       "recall": 1.0,
       "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "mitigations",
         "elf"
@@ -692,7 +725,8 @@
         "hardening/pie",
         "hardening/relro",
         "hardening/stack-canary"
-      ]
+      ],
+      "unparseable_severities": []
     },
     {
       "bytes": 223,
@@ -705,7 +739,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.21,
+      "elapsed_ms": 0.132,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -718,6 +752,7 @@
       "precision": 1.0,
       "recall": 1.0,
       "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "negative",
         "mitigations",
@@ -725,7 +760,8 @@
         "arm"
       ],
       "tp": 0,
-      "tp_keys": []
+      "tp_keys": [],
+      "unparseable_severities": []
     },
     {
       "bytes": 136,
@@ -746,7 +782,7 @@
       "cwe_mismatches": [
         "hardening/nx-gnu-stack: reported CWE-119, expected CWE-693"
       ],
-      "elapsed_ms": 0.181,
+      "elapsed_ms": 0.106,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -759,6 +795,7 @@
       "precision": 1.0,
       "recall": 1.0,
       "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "mitigations",
         "elf",
@@ -771,7 +808,8 @@
         "hardening/pie",
         "hardening/relro",
         "hardening/stack-canary"
-      ]
+      ],
+      "unparseable_severities": []
     },
     {
       "bytes": 96,
@@ -784,7 +822,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 9.673,
+      "elapsed_ms": 5.743,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -797,12 +835,14 @@
       "precision": 1.0,
       "recall": 1.0,
       "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "malformed",
         "robustness"
       ],
       "tp": 0,
-      "tp_keys": []
+      "tp_keys": [],
+      "unparseable_severities": []
     },
     {
       "bytes": 514,
@@ -815,7 +855,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 6.733,
+      "elapsed_ms": 4.837,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -828,12 +868,14 @@
       "precision": 1.0,
       "recall": 1.0,
       "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "malformed",
         "robustness"
       ],
       "tp": 0,
-      "tp_keys": []
+      "tp_keys": [],
+      "unparseable_severities": []
     },
     {
       "bytes": 3600,
@@ -846,7 +888,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 1.485,
+      "elapsed_ms": 0.895,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -859,12 +901,14 @@
       "precision": 1.0,
       "recall": 1.0,
       "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "negative",
         "robustness"
       ],
       "tp": 0,
-      "tp_keys": []
+      "tp_keys": [],
+      "unparseable_severities": []
     },
     {
       "bytes": 0,
@@ -877,7 +921,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.107,
+      "elapsed_ms": 0.065,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -890,12 +934,14 @@
       "precision": 1.0,
       "recall": 1.0,
       "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "negative",
         "robustness"
       ],
       "tp": 0,
-      "tp_keys": []
+      "tp_keys": [],
+      "unparseable_severities": []
     }
   ],
   "schema": 2,
@@ -979,14 +1025,6 @@
         "recall": 1.0,
         "tp": 14
       },
-      "CWE-656": {
-        "f1": 1.0,
-        "fn": 0,
-        "fp": 0,
-        "precision": 1.0,
-        "recall": 1.0,
-        "tp": 1
-      },
       "CWE-693": {
         "f1": 1.0,
         "fn": 0,
@@ -1009,7 +1047,7 @@
         "fp": 0,
         "precision": 1.0,
         "recall": 1.0,
-        "tp": 1
+        "tp": 2
       }
     },
     "callsite_localization_recall": 1.0,
@@ -1020,6 +1058,7 @@
     "chain_rows_total": 28,
     "chain_violations": [],
     "claim_defects": [
+      "pe_packed.exe: severity overclaim packing/likely-packed-obfuscated: MEDIUM above INFO",
       "pe_unhardened.exe: CWE mismatch hardening/dep-nx: reported CWE-119, expected CWE-693",
       "pe_vulnerable_components.exe: CWE mismatch hardening/dep-nx: reported CWE-119, expected CWE-693",
       "pe_packed.exe: CWE mismatch hardening/dep-nx: reported CWE-119, expected CWE-693",
@@ -1029,19 +1068,23 @@
     ],
     "crashes": 0,
     "cwe_mismatches": 6,
-    "evidence_completeness": 0.9848,
+    "evidence_completeness": 0.9784,
     "f1": 0.9841,
     "false_negatives": 0,
+    "false_positive_ids": [
+      "pe_hardcoded_db_password.exe::hardcoded-secret/plaintext-password",
+      "pe_password_ui_label.exe::hardcoded-secret/plaintext-password"
+    ],
     "false_positives": 2,
     "false_positives_on_negative_fixtures": 1,
     "false_positives_per_artifact": 0.0909,
     "latency_ms": {
-      "max": 9.673,
-      "mean": 2.164,
-      "p50": 1.635,
-      "p95": 6.733,
-      "p99": 9.673,
-      "total": 47.6
+      "max": 5.743,
+      "mean": 1.313,
+      "p50": 0.97,
+      "p95": 4.837,
+      "p99": 5.743,
+      "total": 28.89
     },
     "llm": {
       "calls": 0,
@@ -1051,7 +1094,9 @@
     },
     "precision": 0.9688,
     "recall": 1.0,
-    "severity_overclaims": 0,
-    "true_positives": 62
+    "severity_overclaims": 1,
+    "severity_understatements": 0,
+    "true_positives": 62,
+    "unparseable_severities": 0
   }
 }

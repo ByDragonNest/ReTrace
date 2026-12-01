@@ -117,17 +117,44 @@ none).
 `corpus.TRUTH` gives every expected key its CWE and a **severity ceiling**: the most severe band
 the fixture's evidence supports (a missing mitigation at most MEDIUM, LOW for the
 defence-in-depth ones; a version banner with no CVE matched LOW; a weak-crypto symbol the
-algorithm's own band; an unconfirmed credential match MEDIUM). A fixture may set its own ceiling
-with `expected_severity`. A true positive reported above its ceiling is a **severity overclaim**;
-one reported under another CWE is a **CWE mismatch**. Neither changes whether it is a true
-positive: they are what an analyst would have to correct before a client sees the finding.
+algorithm's own band; an unconfirmed credential match MEDIUM; packing, which blocks analysis but
+is not a weakness, INFO). A fixture may set its own ceiling with `expected_severity`.
 
-The gate (`metrics.compare_breakdown`), once the baseline records these blocks (schema 2): in
-every class and every CWE, precision and recall may not fall and false positives may not rise; a
-group with ground truth may not disappear; a new group may not arrive with false positives;
-severity overclaims and CWE mismatches may not rise. `tests/test_benchmarks.py` checks that a
-broken RC4 rule fails it while aggregate recall stays at 0.98, and that a fix in one class
-cannot hide a loss in another.
+Weak-crypto and hardcoded-secret keys also have a **severity floor** (RC4 MEDIUM, MD5 LOW, the
+connection-string credential LOW): below it the finding reads as "nothing to fix". **Hardening,
+component and packing keys have no floor: for them only the ceiling is graded**, and an
+understated severity there goes unmeasured.
+
+Every finding under an expected key is graded. Severities are normalised by the product's own
+`reforge.severity.norm_severity` (so `"8.1"` is HIGH). For a true positive:
+
+- reported above its ceiling → **severity overclaim**;
+- reported below its floor → **severity understatement**;
+- a severity that normalises to no band (`"Severe"`, empty) → **unparseable severity**;
+- any finding under the key with another CWE → **CWE mismatch**.
+
+None of these changes whether it is a true positive: they are what an analyst would have to
+correct before a client sees the finding. Each is listed by name in `claim_defects`.
+
+The gate (`metrics.compare_breakdown`), once the baseline records these blocks (schema 2):
+
+- in every class and every CWE, precision and recall may not fall and false positives may not
+  rise; a group with ground truth may not disappear; a new group may not arrive with false
+  positives;
+- false positives on negative fixtures, severity overclaims, understatements, unparseable
+  severities and CWE mismatches may not rise;
+- **by identity**: every false positive (`fixture::key`, `false_positive_ids`) and every claim
+  defect not in the baseline fails by name. The baseline records known defects, and counts alone
+  could not tell "one fixed, another introduced" from "nothing changed". A defect that disappears
+  is an improvement and fails nothing.
+
+`tests/test_benchmarks.py` checks that a broken RC4 rule fails the gate while aggregate recall
+stays at 0.98, that a fix in one class cannot hide a loss in another, and the code review's
+three swap cases: a fixed false positive traded for a new one on another fixture, a fixed CWE
+traded for a wrong one elsewhere, and a new false positive on a negative fixture.
+
+The printed class table lists hardening last, as `hardening (context)`: missing mitigations
+outnumber every other class and frame exploitability; they are not the headline.
 
 ### What the new fixtures found
 
@@ -140,13 +167,15 @@ cannot hide a loss in another.
 | F1 | 1.000 | **0.984** |
 | FP per artifact | 0.000 | **0.091** |
 | FP on negative fixtures | 0 | **1** |
-| severity overclaims | (not measured) | 0 |
+| severity overclaims | (not measured) | **1** |
+| severity understatements / unparseable | (not measured) | 0 / 0 |
 | CWE mismatches | (not measured) | **6** |
-| evidence completeness | 0.968 | 0.985 |
+| evidence completeness | 0.968 | 0.978 |
 | source→sink rows / pairings | 24 / 40 | 28 / 43 |
 
-The lower precision is new measurement, not a product regression: no output on the original 15
-fixtures changed except the packing CWE. The defects were there; nothing measured them.
+The lower precision is new measurement, not a product regression: `static_analysis.analyze()`
+is unchanged, and no output on the original 15 fixtures changed. The defects were there; nothing
+measured them.
 
 - **`pe_password_ui_label.exe`: "Password:" label reported as a plaintext password** (LOW
   INDICATOR, CWE-798). The `Plaintext password` pattern in `reforge/cryptosec.py` ends in
@@ -160,19 +189,21 @@ fixtures changed except the packing CWE. The defects were there; nothing measure
   PIE and RELRO carry CWE-693. A missing mitigation is a protection-mechanism failure (CWE-693);
   CWE-119 is the memory-corruption class it would blunt. Six mismatches, one per fixture lacking
   DEP or NX.
+- **"Likely packed / obfuscated" is reported MEDIUM** (`pe_packed.exe`). Packing blocks analysis
+  but is not a weakness in the client's software: the ceiling is INFO, so this is the one
+  severity overclaim.
 - Not scored, but visible in the output: the hardening profile labels a 32-bit ARM ELF as `x86`
   (`_audit_elf` reads the ELF class, not `e_machine`), and that label reaches the report's
   mitigation heading.
 
-All four are left for the owners of those modules; the baseline records them so a fix shows as an
-improvement and a further regression fails.
+All of these are left for a separate fix item; the baseline records them by name, so a fix shows
+as an improvement and any new defect fails.
 
-Evidence completeness: the "Likely packed / obfuscated" finding now carries CWE-656 (reliance on
-security through obscurity). On the original 15 fixtures that moves it from 0.968 to 0.978; the
-rest of the rise to 0.985 is 7 new fixtures whose findings are all complete. The remaining gap is
-deliberate: the INFO "High-entropy resource section (informational)" indicator says it is not
-packing by itself, claims no weakness, and has no CWE (`TRUTH` records `None` for it, so adding
-one would be a CWE mismatch).
+Evidence completeness: unchanged on the original 15 fixtures (0.968); the rise to 0.978 is only
+the 7 new fixtures, whose findings are all complete. The gap is the two packing findings, which
+carry no CWE by design: packing is not a weakness, `TRUTH` records `None` for both keys, and
+adding a CWE would be a CWE mismatch. Evidence completeness is not a target to be raised by
+attaching CWEs.
 
 The 4 new source→sink rows are capability or sink-only rows, one each for `pe32_unhardened`,
 `pe32_hardened`, `pe_hardcoded_db_password` and `sys_minimal_driver` (its `memcpy`, with no
