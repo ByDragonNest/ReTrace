@@ -529,10 +529,10 @@ them outright; outside the workstation profile they require VM isolation. Those 
 implemented by W2-16 (the gate path); until it lands, `autonomous` mode runs them without asking,
 as it does x64dbg's.
 
-`x64dbg` and `winsec` are marked `"platforms": ["windows"]` and are not started by default on
-macOS or Linux (winsec's ACL, service and signature checks need Windows; x64dbg runs there).
-Enable either in *Servers & tools* to use it anyway: x64dbg's bridge can drive a debugger on a
-remote Windows machine, and winsec's static `dll_hijack_candidates` works on any system.
+`x64dbg` is marked `"platforms": ["windows"]` and is not started by default on macOS or Linux.
+Enable it in *Servers & tools* to use it anyway: its bridge can drive x64dbg on a remote Windows
+machine. `winsec` and `driver` start everywhere: their static tools (`dll_hijack_candidates`, the
+IOCTL and device-name analysis) work on any system, and their Windows-only checks say so.
 
 Install the optional dependencies you want with `pip install -r requirements-servers.txt`
 (`tshark` comes from Wireshark / your OS package manager, not pip). Remove a server's entry from

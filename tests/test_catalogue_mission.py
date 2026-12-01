@@ -448,13 +448,16 @@ def test_searching_attack_surface_loads_the_meta_tool_and_the_server_tools(local
 
 # ---- 17. Windows-only servers are not started elsewhere by default
 def test_windows_only_servers_are_marked_and_skipped_on_other_platforms():
+    """Owner decision after round 1: only x64dbg. winsec stays on everywhere for its static
+    tools (dll_hijack_candidates), as do driver's."""
     marked = {n for n, spec in CATALOGUE.items() if spec.get("platforms")}
-    assert marked == {"x64dbg", "winsec"}
+    assert marked == {"x64dbg"}
     assert not mcp_host.platform_supported(CATALOGUE["x64dbg"], "darwin")
     assert mcp_host.platform_supported(CATALOGUE["x64dbg"], "win32")
-    assert mcp_host.platform_supported(CATALOGUE["driver"], "darwin")
+    for server in ("driver", "winsec"):
+        assert mcp_host.platform_supported(CATALOGUE[server], "darwin"), server
     host = mcp_host.MCPHost(CATALOGUE)
-    state, reason = host.server_state("winsec")
+    state, reason = host.server_state("x64dbg")
     if sys.platform.startswith("win"):
         assert reason == "not enabled in the Servers panel"
     else:
@@ -469,13 +472,13 @@ def test_the_default_enabled_set_skips_other_platforms_and_the_operator_wins(mon
     monkeypatch.setattr(config, "SERVERS_STATE_FILE", tmp_path / "servers_state.json")
     monkeypatch.setattr(mcp_host.sys, "platform", "darwin")
     enabled = server._load_enabled()
-    assert "x64dbg" not in enabled and "winsec" not in enabled and "driver" in enabled
+    assert "x64dbg" not in enabled and "winsec" in enabled and "driver" in enabled
     (tmp_path / "servers_state.json").write_text('{"x64dbg": true}', encoding="utf-8")
     assert "x64dbg" in server._load_enabled()
     monkeypatch.setattr(server, "enabled_servers", enabled)
     server._save_enabled()
     saved = json.loads((tmp_path / "servers_state.json").read_text(encoding="utf-8"))
-    assert "x64dbg" not in saved and "winsec" not in saved and saved["driver"] is True
+    assert "x64dbg" not in saved and saved["winsec"] is True and saved["driver"] is True
 
 
 # ---- 4. UNC paths never reach the filesystem

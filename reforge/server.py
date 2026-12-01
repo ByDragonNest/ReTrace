@@ -183,7 +183,7 @@ def _try_project_procmon_summary(session, artifact_id: str, tool: str, result: d
 
 def _load_enabled() -> set:
     """Servers to start. Default: every catalogue entry, except one whose `platforms` excludes
-    this host (x64dbg and winsec are Windows-only: W2-10). The operator's choice in the Servers
+    this host (x64dbg is Windows-only: W2-10). The operator's choice in the Servers
     panel (servers_state.json) wins either way."""
     configured = config.load_server_config()
     state = {}

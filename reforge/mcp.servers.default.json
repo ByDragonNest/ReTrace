@@ -145,7 +145,7 @@
       "args": [
         "servers/winsec_mcp.py"
       ],
-      "comment": "Deployment privilege escalation on Windows: install-directory and file ACLs writable by standard users, services (unquoted paths, weak DACLs), DLL search-order hijacking, Authenticode signatures. dll_hijack_candidates is static and works on any OS; the ACL, service and signature checks need Windows and answer with an error that says so on other systems. Not started by default on macOS or Linux; enable it in the Servers panel for the static DLL-hijack check there.",
+      "comment": "Deployment privilege escalation on Windows: install-directory and file ACLs writable by standard users, services (unquoted paths, weak DACLs), DLL search-order hijacking, Authenticode signatures. dll_hijack_candidates is static and works on any OS; the ACL, service and signature checks need Windows and answer with an error that says so on other systems.",
       "tags": [
         "privesc",
         "acl",
@@ -157,10 +157,7 @@
         "windows"
       ],
       "risk_class": "sensitive_read",
-      "cost": "medium",
-      "platforms": [
-        "windows"
-      ]
+      "cost": "medium"
     },
     "frida": {
       "transport": "stdio",
