@@ -1261,3 +1261,43 @@ def test_a_call_is_priced_by_the_model_the_client_sends(monkeypatch, tmp_path):
                               payload="p", cfg=config) as meter:
         row = meter.settle({"input_tokens": 1_000_000})
     assert row["model"] == "claude-haiku-4-5" and row["estimated_cost_usd"] == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+def test_both_local_llm_paths_are_metered_and_timed(monkeypatch, tmp_path, stream):
+    """After W2-3 (`salvage_split`, `dropped_calls`): the real `LocalLLM.run`, non-streaming and
+    streaming, runs inside the loop's meter, so each call has a timed row priced as own compute."""
+    from types import SimpleNamespace
+
+    from reforge import agent, llm as llm_mod, llm_cost
+    from reforge.session import Session
+
+    _configure(monkeypatch, tmp_path, provider="local", model="qwen2.5-coder:7b", ceiling=0.01,
+               max_steps=1)
+    monkeypatch.setattr(config, "LOCAL_STREAM", stream)
+
+    async def create(**kw):
+        await asyncio.sleep(0.02)
+        if not kw.get("stream"):
+            msg = SimpleNamespace(content="Nothing to do.", tool_calls=None)
+            return SimpleNamespace(choices=[SimpleNamespace(message=msg, finish_reason="stop")],
+                                   usage={"prompt_tokens": 10, "completion_tokens": 3})
+
+        async def chunks():
+            yield SimpleNamespace(choices=[SimpleNamespace(
+                delta=SimpleNamespace(content="Nothing to do.", tool_calls=None))])
+        return chunks()
+
+    client = llm_mod.LocalLLM.__new__(llm_mod.LocalLLM)
+    client._base_url, client._model = _LOOPBACK, "qwen2.5-coder:7b"
+    client._c = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    monkeypatch.setattr(agent, "get_llm", lambda route=None: client)
+    s = Session(name=f"local-{stream}")
+    _priced(s, 5.0)                               # past the ceiling: own compute still runs
+    asyncio.run(agent.run_turn(s, host=None, registry=_Registry(), user_text="go"))
+    rows = [r for r in s.llm_usage if r["provider"] == "local"]
+    assert rows, "the local call was not metered"
+    for r in rows:
+        assert r["cost_note"] == llm_cost.COST_LOCAL_COMPUTE and r["duration_ms"] >= 15
+        assert r["model"] == "qwen2.5-coder:7b" and r["role"] == "single"
+        assert not r.get("provisional")
