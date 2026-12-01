@@ -115,7 +115,12 @@ def load(directory: Path) -> List[Scenario]:
     base = Scenario(
         id=str(raw.get("id") or directory.name), directory=directory,
         description=str(raw.get("description") or "").strip(),
-        synthetic=bool(raw.get("synthetic", True)), target=dict(raw.get("target") or {}),
+        # Synthetic only when it says so, lives in this repository and names no binary on disk:
+        # an engagement scenario that forgot the flag must not be treated as shareable.
+        synthetic=(bool(raw.get("synthetic", False))
+                   and directory.resolve().is_relative_to(REPO_ROOT)
+                   and not (raw.get("target") or {}).get("path")),
+        target=dict(raw.get("target") or {}),
         mode=str(raw.get("mode") or "single"), analysis_mode=str(raw.get("analysis_mode") or "auto"),
         kickoff=str(raw.get("kickoff") or ""), max_steps=int(raw.get("max_steps") or 20),
         servers=servers, approvals=str(raw.get("approvals") or "deny"),
