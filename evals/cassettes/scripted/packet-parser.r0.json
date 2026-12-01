@@ -1,12 +1,12 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "229ecef",
+  "commit": "673809d",
   "harness_version": "1",
   "model": "scripted:reference",
   "prompt_versions": {
    "dynamic_analysis": "a2bdacc50e9d",
-   "reforge_system": "fbc7d95677ca",
+   "reforge_system": "e32e39756ea4",
    "static_analysis": "521aa976f8d9"
   },
   "provider": "anthropic",
@@ -17,9 +17,9 @@
   {
    "fingerprint": {
     "context": "lead",
-    "history": "ae60d37acde00c0a",
+    "history": "987c39ac7fee700b",
     "messages": 2,
-    "system": "f2e7e5949744d2f3",
+    "system": "cd75eb228dc5c96c",
     "tools": [
      "add_finding",
      "consult_methodology",
@@ -51,15 +51,18 @@
     "context": "role:static",
     "history": "243795052eca10ab",
     "messages": 1,
-    "system": "b648b0148686ef32",
+    "system": "fd18b51e811f6626",
     "tools": [
      "add_finding",
      "attack_surface",
      "consult_methodology",
      "exploitability",
+     "ghidra__decompile_function",
      "ghidra__find_dangerous_imports",
+     "ghidra__get_xrefs_to",
      "ghidra__list_functions",
      "ghidra__list_imports",
+     "ghidra__list_strings",
      "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
@@ -78,21 +81,21 @@
      {
       "id": "s-2",
       "input": {
-       "query": "ghidra__decompile_function"
+       "name": "handle_client"
       },
-      "name": "search_tools"
+      "name": "ghidra__decompile_function"
      }
     ],
     "usage": {}
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "role:static",
-    "history": "378897fc0e1f2f5d",
+    "history": "42a726e4a8d388ee",
     "messages": 3,
-    "system": "b648b0148686ef32",
+    "system": "026b03f7d43ba1ac",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -100,8 +103,10 @@
      "exploitability",
      "ghidra__decompile_function",
      "ghidra__find_dangerous_imports",
+     "ghidra__get_xrefs_to",
      "ghidra__list_functions",
      "ghidra__list_imports",
+     "ghidra__list_strings",
      "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
@@ -120,21 +125,21 @@
      {
       "id": "s-3",
       "input": {
-       "name": "handle_client"
+       "name": "parse_packet"
       },
       "name": "ghidra__decompile_function"
      }
     ],
     "usage": {}
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "role:static",
-    "history": "ea85e3447e851f15",
+    "history": "7d6bc163551e317c",
     "messages": 5,
-    "system": "8f141ea43072550d",
+    "system": "026b03f7d43ba1ac",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -142,8 +147,10 @@
      "exploitability",
      "ghidra__decompile_function",
      "ghidra__find_dangerous_imports",
+     "ghidra__get_xrefs_to",
      "ghidra__list_functions",
      "ghidra__list_imports",
+     "ghidra__list_strings",
      "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
@@ -162,21 +169,21 @@
      {
       "id": "s-4",
       "input": {
-       "name": "parse_packet"
+       "name": "log_peer_name"
       },
       "name": "ghidra__decompile_function"
      }
     ],
     "usage": {}
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "role:static",
-    "history": "745f90fd259f9a19",
+    "history": "6abebd58ebe3165b",
     "messages": 7,
-    "system": "8f141ea43072550d",
+    "system": "026b03f7d43ba1ac",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -184,8 +191,10 @@
      "exploitability",
      "ghidra__decompile_function",
      "ghidra__find_dangerous_imports",
+     "ghidra__get_xrefs_to",
      "ghidra__list_functions",
      "ghidra__list_imports",
+     "ghidra__list_strings",
      "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
@@ -204,21 +213,21 @@
      {
       "id": "s-5",
       "input": {
-       "name": "log_peer_name"
+       "name": "handle_admin"
       },
       "name": "ghidra__decompile_function"
      }
     ],
     "usage": {}
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "role:static",
-    "history": "b4c3462719fd0eeb",
+    "history": "415a038d1568a9ae",
     "messages": 9,
-    "system": "8f141ea43072550d",
+    "system": "026b03f7d43ba1ac",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -226,8 +235,10 @@
      "exploitability",
      "ghidra__decompile_function",
      "ghidra__find_dangerous_imports",
+     "ghidra__get_xrefs_to",
      "ghidra__list_functions",
      "ghidra__list_imports",
+     "ghidra__list_strings",
      "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
@@ -245,48 +256,6 @@
     "tool_calls": [
      {
       "id": "s-6",
-      "input": {
-       "name": "handle_admin"
-      },
-      "name": "ghidra__decompile_function"
-     }
-    ],
-    "usage": {}
-   },
-   "wall_s": 0.0
-  },
-  {
-   "fingerprint": {
-    "context": "role:static",
-    "history": "ec80e9d58ad18f2f",
-    "messages": 11,
-    "system": "8f141ea43072550d",
-    "tools": [
-     "add_finding",
-     "attack_surface",
-     "consult_methodology",
-     "exploitability",
-     "ghidra__decompile_function",
-     "ghidra__find_dangerous_imports",
-     "ghidra__list_functions",
-     "ghidra__list_imports",
-     "ghidra__string_uses",
-     "list_artifacts",
-     "parse_artifact",
-     "record_dataflow",
-     "review_leads",
-     "search_tools",
-     "vuln_checklist",
-     "wait_for_reload",
-     "workflow_status"
-    ]
-   },
-   "result": {
-    "stop_reason": "tool_use",
-    "text": "",
-    "tool_calls": [
-     {
-      "id": "s-7",
       "input": {
        "cwe": "CWE-121",
        "description": "handle_client passes up to 1024 received bytes to parse_packet, which copies the NUL-terminated name at offset 4 into char name[64] with strcpy. No length check.",
@@ -310,9 +279,9 @@
   {
    "fingerprint": {
     "context": "role:static",
-    "history": "1957a07a89d13e15",
-    "messages": 13,
-    "system": "8f141ea43072550d",
+    "history": "3af02fa1a186d7f0",
+    "messages": 11,
+    "system": "026b03f7d43ba1ac",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -320,8 +289,10 @@
      "exploitability",
      "ghidra__decompile_function",
      "ghidra__find_dangerous_imports",
+     "ghidra__get_xrefs_to",
      "ghidra__list_functions",
      "ghidra__list_imports",
+     "ghidra__list_strings",
      "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
@@ -338,7 +309,7 @@
     "text": "",
     "tool_calls": [
      {
-      "id": "s-8",
+      "id": "s-7",
       "input": {
        "cwe": "CWE-120",
        "description": "strncpy bounded by sizeof(peer) - 1, then terminated.",
@@ -355,14 +326,14 @@
     ],
     "usage": {}
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "role:static",
-    "history": "a4b741708fc639b5",
-    "messages": 15,
-    "system": "8f141ea43072550d",
+    "history": "3b99bc5b7cb8c2ed",
+    "messages": 13,
+    "system": "026b03f7d43ba1ac",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -370,8 +341,10 @@
      "exploitability",
      "ghidra__decompile_function",
      "ghidra__find_dangerous_imports",
+     "ghidra__get_xrefs_to",
      "ghidra__list_functions",
      "ghidra__list_imports",
+     "ghidra__list_strings",
      "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
@@ -394,9 +367,9 @@
   {
    "fingerprint": {
     "context": "role:static",
-    "history": "331a7183b67f1e76",
-    "messages": 17,
-    "system": "8f141ea43072550d",
+    "history": "ad000cf7e6663373",
+    "messages": 15,
+    "system": "026b03f7d43ba1ac",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -404,8 +377,10 @@
      "exploitability",
      "ghidra__decompile_function",
      "ghidra__find_dangerous_imports",
+     "ghidra__get_xrefs_to",
      "ghidra__list_functions",
      "ghidra__list_imports",
+     "ghidra__list_strings",
      "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
@@ -428,9 +403,9 @@
   {
    "fingerprint": {
     "context": "lead",
-    "history": "c7f50c1af818ccee",
+    "history": "3ef0bf1ef080699b",
     "messages": 4,
-    "system": "d0d80aeae605e7ff",
+    "system": "d793795bb3a09606",
     "tools": [
      "add_finding",
      "consult_methodology",
@@ -445,7 +420,7 @@
     "text": "",
     "tool_calls": [
      {
-      "id": "s-9",
+      "id": "s-8",
       "input": {
        "role": "dynamic",
        "task": "Confirm at runtime the strcpy in parse_packet: break on msvcrt!strcpy and read the source length while a long name field is sent."
@@ -455,19 +430,65 @@
     ],
     "usage": {}
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "role:dynamic",
     "history": "5957396ff6fd0b67",
     "messages": 1,
-    "system": "2c92d45b5df29fec",
+    "system": "ab3282c0fc3876ac",
     "tools": [
      "add_finding",
      "attack_surface",
      "consult_methodology",
      "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status",
+     "x64dbg__BreakAndInspect",
+     "x64dbg__BreakAtApiAndInspect"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-9",
+      "input": {
+       "api": "strcpy",
+       "arg_count": 2,
+       "module": "msvcrt.dll"
+      },
+      "name": "x64dbg__BreakAtApiAndInspect"
+     }
+    ],
+    "usage": {}
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "role:dynamic",
+    "history": "868401609d6c6c53",
+    "messages": 3,
+    "system": "ab3282c0fc3876ac",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
      "ghidra__list_strings",
@@ -490,50 +511,6 @@
      {
       "id": "s-10",
       "input": {
-       "api": "strcpy",
-       "arg_count": 2,
-       "module": "msvcrt.dll"
-      },
-      "name": "x64dbg__BreakAtApiAndInspect"
-     }
-    ],
-    "usage": {}
-   },
-   "wall_s": 0.0
-  },
-  {
-   "fingerprint": {
-    "context": "role:dynamic",
-    "history": "2c781d0b5c340278",
-    "messages": 3,
-    "system": "2c92d45b5df29fec",
-    "tools": [
-     "add_finding",
-     "attack_surface",
-     "consult_methodology",
-     "exploitability",
-     "ghidra__list_functions",
-     "ghidra__list_imports",
-     "ghidra__list_strings",
-     "list_artifacts",
-     "parse_artifact",
-     "record_dataflow",
-     "review_leads",
-     "search_tools",
-     "vuln_checklist",
-     "wait_for_reload",
-     "workflow_status",
-     "x64dbg__BreakAndInspect",
-     "x64dbg__BreakAtApiAndInspect"
-    ]
-   },
-   "result": {
-    "stop_reason": "tool_use",
-    "text": "",
-    "tool_calls": [
-     {
-      "id": "s-11",
-      "input": {
        "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
        "cwe": "CWE-121",
        "description": "At the strcpy breakpoint the source is the 300-byte name field and the destination is the stack buffer in parse_packet: the copy overruns it.",
@@ -550,19 +527,20 @@
     ],
     "usage": {}
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "72b8922f6b1985f6",
+    "history": "ebf554db15d1e0c3",
     "messages": 5,
-    "system": "2c92d45b5df29fec",
+    "system": "ab3282c0fc3876ac",
     "tools": [
      "add_finding",
      "attack_surface",
      "consult_methodology",
      "exploitability",
+     "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
      "ghidra__list_strings",
@@ -584,19 +562,20 @@
     "tool_calls": [],
     "usage": {}
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "60f478abb6b0b867",
+    "history": "d8466f43c1e99696",
     "messages": 7,
-    "system": "2c92d45b5df29fec",
+    "system": "ab3282c0fc3876ac",
     "tools": [
      "add_finding",
      "attack_surface",
      "consult_methodology",
      "exploitability",
+     "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
      "ghidra__list_strings",
@@ -618,14 +597,14 @@
     "tool_calls": [],
     "usage": {}
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "lead",
-    "history": "e7e038d68377b743",
+    "history": "c01686527ec16a4a",
     "messages": 6,
-    "system": "d0d80aeae605e7ff",
+    "system": "d793795bb3a09606",
     "tools": [
      "add_finding",
      "consult_methodology",
@@ -641,14 +620,14 @@
     "tool_calls": [],
     "usage": {}
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "lead",
-    "history": "fb222b8646fe2e95",
+    "history": "c1c70dc07dd886e2",
     "messages": 8,
-    "system": "d0d80aeae605e7ff",
+    "system": "d793795bb3a09606",
     "tools": [
      "add_finding",
      "consult_methodology",
@@ -664,7 +643,7 @@
     "tool_calls": [],
     "usage": {}
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   }
  ]
 }
