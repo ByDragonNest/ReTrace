@@ -315,29 +315,45 @@ def _drain(session):
     return out
 
 
-def _turn(monkeypatch, tmp_path, *, provider, model, ceiling, fake, prior_spend=0.0,
-          agent_mode="single", max_steps=6):
-    from reforge import agent, llm_cost
-    from reforge.session import Session
+_LOOPBACK = "http://127.0.0.1:11434/v1"
+_PAID_HOST = "https://api.paid-inference.example/v1"
 
+
+def _configure(monkeypatch, tmp_path, *, provider, model, ceiling, max_steps=6,
+               local_url=_LOOPBACK, local_hosts=()):
     monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
     monkeypatch.setattr(config, "LLM_PROVIDER", provider)
     monkeypatch.setattr(config, "PROJECT_BUDGET_USD", ceiling)
     monkeypatch.setattr(config, "MAX_TOKENS", 4096)
     monkeypatch.setattr(config, "MAX_AGENT_STEPS", max_steps)
     monkeypatch.setattr(config, "OPERATING_PROFILE", "frontier")
+    monkeypatch.setattr(config, "LOCAL_BASE_URL", local_url)
+    monkeypatch.setattr(config, "LOCAL_MODEL_HOSTS", list(local_hosts))
     if provider == "local":
         monkeypatch.setattr(config, "LOCAL_MODEL", model)
-        monkeypatch.setattr(config, "LOCAL_BASE_URL", "http://127.0.0.1:11434/v1")
-        monkeypatch.setattr(config, "LOCAL_MODEL_HOSTS", [])
     else:
         monkeypatch.setattr(config, "ANTHROPIC_MODEL", model)
+
+
+def _priced(session, usd):
+    from reforge import llm_cost
+    row = llm_cost.usage_entry("anthropic", "claude-sonnet-4-5", {})
+    row["estimated_cost_usd"] = usd
+    session.add_llm_usage(row)
+
+
+def _turn(monkeypatch, tmp_path, *, provider, model, ceiling, fake, prior_spend=0.0,
+          agent_mode="single", max_steps=6, local_url=_LOOPBACK, local_hosts=(), leads=()):
+    from reforge import agent
+    from reforge.session import Session
+
+    _configure(monkeypatch, tmp_path, provider=provider, model=model, ceiling=ceiling,
+               max_steps=max_steps, local_url=local_url, local_hosts=local_hosts)
     monkeypatch.setattr(agent, "get_llm", lambda route=None: fake)
     s = Session(name="budget")
+    s.leads = [dict(lead) for lead in leads]
     if prior_spend:
-        row = llm_cost.usage_entry("anthropic", "claude-sonnet-4-5", {})
-        row["estimated_cost_usd"] = prior_spend
-        s.add_llm_usage(row)
+        _priced(s, prior_spend)
     asyncio.run(agent.run_turn(s, host=None, registry=_Registry(), user_text="Assess the login",
                                agent_mode=agent_mode))
     return s, _drain(s)
@@ -363,15 +379,18 @@ def test_a_project_over_its_ceiling_never_calls_the_model_and_the_analyst_is_tol
 
 
 def test_the_ceiling_stops_the_run_before_the_call_that_would_exceed_it(monkeypatch, tmp_path):
-    """$0.075 per call (sonnet: 20k in, 1k out) under a $0.20 ceiling: two calls fit; the third
-    is refused while the project is still UNDER the ceiling, because it could take it past."""
+    """$0.075 per call (sonnet: 20k in, 1k out) under a $0.25 ceiling. Each request is ~22 kB, so
+    its bound is ~$0.13 (22k input tokens at most, plus the 4,096-token output allowance): two
+    calls fit; the third is refused while the project is still UNDER the ceiling, because it
+    could take it past."""
     fake = _ScriptedModel(usage={"input_tokens": 20_000, "output_tokens": 1_000})
     s, events = _turn(monkeypatch, tmp_path, provider="anthropic", model="claude-sonnet-4-5",
-                      ceiling=0.20, fake=fake, max_steps=10)
+                      ceiling=0.25, fake=fake, max_steps=10)
     from reforge import llm_cost
     assert len(fake.calls) == 2
+    assert not any(r.get("provisional") for r in s.llm_usage)    # both calls settled
     spent = llm_cost.spent_usd(s.llm_usage)
-    assert spent == pytest.approx(0.15) and spent <= 0.20
+    assert spent == pytest.approx(0.15) and spent <= 0.25
     [ev] = [e for e in events if e["kind"] == "budget_exceeded"]
     assert ev["spent_usd"] < ev["ceiling_usd"] < ev["spent_usd"] + ev["next_call_usd"]
     [note] = _budget_notes(events)
@@ -396,13 +415,19 @@ def test_an_unpriced_cloud_model_is_refused_while_a_ceiling_is_set(monkeypatch, 
     assert "claude-unreleased-9 has no price" in note
 
 
-def test_a_local_run_is_never_blocked_by_the_ceiling_and_is_timed(monkeypatch, tmp_path):
-    """No price, no token usage reported, a ceiling set and a cloud spend already past it: a local
-    model still runs (it costs nothing per token), and every call is recorded with its time."""
+@pytest.mark.parametrize("url,hosts", [(_LOOPBACK, ()),
+                                       ("https://10.1.2.3:11434/v1", ("10.1.2.3",))],
+                         ids=["loopback", "declared-lab-host"])
+def test_a_local_run_is_never_blocked_by_the_ceiling_and_is_timed(monkeypatch, tmp_path, url,
+                                                                  hosts):
+    """No price, no token usage reported, a ceiling set and a cloud spend already past it: a model
+    on the analyst's own compute (loopback, or a lab host they declared) still runs, since it
+    costs nothing per token, and every call is recorded with its time."""
     from reforge import llm_cost
     fake = _ScriptedModel(usage=None, latency_s=0.02)
     s, events = _turn(monkeypatch, tmp_path, provider="local", model="qwen2.5-coder:7b",
-                      ceiling=0.01, prior_spend=5.0, fake=fake, max_steps=3)
+                      ceiling=0.01, prior_spend=5.0, fake=fake, max_steps=3, local_url=url,
+                      local_hosts=hosts)
     assert len(fake.calls) == 3 and not _budget_notes(events)
     rows = [r for r in s.llm_usage if r["provider"] == "local"]
     assert len(rows) == 3
@@ -471,18 +496,31 @@ def test_usage_rows_and_summary_by_role_and_phase(monkeypatch):
 
 def test_the_projected_cost_bounds_the_call_and_never_prices_local_compute():
     from reforge import llm_cost
-    assert llm_cost.projected_call_usd("local", "unpriced-model", request_chars=10**9,
-                                       max_output_tokens=10**6) == 0.0
-    assert llm_cost.projected_call_usd("anthropic", "claude-unreleased-9", request_chars=10,
+    assert llm_cost.projected_call_usd("local", "unpriced-model", request_bytes=10**9,
+                                       max_output_tokens=10**6, own_compute=True) == 0.0
+    # A `local` provider that is not on the analyst's compute is unpriced, not free.
+    assert llm_cost.projected_call_usd("local", "unpriced-model", request_bytes=10,
                                        max_output_tokens=10) is None
-    # 30,000 characters can never be more than 10,000 tokens at the bound's ratio, and the whole
-    # output allowance is priced: the bound is at least what the call could really cost.
-    bound = llm_cost.projected_call_usd("anthropic", "claude-sonnet-4-5", request_chars=30_000,
+    assert llm_cost.projected_call_usd("anthropic", "claude-unreleased-9", request_bytes=10,
+                                       max_output_tokens=10) is None
+    # Byte-level BPE: N bytes are at most N tokens. The bound prices every byte as a token, plus
+    # the framing allowance, and the whole output allowance.
+    bound = llm_cost.projected_call_usd("anthropic", "claude-sonnet-4-5", request_bytes=30_000,
                                         max_output_tokens=4096)
-    actual_worst = llm_cost.estimate_usd("claude-sonnet-4-5",
-                                         {"input_tokens": 7_500, "output_tokens": 4096})
-    assert bound == pytest.approx((10_000 * 3.0 + 4096 * 15.0) / 1_000_000)
-    assert bound >= actual_worst
+    worst = llm_cost.estimate_usd("claude-sonnet-4-5",
+                                  {"input_tokens": 30_000, "output_tokens": 4096})
+    assert bound == pytest.approx(((30_000 + llm_cost._FRAMING_TOKENS) * 3.0 + 4096 * 15.0) / 1e6)
+    assert bound >= worst
+
+
+def test_the_bound_counts_utf8_bytes_not_escaped_characters():
+    """Non-ASCII text is counted at its UTF-8 length: 1,000 CJK characters are 3,000 bytes (and so
+    up to 3,000 tokens), not 1,000 characters, and not 6,000 bytes of `\\uXXXX` escapes."""
+    from reforge import llm_cost
+    assert llm_cost.request_bytes("漢" * 1000) == 3000 + 2            # + the JSON quotes
+    assert llm_cost.request_bytes(["é"]) == len('["é"]'.encode("utf-8"))
+    nested = ["system", [{"role": "user", "content": "Ω" * 10}], [{"name": "t"}]]
+    assert llm_cost.request_bytes(nested) >= 10 * 2
 
 
 def test_check_budget_refuses_the_call_that_would_pass_the_ceiling(monkeypatch, tmp_path):
@@ -495,3 +533,317 @@ def test_check_budget_refuses_the_call_that_would_pass_the_ceiling(monkeypatch, 
         model_gateway.check_budget("p1", _Cfg(10.0), spent=0.0, next_call_usd=None, model="m")
     assert "no price" in str(exc.value)
     assert model_gateway.check_budget("p1", _Cfg(0.0), spent=0.0, next_call_usd=None)["unlimited"]
+
+
+# --------------------------------------------------------------------------- W2-13 fix round 1
+def test_a_local_provider_on_an_undeclared_remote_host_is_refused_under_a_ceiling(monkeypatch,
+                                                                                 tmp_path):
+    """Security M1. `local` names the client, not where it sends: pointed at a hosted service that
+    nobody declared, it is a paid call with no price, and a set ceiling refuses it."""
+    fake = _ScriptedModel(usage={"prompt_tokens": 90_000, "completion_tokens": 4000})
+    s, events = _turn(monkeypatch, tmp_path, provider="local", model="vendor/frontier-405b",
+                      ceiling=0.01, prior_spend=5.0, fake=fake, max_steps=5, local_url=_PAID_HOST)
+    assert fake.calls == []
+    [note] = _budget_notes(events)
+    assert "vendor/frontier-405b has no price" in note
+
+
+def test_own_compute_is_judged_from_the_clients_endpoint_not_the_configuration(monkeypatch,
+                                                                              tmp_path):
+    """The configuration says loopback, but the client in use was built for a hosted service: the
+    client's endpoint decides."""
+    from reforge import model_gateway as mg
+
+    class _HostedClient(_ScriptedModel):
+        provider_name = "local"
+        _base_url = _PAID_HOST
+
+    fake = _HostedClient(usage={})
+    _, events = _turn(monkeypatch, tmp_path, provider="local", model="qwen", ceiling=1.0,
+                      fake=fake, local_url=_LOOPBACK)
+    assert fake.calls == [] and _budget_notes(events)
+    assert mg.is_own_compute(fake, "local", config) is False
+    fake._base_url = _LOOPBACK
+    assert mg.is_own_compute(fake, "local", config) is True
+    monkeypatch.setattr(config, "LOCAL_MODEL_HOSTS", ["gpu.lab.internal"])
+    fake._base_url = "https://gpu.lab.internal:11434/v1"
+    assert mg.is_own_compute(fake, "local", config) is True
+    # A cloud provider is never own compute, even behind a loopback proxy.
+    fake.provider_name, fake._base_url = "anthropic", _LOOPBACK
+    assert mg.is_own_compute(fake, "anthropic", config) is False
+
+
+_LEAD = {"title": "Stack buffer overflow in parse", "severity": "HIGH", "cwe": "CWE-121",
+         "status": "HYPOTHESIS", "location": "0x401000", "plain": "p",
+         "description": "strcpy into a fixed buffer", "evidence_refs": []}
+
+
+def test_a_run_stopped_by_the_ceiling_falls_back_to_the_deterministic_leads(monkeypatch,
+                                                                           tmp_path):
+    """LLM-first: the model never ran, so the leads become findings (as with no model, or a failed
+    model) instead of the assessment ending empty."""
+    from reforge.engine import intake
+    monkeypatch.setattr(config, "FINDING_AUTHORITY", "llm")
+    fake = _ScriptedModel(usage={"input_tokens": 1, "output_tokens": 1})
+    s, events = _turn(monkeypatch, tmp_path, provider="anthropic", model="claude-sonnet-4-5",
+                      ceiling=1.0, prior_spend=1.5, fake=fake, leads=[_LEAD])
+    assert fake.calls == []
+    assert [f["title"] for f in s.findings] == [_LEAD["title"]]
+    assert s.findings[0]["origin"] == intake.ORIGIN_STATIC and s.leads == []
+    assert any(e["kind"] == "note" and e["text"].startswith("Deterministic fallback: 1 lead")
+               for e in events)
+
+
+def test_report_enrichment_is_held_to_the_ceiling(monkeypatch, tmp_path):
+    from reforge import llm as llm_mod
+    from reforge import report_pt
+    from reforge.session import Session
+
+    calls = []
+
+    class _Writer:
+        available = True
+        last_usage = {"input_tokens": 10, "output_tokens": 10}
+
+        async def complete(self, system, history, user):
+            calls.append(user)
+            return "Management summary."
+
+    _configure(monkeypatch, tmp_path, provider="anthropic", model="claude-sonnet-4-5",
+               ceiling=1.0)
+    monkeypatch.setattr(config, "REPORT_USE_LLM_ENRICHMENT", True)
+    monkeypatch.setattr(llm_mod, "get_llm", lambda *a, **k: _Writer())
+    s = Session(name="report")
+    s.persist = lambda: None
+    s.add_finding(dict(_LEAD, title="strcpy in f", severity="LOW", location="f"),
+                  origin="static_analysis")
+    _priced(s, 1.5)
+    md = asyncio.run(report_pt.generate(s))
+    assert calls == []
+    assert report_pt._CEILING_NOTE in md
+    assert "Management summary." not in md
+    # Under the ceiling the same report is enriched, and the call is recorded once.
+    s.llm_usage.clear()
+    md = asyncio.run(report_pt.generate(s))
+    assert len(calls) == 1 and report_pt._CEILING_NOTE not in md
+    [row] = s.llm_usage
+    assert row["purpose"] == "report enrichment" and not row.get("provisional")
+
+
+class _Failing(_ScriptedModel):
+    async def run(self, system, messages, tools, delta):
+        self.calls.append("lead")
+        raise ConnectionError("stream dropped after the provider generated tokens")
+
+
+def test_a_failed_call_is_still_counted_at_its_bound(monkeypatch, tmp_path):
+    """PoC B: the provider may have billed a call that never came back."""
+    from reforge import llm_cost
+    fake = _Failing()
+    s, _ = _turn(monkeypatch, tmp_path, provider="anthropic", model="claude-sonnet-4-5",
+                 ceiling=1.0, prior_spend=0.10, fake=fake, max_steps=3)
+    assert len(fake.calls) == 1
+    [row] = [r for r in s.llm_usage if r.get("provisional")]
+    assert row["ended_by"] == "ConnectionError" and row["cost_note"] == llm_cost.COST_PROVISIONAL
+    assert row["estimated_cost_usd"] > 0.06                   # at least the output allowance
+    assert llm_cost.spent_usd(s.llm_usage) > 0.10
+    assert s.usage_summary()["provisional_calls"] == 1
+
+
+def test_a_cancelled_call_is_still_counted_at_its_bound(monkeypatch, tmp_path):
+    """/api/stop cancels the turn while the model is answering: the row stays, provisional."""
+    from reforge import agent, llm_cost
+    from reforge.session import Session
+
+    class _Slow(_ScriptedModel):
+        async def run(self, system, messages, tools, delta):
+            self.calls.append("lead")
+            self.started.set()
+            await asyncio.sleep(30)
+
+    fake = _Slow()
+    _configure(monkeypatch, tmp_path, provider="anthropic", model="claude-sonnet-4-5",
+               ceiling=0.0)
+    monkeypatch.setattr(agent, "get_llm", lambda route=None: fake)
+    s = Session(name="cancel")
+
+    async def scenario():
+        fake.started = asyncio.Event()
+        task = asyncio.create_task(agent.run_turn(s, host=None, registry=_Registry(),
+                                                  user_text="go"))
+        await fake.started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+    [row] = s.llm_usage
+    assert row["provisional"] is True and row["ended_by"] == "CancelledError"
+    assert row["estimated_cost_usd"] > 0 and row["role"] == "single"
+    assert llm_cost.spent_usd(s.llm_usage) == row["estimated_cost_usd"]
+
+
+def test_a_failed_local_call_on_own_compute_writes_no_row(monkeypatch, tmp_path):
+    fake = _Failing()
+    s, _ = _turn(monkeypatch, tmp_path, provider="local", model="qwen", ceiling=1.0, fake=fake)
+    assert len(fake.calls) == 1 and s.llm_usage == []
+
+
+def test_a_second_turn_cannot_start_while_the_first_is_starting(monkeypatch):
+    """PoC C. `busy` is claimed by the route before the task runs, so a request that arrives
+    before the first turn's first step is refused; and a turn that cannot be created releases it."""
+    from fastapi import HTTPException
+
+    from reforge import server
+    from reforge.session import Session
+
+    s = Session(name="race")
+    ran = []
+
+    async def turn():
+        ran.append(1)
+        await asyncio.sleep(0.01)
+        s.busy = False
+
+    async def scenario():
+        server._start_turn(s, turn)
+        assert s.busy is True
+        with pytest.raises(HTTPException) as exc:
+            server._start_turn(s, turn)                   # same tick: the first has not run
+        assert exc.value.status_code == 409
+        await s.task
+
+    asyncio.run(scenario())
+    assert ran == [1] and s.busy is False
+
+    def no_host():
+        raise HTTPException(503, "MCP host not ready")
+
+    async def failing_start():
+        with pytest.raises(HTTPException):
+            server._start_turn(s, no_host)
+
+    asyncio.run(failing_start())
+    assert s.busy is False
+
+    async def cancelled_before_start():
+        server._start_turn(s, turn)
+        s.task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await s.task
+
+    ran.clear()
+    asyncio.run(cancelled_before_start())
+    assert ran == [] and s.busy is False
+
+
+def test_spend_figures_that_are_not_numbers_fail_closed(monkeypatch, tmp_path):
+    from reforge import llm_cost
+    monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
+    rows = [{"estimated_cost_usd": 3.0}, {"estimated_cost_usd": float("nan")},
+            {"estimated_cost_usd": float("inf")}, {"estimated_cost_usd": -10},
+            {"estimated_cost_usd": "x"}, {"estimated_cost_usd": True}]
+    assert llm_cost.spent_usd(rows) == 3.0
+    summary = llm_cost.totals(rows)
+    assert summary["estimated_cost_usd"] == 3.0 and summary["unpriced_calls"] == 5
+    for spent in (float("nan"), float("inf"), -1.0):
+        with pytest.raises(model_gateway.BudgetExceeded) as exc:
+            model_gateway.check_budget("p", _Cfg(10.0), spent=spent, next_call_usd=0.5)
+        assert "not a valid figure" in str(exc.value)
+    with pytest.raises(model_gateway.BudgetExceeded):
+        model_gateway.check_budget("p", _Cfg(float("nan")), spent=0.0, next_call_usd=0.5)
+    with pytest.raises(model_gateway.BudgetExceeded):               # a NaN bound bounds nothing
+        model_gateway.check_budget("p", _Cfg(10.0), spent=0.0, next_call_usd=float("nan"))
+    assert llm_cost._num(float("inf")) == 0 and llm_cost._num(float("nan")) == 0
+    assert llm_cost.estimate_usd("claude-sonnet-4-5", {"input_tokens": float("inf")}) == 0.0
+
+
+def test_project_spend_skips_figures_that_are_not_numbers(monkeypatch):
+    from types import SimpleNamespace
+
+    from reforge import session as session_mod
+
+    fake = SimpleNamespace(llm_usage=[{"estimated_cost_usd": 2.0},
+                                      {"estimated_cost_usd": float("nan")},
+                                      {"estimated_cost_usd": -5.0}])
+    monkeypatch.setattr(session_mod.SessionStore, "get", lambda self, pid: fake)
+    assert model_gateway.project_spend("p") == 2.0
+
+
+def test_unusable_token_counters_are_recorded_at_the_bound(monkeypatch, tmp_path, caplog):
+    """A provider reporting `inf` tokens (or anything `usage_entry` cannot use) still leaves a
+    row, priced at the call's bound, and a warning, not a debug line and a lost call."""
+    import logging
+
+    from reforge import llm_cost
+    caplog.set_level(logging.WARNING, logger="reforge.llm_cost")
+    fake = _ScriptedModel(usage={"input_tokens": float("inf"), "output_tokens": 1})
+    s, _ = _turn(monkeypatch, tmp_path, provider="anthropic", model="claude-sonnet-4-5",
+                 ceiling=0.0, fake=fake, max_steps=1)
+    [row] = s.llm_usage
+    assert row["cost_note"] == llm_cost.COST_FALLBACK and row["estimated_cost_usd"] > 0.06
+    assert row["usage_error"] == "ValueError" and "duration_ms" in row
+    assert "recorded at its bound" in caplog.text
+
+    def broken(*a, **k):
+        raise RuntimeError("cannot build the row")
+
+    monkeypatch.setattr(llm_cost, "usage_entry", broken)
+    fake = _ScriptedModel(usage={"input_tokens": 10, "output_tokens": 1})
+    s, _ = _turn(monkeypatch, tmp_path, provider="anthropic", model="claude-sonnet-4-5",
+                 ceiling=0.0, fake=fake, max_steps=1)
+    [row] = s.llm_usage
+    assert row["cost_note"] == llm_cost.COST_FALLBACK and row["usage_error"] == "RuntimeError"
+
+
+@pytest.mark.parametrize("model,key", [
+    ("claude-opus-4-5", "opus-4.5"), ("claude-opus-4-5-20251101", "opus-4.5"),
+    ("claude-opus-4.5", "opus-4.5"), ("claude-opus-4-1-20250805", "opus-4.1"),
+    ("claude-opus-4-1", "opus-4.1"), ("claude-opus-4-20250514", "opus-4"),
+    ("claude-sonnet-4-5", "sonnet-4.5"), ("claude-sonnet-4-5-20250929", "sonnet-4.5"),
+    ("claude-sonnet-4-20250514", "sonnet-4"), ("claude-sonnet-4-6", "sonnet-4.6"),
+    ("claude-haiku-4-5", "haiku-4.5"), ("claude-haiku-4-5-20251001", "haiku-4.5"),
+    ("claude-3-5-haiku-20241022", "haiku-3.5"), ("claude-opus-4-8", "opus-4.8"),
+    ("claude-fable-5", "fable-5"),
+])
+def test_current_claude_ids_get_their_own_price(model, key):
+    from reforge import llm_cost
+    assert llm_cost.price_for_model(model) is llm_cost._MODEL_PRICES[key]
+
+
+def test_an_unlisted_version_is_unpriced_not_priced_as_a_neighbour():
+    from reforge import llm_cost
+    assert llm_cost.price_for_model("claude-opus-4-9") is None
+    assert llm_cost.price_for_model("claude-sonnet-9") is None
+    assert llm_cost.price_for_model("gpt-4o") is None
+    # opus-4.5 is a third of opus-4: the id must not fall through to the older row.
+    assert llm_cost.price_for_model("claude-opus-4-5")["input"] == 5.00
+    assert llm_cost.price_for_model("claude-opus-4-20250514")["input"] == 15.00
+
+
+def test_each_tool_call_records_its_own_duration(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from reforge import agent
+    from reforge.session import Session
+
+    monkeypatch.setattr(config, "WORKSPACE_DIR", tmp_path)
+    monkeypatch.setattr(config, "SAFETY_MODE", "assisted")
+    monkeypatch.setattr(config, "DEPLOYMENT_PROFILE", "workstation")
+    monkeypatch.setattr(config, "ALLOW_UNISOLATED_EXECUTION", True)
+
+    class _Host:
+        tools = {"ghidra__decompile_function": SimpleNamespace(risk_class="safe_read",
+                                                               schema={"type": "object"})}
+
+        async def call(self, qualified, args):
+            await asyncio.sleep(0.03)
+            return {"text": "int f(void) { return 0; }", "is_error": False}
+
+    s = Session(name="tool-time")
+    asyncio.run(agent._gated_mcp_call(s, _Host(), _Registry(), "ghidra__decompile_function",
+                                      {"name": "f"}))
+    [entry] = s.investigation_log
+    assert entry["tool"] == "ghidra__decompile_function" and entry["duration_ms"] >= 25
+    s.log_tool("bridge__x", {}, "ok", False, None)           # callers that do not measure
+    assert "duration_ms" not in s.investigation_log[-1]

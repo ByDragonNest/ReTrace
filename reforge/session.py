@@ -157,11 +157,20 @@ class Session:
         return False
 
     def log_tool(self, tool: str, args: Dict[str, Any], result: str,
-                 is_error: bool, approved: Optional[bool]) -> None:
-        self.investigation_log.append({
+                 is_error: bool, approved: Optional[bool],
+                 duration_ms: Optional[float] = None) -> None:
+        """Record one tool call. `duration_ms` is the time the tool itself took (not the wait for
+        an operator's approval), when the caller measured it."""
+        entry = {
             "ts": time.time(), "tool": tool, "args": args,
             "result_preview": (result or "")[:500], "is_error": is_error, "approved": approved,
-        })
+        }
+        if duration_ms is not None:
+            try:
+                entry["duration_ms"] = max(0, int(round(float(duration_ms))))
+            except (TypeError, ValueError, OverflowError):
+                pass
+        self.investigation_log.append(entry)
 
     def add_evidence(self, ev: Dict[str, Any], raw_full: Optional[str] = None) -> str:
         """Store an evidence record, returning its stable ID. Dedups by content hash. Large raw

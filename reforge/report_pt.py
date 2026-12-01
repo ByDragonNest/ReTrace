@@ -2138,17 +2138,22 @@ async def generate(session: Session, lang: str | None = None) -> str:
                    "as vulnerabilities:\n" + json.dumps(buckets, indent=2, default=str)
                    + "\n\nMissing mitigations: " + (", ".join(missing) or "none") + "\n\n" + _ENRICH_EN)
         provider, model = config.LLM_PROVIDER, config.active_model()
-        extra = await llm.complete(system_prompt(), [], payload)
-        # The call returned, so it was made: it is recorded whether or not the provider reported
-        # token usage, with where it went (`llm_cost.usage_entry`).
-        from . import llm_cost
-        entry = llm_cost.usage_entry(provider, model, getattr(llm, "last_usage", None) or {}, None)
-        entry["purpose"] = "report enrichment"
-        session.add_llm_usage(entry)
+        # Metered like every model call (`llm_cost.MeteredCall`): checked against the project's
+        # spend ceiling before it is sent, and recorded whether or not the provider reported token
+        # usage, with where it went. A failed call keeps its provisional row.
+        from . import llm_cost, model_gateway
+        metered = llm_cost.MeteredLLM(llm, session, provider=provider, model=model,
+                                      purpose="report enrichment", cfg=config)
         try:
-            session.persist()
-        except Exception:
-            pass
+            extra = await metered.complete(system_prompt(), [], payload)
+        except model_gateway.BudgetExceeded:
+            return _with_note(base, _CEILING_NOTE)
+        finally:
+            try:
+                session.persist()
+            except Exception:
+                pass
+        entry = metered.last_row or {}
         if extra and extra.strip():
             # §15 claim reviewer: strip UNSUPPORTED/overclaim sentences before appending.
             try:
@@ -2167,6 +2172,20 @@ async def generate(session: Session, lang: str | None = None) -> str:
     except Exception:
         pass
     return base
+
+
+_CEILING_NOTE = ("> Note: the AI-assisted summary sections were not generated for this edition: the "
+                 "project's model spend ceiling was reached. The sections above are the "
+                 "deterministic report.")
+
+
+def _with_note(base: str, note: str) -> str:
+    """`base` with `note` placed before the report's closing line, or appended."""
+    marker = f"\n*{T['end']}"
+    idx = base.rfind(marker)
+    if idx != -1:
+        return base[:idx] + "\n" + note + "\n" + base[idx:]
+    return base + "\n\n" + note
 
 
 def template(lang: str | None = None) -> str:

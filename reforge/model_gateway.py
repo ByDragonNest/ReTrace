@@ -32,6 +32,7 @@ you have to redact before showing it is not evidence of anything.
 from __future__ import annotations
 
 import logging
+import math
 import re
 from dataclasses import dataclass, field
 from enum import Enum
@@ -259,6 +260,47 @@ def configured_local_endpoint(cfg) -> Optional[Endpoint]:
     if url is None:
         return None
     return classify_endpoint(url, getattr(cfg, "LOCAL_MODEL_HOSTS", None) or [])
+
+
+def _client_provider(llm, provider: str) -> str:
+    name = str(getattr(llm, "provider_name", "") or "")
+    return name if name and name != "none" else str(provider or "")
+
+
+def call_endpoint(llm, provider: str, cfg) -> Endpoint:
+    """Where a call through the client `llm` actually goes, classified by the same rule as the
+    egress gate (`classify_endpoint`). The client's own endpoint first (`LocalLLM._endpoint`, the
+    URL it was built with), then its base URL, then the configured local endpoint."""
+    name = _client_provider(llm, provider)
+    if is_remote(name):
+        base = str(getattr(getattr(llm, "_c", None), "base_url", "") or "")
+        return classify_endpoint(base, provider=name)
+    probe = getattr(llm, "_endpoint", None)
+    if callable(probe):
+        try:
+            ep = probe()
+            if isinstance(ep, Endpoint):
+                return ep
+        except Exception:                    # noqa: BLE001 - fall back to the configuration
+            pass
+    base = getattr(llm, "_base_url", None)
+    if base is None:
+        base = getattr(cfg, "LOCAL_BASE_URL", "")
+    return classify_endpoint(str(base or ""), getattr(cfg, "LOCAL_MODEL_HOSTS", None) or [])
+
+
+def is_own_compute(llm, provider: str, cfg) -> bool:
+    """Whether a call through `llm` runs on the analyst's own compute, and so costs nothing per
+    token: a `local` provider whose endpoint is loopback, or a host the operator declared in
+    `local_model_hosts` (a lab machine they vouched for). Decided from the endpoint, never from
+    the provider's name: a `local` provider pointed at a hosted service is a paid, unpriced call."""
+    if _client_provider(llm, provider) != "local":
+        return False
+    try:
+        ep = call_endpoint(llm, provider, cfg)
+    except Exception:                        # noqa: BLE001 - unknown is not free
+        return False
+    return bool(ep.loopback or ep.declared)
 
 
 # --------------------------------------------------------------------------- the decision
@@ -621,8 +663,11 @@ class BudgetExceeded(PermissionError):
     or the next request cannot be priced while a ceiling is set (`next_call` None)."""
 
     def __init__(self, project_id: str, spent: float, ceiling: float, *,
-                 next_call: Optional[float] = 0.0, model: str = ""):
-        if next_call is None:
+                 next_call: Optional[float] = 0.0, model: str = "", invalid: str = ""):
+        if invalid:
+            text = (f"project '{project_id}' has a spend ceiling, but {invalid}, so the spend "
+                    "cannot be checked against it; the request was not sent")
+        elif next_call is None:
             text = (f"project '{project_id}' has a spend ceiling of {_usd(ceiling)}, but the model "
                     f"{model or '(unnamed)'} has no price in ReTrace's table, so its cost cannot be "
                     "checked against the ceiling; the request was not sent. Add the model's price "
@@ -654,13 +699,12 @@ def project_spend(project_id: str) -> float:
         return 0.0
     if session is None:
         return 0.0
-    total = 0.0
-    for entry in (getattr(session, "llm_usage", []) or []):
-        try:
-            total += float(entry.get("estimated_cost_usd") or 0.0)
-        except (TypeError, ValueError):
-            continue
-    return round(total, 4)
+    from .llm_cost import spent_usd
+
+    # Values that are not finite, non-negative numbers are skipped (`llm_cost.spent_usd`); an
+    # overflowing total stays infinite, which `check_budget` refuses.
+    total = spent_usd(getattr(session, "llm_usage", []) or [])
+    return round(total, 4) if math.isfinite(total) else total
 
 
 def check_budget(project_id: str, cfg, *, spent: Optional[float] = None,
@@ -677,20 +721,41 @@ def check_budget(project_id: str, cfg, *, spent: Optional[float] = None,
     A ceiling of 0 means unlimited, which is the workstation default: an analyst paying for their
     own key does not need the tool second-guessing them. A team deployment sets a number.
     """
-    ceiling = float(getattr(cfg, "PROJECT_BUDGET_USD", 0.0) or 0.0)
+    ceiling = _as_float(getattr(cfg, "PROJECT_BUDGET_USD", 0.0) or 0.0)
     if spent is None:
         spent = project_spend(project_id) if project_id else 0.0
-    spent = round(float(spent), 4)
+    spent = _as_float(spent)
+    if math.isfinite(spent):
+        spent = round(spent, 4)
+    if next_call_usd is not None:
+        next_call_usd = _as_float(next_call_usd)
+        if not math.isfinite(next_call_usd) or next_call_usd < 0:
+            next_call_usd = None                 # a bound that is not a number bounds nothing
     status = {"project_id": project_id, "spent_usd": spent, "ceiling_usd": ceiling,
               "next_call_usd": next_call_usd, "unlimited": ceiling <= 0}
-    if ceiling <= 0:
+    if ceiling <= 0:                         # 0 (or a negative): unlimited; NaN is not <= 0
         return status
-    if next_call_usd is None:
+    if math.isnan(ceiling):
+        reason = "the ceiling is not a number"
+    elif not math.isfinite(spent) or spent < 0:
+        reason = f"the recorded spend is not a valid figure ({spent})"
+    elif next_call_usd is None:
         reason = f"model {model or '?'} has no price; ceiling {ceiling}"
-    elif spent >= ceiling or spent + float(next_call_usd) > ceiling:
+    elif spent >= ceiling or spent + next_call_usd > ceiling:
         reason = f"spent {spent} of {ceiling}, next call up to {next_call_usd}"
     else:
         return status
     record(EgressDecision(False, active_profile(cfg), DataClass.METADATA, "budget", model,
                           "budget_check", reason=reason))
-    raise BudgetExceeded(project_id, spent, ceiling, next_call=next_call_usd, model=model)
+    invalid = math.isnan(ceiling) or not math.isfinite(spent) or spent < 0
+    raise BudgetExceeded(project_id, spent, ceiling, next_call=next_call_usd, model=model,
+                         invalid=reason if invalid else "")
+
+
+def _as_float(value: Any) -> float:
+    """A configured or recorded figure as a float; anything unreadable is NaN, which every check
+    above treats as a refusal rather than as zero."""
+    try:
+        return float(value)
+    except (TypeError, ValueError, OverflowError):
+        return float("nan")
