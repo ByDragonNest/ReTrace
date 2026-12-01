@@ -61,7 +61,7 @@ Missing mitigations from the hardening profile (DEP/ASLR/GS/CFG/SafeSEH) do not 
 **raise the severity** of any memory-corruption bug you confirm. Fold them into exploitability.
 
 ## Workflow
-1. **Orient.** Review the seeded leads and attack surface. Locate entry point, argument/CLI parsing,
+1. **Orient.** Review the leads (`review_leads`) and the attack surface. Locate entry point, argument/CLI parsing,
    file/network I/O, and the main processing loop (`list_methods`, `list_imports`, `list_strings`).
 2. **Rank the sinks by reachability from a source.** Use `find_dangerous_imports` / `attack_surface`.
    A sink with no plausible untrusted source feeding it is low priority — do not burn steps on it.
