@@ -352,6 +352,8 @@ def activity(session, limit: int = 12) -> List[Dict[str, Any]]:
             "tool": entry.get("tool"),
             "ok": not entry.get("is_error"),
             "approved": entry.get("approved"),
+            # A rule stopped it before anyone was asked (`static_mode`, `denial_limit`).
+            "refused": entry.get("refused") or "",
             "preview": (entry.get("result_preview") or "")[:160],
         })
     return rows

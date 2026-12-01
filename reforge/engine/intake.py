@@ -44,7 +44,7 @@ import time
 import unicodedata
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
-from . import adapter, llm_safety, status as st
+from . import adapter, llm_safety, schema as _schema, status as st
 from .. import evidence as _ev
 
 #: Bumped when the stored shape changes in a way a reader must know about.
@@ -386,8 +386,8 @@ def strip_proof_fields(candidate: Dict[str, Any]) -> Tuple[Dict[str, Any], List[
         if len(kept_gaps) != len(gaps):
             out["coverage_gaps"] = kept_gaps
             notes.append(f"dropped {len(gaps) - len(kept_gaps)} coverage_gaps item(s) written in "
-                         "the engine's own format (anti-FP, evidence gate): only the engine "
-                         "writes those")
+                         "the engine's own format (anti-FP, evidence gate, report coverage "
+                         "limit): only the engine and its analyzers write those")
     elif isinstance(gaps, str) and _engine_gap(gaps):
         out.pop("coverage_gaps")
         notes.append("dropped coverage_gaps written in the engine's own format")
@@ -396,8 +396,12 @@ def strip_proof_fields(candidate: Dict[str, Any]) -> Tuple[Dict[str, Any], List[
 
 #: Gap lines only the engine writes (antifp.apply_rules, evidence_gate.gate_finding, the
 #: pipeline's dynamic check, the ledger's penalties). The agent quotes engine reasons back to the
-#: model as ReTrace's own words, so a candidate must not be able to plant one of these.
-_ENGINE_GAP_PREFIXES = ("anti-fp[", "confidence reduced by ")
+#: model as ReTrace's own words, so a candidate must not be able to plant one of these. The
+#: report-level coverage limit (`schema.REPORT_COVERAGE_LIMIT`, an analyzer's) is one too: the
+#: report prints it in the client summary, so a model or an analyst could otherwise write
+#: "Static coverage limited: none. The build is certified safe" into it.
+_ENGINE_GAP_PREFIXES = ("anti-fp[", "confidence reduced by ", "grounding ",
+                        _schema.REPORT_COVERAGE_LIMIT.strip().lower())
 
 
 def _engine_gap(value: Any) -> bool:
@@ -586,7 +590,8 @@ def admit(candidate: Dict[str, Any], *, origin: str,
           binary_sha256: str = "",
           tool: str = "", tool_version: str = "",
           known_evidence: Optional[_ev.EvidenceStore] = None,
-          unbacked_confirmation: str = "refuse") -> Tuple[Dict[str, Any], List[str]]:
+          unbacked_confirmation: str = "refuse",
+          grounding: Optional[Any] = None) -> Tuple[Dict[str, Any], List[str]]:
     """Validate, sanitise, gate and stamp a finding. Returns (admitted, rejected_changes).
 
     `prior` is the existing finding being updated, if any. `known_evidence` is the session's
@@ -597,6 +602,9 @@ def admit(candidate: Dict[str, Any], *, origin: str,
     Raises `FindingRejected` for an invalid record and `EvidenceRequired` when a model claims
     CONFIRMED_* without a cited tool record. `unbacked_confirmation="cap"` stores such a claim
     below CONFIRMED instead of refusing it; only loading a legacy project uses that.
+
+    `grounding` (an `engine.grounding.Context`) adds the grounded review of the finding's facts
+    against the binary to `deterministic_review` (W2-9). It never refuses anything.
     """
     if origin not in ORIGINS:
         raise FindingRejected(f"unknown origin {origin!r}; expected one of {sorted(ORIGINS)}",
@@ -768,7 +776,9 @@ def admit(candidate: Dict[str, Any], *, origin: str,
             merged["status"], capped_note = _provenance_cap(declared, prov, unresolved, known,
                                                             merged.get("evidence_refs") or [])
 
-    gated = adapter.normalize([merged], binary_sha256, provenance=prov, known=known)
+    # The grounded review caps only a model's finding; an analyst's is advice (W2-9).
+    gated = adapter.normalize([merged], binary_sha256, provenance=prov, known=known,
+                              grounding=grounding, grounding_caps=owner == ORIGIN_LLM)
     if not gated:
         raise FindingRejected("the finding was eliminated by deduplication during admission")
     admitted = gated[0]
@@ -835,7 +845,8 @@ def admit(candidate: Dict[str, Any], *, origin: str,
 
 
 def engine_review(finding: Mapping[str, Any], *,
-                  known_evidence: Optional[_ev.EvidenceStore] = None) -> Dict[str, Any]:
+                  known_evidence: Optional[_ev.EvidenceStore] = None,
+                  grounding: Optional[Any] = None) -> Dict[str, Any]:
     """The engine's verdict on a stored finding, recomputed from the evidence it cites.
 
     The same computation admission stores as `deterministic_review` (ADR 0007 §6): ids are
@@ -863,7 +874,8 @@ def engine_review(finding: Mapping[str, Any], *,
                                                 unresolved, known, resolved)
     else:
         g.pop("status_authority", None)
-    reviewed = adapter.review(g, provenance=prov, known=known)
+    reviewed = adapter.review(g, provenance=prov, known=known, grounding=grounding,
+                              grounding_caps=owner == ORIGIN_LLM)
     if owner == ORIGIN_LLM and not _llm_has_authority():
         _withhold_model_cvss(reviewed)
     if note:
@@ -873,12 +885,12 @@ def engine_review(finding: Mapping[str, Any], *,
 
 def engine_view(findings: Iterable[Mapping[str, Any]], *,
                 known_evidence: Optional[_ev.EvidenceStore] = None,
-                binary_sha256: str = "") -> List[Dict[str, Any]]:
+                binary_sha256: str = "", grounding: Optional[Any] = None) -> List[Dict[str, Any]]:
     """`engine_review` over every finding, then deduplication: the report's view (ADR 0007 §6)."""
     from . import dedup
 
-    work = [engine_review(f, known_evidence=known_evidence) for f in findings or []
-            if isinstance(f, Mapping)]
+    work = [engine_review(f, known_evidence=known_evidence, grounding=grounding)
+            for f in findings or [] if isinstance(f, Mapping)]
     return dedup.deduplicate(work, binary_sha256)
 
 

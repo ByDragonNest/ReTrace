@@ -207,11 +207,11 @@
       <div id="status" class="status" role="status" aria-live="polite" aria-atomic="true" hidden><span class="pulse" aria-hidden="true"></span><span id="statusText"></span></div>
       <div class="launcher">
         <div class="launch-actions">
-          <button class="launch-btn static" data-launch="static" type="button"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-search"/></svg>Static analysis</button>
+          <button class="launch-btn static" data-launch="static" type="button" title="Static analysis: the target will not be run"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-search"/></svg>Static analysis</button>
           <button class="launch-btn dynamic" data-launch="dynamic" type="button"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-zap"/></svg>Dynamic analysis</button>
         </div>
-        <div class="mode-pills" title="Chooses which system prompt to use for messages you type by hand in chat: Auto = general, Static = reversing focus, Dynamic = x64dbg focus">
-          <span class="mode-pills-label">manual chat messages use:</span>
+        <div class="mode-pills" title="Analysis mode of the project. Auto = general; Static = reversing focus, and the target is never run: tools that would run it are refused; Dynamic = x64dbg focus">
+          <span class="mode-pills-label">Project analysis mode:</span>
           <button class="modepill active" data-mode="auto" type="button">auto</button>
           <button class="modepill" data-mode="static" type="button">static</button>
           <button class="modepill" data-mode="dynamic" type="button">dynamic</button>

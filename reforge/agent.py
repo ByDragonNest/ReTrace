@@ -485,13 +485,34 @@ def _mcp_candidates(session: Session, registry: ToolRegistry) -> Dict[str, Dict[
     from . import team as _team
     out: Dict[str, Dict[str, Any]] = {}
     for qualified in sorted(session.loaded_tools):
-        if not _team.tool_allowed(session, qualified):
+        if not _team.tool_allowed(session, qualified) or _refused_by_mode(session, registry,
+                                                                          qualified):
             continue
         try:
             out[qualified] = registry.spec(qualified)
         except KeyError:
             continue
     return out
+
+
+#: What search_tools adds when a static project left tools out (W2-16).
+STATIC_SEARCH_NOTE = ("This project is in static analysis mode: tools that run the target, or "
+                      "that ReTrace cannot tell do not, are refused. Use the decompiler and "
+                      "cross-references instead.")
+
+
+def _refused_by_mode(session: Session, registry: ToolRegistry, qualified: str) -> bool:
+    """A tool the project's analysis mode refuses at the gate (W2-16: a static project never
+    runs the target). Not offered, so it does not take one of a local model's few tool slots;
+    the gate (`execution.check`) is the control, this is only the offer."""
+    mode = getattr(session, "mode", None)
+    if execution.normalise_mode(mode) != execution.STATIC_MODE:
+        return False
+    try:
+        rc = registry.risk_class(qualified)
+    except Exception:  # noqa: BLE001 - a registry without classes: the gateway's own answer
+        rc = policy.risk_class(qualified)
+    return bool(execution.static_refusal(rc, mode, qualified))
 
 
 def _prune_loaded(session: Session, registry: ToolRegistry) -> None:
@@ -775,7 +796,7 @@ def build_tools(session: Session, registry: ToolRegistry, provider: str | None =
     from . import team as _team
     if getattr(session, "_lead_mode", False) and not getattr(session, "active_role", None):
         # Team-mode lead: plans and delegates, does not drive the analysis servers itself.
-        return [_team.delegate_spec(_team.load_roles()), _team.PROJECT_STATUS, WORKFLOW_STATUS,
+        return [_team.delegate_spec(_team.load_roles(), session), _team.PROJECT_STATUS, WORKFLOW_STATUS,
                 CONSULT_TOOL, ADD_FINDING, LIST_ARTIFACTS]
     meta = _full_meta(session, registry)
     for name in (getattr(session, "active_role", None) or {}).get("meta_tools") or []:
@@ -979,17 +1000,29 @@ async def _search_catalogue(session, registry, args) -> str:
             suggested = registry.search_by_phase(phase, 4)
         except Exception:
             suggested = []
-        suggested = [q for q in suggested if _team.tool_allowed(session, q)]
+        suggested = [q for q in suggested if _team.tool_allowed(session, q)
+                     and not _refused_by_mode(session, registry, q)]
         msg = "No tool found for this query."
         if suggested:
             msg += " " + await _load_and_report(session, registry, suggested,
                                                 "Suggested tools for the current phase")
         return msg
+    # The role's scope first: a tool outside it gets the role's answer, whatever the mode.
     qualifieds = [q for q in qualifieds if _team.tool_allowed(session, q)]
     if not qualifieds:
         return ("No tool of your role matches this query. Your servers: "
                 + ", ".join((getattr(session, "active_role", None) or {}).get("servers", [])))
-    return await _load_and_report(session, registry, qualifieds, "Tools loaded")
+    # Then the project's mode: in a static project the tools the gate would refuse are not
+    # loaded, and the model is told so once, in fixed words (W2-16).
+    refused = [q for q in qualifieds if _refused_by_mode(session, registry, q)]
+    qualifieds = [q for q in qualifieds if q not in refused]
+    note = (f"Not loaded in this static project: {', '.join(refused[:4])}"
+            + (f" and {len(refused) - 4} more" if len(refused) > 4 else "")
+            + f". {STATIC_SEARCH_NOTE}") if refused else ""
+    if not qualifieds:
+        return note
+    loaded = await _load_and_report(session, registry, qualifieds, "Tools loaded")
+    return loaded + ("\n" + note if note else "")
 
 
 # --------------------------------------------------------------------------- admission feedback
@@ -1130,6 +1163,35 @@ _RUNTIME_ACCEPTED = ("Engine review: the cited runtime record was accepted, but 
                      "site.")
 
 
+#: What the model can do about a check of the grounded review (W2-9) that failed.
+_GROUNDING_FIX = {
+    "address_in_image": "Correct the location",
+    "function_known": "Correct the location",
+    "callsite_located": "Correct the location",
+    "evidence_relevant": "Cite the record that shows this location",
+    "evidence_is_tool_output": "Cite the tool record that shows it",
+    "cvss_consistent": "Correct the CVSS vector or the severity",
+    "cwe_matches_sink": "Correct the CWE or the location",
+}
+
+
+def _grounding_fixes(stored: Dict[str, Any]) -> List[str]:
+    """One correction per failed check of the grounded review, from its fixed-wording reason:
+    check names, numbers ReTrace formatted and E- ids only, never a name read from the target
+    (the check's `detail` can hold one and is never quoted here)."""
+    from .engine import grounding as _grounding
+    review = stored.get("deterministic_review") or {}
+    out: List[str] = []
+    for c in _grounding.failed(review.get("grounding")):
+        fix = _GROUNDING_FIX.get(str(c.get("check")))
+        if fix is None:
+            continue
+        line = f"{fix}: {_short(' '.join(_grounding.reason(c).split()), 200).rstrip('.')}."
+        if line not in out:
+            out.append(line)
+    return out[:_FEEDBACK_REASONS]
+
+
 def _admission_feedback(session, args, stored: Dict[str, Any], last: str, *,
                         noted: bool = False, not_applied: bool = False) -> str:
     """The outcome after "Finding recorded": ids not found and the engine's review when it
@@ -1188,6 +1250,16 @@ def _admission_feedback(session, args, stored: Dict[str, Any], last: str, *,
             parts.append(head + "the cited evidence holds this above INDICATOR, so the engine "
                          "does not see a false positive. Say in the description which check or "
                          "condition stops it.")
+    elif (disagrees and not capped and not applied and _grounding_fixes(stored)
+          and _st.rank(stored_status) <= _st.rank(review.get("status"))):
+        # The status is within what the evidence allows; what does not hold are facts the
+        # finding states about the binary (W2-9). Lowering the status would not fix them.
+        # Full and compact wordings carry the same corrections, each quoting only the check's
+        # fixed-wording reason; compact keeps W2-6's one item per line and its "Next:" step.
+        parts.append(head + "facts the finding states do not hold in the binary.")
+        parts.extend(_grounding_fixes(stored))
+        parts.append("Next: record the corrected finding with add_finding." if compact
+                     else "Then record the corrected finding with add_finding.")
     elif disagrees or capped:
         if not (noted and applied):
             why = _reason_text(_engine_reasons(stored), declared)
@@ -1317,6 +1389,9 @@ async def _handle_finding(session, args) -> Dict[str, Any]:
     try:
         role = getattr(session, "active_role", None)
         tool = f"llm:{role['name']}" if role else "llm:add_finding"
+        # Read the cited records for the grounded review off the event loop (W2-9).
+        from .engine import grounding as _grounding
+        await asyncio.to_thread(_grounding.prewarm, session, _cited_refs(args))
         added, record = session.admit_finding(args, origin=_intake.ORIGIN_LLM, tool=tool)
     except _intake.EvidenceRequired as exc:
         # ADR 0007 §2: the message names the evidence gap; nothing was stored.
@@ -1453,12 +1528,16 @@ async def _handle_record_dataflow(session, args) -> str:
         "callsite": args.get("callsite", ""),
         "argument": args.get("argument", ""),
         "validation_seen": bool(args.get("validation_seen")),
+        # The model has reviewed the call site only when it states `validation_seen` explicitly;
+        # an omitted value is not a review (W2-9).
+        "callsite_reviewed": isinstance(args.get("validation_seen"), bool),
         "confirmed_dynamic": bool(args.get("confirmed_dynamic")),
         "evidence_refs": args.get("evidence_refs", []),
     }
     chain["confidence"] = _s2s.compute_confidence(_s2s.Chain(**{
         k: chain[k] for k in ("source", "sink", "function", "callsite", "argument",
-                              "validation_seen", "confirmed_dynamic", "evidence_refs")}))
+                              "validation_seen", "callsite_reviewed", "confirmed_dynamic",
+                              "evidence_refs")}))
     try:
         g = _eg.for_session(session)
         binary_id = ""
@@ -1993,6 +2072,15 @@ def approval_provenance(session: Any) -> Dict[str, Any]:
     }
 
 
+#: Denials of a call that runs the target after which the turn stops asking (W2-16 F6).
+EXEC_DENIAL_LIMIT = 3
+EXEC_DENIAL_REFUSAL = (
+    f"Refused without asking: the operator has denied running the target {EXEC_DENIAL_LIMIT} "
+    "times in this turn, "
+    "so ReTrace will not ask again until the next message. Continue with static analysis and "
+    "say which runtime check is still needed.")
+
+
 def _refused(text: str, **extra: Any) -> Dict[str, Any]:
     return {"executed": False, "is_error": True, "content": text, "text": text,
             "evidence_id": None, "raw": None, **extra}
@@ -2036,14 +2124,21 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
         getattr(info, "risk_class", "") or "")
     # Where may this class of work run? Checked BEFORE the approval prompt: asking an operator to
     # authorise something the deployment must not do at all is not a decision they should be
-    # offered. On a shared deployment this refuses outright (threat T-3).
+    # offered. On a shared deployment this refuses outright (threat T-3). A static project
+    # refuses every call that runs the target (W2-16): the mode is the PROJECT's, read now (never
+    # a role's own `mode:`, never cached), and the refusal comes before any approval prompt.
     try:
-        _target = execution.check(rclass, config)
+        _target = execution.check(rclass, config, project_mode=getattr(session, "mode", None),
+                                   tool=qualified)
     except execution.ExecutionRefused as exc:
         log.error("[%s] ✋ %s refused: %s", session.id, qualified, exc)
+        static = isinstance(exc, execution.StaticModeRefused)
         if not probe:
+            if static:
+                session.log_tool(qualified, args, str(exc), True, None, refused="static_mode")
             await session.emit("tool_result", tool=qualified, is_error=True, text=str(exc))
-        return _refused(str(exc), execution_refused=True)
+        return _refused(str(exc), execution_refused=True,
+                        **({"static_mode": True} if static else {}))
     if probe and requires:
         return _refused(f"{qualified} needs approval ({reason}); the probe was skipped.")
 
@@ -2057,6 +2152,14 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
         await session.emit("tool_call", tool=qualified, args=shown, gated=requires, risk=rclass)
 
     approved = None
+    runs = execution.runs_target(rclass)
+    if requires and runs and int(getattr(session, "_exec_denials", 0) or 0) >= EXEC_DENIAL_LIMIT:
+        # The operator said no to running the target EXEC_DENIAL_LIMIT times in this turn. A
+        # model steered by the target can ask again and again until a tired click approves; it
+        # is not asked again this turn (W2-16 F6).
+        session.log_tool(qualified, args, EXEC_DENIAL_REFUSAL, True, None, refused="denial_limit")
+        await session.emit("tool_result", tool=qualified, is_error=True, text=EXEC_DENIAL_REFUSAL)
+        return _refused(EXEC_DENIAL_REFUSAL, denial_limit=True)
     if requires:
         # A code alongside the text: the SPA localises from the code, so the backend does not have
         # to know the operator's language and a new language does not mean a backend release.
@@ -2066,9 +2169,21 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
         approved = await session.request_approval(
             qualified, shown, reason, risk_class=rclass,
             consequence=policy.consequence(rclass), risk_level=policy.risk_level(rclass),
+            target_name=policy.card_basename(getattr(session, "target_path", "") or "")
+            if reason == policy.UNISOLATED_REASON else "",
             provenance=approval_provenance(session))
         log.info("[%s] %s %s", session.id, "✓ approved" if approved else "✗ denied", qualified)
+        # The card may have been open while the project was switched to static: the mode is
+        # read again now, and it decides over the click (W2-16 R2). The mode route also denies
+        # such open cards, which lands here too.
+        late = execution.static_refusal(rclass, getattr(session, "mode", None), qualified)
+        if late:
+            session.log_tool(qualified, args, late, True, None, refused="static_mode")
+            await session.emit("tool_result", tool=qualified, is_error=True, text=late)
+            return _refused(late, execution_refused=True, static_mode=True)
         if not approved:
+            if runs:
+                session._exec_denials = int(getattr(session, "_exec_denials", 0) or 0) + 1
             text = "DENIED by operator. Action was not executed."
             session.log_tool(qualified, args, text, True, False)
             await session.emit("tool_result", tool=qualified, text=text, denied=True)
@@ -2127,6 +2242,13 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
                                                    max_chars=cap, session=session)}
 
 
+def call_signature(name: str, args: Any) -> str:
+    """The key identical calls are counted by (`session._call_counts`, REPEAT_CALL_LIMIT).
+    Public so the eval harness reads the same rule instead of restating it."""
+    return str(name) + ":" + json.dumps(args if isinstance(args, dict) else {}, sort_keys=True,
+                                        default=str)
+
+
 async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc: ToolCall,
                     offered=None) -> Dict[str, Any]:
     """Run one tool call. `offered` is the set of tool names sent to the model for this step
@@ -2143,7 +2265,7 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
         args = {}
 
     # Anti-loop: block an identical call repeated too many times in this turn.
-    sig = tc.name + ":" + json.dumps(args, sort_keys=True, default=str)
+    sig = call_signature(tc.name, args)
     counts = getattr(session, "_call_counts", None)
     if counts is None:
         counts = session._call_counts = {}
@@ -2494,6 +2616,10 @@ async def _ensure_static(session: Session) -> None:
     await session.emit("status", text="Running static analysis on the target…", busy=True)
     try:
         res = await asyncio.to_thread(static_analysis.analyze, session.target_path)
+        # Parse the image map for the grounded review now, off the event loop (W2-9): every
+        # later admission then reads it from the cache.
+        from .engine import grounding as _grounding
+        await asyncio.to_thread(_grounding.image_map, session.target_path)
     except Exception as exc:  # noqa: BLE001
         log.warning("[%s] static analysis failed (%s)", session.id, type(exc).__name__)
         content_log.warning("[%s] static analysis failed: %s", session.id, _log_redact(str(exc)))
@@ -2702,6 +2828,7 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
     session._call_counts = {}
     if not getattr(session, "active_role", None):
         session._budget_refusal = None      # a new turn; a role's refusal stops its lead's turn
+        session._exec_denials = 0           # denied runs of the target, lead and roles together
     for step in range(1, max_steps + 1):
         if getattr(session, "_budget_refusal", None) is not None:
             break                           # a role hit the ceiling: the analyst was told

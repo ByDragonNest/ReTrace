@@ -423,6 +423,12 @@ function covChip(label, value, tooltip) {
 }
 
 /* ---------- activity ---------- */
+/* A call a rule stopped before anyone was asked: a static project's refusal, the denial limit. */
+function refusedLabel(code) {
+  return code === "static_mode" ? "refused: static mode"
+    : code === "denial_limit" ? "refused: denied 3 times" : "refused";
+}
+
 
 function activityHtml(snap) {
   const rows = snap.activity || [];
@@ -442,7 +448,8 @@ function activityHtml(snap) {
       <li class="act-row ${r.ok ? "" : "err"}">
         <span class="act-dot" aria-hidden="true"></span>
         <span class="act-tool mono">${esc(r.tool || "")}</span>
-        ${r.approved === false ? `<span class="act-tag deny">denied</span>`
+        ${r.refused ? `<span class="act-tag deny">${esc(refusedLabel(r.refused))}</span>`
+          : r.approved === false ? `<span class="act-tag deny">denied</span>`
           : r.approved === true ? `<span class="act-tag ok">approved</span>` : ""}
         <span class="act-prev">${esc(r.preview || "")}</span>
       </li>`).join("")}</ul>

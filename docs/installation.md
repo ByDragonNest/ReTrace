@@ -147,6 +147,65 @@ reach it is write contention, not data loss.
 Run it on a machine the team already trusts with client binaries — the same reasoning as the RE VM
 in the README's isolation section. ReTrace does not isolate dynamic analysis from its own host.
 
+## Safety modes, analysis modes and running the target
+
+Two settings decide whether a tool call that runs the target (`dynamic_execution`: x64dbg
+`DebugRun` and the break-and-inspect tools, Frida, `fuzz__triage_crash`) goes ahead:
+
+- the **project's analysis mode** (`auto`, `static`, `dynamic`). It is set with the mode pills
+  above the chat, which call `POST /api/projects/{pid}/mode`: the change is audited
+  (`project.mode`) and announced to every open tab. A chat message cannot change it (an
+  `/api/message` naming another mode gets HTTP 409). Switching to `static` needs `analysis:run`
+  and applies to the next tool call, and it denies every open approval card for a call that
+  would run the target; leaving `static` also needs `approval:grant`, waits for a running turn to
+  end, and the SPA asks for confirmation first. The audit record is written before the change
+  takes effect, and a change that cannot be saved is rolled back. A stored mode outside the three
+  values reads as `static`.
+  **On the `workstation` profile `approval:grant` does not tell people apart.** Every local
+  caller resolves to the local operator, including an agent harness with shell access on the
+  same machine (it can read the token file and call the API). So the permission records who
+  is meant to leave static mode; it does not stop a local process from doing so. The audit
+  record and the mode event in every open tab are what make such a switch visible. On the
+  `team` profile, with authentication on and loopback not trusted, it is a real check.
+  A project in `static` mode **never runs the target**: every call whose resolved class is
+  `dynamic_execution` is refused with a fixed message, whatever the safety mode, the role, the
+  model provider or the caller (the agent, a team role, a server route, a background job). There
+  is no approval prompt to accept; switch the project to `dynamic` or `auto` to run it. A static
+  project also refuses a tool nobody reviewed unless it resolves to `safe_read`: one from a server
+  with no manifest, or one its server's manifest does not declare. Such a tool could run the
+  target under a name no heuristic recognises (`run_command`, `start_process`). Refusals appear in
+  the investigation log as refusals, not as operator denials, and do not advance the workflow.
+  In static mode those tools are not offered to the model either, and `search_tools` says why.
+  Writes (`write_or_patch`, such as a Ghidra rename or comment) are annotation, not execution,
+  and behave as in the other modes. In team mode the lead may still delegate to the `dynamic`
+  role, which can read state and say what runtime check would confirm a hypothesis; the
+  `delegate` tool's description, the project status, the role's brief and its result all say
+  that running the target is refused.
+  An external harness (Claude Code through `retrace_mcp`) runs its own MCP servers, so ReTrace
+  cannot stop it; in a static project ReTrace refuses to record such a run as evidence (HTTP 409,
+  `static_mode`) and logs the attempt. A posted tool name must be letters, digits, `_` and `-`
+  (or `manual:<label>` for pasted output), so a case or whitespace variant cannot slip past.
+  Pasted output (`manual:<label>`) is refused outright in a static project; elsewhere its label
+  may not contain `__` or name a server (`manual:x64dbg_args` is refused), it is stored with a
+  `pasted` flag, and it never counts as runtime evidence or as dynamic work in the workflow. In a
+  static project, debugger reads a harness posts do not count as dynamic work either.
+- the **safety mode** (`safety_mode`): `safe` asks before every non-read call, `assisted` before
+  running, writing, network and sensitive reads, `autonomous` asks before nothing **except**
+  running the target while no VM isolates it. Today no execution target offers a VM
+  (`execution.targets()`), so in every safety mode a `dynamic_execution` call asks, and its
+  approval card says the target will run unisolated on this machine and names the binary in its
+  own field. With a VM target, `autonomous` runs it without asking. After three denials of
+  running the target in one turn, ReTrace stops asking and refuses further runs until the next
+  message.
+
+| project mode | safe | assisted | autonomous, no VM (today) | autonomous, VM |
+|---|---|---|---|---|
+| `static` | refused | refused | refused | refused |
+| `auto` / `dynamic` | asks | asks | asks | runs |
+
+A shared install (`team` profile, `allow_unisolated_execution=false`) refuses unisolated
+execution outright, before any of this.
+
 ## Local model (Ollama or any OpenAI-compatible server)
 
 ReTrace talks to a local model through the OpenAI-compatible API, which needs the `local` extra
@@ -171,6 +230,42 @@ ollama pull qwen3:8b
 then set `llm_provider=local`, `local_model=qwen3:8b` and leave `local_base_url` at
 `http://127.0.0.1:11434/v1` (the Settings panel or `retrace config set`). `local_api_key` is a
 placeholder most local servers ignore.
+
+**Context window (`local_num_ctx`, default 16384).** A local agent step is about 4,500 tokens
+and grows with the investigation, so the window the server really uses matters: a prompt longer
+than it is truncated, and the model silently loses the start of the conversation. Ollama's
+OpenAI-compatible endpoint (`/v1`) ignores any per-request context size, and Ollama's own default
+is small (4,096 tokens on a 16 GB Mac). So on the first call ReTrace asks the server
+`GET /api/version`; when it is Ollama, every request goes to Ollama's native `/api/chat` with
+`options.num_ctx` set to `local_num_ctx` (same tools, same model, same temperature). On the
+native API `top_p` is the one in the model's Modelfile and `local_keep_alive` (default 30 minutes)
+always applies, so the model stays loaded between steps; older Ollama releases filled in
+`top_p=1.0` on `/v1` and dropped `keep_alive` there, so on those the sampling moves to the
+model's own defaults. Other
+OpenAI-compatible servers (llama.cpp, LM Studio, vLLM) keep the `/v1` path; set their context on
+the server itself (for example `llama-server -c 16384`).
+
+After the first call per model ReTrace reads the served context from Ollama's `GET /api/ps`
+(`context_length`). If it is lower than `local_num_ctx`, the log has a warning, `/api/status`
+reports it (`llm_context`, and `llm_error` for the banner) and the banner says what to do:
+
+- restart Ollama with `OLLAMA_CONTEXT_LENGTH` set to the same value, e.g.
+  `OLLAMA_CONTEXT_LENGTH=16384 ollama serve`; for the macOS app,
+  `launchctl setenv OLLAMA_CONTEXT_LENGTH 16384`, then quit and reopen Ollama;
+- or lower `local_num_ctx` to what is served;
+- if the served value is the model's own maximum, pick a model with a longer context instead.
+
+The warning clears by itself once the served context matches (ReTrace looks again every two
+minutes while it is short). If Ollama is reachable only through `/v1` (a proxy that exposes
+nothing else), ReTrace recognises Ollama by its answers, cannot set or read the context, and says
+so: set `OLLAMA_CONTEXT_LENGTH` on the server. The probes (`/api/version`, `/api/ps`, and
+`/api/show` when the served context is short) carry no project data; they pass the same gate as
+the model requests and appear in the egress ledger with purpose `server_probe`. Like the model
+requests, they carry `local_api_key` as a bearer token, to the configured host only (no redirect
+is followed). They are not part of the model call's accounting (attempts, cost, model time). The
+served context is also in the provider's `served_context()`, which an evaluation run records. A larger window
+costs memory: on a 16 GB machine `qwen3:8b` at 16,384 tokens fits; if Ollama starts spilling to
+the CPU, lower `local_num_ctx` rather than accept truncation silently.
 
 **A model on another machine.** On a 16 GB laptop the larger models run on a lab GPU box, so
 `local_base_url` points across the LAN. ReTrace decides by the endpoint, not by the provider's

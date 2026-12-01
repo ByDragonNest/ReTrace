@@ -32,6 +32,7 @@ never interleave writes into one session.
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import Request
@@ -44,6 +45,31 @@ META_TOOLS = ("record_dataflow", "exploitability", "vuln_checklist", "attack_sur
               "consult_methodology", "workflow_status")
 
 _MAX_RAW = 400_000          # hard cap on one posted tool output (the excerpt cap still applies)
+#: A posted tool name: what an MCP client reports (`mcp__server__tool`), or `manual:<label>` for
+#: output the analyst pasted. Nothing else, so the name resolves as the gateway reads it.
+_TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,200}")
+_MANUAL_NAME = re.compile(r"manual:[A-Za-z0-9_.-]{1,80}")
+
+
+def _manual_label_problem(label: str) -> str:
+    """"" when a `manual:` label is acceptable, else why not (W2-16 R1).
+
+    A label is the analyst's description of pasted text, not a tool name. One that looks like a
+    tool (`__`) or names a server (`x64dbg_breakpoint_args`) would read as that tool's output to
+    every check that keys on names, the workflow's "dynamic evidence" among them."""
+    from . import config, mcp_manifest
+
+    low = label.casefold()
+    if "__" in low:
+        return "a manual: label may not contain '__' (it would read as a tool name)"
+    names = set(mcp_manifest.registry().servers()) | set(config.load_server_config())
+    names |= {"x64dbg", "procmon", "tshark", "ghidra", "dynamic_analysis", "mcp"}
+    names -= {"builtin"}
+    hit = next((n for n in sorted(names) if n and n.casefold() in low), "")
+    if hit:
+        return (f"a manual: label may not name a server ({hit}): describe what was pasted "
+                "(e.g. manual:icacls), not which tool printed it")
+    return ""
 
 
 def _project(request: Request, pid: str, permission, *, write: bool):
@@ -89,8 +115,9 @@ def _server_of(tool: str) -> str:
 
 async def post_evidence(pid: str, body: EvidenceIn, request: Request):
     """Record one external tool call as evidence. Returns its stable id (E-NNNN) to cite in findings."""
-    from . import evidence
+    from . import evidence, execution, policy
     from .redact import project_key, redact
+    from .server import APIError
 
     _actor, session = _project(request, pid, Permission.ANALYSIS_RUN, write=True)
     # Ingest profile (W1-5): this output becomes evidence, so digests, byte runs and hex dumps are
@@ -99,9 +126,41 @@ async def post_evidence(pid: str, body: EvidenceIn, request: Request):
     # and `retrace_list_evidence` (which returns the summary to the external agent) show. Only
     # text sent to a remote model is redacted again, with the outbound profile.
     out = redact((body.output or "")[:_MAX_RAW], profile="ingest", fp_key=project_key(pid))
+    if not (_TOOL_NAME.fullmatch(body.tool or "") or _MANUAL_NAME.fullmatch(body.tool or "")):
+        # A name the gateway would not resolve as written (`DebugRun `, a dot, a slash) could
+        # resolve to a lower class than the tool it names (W2-16 F2).
+        raise APIError("bad_tool_name",
+                       "tool must be letters, digits, '_' and '-' (e.g. "
+                       "mcp__ghidra__decompile_function), or manual:<label> for pasted output",
+                       status=422)
+    pasted = bool(_MANUAL_NAME.fullmatch(body.tool))
+    if pasted:
+        why = _manual_label_problem(body.tool.split(":", 1)[1])
+        if why:
+            raise APIError("bad_tool_name", why, status=422)
     server = _server_of(body.tool)
-    session.log_tool(f"{server}__{body.tool.split('__')[-1]}", body.args, out, body.is_error,
-                     True)
+    qualified = f"{server}__{body.tool.split('__')[-1]}"
+    # A static project never runs the target (W2-16). The harness calls its own MCP servers, so
+    # ReTrace cannot stop the run; what it controls is the project: the call is logged as
+    # refused, its output is not kept, and the harness is told why. The decision is the
+    # gateway's: only a tool it allows, whose class does not run the target, and that is a plain
+    # read if its server ships no manifest. Pasted output (`manual:*`) proves nothing about
+    # what ran, so a static project takes none from the bridge (R1); the analyst can still
+    # upload a file as an artifact.
+    mode = getattr(session, "mode", None)
+    if pasted:
+        static = execution.normalise_mode(mode) == execution.STATIC_MODE
+        refusal = execution.STATIC_MODE_REFUSAL if static else ""
+    else:
+        refusal = execution.static_refusal(policy.risk_class(qualified), mode, qualified)
+    if refusal:
+        text = refusal + " The output was not recorded as evidence."
+        session.log_tool(qualified, body.args, text, True, None, refused="static_mode",
+                         produced_by=evidence.PRODUCED_BY_BRIDGE, pasted=pasted)
+        _persist(session)
+        raise APIError("static_mode", text, status=409)
+    session.log_tool(qualified, body.args, out, body.is_error, True,
+                     produced_by=evidence.PRODUCED_BY_BRIDGE, pasted=pasted)
     # A legacy HTTP bridge (ghidra, x64dbg) reports a failed call as text, not `isError`: the
     # same test the MCP host uses keeps "Request failed: ..." from becoming citable (W2-5).
     if body.is_error or not out.strip() or evidence.is_failed_reply(server, out):
@@ -122,6 +181,10 @@ async def post_evidence(pid: str, body: EvidenceIn, request: Request):
                        produced_by=evidence.PRODUCED_BY_BRIDGE)
     if body.agent:
         ev["external_agent"] = body.agent[:80]
+    if pasted:
+        # Pasted text: never runtime evidence and never "dynamic work" (ADR 0007, W2-16 R1). The
+        # runtime flag is already false for every bridge record (`evidence.make`).
+        ev["pasted"] = True
     eid = session.add_evidence(ev, raw_full=out)
     _persist(session)
     await session.emit("evidence", evidence={**ev, "id": eid})
@@ -148,6 +211,13 @@ async def post_finding(pid: str, body: FindingIn, request: Request):
 
     _actor, session = _project(request, pid, Permission.FINDING_WRITE, write=True)
     tool = "external:" + (body.agent or "agent")[:60]
+    # Read the cited records for the grounded review off the event loop (W2-9).
+    import asyncio
+
+    from .engine import grounding as _grounding
+    refs = body.finding.get("evidence_refs")
+    await asyncio.to_thread(_grounding.prewarm, session,
+                            refs if isinstance(refs, (list, tuple)) else [])
     try:
         added = session.add_finding(dict(body.finding), origin=intake.ORIGIN_LLM, tool=tool)
     except intake.FindingRejected as exc:

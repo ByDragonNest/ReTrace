@@ -7,7 +7,24 @@ Signature-based scan over the binary's bytes/strings (+ imports) for:
 
 Secrets are REDACTED in the output (only a short prefix + length), so the report never
 dumps a usable credential. As always, presence is a strong lead, not proof of misuse.
+
+What a secret value is (W2-14), stated because it is a deliberate trade-off:
+
+* A control byte (NUL, any byte below 0x20, DEL) ends a value, and only spaces or tabs may sit
+  between a key and its `=`/`:`. A value never spans two C strings, so a "Password:" label
+  followed by the next NUL-terminated UI string is not a password. The cost: a credential stored
+  with an embedded control byte, or split across two strings, is not reported.
+* A quoted value (`Password="..."`, `'...'`) may contain spaces; an unquoted one may not.
+* A connection string is one C string; its parts are bounded (the server part 1024 bytes, then up
+  to 10 `key=value;` pairs of 128 bytes before the password), so the scan is linear in the size of
+  the image. A password match at a connection string's own `Pwd=` is that connection string's
+  credential, not a second finding; any other password match is reported.
+* Each type reports at most `_MAX_PER_TYPE` distinct matches; the rest are counted in
+  `secrets_truncated` and named, with their first offsets, in one INFO note (a lower bound past
+  `_MAX_TRACKED`, listed in `secrets_truncated_lower_bound`). Memory does not grow with the
+  number of matches.
 """
+import hashlib
 import re
 from typing import Any, Dict, List, Optional
 
@@ -46,6 +63,38 @@ _WEAK = [
 
 _RNG_SYMS = {"rand", "srand", "random", "drand48", "lrand48"}
 
+_CTRL = rb"\x00-\x1f\x7f"
+#: The unquoted value of a `password=` / `api_key=` pair: printable, no quote or delimiter. Control
+#: bytes (NUL above all) end it: a value never spans two C strings, and without this a "Password:"
+#: label followed by the next NUL-terminated UI string ("Password:\0Remember my password") read as
+#: a password with "\0Remember" as its value (benchmarks fixture `pe_password_ui_label.exe`).
+_VALUE = rb"[^\x00-\x20\x7f'\";<>]"
+#: Between a key and its value: spaces and tabs only. `\s` let "Password:\nRemember me" through.
+_SEP = rb"[ \t]*[=:][ \t]*"
+
+
+def _key_value(keys: bytes, min_len: int) -> "re.Pattern[bytes]":
+    """`key = value`, the value unquoted (`_VALUE`) or quoted, bounded (Oracle and .NET quote
+    passwords: `Password="..."`)."""
+    quoted = (rb'"[^"' + _CTRL + rb"]{%d,256}\"|'[^'" + _CTRL + rb"]{%d,256}'") % (min_len, min_len)
+    return re.compile(rb"(?i)(?:" + keys + rb")" + _SEP + rb"(?:" + quoted + rb"|" + _VALUE
+                      + rb"{%d,})" % min_len)
+
+
+_PART = rb"[^;" + _CTRL + rb"]"
+#: One connection string, inside one C string: no control byte anywhere in it, every part bounded.
+#: The key starts the string or follows a separator (`;`, a space, a quote, `(`), so `--server=`
+#: in prose is not a start. The server part may be 1024 bytes (an Oracle TNS `Data Source=
+#: (DESCRIPTION=...)` is several hundred), then up to 10 `key=value;` pairs of at most 128 bytes
+#: before `Pwd=` / `Password=`, whose value may be quoted. The credential is the `cred` group, and
+#: its offset is the one reported. The previous `[^;]{2,};.*?` ran from each `server=` to the end
+#: of the line: quadratic, 40 s of CPU on 256 KB of `server=ab;`. Bounded, the worst shape measured
+#: (` server=` x16 then `;`, repeated) costs under 1 s of CPU per MB.
+_CONNECTION_STRING = re.compile(
+    rb"(?i)(?:(?<=[\x00-\x20;\"'(])|^)(?:data source|server|initial catalog)[ \t]*=" + _PART
+    + rb"{2,1024};(?:" + _PART + rb"{0,128};){0,10}?[ \t]*(?P<cred>(?:pwd|password)[ \t]*=[ \t]*"
+    rb"(?:\"[^\"" + _CTRL + rb"]{1,256}\"|'[^'" + _CTRL + rb"]{1,256}'|" + _PART + rb"{2,256}))")
+
 # (label, byte-regex, cwe, severity)
 _SECRETS = [
     ("Private key", re.compile(rb"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----"),
@@ -58,12 +107,10 @@ _SECRETS = [
     ("JWT",            re.compile(rb"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
      "CWE-798", "MEDIUM"),
     ("Bearer token",   re.compile(rb"(?i)bearer [A-Za-z0-9._\-]{12,}"), "CWE-798", "MEDIUM"),
-    ("Plaintext password", re.compile(rb"(?i)(?:password|passwd|pwd)\s*[=:]\s*[^\s'\";<>]{4,}"),
+    ("Plaintext password", _key_value(rb"password|passwd|pwd", 4), "CWE-798", "MEDIUM"),
+    ("API/secret key", _key_value(rb"api[_-]?key|secret[_-]?key|access[_-]?token", 6),
      "CWE-798", "MEDIUM"),
-    ("API/secret key", re.compile(rb"(?i)(?:api[_-]?key|secret[_-]?key|access[_-]?token)\s*[=:]\s*[^\s'\";<>]{6,}"),
-     "CWE-798", "MEDIUM"),
-    ("Connection string", re.compile(rb"(?i)(?:data source|server|initial catalog)=[^;]{2,};.*?(?:pwd|password)=[^;]{2,}"),
-     "CWE-798", "MEDIUM"),
+    ("Connection string", _CONNECTION_STRING, "CWE-798", "MEDIUM"),
 ]
 
 
@@ -89,6 +136,122 @@ def _context(data: bytes, offset: int, span: int = 40) -> str:
     return f"…{printable}…"
 
 
+#: Loose key=value matches that restate a connection string's own password: a match of these
+#: types that starts exactly where a connection string's `cred` group starts is that connection
+#: string's credential, so one finding. Only the same offset counts: a span would also hide a
+#: different credential sitting inside one of the string's pairs (`Uid=app Password=<real>;Pwd=x`).
+_SAME_AS_CONNECTION_CREDENTIAL = {"Plaintext password"}
+
+#: Distinct matches of one secret type that become findings; the rest are counted and noted.
+_MAX_PER_TYPE = 5
+#: Offsets the truncation note lists per type.
+_NOTE_OFFSETS = 5
+#: Distinct matches past the caps tracked in one scan (all types together). Beyond it the counts
+#: stop growing and the note says "at least": memory stays bounded whatever the image holds.
+_MAX_TRACKED = 4096
+
+
+class _Tally:
+    """What `_scan_secrets` reports, counts and remembers. Memory is bounded: at most
+    `_MAX_PER_TYPE` entries per type, and at most `_MAX_PER_TYPE` per type plus `_MAX_TRACKED`
+    digests in `seen`, whatever the number of matches."""
+
+    def __init__(self, data: bytes):
+        self.data = data
+        self.entries: Dict[str, List[Dict[str, Any]]] = {label: [] for label, *_ in _SECRETS}
+        self.meta = {label: (cwe, sev) for label, _pat, cwe, sev in _SECRETS}
+        self.seen = set()
+        self.tracked = 0
+        self.truncated: Dict[str, int] = {}
+        self.at_least: set = set()
+        self.more_offsets: Dict[str, List[int]] = {}
+
+    def add(self, label: str, m: "re.Match[bytes]") -> None:
+        key = (label, hashlib.blake2b(m.group(0), digest_size=16).digest())
+        if key in self.seen:
+            return                                        # a byte-equal repeat: one match
+        offset = m.start("cred") if "cred" in m.re.groupindex else m.start()
+        shown = self.entries[label]
+        if len(shown) < _MAX_PER_TYPE:
+            self.seen.add(key)
+            cwe, sev = self.meta[label]
+            shown.append({"type": label, "cwe": cwe, "severity": sev,
+                          "strong": label in _STRONG_SECRETS, "offset": offset,
+                          "match_offset": m.start(), "context": _context(self.data, m.start()),
+                          "evidence": _redact(m.group(0))})
+            return
+        if self.tracked >= _MAX_TRACKED:
+            # Stop remembering: the count becomes a lower bound (this match is new, so >= 1).
+            self.at_least.add(label)
+            self.truncated[label] = max(self.truncated.get(label, 0), 1)
+            return
+        self.seen.add(key)
+        self.tracked += 1
+        self.truncated[label] = self.truncated.get(label, 0) + 1
+        offsets = self.more_offsets.setdefault(label, [])
+        if len(offsets) < _NOTE_OFFSETS:
+            offsets.append(offset)
+
+
+def _scan_secrets(data: bytes) -> _Tally:
+    """Every secret rule over `data`, in one linear pass per rule and bounded memory.
+
+    * The connection-string matches are walked alongside the `Plaintext password` matches (both
+      come in offset order), so a password match starting at a connection string's `cred` offset
+      is recognised without storing any span; no connection string is cut off by a cap first.
+    * Identity is the whole match (a digest of its bytes), not its redaction: two credentials
+      sharing an 8-byte prefix and a length are two findings. A byte-equal repeat is one.
+    * Past `_MAX_PER_TYPE` distinct matches the scan keeps counting (it never stops early) and
+      the overflow is returned, not dropped; past `_MAX_TRACKED` the count is a lower bound.
+    """
+    tally = _Tally(data)
+    conns = _CONNECTION_STRING.finditer(data)
+
+    def next_conn():
+        m = next(conns, None)
+        if m is not None:
+            tally.add("Connection string", m)
+        return m
+
+    conn = next_conn()
+    for label, pat, _cwe, _sev in _SECRETS:
+        if pat is _CONNECTION_STRING:
+            continue
+        for m in pat.finditer(data):
+            if label in _SAME_AS_CONNECTION_CREDENTIAL:
+                while conn is not None and conn.start("cred") < m.start():
+                    conn = next_conn()
+                if conn is not None and conn.start("cred") == m.start():
+                    continue
+            tally.add(label, m)
+    while conn is not None:
+        conn = next_conn()
+    return tally
+
+
+def _truncation_note(tally: _Tally) -> Dict[str, Any]:
+    """One INFO note for every secret type past its cap: how many matches are not shown, and
+    where the first ones are. A coverage note, not a weakness: no CWE."""
+    parts = []
+    for label, n in tally.truncated.items():
+        count = f"at least {n}" if label in tally.at_least else str(n)
+        offsets = ", ".join(f"0x{o:X}" for o in tally.more_offsets.get(label, []))
+        parts.append(f"{count} more {label} match{'' if n == 1 else 'es'} not shown"
+                     + (f"; first offsets {offsets}" if offsets else ""))
+    first = next((o[0] for o in tally.more_offsets.values() if o), None)
+    return {
+        "title": "Secret scan: matches not shown", "severity": "INFO", "status": "INDICATOR",
+        "vuln_type": "scan_coverage", "location": _ref(first) if first is not None else "",
+        "evidence_source": "string scan", "evidence_type": "match count",
+        "evidence": "; ".join(parts) + ".",
+        "description": "; ".join(parts) + f". Only the first {_MAX_PER_TYPE} distinct matches of "
+                       "each secret type become findings; review the others at the offsets "
+                       "above before concluding the image holds no further credential.",
+        "recommendation": "Review the listed offsets (or search the image for the same pattern) "
+                          "for credentials beyond the ones reported.",
+    }
+
+
 def scan(data: bytes, imports: Optional[List[str]] = None) -> Dict[str, Any]:
     weak: List[Dict[str, Any]] = []
     for label, strong_pat, weak_pat, cwe, sev, note in _WEAK:
@@ -107,20 +270,9 @@ def scan(data: bytes, imports: Optional[List[str]] = None) -> Dict[str, Any]:
                          "offset": m.start(), "context": _context(data, m.start()),
                          "evidence": m.group(0).decode("ascii", "ignore")})
     rng = sorted({s for s in (imports or []) if s.lower() in _RNG_SYMS})
-    secrets: List[Dict[str, Any]] = []
-    seen = set()
-    for label, pat, cwe, sev in _SECRETS:
-        for m in pat.finditer(data):
-            red = _redact(m.group(0))
-            key = (label, red)
-            if key in seen:
-                continue
-            seen.add(key)
-            secrets.append({"type": label, "cwe": cwe, "severity": sev,
-                            "strong": label in _STRONG_SECRETS, "offset": m.start(),
-                            "context": _context(data, m.start()), "evidence": red})
-            if sum(1 for s in secrets if s["type"] == label) >= 5:
-                break
+    tally = _scan_secrets(data)
+    secrets = [entry for label, *_ in _SECRETS for entry in tally.entries[label]]
+    truncated = tally.truncated
 
     findings: List[Dict[str, Any]] = []
     # Weak crypto: ONLY a real crypto-API/constant reference is a lead worth recording. Bare-name
@@ -163,12 +315,17 @@ def scan(data: bytes, imports: Optional[List[str]] = None) -> Dict[str, Any]:
         # IS worth surfacing) but at a low severity and always with a precise, verifiable reference
         # so the analyst can confirm-or-dismiss it in seconds.
         sev = s["severity"] if strong else ("LOW" if s["severity"] in ("HIGH", "MEDIUM") else s["severity"])
+        # The reported offset is where the credential is (a connection string's `Pwd=`), and the
+        # match's own start is named beside it when the two differ.
+        where = _ref(s["offset"]) + (f" (the {s['type'].lower()} starts at "
+                                     f"{_ref(s['match_offset'])})"
+                                     if s.get("match_offset", s["offset"]) != s["offset"] else "")
         f = {
             "title": f"Hardcoded secret: {s['type']}", "severity": sev,
             "status": "HYPOTHESIS" if strong else "INDICATOR",
             "vuln_type": "hardcoded_secret", "cwe": s["cwe"], "location": _ref(s["offset"]),
             "evidence_source": "string scan", "evidence_type": "redacted match",
-            "evidence": f"{s['type']} (redacted): {s['evidence']} at {_ref(s['offset'])}. "
+            "evidence": f"{s['type']} (redacted): {s['evidence']} at {where}. "
                         f"Context: `{s['context']}`.",
             # §8: a byte-scan match is a lead, not a confirmed secret — confirmation needs an xref
             # to an auth/connection/decryption function, which this offline scan cannot establish.
@@ -181,7 +338,7 @@ def scan(data: bytes, imports: Optional[List[str]] = None) -> Dict[str, Any]:
                      "file could find it with trivial tools — verify at the offset above before "
                      "treating it as a real credential.",
             "description": f"Possible credential/secret embedded in the binary (redacted): "
-                           f"{s['evidence']} at {_ref(s['offset'])}. If confirmed as a live value, "
+                           f"{s['evidence']} at {where}. If confirmed as a live value, "
                            "anyone who has the binary can extract it.",
             "impact": "If confirmed, exposure of credentials/keys to anyone who has the file → possible "
                       "unauthorized access; the exposed secret would need immediate rotation.",
@@ -191,7 +348,11 @@ def scan(data: bytes, imports: Optional[List[str]] = None) -> Dict[str, Any]:
         if not strong:
             f["evidence_bundle"] = {"string_context": True}   # coherent context → HYPOTHESIS ceiling
         findings.append(f)
-    res = {"weak_crypto": weak, "rng": rng, "secrets": secrets, "findings": findings}
+    if truncated:
+        findings.append(_truncation_note(tally))
+    res = {"weak_crypto": weak, "rng": rng, "secrets": secrets, "findings": findings,
+           "secrets_truncated": dict(truncated),
+           "secrets_truncated_lower_bound": sorted(tally.at_least)}
     res["text"] = render(res)
     return res
 
@@ -215,6 +376,11 @@ def render(res: Dict[str, Any]) -> str:
               "|---|---|---|---|"]
         L += [f"| {s['type']} | {s['cwe']} | {s['severity']} | `{s['evidence']}` |" for s in secrets]
         L.append("")
+    lower = set(res.get("secrets_truncated_lower_bound") or [])
+    for label, n in (res.get("secrets_truncated") or {}).items():
+        L += [f"*{'at least ' if label in lower else ''}{n} more {label} "
+              f"match{'' if n == 1 else 'es'} not shown (only the first "
+              f"{_MAX_PER_TYPE} distinct matches of each type are listed).*", ""]
     if not (weak or rng or secrets):
         L += ["No indicator of weak crypto or hardcoded secrets detected.", ""]
     return "\n".join(L)
