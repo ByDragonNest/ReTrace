@@ -555,7 +555,8 @@ def admit(candidate: Dict[str, Any], *, origin: str,
           binary_sha256: str = "",
           tool: str = "", tool_version: str = "",
           known_evidence: Optional[_ev.EvidenceStore] = None,
-          unbacked_confirmation: str = "refuse") -> Tuple[Dict[str, Any], List[str]]:
+          unbacked_confirmation: str = "refuse",
+          grounding: Optional[Any] = None) -> Tuple[Dict[str, Any], List[str]]:
     """Validate, sanitise, gate and stamp a finding. Returns (admitted, rejected_changes).
 
     `prior` is the existing finding being updated, if any. `known_evidence` is the session's
@@ -566,6 +567,9 @@ def admit(candidate: Dict[str, Any], *, origin: str,
     Raises `FindingRejected` for an invalid record and `EvidenceRequired` when a model claims
     CONFIRMED_* without a cited tool record. `unbacked_confirmation="cap"` stores such a claim
     below CONFIRMED instead of refusing it; only loading a legacy project uses that.
+
+    `grounding` (an `engine.grounding.Context`) adds the grounded review of the finding's facts
+    against the binary to `deterministic_review` (W2-9). It never refuses anything.
     """
     if origin not in ORIGINS:
         raise FindingRejected(f"unknown origin {origin!r}; expected one of {sorted(ORIGINS)}",
@@ -737,7 +741,8 @@ def admit(candidate: Dict[str, Any], *, origin: str,
             merged["status"], capped_note = _provenance_cap(declared, prov, unresolved, known,
                                                             merged.get("evidence_refs") or [])
 
-    gated = adapter.normalize([merged], binary_sha256, provenance=prov, known=known)
+    gated = adapter.normalize([merged], binary_sha256, provenance=prov, known=known,
+                              grounding=grounding)
     if not gated:
         raise FindingRejected("the finding was eliminated by deduplication during admission")
     admitted = gated[0]
@@ -804,7 +809,8 @@ def admit(candidate: Dict[str, Any], *, origin: str,
 
 
 def engine_review(finding: Mapping[str, Any], *,
-                  known_evidence: Optional[_ev.EvidenceStore] = None) -> Dict[str, Any]:
+                  known_evidence: Optional[_ev.EvidenceStore] = None,
+                  grounding: Optional[Any] = None) -> Dict[str, Any]:
     """The engine's verdict on a stored finding, recomputed from the evidence it cites.
 
     The same computation admission stores as `deterministic_review` (ADR 0007 §6): ids are
@@ -832,7 +838,7 @@ def engine_review(finding: Mapping[str, Any], *,
                                                 unresolved, known, resolved)
     else:
         g.pop("status_authority", None)
-    reviewed = adapter.review(g, provenance=prov, known=known)
+    reviewed = adapter.review(g, provenance=prov, known=known, grounding=grounding)
     if owner == ORIGIN_LLM and not _llm_has_authority():
         _withhold_model_cvss(reviewed)
     if note:
@@ -842,12 +848,12 @@ def engine_review(finding: Mapping[str, Any], *,
 
 def engine_view(findings: Iterable[Mapping[str, Any]], *,
                 known_evidence: Optional[_ev.EvidenceStore] = None,
-                binary_sha256: str = "") -> List[Dict[str, Any]]:
+                binary_sha256: str = "", grounding: Optional[Any] = None) -> List[Dict[str, Any]]:
     """`engine_review` over every finding, then deduplication: the report's view (ADR 0007 §6)."""
     from . import dedup
 
-    work = [engine_review(f, known_evidence=known_evidence) for f in findings or []
-            if isinstance(f, Mapping)]
+    work = [engine_review(f, known_evidence=known_evidence, grounding=grounding)
+            for f in findings or [] if isinstance(f, Mapping)]
     return dedup.deduplicate(work, binary_sha256)
 
 

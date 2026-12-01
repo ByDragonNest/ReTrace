@@ -64,7 +64,7 @@
     },
     {
       "bytes": 2560,
-      "callsite_max_confidence": 0.42,
+      "callsite_max_confidence": 0.32,
       "callsite_rows": 1,
       "callsites_declared": 1,
       "callsites_located": 1,
@@ -433,6 +433,17 @@
       "tp": 0
     }
   ],
+  "review": {
+    "blind_spots": 1,
+    "false_alarm_rate": 0.0,
+    "findings": 25,
+    "flagged_grounded": 0,
+    "flagged_ungrounded": 11,
+    "grounded": 13,
+    "hallucination_recall": 0.9167,
+    "ungrounded": 12,
+    "violations": []
+  },
   "schema": 1,
   "stability": {
     "deterministic": true,

@@ -38,10 +38,10 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 if __package__:                                   # python -m benchmarks.run
-    from . import corpus, metrics
+    from . import corpus, metrics, review
 else:                                             # python benchmarks/run.py
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from benchmarks import corpus, metrics
+    from benchmarks import corpus, metrics, review
 
 ROOT = Path(__file__).resolve().parent.parent
 REPEATS_FOR_STABILITY = 3
@@ -371,6 +371,11 @@ def compare(current: Dict[str, Any], baseline: Dict[str, Any]) -> List[str]:
                             f"{cur.get('callsite_rows_total', 0)}")
     if not current["stability"]["deterministic"]:
         problems.append("results are no longer reproducible across identical runs")
+    # The review dimension (W2-9, benchmarks/review.py): false alarms gated at zero, recall
+    # against the baseline when it records one. A partial result without it (the test suite
+    # compares the analyzers alone) is gated by tests/test_grounded_review.py instead.
+    if "review" in current:
+        problems.extend(review.compare(current["review"], baseline.get("review")))
     # Latency is a property of the machine as much as of the code: the committed baseline was
     # recorded on a laptop, and a CI runner on the same commit measured 4x its p95 (35 -> 143 ms)
     # with nothing changed. A 3x threshold therefore failed the build on hardware, not on a
@@ -401,6 +406,7 @@ def main() -> int:
             "summary": aggregate(run),
             "stability": stability(directory),
             "fixtures": run["fixtures"],
+            "review": review.summary(review.run(directory)),
             "environment": {
                 "python": platform.python_version(),
                 "platform": platform.system(),
@@ -455,6 +461,11 @@ def _print(result: Dict[str, Any]) -> None:
           f"{s.get('callsites_declared', 0)} declared (stub xref)   "
           f"recall {s.get('callsite_localization_recall', 0.0):.3f}   "
           f"located rows {s.get('callsite_rows_total', 0)}")
+    rv = result.get("review") or {}
+    if rv:
+        print(f"review        flagged {rv['flagged_ungrounded']}/{rv['ungrounded']} ungrounded "
+              f"(recall {rv['hallucination_recall']:.3f}, {rv['blind_spots']} known blind spot)"
+              f"   false alarms {rv['flagged_grounded']}/{rv['grounded']} grounded")
     lat = s["latency_ms"]
     print(f"latency  total {lat['total']:.1f} ms   p50 {lat['p50']:.2f}   p95 {lat['p95']:.2f}   "
           f"p99 {lat['p99']:.2f}   max {lat['max']:.2f}")

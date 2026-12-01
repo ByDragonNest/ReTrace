@@ -266,7 +266,8 @@ class Session:
         sha = (self.target_profile or {}).get("sha256", "") if self.target_profile else ""
         admitted, _blocked = _intake.admit(finding, origin=origin, prior=prior,
                                            binary_sha256=sha, tool=tool, tool_version=tool_version,
-                                           known_evidence=self.evidence)
+                                           known_evidence=self.evidence,
+                                           grounding=self.grounding_context())
         try:
             from . import findings as _fx
             _fx.enrich(admitted)          # legacy read-side fields the report still consumes
@@ -280,6 +281,15 @@ class Session:
             return False
         self.findings.append(admitted)
         return True
+
+    def grounding_context(self):
+        """What the grounded review reads (W2-9): the target's image map, imports and attack
+        surface. None when it cannot be built: the review is advice and never blocks a write."""
+        try:
+            from .engine import grounding as _grounding
+            return _grounding.context_for_session(self)
+        except Exception:  # noqa: BLE001
+            return None
 
     @staticmethod
     def _finding_key(f: Dict[str, Any]) -> tuple:
