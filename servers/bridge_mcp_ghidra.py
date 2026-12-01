@@ -9,11 +9,54 @@
 import requests
 import argparse
 import logging
+import time
 from urllib.parse import urljoin
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
+
+try:
+    # Run the multi-call helpers in a worker thread, so a slow decompilation does not hold the
+    # server's event loop (W2-5). Optional: a copy of this bridge outside servers/ still runs.
+    import os as _os
+    import sys as _sys
+
+    _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+    from _contract import offload
+except ImportError:  # pragma: no cover - the bridge copied without servers/_contract.py
+    def offload(fn=None, **_kwargs):
+        return fn if fn is not None else (lambda f: f)
 
 DEFAULT_GHIDRA_SERVER = "http://127.0.0.1:8080/"
+
+# Seconds to wait for the Ghidra plugin. Decompiling or disassembling a large function takes far
+# longer than a listing, and 5 s for everything turned a slow decompilation into
+# "Request failed: Read timed out". Both stay below ReTrace's default tool timeout (120 s).
+TIMEOUT = 15
+SLOW_TIMEOUT = 60
+_SLOW_ENDPOINTS = {"decompile", "decompile_function", "disassemble_function"}
+# The composite helpers below make several plugin calls; they stop at this budget and say so.
+COMPOSITE_BUDGET = 180   # below their timeout_seconds (240) in manifests/ghidra.json
+
+
+def _timeout(endpoint: str) -> int:
+    return SLOW_TIMEOUT if endpoint in _SLOW_ENDPOINTS else TIMEOUT
+
+
+def _unreachable(endpoint: str, exc: Exception) -> ToolError:
+    # The error contract (W2-5): a call that did not happen raises, so the MCP client sees
+    # `isError` and ReTrace never records "Request failed" as evidence.
+    if isinstance(exc, requests.exceptions.Timeout):
+        return ToolError(f"Ghidra did not answer '{endpoint}' within {_timeout(endpoint)}s. "
+                         "Retry once; for a very large function, read it in parts with "
+                         "disassemble_function or the xrefs instead.")
+    return ToolError(f"Ghidra is not reachable at {ghidra_server_url} ({exc}). Start Ghidra with "
+                     "the GhidraMCP plugin enabled and the target program open, then retry.")
+
+
+def _http_error(endpoint: str, response) -> ToolError:
+    return ToolError(f"Ghidra answered '{endpoint}' with HTTP {response.status_code}: "
+                     f"{response.text.strip()[:400]}")
 
 logger = logging.getLogger(__name__)
 
@@ -32,29 +75,25 @@ def safe_get(endpoint: str, params: dict = None) -> list:
     url = urljoin(ghidra_server_url, endpoint)
 
     try:
-        response = requests.get(url, params=params, timeout=5)
-        response.encoding = 'utf-8'
-        if response.ok:
-            return response.text.splitlines()
-        else:
-            return [f"Error {response.status_code}: {response.text.strip()}"]
-    except Exception as e:
-        return [f"Request failed: {str(e)}"]
+        response = requests.get(url, params=params, timeout=_timeout(endpoint))
+    except requests.exceptions.RequestException as e:
+        raise _unreachable(endpoint, e) from None
+    response.encoding = 'utf-8'
+    if not response.ok:
+        raise _http_error(endpoint, response)
+    return response.text.splitlines()
 
 def safe_post(endpoint: str, data: dict | str) -> str:
+    url = urljoin(ghidra_server_url, endpoint)
+    body = data if isinstance(data, dict) else data.encode("utf-8")
     try:
-        url = urljoin(ghidra_server_url, endpoint)
-        if isinstance(data, dict):
-            response = requests.post(url, data=data, timeout=5)
-        else:
-            response = requests.post(url, data=data.encode("utf-8"), timeout=5)
-        response.encoding = 'utf-8'
-        if response.ok:
-            return response.text.strip()
-        else:
-            return f"Error {response.status_code}: {response.text.strip()}"
-    except Exception as e:
-        return f"Request failed: {str(e)}"
+        response = requests.post(url, data=body, timeout=_timeout(endpoint))
+    except requests.exceptions.RequestException as e:
+        raise _unreachable(endpoint, e) from None
+    response.encoding = 'utf-8'
+    if not response.ok:
+        raise _http_error(endpoint, response)
+    return response.text.strip()
 
 @mcp.tool()
 def list_methods(offset: int = 0, limit: int = 100) -> list:
@@ -313,6 +352,7 @@ def find_dangerous_imports() -> list:
 
 
 @mcp.tool()
+@offload
 def decompile_callers(name: str, limit: int = 5) -> str:
     """Vuln-audit helper: find the call sites (xrefs) of a function/import `name` and decompile each
     CALLER. This is the sink->caller step: see how a dangerous sink is invoked and whether its
@@ -326,25 +366,41 @@ def decompile_callers(name: str, limit: int = 5) -> str:
     if not addrs:
         return f"No xrefs found to '{name}'."
     out = [f"# Call sites of '{name}': {', '.join(addrs[:limit])}", ""]
-    for a in addrs[:limit]:
-        code = "\n".join(safe_get("decompile_function", {"address": a}))
+    deadline = time.monotonic() + COMPOSITE_BUDGET
+    for i, a in enumerate(addrs[:limit]):
+        if time.monotonic() + SLOW_TIMEOUT > deadline:     # would overrun the budget
+            out.append(f"(stopped at the {COMPOSITE_BUDGET}s budget: callers {', '.join(addrs[i:limit])} "
+                       "not decompiled; use decompile_function_by_address on them)")
+            break
+        try:
+            code = "\n".join(safe_get("decompile_function", {"address": a}))
+        except ToolError as e:
+            code = f"(not decompiled: {e})"
         out.append(f"## Caller @ {a}\n{code}\n")
     return "\n".join(out)
 
 
 @mcp.tool()
+@offload
 def string_uses(substring: str, limit: int = 20) -> str:
     """Vuln-audit helper: find defined strings containing `substring` and, for each, the code
     locations that reference it (xrefs to the string address). Useful to locate where a hardcoded
     path / command / format string is actually used in the code."""
     strings = safe_get("strings", {"offset": 0, "limit": 2000, "filter": substring})
     out = []
+    deadline = time.monotonic() + COMPOSITE_BUDGET
     for line in strings[:limit]:
+        if time.monotonic() + TIMEOUT > deadline:          # would overrun the budget
+            out.append(f"(stopped at the {COMPOSITE_BUDGET}s budget: lower `limit` or refine `substring`)")
+            break
         addrs = _re.findall(r"0x[0-9a-fA-F]+", line)
         if not addrs:
             out.append(line)
             continue
-        refs = safe_get("xrefs_to", {"address": addrs[0], "offset": 0, "limit": 20})
+        try:
+            refs = safe_get("xrefs_to", {"address": addrs[0], "offset": 0, "limit": 20})
+        except ToolError as e:
+            refs = [f"(xrefs unavailable: {e})"]
         out.append(f"{line}\n    used at: {', '.join(refs) if refs else '(no xref)'}")
     return "\n".join(out) if out else f"No strings containing '{substring}'."
 

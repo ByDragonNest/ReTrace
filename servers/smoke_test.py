@@ -26,7 +26,7 @@ from typing import List, Tuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-SKIP = {"smoke_test.py", "check_deps.py", "_toolpath.py", "_reforge_locator.py"}
+SKIP = {"smoke_test.py", "check_deps.py", "_toolpath.py", "_reforge_locator.py", "_contract.py"}
 
 # Servers that depend on optional packages: an ImportError on these is not a code failure, just
 # a dependency that is not installed.

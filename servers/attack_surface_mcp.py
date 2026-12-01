@@ -14,8 +14,10 @@ from collections import defaultdict
 from typing import Any, Dict, List, Optional
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 
 mcp = FastMCP("attack-surface")
+_FORMATS = "This server reads PE and ELF binaries; use Ghidra for other formats."
 CAP = 12000
 
 # ---------------------------------------------------------------------------
@@ -294,7 +296,7 @@ def attack_surface_summary(path: str) -> str:
     categories the binary imports. Tells you WHO can reach this code and WHAT classes of bug to
     look for, before you open a decompiler."""
     if not os.path.isfile(path):
-        return f"file not found: {path}"
+        raise ToolError(f"file not found: {path}. Pass the absolute path of the target binary.")
     kind = _fmt(path)
     lines = [f"# Attack surface: {os.path.basename(path)}",
              f"format: {kind}  |  size: {os.path.getsize(path) / 1024:.1f} KB"]
@@ -303,7 +305,7 @@ def attack_surface_summary(path: str) -> str:
         try:
             pe = _load_pe(path)
         except Exception as e:  # noqa: BLE001
-            return f"PE parsing error: {e}"
+            raise ToolError(f"PE parsing error: {e}. Check that this is a valid PE file.") from None
         is64 = pe.OPTIONAL_HEADER.Magic == 0x20B
         subsystem = pe.OPTIONAL_HEADER.Subsystem
         is_dll = bool(pe.FILE_HEADER.Characteristics & 0x2000)
@@ -367,7 +369,7 @@ def attack_surface_summary(path: str) -> str:
             lines.append(f"\n### {cat} — {meta['cwe']}\n_{meta['why']}_\n  "
                          + ", ".join(sorted(set(apis))[:20]))
     else:
-        return f"format not supported for static analysis: {kind}"
+        raise ToolError(f"format not supported for static analysis: {kind}. {_FORMATS}")
 
     lines.append("\n---\nNext steps: `input_vectors` to see where input enters, "
                  "then the xrefs to these sinks in the decompiler.")
@@ -380,18 +382,18 @@ def input_vectors(path: str) -> str:
     shared memory, registry, files, command line, environment. Each vector is reported with the
     evidence (which imported API implies it) and the privilege boundary it crosses."""
     if not os.path.isfile(path):
-        return f"file not found: {path}"
+        raise ToolError(f"file not found: {path}. Pass the absolute path of the target binary.")
     kind = _fmt(path)
     if kind == "pe":
         try:
             pe = _load_pe(path)
         except Exception as e:  # noqa: BLE001
-            return f"PE parsing error: {e}"
+            raise ToolError(f"PE parsing error: {e}. Check that this is a valid PE file.") from None
         names = [i["api"] for i in _pe_imports(pe)]
     elif kind == "elf":
         names = _elf_symbols(path)["imported"]
     else:
-        return f"unsupported format: {kind}"
+        raise ToolError(f"unsupported format: {kind}. {_FORMATS}")
 
     # Exact-name matching. Substring matching produces nonsense such as `bindtextdomain`
     # being reported as a listening socket.
@@ -470,13 +472,13 @@ def list_exports(path: str, limit: int = 300) -> str:
     """List the exported functions of a DLL/shared object with their RVA. On a DLL every export is
     directly reachable attack surface. Use the names to drive decompilation."""
     if not os.path.isfile(path):
-        return f"file not found: {path}"
+        raise ToolError(f"file not found: {path}. Pass the absolute path of the target binary.")
     kind = _fmt(path)
     if kind == "pe":
         try:
             pe = _load_pe(path)
         except Exception as e:  # noqa: BLE001
-            return f"PE parsing error: {e}"
+            raise ToolError(f"PE parsing error: {e}. Check that this is a valid PE file.") from None
         exports = _pe_exports(pe)
         if not exports:
             return "No exports (not a DLL, or it exports by ordinal only, without names)."
@@ -490,7 +492,7 @@ def list_exports(path: str, limit: int = 300) -> str:
         if not syms:
             return "No exported symbols."
         return _cap(f"{len(syms)} exported symbols:\n  " + "\n  ".join(syms[:limit]))
-    return f"unsupported format: {kind}"
+    raise ToolError(f"unsupported format: {kind}. {_FORMATS}")
 
 
 @mcp.tool()
@@ -501,22 +503,23 @@ def find_sink_imports(path: str, category: str = "") -> str:
 
     Feed the resulting API names to the Ghidra MCP to get the cross-references to each call site."""
     if not os.path.isfile(path):
-        return f"file not found: {path}"
+        raise ToolError(f"file not found: {path}. Pass the absolute path of the target binary.")
     kind = _fmt(path)
     if kind == "pe":
         try:
             names = [i["api"] for i in _pe_imports(_load_pe(path))]
         except Exception as e:  # noqa: BLE001
-            return f"PE parsing error: {e}"
+            raise ToolError(f"PE parsing error: {e}. Check that this is a valid PE file.") from None
     elif kind == "elf":
         names = _elf_symbols(path)["imported"]
     else:
-        return f"unsupported format: {kind}"
+        raise ToolError(f"unsupported format: {kind}. {_FORMATS}")
 
     cats = _classify(names)
     if category:
         if category not in SINKS:
-            return f"unknown category: {category}. Valid: {', '.join(sorted(SINKS))}"
+            raise ToolError(f"unknown category: {category}. Valid: "
+                            f"{', '.join(sorted(SINKS))}, or leave it empty for all.")
         cats = {category: cats.get(category, [])}
     lines = []
     for cat, apis in sorted(cats.items()):

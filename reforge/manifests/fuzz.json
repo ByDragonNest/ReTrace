@@ -29,13 +29,15 @@
       "name": "dedup_crashes",
       "risk_class": "dynamic_execution",
       "capability": "Runs the target binary once per crash file (up to max_files) and groups the crashes by stack hash. The binary must live in the project workspace or a configured target root.",
-      "cost": "medium"
+      "cost": "medium",
+      "timeout_seconds": 660
     },
     {
       "name": "triage_crash",
       "risk_class": "dynamic_execution",
       "capability": "Runs the target binary on one crash input (under gdb/cdb when present) and classifies the fault. The binary must live in the project workspace or a configured target root.",
-      "cost": "medium"
+      "cost": "medium",
+      "timeout_seconds": 330
     }
   ]
 }
