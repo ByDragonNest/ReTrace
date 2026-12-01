@@ -508,7 +508,12 @@ def test_wait_for_reload_tool_registered():
     from reforge.mcp_host import MCPHost
     s = _S("t", "x")
     reg = ToolRegistry.__new__(ToolRegistry); reg.host = MCPHost({}); reg.rebuild()
-    tools = agent.build_tools(s, reg)
+    # A cloud model gets every meta tool; a local one gets it in dynamic mode (W2-6: meta tools
+    # by mode, `agent.LOCAL_META_TOOLS`).
+    tools = agent.build_tools(s, reg, provider="anthropic")
+    assert any(t["name"] == "wait_for_reload" for t in tools)
+    s.mode = "dynamic"
+    tools = agent.build_tools(s, reg, provider="local")
     assert any(t["name"] == "wait_for_reload" for t in tools)
 
 

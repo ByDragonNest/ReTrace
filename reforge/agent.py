@@ -67,12 +67,13 @@ AUTO_CONTINUE_MAX = 4
 _NUDGE = ("Continue now with the next concrete action using a real tool call. "
           "Do not write the tool results yourself and do not ask me which function to use: "
           "proceed until you have completed all the required steps.")
-_NUDGE_LOCAL = ('Call a tool IMMEDIATELY. Write ONLY the JSON, no additional text.\n'
-                'Example tool search: {"name": "search_tools", "arguments": {"query": "list imports"}}\n'
-                'Example finding: {"name": "add_finding", "arguments": {"title": "Command injection", '
-                '"status": "HYPOTHESIS", "severity": "HIGH", "cwe": "CWE-78", '
-                '"location": "0x416075", "evidence": "CreateProcessA imported"}}\n'
-                'Write ONLY the JSON.')
+#: The local nudge shows one safe example only. It used to show an add_finding written as JSON
+#: text, with "CreateProcessA imported" as its evidence: a bare-import finding as a template, in
+#: a form that is never executed (llm.salvage_split drops it and the model is told so).
+_NUDGE_LOCAL = ("Make your next step a real tool call through the tool-calling mechanism. JSON "
+                "written in your reply is not executed for add_finding or any tool that changes "
+                "state. If unsure what to do next, search for a tool, for example "
+                '{"name": "search_tools", "arguments": {"query": "list imports"}}.')
 _COMPLETION_CHECK = ("Check: have you completed ALL the steps requested by the user? "
                      "If even one is missing, perform the next action NOW with a real "
                      "tool call (no summaries, no questions). If you have truly "
@@ -352,6 +353,27 @@ EXPLOITABILITY = {
     }, "required": ["vuln_class"]},
 }
 
+# --------------------------------------------------------------------------- meta tools by mode
+#: Meta tools a local model is sent, by the mode it works in (a role's own `mode:`, otherwise the
+#: project's). A small model picks worse from nineteen tools than from ten, and every tool it does
+#: not need costs context on every step: the full set was ~2,900 tokens, 18% of num_ctx=16384.
+#: A cloud model keeps the full set. Whatever a set leaves out, search_tools loads by exact name
+#: (`_load_meta`), so a tool the analyst asks for in chat is one search away.
+#:   static   leads, the attack-surface map, dataflow and checklists; no debugger pause;
+#:   dynamic  the debugger's helpers: exploitability verdict and the reload pause;
+#:   auto     the static set, plus the dynamic extras once a debugger tool is in the list.
+#: In every mode the artifact tools come with uploaded artifacts, review_leads with pending leads
+#: (build_tools), and a role's `meta_tools:` are added.
+LOCAL_META_TOOLS = {
+    "static": ("search_tools", "add_finding", "review_leads", "attack_surface",
+               "record_dataflow", "vuln_checklist"),
+    "dynamic": ("search_tools", "add_finding", "review_leads", "exploitability",
+                "record_dataflow", "wait_for_reload"),
+}
+_LOCAL_DEBUGGER_META = ("exploitability", "wait_for_reload")
+_LOCAL_ARTIFACT_META = ("list_artifacts", "parse_artifact", "read_artifact")
+_DEBUGGER_SERVERS = ("x64dbg",)
+
 _CHECKLISTS = {
     "overview": [
         "1. Recon (format/arch, imports, strings) + hardening_audit of the file on disk.",
@@ -581,18 +603,53 @@ def resolve_mode_tools(registry: ToolRegistry, mode: str | None, *, session: Ses
     return out
 
 
-def build_tools(session: Session, registry: ToolRegistry, provider: str | None = None) -> List[Dict[str, Any]]:
+def _full_meta(session: Session) -> List[Dict[str, Any]]:
+    """Every meta tool this agent may use (what a cloud model is sent), role extras excluded."""
     from . import team as _team
-    if getattr(session, "_lead_mode", False) and not getattr(session, "active_role", None):
-        # Team-mode lead: plans and delegates, does not drive the analysis servers itself.
-        return [_team.delegate_spec(_team.load_roles()), _team.PROJECT_STATUS, WORKFLOW_STATUS,
-                CONSULT_TOOL, ADD_FINDING, LIST_ARTIFACTS]
     meta = [SEARCH_TOOL, ADD_FINDING, CONSULT_TOOL, ATTACK_SURFACE, VULN_CHECKLIST, EXPLOITABILITY, RECORD_DATAFLOW, WORKFLOW_STATUS, WAIT_FOR_RELOAD, LIST_ARTIFACTS, READ_ARTIFACT, PARSE_ARTIFACT]
     if not _team.reads_artifacts(getattr(session, "active_role", None)):
         # A role that may read no artifact is not offered the tool (and is refused if it calls it).
         meta.remove(READ_ARTIFACT)
     if getattr(session, "leads", None):
         meta.append(REVIEW_LEADS)
+    return meta
+
+
+def work_mode(session: Session) -> str:
+    """The analysis mode this agent works in: a role's own `mode:`, otherwise the project's."""
+    role = getattr(session, "active_role", None) or {}
+    return str(role.get("mode") or getattr(session, "mode", None) or "auto")
+
+
+def _meta_key(session: Session) -> str:
+    return str((getattr(session, "active_role", None) or {}).get("name") or "")
+
+
+def local_meta_names(session: Session, debugger: bool = False) -> set:
+    """The meta tools a local model is sent this step (`LOCAL_META_TOOLS`), before the scope
+    checks `_full_meta` applies (a name it does not hold is simply not sent). `debugger`: a
+    debugger tool is in the model's list (auto mode adds the dynamic extras then)."""
+    mode = work_mode(session)
+    names = set(LOCAL_META_TOOLS.get(mode, LOCAL_META_TOOLS["static"]))
+    if mode not in LOCAL_META_TOOLS and debugger:
+        names.update(_LOCAL_DEBUGGER_META)
+    if getattr(session, "artifacts", None):
+        names.update(_LOCAL_ARTIFACT_META)
+    # A role names what its mode's set leaves out but its work needs (reconstruct: the
+    # methodology and the operator pause).
+    names.update(str(n) for n in (getattr(session, "active_role", None) or {}).get("meta_tools")
+                 or [])
+    names.update((getattr(session, "_meta_loaded", None) or {}).get(_meta_key(session), ()))
+    return names
+
+
+def build_tools(session: Session, registry: ToolRegistry, provider: str | None = None) -> List[Dict[str, Any]]:
+    from . import team as _team
+    if getattr(session, "_lead_mode", False) and not getattr(session, "active_role", None):
+        # Team-mode lead: plans and delegates, does not drive the analysis servers itself.
+        return [_team.delegate_spec(_team.load_roles()), _team.PROJECT_STATUS, WORKFLOW_STATUS,
+                CONSULT_TOOL, ADD_FINDING, LIST_ARTIFACTS]
+    meta = _full_meta(session)
     for name in (getattr(session, "active_role", None) or {}).get("meta_tools") or []:
         if name in ROLE_META_TOOLS and ROLE_META_TOOLS[name] not in meta:
             meta.append(ROLE_META_TOOLS[name])
@@ -600,13 +657,26 @@ def build_tools(session: Session, registry: ToolRegistry, provider: str | None =
     cands = _mcp_candidates(session, registry)
     if not _is_local(provider):
         return meta + list(cands.values())
-    # Local models (small context, weak function calling) get the meta tools and at most
-    # LOCAL_MAX_TOOLS MCP tools: the latest search, the mode's tools, then the most recent.
+    # Local models (small context, weak function calling) get their mode's meta tools and at
+    # most LOCAL_MAX_TOOLS MCP tools: the latest search, the mode's tools, then the most recent.
+    # Meta tools are outside that cap: they never push the decompiler pins out.
     kept, not_exposed = local_tool_plan(session, cands)
     if not_exposed:
         log.info("[%s] tools not exposed (local cap %d): %d loaded, %d sent; left out: %s",
                  session.id, _local_cap(), len(cands), len(kept), ", ".join(not_exposed))
+    wanted = local_meta_names(session, debugger=_debugger_in_view(registry, kept))
+    meta = [t for t in meta if t["name"] in wanted or t["name"] in ROLE_META_TOOLS]
     return meta + [cands[q] for q in kept]
+
+
+def _debugger_in_view(registry: ToolRegistry, kept: List[str]) -> bool:
+    """A debugger tool the model searched for or used is in its list. The always-on probes
+    (memory map, process state) are loaded on every run and do not count."""
+    try:
+        always = set(registry.always_on())
+    except Exception:  # noqa: BLE001 - a registry that cannot say counts every tool
+        always = set()
+    return any(q.partition("__")[0] in _DEBUGGER_SERVERS and q not in always for q in kept)
 
 
 def _note_used(session, registry, calls, offered) -> None:
@@ -685,7 +755,39 @@ async def _load_and_report(session, registry, found: List[str], head: str) -> st
     return out
 
 
+_META_WORD = re.compile(r"[a-z_]+")
+
+
+def _load_meta(session, query: str) -> str:
+    """search_tools on a meta tool's exact name: the tool joins this agent's list from the next
+    step ("" when the query names none). A local model is sent only its mode's meta tools
+    (`LOCAL_META_TOOLS`); this is how it gets any other one it may use. The catalogue search is
+    not run for such a query: its keyword matches would take room in a capped list."""
+    allowed = {t["name"] for t in _full_meta(session)}
+    named = [w for w in dict.fromkeys(_META_WORD.findall(str(query or "").lower()))
+             if w in allowed and w != "search_tools"]
+    if not named:
+        return ""
+    sent = set(getattr(session, "_sent_tools", None) or ())
+    new = [n for n in named if n not in sent]
+    loaded = getattr(session, "_meta_loaded", None)
+    if not isinstance(loaded, dict):
+        loaded = session._meta_loaded = {}
+    loaded.setdefault(_meta_key(session), set()).update(new)
+    parts = []
+    if new:
+        parts.append("Loaded, callable from your next step: " + ", ".join(new) + ".")
+    if len(new) < len(named):
+        parts.append("Already in your tool list: "
+                     + ", ".join(n for n in named if n not in new) + ".")
+    return " ".join(parts) + " To find analysis tools, search with keywords instead."
+
+
 async def _handle_search(session, registry, args) -> str:
+    meta = "" if args.get("server") else _load_meta(session, args.get("query", ""))
+    if meta:
+        log.info("[%s] 🔎 search_tools named a meta tool", session.id)
+        return meta
     risk_classes = ([args["risk_class"]] if args.get("risk_class") else None)
     qualifieds = registry.search(
         args.get("query", ""), int(args.get("limit") or 8),
@@ -869,18 +971,31 @@ def _admission_feedback(session, args, stored: Dict[str, Any], last: str, *,
     from .engine import status as _st
     if last not in ("created", "updated"):
         return ""                         # a dispute or an enrichment: not the model's verdict
+    # A local model gets one line each for the ids, the verdict and the next step (W2-6): a small
+    # model acts on a short list, not on a paragraph.
+    compact = _is_local(_search_provider(session))
+    sep = "\n" if compact else " "
     refs = _ref_check(session, args)
     parts: List[str] = []
-    if refs["missing"]:
+    if compact and (refs["missing"] or refs["not_tool"]):
+        line = []
+        if refs["missing"]:
+            line.append("Evidence ids not found, so not attached: " + _ids_text(refs["missing"])
+                        + ".")
+        if refs["not_tool"]:
+            line.append("Not tool output, so no support for CONFIRMED: "
+                        + _ids_text(refs["not_tool"]) + ".")
+        parts.append(" ".join(line) + " Cite the id in a tool result's '— evidence E-…' marker.")
+    if not compact and refs["missing"]:
         parts.append("Evidence ids not found, so not attached: " + _ids_text(refs["missing"])
                      + ". Cite only ids ReTrace gave you: the '— evidence E-…' part of the "
                      "[UNTRUSTED DATA …] marker on a tool result.")
-    if refs["not_tool"]:
+    if not compact and refs["not_tool"]:
         parts.append("Cited but not tool output, so it cannot support CONFIRMED: "
                      + _ids_text(refs["not_tool"]) + ".")
     review = stored.get("deterministic_review") or {}
     if not review:
-        return " ".join(parts)
+        return sep.join(parts)
     declared = _st.normalize(stored.get("declared_status") or stored.get("status"))
     stored_status = _st.normalize(stored.get("status"))
     applied = bool(review.get("applied"))
@@ -908,6 +1023,8 @@ def _admission_feedback(session, args, stored: Dict[str, Any], last: str, *,
             parts.append("Under deterministic authority the stored status is the engine's: "
                          "calling add_finding again on this finding changes only its "
                          "descriptive text.")
+        elif compact:
+            parts.append(_next_step(declared, _evidence_gaps(session, stored, refs)))
         else:
             if declared == _st.CONFIRMED_STATIC:
                 # The engine never derives a static source->sink for a model's finding (only
@@ -927,7 +1044,24 @@ def _admission_feedback(session, args, stored: Dict[str, Any], last: str, *,
         parts.append(_RUNTIME_ACCEPTED)
     elif not not_applied:
         parts.append("Engine review agrees.")
-    return " ".join(parts)
+    return sep.join(parts)
+
+
+def _next_step(declared: str, gaps: List[str]) -> str:
+    """The local model's next step after a review it can act on, as one line. Re-calling
+    add_finding is suggested only with something to fetch first."""
+    from .engine import status as _st
+    if declared == _st.CONFIRMED_STATIC:
+        # As in the full wording: a sound static proof reads as "disagrees" for now, so the
+        # call is the model's.
+        return ("A static proof is your call. Next: keep CONFIRMED only if the description "
+                "names the ids that show source, sink and the missing check"
+                + (f", and add {'; '.join(gaps)}" if gaps else "")
+                + "; otherwise lower the status.")
+    if gaps:
+        return ("Next: add " + "; ".join(gaps) + ". Then call add_finding again with the same "
+                "title and location, or lower the status to what the evidence shows.")
+    return "Next: lower the status to what the evidence shows, or cite the ids that support it."
 
 
 def _refusal_text(session, args, reason: str) -> str:
@@ -1064,7 +1198,7 @@ async def _handle_finding(session, args) -> Dict[str, Any]:
         feedback = _admission_feedback(session, args, stored, str(last or ""), noted=noted,
                                        not_applied=not_applied)
         if feedback:
-            text += " " + feedback
+            text += ("\n" if _is_local(_search_provider(session)) else " ") + feedback
     return {"is_error": False, "text": text}
 
 
@@ -2275,6 +2409,24 @@ def _enforce_budget(session: Session) -> None:
     _mg.check_budget(getattr(session, "id", ""), config)
 
 
+def _prompt_mode(session: Session, provider: str | None) -> Optional[str]:
+    """Which mode's prompt this agent gets (`config.system_prompt`).
+
+    A role works in its own mode: a dynamic role on a static project used to be told never to run
+    the target. A cloud role on an auto project keeps the auto prompt (no appendix) as before. A
+    local team lead runs no analysis tool, so it gets no mode workflow (its tools are not in it).
+    """
+    mode = getattr(session, "mode", "auto")
+    role = getattr(session, "active_role", None)
+    if role:
+        if _is_local(provider) or mode in ("static", "dynamic"):
+            return work_mode(session)
+        return mode
+    if getattr(session, "_lead_mode", False) and _is_local(provider):
+        return None
+    return mode
+
+
 async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
                 system_prompt=None) -> str:
     """The agent loop proper. Shared by single mode, the team lead and every role.
@@ -2314,6 +2466,7 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
             log.info("[%s] step %d/%d — calling the LLM (tools exposed=%d, context ~%d tok)",
                      session.id, step, max_steps, len(tools), approx_tok)
 
+        p_mode = _prompt_mode(session, provider_name)
         try:
             from . import workflow as _wf
             if provider_name == "local":
@@ -2321,11 +2474,11 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
                 g = _wf.guidance(session)
                 wf_block = (f"[Phase {g['index']+1}/8: {g['title']}] "
                             f"Next: {'; '.join(g['next_steps'][:2])}")
-                sys_prompt = config.system_prompt(getattr(session, "mode", "auto"), provider=provider_name) + "\n" + wf_block
+                sys_prompt = config.system_prompt(p_mode, provider=provider_name) + "\n" + wf_block
             else:
-                sys_prompt = config.system_prompt(getattr(session, "mode", "auto"), provider=provider_name) + "\n\n" + _wf.prompt_block(session)
+                sys_prompt = config.system_prompt(p_mode, provider=provider_name) + "\n\n" + _wf.prompt_block(session)
         except Exception:
-            sys_prompt = config.system_prompt(getattr(session, "mode", "auto"), provider=provider_name)
+            sys_prompt = config.system_prompt(p_mode, provider=provider_name)
         if system_prompt is not None:
             sys_prompt = system_prompt(sys_prompt)
         result = await llm.run(sys_prompt, session.messages, tools, _delta)
