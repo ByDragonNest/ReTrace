@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Set
+from typing import Callable, Dict, List, Set, Tuple
 
 from . import synth
 
@@ -58,6 +58,11 @@ class Fixture:
     pair: str = ""                      # vulnerable/patched partner, for delta reporting
     tags: List[str] = field(default_factory=list)
     chains: ChainExpectation = field(default_factory=ChainExpectation)
+    #: Ground truth for call-site localisation: sink symbol -> [(call-site address, function)].
+    #: The benchmark's stub-xref layer (`benchmarks/run.py`) answers xref queries from this, in
+    #: Ghidra's own output format, plus decoy references that must NOT be located. A fixture that
+    #: declares nothing must yield zero located rows.
+    callsites: Dict[str, List[Tuple[str, str]]] = field(default_factory=dict)
 
     def write(self, directory: Path) -> Path:
         path = directory / self.name
@@ -119,9 +124,12 @@ def fixtures() -> List[Fixture]:
                 "weak-crypto/md5", "weak-crypto/rc4",
             },
             rationale="An end-of-life OpenSSL banner plus MD5 and RC4 API symbols - not bare "
-                      "words, actual API names - alongside no mitigations.",
+                      "words, actual API names - alongside no mitigations. It imports sinks and "
+                      "no input source: strcpy's one call site must be located as a sink-only "
+                      "row, and no source (recv, argv, getenv) may be invented for it.",
             pair="pe_patched_components.exe",
             tags=["components", "crypto"],
+            callsites={"strcpy": [("0x401100", "FUN_00401080")]},
         ),
         Fixture(
             "pe_patched_components.exe",
@@ -191,9 +199,14 @@ def fixtures() -> List[Fixture]:
                       "dangerous sinks, with no evidence connecting any of them. The mitigation "
                       "findings are correct; anything source-to-sink is capability, not a lead. "
                       "This is the cartesian-explosion case - 4 sources x 8 sinks used to yield 32 "
-                      "rows at confidence 0.40-0.55.",
+                      "rows at confidence 0.40-0.55. Call sites: memcpy is called from two "
+                      "functions, sprintf and CreateProcessW from one each; strncpy, "
+                      "LoadLibraryW, malloc and fopen have no caller, so they stay unlocated.",
             tags=["negative", "anti-fp", "source-to-sink"],
             chains=ChainExpectation(max_rows=12, max_tier="capability", max_confidence=0.20),
+            callsites={"memcpy": [("0x401234", "FUN_00401200"), ("0x4013a0", "FUN_00401380")],
+                       "sprintf": [("0x401560", "FUN_00401500")],
+                       "CreateProcessW": [("0x401720", "FUN_00401700")]},
         ),
         Fixture(
             "pe_bounded_string_api.exe",
