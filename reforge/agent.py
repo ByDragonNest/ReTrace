@@ -211,6 +211,17 @@ REVIEW_LEADS = {
     "input_schema": {"type": "object", "properties": {}},
 }
 
+FINDINGS_REVIEW = {
+    "name": "findings_review",
+    "description": ("Read-only. List the recorded findings for review: status and severity as "
+                    "stored, location, the evidence ids each one cites, the ids it cited that "
+                    "ReTrace does not hold, and the engine's own verdict with its reasons where "
+                    "it disagrees. Findings the engine disagrees with come first."),
+    "input_schema": {"type": "object", "properties": {}},
+}
+#: Meta tools a role may add to its list with `meta_tools:` in its front matter (team._parse).
+ROLE_META_TOOLS = {"findings_review": FINDINGS_REVIEW}
+
 ATTACK_SURFACE = {
     "name": "attack_surface",
     "description": ("Map the attack surface of a binary: classify imported/known symbols into "
@@ -329,8 +340,8 @@ RECORD_DATAFLOW = {
 EXPLOITABILITY = {
     "name": "exploitability",
     "description": ("Compute an exploitability verdict for a candidate vulnerability by combining the "
-                    "bug class, the binary's MISSING mitigations (read automatically from the current "
-                    "findings: DEP/NX, ASLR, stack canary/GS, CFG, SafeSEH), whether it is reachable "
+                    "bug class, the binary's MISSING mitigations (read automatically from its "
+                    "headers: DEP/NX, ASLR, stack canary/GS, CFG, SafeSEH), whether it is reachable "
                     "from untrusted input, and whether the relevant argument is attacker-controllable. "
                     "Returns a suggested severity + rationale to use in add_finding. Call it after you "
                     "have traced reachability (and ideally confirmed dynamically with the debugger)."),
@@ -394,7 +405,8 @@ _CHECKLISTS = {
         "Use crypto_secrets_scan; do NOT expose the full secret in the report (redacted).",
     ],
     "exploitability_triage": [
-        "1. Retrieve the mitigation profile (hardening_audit, already in the findings): /GS, DEP, ASLR, CFG, SafeSEH.",
+        "1. Mitigation profile (/GS, DEP, ASLR, CFG, SafeSEH): the static analysis reads it "
+        "from the binary's headers and exploitability uses it.",
         "2. Confirm reachability: is the sink called with an argument that traces back to a source?",
         "3. Dynamic confirmation (x64dbg): BreakAtApiAndInspect('kernel32.dll','CreateProcessA') or "
         "BreakAndInspect(addr) on the call site, then ReadCallArguments to see the real values.",
@@ -577,6 +589,9 @@ def build_tools(session: Session, registry: ToolRegistry, provider: str | None =
         meta.remove(READ_ARTIFACT)
     if getattr(session, "leads", None):
         meta.append(REVIEW_LEADS)
+    for name in (getattr(session, "active_role", None) or {}).get("meta_tools") or []:
+        if name in ROLE_META_TOOLS and ROLE_META_TOOLS[name] not in meta:
+            meta.append(ROLE_META_TOOLS[name])
     _prune_loaded(session, registry)
     cands = _mcp_candidates(session, registry)
     if not _is_local(provider):
@@ -697,12 +712,192 @@ async def _handle_search(session, registry, args) -> str:
     return await _load_and_report(session, registry, qualifieds, "Tools loaded")
 
 
+# --------------------------------------------------------------------------- admission feedback
+# What the add_finding result tells the model. Admission (engine/intake.admit) resolves the cited
+# ids, sets aside the ones ReTrace does not hold, and the engine reviews the claim; under LLM
+# authority that review is advice and the model's status stands (ADR 0006/0007). The model can
+# act on it only while it still has the tools and the context to fetch evidence, so the result
+# carries the stored status, the ids that were not found and, when the engine disagrees, its
+# reasons and the evidence that would close the gap.
+#
+# All of it is ReTrace-authored: statuses and severities from fixed sets, the engine's fixed
+# reason strings, and evidence ids only when they have the shape ReTrace gives them. Nothing the
+# model wrote in the claim (title, prose, an arbitrary "id") is quoted back.
+_EVIDENCE_ID = re.compile(r"E-\d{1,8}")
+_SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
+_FEEDBACK_IDS = 8
+_FEEDBACK_REASONS = 4
+
+
+def _ids_text(ids: List[str]) -> str:
+    """Evidence ids for a message to the model: well-formed ids verbatim, the rest only counted."""
+    shaped = [i for i in ids if _EVIDENCE_ID.fullmatch(i)]
+    out = shaped[:_FEEDBACK_IDS]
+    text = ", ".join(out)
+    if len(shaped) > len(out):
+        text += f" and {len(shaped) - len(out)} more"
+    odd = len(ids) - len(shaped)
+    if odd:
+        text += (", " if text else "") + (f"{odd} value(s) that are not evidence ids "
+                                          "(ids look like E-0007)")
+    return text
+
+
+def _cited_refs(args: Dict[str, Any]) -> List[str]:
+    refs = args.get("evidence_refs")
+    if isinstance(refs, str):
+        refs = [refs]
+    if not isinstance(refs, (list, tuple)):
+        return []
+    return list(dict.fromkeys(str(r) for r in refs))
+
+
+def _ref_check(session, args) -> Dict[str, List[str]]:
+    """This write's cited ids: not found, found but not tool output, tool output."""
+    known = evidence.index(getattr(session, "evidence", None)) or {}
+    cited = _cited_refs(args)
+    found = [r for r in cited if r in known]
+    tool = [r for r in found if evidence.is_tool_record(known[r])]
+    return {"missing": [r for r in cited if r not in known],
+            "not_tool": [r for r in found if r not in tool], "tool": tool}
+
+
+def _quotable(text: str, refs: Dict[str, List[str]]) -> bool:
+    """Whether an admission message can go back to the model verbatim. Intake writes it, but it
+    lists the unresolved ids as the model sent them; an id ReTrace never issued is the model's
+    text (and may be the target's, relayed), so a message carrying one is rebuilt instead."""
+    return all(_EVIDENCE_ID.fullmatch(r) or r not in text for r in refs["missing"])
+
+
+def _reason_text(reasons: List[Any]) -> str:
+    out: List[str] = []
+    for r in reasons or []:
+        line = _short(" ".join(str(r).split()), 160)
+        if line and line not in out:
+            out.append(line)
+    return "; ".join(out[:_FEEDBACK_REASONS])
+
+
+def _evidence_gaps(stored: Dict[str, Any], refs: Dict[str, List[str]]) -> List[str]:
+    """What would raise the engine's verdict, as steps the model can take with its tools.
+
+    For a model-written finding the engine credits only what cited records show: a call site
+    named in `location`, tool output, a runtime record the host produced. Source->sink written in
+    the finding's own prose does not promote (engine/adapter.bound), so the advice does not ask
+    for more prose.
+    """
+    from .engine import adapter as _adapter, status as _st
+    declared = _st.normalize(stored.get("declared_status") or stored.get("status"))
+    review = stored.get("deterministic_review") or {}
+    gaps: List[str] = []
+    if not refs["tool"] and not stored.get("evidence_refs"):
+        gaps.append("a cited id of the tool output that shows the defect (decompiled caller, "
+                    "xrefs to the sink)")
+    if not _adapter._PRECISE_LOC.search(str(stored.get("location") or "")):
+        gaps.append("the exact call site as location (0x address or FUN_ name from the xrefs), "
+                    "not the import")
+    if _st.is_confirmed(declared) and not _st.is_confirmed(review.get("status")):
+        gaps.append("for CONFIRMED, a cited runtime record of a debugger call ReTrace ran at "
+                    "the call site")
+    return gaps
+
+
+def _admission_feedback(session, args, stored: Dict[str, Any], last: str, *,
+                        noted: bool = False) -> str:
+    """The outcome after "Finding recorded": ids not found and the engine's review when it
+    disagrees. Pieces with nothing to say are left out, to keep the result short. `noted`: the
+    result already quotes the cap note, which names the engine's reasons when the gate applied."""
+    from .engine import status as _st
+    if last not in ("created", "updated"):
+        return ""                         # a dispute or an enrichment: not the model's verdict
+    refs = _ref_check(session, args)
+    parts: List[str] = []
+    if refs["missing"]:
+        parts.append("Evidence ids not found, so not attached: " + _ids_text(refs["missing"])
+                     + ". Cite only ids ReTrace gave you: the '— evidence E-…' part of the "
+                     "[UNTRUSTED DATA …] marker on a tool result.")
+    if refs["not_tool"]:
+        parts.append("Cited but not tool output, so it cannot support CONFIRMED: "
+                     + _ids_text(refs["not_tool"]) + ".")
+    review = stored.get("deterministic_review") or {}
+    declared = _st.normalize(stored.get("declared_status") or stored.get("status"))
+    advice = not review.get("applied")
+    head = "Engine review (advice, your status stands): " if advice else "Engine review: "
+    if declared == _st.REJECTED:
+        if review.get("agrees") is False:
+            # The engine's status for a rejection is REJECTED itself; what disagrees is the
+            # evidence ceiling, which sits above INDICATOR.
+            parts.append(head + "the cited evidence holds this above INDICATOR, so the engine "
+                         "does not see a false positive. Say in the description which check or "
+                         "condition stops it.")
+        return " ".join(parts)
+    disagrees = review.get("agrees") is False
+    capped = _st.rank(stored.get("status")) < _st.rank(declared)
+    if disagrees or capped:
+        if not (noted and not advice):
+            why = _reason_text(review.get("reasons") or [])
+            parts.append(head + _st.normalize(review.get("status"))
+                         + (f", because {why}." if why else "."))
+        gaps = _evidence_gaps(stored, refs)
+        if gaps:
+            parts.append("Missing: " + "; ".join(gaps) + ".")
+        parts.append("Fetch it and call add_finding again with the same title and location"
+                     + (", or lower the status to what the evidence shows." if advice else "."))
+        if (advice and _st.is_confirmed(declared)
+                and not _st.is_confirmed(review.get("status"))):
+            # The engine never derives a static source->sink from a model's finding (only from
+            # cited records), so a sound static proof would read as "disagrees" forever.
+            parts.append("A static proof is your call: if you keep CONFIRMED, name in the "
+                         "description the ids that show source, sink and the missing check.")
+    elif review:
+        parts.append("Engine review agrees.")
+    return " ".join(parts)
+
+
+def _refusal_text(session, args, reason: str) -> str:
+    """ADR 0007 §2 refusal, for the model. Intake's own message when it quotes nothing the model
+    invented (`_quotable`); otherwise the same message rebuilt from the ids alone."""
+    from .engine import status as _st
+    refs = _ref_check(session, args)
+    if _quotable(reason, refs):
+        return f"Finding not recorded: {reason}"
+    gap = ["evidence ids not found: " + _ids_text(refs["missing"])]
+    if refs["not_tool"]:
+        gap.append("cited records are not tool output: " + _ids_text(refs["not_tool"]))
+    return (f"Finding not recorded: {_st.normalize(args.get('status'))} needs at least one cited "
+            "evidence id that resolves to a tool record ReTrace holds (tool output, not model or "
+            "analyst text); " + "; ".join(gap) + ". Nothing was stored. Cite the E-#### id shown "
+            "on the tool result that proves it, or record the finding as HYPOTHESIS.")
+
+
+async def _dropped_call_result(session, call: ToolCall) -> Dict[str, Any]:
+    """The tool error for a call written as text that salvage may not run (llm.salvage_split).
+
+    The name is one of the tools offered this step (salvage keeps only those); the model's
+    arguments are not quoted back. Logged, so an eval can count findings lost to the text path.
+    """
+    name = str(call.name)
+    log.info("[%s] ✗ %s written as text, not executed (reported to the model)", session.id, name)
+    if name == "add_finding":
+        text = ("Not recorded: add_finding was written as text in your reply, so it was not "
+                "executed and nothing was stored. Call add_finding as a real tool call, with the "
+                "same arguments.")
+    else:
+        text = (f"Not executed: {name} was written as text in your reply, and this tool runs "
+                f"only as a real tool call. Call {name} that way if you still need it.")
+    await session.emit("tool_result", tool=name, text=text, is_error=True, meta=True)
+    return _llm_mod.tool_result(call.id, text, True)
+
+
 async def _handle_finding(session, args) -> Dict[str, Any]:
     """Record a finding the model proposed. Returns `{"text", "is_error"}` for `_dispatch`.
 
     The rejection branch used to return this dict while the success branch returned a string, and
     `_dispatch` treated both as the string: the rejection went to the model as *content* with
     `is_error=False`, so the model saw a Python dict repr and no error flag. One shape now.
+
+    On success the text is the admission outcome (`_admission_feedback`), not an echo of the
+    claim: the model's own title is not quoted back.
     """
     try:
         role = getattr(session, "active_role", None)
@@ -710,7 +905,8 @@ async def _handle_finding(session, args) -> Dict[str, Any]:
         added = session.add_finding(args, origin=_intake.ORIGIN_LLM, tool=tool)
     except _intake.EvidenceRequired as exc:
         # ADR 0007 §2: the message names the evidence gap; nothing was stored.
-        return {"is_error": True, "text": f"Finding not recorded: {exc}"}
+        log.info("[%s] ✗ finding refused: CONFIRMED without cited tool evidence", session.id)
+        return {"is_error": True, "text": _refusal_text(session, args, str(exc))}
     except _intake.FindingRejected as exc:
         # Told to the model, not swallowed: a rejected finding it can correct beats a silent drop.
         return {"is_error": True,
@@ -720,16 +916,26 @@ async def _handle_finding(session, args) -> Dict[str, Any]:
     content_log.info("[%s] finding title: %s", session.id,
                      _short(_log_redact(str(args.get("title") or "")), 80))
     await session.emit("finding", finding=args, updated=(not added))
+    from .engine import status as _st
     verb = "recorded" if added else "updated/validated"
-    text = f"Finding {verb}: [{args.get('severity')}/{args.get('status')}] {args.get('title')}."
     stored = session.find_finding(str(args.get("title") or ""), str(args.get("location") or ""))
+    if stored:
+        sev = str(stored.get("severity") or "").upper()
+        text = (f"Finding {verb}: stored as [{sev if sev in _SEVERITIES else '?'}/"
+                f"{_st.normalize(stored.get('status'))}].")
+    else:
+        text = f"Finding {verb}."
     last = ((stored or {}).get("origin_history") or [{}])[-1].get("action")
     if not added and last == "updated":
         text += " The new fields were merged into the existing finding (status/evidence/impact updated)."
     if stored:
-        if stored.get("status_capped_note") and last in ("created", "updated"):
+        note = stored.get("status_capped_note")
+        if note and last in ("created", "updated"):
             # ADR 0007 §3: the model learns why the stored status differs from its own.
-            text += f" Stored as {stored.get('status')}: {stored['status_capped_note']}."
+            if not _quotable(note, _ref_check(session, args)):
+                note = (f"declared {stored.get('declared_status')}, stored as "
+                        f"{stored.get('status')}: no cited tool evidence record ReTrace holds")
+            text += f" Stored as {stored.get('status')}: {note}."
         if last == "disputed":
             text += (f" This finding belongs to origin '{stored.get('origin')}': your status/"
                      "severity change was stored as a dispute for the analyst, not applied.")
@@ -737,7 +943,62 @@ async def _handle_finding(session, args) -> Dict[str, Any]:
             text += (f" This finding belongs to origin '{stored.get('origin')}': only your "
                      "descriptive text was kept, beside the finding as your enrichment; its "
                      "text, status and severity are unchanged.")
+        feedback = _admission_feedback(session, args, stored, str(last or ""),
+                                       noted=bool(note and last in ("created", "updated")))
+        if feedback:
+            text += " " + feedback
     return {"is_error": False, "text": text}
+
+
+_REVIEW_MAX = 40
+
+
+def findings_review(session) -> str:
+    """The validator's view of the findings (FINDINGS_REVIEW). Disagreements first.
+
+    Plain text with model- and target-written fields (titles, locations); `_dispatch` frames it as
+    untrusted before the model sees it, like project_status. Unresolved ids are the model's
+    strings, so only well-formed ones are shown (`_ids_text`).
+    """
+    from .engine import status as _st
+    findings = list(getattr(session, "findings", None) or [])
+    if not findings:
+        return "No findings recorded yet."
+
+    def order(item):
+        i, f = item
+        dr = f.get("deterministic_review") or {}
+        rejected = _st.normalize(f.get("status")) == _st.REJECTED
+        return (dr.get("agrees") is not False, rejected, i)
+
+    lines: List[str] = []
+    ranked = sorted(enumerate(findings), key=order)
+    for n, (_i, f) in enumerate(ranked[:_REVIEW_MAX], 1):
+        sev = str(f.get("severity") or "").upper()
+        sev = sev if sev in _SEVERITIES else "?"
+        lines.append(f"{n}. [{sev}/{_st.normalize(f.get('status'))}] "
+                     f"{_short(str(f.get('title') or ''), 120)} @ "
+                     f"{_short(str(f.get('location') or '?'), 80)} "
+                     f"(origin {f.get('origin') or '?'})")
+        refs = [str(r) for r in f.get("evidence_refs") or []]
+        ev = "evidence: " + (_ids_text(refs) if refs else "none cited")
+        missing = [str(r) for r in f.get("unresolved_evidence_refs") or []]
+        if missing:
+            ev += " | cited but not found: " + _ids_text(missing)
+        lines.append("   " + ev)
+        dr = f.get("deterministic_review") or {}
+        if dr:
+            if dr.get("agrees") is False:
+                why = _reason_text(dr.get("reasons") or [])
+                lines.append(f"   engine: {_st.normalize(dr.get('status'))}, disagrees"
+                             + (f" ({why})" if why else ""))
+            else:
+                lines.append(f"   engine: {_st.normalize(dr.get('status'))}, agrees")
+        if f.get("model_dispute"):
+            lines.append("   a model dispute is pending for the analyst")
+    if len(findings) > _REVIEW_MAX:
+        lines.append(f"... {len(findings) - _REVIEW_MAX} more not shown")
+    return "\n".join(lines)
 
 
 async def _handle_record_dataflow(session, args) -> str:
@@ -800,24 +1061,62 @@ async def _handle_consult(session, args) -> str:
             f"relevant, in the finding's recommendation field. Available references: {refs}.")
 
 
-def _missing_mitigations(session) -> set:
-    """Read which exploit mitigations are missing from the current findings (hardening audit)."""
-    miss = set()
-    for f in session.findings:
+def _mitigation_key(name: str) -> Optional[str]:
+    """The exploitability key for a hardening mitigation name (hardening.py labels, or a
+    "Missing mitigation: …" finding title). None for the ones exploitability does not weigh."""
+    t = " " + (name or "").lower()
+    if "high-entropy" in t or "high entropy" in t:
+        return None          # 64-bit entropy, not ASLR itself: DYNAMICBASE may well be on
+    if "dep" in t or " nx" in t or "(nx" in t or "nx)" in t:
+        return "DEP/NX"
+    if "aslr" in t or "pie" in t:
+        return "ASLR"
+    if "canary" in t or "/gs" in t:
+        return "/GS"
+    if "control flow" in t or "cfg" in t:
+        return "CFG"
+    if "safeseh" in t:
+        return "SafeSEH"
+    return None
+
+
+def _mitigation_state(session) -> tuple:
+    """(missing mitigations, where they were read from), or (set(), "") when unknown.
+
+    The binary's own headers first: the static analysis stores every mitigation, present or not,
+    in `target_profile["mitigations"]` on every run. Hardening findings and leads are the
+    fallback. They used to be the only source, and in LLM-first mode hardening results are leads,
+    not findings, so an unhardened binary read as "hardened" and a reachable overflow was scored
+    MEDIUM.
+    """
+    prof = getattr(session, "target_profile", None) or {}
+    rows = prof.get("mitigations") if isinstance(prof, dict) else None
+    if isinstance(rows, list) and any(isinstance(m, dict) and "present" in m for m in rows):
+        miss = set()
+        for m in rows:
+            if isinstance(m, dict) and m.get("present") is False:
+                key = _mitigation_key(str(m.get("name") or ""))
+                if key:
+                    miss.add(key)
+        return miss, "binary headers"
+    miss, seen = set(), False
+    rows = (list(getattr(session, "findings", None) or [])
+            + list(getattr(session, "leads", None) or []))
+    for f in rows:
         if f.get("vuln_type") != "hardening":
             continue
-        t = (f.get("title") or "").lower()
-        if "dep" in t or " nx" in t or "nx)" in t:
-            miss.add("DEP/NX")
-        if "aslr" in t or "pie" in t:
-            miss.add("ASLR")
-        if "canary" in t or "/gs" in t:
-            miss.add("/GS")
-        if "control flow" in t or "cfg" in t:
-            miss.add("CFG")
-        if "safeseh" in t:
-            miss.add("SafeSEH")
-    return miss
+        seen = True
+        if str(f.get("status") or "").upper() == "REJECTED":
+            continue
+        key = _mitigation_key(str(f.get("title") or ""))
+        if key:
+            miss.add(key)
+    return miss, ("hardening findings and leads" if seen else "")
+
+
+def _missing_mitigations(session) -> set:
+    """Which exploit mitigations the target lacks (see `_mitigation_state`)."""
+    return _mitigation_state(session)[0]
 
 
 _SEV_ORDER = ["INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL"]
@@ -832,7 +1131,7 @@ async def _handle_exploitability(session, args) -> str:
     cls = (args.get("vuln_class") or "").strip().lower().replace("-", "_").replace(" ", "_")
     reach = (args.get("reachable") or "unknown").strip().lower()
     ctrl = (args.get("controllable") or "unknown").strip().lower()
-    miss = _missing_mitigations(session)
+    miss, miss_src = _mitigation_state(session)
     mem = {"buffer_overflow", "integer_overflow", "format_string", "overflow", "bof"}
     execc = {"command_injection", "dll_hijack", "command", "exec", "dll", "side_loading"}
     factors = []
@@ -861,7 +1160,10 @@ async def _handle_exploitability(session, args) -> str:
             factors.append("missing ASLR: predictable addresses (ROP made easier)")
         if ctrl == "yes" and reach != "no":
             sev = _bump(sev, 1); factors.append("controllable and reachable input")
-        if not miss:
+        if not miss_src:
+            factors.append("mitigation profile unknown: run hardening_audit on the file (a "
+                           "missing /GS or DEP raises the severity)")
+        elif not miss:
             sev = "MEDIUM"; factors.append("all mitigations present → likely DoS, not RCE")
     elif cls in ("path_traversal", "weak_crypto", "hardcoded_secret"):
         base = {"path_traversal": "MEDIUM", "weak_crypto": "MEDIUM", "hardcoded_secret": "HIGH"}
@@ -870,7 +1172,11 @@ async def _handle_exploitability(session, args) -> str:
     else:
         sev = "MEDIUM"; factors.append("unrecognized class: generic verdict")
 
-    miss_txt = ", ".join(sorted(miss)) if miss else "none (hardened binary)"
+    if not miss_src:
+        miss_txt = "unknown (no mitigation data for this target)"
+    else:
+        miss_txt = (", ".join(sorted(miss)) if miss else "none (hardened binary)") + \
+            f" (from the {miss_src})"
     # `vuln_class` is the model's free text: only a class this function knows is logged as is.
     known = cls in ("buffer_overflow", "format_string", "integer_overflow", "command_injection",
                     "dll_hijack", "path_traversal", "weak_crypto", "hardcoded_secret",
@@ -1395,6 +1701,18 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
                                                         session=session),
                 "is_error": False}
 
+    if tc.name == "findings_review":
+        await session.emit("tool_call", tool="findings_review", args={}, gated=False, meta=True)
+        n = len(getattr(session, "findings", None) or [])
+        head = (f"{n} finding(s). Engine verdicts are advice; the cited ids are what you can "
+                "check with your tools.\n" if n else "")
+        # Titles and locations are written by a model or an analyzer after reading the target.
+        body = frame_untrusted("findings_review", findings_review(session), max_chars=12000,
+                               session=session)
+        await session.emit("tool_result", tool="findings_review", text=f"{n} finding(s) listed",
+                           is_error=False, meta=True)
+        return {"id": tc.id, "content": head + body, "is_error": False}
+
     if tc.name == "review_leads":
         leads = getattr(session, "leads", []) or []
         if not leads:
@@ -1869,10 +2187,14 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
                              _log_redact(json.dumps([(c.name, c.input) for c in result.tool_calls],
                                                     default=str)))
 
+        # A call the model wrote as text that salvage may not run was not executed (salvage_split).
+        # It is answered like a call, with an error, instead of a blind nudge: the model reads
+        # that nothing was recorded while it still has the evidence in view.
+        dropped = list(getattr(result, "dropped_calls", None) or [])
         session.messages.append({"role": "assistant", "text": result.text,
                                  "tool_calls": [{"id": c.id, "name": c.name, "input": c.input}
-                                                for c in result.tool_calls]})
-        if result.tool_calls:
+                                                for c in list(result.tool_calls) + dropped]})
+        if result.tool_calls or dropped:
             nudges = 0
             completion_checked = False
             f_before = len(session.findings)
@@ -1882,6 +2204,7 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
             results = [_llm_mod.as_tool_result(c, await _dispatch(session, host, registry, c,
                                                                   offered=offered))
                        for c in result.tool_calls]
+            results += [await _dropped_call_result(session, c) for c in dropped]
             _note_used(session, registry, result.tool_calls, offered)
             session.messages.append({"role": "tool", "results": results})
             # Dynamic analysis: the agent asked the operator to reload the binary. End the turn
