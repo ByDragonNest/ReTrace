@@ -20,12 +20,20 @@ from . import hardening
 from . import sinks
 from . import libs
 from . import cryptosec
+from .engine import schema as _schema
 
 try:
     import pefile  # optional; richer analysis when present
     _HAVE_PEFILE = True
 except Exception:
     _HAVE_PEFILE = False
+
+#: The report-level coverage limit a packing finding carries (`report_pt` prints it in the
+#: executive summary and section 7B, and does not call the result clean while it stands).
+PACKING_COVERAGE_GAP = (_schema.REPORT_COVERAGE_LIMIT + "the binary appears packed or obfuscated, "
+                        "so its code, imports and strings may not have been visible to static "
+                        "analysis. Unpack it and re-run the analysis before treating the absence "
+                        "of leads as a result.")
 
 # Below this, a file is too small to contain a packed program: whatever the entropy says, there
 # is not enough of it to be evidence. Chosen as one page; the smallest real packed PE is orders of
@@ -61,7 +69,9 @@ def _pe_profile(data: bytes) -> Dict[str, Any]:
     except Exception as exc:
         return {"pefile": True, "error": str(exc)}
     machine = pe.FILE_HEADER.Machine
-    arch = {0x14c: "x86", 0x8664: "x86_64", 0x1c0: "ARM", 0xaa64: "ARM64"}.get(machine, hex(machine))
+    # One machine table for the whole product (`hardening`), so the report's Format / Arch row
+    # and its mitigations heading cannot disagree.
+    arch = hardening.pe_arch(machine)
     sections = []
     for s in pe.sections:
         raw = s.get_data()
@@ -127,19 +137,24 @@ def analyze(path: str) -> Dict[str, Any]:
     can_assess_packing = parsed_image and enough_bytes
 
     # A packing *finding* needs at least two corroborating signals, or whole-image high entropy.
-    # It is INFO, an INDICATOR and carries no CWE: packing blocks analysis (the import table and
-    # the strings are not the program's), it is not a weakness in the client's software. As a
-    # MEDIUM HYPOTHESIS it sat among the unconfirmed vulnerability leads of the report and the
-    # dashboard; as an INFO INDICATOR it is an observation (`report_pt.bucket_of`), and the
-    # description still tells the analyst to unpack first.
+    # It is INFO, an INDICATOR and carries no CWE: packing blocks analysis, it is not a weakness in
+    # the client's software. As a MEDIUM HYPOTHESIS it sat among the unconfirmed vulnerability
+    # leads of the report and the dashboard. As an observation it must still stop the report from
+    # reading as a clean result, so it carries a report-level coverage gap
+    # (`schema.REPORT_COVERAGE_LIMIT`, read by `report_pt.report_view`) and a recommendation.
     if can_assess_packing and (whole_image_high or len(packed_signals) >= 2):
         findings.insert(0, {
             "title": "Likely packed / obfuscated", "severity": "INFO", "status": "INDICATOR",
             "vuln_type": "packing", "evidence_source": "static entropy/section analysis",
             "evidence_type": "byte entropy", "description": "; ".join(packed_signals)
-                + ". Not a vulnerability by itself: it limits what static analysis can see. "
-                  "Unpack before deeper static analysis; until then the import table and strings "
-                  "describe the packer stub, not the program.",
+                + ". Not a vulnerability by itself, but it limits what static analysis can see: "
+                  "the import table and strings may describe the packer stub rather than the "
+                  "program. Unpack before deeper static analysis (whole-image entropy also rises "
+                  "on firmware, installers and compressed payloads: identify the packer first).",
+            "coverage_gaps": [PACKING_COVERAGE_GAP],
+            "recommendation": "Unpack the binary (or obtain an unpacked build), then re-run "
+                              "static analysis: until then the absence of findings in the code "
+                              "says little about the program.",
         })
     elif can_assess_packing and high_ent_rsrc:
         # lone compressed-resource entropy: keep it as a low-noise indicator, not a MEDIUM finding.
@@ -154,9 +169,11 @@ def analyze(path: str) -> Dict[str, Any]:
                   "concluding the binary is packed.",
         })
 
+    is_elf = data[:4] == b"\x7fELF"
     target = {
         "file": os.path.basename(path), "path": path, "size": len(data),
-        "format": "PE" if is_pe else "non-PE", "arch": pe.get("arch", "?"),
+        "format": "PE" if is_pe else "ELF" if is_elf else "non-PE",
+        "arch": hardening.elf_arch(data) if is_elf else pe.get("arch", "?"),
         "md5": md5, "sha256": sha256, "entropy": overall_entropy,
         "import_count": pe.get("import_count", 0), "pefile": pe.get("pefile", False),
     }

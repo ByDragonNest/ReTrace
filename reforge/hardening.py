@@ -47,6 +47,11 @@ _ELF_ARCH = {3: "x86", 62: "x86_64", 40: "ARM", 183: "ARM64", 8: "MIPS", 10: "MI
              20: "PPC", 21: "PPC64", 243: "RISC-V"}
 
 
+def pe_arch(machine: int) -> str:
+    """The architecture label of a PE `FILE_HEADER.Machine` value; `unknown` outside `_PE_ARCH`."""
+    return _PE_ARCH.get(machine, UNKNOWN_ARCH)
+
+
 def elf_arch(data: bytes) -> str:
     """The architecture label of an ELF image from its `e_machine` (offset 18, 2 bytes, in the
     byte order EI_DATA declares). `unknown` for a machine outside `_ELF_ARCH`, an EI_DATA that is
@@ -130,7 +135,7 @@ def _audit_pe(data: bytes) -> Dict[str, Any]:
     add(signed, "Authenticode signature", "A signature is present (validity not verified).",
         "Unsigned binary: no guarantee of integrity/origin.", "LOW", "CWE-347")
 
-    profile = {"format": "PE", "arch": _PE_ARCH.get(machine, UNKNOWN_ARCH),
+    profile = {"format": "PE", "arch": pe_arch(machine),
                "kind": "DLL" if is_dll else "EXE", "relocs_stripped": relocs_stripped}
     return {"profile": profile, "mitigations": mit, "findings": findings}
 
@@ -141,6 +146,11 @@ _PT_GNU_RELRO = 0x6474E552
 
 
 def _audit_elf(data: bytes) -> Dict[str, Any]:
+    # EI_CLASS and EI_DATA decide every later read. Anything but 1 or 2 is not an ELF this audit
+    # can read: it used to be taken as 32-bit big-endian and audited anyway (while `elf_arch`
+    # already said "unknown"), producing mitigation findings from bytes read in the wrong layout.
+    if len(data) < 6 or data[4] not in (1, 2) or data[5] not in (1, 2):
+        return {"error": "unsupported or invalid ELF: EI_CLASS and EI_DATA must each be 1 or 2"}
     ei_class = data[4]                      # 1=32, 2=64
     ei_data = data[5]                       # 1=LE, 2=BE
     en = "<" if ei_data == 1 else ">"

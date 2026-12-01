@@ -45,9 +45,47 @@ def test_a_password_label_followed_by_a_control_byte_is_not_a_password(sep):
 
 
 def test_an_api_key_label_followed_by_nul_is_not_a_key():
-    """Same value class, same defect, on the `api_key=` / `secret_key:` pattern."""
-    assert "API/secret key" not in _secret_types(b"API key:\x00Enter the key you were given\x00")
-    assert "API/secret key" not in _secret_types(b"secret_key=\x00\x00\x00Generate\x00")
+    """Same value class, same defect, on the `api_key=` / `secret_key:` pattern. Each label is
+    one the rule matches when a value follows it (checked first, so the test cannot pass because
+    the key never matched)."""
+    for label in (b"api_key:", b"API-Key=", b"secret_key="):
+        assert "API/secret key" in _secret_types(label + b"Abcdef012345\x00"), label
+        assert "API/secret key" not in _secret_types(label + b"\x00Enter the key you were given"
+                                                     b"\x00"), label
+
+
+@pytest.mark.parametrize("data", [b"Password:\nRemember me\x00", b"Password:\r\nRemember me\x00",
+                                  b"api_key=\n\nGenerate a new key\x00"])
+def test_a_label_at_the_end_of_a_line_is_not_a_secret(data):
+    """`\\s*` after the `:` crossed the newline into the next line's text."""
+    assert _secret_types(data) == []
+
+
+def test_a_key_and_value_separated_by_spaces_or_a_tab_are_still_found():
+    assert _secret_types(b"password : " b"Hunter2Hunter\x00") == ["Plaintext password"]
+    assert _secret_types(b"Password:\t" b"Hunter2Hunter\x00") == ["Plaintext password"]
+
+
+def test_a_quoted_password_is_found_spaces_and_all():
+    data = b'<add key="db" value="Password=' + b'\"correct horse battery\"' + b'"/>\x00'
+    secrets = cryptosec.scan(data)["secrets"]
+    assert [s["type"] for s in secrets] == ["Plaintext password"]
+    assert secrets[0]["evidence"].endswith("(32 char)"), secrets[0]["evidence"]
+    assert _secret_types(b"Password='" b"tiger tiger'\x00") == ["Plaintext password"]
+    assert _secret_types(b'api_key="' b'AbC dEf 0123"\x00') == ["API/secret key"]
+    # A quoted value is still one C string and still has a minimum length.
+    assert _secret_types(b'Password="ab"\x00') == []
+    assert _secret_types(b'Password="abc\x00defgh"\x00') == []
+
+
+def test_a_password_label_followed_by_prose_is_still_reported():
+    """Known limit, kept on purpose: "Password: must be at least 8 characters" matches, with
+    "must" as the value. Telling a label followed by prose from `Password: <value>` followed by
+    more text ("Password: letmein (default)") needs more than the bytes of one string; the finding
+    stays a LOW INDICATOR whose first validation step is to confirm a concrete value."""
+    secrets = cryptosec.scan(b"Password: must be at least 8 characters\x00")["findings"]
+    assert [f["severity"] for f in secrets] == ["LOW"]
+    assert secrets[0]["status"] == "INDICATOR"
 
 
 def test_a_password_value_is_still_found_and_ends_at_the_string_end():
@@ -67,13 +105,91 @@ def test_the_login_dialog_fixture_reports_no_secret(tmp_path):
 
 
 # --------------------------------------------------------------------------- 2. one credential
-def test_the_db_password_fixture_reports_one_credential(tmp_path):
+def test_the_db_password_fixture_reports_one_credential_at_the_credential(tmp_path):
     result = _analyze_fixture("pe_hardcoded_db_password.exe", tmp_path)
     secrets = [f for f in result["findings"] if f.get("vuln_type") == "hardcoded_secret"]
     assert [f["title"] for f in secrets] == ["Hardcoded secret: Connection string"]
     assert secrets[0]["cwe"] == "CWE-798" and secrets[0]["severity"] == "LOW"
     data = _fixture("pe_hardcoded_db_password.exe").build()
-    assert secrets[0]["location"] == cryptosec._ref(data.index(b"Server=db01"))
+    # The reported offset is the `Pwd=`, where the credential is; the connection string's own
+    # start is named beside it.
+    assert secrets[0]["location"] == cryptosec._ref(data.index(b"Pwd="))
+    assert (f"connection string starts at {cryptosec._ref(data.index(b'Server=db01'))}"
+            in secrets[0]["evidence"])
+
+
+def test_two_connection_strings_sharing_a_prefix_and_a_length_are_two_findings():
+    """S1: identity was the redaction (8 bytes + length), so the second credential vanished, and
+    its `Pwd=` was swallowed by the first one's span bookkeeping. On main: 1 + 2 passwords."""
+    data = (b"Server=db01;Uid=sa;Pwd=" b"Alpha111;\x00Server=db02;Uid=sa;Pwd=" b"Bravo222;\x00")
+    secrets = cryptosec.scan(data)["secrets"]
+    assert [s["type"] for s in secrets] == ["Connection string", "Connection string"]
+    assert [s["offset"] for s in secrets] == [data.index(b"Pwd=Alpha"), data.index(b"Pwd=Bravo")]
+
+
+def test_two_passwords_sharing_a_prefix_and_a_length_are_two_findings():
+    data = b"password=" b"Shared00-dev\x00password=" b"Shared00-prd\x00"
+    assert _secret_types(data) == ["Plaintext password", "Plaintext password"]
+
+
+def test_a_connection_string_past_the_cap_does_not_come_back_as_a_password():
+    """S1: the cap stopped the connection-string scan before the 6th one's span was recorded, so
+    its `Pwd=` was reported as a plaintext password. It is counted and noted instead."""
+    conn = b"".join(b"\x00Server=h%d;Pwd=" % i + b"decoy%02d" % i + b"\x00" for i in range(5))
+    data = conn + b"\x00Server=prod;Pwd=" + b"Pr0dSecretXY\x00"
+    res = cryptosec.scan(data)
+    assert [s["type"] for s in res["secrets"]] == ["Connection string"] * 5
+    assert res["secrets_truncated"] == {"Connection string": 1}
+    notes = [f for f in res["findings"] if f["vuln_type"] == "scan_coverage"]
+    assert len(notes) == 1
+    note = notes[0]
+    assert (note["severity"], note["status"], note.get("cwe")) == ("INFO", "INDICATOR", None)
+    off = data.index(b"Pwd=Pr0d")
+    assert f"1 more Connection string match not shown; first offsets 0x{off:X}" in note["evidence"]
+    assert "1 more Connection string match not shown" in res["text"]
+
+
+def test_the_cap_counts_every_distinct_match_and_never_stops_the_scan():
+    data = b"".join(b"password=" + b"value%04d" % i + b"\x00" for i in range(40))
+    data += b"api_key=" + b"Abcdef012345\x00"
+    res = cryptosec.scan(data)
+    assert [s["type"] for s in res["secrets"]].count("Plaintext password") == 5
+    assert "API/secret key" in [s["type"] for s in res["secrets"]]       # later rules still run
+    assert res["secrets_truncated"] == {"Plaintext password": 35}
+    note = next(f for f in res["findings"] if f["vuln_type"] == "scan_coverage")
+    assert note["evidence"].count("0x") == 5                              # first 5 offsets
+    # Byte-equal repeats are one match: not shown twice, not counted as truncated.
+    repeat = b"password=" b"same-value\x00" * 50
+    res = cryptosec.scan(repeat)
+    assert len(res["secrets"]) == 1 and res["secrets_truncated"] == {}
+    assert not [f for f in res["findings"] if f["vuln_type"] == "scan_coverage"]
+
+
+_TNS = (b"\x00Data Source=(DESCRIPTION=(ADDRESS_LIST=(LOAD_BALANCE=on)(ADDRESS=(PROTOCOL=TCP)"
+        b"(HOST=oradb01.billing.example.local)(PORT=1521))(ADDRESS=(PROTOCOL=TCP)"
+        b"(HOST=oradb02.billing.example.local)(PORT=1521)))(CONNECT_DATA="
+        b"(SERVICE_NAME=BILLINGPRD.billing.example.local)(FAILOVER_MODE=(TYPE=SELECT)"
+        b"(METHOD=BASIC)(RETRIES=20)(DELAY=5))));User Id=svc_billing;Password=\""
+        + b"Tr0ub4dor&3x" + b"\";\x00")
+
+
+def test_an_oracle_tns_connection_string_with_a_quoted_password_is_found():
+    """The server part is over 256 bytes (the first bound) and the password is quoted (the
+    password rule refused the quote): main found it, the first W2-14 round did not."""
+    assert _TNS.index(b";User Id") - _TNS.index(b"(DESCRIPTION") > 256
+    assert b"SERVER=" not in _TNS.upper().replace(b"DATA SOURCE=", b"")   # no inner start
+    secrets = cryptosec.scan(_TNS)["secrets"]
+    assert [s["type"] for s in secrets] == ["Connection string"]
+    assert secrets[0]["offset"] == _TNS.index(b"Password=")
+
+
+def test_a_server_key_glued_to_other_text_does_not_start_a_connection_string():
+    """`--server=HOST;` in a usage string is not a connection string; the password after it is
+    reported for what it is, at its own offset."""
+    data = b"\x00Usage: --server=HOST; then use the stored value Password=" b"Pr0d!Secret\x00"
+    secrets = cryptosec.scan(data)["secrets"]
+    assert [s["type"] for s in secrets] == ["Plaintext password"]
+    assert secrets[0]["offset"] == data.index(b"Password=")
 
 
 _CONN = b"Driver={SQL Server};Server=db01.local;Database=App;Uid=svc;Pwd=" b"S3cretValue1"
@@ -87,8 +203,8 @@ def test_a_password_outside_any_connection_string_is_still_reported():
 
 
 def test_a_repeated_connection_string_does_not_leak_its_password_as_a_second_finding():
-    """The second copy is deduplicated as a connection string; its `Pwd=` must not come back as
-    a plaintext password (its own redaction was never seen, so dedup would not stop it)."""
+    """The second copy is a byte-equal repeat (one finding); its `Pwd=` must not come back as a
+    plaintext password."""
     data = _CONN + b";\x00\x00" + _CONN + b";\x00"
     assert _secret_types(data) == ["Connection string"]
 
@@ -123,20 +239,30 @@ def test_a_connection_string_does_not_span_two_c_strings():
     assert "Connection string" not in _secret_types(data)
 
 
-# Linear in the size of the target: every rule changed here, on 1 MB of adversarial bytes, in CPU
-# time (the pattern of tests/test_redaction_profiles.py). Before W2-14 the connection-string rule
-# took 23 s of CPU on 200 KB of `server=ab;` (quadratic): about ten minutes on 1 MB.
+# Linear in the size of the target: every rule changed here, on 256 KB of adversarial bytes, in
+# CPU time (the pattern of tests/test_redaction_profiles.py). Before W2-14 the connection-string
+# rule took 40 s of CPU on 256 KB of `server=ab;` (quadratic), so this size still catches it; the
+# worst shape measured now costs under 0.25 s on 256 KB, so the ceiling leaves a wide margin for a
+# loaded machine.
 _LINEAR_RATIO, _RATIO_FLOOR_S, _CEILING_S = 8.0, 0.05, 3.0
-_MB = 1 << 20
+_SIZE = 256 * 1024
 ADVERSARIAL = {
     "server= run": b"server=",
+    "spaced server= run (every start valid, no ;)": b" server=",
     "server=ab; run": b"server=ab;",
+    "spaced server=ab; run": b" server=ab;",
     "server=ab;pwd run": b"server=ab;pwd",
-    "many connection strings": b"Server=a;Pwd=" b"bbbb;",
-    "connection strings with nested pwd": b"Server=a;Pwd=" b"bbbb;pwd=" b"cccc\x00",
+    "server= with ; 250 bytes after each start": b"server=" * 35 + b";",
+    "spaced server= with ; 250 bytes after": b" server=" * 31 + b";",
+    "spaced server= with ; 128 bytes after (worst pair reach)": b" server=" * 16 + b";",
+    "many connection strings": b"\x00Server=a1;Pwd=" b"bbbb;",
+    "connection strings with nested pwd": b"\x00Server=a1;Pwd=" b"bbbb;pwd=" b"cccc\x00",
+    "quoted password runs": b'Password="' + b"a" * 300,
     "password= run": b"password=",
     "password value run": b"password=" b"aaaa",
+    "password: then spaces": b"password:" + b" " * 60 + b";",
     "api_key= run": b"api_key=",
+    "distinct passwords past the cap": b"",          # built below: every match distinct
 }
 
 
@@ -155,10 +281,16 @@ def _assert_linear(data: bytes, label: str) -> None:
         f"(more than {_LINEAR_RATIO:.0f}x: not linear)")
 
 
-@pytest.mark.parametrize("name", list(ADVERSARIAL))
-def test_every_changed_secret_rule_is_linear_on_1mb_adversarial_input(name):
+def _adversarial(name: str) -> bytes:
+    if name == "distinct passwords past the cap":
+        return b"".join(b"password=" + b"v%07d" % i + b"\x00" for i in range(_SIZE // 18))
     unit = ADVERSARIAL[name]
-    _assert_linear(unit * (_MB // len(unit)), name)
+    return unit * (_SIZE // len(unit))
+
+
+@pytest.mark.parametrize("name", list(ADVERSARIAL))
+def test_every_changed_secret_rule_is_linear_on_adversarial_input(name):
+    _assert_linear(_adversarial(name), name)
 
 
 # --------------------------------------------------------------------------- 3. CWE-693
@@ -326,3 +458,134 @@ def test_packing_is_an_observation_in_the_report_and_the_dashboard(tmp_path):
     # What it was: the same finding at MEDIUM counted as a vulnerability.
     before = intake.engine_review({**f, "severity": "MEDIUM", "status": "HYPOTHESIS"})
     assert assessment.classify(before) == "vulnerability"
+
+
+def test_a_packed_binary_report_is_not_a_clean_result(tmp_path, monkeypatch):
+    """S2: with only observations left, the report said "No vulnerability was confirmed and no
+    lead remains open" and 7B "No unconfirmed lead remains open" for a packed image, and the
+    "unpack first" advice reached no section (7D prints recommendations only)."""
+    from reforge import config, report_pt
+    from reforge.engine import intake
+    from reforge.session import Session
+
+    for authority in ("deterministic", "llm"):
+        monkeypatch.setattr(config, "FINDING_AUTHORITY", authority)
+        result = _analyze_fixture("pe_packed.exe", tmp_path)
+        s = Session(f"packed-{authority}", "packed")
+        s.target_profile = dict(result["target"])
+        for f in result["findings"]:
+            s.add_finding(dict(f), origin=intake.ORIGIN_STATIC, tool="static_analysis")
+        rv = report_pt.report_view(s)
+        assert rv["counts"]["confirmed"] == rv["counts"]["unconfirmed"] == 0, authority
+        assert rv["coverage_limits"] and "packed" in rv["coverage_limits"][0]
+        body = report_pt._deterministic(s)
+        assert "no lead remains open" not in body, authority
+        assert report_pt.T["none_unconfirmed"] not in body, authority
+        assert "not a clean result" in body, authority
+        assert "**Coverage limits.**" in body, authority
+        assert "Unpack the binary" in body, authority          # 7D recommendation
+        assert "Static coverage was limited" in body, authority  # conclusions
+
+
+def test_a_report_without_coverage_limits_keeps_the_clean_sentence(tmp_path):
+    from reforge import report_pt
+    from reforge.engine import intake
+    from reforge.session import Session
+
+    result = _analyze_fixture("pe_hardened_benign.exe", tmp_path)
+    s = Session("benign", "benign")
+    s.target_profile = dict(result["target"])
+    for f in result["findings"]:
+        s.add_finding(dict(f), origin=intake.ORIGIN_STATIC, tool="static_analysis")
+    body = report_pt._deterministic(s)
+    assert report_pt.report_view(s)["coverage_limits"] == []
+    assert "no lead remains open" in body
+    assert "**Coverage limits.**" not in body
+
+
+def test_a_refuted_packing_claim_limits_nothing():
+    from reforge import report_pt
+
+    gap = static_analysis.PACKING_COVERAGE_GAP
+    standing = {"title": "Likely packed / obfuscated", "status": "INDICATOR", "severity": "INFO",
+                "vuln_type": "packing", "coverage_gaps": [gap]}
+    refuted = {**standing, "status": "REJECTED"}
+    other = {"title": "x", "status": "INDICATOR", "severity": "INFO",
+             "coverage_gaps": ["anti-FP[rule]: a per-finding gap, not a report-level one"]}
+    assert report_pt.coverage_limits([standing, standing]) == [
+        gap[len("Static coverage limited: "):]]
+    assert report_pt.coverage_limits([refuted, other]) == []
+
+
+@pytest.mark.parametrize("ei_class,ei_data", [(1, 0), (2, 3), (0, 1), (3, 2)])
+def test_an_elf_with_an_invalid_class_or_byte_order_is_declined(tmp_path, ei_class, ei_data):
+    """H4: EI_DATA other than 1 was read as big-endian and audited, producing mitigation
+    findings from bytes read in the wrong layout, while `elf_arch` said "unknown"."""
+    data = bytearray(_elf32_big_endian(8, nx=False))
+    data[4], data[5] = ei_class, ei_data
+    path = tmp_path / "bad"
+    path.write_bytes(bytes(data))
+    audit = hardening.audit(str(path))
+    assert "unsupported or invalid ELF" in audit["error"]
+    assert not audit.get("findings")
+
+
+def test_the_target_profile_and_the_mitigations_heading_share_one_architecture(tmp_path):
+    """Item 12: `_pe_profile` kept its own machine table (hex fallback) and an ELF target read
+    "non-PE / ?" while its mitigations heading named the architecture."""
+    arm = _analyze_fixture("elf_arm_unhardened", tmp_path)
+    assert (arm["target"]["format"], arm["target"]["arch"]) == ("ELF", "ARM")
+    assert "- Format / Arch: ELF / ARM" in arm["report_markdown"]
+    for machine, label in ((0xAA64, "ARM64"), (0x01C4, "ARM"), (0x0200, "unknown")):
+        spec = synth.PESpec(machine=machine, imports={"kernel32.dll": ["CreateFileW"]},
+                            sections=[synth.Section(".text", b"\x90" * 600, 0x60000020)])
+        path = tmp_path / f"t{machine:x}.exe"
+        path.write_bytes(synth.build_pe(spec))
+        result = static_analysis.analyze(str(path))
+        assert result["target"]["arch"] == result["hardening"]["profile"]["arch"] == label
+    plain = tmp_path / "notes.txt"
+    plain.write_bytes(b"plain text\n" * 10)
+    assert static_analysis.analyze(str(plain))["target"]["format"] == "non-PE"
+
+
+@pytest.fixture()
+def api(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from reforge import config
+    from reforge.server import app
+
+    root = tmp_path / "state"
+    (root / "projects").mkdir(parents=True)
+    monkeypatch.setattr(config, "STATE_ROOT", root)
+    monkeypatch.setattr(config, "WORKSPACE_DIR", root / "workspace")
+    monkeypatch.setattr(config, "PROJECTS_DIR", root / "projects")
+    monkeypatch.setattr(config, "PROJECTS_DB", root / "reforge.db")
+    monkeypatch.setattr(config, "JOBS_DIR", root / "jobs")
+    with TestClient(app) as c:
+        c.headers.update({"X-Reforge-Token": config.AUTH_TOKEN})
+        yield c
+
+
+def test_the_analyze_route_runs_the_analysis_off_the_event_loop(api, monkeypatch):
+    """Item 9: `/api/analyze` ran the CPU-bound analysis on the event loop; a large upload
+    blocked every other request. In a worker thread there is no running loop."""
+    import asyncio
+
+    seen = {}
+
+    def probe(path):
+        try:
+            asyncio.get_running_loop()
+            seen["on_loop"] = True
+        except RuntimeError:
+            seen["on_loop"] = False
+        return {"findings": [], "summary": "probe"}
+
+    monkeypatch.setattr(static_analysis, "analyze", probe)
+    pid = api.post("/api/projects", json={"name": "probe"}).json()["id"]
+    f = api.post(f"/api/projects/{pid}/artifacts",
+                 files={"file": ("x.exe", b"MZ" + b"\0" * 100)}).json()["artifact"]["path"]
+    response = api.post("/api/analyze", json={"file_path": f})
+    assert response.status_code == 200 and response.json()["summary"] == "probe"
+    assert seen == {"on_loop": False}

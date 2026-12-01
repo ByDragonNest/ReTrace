@@ -1357,9 +1357,12 @@ class AnalyzeIn(BaseModel):
 
 @app.post("/api/analyze")
 async def analyze(body: AnalyzeIn, request: Request):
-    """Offline static triage — works with no LLM and no MCP servers."""
+    """Offline static triage — works with no LLM and no MCP servers.
+
+    Run in a worker thread, as `agent._ensure_static` does: the analysis is CPU-bound and linear
+    in the file size, and on the event loop a large file blocked every other request."""
     resolved = str(require_path_project(request, body.file_path))
-    return static_analysis.analyze(resolved)
+    return await asyncio.to_thread(static_analysis.analyze, resolved)
 
 
 class SettingsIn(BaseModel):
