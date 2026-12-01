@@ -9,4 +9,5 @@ configured: writable install directories, DLL search-order hijacking, cleartext 
 INI/config files, weak service paths or DACLs, unsigned binaries, dev leftovers in the package.
 Read config files completely, including secondary sections and commented lines. Back every
 permission claim with the exact right and principal (WD, AD, M, F). A hijack is a finding when
-a writable location and the real load order line up. Redact secrets but say what they grant.
+a writable location and the real load order line up. Use a Procmon trace for exactly that: what
+a privileged process loads or opens from a location a standard user can write. Redact secrets but say what they grant.

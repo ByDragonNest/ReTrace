@@ -28,6 +28,7 @@ SERVERS: Dict[str, Tuple[List[str], List[str], str]] = {
     "frida_mcp":          (["mcp", "frida"], [], "on Windows: admin for elevated processes"),
     "procmon_mcp":        (["mcp"], [], ""),
     "x64dbg":             (["mcp", "requests"], [], "needs the HTTP plugin inside x64dbg"),
+    "bridge_mcp_ghidra":  (["mcp", "requests"], [], "needs Ghidra with the GhidraMCP plugin"),
     "tshark_mcp":         (["mcp"], ["tshark"], "only if the target talks on the network"),
     "crypto_mcp":         (["mcp"], [], "needs the reforge package"),
     "hardening_mcp":      (["mcp"], [], "needs the reforge package"),

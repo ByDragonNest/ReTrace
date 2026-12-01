@@ -100,14 +100,21 @@ def test_a_third_party_manifest_may_classify_without_allow_listing(tmp_path):
     assert declared["risk_class"] == "write_or_patch"
 
 
-def test_the_shipped_ghidra_manifest_classifies_rather_than_allow_lists():
-    """GhidraMCP is third party; its full tool list cannot be enumerated from here."""
+def test_the_shipped_ghidra_manifest_allow_lists_the_bundled_bridge():
+    """W2-10: the default `ghidra` entry is the bundled bridge, whose tools ReTrace enumerates, so
+    its manifest allow-lists them (it used to classify an external bridge it could not enumerate,
+    and declared four tools - patch_bytes, write_memory, assemble, create_label - that no bridge
+    had). An undeclared tool is refused, not classified; a write still says it is a write."""
     manifest = mcp_manifest.registry().get("ghidra")
-    assert manifest is not None and manifest.allow_undeclared_tools is True
-    # Classifying is not trusting: an undeclared tool asks, because no name proves it is a read.
-    # (Was safe_read, which let an undeclared `run_command` run with no approval.)
+    assert manifest is not None and manifest.allow_undeclared_tools is False
+    assert manifest.version not in ("", "unknown", "0.0.0")
     assert manifest.default_risk_class == "write_or_patch"
-    assert manifest.tool("patch_bytes").risk_class == "write_or_patch"
+    for tool in ("patch_bytes", "write_memory", "assemble", "create_label"):
+        assert manifest.tool(tool) is None, tool
+        allowed, reason = policy.is_allowed(f"ghidra__{tool}")
+        assert allowed is False and "allow-list" in reason
+    assert policy.requires_approval("ghidra__patch_bytes", "autonomous")[:2] == (
+        True, "write_or_patch")
 
 
 def test_every_vendored_ghidra_bridge_tool_is_declared():
