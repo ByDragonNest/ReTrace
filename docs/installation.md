@@ -218,6 +218,42 @@ then set `llm_provider=local`, `local_model=qwen3:8b` and leave `local_base_url`
 `http://127.0.0.1:11434/v1` (the Settings panel or `retrace config set`). `local_api_key` is a
 placeholder most local servers ignore.
 
+**Context window (`local_num_ctx`, default 16384).** A local agent step is about 4,500 tokens
+and grows with the investigation, so the window the server really uses matters: a prompt longer
+than it is truncated, and the model silently loses the start of the conversation. Ollama's
+OpenAI-compatible endpoint (`/v1`) ignores any per-request context size, and Ollama's own default
+is small (4,096 tokens on a 16 GB Mac). So on the first call ReTrace asks the server
+`GET /api/version`; when it is Ollama, every request goes to Ollama's native `/api/chat` with
+`options.num_ctx` set to `local_num_ctx` (same tools, same model, same temperature). On the
+native API `top_p` is the one in the model's Modelfile and `local_keep_alive` (default 30 minutes)
+always applies, so the model stays loaded between steps; older Ollama releases filled in
+`top_p=1.0` on `/v1` and dropped `keep_alive` there, so on those the sampling moves to the
+model's own defaults. Other
+OpenAI-compatible servers (llama.cpp, LM Studio, vLLM) keep the `/v1` path; set their context on
+the server itself (for example `llama-server -c 16384`).
+
+After the first call per model ReTrace reads the served context from Ollama's `GET /api/ps`
+(`context_length`). If it is lower than `local_num_ctx`, the log has a warning, `/api/status`
+reports it (`llm_context`, and `llm_error` for the banner) and the banner says what to do:
+
+- restart Ollama with `OLLAMA_CONTEXT_LENGTH` set to the same value, e.g.
+  `OLLAMA_CONTEXT_LENGTH=16384 ollama serve`; for the macOS app,
+  `launchctl setenv OLLAMA_CONTEXT_LENGTH 16384`, then quit and reopen Ollama;
+- or lower `local_num_ctx` to what is served;
+- if the served value is the model's own maximum, pick a model with a longer context instead.
+
+The warning clears by itself once the served context matches (ReTrace looks again every two
+minutes while it is short). If Ollama is reachable only through `/v1` (a proxy that exposes
+nothing else), ReTrace recognises Ollama by its answers, cannot set or read the context, and says
+so: set `OLLAMA_CONTEXT_LENGTH` on the server. The probes (`/api/version`, `/api/ps`, and
+`/api/show` when the served context is short) carry no project data; they pass the same gate as
+the model requests and appear in the egress ledger with purpose `server_probe`. Like the model
+requests, they carry `local_api_key` as a bearer token, to the configured host only (no redirect
+is followed). They are not part of the model call's accounting (attempts, cost, model time). The
+served context is also in the provider's `served_context()`, which an evaluation run records. A larger window
+costs memory: on a 16 GB machine `qwen3:8b` at 16,384 tokens fits; if Ollama starts spilling to
+the CPU, lower `local_num_ctx` rather than accept truncation silently.
+
 **A model on another machine.** On a 16 GB laptop the larger models run on a lab GPU box, so
 `local_base_url` points across the LAN. ReTrace decides by the endpoint, not by the provider's
 name: loopback (`127.0.0.0/8`, `::1`, `localhost`) stays on the host; any other host is **egress**

@@ -1028,6 +1028,35 @@ _RUNTIME_ACCEPTED = ("Engine review: the cited runtime record was accepted, but 
                      "site.")
 
 
+#: What the model can do about a check of the grounded review (W2-9) that failed.
+_GROUNDING_FIX = {
+    "address_in_image": "Correct the location",
+    "function_known": "Correct the location",
+    "callsite_located": "Correct the location",
+    "evidence_relevant": "Cite the record that shows this location",
+    "evidence_is_tool_output": "Cite the tool record that shows it",
+    "cvss_consistent": "Correct the CVSS vector or the severity",
+    "cwe_matches_sink": "Correct the CWE or the location",
+}
+
+
+def _grounding_fixes(stored: Dict[str, Any]) -> List[str]:
+    """One correction per failed check of the grounded review, from its fixed-wording reason:
+    check names, numbers ReTrace formatted and E- ids only, never a name read from the target
+    (the check's `detail` can hold one and is never quoted here)."""
+    from .engine import grounding as _grounding
+    review = stored.get("deterministic_review") or {}
+    out: List[str] = []
+    for c in _grounding.failed(review.get("grounding")):
+        fix = _GROUNDING_FIX.get(str(c.get("check")))
+        if fix is None:
+            continue
+        line = f"{fix}: {_short(' '.join(_grounding.reason(c).split()), 200).rstrip('.')}."
+        if line not in out:
+            out.append(line)
+    return out[:_FEEDBACK_REASONS]
+
+
 def _admission_feedback(session, args, stored: Dict[str, Any], last: str, *,
                         noted: bool = False, not_applied: bool = False) -> str:
     """The outcome after "Finding recorded": ids not found and the engine's review when it
@@ -1086,6 +1115,16 @@ def _admission_feedback(session, args, stored: Dict[str, Any], last: str, *,
             parts.append(head + "the cited evidence holds this above INDICATOR, so the engine "
                          "does not see a false positive. Say in the description which check or "
                          "condition stops it.")
+    elif (disagrees and not capped and not applied and _grounding_fixes(stored)
+          and _st.rank(stored_status) <= _st.rank(review.get("status"))):
+        # The status is within what the evidence allows; what does not hold are facts the
+        # finding states about the binary (W2-9). Lowering the status would not fix them.
+        # Full and compact wordings carry the same corrections, each quoting only the check's
+        # fixed-wording reason; compact keeps W2-6's one item per line and its "Next:" step.
+        parts.append(head + "facts the finding states do not hold in the binary.")
+        parts.extend(_grounding_fixes(stored))
+        parts.append("Next: record the corrected finding with add_finding." if compact
+                     else "Then record the corrected finding with add_finding.")
     elif disagrees or capped:
         if not (noted and applied):
             why = _reason_text(_engine_reasons(stored), declared)
@@ -1215,6 +1254,9 @@ async def _handle_finding(session, args) -> Dict[str, Any]:
     try:
         role = getattr(session, "active_role", None)
         tool = f"llm:{role['name']}" if role else "llm:add_finding"
+        # Read the cited records for the grounded review off the event loop (W2-9).
+        from .engine import grounding as _grounding
+        await asyncio.to_thread(_grounding.prewarm, session, _cited_refs(args))
         added, record = session.admit_finding(args, origin=_intake.ORIGIN_LLM, tool=tool)
     except _intake.EvidenceRequired as exc:
         # ADR 0007 §2: the message names the evidence gap; nothing was stored.
@@ -1351,12 +1393,16 @@ async def _handle_record_dataflow(session, args) -> str:
         "callsite": args.get("callsite", ""),
         "argument": args.get("argument", ""),
         "validation_seen": bool(args.get("validation_seen")),
+        # The model has reviewed the call site only when it states `validation_seen` explicitly;
+        # an omitted value is not a review (W2-9).
+        "callsite_reviewed": isinstance(args.get("validation_seen"), bool),
         "confirmed_dynamic": bool(args.get("confirmed_dynamic")),
         "evidence_refs": args.get("evidence_refs", []),
     }
     chain["confidence"] = _s2s.compute_confidence(_s2s.Chain(**{
         k: chain[k] for k in ("source", "sink", "function", "callsite", "argument",
-                              "validation_seen", "confirmed_dynamic", "evidence_refs")}))
+                              "validation_seen", "callsite_reviewed", "confirmed_dynamic",
+                              "evidence_refs")}))
     try:
         g = _eg.for_session(session)
         binary_id = ""
@@ -2053,6 +2099,13 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
                                                    max_chars=cap, session=session)}
 
 
+def call_signature(name: str, args: Any) -> str:
+    """The key identical calls are counted by (`session._call_counts`, REPEAT_CALL_LIMIT).
+    Public so the eval harness reads the same rule instead of restating it."""
+    return str(name) + ":" + json.dumps(args if isinstance(args, dict) else {}, sort_keys=True,
+                                        default=str)
+
+
 async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc: ToolCall,
                     offered=None) -> Dict[str, Any]:
     """Run one tool call. `offered` is the set of tool names sent to the model for this step
@@ -2069,7 +2122,7 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
         args = {}
 
     # Anti-loop: block an identical call repeated too many times in this turn.
-    sig = tc.name + ":" + json.dumps(args, sort_keys=True, default=str)
+    sig = call_signature(tc.name, args)
     counts = getattr(session, "_call_counts", None)
     if counts is None:
         counts = session._call_counts = {}
@@ -2420,6 +2473,10 @@ async def _ensure_static(session: Session) -> None:
     await session.emit("status", text="Running static analysis on the target…", busy=True)
     try:
         res = await asyncio.to_thread(static_analysis.analyze, session.target_path)
+        # Parse the image map for the grounded review now, off the event loop (W2-9): every
+        # later admission then reads it from the cache.
+        from .engine import grounding as _grounding
+        await asyncio.to_thread(_grounding.image_map, session.target_path)
     except Exception as exc:  # noqa: BLE001
         log.warning("[%s] static analysis failed (%s)", session.id, type(exc).__name__)
         content_log.warning("[%s] static analysis failed: %s", session.id, _log_redact(str(exc)))
