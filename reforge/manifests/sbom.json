@@ -11,7 +11,8 @@
       "name": "check_sbom_setup",
       "risk_class": "safe_read",
       "capability": "Report whether syft and grype are installed, their versions, and the state and AGE of the",
-      "cost": "medium"
+      "cost": "medium",
+      "timeout_seconds": 150
     },
     {
       "name": "cve_lookup",
@@ -29,13 +30,15 @@
       "name": "generate_sbom",
       "risk_class": "write_or_patch",
       "capability": "Runs syft on the target to list its components; when output_path is set, writes the CycloneDX SBOM to that path.",
-      "cost": "medium"
+      "cost": "medium",
+      "timeout_seconds": 660
     },
     {
       "name": "scan_vulnerabilities",
       "risk_class": "network",
       "capability": "Runs grype on the target to match its components against known CVEs. grype updates its vulnerability database over the network unless GRYPE_DB_AUTO_UPDATE=false.",
-      "cost": "medium"
+      "cost": "medium",
+      "timeout_seconds": 660
     }
   ]
 }

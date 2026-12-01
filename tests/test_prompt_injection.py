@@ -863,17 +863,28 @@ def _tool(fn):
     return getattr(fn, "fn", fn)
 
 
+def _refusal(fn, **kwargs):
+    """The refusal a frida tool raises: since W2-5 a refusal is a ToolError (`isError`, never
+    evidence), not a result."""
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    with pytest.raises(ToolError) as exc:
+        _tool(fn)(**kwargs)
+    return str(exc.value)
+
+
 @pytest.mark.parametrize("tool", ["trace_sinks", "trace_custom_apis"])
 def test_frida_does_not_spawn_an_interpreter_or_a_file_outside_the_roots(frida_env, tool,
                                                                          tmp_path):
     module, fake, _target = frida_env
-    fn = _tool(getattr(module, tool))
+    fn = getattr(module, tool)
     extra = {} if tool == "trace_sinks" else {"apis": "CreateProcessW"}
-    out = fn(target=sys.executable, spawn=True, args="-c print(1)", duration=0, **extra)
+    out = _refusal(fn, target=sys.executable, spawn=True, args="-c print(1)", duration=0, **extra)
     assert out.startswith("refused:"), out
     elsewhere = tmp_path / "elsewhere"
     elsewhere.write_bytes(b"MZ synthetic")
-    assert fn(target=str(elsewhere), spawn=True, duration=0, **extra).startswith("refused:")
+    assert _refusal(fn, target=str(elsewhere), spawn=True, duration=0,
+                    **extra).startswith("refused:")
     assert fake.spawned == [] and fake.attached == []
 
 
@@ -886,15 +897,15 @@ def test_frida_spawns_a_confined_target_by_its_resolved_path(frida_env):
 @pytest.mark.parametrize("handle", ["200", "sh"])
 def test_frida_does_not_attach_to_a_process_outside_the_project(frida_env, handle):
     module, fake, _target = frida_env
-    out = _tool(module.trace_sinks)(target=handle, spawn=False, duration=0)
+    out = _refusal(module.trace_sinks, target=handle, spawn=False, duration=0)
     assert out.startswith("refused:") and "PID 200 (sh)" in out
     assert fake.attached == []
 
 
 def test_frida_attach_needs_one_process_running_the_target(frida_env):
     module, fake, _target = frida_env
-    out = _tool(module.trace_custom_apis)(target="dup", apis="CreateFileW", spawn=False,
-                                          duration=0)
+    out = _refusal(module.trace_custom_apis, target="dup", apis="CreateFileW", spawn=False,
+                   duration=0)
     assert out.startswith("refused:") and "300" in out and "301" in out
     assert fake.attached == []
     _tool(module.trace_custom_apis)(target="100", apis="CreateFileW", spawn=False, duration=0)
@@ -1250,9 +1261,9 @@ def test_frida_refusals_speak_for_frida(frida_env, tmp_path):
     elsewhere = tmp_path / "elsewhere"
     elsewhere.write_bytes(b"MZ synthetic")
     for target in (sys.executable, str(elsewhere)):
-        out = _tool(module.trace_sinks)(target=target, spawn=True, duration=0)
+        out = _refusal(module.trace_sinks, target=target, spawn=True, duration=0)
         assert out.startswith("refused:") and "riage" not in out, out
-    out = _tool(module.trace_sinks)(target="200", spawn=False, duration=0)
+    out = _refusal(module.trace_sinks, target="200", spawn=False, duration=0)
     assert "riage" not in out and "frida" in out.lower()
 
 

@@ -7,17 +7,31 @@ Why this exists: many external Procmon MCP wrappers expect a different XML shape
 
 This parser uses streaming ElementTree (`iterparse`) so large UTF-8/UTF-8-BOM XML exports can be
 loaded without reading the whole file into memory.
+
+**Traces are addressed by id (W2-5).** One ReTrace host serves every project, and calls to a
+server now run concurrently. A single "currently loaded" trace meant a query read whichever
+export was loaded last, by any project or by a parallel call. Each load returns a `trace_id`
+derived from the file version AND the load options, and every query names the trace it reads, so
+a reload with other options never changes what an existing id points to. The id is a name, not a
+secret or an access control: anyone who can call this server and knows an id can read that trace.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import sys
+import threading
+import time
 import xml.etree.ElementTree as ET
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from typing import Any, Dict, List, Tuple
 
 from mcp.server.fastmcp import FastMCP
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _contract import ToolError, offload  # noqa: E402
 
 mcp = FastMCP("procmon")
 
@@ -28,27 +42,87 @@ mcp = FastMCP("procmon")
 #
 # Duplicated from reforge/safe_xml.py on purpose: this server is deliberately standalone (see
 # servers/_reforge_locator.py on why a missing `reforge` import kills a server before the MCP
-# handshake). Six lines of duplication beat a dependency that can take the server down.
-_XML_PROLOG_SCAN = 64 * 1024
-_XML_DANGEROUS = re.compile(rb"<!\s*(DOCTYPE|ENTITY)\b", re.IGNORECASE)
+# handshake). A few lines of duplication beat a dependency that can take the server down.
+#
+# Not a scan of the first bytes: a comment of any length can come before the DOCTYPE. expat reads
+# the prolog (streaming, linear) and refuses at the first DOCTYPE or ENTITY declaration; it stops
+# at the root element, after which XML allows no DTD.
+
+
+class _RootReached(Exception):
+    pass
 
 
 def _assert_safe_xml(path: str) -> None:
+    import xml.parsers.expat as expat
+
+    def refuse(what: str):
+        def handler(*_args: Any) -> None:
+            raise ToolError(f"XML declares a {what}; refused before parsing (entity expansion can "
+                            "exhaust memory). Re-export without a DTD.")
+        return handler
+
+    def root(*_args: Any) -> None:
+        raise _RootReached()
+
+    parser = expat.ParserCreate()
+    parser.StartDoctypeDeclHandler = refuse("DOCTYPE")
+    parser.EntityDeclHandler = refuse("ENTITY")
+    parser.StartElementHandler = root
     try:
         with open(path, "rb") as fh:
-            head = fh.read(_XML_PROLOG_SCAN)
-    except OSError:
+            while True:
+                chunk = fh.read(64 * 1024)
+                parser.Parse(chunk, not chunk)
+                if not chunk:
+                    return
+    except _RootReached:
         return
-    hit = _XML_DANGEROUS.search(head)
-    if hit:
-        raise ValueError(
-            f"XML declares a {hit.group(1).decode('ascii').upper()}; refused before parsing "
-            "(entity expansion can exhaust memory). Re-export without a DTD.")
+    except (OSError, expat.ExpatError):
+        return            # unreadable or malformed: the real parse raises the useful error
+
 
 CAP = 12000
-_EVENTS: List[Dict[str, str]] = []
-_SUMMARY: Dict[str, Any] = {}
-_LOADED_PATH = ""
+#: Loaded traces by id, least recently used first. Each keeps up to `max_events` events, so the
+#: count is bounded too: the oldest is dropped, and a query for it says to load it again.
+MAX_TRACES = 4
+_TRACES: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+_TRACES_LOCK = threading.Lock()          # loads run in worker threads, queries on the loop
+#: Longest value kept per event field. A field is attacker-controlled text from the export.
+MAX_FIELD_CHARS = 2048
+#: Wall-clock limit of one load, below procmon_load_xml's timeout_seconds (300) in
+#: manifests/procmon.json. A load that runs out says how far it got.
+LOAD_BUDGET = 240
+
+
+def _trace_id(path: str, process_name: str, max_events: int) -> str:
+    """Stable for one file version and one set of load options, different for any other."""
+    st = os.stat(path)
+    seed = json.dumps([os.path.realpath(path), st.st_size, st.st_mtime_ns, process_name,
+                       max_events])
+    return "pm-" + hashlib.sha256(seed.encode("utf-8", "replace")).hexdigest()[:12]
+
+
+def _trace(trace_id: str) -> Dict[str, Any]:
+    """The loaded trace `trace_id` names, or a ToolError that says how to get one."""
+    wanted = (trace_id or "").strip()
+    if not wanted:
+        raise ToolError("Pass trace_id: procmon_load_xml (or parse_artifact) returns it in its "
+                        "summary as \"trace_id\". Load the export first if you have no id.")
+    with _TRACES_LOCK:
+        trace = _TRACES.get(wanted)
+        if trace is not None:
+            _TRACES.move_to_end(wanted)
+    if trace is None:
+        raise ToolError(f"No loaded Procmon trace has id {wanted[:40]!r}. Traces are dropped "
+                        f"after {MAX_TRACES} newer loads or a server restart: load the export "
+                        "again with parse_artifact (or procmon_load_xml) and use the trace_id it "
+                        "returns.")
+    return trace
+
+
+def _events(trace_id: str) -> List[Dict[str, str]]:
+    return _trace(trace_id)["events"]
 
 _FIELDS = [
     "Time_of_Day", "Process_Name", "PID", "Operation", "Path", "Result", "Detail",
@@ -83,7 +157,11 @@ def _txt(elem: ET.Element, tag: str) -> str:
 
 
 def _event_to_dict(elem: ET.Element) -> Dict[str, str]:
-    return {k: _txt(elem, k) for k in _FIELDS}
+    out = {}
+    for k in _FIELDS:
+        value = _txt(elem, k)
+        out[k] = value if len(value) <= MAX_FIELD_CHARS else value[:MAX_FIELD_CHARS] + "…"
+    return out
 
 
 def _cap(s: str) -> str:
@@ -108,18 +186,15 @@ def _path_kind(path: str, operation: str = "") -> str:
     return "other"
 
 
-@mcp.tool()
-def procmon_load_xml(path: str, process_name: str = "", max_events: int = 60000) -> str:
-    """Load a Procmon XML export and build an in-memory searchable event index.
-
-    Args:
-      path: Procmon XML export path. Supports standard Sysinternals XML with UTF-8 BOM.
-      process_name: optional process-name substring filter while loading, e.g. "BimGrp24.exe".
-      max_events: maximum events to keep in memory. Summary counters are computed for kept events.
-    """
-    global _EVENTS, _SUMMARY, _LOADED_PATH
+def _load_xml(path: str, process_name: str = "", max_events: int = 60000) -> str:
     if not os.path.isfile(path):
-        return f"Procmon XML not found: {path}"
+        raise ToolError(f"Procmon XML not found: {path}. Load an uploaded export with "
+                        "parse_artifact, or pass the absolute path of the XML file.")
+    max_events = max(1, min(int(max_events or 60000), 500000))
+    process_name = (process_name or "")[:256]
+    trace_id = _trace_id(path, process_name, max_events)
+    deadline = time.monotonic() + LOAD_BUDGET
+    out_of_time = False
     events: List[Dict[str, str]] = []
     ops: Counter[str] = Counter()
     results: Counter[str] = Counter()
@@ -159,14 +234,17 @@ def procmon_load_xml(path: str, process_name: str = "", max_events: int = 60000)
                         events.append(ev)
                         kept += 1
                 elem.clear()
+                if total_seen % 1000 == 0 and time.monotonic() > deadline:
+                    out_of_time = True
+                    break
     except ET.ParseError as e:
-        return f"Error parsing the Procmon XML: {e}"
+        raise ToolError(f"Error parsing the Procmon XML: {e}. Export it again from Procmon as "
+                        "XML (File > Save > XML).") from None
     except Exception as e:  # noqa: BLE001
-        return f"Error loading the Procmon XML: {e}"
+        raise ToolError(f"Error loading the Procmon XML: {e}") from None
 
-    _EVENTS = events
-    _LOADED_PATH = path
-    _SUMMARY = {
+    summary = {
+        "trace_id": trace_id,
         "path": path,
         "total_events_seen": total_seen,
         "events_matched": matched,
@@ -182,38 +260,66 @@ def procmon_load_xml(path: str, process_name: str = "", max_events: int = 60000)
         "top_registry_paths": regs.most_common(20),
         "top_network": net.most_common(20),
     }
+    if out_of_time:
+        summary["scan_complete"] = False
+        summary["note"] = (f"Stopped after {LOAD_BUDGET}s with {total_seen} events read: the "
+                           "counts cover that part of the export only. Load it again with a "
+                           "process_name filter, or export a shorter capture.")
+    with _TRACES_LOCK:
+        _TRACES[trace_id] = {"id": trace_id, "path": path, "events": events, "summary": summary}
+        _TRACES.move_to_end(trace_id)
+        while len(_TRACES) > MAX_TRACES:
+            _TRACES.popitem(last=False)
     if kept == 0:
-        return json.dumps(_SUMMARY, indent=2, ensure_ascii=False) + "\nNo events loaded: check the process_name filter or the XML format."
-    return json.dumps(_SUMMARY, indent=2, ensure_ascii=False)
+        return (json.dumps(summary, indent=2, ensure_ascii=False)
+                + "\nNo events loaded: check the process_name filter or the XML format.")
+    return json.dumps(summary, indent=2, ensure_ascii=False)
 
 
 @mcp.tool()
-def procmon_summary() -> str:
-    """Return summary of the currently loaded Procmon XML."""
-    if not _EVENTS:
-        return "No Procmon XML loaded. Call procmon_load_xml(path=...) first."
-    return json.dumps(_SUMMARY, indent=2, ensure_ascii=False)
+@offload
+def procmon_load_xml(path: str, process_name: str = "", max_events: int = 60000) -> str:
+    """Load a Procmon XML export and build an in-memory searchable event index.
+
+    Returns a JSON summary whose "trace_id" every other procmon tool takes: pass it as
+    `trace_id` to query this trace.
+
+    Args:
+      path: Procmon XML export path. Supports standard Sysinternals XML with UTF-8 BOM.
+      process_name: optional process-name substring filter while loading, e.g. "BimGrp24.exe".
+      max_events: maximum events to keep in memory. Summary counters are computed for kept events.
+    """
+    return _load_xml(path, process_name, max_events)
 
 
 @mcp.tool()
+def procmon_summary(trace_id: str = "") -> str:
+    """Return the summary of a loaded Procmon trace. `trace_id` comes from procmon_load_xml."""
+    return json.dumps(_trace(trace_id)["summary"], indent=2, ensure_ascii=False)
+
+
+@mcp.tool()
+@offload
 def procmon_load_artifact(path: str, process_name: str = "", max_events: int = 60000) -> str:
-    """Alias for procmon_load_xml used by artifact routers that pass a resolved workspace path."""
-    return procmon_load_xml(path=path, process_name=process_name, max_events=max_events)
+    """Alias for procmon_load_xml used by artifact routers that pass a resolved workspace path.
+    Returns the same summary, with the "trace_id" to pass to every other procmon tool."""
+    return _load_xml(path, process_name, max_events)
 
 
 @mcp.tool()
-def procmon_query_events(operation: str = "", path_contains: str = "", result: str = "",
-                         detail_contains: str = "", process_name: str = "", limit: int = 80) -> str:
-    """Query loaded Procmon events by operation/path/result/detail/process.
+def procmon_query_events(trace_id: str = "", operation: str = "", path_contains: str = "",
+                         result: str = "", detail_contains: str = "", process_name: str = "",
+                         limit: int = 80) -> str:
+    """Query the events of a loaded Procmon trace by operation/path/result/detail/process.
+    `trace_id` comes from procmon_load_xml.
 
     Useful operations: Process Start, Load Image, CreateFile, ReadFile, WriteFile, RegOpenKey,
     RegQueryValue, RegSetValue, TCP Connect, UDP Send, Process Create.
     """
-    if not _EVENTS:
-        return "No Procmon XML loaded. Call procmon_load_xml(path=...) first."
+    events = _events(trace_id)
     limit = max(1, min(int(limit or 80), 500))
     out = []
-    for ev in _EVENTS:
+    for ev in events:
         if operation and operation.lower() not in ev.get("Operation", "").lower():
             continue
         if path_contains and path_contains.lower() not in ev.get("Path", "").lower():
@@ -233,21 +339,23 @@ def procmon_query_events(operation: str = "", path_contains: str = "", result: s
 
 
 @mcp.tool()
-def procmon_behavior_summary(process_name: str = "", limit_paths: int = 25) -> str:
-    """Summarize behavior from loaded Procmon events: process start, loaded images, files, registry.
+def procmon_behavior_summary(trace_id: str = "", process_name: str = "",
+                             limit_paths: int = 25) -> str:
+    """Summarize behavior from a loaded Procmon trace: process start, loaded images, files,
+    registry. `trace_id` comes from procmon_load_xml.
 
     This is intentionally analytical and compact, better for LLM consumption than dumping all events.
     """
-    if not _EVENTS:
-        return "No Procmon XML loaded. Call procmon_load_xml(path=...) first."
-    evs = [e for e in _EVENTS if _match(e.get("Process_Name", ""), process_name)]
+    trace = _trace(trace_id)
+    evs = [e for e in trace["events"] if _match(e.get("Process_Name", ""), process_name)]
     ops = Counter(e.get("Operation", "") for e in evs)
     files = Counter(e.get("Path", "") for e in evs if e.get("Path") and re.match(r"^[A-Za-z]:\\", e.get("Path", "")))
     regs = Counter(e.get("Path", "") for e in evs if e.get("Path", "").startswith(("HKLM", "HKCU", "HKEY_")))
     starts = [e for e in evs if e.get("Operation") in ("Process Start", "Process Create")][:5]
     loads = [e for e in evs if e.get("Operation") == "Load Image"][:20]
     summary = {
-        "loaded_path": _LOADED_PATH,
+        "trace_id": trace["id"],
+        "loaded_path": trace["path"],
         "events_considered": len(evs),
         "top_operations": ops.most_common(20),
         "process_start_events": starts,
@@ -286,7 +394,8 @@ def _win_basename(path: str) -> str:
 
 
 @mcp.tool()
-def procmon_dll_hijack_candidates(process_name: str = "", limit: int = 60) -> str:
+def procmon_dll_hijack_candidates(trace_id: str = "", process_name: str = "",
+                                  limit: int = 60) -> str:
     """Find DLL search-order hijacking candidates from the runtime trace (CWE-427).
 
     Looks for CreateFile operations on .dll paths that returned NAME NOT FOUND: those are DLLs the
@@ -295,10 +404,9 @@ def procmon_dll_hijack_candidates(process_name: str = "", limit: int = 60) -> st
     that is an exploitable hijack.
 
     This is the runtime counterpart to the static `dll_hijack_candidates` in the winsec server; the
-    runtime view is stronger evidence because it shows the search order actually taken."""
-    if not _EVENTS:
-        return "No Procmon XML loaded. Call procmon_load_xml(path=...) first."
-    evs = [e for e in _EVENTS if _match(e.get("Process_Name", ""), process_name)]
+    runtime view is stronger evidence because it shows the search order actually taken.
+    `trace_id` comes from procmon_load_xml."""
+    evs = [e for e in _events(trace_id) if _match(e.get("Process_Name", ""), process_name)]
 
     missing: Dict[str, List[str]] = {}
     loaded: Dict[str, str] = {}
@@ -357,15 +465,15 @@ def procmon_dll_hijack_candidates(process_name: str = "", limit: int = 60) -> st
 
 
 @mcp.tool()
-def procmon_insecure_file_usage(process_name: str = "", limit: int = 50) -> str:
+def procmon_insecure_file_usage(trace_id: str = "", process_name: str = "",
+                                limit: int = 50) -> str:
     """Find file operations in user-writable locations (CWE-732, CWE-427, CWE-377).
 
     Any file that a privileged process READS from a location an unprivileged user can write is an
     input-injection vector: configuration, plugins, scripts, data files. Any file it WRITES there
-    with predictable naming is a potential planting or symlink target."""
-    if not _EVENTS:
-        return "No Procmon XML loaded. Call procmon_load_xml(path=...) first."
-    evs = [e for e in _EVENTS if _match(e.get("Process_Name", ""), process_name)]
+    with predictable naming is a potential planting or symlink target.
+    `trace_id` comes from procmon_load_xml."""
+    evs = [e for e in _events(trace_id) if _match(e.get("Process_Name", ""), process_name)]
 
     reads: Counter[str] = Counter()
     writes: Counter[str] = Counter()
@@ -405,15 +513,14 @@ def procmon_insecure_file_usage(process_name: str = "", limit: int = 50) -> str:
 
 
 @mcp.tool()
-def procmon_toctou_candidates(process_name: str = "", limit: int = 40) -> str:
+def procmon_toctou_candidates(trace_id: str = "", process_name: str = "", limit: int = 40) -> str:
     """Find time-of-check/time-of-use candidates (CWE-367).
 
     Reports paths where the process first queries the file (check) and later opens or writes it
     (use). If the path lives in a directory the attacker controls, the file can be swapped between
-    the two operations — classically for a symlink or hardlink attack."""
-    if not _EVENTS:
-        return "No Procmon XML loaded. Call procmon_load_xml(path=...) first."
-    evs = [e for e in _EVENTS if _match(e.get("Process_Name", ""), process_name)]
+    the two operations — classically for a symlink or hardlink attack.
+    `trace_id` comes from procmon_load_xml."""
+    evs = [e for e in _events(trace_id) if _match(e.get("Process_Name", ""), process_name)]
 
     seq: Dict[str, List[Tuple[int, str]]] = defaultdict(list)
     for idx, e in enumerate(evs):
@@ -461,22 +568,26 @@ def procmon_toctou_candidates(process_name: str = "", limit: int = 40) -> str:
 
 
 @mcp.tool()
-def procmon_va_summary(process_name: str = "") -> str:
-    """Run all the vulnerability-assessment views over the loaded trace in one call: DLL hijack
+def procmon_va_summary(trace_id: str = "", process_name: str = "") -> str:
+    """Run all the vulnerability-assessment views over a loaded trace in one call: DLL hijack
     candidates, insecure file usage, TOCTOU candidates, and registry reads from HKCU. This is the
-    right entry point after loading a Procmon capture during a VA."""
-    if not _EVENTS:
-        return "No Procmon XML loaded. Call procmon_load_xml(path=...) first."
-    evs = [e for e in _EVENTS if _match(e.get("Process_Name", ""), process_name)]
+    right entry point after loading a Procmon capture during a VA. `trace_id` comes from
+    procmon_load_xml."""
+    trace = _trace(trace_id)
+    tid = trace["id"]
+    evs = [e for e in trace["events"] if _match(e.get("Process_Name", ""), process_name)]
     hkcu = Counter(e.get("Path", "") for e in evs
                    if (e.get("Path", "") or "").upper().startswith("HKCU")
                    and "query" in (e.get("Operation", "") or "").lower()
                    and "success" in (e.get("Result", "") or "").lower())
 
-    blocks = [f"# Vulnerability-assessment summary of the trace ({len(evs)} events)\n",
-              "## DLL hijacking\n" + procmon_dll_hijack_candidates(process_name, limit=20),
-              "\n## Files in writable paths\n" + procmon_insecure_file_usage(process_name, limit=20),
-              "\n## TOCTOU\n" + procmon_toctou_candidates(process_name, limit=15)]
+    blocks = [f"# Vulnerability-assessment summary of trace {tid} ({len(evs)} events)\n",
+              "## DLL hijacking\n"
+              + procmon_dll_hijack_candidates(tid, process_name=process_name, limit=20),
+              "\n## Files in writable paths\n"
+              + procmon_insecure_file_usage(tid, process_name=process_name, limit=20),
+              "\n## TOCTOU\n"
+              + procmon_toctou_candidates(tid, process_name=process_name, limit=15)]
     if hkcu:
         blocks.append(f"\n## Configuration from HKCU ({len(hkcu)} keys) — CWE-15\n"
                       "_HKCU is user-writable. If one of these keys influences "
@@ -487,23 +598,24 @@ def procmon_va_summary(process_name: str = "") -> str:
 
 
 @mcp.tool()
-def procmon_export_graph_events(artifact_id: str = "", top_ops: int = 12, top_paths: int = 15) -> str:
-    """Return a compact graph-ready projection of the loaded Procmon summary.
+def procmon_export_graph_events(trace_id: str = "", artifact_id: str = "", top_ops: int = 12,
+                                top_paths: int = 15) -> str:
+    """Return a compact graph-ready projection of a loaded Procmon trace's summary.
+    `trace_id` comes from procmon_load_xml.
 
     This intentionally exports aggregate clusters only. The UI/backend should create nodes for
     the artifact, dominant process, top operation clusters, and top touched objects instead of
     creating one graph node per raw Procmon event.
     """
-    if not _SUMMARY:
-        return "No Procmon XML loaded. Call procmon_load_xml(path=...) first."
+    summary = _trace(trace_id)["summary"]
     out = {
         "artifact_id": artifact_id,
         "summary": {
-            **_SUMMARY,
-            "top_operations": (_SUMMARY.get("top_operations") or [])[:top_ops],
-            "top_file_paths": (_SUMMARY.get("top_file_paths") or [])[:top_paths],
-            "top_registry_paths": (_SUMMARY.get("top_registry_paths") or [])[:top_paths],
-            "top_network": (_SUMMARY.get("top_network") or [])[:top_paths],
+            **summary,
+            "top_operations": (summary.get("top_operations") or [])[:top_ops],
+            "top_file_paths": (summary.get("top_file_paths") or [])[:top_paths],
+            "top_registry_paths": (summary.get("top_registry_paths") or [])[:top_paths],
+            "top_network": (summary.get("top_network") or [])[:top_paths],
         },
         "projection": "aggregate_clusters_only",
     }
