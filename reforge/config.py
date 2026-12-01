@@ -267,9 +267,18 @@ ANTHROPIC_API_KEY = _os.environ.get("ANTHROPIC_API_KEY") or _secrets.get("anthro
 NEO4J_PASSWORD = _os.environ.get("REFORGE_NEO4J_PASSWORD") or _secrets.get("neo4j_password") or ""
 
 # ---------------------------------------------------------------- the typed settings object
-SETTINGS, SETTINGS_NOTES = _settings_mod.load(STATE_ROOT, legacy_config=Path(__file__))
+SETTINGS, SETTINGS_NOTES, SETTINGS_DROPPED = _settings_mod.load_report(
+    STATE_ROOT, legacy_config=Path(__file__))
 for _note in SETTINGS_NOTES:
     _log.info("settings: %s", _note)
+
+# A spend ceiling that was configured but could not be read must not become "unlimited" (the
+# field's default): until it is corrected, every model call that is not on the analyst's own
+# compute is refused (`model_gateway.check_budget`). Not part of SETTINGS, so a runtime settings
+# change does not clear it; correcting the value and restarting does.
+PROJECT_BUDGET_UNREADABLE = _settings_mod.budget_unreadable_message(SETTINGS_DROPPED)
+if PROJECT_BUDGET_UNREADABLE:
+    _log.warning("settings: %s", PROJECT_BUDGET_UNREADABLE)
 
 
 def _export() -> None:
@@ -551,6 +560,10 @@ def current_settings() -> Dict[str, Any]:
                          if not Path(s.workspace_dir).is_absolute() else s.workspace_dir,
         "ui_lang": s.ui_lang,
         "settings_file": str(SETTINGS_FILE),
+        "project_budget_usd": s.project_budget_usd,
+        "project_budget_problem": PROJECT_BUDGET_UNREADABLE,
+        # Configured keys that could not be read and run on their defaults (names only).
+        "settings_unreadable": list(SETTINGS_DROPPED),
     }
 
 
