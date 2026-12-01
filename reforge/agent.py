@@ -145,9 +145,11 @@ SEARCH_TOOL = {
                     "using any tool not yet loaded. Phase-recommended tools appear higher in results."),
     "input_schema": {"type": "object", "properties": {
         "query": {"type": "string"},
+        # The servers of the shipped catalogue (tests/test_catalogue_mission.py keeps them equal).
         "server": {"type": "string",
-                   "enum": ["ghidra","x64dbg","procmon","tshark",
-                            "hardening","sbom","crypto","bindiff"]},
+                   "enum": ["ghidra", "attack_surface", "reach", "hardening", "sbom", "crypto",
+                            "driver", "winsec", "frida", "fuzz", "x64dbg", "procmon", "tshark",
+                            "bindiff"]},
         "risk_class": {"type": "string", "enum": ["safe_read","sensitive_read",
                                                    "dynamic_execution","write_or_patch","network"],
                        "description": "Restrict results to tools of this risk class."},
@@ -480,6 +482,67 @@ def _prune_loaded(session: Session, registry: ToolRegistry) -> None:
                             if q in session.loaded_tools]
 
 
+#: Tools that are useless without another tool of their server (W2-10, from W2-5's review). Every
+#: reach tool answers from a CFG that only `reach__build_cfg` builds, and until then refuses with
+#: "call the reach server's build_cfg tool". A local model whose capped list held
+#: `reach__paths_to_sink` and not `build_cfg` could not follow that instruction. Loading a tool
+#: loads its companion (`load_companions`), and the local cap keeps the companion in the list
+#: whenever the tool is in it (`local_tool_plan`).
+TOOL_COMPANIONS = {"reach": "build_cfg"}
+
+
+def companion_of(qualified: str) -> Optional[str]:
+    """The tool `qualified` cannot work without, or None."""
+    server, _, name = str(qualified or "").partition("__")
+    comp = TOOL_COMPANIONS.get(server)
+    return f"{server}__{comp}" if comp and name and name != comp else None
+
+
+def load_companions(session: Session, registry: ToolRegistry) -> List[str]:
+    """Load the companion of every loaded tool that has one; the ones added. It goes in the load
+    order just before the tool that needs it, so it is as recent as that tool and no more. A
+    companion outside the role's scope or missing from the catalogue is not loaded."""
+    from . import team as _team
+    added: List[str] = []
+    loaded = getattr(session, "loaded_tools", None)
+    if loaded is None:
+        return added
+    order = getattr(session, "loaded_order", None)
+    for q in sorted(loaded):
+        comp = companion_of(q)
+        if not comp or comp in loaded or not _team.tool_allowed(session, comp):
+            continue
+        try:
+            registry.spec(comp)
+        except (KeyError, AttributeError):
+            continue
+        loaded.add(comp)
+        if isinstance(order, list):
+            order.insert(order.index(q) if q in order else 0, comp)
+        added.append(comp)
+    return added
+
+
+def _keep_companions(kept: List[str], present, cap: int) -> List[str]:
+    """`kept` with the companion of every kept tool in it, right after that tool. At the cap the
+    least important tool that nothing kept depends on makes room. A list of one holds no pair."""
+    if cap < 2:
+        return kept
+    out = list(kept)
+    for q in list(out):
+        comp = companion_of(q)
+        if not comp or comp not in present or comp in out or q not in out:
+            continue
+        if len(out) >= cap:
+            protected = {q} | {companion_of(k) for k in out}
+            victim = next((k for k in reversed(out) if k not in protected), None)
+            if victim is None:
+                continue
+            out.remove(victim)
+        out.insert(out.index(q) + 1, comp)
+    return out
+
+
 def _pin_reserve(session: Session, candidates, cap: int) -> int:
     """Slots the mode's tools hold whatever else is loaded: half the list."""
     pins = [q for q in (getattr(session, "mode_tools", None) or []) if q in candidates]
@@ -515,6 +578,7 @@ def local_tool_plan(session: Session, candidates, cap: int | None = None):
             kept.append(q)
         if len(kept) >= cap:
             break
+    kept = _keep_companions(kept, present, cap)
     return kept, [q for q in recent if q not in kept]
 
 
@@ -597,6 +661,7 @@ def build_tools(session: Session, registry: ToolRegistry, provider: str | None =
         if name in ROLE_META_TOOLS and ROLE_META_TOOLS[name] not in meta:
             meta.append(ROLE_META_TOOLS[name])
     _prune_loaded(session, registry)
+    load_companions(session, registry)
     cands = _mcp_candidates(session, registry)
     if not _is_local(provider):
         return meta + list(cands.values())
@@ -629,6 +694,16 @@ def _search_provider(session) -> str:
     return ctx.get("provider_name") or getattr(config, "LLM_PROVIDER", "")
 
 
+def _companion_note(found: List[str], available) -> str:
+    """One line naming the companions the found tools need and that are in the model's list."""
+    need = [c for c in dict.fromkeys(companion_of(q) for q in found)
+            if c and c not in found and c in set(available)]
+    if not need:
+        return ""
+    return ("\nAlso in your tool list: " + ", ".join(need) + ". The tools above answer only "
+            "after it has run on the same file: call it first.")
+
+
 async def _load_and_report(session, registry, found: List[str], head: str) -> str:
     """Load what a search found and say exactly what the model can call next step.
 
@@ -643,8 +718,10 @@ async def _load_and_report(session, registry, found: List[str], head: str) -> st
     if not _is_local(provider):
         session.note_tools(list(reversed(found)))   # best match most recent
         session.last_search = list(dict.fromkeys(step_batch + list(found)))
-        await session.emit("tools_loaded", count=len(found), tools=found)
-        return head + " (now callable):\n" + registry.describe(found)
+        companions = load_companions(session, registry)
+        await session.emit("tools_loaded", count=len(found), tools=found + companions)
+        return (head + " (now callable):\n" + registry.describe(found)
+                + _companion_note(found, session.loaded_tools))
     cands = _mcp_candidates(session, registry)
     sent = getattr(session, "_sent_tools", None)
     if sent is None:
@@ -662,15 +739,17 @@ async def _load_and_report(session, registry, found: List[str], head: str) -> st
     batch = [q for q in found if q not in step_batch][:max(0, share - len(step_batch))]
     session.note_tools(list(reversed(batch)))
     session.last_search = step_batch + batch
+    companions = load_companions(session, registry)
     after = exposed_mcp_tools(session, registry, provider)
     callable_now = [q for q in found if q in after]
     left_out = [q for q in found if q not in after]
     pushed_out = [q for q in before if q not in after]
-    await session.emit("tools_loaded", count=len(batch), tools=batch,
+    await session.emit("tools_loaded", count=len(batch), tools=batch + companions,
                        not_loaded=left_out, removed=pushed_out)
     cap = _local_cap()
     if callable_now:
-        out = head + " (now callable):\n" + registry.describe(callable_now)
+        out = (head + " (now callable):\n" + registry.describe(callable_now)
+               + _companion_note(callable_now, after))
     else:
         out = (head + ": none of them fits in your tool list this step (it holds "
                f"{cap} tools and this step's searches filled the room).")

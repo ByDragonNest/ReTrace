@@ -192,6 +192,12 @@ def project_status(session) -> str:
                      + "; ".join(g["next_steps"][:3]))
     except Exception:
         pass
+    ctx = getattr(session, "_turn_ctx", None)
+    if isinstance(ctx, dict) and ctx.get("registry") is not None:
+        # What each role can run with (W2-10): a role whose servers are offline is refused.
+        lines.append("Role servers:")
+        for name, role in sorted(load_roles().items()):
+            lines.append(f"- {name}: {format_server_report(server_report(ctx, role))}")
     if session.findings:
         lines.append(f"Findings ({len(session.findings)}):")
         for f in session.findings[:40]:
@@ -244,6 +250,18 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
         return f"Unknown role {role_name!r}. Available: {', '.join(sorted(roles))}."
     if getattr(session, "active_role", None):
         return "A role cannot delegate to another role."
+    # Which of the role's servers it actually has (W2-10). A role left with no server tool and no
+    # artifact to read would run blind and report "nothing found": it is refused instead, before
+    # any session state changes, and the lead is told why.
+    servers = server_report(ctx, role)
+    servers_line = f"[{role_name} servers: {format_server_report(servers)}]"
+    if not any(r["state"] == "connected" and r["tools"] for r in servers) \
+            and not reads_artifacts(role):
+        log.warning("[%s] role %s refused: none of its servers is connected (%s)",
+                    getattr(session, "id", "?"), role_name, servers_line)
+        return (f"[{role_name} NOT RUN: none of its servers is connected]\n{servers_line}\n"
+                "Ask the operator to start one of these servers in the Servers panel, or delegate "
+                "the task to another role.")
 
     saved = (session.messages, set(session.loaded_tools), dict(getattr(session, "_call_counts", {}) or {}),
              list(getattr(session, "loaded_order", []) or []),
@@ -312,6 +330,7 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
     await session.emit("role_end", **report)
     head = f"[{role_name} {'PAUSED - waiting for the operator' if paused else 'finished'}; " \
            f"{added} new finding(s)]\n"
+    head += servers_line + "\n"
     # The summary was written by a model that read tool output, so it can carry what the target
     # planted. The lead plans from it: it gets it as framed data, with ReTrace's status line
     # outside the frame.
@@ -324,6 +343,44 @@ def _last_text(messages: List[Dict[str, Any]]) -> str:
         if m.get("role") == "assistant" and m.get("text"):
             return str(m["text"])
     return ""
+
+
+def server_report(ctx: Dict[str, Any], role: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Per server the role names: {server, state, tools, reason} (W2-10).
+
+    `state` is connected / offline / disabled / not_configured, from the host when it can say
+    (`MCPHost.server_state`), else from whether the registry holds the server's tools. `tools`
+    counts the server's tools in the registry. The reason is a fixed phrase, never an error text.
+    """
+    registry, host = ctx.get("registry"), ctx.get("host")
+    try:
+        names = list(getattr(registry, "all_qualified", lambda: [])())
+    except Exception:  # noqa: BLE001 - a registry that cannot list itself reports no tools
+        names = []
+    rows = []
+    for server in role.get("servers") or []:
+        tools = sum(1 for q in names if q.split("__", 1)[0] == server)
+        state, reason = ("connected", "") if tools else ("offline", "no tools")
+        probe = getattr(host, "server_state", None)
+        if callable(probe):
+            try:
+                state, reason = probe(server)
+            except Exception:  # noqa: BLE001 - the report is advice; keep the registry's view
+                pass
+        if state == "connected" and not tools:
+            state, reason = "offline", "it offers no tools"
+        rows.append({"server": server, "state": state, "tools": tools, "reason": reason})
+    return rows
+
+
+def format_server_report(rows: List[Dict[str, Any]]) -> str:
+    """`ghidra connected (30 tools), reach offline (its script is missing)`."""
+    parts = []
+    for r in rows:
+        detail = f"{r['tools']} tools" if r["state"] == "connected" else r["reason"]
+        parts.append(f"{r['server']} {r['state'].replace('_', ' ')}"
+                     + (f" ({detail})" if detail else ""))
+    return ", ".join(parts) or "no servers"
 
 
 def _allowed_tools(registry, role: Dict[str, Any]) -> set:
