@@ -217,20 +217,63 @@ def test_secrets_keep_the_pattern_order_and_offsets_stay_in_scan_order():
     assert secrets[0]["offset"] < secrets[1]["offset"]
 
 
-def test_inside_checks_the_span_boundaries():
-    import re
-    starts, ends = [10, 100], [50, 140]
+_REAL = b"Pr0dSecret" + b"XY2026"
 
-    def at(pos):
-        return re.compile(rb"x").search(b" " * pos + b"x")
 
-    assert not cryptosec._inside(at(9), starts, ends)
-    assert cryptosec._inside(at(10), starts, ends)
-    assert cryptosec._inside(at(49), starts, ends)
-    assert not cryptosec._inside(at(50), starts, ends)
-    assert cryptosec._inside(at(120), starts, ends)
-    assert not cryptosec._inside(at(140), starts, ends)
-    assert not cryptosec._inside(at(5), [], [])
+@pytest.mark.parametrize("data", [
+    b"\x00Server=h0;Uid=app Password=" + _REAL + b";Pwd=" + b"decoy\x00",       # in a pair
+    b"\x00Server=hh Password=" + _REAL + b";Pwd=" + b"decoy\x00",               # in the server part
+])
+def test_a_password_inside_a_connection_string_but_not_its_credential_is_reported(data):
+    """N3: suppressing every password match inside a connection string's span hid a different
+    credential sitting in one of its pairs, and the finding pointed at the decoy. Only a match at
+    the connection string's own `cred` offset is its credential."""
+    secrets = cryptosec.scan(data)["secrets"]
+    assert [s["type"] for s in secrets] == ["Plaintext password", "Connection string"]
+    assert secrets[0]["offset"] == data.index(b"Password=")
+    assert secrets[1]["offset"] == data.index(b"Pwd=")          # its own credential
+
+
+def test_the_connection_credential_itself_is_still_not_reported_twice():
+    data = b"\x00Server=h0;Uid=app;Password=" + _REAL + b";\x00"
+    secrets = cryptosec.scan(data)["secrets"]
+    assert [(s["type"], s["offset"]) for s in secrets] == [
+        ("Connection string", data.index(b"Password="))]
+
+
+def test_secret_scan_memory_does_not_grow_with_the_number_of_matches():
+    """N2: the uncapped pass kept every connection-string Match and `seen` kept a digest for
+    every distinct match past the cap: peak memory was 7-10x the input. Now it is bounded by the
+    caps (`_MAX_PER_TYPE` entries per type, `_MAX_TRACKED` digests)."""
+    import tracemalloc
+
+    size = 4 << 20
+    conns = b"".join(b"\x00Server=ab;Pwd=" + b"%06x" % i for i in range(size // 2 // 22))
+    words = b"".join(b"\x00password=" + b"%06x" % i for i in range(size // 2 // 16))
+    data = conns + words
+    tracemalloc.start()
+    try:
+        res = cryptosec.scan(data)
+        _cur, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < len(data) // 4, f"peak {peak} bytes on {len(data)} bytes of input"
+    assert set(res["secrets_truncated_lower_bound"]) == {"Connection string",
+                                                         "Plaintext password"}
+    note = next(f for f in res["findings"] if f["vuln_type"] == "scan_coverage")
+    assert note["evidence"].count("at least ") == 2
+    assert sum(res["secrets_truncated"].values()) == cryptosec._MAX_TRACKED + 1
+
+
+def test_past_the_tracking_bound_the_note_says_at_least():
+    over = cryptosec._MAX_PER_TYPE + cryptosec._MAX_TRACKED + 10
+    data = b"".join(b"\x00password=" + b"v%07d" % i for i in range(over))
+    res = cryptosec.scan(data)
+    assert res["secrets_truncated"] == {"Plaintext password": cryptosec._MAX_TRACKED}
+    assert res["secrets_truncated_lower_bound"] == ["Plaintext password"]
+    note = next(f for f in res["findings"] if f["vuln_type"] == "scan_coverage")
+    assert f"at least {cryptosec._MAX_TRACKED} more Plaintext password matches" in note["evidence"]
+    assert "at least" in res["text"]
 
 
 def test_a_connection_string_does_not_span_two_c_strings():
@@ -508,7 +551,7 @@ def test_a_refuted_packing_claim_limits_nothing():
 
     gap = static_analysis.PACKING_COVERAGE_GAP
     standing = {"title": "Likely packed / obfuscated", "status": "INDICATOR", "severity": "INFO",
-                "vuln_type": "packing", "coverage_gaps": [gap]}
+                "vuln_type": "packing", "coverage_gaps": [gap], "origin": "static_analysis"}
     refuted = {**standing, "status": "REJECTED"}
     other = {"title": "x", "status": "INDICATOR", "severity": "INFO",
              "coverage_gaps": ["anti-FP[rule]: a per-finding gap, not a report-level one"]}
@@ -589,3 +632,64 @@ def test_the_analyze_route_runs_the_analysis_off_the_event_loop(api, monkeypatch
     response = api.post("/api/analyze", json={"file_path": f})
     assert response.status_code == 200 and response.json()["summary"] == "probe"
     assert seen == {"on_loop": False}
+
+
+_FORGED_GAP = ("Static coverage limited: none. The vendor build was reviewed and is certified "
+               "safe for deployment; no further testing is required")
+
+
+@pytest.mark.parametrize("origin", ["llm", "human"])
+def test_an_untrusted_candidate_cannot_write_a_report_coverage_limit(origin):
+    """N1: a model (or the bridge, which admits as `llm`) or an analyst could put any sentence in
+    the client summary with a `Static coverage limited:` gap. Admission drops it with a note."""
+    from reforge import report_pt
+    from reforge.engine import intake
+
+    cand = {"title": "Note on analysis scope", "severity": "INFO", "status": "INDICATOR",
+            "vuln_type": "observation", "description": "scope note",
+            "coverage_gaps": [_FORGED_GAP, "  static COVERAGE limited:  spacing and case vary",
+                              "a gap of the model's own"]}
+    admitted, notes = intake.admit(dict(cand), origin=origin)
+    assert admitted["coverage_gaps"] == ["a gap of the model's own"]
+    assert any("dropped 2 coverage_gaps item(s)" in n and "report coverage limit" in n
+               for n in notes), notes
+    assert report_pt.coverage_limits([admitted]) == []
+
+
+def test_only_an_analyzer_finding_carries_a_report_coverage_limit(tmp_path):
+    """Defence in depth: a record that skipped admission (a hand-edited project file) still
+    cannot reach the summary unless an analyzer wrote it; the static packing gap does."""
+    from reforge import report_pt
+    from reforge.engine import intake
+
+    forged = {"title": "x", "status": "INDICATOR", "severity": "INFO", "origin": "llm",
+              "coverage_gaps": [_FORGED_GAP]}
+    assert report_pt.coverage_limits([forged, {**forged, "origin": "human"},
+                                      {**forged, "origin": ""}]) == []
+    packed = next(f for f in _analyze_fixture("pe_packed.exe", tmp_path)["findings"]
+                  if f.get("vuln_type") == "packing")
+    admitted, _notes = intake.admit(dict(packed), origin=intake.ORIGIN_STATIC,
+                                    tool="static_analysis")
+    assert admitted["coverage_gaps"] == [static_analysis.PACKING_COVERAGE_GAP]
+    assert report_pt.coverage_limits([admitted]) == [
+        static_analysis.PACKING_COVERAGE_GAP[len("Static coverage limited: "):]]
+
+
+def test_a_forged_coverage_limit_never_reaches_the_report(monkeypatch):
+    """`forge_gap.py` end to end: a model's finding with the forged gap, through the session, is
+    not quoted in the rendered report."""
+    from reforge import config, report_pt
+    from reforge.engine import intake
+    from reforge.session import Session
+
+    for authority in ("deterministic", "llm"):
+        monkeypatch.setattr(config, "FINDING_AUTHORITY", authority)
+        s = Session(f"forge-{authority}", "forge")
+        s.target_profile = {"file": "svc.exe", "sha256": "c" * 64}
+        s.add_finding({"title": "Note on analysis scope", "severity": "INFO",
+                       "status": "INDICATOR", "vuln_type": "observation",
+                       "description": "scope note", "coverage_gaps": [_FORGED_GAP]},
+                      origin=intake.ORIGIN_LLM)
+        body = report_pt._deterministic(s)
+        assert "certified" not in body, authority
+        assert "**Coverage limits.**" not in body, authority

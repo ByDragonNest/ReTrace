@@ -240,12 +240,16 @@ pairings) and call-site localisation (5 of 5) did not move.
   its C string's NUL, and only spaces or tabs may separate a key from its value (a newline used
   to). A quoted value (`Password="..."`) may hold spaces. `pe_password_ui_label.exe` reports no
   secret. Known limit: "Password: must be at least 8 characters" still matches (LOW INDICATOR).
-- **One credential, one finding**: every connection string is found in its own pass first, and
-  a `Plaintext password` match that starts inside one is not reported again (a bisection over
-  the spans). Identity is a digest of the whole match, not its redaction, so two credentials
-  sharing a prefix and a length stay two findings. The reported offset is the `Pwd=`. Past 5
-  distinct matches of a type the scan keeps counting: `secrets_truncated` and one INFO note name
-  the rest and their first offsets. The connection-string rule no longer crosses a control byte,
+- **One credential, one finding**: the connection-string matches are walked alongside the
+  `Plaintext password` matches, and a password match that starts exactly at a connection
+  string's own `Pwd=` is not reported again; any other password match, even one inside a
+  connection string's pairs, is. Identity is a digest of the whole match, not its redaction, so
+  two credentials sharing a prefix and a length stay two findings. The reported offset is the
+  `Pwd=`. Past 5 distinct matches of a type the scan keeps counting: `secrets_truncated` and one
+  INFO note name the rest and their first offsets ("at least" past 4096 tracked matches, so
+  memory stays bounded whatever the image holds). Only a deterministic analyzer can put a
+  report-level coverage limit in the client summary: admission drops the prefix from model,
+  bridge and analyst candidates. The connection-string rule no longer crosses a control byte,
   its key must follow a separator, and every part is bounded (server part 1024 bytes for Oracle
   TNS, then up to 10 `key=value;` pairs of 128 bytes): the old `[^;]{2,};.*?` was quadratic (40 s
   of CPU on 256 KB of `server=ab;`); the worst shape measured now costs under 1 s of CPU per MB,
