@@ -53,10 +53,16 @@ def _parse(path: Path) -> Optional[Dict[str, Any]]:
         # Fail closed: a typo must not widen what the role may read.
         log.warning("role %s: unknown artifacts scope %r; using 'none'", name, scope)
         scope = "none"
+    mode = str(meta.get("mode") or "static").strip().lower()
+    if mode not in ("static", "dynamic"):
+        log.warning("role %s: unknown mode %r; using 'static'", name, mode)
+        mode = "static"
     return {
         "name": name,
         "description": str(meta.get("description") or "").strip(),
         "servers": [str(s) for s in (meta.get("servers") or [])],
+        # Which analysis-mode tools the role's preload pins (agent.resolve_mode_tools).
+        "mode": mode,
         "artifacts": scope,
         "max_steps": int(meta.get("max_steps") or 25),
         "prompt": body.strip(),
@@ -201,7 +207,10 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
     if getattr(session, "active_role", None):
         return "A role cannot delegate to another role."
 
-    saved = (session.messages, set(session.loaded_tools), dict(getattr(session, "_call_counts", {}) or {}))
+    saved = (session.messages, set(session.loaded_tools), dict(getattr(session, "_call_counts", {}) or {}),
+             list(getattr(session, "loaded_order", []) or []),
+             list(getattr(session, "mode_tools", []) or []),
+             list(getattr(session, "last_search", []) or []))
     thread = list(session.role_threads.get(role_name, [])) if resume else []
     # The brief is the lead MODEL's text, and the lead read role results and the project status,
     # which carry what the target planted. It is the role's instruction, so it is not framed as
@@ -214,14 +223,23 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
     session.messages = thread + [{"role": "user", "content": brief}]
     registry = ctx["registry"]
     allowed = _allowed_tools(registry, role)
-    loaded = set(registry.always_on()) & allowed
+    # Same rules as a single-agent turn: the role's mode tools (a dynamic role: debugger and
+    # decompiler; every other role: decompiler and xrefs), inside its scope, are what a local
+    # model's capped list keeps; the brief's matches are the most recent; always-on the oldest.
+    pins = agent.resolve_mode_tools(registry, role.get("mode", "static"), session=session,
+                                    allowed=allowed)
+    ordered = [q for q in registry.always_on() if q in allowed]
     for server in role.get("servers") or []:
         try:
-            loaded.update(q for q in registry.search(task[:300], 2, server=server, session=session)
-                          if q in allowed)
+            ordered.extend(q for q in registry.search(task[:300], 2, server=server, session=session)
+                           if q in allowed)
         except Exception:  # noqa: BLE001 - preloading is a convenience; search_tools remains
             pass
-    session.loaded_tools = loaded
+    session.loaded_tools = set()
+    session.loaded_order = []
+    session.note_tools(list(dict.fromkeys(ordered + pins)))
+    session.mode_tools = pins
+    session.last_search = []
     session.active_role = role
     session._call_counts = {}
     findings_before = len(session.findings)
@@ -239,7 +257,8 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
             session.role_threads.pop(role_name, None)
     finally:
         role_messages = session.messages
-        session.messages, session.loaded_tools, session._call_counts = saved
+        (session.messages, session.loaded_tools, session._call_counts, session.loaded_order,
+         session.mode_tools, session.last_search) = saved
         session.active_role = None
     full = (text or "").strip() or _last_text(role_messages) or "(the role returned no summary)"
     # Redacted, then cut (never the other way round: a cut can leave a secret too short for its
