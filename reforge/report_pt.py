@@ -60,6 +60,9 @@ _STR = {
     "s7c": "7C Refuted hypotheses", "s7d": "7D Observations (not vulnerabilities)",
     "none_confirmed": "No vulnerability was confirmed.",
     "none_unconfirmed": "No unconfirmed lead remains open.",
+    "none_unconfirmed_limited": "No unconfirmed lead remains open in what static analysis could "
+                                "see, but static coverage is limited (see the coverage limits in "
+                                "the executive summary): this is not a clean result.",
     "none_refuted": "No hypothesis was refuted.",
     "none_observations": "No observation recorded.",
     "fid": "Finding id", "conf_sev": "Confirmed severity",
@@ -448,6 +451,9 @@ def report_view(session) -> Dict[str, Any]:
       sections            {finding id: "7A.1" | "7B.2" | "7C.1"}
       cvss                {"confirmed": n, "scored": n}: confirmed findings with a complete vector
       authority           "llm" | "deterministic" (the current setting)
+      coverage_limits     report-level coverage gaps (`schema.REPORT_COVERAGE_LIMIT` entries of
+                          any finding not refuted, e.g. a packed image), without the prefix: while
+                          one stands, the report never reads as a clean result
     """
     from .engine import schema as _esc
     # `_engine_view` carries each stored record's admission-time `declared_status` and
@@ -506,7 +512,37 @@ def report_view(session) -> Dict[str, Any]:
         "sections": sections,
         "cvss": {"confirmed": len(buckets["confirmed"]), "scored": scored},
         "authority": _authority(),
+        "coverage_limits": coverage_limits(findings),
     }
+
+
+def _limit_sentence(gap: str) -> str:
+    """A coverage limit as a sentence: capitalised, escaped, ending in a full stop."""
+    text = _neutral(gap).strip()
+    if not text:
+        return ""
+    text = text[0].upper() + text[1:]
+    return text if text.endswith((".", "!", "?")) else text + "."
+
+
+def coverage_limits(findings: List[Dict[str, Any]]) -> List[str]:
+    """Report-level coverage gaps, once each, in finding order: the `coverage_gaps` entries that
+    start with `schema.REPORT_COVERAGE_LIMIT`, from every finding a deterministic analyzer wrote
+    (`origin` in `intake.ANALYZER_ORIGINS`) that is not refuted. A refuted packing claim limits
+    nothing, and a model's or an analyst's text never reaches the client summary this way
+    (admission also drops the prefix from untrusted candidates)."""
+    from .engine import intake as _intake, schema as _esc
+    out: List[str] = []
+    for f in findings:
+        if f.get("origin") not in _intake.ANALYZER_ORIGINS or bucket_of(f) == "refuted":
+            continue
+        gaps = f.get("coverage_gaps")
+        for gap in gaps if isinstance(gaps, list) else []:
+            if isinstance(gap, str) and gap.startswith(_esc.REPORT_COVERAGE_LIMIT):
+                text = _one_line(gap[len(_esc.REPORT_COVERAGE_LIMIT):]).strip()
+                if text and text not in out:
+                    out.append(text)
+    return out[:5]
 
 
 # ---------------------------------------------------------------- CVSS (rendering side)
@@ -799,7 +835,13 @@ def _plain_exec_summary(rv: Dict[str, Any], miss: List[str]) -> List[str]:
     risk_word = {"CRITICAL": "very high", "HIGH": "high", "MEDIUM": "medium",
                  "LOW": "low", "INFO": "negligible", "NONE": "not established"}
     confirmed, open_leads = rv["confirmed"], rv["unconfirmed"]
+    limits = rv.get("coverage_limits") or []
     if not confirmed and not open_leads:
+        if limits:
+            # Never the clean-result sentence while the analysis could not see the program.
+            return ["> **" + T["plain_h"] + "** — No vulnerability was confirmed and no lead is "
+                    "open, but this is not a clean result: static coverage of this program was "
+                    "limited. " + _limit_sentence(limits[0])]
         return ["> **" + T["plain_h"] + "** — No vulnerability was confirmed and no lead remains "
                 "open in this program. It is still good practice to keep it up to date."]
     risk = risk_word[rv["risk"]["confirmed"]]
@@ -834,6 +876,9 @@ def _plain_exec_summary(rv: Dict[str, Any], miss: List[str]) -> List[str]:
         out.append(f"{_plural(len(open_leads), 'possible issue still needs', 'possible issues still need')} "
                    "to be checked before anyone can say whether "
                    f"{'it is' if len(open_leads) == 1 else 'they are'} real.")
+    if limits:
+        out.append("Static coverage of this program was limited, so what follows may not be "
+                   "complete. " + _limit_sentence(limits[0]))
     if miss:
         out.append("The program also does not have some standard protections enabled ("
                    + ", ".join(sorted(miss)) + "): not vulnerabilities by themselves, but they "
@@ -915,6 +960,10 @@ def _executive_summary(session: Session, app_name: str, rv: Dict[str, Any]) -> L
           f"(7C), and **{c['observations']}** "
           f"{'observation that is not a vulnerability' if c['observations'] == 1 else 'observations that are not vulnerabilities'} "
           f"(7D, e.g. missing exploit mitigations).", ""]
+    if rv.get("coverage_limits"):
+        L += ["**Coverage limits.** Static coverage of this assessment is limited; the findings "
+              "below cover only what the tools could see:", ""]
+        L += [f"- {_limit_sentence(gap)}" for gap in rv["coverage_limits"]] + [""]
     L += _authority_sentences(rv)
     L += [f"The table counts confirmed vulnerabilities and unconfirmed leads by severity; a lead "
           f"is listed at the severity claimed for it, which is not demonstrated.", "",
@@ -1757,7 +1806,8 @@ def _detailed(session: Session, rv: Dict[str, Any]) -> List[str]:
     for bucket in ("confirmed", "unconfirmed", "refuted"):
         L += [f"### {heads[bucket]}", "", intros[bucket], ""]
         if not rv[bucket]:
-            L += [T["none_" + bucket], ""]
+            limited = bucket == "unconfirmed" and rv.get("coverage_limits")
+            L += [T["none_unconfirmed_limited" if limited else "none_" + bucket], ""]
             continue
         for f in rv[bucket]:
             num = rv["sections"].get(str(f.get("id")), "")
@@ -1801,6 +1851,9 @@ def _conclusions(app_name: str, rv: Dict[str, Any]) -> List[str]:
     else:
         found = "No vulnerability was confirmed with evidence during the activity."
     body = [f"The confirmed risk-exposure profile of **{app_name}** is **{conf}**. {found}", ""]
+    if rv.get("coverage_limits"):
+        body += ["Static coverage was limited, so the assessment of what the tools could not see "
+                 "is incomplete. " + _limit_sentence(rv["coverage_limits"][0]), ""]
     if c["unconfirmed"]:
         body += [f"{_plural(c['unconfirmed'], 'lead remains', 'leads remain')} to validate (7B); "
                  f"if all were confirmed, the risk would be {pot}. Until they are validated or "
