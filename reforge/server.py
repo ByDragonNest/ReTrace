@@ -2148,7 +2148,8 @@ async def validate_findings(pid: str):
     if not s:
         raise HTTPException(404, "project not found")
     from . import finding_validator as _fv
-    return _fv.validate_session(s)
+    # The grounded review reads the target and the evidence records: off the event loop.
+    return await asyncio.to_thread(_fv.validate_session, s)
 
 
 @app.get("/api/projects/{pid}/source-to-sink")
