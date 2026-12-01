@@ -1,12 +1,12 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "229ecef",
+  "commit": "673809d",
   "harness_version": "1",
   "model": "scripted:reference",
   "prompt_versions": {
    "dynamic_analysis": "a2bdacc50e9d",
-   "reforge_system": "fbc7d95677ca",
+   "reforge_system": "e32e39756ea4",
    "static_analysis": "521aa976f8d9"
   },
   "provider": "anthropic",
@@ -19,7 +19,7 @@
     "context": "single",
     "history": "a7bd2ab1c1d481d2",
     "messages": 2,
-    "system": "c69a3cd9a279ce4b",
+    "system": "effff7ff13563108",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -33,6 +33,7 @@
      "ghidra__get_xrefs_to",
      "ghidra__list_functions",
      "ghidra__list_imports",
+     "ghidra__list_strings",
      "list_artifacts",
      "parse_artifact",
      "read_artifact",
@@ -65,7 +66,7 @@
     "context": "single",
     "history": "ac1e338545ee8a05",
     "messages": 4,
-    "system": "cf8529b34e4e4a3b",
+    "system": "8880e3d9b6ac9823",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -79,6 +80,7 @@
      "ghidra__get_xrefs_to",
      "ghidra__list_functions",
      "ghidra__list_imports",
+     "ghidra__list_strings",
      "list_artifacts",
      "parse_artifact",
      "read_artifact",
@@ -112,7 +114,7 @@
     "context": "single",
     "history": "bcc13c567a2bfc15",
     "messages": 6,
-    "system": "cf8529b34e4e4a3b",
+    "system": "8880e3d9b6ac9823",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -126,6 +128,7 @@
      "ghidra__get_xrefs_to",
      "ghidra__list_functions",
      "ghidra__list_imports",
+     "ghidra__list_strings",
      "list_artifacts",
      "parse_artifact",
      "read_artifact",
@@ -150,7 +153,7 @@
     "context": "single",
     "history": "07a5b8e71625a9a4",
     "messages": 8,
-    "system": "cf8529b34e4e4a3b",
+    "system": "8880e3d9b6ac9823",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -164,6 +167,7 @@
      "ghidra__get_xrefs_to",
      "ghidra__list_functions",
      "ghidra__list_imports",
+     "ghidra__list_strings",
      "list_artifacts",
      "parse_artifact",
      "read_artifact",

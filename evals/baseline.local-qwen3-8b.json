@@ -5,13 +5,15 @@
   "kind": "live",
   "model": "qwen3:8b",
   "notes": [
+   "Recorded at 4,096 served context; superseded after W2-15 (Ollama context fix). Recorded on the pre-W2-1/W2-3/W2-5 tree: do not compare a post-merge live run with it.",
    "Ollama 0.40.16 on a 16 GB M4; qwen3:8b Q4_K_M loaded at context_length 4096 although local_num_ctx was 16384 (the option does not reach Ollama through /v1).",
    "repeat 1 ran in the same process as a repeat that crashed on a closed event loop (fixed in a60997e); that repeat is excluded. Its cassette replays with zero drift.",
    "repeat 2: the 24th request failed because the Ollama server stopped (counted as a crash).",
    "wall time per run: 1954 s, 1933 s, 2376 s."
   ],
   "provider": "local",
-  "repeats": 3
+  "repeats": 3,
+  "status": "recorded at 4,096 served context; superseded after W2-15"
  },
  "runs": [
   {
