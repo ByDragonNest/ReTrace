@@ -17,6 +17,7 @@ from . import sinks
 from . import static_analysis
 from .llm import ToolCall, get_llm
 from . import llm as _llm_mod
+from . import llm_context
 from .knowledge import get_kb
 from .mcp_host import MCPHost
 from . import policy
@@ -47,20 +48,12 @@ def _short(s: str, n: int = 160) -> str:
     return s if len(s) <= n else s[:n] + "…"
 
 
-def _history_tokens(messages: List[Dict[str, Any]]) -> int:
-    """Rough token estimate (~4 chars/token) of the neutral history sent to the model."""
-    chars = 0
-    for m in messages:
-        c = m.get("content")
-        if isinstance(c, str):
-            chars += len(c)
-        if m.get("text"):
-            chars += len(m["text"])
-        for tc in m.get("tool_calls", []):
-            chars += len(str(tc.get("input", "")))
-        for r in m.get("results", []):
-            chars += len(str(r.get("content", "")))
-    return chars // 4
+def _history_tokens(messages: List[Dict[str, Any]], system: str = "",
+                    tools: Optional[List[Dict[str, Any]]] = None) -> int:
+    """Rough token estimate (~4 chars/token) of a request: the history, and the system prompt and
+    tool definitions when given (they were left out before W2-8, so the 85% warning fired with
+    the real prompt at about 100%). The loop uses `llm_context.shape`'s figure for the view."""
+    return llm_context.tokens(llm_context.request_chars(system, messages, tools or []))
 
 
 # Auto-continue: how many times we nudge a stalled local model within one turn.
@@ -223,6 +216,33 @@ FINDINGS_REVIEW = {
 }
 #: Meta tools a role may add to its list with `meta_tools:` in its front matter (team._parse).
 ROLE_META_TOOLS = {"findings_review": FINDINGS_REVIEW}
+
+#: read_evidence's grep: at most this many characters, split on "|" into at most this many
+#: plain-text terms (no regex: nothing the model writes can make the search slow).
+READ_GREP_MAX_CHARS = 64
+READ_GREP_MAX_TERMS = 8
+#: One grep line as shown, and how much of a stored output is read from disk at most.
+_READ_LINE_CHARS = 240
+_READ_FILE_SLACK = 8192
+
+READ_EVIDENCE = {
+    "name": "read_evidence",
+    "description": ("Read-only. Read a stored tool result again by its evidence id (e.g. E-0007): "
+                    "the rest of a result that was cut, or an older result shown as a short "
+                    "stub. offset and length page through it in characters; grep returns the "
+                    "lines that contain a text (plain text, not a regex, any case; 'strcpy|memcpy' "
+                    "finds either) with their line numbers and offsets. The id stays the one to "
+                    "cite."),
+    "input_schema": {"type": "object", "properties": {
+        "id": {"type": "string", "description": "Evidence id, e.g. E-0007."},
+        "offset": {"type": "integer", "description": "First character to return (default 0)."},
+        "length": {"type": "integer",
+                   "description": "Characters to return (default and maximum: one result's limit)."},
+        "grep": {"type": "string",
+                 "description": f"Text to find, at most {READ_GREP_MAX_CHARS} characters; "
+                                "'a|b' finds either."}},
+        "required": ["id"]},
+}
 
 ATTACK_SURFACE = {
     "name": "attack_surface",
@@ -713,7 +733,18 @@ def _full_meta(session: Session, registry: "ToolRegistry | None" = None) -> List
         meta.remove(READ_ARTIFACT)
     if getattr(session, "leads", None):
         meta.append(REVIEW_LEADS)
+    if evidence_hidden(session):
+        meta.append(READ_EVIDENCE)
     return meta
+
+
+def evidence_hidden(session: Session) -> bool:
+    """Some tool output in this agent's view was cut or shortened to a stub (`llm_context`), so
+    read_evidence is offered: it appears when a cut note or a stub names it, never before. The
+    team lead runs no analysis tool and reads results through its roles: never."""
+    if getattr(session, "_lead_mode", False) and not getattr(session, "active_role", None):
+        return False
+    return bool(getattr(session, "_evidence_hidden", False))
 
 
 def work_mode(session: Session) -> str:
@@ -744,6 +775,8 @@ def local_meta_names(session: Session, debugger: bool = False) -> set:
     names.update(str(n) for n in (getattr(session, "active_role", None) or {}).get("meta_tools")
                  or [])
     names.update((getattr(session, "_meta_loaded", None) or {}).get(_meta_key(session), ()))
+    if evidence_hidden(session):
+        names.add("read_evidence")
     return names
 
 
@@ -751,7 +784,7 @@ def local_meta_names(session: Session, debugger: bool = False) -> set:
 _META_NAMES = {"search_tools", "add_finding", "consult_methodology", "attack_surface",
                "vuln_checklist", "exploitability", "record_dataflow", "workflow_status",
                "wait_for_reload", "list_artifacts", "read_artifact", "parse_artifact",
-               "review_leads"}
+               "review_leads", "read_evidence"}
 
 
 def _phase_meta(session: Session) -> set:
@@ -1582,6 +1615,108 @@ async def _handle_consult(session, args) -> str:
             f"relevant, in the finding's recommendation field. Available references: {refs}.")
 
 
+def _stored_output(session, rec: Dict[str, Any]) -> tuple:
+    """(text, complete) for one evidence record of THIS project: the full output from the
+    project's own evidence directory when one was written, else the stored excerpt.
+
+    The path is rebuilt from the project id and the evidence id, never taken from the record:
+    a `raw_ref` from an imported or edited project must not name a file elsewhere. A symlink, a
+    path outside the directory or a deleted project is refused (read as the excerpt)."""
+    from . import workspace
+    excerpt = str(rec.get("raw_excerpt") or rec.get("summary") or "")
+    if not rec.get("raw_ref"):
+        return excerpt, not rec.get("truncated")
+    try:
+        base = (workspace.project_dir(session.id) / "evidence").resolve()
+        path = base / f"{rec['id']}.txt"
+        if path.is_symlink() or not path.resolve().is_relative_to(base) or not path.is_file():
+            return excerpt, False
+        limit = int(getattr(config, "TOOL_OUTPUT_MAX_CHARS", 200000) or 200000) + _READ_FILE_SLACK
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read(limit)
+        return text, len(text) < limit
+    except Exception as exc:  # noqa: BLE001 - unreadable: the excerpt is what there is
+        log.warning("[%s] stored output of %s unreadable (%s)", session.id, rec.get("id"),
+                    type(exc).__name__)
+        return excerpt, False
+
+
+def _int_arg(value: Any, default: int) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def read_evidence(session, args: Dict[str, Any]) -> tuple:
+    """read_evidence: (text for the model, is_error). Read-only: nothing is stored or logged as
+    an investigation step, and no new evidence id is made (the record's own id is the one to
+    cite, so what a finding can cite is unchanged).
+
+    Only this project's evidence (`session.evidence`), within a role's artifact scope
+    (`team.evidence_allowed`). Bounded: at most one result's cap (`llm_context.result_cap`) per
+    call; grep is plain text, at most READ_GREP_MAX_CHARS, split on "|" into at most
+    READ_GREP_MAX_TERMS terms, matched line by line (no regex). The output is redacted whole
+    before it is sliced, and framed as the target's data under the record's evidence id.
+    """
+    from . import team as _team
+    eid = str(args.get("id") or args.get("evidence_id") or "").strip()
+    if not _EVIDENCE_ID.fullmatch(eid):
+        return ("read_evidence needs an evidence id as ReTrace writes it on a frame's opening "
+                "marker, e.g. E-0007."), True
+    rec = next((e for e in getattr(session, "evidence", None) or []
+                if str(e.get("id")) == eid), None)
+    if rec is None:
+        return (f"{eid} is not in this project's evidence. Use an id from a frame's opening "
+                "marker or a stub in this conversation."), True
+    why = _team.evidence_allowed(session, rec)
+    if why:
+        return why, True
+    grep = args.get("grep")
+    grep = "" if grep is None else str(grep)
+    if len(grep) > READ_GREP_MAX_CHARS:
+        return (f"grep is limited to {READ_GREP_MAX_CHARS} characters; look for a shorter text "
+                "(a function or API name)."), True
+    terms = [t.strip().lower() for t in grep.split("|") if t.strip()][:READ_GREP_MAX_TERMS]
+    text, complete = _stored_output(session, rec)
+    # Redacted whole, then sliced: a slice boundary inside a secret must not leave a stub of it.
+    text = _evidence_redact(text, session)
+    cap = llm_context.result_cap(session) or READ_ARTIFACT_MAX_CHARS
+    total = len(text)
+    source = llm_context.safe_tool_label(rec.get("tool_name") or rec.get("source"))
+    stored = "" if complete else " Only this much of the output was stored."
+    if terms:
+        rows, shown, matches = [], 0, 0
+        offset = 0
+        for n, line in enumerate(text.splitlines(keepends=True), start=1):
+            low = line.lower()
+            if any(t in low for t in terms):
+                matches += 1
+                row = f"L{n} @{offset}: {line.rstrip()[:_READ_LINE_CHARS]}"
+                if shown + len(row) + 1 <= cap:
+                    rows.append(row)
+                    shown += len(row) + 1
+            offset += len(line)
+        head = (f"{eid}: {matches} line(s) of {total} characters contain the text"
+                + (f"; {len(rows)} shown (read_evidence with an offset reads around one)"
+                   if len(rows) < matches else "") + "." + stored)
+        if not matches:
+            return head + " Try another term, or page with offset.", False
+        return head + frame_untrusted(source, "\n".join(rows), evidence_id=eid,
+                                      session=session), False
+    offset = max(0, min(_int_arg(args.get("offset"), 0), total))
+    length = max(1, min(_int_arg(args.get("length"), cap), cap))
+    part = text[offset:offset + length]
+    end = offset + len(part)
+    head = (f"{eid}: characters {offset}-{end} of {total}."
+            + (f" More: read_evidence with offset {end}." if end < total else "") + stored)
+    # Not cut again by the frame: the slice is within the cap, and the text is redacted already
+    # (the frame's pass is idempotent), so no second cut note with a slice-relative offset.
+    return head + frame_untrusted(source, part, evidence_id=eid, session=session), False
+
+
 def _mitigation_key(name: str) -> Optional[str]:
     """The exploitability key for a hardening mitigation name (hardening.py labels, or a
     "Missing mitigation: …" finding title). None for the ones exploitability does not weigh."""
@@ -1931,7 +2066,8 @@ def _redact_cut(text: Any, limit: int, session: Any = None) -> str:
 
 
 def frame_untrusted(source: str, text: str, *, evidence_id: Optional[str] = None,
-                    max_chars: Optional[int] = None, session: Any = None) -> str:
+                    max_chars: Optional[int] = None, session: Any = None,
+                    cut: Optional[Dict[str, int]] = None) -> str:
     """Wrap target-derived `text` in a nonce frame the text cannot spoof or close.
 
     In this order: masks the content wrote are defused (only ReTrace's redaction may write one),
@@ -1941,12 +2077,16 @@ def frame_untrusted(source: str, text: str, *, evidence_id: Optional[str] = None
     Each marker sits on a line of its own, with a newline before the opening one and after the
     closing one, and its line is checked to pass both redaction profiles unchanged: a marker
     sharing a line with `password=` lost its `[END` to the value it was taken for. `session`
-    supplies the project's fingerprint key.
+    supplies the project's fingerprint key. `cut`, when given, receives where the payload was
+    cut (`at`, in the redacted text) and its length (`total`), if it was.
     """
     payload = _frame_redact(defuse_markers(str(text or ""), _MASK_TAGS), session)
     if max_chars and len(payload) > max_chars:
         total = len(payload)
-        payload = _cut(payload, max_chars) + f"\n…(output truncated: {total} total characters)"
+        payload = _cut(payload, max_chars)
+        if cut is not None:
+            cut.update(at=len(payload), total=total)
+        payload += f"\n…(output truncated: {total} total characters)"
     payload = defuse_markers(payload)
     nonce = secrets.token_hex(8)
     while nonce in payload:                      # 2**-64 per frame, but cheap to rule out
@@ -2236,10 +2376,18 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
     # Cap what we feed back to the model so the context window doesn't fill up over many steps,
     # and frame it as DATA so the model does not treat embedded text as instructions.
     # The frame redacts (its own seam) and only then cuts to the cap.
-    cap = getattr(config, "TOOL_RESULT_MAX_CHARS", 0) or None
+    # The cap is a share of the model's real context, at most tool_result_max_chars (W2-8).
+    cap = llm_context.result_cap(session)
+    cut: Dict[str, int] = {}
+    content = frame_untrusted(qualified, raw_text, evidence_id=eid, max_chars=cap,
+                              session=session, cut=cut)
+    if cut and eid:
+        # ReTrace's own line, outside the frame (what is inside is data, never instructions):
+        # the full output is stored, and this is where reading on starts. The stored text is
+        # redacted as the frame's was, so the offset is the same in both.
+        content += llm_context.cut_line(eid, cut["at"], cut["total"])
     return {"executed": True, "is_error": is_err, "text": out_text, "evidence_id": eid,
-            "raw": res, "content": frame_untrusted(qualified, raw_text, evidence_id=eid,
-                                                   max_chars=cap, session=session)}
+            "raw": res, "content": content}
 
 
 def call_signature(name: str, args: Any) -> str:
@@ -2315,6 +2463,15 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
         await session.emit("tool_result", tool="findings_review", text=f"{n} finding(s) listed",
                            is_error=False, meta=True)
         return {"id": tc.id, "content": head + body, "is_error": False}
+
+    if tc.name == "read_evidence":
+        await session.emit("tool_call", tool="read_evidence", args=args, gated=False, meta=True)
+        text, is_err = read_evidence(session, args)
+        log.info("[%s] 📄 read_evidence -> %s (%d chars)", session.id, "ERR" if is_err else "ok",
+                 len(text))
+        await session.emit("tool_result", tool="read_evidence", text=_redact_cut(text, 200, session),
+                           is_error=is_err, meta=True)
+        return {"id": tc.id, "content": text, "is_error": is_err}
 
     if tc.name == "review_leads":
         leads = getattr(session, "leads", []) or []
@@ -2714,18 +2871,21 @@ async def _ensure_static(session: Session) -> None:
 
 
 def _metered_call(session: Session, llm, provider: str, model: str, *, sys_prompt: str,
-                  tools: List[Dict[str, Any]], step: int, phase: str):
+                  tools: List[Dict[str, Any]], step: int, phase: str,
+                  messages: Optional[List[Dict[str, Any]]] = None):
     """The accounting for one agent-loop model call (`llm_cost.MeteredCall`, shared with every
     other call site). Opening it checks the spend ceiling before anything is sent (raising
     `model_gateway.BudgetExceeded`) against the live session's spend: every role of a team run
     writes to the same `llm_usage`, so the budget is shared across roles. The request is bounded
-    from exactly what is about to be sent (`sys_prompt`, the session's messages, `tools`). A call
+    from exactly what is about to be sent (`sys_prompt`, the view of the session's messages that
+    `llm_context.shape` built, `tools`). A call
     on the analyst's own compute (loopback or a declared lab host, judged from the endpoint the
     client `llm` calls) is never refused; a `local` provider pointed anywhere else is unpriced."""
     from . import llm_cost
 
+    sent = session.messages if messages is None else messages      # the view, when shaped
     return llm_cost.MeteredCall(session, llm=llm, provider=provider, model=model,
-                                payload=[sys_prompt, session.messages, tools], step=step,
+                                payload=[sys_prompt, sent, tools], step=step,
                                 role=_run_role_name(session), phase=phase, cfg=config)
 
 
@@ -2826,6 +2986,7 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
     ctx_warned = False
     stagnation = 0
     session._call_counts = {}
+    session._evidence_hidden = False        # this agent's own view decides (llm_context.shape)
     if not getattr(session, "active_role", None):
         session._budget_refusal = None      # a new turn; a role's refusal stops its lead's turn
         session._exec_denials = 0           # denied runs of the target, lead and roles together
@@ -2833,28 +2994,15 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
         if getattr(session, "_budget_refusal", None) is not None:
             break                           # a role hit the ceiling: the analyst was told
         t_step = time.perf_counter()
+        # The model's real budget (W2-8): what the local server serves, or the configured cloud
+        # context. It sizes this step's view and the cap on each tool result.
+        budget = llm_context.budget_for(provider_name, llm)
+        session._ctx_budget = budget
         tools = build_tools(session, registry, provider=provider_name)
         # A search counts for the step after it and no longer: the list built above has used it,
         # so later steps go back to mode tools plus recency (a tool used meanwhile comes back).
-        # What was sent is kept so search_tools can say what its results pushed out.
         session.last_search = []
-        session._sent_tools = [str(t.get("name") or "") for t in tools]
         await session.emit("status", text=f"The model is thinking\u2026 (step {step})", busy=True)
-
-        approx_tok = _history_tokens(session.messages)
-        ctx = getattr(config, "LOCAL_NUM_CTX", 0) if provider_name == "local" else 0
-        if ctx:
-            pct = approx_tok / ctx
-            log.info("[%s] step %d/%d — LLM (tools=%d) — context ~%d tok (%.0f%% of num_ctx=%d)",
-                     session.id, step, max_steps, len(tools), approx_tok, pct * 100, ctx)
-            if pct >= 0.85 and not ctx_warned:
-                ctx_warned = True
-                log.warning("[%s] ⚠ context at %.0f%% of num_ctx — risk of truncation or a stall",
-                            session.id, pct * 100)
-                await session.emit("ctx_warning", tokens=approx_tok, ctx=ctx, pct=round(pct, 2))
-        else:
-            log.info("[%s] step %d/%d — calling the LLM (tools exposed=%d, context ~%d tok)",
-                     session.id, step, max_steps, len(tools), approx_tok)
 
         p_mode = _prompt_mode(session, provider_name)
         try:
@@ -2871,9 +3019,40 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
             sys_prompt = config.system_prompt(p_mode, provider=provider_name)
         if system_prompt is not None:
             sys_prompt = system_prompt(sys_prompt)
+        # What the model is sent of the history: complete while it fits, then older results as
+        # stubs, a working memory, and whole old steps left out if needed; requests and briefs
+        # always stay. `session.messages` itself is never changed (persistence, audit, resume).
+        view = llm_context.shape(session, session.messages, system=sys_prompt, tools=tools,
+                                 budget=budget, step=step, max_steps=max_steps)
+        session._evidence_hidden = view.hidden
+        if evidence_hidden(session) and not any(t.get("name") == "read_evidence" for t in tools):
+            tools = tools + [READ_EVIDENCE]      # from this step on (build_tools adds it next)
+        # What was sent is kept so search_tools can say what its results pushed out.
+        session._sent_tools = [str(t.get("name") or "") for t in tools]
+
+        approx_tok = view.tokens                 # system, history as sent, and tool definitions
+        num_ctx = budget.context if (budget is not None and provider_name == "local") else 0
+        if view.shaped:
+            log.info("[%s] context view: %d result(s) shortened, %d step(s) left out, ~%d of "
+                     "~%d tok", session.id, view.stubbed, view.dropped_steps, view.tokens,
+                     view.full_tokens)
+        if num_ctx:
+            pct = approx_tok / num_ctx
+            log.info("[%s] step %d/%d — LLM (tools=%d) — context ~%d tok (%.0f%% of num_ctx=%d)",
+                     session.id, step, max_steps, len(tools), approx_tok, pct * 100, num_ctx)
+            if pct >= 0.85 and not ctx_warned:
+                ctx_warned = True
+                log.warning("[%s] ⚠ context at %.0f%% of num_ctx — risk of truncation or a stall",
+                            session.id, pct * 100)
+                await session.emit("ctx_warning", tokens=approx_tok, ctx=num_ctx, pct=round(pct, 2))
+        else:
+            log.info("[%s] step %d/%d — calling the LLM (tools exposed=%d, context ~%d tok)",
+                     session.id, step, max_steps, len(tools), approx_tok)
+
         from . import model_gateway as _mg
         meter = _metered_call(session, llm, provider_name, model_name, sys_prompt=sys_prompt,
-                              tools=tools, step=step, phase=_phase_key(session))
+                              tools=tools, step=step, phase=_phase_key(session),
+                              messages=view.messages)
         try:
             meter.open()                    # the ceiling, before anything is sent
         except _mg.BudgetExceeded as exc:
@@ -2883,7 +3062,7 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
         # the provider may have billed it. Every call that returns gets a row with its duration,
         # whether or not the provider reported tokens (a local server often does not).
         with meter:
-            result = await llm.run(sys_prompt, session.messages, tools, _delta)
+            result = await llm.run(sys_prompt, view.messages, tools, _delta)
             usage_row = meter.settle(getattr(result, "usage", None) or {})
         last_text = result.text or last_text
         usage_row["step_ms"] = int(round((time.perf_counter() - t_step) * 1000))
