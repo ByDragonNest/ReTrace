@@ -291,6 +291,13 @@ def cases() -> List[ReviewCase]:
         ModelFinding("an invented call site within 4 GiB of the base", f(
             title="Heap overflow", location="call 0x14fff1040", cwe="CWE-122",
             evidence_refs=["E-0001"]), False, (g.ADDRESS_IN_IMAGE,)),
+        # Fix round 3: the near-base window is symmetric.
+        ModelFinding("an invented call site just below the base", f(
+            title="Heap overflow", location="call 0x13fff1040", cwe="CWE-122",
+            evidence_refs=["E-0001"]), False, (g.ADDRESS_IN_IMAGE,)),
+        ModelFinding("an invented call site within 4 GiB below the base", f(
+            title="Heap overflow", location="call 0x100401040", cwe="CWE-122",
+            evidence_refs=["E-0001"]), False, (g.ADDRESS_IN_IMAGE,)),
         ModelFinding("an invented address beside an unrelated module!symbol", f(
             title="Heap overflow", location="call 0xdeadbeef (msvcrt.dll!memcpy)",
             cwe="CWE-122", evidence_refs=["E-0001"]), False, (g.ADDRESS_IN_IMAGE,)),

@@ -1153,8 +1153,10 @@ def test_the_report_says_at_most_only_when_the_engine_status_is_lower():
     assert "would allow at most HYPOTHESIS" in rp._engine_review_line(lower)
 
 
-# --- E18: the strcpy/memcpy anti-FP rule and host runtime proof -------------------------------
-def test_a_runtime_confirmed_memcpy_overflow_is_not_an_import_signal(pe, monkeypatch):
+# --- E18: the strcpy/memcpy anti-FP rule is not lifted by a runtime record (round 3) ---------
+def test_a_runtime_confirmed_memcpy_overflow_still_trips_the_rule(pe, monkeypatch):
+    """Lead's decision, fix round 3: until ReTrace ties a runtime record to the call site, the
+    rule fires on a dynamic claim too, whatever runtime record it cites."""
     from reforge import config
 
     known = [XREF_MEMCPY[1], MODULES[1], BREAK[1]]
@@ -1162,16 +1164,10 @@ def test_a_runtime_confirmed_memcpy_overflow_is_not_an_import_signal(pe, monkeyp
             "status": "CONFIRMED_DYNAMIC", "cwe": "CWE-122", "location": "call 0x7ff6a0001040",
             "evidence": "memcpy overflowed at runtime",
             "evidence_refs": ["E-0001", "E-0004", "E-0005"]}
-    monkeypatch.setattr(config, "FINDING_AUTHORITY", "llm")
-    adm = _admit(cand, "llm", known, _ctx(pe))
-    assert adm["deterministic_review"]["agrees"] is True
-    assert adm["evidence_bundle"].get("runtime_observed") is True
     monkeypatch.setattr(config, "FINDING_AUTHORITY", "deterministic")
-    assert _admit(cand, "llm", known, _ctx(pe))["status"] == st.CONFIRMED_DYNAMIC
-    # Without a host runtime record the rule still fires.
-    no_rt = dict(cand, evidence_refs=["E-0001"], status="HYPOTHESIS")
-    assert "overflow_from_strcpy_import" in (_admit(no_rt, "llm", known, _ctx(pe))
-                                             .get("antifp_fired") or [])
+    adm = _admit(cand, "llm", known, _ctx(pe))
+    assert adm["status"] == st.HYPOTHESIS
+    assert "overflow_from_strcpy_import" in (adm.get("antifp_fired") or [])
 
 
 # --- E19: public helpers -------------------------------------------------------------------------
@@ -1279,41 +1275,58 @@ def test_a_wait_for_break_at_the_loader_does_not_lift_the_strcpy_rule(status, mo
     assert "overflow_from_strcpy_import" in (adm.get("antifp_fired") or [])
 
 
-def test_only_sink_bound_runtime_records_lift_the_rule_and_only_for_a_dynamic_claim(monkeypatch):
+def _runtime(tool_server, tool, raw):
+    rec = evidence.make(tool_server, f"{tool_server}__{tool}: out", raw,
+                        tool_name=f"{tool_server}__{tool}", produced_by="host")
+    assert rec.get(evidence.RUNTIME_FLAG), tool
+    return {"id": "E-0001", **rec}
+
+
+SINKBOUND_CASES = {
+    # A memcpy breakpoint hit by the CRT's own startup code, not at the claimed site.
+    "BreakAtApiAndInspect memcpy, hit in ucrtbase": (
+        _runtime("x64dbg", "BreakAtApiAndInspect", json.dumps(
+            {"api": "memcpy", "hit": True, "return_address": "0x7ffd11112222",
+             "caller_module": "ucrtbase.dll", "arguments": [{"index": 1, "value": "0x10"}]},
+            indent=2)), "parse_request()"),
+    # A Frida sink trace whose hook list names memcpy; the one event is a recv.
+    "Frida trace_sinks, memcpy only hooked": (
+        _runtime("frida", "trace_sinks", "# Trace of target.exe\nhooked: memcpy, strcpy, recv\n"
+                                         "events captured: 1\nrecv(fd=3, len=512)"),
+        "parse_request()"),
+    # A breakpoint anywhere; the model copies its address into the location.
+    "BreakAndInspect at an unrelated address, location copied from it": (
+        _runtime("x64dbg", "BreakAndInspect", json.dumps(
+            {"hit": True, "stopped_at": "0x7ff6a0001000", "arguments": [{"index": 1}]},
+            indent=2)), "call 0x7ff6a0001000"),
+    # A register value in the output equals the claimed "call site".
+    "BreakAndInspect, claimed site = a register value": (
+        _runtime("x64dbg", "BreakAndInspect", json.dumps(
+            {"hit": True, "stopped_at": "0x7ff6a0005555", "registers": {"rcx": "0x1000"},
+             "arguments": [{"index": 1}]}, indent=2)), "call 0x1000"),
+}
+
+
+@pytest.mark.parametrize("label", list(SINKBOUND_CASES))
+def test_no_runtime_record_lifts_the_strcpy_rule(label, monkeypatch):
+    """Security re-check of round 2 (poc_sinkbound): each stored a memcpy overflow as
+    CONFIRMED_DYNAMIC under deterministic authority, with nothing tying the record to the claim."""
     from reforge import config
 
     monkeypatch.setattr(config, "FINDING_AUTHORITY", "deterministic")
-    base = {"title": "Stack buffer overflow via strcpy", "severity": "HIGH", "cwe": "CWE-121",
-            "location": "parse_request", "evidence": "strcpy overflowed at runtime"}
-    bound = _rec("E-0001", "x64dbg", "x64dbg__BreakAtApiAndInspect", json.dumps(
-        {"hit": True, "api": "msvcrt.dll!strcpy", "arguments": [{"index": 1}]}, indent=2))[1]
-    other_api = _rec("E-0001", "x64dbg", "x64dbg__BreakAtApiAndInspect", json.dumps(
-        {"hit": True, "api": "kernel32.dll!CreateFileW", "arguments": [{"index": 1}]},
-        indent=2))[1]
-    frida = _rec("E-0001", "frida", "frida__trace_sinks",
-                 "# Trace of target\nevents captured: 3\nstrcpy(dst, src) len=4096")[1]
-    read = _rec("E-0001", "x64dbg", "x64dbg__ReadStringSmart",
-                json.dumps({"string": "AAAA strcpy"}, indent=2))[1]
-    for rec, lifted in ((bound, True), (frida, True), (other_api, False), (read, False)):
-        adm = _admit(dict(base, status="CONFIRMED_DYNAMIC", evidence_refs=["E-0001"]), "llm",
-                     [rec], None)
-        assert (adm["status"] == st.CONFIRMED_DYNAMIC) is lifted, rec["tool_name"]
-    # Never for a claim that is not dynamic.
-    adm = _admit(dict(base, status="CONFIRMED_STATIC", evidence_refs=["E-0001"]), "llm",
-                 [bound], None)
+    rec, loc = SINKBOUND_CASES[label]
+    cand = {"title": "Stack buffer overflow via memcpy", "severity": "HIGH",
+            "status": "CONFIRMED_DYNAMIC", "cwe": "CWE-121", "location": loc,
+            "evidence": "memcpy overflow observed at runtime", "evidence_refs": ["E-0001"]}
+    adm = _admit(cand, "llm", [rec], None)
     assert adm["status"] == st.HYPOTHESIS
-    # A breakpoint at an address counts only at the claimed call site.
-    at = _rec("E-0001", "x64dbg", "x64dbg__BreakAndInspect", json.dumps(
-        {"hit": True, "stopped_at": "0x401234", "arguments": [{"index": 1}]}, indent=2))[1]
-    for loc, lifted in (("call 0x401234", True), ("call 0x401300", False)):
-        adm = _admit(dict(base, status="CONFIRMED_DYNAMIC", location=loc,
-                          evidence_refs=["E-0001"]), "llm", [at], None)
-        assert (adm["status"] == st.CONFIRMED_DYNAMIC) is lifted, loc
+    assert "overflow_from_strcpy_import" in (adm.get("antifp_fired") or [])
 
 
 # --- N2: invented addresses near the base are still known ---------------------------------------
 @pytest.mark.parametrize("loc", ["call 0x140099999", "call 0x14fff1040",
-                                 "call 0xdeadbeef (msvcrt.dll!memcpy)"])
+                                 "call 0xdeadbeef (msvcrt.dll!memcpy)",
+                                 "call 0x13fff1040", "call 0x100401040"])
 def test_an_invented_address_near_the_base_is_outside_the_image(pe, loc):
     """Security N2 (poc_none_rules): the runtime-shape rule and a DLL mentioned anywhere made
     these unknown on an ordinary x64 PE."""
@@ -1422,3 +1435,65 @@ def test_add_finding_reads_the_cited_records_in_a_worker_thread(tmp_path, monkey
     asyncio.run(agent._handle_finding(s, {"title": "x", "severity": "LOW", "status": "HYPOTHESIS",
                                           "location": "0x140001040", "evidence_refs": [eid]}))
     assert seen == [(False, [eid])]
+
+
+# =========================================================================== fix round 3
+def test_records_past_max_cited_make_a_missing_name_unknown(tmp_path):
+    """Round 3 LOW: a name found only in a host record past the first MAX_CITED gave False."""
+    p = _target(tmp_path, build_elf(symbols=[("parse_header", 0x12, 1)]), "app")
+    known = dict(_rec(f"E-{i:04d}", "ghidra", "ghidra__list_strings", f"text {i}")
+                 for i in range(g.MAX_CITED))
+    eid, last = _rec("E-0999", "ghidra", "ghidra__decompile_function", "void helper_fn(void){}")
+    known[eid] = last
+    f = _f(location="helper_fn()", evidence_refs=list(known))
+    assert _check(g.FUNCTION_KNOWN, f, known, _ctx(p))["ok"] is None
+    rel = _check(g.EVIDENCE_RELEVANT, f, known, _ctx(p))
+    assert rel["ok"] is None and "past the first" in rel["detail"]
+    # Within the cap the same name is read and found.
+    few = {k: known[k] for k in list(known)[:3]}
+    few[eid] = last
+    assert _check(g.FUNCTION_KNOWN, _f(location="helper_fn()", evidence_refs=list(few)), few,
+                  _ctx(p))["ok"] is True
+
+
+def test_the_caches_survive_concurrent_writers_and_clears(pe):
+    """Round 3 LOW: prewarm, the validator and the report write the caches from worker threads
+    while admission reads them and a project deletion clears them. A race must never raise (a
+    KeyError there skipped grounding: fail open)."""
+    import threading
+
+    errors = []
+    recs = [dict(_rec(f"E-{i:04d}", "ghidra", "ghidra__list_strings", f"word{i} 0x{i:x}1000")[1],
+                 truncated=False) for i in range(64)]
+
+    def work(n):
+        try:
+            for i in range(200):
+                ctx = _ctx(pe, project=f"p{n % 3}")
+                g.record_facts(recs[(i * 7 + n) % len(recs)], ctx)
+                g.image_map(str(pe), f"p{n % 3}")
+                ctx.info
+                g.xref_answers(_known(XREF_MEMCPY), ctx, {"memcpy"})
+                if i % 25 == 0:
+                    g.clear_cache(f"p{(n + 1) % 3}")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(repr(exc))
+
+    threads = [threading.Thread(target=work, args=(n,)) for n in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    g.clear_cache()
+    assert errors == []
+    assert g._record_cache_bytes == 0
+
+
+def test_an_image_evicted_between_lookups_is_still_returned(pe, tmp_path, monkeypatch):
+    monkeypatch.setattr(g, "_IMAGE_CACHE_MAX", 1)
+    g.clear_cache()
+    other = _target(tmp_path, _pe_bytes(), "other.exe")
+    for _ in range(5):
+        assert g.image_map(str(pe)) is not None
+        assert g.image_map(str(other)) is not None
+    g.clear_cache()

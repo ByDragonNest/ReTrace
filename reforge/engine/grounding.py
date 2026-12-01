@@ -76,6 +76,7 @@ import functools
 import os
 import re
 import struct
+import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Set, Tuple
@@ -119,8 +120,9 @@ _GHIDRA_PIE_BASES = (0x100000, 0x10000)
 #: an ASLR runtime address (Linux PIE 0x55.., Windows 0x7ff6.., a DLL at 0x18..), not a fact the
 #: engine can refute without the runtime base.
 _RUNTIME_LOW, _RUNTIME_HIGH = 0x100000000, 0x800000000000
-#: An address this close above the preferred base is a claim about the image, not a runtime
-#: address: an invented `0x140099999` on a PE at 0x140000000 stays a known failure.
+#: An address this close to the preferred base (either side) is a claim about the image, not a
+#: runtime address: an invented `0x140099999` or `0x13fff1040` on a PE at 0x140000000 stays a
+#: known failure.
 _NEAR_BASE = 0x100000000
 
 #: Servers whose static output names code addresses and functions. `evidence_relevant` fails
@@ -444,9 +446,33 @@ def parse_image(buf: bytes, file_size: Optional[int] = None) -> Optional[ImageMa
     return None
 
 
+#: One lock for the four caches below: prewarm, the validator and the report write them from
+#: worker threads while admission and project deletion read and clear them.
+_CACHE_LOCK = threading.RLock()
+
 #: (path, size, mtime) -> (image map, projects that read it). Bounded.
 _IMAGE_CACHE: "OrderedDict[Any, Tuple[Optional[ImageMap], Set[str]]]" = OrderedDict()
 _IMAGE_CACHE_MAX = 8
+
+
+def _cache_get(cache: "OrderedDict[Any, Any]", key: Any) -> Any:
+    with _CACHE_LOCK:
+        hit = cache.get(key)
+        if hit is not None:
+            cache.move_to_end(key)
+        return hit
+
+
+def _cache_put(cache: "OrderedDict[Any, Any]", key: Any, value: Any, limit: int) -> Any:
+    """Store `value` (or keep the one another thread stored first) and evict the oldest."""
+    with _CACHE_LOCK:
+        if key in cache:
+            cache.move_to_end(key)
+            return cache[key]
+        cache[key] = value
+        while len(cache) > limit:
+            cache.popitem(last=False)
+        return value
 
 
 def _read_map(path: str, size: int) -> Optional[ImageMap]:
@@ -471,33 +497,35 @@ def image_map(path: Optional[str], project: str = "") -> Optional[ImageMap]:
     if not os.path.isfile(path) or st.st_size == 0:
         return None
     key = (os.path.abspath(path), st.st_size, st.st_mtime_ns)
-    hit = _IMAGE_CACHE.get(key)
+    hit = _cache_get(_IMAGE_CACHE, key)
     if hit is None:
-        hit = (_read_map(key[0], st.st_size), set())
-        _IMAGE_CACHE[key] = hit
-        while len(_IMAGE_CACHE) > _IMAGE_CACHE_MAX:
-            _IMAGE_CACHE.popitem(last=False)
-    _IMAGE_CACHE.move_to_end(key)
-    hit[1].add(project)
+        # Parsed outside the lock (it can take a while); the first thread to store it wins.
+        hit = _cache_put(_IMAGE_CACHE, key, (_read_map(key[0], st.st_size), set()),
+                         _IMAGE_CACHE_MAX)
+    with _CACHE_LOCK:
+        hit[1].add(project)
     return hit[0]
 
 
 def clear_cache(project: Optional[str] = None) -> None:
     """Forget what was parsed for `project` (a deleted project): its target's image map, its
     records' facts, its xref answers and import facts. Everything when `project` is None."""
-    if project is None:
-        _IMAGE_CACHE.clear()
-        _IMPORT_CACHE.clear()
-        _RECORD_CACHE.clear()
-        _XREF_CACHE.clear()
-        return
-    for key, (_img, owners) in list(_IMAGE_CACHE.items()):
-        owners.discard(project)
-        if not owners:
-            del _IMAGE_CACHE[key]
-    for cache in (_IMPORT_CACHE, _RECORD_CACHE, _XREF_CACHE):
-        for key in [k for k in cache if k[0] == project]:
-            del cache[key]
+    global _record_cache_bytes
+    with _CACHE_LOCK:
+        if project is None:
+            _IMAGE_CACHE.clear()
+            _IMPORT_CACHE.clear()
+            _RECORD_CACHE.clear()
+            _XREF_CACHE.clear()
+        else:
+            for key, (_img, owners) in list(_IMAGE_CACHE.items()):
+                owners.discard(project)
+                if not owners:
+                    del _IMAGE_CACHE[key]
+            for cache in (_IMPORT_CACHE, _RECORD_CACHE, _XREF_CACHE):
+                for key in [k for k in cache if k[0] == project]:
+                    del cache[key]
+        _record_cache_bytes = sum(size for _f, size in _RECORD_CACHE.values())
 
 
 # --------------------------------------------------------------------------- import facts
@@ -518,11 +546,9 @@ _IMPORT_CACHE_MAX = 8
 
 def _import_info(imports: FrozenSet[str], project: str = "") -> ImportInfo:
     key = (project, imports)
-    hit = _IMPORT_CACHE.get(key)
+    hit = _cache_get(_IMPORT_CACHE, key)
     if hit is None:
-        hit = _IMPORT_CACHE[key] = _compute_import_info(imports)
-        while len(_IMPORT_CACHE) > _IMPORT_CACHE_MAX:
-            _IMPORT_CACHE.popitem(last=False)
+        hit = _cache_put(_IMPORT_CACHE, key, _compute_import_info(imports), _IMPORT_CACHE_MAX)
     return hit
 
 
@@ -675,6 +701,12 @@ def _ids(refs: Iterable[str]) -> str:
     return ", ".join(r for r in refs if _EVIDENCE_ID.fullmatch(str(r)))
 
 
+def _host_cited_count(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]]
+                      ) -> int:
+    return sum(1 for _r, rec in _cited(finding, known)
+               if _ev.is_tool_record(rec) and _ev.is_host_produced(rec))
+
+
 def _host_cited(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]]
                 ) -> List[Tuple[str, Mapping[str, Any]]]:
     """Cited tool records ReTrace's own host produced: the only ones that ground a claim. At
@@ -750,20 +782,21 @@ def record_facts(rec: Mapping[str, Any], ctx: Context) -> RecordFacts:
            str(rec.get("summary") or "")[:300], tuple(sorted((str(k), str(v)[:200])
                                                              for k, v in loc.items())),
            ctx.read_raw is not None)
-    hit = _RECORD_CACHE.get(key) if rec.get("hash") else None
+    hit = _cache_get(_RECORD_CACHE, key) if rec.get("hash") else None
     if hit is not None:
-        _RECORD_CACHE.move_to_end(key)
         return hit[0]
     text, complete = _record_text(rec, ctx)
     hexes = {int(m.group(1), 16) for rx in (_HEXWORD_RE, _LABEL_RE) for m in rx.finditer(text)}
     facts = RecordFacts(_words_of(text), frozenset(hexes), complete)
     if rec.get("hash"):
-        _RECORD_CACHE[key] = (facts, len(text))
-        _record_cache_bytes += len(text)
-        while _RECORD_CACHE and (len(_RECORD_CACHE) > _RECORD_CACHE_MAX
-                                 or _record_cache_bytes > _RECORD_CACHE_BYTES):
-            _k, (_f, size) = _RECORD_CACHE.popitem(last=False)
-            _record_cache_bytes -= size
+        with _CACHE_LOCK:
+            if key not in _RECORD_CACHE:
+                _RECORD_CACHE[key] = (facts, len(text))
+                _record_cache_bytes += len(text)
+            while _RECORD_CACHE and (len(_RECORD_CACHE) > _RECORD_CACHE_MAX
+                                     or _record_cache_bytes > _RECORD_CACHE_BYTES):
+                _k, (_f, size) = _RECORD_CACHE.popitem(last=False)
+                _record_cache_bytes -= size
     return facts
 
 
@@ -1148,7 +1181,7 @@ def _outside_unknown(finding: Mapping[str, Any], known: Mapping[str, Mapping[str
     if _runtime_cited(finding, known):
         return ("it may be a runtime (ASLR) address, and no cited x64dbg GetModuleList record "
                 "gives the target's base")
-    near = img.base <= value < img.base + _NEAR_BASE
+    near = abs(value - img.base) < _NEAR_BASE
     if img.bits == 64 and _RUNTIME_LOW <= value < _RUNTIME_HIGH and not near:
         return "it has the shape of a 64-bit runtime (ASLR) address"
     return ""
@@ -1182,9 +1215,8 @@ def _parse_answer(rec: Mapping[str, Any], sym: str, ctx: Context
 
     key = (ctx.project, rec.get("hash"), rec.get("raw_ref"), bool(rec.get("truncated")), sym,
            ctx.read_raw is not None)
-    hit = _XREF_CACHE.get(key) if rec.get("hash") else None
+    hit = _cache_get(_XREF_CACHE, key) if rec.get("hash") else None
     if hit is not None:
-        _XREF_CACHE.move_to_end(key)
         return hit
     body = str(rec.get("raw_excerpt") or "")
     read_whole = not rec.get("truncated")
@@ -1218,9 +1250,7 @@ def _parse_answer(rec: Mapping[str, Any], sym: str, ctx: Context
         why = "the answer filled a page"
     out = (sites, not why, why)
     if rec.get("hash"):
-        _XREF_CACHE[key] = out
-        while len(_XREF_CACHE) > _XREF_CACHE_MAX:
-            _XREF_CACHE.popitem(last=False)
+        out = _cache_put(_XREF_CACHE, key, out, _XREF_CACHE_MAX)
     return out
 
 
@@ -1348,7 +1378,8 @@ def check_function_known(finding: Mapping[str, Any], known: Mapping[str, Mapping
     located = {s.get("function", "").lower(): a.ref for a in answers for s in a.sites
                if s.get("function")}
     cited_words: Dict[str, str] = {}
-    unread = False
+    # Host records beyond MAX_CITED are not read, so a name may be in them: unknown, not absent.
+    unread = _host_cited_count(finding, known) > MAX_CITED
     for ref, rec in _host_cited(finding, known):          # host records only (ADR 0007)
         facts = record_facts(rec, ctx)
         unread = unread or not facts.complete
@@ -1507,6 +1538,8 @@ def check_evidence_relevant(finding: Mapping[str, Any], known: Mapping[str, Mapp
     # canonical sink -> the name as the finding wrote it (for the detail)
     sinks = {_canon(s): s for s in named_sinks(finding)}
     unread: List[str] = []
+    if _host_cited_count(finding, known) > MAX_CITED:
+        unread.append(f"the host records past the first {MAX_CITED}")
     decompiled: List[str] = []
     for ref, rec in tools:
         facts = record_facts(rec, ctx)
@@ -1882,37 +1915,3 @@ def caps(checks: Optional[Iterable[Mapping[str, Any]]]) -> bool:
     """True when a failed check caps the status under deterministic authority."""
     return any(c.get("check") in CAPPING for c in failed(checks))
 
-
-# --------------------------------------------------------------------------- runtime proof of a sink
-#: Host runtime tools whose output is bound to a sink call: a breakpoint on the API itself, the
-#: arguments read at a call, a Frida trace of sink calls. WaitForBreak (the loader's system
-#: breakpoint), MemoryRead, ReadStringSmart and stack listings observe the process, not the sink.
-SINK_BOUND_TOOLS = frozenset({("x64dbg", "BreakAtApiAndInspect"), ("x64dbg", "ReadCallArguments"),
-                              ("frida", "trace_sinks"), ("frida", "trace_custom_apis")})
-#: A breakpoint at an address is bound to the claim only when it is at the claimed call site.
-ADDRESS_BOUND_TOOLS = frozenset({("x64dbg", "BreakAndInspect")})
-
-
-def sink_bound_runtime(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]],
-                       sinks: Iterable[str], ctx: Optional[Context] = None) -> str:
-    """The id of a cited host runtime record that observed one of `sinks` (by name) or the
-    claimed call site (by address), or "". What the strcpy/memcpy anti-FP rule accepts as
-    runtime corroboration (ADR 0007 rule 3, W2-9 fix round 2)."""
-    ctx = ctx or Context()
-    wanted = {_canon(s) for s in sinks}
-    claims = location_claims(finding.get("location"), ctx.target_name)
-    addrs = {v for v, kind, _c, _t in claims.addresses if kind == "va"}
-    addrs |= {v for _n, v in claims.coded}
-    for ref, rec in _host_cited(finding, known):
-        if not _ev.is_runtime_record(rec):
-            continue
-        tool = (_ev.server_of(rec), _ev.tool_of(rec))
-        if tool not in SINK_BOUND_TOOLS and tool not in ADDRESS_BOUND_TOOLS:
-            continue
-        facts = record_facts(rec, ctx)
-        if addrs & facts.hexes:
-            return ref
-        if tool in SINK_BOUND_TOOLS and any(
-                _canon(w) in wanted for w in facts.words if len(w) <= 64):
-            return ref
-    return ""
