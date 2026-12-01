@@ -26,7 +26,8 @@
       "name": "decompile_callers",
       "risk_class": "safe_read",
       "capability": "Decompiles the callers of a function.",
-      "cost": "fast"
+      "cost": "fast",
+      "timeout_seconds": 240
     },
     {
       "name": "decompile_function",
@@ -206,7 +207,8 @@
       "name": "string_uses",
       "risk_class": "safe_read",
       "capability": "Lists the code that references a string.",
-      "cost": "fast"
+      "cost": "fast",
+      "timeout_seconds": 240
     },
     {
       "name": "write_memory",

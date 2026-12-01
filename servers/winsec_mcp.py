@@ -15,9 +15,11 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from typing import Any, Dict, List
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 
 mcp = FastMCP("winsec")
 CAP = 12000
@@ -50,9 +52,25 @@ def _cap(s: str) -> str:
     return s[:CAP] + "\n…(truncated)" if len(s) > CAP else s
 
 
-def _need_windows(what: str) -> str:
-    return (f"{what} requires Windows (current platform: {sys.platform}). "
-            "Run this MCP server on the test machine.")
+def _need_windows(what: str) -> ToolError:
+    return ToolError(f"{what} requires Windows (current platform: {sys.platform}). "
+                     "Run this MCP server on the test machine.")
+
+
+#: Wall-clock budgets of the walks that run one icacls (or sc) per object. Each stays below the
+#: host's `timeout_seconds` for its tool (manifests/winsec.json); when one runs out, the report
+#: says how far it got instead of the host abandoning the whole call.
+INSTALL_DIR_BUDGET = 200
+SERVICE_BUDGET = 400
+
+
+def _section(part) -> str:
+    """One part of a composite report: a part that cannot run says why, the others still run.
+    `part` is a lambda that calls the tool, so the call stays visible to the manifest scan."""
+    try:
+        return part()
+    except ToolError as e:
+        return f"(not available: {e})"
 
 
 def _run(cmd: List[str], timeout: int = 60) -> Dict[str, Any]:
@@ -136,8 +154,8 @@ def _has_write(rights: str) -> List[str]:
     return [r for r in DANGEROUS_RIGHTS if r in rights.upper()]
 
 
-def _audit_acl(target: str) -> Dict[str, Any]:
-    r = _run(["icacls", target])
+def _audit_acl(target: str, timeout: int = 60) -> Dict[str, Any]:
+    r = _run(["icacls", target], timeout=max(1, int(timeout)))
     if not r.get("ok"):
         return {"error": r.get("err")}
     findings = []
@@ -160,12 +178,12 @@ def acl_audit(path: str) -> str:
     runs elevated — or any file in its directory — that is a direct privilege escalation,
     typically CWE-732."""
     if not IS_WIN:
-        return _need_windows("acl_audit")
+        raise _need_windows("acl_audit")
     if not os.path.exists(path):
-        return f"path not found: {path}"
+        raise ToolError(f"path not found: {path}. Pass the absolute path of a file or directory.")
     res = _audit_acl(path)
     if "error" in res:
-        return f"icacls error: {res['error']}"
+        raise ToolError(f"icacls error: {res['error']}")
     lines = [f"# ACL: {path}"]
     if res["weak_aces"]:
         lines.append("\n🔴 **WEAK PERMISSIONS** — CWE-732 (Incorrect Permission Assignment)")
@@ -185,28 +203,38 @@ def install_dir_audit(directory: str, max_items: int = 400) -> str:
     access to untrusted principals. This is the check that finds 'any user can replace the EXE that
     the service runs as SYSTEM'. Run it against the whole install root, not just the main binary."""
     if not IS_WIN:
-        return _need_windows("install_dir_audit")
+        raise _need_windows("install_dir_audit")
     if not os.path.isdir(directory):
-        return f"directory not found: {directory}"
+        raise ToolError(f"directory not found: {directory}. Pass the absolute path of the "
+                        "installation directory.")
 
     weak: List[Dict[str, Any]] = []
     checked = 0
+    deadline = time.monotonic() + INSTALL_DIR_BUDGET
+    out_of_time = False
     for root, dirs, files in os.walk(directory):
         for name in list(dirs) + files:
             if checked >= max_items:
                 break
+            remaining = deadline - time.monotonic()
+            if remaining < 1:
+                out_of_time = True
+                break
             target = os.path.join(root, name)
             checked += 1
-            res = _audit_acl(target)
+            res = _audit_acl(target, timeout=min(60, remaining))
             if res.get("weak_aces"):
                 weak.append({"path": target, "aces": res["weak_aces"],
                              "executable": name.lower().endswith((".exe", ".dll", ".sys",
                                                                   ".ocx", ".cpl", ".scr"))})
-        if checked >= max_items:
+        if checked >= max_items or out_of_time:
             break
 
     lines = [f"# Install directory audit: {directory}",
              f"objects analysed: {checked}"]
+    if out_of_time:
+        lines.append(f"⚠ Stopped after {INSTALL_DIR_BUDGET}s with the walk incomplete: re-run on "
+                     "a subdirectory (the one holding the executables first).")
     if not weak:
         lines.append("\n✅ No object is writable by untrusted principals.")
         return "\n".join(lines)
@@ -239,7 +267,7 @@ def service_audit(service_name: str = "") -> str:
     non-admins reconfigure the service. Empty service_name audits every service, which is slower
     but is how you find the ones belonging to your target."""
     if not IS_WIN:
-        return _need_windows("service_audit")
+        raise _need_windows("service_audit")
 
     ps = r"""
     $svcs = Get-CimInstance Win32_Service | Select-Object Name,DisplayName,PathName,StartMode,StartName,State
@@ -247,9 +275,10 @@ def service_audit(service_name: str = "") -> str:
         "{0}|{1}|{2}|{3}|{4}" -f $_.Name,$_.PathName,$_.StartMode,$_.StartName,$_.State
     }
     """
+    deadline = time.monotonic() + SERVICE_BUDGET
     r = _powershell(ps)
     if not r.get("ok"):
-        return f"PowerShell error: {r.get('err')}"
+        raise ToolError(f"PowerShell error: {r.get('err')}")
 
     rows = []
     for line in r["out"].splitlines():
@@ -264,7 +293,11 @@ def service_audit(service_name: str = "") -> str:
             return f"no service matches '{service_name}'"
 
     findings = []
+    audited = 0
     for svc in rows:
+        if deadline - time.monotonic() < 65:
+            break
+        audited += 1
         path = (svc["path"] or "").strip()
         if not path:
             continue
@@ -290,13 +323,13 @@ def service_audit(service_name: str = "") -> str:
 
         exe = os.path.expandvars(exe.strip().strip('"'))
         if os.path.isfile(exe):
-            acl = _audit_acl(exe)
+            acl = _audit_acl(exe, timeout=20)
             if acl.get("weak_aces"):
                 findings.append({"service": svc["name"], "type": "writable_binary",
                                  "cwe": "CWE-732", "detail": exe,
                                  "aces": acl["weak_aces"], "privileged": privileged})
             d = os.path.dirname(exe)
-            dacl = _audit_acl(d)
+            dacl = _audit_acl(d, timeout=20)
             if dacl.get("weak_aces"):
                 findings.append({"service": svc["name"], "type": "writable_dir",
                                  "cwe": "CWE-732", "detail": d,
@@ -313,7 +346,10 @@ def service_audit(service_name: str = "") -> str:
                                          "cwe": "CWE-732", "detail": f"{label}: {ace}",
                                          "sddl": sddl, "privileged": privileged})
 
-    lines = [f"# Service audit ({len(rows)} analysed)"]
+    lines = [f"# Service audit ({audited} of {len(rows)} analysed)"]
+    if audited < len(rows):
+        lines.append(f"⚠ Stopped after {SERVICE_BUDGET}s: pass a service_name to audit the "
+                     "target's own services.")
     if not findings:
         lines.append("\n✅ No misconfiguration detected.")
         return "\n".join(lines)
@@ -340,15 +376,15 @@ def dll_hijack_candidates(path: str) -> str:
     Cross-check the result with Procmon (`procmon_dll_hijack_candidates`) for the runtime view,
     and with `acl_audit` on the application directory to confirm exploitability."""
     if not os.path.isfile(path):
-        return f"file not found: {path}"
+        raise ToolError(f"file not found: {path}. Pass the absolute path of the PE binary.")
     try:
         import pefile
     except ImportError:
-        return "pefile is not installed. Install it with: pip install pefile"
+        raise ToolError("pefile is not installed. Install it with: pip install pefile") from None
     try:
         pe = pefile.PE(path, fast_load=False)
     except Exception as e:  # noqa: BLE001
-        return f"PE parsing error: {e}"
+        raise ToolError(f"PE parsing error: {e}. Check that this is a valid PE file.") from None
 
     imports: List[Dict[str, str]] = []
     for attr, kind in (("DIRECTORY_ENTRY_IMPORT", "import"),
@@ -414,12 +450,12 @@ def signature_check(path: str) -> str:
     and which certificate signed it. An unsigned or invalidly signed binary means tampering cannot
     be detected, and it weakens every 'replace the binary' finding into a trivially exploitable one."""
     if not os.path.isfile(path):
-        return f"file not found: {path}"
+        raise ToolError(f"file not found: {path}. Pass the absolute path of the PE binary.")
     with open(path, "rb") as fh:
         if fh.read(2) != b"MZ":
-            return ("Authenticode applies to PE files only (this is not a PE). "
-                    "For an ELF check the distribution package signature instead "
-                    "(rpm --checksig / dpkg-sig) or any detached signatures.")
+            raise ToolError("Authenticode applies to PE files only (this is not a PE). "
+                            "For an ELF check the distribution package signature instead "
+                            "(rpm --checksig / dpkg-sig) or any detached signatures.")
     if not IS_WIN:
         try:
             import pefile
@@ -434,16 +470,17 @@ def signature_check(path: str) -> str:
                     "⚠ Not on Windows: the VALIDITY of the chain cannot be checked here. "
                     "Re-run on Windows for the full verdict.")
         except ImportError:
-            return "pefile is not installed and this is not Windows: cannot verify."
+            raise ToolError("pefile is not installed and this is not Windows: cannot verify. "
+                            "Install it with: pip install pefile") from None
         except Exception as e:  # noqa: BLE001
-            return f"error: {e}"
+            raise ToolError(f"could not read the signature directory: {e}") from None
 
     ps = (f"$s = Get-AuthenticodeSignature -LiteralPath {_ps_quote(path)}; "
           "\"$($s.Status)|$($s.StatusMessage)|$($s.SignerCertificate.Subject)|"
           "$($s.SignerCertificate.NotAfter)|$($s.TimeStamperCertificate.Subject)\"")
     r = _powershell(ps)
     if not r.get("ok"):
-        return f"PowerShell error: {r.get('err')}"
+        raise ToolError(f"PowerShell error: {r.get('err')}")
     parts = (r["out"].strip().splitlines() or [""])[0].split("|")
     status = parts[0] if parts else "Unknown"
     lines = [f"# Signature: {os.path.basename(path)}", f"status: **{status}**"]
@@ -470,17 +507,18 @@ def full_deployment_audit(exe_path: str, install_dir: str = "", service_name: st
     fastest way to get the local-privesc findings for a report. install_dir defaults to the
     directory containing exe_path."""
     if not os.path.isfile(exe_path):
-        return f"file not found: {exe_path}"
+        raise ToolError(f"file not found: {exe_path}. Pass the absolute path of the installed "
+                        "executable.")
     install_dir = install_dir or os.path.dirname(os.path.abspath(exe_path))
     blocks = [f"# Deployment audit: {os.path.basename(exe_path)}\n",
-              "## 1. Signature\n" + signature_check(exe_path),
-              "\n## 2. DLL hijacking (static)\n" + dll_hijack_candidates(exe_path)]
+              "## 1. Signature\n" + _section(lambda: signature_check(exe_path)),
+              "\n## 2. DLL hijacking (static)\n" + _section(lambda: dll_hijack_candidates(exe_path))]
     if IS_WIN:
-        blocks.append("\n## 3. ACL of the binary\n" + acl_audit(exe_path))
+        blocks.append("\n## 3. ACL of the binary\n" + _section(lambda: acl_audit(exe_path)))
         blocks.append("\n## 4. ACL of the install directory\n"
-                      + install_dir_audit(install_dir, max_items=250))
+                      + _section(lambda: install_dir_audit(install_dir, max_items=250)))
         if service_name:
-            blocks.append("\n## 5. Service\n" + service_audit(service_name))
+            blocks.append("\n## 5. Service\n" + _section(lambda: service_audit(service_name)))
     else:
         blocks.append("\n⚠ ACL/service checks skipped: not on Windows.")
     return _cap("\n".join(blocks))
