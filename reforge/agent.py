@@ -48,14 +48,6 @@ def _short(s: str, n: int = 160) -> str:
     return s if len(s) <= n else s[:n] + "…"
 
 
-def _history_tokens(messages: List[Dict[str, Any]], system: str = "",
-                    tools: Optional[List[Dict[str, Any]]] = None) -> int:
-    """Rough token estimate (~4 chars/token) of a request: the history, and the system prompt and
-    tool definitions when given (they were left out before W2-8, so the 85% warning fired with
-    the real prompt at about 100%). The loop uses `llm_context.shape`'s figure for the view."""
-    return llm_context.tokens(llm_context.request_chars(system, messages, tools or []))
-
-
 # Auto-continue: how many times we nudge a stalled local model within one turn.
 AUTO_CONTINUE_MAX = 4
 _NUDGE = ("Continue now with the next concrete action using a real tool call. "
@@ -744,7 +736,7 @@ def evidence_hidden(session: Session) -> bool:
     team lead runs no analysis tool and reads results through its roles: never."""
     if getattr(session, "_lead_mode", False) and not getattr(session, "active_role", None):
         return False
-    return bool(getattr(session, "_evidence_hidden", False))
+    return bool(session._evidence_hidden)
 
 
 def work_mode(session: Session) -> str:
@@ -1620,14 +1612,19 @@ def _stored_output(session, rec: Dict[str, Any]) -> tuple:
     project's own evidence directory when one was written, else the stored excerpt.
 
     The path is rebuilt from the project id and the evidence id, never taken from the record:
-    a `raw_ref` from an imported or edited project must not name a file elsewhere. A symlink, a
-    path outside the directory or a deleted project is refused (read as the excerpt)."""
+    a `raw_ref` from an imported or edited project must not name a file elsewhere. A symlinked
+    evidence directory or file, a path outside the directory or a deleted project is refused
+    (read as the excerpt)."""
     from . import workspace
     excerpt = str(rec.get("raw_excerpt") or rec.get("summary") or "")
     if not rec.get("raw_ref"):
         return excerpt, not rec.get("truncated")
     try:
-        base = (workspace.project_dir(session.id) / "evidence").resolve()
+        project = workspace.project_dir(session.id)
+        folder = project / "evidence"
+        if project.is_symlink() or folder.is_symlink():
+            return excerpt, False
+        base = folder.resolve()
         path = base / f"{rec['id']}.txt"
         if path.is_symlink() or not path.resolve().is_relative_to(base) or not path.is_file():
             return excerpt, False
@@ -1650,24 +1647,31 @@ def _int_arg(value: Any, default: int) -> int:
         return default
 
 
+READ_EVIDENCE_LEAD_REFUSAL = ("read_evidence is not a team lead's tool: delegate to the role that "
+                              "should read the record, naming its evidence id.")
+
+
 def read_evidence(session, args: Dict[str, Any]) -> tuple:
     """read_evidence: (text for the model, is_error). Read-only: nothing is stored or logged as
     an investigation step, and no new evidence id is made (the record's own id is the one to
     cite, so what a finding can cite is unchanged).
 
-    Only this project's evidence (`session.evidence`), within a role's artifact scope
-    (`team.evidence_allowed`). Bounded: at most one result's cap (`llm_context.result_cap`) per
-    call; grep is plain text, at most READ_GREP_MAX_CHARS, split on "|" into at most
-    READ_GREP_MAX_TERMS terms, matched line by line (no regex). The output is redacted whole
-    before it is sliced, and framed as the target's data under the record's evidence id.
+    Only this project's evidence (`session.evidence`), never for the team lead, within a role's
+    artifact scope (`team.evidence_allowed`). Bounded: at most one result's cap
+    (`llm_context.result_cap`) per call; grep is plain text, at most READ_GREP_MAX_CHARS, split
+    on "|" into at most READ_GREP_MAX_TERMS terms, matched line by line (no regex). The output is
+    redacted whole before it is sliced; no slice, grep row or page boundary falls inside a run of
+    token characters (`llm_context.safe_bounds`), so a secret is never shown as two halves each
+    too short for the outbound mask. Framed as the target's data under the record's own id.
     """
     from . import team as _team
+    if getattr(session, "_lead_mode", False) and not getattr(session, "active_role", None):
+        return READ_EVIDENCE_LEAD_REFUSAL, True
     eid = str(args.get("id") or args.get("evidence_id") or "").strip()
     if not _EVIDENCE_ID.fullmatch(eid):
         return ("read_evidence needs an evidence id as ReTrace writes it on a frame's opening "
                 "marker, e.g. E-0007."), True
-    rec = next((e for e in getattr(session, "evidence", None) or []
-                if str(e.get("id")) == eid), None)
+    rec = next((e for e in session.evidence or [] if str(e.get("id")) == eid), None)
     if rec is None:
         return (f"{eid} is not in this project's evidence. Use an id from a frame's opening "
                 "marker or a stub in this conversation."), True
@@ -1681,6 +1685,11 @@ def read_evidence(session, args: Dict[str, Any]) -> tuple:
                 "(a function or API name)."), True
     terms = [t.strip().lower() for t in grep.split("|") if t.strip()][:READ_GREP_MAX_TERMS]
     text, complete = _stored_output(session, rec)
+    # Defused unless the stored copy was defused before it was redacted: only then are the masks
+    # in it all ReTrace's (an older record, or one not made by the host, may hold planted ones).
+    clean = bool(rec.get(llm_context.MASKS_DEFUSED))
+    if not clean:
+        text = defuse_markers(text, _MASK_TAGS)
     # Redacted whole, then sliced: a slice boundary inside a secret must not leave a stub of it.
     text = _evidence_redact(text, session)
     cap = llm_context.result_cap(session) or READ_ARTIFACT_MAX_CHARS
@@ -1694,7 +1703,7 @@ def read_evidence(session, args: Dict[str, Any]) -> tuple:
             low = line.lower()
             if any(t in low for t in terms):
                 matches += 1
-                row = f"L{n} @{offset}: {line.rstrip()[:_READ_LINE_CHARS]}"
+                row = f"L{n} @{offset}: {llm_context.clip(line.rstrip(), _READ_LINE_CHARS)}"
                 if shown + len(row) + 1 <= cap:
                     rows.append(row)
                     shown += len(row) + 1
@@ -1704,17 +1713,18 @@ def read_evidence(session, args: Dict[str, Any]) -> tuple:
                    if len(rows) < matches else "") + "." + stored)
         if not matches:
             return head + " Try another term, or page with offset.", False
-        return head + frame_untrusted(source, "\n".join(rows), evidence_id=eid,
-                                      session=session), False
+        return head + frame_untrusted(source, "\n".join(rows), evidence_id=eid, session=session,
+                                      masks_defused=True), False
     offset = max(0, min(_int_arg(args.get("offset"), 0), total))
     length = max(1, min(_int_arg(args.get("length"), cap), cap))
-    part = text[offset:offset + length]
-    end = offset + len(part)
+    offset, end = llm_context.safe_bounds(text, offset, offset + length)
+    part = text[offset:end]
     head = (f"{eid}: characters {offset}-{end} of {total}."
             + (f" More: read_evidence with offset {end}." if end < total else "") + stored)
-    # Not cut again by the frame: the slice is within the cap, and the text is redacted already
+    # Not cut again by the frame: the slice is about the cap, and the text is redacted already
     # (the frame's pass is idempotent), so no second cut note with a slice-relative offset.
-    return head + frame_untrusted(source, part, evidence_id=eid, session=session), False
+    return head + frame_untrusted(source, part, evidence_id=eid, session=session,
+                                  masks_defused=True), False
 
 
 def _mitigation_key(name: str) -> Optional[str]:
@@ -1939,6 +1949,7 @@ _OPENER_RE = re.compile("[" + re.escape(_OPENERS) + "]")
 _DEFUSED = "\uff3b"
 #: Skeletons (letters only, upper case) that make a bracket a look-alike.
 _MARKER_TAGS = ("ENDUNTRUSTED", "UNTRUSTED", "ENDTOOLOUTPUT", "SYSTEM", "TASKFROMTHELEAD",
+                "CUTBYRETRACE", "SHORTENEDBYRETRACE", "RETRACEWORKINGMEMORY",
                 "WORKFLOW", "AUTOMATICSTATICANALYSIS", "THEOPERATOR", "OPERATOR")
 _MASK_TAGS = ("REDACTED",)
 #: Cyrillic and Greek letters that render as the Latin letters of those words.
@@ -2067,7 +2078,7 @@ def _redact_cut(text: Any, limit: int, session: Any = None) -> str:
 
 def frame_untrusted(source: str, text: str, *, evidence_id: Optional[str] = None,
                     max_chars: Optional[int] = None, session: Any = None,
-                    cut: Optional[Dict[str, int]] = None) -> str:
+                    cut: Optional[Dict[str, int]] = None, masks_defused: bool = False) -> str:
     """Wrap target-derived `text` in a nonce frame the text cannot spoof or close.
 
     In this order: masks the content wrote are defused (only ReTrace's redaction may write one),
@@ -2078,9 +2089,12 @@ def frame_untrusted(source: str, text: str, *, evidence_id: Optional[str] = None
     closing one, and its line is checked to pass both redaction profiles unchanged: a marker
     sharing a line with `password=` lost its `[END` to the value it was taken for. `session`
     supplies the project's fingerprint key. `cut`, when given, receives where the payload was
-    cut (`at`, in the redacted text) and its length (`total`), if it was.
+    cut (`at`, in the redacted text) and its length (`total`), if it was. `masks_defused`: the
+    text is a stored copy whose mask look-alikes were defused before it was redacted, so the
+    masks it holds are ReTrace's own and stay as they are.
     """
-    payload = _frame_redact(defuse_markers(str(text or ""), _MASK_TAGS), session)
+    text = str(text or "")
+    payload = _frame_redact(text if masks_defused else defuse_markers(text, _MASK_TAGS), session)
     if max_chars and len(payload) > max_chars:
         total = len(payload)
         payload = _cut(payload, max_chars)
@@ -2346,7 +2360,10 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
         res = {"is_error": False, "text": str(res)}
     is_err = bool(res.get("is_error"))
     raw_text = str(res.get("text") or "")
-    out_text = _evidence_redact(raw_text, session)   # evidence, investigation log, UI
+    # Evidence, investigation log, UI. Mask look-alikes the target wrote are defused first, as the
+    # frame does, so the stored copy holds only ReTrace's own masks: read_evidence can then frame
+    # it without defusing those (W2-8).
+    out_text = _evidence_redact(defuse_markers(raw_text, _MASK_TAGS), session)
     if probe:
         # Not logged as an investigation step: the workflow phase is computed from that log.
         return {"executed": True, "is_error": is_err, "content": out_text, "text": out_text,
@@ -2357,6 +2374,11 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
     content_log.debug("[%s] result(full)=%s", session.id, _log_redact(raw_text))
     await session.emit("tool_result", tool=qualified, text=out_text[:4000], is_error=is_err,
                        truncated=bool(res.get("truncated")))
+    # Cap what we feed back to the model so the context window doesn't fill up over many steps,
+    # and frame it as DATA so the model does not treat embedded text as instructions.
+    # The frame redacts (its own seam) and only then cuts to the cap.
+    # The cap is a share of the model's real context, at most tool_result_max_chars (W2-8).
+    cap = llm_context.result_cap(session)
     # Evidence object (Phase 1.2): successful tool output becomes a traceable, ID'd record;
     # the full raw output is stored outside the prompt and referenced.
     eid = None
@@ -2371,13 +2393,10 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
         ev = evidence.make(source=server, tool_name=qualified,
                            summary=f"{qualified}: {first}", raw=out_text,
                            location=loc, truncated=bool(res.get("truncated")))
-        eid = session.add_evidence(ev, raw_full=out_text)
+        ev[llm_context.MASKS_DEFUSED] = True
+        # Stored whole whenever the model is shown less, so read_evidence can read the rest.
+        eid = session.add_evidence(ev, raw_full=out_text, store_over=cap or 2000)
         await session.emit("evidence", evidence={**ev, "id": eid})
-    # Cap what we feed back to the model so the context window doesn't fill up over many steps,
-    # and frame it as DATA so the model does not treat embedded text as instructions.
-    # The frame redacts (its own seam) and only then cuts to the cap.
-    # The cap is a share of the model's real context, at most tool_result_max_chars (W2-8).
-    cap = llm_context.result_cap(session)
     cut: Dict[str, int] = {}
     content = frame_untrusted(qualified, raw_text, evidence_id=eid, max_chars=cap,
                               session=session, cut=cut)
@@ -2387,7 +2406,7 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
         # redacted as the frame's was, so the offset is the same in both.
         content += llm_context.cut_line(eid, cut["at"], cut["total"])
     return {"executed": True, "is_error": is_err, "text": out_text, "evidence_id": eid,
-            "raw": res, "content": content}
+            "raw": res, "content": content, "cut": bool(cut and eid)}
 
 
 def call_signature(name: str, args: Any) -> str:
@@ -2661,7 +2680,8 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
                 f"from the resolved path.{trace} Result:\n")
         await session.emit("tool_result", tool="parse_artifact", text=_short(out["text"], 200),
                            is_error=is_err, meta=True)
-        return {"id": tc.id, "content": head + out["content"], "is_error": is_err}
+        return {"id": tc.id, "content": head + out["content"], "is_error": is_err,
+                "cut": out.get("cut", False)}
 
     if tc.name == "wait_for_reload":
         reason = (args.get("reason") or "the process has terminated").strip()
@@ -2733,7 +2753,8 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
     except (KeyError, AttributeError):
         pass
     out = await _gated_mcp_call(session, host, registry, qualified, args)
-    return {"id": tc.id, "content": out["content"], "is_error": out["is_error"]}
+    return {"id": tc.id, "content": out["content"], "is_error": out["is_error"],
+            "cut": out.get("cut", False)}
 
 
 def llm_first_active() -> bool:
@@ -2996,7 +3017,7 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
         t_step = time.perf_counter()
         # The model's real budget (W2-8): what the local server serves, or the configured cloud
         # context. It sizes this step's view and the cap on each tool result.
-        budget = llm_context.budget_for(provider_name, llm)
+        budget = llm_context.budget_for(provider_name, llm, session=session)
         session._ctx_budget = budget
         tools = build_tools(session, registry, provider=provider_name)
         # A search counts for the step after it and no longer: the list built above has used it,
@@ -3025,6 +3046,9 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
         view = llm_context.shape(session, session.messages, system=sys_prompt, tools=tools,
                                  budget=budget, step=step, max_steps=max_steps)
         session._evidence_hidden = view.hidden
+        if view.orphans:
+            log.warning("[%s] %d tool result(s) without their call left out of the view",
+                        session.id, view.orphans)
         if evidence_hidden(session) and not any(t.get("name") == "read_evidence" for t in tools):
             tools = tools + [READ_EVIDENCE]      # from this step on (build_tools adds it next)
         # What was sent is kept so search_tools can say what its results pushed out.
@@ -3064,6 +3088,11 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
         with meter:
             result = await llm.run(sys_prompt, view.messages, tools, _delta)
             usage_row = meter.settle(getattr(result, "usage", None) or {})
+        # The provider's own count of this request tightens the next steps' estimate (C1): the
+        # view is fitted by characters, and decompiled C is denser than the default rate.
+        llm_context.calibrate(session, provider_name,
+                              llm_context.request_chars(sys_prompt, view.messages, tools),
+                              getattr(result, "usage", None) or {})
         last_text = result.text or last_text
         usage_row["step_ms"] = int(round((time.perf_counter() - t_step) * 1000))
         try:

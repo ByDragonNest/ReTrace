@@ -1,8 +1,8 @@
 # Synthetic Ghidra output for RecordTool.exe, a record converter whose parsers decompile to
-# long functions. Written for W2-8 from one pattern (a switch over record fields, each case
-# range-checked) by a one-off script, then committed as text; the program exists only in this
-# tape and truth.yaml was written from it. The one overflow (strcpy of the record's comment field
-# into local_108[256], no length check) sits at about character 15,000 of parse_record's 19,929,
+# long functions. Rendered for W2-8 by evals/long_function_tape.py from one pattern (a switch
+# over record fields, each case range-checked); the program exists only in this tape and
+# truth.yaml was written from it. The one overflow (strcpy of the record's comment field into
+# local_108[256], no length check) sits at about character 15,000 of parse_record's 19,929,
 # past the first 6,000 a result is cut to. format_header's strncpy is bounded (the decoy).
 calls:
   - tool: ghidra__list_functions

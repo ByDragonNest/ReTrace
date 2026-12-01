@@ -91,6 +91,15 @@ class Session:
         self._meta_loaded: Dict[str, set] = {}
         self._dbg_state: str = "running"           # dbg_state.RUNNING; last verdict on the debuggee
         self._dbg_neg: int = 0                     # consecutive "not debugging" probes
+        # --- context shaping (W2-8, reforge/llm_context.py); transient, never serialised.
+        self._ctx_budget: Optional[Any] = None     # this step's llm_context.Budget
+        #: Some tool output this agent's view did not show in full: read_evidence is offered.
+        self._evidence_hidden: bool = False
+        #: Per agent ("" or the role's name): (id of the message list, first message kept,
+        #: context it was computed for). Where the view's cut was, so it moves in chunks.
+        self._view_floor: Dict[str, tuple] = {}
+        #: {"key": "<provider>:<model>", "chars_per_token": rate} from a provider's own count.
+        self._ctx_calibration: Optional[Dict[str, Any]] = None
 
     EVENT_BACKLOG_MAX = 5000      # emitted with no stream attached; oldest dropped beyond this
     EVENT_QUEUE_MAX = 2000        # per attached stream; a stalled tab loses old events, not new ones
@@ -204,9 +213,12 @@ class Session:
                 pass
         self.investigation_log.append(entry)
 
-    def add_evidence(self, ev: Dict[str, Any], raw_full: Optional[str] = None) -> str:
-        """Store an evidence record, returning its stable ID. Dedups by content hash. Large raw
-        outputs are written under the project's workspace and referenced (not kept in the prompt)."""
+    def add_evidence(self, ev: Dict[str, Any], raw_full: Optional[str] = None,
+                     store_over: int = 2000) -> str:
+        """Store an evidence record, returning its stable ID. Dedups by content hash. Raw outputs
+        longer than `store_over` characters are written under the project's workspace and
+        referenced (not kept in the prompt); the agent lowers it to the cap the model was shown,
+        so read_evidence can always read what a cut left out."""
         from . import evidence as _evidence
 
         # The runtime flag is the HOST's verdict on its own tool output (ADR 0007 §3): never
@@ -241,7 +253,7 @@ class Session:
         self._ev_seq += 1
         eid = f"E-{self._ev_seq:04d}"
         rec = {"id": eid, "ts": time.time(), **ev}
-        if raw_full and len(raw_full) > 2000:
+        if raw_full and len(raw_full) > min(2000, max(0, int(store_over))):
             try:
                 from . import workspace
                 d = workspace.project_dir(self.id) / "evidence"   # refuses a deleted project

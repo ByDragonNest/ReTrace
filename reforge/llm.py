@@ -335,7 +335,12 @@ def as_tool_result(call: "ToolCall", result: Any) -> Dict[str, Any]:
     content = result.get("content")
     if content is None:
         content = result.get("text", "")
-    return tool_result(call.id, content, bool(result.get("is_error")))
+    out = tool_result(call.id, content, bool(result.get("is_error")))
+    if result.get("cut"):
+        # ReTrace cut this output for the model (W2-8): the view offers read_evidence from the
+        # flag, never from text in the result, which the target can write.
+        out["cut"] = True
+    return out
 
 
 class BaseLLM:
