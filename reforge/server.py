@@ -19,6 +19,7 @@ from . import agent, audit, config, execution, model_gateway, observability, sup
 from . import route_policy
 from .identity import Permission
 from . import artifacts as artifacts_mod
+from . import mcp_host as mcp_host_mod
 from . import artifact_overview as overview_mod
 from . import heuristics
 from . import string_signal
@@ -181,19 +182,26 @@ def _try_project_procmon_summary(session, artifact_id: str, tool: str, result: d
 
 
 def _load_enabled() -> set:
-    configured = set(config.load_server_config())
+    """Servers to start. Default: every catalogue entry, except one whose `platforms` excludes
+    this host (x64dbg and winsec are Windows-only: W2-10). The operator's choice in the Servers
+    panel (servers_state.json) wins either way."""
+    configured = config.load_server_config()
     state = {}
     if config.SERVERS_STATE_FILE.is_file():
         try:
             state = json.loads(config.SERVERS_STATE_FILE.read_text(encoding="utf-8"))
         except Exception:
             state = {}
-    return {n for n in configured if state.get(n, True)}   # default: enabled
+    return {n for n, spec in configured.items()
+            if state.get(n, mcp_host_mod.platform_supported(spec))}
 
 
 def _save_enabled() -> None:
-    configured = list(config.load_server_config())
-    state = {n: (n in enabled_servers) for n in configured}
+    configured = config.load_server_config()
+    # A server left off only because of its platform keeps no entry, so the default still applies
+    # if this state directory is used on another platform.
+    state = {n: (n in enabled_servers) for n, spec in configured.items()
+             if n in enabled_servers or mcp_host_mod.platform_supported(spec)}
     config.SERVERS_STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
 
 

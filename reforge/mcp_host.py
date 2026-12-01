@@ -42,6 +42,7 @@ An error result is never evidence: `agent._gated_mcp_call` records an evidence o
 """
 import asyncio
 import contextvars
+import re
 import sys
 import shutil
 import os
@@ -138,6 +139,34 @@ def resolve_stdio_command(spec: Dict[str, Any]) -> Tuple[str, List[str]]:
     return command, args
 
 
+#: The readiness line a bundled server may put in its MCP `instructions` at start
+#: (`retrace-readiness: missing angr`). Only this exact shape is read, and the missing thing is a
+#: short token, so a server cannot put free text in front of a model this way.
+_READINESS = re.compile(r"^retrace-readiness: missing (?P<what>[a-z0-9_-]{1,32})$", re.MULTILINE)
+
+
+def readiness_gap(instructions: Any) -> str:
+    """The dependency a server says it is missing ('' when none, or no readiness line)."""
+    m = _READINESS.search(instructions) if isinstance(instructions, str) else None
+    return m.group("what") if m else ""
+
+
+#: `sys.platform` prefixes per catalogue `platforms` value.
+_PLATFORM_PREFIX = {"windows": "win", "macos": "darwin", "linux": "linux"}
+
+
+def platform_supported(spec: Dict[str, Any], platform: Optional[str] = None) -> bool:
+    """Whether a catalogue entry's `platforms` (e.g. ["windows"]) includes this host. An entry
+    without `platforms` runs everywhere. Unknown values are ignored."""
+    wanted = spec.get("platforms") if isinstance(spec, dict) else None
+    if not isinstance(wanted, (list, tuple)) or not wanted:
+        return True
+    here = (platform or sys.platform).lower()
+    prefixes = [_PLATFORM_PREFIX[w.lower()] for w in wanted
+                if isinstance(w, str) and w.lower() in _PLATFORM_PREFIX]
+    return not prefixes or any(here.startswith(pfx) for pfx in prefixes)
+
+
 def script_path(path: str) -> str:
     """A catalogue script path made absolute: relative paths are relative to the code root
     (`config.ROOT`, the directory that holds `servers/`), whatever the working directory is."""
@@ -221,6 +250,7 @@ class _Connection:
         self.spec = spec
         self.tools: Dict[str, ToolInfo] = {}
         self.error: Optional[str] = None
+        self.missing: str = ""          # a dependency the server said at start it lacks
         self._requests: asyncio.Queue = asyncio.Queue()
         self._ready = asyncio.Event()
         self._task: Optional[asyncio.Task] = None
@@ -255,7 +285,8 @@ class _Connection:
         try:
             async with self._open() as (read, write):
                 async with ClientSession(read, write) as session:
-                    await session.initialize()
+                    init = await session.initialize()
+                    self.missing = readiness_gap(getattr(init, "instructions", None))
                     listed = await session.list_tools()
                     for t in listed.tools:
                         schema = getattr(t, "inputSchema", None) or {"type": "object", "properties": {}}
@@ -488,8 +519,14 @@ class MCPHost:
             return "not_configured", "not in the server catalogue"
         conn = self._conns.get(name)
         if conn is None:
+            if not platform_supported(self._servers.get(name) or {}):
+                return "disabled", ("not started on this platform by default; enable it in the "
+                                    "Servers panel to use it anyway")
             return "disabled", "not enabled in the Servers panel"
         if conn.connected:
+            missing = getattr(conn, "missing", "")
+            if missing:
+                return "degraded", f"{missing} is not installed; its tools answer an install hint"
             return "connected", ""
         error = (self.errors.get(name) or conn.error or "").lower()
         if not error:
@@ -511,11 +548,14 @@ class MCPHost:
             conn = self._conns.get(name)
             tools = [{"name": t.name, "description": (t.description or "").strip().split("\n")[0][:160]}
                      for t in self.tools.values() if t.server == name]
+            state, reason = self.server_state(name)
             out.append({"name": name, "enabled": name in enabled,
                         "connected": bool(conn and conn.connected),
                         "error": self.errors.get(name) or (conn.error if conn else None),
                         "transport": spec.get("transport", "stdio"),
-                        "comment": spec.get("comment", ""), "tool_count": len(tools), "tools": tools})
+                        "comment": spec.get("comment", ""), "tool_count": len(tools), "tools": tools,
+                        # connected / degraded / offline / disabled, and why, in fixed words
+                        "state": state, "state_reason": reason})
         return out
 
     def catalog(self) -> List[ToolInfo]:

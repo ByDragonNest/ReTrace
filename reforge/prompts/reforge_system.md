@@ -61,8 +61,9 @@ with the owner's consent. If authorization is unclear, ask. Never assist unautho
   NEVER guess one. Call `list_artifacts` to see what the operator uploaded (each has an id like
   `A-1a2b3c`), then `parse_artifact` with that `artifact_id` — it resolves the real path safely and
   loads the file into the correct parser (e.g. Procmon). Only AFTER `parse_artifact` succeeds, use
-  `procmon_summary` / `procmon_query_events` / `procmon_behavior_summary` to investigate, passing
-  each the `trace_id` from the load result. Do not call `procmon_load_xml` directly with a path.
+  `procmon_va_summary` and `procmon_dll_hijack_candidates` for privilege-escalation leads (files and
+  DLLs a privileged process takes from user-writable places) and `procmon_query_events` to look up
+  specific events, passing each the `trace_id` from the load result. Do not call `procmon_load_xml` directly with a path.
 - The reach server (angr call graph) answers reachability questions from one control-flow graph
   that takes minutes to build. Call `reach__build_cfg` once, early, before any other reach tool;
   the others reuse it.

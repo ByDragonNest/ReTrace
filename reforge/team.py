@@ -195,10 +195,15 @@ def project_status(session) -> str:
         pass
     ctx = getattr(session, "_turn_ctx", None)
     if isinstance(ctx, dict) and ctx.get("registry") is not None:
-        # What each role can run with (W2-10): a role whose servers are offline is refused.
-        lines.append("Role servers:")
+        # What each role can run with (W2-10), only for the roles missing a server: a role with
+        # none of its servers is refused. The full line comes back with every delegation.
+        short = []
         for name, role in sorted(load_roles().items()):
-            lines.append(f"- {name}: {format_server_report(server_report(ctx, role))}")
+            rows = server_report(ctx, role)
+            if any(r["state"] != "connected" for r in rows):
+                short.append(f"- {name}: {format_server_report(rows)}")
+        lines.extend(["Roles missing a server:"] + short if short
+                     else ["Every role has all its servers connected."])
     if session.findings:
         lines.append(f"Findings ({len(session.findings)}):")
         for f in session.findings[:40]:
@@ -256,8 +261,7 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
     # any session state changes, and the lead is told why.
     servers = server_report(ctx, role)
     servers_line = f"[{role_name} servers: {format_server_report(servers)}]"
-    if not any(r["state"] == "connected" and r["tools"] for r in servers) \
-            and not reads_artifacts(role):
+    if _runs_blind(role, servers):
         log.warning("[%s] role %s refused: none of its servers is connected (%s)",
                     getattr(session, "id", "?"), role_name, servers_line)
         return (f"[{role_name} NOT RUN: none of its servers is connected]\n{servers_line}\n"
@@ -366,11 +370,30 @@ def _last_text(messages: List[Dict[str, Any]]) -> str:
     return ""
 
 
+def _runs_blind(role: Dict[str, Any], servers: List[Dict[str, Any]]) -> bool:
+    """A role names servers, none of them is connected and ready, and it has nothing else to
+    work with: no artifact it may read and no role meta tool that does real work (the
+    validator's findings_review reads the recorded findings). A role that names no servers is
+    never refused: it was written to work without them."""
+    if not role.get("servers"):
+        return False
+    if any(r["state"] == "connected" and r["tools"] for r in servers):
+        return False
+    from . import agent
+
+    if any(name in agent.ROLE_META_TOOLS for name in role.get("meta_tools") or []):
+        return False
+    return not reads_artifacts(role)
+
+
 def server_report(ctx: Dict[str, Any], role: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Per server the role names: {server, state, tools, reason} (W2-10).
 
-    `state` is connected / offline / disabled / not_configured, from the host when it can say
-    (`MCPHost.server_state`), else from whether the registry holds the server's tools. `tools`
+    `state` is connected / degraded / offline / disabled / not_configured, from the host when
+    it can say (`MCPHost.server_state`), else from whether the registry holds the server's tools.
+    "connected" means the MCP server is up and lists its tools, not that its backend works: a
+    Ghidra bridge is connected whether or not Ghidra runs. "degraded" is a server that reported
+    at start that a dependency is missing (reach without angr, frida without frida). `tools`
     counts the server's tools in the registry. The reason is a fixed phrase, never an error text.
     """
     registry, host = ctx.get("registry"), ctx.get("host")
