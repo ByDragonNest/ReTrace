@@ -35,6 +35,12 @@ BANDS = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]
 _BAND_RANGE = {"CRITICAL": (9.0, 10.0), "HIGH": (7.0, 8.9), "MEDIUM": (4.0, 6.9),
                "LOW": (0.1, 3.9), "INFO": (0.0, 0.0)}
 
+#: A `coverage_gaps` entry starting with this is a limit on the whole analysis, not on one finding
+#: (a packed image: static analysis may not have seen the program). `report_pt.report_view`
+#: collects such entries from every finding not refuted, and the report then never calls the
+#: result clean.
+REPORT_COVERAGE_LIMIT = "Static coverage limited: "
+
 RISK_FIELDS = [
     "status", "confidence", "potential_severity", "confirmed_severity",
     "remediation_priority", "cvss_score", "cvss_vector", "evidence_refs",

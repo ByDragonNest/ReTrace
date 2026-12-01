@@ -237,14 +237,19 @@ pairings) and call-site localisation (5 of 5) did not move.
 
 - **The UI label**: the `Plaintext password` and `API/secret key` values in
   `reforge/cryptosec.py` exclude control bytes (`[^\x00-\x20\x7f'\";<>]`), so a value ends at
-  its C string's NUL. `pe_password_ui_label.exe` reports no secret.
-- **One credential, one finding**: connection strings are scanned first, and a `Plaintext
-  password` match that starts inside a connection-string match (reported, or a repeat of one
-  reported) is not reported again; the check is a bisection over the spans. The connection-string
-  rule itself no longer crosses a control byte and every part of it is bounded: the old
-  `[^;]{2,};.*?` was quadratic (23 s of CPU on 200 KB of `server=ab;`); 1 MB of the same now
-  takes under a second, and `tests/test_static_claim_fixes.py` checks every changed rule on 1 MB
-  of adversarial bytes.
+  its C string's NUL, and only spaces or tabs may separate a key from its value (a newline used
+  to). A quoted value (`Password="..."`) may hold spaces. `pe_password_ui_label.exe` reports no
+  secret. Known limit: "Password: must be at least 8 characters" still matches (LOW INDICATOR).
+- **One credential, one finding**: every connection string is found in its own pass first, and
+  a `Plaintext password` match that starts inside one is not reported again (a bisection over
+  the spans). Identity is a digest of the whole match, not its redaction, so two credentials
+  sharing a prefix and a length stay two findings. The reported offset is the `Pwd=`. Past 5
+  distinct matches of a type the scan keeps counting: `secrets_truncated` and one INFO note name
+  the rest and their first offsets. The connection-string rule no longer crosses a control byte,
+  its key must follow a separator, and every part is bounded (server part 1024 bytes for Oracle
+  TNS, then up to 10 `key=value;` pairs of 128 bytes): the old `[^;]{2,};.*?` was quadratic (40 s
+  of CPU on 256 KB of `server=ab;`); the worst shape measured now costs under 1 s of CPU per MB,
+  and `tests/test_static_claim_fixes.py` checks every changed rule on 256 KB of adversarial bytes.
 - **DEP/NX and NX (GNU_STACK) are CWE-693**, like every other missing mitigation. Nothing
   consumed CWE-119 from them: deduplication keys mitigation gaps on the canonical root cause, and
   the report, SARIF and exports print the CWE they are given.
@@ -255,7 +260,10 @@ pairings) and call-site localisation (5 of 5) did not move.
   two ARM fixtures would have been 2 architecture mismatches.
 - **Packing is an INFO INDICATOR with no CWE**, and still tells the analyst to unpack first. At
   MEDIUM the report (`report_pt.bucket_of`) and the dashboard (`assessment.classify`) counted it
-  as an unconfirmed vulnerability; it is now an observation.
+  as an unconfirmed vulnerability; it is now an observation. It also carries a report-level
+  coverage limit (`schema.REPORT_COVERAGE_LIMIT`) and a recommendation: the report lists the limit
+  in its executive summary and conclusions, and never prints the clean-result sentence or "No
+  unconfirmed lead remains open" while it stands.
 
 ## The source→sink dimension
 
