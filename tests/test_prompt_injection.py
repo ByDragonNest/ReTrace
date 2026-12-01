@@ -863,17 +863,28 @@ def _tool(fn):
     return getattr(fn, "fn", fn)
 
 
+def _refusal(fn, **kwargs):
+    """The refusal a frida tool raises: since W2-5 a refusal is a ToolError (`isError`, never
+    evidence), not a result."""
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    with pytest.raises(ToolError) as exc:
+        _tool(fn)(**kwargs)
+    return str(exc.value)
+
+
 @pytest.mark.parametrize("tool", ["trace_sinks", "trace_custom_apis"])
 def test_frida_does_not_spawn_an_interpreter_or_a_file_outside_the_roots(frida_env, tool,
                                                                          tmp_path):
     module, fake, _target = frida_env
-    fn = _tool(getattr(module, tool))
+    fn = getattr(module, tool)
     extra = {} if tool == "trace_sinks" else {"apis": "CreateProcessW"}
-    out = fn(target=sys.executable, spawn=True, args="-c print(1)", duration=0, **extra)
+    out = _refusal(fn, target=sys.executable, spawn=True, args="-c print(1)", duration=0, **extra)
     assert out.startswith("refused:"), out
     elsewhere = tmp_path / "elsewhere"
     elsewhere.write_bytes(b"MZ synthetic")
-    assert fn(target=str(elsewhere), spawn=True, duration=0, **extra).startswith("refused:")
+    assert _refusal(fn, target=str(elsewhere), spawn=True, duration=0,
+                    **extra).startswith("refused:")
     assert fake.spawned == [] and fake.attached == []
 
 
@@ -886,15 +897,15 @@ def test_frida_spawns_a_confined_target_by_its_resolved_path(frida_env):
 @pytest.mark.parametrize("handle", ["200", "sh"])
 def test_frida_does_not_attach_to_a_process_outside_the_project(frida_env, handle):
     module, fake, _target = frida_env
-    out = _tool(module.trace_sinks)(target=handle, spawn=False, duration=0)
+    out = _refusal(module.trace_sinks, target=handle, spawn=False, duration=0)
     assert out.startswith("refused:") and "PID 200 (sh)" in out
     assert fake.attached == []
 
 
 def test_frida_attach_needs_one_process_running_the_target(frida_env):
     module, fake, _target = frida_env
-    out = _tool(module.trace_custom_apis)(target="dup", apis="CreateFileW", spawn=False,
-                                          duration=0)
+    out = _refusal(module.trace_custom_apis, target="dup", apis="CreateFileW", spawn=False,
+                   duration=0)
     assert out.startswith("refused:") and "300" in out and "301" in out
     assert fake.attached == []
     _tool(module.trace_custom_apis)(target="100", apis="CreateFileW", spawn=False, duration=0)
@@ -998,8 +1009,10 @@ def test_cutting_never_splits_a_token():
 
 # --------------------------------------------------------------------------- local offered set
 def test_a_local_model_may_call_a_loaded_tool_its_list_was_trimmed_of(env, monkeypatch):
-    """probe3.py: build_tools trims a local model's MCP tools to LOCAL_MAX_TOOLS (alphabetically),
-    so ghidra__decompile_function was loaded, described to the model, and then refused."""
+    """probe3.py: build_tools trims a local model's MCP tools to LOCAL_MAX_TOOLS, so
+    ghidra__decompile_function was loaded, described to the model, and then refused. Since W2-1
+    the cap keeps the most recent tools (not the last alphabetically): here the decompiler was
+    loaded first, so it is the one left out, and the offered-tools rule still lets it through."""
     monkeypatch.setattr(config, "SAFETY_MODE", "autonomous")
     monkeypatch.setattr(config, "LOCAL_MAX_TOOLS", 6)
     names = ["ghidra__decompile_function"] + [f"x64dbg__{n}" for n in (
@@ -1011,9 +1024,9 @@ def test_a_local_model_may_call_a_loaded_tool_its_list_was_trimmed_of(env, monke
             "type": "object", "properties": {"name": {"type": "string"}}})
     reg = Registry(host)
     s = Session(name="t")
-    s.loaded_tools = set(names)
+    s.note_tools(names)                      # the decompiler is the oldest of seven
     tools = agent.build_tools(s, reg, provider="local")
-    assert "ghidra__decompile_function" not in [t["name"] for t in tools]   # trimmed (W2-1)
+    assert "ghidra__decompile_function" not in [t["name"] for t in tools]   # trimmed by the cap
     offered = agent.offered_tool_names(s, reg, tools, "local")
     out = asyncio.run(agent._dispatch(s, host, reg, ToolCall(
         "c", "ghidra__decompile_function", {"name": "main"}), offered=offered))
@@ -1248,9 +1261,9 @@ def test_frida_refusals_speak_for_frida(frida_env, tmp_path):
     elsewhere = tmp_path / "elsewhere"
     elsewhere.write_bytes(b"MZ synthetic")
     for target in (sys.executable, str(elsewhere)):
-        out = _tool(module.trace_sinks)(target=target, spawn=True, duration=0)
+        out = _refusal(module.trace_sinks, target=target, spawn=True, duration=0)
         assert out.startswith("refused:") and "riage" not in out, out
-    out = _tool(module.trace_sinks)(target="200", spawn=False, duration=0)
+    out = _refusal(module.trace_sinks, target="200", spawn=False, duration=0)
     assert "riage" not in out and "frida" in out.lower()
 
 

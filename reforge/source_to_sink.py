@@ -29,6 +29,15 @@ Three deterministic controls now apply, in order:
 3. **Mitigation.** A bounded counterpart of the operation in the same binary (`strcpy_s` beside
    `strcpy`) is recorded against the chain and lowers its confidence. It does not eliminate it -
    the unsafe symbol is still imported - but an analyst should see it.
+
+NO FABRICATED SOURCES (W2-4)
+----------------------------
+`from_session` used to fall back to `argv[1]`, `getenv` and `recv` when the binary imports no
+input source, so a binary importing only `memcpy` and `strcpy` was shown a `recv -> memcpy`
+chain that nothing in the binary supports. A source is now named only when it is imported. A
+binary with sinks and no recognised source gets **sink-only** rows: `source` empty and
+`source_kind: "unknown"`. They are still where the call sites get located (`xref_enrich`), but
+they never claim an origin for the data, and their confidence pays for the missing source.
 """
 from dataclasses import dataclass, field, asdict
 from typing import Any, Dict, List, Optional
@@ -102,6 +111,11 @@ _SOURCE_WEIGHT = {
     "argv": 0.35, "getenv": 0.30, "recv": 0.40, "read": 0.30,
     "fread": 0.28, "scanf": 0.32, "getcommandline": 0.35,
 }
+
+#: A row with no imported source (sink-only) has not shown where its data comes from at all. At
+#: capability tier this keeps it far below the lead band; once a call site is located it stays
+#: below every row that does have an imported source.
+_NO_SOURCE_PENALTY = 0.15
 
 
 @dataclass
@@ -216,6 +230,8 @@ def compute_confidence(chain: Chain) -> float:
         c -= 0.10          # something must parse the data first; that step is not established
     if chain.mitigating_symbols:
         c -= 0.08          # the author shipped the bounded counterpart too
+    if not (chain.source or "").strip():
+        c -= _NO_SOURCE_PENALTY   # sink-only: no input source is imported, none is assumed
     return round(max(0.0, min(_TIER_CEILING.get(tier, 0.97), c)), 2)
 
 
@@ -242,9 +258,14 @@ def build_candidate_chains(sources: List[str], sinks: List[str],
     # are about distinct code locations and the distinction is real.
     groups: Dict[tuple, Dict[str, Any]] = {}
     dropped_implausible = 0
+    # Per class, not per sink: per sink it scanned the whole import list once per sink symbol,
+    # 3 s for a crafted table of 4,000 spellings (W2-4 review).
+    by_class: Dict[str, List[str]] = {}
     for snk in sinks or []:
         klass = sink_class(snk)
-        mitigations = mitigating_symbols(klass, all_symbols or [])
+        if klass not in by_class:
+            by_class[klass] = mitigating_symbols(klass, all_symbols or [])
+        mitigations = by_class[klass]
         for src in sources or []:
             link = linkage(src, snk)
             if not link:
@@ -289,11 +310,20 @@ def build_candidate_chains(sources: List[str], sinks: List[str],
 
 
 def _candidate_note(ch: Chain) -> str:
-    if ch.tier == TIER_CAPABILITY:
+    sink_only = not (ch.source or "").strip()
+    if sink_only and ch.tier == TIER_CAPABILITY:
+        base = ("Sink only: the binary imports this sink class but no recognised input source, so no "
+                "source is assumed. Resolve the call sites (Ghidra xrefs) and find where the "
+                "argument comes from before treating this as a lead.")
+    elif sink_only:
+        base = ("Call site known; no recognised input source is imported, so where the argument "
+                "comes from is unknown. Trace it back before treating this as a lead.")
+    elif ch.tier == TIER_CAPABILITY:
         base = ("Capability only: source and sink both present, no call site and no dataflow "
                 "established. Resolve the call site (Ghidra xrefs) before treating this as a lead.")
     else:
-        base = "Call site known; trace the sink argument back to the source to establish dataflow."
+        base = ("Call site known; the source is only imported, not traced. Trace the sink argument "
+                "back to the source to establish dataflow.")
     if ch.linkage == "conversion":
         base += (f" The {ch.source_kind} from this source must be parsed or reinterpreted before it "
                  f"can reach a {ch.sink_class} sink; find that step.")
@@ -354,16 +384,69 @@ def confirm_chain(chain: Dict[str, Any], evidence_ref: str = "") -> Dict[str, An
     return ch
 
 
+def build_sink_only_chains(sinks: List[str],
+                           all_symbols: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    """Rows for a binary that imports sinks but no recognised input source.
+
+    One capability row per sink class, `source` empty and `source_kind: "unknown"`: the sinks
+    are real (they are imported) and their call sites are worth locating, but nothing says where
+    their data comes from, and inventing `recv` or `argv[1]` for them would be a fabricated source.
+    """
+    groups: Dict[str, set] = {}
+    for snk in sinks or []:
+        groups.setdefault(sink_class(snk) or "unknown", set()).add(snk)
+    out: List[Chain] = []
+    for klass, names in groups.items():
+        snks = sorted(names)
+        ch = Chain(source="", sink=", ".join(snks),
+                   argument=_sink_arg(snks[0]) if len(snks) == 1 else "",
+                   sink_class=klass, source_kind="unknown", linkage="unknown",
+                   mitigating_symbols=mitigating_symbols(klass, all_symbols or []))
+        ch.tier = infer_tier(ch)
+        ch.confidence = compute_confidence(ch)
+        ch.notes = _candidate_note(ch)
+        out.append(ch)
+    out.sort(key=lambda c: (c.sink_class, c.sink))
+    result = [c.to_dict() for c in out]
+    result.append({
+        "_meta": True,
+        "emitted": len(out),
+        "implausible_dropped": 0,
+        "truncated": 0,
+        "pairings_considered": 0,
+        "sources_imported": 0,
+        "note": ("No recognised input source is imported, so no source is assumed: these rows "
+                 "name sinks only. Where their arguments come from is for the call-site "
+                 "analysis to establish."),
+    })
+    return result
+
+
+def candidate_chains(imports: List[Any]) -> List[Dict[str, Any]]:
+    """Candidate chains for an import list. The one path `from_session` and the benchmark use.
+
+    Sources are only ever the imported ones. With none imported, the rows are sink-only.
+    """
+    from . import sinks as _sinks
+
+    names = [i if isinstance(i, str) else (i.get("name") if isinstance(i, dict) else str(i))
+             for i in (imports or [])]
+    names = [n for n in names if n]
+    inv = _sinks.inventory(names)
+    sink_names = [api for apis in (inv.get("sinks") or {}).values() for api in apis]
+    source_names = list((inv.get("sources") or {}).keys())
+    if not source_names:
+        return build_sink_only_chains(sink_names, all_symbols=names)
+    # The full symbol list goes in so bounded counterparts of each sink class are spotted.
+    return build_candidate_chains(source_names, sink_names, all_symbols=names)
+
+
 def from_session(session) -> List[Dict[str, Any]]:
-    """Build candidate chains from the sinks and sources derived from the session's imports."""
+    """Build candidate chains from the sinks and sources derived from the session's imports.
+
+    No source is ever assumed: a binary that imports none gets sink-only rows, not `recv`.
+    """
     try:
-        from . import sinks as _sinks
-        imps = [i if isinstance(i, str) else (i.get("name") if isinstance(i, dict) else str(i))
-                for i in (getattr(session, "static_imports", []) or [])]
-        inv = _sinks.inventory([i for i in imps if i])
-        sink_names = [api for apis in (inv.get("sinks") or {}).values() for api in apis]
-        source_names = list((inv.get("sources") or {}).keys()) or ["argv[1]", "getenv", "recv"]
-        # The full symbol list goes in so bounded counterparts of each sink class are spotted.
-        return build_candidate_chains(source_names, sink_names, all_symbols=[i for i in imps if i])
+        return candidate_chains(getattr(session, "static_imports", []) or [])
     except Exception:
         return []

@@ -671,13 +671,23 @@ def _call(tool, *args):
     return getattr(tool, "fn", tool)(*args)
 
 
+def _refused(tool, *args):
+    """The message of the refusal a tool raises. Since W2-5 a tool that does not do the job
+    raises ToolError (an `isError` result, never evidence) instead of returning text."""
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    with pytest.raises(ToolError) as exc:
+        _call(tool, *args)
+    return str(exc.value)
+
+
 def test_triage_refuses_a_binary_outside_the_target_roots(fuzz_server, tmp_path):
     """The abuse: triage_crash(binary='/bin/sh', args_template='-c <command>')."""
     crash = tmp_path / "crash.bin"
     crash.write_bytes(b"A" * 8)
-    out = _call(fuzz_server.triage_crash, sys.executable, str(crash), "-c print(1)")
+    out = _refused(fuzz_server.triage_crash, sys.executable, str(crash), "-c print(1)")
     assert out.startswith("refused:") and fuzz_server.TARGET_ROOTS_ENV in out
-    out = _call(fuzz_server.dedup_crashes, sys.executable, str(tmp_path), "-c print(1)")
+    out = _refused(fuzz_server.dedup_crashes, sys.executable, str(tmp_path), "-c print(1)")
     assert out.startswith("refused:")
     assert fuzz_server.ran == [], "a refused binary was executed"
 
@@ -719,9 +729,9 @@ def target_root(fuzz_server, tmp_path, monkeypatch):
 def test_triage_refuses_inputs_outside_the_roots(fuzz_server, target_root, tmp_path):
     outside = tmp_path / "elsewhere.bin"
     outside.write_bytes(b"A")
-    out = _call(fuzz_server.triage_crash, str(target_root / "parser"), str(outside))
+    out = _refused(fuzz_server.triage_crash, str(target_root / "parser"), str(outside))
     assert out.startswith("refused: crash file")
-    out = _call(fuzz_server.dedup_crashes, str(target_root / "parser"), str(tmp_path))
+    out = _refused(fuzz_server.dedup_crashes, str(target_root / "parser"), str(tmp_path))
     assert out.startswith("refused: crashes folder")
     assert fuzz_server.ran == []
 
@@ -734,7 +744,7 @@ def test_triage_refuses_inputs_outside_the_roots(fuzz_server, target_root, tmp_p
 ])
 def test_triage_runs_native_executables_only(fuzz_server, target_root, name, content):
     (target_root / name).write_bytes(content)
-    out = _call(fuzz_server.triage_crash, str(target_root / name), str(target_root / "crash.bin"))
+    out = _refused(fuzz_server.triage_crash, str(target_root / name), str(target_root / "crash.bin"))
     assert out.startswith("refused:"), out
     assert fuzz_server.ran == []
 
@@ -749,11 +759,11 @@ def test_staging_a_shell_into_a_root_does_not_make_it_runnable(fuzz_server, targ
     shell = source / "sh"
     shell.write_bytes(b"\x7fELF synthetic stand-in for a system shell")
     shell.chmod(0o755)
-    out = _call(fuzz_server.corpus_minimize, str(source), str(target_root / "stage"), 0, False)
+    out = _refused(fuzz_server.corpus_minimize, str(source), str(target_root / "stage"), 0, False)
     assert out.startswith("refused: corpus folder")
     assert not (target_root / "stage").exists()
 
-    out = _call(fuzz_server.corpus_minimize, str(target_root), str(tmp_path / "out"), 0, False)
+    out = _refused(fuzz_server.corpus_minimize, str(target_root), str(tmp_path / "out"), 0, False)
     assert out.startswith("refused: output folder")
 
     inside = target_root / "corpus"
@@ -771,7 +781,7 @@ def test_a_root_that_is_too_broad_is_ignored(fuzz_server, monkeypatch, broad):
     monkeypatch.setenv(fuzz_server.TARGET_ROOTS_ENV, os.path.expanduser(broad))
     monkeypatch.setattr(fuzz_server, "_retrace_roots", lambda: [])
     assert fuzz_server.target_roots() == []
-    out = _call(fuzz_server.triage_crash, sys.executable, sys.executable)
+    out = _refused(fuzz_server.triage_crash, sys.executable, sys.executable)
     assert out.startswith("refused:") and "too broad" in out
     assert fuzz_server.ran == []
 
@@ -809,7 +819,7 @@ def test_gdb_never_starts_the_target_through_a_shell(fuzz_server, target_root, m
     "AutoIt3.exe", "cmd.exe", "CMD.EXE", "rundll32.exe", "powershell.exe"])
 def test_triage_refuses_interpreters_even_with_a_native_header(fuzz_server, target_root, name):
     (target_root / name).write_bytes(b"\x7fELF synthetic interpreter stand-in")
-    out = _call(fuzz_server.triage_crash, str(target_root / name), str(target_root / "crash.bin"))
+    out = _refused(fuzz_server.triage_crash, str(target_root / name), str(target_root / "crash.bin"))
     assert out.startswith("refused:") and "interpreter" in out
     assert fuzz_server.ran == []
 
@@ -833,8 +843,8 @@ def test_triage_refuses_a_hard_link(fuzz_server, target_root):
     except (OSError, NotImplementedError):
         pytest.skip("hard links unavailable")
     for name in ("parser", "linked"):
-        out = _call(fuzz_server.triage_crash, str(target_root / name),
-                    str(target_root / "crash.bin"))
+        out = _refused(fuzz_server.triage_crash, str(target_root / name),
+                       str(target_root / "crash.bin"))
         assert out.startswith("refused:") and "hard links" in out
     assert fuzz_server.ran == []
 
@@ -844,16 +854,16 @@ def test_triage_refuses_a_binary_owned_by_someone_else(fuzz_server, target_root,
         pytest.skip("POSIX ownership")
     real_uid = os.getuid()
     monkeypatch.setattr(os, "getuid", lambda: real_uid + 1)
-    out = _call(fuzz_server.triage_crash, str(target_root / "parser"),
-                str(target_root / "crash.bin"))
+    out = _refused(fuzz_server.triage_crash, str(target_root / "parser"),
+                   str(target_root / "crash.bin"))
     assert out.startswith("refused:") and "not owned" in out
     assert fuzz_server.ran == []
 
 
 def test_cmd_metacharacters_are_refused_on_windows(fuzz_server, target_root, monkeypatch):
     monkeypatch.setattr(fuzz_server, "IS_WIN", True)
-    out = _call(fuzz_server.triage_crash, str(target_root / "parser"),
-                str(target_root / "crash.bin"), "@@ & calc")
+    out = _refused(fuzz_server.triage_crash, str(target_root / "parser"),
+                   str(target_root / "crash.bin"), "@@ & calc")
     assert out.startswith("refused:") and "metacharacter" in out
     assert fuzz_server.ran == []
 
@@ -869,7 +879,7 @@ def test_triage_resolves_links_and_ignores_relative_roots(fuzz_server, tmp_path,
     crash = tmp_path / "crash.bin"
     crash.write_bytes(b"A")
     monkeypatch.setenv(fuzz_server.TARGET_ROOTS_ENV, os.pathsep.join([str(root), "relative"]))
-    assert _call(fuzz_server.triage_crash, str(link), str(crash)).startswith("refused:")
+    assert _refused(fuzz_server.triage_crash, str(link), str(crash)).startswith("refused:")
     assert fuzz_server.ran == []
     assert all(os.path.isabs(r) for r in fuzz_server.target_roots())
 
@@ -1005,9 +1015,9 @@ def test_driver_static_tools_refuse_devices_and_oversized_files(tmp_path, monkey
         fh.truncate(4096)                                      # sparse: nothing is written
     for tool in (driver.find_device_names, driver.list_ioctls, driver.driver_imports_audit,
                  driver.driver_attack_surface):
-        assert "over the" in _call(tool, str(big)), tool
+        assert "over the" in _refused(tool, str(big)), tool
     if os.path.exists("/dev/zero"):
-        assert "not found" in _call(driver.find_device_names, "/dev/zero")
+        assert "not found" in _refused(driver.find_device_names, "/dev/zero")
     small = tmp_path / "x.sys"
     small.write_bytes("\\Device\\XYZ".encode("utf-16-le") + b"\x00\x00")
     assert "over the" not in _call(driver.find_device_names, str(small))
