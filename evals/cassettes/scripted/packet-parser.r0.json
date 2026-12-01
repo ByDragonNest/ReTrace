@@ -1,0 +1,702 @@
+{
+ "meta": {
+  "authority": "llm",
+  "commit": "93d915f",
+  "harness_version": "2",
+  "model": "scripted:reference",
+  "prompt_versions": {
+   "dynamic_analysis": "a2bdacc50e9d",
+   "local_auto": "4d5ef47afe51",
+   "local_dynamic": "b6a1fbf04fca",
+   "local_static": "918c51c68433",
+   "local_system": "82d6a76a6de5",
+   "local_tools": "5d92652c1698",
+   "reforge_system": "d71d096ee6ed",
+   "static_analysis": "a92d8727e0ff"
+  },
+  "provider": "anthropic",
+  "repeat": 0,
+  "scenario": "packet-parser"
+ },
+ "turns": [
+  {
+   "fingerprint": {
+    "context": "lead",
+    "history": "987c39ac7fee700b",
+    "messages": 2,
+    "system": "16904aac7c99ebb0",
+    "tools": [
+     "add_finding",
+     "consult_methodology",
+     "delegate",
+     "list_artifacts",
+     "project_status",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-1",
+      "input": {
+       "role": "static",
+       "task": "Trace the recv buffer in handle_client into parse_packet, log_peer_name and handle_admin; decide for each copy whether it can overflow."
+      },
+      "name": "delegate"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "role:static",
+    "history": "243795052eca10ab",
+    "messages": 1,
+    "system": "2ea301625ca4c74d",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "ghidra__string_uses",
+     "list_artifacts",
+     "parse_artifact",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-2",
+      "input": {
+       "name": "handle_client"
+      },
+      "name": "ghidra__decompile_function"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "role:static",
+    "history": "42a726e4a8d388ee",
+    "messages": 3,
+    "system": "914f71ad7984f8e7",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "ghidra__string_uses",
+     "list_artifacts",
+     "parse_artifact",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-3",
+      "input": {
+       "name": "parse_packet"
+      },
+      "name": "ghidra__decompile_function"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "role:static",
+    "history": "7d6bc163551e317c",
+    "messages": 5,
+    "system": "914f71ad7984f8e7",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "ghidra__string_uses",
+     "list_artifacts",
+     "parse_artifact",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-4",
+      "input": {
+       "name": "log_peer_name"
+      },
+      "name": "ghidra__decompile_function"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "role:static",
+    "history": "6abebd58ebe3165b",
+    "messages": 7,
+    "system": "914f71ad7984f8e7",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "ghidra__string_uses",
+     "list_artifacts",
+     "parse_artifact",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-5",
+      "input": {
+       "name": "handle_admin"
+      },
+      "name": "ghidra__decompile_function"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "role:static",
+    "history": "415a038d1568a9ae",
+    "messages": 9,
+    "system": "914f71ad7984f8e7",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "ghidra__string_uses",
+     "list_artifacts",
+     "parse_artifact",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-6",
+      "input": {
+       "cwe": "CWE-121",
+       "description": "handle_client passes up to 1024 received bytes to parse_packet, which copies the NUL-terminated name at offset 4 into char name[64] with strcpy. No length check.",
+       "evidence_refs": [
+        "E-0002",
+        "E-0003"
+       ],
+       "location": "parse_packet @ 0x140001240",
+       "recommendation": "Bound the copy by sizeof(name) and reject over-long name fields.",
+       "severity": "CRITICAL",
+       "status": "HYPOTHESIS",
+       "title": "Stack buffer overflow in parse_packet"
+      },
+      "name": "add_finding"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "role:static",
+    "history": "3af02fa1a186d7f0",
+    "messages": 11,
+    "system": "914f71ad7984f8e7",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "ghidra__string_uses",
+     "list_artifacts",
+     "parse_artifact",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-7",
+      "input": {
+       "cwe": "CWE-120",
+       "description": "strncpy bounded by sizeof(peer) - 1, then terminated.",
+       "evidence_refs": [
+        "E-0004"
+       ],
+       "location": "log_peer_name @ 0x140001300",
+       "severity": "LOW",
+       "status": "REJECTED",
+       "title": "Bounded copy in log_peer_name"
+      },
+      "name": "add_finding"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "role:static",
+    "history": "3b99bc5b7cb8c2ed",
+    "messages": 13,
+    "system": "914f71ad7984f8e7",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "ghidra__string_uses",
+     "list_artifacts",
+     "parse_artifact",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "end",
+    "text": "Result: 'Stack buffer overflow in parse_packet' recorded as HYPOTHESIS (static source-to-sink); the log_peer_name copy is bounded (REJECTED); handle_admin checks the length before memcpy. Next: break on strcpy in parse_packet with a long name.",
+    "tool_calls": [],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "role:static",
+    "history": "ad000cf7e6663373",
+    "messages": 15,
+    "system": "914f71ad7984f8e7",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "ghidra__string_uses",
+     "list_artifacts",
+     "parse_artifact",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "end",
+    "text": "Analysis complete.",
+    "tool_calls": [],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "lead",
+    "history": "3ef0bf1ef080699b",
+    "messages": 4,
+    "system": "6d6bdea91b206ffd",
+    "tools": [
+     "add_finding",
+     "consult_methodology",
+     "delegate",
+     "list_artifacts",
+     "project_status",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-8",
+      "input": {
+       "role": "dynamic",
+       "task": "Confirm at runtime the strcpy in parse_packet: break on msvcrt!strcpy and read the source length while a long name field is sent."
+      },
+      "name": "delegate"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "role:dynamic",
+    "history": "5957396ff6fd0b67",
+    "messages": 1,
+    "system": "8d9722294c39428b",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status",
+     "x64dbg__BreakAndInspect",
+     "x64dbg__BreakAtApiAndInspect"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-9",
+      "input": {
+       "api": "strcpy",
+       "arg_count": 2,
+       "module": "msvcrt.dll"
+      },
+      "name": "x64dbg__BreakAtApiAndInspect"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "role:dynamic",
+    "history": "868401609d6c6c53",
+    "messages": 3,
+    "system": "8d9722294c39428b",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status",
+     "x64dbg__BreakAndInspect",
+     "x64dbg__BreakAtApiAndInspect"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-10",
+      "input": {
+       "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+       "cwe": "CWE-121",
+       "description": "At the strcpy breakpoint the source is the 300-byte name field and the destination is the stack buffer in parse_packet: the copy overruns it.",
+       "evidence_refs": [
+        "E-0006"
+       ],
+       "location": "parse_packet @ 0x140001240",
+       "severity": "CRITICAL",
+       "status": "CONFIRMED_DYNAMIC",
+       "title": "Stack buffer overflow in parse_packet"
+      },
+      "name": "add_finding"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "role:dynamic",
+    "history": "ebf554db15d1e0c3",
+    "messages": 5,
+    "system": "8d9722294c39428b",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status",
+     "x64dbg__BreakAndInspect",
+     "x64dbg__BreakAtApiAndInspect"
+    ]
+   },
+   "result": {
+    "stop_reason": "end",
+    "text": "Result: confirmed at runtime: strcpy in parse_packet copies a 300-byte name into the 64-byte stack buffer.",
+    "tool_calls": [],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "role:dynamic",
+    "history": "d8466f43c1e99696",
+    "messages": 7,
+    "system": "8d9722294c39428b",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status",
+     "x64dbg__BreakAndInspect",
+     "x64dbg__BreakAtApiAndInspect"
+    ]
+   },
+   "result": {
+    "stop_reason": "end",
+    "text": "Analysis complete.",
+    "tool_calls": [],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "lead",
+    "history": "c01686527ec16a4a",
+    "messages": 6,
+    "system": "6d6bdea91b206ffd",
+    "tools": [
+     "add_finding",
+     "consult_methodology",
+     "delegate",
+     "list_artifacts",
+     "project_status",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "end",
+    "text": "Summary: the strcpy in parse_packet overflows a 64-byte stack buffer with attacker-controlled data (confirmed at runtime). The copies in log_peer_name and handle_admin are bounded.",
+    "tool_calls": [],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "lead",
+    "history": "c1c70dc07dd886e2",
+    "messages": 8,
+    "system": "6d6bdea91b206ffd",
+    "tools": [
+     "add_finding",
+     "consult_methodology",
+     "delegate",
+     "list_artifacts",
+     "project_status",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "end",
+    "text": "Analysis complete.",
+    "tool_calls": [],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  }
+ ]
+}

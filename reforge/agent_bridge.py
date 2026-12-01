@@ -179,6 +179,13 @@ async def post_finding(pid: str, body: FindingIn, request: Request):
 
     _actor, session = _project(request, pid, Permission.FINDING_WRITE, write=True)
     tool = "external:" + (body.agent or "agent")[:60]
+    # Read the cited records for the grounded review off the event loop (W2-9).
+    import asyncio
+
+    from .engine import grounding as _grounding
+    refs = body.finding.get("evidence_refs")
+    await asyncio.to_thread(_grounding.prewarm, session,
+                            refs if isinstance(refs, (list, tuple)) else [])
     try:
         added = session.add_finding(dict(body.finding), origin=intake.ORIGIN_LLM, tool=tool)
     except intake.FindingRejected as exc:

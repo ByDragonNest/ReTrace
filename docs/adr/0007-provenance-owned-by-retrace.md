@@ -165,6 +165,92 @@ severity, and its CVSS vector.
   invisible format characters removed, for the eight base metrics only; anything dropped or
   clipped is recorded in `blocked_enrichment`. A bare `cvss` number is dropped and recorded.
 
+## Implementation notes (W2-9)
+- `reforge/engine/grounding.py` checks the facts a finding states against the binary and the
+  project's evidence: `address_in_image`, `function_known`, `callsite_located`,
+  `evidence_is_tool_output`, `evidence_relevant`, `cvss_consistent`, `cwe_matches_sink`. Each
+  result is `{check, ok, detail}` with the value seen, plus a `reason` when it fails. `ok:
+  None` means not applicable or unverifiable: anything the engine cannot see, or on which its
+  sources disagree (no target, a section header and its segment that disagree, several readings
+  of an address, a runtime address, a symbol table that is not a complete ELF `.symtab`, a
+  truncated record, runtime API resolution, ordinal-only imports, managed code, a library for
+  AV:N, an incomplete xref answer). Only what the engine knows to be wrong is `ok: False`.
+- Rule 6: the checks are part of `deterministic_review` (`grounding`), computed by
+  `adapter.review` for `llm` and `human` owners at admission (`Session.add_finding`), in the
+  report view and in the validator (`Session.grounding_context`). Failed checks lead `reasons`.
+  Under LLM authority a failed check sets `agrees: False` and the model's status stands. The
+  report prints the failed facts in the engine-review line, and the lead's `project_status` names
+  them. Under deterministic authority a failed `address_in_image` or `function_known` caps a
+  model-owned finding at HYPOTHESIS, explained in `status_capped_note`. An analyst's finding is
+  never capped by the review, only annotated: analysts take runtime addresses outside ReTrace
+  (lead's decision, fix round 1). CVSS, CWE and relevance failures never cap. Analyzer-owned
+  findings are not reviewed against the engine's own facts. A candidate's own
+  `deterministic_review` is stripped at admission, as before.
+- What the model reads unframed carries no target text: `reasons` and `status_capped_note` get
+  the check's `reason` (fixed wording, check names, numbers ReTrace formatted, `E-` ids). Names
+  read from the target (an xref answer's callers, a symbol) stay in the check's `detail`, which
+  the report renders through its escaping and the lead's status view frames.
+- The gap "a host record counts as rule-2 tool evidence even when the model never read it"
+  (W1-1 notes) is addressed by relevance, not by reading. Rule 2 is unchanged. `evidence_relevant`
+  fails when every cited record is static code-tool output (Ghidra, the static baseline), read
+  whole, and none mentions the claimed address (in any of its forms: as written, preferred
+  base, RVA, rebased, Ghidra PIE base), the claimed function or the named sink. ReTrace cannot
+  know what a model read: a record that supports the claim is evidence whoever triggered it, and
+  one that does not is reported. A runtime record (x64dbg, Frida, Procmon, a capture) is not
+  judged by address, because a breakpoint at a function's entry supports a bug deeper in it and
+  function bounds are not known. A decompilation is taken to cover addresses up to 0x10000 past
+  its function's entry; it prints no addresses, so a claim with an address, or a name on a
+  target without a complete symbol table, is unverifiable against it. A bridge-posted or
+  unlabelled record never grounds a claim: `evidence_is_tool_output` reports it as unverifiable,
+  and no check counts it as support (function names, relevance, runtime citations, capture).
+- Located call sites (W2-4) are read from the host Ghidra xref evidence records, not from the
+  graph's `FUNCTION_CALLS_IMPORT` edges, because `record_dataflow` writes those edges from the
+  model's own claims too. A claimed call site contradicts an answer only when that answer was
+  read whole, lists at least one call, did not fill a page, and holds no DATA or other
+  non-call reference to the sink.
+- Executability comes from what the loader uses: PE section characteristics, the ELF PT_LOAD
+  segment. ELF section headers only name an address; a section that disagrees with its segment
+  makes the answer unknown, so forged headers cannot turn true code into data.
+- An address is read every plausible way (preferred-base VA, RVA, the target's own
+  `module.ext+0x..`, Ghidra's default PIE base, first for a `FUN_` name, a runtime base from a
+  cited host x64dbg `GetModuleList` naming the target once); readings that disagree, and a bare
+  number that maps only as a file offset, are unknown. On a relocatable image (PE DYNAMICBASE or
+  relocations, ELF ET_DYN) an address outside it is unknown when a cited host record contains
+  it, a host runtime record is cited, it is attached to another module (`mod+0x..`,
+  `0x.. in mod`, `mod!0x..`; a module named elsewhere in the location does not count), or it
+  has the shape of a 64-bit runtime address (4 GiB and up, user space) and is not within 4 GiB
+  of the preferred base, on either side (an invented `0x140099999` on a PE at 0x140000000 stays a failure).
+- `function_known` fails on a name only against a complete ELF `.symtab` (mangled names matched
+  by their parts, Go `pkg.Func` names as written); a PE without debug symbols, a stripped ELF or
+  a Rust v0 binary never fails. A name next to a grounded address is a label. A dotted word is a
+  claim only when it is called (`a.b(`), offset (`a.b+0x`) or one of the target's symbols:
+  `settings.ini`, `e.g.` and `v1.2` are not functions.
+- Cost: the image map is parsed once per file (a bounded read, never an mmap) and warmed in the
+  static baseline's worker thread; import facts, record words and xref answers are cached by
+  content; an admission reads only the xref answers about the sinks the finding names; the
+  validator route runs in a worker thread. The cache is cleared when a project is deleted.
+- The anti-FP rule `overflow_from_strcpy_import` is not lifted by any runtime record (lead's
+  decision, fix round 3). Two attempts to lift it were bypassable because the model chooses both
+  the location and the cited records: any host runtime record, then a "sink-bound" one (a
+  BreakAtApiAndInspect hit by the CRT itself, a Frida hook list that only names the sink, a
+  breakpoint whose address the model copies into the location, any hex word in the output). The
+  follow-up that will lift it binds a runtime record to the call site: a caller or return
+  address rebased into the claimed function, a `stopped_at` resolved in the image to the claimed
+  call site, or Frida event counts for that call site. Until then the analyst confirms.
+- Caches: at most 32 record-facts entries and 16 MB of record text, all four caches behind one
+  lock; at most 32 host records read per finding, and a finding citing more is unverifiable
+  where a name or address could be in the rest; the cited records are read in a worker thread before admission
+  (`grounding.prewarm`, from `add_finding` and the bridge); a deleted project's entries alone
+  are dropped.
+- `severity.norm_severity` reads a numeric score through `cvss.band`. CVSS "NONE" is written
+  "INFO", ReTrace's name for 0.0 everywhere (`severity.cvss_band_name`).
+- `source_to_sink.compute_confidence` adds "no validation seen" (+0.10) only for a reviewed call
+  site (`Chain.callsite_reviewed`). A located xref row is not reviewed. `record_dataflow` counts
+  as a review only when the model states `validation_seen` explicitly.
+- Still open: deriving source-to-sink from evidence records (the Consequences below still
+  apply), and tying a runtime record to the claimed function by its bounds, a Procmon record to
+  the target process, a Frida trace to its target, and a capture to where it came from.
+
 ## Consequences
 - Some stored findings will be re-derived on their next update and may drop in status. No
   migration is run on load: findings already carrying the admission stamp are left as stored

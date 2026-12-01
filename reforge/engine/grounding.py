@@ -1,0 +1,1917 @@
+"""Grounded review: the facts a finding states, checked against the binary (W2-9).
+
+ADR 0006 makes the deterministic engine the reviewer of the model's findings, and ADR 0007 §6
+makes `deterministic_review` the only engine verdict. Until W2-9 that verdict was the status
+lattice alone: nothing checked that the address, the function, the evidence, the CVSS band or the
+CWE a finding states exist in, or fit, the target. A local model inventing `sub_99999999` or a
+HIGH finding carrying a 5.3 vector went to the client unremarked.
+
+This module is a set of offline checks over (finding, project evidence, `Context`). Each returns
+`{"check", "ok", "detail"}` (plus a `reason` when it fails) with the concrete value it saw:
+
+* `ok: True`  - the fact holds, and `detail` says where (section and RVA, evidence id, symbol);
+* `ok: False` - the engine KNOWS the fact does not hold: every reading of the address is outside
+  the image, the complete xref answer lists other call sites, the vector scores another band;
+* `ok: None`  - not applicable, or unverifiable: anything the engine cannot see, or on which its
+  sources disagree (no target, a section header and a segment that disagree, several readings
+  of an address, a stripped symbol table, a truncated record, runtime API resolution, managed
+  code, a runtime address). Unknown is never reported as wrong.
+
+The checks:
+
+1. `address_in_image`: every hex address in `location` maps into the image. Executability comes
+   from what the loader uses: PE section characteristics, the ELF PT_LOAD segment (an ELF section
+   header only names the address, and one that disagrees with its segment makes the answer
+   unknown). A call site (`FUN_x @ 0x..`, `call 0x..`) must be code; `name @ 0x..` may label
+   data. `rva 0x..`, `offset 0x..` and `module.ext+0x..` (the target's own module) are read as
+   such; another module's address, `name+0x40`, `token 0x..` and `IL 0x..` are not addresses of
+   the target. Every plausible reading is tried (preferred-base VA, RVA, Ghidra's default PIE
+   base, a runtime base from a cited host x64dbg `GetModuleList`); readings that disagree, or a
+   bare value that only maps as a file offset, are unknown. On a relocatable image an address
+   outside it is unknown when a cited host runtime record or any cited host record contains it,
+   when the location names another module, or when it has the shape of a 64-bit runtime address.
+2. `function_known`: `FUN_`/`sub_` decode to code (Ghidra's PIE base first). A named function
+   (`name(`, `name+0x`, `Class::method`, `pkg.Func`, `module!name`) is looked up in the exports,
+   the ELF symbols (Itanium and MSVC names matched by their parts), the imports, the located
+   callers, and the cited host tool records. A name that is in none of them fails only when the
+   target has a complete ELF `.symtab`; a PE without debug symbols, a stripped ELF or a Rust v0
+   binary never fails. A name next to any grounded address is a label, never a claim.
+3. `callsite_located`: where a host Ghidra xref answer for a sink the finding names exists, the
+   claimed address or function must be one of its call sites. It fails only when that answer was
+   read whole and is complete (no pointer or data reference to the sink, no full page).
+4. `evidence_is_tool_output`: a confirmed finding cites a tool record. Only records ReTrace's own
+   host produced ground a claim; bridge-posted or unlabelled ones are unverifiable, not proof.
+5. `evidence_relevant` (the ADR 0007 gap deferred here): the cited host tool records say
+   something about the claim - its address in any form, its function or its sink. It fails only
+   when every cited record is static code-tool output (Ghidra, the static baseline) read whole;
+   a runtime record is not judged by address, and a decompilation covers addresses up to 0x10000
+   past its function's entry. Rule 2 admits any host tool record, including one a background job
+   wrote that the model never read; this check does not ask whether a record was read (ReTrace
+   cannot know), it asks whether the record supports what is claimed.
+6. `cvss_consistent`: the stated vector parses strictly (`engine.cvss`), its score band is the
+   declared severity (CVSS "NONE" is ReTrace's "INFO"), and `AV:N` on an executable has a network
+   input in the imports (delay-loaded ones too) or the attack surface, or a cited capture. A
+   library takes its input through its exports, so AV:N is not judged there. AV:L, PR and UI are
+   not second-guessed.
+7. `cwe_matches_sink`: memory corruption (CWE-119/120/121/122/787) fits a copy, unbounded-input,
+   format, allocation or input sink; CWE-134 a printf-family sink; CWE-77/78/88 an exec sink;
+   CWE-426/427 a load or exec sink. A sink counts when the finding names it or the binary
+   imports it; a location naming only sinks of another class contradicts the CWE.
+
+Advice, not a second judge (ADR 0006, 0007). `adapter.review` attaches the list as
+`deterministic_review.grounding`; under LLM authority a failed check sets `agrees: False` and
+leads the reasons, and the model's status stands. Under deterministic authority a failed
+`address_in_image` or `function_known` caps a model-owned finding at HYPOTHESIS; an analyst's
+finding is never capped. The `reason` of a failed check, which goes into `status_reasons` and
+`status_capped_note`, is fixed wording with numbers ReTrace formats itself: names read from the
+target stay in `detail`, which only the framed and escaped views render.
+
+Every parser here reads target-derived bytes or text and is linear: bounded reads (no mmap: a
+file truncated mid-parse cannot fault the process), bounded regexes with a left boundary, hard
+caps on sections, symbols, names and text read, and per-record memoisation.
+"""
+from __future__ import annotations
+
+import functools
+import os
+import re
+import struct
+import threading
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Set, Tuple
+
+from . import cvss
+from .. import evidence as _ev
+
+ADDRESS_IN_IMAGE = "address_in_image"
+FUNCTION_KNOWN = "function_known"
+CALLSITE_LOCATED = "callsite_located"
+EVIDENCE_IS_TOOL_OUTPUT = "evidence_is_tool_output"
+EVIDENCE_RELEVANT = "evidence_relevant"
+CVSS_CONSISTENT = "cvss_consistent"
+CWE_MATCHES_SINK = "cwe_matches_sink"
+CHECKS = (ADDRESS_IN_IMAGE, FUNCTION_KNOWN, CALLSITE_LOCATED, EVIDENCE_IS_TOOL_OUTPUT,
+          EVIDENCE_RELEVANT, CVSS_CONSISTENT, CWE_MATCHES_SINK)
+#: Failures that cap a model's finding at HYPOTHESIS under deterministic authority: a location
+#: that does not exist in the target cannot be the location of a confirmed vulnerability.
+CAPPING = frozenset({ADDRESS_IN_IMAGE, FUNCTION_KNOWN})
+
+#: Bounds. Every one of them is a cap on target-derived or model-written input.
+MAX_CLAIMS = 16             # addresses / functions read from one location
+MAX_DETAIL = 300            # characters of one check's detail
+MAX_TOKEN = 80              # characters of a name quoted in a detail
+MAX_TEXT = 256 * 1024       # characters of one evidence record read (beyond: "not read whole")
+MAX_FINDING_TEXT = 20_000   # characters of title + location + evidence scanned for sinks
+MAX_SECTIONS = 4096
+MAX_SYMBOLS = 200_000       # named symbols kept
+MAX_SYMBOL_ENTRIES = 1_000_000   # symbol-table entries read, named or not
+MAX_NAME = 512              # bytes scanned for one name
+MAX_STORED_NAME = 128       # characters of a name kept
+MAX_IMAGE_READ = 256 * 1024 * 1024   # bytes of the target read for the image map
+MAX_LISTED = 5              # call sites listed in a detail
+MAX_CITED = 32              # host records read per finding (the rest are not read: unknown)
+#: Lines in one xref answer at which the tool's page is assumed full (the bridge's default
+#: limit is 100): a full page may hide more call sites.
+_XREF_PAGE = 100
+#: Ghidra's default image base for a position-independent ELF (x86-64; 0x10000 elsewhere).
+_GHIDRA_PIE_BASES = (0x100000, 0x10000)
+#: A 64-bit address at or above 4 GiB, in user space, outside a relocatable image: the shape of
+#: an ASLR runtime address (Linux PIE 0x55.., Windows 0x7ff6.., a DLL at 0x18..), not a fact the
+#: engine can refute without the runtime base.
+_RUNTIME_LOW, _RUNTIME_HIGH = 0x100000000, 0x800000000000
+#: An address this close to the preferred base (either side) is a claim about the image, not a
+#: runtime address: an invented `0x140099999` or `0x13fff1040` on a PE at 0x140000000 stays a
+#: known failure.
+_NEAR_BASE = 0x100000000
+
+#: Servers whose static output names code addresses and functions. `evidence_relevant` fails
+#: only on records from these. A runtime record (x64dbg, Frida, Procmon, a capture) is not
+#: judged by address: a breakpoint at a function's entry legitimately supports a bug deeper in
+#: it, and function bounds are not known to the engine.
+CODE_SERVERS = frozenset({"ghidra", "static_analysis"})
+#: How far past a decompiled function's entry a claimed address is taken to be inside it, when
+#: no function bounds are known (most functions are far smaller).
+_FUNCTION_SPAN = 0x10000
+#: Module file names in a location (`vuln.dll`, `libc.so.6`, `target.exe`).
+_MODULE_RE = re.compile(r"(?<![A-Za-z0-9_.-])([A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}?\."
+                        r"(?:exe|dll|sys|ocx|drv|cpl|efi|dylib|so(?:\.[0-9]{1,4}){0,3}))"
+                        r"(?![A-Za-z0-9_])", re.I)
+#: Libraries whose import means network input (named imports are still read one by one).
+_NETWORK_DLLS = frozenset({"ws2_32.dll", "wsock32.dll", "mswsock.dll", "wininet.dll",
+                           "winhttp.dll", "httpapi.dll", "websocket.dll", "urlmon.dll"})
+
+
+# --------------------------------------------------------------------------- image map
+@dataclass(frozen=True)
+class Region:
+    name: str
+    start: int                 # virtual address, preferred base
+    end: int                   # exclusive
+    executable: bool
+    raw_start: int = 0
+    raw_end: int = 0
+    kind: str = "section"      # "section" | "segment" (ELF PT_LOAD) | "header"
+
+
+@dataclass(frozen=True)
+class ImageMap:
+    """What the engine knows about the target's layout and names, parsed once per file."""
+    fmt: str                               # "PE" | "ELF"
+    base: int                              # preferred image base (PE) / lowest LOAD vaddr (ELF)
+    size: int                              # SizeOfImage (PE) / LOAD span (ELF)
+    regions: Tuple[Region, ...]
+    file_size: int = 0
+    bits: int = 64
+    relocatable: bool = False              # PE DYNAMICBASE or relocations; ELF ET_DYN
+    elf_dyn: bool = False
+    library: bool = False                  # PE DLL; ELF shared object without PT_INTERP
+    managed: bool = False                  # .NET: the import table does not show what it calls
+    exports: FrozenSet[str] = frozenset()
+    symbols: FrozenSet[str] = frozenset()  # ELF defined function/object symbols
+    imports: FrozenSet[str] = frozenset()
+    #: "A::B" (and every suffix) of each Itanium/MSVC/Rust-legacy mangled name.
+    demangled: FrozenSet[str] = frozenset()
+    #: True only when an ELF `.symtab` was read completely: then a name absent from it is absent.
+    symbols_complete: bool = False
+    rust_v0: bool = False                  # `_R` names: not demangled, never ruled out
+    import_dlls: FrozenSet[str] = frozenset()
+    ordinal_dlls: FrozenSet[str] = frozenset()   # DLLs imported by ordinal only (names unknown)
+
+    @property
+    def has_segments(self) -> bool:
+        return any(r.kind == "segment" for r in self.regions)
+
+    def span(self) -> str:
+        lo = min((r.start for r in self.regions), default=self.base)
+        hi = max((r.end for r in self.regions), default=self.base + self.size)
+        return f"0x{lo:x}-0x{hi:x}"
+
+
+#: Bytes outside printable ASCII (and space) become "?" in a name read from the target.
+_PRINTABLE = bytes(b if 0x20 < b < 0x7f else 0x3F for b in range(256))
+
+
+def _name(raw: bytes) -> str:
+    """A section or symbol name from the target, printable ASCII only, bounded."""
+    return bytes(raw).split(b"\x00", 1)[0][:MAX_STORED_NAME].translate(_PRINTABLE) \
+        .decode("ascii") or "(unnamed)"
+
+
+def _demangled_parts(sym: str) -> List[str]:
+    """The name parts of an Itanium (`_ZN7Session5closeEv`, Rust legacy too) or MSVC
+    (`?close@Session@@QAEXXZ`) mangled name; [] for anything else. Linear and bounded."""
+    if sym.startswith("_Z"):
+        s, i, parts = sym, 2, []
+        if i < len(s) and s[i] == "N":
+            i += 1
+        while i < len(s) and len(parts) < 16:
+            if s[i] in "KVr":
+                i += 1
+                continue
+            j = i
+            while j < len(s) and j - i < 4 and s[j].isdigit():
+                j += 1
+            if j == i:
+                break
+            n = int(s[i:j])
+            if n <= 0 or j + n > len(s):
+                break
+            parts.append(s[j:j + n])
+            i = j + n
+        return parts
+    if sym.startswith("?") and "@@" in sym:
+        body = sym[1:sym.index("@@")]
+        parts = [p for p in body.split("@") if p][:16]
+        return list(reversed(parts)) if all(p.isidentifier() for p in parts) else []
+    return []
+
+
+def _demangle_index(names: Iterable[str]) -> FrozenSet[str]:
+    out: Set[str] = set()
+    for sym in names:
+        parts = _demangled_parts(sym)
+        if not parts:
+            continue
+        for seq in (parts, parts[:-1]):          # parts[:-1]: a Rust legacy hash, `17h..E`
+            for k in range(len(seq)):
+                out.add("::".join(seq[k:]))
+    return frozenset(out)
+
+
+def _pe_map(buf: bytes, file_size: int, complete: bool) -> Optional[ImageMap]:
+    import pefile
+
+    pe = pefile.PE(data=buf, fast_load=True)
+    try:
+        pe.parse_data_directories(directories=[
+            pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"],
+            pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_EXPORT"],
+            pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT"]])
+        opt = pe.OPTIONAL_HEADER
+        base, size = int(opt.ImageBase), int(opt.SizeOfImage)
+        hdr = int(opt.SizeOfHeaders) or 0x400
+        regions = [Region("headers", base, base + hdr, False, 0, hdr, "header")]
+        for s in pe.sections[:MAX_SECTIONS]:
+            vsize = int(s.Misc_VirtualSize or s.SizeOfRawData or 0)
+            start = base + int(s.VirtualAddress)
+            exe = bool(int(s.Characteristics) & (0x20000000 | 0x20))   # MEM_EXECUTE | CNT_CODE
+            raw = int(s.PointerToRawData)
+            regions.append(Region(_name(s.Name)[:16], start, start + vsize, exe,
+                                  raw, raw + int(s.SizeOfRawData)))
+        imports: Set[str] = set()
+        dlls: Set[str] = set()
+        ordinal: Set[str] = set()
+        for attr in ("DIRECTORY_ENTRY_IMPORT", "DIRECTORY_ENTRY_DELAY_IMPORT"):
+            for entry in getattr(pe, attr, []) or []:
+                dll = _name(getattr(entry, "dll", b"") or b"").lower()
+                dlls.add(dll)
+                for imp in entry.imports or []:
+                    # pefile names an ordinal import from its own tables (ws2_32 16 -> recv)
+                    # or, when it cannot, `ord<N>`: that one's function is unknown.
+                    if imp.name and not (getattr(imp, "import_by_ordinal", False)
+                                         and re.fullmatch(rb"ord\d+", bytes(imp.name))):
+                        if len(imports) < MAX_SYMBOLS:
+                            imports.add(_name(imp.name))
+                    else:
+                        ordinal.add(dll)
+        exports: Set[str] = set()
+        exp = getattr(pe, "DIRECTORY_ENTRY_EXPORT", None)
+        for sym in (getattr(exp, "symbols", None) or [])[:MAX_SYMBOLS]:
+            if sym.name:
+                exports.add(_name(sym.name))
+        dc = int(opt.DllCharacteristics)
+        chars = int(pe.FILE_HEADER.Characteristics)
+        stripped = bool(chars & 0x0001)
+        dirs = opt.DATA_DIRECTORY
+        relocs = len(dirs) > 5 and int(dirs[5].Size) > 0
+        clr = len(dirs) > 14 and int(dirs[14].Size) > 0
+        managed = clr or bool(imports & {"_CorExeMain", "_CorDllMain"})
+        names = exports | imports
+        return ImageMap("PE", base, size, tuple(regions), file_size,
+                        bits=64 if int(opt.Magic) == 0x20B else 32,
+                        relocatable=(bool(dc & 0x0040) or relocs) and not stripped,
+                        library=bool(chars & 0x2000), managed=managed,
+                        exports=frozenset(exports), imports=frozenset(imports),
+                        demangled=_demangle_index(names), symbols_complete=False,
+                        import_dlls=frozenset(dlls), ordinal_dlls=frozenset(ordinal))
+    finally:
+        pe.close()
+
+
+def _elf_map(buf: bytes, file_size: int, complete: bool) -> Optional[ImageMap]:
+    """Program headers, section headers and symbol tables of an ELF, with every count bounded.
+    `complete` is False when only the first MAX_IMAGE_READ bytes were read."""
+    if len(buf) < 52 or buf[4] not in (1, 2) or buf[5] not in (1, 2):
+        return None
+    is64 = buf[4] == 2
+    en = "<" if buf[5] == 1 else ">"
+
+    def u(fmt: str, off: int) -> Tuple[int, ...]:
+        return struct.unpack_from(en + fmt, buf, off)
+
+    e_type = u("H", 16)[0]
+    if is64:
+        phoff, shoff = u("QQ", 32)
+        phentsize, phnum, shentsize, shnum, shstrndx = u("HHHHH", 54)
+    else:
+        phoff, shoff = u("II", 28)
+        phentsize, phnum, shentsize, shnum, shstrndx = u("HHHHH", 42)
+
+    segments: List[Region] = []
+    interp = False
+    if phoff and phentsize >= (56 if is64 else 32):
+        for i in range(min(phnum, MAX_SECTIONS)):
+            off = phoff + i * phentsize
+            if off + phentsize > len(buf):
+                break
+            if is64:
+                p_type, p_flags, p_off, p_vaddr, _pa, p_filesz, p_memsz = u("IIQQQQQ", off)
+            else:
+                p_type, p_off, p_vaddr, _pa, p_filesz, p_memsz, p_flags = u("IIIIIII", off)
+            if p_type == 3:                                                # PT_INTERP
+                interp = True
+            if p_type == 1 and p_memsz:                                    # PT_LOAD
+                segments.append(Region(f"LOAD segment {len(segments)}", p_vaddr,
+                                       p_vaddr + p_memsz, bool(p_flags & 1),
+                                       p_off, p_off + p_filesz, "segment"))
+
+    sections: List[Region] = []
+    symbols: Set[str] = set()
+    imports: Set[str] = set()
+    sh: List[Tuple[int, ...]] = []
+    # The section table is read completely or not trusted for absence: a table beyond the caps,
+    # extended numbering (e_shnum 0) or a header past the end of the file leaves it incomplete.
+    table_whole = complete
+    if shoff and shentsize >= (64 if is64 else 40):
+        if shnum == 0 or shnum > MAX_SECTIONS:
+            table_whole = False
+        for i in range(min(shnum, MAX_SECTIONS)):
+            off = shoff + i * shentsize
+            if off + shentsize > len(buf):
+                table_whole = False
+                break
+            sh.append(u("IIQQQQIIQQ" if is64 else "IIIIIIIIII", off))
+    symtab_whole = False
+    rust_v0 = False
+    if sh:
+        strtab = sh[shstrndx] if shstrndx < len(sh) else None
+
+        def sname(table: Optional[Tuple[int, ...]], idx: int) -> str:
+            if table is None:
+                return ""
+            start = table[4] + idx
+            if idx < 0 or start >= len(buf) or idx >= table[5]:
+                return ""
+            end = buf.find(b"\x00", start, min(start + MAX_NAME, len(buf)))
+            return _name(buf[start:end if end >= 0 else min(start + MAX_NAME, len(buf))])
+
+        for hdr in sh:
+            s_name, s_type, s_flags, s_addr, s_off, s_size = hdr[:6]
+            if s_flags & 0x2 and s_addr and s_size:                        # SHF_ALLOC
+                nobits = s_type == 8
+                sections.append(Region(sname(strtab, s_name)[:32] or "(section)", s_addr,
+                                       s_addr + s_size, bool(s_flags & 0x4),
+                                       0 if nobits else s_off, 0 if nobits else s_off + s_size))
+        named = 0
+        entries = 0
+        seen_tables: Set[Tuple[int, int]] = set()
+        symtab_seen = False
+        symtab_ok = True
+        for hdr in sh:
+            s_type, s_off, s_size, s_link, s_entsize = hdr[1], hdr[4], hdr[5], hdr[6], hdr[9]
+            if s_type not in (2, 11):                                      # SYMTAB, DYNSYM
+                continue
+            if (s_off, s_size) in seen_tables:                             # a duplicate header
+                continue
+            seen_tables.add((s_off, s_size))
+            is_symtab = s_type == 2
+            symtab_seen = symtab_seen or is_symtab
+            ent = s_entsize or (24 if is64 else 16)
+            whole = s_link < len(sh) and ent >= (24 if is64 else 16)
+            count = s_size // ent if whole else 0
+            names = sh[s_link] if s_link < len(sh) else None
+            fmt = struct.Struct(en + ("IBBH" if is64 else "IIIBBH"))
+            for i in range(count):
+                off = s_off + i * ent
+                if off + ent > len(buf) or entries >= MAX_SYMBOL_ENTRIES or named >= MAX_SYMBOLS:
+                    whole = False
+                    break
+                entries += 1
+                row = fmt.unpack_from(buf, off)
+                st_name, st_info, st_shndx = ((row[0], row[1], row[3]) if is64
+                                              else (row[0], row[3], row[5]))
+                if not st_name:
+                    continue                       # an empty name costs no symbol budget
+                name = sname(names, st_name)
+                if not name:
+                    continue
+                named += 1
+                name = name.split("@", 1)[0]
+                if name.startswith("_R"):
+                    rust_v0 = True
+                if st_shndx == 0:
+                    imports.add(name)
+                elif (st_info & 0xF) in (1, 2):                            # OBJECT, FUNC
+                    symbols.add(name)
+            if is_symtab and not whole:
+                symtab_ok = False
+        symtab_whole = symtab_seen and symtab_ok and table_whole
+    # Both kinds are kept: a segment says whether an address is code (it is what the loader
+    # maps); a section only names it (`locate`).
+    regions = sections + segments
+    if not regions:
+        return None
+    lo = min((r.start for r in segments or regions), default=0)
+    hi = max((r.end for r in segments or regions), default=0)
+    names = symbols | imports
+    return ImageMap("ELF", lo, hi - lo, tuple(regions), file_size, bits=64 if is64 else 32,
+                    relocatable=e_type == 3, elf_dyn=e_type == 3,
+                    library=e_type == 3 and not interp, symbols=frozenset(symbols),
+                    imports=frozenset(imports), demangled=_demangle_index(names),
+                    symbols_complete=symtab_whole, rust_v0=rust_v0)
+
+
+def parse_image(buf: bytes, file_size: Optional[int] = None) -> Optional[ImageMap]:
+    """The image map of PE or ELF bytes, or None when it is neither or unreadable."""
+    size = len(buf) if file_size is None else file_size
+    complete = len(buf) >= size
+    try:
+        if len(buf) >= 2 and bytes(buf[:2]) == b"MZ":
+            return _pe_map(bytes(buf), size, complete)
+        if len(buf) >= 4 and bytes(buf[:4]) == b"\x7fELF":
+            return _elf_map(bytes(buf), size, complete)
+    except Exception:  # noqa: BLE001 - a malformed image is "unknown", never a failed check
+        return None
+    return None
+
+
+#: One lock for the four caches below: prewarm, the validator and the report write them from
+#: worker threads while admission and project deletion read and clear them.
+_CACHE_LOCK = threading.RLock()
+
+#: (path, size, mtime) -> (image map, projects that read it). Bounded.
+_IMAGE_CACHE: "OrderedDict[Any, Tuple[Optional[ImageMap], Set[str]]]" = OrderedDict()
+_IMAGE_CACHE_MAX = 8
+
+
+def _cache_get(cache: "OrderedDict[Any, Any]", key: Any) -> Any:
+    with _CACHE_LOCK:
+        hit = cache.get(key)
+        if hit is not None:
+            cache.move_to_end(key)
+        return hit
+
+
+def _cache_put(cache: "OrderedDict[Any, Any]", key: Any, value: Any, limit: int) -> Any:
+    """Store `value` (or keep the one another thread stored first) and evict the oldest."""
+    with _CACHE_LOCK:
+        if key in cache:
+            cache.move_to_end(key)
+            return cache[key]
+        cache[key] = value
+        while len(cache) > limit:
+            cache.popitem(last=False)
+        return value
+
+
+def _read_map(path: str, size: int) -> Optional[ImageMap]:
+    try:
+        with open(path, "rb") as fh:
+            # A bounded read, not an mmap: a target truncated while it is parsed would raise
+            # SIGBUS through an mmap and kill the process.
+            data = fh.read(MAX_IMAGE_READ)
+    except OSError:
+        return None
+    return parse_image(data, size)
+
+
+def image_map(path: Optional[str], project: str = "") -> Optional[ImageMap]:
+    """The target's image map, cached per (path, size, mtime). Never executes anything."""
+    if not path:
+        return None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if not os.path.isfile(path) or st.st_size == 0:
+        return None
+    key = (os.path.abspath(path), st.st_size, st.st_mtime_ns)
+    hit = _cache_get(_IMAGE_CACHE, key)
+    if hit is None:
+        # Parsed outside the lock (it can take a while); the first thread to store it wins.
+        hit = _cache_put(_IMAGE_CACHE, key, (_read_map(key[0], st.st_size), set()),
+                         _IMAGE_CACHE_MAX)
+    with _CACHE_LOCK:
+        hit[1].add(project)
+    return hit[0]
+
+
+def clear_cache(project: Optional[str] = None) -> None:
+    """Forget what was parsed for `project` (a deleted project): its target's image map, its
+    records' facts, its xref answers and import facts. Everything when `project` is None."""
+    global _record_cache_bytes
+    with _CACHE_LOCK:
+        if project is None:
+            _IMAGE_CACHE.clear()
+            _IMPORT_CACHE.clear()
+            _RECORD_CACHE.clear()
+            _XREF_CACHE.clear()
+        else:
+            for key, (_img, owners) in list(_IMAGE_CACHE.items()):
+                owners.discard(project)
+                if not owners:
+                    del _IMAGE_CACHE[key]
+            for cache in (_IMPORT_CACHE, _RECORD_CACHE, _XREF_CACHE):
+                for key in [k for k in cache if k[0] == project]:
+                    del cache[key]
+        _record_cache_bytes = sum(size for _f, size in _RECORD_CACHE.values())
+
+
+# --------------------------------------------------------------------------- import facts
+@dataclass(frozen=True)
+class ImportInfo:
+    """What the import names say, computed once per import set (not once per finding)."""
+    classes: Mapping[str, FrozenSet[str]]          # import -> sink classes (and "source")
+    network: Optional[str]                         # one network input import, or None
+    dynamic_resolution: bool
+    dynamic_crt: bool
+    sources: Mapping[str, str]
+
+
+#: (project, import set) -> ImportInfo. Bounded.
+_IMPORT_CACHE: "OrderedDict[Any, ImportInfo]" = OrderedDict()
+_IMPORT_CACHE_MAX = 8
+
+
+def _import_info(imports: FrozenSet[str], project: str = "") -> ImportInfo:
+    key = (project, imports)
+    hit = _cache_get(_IMPORT_CACHE, key)
+    if hit is None:
+        hit = _cache_put(_IMPORT_CACHE, key, _compute_import_info(imports), _IMPORT_CACHE_MAX)
+    return hit
+
+
+def _compute_import_info(imports: FrozenSet[str]) -> ImportInfo:
+    from .. import sinks as _sinks
+
+    classes: Dict[str, FrozenSet[str]] = {}
+    network = None
+    dyn = crt = False
+    for imp in sorted(imports):
+        cls = frozenset(sink_classes(imp))
+        if cls:
+            classes[imp] = cls
+        variants = _bare_variants(imp)
+        if network is None and variants & _NETWORK:
+            network = imp
+        dyn = dyn or bool(variants & _DYNAMIC_RESOLUTION)
+        crt = crt or bool(variants & _DYNAMIC_CRT)
+    sources = _sinks.inventory(sorted(imports)).get("sources") or {} if imports else {}
+    return ImportInfo(classes, network, dyn, crt, dict(sources))
+
+
+# --------------------------------------------------------------------------- context
+@dataclass
+class Context:
+    """What a grounded review reads besides the finding and the project's evidence.
+
+    `read_raw(record)` returns a record's FULL output when the excerpt is truncated (at most
+    MAX_TEXT + 1 characters, so a longer one is known to be cut), or None. `imports` and
+    `sources` are the binary's import names and the attack surface's input sources
+    ({symbol: description}). A Context lives for one admission or one report; what it derives
+    from the target and the records is memoised across contexts by content.
+    """
+    image: Optional[ImageMap] = None
+    imports: FrozenSet[str] = frozenset()
+    sources: Mapping[str, str] = field(default_factory=dict)
+    target_name: str = ""
+    read_raw: Optional[Callable[[Mapping[str, Any]], Optional[str]]] = None
+    #: The project id the caches tag entries with (dropped when the project is deleted).
+    project: str = ""
+    _raw: Dict[Any, Optional[str]] = field(default_factory=dict, repr=False)
+
+    @property
+    def info(self) -> ImportInfo:
+        return _import_info(self.imports, self.project)
+
+    def full_text(self, rec: Mapping[str, Any]) -> Optional[str]:
+        """The record's full output through `read_raw`, memoised; None when unavailable."""
+        if self.read_raw is None:
+            return None
+        key = (rec.get("id"), rec.get("hash"), rec.get("raw_ref"))
+        if key not in self._raw:
+            try:
+                full = self.read_raw(rec)
+            except Exception:  # noqa: BLE001
+                full = None
+            self._raw[key] = full if isinstance(full, str) else None
+        return self._raw[key]
+
+
+def build_context(*, target_path: Optional[str] = None, image: Optional[ImageMap] = None,
+                  imports: Iterable[str] = (), attack_surface: Optional[Mapping[str, Any]] = None,
+                  read_raw: Optional[Callable[[Mapping[str, Any]], Optional[str]]] = None,
+                  project: str = "") -> Context:
+    """A Context from a target path (parsed and cached) and what the session already knows."""
+    img = image if image is not None else image_map(target_path, project)
+    names = {str(i) for i in imports or () if isinstance(i, str) and i}
+    if img is not None:
+        names |= set(img.imports)
+    frozen = frozenset(names)
+    surface = attack_surface if isinstance(attack_surface, Mapping) else {}
+    sources = surface.get("sources") if isinstance(surface.get("sources"), Mapping) else {}
+    if not sources and frozen:
+        sources = _import_info(frozen, project).sources
+    return Context(image=img, imports=frozen, sources=dict(sources),
+                   target_name=os.path.basename(target_path or ""), read_raw=read_raw,
+                   project=project)
+
+
+def context_for_session(session: Any) -> Context:
+    """The Context of a project: its target, imports, attack surface and evidence store."""
+    reader = None
+    sid = getattr(session, "id", None)
+    if sid:
+        def reader(rec: Mapping[str, Any], _sid: str = str(sid)) -> Optional[str]:
+            return _read_raw_ref(_sid, rec)
+    return build_context(target_path=getattr(session, "target_path", None),
+                         imports=getattr(session, "static_imports", None) or (),
+                         attack_surface=getattr(session, "attack_surface", None) or {},
+                         read_raw=reader, project=str(sid or ""))
+
+
+def prewarm(session: Any, refs: Iterable[Any]) -> None:
+    """Read the cited host records (and the target's image map) into the caches, so that the
+    synchronous admission that follows finds them there. Meant for a worker thread."""
+    try:
+        ctx = context_for_session(session)
+        known = _ev.index(getattr(session, "evidence", None)) or {}
+        for _r, rec in _host_cited({"evidence_refs": list(refs or [])}, known):
+            record_facts(rec, ctx)
+    except Exception:  # noqa: BLE001 - a cache warm-up never fails anything
+        pass
+
+
+def _read_raw_ref(sid: str, rec: Mapping[str, Any]) -> Optional[str]:
+    """A record's full output from the project's evidence directory, at most MAX_TEXT + 1
+    characters. Only a file inside `<project>/evidence/` is read."""
+    ref = rec.get("raw_ref")
+    if not isinstance(ref, str) or not ref:
+        return None
+    try:
+        from .. import workspace
+        root = os.path.realpath(str(workspace.project_dir(sid) / "evidence"))
+        path = os.path.realpath(ref)
+        if os.path.dirname(path) != root or not os.path.isfile(path):
+            return None
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read(MAX_TEXT + 1)
+    except Exception:  # noqa: BLE001 - an unreadable record is "unknown"
+        return None
+
+
+# --------------------------------------------------------------------------- small helpers
+def _result(check: str, ok: Optional[bool], detail: str, reason_: str = "") -> Dict[str, Any]:
+    detail = " ".join(str(detail).split())
+    if len(detail) > MAX_DETAIL:
+        detail = detail[:MAX_DETAIL - 1].rstrip() + "…"
+    out: Dict[str, Any] = {"check": check, "ok": ok, "detail": detail}
+    if ok is False:
+        # Fixed wording and numbers ReTrace formatted: what reasons and cap notes carry.
+        out["reason"] = f"grounding {check} failed: {reason_ or 'see the grounding detail'}"
+    return out
+
+
+def _q(token: str) -> str:
+    """A model- or target-written token, quoted in a detail: one line, bounded."""
+    text = "".join(ch for ch in str(token) if ch.isprintable())
+    return text if len(text) <= MAX_TOKEN else text[:MAX_TOKEN - 1] + "…"
+
+
+def _hexs(value: int) -> str:
+    return f"0x{value:x}"
+
+
+_EVIDENCE_ID = re.compile(r"E-\d{1,8}")
+
+
+def _ids(refs: Iterable[str]) -> str:
+    """Evidence ids ReTrace assigned, for a reason (anything else is dropped)."""
+    return ", ".join(r for r in refs if _EVIDENCE_ID.fullmatch(str(r)))
+
+
+def _host_cited_count(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]]
+                      ) -> int:
+    return sum(1 for _r, rec in _cited(finding, known)
+               if _ev.is_tool_record(rec) and _ev.is_host_produced(rec))
+
+
+def _host_cited(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]]
+                ) -> List[Tuple[str, Mapping[str, Any]]]:
+    """Cited tool records ReTrace's own host produced: the only ones that ground a claim. At
+    most MAX_CITED are read per finding."""
+    return [(r, rec) for r, rec in _cited(finding, known)
+            if _ev.is_tool_record(rec) and _ev.is_host_produced(rec)][:MAX_CITED]
+
+
+def _cited(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]]
+           ) -> List[Tuple[str, Mapping[str, Any]]]:
+    out = []
+    for ref in finding.get("evidence_refs") or []:
+        rec = known.get(str(ref))
+        if isinstance(rec, Mapping):
+            out.append((str(ref), rec))
+    return out
+
+
+# --------------------------------------------------------------------------- record facts
+_IDENT_RE = re.compile(r"(?<![0-9A-Za-z_$~.])[A-Za-z_~][A-Za-z0-9_~$]{0,127}"
+                       r"(?:(?:::|\.)[A-Za-z_~][A-Za-z0-9_~$]{0,127}){0,8}")
+_HEXWORD_RE = re.compile(r"(?<![0-9A-Za-z_])(?:0x)?([0-9a-fA-F]{4,16})(?![0-9A-Za-z_])")
+#: Ghidra's address-bearing labels (`DAT_140002000`, `PTR_...`, `LAB_...`, `FUN_...`).
+_LABEL_RE = re.compile(r"(?<![0-9A-Za-z_])(?:FUN|sub|DAT|PTR|LAB|UNK)_([0-9a-fA-F]{4,16})"
+                       r"(?![0-9A-Za-z_])")
+
+
+def _words_of(text: str) -> FrozenSet[str]:
+    """Identifiers of a text, lower-cased, with their `::` and `.` components."""
+    out: Set[str] = set()
+    for m in _IDENT_RE.finditer(text):
+        w = m.group(0).lower()
+        out.add(w)
+        if "::" in w or "." in w:
+            out.update(p for p in re.split(r"::|\.", w) if p)
+    return frozenset(out)
+
+
+@dataclass(frozen=True)
+class RecordFacts:
+    words: FrozenSet[str]
+    hexes: FrozenSet[int]
+    complete: bool
+
+
+#: (content key) -> RecordFacts, across contexts. Bounded; evidence records are immutable.
+_RECORD_CACHE: "OrderedDict[Any, Tuple[RecordFacts, int]]" = OrderedDict()
+_RECORD_CACHE_MAX = 32
+#: Characters of record text behind the cached facts, in all (the facts take a few times that).
+_RECORD_CACHE_BYTES = 16 * 1024 * 1024
+_record_cache_bytes = 0
+
+
+def _record_text(rec: Mapping[str, Any], ctx: Context) -> Tuple[str, bool]:
+    """(text, complete) of a record: summary, location and excerpt, or the full output when the
+    excerpt is truncated and `ctx.read_raw` can supply it."""
+    loc = rec.get("location") if isinstance(rec.get("location"), Mapping) else {}
+    head = " ".join([str(rec.get("summary") or "")] + [str(v) for v in loc.values()])
+    body = str(rec.get("raw_excerpt") or "")
+    complete = not rec.get("truncated")
+    if not complete:
+        full = ctx.full_text(rec)
+        if full is not None:
+            body, complete = full[:MAX_TEXT], len(full) <= MAX_TEXT
+    return (head + "\n" + body)[:MAX_TEXT + 1000], complete
+
+
+def record_facts(rec: Mapping[str, Any], ctx: Context) -> RecordFacts:
+    """Words and hex values of a record, computed once per record content."""
+    loc = rec.get("location") if isinstance(rec.get("location"), Mapping) else {}
+    global _record_cache_bytes
+    key = (ctx.project, rec.get("hash"), rec.get("raw_ref"), bool(rec.get("truncated")),
+           str(rec.get("summary") or "")[:300], tuple(sorted((str(k), str(v)[:200])
+                                                             for k, v in loc.items())),
+           ctx.read_raw is not None)
+    hit = _cache_get(_RECORD_CACHE, key) if rec.get("hash") else None
+    if hit is not None:
+        return hit[0]
+    text, complete = _record_text(rec, ctx)
+    hexes = {int(m.group(1), 16) for rx in (_HEXWORD_RE, _LABEL_RE) for m in rx.finditer(text)}
+    facts = RecordFacts(_words_of(text), frozenset(hexes), complete)
+    if rec.get("hash"):
+        with _CACHE_LOCK:
+            if key not in _RECORD_CACHE:
+                _RECORD_CACHE[key] = (facts, len(text))
+                _record_cache_bytes += len(text)
+            while _RECORD_CACHE and (len(_RECORD_CACHE) > _RECORD_CACHE_MAX
+                                     or _record_cache_bytes > _RECORD_CACHE_BYTES):
+                _k, (_f, size) = _RECORD_CACHE.popitem(last=False)
+                _record_cache_bytes -= size
+    return facts
+
+
+# --------------------------------------------------------------------------- claims in a location
+_HEX_RE = re.compile(r"0x([0-9a-fA-F]{1,16})(?![0-9A-Za-z_])")
+_FUNC_ADDR_RE = re.compile(r"(?<![0-9A-Za-z_])((?:thunk_)?(?:FUN|sub)_([0-9a-fA-F]{4,16}))"
+                           r"(?![0-9A-Za-z_])", re.I)
+#: Ghidra's labels for data and code that are not functions (`DAT_140002000+0x10`).
+_DATA_LABEL_RE = re.compile(r"(?:DAT|PTR|LAB|UNK|BYTE|WORD|DWORD|QWORD|switchD|caseD|s|u)_",
+                            re.I)
+#: Words that end in "(" or "@" in a location without being a function name.
+_NOT_FUNCTIONS = frozenset({"at", "in", "call", "calls", "function", "func", "address", "site",
+                            "callsite", "offset", "rva", "va", "near", "and", "or", "via", "the",
+                            "from", "to", "see", "of", "if", "while", "for", "sizeof", "return"})
+
+
+@dataclass
+class Claims:
+    #: (value, kind, needs_code, text): kind is "va", "rva" or "offset".
+    addresses: List[Tuple[int, str, bool, str]] = field(default_factory=list)
+    #: (name, address) of FUN_/sub_ tokens.
+    coded: List[Tuple[str, int]] = field(default_factory=list)
+    named: List[str] = field(default_factory=list)
+    #: Names written before "@ 0x..": a label for that address, code or data alike
+    #: (`parse_header @ 0x401234`, `g_key @ 0x140002000`). Used to match, never failed on.
+    labels: List[str] = field(default_factory=list)
+    #: Module file names the location names (`vuln.dll`, `target.exe`).
+    modules: List[str] = field(default_factory=list)
+    #: `module.ext+0xNN` of a module that is not the target: not an address of the target.
+    foreign: List[str] = field(default_factory=list)
+    #: address text -> the module it is attached to (`0x.. in vuln.dll`, `vuln.dll!0x..`).
+    attached: Dict[str, str] = field(default_factory=dict)
+
+    def names(self) -> List[str]:
+        return self.named + [n for n in self.labels if n not in self.named]
+
+
+def location_claims(location: Any, target_name: str = "",
+                    known_names: FrozenSet[str] = frozenset()) -> Claims:
+    """The addresses and functions a location names, read with bounded regexes and string
+    operations (linear in the location's length; the location is capped at admission).
+    `known_names` are the target's symbols: a dotted word that is one of them (a Go
+    `pkg.Func`) is a function claim even without a call."""
+    loc = str(location or "")[:2000]
+    target = (target_name or "").lower()
+    out = Claims()
+    spans: List[Tuple[int, int]] = []
+    module_spans: List[Tuple[int, int]] = []
+    for m in _MODULE_RE.finditer(loc):
+        if len(out.modules) < MAX_CLAIMS and m.group(1) not in out.modules:
+            out.modules.append(m.group(1))
+        module_spans.append(m.span(1))
+    for m in _FUNC_ADDR_RE.finditer(loc):
+        if len(out.coded) >= MAX_CLAIMS:
+            break
+        out.coded.append((m.group(1), int(m.group(2), 16)))
+        spans.append(m.span())
+    for m in _HEX_RE.finditer(loc):
+        if len(out.addresses) >= MAX_CLAIMS:
+            break
+        before = loc[max(0, m.start() - 16):m.start()].lower().rstrip().rstrip(":=").rstrip()
+        value = int(m.group(1), 16)
+        if before.endswith("+"):
+            # `module.ext+0x40` is an RVA of that module; `name+0x40` an offset into `name`.
+            plus = loc.rfind("+", 0, m.start())
+            module = next((loc[a:b] for a, b in module_spans if loc[b:plus].strip() == ""), "")
+            if module and module.lower() == target:
+                out.addresses.append((value, "rva", False, f"{module}+{m.group(0)}"))
+            elif module:
+                out.foreign.append(f"{module}+{m.group(0)}")
+            continue
+        if before.endswith("token") or before.endswith("il"):
+            continue                       # a .NET metadata token or IL offset
+        if before.endswith("offset"):
+            kind = "offset"
+        elif before.endswith("rva"):
+            kind = "rva"
+        else:
+            kind = "va"
+        # A call site must be code: "call 0x..", "call site 0x..", and "FUN_x @ 0x..". A
+        # name before "@" may label data ("g_key @ 0x140002000"), so it does not require code.
+        at_function = before.endswith("@") and any(
+            b <= m.start() and loc[b:m.start()].strip() == "@" for _a, b in spans)
+        needs_code = kind == "va" and (at_function or before.endswith("call")
+                                       or before.endswith("call site")
+                                       or before.endswith("callsite")
+                                       or before.endswith("call at"))
+        out.addresses.append((value, kind, needs_code, m.group(0)))
+        # The module this address is attached to, if any: `0x.. in mod`, `mod!0x..`, `mod:0x..`.
+        after = loc[m.end():m.end() + 4]
+        for a, b in module_spans:
+            between_after = loc[m.end():a]
+            if (a >= m.end() and a - m.end() <= 8 and between_after.strip().lower() == "in"
+                    and after.lstrip().lower().startswith("in")):
+                out.attached[m.group(0)] = loc[a:b]
+            elif b <= m.start() and loc[b:m.start()] in ("!", ":"):
+                out.attached[m.group(0)] = loc[a:b]
+    for m in _IDENT_RE.finditer(loc):
+        if len(out.named) + len(out.labels) >= MAX_CLAIMS:
+            break
+        name = m.group(0)
+        if any(a <= m.start() < b for a, b in spans + module_spans):
+            continue
+        if name.lower() in _NOT_FUNCTIONS or len(name) < 3:
+            continue
+        if _DATA_LABEL_RE.match(name) and re.search(r"_[0-9a-fA-F]{4,16}$", name):
+            continue                       # DAT_140002000, LAB_.., s_text_140002000
+        rest = loc[m.end():m.end() + 4].lstrip()
+        prev = loc[m.start() - 1] if m.start() > 0 else ""
+        if rest.startswith("@"):
+            if name not in out.labels:
+                out.labels.append(name)
+        elif (rest.startswith("(") or rest.startswith("+0x") or rest.startswith("+ 0x")
+                or "::" in name or prev == "!" or ("." in name and name in known_names)):
+            # A bare dotted word (`settings.ini`, `e.g`, `v1.2`) is not a function claim unless
+            # it is called, offset, or one of the target's own symbols (a Go `pkg.Func`).
+            if name not in out.named:
+                out.named.append(name)
+    return out
+
+
+# --------------------------------------------------------------------------- address resolution
+@dataclass(frozen=True)
+class Hit:
+    name: str                  # the section (or segment) that names the address
+    va: int                    # preferred-base virtual address
+    executable: Optional[bool]  # None: the section and its segment disagree
+    how: str = ""
+    weak: bool = False         # only a file-offset reading of a bare number
+
+
+def _narrowest(regions: Iterable[Region], va: int) -> Optional[Region]:
+    best = None
+    for r in regions:
+        if r.start <= va < r.end and (best is None or r.end - r.start < best.end - best.start):
+            best = r
+    return best
+
+
+def locate(img: ImageMap, va: int) -> Optional[Tuple[str, Optional[bool]]]:
+    """(name, executable) of a preferred-base address, or None outside the image.
+
+    PE: the section, whose characteristics the loader applies. ELF: the PT_LOAD segment decides
+    whether the address is code (it is what the loader maps); a section only names it. A section
+    and its segment that disagree, or an allocated section outside every segment, make the answer
+    unknown (None): section headers are not loaded and can say anything."""
+    if img.fmt != "ELF":
+        r = _narrowest(img.regions, va)
+        return (r.name, r.executable) if r else None
+    seg = _narrowest((r for r in img.regions if r.kind == "segment"), va)
+    sec = _narrowest((r for r in img.regions if r.kind != "segment"), va)
+    if seg is None and sec is None:
+        return None
+    if seg is None:
+        return sec.name, (None if img.has_segments else sec.executable)
+    if sec is None:
+        return seg.name, seg.executable
+    return sec.name, (seg.executable if sec.executable == seg.executable else None)
+
+
+def _raw_to_va(img: ImageMap, off: int) -> Optional[int]:
+    for r in img.regions:
+        if r.raw_end > r.raw_start and r.raw_start <= off < r.raw_end:
+            return r.start + (off - r.raw_start)
+    return None
+
+
+def readings(img: ImageMap, value: int, kind: str = "va",
+             bases: Iterable[Tuple[int, str]] = (), *, coded: bool = False) -> List[Hit]:
+    """Every plausible reading of an address in the image, strongest first.
+
+    A preferred-base VA that maps is authoritative on a PE (at or above the image base) and on a
+    fixed-address ELF. Otherwise each of these is a reading: Ghidra's default PIE base (first for
+    a `FUN_` name), the vaddr itself, a runtime base from a cited module list, an RVA (PE), and,
+    for a bare small number, a file offset (weak: never enough to call the address grounded)."""
+    def hit(va: int, how: str = "", weak: bool = False) -> Optional[Hit]:
+        where = locate(img, va)
+        return Hit(where[0], va, where[1], how, weak) if where else None
+
+    if kind == "offset":
+        va = _raw_to_va(img, value)
+        h = hit(va, "file offset") if va is not None else None
+        return [h] if h else []
+    if kind == "rva":
+        h = hit(img.base + value, "RVA")
+        return [h] if h else []
+    direct = hit(value)
+    if direct and (img.fmt == "PE" and value >= img.base or img.fmt == "ELF" and not img.elf_dyn):
+        return [direct]
+    out: List[Hit] = []
+    pie = img.fmt == "ELF" and img.elf_dyn and img.base == 0
+    ghidra = [hit(value - gb, f"Ghidra's default PIE base {_hexs(gb)}")
+              for gb in _GHIDRA_PIE_BASES if pie and value >= gb]
+    ordered = (ghidra + [direct]) if coded else ([direct] + ghidra)
+    out.extend(h for h in ordered if h)
+    for rbase, ref in bases:
+        if value >= rbase:
+            h = hit(img.base + (value - rbase), f"rebased from the runtime base {_hexs(rbase)} "
+                                                f"({ref})")
+            if h:
+                out.append(h)
+    if img.fmt == "PE" and value < img.size:
+        h = hit(img.base + value, "read as an RVA")
+        if h:
+            out.append(h)
+    if not coded and not out and value < img.file_size:
+        va = _raw_to_va(img, value)
+        h = hit(va, "file offset", weak=True) if va is not None else None
+        if h:
+            out.append(h)
+    uniq: Dict[Tuple[str, int], Hit] = {}
+    for h in out:
+        uniq.setdefault((h.name, h.va), h)
+    return list(uniq.values())
+
+
+@dataclass(frozen=True)
+class Verdict:
+    """How a set of readings answers "is this address in the image (and code)"."""
+    state: str                 # "in" | "out" | "weak" | "ambiguous" | "not_code"
+    hit: Optional[Hit] = None
+
+
+def judge(hits: List[Hit], needs_code: bool) -> Verdict:
+    strong = [h for h in hits if not h.weak]
+    if not strong:
+        return Verdict("weak", hits[0]) if hits else Verdict("out")
+    states = {h.executable for h in strong}
+    if needs_code:
+        if states == {True}:
+            return Verdict("in", strong[0])
+        if states == {False}:
+            return Verdict("not_code", strong[0])
+        return Verdict("ambiguous", strong[0])
+    if len({h.name for h in strong}) > 1 and len(states) > 1:
+        return Verdict("ambiguous", strong[0])
+    return Verdict("in", strong[0])
+
+
+def _where(img: ImageMap, h: Hit) -> str:
+    kind = {True: "executable", False: "not executable",
+            None: "section and segment disagree on executable"}[h.executable]
+    return f"{h.name} (RVA {_hexs(h.va - img.base)}, {kind}{'; ' + h.how if h.how else ''})"
+
+
+_KV_RE = re.compile(r'\s*"(name|base|path)"\s*:\s*"([^"\n]{0,600})"')
+_SUMMARY_RE = re.compile(r"\s*(\S{1,260})\s+base=(0x[0-9a-fA-F]{1,16})(?![0-9A-Za-z])")
+
+
+def _module_bases(text: str, want: str) -> List[int]:
+    bases: List[int] = []
+    cur: Dict[str, str] = {}
+
+    def flush() -> None:
+        name = cur.get("name", "").lower()
+        path = cur.get("path", "").replace("\\\\", "\\").replace("\\", "/").rsplit("/", 1)[-1]
+        base = cur.get("base", "")
+        if (name == want or path.lower() == want) and re.fullmatch(r"0x[0-9a-fA-F]{1,16}", base):
+            bases.append(int(base, 16))
+        cur.clear()
+
+    for line in text.splitlines():
+        m = _KV_RE.match(line)
+        if m:
+            if m.group(1) in cur:
+                flush()
+            cur[m.group(1)] = m.group(2)
+            continue
+        if line.strip().startswith("}"):
+            flush()
+            continue
+        s = _SUMMARY_RE.match(line)
+        if s and s.group(1).lower() == want:
+            bases.append(int(s.group(2), 16))
+    flush()
+    return list(dict.fromkeys(bases))
+
+
+def runtime_bases(known: Mapping[str, Mapping[str, Any]], refs: Iterable[str],
+                  target_name: str, ctx: Optional[Context] = None
+                  ) -> Tuple[List[Tuple[int, str]], bool]:
+    """((runtime base, evidence id) list, ambiguous) from cited host x64dbg `GetModuleList`
+    records. A module counts when its name, or its path's last component, is the target's file
+    name (case-insensitive). Two different bases for the target are ambiguous: none is used."""
+    want = (target_name or "").lower()
+    if not want:
+        return [], False
+    out: List[Tuple[int, str]] = []
+    for ref in refs:
+        rec = known.get(str(ref))
+        if (not isinstance(rec, Mapping) or not _ev.is_host_produced(rec)
+                or _ev.server_of(rec) != "x64dbg" or _ev.tool_of(rec) != "GetModuleList"):
+            continue
+        text = _record_text(rec, ctx or Context())[0]
+        for base in _module_bases(text, want):
+            if base not in [b for b, _r in out]:
+                out.append((base, str(ref)))
+    if len(out) > 1:
+        return [], True
+    return out, False
+
+
+def _runtime_cited(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]]) -> bool:
+    """A cited host record from a tool that observes the running target."""
+    return any(_ev.server_of(rec) in _ev.RUNTIME_SERVERS or _ev.is_runtime_record(rec)
+               for _r, rec in _host_cited(finding, known))
+
+
+# --------------------------------------------------------------------------- 1. address_in_image
+def check_address_in_image(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]],
+                           ctx: Context, claims: Optional[Claims] = None) -> Dict[str, Any]:
+    claims = claims or location_claims(finding.get("location"), ctx.target_name)
+    if not claims.addresses:
+        if claims.foreign:
+            return _result(ADDRESS_IN_IMAGE, None,
+                           f"not applicable: {_q(claims.foreign[0])} is in another module")
+        return _result(ADDRESS_IN_IMAGE, None, "not applicable: the location names no address")
+    img = ctx.image
+    if img is None:
+        return _result(ADDRESS_IN_IMAGE, None,
+                       "unverifiable: the target image is not available to the engine")
+    if img.managed:
+        return _result(ADDRESS_IN_IMAGE, None,
+                       "unverifiable: managed (.NET) code is located by metadata tokens and IL "
+                       "offsets, not by native addresses")
+    refs = [str(r) for r in finding.get("evidence_refs") or []]
+    bases, ambiguous_base = runtime_bases(known, refs, ctx.target_name, ctx)
+    target = (ctx.target_name or "").lower()
+    seen: List[str] = []
+    unknown: List[str] = []
+    for value, kind, needs_code, text in claims.addresses:
+        verdict = judge(readings(img, value, kind, bases), needs_code)
+        if verdict.state == "out":
+            module = claims.attached.get(text, "")
+            other_module = module if module and module.lower() != target else ""
+            why = _outside_unknown(finding, known, ctx, value, kind, other_module,
+                                   ambiguous_base, bool(bases))
+            if why:
+                unknown.append(f"{_q(text)} is outside the image; {why}")
+                continue
+            what = {"offset": "file offset", "rva": "RVA"}.get(kind, "address")
+            return _result(ADDRESS_IN_IMAGE, False,
+                           f"{_q(text)} ({what}) is outside every section "
+                           f"(image {img.span()}, file size {_hexs(img.file_size)})",
+                           f"{_hexs(value)} is outside the target image")
+        h = verdict.hit
+        if verdict.state == "weak":
+            unknown.append(f"{_q(text)} maps only as a file offset, into {_where(img, h)}")
+        elif verdict.state == "ambiguous":
+            unknown.append(f"{_q(text)} has readings that disagree ({_where(img, h)} and others)"
+                           if h.executable is not None else
+                           f"{_q(text)} is in {_where(img, h)}")
+        elif verdict.state == "not_code":
+            return _result(ADDRESS_IN_IMAGE, False,
+                           f"call site {_q(text)} is in {_where(img, h)}, not in code",
+                           f"call site {_hexs(value)} is not in executable code")
+        else:
+            seen.append(f"{_q(text)} in {_where(img, h)}")
+    if unknown:
+        return _result(ADDRESS_IN_IMAGE, None, "unverifiable: " + "; ".join(unknown + seen))
+    return _result(ADDRESS_IN_IMAGE, True, "; ".join(seen))
+
+
+def _outside_unknown(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]],
+                     ctx: Context, value: int, kind: str, other_module: str,
+                     ambiguous_base: bool, have_base: bool) -> str:
+    """Why an address outside the image is not known to be wrong, or "" when it is."""
+    img = ctx.image
+    if kind != "va" or img is None:
+        return ""
+    if other_module:
+        return f"the location names another module ({_q(other_module)})"
+    if not img.relocatable:
+        return ""
+    if ambiguous_base:
+        return "the cited module list gives the target more than one runtime base"
+    for ref, rec in _host_cited(finding, known):
+        if value in record_facts(rec, ctx).hexes:
+            return f"the cited host record {ref} contains it (a runtime address)"
+    if have_base:
+        return ""
+    if _runtime_cited(finding, known):
+        return ("it may be a runtime (ASLR) address, and no cited x64dbg GetModuleList record "
+                "gives the target's base")
+    near = abs(value - img.base) < _NEAR_BASE
+    if img.bits == 64 and _RUNTIME_LOW <= value < _RUNTIME_HIGH and not near:
+        return "it has the shape of a 64-bit runtime (ASLR) address"
+    return ""
+
+
+# --------------------------------------------------------------------------- located call sites
+@dataclass
+class XrefAnswer:
+    ref: str
+    symbol: str
+    sites: List[Dict[str, str]]
+    complete: bool
+    why_incomplete: str = ""
+
+
+def _xref_tool(rec: Mapping[str, Any]) -> bool:
+    from .. import xref_enrich as _xe
+    tool = _ev.tool_of(rec)
+    return bool(tool) and bool(_xe.XREF_TOOL_RE.search(tool)) and not \
+        _xe.NOT_REFS_TO_NAME_RE.search(tool)
+
+
+#: (record content) -> parsed answer, across admissions and projects (content-addressed).
+_XREF_CACHE: "OrderedDict[Any, Tuple[List[Dict[str, str]], bool, str]]" = OrderedDict()
+_XREF_CACHE_MAX = 1024
+
+
+def _parse_answer(rec: Mapping[str, Any], sym: str, ctx: Context
+                  ) -> Tuple[List[Dict[str, str]], bool, str]:
+    from .. import xref_enrich as _xe
+
+    key = (ctx.project, rec.get("hash"), rec.get("raw_ref"), bool(rec.get("truncated")), sym,
+           ctx.read_raw is not None)
+    hit = _cache_get(_XREF_CACHE, key) if rec.get("hash") else None
+    if hit is not None:
+        return hit
+    body = str(rec.get("raw_excerpt") or "")
+    read_whole = not rec.get("truncated")
+    if not read_whole:
+        full = ctx.full_text(rec)
+        if full is not None and len(full) <= MAX_TEXT:
+            body, read_whole = full, True
+    sites: List[Dict[str, str]] = []
+    other = 0
+    lines = body.splitlines()
+    for line in lines:
+        parts = _xe.split_ghidra(line)
+        if parts is None:
+            continue
+        addr, func, rtype = parts
+        func = _xe.clean_name(func)
+        if rtype and _xe.is_call_ref(rtype):
+            if func and _xe.bare(func) == _xe.bare(sym):
+                continue                              # the sink's own thunk
+            sites.append({"callsite": addr, "function": func})
+        else:
+            other += 1
+    why = ""
+    if not read_whole:
+        why = "the record is truncated"
+    elif not sites:
+        why = "the answer lists no call site (an import reached through the IAT may not show)"
+    elif other:
+        why = f"{other} non-call reference(s) to the sink may hide indirect calls"
+    elif len(lines) >= _XREF_PAGE:
+        why = "the answer filled a page"
+    out = (sites, not why, why)
+    if rec.get("hash"):
+        out = _cache_put(_XREF_CACHE, key, out, _XREF_CACHE_MAX)
+    return out
+
+
+def xref_answers(known: Mapping[str, Mapping[str, Any]], ctx: Context,
+                 symbols: Optional[Iterable[str]] = None) -> List[XrefAnswer]:
+    """The host-produced Ghidra xref answers in the project (the xref job's and the model's own
+    calls) for the canonical sinks in `symbols` (all when None), parsed with the job's own line
+    reader and cached by record content: an admission reads only the answers about the sinks the
+    finding names. An answer is complete when it was read whole, holds at least one call site,
+    did not fill a page, and has no reference to the sink other than calls and the sink's own
+    thunk (a pointer taken or a data read may hide calls)."""
+    wanted = None if symbols is None else set(symbols)
+    out: List[XrefAnswer] = []
+    for ref, rec in known.items():
+        if (not isinstance(rec, Mapping) or not _ev.is_host_produced(rec)
+                or _ev.server_of(rec) != "ghidra" or not _xref_tool(rec)):
+            continue
+        loc = rec.get("location") if isinstance(rec.get("location"), Mapping) else {}
+        sym = str(loc.get("function") or "")
+        if not sym or (wanted is not None and _canon(sym) not in wanted):
+            continue
+        sites, complete, why = _parse_answer(rec, sym, ctx)
+        out.append(XrefAnswer(str(ref), sym, sites, complete, why))
+    return out
+
+
+def _canon(sym: str) -> str:
+    from .. import xref_enrich as _xe
+    return _xe.canonical(sym)
+
+
+def _claimed_addresses(img: Optional[ImageMap], claims: Claims,
+                       bases: List[Tuple[int, str]]) -> Set[int]:
+    """Claimed addresses as written and as preferred-base VAs (every strong reading)."""
+    out: Set[int] = set()
+    for value, kind, _c, _t in claims.addresses:
+        out.add(value)
+        if img is not None:
+            out.update(h.va for h in readings(img, value, kind, bases) if not h.weak)
+    for _n, value in claims.coded:
+        out.add(value)
+        if img is not None:
+            out.update(h.va for h in readings(img, value, "va", bases, coded=True))
+    return out
+
+
+def check_callsite_located(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]],
+                           ctx: Context, claims: Optional[Claims] = None,
+                           answers: Optional[List[XrefAnswer]] = None) -> Dict[str, Any]:
+    claims = claims or location_claims(finding.get("location"), ctx.target_name)
+    if not (claims.addresses or claims.coded or claims.names()):
+        return _result(CALLSITE_LOCATED, None,
+                       "not applicable: the location names no address or function")
+    named = named_sinks(finding)
+    if not named:
+        return _result(CALLSITE_LOCATED, None, "not applicable: the finding names no sink")
+    wanted = {_canon(s) for s in named}
+    answers = xref_answers(known, ctx, wanted) if answers is None else answers
+    relevant = [a for a in answers if _canon(a.symbol) in wanted]
+    if not relevant:
+        return _result(CALLSITE_LOCATED, None,
+                       "not applicable: no Ghidra xref answer locates "
+                       + ", ".join(_q(s) for s in sorted(named)[:4]))
+    img = ctx.image
+    refs = [str(r) for r in finding.get("evidence_refs") or []]
+    bases = runtime_bases(known, refs, ctx.target_name, ctx)[0] if img else []
+    claimed_addrs = _claimed_addresses(img, claims, bases)
+    claimed_funcs = {n.lower() for n, _v in claims.coded} | {n.lower() for n in claims.names()}
+    for ans in relevant:
+        for site in ans.sites:
+            fn = site.get("function", "")
+            fn_addr = _FUNC_ADDR_RE.fullmatch(fn)
+            hit_addr = int(site["callsite"], 16) in claimed_addrs
+            hit_fn = bool(fn) and (fn.lower() in claimed_funcs or (
+                fn_addr is not None and int(fn_addr.group(2), 16) in claimed_addrs))
+            if hit_addr or hit_fn:
+                what = f"{site['callsite']}" + (f" in {_q(fn)}" if fn else "")
+                return _result(CALLSITE_LOCATED, True,
+                               f"{what} is a located call site of {_q(ans.symbol)} ({ans.ref})")
+    listed = []
+    for ans in relevant:
+        for site in ans.sites[:MAX_LISTED]:
+            fn = site.get("function", "")
+            listed.append(f"{site['callsite']}" + (f" in {_q(fn)}" if fn else ""))
+    claimed = ", ".join([_q(t) for _v, _k, _c, t in claims.addresses] +
+                        [_q(n) for n, _v in claims.coded] + [_q(n) for n in claims.names()])
+    sources = ", ".join(a.ref for a in relevant)
+    msg = (f"the finding places {', '.join(_q(a.symbol) for a in relevant[:3])} at {claimed}, "
+           f"but the xref answer ({sources}) lists "
+           + (", ".join(listed[:MAX_LISTED]) if listed else "no call site"))
+    incomplete = [a for a in relevant if not a.complete]
+    if incomplete:
+        return _result(CALLSITE_LOCATED, None,
+                       f"unverifiable: {msg}; {incomplete[0].why_incomplete}")
+    n = sum(len(a.sites) for a in relevant)
+    return _result(CALLSITE_LOCATED, False, msg,
+                   f"the claimed call site is not one of the {n} call site(s) the complete xref "
+                   f"answer ({_ids(a.ref for a in relevant) or 'cited record'}) lists")
+
+
+# --------------------------------------------------------------------------- 2. function_known
+def _symbol_hit(name: str, img: ImageMap) -> str:
+    """How a named function is a symbol of the target, or ""."""
+    if name in img.exports or name in img.symbols:
+        return "a symbol of the target"
+    key = name.replace(".", "::") if "::" not in name and "." in name else name
+    if key in img.demangled or name in img.demangled:
+        return "a symbol of the target (mangled)"
+    return ""
+
+
+def check_function_known(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]],
+                         ctx: Context, claims: Optional[Claims] = None,
+                         answers: Optional[List[XrefAnswer]] = None) -> Dict[str, Any]:
+    claims = claims or location_claims(finding.get("location"), ctx.target_name)
+    if not (claims.coded or claims.named):
+        return _result(FUNCTION_KNOWN, None, "not applicable: the location names no function")
+    img = ctx.image
+    if img is not None and img.managed:
+        return _result(FUNCTION_KNOWN, None,
+                       "unverifiable: managed (.NET) code names methods by metadata, not by "
+                       "native symbols")
+    if answers is None:
+        answers = xref_answers(known, ctx, {_canon(s) for s in named_sinks(finding)})
+    located = {s.get("function", "").lower(): a.ref for a in answers for s in a.sites
+               if s.get("function")}
+    cited_words: Dict[str, str] = {}
+    # Host records beyond MAX_CITED are not read, so a name may be in them: unknown, not absent.
+    unread = _host_cited_count(finding, known) > MAX_CITED
+    for ref, rec in _host_cited(finding, known):          # host records only (ADR 0007)
+        facts = record_facts(rec, ctx)
+        unread = unread or not facts.complete
+        for w in facts.words:
+            cited_words.setdefault(w, ref)
+    refs = [str(r) for r in finding.get("evidence_refs") or []]
+    bases = runtime_bases(known, refs, ctx.target_name, ctx)[0] if img else []
+    good: List[str] = []
+    unknown_coded: List[str] = []
+    for name, value in claims.coded:
+        if img is not None:
+            verdict = judge(readings(img, value, "va", bases, coded=True), True)
+            if verdict.state == "out":
+                return _result(FUNCTION_KNOWN, False,
+                               f"{_q(name)} decodes to {_hexs(value)}, outside every section "
+                               f"(image {img.span()})",
+                               f"a FUN_/sub_ name decodes to {_hexs(value)}, outside the image")
+            if verdict.state == "not_code":
+                return _result(FUNCTION_KNOWN, False,
+                               f"{_q(name)} decodes to {_hexs(value)} in "
+                               f"{_where(img, verdict.hit)}, not code",
+                               f"a FUN_/sub_ name decodes to {_hexs(value)}, which is not "
+                               "executable code")
+            if verdict.state == "ambiguous":
+                unknown_coded.append(f"{_q(name)} has readings that disagree")
+                continue
+            good.append(f"{_q(name)} is in {_where(img, verdict.hit)}")
+        elif name.lower() in located:
+            good.append(f"{_q(name)} is a located caller ({located[name.lower()]})")
+        elif name.lower() in cited_words:
+            good.append(f"{_q(name)} appears in {cited_words[name.lower()]}")
+    grounded_address = bool(good) or any(
+        judge(readings(img, v, k, bases), c).state == "in"
+        for v, k, c, _t in claims.addresses) if img is not None else bool(good)
+    unknown: List[str] = []
+    for name in claims.named:
+        low = name.lower()
+        last = re.split(r"::|\.", low)[-1]
+        how = _symbol_hit(name, img) if img is not None else ""
+        if how:
+            good.append(f"{_q(name)} is {how}")
+        elif name in ctx.imports:
+            good.append(f"{_q(name)} is imported")
+        elif low in located:
+            good.append(f"{_q(name)} is a located caller ({located[low]})")
+        elif low in cited_words or last in cited_words:
+            good.append(f"{_q(name)} appears in {cited_words.get(low) or cited_words[last]}")
+        else:
+            unknown.append(name)
+    if unknown and grounded_address:
+        # A name next to a grounded address is the model's label for it, not a symbol claim.
+        good.append("label " + ", ".join(_q(n) for n in unknown) + " is not a symbol")
+        unknown = []
+    if unknown:
+        where = "the exports, the symbols, the imports, the located call sites or any cited " \
+                "host tool record"
+        shown = ", ".join(_q(n) for n in unknown)
+        why = ""
+        if img is None:
+            why = "the target image is not available"
+        elif not img.symbols_complete:
+            why = ("the target has no complete symbol table (a PE without debug symbols or a "
+                   "stripped ELF), so a missing name proves nothing")
+        elif img.rust_v0 and any("::" in n for n in unknown):
+            why = "Rust v0 symbol names are not demangled"
+        elif any(len(n) > MAX_STORED_NAME for n in unknown):
+            why = f"names longer than {MAX_STORED_NAME} characters are not stored"
+        elif unread:
+            why = "a cited record is truncated and was not read whole"
+        if why:
+            return _result(FUNCTION_KNOWN, None, f"unverifiable: {shown} is not in {where}; {why}")
+        return _result(FUNCTION_KNOWN, False, f"{shown} is not in {where}",
+                       "a function the location names is not in the target's complete symbol "
+                       "table, its imports, the located call sites or the cited host records")
+    if unknown_coded:
+        return _result(FUNCTION_KNOWN, None, "unverifiable: " + "; ".join(unknown_coded + good))
+    if not good:
+        return _result(FUNCTION_KNOWN, None, "unverifiable: the target image is not available "
+                                             "and no record names the function")
+    return _result(FUNCTION_KNOWN, True, "; ".join(good))
+
+
+# --------------------------------------------------------------------------- 3. tool output
+def check_evidence_is_tool_output(finding: Mapping[str, Any],
+                                  known: Mapping[str, Mapping[str, Any]], ctx: Context,
+                                  status: str = "") -> Dict[str, Any]:
+    from . import status as st
+
+    cited = _cited(finding, known)
+    host = [r for r, _rec in _host_cited(finding, known)]
+    other_tool = [r for r, rec in cited if _ev.is_tool_record(rec)
+                  and not _ev.is_host_produced(rec)]
+    if host:
+        return _result(EVIDENCE_IS_TOOL_OUTPUT, True,
+                       "host tool record(s): " + ", ".join(
+                           f"{r} ({_ev.server_of(known[r]) or '?'})" for r in host[:MAX_LISTED]))
+    confirmed = st.is_confirmed(status or finding.get("status"))
+    if other_tool:
+        return _result(EVIDENCE_IS_TOOL_OUTPUT, None,
+                       "unverifiable: only bridge-posted or unlabelled records ("
+                       + ", ".join(other_tool[:MAX_LISTED])
+                       + "); ReTrace did not observe them, so they do not ground a claim alone")
+    if not confirmed:
+        return _result(EVIDENCE_IS_TOOL_OUTPUT, None,
+                       "not applicable: a tool record is required for a confirmed status only")
+    if not cited:
+        return _result(EVIDENCE_IS_TOOL_OUTPUT, False,
+                       "a confirmed finding that cites no evidence record ReTrace holds",
+                       "a confirmed finding cites no evidence record ReTrace holds")
+    kinds = ", ".join(f"{r} ({rec.get('source') or 'unknown'})" for r, rec in cited[:MAX_LISTED])
+    return _result(EVIDENCE_IS_TOOL_OUTPUT, False,
+                   f"a confirmed finding whose cited records are not tool output: {kinds}",
+                   "a confirmed finding cites no tool record")
+
+
+# --------------------------------------------------------------------------- 4. relevance
+def check_evidence_relevant(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]],
+                            ctx: Context, claims: Optional[Claims] = None) -> Dict[str, Any]:
+    claims = claims or location_claims(finding.get("location"), ctx.target_name)
+    if not (claims.addresses or claims.coded or claims.names()):
+        return _result(EVIDENCE_RELEVANT, None,
+                       "not applicable: the location names no address or function")
+    tools = _host_cited(finding, known)                   # host records only (ADR 0007)
+    if not tools:
+        return _result(EVIDENCE_RELEVANT, None, "not applicable: no cited host tool record")
+    img = ctx.image
+    refs = [str(r) for r in finding.get("evidence_refs") or []]
+    bases = runtime_bases(known, refs, ctx.target_name, ctx)[0] if img else []
+    # Every form a claimed address can take in a record: as written, its preferred-base VA, its
+    # RVA, its runtime (rebased) address and its address at Ghidra's default PIE base. A
+    # record's hex values are then looked up in this set (no per-value resolution).
+    forms: Set[int] = set()
+    preferred: Set[int] = set()
+
+    def add_forms(value: int, kind: str = "va", coded: bool = False) -> None:
+        forms.add(value)
+        if img is None:
+            return
+        for h in readings(img, value, kind, bases, coded=coded):
+            if h.weak:
+                continue
+            preferred.add(h.va)
+            forms.update({h.va, h.va - img.base})
+            forms.update(rb + (h.va - img.base) for rb, _r in bases)
+            if img.elf_dyn and img.base == 0:
+                forms.update(h.va + gb for gb in _GHIDRA_PIE_BASES)
+
+    for value, kind, _c, _t in claims.addresses:
+        add_forms(value, kind)
+    for _n, value in claims.coded:
+        add_forms(value, coded=True)
+    # lower-case form -> the name as the finding wrote it (for the detail)
+    want_names = {n.lower(): n for n, _v in claims.coded}
+    want_names.update({n.lower(): n for n in claims.names()})
+    want_names.update({re.split(r"::|\.", n.lower())[-1]: n for n in claims.names()})
+    # canonical sink -> the name as the finding wrote it (for the detail)
+    sinks = {_canon(s): s for s in named_sinks(finding)}
+    unread: List[str] = []
+    if _host_cited_count(finding, known) > MAX_CITED:
+        unread.append(f"the host records past the first {MAX_CITED}")
+    decompiled: List[str] = []
+    for ref, rec in tools:
+        facts = record_facts(rec, ctx)
+        hits = sorted(set(want_names) & facts.words)
+        if hits:
+            return _result(EVIDENCE_RELEVANT, True, f"{ref} names {_q(want_names[hits[0]])}")
+        hit = next((sinks[_canon(w)] for w in sorted(facts.words) if len(w) <= 64
+                    and _canon(w) in sinks), None) if sinks else None
+        if hit:
+            return _result(EVIDENCE_RELEVANT, True, f"{ref} names the sink {_q(hit)}")
+        shared = sorted(forms & facts.hexes)
+        if shared:
+            return _result(EVIDENCE_RELEVANT, True, f"{ref} mentions {_hexs(shared[0])}")
+        if _ev.server_of(rec) == "ghidra" and "decompil" in _ev.tool_of(rec).lower():
+            # Decompiled C prints no addresses. A decompilation of the function whose entry is
+            # at most _FUNCTION_SPAN below the claimed address is taken to be about it.
+            decompiled.append(ref)
+            loc = rec.get("location") if isinstance(rec.get("location"), Mapping) else {}
+            entry = _FUNC_ADDR_RE.fullmatch(str(loc.get("function") or ""))
+            if entry is not None:
+                first = int(entry.group(2), 16)
+                at = (readings(img, first, "va", bases, coded=True) if img is not None else [])
+                first = at[0].va if at else first
+                inside = sorted(p for p in (preferred or forms)
+                                if first <= p < first + _FUNCTION_SPAN)
+                if inside:
+                    return _result(EVIDENCE_RELEVANT, True,
+                                   f"{ref} decompiles {_q(entry.group(1))}, and "
+                                   f"{_hexs(inside[0])} is within {_hexs(_FUNCTION_SPAN)} of its "
+                                   "entry (function bounds are not known)")
+        if not facts.complete:
+            unread.append(ref)
+    claimed = ", ".join([_q(t) for _v, _k, _c, t in claims.addresses] +
+                        [_q(n) for n, _v in claims.coded] + [_q(n) for n in claims.names()]
+                        + [_q(s) for s in sorted(sinks.values())[:3]])
+    listed = ", ".join(f"{r} ({_q(str(rec.get('summary') or rec.get('tool_name') or '?'))[:60]})"
+                       for r, rec in tools[:3])
+    if unread:
+        return _result(EVIDENCE_RELEVANT, None,
+                       f"unverifiable: {', '.join(unread)} is truncated and was not read whole; "
+                       f"the rest does not mention {claimed}")
+    other = [r for r, rec in tools if _ev.server_of(rec) not in CODE_SERVERS]
+    if other:
+        return _result(EVIDENCE_RELEVANT, None,
+                       f"unverifiable: {', '.join(other)} is runtime or other tool output, whose "
+                       "relevance to a code location is not judged by address")
+    if decompiled and claims.addresses:
+        return _result(EVIDENCE_RELEVANT, None,
+                       f"unverifiable: {', '.join(decompiled)} is decompiled code, which prints "
+                       f"no addresses, and the location gives one ({claimed})")
+    if decompiled and claims.names() and (img is None or not img.symbols_complete
+                                          or img.rust_v0):
+        # Without a complete symbol table Ghidra prints FUN_ names, so the model's name may be
+        # its own label for the decompiled function.
+        return _result(EVIDENCE_RELEVANT, None,
+                       f"unverifiable: {', '.join(decompiled)} is decompiled code and the target "
+                       f"has no complete symbol table, so {claimed} may be the model's label")
+    return _result(EVIDENCE_RELEVANT, False,
+                   f"no cited tool record mentions {claimed}: {listed}",
+                   f"no cited host tool record ({_ids(r for r, _ in tools) or 'cited'}) mentions "
+                   "the claimed address, function or sink")
+
+
+# --------------------------------------------------------------------------- sink families
+#: printf-family functions: a non-literal format is CWE-134 in any of them.
+_FORMAT = frozenset({
+    "printf", "fprintf", "sprintf", "snprintf", "vprintf", "vfprintf", "vsprintf", "vsnprintf",
+    "swprintf", "vswprintf", "wprintf", "fwprintf", "vwprintf", "vfwprintf", "wsprintf",
+    "wvsprintf", "dprintf", "vdprintf", "asprintf", "vasprintf", "syslog", "vsyslog",
+    "snwprintf", "vsnwprintf", "stringcchprintf", "stringcbprintf", "stringcchvprintf",
+    "stringcbvprintf", "printk", "g_printf", "g_strdup_printf"})
+_EXEC_EXTRA = frozenset({"createprocesswithlogon", "createprocesswithtoken", "posix_spawn",
+                         "posix_spawnp", "execlp", "execle", "execvpe", "wpopen", "wexecv",
+                         "wspawnv", "shellexecuteexw"})
+_LOAD_EXTRA = frozenset({"ldrloaddll", "loadpackagedlibrary"})
+_NETWORK = frozenset({
+    "recv", "recvfrom", "recvmsg", "wsarecv", "wsarecvfrom", "wsarecvmsg", "accept", "wsaaccept",
+    "acceptex", "listen", "bind", "connect", "wsaconnect", "socket", "wsasocket", "wsastartup",
+    "getaddrinfo", "gethostbyname", "internetreadfile", "internetreadfileex", "internetopenurl",
+    "internetconnect", "httpopenrequest", "httpsendrequest", "httpqueryinfo", "winhttpopen",
+    "winhttpconnect", "winhttpreaddata", "winhttpreceiveresponse", "urldownloadtofile",
+    "urlopenblockingstream", "rpcserverlisten", "rpcserveruseprotseq", "rpcserveruseprotseqep",
+    "httpreceivehttprequest", "httpreceiverequestentitybody", "websocketreceive", "ssl_read",
+    "ssl_accept", "bio_read", "curl_easy_perform", "createnamedpipe"})
+_DYNAMIC_RESOLUTION = frozenset({"getprocaddress", "ldrgetprocedureaddress", "dlsym", "dlvsym"})
+#: Imports that show the C runtime is linked dynamically: a printf-family call would show too.
+_DYNAMIC_CRT = frozenset({"malloc", "free", "memset", "memcpy", "strlen", "exit", "calloc",
+                          "realloc", "fopen", "fclose", "fwrite", "initterm", "p___argv",
+                          "getmainargs", "cexit", "libc_start_main", "crt_atexit"})
+
+_MEMORY_CWES = frozenset({119, 120, 121, 122, 787})
+_RULES: Dict[int, Tuple[str, FrozenSet[str], str]] = {
+    # cwe: (family label, sink classes that fit, rule for absence)
+    **{c: ("memory-corruption", frozenset({"mem_copy", "unbounded", "format", "alloc_int",
+                                           "source"}), "unknown") for c in _MEMORY_CWES},
+    134: ("format-string", frozenset({"format"}), "crt"),
+    77: ("command-execution", frozenset({"exec"}), "imports"),
+    78: ("command-execution", frozenset({"exec"}), "imports"),
+    88: ("command-execution", frozenset({"exec"}), "imports"),
+    426: ("library-load or exec", frozenset({"load", "exec"}), "imports"),
+    427: ("library-load or exec", frozenset({"load", "exec"}), "imports"),
+}
+
+
+def _bare_variants(sym: str) -> Set[str]:
+    s = str(sym or "").strip().lower().lstrip("_")
+    if s.startswith("imp_"):
+        s = s[4:].lstrip("_")
+    out = {s}
+    for suffix in ("_chk", "_s", "_l"):
+        for v in list(out):
+            if v.endswith(suffix):
+                out.add(v[:-len(suffix)].lstrip("_"))
+    for v in list(out):
+        if v and v[-1] in "aw":
+            out.add(v[:-1])
+    return {v for v in out if v}
+
+
+@functools.lru_cache(maxsize=65536)
+def sink_classes(sym: str) -> FrozenSet[str]:
+    """The sink classes a symbol belongs to (sinks.py classes, plus `format` for the whole
+    printf family and `source` for input sources)."""
+    from .. import sinks as _sinks
+
+    out: Set[str] = set()
+    klass = _sinks.match(sym, _sinks.SINKS)
+    if klass:
+        out.add(klass)
+    variants = _bare_variants(sym)
+    if variants & _FORMAT:
+        out.add("format")
+    if variants & _EXEC_EXTRA:
+        out.add("exec")
+    if variants & _LOAD_EXTRA:
+        out.add("load")
+    if _sinks.match(sym, _sinks.SOURCES):
+        out.add("source")
+    return frozenset(out)
+
+
+def _is_sinkish(sym: str) -> bool:
+    return bool(sink_classes(sym) - {"source"})
+
+
+def _finding_words(finding: Mapping[str, Any], fields: Tuple[str, ...]) -> List[str]:
+    parts = []
+    for key in fields:
+        value = finding.get(key)
+        if isinstance(value, (list, tuple)):
+            value = " ".join(str(v) for v in value)
+        parts.append(str(value or ""))
+    text = " ".join(parts)[:MAX_FINDING_TEXT]
+    out: List[str] = []
+    for m in _IDENT_RE.finditer(text):
+        w = m.group(0)
+        for p in ([w] + re.split(r"::|\.", w) if ("::" in w or "." in w) else [w]):
+            if p and len(p) <= 64:
+                out.append(p)
+    return out
+
+
+def named_sinks(finding: Mapping[str, Any],
+                fields: Tuple[str, ...] = ("title", "location", "evidence"),
+                sources: bool = False) -> List[str]:
+    """Sink symbols (and, with `sources`, input sources) the finding names in its title,
+    location or evidence text."""
+    out: List[str] = []
+    for w in dict.fromkeys(_finding_words(finding, fields)):
+        if _is_sinkish(w) or (sources and "source" in sink_classes(w)):
+            out.append(w)
+            if len(out) >= MAX_CLAIMS:
+                break
+    return out
+
+
+def _cwe_ids(value: Any) -> List[int]:
+    items = value if isinstance(value, (list, tuple)) else [value]
+    out: List[int] = []
+    for item in items:
+        for m in re.finditer(r"CWE-(\d{1,5})(?!\d)", str(item or "")[:500], re.I):
+            n = int(m.group(1))
+            if n not in out:
+                out.append(n)
+    return out[:8]
+
+
+# --------------------------------------------------------------------------- 5. CVSS
+def _network_evidence(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]],
+                      ctx: Context) -> Optional[str]:
+    for sym, desc in (ctx.sources or {}).items():
+        if "network" in str(desc).lower():
+            return f"network source {_q(sym)} ({_q(desc)})"
+    if ctx.info.network:
+        return f"network API {_q(ctx.info.network)} imported"
+    for ref, rec in _host_cited(finding, known):
+        if _ev.server_of(rec) == "tshark":
+            return f"cited capture {ref}"
+    return None
+
+
+def check_cvss_consistent(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]],
+                          ctx: Context) -> Dict[str, Any]:
+    from .. import severity as _sev
+
+    text = (finding.get("llm_cvss_vector") or finding.get("stated_cvss_vector")
+            or finding.get("cvss_vector"))
+    if not text:
+        return _result(CVSS_CONSISTENT, None, "not applicable: no CVSS vector stated")
+    try:
+        vec = cvss.parse(text)
+    except cvss.CvssError as exc:
+        return _result(CVSS_CONSISTENT, False, f"the stated vector is not CVSS 3.1: {exc}",
+                       "the stated vector is not a valid CVSS 3.1 base vector")
+    score = cvss.score(vec)
+    band = _sev.cvss_band_name(score)
+    canonical = cvss.vector(vec)
+    declared = _sev.norm_severity(str(finding.get("severity") or "").strip().upper(), default="")
+    if declared and declared != band:
+        return _result(CVSS_CONSISTENT, False,
+                       f"declared {declared}, but {canonical} scores {score} ({band})",
+                       f"declared {declared}, but the stated vector scores {score} ({band})")
+    if vec["AV"] == "N":
+        why = _network_evidence(finding, known, ctx)
+        img = ctx.image
+        if why is None:
+            head = f"unverifiable: {canonical} scores {score} ({band}); AV:N "
+            if not ctx.imports:
+                return _result(CVSS_CONSISTENT, None, head + "cannot be checked without the "
+                                                             "import table")
+            if img is not None and img.library:
+                return _result(CVSS_CONSISTENT, None, head + "on a library, which takes its "
+                                                             "input through its exports")
+            if img is not None and img.managed:
+                return _result(CVSS_CONSISTENT, None, head + "on managed code, whose imports do "
+                                                             "not show its network use")
+            if img is not None and img.ordinal_dlls & _NETWORK_DLLS:
+                return _result(CVSS_CONSISTENT, None, head + "with network functions imported "
+                                                             "by ordinal only")
+            if ctx.info.dynamic_resolution:
+                return _result(CVSS_CONSISTENT, None, head + "with no network API imported, but "
+                                                             "the binary resolves APIs at runtime")
+            return _result(CVSS_CONSISTENT, False,
+                           f"{canonical} claims AV:N, but the binary imports no network input "
+                           "(recv, WSARecv, InternetReadFile, WinHttpReadData, accept, ...) and "
+                           "no cited record is a network capture",
+                           "AV:N is stated, but the executable imports no network input and no "
+                           "cited record is a network capture")
+        return _result(CVSS_CONSISTENT, True,
+                       f"{canonical} scores {score} ({band})"
+                       + (", as declared" if declared else "") + f"; AV:N: {why}")
+    return _result(CVSS_CONSISTENT, True,
+                   f"{canonical} scores {score} ({band})" + (", as declared" if declared else ""))
+
+
+# --------------------------------------------------------------------------- 6. CWE to sink
+def check_cwe_matches_sink(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]],
+                           ctx: Context) -> Dict[str, Any]:
+    ids = [c for c in _cwe_ids(finding.get("cwe")) if c in _RULES]
+    if not ids:
+        return _result(CWE_MATCHES_SINK, None, "not applicable: no CWE with a sink rule")
+    named_all = named_sinks(finding, sources=True)
+    named_loc = named_sinks(finding, ("location",))
+    info = ctx.info
+    img = ctx.image
+    verdicts: List[Dict[str, Any]] = []
+    for cwe in ids:
+        label, fits, absence = _RULES[cwe]
+        fitting = [s for s in named_all if sink_classes(s) & fits]
+        if fitting:
+            verdicts.append(_result(CWE_MATCHES_SINK, True,
+                                    f"CWE-{cwe} fits {', '.join(_q(s) for s in fitting[:3])} "
+                                    "named by the finding"))
+            continue
+        loc_classes = {c for s in named_loc for c in sink_classes(s)} - {"source"}
+        contradicts = bool(named_loc) and (
+            loc_classes <= {"exec", "load"} if cwe in _MEMORY_CWES else bool(loc_classes))
+        if contradicts:
+            shown = ", ".join(f"{_q(s)} ({'/'.join(sorted(sink_classes(s) - {'source'}))})"
+                              for s in named_loc[:3])
+            verdicts.append(_result(CWE_MATCHES_SINK, False,
+                                    f"CWE-{cwe} needs a {label} sink; the location names {shown}",
+                                    f"CWE-{cwe} needs a {label} sink, and the location names a "
+                                    "sink of another class"))
+            continue
+        # Imported sinks of the family; an input source alone does not show the operation.
+        family = sorted(i for i, cls in info.classes.items() if (cls - {"source"}) & fits)
+        if family:
+            verdicts.append(_result(CWE_MATCHES_SINK, True,
+                                    f"CWE-{cwe} fits {', '.join(_q(s) for s in family[:3])}"
+                                    " imported by the binary (not named by the finding)"))
+            continue
+        if absence == "unknown" or not ctx.imports or (img is not None and img.managed):
+            verdicts.append(_result(CWE_MATCHES_SINK, None,
+                                    f"unverifiable: CWE-{cwe} names no {label} sink and none is "
+                                    "imported; the code may do it inline or the imports are "
+                                    "unknown"))
+            continue
+        if info.dynamic_resolution or (img is not None and img.ordinal_dlls):
+            verdicts.append(_result(CWE_MATCHES_SINK, None,
+                                    f"unverifiable: no {label} sink is named or imported by name, "
+                                    "but the binary resolves APIs at runtime or imports by "
+                                    "ordinal"))
+            continue
+        if absence == "crt" and not info.dynamic_crt:
+            verdicts.append(_result(CWE_MATCHES_SINK, None,
+                                    f"unverifiable: no {label} sink is named or imported, and the "
+                                    "C runtime may be linked statically"))
+            continue
+        verdicts.append(_result(CWE_MATCHES_SINK, False,
+                                f"CWE-{cwe} needs a {label} sink; the finding names none and the "
+                                f"binary imports none ({len(ctx.imports)} imports)",
+                                f"CWE-{cwe} needs a {label} sink; none is named and the binary "
+                                f"imports none ({len(ctx.imports)} imports)"))
+    failed_ = [v for v in verdicts if v["ok"] is False]
+    if failed_:
+        return failed_[0]
+    passed = [v for v in verdicts if v["ok"] is True]
+    return passed[0] if passed else verdicts[0]
+
+
+# --------------------------------------------------------------------------- the review
+def review(finding: Mapping[str, Any], known: Optional[Mapping[str, Mapping[str, Any]]],
+           ctx: Optional[Context], *, status: str = "") -> List[Dict[str, Any]]:
+    """Every check, in CHECKS order, for one finding. `status` is the status the finding
+    declares (the review runs before the gate rewrites it). Never raises: a check that fails
+    unexpectedly reports itself as unverifiable."""
+    known = known or {}
+    ctx = ctx or Context()
+    claims = location_claims(finding.get("location"), ctx.target_name,
+                             ctx.image.symbols if ctx.image is not None else frozenset())
+    answers: Optional[List[XrefAnswer]] = None
+    out: List[Dict[str, Any]] = []
+    for name in CHECKS:
+        try:
+            if name in (CALLSITE_LOCATED, FUNCTION_KNOWN) and answers is None:
+                # Only the answers about the sinks the finding names are read.
+                answers = xref_answers(known, ctx, {_canon(s) for s in named_sinks(finding)})
+            if name == ADDRESS_IN_IMAGE:
+                out.append(check_address_in_image(finding, known, ctx, claims))
+            elif name == FUNCTION_KNOWN:
+                out.append(check_function_known(finding, known, ctx, claims, answers))
+            elif name == CALLSITE_LOCATED:
+                out.append(check_callsite_located(finding, known, ctx, claims, answers))
+            elif name == EVIDENCE_IS_TOOL_OUTPUT:
+                out.append(check_evidence_is_tool_output(finding, known, ctx, status))
+            elif name == EVIDENCE_RELEVANT:
+                out.append(check_evidence_relevant(finding, known, ctx, claims))
+            elif name == CVSS_CONSISTENT:
+                out.append(check_cvss_consistent(finding, known, ctx))
+            elif name == CWE_MATCHES_SINK:
+                out.append(check_cwe_matches_sink(finding, known, ctx))
+        except Exception as exc:  # noqa: BLE001 - advice must never break admission
+            out.append(_result(name, None, f"unverifiable: the check could not run "
+                                           f"({type(exc).__name__})"))
+    return out
+
+
+def failed(checks: Optional[Iterable[Mapping[str, Any]]]) -> List[Mapping[str, Any]]:
+    return [c for c in checks or [] if isinstance(c, Mapping) and c.get("ok") is False]
+
+
+def reason(check: Mapping[str, Any]) -> str:
+    """One failed check as a review reason: fixed wording and numbers ReTrace formatted, never
+    a name read from the target (those stay in `detail`)."""
+    text = check.get("reason")
+    if isinstance(text, str) and text:
+        return text
+    return f"grounding {check.get('check')} failed"
+
+
+def caps(checks: Optional[Iterable[Mapping[str, Any]]]) -> bool:
+    """True when a failed check caps the status under deterministic authority."""
+    return any(c.get("check") in CAPPING for c in failed(checks))
+

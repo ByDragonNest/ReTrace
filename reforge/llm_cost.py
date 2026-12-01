@@ -409,7 +409,16 @@ class MeteredCall:
         return self.cfg
 
     def _elapsed_ms(self) -> int:
-        return _ms((time.perf_counter() - self._t0) * 1000) if self._t0 else 0
+        """Time spent waiting for the model: since `open`, less the time the client spent on
+        requests that are not the call (`model_gateway.unmetered`, W2-15's server probes)."""
+        if not self._t0:
+            return 0
+        aside = 0.0
+        try:
+            aside = max(0.0, float((self._transport or {}).get("unmetered_s", 0.0) or 0.0))
+        except (TypeError, ValueError):
+            aside = 0.0
+        return _ms(max(0.0, time.perf_counter() - self._t0 - aside) * 1000)
 
     def _stamp(self, row: Dict[str, Any]) -> Dict[str, Any]:
         row["call_id"] = self.call_id
