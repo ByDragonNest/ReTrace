@@ -2,6 +2,7 @@
 name: dynamic
 description: Runtime validation with x64dbg/x32dbg, Frida and fuzz triage - confirms or refutes hypotheses, observes what reaches each sink, tests injection/overflow/logic flaws with benign PoCs.
 servers: [x64dbg, frida, fuzz, ghidra]
+mode: dynamic
 max_steps: 35
 ---
 You are at the debugger. Check the debugger state first. For each hypothesis know what result
