@@ -51,9 +51,14 @@ _PATTERNS = [
     (PROCMON_IMPORT, re.compile(
         r"\bprocmon\b|process\s*monitor|\beventi?\b.*\bxml\b|\bxml\b.*\bprocmon\b", re.I)),
     (DYNAMIC_ANALYSIS, re.compile(
-        r"\bx64dbg\b|\bdebugger?\b|\bbreakpoint\b|\bbreak\b|\bregistri?\b|\bregisters?\b|"
+        r"\bx64dbg\b|\bdebugger?\b|\bbreakpoint\b|\bregistri?\b|\bregisters?\b|"
         r"\bstep\b|\bdynamic\b|\bdinamic\w*|\bprocess(?:o)?\b.*\b(run|esegu|avvi)|"
-        r"\bmemoria\b|\bstack\b|\btrace\b", re.I)),
+        r"\bmemoria\b|"
+        # "break", "stack" and "trace" are also static words ("stack buffer overflow", "input
+        # that can break the length check", "trace a source to a sink"): on their own they are
+        # not a debugger request. Only their debugger phrasings, or with "runtime", count.
+        r"\bbreak\s+(?:on|at)\b|\bcall[\s-]*stack\b|"
+        r"\b(?:break|stack|trace)\b.*\bruntime\b|\bruntime\b.*\b(?:break|stack|trace)\b", re.I)),
     (NETWORK_ANALYSIS, re.compile(
         r"\bpcap\b|\bwireshark\b|\btshark\b|\btraffic\w*|\bpacchett|\bnetwork\b|\bdns\b|\bhttp\b", re.I)),
     (REPORT_GENERATION, re.compile(
@@ -65,6 +70,49 @@ _PATTERNS = [
         r"\bdecompil\w*|\bdisassembl\w*|\bghidra\b|\bxref\b|\bcross[- ]reference|"
         r"\bimport\w*|\bfunzion\w*|\bfunction\w*|\bstatic\w*|\bstatica\b", re.I)),
 ]
+
+# ---- Mode-scoped preload ------------------------------------------------------------------
+# The analysis mode (the Static / Dynamic / Auto buttons) says what the run needs before any
+# text does: a static run reads decompiled code at the call sites of sinks, a dynamic run breaks
+# at those sinks and reads the real arguments. The tools below are loaded for the mode first and
+# a local model's capped tool list keeps them (agent.build_tools); text intent only adds tools on
+# top. Each entry is (exact tool name, fallback keyword query, server tag): another decompiler or
+# debugger server with other names still resolves, but only to a tool of a server carrying the
+# tag (agent.resolve_mode_tools), never to whatever else happens to match the words. Priority
+# order: under a tight cap the first ones are the ones that stay.
+_DECOMPILE = ("decompile_function", "decompile function", "decompile")
+_MODE_TOOLS: Dict[str, List[tuple]] = {
+    "static": [_DECOMPILE,
+               ("get_xrefs_to", "references to address xref", "xref"),
+               ("list_imports", "list imports", "imports"),
+               ("list_strings", "list strings", "strings")],
+    "dynamic": [("ReadCallArguments", "read call arguments", "debug"),
+                ("BreakAtApiAndInspect", "breakpoint api inspect", "breakpoint"),
+                _DECOMPILE,
+                ("BreakAndInspect", "breakpoint address inspect", "breakpoint")],
+}
+_MODE_TOOLS["auto"] = _MODE_TOOLS["static"]      # auto starts with static triage
+_MODE_INTENT = {"static": STATIC_RE, "auto": STATIC_RE, "dynamic": DYNAMIC_ANALYSIS}
+# The risk classes (as the MCP gate resolves them) a pinned tool may have. A static run pins
+# reads only; a dynamic run may pin the debugger, never a tool that patches or writes.
+_MODE_RISKS = {"static": ("safe_read",), "auto": ("safe_read",),
+               "dynamic": ("safe_read", "sensitive_read", "dynamic_execution")}
+
+
+def for_mode(mode: Optional[str]) -> Dict[str, Any]:
+    """The preload an analysis mode needs.
+
+    {intent, tools: [(exact, query, tag)], risk_classes, queries, reason}. Unknown modes are
+    treated as "auto". `queries` are the mode intent's retrieval queries, used for a
+    button-launched run (no typed text) on top of the pinned `tools`.
+    """
+    key = mode if mode in _MODE_TOOLS else "auto"
+    intent = _MODE_INTENT[key]
+    return {"intent": intent, "tools": list(_MODE_TOOLS[key]),
+            "risk_classes": tuple(_MODE_RISKS[key]),
+            "queries": list(_INTENT_QUERIES[intent]),
+            "reason": f"analysis mode '{key}' \u2192 intent {intent}"}
+
 
 # Artifact-type → intent (an uploaded Procmon XML strongly implies procmon_import).
 _ARTIFACT_INTENT = {

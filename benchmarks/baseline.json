@@ -1,18 +1,27 @@
 {
   "environment": {
-    "peak_rss_mb": 41.0,
+    "peak_rss_mb": 44.3,
     "platform": "Darwin",
     "python": "3.14.5"
   },
   "fixtures": [
     {
       "bytes": 2560,
+      "callsite_max_confidence": 0.0,
+      "callsite_rows": 0,
+      "callsites_declared": 0,
+      "callsites_located": 0,
       "chain_max_confidence": 0.2,
       "chain_pairings_considered": 1,
       "chain_rows": 1,
       "chain_violations": [],
       "crashed": false,
-      "elapsed_ms": 35.197,
+      "cwe": {
+        "hardening/authenticode-signature": "CWE-347",
+        "hardening/stack-canary-gs": "CWE-693"
+      },
+      "cwe_mismatches": [],
+      "elapsed_ms": 1.209,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -24,20 +33,42 @@
       "fp": 0,
       "precision": 1.0,
       "recall": 1.0,
+      "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "negative",
         "mitigations"
       ],
-      "tp": 2
+      "tp": 2,
+      "tp_keys": [
+        "hardening/authenticode-signature",
+        "hardening/stack-canary-gs"
+      ],
+      "unparseable_severities": []
     },
     {
       "bytes": 2560,
+      "callsite_max_confidence": 0.0,
+      "callsite_rows": 0,
+      "callsites_declared": 0,
+      "callsites_located": 0,
       "chain_max_confidence": 0.2,
       "chain_pairings_considered": 1,
       "chain_rows": 1,
       "chain_violations": [],
       "crashed": false,
-      "elapsed_ms": 0.909,
+      "cwe": {
+        "hardening/aslr-dynamicbase": "CWE-693",
+        "hardening/authenticode-signature": "CWE-347",
+        "hardening/control-flow-guard": "CWE-693",
+        "hardening/dep-nx": "CWE-693",
+        "hardening/high-entropy-aslr-64-bit": "CWE-693",
+        "hardening/stack-canary-gs": "CWE-693"
+      },
+      "cwe_mismatches": [
+        "hardening/dep-nx: reported CWE-119, expected CWE-693"
+      ],
+      "elapsed_ms": 1.027,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -49,17 +80,48 @@
       "fp": 0,
       "precision": 1.0,
       "recall": 1.0,
+      "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "mitigations"
       ],
-      "tp": 6
+      "tp": 6,
+      "tp_keys": [
+        "hardening/aslr-dynamicbase",
+        "hardening/authenticode-signature",
+        "hardening/control-flow-guard",
+        "hardening/dep-nx",
+        "hardening/high-entropy-aslr-64-bit",
+        "hardening/stack-canary-gs"
+      ],
+      "unparseable_severities": []
     },
     {
       "bytes": 2560,
-      "chain_rows": 0,
+      "callsite_max_confidence": 0.42,
+      "callsite_rows": 1,
+      "callsites_declared": 1,
+      "callsites_located": 1,
+      "chain_max_confidence": 0.1,
+      "chain_pairings_considered": 0,
+      "chain_rows": 2,
       "chain_violations": [],
       "crashed": false,
-      "elapsed_ms": 0.883,
+      "cwe": {
+        "hardening/aslr-dynamicbase": "CWE-693",
+        "hardening/authenticode-signature": "CWE-347",
+        "hardening/control-flow-guard": "CWE-693",
+        "hardening/dep-nx": "CWE-693",
+        "hardening/high-entropy-aslr-64-bit": "CWE-693",
+        "hardening/stack-canary-gs": "CWE-693",
+        "third-party-component/openssl-1-0-2k": "CWE-1395",
+        "weak-crypto/md5": "CWE-328",
+        "weak-crypto/rc4": "CWE-327"
+      },
+      "cwe_mismatches": [
+        "hardening/dep-nx: reported CWE-119, expected CWE-693"
+      ],
+      "elapsed_ms": 0.945,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -71,18 +133,44 @@
       "fp": 0,
       "precision": 1.0,
       "recall": 1.0,
+      "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "components",
         "crypto"
       ],
-      "tp": 9
+      "tp": 9,
+      "tp_keys": [
+        "hardening/aslr-dynamicbase",
+        "hardening/authenticode-signature",
+        "hardening/control-flow-guard",
+        "hardening/dep-nx",
+        "hardening/high-entropy-aslr-64-bit",
+        "hardening/stack-canary-gs",
+        "third-party-component/openssl-1-0-2k",
+        "weak-crypto/md5",
+        "weak-crypto/rc4"
+      ],
+      "unparseable_severities": []
     },
     {
       "bytes": 2560,
-      "chain_rows": 0,
+      "callsite_max_confidence": 0.0,
+      "callsite_rows": 0,
+      "callsites_declared": 0,
+      "callsites_located": 0,
+      "chain_max_confidence": 0.05,
+      "chain_pairings_considered": 0,
+      "chain_rows": 2,
       "chain_violations": [],
       "crashed": false,
-      "elapsed_ms": 1.009,
+      "cwe": {
+        "hardening/authenticode-signature": "CWE-347",
+        "hardening/stack-canary-gs": "CWE-693",
+        "third-party-component/openssl-3-0-13": "CWE-1395"
+      },
+      "cwe_mismatches": [],
+      "elapsed_ms": 1.045,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -94,19 +182,38 @@
       "fp": 0,
       "precision": 1.0,
       "recall": 1.0,
+      "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "components",
         "crypto",
         "negative"
       ],
-      "tp": 3
+      "tp": 3,
+      "tp_keys": [
+        "hardening/authenticode-signature",
+        "hardening/stack-canary-gs",
+        "third-party-component/openssl-3-0-13"
+      ],
+      "unparseable_severities": []
     },
     {
       "bytes": 2560,
-      "chain_rows": 0,
+      "callsite_max_confidence": 0.0,
+      "callsite_rows": 0,
+      "callsites_declared": 0,
+      "callsites_located": 0,
+      "chain_max_confidence": 0.05,
+      "chain_pairings_considered": 0,
+      "chain_rows": 1,
       "chain_violations": [],
       "crashed": false,
-      "elapsed_ms": 0.92,
+      "cwe": {
+        "hardening/authenticode-signature": "CWE-347",
+        "hardening/stack-canary-gs": "CWE-693"
+      },
+      "cwe_mismatches": [],
+      "elapsed_ms": 0.945,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -118,21 +225,38 @@
       "fp": 0,
       "precision": 1.0,
       "recall": 1.0,
+      "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "negative",
         "anti-fp",
         "crypto"
       ],
-      "tp": 2
+      "tp": 2,
+      "tp_keys": [
+        "hardening/authenticode-signature",
+        "hardening/stack-canary-gs"
+      ],
+      "unparseable_severities": []
     },
     {
       "bytes": 9216,
+      "callsite_max_confidence": 0.0,
+      "callsite_rows": 0,
+      "callsites_declared": 0,
+      "callsites_located": 0,
       "chain_max_confidence": 0.2,
       "chain_pairings_considered": 3,
       "chain_rows": 3,
       "chain_violations": [],
       "crashed": false,
-      "elapsed_ms": 2.245,
+      "cwe": {
+        "hardening/authenticode-signature": "CWE-347",
+        "hardening/stack-canary-gs": "CWE-693",
+        "packing/high-entropy-resource-section-informational": "none"
+      },
+      "cwe_mismatches": [],
+      "elapsed_ms": 2.464,
       "error": "",
       "evidence_completeness": 0.6667,
       "f1": 1.0,
@@ -144,19 +268,45 @@
       "fp": 0,
       "precision": 1.0,
       "recall": 1.0,
+      "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "negative",
         "anti-fp",
         "packing"
       ],
-      "tp": 3
+      "tp": 3,
+      "tp_keys": [
+        "hardening/authenticode-signature",
+        "hardening/stack-canary-gs",
+        "packing/high-entropy-resource-section-informational"
+      ],
+      "unparseable_severities": []
     },
     {
       "bytes": 7168,
-      "chain_rows": 0,
+      "callsite_max_confidence": 0.0,
+      "callsite_rows": 0,
+      "callsites_declared": 0,
+      "callsites_located": 0,
+      "chain_max_confidence": 0.1,
+      "chain_pairings_considered": 0,
+      "chain_rows": 1,
       "chain_violations": [],
       "crashed": false,
-      "elapsed_ms": 1.68,
+      "cwe": {
+        "hardening/aslr-dynamicbase": "CWE-693",
+        "hardening/authenticode-signature": "CWE-347",
+        "hardening/control-flow-guard": "CWE-693",
+        "hardening/dep-nx": "CWE-693",
+        "hardening/high-entropy-aslr-64-bit": "CWE-693",
+        "hardening/stack-canary-gs": "CWE-693",
+        "packing/likely-packed-obfuscated": "none"
+      },
+      "cwe_mismatches": [
+        "hardening/dep-nx: reported CWE-119, expected CWE-693"
+      ],
+      "elapsed_ms": 1.956,
       "error": "",
       "evidence_completeness": 0.8571,
       "f1": 1.0,
@@ -168,19 +318,42 @@
       "fp": 0,
       "precision": 1.0,
       "recall": 1.0,
+      "severity_overclaims": [
+        "packing/likely-packed-obfuscated: MEDIUM above INFO"
+      ],
+      "severity_understatements": [],
       "tags": [
         "packing"
       ],
-      "tp": 7
+      "tp": 7,
+      "tp_keys": [
+        "hardening/aslr-dynamicbase",
+        "hardening/authenticode-signature",
+        "hardening/control-flow-guard",
+        "hardening/dep-nx",
+        "hardening/high-entropy-aslr-64-bit",
+        "hardening/stack-canary-gs",
+        "packing/likely-packed-obfuscated"
+      ],
+      "unparseable_severities": []
     },
     {
       "bytes": 2560,
+      "callsite_max_confidence": 0.55,
+      "callsite_rows": 4,
+      "callsites_declared": 4,
+      "callsites_located": 4,
       "chain_max_confidence": 0.2,
       "chain_pairings_considered": 32,
       "chain_rows": 10,
       "chain_violations": [],
       "crashed": false,
-      "elapsed_ms": 0.943,
+      "cwe": {
+        "hardening/authenticode-signature": "CWE-347",
+        "hardening/stack-canary-gs": "CWE-693"
+      },
+      "cwe_mismatches": [],
+      "elapsed_ms": 1.26,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -192,21 +365,37 @@
       "fp": 0,
       "precision": 1.0,
       "recall": 1.0,
+      "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "negative",
         "anti-fp",
         "source-to-sink"
       ],
-      "tp": 2
+      "tp": 2,
+      "tp_keys": [
+        "hardening/authenticode-signature",
+        "hardening/stack-canary-gs"
+      ],
+      "unparseable_severities": []
     },
     {
       "bytes": 2560,
+      "callsite_max_confidence": 0.0,
+      "callsite_rows": 0,
+      "callsites_declared": 0,
+      "callsites_located": 0,
       "chain_max_confidence": 0.2,
       "chain_pairings_considered": 3,
       "chain_rows": 3,
       "chain_violations": [],
       "crashed": false,
-      "elapsed_ms": 0.843,
+      "cwe": {
+        "hardening/authenticode-signature": "CWE-347",
+        "hardening/stack-canary-gs": "CWE-693"
+      },
+      "cwe_mismatches": [],
+      "elapsed_ms": 0.97,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -218,19 +407,255 @@
       "fp": 0,
       "precision": 1.0,
       "recall": 1.0,
+      "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "negative",
         "anti-fp",
         "source-to-sink"
       ],
-      "tp": 2
+      "tp": 2,
+      "tp_keys": [
+        "hardening/authenticode-signature",
+        "hardening/stack-canary-gs"
+      ],
+      "unparseable_severities": []
     },
     {
-      "bytes": 278,
+      "bytes": 2560,
+      "callsite_max_confidence": 0.0,
+      "callsite_rows": 0,
+      "callsites_declared": 0,
+      "callsites_located": 0,
+      "chain_max_confidence": 0.2,
+      "chain_pairings_considered": 1,
+      "chain_rows": 1,
+      "chain_violations": [],
+      "crashed": false,
+      "cwe": {
+        "hardening/aslr-dynamicbase": "CWE-693",
+        "hardening/authenticode-signature": "CWE-347",
+        "hardening/control-flow-guard": "CWE-693",
+        "hardening/dep-nx": "CWE-693",
+        "hardening/safeseh": "CWE-693",
+        "hardening/stack-canary-gs": "CWE-693"
+      },
+      "cwe_mismatches": [
+        "hardening/dep-nx: reported CWE-119, expected CWE-693"
+      ],
+      "elapsed_ms": 0.93,
+      "error": "",
+      "evidence_completeness": 1.0,
+      "f1": 1.0,
+      "false_negatives": [],
+      "false_positives": [],
+      "findings": 6,
+      "fixture": "pe32_unhardened.exe",
+      "fn": 0,
+      "fp": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "severity_overclaims": [],
+      "severity_understatements": [],
+      "tags": [
+        "mitigations",
+        "pe32"
+      ],
+      "tp": 6,
+      "tp_keys": [
+        "hardening/aslr-dynamicbase",
+        "hardening/authenticode-signature",
+        "hardening/control-flow-guard",
+        "hardening/dep-nx",
+        "hardening/safeseh",
+        "hardening/stack-canary-gs"
+      ],
+      "unparseable_severities": []
+    },
+    {
+      "bytes": 3584,
+      "callsite_max_confidence": 0.0,
+      "callsite_rows": 0,
+      "callsites_declared": 0,
+      "callsites_located": 0,
+      "chain_max_confidence": 0.2,
+      "chain_pairings_considered": 1,
+      "chain_rows": 1,
+      "chain_violations": [],
+      "crashed": false,
+      "cwe": {
+        "hardening/authenticode-signature": "CWE-347"
+      },
+      "cwe_mismatches": [],
+      "elapsed_ms": 1.164,
+      "error": "",
+      "evidence_completeness": 1.0,
+      "f1": 1.0,
+      "false_negatives": [],
+      "false_positives": [],
+      "findings": 1,
+      "fixture": "pe32_hardened.exe",
+      "fn": 0,
+      "fp": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "severity_overclaims": [],
+      "severity_understatements": [],
+      "tags": [
+        "negative",
+        "mitigations",
+        "pe32"
+      ],
+      "tp": 1,
+      "tp_keys": [
+        "hardening/authenticode-signature"
+      ],
+      "unparseable_severities": []
+    },
+    {
+      "bytes": 2560,
+      "callsite_max_confidence": 0.0,
+      "callsite_rows": 0,
+      "callsites_declared": 0,
+      "callsites_located": 0,
+      "chain_max_confidence": 0.2,
+      "chain_pairings_considered": 1,
+      "chain_rows": 1,
+      "chain_violations": [],
+      "crashed": false,
+      "cwe": {
+        "hardcoded-secret/connection-string": "CWE-798",
+        "hardcoded-secret/plaintext-password": "CWE-798",
+        "hardening/authenticode-signature": "CWE-347",
+        "hardening/stack-canary-gs": "CWE-693"
+      },
+      "cwe_mismatches": [],
+      "elapsed_ms": 0.975,
+      "error": "",
+      "evidence_completeness": 1.0,
+      "f1": 0.8571,
+      "false_negatives": [],
+      "false_positives": [
+        "hardcoded-secret/plaintext-password"
+      ],
+      "findings": 4,
+      "fixture": "pe_hardcoded_db_password.exe",
+      "fn": 0,
+      "fp": 1,
+      "precision": 0.75,
+      "recall": 1.0,
+      "severity_overclaims": [],
+      "severity_understatements": [],
+      "tags": [
+        "secrets"
+      ],
+      "tp": 3,
+      "tp_keys": [
+        "hardcoded-secret/connection-string",
+        "hardening/authenticode-signature",
+        "hardening/stack-canary-gs"
+      ],
+      "unparseable_severities": []
+    },
+    {
+      "bytes": 2560,
+      "callsite_max_confidence": 0.0,
+      "callsite_rows": 0,
+      "callsites_declared": 0,
+      "callsites_located": 0,
       "chain_rows": 0,
       "chain_violations": [],
       "crashed": false,
-      "elapsed_ms": 0.136,
+      "cwe": {
+        "hardcoded-secret/plaintext-password": "CWE-798",
+        "hardening/authenticode-signature": "CWE-347",
+        "hardening/stack-canary-gs": "CWE-693"
+      },
+      "cwe_mismatches": [],
+      "elapsed_ms": 0.948,
+      "error": "",
+      "evidence_completeness": 1.0,
+      "f1": 0.8,
+      "false_negatives": [],
+      "false_positives": [
+        "hardcoded-secret/plaintext-password"
+      ],
+      "findings": 3,
+      "fixture": "pe_password_ui_label.exe",
+      "fn": 0,
+      "fp": 1,
+      "precision": 0.6667,
+      "recall": 1.0,
+      "severity_overclaims": [],
+      "severity_understatements": [],
+      "tags": [
+        "negative",
+        "anti-fp",
+        "secrets"
+      ],
+      "tp": 2,
+      "tp_keys": [
+        "hardening/authenticode-signature",
+        "hardening/stack-canary-gs"
+      ],
+      "unparseable_severities": []
+    },
+    {
+      "bytes": 2560,
+      "callsite_max_confidence": 0.0,
+      "callsite_rows": 0,
+      "callsites_declared": 0,
+      "callsites_located": 0,
+      "chain_max_confidence": 0.1,
+      "chain_pairings_considered": 0,
+      "chain_rows": 1,
+      "chain_violations": [],
+      "crashed": false,
+      "cwe": {
+        "hardening/authenticode-signature": "CWE-347",
+        "hardening/stack-canary-gs": "CWE-693"
+      },
+      "cwe_mismatches": [],
+      "elapsed_ms": 0.999,
+      "error": "",
+      "evidence_completeness": 1.0,
+      "f1": 1.0,
+      "false_negatives": [],
+      "false_positives": [],
+      "findings": 2,
+      "fixture": "sys_minimal_driver.sys",
+      "fn": 0,
+      "fp": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "severity_overclaims": [],
+      "severity_understatements": [],
+      "tags": [
+        "negative",
+        "driver"
+      ],
+      "tp": 2,
+      "tp_keys": [
+        "hardening/authenticode-signature",
+        "hardening/stack-canary-gs"
+      ],
+      "unparseable_severities": []
+    },
+    {
+      "bytes": 278,
+      "callsite_max_confidence": 0.0,
+      "callsite_rows": 0,
+      "callsites_declared": 0,
+      "callsites_located": 0,
+      "chain_rows": 0,
+      "chain_violations": [],
+      "crashed": false,
+      "cwe": {
+        "hardening/fortify-source": "CWE-693",
+        "hardening/stack-canary": "CWE-693"
+      },
+      "cwe_mismatches": [],
+      "elapsed_ms": 0.152,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -242,19 +667,40 @@
       "fp": 0,
       "precision": 1.0,
       "recall": 1.0,
+      "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "negative",
         "mitigations",
         "elf"
       ],
-      "tp": 2
+      "tp": 2,
+      "tp_keys": [
+        "hardening/fortify-source",
+        "hardening/stack-canary"
+      ],
+      "unparseable_severities": []
     },
     {
       "bytes": 197,
+      "callsite_max_confidence": 0.0,
+      "callsite_rows": 0,
+      "callsites_declared": 0,
+      "callsites_located": 0,
       "chain_rows": 0,
       "chain_violations": [],
       "crashed": false,
-      "elapsed_ms": 0.111,
+      "cwe": {
+        "hardening/fortify-source": "CWE-693",
+        "hardening/nx-gnu-stack": "CWE-693",
+        "hardening/pie": "CWE-693",
+        "hardening/relro": "CWE-693",
+        "hardening/stack-canary": "CWE-693"
+      },
+      "cwe_mismatches": [
+        "hardening/nx-gnu-stack: reported CWE-119, expected CWE-693"
+      ],
+      "elapsed_ms": 0.126,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -266,18 +712,117 @@
       "fp": 0,
       "precision": 1.0,
       "recall": 1.0,
+      "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "mitigations",
         "elf"
       ],
-      "tp": 5
+      "tp": 5,
+      "tp_keys": [
+        "hardening/fortify-source",
+        "hardening/nx-gnu-stack",
+        "hardening/pie",
+        "hardening/relro",
+        "hardening/stack-canary"
+      ],
+      "unparseable_severities": []
     },
     {
-      "bytes": 96,
+      "bytes": 223,
+      "callsite_max_confidence": 0.0,
+      "callsite_rows": 0,
+      "callsites_declared": 0,
+      "callsites_located": 0,
       "chain_rows": 0,
       "chain_violations": [],
       "crashed": false,
-      "elapsed_ms": 5.096,
+      "cwe": {},
+      "cwe_mismatches": [],
+      "elapsed_ms": 0.132,
+      "error": "",
+      "evidence_completeness": 1.0,
+      "f1": 1.0,
+      "false_negatives": [],
+      "false_positives": [],
+      "findings": 0,
+      "fixture": "elf_arm_hardened",
+      "fn": 0,
+      "fp": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "severity_overclaims": [],
+      "severity_understatements": [],
+      "tags": [
+        "negative",
+        "mitigations",
+        "elf",
+        "arm"
+      ],
+      "tp": 0,
+      "tp_keys": [],
+      "unparseable_severities": []
+    },
+    {
+      "bytes": 136,
+      "callsite_max_confidence": 0.0,
+      "callsite_rows": 0,
+      "callsites_declared": 0,
+      "callsites_located": 0,
+      "chain_rows": 0,
+      "chain_violations": [],
+      "crashed": false,
+      "cwe": {
+        "hardening/fortify-source": "CWE-693",
+        "hardening/nx-gnu-stack": "CWE-693",
+        "hardening/pie": "CWE-693",
+        "hardening/relro": "CWE-693",
+        "hardening/stack-canary": "CWE-693"
+      },
+      "cwe_mismatches": [
+        "hardening/nx-gnu-stack: reported CWE-119, expected CWE-693"
+      ],
+      "elapsed_ms": 0.106,
+      "error": "",
+      "evidence_completeness": 1.0,
+      "f1": 1.0,
+      "false_negatives": [],
+      "false_positives": [],
+      "findings": 5,
+      "fixture": "elf_arm_unhardened",
+      "fn": 0,
+      "fp": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "severity_overclaims": [],
+      "severity_understatements": [],
+      "tags": [
+        "mitigations",
+        "elf",
+        "arm"
+      ],
+      "tp": 5,
+      "tp_keys": [
+        "hardening/fortify-source",
+        "hardening/nx-gnu-stack",
+        "hardening/pie",
+        "hardening/relro",
+        "hardening/stack-canary"
+      ],
+      "unparseable_severities": []
+    },
+    {
+      "bytes": 96,
+      "callsite_max_confidence": 0.0,
+      "callsite_rows": 0,
+      "callsites_declared": 0,
+      "callsites_located": 0,
+      "chain_rows": 0,
+      "chain_violations": [],
+      "crashed": false,
+      "cwe": {},
+      "cwe_mismatches": [],
+      "elapsed_ms": 5.743,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -289,18 +834,28 @@
       "fp": 0,
       "precision": 1.0,
       "recall": 1.0,
+      "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "malformed",
         "robustness"
       ],
-      "tp": 0
+      "tp": 0,
+      "tp_keys": [],
+      "unparseable_severities": []
     },
     {
       "bytes": 514,
+      "callsite_max_confidence": 0.0,
+      "callsite_rows": 0,
+      "callsites_declared": 0,
+      "callsites_located": 0,
       "chain_rows": 0,
       "chain_violations": [],
       "crashed": false,
-      "elapsed_ms": 3.416,
+      "cwe": {},
+      "cwe_mismatches": [],
+      "elapsed_ms": 4.837,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -312,18 +867,28 @@
       "fp": 0,
       "precision": 1.0,
       "recall": 1.0,
+      "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "malformed",
         "robustness"
       ],
-      "tp": 0
+      "tp": 0,
+      "tp_keys": [],
+      "unparseable_severities": []
     },
     {
       "bytes": 3600,
+      "callsite_max_confidence": 0.0,
+      "callsite_rows": 0,
+      "callsites_declared": 0,
+      "callsites_located": 0,
       "chain_rows": 0,
       "chain_violations": [],
       "crashed": false,
-      "elapsed_ms": 0.761,
+      "cwe": {},
+      "cwe_mismatches": [],
+      "elapsed_ms": 0.895,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -335,18 +900,28 @@
       "fp": 0,
       "precision": 1.0,
       "recall": 1.0,
+      "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "negative",
         "robustness"
       ],
-      "tp": 0
+      "tp": 0,
+      "tp_keys": [],
+      "unparseable_severities": []
     },
     {
       "bytes": 0,
+      "callsite_max_confidence": 0.0,
+      "callsite_rows": 0,
+      "callsites_declared": 0,
+      "callsites_located": 0,
       "chain_rows": 0,
       "chain_violations": [],
       "crashed": false,
-      "elapsed_ms": 0.057,
+      "cwe": {},
+      "cwe_mismatches": [],
+      "elapsed_ms": 0.065,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -358,36 +933,158 @@
       "fp": 0,
       "precision": 1.0,
       "recall": 1.0,
+      "severity_overclaims": [],
+      "severity_understatements": [],
       "tags": [
         "negative",
         "robustness"
       ],
-      "tp": 0
+      "tp": 0,
+      "tp_keys": [],
+      "unparseable_severities": []
     }
   ],
-  "schema": 1,
+  "schema": 2,
   "stability": {
     "deterministic": true,
     "repeats": 3
   },
   "summary": {
-    "chain_pairings_considered": 40,
-    "chain_rows_total": 18,
+    "by_class": {
+      "hardcoded-secret": {
+        "f1": 0.5,
+        "fn": 0,
+        "fp": 2,
+        "precision": 0.3333,
+        "recall": 1.0,
+        "tp": 1
+      },
+      "hardening": {
+        "f1": 1.0,
+        "fn": 0,
+        "fp": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "tp": 55
+      },
+      "packing": {
+        "f1": 1.0,
+        "fn": 0,
+        "fp": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "tp": 2
+      },
+      "third-party-component": {
+        "f1": 1.0,
+        "fn": 0,
+        "fp": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "tp": 2
+      },
+      "weak-crypto": {
+        "f1": 1.0,
+        "fn": 0,
+        "fp": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "tp": 2
+      }
+    },
+    "by_cwe": {
+      "CWE-1395": {
+        "f1": 1.0,
+        "fn": 0,
+        "fp": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "tp": 2
+      },
+      "CWE-327": {
+        "f1": 1.0,
+        "fn": 0,
+        "fp": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "tp": 1
+      },
+      "CWE-328": {
+        "f1": 1.0,
+        "fn": 0,
+        "fp": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "tp": 1
+      },
+      "CWE-347": {
+        "f1": 1.0,
+        "fn": 0,
+        "fp": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "tp": 14
+      },
+      "CWE-693": {
+        "f1": 1.0,
+        "fn": 0,
+        "fp": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "tp": 41
+      },
+      "CWE-798": {
+        "f1": 0.5,
+        "fn": 0,
+        "fp": 2,
+        "precision": 0.3333,
+        "recall": 1.0,
+        "tp": 1
+      },
+      "none": {
+        "f1": 1.0,
+        "fn": 0,
+        "fp": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "tp": 2
+      }
+    },
+    "callsite_localization_recall": 1.0,
+    "callsite_rows_total": 5,
+    "callsites_declared": 5,
+    "callsites_located": 5,
+    "chain_pairings_considered": 43,
+    "chain_rows_total": 28,
     "chain_violations": [],
+    "claim_defects": [
+      "pe_packed.exe: severity overclaim packing/likely-packed-obfuscated: MEDIUM above INFO",
+      "pe_unhardened.exe: CWE mismatch hardening/dep-nx: reported CWE-119, expected CWE-693",
+      "pe_vulnerable_components.exe: CWE mismatch hardening/dep-nx: reported CWE-119, expected CWE-693",
+      "pe_packed.exe: CWE mismatch hardening/dep-nx: reported CWE-119, expected CWE-693",
+      "pe32_unhardened.exe: CWE mismatch hardening/dep-nx: reported CWE-119, expected CWE-693",
+      "elf_unhardened: CWE mismatch hardening/nx-gnu-stack: reported CWE-119, expected CWE-693",
+      "elf_arm_unhardened: CWE mismatch hardening/nx-gnu-stack: reported CWE-119, expected CWE-693"
+    ],
     "crashes": 0,
-    "evidence_completeness": 0.9683,
-    "f1": 1.0,
+    "cwe_mismatches": 6,
+    "evidence_completeness": 0.9784,
+    "f1": 0.9841,
     "false_negatives": 0,
-    "false_positives": 0,
-    "false_positives_on_negative_fixtures": 0,
-    "false_positives_per_artifact": 0.0,
+    "false_positive_ids": [
+      "pe_hardcoded_db_password.exe::hardcoded-secret/plaintext-password",
+      "pe_password_ui_label.exe::hardcoded-secret/plaintext-password"
+    ],
+    "false_positives": 2,
+    "false_positives_on_negative_fixtures": 1,
+    "false_positives_per_artifact": 0.0909,
     "latency_ms": {
-      "max": 35.197,
-      "mean": 3.614,
-      "p50": 0.92,
-      "p95": 35.197,
-      "p99": 35.197,
-      "total": 54.21
+      "max": 5.743,
+      "mean": 1.313,
+      "p50": 0.97,
+      "p95": 4.837,
+      "p99": 5.743,
+      "total": 28.89
     },
     "llm": {
       "calls": 0,
@@ -395,8 +1092,11 @@
       "input_tokens": 0,
       "output_tokens": 0
     },
-    "precision": 1.0,
+    "precision": 0.9688,
     "recall": 1.0,
-    "true_positives": 43
+    "severity_overclaims": 1,
+    "severity_understatements": 0,
+    "true_positives": 62,
+    "unparseable_severities": 0
   }
 }

@@ -11,20 +11,51 @@ it frequently fails to converge. Reachability first, symbolic only on a narrow, 
 target.
 
 Requires angr (`pip install angr`). It is a heavy dependency — a venv is strongly recommended.
+
+**One slow tool, the rest fast (W2-5).** Only `build_cfg` builds a CFG; it runs in a worker thread
+so the server keeps answering while angr works, and the host gives it a long timeout
+(manifests/reach.json). Every other tool answers from the cache, and without a CFG it says to call
+`build_cfg` first, instead of starting a build of its own that no default timeout could cover.
+
+Builds are bounded three ways. One build runs at a time on this server (a second is refused, not
+queued, and a build the host gave up on keeps its slot until angr returns). A build stops at
+`BUILD_BUDGET` seconds through angr's progress callback, below the host's timeout. And the cache
+keeps the last `MAX_CFGS` graphs, keyed by the file's identity (device, inode, size, mtime), so a
+case variant, a symlink or a second name for the same file is one entry, not another build, and a
+file rewritten in place is a new one.
 """
 from __future__ import annotations
 
 import os
-from collections import defaultdict, deque
-from typing import Any, Dict, List, Optional, Set, Tuple
+import sys
+import threading
+import time
+from collections import OrderedDict, defaultdict, deque
+from typing import Any, Dict, List, Set, Tuple
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _contract import ToolError, offload
 
 from mcp.server.fastmcp import FastMCP
 
 mcp = FastMCP("reach")
 CAP = 14000
 
-# Cache CFGs: building one on a mid-sized binary takes minutes, and every tool here needs it.
-_CACHE: Dict[str, Any] = {}
+#: Cached CFGs, least recently used first, keyed by (st_dev, st_ino, st_size, st_mtime_ns). A CFG of a large binary
+#: holds hundreds of MB, so only the last few are kept.
+MAX_CFGS = 2
+_CACHE: "OrderedDict[Tuple[int, ...], Dict[str, Any]]" = OrderedDict()
+#: Builds running now (file identity -> start time), for the "still being built" answer.
+_BUILDING: Dict[Tuple[int, ...], float] = {}
+_GUARD = threading.Lock()
+#: One angr build at a time on this server, abandoned ones included.
+_BUILD_SLOT = threading.BoundedSemaphore(1)
+#: Wall-clock limit of one build, below build_cfg's timeout_seconds (900) in manifests/reach.json.
+BUILD_BUDGET = 840
+
+
+class _BudgetExceeded(Exception):
+    """Raised from angr's progress callback to stop a build that ran past BUILD_BUDGET."""
 
 DANGEROUS = {
     "strcpy": "CWE-120", "strcat": "CWE-120", "sprintf": "CWE-120", "vsprintf": "CWE-120",
@@ -53,33 +84,103 @@ def _angr():
         # angr is extremely chatty; without this the MCP transport drowns in log lines.
         for noisy in ("angr", "cle", "pyvex", "claripy", "archinfo"):
             logging.getLogger(noisy).setLevel(logging.ERROR)
-        return angr, None
+        return angr
     except ImportError:
-        return None, ("angr is not installed. Install it with: pip install angr\n"
-                      "It is a heavy dependency (~1 GB): use a dedicated virtualenv.\n"
-                      "On Windows it may need the Visual C++ Build Tools.")
+        raise ToolError("angr is not installed. Install it with: pip install angr\n"
+                        "It is a heavy dependency (~1 GB): use a dedicated virtualenv.\n"
+                        "On Windows it may need the Visual C++ Build Tools.") from None
 
 
-def _load(path: str, force: bool = False) -> Tuple[Any, Optional[str]]:
-    """Build (and cache) the project and a fast CFG."""
-    angr, err = _angr()
-    if err:
-        return None, err
+def _identity(path: str) -> Tuple[Tuple[int, ...], str]:
+    """The identity of the file `path` names - device, inode, size and modification time - and
+    its resolved path. Size and mtime matter: a file replaced in place, or an inode reused for
+    another project's binary, must not get the CFG of what used to be there."""
     if not os.path.isfile(path):
-        return None, f"file not found: {path}"
-    key = os.path.abspath(path)
-    if not force and key in _CACHE:
-        return _CACHE[key], None
+        raise ToolError(f"file not found: {path}. Pass the absolute path of the target binary.")
+    real = os.path.realpath(path)
     try:
-        proj = angr.Project(path, auto_load_libs=False)
-        cfg = proj.analyses.CFGFast(normalize=True, show_progressbar=False)
-    except Exception as e:  # noqa: BLE001
-        return None, (f"angr: could not build the CFG: {e}\n"
-                      "Typical causes: packed binary, unsupported format, or an exotic "
-                      "architecture. If the binary is packed, unpack it first.")
-    entry = {"proj": proj, "cfg": cfg, "path": key}
-    _CACHE[key] = entry
-    return entry, None
+        st = os.stat(real)
+    except OSError as e:
+        raise ToolError(f"cannot read {path}: {e}") from None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns), real
+
+
+def _from_cache(key: Tuple[int, ...]):
+    with _GUARD:
+        entry = _CACHE.get(key)
+        if entry is not None:
+            _CACHE.move_to_end(key)
+        return entry
+
+
+def _load(path: str, force: bool = False) -> Dict[str, Any]:
+    """Build (and cache) the project and a fast CFG. Only build_cfg calls this."""
+    angr = _angr()
+    key, real = _identity(path)
+    if not force:
+        entry = _from_cache(key)
+        if entry is not None:
+            return entry
+    if not _BUILD_SLOT.acquire(blocking=False):
+        raise ToolError("A CFG build is already running on the reach server (possibly for a call "
+                        "that timed out and is still finishing); only one runs at a time. Wait "
+                        "for it, then call the reach server's build_cfg tool again.")
+    try:
+        if not force:
+            entry = _from_cache(key)          # the build that just released the slot was this one
+            if entry is not None:
+                return entry
+        _BUILDING[key] = time.monotonic()
+        deadline = time.monotonic() + BUILD_BUDGET
+
+        def progress(*_args: Any, **_kwargs: Any) -> None:
+            if time.monotonic() > deadline:
+                raise _BudgetExceeded()
+
+        try:
+            proj = angr.Project(real, auto_load_libs=False)
+            try:
+                cfg = proj.analyses.CFGFast(normalize=True, show_progressbar=False,
+                                            progress_callback=progress)
+            except TypeError as e:            # an angr without progress callbacks: unbounded
+                if "progress_callback" not in str(e):
+                    raise
+                cfg = proj.analyses.CFGFast(normalize=True, show_progressbar=False)
+        except _BudgetExceeded:
+            raise ToolError(f"angr did not finish the CFG within {BUILD_BUDGET}s and the build was "
+                            "stopped. The binary is too large or too obfuscated for a whole-program "
+                            "CFG: work from Ghidra's xrefs on the sinks instead.") from None
+        except Exception as e:  # noqa: BLE001
+            raise ToolError(f"angr: could not build the CFG: {e}\n"
+                            "Typical causes: packed binary, unsupported format, or an exotic "
+                            "architecture. If the binary is packed, unpack it first.") from None
+        entry = {"proj": proj, "cfg": cfg, "path": real}
+        with _GUARD:
+            _CACHE[key] = entry
+            _CACHE.move_to_end(key)
+            while len(_CACHE) > MAX_CFGS:
+                _CACHE.popitem(last=False)
+        return entry
+    finally:
+        _BUILDING.pop(key, None)
+        _BUILD_SLOT.release()
+
+
+def _cached(path: str) -> Dict[str, Any]:
+    """The cached CFG of `path`, or a ToolError that says how to get one."""
+    _angr()
+    key, _real = _identity(path)
+    entry = _from_cache(key)
+    if entry is not None:
+        return entry
+    name = os.path.basename(path)
+    if key in _BUILDING:
+        raise ToolError(f"The CFG of {name} is still being built. Wait, then call the reach "
+                        "server's build_cfg tool again with this path: it returns at once when "
+                        "the CFG is ready.")
+    raise ToolError(f"No CFG for {name} yet. First call the reach server's build_cfg tool with "
+                    "this path; it takes minutes on a mid-sized binary, and every reach tool then "
+                    f"answers from its cache (the last {MAX_CFGS} binaries are kept).")
 
 
 def _func_name(proj, addr) -> str:
@@ -163,13 +264,12 @@ def _paths_to(rev: Dict[int, Set[int]], target: int, roots: Set[int],
 # Tools
 # ---------------------------------------------------------------------------
 @mcp.tool()
+@offload
 def build_cfg(path: str, force_rebuild: bool = False) -> str:
-    """Build and cache the control-flow graph of a binary. Every other tool in this server needs it,
-    and on a mid-sized binary it takes minutes, so do it once explicitly rather than paying the cost
-    inside another call. Reports function count and how much of the binary was recovered."""
-    ctx, err = _load(path, force=force_rebuild)
-    if err:
-        return err
+    """Build and cache the control-flow graph of a binary. Call it first: every other tool in this
+    server answers from this cache and refuses until it exists. On a mid-sized binary it takes
+    minutes. Reports function count and how much of the binary was recovered."""
+    ctx = _load(path, force=force_rebuild)
     proj, cfg = ctx["proj"], ctx["cfg"]
     funcs = list(cfg.functions.values())
     named = [f for f in funcs if f.name and not f.name.startswith("sub_")]
@@ -200,9 +300,7 @@ def reachable_sinks(path: str, from_entry: bool = True, max_depth: int = 12) -> 
 
     from_entry=true starts from the entry point; false also treats every exported function as a
     root, which is what you want for a DLL."""
-    ctx, err = _load(path)
-    if err:
-        return err
+    ctx = _cached(path)
     proj = ctx["proj"]
     fwd, rev = _build_callgraph(ctx)
 
@@ -276,17 +374,15 @@ def paths_to_sink(path: str, sink_name: str, max_paths: int = 6, max_depth: int 
     This is the answer to 'can untrusted input actually get here', expressed as a concrete list of
     functions to read in the decompiler. Follow each chain forward looking for where the data comes
     from and whether a length check exists."""
-    ctx, err = _load(path)
-    if err:
-        return err
+    ctx = _cached(path)
     proj = ctx["proj"]
     _fwd, rev = _build_callgraph(ctx)
 
     targets = _resolve_targets(ctx, sink_name)
     if not targets:
-        return (f"'{sink_name}' not found in the CFG.\n"
-                "Check the exact name with `reachable_sinks`, or use `paths_to_address` "
-                "if you already have the address from Ghidra.")
+        raise ToolError(f"'{sink_name}' not found in the CFG. Check the exact name with "
+                        "`reachable_sinks`, or use `paths_to_address` if you already have the "
+                        "address from Ghidra.")
 
     roots: Set[int] = {proj.entry}
     try:
@@ -326,27 +422,27 @@ def paths_to_address(path: str, target_address: str, max_paths: int = 6,
     """Same as paths_to_sink but for an arbitrary address — use it when Ghidra has pointed you at
     an interesting function that has no recognisable import name (an inlined copy loop, a custom
     parser). target_address in hex, e.g. '0x401a20'."""
-    ctx, err = _load(path)
-    if err:
-        return err
+    ctx = _cached(path)
     proj = ctx["proj"]
     try:
         target = int(target_address, 16) if isinstance(target_address, str) else int(target_address)
     except ValueError:
-        return f"invalid address: {target_address}"
+        raise ToolError(f"invalid address: {target_address}. Give it in hex, e.g. '0x401a20'.") \
+            from None
     _fwd, rev = _build_callgraph(ctx)
 
     if target not in rev and target not in {a for a in ctx["cfg"].functions}:
         # Maybe it is inside a function rather than at its head.
         try:
             fn = ctx["cfg"].functions.floor_func(target)
-            if fn:
-                return (f"{target_address} is not the start of a function. "
-                        f"It belongs to `{fn.name}` @ {hex(fn.addr)}. "
-                        f"Re-run with target_address={hex(fn.addr)}.")
         except Exception:  # noqa: BLE001
-            pass
-        return f"{target_address} is not in the CFG."
+            fn = None
+        if fn:
+            raise ToolError(f"{target_address} is not the start of a function. "
+                            f"It belongs to `{fn.name}` @ {hex(fn.addr)}. "
+                            f"Re-run with target_address={hex(fn.addr)}.")
+        raise ToolError(f"{target_address} is not in the CFG. Check the address in Ghidra "
+                        "(it must be the start of a function in this binary).")
 
     roots: Set[int] = {proj.entry}
     try:
@@ -371,14 +467,13 @@ def paths_to_address(path: str, target_address: str, max_paths: int = 6,
 def function_callers(path: str, function_name: str) -> str:
     """List the direct callers of a function, with their addresses. The quick lookup for
     'who calls this' without computing full paths."""
-    ctx, err = _load(path)
-    if err:
-        return err
+    ctx = _cached(path)
     proj = ctx["proj"]
     _fwd, rev = _build_callgraph(ctx)
     targets = _resolve_targets(ctx, function_name)
     if not targets:
-        return f"'{function_name}' not found in the CFG."
+        raise ToolError(f"'{function_name}' not found in the CFG. Check the exact name with "
+                        "`reachable_sinks` or in Ghidra.")
     lines = []
     for t in targets:
         callers = rev.get(t, set())
@@ -398,18 +493,19 @@ def find_input_to_sink_flow(path: str, source_name: str, sink_name: str,
     This is a call-graph heuristic, NOT a real taint analysis: it tells you where to look, and a
     hit still has to be confirmed by reading the decompiled code. It is deliberately conservative
     about saying anything is confirmed."""
-    ctx, err = _load(path)
-    if err:
-        return err
+    ctx = _cached(path)
     proj = ctx["proj"]
     fwd, rev = _build_callgraph(ctx)
 
     sources = _resolve_targets(ctx, source_name)
     sinks = _resolve_targets(ctx, sink_name)
     if not sources:
-        return f"source '{source_name}' not found in the CFG."
+        raise ToolError(f"source '{source_name}' not found in the CFG. Use an input API the "
+                        "binary imports (recv, ReadFile, fgets, ...): `find_sink_imports` on the "
+                        "attack_surface server lists them.")
     if not sinks:
-        return f"sink '{sink_name}' not found in the CFG."
+        raise ToolError(f"sink '{sink_name}' not found in the CFG. Check the exact name with "
+                        "`reachable_sinks`.")
 
     src_callers = {c for s in sources for c in rev.get(s, set())}
     sink_callers = {c for s in sinks for c in rev.get(s, set())}
@@ -461,8 +557,9 @@ def find_input_to_sink_flow(path: str, source_name: str, sink_name: str,
 def clear_cache() -> str:
     """Drop the cached CFGs. Use after recompiling or patching the target, otherwise the analysis
     keeps using the stale graph."""
-    n = len(_CACHE)
-    _CACHE.clear()
+    with _GUARD:
+        n = len(_CACHE)
+        _CACHE.clear()
     return f"Cache cleared ({n} CFGs removed)."
 
 

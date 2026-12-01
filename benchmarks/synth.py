@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass, field
-from typing import Dict, List, Sequence
+from typing import Dict, List, Optional, Sequence
 
 # --- PE DllCharacteristics bits (the mitigations hardening.audit reads) ----------------------
 HIGH_ENTROPY_VA = 0x0020
@@ -32,11 +32,30 @@ GUARD_CF = 0x4000            # Control Flow Guard
 FULLY_HARDENED = HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | GUARD_CF
 UNHARDENED = 0x0000
 
+#: DEP, ASLR and CFG: everything a 32-bit image can declare in DllCharacteristics. High-entropy
+#: ASLR is a 64-bit concept, so a hardened PE32 does not carry it.
+HARDENED_32 = DYNAMIC_BASE | NX_COMPAT | GUARD_CF
+
+# --- machines and subsystems --------------------------------------------------------------
+MACHINE_I386 = 0x014C        # PE32 (x86)
+MACHINE_AMD64 = 0x8664       # PE32+ (x86-64)
+SUBSYSTEM_NATIVE = 1         # kernel-mode drivers
+SUBSYSTEM_WINDOWS_GUI = 2
+SUBSYSTEM_WINDOWS_CUI = 3
+
+EM_X86_64 = 0x3E
+EM_ARM = 0x28
+#: EF_ARM_EABI_VER5 | EF_ARM_ABI_FLOAT_HARD, what a current arm-linux-gnueabihf toolchain writes.
+EF_ARM_EABI5_HARD = 0x05000400
+
 _FILE_ALIGN = 0x200
 _SECT_ALIGN = 0x1000
 _IMAGE_FILE_RELOCS_STRIPPED = 0x0001
 _IMAGE_FILE_EXECUTABLE_IMAGE = 0x0002
 _IMAGE_FILE_LARGE_ADDRESS_AWARE = 0x0020
+_IMAGE_FILE_32BIT_MACHINE = 0x0100
+_IMAGE_DIRECTORY_ENTRY_IMPORT = 1
+_IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG = 10
 
 _SCN_CODE = 0x60000020       # CODE | EXECUTE | READ
 _SCN_DATA = 0xC0000040       # INITIALIZED_DATA | READ | WRITE
@@ -55,28 +74,46 @@ class Section:
 
 
 @dataclass
+class LoadConfig:
+    """The two LoadConfig facts the hardening audit reads: a /GS security cookie and a SafeSEH
+    handler table (32-bit only: x64 exception handling is table-based and has no SafeSEH)."""
+    security_cookie: bool = True
+    seh_handlers: int = 0
+
+
+@dataclass
 class PESpec:
     """What the fixture should look like to an analyzer."""
     dll_characteristics: int = FULLY_HARDENED
     relocs_stripped: bool = False
     imports: Dict[str, Sequence[str]] = field(default_factory=dict)
     sections: List[Section] = field(default_factory=list)
-    machine: int = 0x8664            # x86_64
-    subsystem: int = 3               # console
+    machine: int = MACHINE_AMD64     # MACHINE_I386 builds a PE32 (32-bit) image
+    subsystem: int = SUBSYSTEM_WINDOWS_CUI
+    load_config: Optional[LoadConfig] = None
+
+
+def is_pe32(spec: PESpec) -> bool:
+    """PE32 (32-bit optional header) for x86; PE32+ otherwise."""
+    return spec.machine == MACHINE_I386
 
 
 def build_pe(spec: PESpec) -> bytes:
-    """A minimal but genuinely parseable PE32+ image.
+    """A minimal but genuinely parseable PE32 or PE32+ image.
 
-    Deliberately complete enough for `pefile` to read the optional header, the section table and
-    the import directory - those are what the analyzers actually consume - and no more.
+    Deliberately complete enough for `pefile` to read the optional header, the section table, the
+    import directory and (when asked) the LoadConfig directory - those are what the analyzers
+    actually consume - and no more. `machine=MACHINE_I386` selects the 32-bit layout: a 224-byte
+    optional header with `BaseOfData` and 32-bit sizes, and 4-byte import thunks.
     """
+    pe32 = is_pe32(spec)
     sections = list(spec.sections)
-    idata = _build_import_section(spec.imports) if spec.imports else None
+    idata = _build_import_section(spec.imports, thunk=4 if pe32 else 8) if spec.imports else None
+    image_base = 0x400000 if pe32 else 0x140000000
 
     pe_off = 0x80
-    n_sections = len(sections) + (1 if idata else 0)
-    opt_size = 240                                           # PE32+ with 16 data directories
+    n_sections = len(sections) + (1 if idata else 0) + (1 if spec.load_config else 0)
+    opt_size = 224 if pe32 else 240                          # 16 data directories either way
     headers_size = pe_off + 4 + 20 + opt_size + 40 * n_sections
     headers_size = _align(headers_size, _FILE_ALIGN)
 
@@ -97,6 +134,14 @@ def build_pe(spec: PESpec) -> bytes:
         rva = _align(rva + len(body), _SECT_ALIGN)
         raw += _align(len(body), _FILE_ALIGN)
 
+    load_config_rva = load_config_size = 0
+    if spec.load_config:
+        body, load_config_size = _render_load_config(spec.load_config, rva, image_base, pe32)
+        placed.append((Section(".lcfg", body, _SCN_RDATA), rva, raw))
+        load_config_rva = rva
+        rva = _align(rva + len(body), _SECT_ALIGN)
+        raw += _align(len(body), _FILE_ALIGN)
+
     size_of_image = rva
     size_of_code = sum(len(s.data) for s, _, _ in placed if s.characteristics & 0x20)
 
@@ -109,20 +154,34 @@ def build_pe(spec: PESpec) -> bytes:
 
     # ---- COFF file header
     characteristics = _IMAGE_FILE_EXECUTABLE_IMAGE | _IMAGE_FILE_LARGE_ADDRESS_AWARE
+    if pe32:
+        characteristics |= _IMAGE_FILE_32BIT_MACHINE
     if spec.relocs_stripped:
         characteristics |= _IMAGE_FILE_RELOCS_STRIPPED
     coff = struct.pack("<HHIIIHH", spec.machine, n_sections, 0, 0, 0, opt_size, characteristics)
 
-    # ---- Optional header (PE32+)
-    opt = struct.pack(
-        "<HBBIIIIIQ",
-        0x20B,                       # magic PE32+
-        14, 0,                       # linker version
-        size_of_code, 0, 0,          # SizeOfCode, InitializedData, UninitializedData
-        0x1000,                      # AddressOfEntryPoint
-        0x1000,                      # BaseOfCode
-        0x140000000,                 # ImageBase
-    )
+    # ---- Optional header (PE32 or PE32+)
+    if pe32:
+        opt = struct.pack(
+            "<HBBIIIIIII",
+            0x10B,                   # magic PE32
+            14, 0,                   # linker version
+            size_of_code, 0, 0,      # SizeOfCode, InitializedData, UninitializedData
+            0x1000,                  # AddressOfEntryPoint
+            0x1000,                  # BaseOfCode
+            0,                       # BaseOfData (PE32 only)
+            image_base,
+        )
+    else:
+        opt = struct.pack(
+            "<HBBIIIIIQ",
+            0x20B,                   # magic PE32+
+            14, 0,                   # linker version
+            size_of_code, 0, 0,      # SizeOfCode, InitializedData, UninitializedData
+            0x1000,                  # AddressOfEntryPoint
+            0x1000,                  # BaseOfCode
+            image_base,
+        )
     opt += struct.pack(
         "<IIHHHHHHIIIIHH",
         _SECT_ALIGN, _FILE_ALIGN,
@@ -132,9 +191,11 @@ def build_pe(spec: PESpec) -> bytes:
         0,                           # CheckSum
         spec.subsystem, spec.dll_characteristics,
     )
-    opt += struct.pack("<QQQQII", 0x100000, 0x1000, 0x100000, 0x1000, 0, 16)
+    opt += struct.pack("<IIIIII" if pe32 else "<QQQQII",
+                       0x100000, 0x1000, 0x100000, 0x1000, 0, 16)
     directories = [(0, 0)] * 16
-    directories[1] = (import_dir_rva, import_dir_size)       # IMAGE_DIRECTORY_ENTRY_IMPORT
+    directories[_IMAGE_DIRECTORY_ENTRY_IMPORT] = (import_dir_rva, import_dir_size)
+    directories[_IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG] = (load_config_rva, load_config_size)
     for entry in directories:
         opt += struct.pack("<II", *entry)
     assert len(opt) == opt_size, f"optional header is {len(opt)} bytes, expected {opt_size}"
@@ -161,12 +222,43 @@ def build_pe(spec: PESpec) -> bytes:
     return bytes(image)
 
 
+def _render_load_config(cfg: LoadConfig, base_rva: int, image_base: int,
+                        pe32: bool) -> tuple:
+    """IMAGE_LOAD_CONFIG_DIRECTORY32 (72 bytes, the layout that ends at SEHandlerCount) or
+    IMAGE_LOAD_CONFIG_DIRECTORY64 (112 bytes, the same fields), followed by the cookie slot and
+    the SafeSEH handler table its VAs point at. Returns (blob, directory size)."""
+    size = 72 if pe32 else 112
+    cookie_rva = base_rva + size
+    table_rva = cookie_rva + 8
+    count = cfg.seh_handlers if pe32 else 0
+    cookie_va = image_base + cookie_rva if cfg.security_cookie else 0
+    table_va = image_base + table_rva if count else 0
+    if pe32:
+        head = struct.pack("<IIHHIIIIIIIIIIHHIIII",
+                           size, 0, 0, 0, 0, 0, 0,     # Size .. CriticalSectionDefaultTimeout
+                           0, 0, 0, 0, 0, 0, 0,        # DeCommit* .. ProcessAffinityMask
+                           0, 0, 0,                    # CSDVersion, DependentLoadFlags, EditList
+                           cookie_va, table_va, count)
+    else:
+        head = struct.pack("<IIHHIIIQQQQQQIHHQQQQ",
+                           size, 0, 0, 0, 0, 0, 0,
+                           0, 0, 0, 0, 0, 0, 0,
+                           0, 0, 0,
+                           cookie_va, table_va, count)
+    assert len(head) == size, f"load config is {len(head)} bytes, expected {size}"
+    body = head + struct.pack("<Q", 0x2B992DDFA232)    # the cookie slot (MSVC's default seed)
+    # The handler table: RVAs inside .text, as /SAFESEH emits them.
+    body += b"".join(struct.pack("<I", 0x1000 + 0x10 * i) for i in range(count))
+    return body, size
+
+
 class _ImportSection:
     """Builds the .idata blob. RVAs are patched in once the section's own RVA is known."""
 
-    def __init__(self, imports: Dict[str, Sequence[str]]):
+    def __init__(self, imports: Dict[str, Sequence[str]], thunk: int = 8):
         self.imports = {dll: list(funcs) for dll, funcs in imports.items()}
         self.descriptor_bytes = 20 * (len(self.imports) + 1)
+        self.thunk = "<I" if thunk == 4 else "<Q"
 
     def render(self, base_rva: int) -> bytes:
         descriptors = b""
@@ -184,8 +276,8 @@ class _ImportSection:
             # Import lookup table (also used as the IAT), null-terminated
             ilt_rva = base_rva + tail_off + len(tail)
             for rva in name_rvas:
-                tail += struct.pack("<Q", rva)
-            tail += struct.pack("<Q", 0)
+                tail += struct.pack(self.thunk, rva)
+            tail += struct.pack(self.thunk, 0)
             # DLL name
             dll_rva = base_rva + tail_off + len(tail)
             tail += dll.encode("ascii") + b"\x00"
@@ -197,8 +289,8 @@ class _ImportSection:
         return descriptors + bytes(tail)
 
 
-def _build_import_section(imports: Dict[str, Sequence[str]]) -> _ImportSection:
-    return _ImportSection(imports)
+def _build_import_section(imports: Dict[str, Sequence[str]], thunk: int = 8) -> _ImportSection:
+    return _ImportSection(imports, thunk)
 
 
 # --------------------------------------------------------------------------- ELF
@@ -214,10 +306,18 @@ class ELFSpec:
     relro: bool = True               # GNU_RELRO present
     bind_now: bool = True            # full RELRO
     strings: bytes = b""
+    machine: int = EM_X86_64         # EM_ARM builds a 32-bit little-endian ARM (EABI5) image
+    bits: int = 64
 
 
 def build_elf(spec: ELFSpec) -> bytes:
-    """A minimal ELF64 carrying the program headers the hardening audit reads."""
+    """A minimal ELF carrying the program headers the hardening audit reads.
+
+    ELF64 x86-64 by default; `bits=32` writes the 32-bit layout (52-byte header, 32-byte program
+    headers with `p_flags` after the sizes), which is what 32-bit ARM embedded targets ship.
+    """
+    if spec.bits == 32:
+        return _build_elf32(spec)
     phdrs: List[bytes] = []
 
     def phdr(p_type: int, flags: int, offset: int = 0, vaddr: int = 0, filesz: int = 0) -> bytes:
@@ -236,9 +336,38 @@ def build_elf(spec: ELFSpec) -> bytes:
     header = struct.pack(
         "<4sBBBBB7sHHIQQQIHHHHHH",
         b"\x7fELF", 2, 1, 1, 0, 0, b"\x00" * 7,
-        e_type, 0x3E, 1,                                  # EM_X86_64
+        e_type, spec.machine, 1,
         0x401000, ehsize, 0,                              # entry, phoff, shoff
         0, ehsize, phentsize, len(phdrs), 64, 0, 0,
+    )
+    body = header + b"".join(phdrs)
+    if spec.bind_now:
+        body += b"\x00" * 16 + b"BIND_NOW\x00"
+    return body + spec.strings
+
+
+def _build_elf32(spec: ELFSpec) -> bytes:
+    """ELFCLASS32, little-endian: the layout of 32-bit ARM Linux user space."""
+    phdrs: List[bytes] = []
+
+    def phdr(p_type: int, flags: int, offset: int = 0, vaddr: int = 0, filesz: int = 0) -> bytes:
+        # p_type, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags, p_align
+        return struct.pack("<IIIIIIII", p_type, offset, vaddr, vaddr, filesz, filesz, flags, 4)
+
+    phdrs.append(phdr(_PT_LOAD, 5, 0, 0x10000, 0x1000))
+    phdrs.append(phdr(_PT_GNU_STACK, 6 if spec.nx else 7))
+    if spec.relro:
+        phdrs.append(phdr(_PT_GNU_RELRO, 4, 0, 0x10000, 0x100))
+
+    e_type = 3 if spec.pie else 2
+    ehsize, phentsize = 52, 32
+    flags = EF_ARM_EABI5_HARD if spec.machine == EM_ARM else 0
+    header = struct.pack(
+        "<4sBBBBB7sHHIIIIIHHHHHH",
+        b"\x7fELF", 1, 1, 1, 0, 0, b"\x00" * 7,
+        e_type, spec.machine, 1,
+        0x10400, ehsize, 0,                               # entry, phoff, shoff
+        flags, ehsize, phentsize, len(phdrs), 40, 0, 0,
     )
     body = header + b"".join(phdrs)
     if spec.bind_now:
