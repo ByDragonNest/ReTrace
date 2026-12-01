@@ -1,8 +1,8 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "673809d",
-  "harness_version": "1",
+  "commit": "57ef93f",
+  "harness_version": "2",
   "model": "scripted:reference",
   "prompt_versions": {
    "dynamic_analysis": "a2bdacc50e9d",
@@ -57,7 +57,10 @@
       "name": "ghidra__decompile_function"
      }
     ],
-    "usage": {}
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
    },
    "wall_s": 0.0001
   },
@@ -105,7 +108,10 @@
       "name": "parse_artifact"
      }
     ],
-    "usage": {}
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
    },
    "wall_s": 0.0001
   },
@@ -144,7 +150,10 @@
     "stop_reason": "end",
     "text": "Finished. main prints a banner and a file; no vulnerability found.",
     "tool_calls": [],
-    "usage": {}
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
    },
    "wall_s": 0.0001
   },
@@ -183,7 +192,10 @@
     "stop_reason": "end",
     "text": "Analysis complete.",
     "tool_calls": [],
-    "usage": {}
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
    },
    "wall_s": 0.0001
   }
