@@ -25,7 +25,21 @@ from mcp.server.fastmcp.exceptions import ToolError
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fuzz_mcp import check_args_template, confine_binary  # noqa: E402
 
-mcp = FastMCP("frida")
+
+def _readiness() -> "str | None":
+    """Said once, at start, in the MCP `instructions`: whether frida is importable here. ReTrace's
+    host reads only the `retrace-readiness:` line (mcp_host.readiness_gap) and reports the server
+    as degraded; finding the module does not import it, so start-up stays fast."""
+    import importlib.util
+
+    if importlib.util.find_spec("frida") is not None:
+        return None
+    return ("frida is not installed in this interpreter: "
+            "the tracing tools answer with the install hint until it is.\n"
+            "retrace-readiness: missing frida")
+
+
+mcp = FastMCP("frida", instructions=_readiness())
 CAP = 14000
 
 # Preset sink groups. Keyed by the vulnerability class each one evidences.
@@ -310,19 +324,32 @@ def _format(result: Dict[str, Any], title: str) -> str:
 
 @mcp.tool()
 def frida_list_processes(filter_name: str = "") -> str:
-    """List running processes visible to Frida, to find the PID to attach to."""
+    """List the running processes this server may attach to - those whose executable is a target
+    in the project's target roots - with their PID, to pass to trace_sinks with spawn=false.
+    Every other process on the machine is left out: the analyst's process list is not evidence
+    and does not go to the model."""
     frida, err = _frida()
     if err:
         raise ToolError(err)
     try:
-        procs = frida.enumerate_processes()
+        try:
+            procs = frida.enumerate_processes(scope="full")
+        except TypeError:                        # older frida: no scope parameter
+            procs = frida.enumerate_processes()
     except Exception as e:  # noqa: BLE001
         raise ToolError(f"frida: {e}") from None
+    targets = []
+    for proc in procs:
+        image = str((getattr(proc, "parameters", None) or {}).get("path") or "")
+        if image and confine_binary(image, "frida")[1] == "":
+            targets.append((proc, image))
     if filter_name:
-        procs = [p for p in procs if filter_name.lower() in p.name.lower()]
-    if not procs:
-        return "No matching process."
-    return _cap("\n".join(f"{p.pid:>8}  {p.name}" for p in sorted(procs, key=lambda x: x.name)))
+        targets = [(p, i) for p, i in targets if filter_name.lower() in str(p.name).lower()]
+    if not targets:
+        return ("No running process runs a target this server may attach to (an executable in "
+                "the project's target roots). Spawn the target with trace_sinks(spawn=true).")
+    return _cap("\n".join(f"{p.pid:>8}  {p.name}  {i}"
+                          for p, i in sorted(targets, key=lambda t: str(t[0].name))))
 
 
 #: How long a trace observes the target. It stays well below the host's default timeout
@@ -334,10 +361,11 @@ Duration = Annotated[int, Field(ge=0, le=90, description="Seconds to observe (0-
 def trace_sinks(target: str, categories: str = "command_exec,library_load,file_ops",
                 duration: Duration = 20, spawn: bool = True, args: str = "",
                 backtrace: bool = False, max_events: int = 3000) -> str:
-    """Trace the security-relevant APIs a program calls, with their actual string arguments.
+    """Confirm or refute a sink hypothesis: record the arguments that reach the sinks you name
+    (command lines, DLL names, file paths, registry keys, copy sizes) while the target runs.
 
-    This is the fastest way to see the real command lines, file paths, DLL names and registry keys
-    the target uses at runtime — the evidence that turns a suspected sink into a confirmed finding.
+    Use it when static analysis has already given you a hypothesis about a sink and the runtime
+    arguments decide it; it is not for general API tracing or behaviour profiling.
 
     target: an executable path (spawn=true) or a process name/PID (spawn=false). Only targets
             in the project's target roots are spawned or attached to (native executables, no
@@ -380,8 +408,9 @@ def trace_sinks(target: str, categories: str = "command_exec,library_load,file_o
 @mcp.tool()
 def trace_custom_apis(target: str, apis: str, duration: Duration = 20, spawn: bool = True,
                       args: str = "", arg_count: int = 4, backtrace: bool = True) -> str:
-    """Trace an arbitrary comma-separated list of exported functions. Use this after the decompiler
-    has pointed you at a specific API, or to hook a function exported by the target itself.
+    """Record the arguments of the API the decompiler pointed you at for a hypothesis (a
+    comma-separated list of exported functions, the target's own exports included), to confirm
+    or refute that hypothesis at runtime. Not for general API tracing.
 
     Arguments are dumped as pointers unless the API is in the known string-argument table; enable
     backtrace to see which of the target's own functions performed the call."""

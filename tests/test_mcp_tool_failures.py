@@ -635,16 +635,25 @@ def test_the_ghidra_bridge_uses_a_longer_timeout_to_decompile(monkeypatch):
     seen = {}
 
     class Response:
-        ok, status_code, text, encoding = True, 200, "int main() {}", "utf-8"
+        def __init__(self, status, body):
+            self.status_code, self.body = status, body
 
-    def fake(method):
-        def call(url, *a, timeout=None, **k):
-            seen[url.rsplit("/", 1)[-1]] = timeout
-            return Response()
-        return call
+        def iter_content(self, size):
+            yield self.body
 
-    monkeypatch.setattr(bridge.requests, "get", fake("get"))
-    monkeypatch.setattr(bridge.requests, "post", fake("post"))
+        def close(self):
+            pass
+
+    def call(url, *a, timeout=None, **k):
+        endpoint = url.rsplit("/", 1)[-1]
+        seen[endpoint] = timeout
+        # A 1.x plugin: no /health (W2-10: the bridge asks which plugin API it talks to).
+        return Response(404, b"") if endpoint == "health" else Response(200, b"int main() {}")
+
+    class Session:
+        get = post = staticmethod(call)
+
+    monkeypatch.setattr(bridge, "_SESSION", Session())
     bridge.decompile_function("main")
     bridge.list_methods()
     assert seen["decompile"] == bridge.SLOW_TIMEOUT > seen["methods"] == bridge.TIMEOUT
@@ -654,9 +663,18 @@ def test_the_ghidra_bridge_raises_on_an_http_error(monkeypatch):
     bridge = _load("bridge_mcp_ghidra.py", "w25_ghidra_h")
 
     class Response:
-        ok, status_code, text, encoding = False, 404, "Not Found", "utf-8"
+        status_code = 404
 
-    monkeypatch.setattr(bridge.requests, "get", lambda *a, **k: Response())
+        def iter_content(self, size):
+            yield b"Not Found"
+
+        def close(self):
+            pass
+
+    class Session:
+        get = staticmethod(lambda *a, **k: Response())
+
+    monkeypatch.setattr(bridge, "_SESSION", Session())
     with pytest.raises(ToolError, match="HTTP 404"):
         bridge.list_functions()
 

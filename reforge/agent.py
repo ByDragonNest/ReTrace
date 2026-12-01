@@ -147,9 +147,9 @@ SEARCH_TOOL = {
                     "using any tool not yet loaded. Phase-recommended tools appear higher in results."),
     "input_schema": {"type": "object", "properties": {
         "query": {"type": "string"},
+        # The enum is filled per request from the connected servers (`search_tool_spec`).
         "server": {"type": "string",
-                   "enum": ["ghidra","x64dbg","procmon","tshark",
-                            "hardening","sbom","crypto","bindiff"]},
+                   "description": "Restrict the search to one server's tools."},
         "risk_class": {"type": "string", "enum": ["safe_read","sensitive_read",
                                                    "dynamic_execution","write_or_patch","network"],
                        "description": "Restrict results to tools of this risk class."},
@@ -304,9 +304,10 @@ PARSE_ARTIFACT = {
     "description": ("Load/parse an uploaded artifact with the correct MCP tool, by its id. "
                     "USE THIS to analyze an uploaded Procmon XML (or pcap): you do NOT need to know "
                     "the file path — this tool resolves the real on-disk path safely and calls the "
-                    "right parser (e.g. procmon_load_xml). After it succeeds, you can use the "
-                    "procmon_summary / procmon_query_events / procmon_behavior_summary tools to "
-                    "investigate; pass each of them the trace_id from the load result. Always prefer this over guessing a file path: the model never has "
+                    "right parser (e.g. procmon_load_xml). After it succeeds, use "
+                    "procmon_va_summary and procmon_dll_hijack_candidates for privilege-escalation "
+                    "leads and procmon_query_events to look up events; pass each of them the "
+                    "trace_id from the load result. Always prefer this over guessing a file path: the model never has "
                     "the absolute path, only the artifact id from list_artifacts."),
     "input_schema": {"type": "object", "properties": {
         "artifact_id": {"type": "string", "description": "Artifact id from list_artifacts, e.g. 'A-1a2b3c4d'."},
@@ -526,6 +527,78 @@ def _prune_loaded(session: Session, registry: ToolRegistry) -> None:
                             if q in session.loaded_tools]
 
 
+#: Tools that are useless without another tool of their server (W2-10, from W2-5's review). Every
+#: reach tool answers from a CFG that only `reach__build_cfg` builds, and until then refuses with
+#: "call the reach server's build_cfg tool". A local model whose capped list held
+#: `reach__paths_to_sink` and not `build_cfg` could not follow that instruction. Loading a tool
+#: loads its companion (`load_companions`), and the local cap keeps the companion in the list
+#: whenever the tool is in it (`local_tool_plan`).
+TOOL_COMPANIONS = {"reach": "build_cfg"}
+
+
+def companion_of(qualified: str) -> Optional[str]:
+    """The tool `qualified` cannot work without, or None."""
+    server, _, name = str(qualified or "").partition("__")
+    comp = TOOL_COMPANIONS.get(server)
+    return f"{server}__{comp}" if comp and name and name != comp else None
+
+
+def load_companions(session: Session, registry: ToolRegistry) -> List[str]:
+    """Load the companion of every loaded tool that has one; the ones added. It goes in the load
+    order just before the tool that needs it, so it is as recent as that tool and no more. A
+    companion outside the role's scope or missing from the catalogue is not loaded."""
+    from . import team as _team
+    added: List[str] = []
+    loaded = getattr(session, "loaded_tools", None)
+    if loaded is None:
+        return added
+    order = getattr(session, "loaded_order", None)
+    for q in sorted(loaded):
+        comp = companion_of(q)
+        if not comp or comp in loaded or not _team.tool_allowed(session, comp):
+            continue
+        try:
+            registry.spec(comp)
+        except (KeyError, AttributeError):
+            continue
+        loaded.add(comp)
+        if isinstance(order, list):
+            order.insert(order.index(q) if q in order else 0, comp)
+        added.append(comp)
+    return added
+
+
+def _keep_companions(kept: List[str], present, cap: int, *, pins=(), searched=(),
+                     reserve: int = 0) -> List[str]:
+    """`kept` with the companion of every kept tool in it, right after that tool. At the cap a
+    tool makes room in this order: one kept only for being recent, then one from this step's
+    search batch, then a mode pin beyond the pins' reserve (`_pin_reserve`); never a reserved pin,
+    the tool that needs the companion, or another kept tool's companion. A list of one holds no
+    pair."""
+    if cap < 2:
+        return kept
+    out = list(kept)
+    pin_set, searched_set = set(pins), set(searched)
+    for q in list(out):
+        comp = companion_of(q)
+        if not comp or comp not in present or comp in out or q not in out:
+            continue
+        if len(out) >= cap:
+            protected = {q} | {companion_of(k) for k in out}
+            kept_pins = [k for k in out if k in pin_set]
+            spare_pins = kept_pins[reserve:] if len(kept_pins) > reserve else []
+            tiers = ([k for k in out if k not in pin_set and k not in searched_set],
+                     [k for k in out if k in searched_set and k not in pin_set],
+                     spare_pins)
+            victim = next((k for tier in tiers for k in reversed(tier) if k not in protected),
+                          None)
+            if victim is None:
+                continue
+            out.remove(victim)
+        out.insert(out.index(q) + 1, comp)
+    return out
+
+
 def _pin_reserve(session: Session, candidates, cap: int) -> int:
     """Slots the mode's tools hold whatever else is loaded: half the list."""
     pins = [q for q in (getattr(session, "mode_tools", None) or []) if q in candidates]
@@ -561,6 +634,8 @@ def local_tool_plan(session: Session, candidates, cap: int | None = None):
             kept.append(q)
         if len(kept) >= cap:
             break
+    kept = _keep_companions(kept, present, cap, pins=pins, searched=last,
+                            reserve=_pin_reserve(session, present, cap))
     return kept, [q for q in recent if q not in kept]
 
 
@@ -627,10 +702,12 @@ def resolve_mode_tools(registry: ToolRegistry, mode: str | None, *, session: Ses
     return out
 
 
-def _full_meta(session: Session) -> List[Dict[str, Any]]:
-    """Every meta tool this agent may use (what a cloud model is sent), role extras excluded."""
+def _full_meta(session: Session, registry: "ToolRegistry | None" = None) -> List[Dict[str, Any]]:
+    """Every meta tool this agent may use (what a cloud model is sent), role extras excluded.
+    With the registry, search_tools lists the servers it can reach (`search_tool_spec`)."""
     from . import team as _team
-    meta = [SEARCH_TOOL, ADD_FINDING, CONSULT_TOOL, ATTACK_SURFACE, VULN_CHECKLIST, EXPLOITABILITY, RECORD_DATAFLOW, WORKFLOW_STATUS, WAIT_FOR_RELOAD, LIST_ARTIFACTS, READ_ARTIFACT, PARSE_ARTIFACT]
+    search = search_tool_spec(session, registry) if registry is not None else SEARCH_TOOL
+    meta = [search, ADD_FINDING, CONSULT_TOOL, ATTACK_SURFACE, VULN_CHECKLIST, EXPLOITABILITY, RECORD_DATAFLOW, WORKFLOW_STATUS, WAIT_FOR_RELOAD, LIST_ARTIFACTS, READ_ARTIFACT, PARSE_ARTIFACT]
     if not _team.reads_artifacts(getattr(session, "active_role", None)):
         # A role that may read no artifact is not offered the tool (and is refused if it calls it).
         meta.remove(READ_ARTIFACT)
@@ -689,17 +766,44 @@ def _phase_meta(session: Session) -> set:
     return set(_META_WORD.findall(text)) & _META_NAMES
 
 
+#: A server name the search_tools enum may carry (the alphabet of `tool_registry._NAME_RE`).
+_SERVER_ENUM_NAME = re.compile(r"[a-zA-Z0-9_-]{1,64}")
+
+
+def search_tool_spec(session: Session, registry: ToolRegistry) -> Dict[str, Any]:
+    """SEARCH_TOOL with `server` limited to the servers this agent can reach now: the connected
+    ones in the effective catalogue (an operator's own mcp.servers.json included), inside a
+    role's scope. No connected server, no `server` parameter."""
+    from . import team as _team
+    try:
+        names = registry.all_qualified()
+    except Exception:  # noqa: BLE001 - a registry that cannot list itself offers no filter
+        names = []
+    # Catalogue keys come from an operator file and reach the model outside any frame: only
+    # plain names (`tool_registry._NAME_RE`'s alphabet, at most 64 characters) are offered.
+    in_scope = {q.split("__", 1)[0] for q in names if "__" in q and _team.tool_allowed(session, q)}
+    servers = sorted(srv for srv in in_scope if _SERVER_ENUM_NAME.fullmatch(srv))
+    spec = json.loads(json.dumps(SEARCH_TOOL))
+    props = spec["input_schema"]["properties"]
+    if servers:
+        props["server"]["enum"] = servers
+    else:
+        props.pop("server", None)
+    return spec
+
+
 def build_tools(session: Session, registry: ToolRegistry, provider: str | None = None) -> List[Dict[str, Any]]:
     from . import team as _team
     if getattr(session, "_lead_mode", False) and not getattr(session, "active_role", None):
         # Team-mode lead: plans and delegates, does not drive the analysis servers itself.
         return [_team.delegate_spec(_team.load_roles(), session), _team.PROJECT_STATUS, WORKFLOW_STATUS,
                 CONSULT_TOOL, ADD_FINDING, LIST_ARTIFACTS]
-    meta = _full_meta(session)
+    meta = _full_meta(session, registry)
     for name in (getattr(session, "active_role", None) or {}).get("meta_tools") or []:
         if name in ROLE_META_TOOLS and ROLE_META_TOOLS[name] not in meta:
             meta.append(ROLE_META_TOOLS[name])
     _prune_loaded(session, registry)
+    load_companions(session, registry)
     cands = _mcp_candidates(session, registry)
     if not _is_local(provider):
         return meta + list(cands.values())
@@ -748,6 +852,24 @@ def _search_provider(session) -> str:
     return ctx.get("provider_name") or getattr(config, "LLM_PROVIDER", "")
 
 
+def _companion_note(found: List[str], available) -> str:
+    """One line on the companions the found tools need: in the model's list (call it first), or
+    not (a list of one tool holds no pair: search it, call it, then search the tool again)."""
+    have = set(available)
+    need = [c for c in dict.fromkeys(companion_of(q) for q in found) if c and c not in found]
+    there = [c for c in need if c in have]
+    missing = [c for c in need if c not in have]
+    out = ""
+    if there:
+        out += ("\nAlso in your tool list: " + ", ".join(there) + ". The tools above answer only "
+                "after it has run on the same file: call it first.")
+    if missing:
+        out += ("\nThe tools above answer only after " + ", ".join(missing) + " has run on the "
+                "same file, and your tool list has no room for both: search its exact name, call "
+                "it, then search the tool you need again.")
+    return out
+
+
 async def _load_and_report(session, registry, found: List[str], head: str) -> str:
     """Load what a search found and say exactly what the model can call next step.
 
@@ -762,8 +884,10 @@ async def _load_and_report(session, registry, found: List[str], head: str) -> st
     if not _is_local(provider):
         session.note_tools(list(reversed(found)))   # best match most recent
         session.last_search = list(dict.fromkeys(step_batch + list(found)))
-        await session.emit("tools_loaded", count=len(found), tools=found)
-        return head + " (now callable):\n" + registry.describe(found)
+        companions = load_companions(session, registry)
+        await session.emit("tools_loaded", count=len(found), tools=found + companions)
+        return (head + " (now callable):\n" + registry.describe(found)
+                + _companion_note(found, session.loaded_tools))
     cands = _mcp_candidates(session, registry)
     sent = getattr(session, "_sent_tools", None)
     if sent is None:
@@ -781,15 +905,17 @@ async def _load_and_report(session, registry, found: List[str], head: str) -> st
     batch = [q for q in found if q not in step_batch][:max(0, share - len(step_batch))]
     session.note_tools(list(reversed(batch)))
     session.last_search = step_batch + batch
+    companions = load_companions(session, registry)
     after = exposed_mcp_tools(session, registry, provider)
     callable_now = [q for q in found if q in after]
     left_out = [q for q in found if q not in after]
     pushed_out = [q for q in before if q not in after]
-    await session.emit("tools_loaded", count=len(batch), tools=batch,
+    await session.emit("tools_loaded", count=len(batch), tools=batch + companions,
                        not_loaded=left_out, removed=pushed_out)
     cap = _local_cap()
     if callable_now:
-        out = head + " (now callable):\n" + registry.describe(callable_now)
+        out = (head + " (now callable):\n" + registry.describe(callable_now)
+               + _companion_note(callable_now, after))
     else:
         out = (head + ": none of them fits in your tool list this step (it holds "
                f"{cap} tools and this step's searches filled the room).")
@@ -840,6 +966,15 @@ def _load_meta(session, query: str):
 async def _handle_search(session, registry, args) -> str:
     note, only_meta = (("", False) if args.get("server")
                        else _load_meta(session, args.get("query", "")))
+    if only_meta:
+        # `attack_surface` is a meta tool and, since W2-10, a server: a query naming a connected
+        # server is searched in the catalogue too, not answered with the meta tool alone.
+        try:
+            servers = {q.split("__", 1)[0] for q in registry.all_qualified()}
+        except Exception:  # noqa: BLE001
+            servers = set()
+        words = set(_META_WORD.findall(str(args.get("query") or "").lower()))
+        only_meta = not (words & servers)
     if only_meta:
         log.info("[%s] 🔎 search_tools named meta tools only", session.id)
         return note + " To find analysis tools, search with keywords."

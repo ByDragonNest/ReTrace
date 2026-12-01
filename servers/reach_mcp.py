@@ -38,7 +38,21 @@ from _contract import ToolError, offload
 
 from mcp.server.fastmcp import FastMCP
 
-mcp = FastMCP("reach")
+
+def _readiness() -> "str | None":
+    """Said once, at start, in the MCP `instructions`: whether angr is importable here. ReTrace's
+    host reads only the `retrace-readiness:` line (mcp_host.readiness_gap) and reports the server
+    as degraded; finding the module does not import it, so start-up stays fast."""
+    import importlib.util
+
+    if importlib.util.find_spec("angr") is not None:
+        return None
+    return ("angr is not installed in this interpreter: "
+            "every reach tool answers with the install hint until it is.\n"
+            "retrace-readiness: missing angr")
+
+
+mcp = FastMCP("reach", instructions=_readiness())
 CAP = 14000
 
 #: Cached CFGs, least recently used first, keyed by (st_dev, st_ino, st_size, st_mtime_ns). A CFG of a large binary

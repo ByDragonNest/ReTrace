@@ -4,11 +4,11 @@
       "transport": "stdio",
       "command": "python",
       "args": [
-        "PATH/TO/GhidraMCP/bridge_mcp_ghidra.py",
+        "servers/bridge_mcp_ghidra.py",
         "--ghidra-server",
         "http://127.0.0.1:8080/"
       ],
-      "comment": "External: GhidraMCP (https://github.com/LaurieWired/GhidraMCP), installed separately. Replace the 'PATH/TO/GhidraMCP/bridge_mcp_ghidra.py' placeholder with the absolute path of the bridge script. The bridge talks to the Ghidra plugin over HTTP (default :8080): start Ghidra with the plugin loaded before using this server.",
+      "comment": "Bundled Ghidra bridge (servers/bridge_mcp_ghidra.py): decompiler, xrefs, imports, strings, and the vulnerability helpers find_dangerous_imports, decompile_callers and string_uses. Install the GhidraMCP plugin in Ghidra (https://github.com/LaurieWired/GhidraMCP, release 1.x or 2.x), enable it and open the target program; the plugin listens on 127.0.0.1:8080 (change --ghidra-server if you moved it).",
       "tags": [
         "decompile",
         "disassemble",
@@ -16,73 +16,48 @@
         "imports",
         "strings",
         "functions",
-        "patch",
         "static",
         "call_graph"
       ],
       "risk_class": "safe_read",
       "cost": "medium"
     },
-    "x64dbg": {
-      "command": "python",
-      "args": [
-        "servers/x64dbg.py"
-      ],
-      "comment": "Start x64dbg with the HTTP plugin and the target loaded. This wrapper also exposes x64dbg_process_state / x64dbg_check_consistent_state: use them before declaring a process terminated.",
-      "tags": [
-        "debug",
-        "dynamic",
-        "breakpoint",
-        "memory",
-        "registers",
-        "stack",
-        "runtime",
-        "step",
-        "trace",
-        "process-state",
-        "debuggee-liveness"
-      ],
-      "risk_class": "dynamic_execution",
-      "cost": "high"
-    },
-    "procmon": {
+    "attack_surface": {
       "transport": "stdio",
       "command": "python",
       "args": [
-        "servers/procmon_mcp.py"
+        "servers/attack_surface_mcp.py"
       ],
-      "comment": "ReTrace's own Procmon XML server (servers/procmon_mcp.py). Reads standard Sysinternals exports (UTF-8/BOM) with streaming iterparse.",
+      "comment": "Where untrusted input enters and which dangerous sinks the binary imports, with the CWE each sink risks (PE and ELF). Start with attack_surface_summary. pefile only, no external tool.",
       "tags": [
-        "process",
-        "filesystem",
-        "registry",
-        "network",
-        "dynamic",
-        "monitor",
-        "event"
+        "attack_surface",
+        "sink",
+        "source",
+        "input",
+        "cwe",
+        "entry_point",
+        "triage"
       ],
       "risk_class": "safe_read",
-      "cost": "medium"
+      "cost": "fast"
     },
-    "tshark": {
+    "reach": {
       "transport": "stdio",
       "command": "python",
       "args": [
-        "servers/tshark_mcp.py"
+        "servers/reach_mcp.py"
       ],
-      "comment": "pcap analysis (protocols, HTTP, DNS, conversations). Requires tshark/Wireshark on the PATH.",
+      "comment": "Reachability with angr: is a sink reachable from an entry point or export, and by which call chain. Call build_cfg first (minutes on a mid-sized binary). Needs angr and mcp in the interpreter that runs it (pip install -r requirements-angr.txt; angr is about 1 GB, so a separate venv is usual: then set this entry's command to that venv's python). Without angr the server still connects and every tool answers with the install hint.",
       "tags": [
-        "network",
-        "pcap",
-        "traffic",
-        "packet",
-        "protocol",
-        "capture",
-        "dns",
-        "http"
+        "reachability",
+        "call_graph",
+        "path",
+        "sink",
+        "cfg",
+        "angr"
       ],
-      "risk_class": "sensitive_read",
-      "cost": "medium"
+      "risk_class": "safe_read",
+      "cost": "slow"
     },
     "hardening": {
       "transport": "stdio",
@@ -145,6 +120,144 @@
       ],
       "risk_class": "safe_read",
       "cost": "fast"
+    },
+    "driver": {
+      "transport": "stdio",
+      "command": "python",
+      "args": [
+        "servers/driver_mcp.py"
+      ],
+      "comment": "Kernel-driver attack surface: IOCTL codes with their access and transfer method, device and symbolic-link names, dangerous kernel imports. The static tools read the .sys file on any OS (pefile). device_access_check opens a live device on Windows, which runs the driver's code: dynamic_execution, gated.",
+      "tags": [
+        "driver",
+        "kernel",
+        "ioctl",
+        "device",
+        "ring0",
+        "sys"
+      ],
+      "risk_class": "safe_read",
+      "cost": "fast"
+    },
+    "winsec": {
+      "transport": "stdio",
+      "command": "python",
+      "args": [
+        "servers/winsec_mcp.py"
+      ],
+      "comment": "Deployment privilege escalation on Windows: install-directory and file ACLs writable by standard users, services (unquoted paths, weak DACLs), DLL search-order hijacking, Authenticode signatures. dll_hijack_candidates is static and works on any OS; the ACL, service and signature checks need Windows and answer with an error that says so on other systems.",
+      "tags": [
+        "privesc",
+        "acl",
+        "permissions",
+        "service",
+        "dll_hijack",
+        "signature",
+        "deployment",
+        "windows"
+      ],
+      "risk_class": "sensitive_read",
+      "cost": "medium"
+    },
+    "frida": {
+      "transport": "stdio",
+      "command": "python",
+      "args": [
+        "servers/frida_mcp.py"
+      ],
+      "comment": "Runtime confirmation of what reaches a sink: trace_sinks hooks the dangerous APIs of a hypothesis you already have (command execution, library load, memory copy, file and registry paths) and records their arguments, to confirm or refute it. Not for general API tracing or behaviour profiling. It spawns or attaches to the target, so its tracing tools are dynamic_execution and gated; outside the workstation profile they need VM isolation. Needs frida (pip install frida frida-tools). The one runtime server that works on macOS and Linux as well as Windows.",
+      "tags": [
+        "runtime",
+        "sink",
+        "arguments",
+        "confirm",
+        "hook",
+        "dynamic"
+      ],
+      "risk_class": "dynamic_execution",
+      "cost": "high"
+    },
+    "fuzz": {
+      "transport": "stdio",
+      "command": "python",
+      "args": [
+        "servers/fuzz_mcp.py"
+      ],
+      "comment": "Crash triage for fuzzing results: replays a crash input against the target (under gdb or cdb when present), classifies the fault and its exploitability, and deduplicates crashes by stack hash; corpus statistics. It does not fuzz. triage_crash and dedup_crashes run the target (dynamic_execution, gated); corpus_minimize can delete corpus files (write_or_patch).",
+      "tags": [
+        "fuzz",
+        "crash",
+        "triage",
+        "exploitability",
+        "corpus",
+        "asan"
+      ],
+      "risk_class": "dynamic_execution",
+      "cost": "high"
+    },
+    "x64dbg": {
+      "command": "python",
+      "args": [
+        "servers/x64dbg.py"
+      ],
+      "comment": "Start x64dbg with the HTTP plugin and the target loaded. This wrapper also exposes x64dbg_process_state / x64dbg_check_consistent_state: use them before declaring a process terminated. Windows only: not started by default on macOS or Linux; enable it in the Servers panel to drive x64dbg on a remote Windows machine (point the bridge at its plugin).",
+      "tags": [
+        "debug",
+        "dynamic",
+        "breakpoint",
+        "memory",
+        "registers",
+        "stack",
+        "runtime",
+        "step",
+        "trace",
+        "process-state",
+        "debuggee-liveness"
+      ],
+      "risk_class": "dynamic_execution",
+      "cost": "high",
+      "platforms": [
+        "windows"
+      ]
+    },
+    "procmon": {
+      "transport": "stdio",
+      "command": "python",
+      "args": [
+        "servers/procmon_mcp.py"
+      ],
+      "comment": "Procmon XML exports (Sysinternals), read by ReTrace's own parser, for deployment privilege escalation: DLLs and files a privileged process loads or opens from locations a standard user can write (procmon_dll_hijack_candidates, procmon_insecure_file_usage, procmon_toctou_candidates). Upload the export, load it with parse_artifact, then query it by trace_id. Not for general behaviour profiling.",
+      "tags": [
+        "privesc",
+        "dll_hijack",
+        "filesystem",
+        "registry",
+        "process",
+        "event",
+        "toctou"
+      ],
+      "risk_class": "safe_read",
+      "cost": "medium"
+    },
+    "tshark": {
+      "transport": "stdio",
+      "command": "python",
+      "args": [
+        "servers/tshark_mcp.py"
+      ],
+      "comment": "pcap analysis (protocols, HTTP, DNS, conversations). Requires tshark/Wireshark on the PATH.",
+      "tags": [
+        "network",
+        "pcap",
+        "traffic",
+        "packet",
+        "protocol",
+        "capture",
+        "dns",
+        "http"
+      ],
+      "risk_class": "sensitive_read",
+      "cost": "medium"
     },
     "bindiff": {
       "transport": "stdio",

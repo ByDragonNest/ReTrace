@@ -252,7 +252,8 @@ class ManifestRegistry:
             if manifest.declares_tools() and not manifest.allow_undeclared_tools:
                 # Allow-list: a manifested server that did not declare this tool does not get to
                 # use it. A server growing a capability after review must be re-reviewed. The
-                # class still takes the name heuristic, so a refused execution reads as one.
+                # class still says what the name suggests: a refused `execute_script` is
+                # execution, not a write (`with_name_floor`).
                 return {
                     "allowed": False,
                     "risk_class": with_name_floor(RISK_ORDER[-1], name_heuristic),

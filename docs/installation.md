@@ -403,12 +403,15 @@ configuration is kept.
 
 `mcp.servers.json` is git-ignored: like the database and the projects it belongs to the install,
 not to the source, and a fresh clone runs from the packaged default until you create it.
-Copy the default into your state directory and edit it there. Most bundled servers (Procmon,
-hardening, sbom, crypto, bindiff, tshark) only need their optional pip dependency.
+Copy the default into your state directory and edit it there. The bundled servers (Ghidra bridge,
+attack_surface, reach, hardening, sbom, crypto, driver, winsec, frida, fuzz, Procmon, tshark,
+bindiff) only need their optional dependency; relative script paths resolve against the source
+checkout, whatever the working directory. A copy made before W2-10 lacks the new entries and
+still has the Ghidra `PATH/TO/...` placeholder: copy the new entries across, or delete your copy.
 The `findings`, `libs` and `floss` servers were removed (W1-9). ReTrace refuses to start a
-catalogue entry with one of those names, so delete them from an older `mcp.servers.json`. **Ghidra**
-and **x64dbg** need their own bridge installed separately; replace the `PATH/TO/...` placeholder
-with a real path.
+catalogue entry with one of those names, so delete them from an older `mcp.servers.json`.
+**Ghidra** needs the GhidraMCP plugin in Ghidra (the bridge is bundled); **x64dbg** needs its
+HTTP plugin in the debugger.
 
 A server that will not start, crashes, or has no catalogue at all is **not fatal**: the host logs
 it, reports it in the UI, and the deterministic analyzers, the Evidence Graph and the report keep

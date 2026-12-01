@@ -52,7 +52,7 @@ def test_a_missing_script_is_reported_before_spawning(tmp_path):
 
 def test_every_bundled_server_in_the_shipped_catalogue_resolves(monkeypatch):
     """With `python` absent from the PATH - the macOS/Linux case - every entry that points at a
-    bundled server must still resolve, and only the Ghidra placeholder may be refused."""
+    bundled server must still resolve. Since W2-10 Ghidra is bundled too: nothing is refused."""
     import json
     from pathlib import Path
     from reforge import config
@@ -67,4 +67,26 @@ def test_every_bundled_server_in_the_shipped_catalogue_resolves(monkeypatch):
             mcp_host.resolve_stdio_command(spec)
         except mcp_host.ServerSpecError as exc:
             refused[name] = str(exc)
-    assert set(refused) <= {"ghidra"}, refused
+    assert not refused, refused
+
+
+def test_a_relative_script_path_is_resolved_against_the_code_root(monkeypatch, tmp_path):
+    """W2-10: `servers/x.py` used to be checked against the working directory, so every
+    bundled server was refused when ReTrace started anywhere but the repository root."""
+    from reforge import config
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "servers").mkdir()
+    (tmp_path / "servers" / "hardening_mcp.py").write_text("")   # a decoy in the cwd
+    _, args = mcp_host.resolve_stdio_command({"command": sys.executable,
+                                              "args": ["servers/hardening_mcp.py", "--x"]})
+    assert args == [str(config.ROOT / "servers" / "hardening_mcp.py"), "--x"]
+
+
+def test_a_missing_bundled_script_says_the_servers_need_a_checkout(monkeypatch, tmp_path):
+    from reforge import config
+
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    with pytest.raises(mcp_host.ServerSpecError, match="ship with a ReTrace source checkout"):
+        mcp_host.resolve_stdio_command({"command": sys.executable,
+                                        "args": ["servers/reach_mcp.py"]})

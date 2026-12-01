@@ -5,27 +5,63 @@
 #     "mcp>=1.2.0,<2",
 # ]
 # ///
+"""MCP server: Ghidra, through the GhidraMCP plugin's HTTP API. ReTrace's default `ghidra` server.
+
+Vendored from LaurieWired/GhidraMCP's 1.x bridge (Apache-2.0) and extended for vulnerability
+research: `find_dangerous_imports`, `decompile_callers` and `string_uses`, the ToolError contract,
+and one output format whichever plugin version is installed.
+
+**Two plugin APIs, one output.** The GhidraMCP 1.x plugin (up to release 1.4) answers plain-text
+lines at `/methods`, `/decompile` (POST) and so on. The 2.x plugin (release 2.0, for Ghidra 12)
+answers a JSON envelope, `{"success": true, "data": ...}`, at partly different paths. The bridge
+asks the plugin once which API it speaks (`GET /health` exists only on 2.x) and talks to it in that
+API. Every tool returns the 1.x text shape either way, so the model, the composite tools below and
+ReTrace's call-site job (`reforge/xref_enrich.py`) read one format.
+
+**Reference lines.** `get_xrefs_to` and `get_function_xrefs` return one reference per line,
+exactly as the 1.x plugin formats it (`String.format("From %s%s [%s]", ...)` in
+GhidraMCPPlugin.java):
+
+    From 00401234 in FUN_00401200 [UNCONDITIONAL_CALL]
+    From 00405010 [DATA]                       (no function contains the reference)
+
+The reference type is always there: a reference whose type cannot be read is never treated as a
+call by ReTrace. `get_xrefs_from` returns `To <address>[ to function <name>|to data <label>] [<TYPE>]`.
+
+**Errors.** A call that could not do its job raises `ToolError` (servers/_contract.py): Ghidra not
+reachable, an HTTP error, a 2.x error envelope, and the 1.x plugin's in-band failures, which it
+sends with HTTP 200 as ordinary text ("No program loaded", "Function not found", "Error decompiling
+function: ..."). "No references found to function: X" is an empty result, not a failure.
+"""
+
+import argparse
+import json
+import logging
+import os
+import re as _re
+import sys
+import threading
+import time
+import unicodedata
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import urljoin, urlparse
 
 import requests
-import argparse
-import logging
-import time
-from urllib.parse import urljoin
-
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 
 try:
     # Run the multi-call helpers in a worker thread, so a slow decompilation does not hold the
     # server's event loop (W2-5). Optional: a copy of this bridge outside servers/ still runs.
-    import os as _os
-    import sys as _sys
-
-    _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from _contract import offload
 except ImportError:  # pragma: no cover - the bridge copied without servers/_contract.py
     def offload(fn=None, **_kwargs):
         return fn if fn is not None else (lambda f: f)
+
+#: This bridge's version, recorded into evidence through manifests/ghidra.json (kept equal by a
+#: test). Bump it with any change to a tool's output.
+__version__ = "1.2.0"
 
 DEFAULT_GHIDRA_SERVER = "http://127.0.0.1:8080/"
 
@@ -37,15 +73,62 @@ SLOW_TIMEOUT = 60
 _SLOW_ENDPOINTS = {"decompile", "decompile_function", "disassemble_function"}
 # The composite helpers below make several plugin calls; they stop at this budget and say so.
 COMPOSITE_BUDGET = 180   # below their timeout_seconds (240) in manifests/ghidra.json
+#: The most a 2.x plugin returns per page (it caps `limit` there); asked for by the listings that
+#: have no limit of their own (list_functions, disassemble_function).
+_V2_MAX_PAGE = 2000
+#: The largest reply read from the plugin. Past it the reply is refused, not held in memory.
+MAX_REPLY_BYTES = 16 * 1024 * 1024
+
+logger = logging.getLogger(__name__)
+
+mcp = FastMCP("ghidra-mcp")
+
+# Initialize ghidra_server_url with default value
+ghidra_server_url = DEFAULT_GHIDRA_SERVER
+#: Set by --allow-remote-ghidra. Off: the bridge talks to a plugin on this machine only.
+allow_remote = False
+_LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+
+#: Plugin URL -> "v1" or "v2". Detected on first use; forgotten when the plugin stops answering
+#: or answers in the other API, so a Ghidra restarted with the other plugin is detected again.
+_API: Dict[str, str] = {}
+_API_LOCK = threading.Lock()
+
+
+def _new_session() -> requests.Session:
+    session = requests.Session()
+    # No proxy from the environment or the OS settings (the macOS system proxy applied before):
+    # the plugin is on this machine, and its replies must not pass through anything else.
+    session.trust_env = False
+    return session
+
+
+#: One HTTP session for every call to the plugin, made on first use.
+_SESSION: Optional[requests.Session] = None
+_SESSION_LOCK = threading.Lock()
+
+
+def _session() -> requests.Session:
+    global _SESSION
+    with _SESSION_LOCK:
+        if _SESSION is None:
+            _SESSION = _new_session()
+        return _SESSION
 
 
 def _timeout(endpoint: str) -> int:
     return SLOW_TIMEOUT if endpoint in _SLOW_ENDPOINTS else TIMEOUT
 
 
+def _forget_api() -> None:
+    with _API_LOCK:
+        _API.pop(ghidra_server_url, None)
+
+
 def _unreachable(endpoint: str, exc: Exception) -> ToolError:
     # The error contract (W2-5): a call that did not happen raises, so the MCP client sees
     # `isError` and ReTrace never records "Request failed" as evidence.
+    _forget_api()
     if isinstance(exc, requests.exceptions.Timeout):
         return ToolError(f"Ghidra did not answer '{endpoint}' within {_timeout(endpoint)}s. "
                          "Retry once; for a very large function, read it in parts with "
@@ -54,47 +137,453 @@ def _unreachable(endpoint: str, exc: Exception) -> ToolError:
                      "the GhidraMCP plugin enabled and the target program open, then retry.")
 
 
-def _http_error(endpoint: str, response) -> ToolError:
-    return ToolError(f"Ghidra answered '{endpoint}' with HTTP {response.status_code}: "
-                     f"{response.text.strip()[:400]}")
+def _http_error(endpoint: str, reply: "_Reply") -> ToolError:
+    hint = ""
+    if reply.status_code == 404:
+        hint = (" The plugin does not have this endpoint: check that the GhidraMCP plugin "
+                "(release 1.x or 2.x) is the one listening at " + ghidra_server_url + ".")
+    elif 300 <= reply.status_code < 400:
+        hint = " Redirects are not followed: point --ghidra-server at the plugin itself."
+    return ToolError(f"Ghidra answered '{endpoint}' with HTTP {reply.status_code}: "
+                     f"{_one_line(reply.text)[:400]}{hint}")
 
-logger = logging.getLogger(__name__)
 
-mcp = FastMCP("ghidra-mcp")
-
-# Initialize ghidra_server_url with default value
-ghidra_server_url = DEFAULT_GHIDRA_SERVER
-
-def safe_get(endpoint: str, params: dict = None) -> list:
-    """
-    Perform a GET request with optional query parameters.
-    """
-    if params is None:
-        params = {}
-
-    url = urljoin(ghidra_server_url, endpoint)
-
+def _check_target() -> None:
+    """Refuse a plugin URL that is not on this machine unless --allow-remote-ghidra was given."""
     try:
-        response = requests.get(url, params=params, timeout=_timeout(endpoint))
+        host = (urlparse(ghidra_server_url).hostname or "").lower()
+    except ValueError:
+        host = ""
+    if host not in _LOOPBACK and not allow_remote:
+        raise ToolError(f"Refusing to talk to a Ghidra plugin at {ghidra_server_url}: the bridge "
+                        "only talks to a plugin on this machine (127.0.0.1). To use a remote "
+                        "Ghidra on purpose, add --allow-remote-ghidra to the ghidra entry.")
+
+
+class _Reply:
+    """A plugin reply read whole, within MAX_REPLY_BYTES."""
+
+    __slots__ = ("status_code", "ok", "text")
+
+    def __init__(self, status_code: int, text: str):
+        self.status_code = int(status_code)
+        self.ok = 200 <= self.status_code < 300          # a 3xx is not success here
+        self.text = text
+
+
+def _request(method: str, endpoint: str, *, params: Optional[dict] = None,
+             data: Any = None) -> _Reply:
+    """One HTTP request to the plugin: no proxy, no redirects, at most MAX_REPLY_BYTES read."""
+    _check_target()
+    url = urljoin(ghidra_server_url, endpoint)
+    try:
+        if method == "GET":
+            response = _session().get(url, params=params, timeout=_timeout(endpoint),
+                                    allow_redirects=False, stream=True)
+        else:
+            response = _session().post(url, data=data, timeout=_timeout(endpoint),
+                                     allow_redirects=False, stream=True)
+        try:
+            chunks, size = [], 0
+            for chunk in response.iter_content(64 * 1024):
+                size += len(chunk)
+                if size > MAX_REPLY_BYTES:
+                    raise ToolError(f"Ghidra's reply to '{endpoint}' is larger than "
+                                    f"{MAX_REPLY_BYTES // (1024 * 1024)} MB and was not read. "
+                                    "Ask for less: a smaller limit, an offset, one function.")
+                chunks.append(chunk)
+        finally:
+            response.close()
     except requests.exceptions.RequestException as e:
         raise _unreachable(endpoint, e) from None
-    response.encoding = 'utf-8'
-    if not response.ok:
-        raise _http_error(endpoint, response)
-    return response.text.splitlines()
+    return _Reply(response.status_code, b"".join(chunks).decode("utf-8", errors="replace"))
 
-def safe_post(endpoint: str, data: dict | str) -> str:
-    url = urljoin(ghidra_server_url, endpoint)
+
+# --------------------------------------------------------------------------- text hygiene
+_HIDDEN = ("Cc", "Cf", "Zl", "Zp")
+
+
+def _one_line(value: Any) -> str:
+    """A field from the program (a name, a label) on one line: control and format characters
+    (newlines, NEL, line and paragraph separators, bidi overrides, zero-width marks) become
+    spaces. A function name must not be able to start a line of its own, such as a forged
+    `From ... [UNCONDITIONAL_CALL]`."""
+    if value is None:
+        return ""
+    out = [" " if unicodedata.category(ch) in _HIDDEN else ch for ch in str(value)]
+    return " ".join("".join(out).split())
+
+
+def _visible(line: str) -> str:
+    """One line of a 1.x reply with every control and format character except the tab escaped
+    as `\\uXXXX`: U+0085, U+2028 and U+2029 can no longer end a line further down the pipeline
+    (Python's `splitlines` breaks on them), and a bidi override cannot reorder what is shown."""
+    if line.isascii() and line.isprintable():
+        return line
+    return "".join(f"\\u{ord(ch):04x}" if ch != "\t" and unicodedata.category(ch) in _HIDDEN
+                   else ch for ch in line)
+
+
+def _v1_lines(text: str) -> List[str]:
+    """A 1.x reply's lines. Split on "\\n" only, a trailing "\\r" dropped, then `_visible`."""
+    lines = (text or "").split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [_visible(line[:-1] if line.endswith("\r") else line) for line in lines]
+
+
+def _escape(value: Any) -> str:
+    """A string's content as the 1.x plugin shows it: printable ASCII kept, \\n \\r \\t and
+    `\\xNN` escapes for the rest, quotes escaped."""
+    out = []
+    for ch in str(value or ""):
+        code = ord(ch)
+        if ch == '"':
+            out.append('\\"')
+        elif ch == "\\":
+            out.append("\\\\")
+        elif 32 <= code < 127:
+            out.append(ch)
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif code < 256:
+            out.append(f"\\x{code:02x}")
+        else:
+            out.append(f"\\u{code:04x}")
+    return "".join(out)
+
+
+_RTYPE = _re.compile(r"[A-Za-z_]{1,40}")
+
+
+def _ref_type(value: Any) -> str:
+    """A reference type that ReTrace can read back (`[A-Za-z_]+`), else UNKNOWN (never a call)."""
+    text = str(value or "").strip()
+    return text.upper() if _RTYPE.fullmatch(text) else "UNKNOWN"
+
+
+# --------------------------------------------------------------------------- 1.x in-band failures
+#: The 1.x plugin's failure replies (GhidraMCPPlugin.java 1.4, sent with HTTP 200), per endpoint:
+#: (exact replies, prefixes). Only a one-line reply is tested, and only against what THAT
+#: endpoint can answer. Listings (names, segments, strings) get exact replies only, which contain
+#: spaces that Ghidra names cannot; prefixes are kept for endpoints whose success never starts
+#: like them (an xref line starts "From ", a function description "Function: ", C code with a
+#: type). A function named "Error:" therefore lists normally (W2-10 review).
+_NO_PROGRAM = "No program loaded"
+_V1_FAILURES: Dict[str, Tuple[frozenset, Tuple[str, ...]]] = {
+    "searchFunctions": (frozenset({"Search term is required"}), ()),
+    "decompile": (frozenset({"Function not found", "Decompilation failed"}), ()),
+    "renameFunction": (frozenset({"Rename failed"}), ()),
+    "renameVariable": (frozenset({"Function not found", "Decompilation failed",
+                                  "Decompilation failed (no high function)",
+                                  "Decompilation failed (no local symbol map)",
+                                  "Variable not found", "Failed to rename variable"}),
+                       ("Error: A variable with name ",
+                        "Failed to execute rename on Swing thread: ")),
+    "get_function_by_address": (frozenset({"Address is required"}),
+                                ("No function found at address ", "Error getting function: ")),
+    "get_current_address": (frozenset({"Code viewer service not available"}), ()),
+    "get_current_function": (frozenset({"Code viewer service not available",
+                                        "No current location"}),
+                             ("No function at current location: ",)),
+    "decompile_function": (frozenset({"Address is required"}),
+                           ("No function found at or containing address ",
+                            "Error decompiling function: ")),
+    "disassemble_function": (frozenset({"Address is required"}),
+                             ("No function found at or containing address ",
+                              "Error disassembling function: ")),
+    "xrefs_to": (frozenset({"Address is required"}), ("Error getting references to address: ",)),
+    "xrefs_from": (frozenset({"Address is required"}),
+                   ("Error getting references from address: ",)),
+    "function_xrefs": (frozenset({"Function name is required"}),
+                       ("Error getting function references: ",)),
+    "set_decompiler_comment": (frozenset({"Failed to set comment"}), ()),
+    "set_disassembly_comment": (frozenset({"Failed to set comment"}), ()),
+    "rename_function_by_address": (frozenset({"Failed to rename function"}), ()),
+    "set_function_prototype": (frozenset({"Failed to parse function prototype"}),
+                               ("Failed to set function prototype: ",
+                                "Failed to set function prototype on Swing thread: ")),
+    "set_local_variable_type": (frozenset({"Failed to set variable type"}), ()),
+}
+_V1_HINTS = {
+    _NO_PROGRAM: "Open the target program in Ghidra's CodeBrowser, then retry.",
+    "Function not found": "Check the exact name with search_functions_by_name, or use "
+                          "decompile_function_by_address.",
+    "No current location": "Select an address in the Ghidra listing first.",
+    "Code viewer service not available": "Open the program in Ghidra's CodeBrowser.",
+}
+
+
+def _v1_failure(endpoint: str, text: str) -> None:
+    """Raise ToolError when a one-line 1.x reply is one of THIS endpoint's failure messages."""
+    line = (text or "").strip()
+    if not line or "\n" in line:
+        return
+    exact, prefixes = _V1_FAILURES.get(endpoint, (frozenset(), ()))
+    if line == _NO_PROGRAM or line in exact or (prefixes and line.startswith(prefixes)):
+        hint = _V1_HINTS.get(line, "Check the argument and retry; Ghidra's message is above.")
+        raise ToolError(f"Ghidra could not do '{endpoint}': {_visible(line)[:400]}. {hint}")
+
+
+# --------------------------------------------------------------------------- which plugin API
+def _envelope(text: str) -> Optional[Dict[str, Any]]:
+    """The 2.x JSON envelope in a reply's text, or None when it is not one."""
+    try:
+        body = json.loads(text)
+    except (ValueError, TypeError):
+        return None
+    return body if isinstance(body, dict) and isinstance(body.get("success"), bool) else None
+
+
+def plugin_api() -> str:
+    """'v1' or 'v2': which GhidraMCP plugin API answers at `ghidra_server_url`.
+
+    2.x answers `GET /health` with `{"success": true, "data": {"status": "ok", "ghidra_version":
+    ...}}`; 1.x has no such endpoint and answers 404. Anything else is not a GhidraMCP plugin,
+    and the bridge says so instead of guessing."""
+    url = ghidra_server_url
+    with _API_LOCK:
+        known = _API.get(url)
+    if known:
+        return known
+    reply = _request("GET", "health")
+    env = _envelope(reply.text)
+    if reply.ok and env is not None:
+        data = env.get("data") if env.get("success") else None
+        if not (isinstance(data, dict) and data.get("status") == "ok"
+                and isinstance(data.get("ghidra_version"), str)):
+            raise ToolError(f"The service at {url} answers /health but does not identify as the "
+                            "GhidraMCP 2.x plugin. Check --ghidra-server in the ghidra entry.")
+        api = "v2"
+    elif reply.status_code == 404:
+        api = "v1"
+    else:
+        raise ToolError(f"The service at {url} answered /health with HTTP {reply.status_code}; "
+                        "it is not a GhidraMCP plugin (1.x answers 404, 2.x a health report). "
+                        "Check --ghidra-server in the ghidra entry.")
+    with _API_LOCK:
+        _API[url] = api
+    return api
+
+
+#: What to do next, per 2.x error code (McpException.java).
+_V2_HINTS = {
+    "NO_PROGRAM": "Open the target program in Ghidra's CodeBrowser, then retry.",
+    "FUNCTION_NOT_FOUND": "Check the exact name with search_functions_by_name, or use the "
+                          "address variant of the tool.",
+    "AMBIGUOUS_NAME": "Several functions have this name: use the address variant of the tool.",
+    "BAD_ADDRESS": "Pass the address in hex, e.g. 0x401000.",
+    "MISSING_PARAMETER": "Pass the missing argument.",
+    "DECOMPILE_FAILED": "Try disassemble_function on the same address.",
+}
+
+
+def _v2_call(method: str, path: str, params: Dict[str, Any]) -> Any:
+    """One 2.x request; the envelope's `data`, or ToolError with the plugin's error. An empty
+    string is sent as such: it is how a comment is cleared."""
+    sent = {k: v for k, v in params.items() if v is not None}
+    reply = (_request("GET", path, params=sent) if method == "GET"
+             else _request("POST", path, data=sent))
+    env = _envelope(reply.text)
+    if env is None:
+        if not reply.ok:
+            raise _http_error(path, reply)
+        _forget_api()
+        raise ToolError(f"Ghidra answered '{path}' with a reply that is not GhidraMCP 2.x JSON. "
+                        "Retry: the bridge detects the plugin version again.")
+    if not env["success"]:
+        err = env.get("error") if isinstance(env.get("error"), dict) else {}
+        code = _one_line(err.get("code") or "ERROR")[:60]
+        message = _one_line(err.get("message") or "no message")[:400]
+        hint = _V2_HINTS.get(code, "Check the arguments and retry.")
+        raise ToolError(f"Ghidra could not do '{path}': [{code}] {message}. {hint}")
+    return env.get("data")
+
+
+# --------------------------------------------------------------------------- 2.x -> 1.x text
+def _items(data: Any) -> Tuple[List[Any], str]:
+    """(items, paging note) of a 2.x page; the note says when there is more and the offset
+    that reads it (every paged tool takes `offset`)."""
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        return ([] if data is None else [data]), ""
+    items = data["items"]
+    note = ""
+    if data.get("has_more"):
+        try:
+            nxt = int(data.get("offset") or 0) + len(items)
+        except (TypeError, ValueError):
+            nxt = len(items)
+        total = _one_line(data.get("total"))[:20] or "?"
+        note = f"(more results: {total} in all; call again with offset={nxt})"
+    return items, note
+
+
+def _field(item: Any, key: str) -> str:
+    return _one_line(item.get(key)) if isinstance(item, dict) else ""
+
+
+def _func(item: Any, key: str) -> str:
+    ref = item.get(key) if isinstance(item, dict) else None
+    return _one_line(ref.get("name")) if isinstance(ref, dict) else ""
+
+
+def _page(fmt: Callable[[Any], str]) -> Callable[[Any], List[str]]:
+    def render(data: Any) -> List[str]:
+        items, note = _items(data)
+        lines = [fmt(i) for i in items]
+        return lines + ([note] if note else [])
+    return render
+
+
+def _fmt_xref_to(item: Any) -> str:
+    func = _func(item, "from_function")
+    return (f"From {_field(item, 'from')}{' in ' + func if func else ''} "
+            f"[{_ref_type(item.get('type') if isinstance(item, dict) else '')}]")
+
+
+def _fmt_xref_from(item: Any) -> str:
+    func, label = _func(item, "to_function"), _field(item, "to_label")
+    target = f" to function {func}" if func else (f" to data {label}" if label else "")
+    return (f"To {_field(item, 'to')}{target} "
+            f"[{_ref_type(item.get('type') if isinstance(item, dict) else '')}]")
+
+
+def _fmt_name(item: Any) -> str:
+    return _one_line(item) if not isinstance(item, dict) else _field(item, "name")
+
+
+def _fmt_function(data: Any) -> List[str]:
+    if not isinstance(data, dict):
+        return [_one_line(data)]
+    return [f"Function: {_field(data, 'name')} at {_field(data, 'address')}",
+            f"Signature: {_field(data, 'signature')}",
+            f"Entry: {_field(data, 'address')}",
+            f"Body: {_field(data, 'body_start')} - {_field(data, 'body_end')}"]
+
+
+def _fmt_decompile(data: Any) -> List[str]:
+    code = data.get("code") if isinstance(data, dict) else data
+    lines = _v1_lines(str(code or ""))
+    if isinstance(data, dict) and data.get("truncated"):
+        lines.append("(decompilation truncated by Ghidra; read the rest with disassemble_function)")
+    return lines
+
+
+def _fmt_disasm(item: Any) -> str:
+    comment = _field(item, "comment")
+    return (f"{_field(item, 'address')}: {_field(item, 'instruction')}"
+            + (f" ; {comment}" if comment else ""))
+
+
+def _fmt_done(data: Any) -> List[str]:
+    return ["Done: " + _one_line(json.dumps(data, sort_keys=True, default=str))[:1000]]
+
+
+#: 1.x endpoint -> (method, 2.x path, {1.x parameter: 2.x parameter}, renderer).
+_V2_ROUTES: Dict[str, Tuple[str, str, Dict[str, str], Callable[[Any], List[str]]]] = {
+    "methods": ("GET", "functions", {}, _page(_fmt_name)),
+    "classes": ("GET", "classes", {}, _page(_fmt_name)),
+    "namespaces": ("GET", "namespaces", {}, _page(_fmt_name)),
+    "segments": ("GET", "segments", {}, _page(
+        lambda i: f"{_field(i, 'name')}: {_field(i, 'start')} - {_field(i, 'end')}")),
+    "imports": ("GET", "imports", {}, _page(
+        lambda i: f"{_field(i, 'name')} -> {_field(i, 'address')}")),
+    "exports": ("GET", "exports", {}, _page(
+        lambda i: f"{_field(i, 'name')} -> {_field(i, 'address')}")),
+    "data": ("GET", "data", {}, _page(
+        lambda i: f"{_field(i, 'address')}: {_field(i, 'label') or '(unnamed)'} = "
+                  f"{_field(i, 'value')}")),
+    "strings": ("GET", "strings", {}, _page(
+        lambda i: f"{_field(i, 'address')}: \"{_escape(i.get('value') if isinstance(i, dict) else i)}\"")),
+    "searchFunctions": ("GET", "functions", {"query": "filter"}, _page(
+        lambda i: f"{_field(i, 'name')} @ {_field(i, 'address')}")),
+    "list_functions": ("GET", "functions", {}, _page(
+        lambda i: f"{_field(i, 'name')} at {_field(i, 'address')}")),
+    "get_function_by_address": ("GET", "function", {}, _fmt_function),
+    "get_current_function": ("GET", "current_function", {}, _fmt_function),
+    "get_current_address": ("GET", "current_address", {},
+                            lambda d: [_field(d, "address") if isinstance(d, dict) else _one_line(d)]),
+    "decompile": ("GET", "decompile", {}, _fmt_decompile),
+    "decompile_function": ("GET", "decompile_function", {}, _fmt_decompile),
+    "disassemble_function": ("GET", "disassemble_function", {}, _page(_fmt_disasm)),
+    "xrefs_to": ("GET", "xrefs_to", {}, _page(_fmt_xref_to)),
+    "xrefs_from": ("GET", "xrefs_from", {}, _page(_fmt_xref_from)),
+    "function_xrefs": ("GET", "function_xrefs", {}, _page(_fmt_xref_to)),
+    "renameFunction": ("POST", "rename_function", {"oldName": "old_name", "newName": "new_name"},
+                       _fmt_done),
+    "renameData": ("POST", "rename_data", {"newName": "new_name"}, _fmt_done),
+    "renameVariable": ("POST", "rename_variable", {"functionName": "function_name",
+                                                   "oldName": "old_name", "newName": "new_name"},
+                       _fmt_done),
+    "rename_function_by_address": ("POST", "rename_function_by_address", {}, _fmt_done),
+    "set_decompiler_comment": ("POST", "set_decompiler_comment", {}, _fmt_done),
+    "set_disassembly_comment": ("POST", "set_disassembly_comment", {}, _fmt_done),
+    "set_function_prototype": ("POST", "set_function_prototype", {}, _fmt_done),
+    "set_local_variable_type": ("POST", "set_local_variable_type", {}, _fmt_done),
+}
+#: Parameters only the 2.x plugin understands; never sent to a 1.x plugin.
+_V2_ONLY = {"list_functions": ("offset", "limit"), "disassemble_function": ("offset", "limit")}
+
+
+def _via_v2(endpoint: str, params: Dict[str, Any]) -> List[str]:
+    route = _V2_ROUTES.get(endpoint)
+    if route is None:
+        raise ToolError(f"'{endpoint}' has no GhidraMCP 2.x equivalent in this bridge.")
+    method, path, rename, render = route
+    if endpoint in _V2_ONLY:
+        params.setdefault("limit", _V2_MAX_PAGE)
+    data = _v2_call(method, path, {rename.get(k, k): v for k, v in params.items()})
+    return render(data)
+
+
+# --------------------------------------------------------------------------- the two primitives
+def _v1_reply(endpoint: str, reply: _Reply) -> Optional[str]:
+    """A 1.x reply's text, or None when it is a 2.x envelope (the cached version was wrong: it is
+    forgotten and the caller retries once with the version detected again)."""
+    if _envelope(reply.text) is not None:
+        _forget_api()
+        return None
+    if not reply.ok:
+        raise _http_error(endpoint, reply)
+    _v1_failure(endpoint, reply.text)
+    return reply.text
+
+
+def safe_get(endpoint: str, params: dict = None, _retry: bool = True) -> list:
+    """GET a 1.x endpoint (translated for a 2.x plugin). The reply's lines; ToolError on failure."""
+    params = dict(params or {})
+    if plugin_api() == "v2":
+        return _via_v2(endpoint, params)
+    for key in _V2_ONLY.get(endpoint, ()):
+        params.pop(key, None)
+    text = _v1_reply(endpoint, _request("GET", endpoint, params=params))
+    if text is None:
+        if not _retry:
+            raise ToolError(f"Ghidra's plugin changed API while answering '{endpoint}'. Retry.")
+        return safe_get(endpoint, params, _retry=False)
+    return _v1_lines(text)
+
+
+def safe_post(endpoint: str, data: dict | str, _retry: bool = True) -> str:
+    """POST to a 1.x endpoint (translated for a 2.x plugin). A str `data` is the raw body (the
+    1.x `/decompile` takes the function name that way)."""
+    if plugin_api() == "v2":
+        params = dict(data) if isinstance(data, dict) else {"name": data}
+        return "\n".join(_via_v2(endpoint, params))
     body = data if isinstance(data, dict) else data.encode("utf-8")
-    try:
-        response = requests.post(url, data=body, timeout=_timeout(endpoint))
-    except requests.exceptions.RequestException as e:
-        raise _unreachable(endpoint, e) from None
-    response.encoding = 'utf-8'
-    if not response.ok:
-        raise _http_error(endpoint, response)
-    return response.text.strip()
+    text = _v1_reply(endpoint, _request("POST", endpoint, data=body))
+    if text is None:
+        if not _retry:
+            raise ToolError(f"Ghidra's plugin changed API while answering '{endpoint}'. Retry.")
+        return safe_post(endpoint, data, _retry=False)
+    return "\n".join(_v1_lines(text)).strip()
 
+
+# --------------------------------------------------------------------------- tools
 @mcp.tool()
 def list_methods(offset: int = 0, limit: int = 100) -> list:
     """
@@ -171,7 +660,7 @@ def search_functions_by_name(query: str, offset: int = 0, limit: int = 100) -> l
     Search for functions whose name contains the given substring.
     """
     if not query:
-        return ["Error: query string is required"]
+        raise ToolError("query is required: pass a substring of the function name.")
     return safe_get("searchFunctions", {"query": query, "offset": offset, "limit": limit})
 
 @mcp.tool()
@@ -207,11 +696,13 @@ def get_current_function() -> str:
     return "\n".join(safe_get("get_current_function"))
 
 @mcp.tool()
-def list_functions() -> list:
+def list_functions(offset: int = 0) -> list:
     """
-    List all functions in the database.
+    List all functions in the database, one `<name> at <address>` per line. A 2.x plugin
+    returns them in pages of 2000: a last line `(more results: ... offset=N)` says how to read
+    the next one (a 1.x plugin returns them all and ignores `offset`).
     """
-    return safe_get("list_functions")
+    return safe_get("list_functions", {"offset": offset})
 
 @mcp.tool()
 def decompile_function_by_address(address: str) -> str:
@@ -221,11 +712,13 @@ def decompile_function_by_address(address: str) -> str:
     return "\n".join(safe_get("decompile_function", {"address": address}))
 
 @mcp.tool()
-def disassemble_function(address: str) -> list:
+def disassemble_function(address: str, offset: int = 0) -> list:
     """
-    Get assembly code (address: instruction; comment) for a function.
+    Get assembly code (address: instruction; comment) for a function. A 2.x plugin returns at
+    most 2000 instructions per call: a last line `(more results: ... offset=N)` says how to read
+    the rest (a 1.x plugin returns the whole function and ignores `offset`).
     """
-    return safe_get("disassemble_function", {"address": address})
+    return safe_get("disassemble_function", {"address": address, "offset": offset})
 
 @mcp.tool()
 def set_decompiler_comment(address: str, comment: str) -> str:
@@ -265,60 +758,55 @@ def set_local_variable_type(function_address: str, variable_name: str, new_type:
 @mcp.tool()
 def get_xrefs_to(address: str, offset: int = 0, limit: int = 100) -> list:
     """
-    Get all references to the specified address (xref to).
-    
+    Get all references to the specified address (xref to). One line per reference:
+    `From <address> in <function> [<REFTYPE>]`, or `From <address> [<REFTYPE>]` when no
+    function contains it. Call types (UNCONDITIONAL_CALL, COMPUTED_CALL) are call sites;
+    DATA and READ are pointers taken or values read.
+
     Args:
         address: Target address in hex format (e.g. "0x1400010a0")
         offset: Pagination offset (default: 0)
         limit: Maximum number of references to return (default: 100)
-        
-    Returns:
-        List of references to the specified address
     """
     return safe_get("xrefs_to", {"address": address, "offset": offset, "limit": limit})
 
 @mcp.tool()
 def get_xrefs_from(address: str, offset: int = 0, limit: int = 100) -> list:
     """
-    Get all references from the specified address (xref from).
-    
+    Get all references from the specified address (xref from). One line per reference:
+    `To <address>[ to function <name>| to data <label>] [<REFTYPE>]`.
+
     Args:
         address: Source address in hex format (e.g. "0x1400010a0")
         offset: Pagination offset (default: 0)
         limit: Maximum number of references to return (default: 100)
-        
-    Returns:
-        List of references from the specified address
     """
     return safe_get("xrefs_from", {"address": address, "offset": offset, "limit": limit})
 
 @mcp.tool()
 def get_function_xrefs(name: str, offset: int = 0, limit: int = 100) -> list:
     """
-    Get all references to the specified function by name.
-    
+    Get all references to the specified function by name: who calls it, and from where.
+    One line per reference: `From <address> in <function> [<REFTYPE>]`. For an import, use
+    the name list_imports shows (e.g. "strcpy").
+
     Args:
         name: Function name to search for
         offset: Pagination offset (default: 0)
         limit: Maximum number of references to return (default: 100)
-        
-    Returns:
-        List of references to the specified function
     """
     return safe_get("function_xrefs", {"name": name, "offset": offset, "limit": limit})
 
 @mcp.tool()
 def list_strings(offset: int = 0, limit: int = 2000, filter: str = None) -> list:
     """
-    List all defined strings in the program with their addresses.
-    
+    List all defined strings in the program with their addresses, one per line:
+    `<address>: "<content>"`.
+
     Args:
         offset: Pagination offset (default: 0)
         limit: Maximum number of strings to return (default: 2000)
         filter: Optional filter to match within string content
-        
-    Returns:
-        List of strings with their addresses
     """
     params = {"offset": offset, "limit": limit}
     if filter:
@@ -330,8 +818,6 @@ def list_strings(offset: int = 0, limit: int = 2000, filter: str = None) -> list
 #  VULN-RESEARCH HELPERS (added) — composite tools built on existing endpoints.
 #  No Ghidra-plugin (Java) changes required; purely client-side orchestration.
 # ============================================================================
-import re as _re
-
 _DANGEROUS_APIS = (
     "createprocess", "winexec", "shellexecute", "system", "popen", "wsystem",
     "strcpy", "strcat", "sprintf", "vsprintf", "gets", "scanf", "memcpy",
@@ -339,6 +825,32 @@ _DANGEROUS_APIS = (
     "virtualprotect", "writeprocessmemory", "regsetvalue", "reggetvalue",
     "regqueryvalue", "fopen", "createfile", "wfopen", "_open", "_wfopen",
 )
+
+#: A reference line, `From <address>[ in <function>] [<TYPE>]`. The head is a regex; the type is
+#: read from the end of the line with string operations (linear on any input).
+#: Only ASCII space and tab separate the fields: U+00A0 and other Unicode spaces are part of a
+#: (target-chosen) name, never a separator (W2-10 review).
+_FROM_HEAD = _re.compile(r"[ \t]*From[ \t]+((?:[A-Za-z_][A-Za-z0-9_]{0,31}:)?(?:0x)?[0-9a-fA-F]{1,16})"
+                         r"(?=[ \t]|$)")
+#: The address at the start of a 1.x string line, `<address>: "<content>"`.
+_STRING_ADDR = _re.compile(r"[ \t]*((?:[A-Za-z_][A-Za-z0-9_]{0,31}:)?(?:0x)?[0-9a-fA-F]{1,16}):[ \t]")
+
+
+def parse_ref_line(line: str) -> Optional[Tuple[str, str, str]]:
+    """(address, function, type) of a `From ...` reference line, or None. Function "" when no
+    function contains the reference; type "" when it cannot be read."""
+    m = _FROM_HEAD.match(line or "")
+    if not m:
+        return None
+    rest = line[m.end():].rstrip(" \t")
+    rtype = ""
+    if rest.endswith("]"):
+        i = rest.rfind("[")
+        if i >= 0 and _RTYPE.fullmatch(rest[i + 1:-1]):
+            rtype, rest = rest[i + 1:-1].upper(), rest[:i]
+    body = rest.strip(" \t")
+    func = body[3:].strip(" \t") if body[:3] in ("in ", "in\t") else ""
+    return m.group(1), func, rtype
 
 
 @mcp.tool()
@@ -354,29 +866,51 @@ def find_dangerous_imports() -> list:
 @mcp.tool()
 @offload
 def decompile_callers(name: str, limit: int = 5) -> str:
-    """Vuln-audit helper: find the call sites (xrefs) of a function/import `name` and decompile each
-    CALLER. This is the sink->caller step: see how a dangerous sink is invoked and whether its
-    arguments are attacker-controllable. Returns the concatenated decompiled callers."""
-    refs = safe_get("function_xrefs", {"name": name, "offset": 0, "limit": limit * 4})
-    addrs = []
+    """Vuln-audit helper: find the call sites of a function or import `name` and decompile the
+    function containing each one (at most `limit` callers, one per calling function). This is the
+    sink->caller step: see how a dangerous sink is invoked and whether its arguments are
+    attacker-controllable. Pointers taken (DATA references) and the function's own thunk are
+    skipped."""
+    refs = safe_get("function_xrefs", {"name": name, "offset": 0, "limit": max(1, limit) * 4})
+    sites: List[Tuple[str, str]] = []
+    seen_funcs = set()
+    skipped = 0
     for line in refs:
-        for m in _re.findall(r"0x[0-9a-fA-F]+", line):
-            if m not in addrs:
-                addrs.append(m)
-    if not addrs:
-        return f"No xrefs found to '{name}'."
-    out = [f"# Call sites of '{name}': {', '.join(addrs[:limit])}", ""]
+        parsed = parse_ref_line(line)
+        if parsed is None:
+            continue
+        addr, func, rtype = parsed
+        own_thunk = func and func.lstrip("_").lower() == name.strip().lstrip("_").lower()
+        if ("CALL" not in rtype and "JUMP" not in rtype) or own_thunk:
+            skipped += 1
+            continue
+        key = func or addr
+        if key in seen_funcs:
+            continue
+        seen_funcs.add(key)
+        sites.append((addr, func))
+    if not sites:
+        return (f"No call sites found for '{name}'"
+                + (f" ({skipped} non-call references skipped)." if skipped else ".")
+                + " Check the name with search_functions_by_name or list_imports.")
+    chosen = sites[:max(1, limit)]
+    out = [f"# Callers of '{name}': "
+           + ", ".join(f"{f or '?'} @ {a}" for a, f in chosen), ""]
+    if len(sites) > len(chosen):
+        out.append(f"({len(sites) - len(chosen)} more calling functions not decompiled; raise "
+                   "`limit` or use decompile_function_by_address on them)\n")
     deadline = time.monotonic() + COMPOSITE_BUDGET
-    for i, a in enumerate(addrs[:limit]):
+    for i, (addr, func) in enumerate(chosen):
         if time.monotonic() + SLOW_TIMEOUT > deadline:     # would overrun the budget
-            out.append(f"(stopped at the {COMPOSITE_BUDGET}s budget: callers {', '.join(addrs[i:limit])} "
-                       "not decompiled; use decompile_function_by_address on them)")
+            rest = ", ".join(a for a, _f in chosen[i:])
+            out.append(f"(stopped at the {COMPOSITE_BUDGET}s budget: call sites {rest} not "
+                       "decompiled; use decompile_function_by_address on them)")
             break
         try:
-            code = "\n".join(safe_get("decompile_function", {"address": a}))
+            code = "\n".join(safe_get("decompile_function", {"address": addr}))
         except ToolError as e:
             code = f"(not decompiled: {e})"
-        out.append(f"## Caller @ {a}\n{code}\n")
+        out.append(f"## Caller {func or '?'} (call site {addr})\n{code}\n")
     return "\n".join(out)
 
 
@@ -384,24 +918,29 @@ def decompile_callers(name: str, limit: int = 5) -> str:
 @offload
 def string_uses(substring: str, limit: int = 20) -> str:
     """Vuln-audit helper: find defined strings containing `substring` and, for each, the code
-    locations that reference it (xrefs to the string address). Useful to locate where a hardcoded
-    path / command / format string is actually used in the code."""
+    locations that reference it (xrefs to the string address, as `From <address> in <function>
+    [<TYPE>]`). Useful to locate where a hardcoded path / command / format string is used."""
     strings = safe_get("strings", {"offset": 0, "limit": 2000, "filter": substring})
     out = []
     deadline = time.monotonic() + COMPOSITE_BUDGET
-    for line in strings[:limit]:
+    for line in strings[:max(1, limit)]:
         if time.monotonic() + TIMEOUT > deadline:          # would overrun the budget
             out.append(f"(stopped at the {COMPOSITE_BUDGET}s budget: lower `limit` or refine `substring`)")
             break
-        addrs = _re.findall(r"0x[0-9a-fA-F]+", line)
-        if not addrs:
+        m = _STRING_ADDR.match(line)
+        if not m:
             out.append(line)
             continue
         try:
-            refs = safe_get("xrefs_to", {"address": addrs[0], "offset": 0, "limit": 20})
+            refs = [r for r in safe_get("xrefs_to", {"address": m.group(1), "offset": 0,
+                                                     "limit": 20})
+                    if parse_ref_line(r) is not None]
         except ToolError as e:
             refs = [f"(xrefs unavailable: {e})"]
-        out.append(f"{line}\n    used at: {', '.join(refs) if refs else '(no xref)'}")
+        out.append(f"{line}\n    used at: {'; '.join(refs) if refs else '(no xref)'}")
+    if len(strings) > max(1, limit):
+        out.append(f"({len(strings) - max(1, limit)} more matching strings not shown; raise "
+                   "`limit` or refine `substring`)")
     return "\n".join(out) if out else f"No strings containing '{substring}'."
 
 
@@ -415,13 +954,16 @@ def main():
                         help="Port to run MCP server on (only used for sse), default: 8081")
     parser.add_argument("--transport", type=str, default="stdio", choices=["stdio", "sse"],
                         help="Transport protocol for MCP, default: stdio")
+    parser.add_argument("--allow-remote-ghidra", action="store_true",
+                        help="Allow a --ghidra-server that is not on this machine (off by default)")
     args = parser.parse_args()
-    
+
     # Use the global variable to ensure it's properly updated
-    global ghidra_server_url
+    global ghidra_server_url, allow_remote
     if args.ghidra_server:
         ghidra_server_url = args.ghidra_server
-    
+    allow_remote = bool(args.allow_remote_ghidra)
+
     if args.transport == "sse":
         try:
             # Set up logging
@@ -450,7 +992,6 @@ def main():
             logger.info("Server stopped by user")
     else:
         mcp.run()
-        
+
 if __name__ == "__main__":
     main()
-

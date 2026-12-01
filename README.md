@@ -296,37 +296,58 @@ caller gets the page and **no** cookie.
 Automation uses the `X-Reforge-Token` header. The API does **not** accept a token in the query
 string.
 
-Create **`mcp.servers.json`** for your machine by copying `reforge/mcp.servers.default.json`: it declares every MCP server ReTrace connects to, and it is git-ignored because it holds this machine's paths and ports.
-Most (Procmon, hardening, crypto, bindiff, tshark) ship inside this repo and just
-need their optional pip dependency (see `requirements-servers.txt`). **x64dbg** needs its HTTP
-plugin loaded in the debugger. A server that cannot start is reported by name in *Servers &
-tools* and in the log, and never stops the rest.
+The MCP server catalogue is `reforge/mcp.servers.default.json`. To change it for your machine
+(ports, an interpreter, a server you do not want), copy it to **`mcp.servers.json`**, which is
+git-ignored because it holds this machine's paths and ports and **takes precedence** over the
+shipped one. Every server in the shipped catalogue lives in `servers/` and needs only its optional
+dependency (see `requirements-servers.txt` and the table under *Additional analysis servers*).
+**x64dbg** needs its HTTP plugin loaded in the debugger, **Ghidra** the GhidraMCP plugin (below).
+A server that cannot start is reported by name in *Servers & tools* and in the log, and never
+stops the rest. In team mode `project_status` lists the roles that miss a server, every
+delegation result starts with that role's server line, and a role whose named servers are all
+down is not run (unless it can read uploaded artifacts or has a role tool such as the validator's
+`findings_review`; a role that names no servers always runs). "connected" means the MCP server is
+up, not that its backend is: the Ghidra bridge connects whether or not Ghidra runs. `reach` and
+`frida` say at start when angr or frida is missing, and are then shown as "degraded".
 
 The catalogue says `"command": "python"` for every bundled server. Where no `python` is on the
 PATH (macOS and most Linux installs only have `python3`), ReTrace runs the server with **the
 interpreter ReTrace itself is running in** — which is also the one that has the `mcp` package.
-You only need an explicit interpreter path if you want a different one.
+You only need an explicit interpreter path if you want a different one. Relative script paths
+(`servers/reach_mcp.py`) are resolved against the ReTrace source directory, not the directory you
+start ReTrace from. The bundled servers ship with a source checkout, not with the installed
+package: from a wheel-only install, give each entry the absolute path of a checkout's script.
 
-### Ghidra: the external GhidraMCP server
+**After upgrading:** if you have your own `mcp.servers.json`, it still lists the old servers and
+the old Ghidra placeholder. Copy the new entries from `reforge/mcp.servers.default.json`
+(`ghidra`, `attack_surface`, `reach`, `driver`, `winsec`, `frida`, `fuzz`), or delete your copy
+to use the shipped catalogue.
 
-ReTrace does not bundle a Ghidra integration. Decompilation, disassembly, xrefs, functions and
-strings come from **[GhidraMCP](https://github.com/LaurieWired/GhidraMCP)** by LaurieWired, an
-independent open-source project installed separately, and ReTrace talks to it like any other MCP
-server:
+### Ghidra: the bundled bridge to the GhidraMCP plugin
+
+Decompilation, disassembly, xrefs, functions and strings come from Ghidra through
+**[GhidraMCP](https://github.com/LaurieWired/GhidraMCP)**'s Ghidra plugin, by LaurieWired. ReTrace
+bundles the MCP side, `servers/bridge_mcp_ghidra.py` (vendored from GhidraMCP's 1.x bridge,
+Apache-2.0), and the shipped catalogue's `ghidra` entry runs it. The bridge adds the
+vulnerability helpers `find_dangerous_imports`, `decompile_callers` and `string_uses`, raises a
+tool error on every failure, and speaks both plugin APIs: 1.x (plain text) and 2.x (JSON, the
+release for Ghidra 12). Whichever plugin you install, its tools return the same text, including
+the reference lines `From <address> in <function> [<TYPE>]` that ReTrace's call-site job reads.
 
 1. Install the GhidraMCP plugin into Ghidra (release zip → *File → Install Extensions*), restart
-   Ghidra, enable the plugin and open the project you want to analyse. The plugin listens on
-   `http://127.0.0.1:8080/` by default.
-2. Put the bridge script somewhere stable and point the `ghidra` entry of `mcp.servers.json` at it,
-   replacing the `PATH/TO/GhidraMCP/bridge_mcp_ghidra.py` placeholder with the absolute path.
-   Until you do, the server reports `script not found … (it is still the placeholder)` and the
-   rest of ReTrace works without it.
-3. Start Ghidra with the plugin **before** starting ReTrace (or toggle the server in *Servers &
-   tools* afterwards). The bridge's `--ghidra-server` argument must match the plugin's port.
+   Ghidra, enable the plugin and open the program you want to analyse. The plugin listens on
+   `http://127.0.0.1:8080/` by default; if you change it, change `--ghidra-server` in the entry.
+2. Start Ghidra with the plugin **before** starting ReTrace, or toggle the server in *Servers &
+   tools* afterwards.
 
-GhidraMCP's tools are read-only for ReTrace's purposes (`risk_class: safe_read` in the shipped
-manifest); `patch`-class operations it exposes are still gated by the approval policy like
-everything else. Its licence and support are the upstream project's, not ReTrace's.
+The manifest (`reforge/manifests/ghidra.json`) allow-lists the bridge's 30 tools: reads are
+`safe_read`, renames, comments and type changes are `write_or_patch` (they modify the Ghidra
+database, never the target file). The bridge talks only to a plugin on 127.0.0.1, ignores the
+system proxy, follows no redirects and reads at most 16 MB per reply; add
+`--allow-remote-ghidra` to the entry's arguments to use a Ghidra on another machine on purpose.
+You can instead point the `ghidra` entry at the upstream
+`ghidra-mcp` server; the tools the two share work, and tools only upstream has are refused until
+they are reviewed into the manifest. The plugin's licence and support are the upstream project's.
 
 ## Run
 
@@ -485,12 +506,33 @@ common analysis tools, declared in `mcp.servers.json`. Each degrades gracefully:
 itself only needs the `mcp` package to connect and expose its tools; if the *underlying* tool
 isn't installed, calling it returns a clear "install X" message instead of failing the app.
 
-| Server | Tool | What it does | Extra dependency |
+| Server | Main tools | What it gives a finding | Extra dependency |
 | --- | --- | --- | --- |
+| `attack_surface` | `attack_surface_summary`, `find_sink_imports`, `input_vectors` | Where untrusted input enters and which sinks are imported, with the CWE each risks (PE/ELF) | none (`pefile`) |
+| `reach` | `build_cfg`, then `reachable_sinks`, `paths_to_sink`, `find_input_to_sink_flow` | Whether a sink is reachable from an entry point, and by which call chain | `angr` (`requirements-angr.txt`; a separate venv is usual: point the entry's `command` at its python, which also needs `mcp`) |
 | `hardening` | `hardening_audit(path)` | PE/ELF exploit-mitigation audit (DEP/NX, ASLR/PIE, stack canary, CFG, SafeSEH, RELRO, FORTIFY, Authenticode) | none (pure-Python + `pefile`) |
-| `bindiff` | `binary_diff(path_a, path_b)` | Security-oriented patch diff between two binary versions | none |
+| `sbom` | `detect_components`, `cve_lookup`, `scan_vulnerabilities` | Bundled library versions matched to version-ranged CVEs (OSV, grype; network-class) | `syft`/`grype` optional |
 | `crypto` | `crypto_secrets_scan(path)` | Weak crypto, insecure RNG, hardcoded secrets (redacted) | none |
+| `driver` | `driver_attack_surface`, `list_ioctls`, `device_access_check` | Kernel-driver IOCTL surface and device names; the live access check runs on Windows and is gated | none (`pefile`) |
+| `winsec` | `full_deployment_audit`, `service_audit`, `dll_hijack_candidates` | Deployment privilege escalation: writable install paths, weak services, DLL search order, signatures | Windows for the ACL/service/signature checks |
+| `frida` | `trace_sinks` | The arguments that reach a sink at runtime, to confirm or refute a hypothesis (gated, `dynamic_execution`) | `frida`, `frida-tools` |
+| `fuzz` | `triage_crash`, `dedup_crashes` | Crash classification and exploitability for fuzzer output (runs the target: gated) | `gdb`/`cdb` optional |
+| `procmon` | `procmon_dll_hijack_candidates`, `procmon_insecure_file_usage` | Privileged file and DLL access from user-writable locations, from an uploaded Procmon export | none |
+| `bindiff` | `binary_diff(path_a, path_b)` | Security-oriented patch diff between two binary versions | none |
 | `tshark` | `tshark_protocols/http/dns/conversations(pcap)` | PCAP protocol analysis | `tshark` on `PATH` |
+
+Tools that run the target or open a live device (`frida`, `fuzz`, `driver__device_access_check`,
+x64dbg's run/step) are classed `dynamic_execution` in their manifests, and `frida`, `fuzz` and
+`driver` are on by default. A `dynamic_execution` call asks for approval even in `autonomous`
+mode whenever the target would run unisolated (no VM), and a project in static mode refuses
+them outright; outside the workstation profile they require VM isolation. Those two rules are
+implemented by W2-16 (the gate path); until it lands, `autonomous` mode runs them without asking,
+as it does x64dbg's.
+
+`x64dbg` is marked `"platforms": ["windows"]` and is not started by default on macOS or Linux.
+Enable it in *Servers & tools* to use it anyway: its bridge can drive x64dbg on a remote Windows
+machine. `winsec` and `driver` start everywhere: their static tools (`dll_hijack_candidates`, the
+IOCTL and device-name analysis) work on any system, and their Windows-only checks say so.
 
 Install the optional dependencies you want with `pip install -r requirements-servers.txt`
 (`tshark` comes from Wireshark / your OS package manager, not pip). Remove a server's entry from
