@@ -3078,6 +3078,9 @@ function cannedPrompt(mode){ return CANNED[mode] || ""; }
    runs the target (W2-16). The pills show the mode the server holds. */
 async function changeMode(m){
   if(m===currentMode) return true;
+  // Leaving static makes running the target possible again: ask first (pills and launch buttons).
+  if(currentMode==="static" && m!=="static"
+     && !window.confirm(`Leave static mode for ${m}? Tools that run the target become available again.`)) return false;
   if(!sessionId){ setMode(m); return true; }
   try{
     const r=await fetch(`/api/projects/${sessionId}/mode`,{method:"POST",

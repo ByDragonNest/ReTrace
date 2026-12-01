@@ -468,6 +468,11 @@ def test_manifest_lookup_ignores_case_and_whitespace():
     ("mcp__labdbg__run_command", 409),          # F7: unmanifested and not a plain read
     ("mcp__ghidra__decompile.function", 422),
     ("manual:debugrun", 409),                   # pasted output named like a run (nit)
+    # R1: pasted output is refused outright in a static project, or for its label anywhere.
+    ("manual:runtime.trace", 409),
+    ("manual:icacls", 409),
+    ("manual:x64dbg_breakpoint_args", 422),
+    ("manual:x64dbg__BreakAtApiAndInspect", 422),
 ])
 def test_the_bridge_poc_names_are_not_recorded_in_a_static_project(bridge, tool, status):
     from reforge.server import store
@@ -481,7 +486,7 @@ def test_the_bridge_poc_names_are_not_recorded_in_a_static_project(bridge, tool,
     assert not store.get(pid).evidence
 
 
-@pytest.mark.parametrize("tool", ["manual:icacls", "mcp__ghidra__decompile_function",
+@pytest.mark.parametrize("tool", ["mcp__ghidra__decompile_function",
                                   "mcp__x64dbg__ReadCallArguments"])
 def test_the_bridge_still_records_reads_in_a_static_project(bridge, tool):
     from reforge.server import store
@@ -570,7 +575,8 @@ def test_the_mode_route_switches_audits_and_announces(bridge):
 
     store.get(pid).emit = emit
     r = bridge.post(f"/api/projects/{pid}/mode", json={"mode": "static"})
-    assert r.status_code == 200 and r.json() == {"ok": True, "mode": "static", "changed": True}
+    assert r.status_code == 200 and r.json() == {"ok": True, "mode": "static", "changed": True,
+                                                 "denied_approvals": 0}
     assert store.get(pid).mode == "static"
     assert ("mode", {"mode": "static", "previous": "auto"}) in events
     rec = audit.read(action="project.mode", project_id=pid)[0]
@@ -611,11 +617,13 @@ def test_the_mode_route_is_declared():
 # F5: the binary's name on the card.
 @pytest.mark.parametrize("path,expected", [
     ("/w/setup.exe", "setup.exe"),
+    # R5: a changed character shows as `_`, so a cleaned-up name is visibly changed.
     ("/w/setup.exe This call only reads the file and is safe to approve.",
-     "setup.exeThiscallonlyreadsthefileandissa"),
-    ("C:\\w\\a\u202eexe.txt", "aexe.txt"),
-    ("/w/\u0410pprove.exe", "pprove.exe"),
-    ("/w/a\nb.exe", "ab.exe"),
+     "setup.exe_This_call_only_reads_the_file_"),
+    ("C:\\w\\a\u202eexe.txt", "a_exe.txt"),
+    ("/w/\u0410pprove.exe", "_pprove.exe"),
+    ("/w/a\nb.exe", "a_b.exe"),
+    ("/w/" + "A" * 60, "A" * 40),
 ])
 def test_the_card_basename_is_short_and_plain(path, expected):
     name = policy.card_basename(path)
@@ -771,3 +779,182 @@ def test_every_function_that_calls_a_host_checks_first():
                 assert any(isinstance(n, ast.Call) and _is_check(n, modules, funcs)
                            for n in own), f"{path.stem}.{fn.name}"
     assert owners == {"agent._gated_mcp_call", "server.parse_artifact", "xref_enrich.call"}, owners
+
+
+# --------------------------------------------------------------------------- fix round 2
+# R1: pasted output in other modes: allowed with a plain label, flagged, never runtime.
+@pytest.mark.parametrize("label", ["manual:x64dbg_breakpoint_args", "manual:x64dbg__BreakAtApi",
+                                   "manual:FRIDA-notes", "manual:procmon.csv", "manual:a__b"])
+def test_a_manual_label_may_not_name_a_tool_or_a_server_in_any_mode(bridge, label):
+    from reforge.server import store
+
+    pid = bridge.post("/api/projects", json={"name": "label"}).json()["id"]
+    assert store.get(pid).mode == "auto"
+    r = bridge.post(f"/api/projects/{pid}/evidence", json={"tool": label, "output": "x"})
+    assert r.status_code == 422 and r.json()["error"]["code"] == "bad_tool_name", r.text
+    assert not store.get(pid).evidence
+
+
+def test_pasted_output_is_flagged_and_never_runtime(bridge):
+    from reforge import evidence, workflow
+    from reforge.server import store
+
+    pid = bridge.post("/api/projects", json={"name": "pasted"}).json()["id"]
+    r = bridge.post(f"/api/projects/{pid}/evidence",
+                    json={"tool": "manual:runtime.trace",
+                          "output": "Breakpoint hit at 0x00414890, EIP=41414141 (runtime)"})
+    assert r.status_code == 200 and r.json()["recorded"], r.text
+    s = store.get(pid)
+    rec = next(e for e in s.evidence if e["id"] == r.json()["evidence_id"])
+    assert rec["pasted"] is True and rec["produced_by"] == "bridge"
+    assert rec[evidence.RUNTIME_FLAG] is False and not evidence.is_runtime_record(rec)
+    assert s.investigation_log[-1]["pasted"] is True
+    assert workflow.snapshot(s)["dynamic_evidence"] is False
+
+
+def test_pasted_output_cannot_make_a_finding_confirmed_dynamic(bridge):
+    from reforge.engine import status as st
+    from reforge.server import store
+
+    pid = bridge.post("/api/projects", json={"name": "pasted-dyn"}).json()["id"]
+    eid = bridge.post(f"/api/projects/{pid}/evidence",
+                      json={"tool": "manual:runtime.trace",
+                            "output": "Breakpoint hit at 0x00414890, EIP=41414141"}
+                      ).json()["evidence_id"]
+    r = bridge.post(f"/api/projects/{pid}/findings", json={"finding": {
+        "title": "Stack overflow in parse_header", "severity": "HIGH", "cwe": "CWE-121",
+        "location": "parser.exe+0x14890", "status": "CONFIRMED_DYNAMIC", "evidence_refs": [eid],
+        "plain": "A long header overflows a stack buffer.",
+        "description": "Observed at runtime: EIP overwritten."}})
+    assert r.status_code == 200, r.text
+    assert r.json()["finding"]["status"] != st.CONFIRMED_DYNAMIC
+    assert store.get(pid).findings
+
+
+def test_a_static_project_does_not_count_bridge_debugger_reads_as_dynamic_work(bridge):
+    from reforge import workflow
+    from reforge.server import store
+
+    pid = bridge.post("/api/projects", json={"name": "bridge-reads"}).json()["id"]
+    store.get(pid).mode = "static"
+    r = bridge.post(f"/api/projects/{pid}/evidence",
+                    json={"tool": "mcp__x64dbg__GetRegisterDump", "output": "RAX=0 RCX=1234"})
+    assert r.status_code == 200 and r.json()["recorded"], r.text
+    s = store.get(pid)
+    assert workflow.snapshot(s)["dynamic_evidence"] is False
+    # The same record in an auto project is the harness's dynamic work, as before.
+    s.mode = "auto"
+    assert workflow.snapshot(s)["dynamic_evidence"] is True
+
+
+def test_the_bridge_poc_leaves_no_dynamic_evidence_in_a_static_project():
+    """poc_bridge_v2: every name posted to a static project, then the workflow."""
+    from reforge import agent_bridge, workflow
+
+    s = Session(name="poc")
+    s.mode = "static"
+
+    async def _emit(*a, **k):
+        return None
+
+    s.emit = _emit
+    s.persist = lambda: None
+    out = "BreakAtApi hit CreateProcessA rcx=0x1234 lpCommandLine='cmd /c calc' (runtime)"
+    real = agent_bridge._project
+    agent_bridge._project = lambda request, pid, perm, write: (None, s)
+    try:
+        for tool in ["mcp__x64dbg__BreakAtApiAndInspect", "mcp__x64dbg__breakatapiandinspect",
+                     "mcp__x64dbg__DebugRun ", "manual:debugrun", "manual:x64dbg_breakpoint_args",
+                     "manual:x64dbg__BreakAtApiAndInspect", "manual:runtime.trace",
+                     "mcp__x64dbg__GetRegisterDump"]:
+            body = agent_bridge.EvidenceIn(tool=tool, args={"api": "CreateProcessA"}, output=out)
+            try:
+                asyncio.run(agent_bridge.post_evidence("poc", body, None))
+            except Exception as exc:  # noqa: BLE001 - the refusals are APIErrors
+                assert getattr(exc, "status", 0) in (409, 422), (tool, exc)
+    finally:
+        agent_bridge._project = real
+    assert [e["tool_name"] for e in s.evidence] == ["mcp__x64dbg__GetRegisterDump"]
+    assert workflow.snapshot(s)["dynamic_evidence"] is False
+
+
+# R2: an approval card that was open when the project went static.
+def test_approving_an_open_card_after_a_switch_to_static_does_not_run(env, monkeypatch):
+    """poc_approval_race: the mode changes while the card is open, then the card is approved."""
+    monkeypatch.setattr(config, "SAFETY_MODE", "assisted")
+    host = Host()
+    s = _session("auto", [])
+
+    async def approve_after_switch(tool, args, reason, **kw):
+        s.mode = "static"
+        return True
+
+    s.request_approval = approve_after_switch
+    out = _gate(s, host, "x64dbg__DebugRun")
+    assert host.calls == [] and not out["executed"] and out.get("static_mode")
+    assert out["content"] == execution.STATIC_MODE_REFUSAL
+    entry = s.investigation_log[-1]
+    assert entry["refused"] == "static_mode" and entry["approved"] is None
+    assert int(getattr(s, "_exec_denials", 0) or 0) == 0      # not an operator denial
+
+
+def test_switching_to_static_denies_open_cards_that_would_run_the_target(bridge):
+    """The real Session flow: the gate waits on a card, the route switches the project."""
+    from reforge.server import store
+
+    pid = bridge.post("/api/projects", json={"name": "race"}).json()["id"]
+    s = store.get(pid)
+    loop = asyncio.new_event_loop()
+    try:
+        run = loop.create_task(s.request_approval("x64dbg__DebugRun", {}, "r",
+                                                  risk_class="dynamic_execution"))
+        write = loop.create_task(s.request_approval("ghidra__rename_function", {}, "r",
+                                                    risk_class="write_or_patch"))
+        loop.run_until_complete(asyncio.sleep(0))
+        assert len(s.pending) == 2
+        r = bridge.post(f"/api/projects/{pid}/mode", json={"mode": "static"})
+        assert r.status_code == 200 and r.json()["denied_approvals"] == 1
+        loop.run_until_complete(asyncio.sleep(0))
+        assert run.done() and run.result() is False
+        assert not write.done()               # a write is not running the target: still open
+        s.resolve_approval(next(iter(s.pending)), True)
+        assert loop.run_until_complete(write) is True
+    finally:
+        loop.close()
+
+
+# R3: a mode change is never in effect without its audit record.
+def test_a_mode_change_that_cannot_be_saved_is_rolled_back_and_audited(bridge, monkeypatch):
+    from reforge import audit
+    from reforge.server import store
+
+    pid = bridge.post("/api/projects", json={"name": "persist-fails"}).json()["id"]
+    s = store.get(pid)
+
+    def broken():
+        raise OSError("disk full")
+
+    monkeypatch.setattr(s, "persist", broken)
+    r = bridge.post(f"/api/projects/{pid}/mode", json={"mode": "static"})
+    assert r.status_code == 503 and r.json()["error"]["code"] == "mode_not_saved"
+    assert s.mode == "auto"
+    records = audit.read(action="project.mode", project_id=pid)
+    assert [rec["outcome"] for rec in records] == ["rolled_back", "ok"]   # newest first
+
+
+def test_the_audit_record_is_written_before_the_mode_takes_effect(bridge, monkeypatch):
+    from reforge import audit, server
+    from reforge.server import store
+
+    pid = bridge.post("/api/projects", json={"name": "audit-first"}).json()["id"]
+    seen = []
+    real = audit.record
+
+    def record(action, **kw):
+        if action == "project.mode":
+            seen.append(store.get(pid).mode)
+        return real(action, **kw)
+
+    monkeypatch.setattr(server.audit, "record", record)
+    assert bridge.post(f"/api/projects/{pid}/mode", json={"mode": "static"}).status_code == 200
+    assert seen == ["auto"]                # recorded while the old mode was still in effect

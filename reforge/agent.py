@@ -2038,6 +2038,14 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
             if reason == policy.UNISOLATED_REASON else "",
             provenance=approval_provenance(session))
         log.info("[%s] %s %s", session.id, "✓ approved" if approved else "✗ denied", qualified)
+        # The card may have been open while the project was switched to static: the mode is
+        # read again now, and it decides over the click (W2-16 R2). The mode route also denies
+        # such open cards, which lands here too.
+        late = execution.static_refusal(rclass, getattr(session, "mode", None), qualified)
+        if late:
+            session.log_tool(qualified, args, late, True, None, refused="static_mode")
+            await session.emit("tool_result", tool=qualified, is_error=True, text=late)
+            return _refused(late, execution_refused=True, static_mode=True)
         if not approved:
             if runs:
                 session._exec_denials = int(getattr(session, "_exec_denials", 0) or 0) + 1
