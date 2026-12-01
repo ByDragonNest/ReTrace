@@ -163,7 +163,7 @@ def parse_reassignments(text: str) -> List[Tuple[str, str]]:
     Only lines that look like reassignments are considered (contain REASSIGN, '=>' or '->').
     """
     out: List[Tuple[str, str]] = []
-    for line in (text or "").splitlines():
+    for line in (text or "").split("\n"):              # "\n" only, not U+2028 and kin
         if not re.search(r"REASSIGN|=>|->", line, re.I):
             continue
         m = _REASSIGN_RX.match(line.strip())

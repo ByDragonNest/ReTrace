@@ -539,7 +539,7 @@ def device_access_check(device_path: str) -> str:
     Run this as an UNPRIVILEGED user — running it as administrator answers the wrong question.
     device_path example: '\\\\.\\MyDriver'. A network (UNC) path is refused: opening one sends
     this machine's Windows credentials to another host."""
-    refuse_network_path(device_path, "device_path")
+    refuse_network_path(device_path, "device_path", device=True)
     if not IS_WIN:
         raise ToolError(f"device_access_check requires Windows (current platform: {sys.platform}). "
                         "Run it on the test machine, as an UNPRIVILEGED user.")

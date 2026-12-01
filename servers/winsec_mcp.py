@@ -340,7 +340,8 @@ def _service_audit(service_name: str = "") -> str:
         if is_network_path(exe):
             findings.append({"service": svc["name"], "type": "network_image_path",
                              "cwe": "CWE-427", "detail": exe, "privileged": privileged,
-                             "note": "image path is a network (UNC) path; not opened"})
+                             "note": ("image path is not a local drive path (a network or "
+                                      "object-manager path); not opened")})
             continue
         if os.path.isfile(exe):
             acl = _audit_acl(exe, timeout=20)
