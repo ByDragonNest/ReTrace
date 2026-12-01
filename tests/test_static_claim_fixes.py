@@ -693,3 +693,41 @@ def test_a_forged_coverage_limit_never_reaches_the_report(monkeypatch):
         body = report_pt._deterministic(s)
         assert "certified" not in body, authority
         assert "**Coverage limits.**" not in body, authority
+
+
+def test_the_grounded_review_accepts_the_secret_scan_locations(tmp_path, monkeypatch):
+    """W2-9 x W2-14: the connection-string finding now points at its `Pwd=` and the scan may add
+    a `scan_coverage` note. Reviewed as a model's restatement against the binary, every address
+    grounds (a file offset in .rdata, not executable, which a string needs) and no check fails,
+    under either authority."""
+    from reforge import config
+    from reforge.engine import grounding, intake
+
+    rdata = (b"".join(b"password=" + b"value%04d\x00" % i for i in range(8))
+             + b"\x00Server=h0;Uid=app;Pwd=" + b"decoy01\x00")
+    spec = synth.PESpec(dll_characteristics=synth.FULLY_HARDENED,
+                        imports={"kernel32.dll": ["CreateFileW"]},
+                        sections=[synth.Section(".text", b"\x90" * 600, 0x60000020),
+                                  synth.Section(".rdata", rdata, 0x40000040)])
+    many = tmp_path / "many.exe"
+    many.write_bytes(synth.build_pe(spec))
+    paths = [many, _fixture("pe_hardcoded_db_password.exe").write(tmp_path)]
+    seen_types = set()
+    for authority in ("deterministic", "llm"):
+        monkeypatch.setattr(config, "FINDING_AUTHORITY", authority)
+        for path in paths:
+            result = static_analysis.analyze(str(path))
+            ctx = grounding.build_context(target_path=str(path), imports=result["imports"])
+            for f in result["findings"]:
+                if f.get("vuln_type") not in ("hardcoded_secret", "scan_coverage"):
+                    continue
+                seen_types.add(f["title"])
+                checks = grounding.review(f, {}, ctx, status=f["status"])
+                assert not grounding.failed(checks), (f["title"], checks)
+                address = next(c for c in checks if c["check"] == "address_in_image")
+                assert address["ok"] is True and ".rdata" in address["detail"], address
+                reviewed = intake.engine_review({**f, "origin": "llm"}, known_evidence=[],
+                                                grounding=ctx)
+                assert reviewed["deterministic_review"]["agrees"] is True, reviewed
+    assert {"Hardcoded secret: Connection string", "Hardcoded secret: Plaintext password",
+            "Secret scan: matches not shown"} <= seen_types

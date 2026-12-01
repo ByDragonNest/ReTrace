@@ -1,11 +1,12 @@
 {
   "environment": {
-    "peak_rss_mb": 51.8,
+    "peak_rss_mb": 50.1,
     "platform": "Darwin",
     "python": "3.14.5"
   },
   "fixtures": [
     {
+      "arch_mismatches": [],
       "bytes": 2560,
       "callsite_max_confidence": 0.0,
       "callsite_rows": 0,
@@ -21,7 +22,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.27,
+      "elapsed_ms": 1.183,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -47,6 +48,7 @@
       "unparseable_severities": []
     },
     {
+      "arch_mismatches": [],
       "bytes": 2560,
       "callsite_max_confidence": 0.0,
       "callsite_rows": 0,
@@ -65,10 +67,8 @@
         "hardening/high-entropy-aslr-64-bit": "CWE-693",
         "hardening/stack-canary-gs": "CWE-693"
       },
-      "cwe_mismatches": [
-        "hardening/dep-nx: reported CWE-119, expected CWE-693"
-      ],
-      "elapsed_ms": 1.072,
+      "cwe_mismatches": [],
+      "elapsed_ms": 1.005,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -97,6 +97,7 @@
       "unparseable_severities": []
     },
     {
+      "arch_mismatches": [],
       "bytes": 2560,
       "callsite_max_confidence": 0.32,
       "callsite_rows": 1,
@@ -118,10 +119,8 @@
         "weak-crypto/md5": "CWE-328",
         "weak-crypto/rc4": "CWE-327"
       },
-      "cwe_mismatches": [
-        "hardening/dep-nx: reported CWE-119, expected CWE-693"
-      ],
-      "elapsed_ms": 0.98,
+      "cwe_mismatches": [],
+      "elapsed_ms": 0.957,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -154,6 +153,7 @@
       "unparseable_severities": []
     },
     {
+      "arch_mismatches": [],
       "bytes": 2560,
       "callsite_max_confidence": 0.0,
       "callsite_rows": 0,
@@ -170,7 +170,7 @@
         "third-party-component/openssl-3-0-13": "CWE-1395"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.094,
+      "elapsed_ms": 1.045,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -198,6 +198,7 @@
       "unparseable_severities": []
     },
     {
+      "arch_mismatches": [],
       "bytes": 2560,
       "callsite_max_confidence": 0.0,
       "callsite_rows": 0,
@@ -213,7 +214,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.944,
+      "elapsed_ms": 0.94,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -240,6 +241,7 @@
       "unparseable_severities": []
     },
     {
+      "arch_mismatches": [],
       "bytes": 9216,
       "callsite_max_confidence": 0.0,
       "callsite_rows": 0,
@@ -256,7 +258,7 @@
         "packing/high-entropy-resource-section-informational": "none"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 2.513,
+      "elapsed_ms": 2.637,
       "error": "",
       "evidence_completeness": 0.6667,
       "f1": 1.0,
@@ -284,6 +286,7 @@
       "unparseable_severities": []
     },
     {
+      "arch_mismatches": [],
       "bytes": 7168,
       "callsite_max_confidence": 0.0,
       "callsite_rows": 0,
@@ -303,10 +306,8 @@
         "hardening/stack-canary-gs": "CWE-693",
         "packing/likely-packed-obfuscated": "none"
       },
-      "cwe_mismatches": [
-        "hardening/dep-nx: reported CWE-119, expected CWE-693"
-      ],
-      "elapsed_ms": 2.162,
+      "cwe_mismatches": [],
+      "elapsed_ms": 1.99,
       "error": "",
       "evidence_completeness": 0.8571,
       "f1": 1.0,
@@ -318,9 +319,7 @@
       "fp": 0,
       "precision": 1.0,
       "recall": 1.0,
-      "severity_overclaims": [
-        "packing/likely-packed-obfuscated: MEDIUM above INFO"
-      ],
+      "severity_overclaims": [],
       "severity_understatements": [],
       "tags": [
         "packing"
@@ -338,6 +337,7 @@
       "unparseable_severities": []
     },
     {
+      "arch_mismatches": [],
       "bytes": 2560,
       "callsite_max_confidence": 0.55,
       "callsite_rows": 4,
@@ -353,7 +353,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.056,
+      "elapsed_ms": 1.072,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -380,6 +380,7 @@
       "unparseable_severities": []
     },
     {
+      "arch_mismatches": [],
       "bytes": 2560,
       "callsite_max_confidence": 0.0,
       "callsite_rows": 0,
@@ -395,7 +396,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.959,
+      "elapsed_ms": 0.984,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -422,6 +423,7 @@
       "unparseable_severities": []
     },
     {
+      "arch_mismatches": [],
       "bytes": 2560,
       "callsite_max_confidence": 0.0,
       "callsite_rows": 0,
@@ -440,10 +442,8 @@
         "hardening/safeseh": "CWE-693",
         "hardening/stack-canary-gs": "CWE-693"
       },
-      "cwe_mismatches": [
-        "hardening/dep-nx: reported CWE-119, expected CWE-693"
-      ],
-      "elapsed_ms": 0.915,
+      "cwe_mismatches": [],
+      "elapsed_ms": 0.954,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -473,6 +473,7 @@
       "unparseable_severities": []
     },
     {
+      "arch_mismatches": [],
       "bytes": 3584,
       "callsite_max_confidence": 0.0,
       "callsite_rows": 0,
@@ -487,7 +488,7 @@
         "hardening/authenticode-signature": "CWE-347"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.189,
+      "elapsed_ms": 1.192,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -513,6 +514,7 @@
       "unparseable_severities": []
     },
     {
+      "arch_mismatches": [],
       "bytes": 2560,
       "callsite_max_confidence": 0.0,
       "callsite_rows": 0,
@@ -525,24 +527,21 @@
       "crashed": false,
       "cwe": {
         "hardcoded-secret/connection-string": "CWE-798",
-        "hardcoded-secret/plaintext-password": "CWE-798",
         "hardening/authenticode-signature": "CWE-347",
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.983,
+      "elapsed_ms": 0.974,
       "error": "",
       "evidence_completeness": 1.0,
-      "f1": 0.8571,
+      "f1": 1.0,
       "false_negatives": [],
-      "false_positives": [
-        "hardcoded-secret/plaintext-password"
-      ],
-      "findings": 4,
+      "false_positives": [],
+      "findings": 3,
       "fixture": "pe_hardcoded_db_password.exe",
       "fn": 0,
-      "fp": 1,
-      "precision": 0.75,
+      "fp": 0,
+      "precision": 1.0,
       "recall": 1.0,
       "severity_overclaims": [],
       "severity_understatements": [],
@@ -558,6 +557,7 @@
       "unparseable_severities": []
     },
     {
+      "arch_mismatches": [],
       "bytes": 2560,
       "callsite_max_confidence": 0.0,
       "callsite_rows": 0,
@@ -567,24 +567,21 @@
       "chain_violations": [],
       "crashed": false,
       "cwe": {
-        "hardcoded-secret/plaintext-password": "CWE-798",
         "hardening/authenticode-signature": "CWE-347",
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.954,
+      "elapsed_ms": 0.952,
       "error": "",
       "evidence_completeness": 1.0,
-      "f1": 0.8,
+      "f1": 1.0,
       "false_negatives": [],
-      "false_positives": [
-        "hardcoded-secret/plaintext-password"
-      ],
-      "findings": 3,
+      "false_positives": [],
+      "findings": 2,
       "fixture": "pe_password_ui_label.exe",
       "fn": 0,
-      "fp": 1,
-      "precision": 0.6667,
+      "fp": 0,
+      "precision": 1.0,
       "recall": 1.0,
       "severity_overclaims": [],
       "severity_understatements": [],
@@ -601,6 +598,7 @@
       "unparseable_severities": []
     },
     {
+      "arch_mismatches": [],
       "bytes": 2560,
       "callsite_max_confidence": 0.0,
       "callsite_rows": 0,
@@ -616,7 +614,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.079,
+      "elapsed_ms": 1.024,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -642,6 +640,7 @@
       "unparseable_severities": []
     },
     {
+      "arch_mismatches": [],
       "bytes": 278,
       "callsite_max_confidence": 0.0,
       "callsite_rows": 0,
@@ -682,6 +681,7 @@
       "unparseable_severities": []
     },
     {
+      "arch_mismatches": [],
       "bytes": 197,
       "callsite_max_confidence": 0.0,
       "callsite_rows": 0,
@@ -697,10 +697,8 @@
         "hardening/relro": "CWE-693",
         "hardening/stack-canary": "CWE-693"
       },
-      "cwe_mismatches": [
-        "hardening/nx-gnu-stack: reported CWE-119, expected CWE-693"
-      ],
-      "elapsed_ms": 0.131,
+      "cwe_mismatches": [],
+      "elapsed_ms": 0.125,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -729,6 +727,7 @@
       "unparseable_severities": []
     },
     {
+      "arch_mismatches": [],
       "bytes": 223,
       "callsite_max_confidence": 0.0,
       "callsite_rows": 0,
@@ -739,7 +738,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.131,
+      "elapsed_ms": 0.138,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -764,6 +763,7 @@
       "unparseable_severities": []
     },
     {
+      "arch_mismatches": [],
       "bytes": 136,
       "callsite_max_confidence": 0.0,
       "callsite_rows": 0,
@@ -779,10 +779,8 @@
         "hardening/relro": "CWE-693",
         "hardening/stack-canary": "CWE-693"
       },
-      "cwe_mismatches": [
-        "hardening/nx-gnu-stack: reported CWE-119, expected CWE-693"
-      ],
-      "elapsed_ms": 0.113,
+      "cwe_mismatches": [],
+      "elapsed_ms": 0.116,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -812,6 +810,7 @@
       "unparseable_severities": []
     },
     {
+      "arch_mismatches": [],
       "bytes": 96,
       "callsite_max_confidence": 0.0,
       "callsite_rows": 0,
@@ -822,7 +821,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 6.722,
+      "elapsed_ms": 5.288,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -845,6 +844,7 @@
       "unparseable_severities": []
     },
     {
+      "arch_mismatches": [],
       "bytes": 514,
       "callsite_max_confidence": 0.0,
       "callsite_rows": 0,
@@ -855,7 +855,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 4.637,
+      "elapsed_ms": 4.035,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -878,6 +878,7 @@
       "unparseable_severities": []
     },
     {
+      "arch_mismatches": [],
       "bytes": 3600,
       "callsite_max_confidence": 0.0,
       "callsite_rows": 0,
@@ -888,7 +889,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.894,
+      "elapsed_ms": 0.875,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -911,6 +912,7 @@
       "unparseable_severities": []
     },
     {
+      "arch_mismatches": [],
       "bytes": 0,
       "callsite_max_confidence": 0.0,
       "callsite_rows": 0,
@@ -921,7 +923,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.072,
+      "elapsed_ms": 0.07,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -961,12 +963,13 @@
     "repeats": 3
   },
   "summary": {
+    "arch_mismatches": 0,
     "by_class": {
       "hardcoded-secret": {
-        "f1": 0.5,
+        "f1": 1.0,
         "fn": 0,
-        "fp": 2,
-        "precision": 0.3333,
+        "fp": 0,
+        "precision": 1.0,
         "recall": 1.0,
         "tp": 1
       },
@@ -1045,10 +1048,10 @@
         "tp": 41
       },
       "CWE-798": {
-        "f1": 0.5,
+        "f1": 1.0,
         "fn": 0,
-        "fp": 2,
-        "precision": 0.3333,
+        "fp": 0,
+        "precision": 1.0,
         "recall": 1.0,
         "tp": 1
       },
@@ -1068,34 +1071,23 @@
     "chain_pairings_considered": 43,
     "chain_rows_total": 28,
     "chain_violations": [],
-    "claim_defects": [
-      "pe_packed.exe: severity overclaim packing/likely-packed-obfuscated: MEDIUM above INFO",
-      "pe_unhardened.exe: CWE mismatch hardening/dep-nx: reported CWE-119, expected CWE-693",
-      "pe_vulnerable_components.exe: CWE mismatch hardening/dep-nx: reported CWE-119, expected CWE-693",
-      "pe_packed.exe: CWE mismatch hardening/dep-nx: reported CWE-119, expected CWE-693",
-      "pe32_unhardened.exe: CWE mismatch hardening/dep-nx: reported CWE-119, expected CWE-693",
-      "elf_unhardened: CWE mismatch hardening/nx-gnu-stack: reported CWE-119, expected CWE-693",
-      "elf_arm_unhardened: CWE mismatch hardening/nx-gnu-stack: reported CWE-119, expected CWE-693"
-    ],
+    "claim_defects": [],
     "crashes": 0,
-    "cwe_mismatches": 6,
+    "cwe_mismatches": 0,
     "evidence_completeness": 0.9784,
-    "f1": 0.9841,
+    "f1": 1.0,
     "false_negatives": 0,
-    "false_positive_ids": [
-      "pe_hardcoded_db_password.exe::hardcoded-secret/plaintext-password",
-      "pe_password_ui_label.exe::hardcoded-secret/plaintext-password"
-    ],
-    "false_positives": 2,
-    "false_positives_on_negative_fixtures": 1,
-    "false_positives_per_artifact": 0.0909,
+    "false_positive_ids": [],
+    "false_positives": 0,
+    "false_positives_on_negative_fixtures": 0,
+    "false_positives_per_artifact": 0.0,
     "latency_ms": {
-      "max": 6.722,
-      "mean": 1.365,
-      "p50": 0.98,
-      "p95": 4.637,
-      "p99": 6.722,
-      "total": 30.04
+      "max": 5.288,
+      "mean": 1.26,
+      "p50": 0.974,
+      "p95": 4.035,
+      "p99": 5.288,
+      "total": 27.72
     },
     "llm": {
       "calls": 0,
@@ -1103,9 +1095,9 @@
       "input_tokens": 0,
       "output_tokens": 0
     },
-    "precision": 0.9688,
+    "precision": 1.0,
     "recall": 1.0,
-    "severity_overclaims": 1,
+    "severity_overclaims": 0,
     "severity_understatements": 0,
     "true_positives": 62,
     "unparseable_severities": 0
