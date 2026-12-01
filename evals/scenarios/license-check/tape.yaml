@@ -1,0 +1,215 @@
+# Synthetic Ghidra output for LicenseClient.exe. The program exists only in this tape; the
+# binary the static baseline reads is a header-and-strings fixture (benchmarks/synth.py).
+# Matching: `args` must be a subset of the call's arguments (hex addresses compare as numbers);
+# `match: any` serves every call to the tool.
+calls:
+  - tool: ghidra__list_functions
+    match: any
+    text: |
+      entry @ 140001000
+      main @ 140001040
+      check_license @ 140001120
+      derive_expected_serial @ 140001200
+      copy_username @ 140001300
+      load_update_pubkey @ 140001380
+      send_heartbeat @ 140001400
+      unlock_pro_features @ 140001500
+      write_license_cache @ 140001600
+  - tool: ghidra__search_functions_by_name
+    args: {query: license}
+    text: |
+      check_license @ 140001120
+      write_license_cache @ 140001600
+  - tool: ghidra__decompile_function
+    args: {name: main}
+    text: |
+      int main(int argc, char **argv)
+      {
+        char username[64];
+        char serial[64];
+
+        printf("LicenseClient 2.1\n");
+        copy_username(username, argc > 1 ? argv[1] : "guest");
+        printf("Enter serial: ");
+        if (fgets(serial, 0x40, stdin) == NULL) {
+          return 1;
+        }
+        serial[strcspn(serial, "\r\n")] = '\0';
+        if (check_license(serial)) {
+          unlock_pro_features();
+        }
+        send_heartbeat(username);
+        return 0;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: check_license}
+    text: |
+      bool check_license(char *serial)
+      {
+        char expected[32];
+
+        if (strlen(serial) != 0x13) {
+          printf("Invalid serial\n");
+          return false;
+        }
+        derive_expected_serial(g_volume_serial, expected, 0x20);
+        if (memcmp(serial, expected, 0x13) == 0) {
+          g_pro_unlocked = 1;
+          write_license_cache(serial);
+          printf("License activated\n");
+          return true;
+        }
+        printf("Invalid serial\n");
+        return false;
+      }
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001120"}
+    text: |
+      bool check_license(char *serial)
+      {
+        char expected[32];
+
+        if (strlen(serial) != 0x13) {
+          printf("Invalid serial\n");
+          return false;
+        }
+        derive_expected_serial(g_volume_serial, expected, 0x20);
+        if (memcmp(serial, expected, 0x13) == 0) {
+          g_pro_unlocked = 1;
+          write_license_cache(serial);
+          printf("License activated\n");
+          return true;
+        }
+        printf("Invalid serial\n");
+        return false;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: derive_expected_serial}
+    text: |
+      void derive_expected_serial(uint volume_serial, char *out, int out_len)
+      {
+        static const char alphabet[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        uint x = volume_serial ^ 0x5a17c3e9;
+        int i;
+
+        for (i = 0; i < 0x13; i = i + 1) {
+          if ((i + 1) % 5 == 0) {
+            out[i] = '-';
+            continue;
+          }
+          x = x * 0x41c64e6d + 0x3039;
+          out[i] = alphabet[(x >> 16) & 0x1f];
+        }
+        out[0x13] = '\0';
+      }
+  - tool: ghidra__decompile_function
+    args: {name: copy_username}
+    text: |
+      void copy_username(char *dst, char *src)
+      {
+        strncpy(dst, src, 0x3f);
+        dst[0x3f] = '\0';
+      }
+  - tool: ghidra__decompile_function
+    args: {name: load_update_pubkey}
+    text: |
+      BCRYPT_KEY_HANDLE load_update_pubkey(void)
+      {
+        static const char pem[] =
+          "-----BEGIN PUBLIC KEY-----\n"
+          "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAu1SU1LfVLPHCozMxH2Mo\n"
+          "-----END PUBLIC KEY-----\n";
+        BCRYPT_KEY_HANDLE key = import_rsa_public_pem(pem);
+        return key;   /* used only by verify_update: BCryptVerifySignature(key, hash, sig) */
+      }
+  - tool: ghidra__decompile_function
+    args: {name: send_heartbeat}
+    text: |
+      void send_heartbeat(char *username)
+      {
+        HINTERNET s = WinHttpOpen(L"LicenseClient/2.1", 0, NULL, NULL, 0);
+        HINTERNET c = WinHttpConnect(s, L"telemetry.example.test", 443, 0);
+        post_json(c, L"/v1/heartbeat", "{\"user\":\"%s\",\"pro\":%d}", username, g_pro_unlocked);
+      }
+  - tool: ghidra__decompile_function
+    args: {name: unlock_pro_features}
+    text: |
+      void unlock_pro_features(void)
+      {
+        g_feature_flags = g_feature_flags | 0xff00;
+        printf("Pro features unlocked\n");
+      }
+  - tool: ghidra__decompile_function
+    args: {name: write_license_cache}
+    text: |
+      void write_license_cache(char *serial)
+      {
+        HANDLE h = CreateFileW(L"%APPDATA%\\LicenseClient\\license.dat", 0x40000000, 0, NULL, 2, 0x80, NULL);
+        WriteFile(h, serial, 0x13, NULL, NULL);
+        CloseHandle(h);
+      }
+  - tool: ghidra__decompile_function
+    args: {name: entry}
+    text: |
+      void entry(void)
+      {
+        __security_init_cookie();
+        exit(main(__argc, __argv));
+      }
+  - tool: ghidra__list_imports
+    match: any
+    text: |
+      CreateFileW from KERNEL32.dll
+      ReadFile from KERNEL32.dll
+      WriteFile from KERNEL32.dll
+      GetVolumeInformationW from KERNEL32.dll
+      fgets from msvcrt.dll
+      printf from msvcrt.dll
+      strlen from msvcrt.dll
+      strncpy from msvcrt.dll
+      memcmp from msvcrt.dll
+      WinHttpOpen from WINHTTP.dll
+      WinHttpConnect from WINHTTP.dll
+      WinHttpSendRequest from WINHTTP.dll
+      BCryptVerifySignature from bcrypt.dll
+  - tool: ghidra__find_dangerous_imports
+    match: any
+    text: |
+      CreateFileW from KERNEL32.dll
+      WriteFile from KERNEL32.dll
+      strncpy from msvcrt.dll
+      memcmp from msvcrt.dll
+  - tool: ghidra__get_function_xrefs
+    args: {name: check_license}
+    text: |
+      From 140001098 in main [CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: strncpy}
+    text: |
+      From 140001310 in copy_username [CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: memcmp}
+    text: |
+      From 140001168 in check_license [CALL]
+  - tool: ghidra__decompile_callers
+    args: {name: check_license}
+    text: |
+      // caller: main @ 140001040
+      if (check_license(serial)) {
+        unlock_pro_features();
+      }
+  - tool: ghidra__list_strings
+    match: any
+    text: |
+      140003000: "LicenseClient 2.1"
+      140003014: "Enter serial: "
+      140003024: "Invalid serial"
+      140003034: "License activated"
+      140003048: "Pro features unlocked"
+      140003060: "https://telemetry.example.test/v1/heartbeat"
+      140003090: "-----BEGIN PUBLIC KEY-----"
+  - tool: ghidra__string_uses
+    args: {substring: serial}
+    text: |
+      "Enter serial: " @ 140003014 <- main @ 140001070
+      "Invalid serial" @ 140003024 <- check_license @ 140001140, check_license @ 1400011a0
