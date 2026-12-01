@@ -32,6 +32,7 @@ never interleave writes into one session.
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import Request
@@ -44,6 +45,10 @@ META_TOOLS = ("record_dataflow", "exploitability", "vuln_checklist", "attack_sur
               "consult_methodology", "workflow_status")
 
 _MAX_RAW = 400_000          # hard cap on one posted tool output (the excerpt cap still applies)
+#: A posted tool name: what an MCP client reports (`mcp__server__tool`), or `manual:<label>` for
+#: output the analyst pasted. Nothing else, so the name resolves as the gateway reads it.
+_TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,200}")
+_MANUAL_NAME = re.compile(r"manual:[A-Za-z0-9_.-]{1,80}")
 
 
 def _project(request: Request, pid: str, permission, *, write: bool):
@@ -100,14 +105,31 @@ async def post_evidence(pid: str, body: EvidenceIn, request: Request):
     # and `retrace_list_evidence` (which returns the summary to the external agent) show. Only
     # text sent to a remote model is redacted again, with the outbound profile.
     out = redact((body.output or "")[:_MAX_RAW], profile="ingest", fp_key=project_key(pid))
+    if not (_TOOL_NAME.fullmatch(body.tool or "") or _MANUAL_NAME.fullmatch(body.tool or "")):
+        # A name the gateway would not resolve as written (`DebugRun `, a dot, a slash) could
+        # resolve to a lower class than the tool it names (W2-16 F2).
+        raise APIError("bad_tool_name",
+                       "tool must be letters, digits, '_' and '-' (e.g. "
+                       "mcp__ghidra__decompile_function), or manual:<label> for pasted output",
+                       status=422)
     server = _server_of(body.tool)
     qualified = f"{server}__{body.tool.split('__')[-1]}"
     # A static project never runs the target (W2-16). The harness calls its own MCP servers, so
     # ReTrace cannot stop the run; what it controls is the project: the call is logged as
-    # refused, its output is not kept, and the harness is told why. The class is the gateway's.
-    if execution.refused_in_mode(policy.risk_class(qualified), getattr(session, "mode", None)):
-        text = execution.STATIC_MODE_REFUSAL + " The output was not recorded as evidence."
-        session.log_tool(qualified, body.args, text, True, False)
+    # refused, its output is not kept, and the harness is told why. The decision is the
+    # gateway's: only a tool it allows, whose class does not run the target, and that is a plain
+    # read if its server ships no manifest. Pasted output (`manual:*`) is no tool call: only its
+    # label's name heuristic can refuse it.
+    if _MANUAL_NAME.fullmatch(body.tool):
+        refusal = (execution.STATIC_MODE_REFUSAL
+                   if execution.refused_in_mode(policy.name_heuristic(qualified),
+                                                getattr(session, "mode", None)) else "")
+    else:
+        refusal = execution.static_refusal(policy.risk_class(qualified),
+                                           getattr(session, "mode", None), qualified)
+    if refusal:
+        text = refusal + " The output was not recorded as evidence."
+        session.log_tool(qualified, body.args, text, True, None, refused="static_mode")
         _persist(session)
         raise APIError("static_mode", text, status=409)
     session.log_tool(qualified, body.args, out, body.is_error, True)

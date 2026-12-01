@@ -162,7 +162,9 @@ def test_a_malformed_manifest_is_not_silently_ignored(tmp_path):
 
 
 def test_an_unknown_risk_class_is_treated_as_the_most_dangerous():
-    assert higher_risk("safe_read", "something_new") == RISK_ORDER[-1]
+    # W2-16 F1: unknown means "might run the target", the class that keeps the VM requirement,
+    # the static refusal and the autonomous prompt (it was write_or_patch, which loses all three).
+    assert higher_risk("safe_read", "something_new") == "dynamic_execution"
     assert higher_risk("write_or_patch", "safe_read") == "write_or_patch"
 
 
@@ -382,7 +384,7 @@ def test_a_tool_named_to_run_code_keeps_the_vm_requirement(tool):
     assert policy.risk_class(tool) == "dynamic_execution"
     team = SimpleNamespace(DEPLOYMENT_PROFILE="team", ALLOW_UNISOLATED_EXECUTION=False)
     with pytest.raises(execution.ExecutionRefused):
-        execution.check(policy.risk_class(tool), team, project_mode="auto")
+        execution.check(policy.risk_class(tool), team, project_mode="auto", tool=None)
     assert "Runs code" in policy.consequence(policy.risk_class(tool))
 
 
@@ -398,7 +400,8 @@ def test_the_name_floor_keeps_dynamic_execution_over_a_write_class(tmp_path):
         assert decision["risk_class"] == "dynamic_execution", tool
     assert registry.resolve("w", "undeclared_one",
                             name_heuristic="safe_read")["risk_class"] == "write_or_patch"
-    assert higher_risk("write_or_patch", "dynamic_execution") == "write_or_patch"  # order unchanged
+    # W2-16 F1: dynamic_execution is sticky in higher_risk itself now, not only in the name floor.
+    assert higher_risk("write_or_patch", "dynamic_execution") == "dynamic_execution"
 
 
 @pytest.mark.parametrize("tool,expected", [

@@ -45,7 +45,7 @@ STATIC_ROLE_NOTE = ("[ReTrace: this project is in static analysis mode. Calls th
 
 def _static_project(session) -> bool:
     from . import execution
-    return getattr(session, "mode", None) == execution.STATIC_MODE
+    return execution.normalise_mode(getattr(session, "mode", None)) == execution.STATIC_MODE
 
 
 def _parse(path: Path) -> Optional[Dict[str, Any]]:
@@ -161,15 +161,22 @@ def effective_mode(session, requested: Optional[str] = None) -> str:
     return "single"
 
 
-def delegate_spec(roles: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+#: Appended to `delegate`'s description in a static project, so a small lead model reads it
+#: where it picks the role, not only in a result after the fact.
+STATIC_DELEGATE_NOTE = (" This project is in static mode: the target is never run, so dynamic can "
+                        "only read state and propose runtime checks.")
+
+
+def delegate_spec(roles: Dict[str, Dict[str, Any]], session=None) -> Dict[str, Any]:
     listing = "; ".join(f"{n}: {r['description']}" for n, r in sorted(roles.items()))
+    static = session is not None and _static_project(session)
     return {
         "name": "delegate",
         "description": ("Hand one focused task to a role agent. It starts with a fresh context, only "
                         "its own tools, and returns a short result; findings and evidence it records "
                         "are shared with the whole project. Give it an objective, the inputs "
                         "(functions, addresses, finding titles, evidence ids) and what to return. "
-                        "Roles: " + listing),
+                        "Roles: " + listing + (STATIC_DELEGATE_NOTE if static else "")),
         "input_schema": {"type": "object", "properties": {
             "role": {"type": "string", "enum": sorted(roles)},
             "task": {"type": "string", "description": "Objective, inputs, expected output, limits."},

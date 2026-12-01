@@ -228,34 +228,35 @@ _RISK_LEVEL = {
 }
 
 
-def consequence(risk_class: str, target_name: str = "") -> str:
+def consequence(risk_class: str) -> str:
     """Plain-language statement of what approving a call of this class permits.
 
-    Work that runs the target with no isolation available says so first, in fixed words, naming
-    the project's binary by its basename when the caller gives it (`target_name`)."""
+    Work that runs the target with no isolation available says so first, in fixed words. The
+    binary's name is not part of this text: the card shows it in its own element
+    (`card_basename`), so nothing from the target is read as part of ReTrace's sentence."""
     from . import execution
 
     text = _CONSEQUENCE.get(risk_class, _CONSEQUENCE["safe_read"])
     if execution.runs_target(risk_class) and execution.unisolated(risk_class):
-        name = _basename(target_name)
-        return (UNISOLATED_CONSEQUENCE.format(target=f"The target ({name})" if name
-                                              else "The target")
-                + " " + _CONSEQUENCE["dynamic_execution"])
+        return UNISOLATED_CONSEQUENCE + " " + _CONSEQUENCE["dynamic_execution"]
     return text
 
 
 #: Fixed wording, first on the approval card when the target would run without a VM.
-UNISOLATED_CONSEQUENCE = ("{target} runs unisolated on this machine: no VM, with your "
+UNISOLATED_CONSEQUENCE = ("The target runs unisolated on this machine: no VM, with your "
                           "privileges, beside your other files.")
 
-_SAFE_NAME = re.compile(r"[^\w.\- ]")
+_CARD_NAME_DROP = re.compile(r"[^A-Za-z0-9._-]")
+CARD_NAME_MAX = 40
 
 
-def _basename(path: str) -> str:
-    """The binary's file name for the card: the last path component, letters, digits, `.`, `-`,
-    `_` and spaces only (no format or control characters), at most 80 characters."""
+def card_basename(path: str) -> str:
+    """The binary's file name for the approval card's own element: the last path component,
+    ASCII letters, digits, `.`, `-` and `_` only (spaces, look-alike letters, format and control
+    characters dropped), at most CARD_NAME_MAX characters (W2-16 F5). A file name is chosen
+    by whoever supplied the binary; it is shown, never woven into a sentence."""
     base = re.split(r"[\\/]", str(path or ""))[-1]
-    return _SAFE_NAME.sub("?", base)[:80].strip()
+    return _CARD_NAME_DROP.sub("", base)[:CARD_NAME_MAX]
 
 
 def risk_level(risk_class: str) -> str:

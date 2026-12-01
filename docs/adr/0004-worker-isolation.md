@@ -55,7 +55,9 @@ machine, beside their keys and every other customer's binary.
    fuzz, Frida and driver servers on by default, a string planted in the target could otherwise
    get the model to run it natively with nobody asked. And `execution.check` takes the project's
    analysis mode as a required argument: a `static` project refuses `dynamic_execution` outright,
-   before isolation and approval, for every caller (agent, roles, routes, jobs).
+   before isolation and approval, for every caller (agent, roles, routes, jobs). A static
+   project also refuses unreviewed tools (no manifest, or undeclared) that are not `safe_read`,
+   and `dynamic_execution` is sticky in the resolver: no floor or default lowers it.
 
 A worker fleet is reconsidered only if customers start running assessments unattended at a scale
 where (1) stops being practical. What remains true from the original ADR: x64dbg, Procmon and
