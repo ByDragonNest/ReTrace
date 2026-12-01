@@ -329,6 +329,8 @@ class Session:
             "artifacts": self.artifacts,
             "loaded_tools": sorted(self.loaded_tools),
             "loaded_order": [q for q in self.loaded_order if q in self.loaded_tools],
+            "meta_loaded": {str(k): sorted(str(n) for n in v)
+                            for k, v in (self._meta_loaded or {}).items() if v},
         }
 
     def persist(self, *, check_version: bool = True) -> None:
@@ -423,6 +425,11 @@ class Session:
         s.agent_mode = d.get("agent_mode")
         s.role_reports = list(d.get("role_reports", []) or [])
         s.role_threads = dict(d.get("role_threads", {}) or {})
+        # Names only: build_tools sends a loaded name only if this agent may use it.
+        meta = d.get("meta_loaded")
+        s._meta_loaded = ({str(k): {n for n in v if isinstance(n, str)}
+                           for k, v in meta.items() if isinstance(v, list)}
+                          if isinstance(meta, dict) else {})
         return s
 
 
