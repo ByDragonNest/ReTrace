@@ -76,10 +76,21 @@ def _first_json_object(text: str) -> Dict[str, Any]:
     return {}
 
 
-def _json_calls(text: str) -> List[Dict[str, Any]]:
+def _json_calls(text: str, *, whole_reply_only: bool = False) -> List[Dict[str, Any]]:
+    """Calls written as JSON. `whole_reply_only`: only where the reply IS the call, i.e. inside a
+    <tool_call> tag or a fence, or the whole stripped reply is one JSON object. JSON a model quotes
+    inside prose (often a string it read in the target) is then not a call."""
     candidates = _TOOLCALL_TAG.findall(text) + _FENCE.findall(text)
     if not candidates:
-        candidates = [text]
+        if whole_reply_only:
+            stripped = (text or "").strip()
+            try:
+                whole = isinstance(json.loads(stripped), dict)
+            except (json.JSONDecodeError, ValueError):
+                whole = False
+            candidates = [stripped] if whole else []
+        else:
+            candidates = [text]
     out = []
     for c in candidates:
         for obj in _iter_json_objects(c):
@@ -167,21 +178,33 @@ def salvage_split(text: str, valid: Optional[set] = None
 
     `dropped` are calls the model wrote as text to tools that are not `salvageable` (state-
     changing ones, `_NEVER_SALVAGED`, and anything not a safe read). They are never executed; the
-    caller reports them back to the model as not executed
-    (`TurnResult.dropped_calls`), so a finding written as JSON in prose is not lost in silence.
+    caller reports them back to the model as not executed (`TurnResult.dropped_calls`), so a
+    finding the model meant to record is not lost in silence.
+
+    A dropped call counts only when the reply IS the call (`_json_calls(whole_reply_only=True)`):
+    a tool call quoted in prose is usually a string the model read in the target, and answering
+    it as a call the model made would hand the target a way to prompt a replay.
     """
+    out = _salvage_all(text, valid)
+    kept = [r for r in out if salvageable(r["name"])]
+    unsafe = [r for r in out if not salvageable(r["name"])]
+    dropped: List[Dict[str, Any]] = []
+    if unsafe:
+        logging.getLogger("reforge.llm").info(
+            "ignored salvaged call(s) to %s: a state-changing tool must be a real tool call, "
+            "not text recovered from the reply", ", ".join(sorted({r["name"] for r in unsafe})))
+        dropped = [r for r in _json_calls(text, whole_reply_only=True)
+                   if (valid is None or r["name"] in valid) and not salvageable(r["name"])]
+    return kept, dropped
+
+
+def _salvage_all(text: str, valid: Optional[set]) -> List[Dict[str, Any]]:
     out = _json_calls(text)
     if not out:
         out = _cli_calls(text, valid)
     if valid is not None:
         out = [r for r in out if r["name"] in valid]
-    kept = [r for r in out if salvageable(r["name"])]
-    dropped = [r for r in out if not salvageable(r["name"])]
-    if dropped:
-        logging.getLogger("reforge.llm").info(
-            "ignored salvaged call(s) to %s: a state-changing tool must be a real tool call, "
-            "not text recovered from the reply", ", ".join(sorted({r["name"] for r in dropped})))
-    return kept, dropped
+    return out
 
 
 def salvage_tool_calls(text: str, valid: Optional[set] = None,
@@ -192,8 +215,9 @@ def salvage_tool_calls(text: str, valid: Optional[set] = None,
     describe a call instead of emitting one, and losing the whole turn over that is worse than
     guessing. It is restricted to read-only tools: see `_NEVER_SALVAGED`.
     """
-    kept, dropped = salvage_split(text, valid)
-    return kept + dropped if allow_state_changing else kept
+    if allow_state_changing:
+        return _salvage_all(text, valid)
+    return salvage_split(text, valid)[0]
 
 
 def _salvaged(text: str, tools: List[Dict[str, Any]]) -> Tuple[List["ToolCall"], List["ToolCall"]]:
