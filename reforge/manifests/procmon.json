@@ -36,14 +36,16 @@
       "risk_class": "safe_read",
       "capability": "Alias for procmon_load_xml used by artifact routers that pass a resolved workspace path.",
       "cost": "medium",
-      "parser": true
+      "parser": true,
+      "timeout_seconds": 300
     },
     {
       "name": "procmon_load_xml",
       "risk_class": "safe_read",
       "capability": "Load a Procmon XML export and build an in-memory searchable event index.",
       "cost": "medium",
-      "parser": true
+      "parser": true,
+      "timeout_seconds": 300
     },
     {
       "name": "procmon_query_events",

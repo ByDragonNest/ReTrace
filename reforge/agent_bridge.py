@@ -102,7 +102,9 @@ async def post_evidence(pid: str, body: EvidenceIn, request: Request):
     server = _server_of(body.tool)
     session.log_tool(f"{server}__{body.tool.split('__')[-1]}", body.args, out, body.is_error,
                      True)
-    if body.is_error or not out.strip():
+    # A legacy HTTP bridge (ghidra, x64dbg) reports a failed call as text, not `isError`: the
+    # same test the MCP host uses keeps "Request failed: ..." from becoming citable (W2-5).
+    if body.is_error or not out.strip() or evidence.is_failed_reply(server, out):
         _persist(session)
         return {"evidence_id": None, "recorded": False,
                 "reason": "error or empty output is logged, not kept as evidence"}

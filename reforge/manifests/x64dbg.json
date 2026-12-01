@@ -8,6 +8,7 @@
   "prerequisites": [
     "x64dbg with the HTTP plugin"
   ],
+  "legacy_error_text": true,
   "allow_undeclared_tools": false,
   "tools": [
     {
