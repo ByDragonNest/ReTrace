@@ -277,9 +277,10 @@ severity, and its CVSS vector.
   records; revisit the rule then.
 
 - Whether a cited runtime record is about the claim is advice (`runtime_relevant`, W25-5, R1-01):
-  tied (`ok: True`) when a host runtime record observed the target's process (a Procmon event
-  query or a Frida trace naming one of the target's names, NFC and case-folded, with or without
-  its last extension; a triage of the target) or an address, API or frame of the claim;
+  tied (`ok: True`) when a host runtime record observed a process named like the target (a
+  Procmon event query or a Frida trace naming one of the target's names, NFC and lower case,
+  with an executable extension dropped on one side only; a name is not proof of identity), a
+  triage of the target, or an address, API or frame of the claim;
   otherwise unverifiable (`None`). It never fails and never lowers a status, in either
   authority (fix round 1, lead's decision): a process name other than the target's is not proof
   of another program. A query may be filtered to the child an injection started
