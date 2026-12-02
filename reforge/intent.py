@@ -34,7 +34,7 @@ GENERAL = "general"
 # Retrieval queries per intent (fed to ToolRegistry.search). Deliberately small.
 _INTENT_QUERIES: Dict[str, List[str]] = {
     PROCMON_IMPORT:    ["procmon load xml", "procmon events", "procmon behavior"],
-    DYNAMIC_ANALYSIS:  ["breakpoint", "registers memory", "step run", "call arguments", "isdebugging"],
+    DYNAMIC_ANALYSIS:  ["breakpoint", "registers memory", "step run", "call arguments", "debuggee state"],
     REPORT_GENERATION: [],   # report is deterministic; no MCP tools needed
     STATIC_RE:         ["decompile function", "cross references xref", "list imports", "disassemble"],
     NETWORK_ANALYSIS:  ["pcap traffic", "http dns", "tcp stream"],

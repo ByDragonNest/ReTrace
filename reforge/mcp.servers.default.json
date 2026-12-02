@@ -200,7 +200,7 @@
       "args": [
         "servers/x64dbg.py"
       ],
-      "comment": "Start x64dbg with the HTTP plugin and the target loaded. This wrapper also exposes x64dbg_process_state / x64dbg_check_consistent_state: use them before declaring a process terminated. Windows only: not started by default on macOS or Linux; enable it in the Servers panel to drive x64dbg on a remote Windows machine (point the bridge at its plugin).",
+      "comment": "Start x64dbg with the HTTP plugin and the target loaded. Its x64dbg_state tool says whether the debuggee is alive: ReTrace asks it before pausing for a reload. Windows only: not started by default on macOS or Linux; enable it in the Servers panel to drive x64dbg on a remote Windows machine (point the bridge at its plugin).",
       "tags": [
         "debug",
         "dynamic",

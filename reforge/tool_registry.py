@@ -39,10 +39,63 @@ def clean_description(text: str) -> str:
         out.append(" " if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") else ch)
     return re.sub(r"\s+", " ", "".join(out)).strip()
 
+#: The debugger's one "is the debuggee alive, running or paused" tool (`servers/x64dbg.py`
+#: `x64dbg_state`, a read in the x64dbg manifest). `wait_for_reload` asks it before trusting a
+#: model's "the process has terminated" (W2-12). The agent finds the tool through this name only
+#: (`state_tool_in`), and tests/test_pause_resume.py pins it, and every other tool name the agent
+#: loop relies on, against the shipped manifests: a rename fails a test instead of silently
+#: turning the check off, which is what happened to the IsDebugging probe.
+DEBUGGER_STATE_TOOL = "x64dbg_state"
+#: The same server's "wait until the process exits" tool. It answers in the state tool's own
+#: fields (`state`, `is_alive`; `terminated_confirmed` only on a confirmed exit), so the model's
+#: approved call of either one counts as a reading of the debuggee (`agent.probe_debuggee`).
+DEBUGGER_EXIT_WAIT_TOOL = "x64dbg_wait_for_exit"
+#: The server that ships the state tool. Another server's tool of that name counts only when its
+#: manifest declares it as a read (W2-12 S-L2): a name alone is any server's to claim.
+DEBUGGER_SERVER = "x64dbg"
+
+#: Loaded on every run when their server is up. Registered tools only (W2-12): the earlier list
+#: named six tools no shipped server registers. The debugger state tool is not one of them: an
+#: always-on tool does not count as "the model loaded a debugger tool", which is what brings
+#: wait_for_reload to a local model in auto mode (`agent._debugger_loaded`).
 ALWAYS_ON_RE = re.compile(
-    r"^(get_status|get_metadata|get_loaded_file_summary|getmemorymap|"
-    r"getmodulelist|list_functions|list_imports|isdebugactive|"
-    r"x64dbg_process_state|x64dbg_is_debuggee_alive)$", re.I)
+    r"^(getmemorymap|getmodulelist|list_functions|list_imports)$", re.I)
+
+
+def _declared_read(server: str, tool: str) -> bool:
+    """`server`'s manifest declares `tool` as a read."""
+    from . import mcp_manifest
+    try:
+        manifest = mcp_manifest.registry().get(server)
+        declared = manifest.tool(tool) if manifest is not None else None
+    except Exception:  # noqa: BLE001 - an unreadable manifest declares nothing
+        return False
+    return declared is not None and \
+        mcp_manifest.normalise_class(declared.risk_class) in ("safe_read", "sensitive_read")
+
+
+def state_tool_in(qualified_names) -> Optional[str]:
+    """The qualified name of the debugger state tool among `qualified_names`, or None: the x64dbg
+    server's own, else a tool of that name whose server's manifest declares it as a read."""
+    names = sorted(str(q) for q in (qualified_names or ()))
+    hits = [q for q in names if q.partition("__")[2] == DEBUGGER_STATE_TOOL]
+    own = f"{DEBUGGER_SERVER}__{DEBUGGER_STATE_TOOL}"
+    if own in hits:
+        return own
+    for q in hits:
+        if _declared_read(q.partition("__")[0], DEBUGGER_STATE_TOOL):
+            return q
+    return None
+
+
+def debugger_reading_tools(state_tool: Optional[str]) -> tuple:
+    """The calls whose answer is a reading of the debuggee: the state tool and its server's
+    exit-wait tool."""
+    if not state_tool:
+        return ()
+    server = state_tool.partition("__")[0]
+    return (state_tool, f"{server}__{DEBUGGER_EXIT_WAIT_TOOL}")
+
 
 _PHASE_HINTS = {
     "triage":         ["list_imports","list_functions","get_metadata","get_loaded_file_summary","list_sections"],
@@ -111,6 +164,10 @@ class ToolRegistry:
 
     def always_on(self) -> List[str]:
         return [q for q, i in self._info.items() if ALWAYS_ON_RE.match(i.name)]
+
+    def state_tool(self) -> Optional[str]:
+        """The registered debugger state tool (`DEBUGGER_STATE_TOOL`), or None."""
+        return state_tool_in(self._info)
 
     def search(self, query: str, limit: int = 8, *,
                server: Optional[str] = None,
