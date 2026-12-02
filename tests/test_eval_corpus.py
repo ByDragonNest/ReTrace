@@ -519,13 +519,15 @@ def test_a_primary_cwe_outside_the_accepted_set_is_refused():
 
 
 def test_a_tie_on_a_rejected_decoy_is_not_model_right(corpus_scenarios, monkeypatch):
-    """Both rejected the decoy: the review's agrees:false is not a judgement the model won. Only
-    an engine that held the decoy above REJECTED makes the rejection 'model right'."""
+    """Both rejected the decoy: no disagreement, and nothing for the model to win. Only an
+    engine that held the decoy above REJECTED makes the rejection 'model right'."""
     sc = corpus_scenarios["pe64_cfg_overflow/stripped"]
     m = harness.run_scenario(sc, adapters.ScriptedLLM(sc.script("reference")))["metrics"]
     # The known item: model CONFIRMED_STATIC = truth, engine HYPOTHESIS -> model right (1).
-    # The decoy: both REJECTED -> neither.
-    assert (m["engine_disagreements"], m["model_right"], m["engine_right"]) == (2, 1, 0)
+    # The decoy: both REJECTED -> neither, and since the W2-7 engine fix not a disagreement
+    # either (it was counted as one only because its location named a call site; a rejection
+    # now always agrees, ADR 0007 Consequences).
+    assert (m["engine_disagreements"], m["model_right"], m["engine_right"]) == (1, 1, 0)
 
     real = harness._observe
 

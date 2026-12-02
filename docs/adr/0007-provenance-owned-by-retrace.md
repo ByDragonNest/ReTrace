@@ -265,6 +265,12 @@ severity, and its CVSS vector.
   even with a cited host tool record, a precise location and every s2s key filled in. Under LLM
   authority the model's own CONFIRMED_STATIC stands, with the engine's disagreement in
   `deterministic_review`. Findings from the deterministic analyzers are unaffected.
+- A rejection always agrees with the engine (`adapter.review`, `adapter.disagrees`), and the
+  report shows it as "no objection": the bounded bundle of a model's or an analyst's finding
+  holds nothing that says the bug is real (a call site read from `location` only places a lead),
+  and no trusted origin emits REJECTED. The rejection side of `engine_disagreements` and
+  `model_right` (evals) therefore stays at zero until source-to-sink is derived from evidence
+  records; revisit the rule then.
 
 **Release note.**
 - The report and the validator show the lower, evidence-derived verdict immediately, for every
