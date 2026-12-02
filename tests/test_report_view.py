@@ -294,49 +294,22 @@ def test_a_model_rejection_of_a_located_lead_is_not_a_disagreement(authority):
                    "location": "FUN_00405000", "evidence_refs": [g],
                    "description": "Bounded by the caller."}, origin=intake.ORIGIN_LLM)
     stored = s.findings[0]["deterministic_review"]
-    assert stored["agrees"] is True and stored["rejection_signals"] == []
+    assert stored["agrees"] is True
     body = _body(s)
     entry = _entry(body, "Overflow in parse_hdr")
     assert "**Reason (written by the AI model):** Bounded by the caller." in entry
-    assert "disagrees" not in entry
+    assert "disagrees" not in entry and "Engine review: agrees" not in entry
     assert "rejected by the AI model although" not in body
-    assert "the engine holds no evidence that it is real" in entry
+    # One wording in both modes: "agrees" would read as independent corroboration.
+    assert ("Engine review: no objection. A rejection is its owner's decision and the engine "
+            "keeps it; it does not derive source->sink, fingerprints or anti-FP observations "
+            "from the AI model's evidence, so the rejection rests on the AI model's "
+            "reasoning.") in entry
+    assert "runtime" not in entry.split("Engine review: no objection", 1)[1].split("\n", 1)[0]
     assert assessment.snapshot(s)["counts"]["engine_disagreements"] == 0
-    if authority == "llm":
-        assert "Engine review: agrees. The rejection stands; the engine holds no evidence" in entry
-    else:
-        assert "Engine review: applied. A rejection is its owner's decision and the engine " \
-               "keeps it; the engine holds no evidence that it is real" in entry
-
-
-def test_a_model_rejection_the_engine_has_evidence_against_is_shown(llm_first, monkeypatch):
-    """The other side: when the engine holds a positive signal that the finding is real, the
-    rejection is a disagreement in the stored review, the entry, the summary and the dashboard.
-    No positive signal reaches a model's finding through admission today (its bundle is bounded,
-    adapter.bound), so the signal source is replaced; the plumbing is what is tested here."""
-    from reforge.engine import adapter
-
-    signal = ("the evidence bundle supports CONFIRMED_STATIC (complete source->sink, function "
-              "reachable, control absent)")
-    monkeypatch.setattr(adapter, "rejection_signals", lambda f, provenance: [signal])
-    s, g, x = _session()
-    s.add_finding({"title": "Overflow in parse_hdr", "status": "REJECTED", "severity": "HIGH",
-                   "location": "FUN_00405000", "evidence_refs": [g],
-                   "description": "Bounded by the caller."}, origin=intake.ORIGIN_LLM)
-    stored = s.findings[0]["deterministic_review"]
-    assert stored["agrees"] is False and stored["rejection_signals"] == [signal]
-    assert stored["status"] == "REJECTED"
-    body = _body(s)
-    entry = _entry(body, "Overflow in parse_hdr")
-    assert ("**Engine review: disagrees.** The AI model rejected this finding, but the engine "
-            "holds evidence that it is real: the evidence bundle supports CONFIRMED_STATIC "
-            "(complete source->sink, function reachable, control absent)") in entry
     view = next(f for f in report_pt.report_view(s)["refuted"]
                 if f.get("title") == "Overflow in parse_hdr")
-    assert report_pt._engine_cell(view) == "**disagrees**: the engine holds evidence that it is real"
-    assert "**1** refuted finding was rejected by the AI model although the engine holds " \
-           "evidence that it is real" in body
-    assert assessment.snapshot(s)["counts"]["engine_disagreements"] == 1
+    assert report_pt._engine_cell(view) == "no objection"
 
 
 def test_a_model_dispute_is_shown_labelled_and_filtered(authority):

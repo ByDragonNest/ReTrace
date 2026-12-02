@@ -62,20 +62,6 @@ def _text(f: Dict[str, Any]) -> str:
                      str(f.get("vuln_type") or ""), ev, str(f.get("location") or "")])
 
 
-def corroborated(f: Dict[str, Any]) -> List[str]:
-    """Rules whose trigger matches `f` AND whose every required observation is in its bundle.
-
-    The opposite of a fired rule: the engine observed what turns the weak signal into a defect
-    (an unqualified load path and a writable search directory, a reachable unbounded call site).
-    Read from the bundle as it stands, so for an untrusted author it is the bounded bundle
-    (`adapter.bound`), which keeps none of these observation keys.
-    """
-    text = _text(f)
-    bundle = f.get("evidence_bundle") or {}
-    return [name for name, trigger, required, _why in RULES
-            if trigger.search(text) and all(bundle.get(k) for k in required)]
-
-
 def apply_rules(f: Dict[str, Any]) -> Dict[str, Any]:
     """Cap `f` if any anti-FP rule fires. Mutates and returns f, recording fired rules."""
     text = _text(f)
