@@ -89,8 +89,9 @@ class Session:
         self._sent_tools: Optional[List[str]] = None   # tool names sent in the current step
         #: Meta tools a local model loaded by name with search_tools, per role ("" = no role).
         self._meta_loaded: Dict[str, set] = {}
-        self._dbg_state: str = "running"           # dbg_state.RUNNING; last verdict on the debuggee
-        self._dbg_neg: int = 0                     # consecutive "not debugging" probes
+        # --- wait_for_reload (W2-12, agent.probe_debuggee); transient, reset every turn.
+        self._dbg_reading: Optional[Dict[str, Any]] = None   # the model's last debugger reading
+        self._reload_unconfirmed: int = 0          # unconfirmed exit claims refused this turn
         # --- context shaping (W2-8, reforge/llm_context.py); transient, never serialised.
         self._ctx_budget: Optional[Any] = None     # this step's llm_context.Budget
         #: Some tool output this agent's view did not show in full: read_evidence is offered.

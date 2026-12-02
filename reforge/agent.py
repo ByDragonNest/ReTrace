@@ -278,7 +278,7 @@ WAIT_FOR_RELOAD = {
                     "exited and must be reloaded; ReTrace asks x64dbg_state and does not pause "
                     "while it is alive (a timeout or missed breakpoint is not an exit). "
                     "kind=operator_action: the operator must do something you cannot (relaunch "
-                    "with new input, a GUI step); arm breakpoints first."),
+                    "with new input, a GUI step); arm breakpoints first. No kind: process_ended."),
     "input_schema": {"type": "object", "properties": {
         "kind": {"type": "string", "enum": ["process_ended", "operator_action"]},
         "reason": {"type": "string", "description": "The x64dbg_state output showing the exit, or numbered steps for the operator."},
@@ -1948,8 +1948,10 @@ _OPENERS = "[\uff3b\u3010\u27e6\u301a\u3014\u2045\ufe5d\u2772\u298b\u298d\u298f\
 _OPENER_RE = re.compile("[" + re.escape(_OPENERS) + "]")
 _DEFUSED = "\uff3b"
 #: Skeletons (letters only, upper case) that make a bracket a look-alike.
+#: "RETRACE" covers every "[ReTrace: ...]" / "[ReTrace working memory" note (W2-12 S-M1): only
+#: ReTrace writes those, and they are never passed through `defuse_markers` themselves.
 _MARKER_TAGS = ("ENDUNTRUSTED", "UNTRUSTED", "ENDTOOLOUTPUT", "SYSTEM", "TASKFROMTHELEAD",
-                "CUTBYRETRACE", "SHORTENEDBYRETRACE", "RETRACEWORKINGMEMORY",
+                "CUTBYRETRACE", "SHORTENEDBYRETRACE", "RETRACE",
                 "WORKFLOW", "AUTOMATICSTATICANALYSIS", "THEOPERATOR", "OPERATOR")
 _MASK_TAGS = ("REDACTED",)
 #: Cyrillic and Greek letters that render as the Latin letters of those words.
@@ -2415,63 +2417,64 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
 
 
 # ---- Pause for the operator: wait_for_reload (W2-12) ------------------------------------------
-#: A model's "the process has ended" in its own words. It decides only which check runs when the
-#: model did not say `kind`; it is never evidence that the process ended.
-_EXIT_CLAIM = re.compile(r"\b(?:exit(?:ed|s)?|terminat\w*|ended|crash(?:ed|es)?|died|dead|killed|"
-                         r"not\s+(?:running|alive|debugging)|no\s+longer\s+(?:running|alive))\b",
-                         re.I)
 RELOAD_KINDS = ("process_ended", "operator_action")
 #: Unconfirmed "process ended" claims refused per turn before one pauses, marked unconfirmed.
 RELOAD_UNCONFIRMED_LIMIT = 1
+#: Where the reading came from, as the model and the operator are told.
+PROBE_SOURCE = "ReTrace's x64dbg_state check"
+READING_SOURCE = "your last x64dbg_state or x64dbg_wait_for_exit call"
 
 
 def reload_kind(args: Dict[str, Any]) -> str:
     """`process_ended` (verify with the debugger before pausing) or `operator_action` (pause:
-    the operator must act whatever the debuggee's state). The model's `kind` when it gave one,
-    else read from its reason."""
+    the operator must act whatever the debuggee's state). The model's `kind` when it gave one;
+    without it, `process_ended`: "WaitForBreak timed out, please reload" is the classic false
+    exit, and a real operator action costs one refusal that names kind=operator_action."""
     kind = str(args.get("kind") or "").strip().lower()
-    if kind in RELOAD_KINDS:
-        return kind
-    return "process_ended" if _EXIT_CLAIM.search(str(args.get("reason") or "")) else \
-        "operator_action"
+    return kind if kind in RELOAD_KINDS else "process_ended"
 
 
 def _note_debugger_reading(session: Session, host, qualified: str, res: Dict[str, Any]) -> None:
-    """Remember what the model's own debugger state call answered, until the next call to that
-    debugger: `probe_debuggee` reads it when ReTrace may not ask the debugger itself (a read
+    """Remember what the model's own state or exit-wait call answered, until the next call to
+    that debugger: `probe_debuggee` reads it when ReTrace may not ask the debugger itself (a read
     needs approval in this safety mode). Only the verdict is kept, never the output."""
     from . import dbg_state, tool_registry as _tr
     state_tool = _tr.state_tool_in(getattr(host, "tools", None) or {})
     if not state_tool:
         return
-    if qualified == state_tool:
+    if qualified in _tr.debugger_reading_tools(state_tool):
         session._dbg_reading = dbg_state.read_state_tool(res)
     elif qualified.partition("__")[0] == state_tool.partition("__")[0]:
         session._dbg_reading = None          # the debugger did something since: read it again
 
 
 async def probe_debuggee(session: Session, host, registry) -> Dict[str, Any]:
-    """Is the debuggee alive? {status, reason, source}.
+    """Is the debuggee alive? {status, reason, source, tool}.
 
     status: `alive`, `terminated`, `unknown` (the debugger answered without a verdict, failed or
     timed out), `unchecked` (the state tool exists but ReTrace may not call it without approval
     and the model has not read it since the debugger last acted), `unavailable` (no state tool
     registered, or outside the role's servers). The check is the registered state tool
-    (`tool_registry.DEBUGGER_STATE_TOOL`), called through the gate as a probe: a read, never an
-    approval prompt, no evidence, no investigation step."""
+    (`tool_registry.state_tool_in`), called through the gate as a probe: a read, never an
+    approval prompt, no evidence, no investigation step.
+
+    Where a read needs approval (`assisted` and `safe` modes gate `sensitive_read`), the probe is
+    skipped, and the only deterministic check is the model's own x64dbg_state or
+    x64dbg_wait_for_exit result, which the operator approved, read since the debugger last
+    acted (`_note_debugger_reading`). In `autonomous` mode ReTrace asks the debugger itself."""
     from . import dbg_state, team as _team, tool_registry as _tr
     tools = getattr(host, "tools", None) if host is not None else None
     state_tool = _tr.state_tool_in(tools or {})
     if not state_tool:
-        return {"status": "unavailable", "source": None,
+        return {"status": "unavailable", "source": None, "tool": None,
                 "reason": "no debugger state tool is registered"}
     if not _team.tool_allowed(session, state_tool):
-        return {"status": "unavailable", "source": None,
+        return {"status": "unavailable", "source": None, "tool": None,
                 "reason": "the debugger is outside this role's servers"}
     schema = getattr((tools or {}).get(state_tool), "schema", None) or {}
-    args = {"include_threads": False} if "include_threads" in (schema.get("properties") or {}) \
-        else {}
-    verdict, source = None, "probe"
+    props = schema.get("properties") or {}
+    args = {"include_threads": False} if "include_threads" in props else {}
+    verdict, source = None, PROBE_SOURCE
     try:
         checked = await _gated_mcp_call(session, host, registry, state_tool, args, probe=True)
         if checked["executed"]:
@@ -2479,16 +2482,16 @@ async def probe_debuggee(session: Session, host, registry) -> Dict[str, Any]:
     except Exception:  # noqa: BLE001 - an unreachable debugger is an unknown state, not an exit
         verdict = dbg_state.read_state_tool({"is_error": True})
     if verdict is None:
-        verdict, source = getattr(session, "_dbg_reading", None), "your last x64dbg_state call"
+        verdict, source = getattr(session, "_dbg_reading", None), READING_SOURCE
     if verdict is None:
-        return {"status": "unchecked", "source": None,
+        return {"status": "unchecked", "source": None, "tool": state_tool,
                 "reason": ("ReTrace may not read the debugger state without approval in this "
                            "safety mode, and x64dbg_state was not called since the debugger "
                            "last acted")}
     status = {dbg_state.RUNNING: "alive", dbg_state.TERMINATED: "terminated"}.get(
         verdict.get("state"), "unknown")
-    session._dbg_state = verdict.get("state") or dbg_state.UNKNOWN
-    return {"status": status, "source": source, "reason": verdict.get("reason", "")}
+    return {"status": status, "source": source, "tool": state_tool,
+            "reason": verdict.get("reason", "")}
 
 
 async def _handle_wait_for_reload(session: Session, host, registry, tc: ToolCall,
@@ -2510,21 +2513,23 @@ async def _handle_wait_for_reload(session: Session, host, registry, tc: ToolCall
         status = check["status"]
         refusal = ""
         if status == "alive":
-            refusal = (f"Not paused: {check['reason']} ({check['source'] or 'debugger check'}). "
-                       "The process has not ended, so there is nothing to reload. Continue the "
-                       "dynamic analysis: set or check the breakpoint, wait for the break, read the "
-                       "arguments. If the operator must act anyway (relaunch with other input, a "
-                       "GUI step), call wait_for_reload with kind=operator_action and numbered "
-                       "steps.")
+            refusal = (f"Not paused: {check['reason']} ({check['source']}). The process has not "
+                       "ended, so there is nothing to reload. Continue the dynamic analysis: set "
+                       "or check the breakpoint, wait for the break, read the arguments. If the "
+                       "operator must act anyway (relaunch with other input, a GUI step), call "
+                       "wait_for_reload with kind=operator_action and numbered steps.")
         elif status in ("unknown", "unchecked"):
             refused = int(getattr(session, "_reload_unconfirmed", 0) or 0)
             if refused < RELOAD_UNCONFIRMED_LIMIT:
                 session._reload_unconfirmed = refused + 1
+                if check.get("tool"):
+                    session.note_tools([check["tool"]])     # in the next step's list
                 refusal = (f"Not paused yet: the exit is not confirmed ({check['reason']}). A "
                            "timeout, missed breakpoint or empty read is not an exit. Call "
                            "x64dbg_state: running or paused means continue; "
                            "terminated_confirmed means call wait_for_reload again. If the "
-                           "debugger does not answer, call wait_for_reload again and say so.")
+                           "debugger does not answer, call wait_for_reload again and say so. If "
+                           "the operator must act instead, use kind=operator_action.")
         if refusal:
             log.info("[%s] ⛔ wait_for_reload refused (%s): %s", session.id, status,
                      check["reason"])
