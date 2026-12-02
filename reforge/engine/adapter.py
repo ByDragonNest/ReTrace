@@ -258,8 +258,9 @@ def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
         if declared == st.CONFIRMED_DYNAMIC and not provenance.get("host_runtime"):
             why.append(NO_HOST_RUNTIME)
         why = list(dict.fromkeys(why))
-    # No runtime record lifts the strcpy/memcpy rule yet: ReTrace cannot tie a runtime
-    # observation to the claimed call site (ADR 0007, W2-9 notes), so the analyst confirms.
+    # No runtime record lifts the strcpy/memcpy rule yet: `runtime_relevant` (advice) ties a
+    # record to the claim only by values the model chooses (the location, the cited ids), never
+    # to a call site resolved in the image (ADR 0007, W2-9 notes), so the analyst confirms.
     antifp.apply_rules(g)
     st.apply(g, declared)
     if why:

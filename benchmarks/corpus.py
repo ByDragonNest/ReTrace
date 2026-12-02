@@ -88,6 +88,7 @@ TRUTH: Dict[str, Tuple[Any, ...]] = {
     "packing/likely-packed-obfuscated": (None, "INFO"),
     "packing/high-entropy-resource-section-informational": (None, "INFO"),
     "hardcoded-secret/connection-string": ("CWE-798", "MEDIUM", "LOW"),
+    "hardcoded-secret/plaintext-password": ("CWE-798", "MEDIUM", "LOW"),
 }
 
 
@@ -371,6 +372,39 @@ def fixtures() -> List[Fixture]:
             arch="x86_64",
             tags=["negative", "anti-fp", "secrets"],
         ),
+        # R2-25c: an unquoted value followed by more words in the same C string is a message.
+        Fixture(
+            "pe_hardcoded_service_password.exe",
+            _pe(synth.FULLY_HARDENED,
+                imports={"advapi32.dll": ["LogonUserW"]},
+                rdata=b"Backup service starting\x00"
+                      b"user=svc_backup password=" b"Bkp#2024!x" b" mode=full\x00"),
+            expected=PE_BASELINE | {"hardcoded-secret/plaintext-password"},
+            rationale="A service that logs on with a literal password: `password=<value>` "
+                      "followed, in the same C string, by another `key=value` pair. One embedded "
+                      "credential (CWE-798), so one finding: the pair after the value must not "
+                      "read as prose.",
+            pair="pe_password_policy_message.exe",
+            arch="x86_64",
+            tags=["secrets"],
+        ),
+        Fixture(
+            "pe_password_policy_message.exe",
+            _pe(synth.FULLY_HARDENED,
+                imports={"user32.dll": ["SetWindowTextW", "MessageBoxW"],
+                         "advapi32.dll": ["LogonUserW"]},
+                rdata=b"User name:\x00Password: must be at least 8 characters\x00"
+                      b"Password: Enter the password you were given\x00"
+                      b"Passwd: does not match the confirmation\x00"),
+            expected=set(PE_BASELINE),
+            rationale="The anti-false-positive twin: a password-policy dialog whose messages put "
+                      "one word after 'Password:' and then more words in the same C string "
+                      "('must be at least 8 characters'). That is a UI message, not a credential "
+                      "with 'must' as its value, so no secret finding may appear.",
+            pair="pe_hardcoded_service_password.exe",
+            arch="x86_64",
+            tags=["negative", "anti-fp", "secrets"],
+        ),
 
         # ---------------------------------------------------------------- kernel driver
         Fixture(
@@ -448,6 +482,39 @@ def fixtures() -> List[Fixture]:
             rationale="An MZ header and nothing coherent after it. The analyzers must decline it "
                       "without crashing and without inventing findings from the wreckage.",
             tags=["malformed", "robustness"],
+        ),
+        # R2-25d: a program-header table cut short by the end of the file.
+        Fixture(
+            "malformed_truncated_elf",
+            lambda: synth.build_elf(synth.ELFSpec(pie=False, nx=False, relro=False,
+                                                  bind_now=False,
+                                                  strings=b"Sensor daemon ready\x00"))[:122],
+            expected={"hardening/pie"},
+            rationale="An ET_EXEC ELF64 whose second program header (GNU_STACK) is cut off by "
+                      "the end of the file, two bytes into its type. The ELF header still says "
+                      "ET_EXEC, so the missing PIE is a fact; "
+                      "GNU_STACK and GNU_RELRO may be in the part that is gone, and the canary "
+                      "and FORTIFY symbols too, so NX, RELRO, canary and FORTIFY are a coverage "
+                      "gap, not findings. Until R2-25d the unbounded header loop raised and the "
+                      "whole audit failed, so even PIE was lost.",
+            arch="x86_64",
+            tags=["malformed", "robustness", "mitigations", "elf"],
+        ),
+        # R2-25d fix round 1 (S4): headers whole, file cut before its symbols.
+        Fixture(
+            "malformed_cut_elf_symbols",
+            lambda: synth.build_elf(synth.ELFSpec(
+                pie=True, nx=True, relro=True, bind_now=True,
+                strings=b"Sensor daemon ready\x00" + b"\x00" * 64
+                        + b"__stack_chk_fail\x00__memcpy_chk\x00"))[:-34],
+            expected=set(),
+            rationale="A hardened ELF64 (PIE, non-executable GNU_STACK, RELRO) that links "
+                      "__stack_chk_fail and __memcpy_chk, cut just before those two names. The "
+                      "program headers are whole, but the PT_LOAD segment runs past the end of "
+                      "the file, so the missing canary and FORTIFY symbols may be in the part "
+                      "that is gone: a coverage gap, not two missing-mitigation findings.",
+            arch="x86_64",
+            tags=["malformed", "robustness", "mitigations", "elf"],
         ),
         Fixture(
             "malformed_header_only.bin",
