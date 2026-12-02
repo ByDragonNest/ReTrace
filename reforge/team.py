@@ -571,9 +571,10 @@ def server_report(ctx: Dict[str, Any], role: Dict[str, Any]) -> List[Dict[str, A
 
     `state` is connected / degraded / offline / disabled / not_configured, from the host when
     it can say (`MCPHost.server_state`), else from whether the registry holds the server's tools.
-    "connected" means the MCP server is up and lists its tools, not that its backend works: a
-    Ghidra bridge is connected whether or not Ghidra runs. "degraded" is a server that reported
-    at start that a dependency is missing (reach without angr, frida without frida). `tools`
+    "connected" means the MCP server is up and lists its tools. "degraded" is a server that
+    reported at start that a dependency is missing (reach without angr, frida without frida), or
+    a Ghidra bridge whose GhidraMCP plugin does not answer on its loopback port (asked again at
+    each report: the plugin may start after the bridge). `tools`
     counts the server's tools in the registry. The reason is a fixed phrase, never an error text.
     """
     registry, host = ctx.get("registry"), ctx.get("host")

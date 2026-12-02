@@ -29,11 +29,18 @@ redacted with the outbound profile, cut to `CAP`, then declared to ReTrace
 (`POST /api/v1/egress/harness`), which applies the operating profile to it, as to ReTrace's own
 providers, and records it in the egress ledger. A result the profile refuses (e.g. decompiled code
 under `hybrid`, anything under `local_only`) is withheld. Messages this server writes itself
-(an invalid project id, a refused export path) carry no ReTrace data and are returned as they are.
+(an invalid project id, a refused export path) carry no ReTrace data and are raised as they are.
 A write tool whose answer is withheld says that the write was applied, so the harness does not
 retry it. `retrace_raw_export` declares the unredacted dump's own class first and writes the file
 only if the profile allows that class (the harness can read any file it is pointed at); then only
 the path and size reach the harness.
+
+Errors follow the bundled servers' contract (`servers/_contract.py`, W2-5): a call that did not do
+its job raises `ToolError`, so the harness sees `isError` and never takes a refusal for data. That
+covers a bad project id, ReTrace unreachable, a refused export path, a read the profile withholds,
+and ReTrace answering with an error. ReTrace's own error text is ReTrace data: it is redacted, cut
+and declared like a result, and when the profile does not release it the harness gets the HTTP
+status and the tool name only.
 """
 import contextvars
 import functools
@@ -41,15 +48,44 @@ import json
 import os
 import re
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from urllib.parse import quote
 
 import requests
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 
 mcp = FastMCP("retrace")
 CAP = 14000
+#: ReTrace's error text is short; anything longer is cut before it is declared.
+ERROR_CAP = 1500
+#: The most of one evidence output ReTrace keeps (reforge/agent_bridge.py `_MAX_RAW`; a test
+#: keeps the two equal). Mirrored, not imported: this server runs without reforge too.
+MAX_EVIDENCE_CHARS = 400_000
 _TIMEOUT = 30
+
+#: The workflow phases `retrace_set_phase` accepts (reforge/workflow.py PHASES), and "auto".
+PHASES = ("triage", "classification", "imports", "attack_surface", "vuln_hunting",
+          "exploitability", "reporting", "validation", "auto")
+Phase = Literal["triage", "classification", "imports", "attack_surface", "vuln_hunting",
+                "exploitability", "reporting", "validation", "auto"]
+
+
+class CallTimeout(ToolError):
+    """ReTrace did not answer in time. For a read that means nothing; for a write it means the
+    write may have been applied, and `_served` says so (a blind retry would apply it twice)."""
+
+
+class ApiRefusal(Exception):
+    """ReTrace answered the call with an error (HTTP 4xx/5xx, or an `error` object).
+
+    Raised by `_call` and turned into a ToolError by `_served`, after ReTrace's text has been
+    redacted and declared like any other result (it can quote what the caller sent)."""
+
+    def __init__(self, status: int, detail: Any):
+        super().__init__(f"HTTP {status}")
+        self.status = status
+        self.detail = detail
 
 
 def _base() -> str:
@@ -72,36 +108,41 @@ _PROJECT_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 def _pid(project: str) -> str:
     pid = project or os.environ.get("RETRACE_PROJECT", "")
     if not pid:
-        raise ValueError("no project: set RETRACE_PROJECT or pass project=<id> "
-                         "(retrace_projects lists them)")
+        raise ToolError("no project: set RETRACE_PROJECT or pass project=<id> "
+                        "(retrace_projects lists them)")
     if not _PROJECT_ID.fullmatch(pid):
-        raise ValueError(f"invalid project id {pid[:80]!r}: an id is 1-64 letters, digits, '-' "
-                         "or '_' (retrace_projects lists them)")
+        raise ToolError(f"invalid project id {pid[:80]!r}: an id is 1-64 letters, digits, '-' "
+                        "or '_' (retrace_projects lists them)")
     return quote(pid, safe="")
 
 
 def _call(method: str, path: str, body: Optional[Dict[str, Any]] = None,
           params: Optional[Dict[str, Any]] = None) -> Any:
+    """ReTrace's answer. Raises ToolError when the call did not reach ReTrace (the message is
+    this server's own) and ApiRefusal when ReTrace answered with an error."""
     # Second line of defence behind _pid: every path is built here from constants and ids, so a
     # dot segment, a query or a fragment in it can only be an injection.
     if any(seg in (".", "..") for seg in path.split("/")) or "?" in path or "#" in path:
-        return {"error": f"refused: unsafe API path {path[:120]!r}"}
+        raise ToolError(f"refused: unsafe API path {path[:120]!r}")
     try:
         r = requests.request(method, _base() + path, headers=_headers(), json=body,
                              params=params, timeout=_TIMEOUT)
         _FETCHED.set(_FETCHED.get() + 1)
     except requests.ConnectionError:
-        return {"error": f"ReTrace is not reachable at {_base()}. Start it with `retrace` "
-                         "(or set RETRACE_URL)."}
+        raise ToolError(f"ReTrace is not reachable at {_base()}. Start it with `retrace` "
+                        "(or set RETRACE_URL), then retry.") from None
     except requests.Timeout:
-        return {"error": f"ReTrace did not answer within {_TIMEOUT}s"}
+        raise CallTimeout(f"ReTrace did not answer within {_TIMEOUT}s. Retry once; if it "
+                          "repeats, check the ReTrace window for a long-running job.") from None
     try:
         data = r.json()
     except ValueError:
         data = {"raw": r.text[:2000]}
     if r.status_code >= 400:
         err = data.get("error", data) if isinstance(data, dict) else data
-        return {"error": err, "http_status": r.status_code}
+        raise ApiRefusal(r.status_code, err)
+    if isinstance(data, dict) and "error" in data:
+        raise ApiRefusal(r.status_code, data.get("error"))
     return data
 
 
@@ -118,10 +159,22 @@ def _out(data: Any) -> str:
 _FETCHED: contextvars.ContextVar = contextvars.ContextVar("retrace_fetched", default=0)
 
 
+#: Why ReTrace data cannot be redacted here, said in place of the data.
+_NOT_IMPORTABLE = ("the `reforge` package is not importable here, so this result cannot be "
+                   "redacted before it reaches the harness's model. Set REFORGE_PATH to the "
+                   "folder that contains `reforge`.")
+_SETTINGS_UNREADABLE = ("ReTrace's settings file cannot be read (ReTrace refuses to load it and "
+                        "says why when it starts), so this result cannot be redacted before it "
+                        "reaches the harness's model. Fix settings.json, then retry.")
+_NO_GATEWAY = [_NOT_IMPORTABLE]
+
+
 def _gateway():
     """(redact, classify, mask) from the `reforge` package, or None when it is not importable.
 
-    Without it there is no outbound redaction, and ReTrace data is not handed over at all.
+    Without it there is no outbound redaction, and ReTrace data is not handed over at all. An
+    unreadable settings.json makes `reforge.config` raise SystemExit at import: caught too, so a
+    tool call answers instead of ending the server (and the harness's connection) with no word.
     """
     try:
         here = os.path.dirname(os.path.abspath(__file__))
@@ -133,7 +186,11 @@ def _gateway():
         from reforge import model_gateway, redact
 
         return redact.redact, model_gateway.classify, redact._MASK
+    except SystemExit:
+        _NO_GATEWAY[0] = _SETTINGS_UNREADABLE
+        return None
     except Exception:  # noqa: BLE001 - degrade to "withheld", never crash the server
+        _NO_GATEWAY[0] = _NOT_IMPORTABLE
         return None
 
 
@@ -163,9 +220,39 @@ _NARROW = {
 #: Tools that change ReTrace before they answer. Their write has happened by the time the answer
 #: is declared, so a withheld answer must say so: a harness told only "withheld" retries, and the
 #: retry writes again.
-_WRITES = {"retrace_add_finding": lambda k: True, "retrace_record_evidence": lambda k: True,
-           "retrace_record_dataflow": lambda k: True,
-           "retrace_workflow": lambda k: bool(k.get("set_phase"))}
+_WRITES = {"retrace_add_finding", "retrace_record_evidence", "retrace_record_dataflow",
+           "retrace_set_phase"}
+
+#: What a write that timed out says: ReTrace may have applied it before the answer was lost, so a
+#: blind retry could apply it twice. Each names the read that tells whether it happened.
+_WRITE_TIMEOUT = {
+    "": ("ReTrace did not answer {tool} within {timeout}s, and the call MAY HAVE BEEN APPLIED. "
+         "Check before you repeat it."),
+    "retrace_add_finding": (
+        "ReTrace did not answer retrace_add_finding within {timeout}s, and the finding MAY HAVE "
+        "BEEN STORED. Check with retrace_findings before you repeat it; repeating the same title "
+        "and location updates that finding rather than adding one."),
+    "retrace_record_evidence": (
+        "ReTrace did not answer retrace_record_evidence within {timeout}s, and the evidence MAY "
+        "HAVE BEEN RECORDED. Check with retrace_list_evidence (contains= a phrase of the output) "
+        "before you repeat it, or you may record it twice."),
+    "retrace_record_dataflow": (
+        "ReTrace did not answer retrace_record_dataflow within {timeout}s, and the chain MAY HAVE "
+        "BEEN RECORDED. Check with retrace_graph_gaps or retrace_source_to_sink before you "
+        "repeat it."),
+    "retrace_set_phase": (
+        "ReTrace did not answer retrace_set_phase within {timeout}s; the phase MAY HAVE BEEN "
+        "SET. Check with retrace_workflow before you repeat it."),
+}
+
+
+#: Data classes by sensitivity (model_gateway.DataClass), for "the higher of two".
+_SENSITIVITY = ("metadata", "findings", "derived_analysis", "artifact_bytes")
+
+
+def _higher(a: str, b: str) -> str:
+    rank = {c: i for i, c in enumerate(_SENSITIVITY)}
+    return max((a, b), key=lambda c: rank.get(c, len(_SENSITIVITY)))
 
 
 def _data_class(tool: str, text: str, classify) -> str:
@@ -175,77 +262,111 @@ def _data_class(tool: str, text: str, classify) -> str:
     return classify(text).value
 
 
+def _sent_class(tool: str, original: str, sent: str, classify) -> str:
+    """The class declared for what leaves: the string actually sent, and the source window it was
+    cut from, whichever is higher. Redaction shortens text, so a cut taken after redaction can
+    reach past the window classified before it (S-L1)."""
+    return _higher(_data_class(tool, sent, classify), _data_class(tool, original, classify))
+
+
 def _declare(tool: str, project: str, data_class: str, payload: int, sent: int,
              redactions: int) -> str:
     """"" when ReTrace releases it, else why not."""
-    verdict = _call("POST", "/egress/harness", {
-        "tool": tool, "project_id": project, "data_class": data_class,
-        "payload_chars": payload, "sent_chars": sent, "redactions": redactions})
-    if isinstance(verdict, dict) and not verdict.get("error") and verdict.get("allowed"):
+    try:
+        verdict = _call("POST", "/egress/harness", {
+            "tool": tool, "project_id": project, "data_class": data_class,
+            "payload_chars": payload, "sent_chars": sent, "redactions": redactions})
+    except ApiRefusal as exc:
+        detail = exc.detail.get("message") if isinstance(exc.detail, dict) else exc.detail
+        return str(detail or f"ReTrace refused the declaration (HTTP {exc.status})")[:300]
+    except ToolError as exc:
+        return str(exc)[:300]
+    if isinstance(verdict, dict) and verdict.get("allowed"):
         return ""
-    why = ""
-    if isinstance(verdict, dict):
-        why = str(verdict.get("reason") or verdict.get("error") or "")
+    why = str(verdict.get("reason") or "") if isinstance(verdict, dict) else ""
     return why or "no answer from ReTrace"
 
 
 def _hand_over(tool: str, project: str, text: str, wrote: bool = False) -> str:
-    """Redact, cut, declare; return what the harness may see, or why it sees nothing."""
+    """Redact, cut, declare; return what the harness may see.
+
+    A write whose answer is withheld returns "done: ... withheld" (the write happened; a retry
+    would write again). A read whose answer is withheld raises ToolError: the harness got
+    nothing it can use, and must not take the refusal for data."""
     done = (f"done: {tool} was applied in ReTrace, but " if wrote else "")
     retry = (" Do not repeat the call: it would apply again." if wrote else "")
     gateway = _gateway()
     if gateway is None:
-        return ((done or "withheld: ") + "the `reforge` package is not importable here, so this "
-                "result cannot be redacted before it reaches the harness's model. Set "
-                "REFORGE_PATH to the folder that contains `reforge`." + retry)
+        msg = (done or "withheld: ") + _NO_GATEWAY[0] + retry
+        if wrote:
+            return msg
+        raise ToolError(msg)
     redact, classify, mask = gateway
     original = text[:CAP]
     sent = redact(text)
     sent = sent[:CAP] + ("\n…(truncated)" if len(sent) > CAP else "")
-    why = _declare(tool, project, _data_class(tool, original, classify), len(original),
+    why = _declare(tool, project, _sent_class(tool, original, sent, classify), len(original),
                    len(sent), sent.count(mask))
     if why:
-        head = done + "its result is withheld" if wrote else \
-            "withheld: ReTrace did not release this result to the external harness"
-        return (head + f" ({why}). The egress ledger records the refusal."
-                + retry + ("" if wrote else (" " + _NARROW.get(tool, "")).rstrip()))
+        if wrote:
+            return (done + f"its result is withheld ({why}). The egress ledger records the "
+                    "refusal." + retry)
+        raise ToolError("withheld: ReTrace did not release this result to the external harness "
+                        f"({why}). The egress ledger records the refusal."
+                        + (" " + _NARROW.get(tool, "")).rstrip())
     return sent
 
 
+def _refusal_message(tool: str, project: str, exc: ApiRefusal) -> str:
+    """What the harness is told when ReTrace answered `tool` with an error.
+
+    ReTrace's text says what to fix (a CONFIRMED finding with no cited record, an unknown
+    phase), but it is ReTrace data and may quote what was sent, so it leaves like a result:
+    redacted, cut, declared. Withheld, the harness still learns the status and the tool."""
+    head = f"ReTrace refused {tool}" + (f" (HTTP {exc.status})" if exc.status >= 400 else "")
+    detail = exc.detail
+    if isinstance(detail, dict):
+        detail = detail.get("message") or detail.get("detail") or detail
+    text = detail if isinstance(detail, str) else json.dumps(detail, ensure_ascii=False,
+                                                             default=str)
+    gateway = _gateway()
+    if gateway is None:
+        return head + ". Its reason is withheld: " + _NO_GATEWAY[0]
+    redact, classify, mask = gateway
+    original = text[:ERROR_CAP]
+    sent = redact(text)[:ERROR_CAP]
+    data_class = _higher(classify(sent, by_size=False).value,
+                         classify(original, by_size=False).value)
+    why = _declare(tool + ".error", project, data_class, len(original), len(sent),
+                   sent.count(mask))
+    if why:
+        return head + f". Its reason is withheld ({why}); the egress ledger records the refusal."
+    return f"{head}: {sent}"
+
+
 def _served(fn):
-    """Every tool's result leaves through here (see the module docstring)."""
+    """Every tool's result leaves through here (see the module docstring). A refusal raised by
+    the tool or by `_call` is a ToolError; ReTrace's own error text is gated on the way out."""
     @functools.wraps(fn)
     def wrapper(*a, **k):
         token = _FETCHED.set(0)
         try:
-            out = fn(*a, **k)
+            try:
+                out = fn(*a, **k)
+            except ApiRefusal as exc:
+                raise ToolError(_refusal_message(fn.__name__, _ledger_project(k), exc)) from None
+            except CallTimeout:
+                if fn.__name__ not in _WRITES:
+                    raise
+                raise ToolError(_WRITE_TIMEOUT.get(fn.__name__, _WRITE_TIMEOUT[""]).format(
+                    tool=fn.__name__, timeout=_TIMEOUT)) from None
             fetched = _FETCHED.get()
         finally:
             _FETCHED.reset(token)
         if not fetched:
             return out
-        wrote = bool(_WRITES.get(fn.__name__, lambda _k: False)(k)) and not _is_error(out)
-        return _hand_over(fn.__name__, _ledger_project(k), str(out), wrote=wrote)
-    return wrapper
-
-
-def _is_error(out: Any) -> bool:
-    """Whether a result is ReTrace's refusal (`{"error": ...}`): then nothing was written."""
-    try:
-        parsed = json.loads(out) if isinstance(out, str) else out
-    except ValueError:
-        return False
-    return isinstance(parsed, dict) and "error" in parsed
-
-
-def _safe(fn):
-    """Turn a missing project id into a readable tool result instead of an exception."""
-    @functools.wraps(fn)
-    def wrapper(*a, **k):
-        try:
-            return fn(*a, **k)
-        except ValueError as exc:
-            return str(exc)
+        return _hand_over(fn.__name__, _ledger_project(k), str(out),
+                          wrote=fn.__name__ in _WRITES)
     return wrapper
 
 
@@ -259,7 +380,6 @@ def retrace_projects() -> str:
 
 @mcp.tool()
 @_served
-@_safe
 def retrace_assessment(project: str = "") -> str:
     """Deterministic assessment snapshot: target profile, risk band with its reasoning, findings
     split into vulnerabilities/hardening/informational, attack surface, coverage, workflow phase
@@ -269,20 +389,31 @@ def retrace_assessment(project: str = "") -> str:
 
 @mcp.tool()
 @_served
-@_safe
-def retrace_workflow(set_phase: str = "", project: str = "") -> str:
-    """Current workflow phase (triage → classification → imports → attack surface → vuln hunting
-    → exploitability → reporting → validation) with objective and required evidence. Pass
-    set_phase to pin one, or 'auto' to unpin."""
-    args = {"set": set_phase} if set_phase else {}
+def retrace_workflow(project: str = "") -> str:
+    """Read the current workflow phase (triage → classification → imports → attack surface →
+    vuln hunting → exploitability → reporting → validation): its objective, recommended tools,
+    required evidence, next steps, and whether it is pinned. Changes nothing; to pin a phase
+    use retrace_set_phase."""
     return _out(_call("POST", f"/projects/{_pid(project)}/agent-tools/workflow_status",
-                      {"args": args}))
+                      {"args": {}}))
+
+
+@mcp.tool()
+@_served
+def retrace_set_phase(phase: Phase, project: str = "") -> str:
+    """Pin the project's workflow phase, or pass 'auto' to let ReTrace derive it from the
+    evidence again. Writes to the project: use it when the work has moved on (for example to
+    'exploitability' once a sink is confirmed reachable). Returns the phase guidance, as
+    retrace_workflow does."""
+    if phase not in PHASES:
+        raise ToolError(f"unknown phase {str(phase)[:40]!r}; one of: {', '.join(PHASES)}")
+    return _out(_call("POST", f"/projects/{_pid(project)}/agent-tools/workflow_status",
+                      {"args": {"set": phase}}))
 
 
 # --------------------------------------------------------------------------- evidence
 @mcp.tool()
 @_served
-@_safe
 def retrace_record_evidence(tool: str, output: str, args_json: str = "{}", agent: str = "",
                             project: str = "") -> str:
     """Record evidence that did not come from an MCP call the hook already captured - a pasted
@@ -294,13 +425,26 @@ def retrace_record_evidence(tool: str, output: str, args_json: str = "{}", agent
         args = json.loads(args_json or "{}")
     except ValueError:
         args = {"raw_args": args_json}
-    return _out(_call("POST", f"/projects/{_pid(project)}/evidence",
-                      {"tool": tool, "args": args, "output": output, "agent": agent}))
+    pid = _pid(project)
+    # ReTrace keeps at most MAX_EVIDENCE_CHARS of one record (agent_bridge._MAX_RAW) and refuses
+    # a request body over 4 MiB: cut here, so a large pasted log is recorded, marked truncated,
+    # instead of refused whole.
+    output = output or ""
+    cut = len(output) > MAX_EVIDENCE_CHARS
+    if cut:
+        output = output[:MAX_EVIDENCE_CHARS]
+    reply = _call("POST", f"/projects/{pid}/evidence",
+                  {"tool": tool, "args": args, "output": output, "agent": agent})
+    if cut and isinstance(reply, dict):
+        reply = {**reply, "truncated": True,
+                 "note": f"output cut to its first {MAX_EVIDENCE_CHARS:,} characters before it "
+                         "was sent; record the rest as a separate piece of evidence if it "
+                         "matters"}
+    return _out(reply)
 
 
 @mcp.tool()
 @_served
-@_safe
 def retrace_list_evidence(contains: str = "", limit: int = 40, project: str = "") -> str:
     """List evidence records (id, tool, summary, location), newest first; filter by substring."""
     data = _call("GET", f"/projects/{_pid(project)}/evidence")
@@ -316,7 +460,6 @@ def retrace_list_evidence(contains: str = "", limit: int = 40, project: str = ""
 # --------------------------------------------------------------------------- findings
 @mcp.tool()
 @_served
-@_safe
 def retrace_add_finding(title: str, cwe: str, location: str, plain: str, description: str,
                         severity: str = "MEDIUM", status: str = "HYPOTHESIS",
                         evidence_refs: List[str] | None = None, impact: str = "",
@@ -349,7 +492,6 @@ def retrace_add_finding(title: str, cwe: str, location: str, plain: str, descrip
 
 @mcp.tool()
 @_served
-@_safe
 def retrace_findings(status: str = "", min_severity: str = "", project: str = "") -> str:
     """Findings in their admitted shape (status, potential vs confirmed severity, CVSS when
     justified, evidence refs, origin). Filter by status or minimum severity."""
@@ -359,7 +501,6 @@ def retrace_findings(status: str = "", min_severity: str = "", project: str = ""
 
 @mcp.tool()
 @_served
-@_safe
 def retrace_validate_findings(project: str = "") -> str:
     """ReTrace's deterministic validator over every finding: the engine's verdict
     (`engine_status`, the same one stored as `deterministic_review`), confidence, and for each
@@ -370,7 +511,6 @@ def retrace_validate_findings(project: str = "") -> str:
 
 @mcp.tool()
 @_served
-@_safe
 def retrace_graph_gaps(project: str = "") -> str:
     """Evidence Graph gaps: dangerous sinks never validated, and HIGH/CRITICAL findings with too
     little evidence. The natural to-do list for the next static/dynamic round."""
@@ -381,7 +521,6 @@ def retrace_graph_gaps(project: str = "") -> str:
 
 @mcp.tool()
 @_served
-@_safe
 def retrace_source_to_sink(project: str = "") -> str:
     """Candidate source→sink chains ReTrace derived from the binary's sources and sinks
     (low confidence until refined with a call site and evidence)."""
@@ -391,7 +530,6 @@ def retrace_source_to_sink(project: str = "") -> str:
 # --------------------------------------------------------------------------- analysis helpers
 @mcp.tool()
 @_served
-@_safe
 def retrace_record_dataflow(source: str, sink: str, function: str = "", callsite: str = "",
                             argument: str = "", validation_seen: bool = False,
                             confirmed_dynamic: bool = False,
@@ -407,7 +545,6 @@ def retrace_record_dataflow(source: str, sink: str, function: str = "", callsite
 
 @mcp.tool()
 @_served
-@_safe
 def retrace_exploitability(vuln_class: str, reachable: str = "unknown",
                            controllable: str = "unknown", project: str = "") -> str:
     """Exploitability verdict combining the bug class, the binary's missing mitigations (read
@@ -419,7 +556,6 @@ def retrace_exploitability(vuln_class: str, reachable: str = "unknown",
 
 @mcp.tool()
 @_served
-@_safe
 def retrace_methodology(query: str = "", vuln_class: str = "", k: int = 4,
                         project: str = "") -> str:
     """ReTrace's methodology library. With vuln_class: a hunting checklist for that class
@@ -435,7 +571,6 @@ def retrace_methodology(query: str = "", vuln_class: str = "", k: int = 4,
 
 @mcp.tool()
 @_served
-@_safe
 def retrace_raw_export(save_to: str, project: str = "") -> str:
     """Write the whole investigation as one Markdown document (target, findings, strings, imports,
     evidence, graph) and return its path - too large to return inline. Input for the reporter.
@@ -445,23 +580,23 @@ def retrace_raw_export(save_to: str, project: str = "") -> str:
     nothing is overwritten. It is unredacted project data and stays in the engagement folder."""
     path, refused = _export_path(_pid(project), save_to)
     if refused:
-        return refused
+        raise ToolError(refused)
     data = _call("GET", f"/projects/{_pid(project)}/raw-export")
     if not isinstance(data, dict) or "markdown" not in data:
-        return _out(data)
+        raise ToolError("ReTrace's raw export answered without a document; nothing was written. "
+                        "Retry once; if it repeats, export from the ReTrace window instead.")
     # The file is unredacted, and the harness can read any file it is pointed at, so the dump is
     # declared at its own class BEFORE it is written, and written only if the profile allows it.
     refused = _declare_dump(_pid(project), str(data["markdown"]))
     if refused:
-        # This message is ours and carries no ReTrace data: returned as it is, not gated.
-        _FETCHED.set(0)
-        return refused
+        # This message is ours and carries no ReTrace data: raised as it is, not gated.
+        raise ToolError(refused)
     try:
         # "x": never overwrite, and never follow a link planted at the final name.
         with open(path, "x", encoding="utf-8") as fh:
             fh.write(data["markdown"])
     except FileExistsError:
-        return f"refused: {path} already exists; pass a new file name"
+        raise ToolError(f"refused: {path} already exists; pass a new file name") from None
     return _out({"saved_to": path, "bytes": data.get("bytes")})
 
 
@@ -469,6 +604,9 @@ def _declare_dump(pid: str, markdown: str) -> str:
     """"" when the profile lets the unredacted dump be written where the harness can read it."""
     gateway = _gateway()
     if gateway is None:
+        if _NO_GATEWAY[0] is _SETTINGS_UNREADABLE:
+            return ("refused: the export was not written. ReTrace's settings file cannot be "
+                    "read, so the dump cannot be classified. Fix settings.json, then retry.")
         return ("refused: the export was not written. The `reforge` package is not importable "
                 "here, so the dump cannot be classified. Set REFORGE_PATH.")
     _redact, classify, _mask = gateway
@@ -503,6 +641,13 @@ def _export_dir(pid: str) -> Optional[str]:
         from reforge import workspace
 
         return os.path.realpath(str(workspace.project_dir(pid) / "exports"))
+    except SystemExit:
+        # reforge refuses to load an unreadable settings.json with SystemExit; that must not end
+        # this server. Said without the file's content.
+        raise ToolError("refused: ReTrace's settings file cannot be read (ReTrace refuses to "
+                        "load it and says why when it starts), so the project's export folder "
+                        f"is unknown. Fix settings.json, or set {EXPORT_DIR_ENV} to an absolute "
+                        "folder.") from None
     except Exception:  # noqa: BLE001 - a broken reforge must not take the server down
         return None
 

@@ -28,7 +28,7 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 log = logging.getLogger("reforge.mcp_manifest")
 
@@ -156,12 +156,38 @@ class ServerManifest(BaseModel):
                     "dangerous value on purpose: forgetting to classify a tool must not make it "
                     "safe.")
     tools: List[ToolDeclaration] = Field(default_factory=list)
+    classify_only: List[ToolDeclaration] = Field(
+        default_factory=list,
+        description="Tools reviewed and classified, but NOT allow-listed: a third-party build of "
+                    "the server offers them, the bundled one does not. Under an allow-listing "
+                    "manifest they stay refused, and the refusal carries their reviewed class and "
+                    "capability instead of the unknown-tool default. They never change a decision "
+                    "that allows a tool: under `allow_undeclared_tools` they are undeclared tools "
+                    "like any other, at `default_risk_class`. Nothing else reads them: they are "
+                    "not in `tools`, so no permission rule, preload or catalogue entry is "
+                    "generated for them. A name may not be in both lists.")
+
+    @model_validator(mode="after")
+    def _classify_only_is_not_allow_listed(self) -> "ServerManifest":
+        listed = {t.name.strip().casefold() for t in self.tools}
+        both = sorted(t.name for t in self.classify_only if t.name.strip().casefold() in listed)
+        if both:
+            raise ValueError(f"tools both allow-listed and classify-only: {both}")
+        return self
 
     def tool(self, name: str) -> Optional[ToolDeclaration]:
         """The declaration for `name`, matched after strip and casefold: `debugrun ` is DebugRun,
         not an undeclared tool that a heuristic or a default could class lower (W2-16 F2)."""
         key = str(name or "").strip().casefold()
         for declared in self.tools:
+            if declared.name.strip().casefold() == key:
+                return declared
+        return None
+
+    def classified(self, name: str) -> Optional[ToolDeclaration]:
+        """The classify-only declaration for `name` (same matching as `tool`), or None."""
+        key = str(name or "").strip().casefold()
+        for declared in self.classify_only:
             if declared.name.strip().casefold() == key:
                 return declared
         return None
@@ -248,6 +274,22 @@ class ManifestRegistry:
             }
 
         declared = manifest.tool(tool)
+        classified = manifest.classified(tool) if declared is None else None
+        if classified is not None and not manifest.allow_undeclared_tools:
+            # Reviewed and classified, not allow-listed: refused, but the refusal says what the
+            # tool is (its reviewed class, raised by the name floor) rather than "unknown".
+            return {
+                "allowed": False,
+                "risk_class": with_name_floor(classified.risk_class, name_heuristic),
+                "source": "manifest",
+                "reason": (f"'{tool}' is classified in the manifest for server '{server}' "
+                           f"(version {manifest.version}) but not allow-listed: the bundled "
+                           "server does not offer it, so it is refused until it is reviewed "
+                           "for the allow-list"),
+                "server_version": manifest.version,
+                "capability": classified.capability,
+                "requires_approval_always": True,
+            }
         if declared is None:
             if manifest.declares_tools() and not manifest.allow_undeclared_tools:
                 # Allow-list: a manifested server that did not declare this tool does not get to
