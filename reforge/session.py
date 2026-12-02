@@ -631,13 +631,26 @@ class Session:
 
 
 
+def ownerless_projects_restricted() -> bool:
+    """Whether a project with no owner is hidden from principals without `project:share`.
+
+    Owner decision Q3 (2026-12-02). A project created before ownership existed has no owner. On
+    the workstation profile there is one analyst, whose history it is: it stays visible to anyone
+    who can read projects. On any other profile (`team`) it is visible only to a principal holding
+    `project:share` until one of them assigns an owner (`POST /api/projects/{pid}/owner`): on a
+    shared install "everyone who can read projects" is every analyst of every engagement. A profile
+    this cannot read counts as shared."""
+    return str(getattr(config, "DEPLOYMENT_PROFILE", "") or "") != "workstation"
+
+
 def can_access(principal, session) -> bool:
     """Whether `principal` may see `session` at all.
 
     Access is granted by being the owner, by being named a member, or by holding a permission that
     is inherently cross-project (deleting or sharing any project implies seeing it). An ownerless
-    project - created before ownership existed - is visible to anyone who can read projects: the
-    alternative is locking analysts out of their own history on upgrade.
+    project - created before ownership existed - is visible to anyone who can read projects on the
+    workstation profile (the alternative is locking the analyst out of their own history on
+    upgrade), and only to `project:share` holders on `team` (`ownerless_projects_restricted`).
     """
     from .identity import Permission
 
@@ -645,6 +658,8 @@ def can_access(principal, session) -> bool:
         return False
     owner = getattr(session, "owner", "") or ""
     if not owner:
+        if ownerless_projects_restricted():
+            return principal.can(Permission.PROJECT_SHARE)
         return True
     if principal.subject == owner or principal.subject in (getattr(session, "members", {}) or {}):
         return True
@@ -750,23 +765,32 @@ class SessionStore:
 
         if not principal.can(Permission.PROJECT_READ):
             return []
+        restricted = ownerless_projects_restricted()
         # Someone who may delete or share ANY project sees all of them; that is what those
-        # permissions mean, and filtering them out here would contradict the model.
-        if principal.can(Permission.PROJECT_DELETE) or principal.can(Permission.PROJECT_SHARE):
+        # permissions mean, and filtering them out here would contradict the model. On `team`, an
+        # ownerless project is the one exception: `project:share` only (`can_access`).
+        if principal.can(Permission.PROJECT_SHARE) or (
+                principal.can(Permission.PROJECT_DELETE) and not restricted):
             return self.list_projects()
-        try:
-            from . import db
+        if not principal.can(Permission.PROJECT_DELETE):
+            try:
+                from . import db
 
-            return db.list_projects_owned_by([principal.subject] if principal.subject else [])
-        except Exception:
-            # The query needs migration 1. If it is not applied - an old database, a failed
-            # migration - fall back to the scan rather than showing the analyst nothing.
-            out = []
-            for row in self.list_projects():
-                session = self.get(row.get("id", ""))
-                if session is None or can_access(principal, session):
-                    out.append(row)
-            return out
+                return db.list_projects_owned_by(
+                    [principal.subject] if principal.subject else [],
+                    include_ownerless=not restricted)
+            except Exception:
+                # The query needs migration 1. If it is not applied - an old database, a failed
+                # migration - fall back to the scan rather than showing the analyst nothing.
+                pass
+        # The scan, project by project: also the answer for `project:delete` without
+        # `project:share` on `team`, which sees every owned project but no ownerless one.
+        out = []
+        for row in self.list_projects():
+            session = self.get(row.get("id", ""))
+            if session is None or can_access(principal, session):
+                out.append(row)
+        return out
 
     def get(self, sid: str) -> Optional[Session]:
         """The live project `sid`, or None.

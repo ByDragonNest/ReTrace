@@ -1532,28 +1532,21 @@ def test_settings_are_saved_atomically(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("content", ['{"local_model": "m",}', "[1, 2]", '"text"', "{not json"])
-def test_an_unreadable_settings_file_refuses_cloud_calls(tmp_path, content):
-    """N1: a trailing comma used to reset everything silently, the ceiling to unlimited."""
+def test_an_unreadable_settings_file_refuses_to_start(tmp_path, content):
+    """N1: a trailing comma used to reset everything silently, the ceiling to unlimited. It then
+    started on the defaults with every cloud call refused; since owner decision Q4 (2026-12-02)
+    ReTrace refuses to start at all, naming the file and the parser position, never the content."""
     from reforge import settings as settings_mod
     (tmp_path / settings_mod.SETTINGS_FILENAME).write_text(content, encoding="utf-8")
-    _s, notes, dropped = settings_mod.load_report(tmp_path, environ={})
-    assert settings_mod.SETTINGS_FILENAME in dropped
-    message = settings_mod.budget_unreadable_message(dropped)
-    assert message.startswith("settings.json could not be read")
-    assert any("unreadable" in n for n in notes)
-    assert not any("local_model" in n and '"m"' in n for n in notes)  # no content echoed
+    with pytest.raises(settings_mod.SettingsFileUnreadable) as info:
+        settings_mod.load_report(tmp_path, environ={})
+    message = str(info.value)
+    assert message.startswith("ReTrace refuses to start: the settings file ")
+    assert str(tmp_path / settings_mod.SETTINGS_FILENAME) in message
+    assert content not in info.value.reason and "local_model" not in message  # no content echoed
     # A readable file sets nothing of the kind.
     (tmp_path / settings_mod.SETTINGS_FILENAME).write_text('{"local_model": "m"}', "utf-8")
     assert settings_mod.budget_unreadable_message(settings_mod.load_report(
         tmp_path, environ={})[2]) == ""
 
 
-def test_an_unreadable_settings_file_is_shown_and_refuses(monkeypatch, tmp_path, api):
-    from reforge import settings as settings_mod
-    message = settings_mod.budget_unreadable_message([settings_mod.SETTINGS_FILENAME])
-    monkeypatch.setattr(config, "PROJECT_BUDGET_UNREADABLE", message, raising=False)
-    assert api.get("/api/status").json()["settings_problem"] == message
-    fake = _ScriptedModel(usage={"input_tokens": 1, "output_tokens": 1})
-    _, events = _turn(monkeypatch, tmp_path, provider="anthropic", model="claude-sonnet-4-5",
-                      ceiling=0.0, fake=fake)
-    assert fake.calls == [] and _budget_notes(events)

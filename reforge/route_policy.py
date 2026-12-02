@@ -77,6 +77,8 @@ ROUTE_PERMISSIONS: Dict[Tuple[str, str], Policy] = {
     ("POST", "/api/projects"): Permission.PROJECT_CREATE.value,
     ("DELETE", "/api/projects/{pid}"): Permission.PROJECT_DELETE.value,
     ("POST", "/api/sessions"): Permission.PROJECT_CREATE.value,
+    # Assign an owner to a project created before ownership existed (owner decision Q3).
+    ("POST", "/api/projects/{pid}/owner"): Permission.PROJECT_SHARE.value,
 
     # --- running analysis -------------------------------------------------------------------
     # `target` chooses which binary is analysed. It was unguarded.
