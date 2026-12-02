@@ -678,16 +678,64 @@ def test_spawned_processes_are_killed_when_the_server_stops(frida_env):
     assert frida_srv._SPAWNED == {}
 
 
-def test_sigterm_kills_the_spawned_processes_before_exiting(frida_env):
+class _Exited(BaseException):
+    """What the fake os._exit raises in a test, so the test process survives."""
+
+
+@pytest.fixture()
+def fake_exit(monkeypatch):
+    def _exit(code):
+        raise _Exited(code)
+
+    monkeypatch.setattr(os, "_exit", _exit)
+
+
+def test_sigterm_kills_the_spawned_processes_before_exiting(frida_env, fake_exit):
     import signal as _signal
 
     frida_srv, _root, _target = frida_env
     fake = _FakeFrida([])
     frida_srv._track(fake, 4242)
-    with pytest.raises(SystemExit) as exc:
+    with pytest.raises(_Exited) as exc:
         frida_srv._on_terminate(_signal.SIGTERM, None)
-    assert exc.value.code == 128 + _signal.SIGTERM
+    assert exc.value.args == (128 + _signal.SIGTERM,)
     assert ("kill", 4242) in fake.log
+
+
+def test_a_sigterm_inside_the_reforge_import_guard_still_ends_the_server(frida_env, fake_exit,
+                                                                        monkeypatch):
+    """NEW-1 (poc_sigterm.py): the handler raised SystemExit, and a signal landing inside fuzz's
+    reforge import guard (`except SystemExit`) was swallowed; the server kept running."""
+    import signal as _signal
+
+    frida_srv, _root, _target = frida_env
+    fuzz = sys.modules["fuzz_mcp"]
+
+    def interrupted():
+        frida_srv._on_terminate(_signal.SIGTERM, None)
+
+    monkeypatch.setitem(sys.modules, "_reforge_locator",
+                        types.SimpleNamespace(ensure_reforge=interrupted))
+    with pytest.raises(_Exited):
+        fuzz._retrace_roots()
+
+
+def test_the_reforge_guard_catches_system_exit_only_around_the_import(monkeypatch):
+    """A SystemExit raised after the import (by anything else) is not fuzz's to swallow."""
+    fuzz = _fuzz()
+
+    class _Workspace:
+        @staticmethod
+        def workspace_dir():
+            raise SystemExit(3)
+
+    monkeypatch.setitem(sys.modules, "_reforge_locator",
+                        types.SimpleNamespace(ensure_reforge=lambda: ("/x", [])))
+    import reforge
+    monkeypatch.setattr(reforge, "workspace", _Workspace, raising=False)
+    monkeypatch.setitem(sys.modules, "reforge.workspace", _Workspace)
+    with pytest.raises(SystemExit):
+        fuzz._retrace_roots()
 
 
 # --------------------------------------------------------------------------- round 1: fuzz
@@ -745,13 +793,28 @@ def test_signature_parsing_never_fails_on_junk(tmp_path, junk):
 
 
 @pytest.mark.parametrize("name", ["nohup", "xargs", "arch", "xcrun", "forfiles.exe",
-                                  "msbuild.exe", "pcalua.exe", "cmstp.exe", "jsc"])
+                                  "msbuild.exe", "pcalua.exe", "cmstp.exe", "jsc", "scp", "sftp",
+                                  "rsync", "tar", "zip", "screen", "less", "ed", "at"])
 def test_launchers_are_refused_by_name(interp_env, name):
     fuzz, _shell, root = interp_env
     f = root / name
     f.write_bytes(b"\x7fELF launcher")
     real, why = fuzz.confine_binary(str(f))
     assert real is None and "interpreter or launcher" in why
+
+
+def test_a_name_refusal_says_how_to_assess_a_product_with_that_name(interp_env):
+    """NEW-2: a vendor's own patched scp is a legitimate target; the refusal says what to do."""
+    fuzz, _shell, root = interp_env
+    f = root / "scp"
+    f.write_bytes(b"\x7fELF the vendor's scp")
+    real, why = fuzz.confine_binary(str(f), "frida")
+    assert real is None
+    assert "If this file IS the product under assessment" in why
+    assert "copy it under another name inside the target root" in why
+    renamed = root / "vendor-scp"
+    renamed.write_bytes(f.read_bytes())
+    assert fuzz.confine_binary(str(renamed), "frida") == (os.path.realpath(renamed), "")
 
 
 # --------------------------------------------------------------------------- round 2: fail closed
@@ -857,7 +920,7 @@ def test_the_signing_identity_in_a_trace_is_labelled_unverified(frida_env, monke
                                 "verified": False}
 
 
-def test_a_sigterm_while_the_spawn_table_is_locked_does_not_deadlock(frida_env):
+def test_a_sigterm_while_the_spawn_table_is_locked_does_not_deadlock(frida_env, fake_exit):
     """N5: the handler runs on the thread that may hold the lock (inside _track or _kill)."""
     import signal as _signal
     import threading
@@ -871,8 +934,8 @@ def test_a_sigterm_while_the_spawn_table_is_locked_does_not_deadlock(frida_env):
         with frida_srv._SPAWNED_LOCK:              # as if the signal landed inside _track
             try:
                 frida_srv._on_terminate(_signal.SIGTERM, None)
-            except SystemExit as exc:
-                outcome["code"] = exc.code
+            except _Exited as exc:
+                outcome["code"] = exc.args[0]
 
     worker = threading.Thread(target=interrupted_inside_the_lock, daemon=True)
     worker.start()
