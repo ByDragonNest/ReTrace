@@ -93,23 +93,23 @@ def test_the_sign_in_link_names_the_address_it_is_given():
 # --------------------------------------------------------------------------- browser sessions
 def test_a_session_expires_on_the_server_and_can_be_revoked():
     browser_session.clear()
-    sid, check = browser_session.create("t", now=1000.0)
+    sid, check = browser_session.create(now=1000.0)
     assert sid != check and len(sid) >= 40
     live = browser_session.lookup(sid, now=1001.0)
     assert live and browser_session.check_ok(live, check)
     assert not browser_session.check_ok(live, "x" * len(check))
     assert not browser_session.check_ok(live, "")
     assert browser_session.lookup(sid, now=1000.0 + browser_session.SESSION_TTL_S + 1) is None
-    sid2, _ = browser_session.create("t")
+    sid2, _ = browser_session.create()
     assert browser_session.revoke(sid2) and browser_session.lookup(sid2) is None
     assert browser_session.lookup("") is None and browser_session.lookup("x" * 500) is None
 
 
 def test_the_session_table_is_bounded_and_holds_no_usable_id():
     browser_session.clear()
-    first, _ = browser_session.create("t")
+    first, _ = browser_session.create()
     for _ in range(browser_session.MAX_SESSIONS):
-        browser_session.create("t")
+        browser_session.create()
     assert len(browser_session._sessions) == browser_session.MAX_SESSIONS
     assert browser_session.lookup(first) is None, "the oldest session is dropped"
     assert first not in browser_session._sessions
@@ -237,7 +237,7 @@ def app_state(state, monkeypatch):
     monkeypatch.setattr(config, "OPERATING_PROFILE", "frontier")
     monkeypatch.setattr(agent_bridge, "_decl_times", {})
     monkeypatch.setattr(server, "_USED_LOGIN_CODES", {})
-    monkeypatch.setattr(server, "_sign_in_limiter", server._RateLimiter())
+    monkeypatch.setattr(server, "_sign_in_failures", server._RateLimiter())
     return server
 
 
@@ -315,9 +315,22 @@ def test_loading_the_page_from_loopback_no_longer_hands_out_a_session(app_state)
     with _client(app_state) as c:
         r = c.get("/")
         assert r.status_code == 200 and "reforge_token=" not in r.headers.get("set-cookie", "")
+    # Round 2: nor to a caller with the token in the header. Its session's check value could
+    # never reach a page, so it only filled the session table; the header keeps full rights.
     with _analyst(app_state) as c:
-        cookie = c.get("/").headers.get("set-cookie", "")
-        assert "reforge_token=" in cookie and config.AUTH_TOKEN not in cookie
+        assert "reforge_token=" not in c.get("/").headers.get("set-cookie", "")
+        assert c.get("/api/whoami").json()["auth_method"] == "local"
+
+
+def test_header_clients_cannot_evict_the_analysts_session(app_state):
+    """Round 2: 64 `GET /` with the token in the header created 64 sessions whose check value
+    nobody received, and the cap dropped the analyst's own."""
+    with _client(app_state, loopback=False) as c:
+        sid, check = _sign_in(c)
+        with _analyst(app_state, loopback=False) as proxy:
+            for _ in range(browser_session.MAX_SESSIONS + 5):
+                proxy.get("/")
+        assert c.get("/api/whoami", headers={CHECK: check}).json()["auth_method"] == "session"
 
 
 def test_a_sign_in_gives_a_session_never_the_access_token(app_state, project):
@@ -398,15 +411,23 @@ def test_a_sign_in_link_works_once(app_state):
             "set-cookie", ""), "a sign-in link must work once"
 
 
-def test_sign_in_attempts_are_rate_limited_and_not_logged_one_by_one(app_state, caplog):
-    """Review L6."""
+def test_refused_sign_ins_are_rate_limited_but_a_valid_link_always_works(app_state, caplog):
+    """Review L6, changed in round 2. The limit used to count every attempt per client, and every
+    loopback caller is 127.0.0.1: ten junk codes a minute from any local process kept the analyst
+    from ever signing in (this test then asserted that a valid code past the limit was NOT
+    checked). Now the code is verified first and a valid unused one is always accepted; only
+    refusals are counted, and past the limit a refusal answers 429."""
     with caplog.at_level("INFO"), _client(app_state) as c:
-        for i in range(app_state._SIGN_IN_ATTEMPTS_PER_MINUTE):
+        for i in range(app_state._SIGN_IN_FAILURES_PER_MINUTE):
             assert c.get(f"/?login=1.{i}.junk").status_code == 200
+        assert c.get("/?login=1.x.junk").status_code == 429
+        assert c.get("/?token=not-the-token").status_code == 429
         good = c.get(f"/?login={auth.mint_login_code(config.AUTH_TOKEN)}")
-        assert good.status_code == 200, "past the limit even a valid code is not checked"
-    assert not [r for r in caplog.records if "sign-in link was refused" in r.getMessage()
-                and r.levelno >= 20]
+        assert good.status_code == 303, "a valid link must work whatever junk came before it"
+        assert "reforge_token=" in good.headers.get("set-cookie", "")
+        assert good.headers["location"].startswith(f"/#{browser_session.FRAGMENT_KEY}=")
+        assert c.get("/").status_code == 200, "the page itself is never rate-limited"
+    assert not [r for r in caplog.records if "sign-in" in r.getMessage() and r.levelno >= 20]
 
 
 def test_the_sign_in_link_is_printed_not_logged_and_names_the_served_address(
@@ -544,6 +565,35 @@ def test_under_hybrid_target_content_is_withheld_whatever_its_text_looks_like(ap
     assert classes["harness-api:GET /api/projects/{pid}"] == "derived_analysis"
 
 
+@pytest.mark.parametrize("profile,has_summary", [("hybrid", False), ("local_only", False),
+                                                  ("frontier", True)])
+def test_the_evidence_summary_keeps_no_output_line_for_the_harness(app_state, project,
+                                                                   monkeypatch, profile,
+                                                                   has_summary):
+    """Round 2: a summary is "<tool>: <first line of the output>", 300 characters of the target's
+    output released as "findings" under hybrid. Off frontier the harness gets no summary."""
+    with _analyst(app_state) as c:
+        c.post(f"/api/projects/{project}/evidence", json={
+            "tool": "manual:notes", "output": "LICENSEFIRSTLINE C:\\ProgramData\\vendor.key"})
+    monkeypatch.setattr(config, "OPERATING_PROFILE", profile)
+    with _as_harness(app_state) as c:
+        r = c.get(f"/api/projects/{project}/evidence",
+                  params={"view": "summary", "contains": "LICENSEFIRSTLINE"})
+        if profile == "local_only":
+            assert r.status_code == 403
+        else:
+            assert r.status_code == 200
+            rows = r.json()["evidence"]
+            assert bool(rows) is has_summary, "contains matches only what is returned"
+        r = c.get(f"/api/projects/{project}/evidence", params={"view": "summary"})
+        if r.status_code == 200:
+            assert ("LICENSEFIRSTLINE" in r.text) is has_summary
+            assert all(("summary" in row) is has_summary for row in r.json()["evidence"])
+    with _analyst(app_state) as c:
+        r = c.get(f"/api/projects/{project}/evidence", params={"view": "summary"})
+        assert "LICENSEFIRSTLINE" in r.text, "the analyst still sees the summary"
+
+
 def test_under_hybrid_code_is_withheld_from_the_harness(app_state, project, monkeypatch):
     monkeypatch.setattr(config, "OPERATING_PROFILE", "hybrid")
     code = ("void FUN_00401000(char *param_1) {\n  char local_108[256];\n  strcpy(local_108, "
@@ -576,7 +626,8 @@ def test_contains_is_no_oracle_past_a_refused_read(app_state, project, monkeypat
             return r.status_code, r.json().get("evidence")
 
         assert probe("LICENSE-KEY-7Q") == probe("LICENSE-KEY-7X") == (200, [])
-        assert probe("license check")[1], "what is returned can still be searched"
+        assert probe("license check") == (200, []), "round 2: no output line under hybrid"
+        assert probe("decompile_function")[1], "what is returned can still be searched"
     with _analyst(app_state) as c:
         assert c.get(f"/api/projects/{project}/evidence",
                      params={"contains": "LICENSE-KEY-7Q"}).json()["evidence"]
@@ -593,6 +644,21 @@ def test_a_secret_known_only_by_its_key_is_redacted(app_state, project):
         assert log.status_code == 200
         assert "Tr0ub4dor" not in log.text and "abcd1234efgh5678" not in log.text
         assert "manual" in log.text
+
+
+def test_numbers_under_a_secret_key_and_odd_keys_are_masked():
+    """Round 2: only strings were redacted, so `{"pin": 4711}` left as it was; a key with a quote
+    in it changed how the pair was spelt and slipped past the rules; a key could be a secret."""
+    from reforge.redact import _MASK, redact
+
+    out, n = harness.redact_json({"password": 123456, "pin": 4711, "count": 3, "ok": True,
+                                  "cvss": 7.5, 'pa"ss': "hunter2hunter2", "we\\ird": 5,
+                                  SECRET: 1, "note": None}, redact, _MASK)
+    assert out["password"] == out["pin"] == _MASK
+    assert out["count"] == 3 and out["ok"] is True and out["cvss"] == 7.5
+    assert out['pa"ss'] == _MASK and out["we\\ird"] == _MASK
+    assert SECRET not in json.dumps(out) and out[_MASK] == _MASK
+    assert out["note"] is None and n == 6
 
 
 def test_redaction_keeps_the_json_and_masks_whole_values():
@@ -711,13 +777,18 @@ def test_the_token_file_is_not_analysable_through_the_workspace(monkeypatch):
 def test_an_isolated_child_gets_no_credentials(monkeypatch):
     from reforge import execution
 
-    for name in ("REFORGE_TOKEN", "REFORGE_HARNESS_TOKEN", "REFORGE_NEO4J_PASSWORD",
-                 "RETRACE_TOKEN", "ANTHROPIC_API_KEY"):
-        monkeypatch.setenv(name, "secret-value")
+    secret = ("REFORGE_TOKEN", "REFORGE_HARNESS_TOKEN", "REFORGE_NEO4J_PASSWORD",
+              "RETRACE_TOKEN", "ANTHROPIC_API_KEY", "NEO4J_PASSWORD", "AWS_SECRET_ACCESS_KEY",
+              "AWS_ACCESS_KEY_ID", "ANTHROPIC_AUTH_TOKEN", "GITHUB_TOKEN", "OPENAI_API_KEY",
+              "DB_PASSWD", "SSH_AUTH_SOCK", "SIGNING_KEY", "my_client_secret")
+    kept = ("MONKEY_BUSINESS", "KEYBOARD_LAYOUT", "AUTHOR_NAME")
+    for name in secret + kept:
+        monkeypatch.setenv(name, "value")
     env = execution.child_environment()
-    assert not {"REFORGE_TOKEN", "REFORGE_HARNESS_TOKEN", "REFORGE_NEO4J_PASSWORD",
-                "RETRACE_TOKEN", "ANTHROPIC_API_KEY"} & set(env)
+    assert not set(secret) & set(env), sorted(set(secret) & set(env))
+    assert set(kept) <= set(env)
     assert env.get("REFORGE_STATE_DIR") == os.environ["REFORGE_STATE_DIR"]
+    assert env.get("PATH") == os.environ["PATH"]
     assert execution.run_isolated("os", "getenv", args=["REFORGE_TOKEN"]) is None
 
 

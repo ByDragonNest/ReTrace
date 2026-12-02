@@ -2333,12 +2333,19 @@ async def list_evidence(pid: str, request: Request, contains: str = "",
     rows = list(getattr(s, "evidence", []))
     if order == "newest":
         rows.reverse()
+    actor = principal_of(request)
+    harness_caller = callable(getattr(actor, "is_harness", None)) and actor.is_harness()
     if view == "summary":
-        rows = [{k: e.get(k) for k in _EVIDENCE_SUMMARY_FIELDS} for e in rows]
+        fields = _EVIDENCE_SUMMARY_FIELDS
+        if harness_caller and model_gateway.active_profile(config) is not \
+                model_gateway.Profile.FRONTIER:
+            # A summary is "<tool>: <first line of the output>", up to 300 characters of the
+            # target's output. Under any profile that keeps derived analysis on the host, the
+            # harness gets the id, the tool, where and by whom, not that line (round 2).
+            fields = tuple(f for f in fields if f != "summary")
+        rows = [{k: e.get(k) for k in fields} for e in rows]
     if contains:
         needle = contains.lower()
-        actor = principal_of(request)
-        harness_caller = callable(getattr(actor, "is_harness", None)) and actor.is_harness()
         if harness_caller:
             from .redact import _MASK, redact as _redact
             seen = [_harness.redact_json(e, _redact, _MASK)[0] for e in rows]
@@ -2926,7 +2933,7 @@ async def cancel_job(job_id: str, request: Request):
 _SESSION_MAX_AGE = _browser_session.SESSION_TTL_S
 
 
-def _set_session_cookie(response, request: Request, method: str) -> str:
+def _set_session_cookie(response, request: Request) -> str:
     """Start a browser session and attach its cookie: HttpOnly, SameSite=Strict, expiring.
 
     The cookie holds a random session id (`browser_session`), never the access token: a cookie
@@ -2938,7 +2945,7 @@ def _set_session_cookie(response, request: Request, method: str) -> str:
     it; SameSite=Strict so it never rides a cross-site request; Secure only over HTTPS, since
     setting it on plain http would make the cookie silently undeliverable for local use.
     """
-    sid, check = _browser_session.create(method)
+    sid, check = _browser_session.create()
     response.set_cookie(
         _browser_session.COOKIE, sid,
         httponly=True,
@@ -2956,7 +2963,7 @@ def _signed_in(request: Request, method: str) -> Response:
     A fragment is never sent to a server and the SPA removes it from the address bar at once; it
     keeps the value in `sessionStorage`, which another port's page cannot read."""
     redirect: Response = RedirectResponse(url="/", status_code=303)
-    check = _set_session_cookie(redirect, request, method)
+    check = _set_session_cookie(redirect, request)
     redirect.headers["location"] = f"/#{_browser_session.FRAGMENT_KEY}={check}"
     redirect.headers["Cache-Control"] = "no-store"
     audit.record("session.sign_in", outcome="ok", method=method,
@@ -2964,11 +2971,12 @@ def _signed_in(request: Request, method: str) -> Response:
     return redirect
 
 
-#: Sign-in attempts per client per minute (`?login=` and `?token=`). Past it, the page loads
-#: without the code being checked: guessing is pointless anyway (a 128-bit MAC), this keeps a
-#: loop from costing anything.
-_SIGN_IN_ATTEMPTS_PER_MINUTE = 10
-_sign_in_limiter = _RateLimiter()
+#: Refused sign-in attempts per client per minute (`?login=` and `?token=`). A valid code is
+#: verified first and always accepted: every loopback caller shares 127.0.0.1, so counting all
+#: attempts let any local process lock the analyst out with ten junk codes a minute (round 2).
+#: Past the limit, a refused attempt is answered 429 instead of the page.
+_SIGN_IN_FAILURES_PER_MINUTE = 10
+_sign_in_failures = _RateLimiter()
 
 
 @app.get("/")
@@ -2984,41 +2992,34 @@ async def index(request: Request):
     tok = request.query_params.get("token")
     code = request.query_params.get("login")
     if (tok or code) and config.AUTH_TOKEN:
-        if not _sign_in_limiter.allow(client or "unknown", _SIGN_IN_ATTEMPTS_PER_MINUTE):
-            tok = code = None
-    if tok and config.AUTH_TOKEN and secrets.compare_digest(tok, config.AUTH_TOKEN):
-        return _signed_in(request, "access_token_link")
-    # The one-time sign-in link (startup console, `retrace login`): a single-use code keyed
-    # with the access token, never the token itself. Exchanged once for a browser session.
-    if code and config.AUTH_TOKEN:
-        if _auth.check_login_code(code, config.AUTH_TOKEN, _USED_LOGIN_CODES):
+        if tok and secrets.compare_digest(tok, config.AUTH_TOKEN):
+            return _signed_in(request, "access_token_link")
+        # The one-time sign-in link (startup console, `retrace login`): a single-use code keyed
+        # with the access token, never the token itself. Exchanged once for a browser session.
+        if code and _auth.check_login_code(code, config.AUTH_TOKEN, _USED_LOGIN_CODES):
             return _signed_in(request, "one_time_link")
         # Neither audited nor logged per attempt: "/" is unauthenticated, and a write per junk
         # code is a cheap way to flood the trail. The SPA says how to sign in.
-        logging.getLogger("reforge").debug("a sign-in link was refused")
+        logging.getLogger("reforge").debug("a sign-in attempt was refused")
+        if not _sign_in_failures.allow(client or "unknown", _SIGN_IN_FAILURES_PER_MINUTE):
+            return JSONResponse(
+                _error_body("rate_limited", "Too many refused sign-in attempts from this "
+                            "client in the last minute. A valid sign-in link still works.", 429),
+                status_code=429)
 
     resp: Response = FileResponse(WEB / "index.html")
     resp.headers["Cache-Control"] = "no-cache, must-revalidate"
     cookie = request.cookies.get(_browser_session.COOKIE)
-    live = _browser_session.lookup(cookie or "")
-    if cookie and live is None:
+    if cookie and _browser_session.lookup(cookie) is None:
         # Expired, revoked, from before a restart, or a pre-upgrade cookie holding the access
         # token itself: none of them is a credential any more.
         resp.delete_cookie(_browser_session.COOKIE, path="/")
-    # A caller that presents the access token in the header (a tunnel or proxy that adds it)
-    # gets a browser session too, so the page works after the proxy stops adding it. Loopback
-    # trust alone gets none: that handed the analyst's credential to any local process that
-    # fetched "/" (owner decision Q1). A loopback browser that has not signed in still uses the
-    # API under loopback trust, without settings and approvals.
-    if config.AUTH_REQUIRED and config.AUTH_TOKEN and live is None:
-        admitted = _auth.admitted_by(
-            "/api/status", "GET", client,
-            token_provided=request.headers.get("X-Reforge-Token") or "",
-            token_expected=config.AUTH_TOKEN,
-            auth_required=config.AUTH_REQUIRED,
-            trust_localhost=config.AUTH_TRUST_LOCALHOST)
-        if admitted == _auth.TOKEN:
-            _set_session_cookie(resp, request, "access_token_header")
+    # No session is started here, not even for a caller with the access token in the header (a
+    # tunnel or proxy that adds it): such a session's check value could never reach the page, so
+    # it would only fill the session table (round 2: 64 header clients evicted the analyst's
+    # session). That caller keeps full rights through its header; a browser signs in with a link.
+    # Loopback trust alone never got one either: that handed the analyst's credential to any
+    # local process that fetched "/" (owner decision Q1).
     return resp
 
 

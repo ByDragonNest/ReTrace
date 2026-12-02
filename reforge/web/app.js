@@ -109,11 +109,33 @@ const $ = (s) => document.querySelector(s);
     return response;
   };
 
+  /* "Sign out" ends this browser's session on the server (POST /api/session/logout). Shown only
+   * while this tab is signed in. */
+  let signOutButton = null;
+  function showSignOut(on) {
+    if (!on) { if (signOutButton) { signOutButton.remove(); signOutButton = null; } return; }
+    if (signOutButton) return;
+    signOutButton = document.createElement("button");
+    signOutButton.type = "button";
+    signOutButton.textContent = "Sign out";
+    signOutButton.setAttribute("aria-label", "Sign out of this browser session");
+    signOutButton.style.cssText =
+      "position:fixed;bottom:10px;right:12px;z-index:99997;padding:4px 10px;" +
+      "font:12px/1.4 system-ui,sans-serif;border-radius:6px;cursor:pointer;opacity:.8";
+    signOutButton.onclick = async () => {
+      try { await window.fetch("/api/session/logout", { method: "POST" }); } catch (e) { }
+      try { sessionStorage.removeItem(SESSION_KEY); } catch (e) { }
+      window.location.reload();
+    };
+    (document.body || document.documentElement).appendChild(signOutButton);
+  }
+
   /* Ask once at load, and again every five minutes (a session expires after 12 hours). */
   function checkSignIn() {
     window.fetch("/api/whoami").then((r) => r.ok ? r.json() : null).then((j) => {
       if (j && j.sign_in_needed) showSessionBanner();
       else if (j && sessionBanner) { sessionBanner.remove(); sessionBanner = null; }
+      showSignOut(!!(j && j.auth_method === "session"));
     }).catch(() => {});
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", checkSignIn);

@@ -103,7 +103,15 @@ after 12 hours, when ReTrace restarts, or at `POST /api/session/logout`. When th
 expired, or the session has, run `retrace login` (add `--open` to open it in your default
 browser) for a fresh link; it works against a running ReTrace that uses the same state directory
 or the same `REFORGE_TOKEN`. A tab you open by typing the address is not signed in (it has no
-check value); open the link in it, or use the tab you signed in.
+check value); open the link in it, or use the tab you signed in. The **Sign out** button (bottom
+right, shown while the tab is signed in) ends the session on the server.
+
+A valid, unused link always signs in. Refused attempts (a used, expired or wrong code, or a wrong
+`?token=`) are counted per client address, and every local process shares `127.0.0.1`: past ten a
+minute a refused attempt answers `429`, but a valid link still works. At most 64 sessions are
+kept (the oldest is dropped); only a sign-in creates one. `GET /` with the access token in the
+`X-Reforge-Token` header no longer starts a session: that caller keeps full rights through its
+header, and a session whose check value could never reach a page would only push yours out.
 
 **What changed for the workstation analyst (owner decision Q1).** Loopback trust
 (`auth_trust_localhost=true`, the workstation default) still lets a browser on this machine use
@@ -117,7 +125,10 @@ enough for them either: browsers send a `127.0.0.1` cookie to every port on the 
 program listening on another local port that your browser visits receives it; without the tab's
 check value it gets only what loopback trust gives. Loading the page from loopback no longer
 hands out a session: before, any local process could `curl /` and receive the access token in the
-cookie. `retrace config set` writes `settings.json` directly, not through the API, and is
+cookie. Making the raw export session-only stops a local process from taking the unredacted
+**dump**; it does not keep project data from one: under loopback trust a local process still
+reads the findings, strings, evidence and graph through the ordinary read routes (an accepted
+residual of keeping loopback trust for reads). `retrace config set` writes `settings.json` directly, not through the API, and is
 unaffected. Enabling or disabling MCP servers, reading the audit trail, sharing projects and
 writing custom playbooks still work under loopback trust (owner decision).
 
@@ -697,9 +708,11 @@ stream is never served to the harness. `retrace_mcp` still redacts, cuts and dec
 hands its model; with the harness token that declaration is audited (`harness.declared`) and not
 counted twice. Under `local_only` and `offline_deterministic` nothing reaches the harness. Under
 `hybrid` only answers whose route class and content are both `findings` or `metadata` do: the
-findings, the assessment, the validator's view, the evidence summary list (`view=summary`, when
-the summaries carry no code), the workflow and the meta-tools' advice; the project, its strings,
-evidence excerpts, tool log, graph and jobs are withheld. Under `frontier` everything the
+findings, the assessment, the validator's view, the evidence list (`view=summary`: id, tool,
+location and agent; off `frontier` without the summary, which quotes the first line of the
+tool's output), the workflow and the meta-tools' advice; the project, its strings, evidence
+excerpts, tool log, graph and jobs are withheld. Numbers and booleans filed under a secret's key
+(`{"pin": 4711}`) and any value under a key with a quote or backslash in it are masked too. Under `frontier` everything the
 harness's permissions reach is released, redacted and recorded.
 
 **Setup.** Point the MCP server at the token file (or at the state directory) in the harness's
@@ -758,11 +771,13 @@ you do and hold a 12-hour browser session; start ReTrace yourself, and sign out
    your access token: ReTrace now refuses it from `retrace_mcp` (401 `harness_token_required`).
 3. Restart the harness's MCP server.
 4. If you used `retrace_raw_export`, export the raw dump from a signed-in ReTrace tab instead;
-   remove any `mcp__retrace__retrace_raw_export` rule `scripts/claude_permissions.py` wrote
-   (it was an `ask` rule; it names a tool that no longer exists).
+   `python scripts/claude_permissions.py --merge <settings>` removes the
+   `mcp__retrace__retrace_raw_export` rule an earlier merge wrote (it was an `ask` rule for a
+   tool that no longer exists); remove it by hand if you deleted the sidecar.
 5. Under `hybrid`, expect the harness to be refused the project's strings, evidence excerpts,
    tool log and graph (the answers say so and are in the egress ledger); findings, the
-   assessment and the evidence summary list still reach it.
+   assessment and the evidence list (ids, tools and locations, without the output's first line)
+   still reach it.
 
 ## Air-gapped use
 

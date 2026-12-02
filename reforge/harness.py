@@ -287,6 +287,22 @@ def route_class(method: str, template: str, query=None) -> Optional[Tuple[str, b
     return ROUTE_CLASSES.get(key)
 
 
+#: A value no rule takes for a secret on its own: a key under which even this is masked is a
+#: secret's key (`password`, `api_key`, `client_secret`).
+_PROBE = "placeholder value"
+
+
+def _secret_key(key: str, redact) -> bool:
+    pair = json.dumps({key: _PROBE}, ensure_ascii=False)
+    return redact(pair) != pair
+
+
+def _odd_key(key: str) -> bool:
+    """A key the pair technique cannot be trusted with: a quote, a backslash or a control
+    character changes how the pair is spelt, and so what the rules see (round 2)."""
+    return any(ch in key for ch in "\"'\\`") or any(ord(ch) < 32 for ch in key)
+
+
 def _redact_value(key: Optional[str], value: str, redact, mask: str) -> str:
     """`value` redacted with its key as context. A secret is often recognisable only by the key
     it is filed under (`{"password": "Tr0ub4dor&3xyz"}`), so the pair is redacted as the JSON it
@@ -308,11 +324,21 @@ def _redact_value(key: Optional[str], value: str, redact, mask: str) -> str:
 
 def redact_json(value: Any, redact, mask: str, key: Optional[str] = None) -> Tuple[Any, int]:
     """`value` with every string redacted (outbound profile) in the context of the key it is
-    filed under, and how many masks were added. Keys are ReTrace's schema and stay; the JSON
-    stays valid."""
+    filed under, and how many masks were added. The JSON stays valid.
+
+    Round 2: a number or a boolean under a secret's key (`{"pin": 4711}`, `{"password":
+    123456}`) is masked too; a value under a key the pair technique cannot read (a quote, a
+    backslash, a control character in it) is masked whole; and a key that is itself a secret is
+    replaced by a mask (`[REDACTED]`, `[REDACTED]#2`, ...)."""
+    if key is not None and _odd_key(key) and value is not None:
+        return mask, 1
     if isinstance(value, str):
         out = _redact_value(key, value, redact, mask)
         return out, max(0, out.count(mask) - value.count(mask))
+    if isinstance(value, (bool, int, float)):
+        if key is not None and _secret_key(key, redact):
+            return mask, 1
+        return value, 0
     if isinstance(value, list):
         items, n = [], 0
         for item in value:
@@ -323,8 +349,14 @@ def redact_json(value: Any, redact, mask: str, key: Optional[str] = None) -> Tup
     if isinstance(value, dict):
         obj, n = {}, 0
         for k_, item in value.items():
-            new, k = redact_json(item, redact, mask, str(k_))
-            obj[k_] = new
+            name = str(k_)
+            new, k = redact_json(item, redact, mask, name)
+            shown = redact(name)
+            if shown != name:
+                shown, k = mask, k + 1
+            while shown in obj:
+                shown = f"{mask}#{sum(1 for o in obj if o.startswith(mask)) + 1}"
+            obj[shown] = new
             n += k
         return obj, n
     return value, 0
