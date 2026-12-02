@@ -29,6 +29,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import stat
 from pathlib import Path
@@ -322,6 +323,25 @@ def _redact_value(key: Optional[str], value: str, redact, mask: str) -> str:
     return mask
 
 
+#: ReTrace's own identifiers filed under a name the rules take for a secret: in this API a
+#: `session_id` is a project id (the jobs, the approvals). Released when the value is one; a
+#: value of any other shape under these keys is redacted as usual (round 3).
+_IDENTIFIER_KEYS = frozenset({"session_id", "session_a", "session_b", "project_id", "pid"})
+
+#: One-time codes the redaction rules do not know by name (round 3): `otp`, `totp`, `hotp`,
+#: `mfa_code`, `2fa_code`, `verification_code`, `one_time_code`/`one_time_password`,
+#: `passcode`, `auth_code`. Matched as a word of the key, case-insensitive.
+_ONE_TIME_CODE_KEY = re.compile(
+    r"(^|[_\-.])(otp|totp|hotp|mfa(_?code)?|2fa(_?code)?|verification_?code|"
+    r"one_?time_?(code|password|pin)|passcode|auth_?code)($|[_\-.])", re.IGNORECASE)
+
+
+def _is_project_id(value: str) -> bool:
+    from . import workspace
+
+    return workspace.is_project_id(value)
+
+
 def redact_json(value: Any, redact, mask: str, key: Optional[str] = None) -> Tuple[Any, int]:
     """`value` with every string redacted (outbound profile) in the context of the key it is
     filed under, and how many masks were added. The JSON stays valid.
@@ -332,6 +352,11 @@ def redact_json(value: Any, redact, mask: str, key: Optional[str] = None) -> Tup
     replaced by a mask (`[REDACTED]`, `[REDACTED]#2`, ...)."""
     if key is not None and _odd_key(key) and value is not None:
         return mask, 1
+    if (key is not None and _ONE_TIME_CODE_KEY.search(key)
+            and isinstance(value, (str, bool, int, float)) and value != ""):
+        return mask, 1
+    if key in _IDENTIFIER_KEYS and isinstance(value, str) and _is_project_id(value):
+        return value, 0
     if isinstance(value, str):
         out = _redact_value(key, value, redact, mask)
         return out, max(0, out.count(mask) - value.count(mask))

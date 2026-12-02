@@ -2992,7 +2992,9 @@ async def index(request: Request):
     tok = request.query_params.get("token")
     code = request.query_params.get("login")
     if (tok or code) and config.AUTH_TOKEN:
-        if tok and secrets.compare_digest(tok, config.AUTH_TOKEN):
+        # Compared as bytes: `secrets.compare_digest` raises on a non-ASCII str, which answered
+        # 500 before the failure was counted (round 3).
+        if tok and _auth._same(tok, config.AUTH_TOKEN):
             return _signed_in(request, "access_token_link")
         # The one-time sign-in link (startup console, `retrace login`): a single-use code keyed
         # with the access token, never the token itself. Exchanged once for a browser session.
