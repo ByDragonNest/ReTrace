@@ -1,13 +1,13 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "b226209",
+  "commit": "441d437",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
-   "dynamic_analysis": "a2bdacc50e9d",
+   "dynamic_analysis": "f8b3defd7aa2",
    "local_auto": "4d5ef47afe51",
-   "local_dynamic": "b6a1fbf04fca",
+   "local_dynamic": "ce3272d2eb55",
    "local_static": "918c51c68433",
    "local_system": "82d6a76a6de5",
    "local_tools": "47d47f3d742b",

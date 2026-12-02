@@ -781,27 +781,38 @@ def test_leads_are_framed(env):
 
 # --------------------------------------------------------------------------- the probe
 def test_the_reload_probe_goes_through_the_gate(env, monkeypatch):
-    host = RecordingHost({"x64dbg__IsDebugging": "true"})
+    # The probe is the registered state tool (W2-12: IsDebugging is not an MCP tool of the
+    # shipped server, so the earlier probe never ran).
+    host = RecordingHost({"x64dbg__x64dbg_state": '{"state": "paused", "is_alive": true}'})
+    host.tools["x64dbg__x64dbg_state"] = SimpleNamespace(
+        risk_class="", schema={"type": "object", "properties": {}})
     s = Session(name="t")
     s.active_role = {"name": "static", "servers": ["ghidra"]}      # no x64dbg: no probe
     asyncio.run(agent._dispatch(s, host, Registry(host), ToolCall(
         "c1", "wait_for_reload", {"reason": "process exited"})))
     assert host.calls == []
 
-    # IsDebugging is not declared in the x64dbg manifest, so the allow-list refuses it and the
-    # gate skips the probe rather than ask the operator about ReTrace's own state check.
+    # x64dbg_state is a sensitive_read: in assisted mode a read needs approval, and the gate skips
+    # the probe rather than ask the operator about ReTrace's own state check.
+    approvals = []
+
+    async def asked(*a, **k):
+        approvals.append(a)
+        return True
+
     s2 = Session(name="t2")
+    s2.request_approval = asked
     asyncio.run(agent._dispatch(s2, host, Registry(host), ToolCall(
         "c2", "wait_for_reload", {"reason": "process exited"})))
-    assert host.calls == []
+    assert host.calls == [] and approvals == []
 
     monkeypatch.setattr(agent.policy, "requires_approval",
                         lambda q, mode, hint="": (False, "safe_read", "test"))
     s3 = Session(name="t3")
     out = asyncio.run(agent._dispatch(s3, host, Registry(host), ToolCall(
         "c3", "wait_for_reload", {"reason": "process exited"})))
-    assert host.calls == [("x64dbg__IsDebugging", {})]
-    assert "STILL ACTIVE" in out["content"]
+    assert host.calls == [("x64dbg__x64dbg_state", {})]
+    assert out["content"].startswith("Not paused:") and not s3.awaiting_reload
     assert s3.investigation_log == [], "a probe is not an investigation step"
 
 

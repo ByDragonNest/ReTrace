@@ -34,8 +34,8 @@ vulnerability toward CONFIRMED or REJECTED. The static findings in this session 
   `BreakAndInspect(<exact_addr>)` using the address from the static finding (e.g. the `CreateProcessA`
   call at `0x416075`, not the function start). One precise breakpoint at a time gives a clean,
   attributable observation.
-- **Do not use `StepInWithDisasm` while the process is actively running** — unreliable. Step only from
-  a clean stopped state, and prefer breakpoint-and-inspect over single-stepping.
+- **Do not single-step while the process is actively running** — unreliable. Step only from a clean
+  stopped state, and prefer breakpoint-and-inspect over single-stepping.
 - When `findmem`/`findmemall` are inconsistent, fall back to sequential `MemoryRead` address stepping.
 - **State-changing actions follow the safety gate.** In `assisted` mode (default) every state-changing
   debugger action (run/step/write/patch/alloc, register/flag set, `ExecCommand`) needs explicit
@@ -43,12 +43,14 @@ vulnerability toward CONFIRMED or REJECTED. The static findings in this session 
   prompts. Regardless of mode, **delete breakpoints** (`DebugDeleteBreakpoint`) once you have the
   observation, and keep the session tidy.
 - **Do not infer termination.** A timeout, missed breakpoint, empty result, or stale register read
-  does NOT mean the process exited. Confirm with `x64dbg_process_state` (preferred) or
-  `x64dbg_check_consistent_state`. States `timeout`/`no_event`/`waiting`/`unknown` are ambiguous — say
-  so and re-probe. Only `terminated_confirmed` is safe to treat as exit.
+  does NOT mean the process exited. Confirm with `x64dbg_state`: `running` or `paused` means alive;
+  `unknown` or `timeout` is ambiguous — say so and check again. Only `terminated_confirmed` is an exit.
 - **If the process has TERMINATED** and you still have observations to make, **STOP** — do not issue
-  more debugger commands against a dead process. Call `wait_for_reload(reason=..., next_plan=...)`,
-  citing the exact tool output that proves termination, and resume only after the operator reloads.
+  more debugger commands against a dead process. Call
+  `wait_for_reload(kind="process_ended", reason=..., next_plan=...)`, citing the `x64dbg_state`
+  output; ReTrace checks the debugger itself and will not pause while the process is alive. When the
+  operator must do something else (relaunch with new input, type in the GUI), use
+  `kind="operator_action"` with numbered steps.
 
 ## Workflow
 1. **Pick the hypothesis to confirm** from the static findings — the specific sink + address and the

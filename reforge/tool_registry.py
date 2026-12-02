@@ -39,10 +39,29 @@ def clean_description(text: str) -> str:
         out.append(" " if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") else ch)
     return re.sub(r"\s+", " ", "".join(out)).strip()
 
+#: The debugger's one "is the debuggee alive, running or paused" tool (`servers/x64dbg.py`
+#: `x64dbg_state`, a read in the x64dbg manifest). `wait_for_reload` asks it before trusting a
+#: model's "the process has terminated" (W2-12). The agent finds the tool through this name only
+#: (`state_tool_in`), and tests/test_pause_resume.py pins it, and every other tool name the agent
+#: loop relies on, against the shipped manifests: a rename fails a test instead of silently
+#: turning the check off, which is what happened to the IsDebugging probe.
+DEBUGGER_STATE_TOOL = "x64dbg_state"
+
+#: Loaded on every run when their server is up. Registered tools only (W2-12): the earlier list
+#: named six tools no shipped server registers.
 ALWAYS_ON_RE = re.compile(
-    r"^(get_status|get_metadata|get_loaded_file_summary|getmemorymap|"
-    r"getmodulelist|list_functions|list_imports|isdebugactive|"
-    r"x64dbg_process_state|x64dbg_is_debuggee_alive)$", re.I)
+    r"^(getmemorymap|getmodulelist|list_functions|list_imports|x64dbg_state)$", re.I)
+
+
+def state_tool_in(qualified_names) -> Optional[str]:
+    """The qualified name of the debugger state tool among `qualified_names`, or None. The x64dbg
+    server's own copy first, then any server that registers a tool of that name."""
+    names = sorted(str(q) for q in (qualified_names or ()))
+    hits = [q for q in names if q.partition("__")[2] == DEBUGGER_STATE_TOOL]
+    for q in hits:
+        if q.partition("__")[0] == "x64dbg":
+            return q
+    return hits[0] if hits else None
 
 _PHASE_HINTS = {
     "triage":         ["list_imports","list_functions","get_metadata","get_loaded_file_summary","list_sections"],
@@ -111,6 +130,10 @@ class ToolRegistry:
 
     def always_on(self) -> List[str]:
         return [q for q, i in self._info.items() if ALWAYS_ON_RE.match(i.name)]
+
+    def state_tool(self) -> Optional[str]:
+        """The registered debugger state tool (`DEBUGGER_STATE_TOOL`), or None."""
+        return state_tool_in(self._info)
 
     def search(self, query: str, limit: int = 8, *,
                server: Optional[str] = None,
