@@ -445,7 +445,7 @@ def report_view(session) -> Dict[str, Any]:
       severity            {"confirmed": {band: n}, "unconfirmed": {band: n}, "total": {band: n}}
       risk                {"confirmed": band|NONE, "potential": band|NONE}: the confirmed risk,
                           and, separately, the risk if every open lead were confirmed
-      disagreements       findings whose `deterministic_review.agrees` is False
+      disagreements       findings whose engine review disagrees (`adapter.disagrees`)
       capped              findings carrying a `status_capped_note`
       disputes            findings carrying a pending `model_dispute`
       sections            {finding id: "7A.1" | "7B.2" | "7C.1"}
@@ -455,7 +455,7 @@ def report_view(session) -> Dict[str, Any]:
                           any finding not refuted, e.g. a packed image), without the prefix: while
                           one stands, the report never reads as a clean result
     """
-    from .engine import schema as _esc
+    from .engine import adapter as _adapter, schema as _esc
     # `_engine_view` carries each stored record's admission-time `declared_status` and
     # `status_capped_note` on its copy (`declared_at_admission`, `admission_capped_note`): the
     # review re-derives the first and, under LLM authority, drops the second.
@@ -505,8 +505,9 @@ def report_view(session) -> Dict[str, Any]:
         "risk": {"confirmed": _worst(buckets["confirmed"], "confirmed_severity"),
                  "potential": _worst(buckets["confirmed"] + buckets["unconfirmed"],
                                      "potential_severity")},
-        "disagreements": [f for f in findings
-                          if (f.get("deterministic_review") or {}).get("agrees") is False],
+        # `adapter.disagrees`: a rejection never disagrees, even on a review stored before
+        # that rule.
+        "disagreements": [f for f in findings if _adapter.disagrees(f)],
         "capped": [f for f in findings if f.get("status_capped_note")],
         "disputes": [f for f in findings if f.get("model_dispute")],
         "sections": sections,
@@ -906,7 +907,6 @@ def _authority_sentences(rv: Dict[str, Any]) -> List[str]:
     c = rv["counts"]
     dis = {id(f) for f in rv["disagreements"]}
     disagree_conf = [f for f in rv["confirmed"] if id(f) in dis]
-    disagree_ref = [f for f in rv["refuted"] if id(f) in dis]
     # Unconfirmed leads only: 7D has no engine-review line to point to (W1-4 review C7).
     disagree_other = [f for f in rv["unconfirmed"] if id(f) in dis]
     L: List[str] = []
@@ -922,10 +922,6 @@ def _authority_sentences(rv: Dict[str, Any]) -> List[str]:
                  f"**{len(disagree_conf)}** "
                  f"{'was' if len(disagree_conf) == 1 else 'were'} confirmed by the AI model and "
                  "not by the deterministic engine (see 7A, \"Engine review\").")
-    if disagree_ref:
-        L.append(f"**{len(disagree_ref)}** refuted "
-                 f"{'finding was' if len(disagree_ref) == 1 else 'findings were'} rejected by the "
-                 "AI model although the engine holds evidence that it is real (see 7C).")
     if disagree_other:
         L.append(f"**{len(disagree_other)}** other "
                  f"{'finding carries' if len(disagree_other) == 1 else 'findings carry'} a status "
@@ -1326,26 +1322,19 @@ def _overview(rv: Dict[str, Any]) -> List[str]:
 
 def _engine_cell(f: Dict[str, Any]) -> str:
     """One-cell form of the engine review, for the summary tables."""
+    from .engine import adapter as _adapter
     dr = f.get("deterministic_review") or {}
     if not dr:
         return "not recorded"
-    if dr.get("agrees") is False:
-        if _status_label(f) == "REJECTED":
-            return "**disagrees**: the engine holds evidence that it is real"
+    if _adapter.is_rejection(f):
+        return "no objection"
+    if _adapter.disagrees(f):
         wrong = [c for c in dr.get("grounding") or []
                  if isinstance(c, dict) and c.get("ok") is False]
         if wrong:
             return f"**disagrees**: {len(wrong)} fact check(s) failed"
         return f"**disagrees**: at most {dr.get('status')}"
     return "engine verdict" if dr.get("applied") else "agrees"
-
-
-def _rejection_signals(f: Dict[str, Any]) -> str:
-    """The engine's positive signals that a rejected finding is real (`adapter.rejection_signals`,
-    fixed wording), escaped; "" when it holds none. A located call site is not one."""
-    dr = f.get("deterministic_review") or {}
-    signals = dr.get("rejection_signals")
-    return _neutral("; ".join(str(s) for s in signals)) if isinstance(signals, list) else ""
 
 
 def _summary_table(rv: Dict[str, Any]) -> List[str]:
@@ -1496,15 +1485,26 @@ def _evidence_items(refs: List[Any], index: Dict[str, Any]) -> List[str]:
     return out
 
 
-#: A kept rejection the engine has nothing against (`adapter.rejection_signals`).
-_NO_REJECTION_SIGNAL = ("the engine holds no evidence that it is real (no trusted source->sink, "
-                        "fingerprint match, runtime observation or corroborated anti-FP rule; a "
-                        "located call site is a lead, not such evidence).")
+def _rejection_line(f: Dict[str, Any]) -> str:
+    """The engine review of a rejected finding, in both authority modes (`adapter.review`: a
+    rejection always agrees). Fixed wording: "agrees" would read as independent corroboration,
+    and the engine derives nothing that could corroborate or contest a model's or an analyst's
+    rejection."""
+    owner = {"llm": "the AI model's", "human": "the analyst's", "": "the analyst's"}.get(
+        str(f.get("origin") or ""))
+    line = "Engine review: no objection. A rejection is its owner's decision and the engine keeps it"
+    if owner is None:
+        return line + "."
+    line += (f"; it does not derive source->sink, fingerprints or anti-FP observations from "
+             f"{owner} evidence, so the rejection rests on {owner} reasoning.")
+    if (f.get("evidence_bundle") or {}).get("runtime_observed"):
+        line += " A runtime record cited with a rejection is not read as evidence for the bug."
+    return line
 
 
 def _engine_review_line(f: Dict[str, Any]) -> str:
     """The engine review, one labelled line (ADR 0006 consequences; ADR 0007 §6)."""
-    from .engine import status as _st
+    from .engine import adapter as _adapter, status as _st
     dr = f.get("deterministic_review") or {}
     if not dr:
         return "Engine review: not recorded for this finding."
@@ -1513,12 +1513,9 @@ def _engine_review_line(f: Dict[str, Any]) -> str:
     reasons = _neutral("; ".join(str(r) for r in dr.get("reasons") or [])) or "no reason recorded"
     wrong = [c for c in dr.get("grounding") or []
              if isinstance(c, dict) and c.get("ok") is False]
-    if dr.get("agrees") is False:
-        if status == "REJECTED":
-            signals = _rejection_signals(f) or "no signal recorded"
-            return (f"**Engine review: disagrees.** The AI model rejected this finding, but the "
-                    f"engine holds evidence that it is real: {signals}. The rejection stands as "
-                    "the model's judgement (LLM-first).")
+    if _adapter.is_rejection(f):
+        return _rejection_line(f)
+    if _adapter.disagrees(f):
         if wrong:
             # The grounded review (W2-9): facts the engine checked against the binary and knows
             # to be wrong (checks that could not tell are not counted). "At most" is said only
@@ -1532,15 +1529,8 @@ def _engine_review_line(f: Dict[str, Any]) -> str:
         return (f"**Engine review: disagrees.** The deterministic engine would allow at most "
                 f"{engine}: {reasons}. Status kept as declared by the AI model (LLM-first).")
     if dr.get("applied"):
-        if status == "REJECTED":
-            signals = _rejection_signals(f)
-            return ("Engine review: applied. A rejection is its owner's decision and the engine "
-                    "keeps it; " + (f"the engine holds evidence that it is real: {signals}."
-                                    if signals else _NO_REJECTION_SIGNAL))
         return (f"Engine review: applied. The reported status {status} is the deterministic "
                 f"engine's verdict ({reasons}).")
-    if status == "REJECTED":
-        return "Engine review: agrees. The rejection stands; " + _NO_REJECTION_SIGNAL
     return (f"Engine review: agrees. The evidence supports {engine}, and the declared status "
             f"{status} does not exceed it ({reasons}).")
 

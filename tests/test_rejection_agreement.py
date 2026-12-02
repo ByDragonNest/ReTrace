@@ -1,14 +1,16 @@
-"""When does a REJECTED finding disagree with the engine (W2-7 review, engine bug at W1-1)?
+"""A REJECTED finding always agrees with the engine (W2-7 review, engine bug at W1-1).
 
 `adapter.review` used to call a model's rejection a disagreement whenever the evidence ceiling
 reached HYPOTHESIS, and for a model's finding the only thing that lifts it there is a call site
 read from the SYNTAX of `location` ("FUN_x @ 0x.."). Every precisely located rejection then read
-"disagrees" beside a review saying status REJECTED, ceiling REJECTED. A rejection now disagrees
-only on a positive signal that the finding is real (`adapter.rejection_signals`).
+"disagrees" beside a review saying status REJECTED, ceiling REJECTED, and the report, the
+dashboard, the agent's feedback and the eval metrics counted it.
 
-Each case runs `adapter.review` directly with the provenance intake would pass (`None` for a
-trusted analyzer, `intake.provenance(...)` for a model), and with the grounded review where the
-location is real, so the passed grounding checks are shown not to count as a signal either.
+The engine holds no positive signal that a rejected model's or analyst's finding is real (the
+bundle is bounded to lead-placing and author-asserted keys) and no trusted origin emits REJECTED,
+so a rejection always agrees, and the report says "no objection" (ADR 0007, Consequences). A
+review stored with `agrees: False` on a rejection before this rule is read as agreeing too
+(`adapter.disagrees`): admission does not recompute stored records.
 """
 from __future__ import annotations
 
@@ -17,16 +19,23 @@ import json
 import pytest
 
 from benchmarks import synth
-from reforge import evidence
+from reforge import agent, assessment, config, evidence, report_pt, team
 from reforge.engine import adapter, grounding as g, intake, status as st
+from reforge.session import Session
 
 _CODE, _RDATA = 0x60000020, 0x40000040
-IMPORTS = {"kernel32.dll": ["LoadLibraryW", "ReadFile"], "msvcrt.dll": ["memcpy", "strcpy"]}
+IMPORTS = {"kernel32.dll": ["ReadFile"], "msvcrt.dll": ["memcpy", "strcpy"]}
+
+
+@pytest.fixture(params=["deterministic", "llm"])
+def authority(request, monkeypatch):
+    monkeypatch.setattr(config, "FINDING_AUTHORITY", request.param)
+    return request.param
 
 
 @pytest.fixture()
 def ctx(tmp_path):
-    """A PE with .text at 0x140001000 (code) importing memcpy/strcpy/LoadLibraryW."""
+    """A PE with .text at 0x140001000 (code) importing memcpy and strcpy."""
     path = tmp_path / "target.exe"
     path.write_bytes(synth.build_pe(synth.PESpec(
         dll_characteristics=synth.FULLY_HARDENED, imports=IMPORTS,
@@ -46,9 +55,9 @@ XREF = _rec("E-0001", "ghidra", "ghidra__get_function_xrefs",
             "From 1400010a0 in FUN_140001080 [UNCONDITIONAL_CALL]",
             location={"function": "memcpy"},
             summary="ghidra__get_function_xrefs: 2 call site(s) of memcpy")
-BREAK = _rec("E-0005", "x64dbg", "x64dbg__BreakAndInspect", json.dumps(
-    {"hit": True, "stopped_at": "0x7ff6a0001040",
-     "arguments": [{"index": 3, "value": "0x100"}]}, indent=2))
+BREAK_RAW = json.dumps({"hit": True, "stopped_at": "0x7ff6a0001040",
+                        "arguments": [{"index": 3, "value": "0x100"}]}, indent=2)
+BREAK = _rec("E-0005", "x64dbg", "x64dbg__BreakAndInspect", BREAK_RAW)
 KNOWN = dict([XREF, BREAK])
 
 #: A decoy the model looked at and rejected, precisely located on a call site that exists.
@@ -66,22 +75,14 @@ def _model(finding, *, llm=True, grounding=None, known=KNOWN):
     return adapter.review(f, provenance=prov, known=known, grounding=grounding)
 
 
-def _trusted(finding, *, llm=True):
-    f = dict(finding)
-    if llm:
-        f["status_authority"] = "llm"
-    return adapter.review(f, provenance=None, known=KNOWN)
-
-
-# --------------------------------------------------------------------------- no positive signal
+# --------------------------------------------------------------------------- adapter.review
 def test_a_precisely_located_rejected_decoy_agrees(ctx):
     out = _model(DECOY, grounding=ctx)
     dr = out["deterministic_review"]
     assert out["evidence_bundle"].get("call_site") is True   # location syntax, still read
     assert st.max_attainable(out)[0] == st.HYPOTHESIS         # ...and still only a lead
     assert dr["status"] == dr["ceiling"] == st.REJECTED
-    assert dr["agrees"] is True and dr["rejection_signals"] == []
-    assert out["status"] == st.REJECTED
+    assert dr["agrees"] is True and out["status"] == st.REJECTED
     # The grounded review confirms the location and the call site; that is not a signal.
     checks = {c["check"]: c["ok"] for c in dr["grounding"]}
     assert checks[g.ADDRESS_IN_IMAGE] is True and checks[g.CALLSITE_LOCATED] is True
@@ -92,106 +93,35 @@ def test_a_rejection_whose_facts_are_wrong_still_agrees(ctx):
     out = _model(dict(DECOY, location="sub_99999999"), grounding=ctx)
     dr = out["deterministic_review"]
     assert g.failed(dr["grounding"])
-    assert dr["agrees"] is True and dr["rejection_signals"] == []
+    assert dr["agrees"] is True
 
 
-def test_a_cited_runtime_record_on_a_rejection_is_not_a_signal():
-    """`infer_bundle` reads `runtime_observed` from the author's mention of a runtime check
-    plus a cited host runtime record; on a rejection that record is the test that showed the
-    copy is bounded (here: the breakpoint hit, with the length argument at the buffer size)."""
+def test_a_cited_runtime_record_on_a_rejection_agrees():
+    """`infer_bundle` reads `runtime_observed` from the author's mention of a runtime check plus
+    a cited host runtime record; on a rejection that record is the test that showed the copy is
+    bounded (the breakpoint hit, the length argument at the buffer size)."""
     f = dict(DECOY, title="Heap overflow in FUN_140001000", evidence_refs=["E-0005"],
              description="x64dbg breakpoint on the copy: the length is 0x100, the buffer size.")
     assert evidence.is_runtime_record(BREAK[1]) and evidence.is_host_produced(BREAK[1])
     out = _model(f)
     assert out["evidence_bundle"].get("runtime_observed") is True
     assert out["deterministic_review"]["agrees"] is True
-    assert out["deterministic_review"]["rejection_signals"] == []
 
 
-def test_a_model_written_source_to_sink_is_not_a_signal():
+def test_a_model_written_source_to_sink_on_a_rejection_agrees():
     f = dict(DECOY, source_to_sink={"source": "recv", "sink": "memcpy", "call_site": "0x140001040",
                                     "reachable": True, "dataflow_complete": True,
                                     "control_absent": True},
              evidence_bundle={"source": True, "sink": True, "call_site": True,
                               "reachable": True, "dataflow_complete": True,
                               "control_absent": True})
-    out = _model(f)
-    assert out["deterministic_review"]["agrees"] is True
-    assert out["deterministic_review"]["rejection_signals"] == []
+    assert _model(f)["deterministic_review"]["agrees"] is True
 
 
-def test_a_trusted_call_site_alone_is_a_lead_not_a_signal():
-    out = _trusted(dict(DECOY, evidence_bundle={"call_site": True}))
-    assert out["deterministic_review"]["agrees"] is True
-    assert out["deterministic_review"]["rejection_signals"] == []
-
-
-# --------------------------------------------------------------------------- positive signals
-def test_a_trusted_complete_source_to_sink_contradicts_a_rejection():
-    full = {"source": True, "sink": True, "call_site": True, "reachable": True,
-            "dataflow_complete": True, "control_absent": True}
-    out = _trusted(dict(DECOY, evidence_bundle=full))
+def test_deterministic_authority_keeps_the_rejection():
+    out = _model(DECOY, llm=False)
     dr = out["deterministic_review"]
-    assert dr["agrees"] is False and dr["status"] == st.REJECTED
-    # memcpy in the title triggers the overflow rule, and the bundle corroborates it.
-    assert dr["rejection_signals"] == [
-        "the evidence bundle supports CONFIRMED_STATIC (complete source->sink, function "
-        "reachable, control absent)",
-        "anti-FP rule overflow_from_strcpy_import is corroborated (call_site, reachable, "
-        "dataflow_complete observed)"]
-    assert out["status"] == st.REJECTED            # the model's rejection stands (LLM-first)
-
-
-def test_trusted_fingerprints_contradict_a_rejection():
-    out = _trusted(dict(DECOY, title="zlib 1.2.11 inflate CVE", evidence_bundle={
-        "independent_fingerprints": 2}))
-    assert out["deterministic_review"]["agrees"] is False
-    assert out["deterministic_review"]["rejection_signals"] == [
-        "the evidence bundle supports PROBABLE (>=2 independent fingerprints)"]
-
-
-def test_a_corroborated_anti_fp_rule_contradicts_a_rejection():
-    """The rule's trigger (LoadLibrary) with every observation it requires: the engine saw what
-    turns the import into DLL hijacking, though the lattice ceiling is only HYPOTHESIS."""
-    f = dict(DECOY, title="DLL search order hijack via LoadLibraryW", cwe="CWE-427",
-             evidence_bundle={"call_site": True, "unqualified_path_observed": True,
-                              "writable_search_dir_observed": True})
-    out = _trusted(f)
-    dr = out["deterministic_review"]
-    assert st.max_attainable(out)[0] == st.HYPOTHESIS
-    assert dr["agrees"] is False
-    assert dr["rejection_signals"] == [
-        "anti-FP rule dll_hijack_from_loadlibrary is corroborated (unqualified_path_observed, "
-        "writable_search_dir_observed observed)"]
-    # The same observations asserted by the model are dropped by `bound`: no signal.
-    model = _model(f)
-    assert model["deterministic_review"]["agrees"] is True
-
-
-def test_an_uncorroborated_anti_fp_rule_lowers_and_is_no_signal():
-    full = {"source": True, "sink": True, "call_site": True, "reachable": True,
-            "dataflow_complete": True, "control_absent": True}
-    f = dict(DECOY, title="DLL hijack via LoadLibraryW", evidence_bundle=full)
-    out = _trusted(f)
-    # The fired rule strips reachable/dataflow/control: nothing above HYPOTHESIS is left.
-    assert "dll_hijack_from_loadlibrary" in out["antifp_fired"]
-    assert out["deterministic_review"]["agrees"] is True
-
-
-# --------------------------------------------------------------------------- authority, symmetry
-def test_deterministic_authority_records_the_signals_and_keeps_the_rejection():
-    full = {"source": True, "sink": True, "call_site": True, "reachable": True,
-            "dataflow_complete": True, "control_absent": True}
-    out = _trusted(dict(DECOY, evidence_bundle=full), llm=False)
-    dr = out["deterministic_review"]
-    assert dr["applied"] is True and dr["agrees"] is True
-    assert out["status"] == st.REJECTED and dr["rejection_signals"]
-    assert _model(DECOY, llm=False)["deterministic_review"]["rejection_signals"] == []
-
-
-def test_signals_are_recorded_only_for_a_rejection():
-    out = _model(dict(DECOY, status="HYPOTHESIS"))
-    assert "rejection_signals" not in out["deterministic_review"]
+    assert dr["applied"] is True and dr["agrees"] is True and out["status"] == st.REJECTED
 
 
 def test_the_non_rejected_rule_is_an_upper_bound_not_a_location_shortcut(ctx):
@@ -209,18 +139,92 @@ def test_the_non_rejected_rule_is_an_upper_bound_not_a_location_shortcut(ctx):
     assert confirmed["deterministic_review"]["agrees"] is False
 
 
-def test_admission_stores_the_same_verdict(ctx):
-    """Through `intake.admit`, the only door (and the report's `engine_review`)."""
+def test_admission_stores_the_same_verdict(ctx, monkeypatch):
+    """Through `intake.admit`, the only door, and the report's `engine_review`."""
+    monkeypatch.setattr(config, "FINDING_AUTHORITY", "llm")
     known = [XREF[1]]
-    from reforge import config
-    old = config.FINDING_AUTHORITY
-    config.FINDING_AUTHORITY = "llm"
-    try:
-        admitted, _ = intake.admit(dict(DECOY), origin=intake.ORIGIN_LLM, known_evidence=known,
-                                   grounding=ctx)
-        assert admitted["deterministic_review"]["agrees"] is True
-        again = intake.engine_review(admitted, known_evidence=known, grounding=ctx)
-        assert again["deterministic_review"]["agrees"] is True
-        assert again["deterministic_review"]["rejection_signals"] == []
-    finally:
-        config.FINDING_AUTHORITY = old
+    admitted, _ = intake.admit(dict(DECOY), origin=intake.ORIGIN_LLM, known_evidence=known,
+                               grounding=ctx)
+    assert admitted["deterministic_review"]["agrees"] is True
+    again = intake.engine_review(admitted, known_evidence=known, grounding=ctx)
+    assert again["deterministic_review"]["agrees"] is True
+
+
+# --------------------------------------------------------------------------- adapter.disagrees
+def test_disagrees_reads_a_stored_rejection_as_agreeing():
+    contested = {"status": "HYPOTHESIS", "deterministic_review": {"agrees": False,
+                                                                 "status": "INDICATOR"}}
+    assert adapter.disagrees(contested) is True
+    legacy = {"status": "REJECTED", "deterministic_review": {"agrees": False,
+                                                            "status": "REJECTED"}}
+    assert adapter.disagrees(legacy) is False
+    assert adapter.disagrees({"status": "false_positive",
+                              "deterministic_review": {"agrees": False}}) is False
+    assert adapter.disagrees({"status": "HYPOTHESIS"}) is False
+    assert adapter.disagrees({"status": "HYPOTHESIS",
+                              "deterministic_review": {"agrees": True}}) is False
+
+
+# --------------------------------------------------------------------------- every reader
+def _legacy_session():
+    """A model's rejection stored before this branch: `agrees: False` on REJECTED/REJECTED, plus
+    a failed grounding check, and a lead admitted after it that agrees."""
+    s = Session("rej-legacy", "rej-legacy")
+    s.target_profile = {"file": "svc.exe", "sha256": "c" * 64}
+    eid = s.add_evidence(evidence.make("ghidra", "decompiled parse_hdr", "memcpy(b, p, n);",
+                                       tool_name="ghidra__decompile_function"))
+    s.add_finding({"title": "Overflow in parse_hdr", "status": "REJECTED", "severity": "HIGH",
+                   "location": "FUN_00405000", "evidence_refs": [eid],
+                   "description": "Bounded by the caller."}, origin=intake.ORIGIN_LLM)
+    s.findings[0]["deterministic_review"] = {
+        "status": "REJECTED", "ceiling": "REJECTED", "agrees": False, "applied": False,
+        "reasons": ["explicitly rejected"],
+        "grounding": [{"check": "address_in_image", "ok": False, "detail": "outside",
+                       "reason": "grounding address_in_image failed: 0x405000"}]}
+    s.add_finding({"title": "Format string in log_line", "status": "HYPOTHESIS",
+                   "severity": "MEDIUM", "cwe": "CWE-134", "location": "FUN_00406000",
+                   "description": "printf(user)."},
+                  origin=intake.ORIGIN_LLM)
+    return s
+
+
+def test_a_stored_contested_rejection_reads_as_no_objection_everywhere(authority):
+    s = _legacy_session()
+    assert s.findings[0]["deterministic_review"]["agrees"] is False   # as stored, not recomputed
+    body = report_pt._deterministic(s)
+    assert "rejected by the AI model although" not in body
+    assert "Engine review: no objection." in body
+    assert assessment.snapshot(s)["counts"]["engine_disagreements"] == 0
+    assert report_pt.report_view(s)["disagreements"] == []
+    status = team.project_status(s)
+    line = next(x for x in status.splitlines() if "Overflow in parse_hdr" in x)
+    assert "[engine" not in line, "neither a contest nor the failed check: both support it"
+    listing = agent.findings_review(s)
+    assert "engine: REJECTED, no objection" in listing and "disagrees" not in listing
+    assert listing.index("Format string in log_line") < listing.index("Overflow in parse_hdr")
+
+
+def test_a_cited_runtime_record_is_named_as_not_read_for_the_bug(authority):
+    s = Session("rej-rt", "rej-rt")
+    s.target_profile = {"file": "svc.exe", "sha256": "d" * 64}
+    rt = s.add_evidence(evidence.make("x64dbg", "copy inspected", BREAK_RAW,
+                                      tool_name="x64dbg__BreakAndInspect"))
+    s.add_finding({"title": "Heap overflow in parse_hdr", "status": "REJECTED",
+                   "severity": "HIGH", "location": "FUN_00405000", "evidence_refs": [rt],
+                   "description": "x64dbg breakpoint on the copy: the length is the buffer "
+                                  "size."}, origin=intake.ORIGIN_LLM)
+    entry = report_pt._deterministic(s)
+    assert ("so the rejection rests on the AI model's reasoning. A runtime record cited with a "
+            "rejection is not read as evidence for the bug.") in entry
+    assert "no runtime observation" not in entry
+
+
+def test_an_analysts_rejection_rests_on_the_analysts_reasoning(authority):
+    s = Session("rej-human", "rej-human")
+    s.target_profile = {"file": "svc.exe", "sha256": "e" * 64}
+    s.add_finding({"title": "Overflow in parse_hdr", "status": "REJECTED", "severity": "HIGH",
+                   "location": "FUN_00405000", "description": "Bounded by the caller."},
+                  origin=intake.ORIGIN_HUMAN)
+    body = report_pt._deterministic(s)
+    assert "from the analyst's evidence, so the rejection rests on the analyst's reasoning." \
+        in body

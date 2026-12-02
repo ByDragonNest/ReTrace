@@ -172,51 +172,25 @@ def bound(bundle: Dict[str, Any], provenance: Optional[Dict[str, Any]], location
     return out, why
 
 
-def rejection_signals(f: Dict[str, Any], provenance: Optional[Dict[str, Any]]) -> List[str]:
-    """What the engine holds that says a finding is REAL: the test of a rejection.
+def is_rejection(f: Mapping[str, Any]) -> bool:
+    """Whether `f` is a rejected finding: its status, its declared status or its review's."""
+    dr = f.get("deterministic_review")
+    dr = dr if isinstance(dr, Mapping) else {}
+    return any(v not in (None, "") and st.normalize(v) == st.REJECTED
+               for v in (f.get("status"), f.get("declared_status"), dr.get("status")))
 
-    A rejection disagrees with the engine only on a positive signal, never because the finding
-    could still be a lead. Read from the gated copy (`review`: the bounded bundle, after the
-    anti-FP rules), each signal is fixed wording:
 
-    * the bundle supports PROBABLE or above: a complete source->sink with the call reachable and
-      the control observed absent, >=2 independent fingerprints, or a runtime observation;
-    * an anti-FP rule is corroborated: its trigger matches and every observation it requires
-      (`antifp.RULES`) is in the bundle.
+def disagrees(f: Mapping[str, Any]) -> bool:
+    """Whether the engine review carried by `f` (stored or viewed) disagrees with its status.
 
-    What does NOT count, and why:
-
-    * HYPOTHESIS. A located call site (`call_site`, which for a model's or an analyst's finding
-      comes only from the syntax of `location`, `FUN_x @ 0x..`) and a string in a coherent
-      context are what a lead is made of. Rejecting a lead after looking at it is the model's
-      judgement (ADR 0007), not a contradiction of the evidence.
-    * `runtime_observed` on an untrusted author's finding. `infer_bundle` sets it from the
-      author's own mention of a runtime check plus any cited host runtime record; on a rejection
-      that record is usually the test that showed nothing, and the engine cannot tell.
-    * The grounded review (W2-9). A passed `address_in_image`, `function_known` or
-      `callsite_located` says the location or the sink call exists, not that the bug does; a
-      failed check on a rejected finding supports the rejection.
-    * A deterministic analyzer's finding at the same location. Analyzer findings top out at
-      HYPOTHESIS (leads), and a model rejecting the analyzer's own finding is a `model_dispute`
-      (intake), shown on its own.
-
-    For an untrusted author the bounded bundle keeps no source->sink, fingerprint or anti-FP
-    observation key (`bound`): until ReTrace derives them from evidence records, a model's or an
-    analyst's rejection has no positive signal and agrees. A trusted origin's bundle can carry
-    them.
+    Every reader of a stored review asks this, not `agrees` directly: a rejection never
+    disagrees (`review`), and a REJECTED finding stored with `agrees: False` before that rule
+    (admission does not recompute a stored record) is read as agreeing too.
     """
-    bundle = dict(f.get("evidence_bundle") or {})
-    if provenance is not None:
-        bundle.pop("runtime_observed", None)
-    out: List[str] = []
-    ceiling, why = st.max_attainable({"evidence_bundle": bundle})
-    if st.rank(ceiling) > st.rank(st.HYPOTHESIS):
-        out.append(f"the evidence bundle supports {ceiling} ({'; '.join(why)})")
-    required = {name: req for name, _t, req, _w in antifp.RULES}
-    for name in antifp.corroborated(f):
-        out.append(f"anti-FP rule {name} is corroborated ({', '.join(required[name])} "
-                   "observed)")
-    return out
+    dr = f.get("deterministic_review")
+    if not isinstance(dr, Mapping) or dr.get("agrees") is not False:
+        return False
+    return not is_rejection(f)
 
 
 def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
@@ -245,10 +219,18 @@ def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
     it does not exceed the engine's status (the evidence ceiling) and no grounding check failed.
     The ceiling is an upper bound here, so a call site read from `location` syntax can only make
     a HYPOTHESIS agree, never manufacture a disagreement; an invented location is caught by the
-    grounding checks. A REJECTED declaration agrees unless the engine holds a positive signal
-    that the finding is real (`rejection_signals`, recorded as
-    `deterministic_review.rejection_signals` in both modes); reaching HYPOTHESIS is not one.
-    Under deterministic authority `agrees` is always True: the stored status is the review.
+    grounding checks. Under deterministic authority `agrees` is always True: the stored status
+    is the review.
+
+    A REJECTED declaration always agrees, in both modes. To object to a rejection the engine
+    would need a positive signal that the bug is real, and it has none to offer: a model's or an
+    analyst's bundle is bounded (`bound`) to keys that can only place a lead (a call site read
+    from `location`, a string in context) or that the author asserted (a runtime observation
+    inferred from its own words), never a source->sink, fingerprints or an anti-FP observation;
+    and no trusted origin emits REJECTED (no analyzer rejects; an analyst's write is untrusted).
+    Comparing the rejection with the evidence ceiling, as before, made every precisely located
+    rejection a "disagreement" because of the location's syntax alone. Revisit this when
+    ReTrace derives source->sink from evidence records: a derived chain would be such a signal.
     """
     g = dict(f)
     declared = st.normalize(g.get("status"))
@@ -295,15 +277,13 @@ def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
             g["status"] = st.HYPOTHESIS
             g["status_capped"] = True
     engine_status = g["status"]
-    signals = rejection_signals(g, provenance) if declared == st.REJECTED else None
     if llm_authority:
         # LLM-first (settings.finding_authority = "llm"): the deterministic verdict is kept
         # as advice for the analyst and the report, and the model's declared status stands.
         if declared == st.REJECTED:
-            # A rejection disagrees only when the engine holds a positive signal that the
-            # finding is real (`rejection_signals`); a located call site is not one. A failed
+            # No positive signal against a rejection exists (see the docstring); a failed
             # grounding check on a rejected finding supports the rejection.
-            agrees = not signals
+            agrees = True
         else:
             # A fact the engine found wrong in the binary is a disagreement even when the
             # status itself is within what the evidence allows.
@@ -322,9 +302,6 @@ def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
         "agrees": agrees, "applied": not llm_authority,
         "reasons": list(g.get("status_reasons") or []),
     }
-    if signals is not None:
-        # Recorded in both authority modes: the report states them beside a kept rejection.
-        g["deterministic_review"]["rejection_signals"] = signals
     if checks is not None:
         g["deterministic_review"]["grounding"] = checks
     # `known` ({id: record}) lets the CVSS justification check that each metric's evidence id is
