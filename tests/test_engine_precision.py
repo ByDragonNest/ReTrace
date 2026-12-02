@@ -211,7 +211,8 @@ def test_an_all_letter_value_followed_by_words_is_the_documented_cost():
 
 
 # --------------------------------------------------------------------------- R1-42 fix round 1
-@pytest.mark.parametrize("token", [b"AKIA" b"QWERTYUIOPASDFGH",
+@pytest.mark.parametrize("token", [b"Bearer " b"abcdefghijklmnop12345",
+                                   b"AKIA" b"QWERTYUIOPASDFGH",
                                    b"ghp_" b"abcdefghijklmnopqrstuvwxyz0123456789",
                                    b"eyJ" b"hbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJlMTIz"])
 def test_a_tokens_mask_is_the_one_ingest_writes(token):
@@ -242,6 +243,21 @@ _CONN_POCS = {
                           [b"Nest3dPw", b"abcd1234"]),
     "account key": (b"\x00Server=db1;AccountKey=" b"Zx9Qw8Er7Ty6Ui5" b";Pwd=" b"abcd1234"
                     b";\x00", [b"Zx9Qw8Er7Ty6Ui5", b"abcd1234"]),
+    # Fix round 2 (N3): allow-listed keys whose value has a credential shape.
+    "user/pass in User Id": (b"\x00Server=db;User Id=scott/" b"T1gerPass" b";Pwd=" b"abcd1234"
+                             b";\x00", [b"T1gerPass"]),
+    "second token in Uid": (b"\x00Server=db;Uid=sa " b"S3cr3tV4l" b";Pwd=" b"abcd1234" b";\x00",
+                            [b"S3cr3tV4l"]),
+    "tab in Uid": (b"\x00Server=db;Uid=sa\t" b"S3cr3tV4l" b";Pwd=" b"abcd1234" b";\x00",
+                   [b"S3cr3tV4l"]),
+    "colon in Database": (b"\x00Server=db;Database=prod:" b"S3cr3tV4l" b";Pwd=" b"abcd1234"
+                          b";\x00", [b"S3cr3tV4l"]),
+    "free text Application Name": (b"\x00Server=db;Application Name=" b"S3cr3tV4l" b";Pwd="
+                                   b"abcd1234" b";\x00", [b"S3cr3tV4l"]),
+    "second token in Server": (b"\x00Server=h,1433 " b"Kp4ssW0rd" b";Pwd=" b"abcd1234" b";\x00",
+                               [b"Kp4ssW0rd"]),
+    "url with password": (b"\x00Server=postgres://u:" b"S3cr3tV4l" b"@h:5432/db;Pwd=" b"abcd1234"
+                          b";\x00", [b"S3cr3tV4l"]),
 }
 
 
@@ -257,7 +273,8 @@ def test_a_connection_string_shows_no_secret(name, fp_key):
     for value in values:
         assert value.decode() not in shown, (name, value)
     conn = [s for s in res["secrets"] if s["type"] == "Connection string"]
-    assert conn, name
+    # A tab is a control byte: it ends the C string the connection-string rule reads.
+    assert conn or name == "tab in Uid", name
 
 
 def test_a_connection_strings_non_secret_parts_stay_readable():
@@ -328,23 +345,33 @@ def test_an_unusable_table_in_a_whole_file_still_scans_the_symbols(patch):
         "Missing mitigation: FORTIFY_SOURCE"]
 
 
-@pytest.mark.parametrize("patch", ["phoff", "shoff", "load"])
+@pytest.mark.parametrize("patch", ["phoff", "load"])
 def test_a_file_shorter_than_its_headers_say_is_cut(patch):
-    """S4: a program header, a PT_LOAD segment or the section-header table past the end of the
-    data means the file is cut: a missing symbol may be in the part that is gone."""
+    """S4: a program header or a PT_LOAD segment past the end of the data means the file is cut:
+    a missing symbol may be in the part that is gone."""
     data = bytearray(_elf())
     if patch == "phoff":
         struct.pack_into("<Q", data, 32, 0xFFFFFFFFFF)   # e_phoff far past the data
-    elif patch == "shoff":
-        struct.pack_into("<Q", data, 40, len(data) - 8)  # e_shoff: a table that runs past it
-        struct.pack_into("<HH", data, 58, 64, 4)
     else:
         struct.pack_into("<Q", data, 64 + 32, len(data) + 1)   # PT_LOAD p_filesz
     res = hardening._audit_elf(bytes(data))
     titles = [f["title"] for f in res["findings"]]
     assert "Missing mitigation: Stack canary" not in titles
     assert "Missing mitigation: FORTIFY_SOURCE" not in titles
-    assert any("shorter than its headers say" in gap for gap in res["coverage_gaps"])
+    assert any("shorter than its program headers say" in gap for gap in res["coverage_gaps"])
+
+
+def test_a_bogus_section_header_offset_does_not_hide_missing_mitigations():
+    """Fix round 2 (N4): the loader ignores section headers, so an e_shoff past the end of a
+    loadable file is not a cut file: the missing canary and FORTIFY are still reported."""
+    data = bytearray(_elf())
+    struct.pack_into("<Q", data, 40, 0xFFFFFF)            # e_shoff far past the data
+    struct.pack_into("<HH", data, 58, 64, 4)
+    res = hardening._audit_elf(bytes(data))
+    titles = [f["title"] for f in res["findings"]]
+    assert "Missing mitigation: Stack canary" in titles
+    assert "Missing mitigation: FORTIFY_SOURCE" in titles
+    assert "coverage_gaps" not in res
 
 
 def test_symbols_in_a_cut_file_are_still_found_when_present():

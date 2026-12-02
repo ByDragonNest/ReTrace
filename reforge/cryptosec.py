@@ -135,7 +135,9 @@ _TOKEN_PREFIX = {
     "Bearer token": re.compile(rb"(?i)bearer "),
 }
 #: Connection-string keys whose value is not a secret and is kept in the context (server, port,
-#: database, provider, account name, options). Every other pair value is masked (security M2):
+#: database, provider, user, options). Free-text keys (`Application Name`) are not on it. Every
+#: other pair value is masked (security M2), and so is an allow-listed value with a credential
+#: shape (`_pair_context`):
 #: an allow-list, because a deny-list of secret-looking keys misses `AccountKey`, `Extended
 #: Properties="...Password=..."` and the next vendor's spelling. Compared lower case, with `_`
 #: and runs of spaces read as one space.
@@ -144,8 +146,8 @@ _NON_SECRET_KEYS = frozenset({
     "hostname", "port", "database", "initial catalog", "provider", "driver", "dsn", "uid",
     "user id", "userid", "user", "username", "connect timeout", "connection timeout", "timeout",
     "command timeout", "encrypt", "trustservercertificate", "trusted connection",
-    "integrated security", "multipleactiveresultsets", "application name", "app",
-    "workstation id", "pooling", "min pool size", "max pool size", "persist security info",
+    "integrated security", "multipleactiveresultsets", "pooling", "min pool size",
+    "max pool size", "persist security info",
     "network library", "failover partner", "charset", "sslmode", "mars connection",
     "connection lifetime", "packet size", "language", "current language", "applicationintent",
     "multisubnetfailover", "protocol", "service name", "sid",
@@ -181,8 +183,11 @@ def _redact(m: "re.Match[bytes]", label: str, fp_key: Optional[bytes] = None) ->
     prefix = _TOKEN_PREFIX.get(label)
     head = prefix.match(whole) if prefix else None
     cut = head.end() if head else 0
-    # The format prefix is shown; the mask is of the whole token, like the ingest redaction's.
-    return _text(whole[:cut]) + _mask(whole, fp_key)
+    # The format prefix is shown, and the mask is the one the ingest redaction writes: of the
+    # whole token for a provider token (`AKIA...`, `ghp_...`), of the credential after the
+    # scheme word for `Bearer <credential>` (the word is not part of the token).
+    masked = whole[cut:] if label == "Bearer token" else whole
+    return _text(whole[:cut]) + _mask(masked, fp_key)
 
 
 def _key_name(key: bytes) -> str:
@@ -191,9 +196,11 @@ def _key_name(key: bytes) -> str:
 
 def _pair_context(segment: bytes, fp_key: Optional[bytes]) -> str:
     """One `key=value` part of a connection string: the value kept only when the key is on the
-    allow-list and the value holds no second pair (`Uid=app Password=x`), no quote (a nested
-    `Extended Properties="..."`) and no `user:pass@` / `user/pass@` (the part before `@` is
-    masked). A part without `=` is masked whole."""
+    allow-list and the value is one plain token - no second pair (`Uid=app Password=x`), no
+    quote (a nested `Extended Properties="..."`), no whitespace (`Uid=sa S3cr3t`), no `/` or
+    `:` (`User Id=scott/T1ger`, `Database=prod:S3cr3t`, which also masks `tcp:host,1433`: the
+    cost of not guessing). A `user:pass@` / `user/pass@` keeps only the part after `@`. A part
+    without `=` is masked whole."""
     eq = segment.find(b"=")
     if eq < 0:
         return _mask(segment, fp_key) if segment.strip() else _text(segment)
@@ -204,7 +211,11 @@ def _pair_context(segment: bytes, fp_key: Optional[bytes]) -> str:
         return _text(key) + "=" + _mask(_unquote(value.strip()), fp_key)
     at = value.rfind(b"@")
     if at > 0:
-        return _text(key) + "=" + _mask(value[:at], fp_key) + _text(value[at:])
+        host = value[at + 1:]
+        shown = _text(value[at:]) if not re.search(rb"[\s/:]", host) else "@" + _mask(host, fp_key)
+        return _text(key) + "=" + _mask(value[:at], fp_key) + shown
+    if re.search(rb"[\s/:]", value.strip()):
+        return _text(key) + "=" + _mask(value.strip(), fp_key)
     return _text(segment)
 
 

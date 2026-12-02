@@ -1674,26 +1674,32 @@ def _subject(rec: Mapping[str, Any], ctx: Context) -> Dict[str, Any]:
     return subj
 
 
+#: Extensions a process may be named without (Frida is given `app` for `app.exe`).
+_EXE_EXTENSIONS = (".exe", ".com", ".scr")
+
+
 def _norm_name(name: Any) -> str:
-    """A program name compared as Windows and macOS do: the file name only, NFC, case-folded."""
+    """A program name as compared here: the file name only, NFC, lower case (not case-folded:
+    `STRASSE.exe` is not `straße.exe` to Windows)."""
     import unicodedata
-    return unicodedata.normalize("NFC", _basename(name)).casefold()
+    return unicodedata.normalize("NFC", _basename(name)).lower()
 
 
-def _stem(name: str) -> str:
-    return name.rsplit(".", 1)[0] if "." in name else name
+def _without_exe(name: str) -> str:
+    return name[:-4] if name.endswith(_EXE_EXTENSIONS) else name
 
 
 def _same_program(name: str, aliases: FrozenSet[str]) -> bool:
-    """Whether a process or binary name is one of the target's names: equal, or equal once the
-    last extension is dropped from either side (`app` and `app.exe`, `Vendor.Agent` and
-    `Vendor.Agent.exe`)."""
+    """Whether a process or binary name is named like one of the target's names: equal, or equal
+    once an executable extension (.exe/.com/.scr) is dropped from ONE side (`app` and `app.exe`,
+    `Vendor.Agent` and `Vendor.Agent.exe`). Never two different extensions (`setup.exe` and
+    `setup.tmp`, `app.exe` and `app.dll`) or a longer dotted name (`Vendor.Agent.Updater`)."""
     n = _norm_name(name)
     if not n:
         return False
     for alias in aliases:
         a = _norm_name(alias)
-        if a and (n == a or n == _stem(a) or _stem(n) == a or _stem(n) == _stem(a)):
+        if a and (n == a or n == _without_exe(a) or _without_exe(n) == a):
             return True
     return False
 
@@ -1705,15 +1711,17 @@ def _process_tie(rec: Mapping[str, Any], ctx: Context) -> Optional[str]:
         return "the triaged binary is the project's target"
     hit = next((n for n in _subject(rec, ctx).get("processes") or []
                 if n and _same_program(n, ctx.target_aliases)), None)
-    return f"observed the target's process ({_q(hit)})" if hit is not None else None
+    return (f"observed a process named like the target ({_q(hit)})" if hit is not None
+            else None)
 
 
 def check_runtime_relevant(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]],
                            ctx: Context, claims: Optional[Claims] = None) -> Dict[str, Any]:
     """Whether a cited runtime record is about the claim (R1-01). Advice only: never `False`.
 
-    `ok: True` (tied) when a cited host runtime record observed the target's process (a Procmon
-    event query or a Frida trace naming one of the target's names, a triage of the target), or
+    `ok: True` (tied) when a cited host runtime record observed a process named like the target
+    (a Procmon event query or a Frida trace naming one of the target's names, `_same_program`;
+    a name is not proof of identity), or a triage of the target, or
     the claim itself: an address it records (a breakpoint hit, the stop, a call-stack frame, a
     fault, a Frida caller) is the claimed address or function entry in one of its forms; the
     API a breakpoint was set on, or a hook intercepted, is the sink the finding names; a frame's

@@ -100,7 +100,7 @@ def test_runtime_relevant_is_advice_that_never_caps():
 def test_procmon_events_of_the_target_process_tie_the_record(exe):
     c = _check(_f(), dict([_procmon("E-0001", "svchost.exe", "BILLING.EXE")]), _ctx(exe))
     assert c["ok"] is True
-    assert c["detail"] == "E-0001 observed the target's process (BILLING.EXE)"
+    assert c["detail"] == "E-0001 observed a process named like the target (BILLING.EXE)"
 
 
 def test_another_process_is_unverifiable_never_a_failure(exe):
@@ -112,9 +112,16 @@ def test_another_process_is_unverifiable_never_a_failure(exe):
 
 @pytest.mark.parametrize("target, seen, ok", [
     ("Contabilit\u00e0.exe", unicodedata.normalize("NFD", "Contabilit\u00e0.exe"), True),
-    ("Vendor.Agent.exe", "Vendor.Agent", True),                 # a dotted stem, no extension
+    ("Vendor.Agent.exe", "Vendor.Agent", True),                 # .exe dropped on one side
     ("vendor.agent.exe", "VENDOR.AGENT.EXE", True),
-    ("billing.exe.bin", "billing.exe", True),                   # a renamed delivery
+    ("app.exe", "App.EXE", True),
+    # Fix round 2 (N2): only an executable extension, only on one side, and lower(), not
+    # casefold(). Each of these is unverifiable, never a tie and never a failure.
+    ("billing.exe.bin", "billing.exe", None),                   # a renamed delivery
+    ("setup.exe", "setup.tmp", None),                           # an installer's helper
+    ("app.exe", "app.dll", None),
+    ("Vendor.Agent.exe", "Vendor.Agent.Updater", None),
+    ("STRASSE.exe", "stra\u00dfe.exe", None),
     ("application.exe", "APPLIC~1.EXE", None),                  # an 8.3 name
     ("billing_unpacked.exe", "billing.exe", None),              # renamed: proves nothing
     ("A-0123456789.exe", "billing.exe", None),                  # an upload's stored name

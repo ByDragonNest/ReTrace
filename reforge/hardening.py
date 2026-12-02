@@ -173,15 +173,16 @@ def _audit_elf(data: bytes) -> Dict[str, Any]:
     # in the part not read, so its absence is not known and is a coverage gap, never a finding.
     # One unreadable header used to raise and fail the whole audit.
     #
-    # The file is CUT when what its headers say it holds is not in it: a program header, a
-    # PT_LOAD segment's bytes (p_offset + p_filesz) or the section-header table. Then a symbol not
-    # found in it (the canary, FORTIFY) may be in the part that is missing, and its absence is a
-    # coverage gap too. A table that is merely unusable (a bad entry size, extended numbering) in
+    # The file is CUT when what the loader reads is not in it: a program header, or a PT_LOAD
+    # segment's bytes (p_offset + p_filesz). Then a symbol not found in it (the canary, FORTIFY)
+    # may be in the part that is missing, and its absence is a coverage gap too. The
+    # section-header table is not read by the loader, so a bogus e_shoff does not make a
+    # loadable file "cut" (fix round 2, N4). A table that is merely unusable (a bad entry size, extended numbering) in
     # a whole file says nothing about the symbols, which are still scanned (fix round 1, S4/L6).
     min_entry = 56 if is64 else 32
     used = 8 if is64 else 28          # p_type and p_flags: the bytes of a header this audit reads
     table_whole = e_phnum < 0xFFFF and (e_phnum == 0 or (e_phoff > 0 and e_phentsize >= min_entry))
-    cut = bool(e_shoff) and e_shoff + e_shnum * e_shentsize > len(data)
+    cut = False
     for i in range(e_phnum if table_whole else 0):
         off = e_phoff + i * e_phentsize
         if off + used > len(data):
@@ -214,8 +215,8 @@ def _audit_elf(data: bytes) -> Dict[str, Any]:
             "of those headers is not known and is not reported.")
     if cut:
         coverage_gaps.append(
-            f"The file ({len(data)} bytes) is shorter than its headers say (a program header, a "
-            "loaded segment or the section-header table lies past its end): the canary and "
+            f"The file ({len(data)} bytes) is shorter than its program headers say (a program "
+            "header or a loaded segment lies past its end): the canary and "
             "FORTIFY symbols were not found in the part present, so their absence is not known "
             "and is not reported.")
 
