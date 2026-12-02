@@ -108,10 +108,10 @@ def nid(node_type: str, key: str) -> str:
 _GHIDRA_ENTRY = re.compile(r"(?:thunk_)?(?:FUN|sub)_([0-9a-fA-F]{4,16})", re.I)
 
 
-def function_key(name: str, callsite: str = "", entry: Any = None) -> str:
-    """The key of a function node: its entry address (`0x401200`) when known, from `entry` or a
-    Ghidra `FUN_`/`sub_` name; otherwise `name@callsite` for a named function (two functions with
-    one name must not merge), or the call site alone (R2-08)."""
+def function_entry(name: str, entry: Any = None) -> str:
+    """A function's entry address (`0x401200`) from `entry` or the address a Ghidra `FUN_`/`sub_`
+    name encodes, or "" when neither gives one (GhidraMCP's xref lines name a function without
+    its entry, so a named function has none)."""
     value: Optional[int] = None
     if isinstance(entry, int) and not isinstance(entry, bool) and entry >= 0:
         value = entry
@@ -121,11 +121,15 @@ def function_key(name: str, callsite: str = "", entry: Any = None) -> str:
         m = _GHIDRA_ENTRY.fullmatch(str(name or "").strip())
         if m:
             value = int(m.group(1), 16)
-    if value is not None:
-        return f"0x{value:x}"
-    if name:
-        return f"{name}@{callsite}" if callsite else str(name)
-    return str(callsite)
+    return f"0x{value:x}" if value is not None else ""
+
+
+def function_key(name: str, callsite: str = "", entry: Any = None) -> str:
+    """The key of a function node (R2-08): its entry address when known (`function_entry`), so two
+    functions that share a name are two nodes when their entries are known; otherwise its name
+    (several call sites in one named function are one node; `graph_diff` matches named functions
+    by name across versions); a row without a function by its call site."""
+    return function_entry(name, entry) or str(name or "") or str(callsite)
 
 
 class _NoCloseProxy:
@@ -208,9 +212,9 @@ class EvidenceGraph:
         A function node is keyed by its entry address when it is known (R2-08): a row's
         `function_entry`, or the address a Ghidra `FUN_`/`sub_` name encodes. Several call sites
         in one function are then one node, and two functions that share a name (C++ overloads,
-        `static` functions of two translation units) are two. A named function whose entry is not
-        known is keyed by its name and the call site, never by the name alone; a row without a
-        function by the call site. The name stays the node's label. Call sites, reference types
+        `static` functions of two translation units) are two when their entries are known. A
+        named function whose entry is not known is keyed by its name; a row without a function
+        by the call site. The name stays the node's label. Call sites, reference types
         and evidence ids accumulate on the edge. A sink node created here starts
         `validated: False`; an existing one keeps its validation. No `SOURCE_FLOWS_TO_SINK` edge
         is written: a located call site establishes no flow from any source. Returns the number

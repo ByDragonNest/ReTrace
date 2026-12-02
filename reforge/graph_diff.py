@@ -9,6 +9,8 @@ It works on two JSON exports produced by `EvidenceGraph.to_json()` (or two graph
 it is independent of the physical binary and complementary to `bindiff.py` (which compares the
 raw files). Convention: A = previous version, B = new version.
 """
+import re
+from collections import Counter
 from typing import Any, Dict, List, Tuple
 
 # Node types for which listing additions/removals in the diff makes sense.
@@ -22,13 +24,44 @@ _WATCH_ATTRS = {
 }
 
 
+#: A function label that is an address (Ghidra's `FUN_00401200`, a bare `0x401200`): it changes
+#: with the build, so such a node is matched by its id only.
+_ADDRESS_LABEL = re.compile(r"(?:thunk_)?(?:FUN|sub)_[0-9a-fA-F]{4,16}|0x[0-9a-fA-F]{1,16}", re.I)
+
+
 def _index(graph: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     """Map node id -> node, from the JSON export."""
     return {n["id"]: n for n in (graph.get("nodes") or [])}
 
 
-def _edge_key(e: Dict[str, Any]) -> Tuple[str, str, str]:
-    return (e.get("src", ""), e.get("dst", ""), e.get("type", ""))
+def _match_key(n: Dict[str, Any]) -> str:
+    """What identifies a node across two versions: its id, except for a named function, which
+    is matched by its name. Its node id is its entry address when that is known (R2-08), and the
+    entry moves between builds; a version diff must not show it removed and added again."""
+    label = str(n.get("label") or "")
+    if n.get("type") == "function" and label and not _ADDRESS_LABEL.fullmatch(label):
+        return "function-name:" + label
+    return n["id"]
+
+
+def _edge_key(e: Dict[str, Any], keys: Dict[str, str]) -> Tuple[str, str, str]:
+    src, dst = e.get("src", ""), e.get("dst", "")
+    return (keys.get(src, src), keys.get(dst, dst), e.get("type", ""))
+
+
+def _added(ia: Dict[str, Dict[str, Any]], ib: Dict[str, Dict[str, Any]], keys_a: Dict[str, str],
+           keys_b: Dict[str, str]) -> List[str]:
+    """Ids of the nodes of B with no counterpart in A, by match key and count (two same-named
+    functions in B and one in A: one is added)."""
+    have = Counter(keys_a[i] for i in ia)
+    out: List[str] = []
+    for i in sorted(ib):
+        k = keys_b[i]
+        if have[k] > 0:
+            have[k] -= 1
+        else:
+            out.append(i)
+    return out
 
 
 def _label(n: Dict[str, Any]) -> str:
@@ -38,11 +71,12 @@ def _label(n: Dict[str, Any]) -> str:
 def diff_graphs(graph_a: Dict[str, Any], graph_b: Dict[str, Any]) -> Dict[str, Any]:
     """Compare two graph exports. Returns a structured dictionary of the changes."""
     ia, ib = _index(graph_a), _index(graph_b)
-    keys_a, keys_b = set(ia), set(ib)
+    mk_a = {i: _match_key(n) for i, n in ia.items()}
+    mk_b = {i: _match_key(n) for i, n in ib.items()}
 
-    added_ids = keys_b - keys_a
-    removed_ids = keys_a - keys_b
-    common_ids = keys_a & keys_b
+    added_ids = set(_added(ia, ib, mk_a, mk_b))
+    removed_ids = set(_added(ib, ia, mk_b, mk_a))
+    common_ids = set(ia) & set(ib)
 
     by_type: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
     for t in _DIFFABLE:
@@ -69,10 +103,12 @@ def diff_graphs(graph_a: Dict[str, Any], graph_b: Dict[str, Any]) -> Dict[str, A
             changed.append({"id": i, "type": t, "label": _label(ib[i]), "changes": deltas})
 
     # Added/removed edges (e.g. new source→sink chains, new evidence→finding links).
-    ea = {_edge_key(e): e for e in (graph_a.get("edges") or [])}
-    eb = {_edge_key(e): e for e in (graph_b.get("edges") or [])}
-    edges_added = [dict(zip(("src", "dst", "type"), k)) for k in (set(eb) - set(ea))]
-    edges_removed = [dict(zip(("src", "dst", "type"), k)) for k in (set(ea) - set(eb))]
+    ea = {_edge_key(e, mk_a): e for e in (graph_a.get("edges") or [])}
+    eb = {_edge_key(e, mk_b): e for e in (graph_b.get("edges") or [])}
+    edges_added = [dict(zip(("src", "dst", "type"), _edge_key(eb[k], {})))
+                   for k in (set(eb) - set(ea))]
+    edges_removed = [dict(zip(("src", "dst", "type"), _edge_key(ea[k], {})))
+                     for k in (set(ea) - set(eb))]
 
     summary = {
         "nodes_added": len(added_ids),

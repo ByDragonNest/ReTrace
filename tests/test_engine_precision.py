@@ -6,7 +6,8 @@
   key, its keyed fingerprint.
 * R2-25c: "Password: must be at least 8 characters" is a UI message, not CWE-798.
 * R2-25d: an ELF program-header table cut short is a coverage gap, not a failed audit.
-* R2-08: graph function nodes are keyed by entry address; same-named functions do not merge.
+* R2-08: graph function nodes are keyed by entry address when known, else by name; a version
+  diff matches named functions by name.
 """
 from __future__ import annotations
 
@@ -195,6 +196,94 @@ def test_the_ui_message_lookahead_is_bounded():
     assert time.process_time() - t < 5
 
 
+@pytest.mark.parametrize("data", [
+    b"password=" b"Bkp#2024!x" b" now\x00",
+    b"user=sa password=" b"Secret123" b" host db01\x00",
+    b"Default password: " b"admin1" b" for user\x00",
+])
+def test_a_value_with_a_digit_or_symbol_is_a_credential_whatever_follows(data):
+    """S2 (fix round 1): only an all-letter value can be the first word of a UI message."""
+    assert [s["type"] for s in cryptosec.scan(data)["secrets"]] == ["Plaintext password"]
+
+
+def test_an_all_letter_value_followed_by_words_is_the_documented_cost():
+    assert cryptosec.scan(b"Password: " b"letmein" b" now\x00")["secrets"] == []
+
+
+# --------------------------------------------------------------------------- R1-42 fix round 1
+@pytest.mark.parametrize("token", [b"AKIA" b"QWERTYUIOPASDFGH",
+                                   b"ghp_" b"abcdefghijklmnopqrstuvwxyz0123456789",
+                                   b"eyJ" b"hbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJlMTIz"])
+def test_a_tokens_mask_is_the_one_ingest_writes(token):
+    """N1: the format prefix is shown, and the length and fingerprint are of the whole token,
+    as the ingest redaction writes them into evidence."""
+    from reforge.redact import redact
+    masked = cryptosec.scan(b"\x00" + token + b"\x00", fp_key=KEY)["secrets"][0]["evidence"]
+    assert masked == redact(token.decode(), profile="ingest", fp_key=KEY)
+
+
+def test_mask_value_counts_like_the_redaction():
+    """N5: a value with surrounding spaces has the same length and digest in both."""
+    from reforge.engine import secrets
+    from reforge.redact import fingerprint
+    for value in ("Hunter2Hunter2", " padded secret "):
+        assert secrets.mask_value(value, KEY) == fingerprint(value, KEY)
+
+
+_CONN_POCS = {
+    "second key in a value": (b"\x00Server=db1;Uid=app Password=" b"hunter2X" b";Pwd="
+                              b"x1yz" b";\x00", [b"hunter2X", b"x1yz"]),
+    "secret in the server part": (b"\x00Server=tcp:db,1433 secret=" b"S3cr3tValue" b";Pwd="
+                                  b"abcd1234" b";\x00", [b"S3cr3tValue", b"abcd1234"]),
+    "user/pass@ in the source": (b"\x00Data Source=scott/" b"T1gerPass99" b"@orcl;Pwd="
+                                 b"abcd1234" b";\x00", [b"T1gerPass99", b"abcd1234"]),
+    "nested properties": (b'\x00Data Source=c:\\x.xls;Extended Properties="Excel 8.0;'
+                          b"Password=" b"Nest3dPw" b'";Pwd=' b"abcd1234" b";\x00",
+                          [b"Nest3dPw", b"abcd1234"]),
+    "account key": (b"\x00Server=db1;AccountKey=" b"Zx9Qw8Er7Ty6Ui5" b";Pwd=" b"abcd1234"
+                    b";\x00", [b"Zx9Qw8Er7Ty6Ui5", b"abcd1234"]),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_CONN_POCS))
+@pytest.mark.parametrize("fp_key", [None, KEY])
+def test_a_connection_string_shows_no_secret(name, fp_key):
+    """M2: every pair value is masked except an allow-list of non-secret keys; a `user/pass@`
+    in the server part is masked; the ingest redaction runs over the whole as a backstop."""
+    data, values = _CONN_POCS[name]
+    res = cryptosec.scan(data, fp_key=fp_key)
+    shown = "".join(str(f.get(k) or "") for f in res["findings"]
+                    for k in ("evidence", "description")) + res["text"]
+    for value in values:
+        assert value.decode() not in shown, (name, value)
+    conn = [s for s in res["secrets"] if s["type"] == "Connection string"]
+    assert conn, name
+
+
+def test_a_connection_strings_non_secret_parts_stay_readable():
+    data = (b"\x00Driver={SQL Server};Server=db01.billing.local;Database=Billing;"
+            b"Uid=svc_billing;Pwd=" b"Tr0ub4dor&3x" b";\x00")
+    conn = cryptosec.scan(data)["secrets"][0]["evidence"]
+    assert conn == ("Server=db01.billing.local;Database=Billing;Uid=svc_billing;"
+                    "Pwd=<value withheld, 12 characters>")
+
+
+def test_a_weak_crypto_window_never_starts_inside_a_key():
+    """L1: a window cut 40 bytes before the API name used to start at `ntKey=<value>`, which
+    the redaction does not read as a key; it now starts at the pair boundary."""
+    data = (b"\x00DefaultEndpointsProtocol=https;AccountName=acct;AccountKey=" b"Zx9Qw8Er7Ty6Ui5"
+            b";Suffix=core.windows.net MD5_Init\x00")
+    for fp_key in (None, KEY):
+        ctx = cryptosec.scan(data, fp_key=fp_key)["weak_crypto"][0]["context"]
+        assert "Zx9Qw8" not in ctx and "AccountKey=" in ctx and "MD5_Init" in ctx
+
+
+def test_a_weak_crypto_window_stays_in_its_c_string():
+    data = b"\x00" + b"ghp_" b"abcdefghijklmnopqrstuvwxyz0123456789" + b"\x00MD5_Init\x00"
+    ctx = cryptosec.scan(data)["weak_crypto"][0]["context"]
+    assert ctx == "\u2026MD5_Init\u2026"
+
+
 # --------------------------------------------------------------------------- R2-25d
 def _elf(**kw) -> bytes:
     return synth.build_elf(synth.ELFSpec(pie=False, nx=False, relro=False, bind_now=False, **kw))
@@ -205,7 +294,7 @@ def test_a_program_header_table_cut_short_is_a_coverage_gap():
     assert "error" not in res
     assert [f["title"] for f in res["findings"]] == ["Missing mitigation: PIE"]
     assert [m["name"] for m in res["mitigations"]] == ["PIE"]
-    assert res["coverage_gaps"] and "not wholly in the file" in res["coverage_gaps"][0]
+    assert len(res["coverage_gaps"]) == 2, "an unread table and a cut file"
     assert "Coverage gap:" in hardening.render(res)
     assert "All main mitigations are active" not in hardening.render(res)
 
@@ -223,18 +312,53 @@ def test_a_header_read_before_the_cut_still_decides():
     assert "Missing mitigation: RELRO" not in titles and res["coverage_gaps"]
 
 
-@pytest.mark.parametrize("patch", ["entsize", "xnum", "far"])
-def test_an_unreadable_table_never_fails_the_audit(patch):
+@pytest.mark.parametrize("patch", ["entsize", "xnum"])
+def test_an_unusable_table_in_a_whole_file_still_scans_the_symbols(patch):
+    """L6: a table that cannot be read (a bad entry size, extended numbering) in a whole file
+    leaves NX and RELRO unknown, but the canary and FORTIFY symbols are still looked for."""
     data = bytearray(_elf())
     if patch == "entsize":
         struct.pack_into("<H", data, 54, 8)              # e_phentsize too small for a header
-    elif patch == "xnum":
-        struct.pack_into("<H", data, 56, 0xFFFF)         # PN_XNUM: count in section 0
     else:
-        struct.pack_into("<Q", data, 32, 0xFFFFFFFFFF)   # e_phoff far past the data
+        struct.pack_into("<H", data, 56, 0xFFFF)         # PN_XNUM: count in section 0
     res = hardening._audit_elf(bytes(data))
-    assert "error" not in res and res["coverage_gaps"]
-    assert [f["title"] for f in res["findings"]] == ["Missing mitigation: PIE"]
+    assert "error" not in res and len(res["coverage_gaps"]) == 1
+    assert [f["title"] for f in res["findings"]] == [
+        "Missing mitigation: PIE", "Missing mitigation: Stack canary",
+        "Missing mitigation: FORTIFY_SOURCE"]
+
+
+@pytest.mark.parametrize("patch", ["phoff", "shoff", "load"])
+def test_a_file_shorter_than_its_headers_say_is_cut(patch):
+    """S4: a program header, a PT_LOAD segment or the section-header table past the end of the
+    data means the file is cut: a missing symbol may be in the part that is gone."""
+    data = bytearray(_elf())
+    if patch == "phoff":
+        struct.pack_into("<Q", data, 32, 0xFFFFFFFFFF)   # e_phoff far past the data
+    elif patch == "shoff":
+        struct.pack_into("<Q", data, 40, len(data) - 8)  # e_shoff: a table that runs past it
+        struct.pack_into("<HH", data, 58, 64, 4)
+    else:
+        struct.pack_into("<Q", data, 64 + 32, len(data) + 1)   # PT_LOAD p_filesz
+    res = hardening._audit_elf(bytes(data))
+    titles = [f["title"] for f in res["findings"]]
+    assert "Missing mitigation: Stack canary" not in titles
+    assert "Missing mitigation: FORTIFY_SOURCE" not in titles
+    assert any("shorter than its headers say" in gap for gap in res["coverage_gaps"])
+
+
+def test_symbols_in_a_cut_file_are_still_found_when_present():
+    full = _elf(strings=b"__stack_chk_fail\x00__memcpy_chk\x00" + b"\x00" * 32)
+    res = hardening._audit_elf(full[:-16])
+    names = {m["name"]: m["present"] for m in res["mitigations"]}
+    assert names["Stack canary"] is True and names["FORTIFY_SOURCE"] is True
+
+
+def test_the_cut_symbols_fixture_reports_nothing():
+    from benchmarks import corpus
+    fx = {f.name: f for f in corpus.fixtures()}["malformed_cut_elf_symbols"]
+    res = hardening._audit_elf(fx.build())
+    assert res["findings"] == [] and res["coverage_gaps"]
 
 
 def test_a_whole_table_is_audited_as_before():
@@ -255,7 +379,7 @@ def _graph():
     return eg, eg.EvidenceGraph(path=":memory:")
 
 
-def test_same_named_functions_at_different_entries_are_two_nodes():
+def test_same_named_functions_at_known_entries_are_two_nodes():
     eg, g = _graph()
     g.record_callsites("", [
         {"sink": "memcpy", "callsite": "0x401234", "function": "Parser::read",
@@ -268,14 +392,15 @@ def test_same_named_functions_at_different_entries_are_two_nodes():
     assert g.get_node(eg.nid("function", "0x401200"))["label"] == "Parser::read"
 
 
-def test_a_named_function_without_an_entry_is_never_merged_by_name():
+def test_a_named_function_without_an_entry_is_keyed_by_its_name():
     eg, g = _graph()
     g.record_callsites("", [
         {"sink": "memcpy", "callsite": "0x401234", "function": "parse"},
-        {"sink": "memcpy", "callsite": "0x409234", "function": "parse"},
+        {"sink": "memcpy", "callsite": "0x401260", "function": "parse"},
     ])
-    srcs = {e["src"] for e in g.query_edges("FUNCTION_CALLS_IMPORT")}
-    assert srcs == {eg.nid("function", "parse@0x401234"), eg.nid("function", "parse@0x409234")}
+    edges = g.query_edges("FUNCTION_CALLS_IMPORT")
+    assert [e["src"] for e in edges] == [eg.nid("function", "parse")]
+    assert edges[0]["attrs"]["callsites"] == ["0x401234", "0x401260"]
 
 
 def test_a_ghidra_name_is_keyed_by_the_entry_it_encodes():
@@ -287,4 +412,39 @@ def test_a_ghidra_name_is_keyed_by_the_entry_it_encodes():
     edge = next(e for e in g.query_edges("FUNCTION_CALLS_IMPORT"))
     assert edge["src"] == eg.nid("function", "0x401200")
     assert edge["attrs"]["callsites"] == ["0x401234", "0x401260"]
-    assert re.fullmatch(r"0x[0-9a-f]+", eg.function_key("thunk_FUN_00401200"))
+    assert eg.function_key("thunk_FUN_00401200") == "0x401200"
+    assert eg.function_entry("Session::close") == ""
+
+
+def test_located_rows_carry_the_entry_ghidra_gives():
+    """Realistic GhidraMCP xref lines: a FUN_ caller carries its entry, a named one none."""
+    from reforge import xref_enrich as xe
+
+    text = "\n".join(["From 00401234 in FUN_00401200 [UNCONDITIONAL_CALL]",
+                      "From 00402244 in Parser::read [UNCONDITIONAL_CALL]",
+                      "From 00405000 in memcpy [UNCONDITIONAL_JUMP]"])
+    sites = xe._parse_xrefs(text, "memcpy")[0]
+    assert [(s["function"], s["callsite"]) for s in sites] == [
+        ("FUN_00401200", "0x401234"), ("Parser::read", "0x402244")]
+    from reforge import evidence_graph as eg
+    assert [eg.function_entry(s["function"]) for s in sites] == ["0x401200", ""]
+
+
+def test_a_version_diff_matches_named_functions_by_name():
+    """A named function whose entry moved between builds is the same function, not a removal and
+    an addition; FUN_ nodes (named by address) still compare by id."""
+    from reforge import graph_diff
+
+    eg, a = _graph()
+    _eg, b = _graph()
+    a.record_callsites("", [{"sink": "memcpy", "callsite": "0x401234", "function": "Parser::read",
+                             "function_entry": "0x401200"},
+                            {"sink": "strcpy", "callsite": "0x401534", "function": "FUN_00401500"}])
+    b.record_callsites("", [{"sink": "memcpy", "callsite": "0x409234", "function": "Parser::read",
+                             "function_entry": "0x409200"},
+                            {"sink": "strcpy", "callsite": "0x409534", "function": "FUN_00409500"}])
+    d = graph_diff.diff_objects(a, b)
+    fn = d["by_type"].get("function", {})
+    assert [x["label"] for x in fn.get("added", [])] == ["FUN_00409500"]
+    assert [x["label"] for x in fn.get("removed", [])] == ["FUN_00401500"]
+    assert not [e for e in d["edges"]["added"] if e["dst"] == eg.nid("sink", "memcpy")]

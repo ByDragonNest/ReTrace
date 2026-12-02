@@ -15,9 +15,7 @@ Provenance (ADR 0007). For a finding whose author is not a deterministic analyze
 evidence records the finding cites and ReTrace holds. The ceiling is then bounded by those
 records, never by what the finding says about itself:
 
-* CONFIRMED_DYNAMIC needs a cited runtime-tool record produced by the ReTrace host; for a
-  model's finding, one the grounded review knows observed another program does not count
-  (`intake.provenance`, `grounding.runtime_identity`);
+* CONFIRMED_DYNAMIC needs a cited runtime-tool record produced by the ReTrace host;
 * a call site is taken from `location`, not from anywhere in the prose;
 * source->sink, reachability and an absent control written by the author (a `source_to_sink`
   dict, or prose such as "no validation") are kept for display but never promote, so the engine
@@ -52,9 +50,6 @@ NON_PROMOTING_KEYS = frozenset({"isolated_only", "string_context", "observation_
 
 NO_TOOL_EVIDENCE = "no cited tool evidence record (CONFIRMED needs one)"
 NO_HOST_RUNTIME = "no cited runtime-tool evidence produced by the ReTrace host"
-#: A model's CONFIRMED_DYNAMIC whose every cited host runtime record is known to have observed
-#: another program (`grounding.runtime_identity`; `intake.provenance` with a grounding context).
-FOREIGN_RUNTIME = "every cited runtime record observed another program, not the target"
 NO_S2S_EVIDENCE = ("source->sink written by the finding's author, not derived from evidence "
                    "(kept for display; does not promote)")
 
@@ -261,12 +256,11 @@ def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
         if st.is_confirmed(declared) and not provenance.get("tool_evidence"):
             why.append(NO_TOOL_EVIDENCE)
         if declared == st.CONFIRMED_DYNAMIC and not provenance.get("host_runtime"):
-            why.append(FOREIGN_RUNTIME if provenance.get("foreign_runtime_refs")
-                       else NO_HOST_RUNTIME)
+            why.append(NO_HOST_RUNTIME)
         why = list(dict.fromkeys(why))
-    # No runtime record lifts the strcpy/memcpy rule: `runtime_relevant` ties a record to the
-    # claim only by values the model chooses (the location, the cited ids), never to a call
-    # site resolved in the image (ADR 0007, W2-9 notes), so the analyst confirms.
+    # No runtime record lifts the strcpy/memcpy rule yet: `runtime_relevant` (advice) ties a
+    # record to the claim only by values the model chooses (the location, the cited ids), never
+    # to a call site resolved in the image (ADR 0007, W2-9 notes), so the analyst confirms.
     antifp.apply_rules(g)
     st.apply(g, declared)
     if why:

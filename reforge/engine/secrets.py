@@ -59,7 +59,9 @@ def mask_value(value: str, fp_key: Optional[bytes] = None) -> str:
     into evidence (``[REDACTED len=N hmac:<16 hex>]``), so a finding and its evidence match and
     a later redaction pass keeps it; without a key it is ``<value withheld, N characters>``,
     a shape the redaction passes also keep."""
-    v = str(value or "").strip()
+    # The value as given, not stripped: the length and the digest are counted exactly as
+    # `redact.fingerprint` counts them, so a finding and its evidence carry the same mask.
+    v = str(value or "")
     digest = _hash(v, fp_key) if v else ""
     if digest:
         return f"[REDACTED len={len(v)} {digest}]"
