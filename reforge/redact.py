@@ -47,23 +47,28 @@ the output was made by ReTrace with one exception: an exact keyed mask in the in
 (``[REDACTED len=9 hmac:0123456789abcdef]``) passes, because ReTrace's own fingerprints must
 pass a later outbound pass. A planted one carries no secret, and cannot match a ``value_hash``
 without the project key. ``outbound`` also neutralises the plain ``[REDACTED]``, so
-``out.count(_MASK)`` counts the masks that call added. Key names are matched after NFKC
-normalisation, with Cyrillic and Greek look-alike letters read as their Latin twin, and with
-zero-width and bidi characters removed.
+``out.count(_MASK)`` counts the masks that call added. Every rule matches on a copy of the text
+where a character NFKC turns into one ASCII character, and a look-alike letter from another
+script (Cyrillic, Greek, Coptic, Lisu, small capitals), reads as its ASCII twin; the output keeps
+the text as it came. Zero-width and bidi characters between ASCII letters are removed, and in a
+key name right before its separator, invisible characters and combining marks too.
 Code behind a credential key is not a value and is kept (``password = FUN_00401a30(param_1);``,
 ``printf("Password: %s")``, ``token: TOKEN_ELEVATION``), so decompiled evidence of how a program
 handles its password stays readable, and a prompt literal (``"Enter password: "``) is not a key.
 
-Besides ``key=value`` forms (``cred=``, ``password -> x`` included) the rules know: PEM and PuTTY
-(``.ppk``) private key bodies, as files or one ``strings`` row per line (bare, behind an offset or
-address, quoted, or as a JSON row's ``value``); JWTs, unbroken or split across lines; the
-``PASS <password>`` protocol command.
+Besides ``key=value`` forms (``cred=``; ``password -> x`` only behind a bare credential word, as
+call chains and import lists use the arrow too) the rules know: PEM and PuTTY (``.ppk``) private
+key bodies, as files (LF or CRLF, real or escaped breaks) or one ``strings`` row per line (bare,
+behind an offset or address, quoted, or as a JSON row's ``value``, at a key file's width); JWTs,
+unbroken or split across lines; the ``PASS <password>`` protocol command.
 
 Limits: a hex dump of memory that holds a secret still encodes it (ingest keeps hex dumps as
 proof; outbound masks only runs of 40 or more hex characters); a literal with no credential key
 or known format (`strcmp(input, "s3cret")`) is not recognised; a split JWT whose first line
 follows a line that ends in a token character is not recognised (an unbroken one is); key body
-rows in other layouts (one JSON array on a single line) are not reassembled.
+rows in other layouts (one JSON array on a single line, a width other than 64 or 76) are not
+reassembled; a `.ppk` body is exactly the count its `Private-Lines:` line gives; bare lines after
+a BEGIN line are a PEM body whatever they hold (the strict rule, as before W25-1).
 """
 from __future__ import annotations
 
@@ -74,7 +79,7 @@ import re
 import secrets as _secrets
 import unicodedata
 from collections.abc import Callable
-from typing import Iterable, List, Optional, Tuple
+from typing import Any, Iterable, List, Optional, Tuple
 
 _MASK = "[REDACTED]"
 
@@ -195,35 +200,95 @@ def fingerprint(value: str, fp_key: Optional[bytes] = None, prefix: str = "") ->
 
 
 # --------------------------------------------------------------------------- normalisation
-_INVISIBLE = ("\u00ad\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e"
-              "\u2060\u2061\u2062\u2063\u2064\u2066\u2067\u2068\u2069\ufeff")
-#: Cyrillic, Greek and other letters that look like a Latin one (the single-letter subset of the
-#: Unicode confusables): `password=` written with a Cyrillic `a` (U+0430) and `o` (U+043E) is a
-#: key. Matching only: the output keeps the text as it came. NFKC leaves these letters alone.
+#: Invisible characters, one by one (`xref_enrich.clean_name` tests membership in this string).
+_INVISIBLE = ("\u00ad\u034f\u115f\u1160\u17b4\u17b5\u180e\u200b\u200c\u200d\u200e\u200f"
+              "\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u2066\u2067\u2068"
+              "\u2069\u3164\uffa0\ufeff")
+#: The same in a character class, with the variation selectors and the tag characters.
+_INVISIBLE_CLASS = _INVISIBLE + "\ufe00-\ufe0f\U000e0000-\U000e007f"
+#: Combining marks (the common blocks of category Mn): invisible noise inside a key name.
+_COMBINING = "\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f"
+#: Letters from other scripts that look like a Latin one (the single-letter subset of the Unicode
+#: confusables, TR39): `password=` written with a Cyrillic `a` (U+0430) and `o` (U+043E) is a key.
+#: Every rule matches on a copy of the text where these, like the characters NFKC turns into one
+#: ASCII character, are read as their ASCII twin; the output keeps the text as it came.
 _CONFUSABLE = {
     # Cyrillic
     "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p", "\u0441": "c", "\u0443": "y",
     "\u0445": "x", "\u043a": "k", "\u0455": "s", "\u0456": "i", "\u0458": "j", "\u04bb": "h",
-    "\u04cf": "l", "\u0501": "d", "\u051b": "q", "\u051d": "w",
+    "\u04cf": "l", "\u0501": "d", "\u051b": "q", "\u051d": "w", "\u0442": "t", "\u043c": "m",
+    "\u043d": "h", "\u0432": "b",
     "\u0410": "A", "\u0412": "B", "\u0415": "E", "\u041a": "K", "\u041c": "M", "\u041d": "H",
     "\u041e": "O", "\u0420": "P", "\u0421": "C", "\u0422": "T", "\u0423": "Y", "\u0425": "X",
     "\u0405": "S", "\u0406": "I", "\u0408": "J", "\u04c0": "I", "\u04ae": "Y", "\u0500": "D",
     "\u051a": "Q", "\u051c": "W",
     # Greek
     "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u03bd": "v", "\u03b9": "i", "\u03ba": "k",
-    "\u03c5": "u",
+    "\u03c5": "u", "\u03c4": "t", "\u03f2": "c", "\u03f3": "j",
     "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z", "\u0397": "H", "\u0399": "I",
     "\u039a": "K", "\u039c": "M", "\u039d": "N", "\u039f": "O", "\u03a1": "P", "\u03a4": "T",
-    "\u03a5": "Y", "\u03a7": "X",
-    # Armenian, Latin IPA and dotless i
-    "\u0585": "o", "\u0251": "a", "\u0261": "g", "\u0131": "i",
+    "\u03a5": "Y", "\u03a7": "X", "\u03f9": "C",
+    # Coptic
+    "\u2c81": "a", "\u2c9f": "o", "\u2ca3": "p", "\u2ca5": "c",
+    # Latin small capitals and IPA
+    "\u1d00": "a", "\u0299": "b", "\u1d04": "c", "\u1d05": "d", "\u1d07": "e", "\u0262": "g",
+    "\u029c": "h", "\u026a": "i", "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l", "\u1d0d": "m",
+    "\u0274": "n", "\u1d0f": "o", "\u1d18": "p", "\u0280": "r", "\ua731": "s", "\u1d1b": "t",
+    "\u1d1c": "u", "\u1d20": "v", "\u1d21": "w", "\u028f": "y", "\u1d22": "z",
+    "\u0251": "a", "\u0261": "g", "\u0131": "i", "\u0130": "I",
+    # Lisu
+    "\ua4ee": "A", "\ua4d0": "B", "\ua4da": "C", "\ua4d3": "D", "\ua4f0": "E", "\ua4dd": "F",
+    "\ua4d6": "G", "\ua4e7": "H", "\ua4f2": "I", "\ua4d9": "J", "\ua4d7": "K", "\ua4e1": "L",
+    "\ua4df": "M", "\ua4e0": "N", "\ua4f3": "O", "\ua4d1": "P", "\ua4e3": "R", "\ua4e2": "S",
+    "\ua4d4": "T", "\ua4f4": "U", "\ua4e6": "V", "\ua4ea": "W", "\ua4eb": "X", "\ua4ec": "Y",
+    "\ua4dc": "Z",
+    # Armenian
+    "\u0585": "o",
 }
-# Zero-width and bidi characters inside a word or before its separator: `pass\u200bword=` is a key.
-# A look-alike letter counts as a letter here (ZWSP before a Cyrillic `a` in `password=`), other
-# scripts' letters do not (ZWNJ and ZWJ shape Persian and Indic words).
-_WORD_CH = "A-Za-z0-9_" + "".join(_CONFUSABLE)
+# Zero-width and bidi characters between ASCII word characters: `pass\u200bword=` is a key, and a
+# hex run split by one is one run.
 _INVIS_IN_WORD = re.compile(
-    f"(?<=[{_WORD_CH}])[{_INVISIBLE}]+(?=[{_WORD_CH}]|[ \\t]*[:=\uff1a\uff1d])")
+    f"(?<=[A-Za-z0-9_])[{_INVISIBLE_CLASS}]+(?=[A-Za-z0-9_]|[ \\t]*[:=\uff1a\uff1d])")
+# A key name written with look-alike letters and invisible characters or combining marks mixed in
+# (`p\u200b\u0430ss\u034fword=`): the noise is dropped from the name only, the key token right
+# before its separator, so ordinary Cyrillic or Greek text keeps its soft hyphens and joiners.
+_WORD_CH = "A-Za-z0-9_" + "".join(_CONFUSABLE)
+_NOISE = _INVISIBLE_CLASS + _COMBINING
+_KEY_NOISE = re.compile(
+    f"(?<![{_WORD_CH}{_NOISE}])(?=[{_WORD_CH}{_NOISE}]{{1,96}}[ \\t]*(?:[:=\uff1a\uff1d]|->))"
+    f"[{_WORD_CH}{_NOISE}]{{1,96}}")
+_NOISE_CH = re.compile(f"[{_NOISE}]")
+
+
+def _hex_spans(text: str) -> List[Tuple[int, int]]:
+    """Outbound: the spans of `text` that hold a 40+ hex run once read through `_norm` with the
+    `_NOISE` characters left out (each span covers the noise inside its run too)."""
+    if text.isascii():
+        return [h.span() for h in _HEX_RUN.finditer(text)]
+    norm = _norm(text)
+    kept = [i for i, c in enumerate(norm) if not _NOISE_CH.match(c)]
+    squeezed = "".join(norm[i] for i in kept)
+    return [(kept[h.start()], kept[h.end() - 1] + 1) for h in _HEX_RUN.finditer(squeezed)]
+
+
+def _drop_key_noise(text: str, marks: Optional[str]) -> Tuple[str, Optional[str]]:
+    """Remove `_NOISE` characters from key tokens (`_KEY_NOISE`), keeping the marks of every
+    character that stays."""
+    if text.isascii():
+        return text, marks
+    drop: List[int] = []
+    for m in _KEY_NOISE.finditer(text):
+        tok = m.group(0)
+        if _NOISE_CH.search(tok) and re.search(f"[{_WORD_CH}]", tok):
+            drop += [m.start() + i.start() for i in _NOISE_CH.finditer(tok)]
+    if not drop:
+        return text, marks
+    gone = set(drop)
+    keep = [i for i in range(len(text)) if i not in gone]
+    return ("".join(text[i] for i in keep),
+            None if marks is None else "".join(marks[i] for i in keep))
+
+
 _NFKC_CACHE: dict = {}
 
 
@@ -258,6 +323,7 @@ class _Ctx:
         self.fp_key = fp_key
         self.literal: Optional[_LiteralState] = None
         self.made: set = set()        # outbound / keyless ingest: throw-away digests it wrote
+        self.written: set = set()     # every digest a mask of this call carries
         self.base = int.from_bytes(_secrets.token_bytes(8), "big")
 
     def mask(self, value: str, prefix: str = "") -> str:
@@ -266,29 +332,36 @@ class _Ctx:
             # mask before the call returns), so every profile's rules see the same text.
             digest = f"{(self.base + len(self.made)) & 0xFFFFFFFFFFFFFFFF:016x}"
             self.made.add(digest)
+            self.written.add(digest)
             return f"{prefix}[REDACTED len={len(value)} hmac:{digest}]"
+        self.written.add(keyed_digest(value, self.fp_key)[5:])
         return fingerprint(value, self.fp_key, prefix)
 
 
 # A replacement function gets the match (on the normalised copy), the original text and the
-# context, and returns the replacement for the whole match, or None to leave it.
-_Repl = Callable[[re.Match, str, _Ctx], Optional[str]]
+# context, and returns the replacement for the whole match, or None to leave it, or
+# (replacement, end) when the value runs on past the match (a mask the input carried inside it).
+_Repl = Callable[[re.Match, str, _Ctx], Any]
 
 
 _VGROUPS: dict = {}
 
 
-def _value_end(orig: str, vs: int, ve: int) -> int:
-    """`ve`, or the start of a mask an earlier rule wrote when the value would end inside it (a
-    value class stops at the mask's first space: `--password .sk-[REDACTED len=22 hmac:…]`).
-    The mask carries no secret; cutting into it would leave a broken mask behind."""
+def _value_end(orig: str, vs: int, ve: int, ctx: _Ctx) -> int:
+    """Where a value that would end inside a keyed mask really ends (a value class stops at the
+    mask's first space). In front of a mask this call wrote (`--password .sk-[REDACTED len=22
+    hmac:…]`): it carries no secret, and cutting into it would leave a broken mask behind. Past
+    a mask the input carried, and past the value characters after it: a planted mask is part of
+    the value (`password=Hunter2[REDACTED len=4 hmac:0123456789abcdef]:Secret9xyz`)."""
     if "[REDACTED" not in orig[vs:ve]:
         return ve
-    for mt in _MASK_TOKEN_RE.finditer(orig, vs, ve + 64):
+    for mt in _KEYED_ANY.finditer(orig, vs, ve + 64):
         if mt.start() >= ve:
             break
         if mt.end() > ve:
-            return mt.start()
+            if mt.group("d") in ctx.written:
+                return mt.start()
+            return _VALUE_TAIL.match(orig, mt.end()).end()
     return ve
 
 
@@ -304,7 +377,9 @@ def _sub_values(m: re.Match, orig: str, ctx: _Ctx) -> Optional[str]:
     start, end = m.span()
     out, last, changed = [], start, False
     for (vs, ve), _g in spans:
-        ve = _value_end(orig, vs, ve)
+        if vs < last:
+            continue                                 # inside a value that ran past the match
+        ve = _value_end(orig, vs, ve, ctx)
         value = orig[vs:ve]
         if not value or _already_masked(value):
             continue
@@ -321,14 +396,18 @@ def _sub_values(m: re.Match, orig: str, ctx: _Ctx) -> Optional[str]:
         last, changed = ve, True
     if not changed:
         return None
+    if last > end:
+        return "".join(out), last                    # a planted mask took the value past the match
     out.append(orig[last:end])
     return "".join(out)
 
 
 # ---- PEM private keys: strict body (base64 lines of up to 76 characters, after optional
 # Proc-Type / DEK-Info / Version / Comment headers), ending at the first other line. A planted
-# BEGIN line in front of disassembly masks nothing. `\n` is a line break, real or escaped.
-_NL = r"(?:\r?\n|\\n)"
+# BEGIN line in front of disassembly masks nothing. A line break is real or escaped, LF or CRLF
+# (the Ghidra bridge shows a CRLF string, a Windows PEM or `.ppk`, as `\r\n`).
+_NL = r"(?:\r?\n|(?:\\r)?\\n)"
+_NL_RE = re.compile(_NL)
 _PEM = re.compile(
     r"(?P<begin>-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----)"
     r"(?P<hdr>(?:" + _NL + r"(?:Proc-Type|DEK-Info|Version|Comment):[^\r\n\\]{0,200})*"
@@ -338,78 +417,113 @@ _PEM = re.compile(
 )
 
 
+def _nl_of(body: str) -> str:
+    return next((t for t in ("\\r\\n", "\\n", "\r\n") if body.startswith(t)), "\n")
+
+
 def _sub_pem(m: re.Match, orig: str, ctx: _Ctx) -> Optional[str]:
     bs, be = m.span("body")
     body = orig[bs:be]
-    core = re.sub(r"\r?\n|\\n", "", body)
+    core = _NL_RE.sub("", body)
     if not core:
         return None
-    nl = "\\n" if body.startswith("\\n") else ("\r\n" if body.startswith("\r\n") else "\n")
-    return orig[m.start():bs] + nl + ctx.mask(core) + orig[be:m.end()]
+    return orig[m.start():bs] + _nl_of(body) + ctx.mask(core) + orig[be:m.end()]
 
 
-# ---- PuTTY private keys (`.ppk`, versions 2 and 3): the base64 lines after `Private-Lines: N`, as
-# the file has them (real or escaped line breaks). The public lines and the MAC line stay.
+# ---- PuTTY private keys (`.ppk`, versions 2 and 3): exactly the N base64 lines after
+# `Private-Lines: N`, as the file has them, and only in a `.ppk` (its `Public-Lines:` or
+# `PuTTY-User-Key-File-` line in the 2,048 characters before), so a planted `Private-Lines: 1`
+# in front of a strings listing masks nothing. The public lines and the MAC line stay.
 _PUTTY = re.compile(
-    r"Private-Lines:[ \t]*\d{1,5}"
+    r"Private-Lines:[ \t]*(?P<n>\d{1,5})"
     r"(?P<body>(?:" + _NL + r"[A-Za-z0-9+/]{1,128}={0,2}(?![^\r\n\\]))+)")
+_PUTTY_REACH = 2048
+
+
+def _in_ppk(norm: str, at: int) -> bool:
+    lo = max(0, at - _PUTTY_REACH)
+    return (norm.rfind("Public-Lines:", lo, at) >= 0
+            or norm.rfind("PuTTY-User-Key-File-", lo, at) >= 0)
+
+
+def _sub_putty(m: re.Match, orig: str, ctx: _Ctx) -> Optional[str]:
+    n = int(m.group("n"))
+    if n < 1 or not _in_ppk(m.string, m.start()):
+        return None
+    bs, be = m.span("body")
+    breaks = list(_NL_RE.finditer(orig, bs, be))
+    cut = breaks[n].start() if len(breaks) > n else be
+    core = _NL_RE.sub("", orig[bs:cut])
+    return orig[m.start():bs] + _nl_of(orig[bs:be]) + ctx.mask(core) + orig[cut:m.end()]
+
 
 # ---- the same key bodies (PEM or PuTTY) printed one `strings` row per line. A row may start with
 # an offset or an address (`strings -t x`: `   3024 MIIE…`; `0x00403024  MIIE…`), or quote its
 # string: the first quoted string on the row (Ghidra: `00403024: "MIIE…"`, a listing
 # `0x00403024  "MIIE…"  ds  65`), or the `value` / `string` of a JSON row
 # (`{"address": "0x403024", "value": "MIIE…"}`), with anything after the closing quote. Each
-# row's base64 is masked where it stands, so the rows keep their addresses. A body is rows of 16
-# or more characters with a digit, `+` or `/` among them (key material nearly always has one in
-# 16 characters; an API name such as `GetModuleHandleW` has none), then at most one shorter row.
-# So a planted BEGIN line in front of disassembly or of ordinary strings masks nothing.
-_B64_CHUNK = r"[A-Za-z0-9+/]{%d,%d}={0,2}"
+# row's base64 is masked where it stands, so the rows keep their addresses. A body is rows of
+# exactly the width key files are written in (64 characters, or 76), then at most one shorter
+# row; a PuTTY body is at most its N rows, inside a `.ppk`. So a planted BEGIN line in front of
+# disassembly, ordinary strings or quoted literals in code masks nothing.
+_B64_CHUNK = r"[A-Za-z0-9+/]{2,76}={0,2}"
+_ROW_WIDTHS = (64, 76)
 
 
-def _row_alts(lo: int, hi: int, named: bool) -> str:
+def _row_alts(named: bool) -> str:
     def chunk(g: str) -> str:
-        strong = r"(?=[A-Za-z]{0,75}[0-9+/])" if lo >= 16 else ""
-        return (f"(?P<{g}>" if named else "(?:") + strong + _B64_CHUNK % (lo, hi) + ")"
+        return (f"(?P<{g}>" if named else "(?:") + _B64_CHUNK + ")"
     return (r"[ \t]*(?:(?:0x)?[0-9A-Fa-f]{1,16}:?[ \t]+)?" + chunk("c1") + r"[ \t]*"
             r"|[^\r\n]{0,96}?[\"'](?:value|string|str|text|data|content)[\"'][ \t]*:[ \t]*[\"']"
             + chunk("c3") + r"[\"'][^\r\n]{0,96}"
             r"|[^\r\n\"']{0,96}[\"']" + chunk("c2") + r"[\"'][^\r\n]{0,96}")
 
 
-def _row(lo: int, hi: int) -> str:
-    return r"\r?\n(?:" + _row_alts(lo, hi, False) + r")(?=\r?\n|\Z)"
-
-
 _KEY_ROWS = re.compile(
-    r"(?:-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----|Private-Lines:[ \t]*\d{1,5})"
+    r"(?:-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----|Private-Lines:[ \t]*(?P<n>\d{1,5}))"
     r"[^\r\n]{0,96}(?=\r?\n)"
     r"(?:\r?\n[^\r\n]{0,96}?(?:Proc-Type|DEK-Info):[^\r\n]{0,200}(?=\r?\n))*"
-    r"(?P<body>(?:" + _row(16, 76) + r")+(?:" + _row(2, 15) + r")?)")
-_ROW_LINE = re.compile(_row_alts(2, 76, True))
+    r"(?P<body>(?:\r?\n(?:" + _row_alts(False) + r")(?=\r?\n|\Z))+)")
+_ROW_LINE = re.compile(_row_alts(True))
 
 
 def _sub_rows(m: re.Match, orig: str, ctx: _Ctx) -> Optional[str]:
     norm = m.string
+    limit = None
+    if m.group("n") is not None:
+        limit = int(m.group("n"))
+        if limit < 1 or not _in_ppk(norm, m.start()):
+            return None
     bs, be = m.span("body")
-    out, last = [orig[m.start():bs]], bs
+    chunks: List[Tuple[int, int]] = []
+    width = 0
     pos = bs
-    while pos < be:
+    while pos < be and (limit is None or len(chunks) < limit):
         ls = norm.index("\n", pos, be) + 1
         le = norm.find("\n", ls, be)
         le = be if le < 0 else le
         if le > ls and norm[le - 1] == "\r":
             le -= 1
         row = _ROW_LINE.fullmatch(norm, ls, le)
-        if row:
-            for g in ("c1", "c2", "c3"):
-                if row.group(g) is not None:
-                    cs, ce = row.span(g)
-                    out += [orig[last:cs], ctx.mask(orig[cs:ce])]
-                    last = ce
-                    break
+        if not row:
+            break
+        cs, ce = next(row.span(g) for g in ("c1", "c2", "c3") if row.group(g) is not None)
+        if not chunks:
+            width = ce - cs
+            if width not in _ROW_WIDTHS:
+                return None
+        elif ce - cs > width:
+            break
+        chunks.append((cs, ce))
+        if ce - cs < width:
+            break                                    # the last, shorter row
         pos = le
+    out, last = [orig[m.start():bs]], bs
+    for cs, ce in chunks:
+        out += [orig[last:cs], ctx.mask(orig[cs:ce])]
+        last = ce
     out.append(orig[last:m.end()])
-    return "".join(out) if last != bs else None
+    return "".join(out)
 
 
 # ---- the key/value credential rule
@@ -435,6 +549,8 @@ _KEY = (r"(?P<key>(?<![A-Za-z0-9_.\-$])(?=[A-Za-z0-9_.\-$]{1,72}[\"']?[ \t]*(?:[
 # member access (`param_1->password->len`) has none, and is code.
 _SEP = r"(?P<sep>[\"']?(?:[ \t]*(?::=|=>|[:=])[ \t]*|[ \t]+->[ \t]+))"
 _VALUE_CH = r"[^\s\"'`,;&<>|]"
+#: What follows a mask the input carried inside a value: more value, masks included.
+_VALUE_TAIL = re.compile(r"(?:" + _MASK_TOKEN + r"|" + _VALUE_CH + r")*")
 # W1-6's frame markers (`[UNTRUSTED DATA <nonce> …]`, `[END UNTRUSTED DATA <nonce>]`): a value
 # that runs to the end of its line or of an unterminated literal stops before one.
 _FRAME = r"\[(?:END )?UNTRUSTED DATA\b"
@@ -450,6 +566,9 @@ _CRED_KV = re.compile(
     r"(?=[ \t]*(?:\r?\n|\Z)))?))"
 )
 _MIN_VALUE = 4
+#: A value that is only escaped line breaks (`"token:\r\n` before a token an earlier rule
+#: masked) is no value.
+_ESCAPED_BREAKS = re.compile(r"(?:\\[rnt])+")
 
 # Code behind a credential key, anywhere: decompiler names, constants, Win32 API names,
 # printf conversions, template placeholders, a cast, a member access through `->`.
@@ -532,11 +651,44 @@ class _LiteralState:
         return q
 
 
-def _kv_repl(m: re.Match, orig: str, ctx: _Ctx) -> Optional[str]:
+# The arrow separator (`password -> hunter2`) is also how call chains, data-flow paths and the
+# Ghidra bridge's import / export lists are written (`check_password -> strcmp`,
+# `CheckPassword -> 00401a30`). So it counts only behind a bare credential word, on a line with
+# no other arrow, before a value that is not an address or an identifier, with nothing after it.
+_ARROW_KEY = re.compile(r"(?i)(?:password|passwd|pwd|secret|creds?)\Z")
+_ARROW_LINE = re.compile(r"[ \t]->[ \t]")
+_ARROW_REST = re.compile(r"[ \t\r)\]};,]*(?:\n|\Z)")
+_ARROW_NOT_VALUE = re.compile(r"""(?x)(?:
+    (?:0x)?[0-9A-Fa-f]{4,16} | (?:[A-Za-z]+:)?[0-9A-Fa-f]{6,16} | EXTERNAL:\w+
+  | [a-z][a-z0-9]*(?:_[a-z0-9]+)+ | [a-z][a-z0-9]*(?:[A-Z][a-z0-9]*)+
+)\Z""")
+
+
+def _arrow_refused(m: re.Match, value_end: int) -> bool:
+    norm = m.string
+    ks = m.start("key")
+    if not _ARROW_KEY.match(norm, ks, m.end("key")):
+        return True
+    if m.group("q") is None:
+        if _ARROW_NOT_VALUE.match(norm, m.start("v"), value_end):
+            return True
+        if not _ARROW_REST.match(norm, value_end):
+            return True                              # more on the line: an expression
+    lo = max(0, ks - 512)
+    ls = norm.rfind("\n", lo, ks) + 1 or lo
+    le = norm.find("\n", value_end, value_end + 512)
+    le = min(len(norm), value_end + 512) if le < 0 else le
+    return bool(_ARROW_LINE.search(norm, ls, ks) or _ARROW_LINE.search(norm, value_end, le))
+
+
+def _kv_repl(m: re.Match, orig: str, ctx: _Ctx):
     norm = m.string
     sep = m.group("sep")
     key = orig[m.start("key"):m.end("key")]
     sep_o = orig[m.start("sep"):m.end("sep")]
+    arrow = "->" in sep
+    if arrow and _arrow_refused(m, m.end("qe") if m.group("q") is not None else m.end("v")):
+        return None
     if m.group("q") is not None:
         lit = ctx.literal.at(m.start("key")) if ctx.literal else ""
         # A key inside an open literal whose quote would close that literal is a prompt
@@ -552,9 +704,9 @@ def _kv_repl(m: re.Match, orig: str, ctx: _Ctx) -> Optional[str]:
         return (key + sep_o + orig[m.start("cp"):m.end("q")] + ctx.mask(value)
                 + orig[m.start("qe"):m.end("qe")])
     vs, ve = m.span("v")
-    ve = _value_end(orig, vs, ve)
+    ve = _value_end(orig, vs, ve, ctx)
     value = orig[vs:ve]
-    if len(value) < _MIN_VALUE or _already_masked(value):
+    if len(value) < _MIN_VALUE or _already_masked(value) or _ESCAPED_BREAKS.fullmatch(value):
         return None
     # `PWD=/home/user` is the shell's working directory, not an ODBC password.
     if key.lower() in ("pwd", "oldpwd") and value.startswith(("/", "~")):
@@ -562,6 +714,8 @@ def _kv_repl(m: re.Match, orig: str, ctx: _Ctx) -> Optional[str]:
     rest = norm[vs:max(ve + 1, vs + 256)].split("\n", 1)[0]       # bounded: no rescans
     if _is_code(norm[vs:ve], sep, rest):
         return None
+    if ve > m.end():
+        return key + sep_o + ctx.mask(value), ve     # a planted mask took the value past the match
     return key + sep_o + ctx.mask(value) + orig[ve:m.end()]
 
 # `<password>hunter2</password>`, `<Password><![CDATA[x]]></Password>`.
@@ -611,24 +765,28 @@ def _sub_provider(m: re.Match, orig: str, ctx: _Ctx) -> Optional[str]:
     return ctx.mask(value, p.group(0) if p else "")
 
 
-# ---- a JWT split across lines: wrapped, or broken at its dots, with real or escaped line breaks
-# (an unbroken one is `_PROVIDER`'s, but this rule also takes one right after an escaped `\n`,
-# which `_PROVIDER`'s lookbehind refuses). A start is never the continuation of a line that ends
-# in a token character, so each line is scanned from one start at most and the rule stays
-# linear; the cost is that a split JWT right after such a line (`Bearer` alone on the line above)
-# is not recognised. The last segment runs on over a line break only to a line that ends there,
-# and only when the lines before it are a wrap (equal lengths, 16 or more): a word alone on the
-# line after the token is not taken with it.
+# ---- a JWT split across lines: wrapped, or broken at its dots, with real or escaped LF or CRLF
+# line breaks. It runs before `_PROVIDER`: a wrapped JWT whose first line is a whole JWT already
+# (`header.payload.sig…` at 64 or 76 columns) is masked with all its lines, and one right after an
+# escaped `\n`, which `_PROVIDER`'s lookbehind refuses, is taken too. A start is never the
+# continuation of a line that ends in a token character, so each line is scanned from one start
+# at most and the rule stays linear; the cost is that a split JWT right after such a line
+# (`Bearer` alone on the line above) is not recognised. The last segment runs on over a line break
+# only to a line that ends there, and only when the lines before it are a wrap (the lines after
+# the first all as long as each other, 16 or more; or, after the first line alone, that line is as
+# long as a usual wrap width): a word alone on the line after the token is not taken with it.
 _JC = r"[A-Za-z0-9_\-]"
-_JNL = r"(?:\r?\n|\\n)"
+_JNL = r"(?:\r?\n|(?:\\r)?\\n)"
 _JWT_SPLIT = re.compile(
     r"(?:(?<![A-Za-z0-9_\-])(?<![A-Za-z0-9_\-]\n)(?<![A-Za-z0-9_\-]\r\n)"
-    r"|(?<=\\n)(?<![A-Za-z0-9_\-]\\n))"
+    r"|(?<=\\r\\n)(?<![A-Za-z0-9_\-]\\r\\n)"
+    r"|(?<=\\n)(?<!\\r\\n)(?<![A-Za-z0-9_\-]\\n))"
     r"(?P<v>eyJ" + _JC + r"*(?:" + _JNL + _JC + r"+)*"
     + _JNL + r"?\." + _JNL + r"?" + _JC + r"+(?:" + _JNL + _JC + r"+)*"
     + _JNL + r"?\." + _JNL + r"?" + _JC + r"+(?:(?<=[A-Za-z0-9_\-.]{16})" + _JNL + _JC
-    + r"+(?=[\r\n\"'`,;)\]}]|\\n|\Z))*)")
+    + r"+(?=[\r\n\"'`,;)\]}]|\\[rn]|\Z))*)")
 _JNL_RE = re.compile(_JNL)
+_WRAP_WIDTHS = (64, 72, 76, 80, 96, 100, 120, 128)
 
 
 def _sub_jwt_split(m: re.Match, orig: str, ctx: _Ctx) -> Optional[str]:
@@ -640,22 +798,29 @@ def _sub_jwt_split(m: re.Match, orig: str, ctx: _Ctx) -> Optional[str]:
         lines.append(value[last:b.start()])
         last = b.end()
     lines.append(value[last:])
-    # The line the last segment starts on; a line after it is the same token only when the lines
-    # before are a wrap: the lines after the first all as long as each other, 16 or more.
+    # The line the last segment starts on.
     dots, s3 = 0, len(lines) - 1
     for i, line in enumerate(lines):
         dots += line.count(".")
         if dots >= 2:
             s3 = i + 1 if line.endswith(".") else i
             break
+    # One pass: `same` says whether lines[1:j] all have the width of lines[1].
+    norm = m.string
+    lo = max(0, vs - 256)
+    head = max(norm.rfind("\n", lo, vs) + 1, norm.rfind("\\n", lo, vs) + 2, lo)
+    first = (len(lines[0]), vs - head + len(lines[0]))
+    width = len(lines[1]) if len(lines) > 1 else 0
+    same = True
     cut = len(value)
-    for j in range(s3 + 1, len(lines)):
-        full = lines[1:j]
-        wrapped = (len(lines[0]) >= 16 if not full else
-                   len(full[0]) >= 16 and all(len(x) == len(full[0]) for x in full))
-        if not wrapped:
-            cut = breaks[j - 1].start()
-            break
+    for j in range(1, len(lines)):
+        if j > s3:
+            wrapped = (any(w in _WRAP_WIDTHS for w in first) if j == 1
+                       else width >= 16 and same)
+            if not wrapped:
+                cut = breaks[j - 1].start()
+                break
+        same = same and len(lines[j]) == width
     core = _JNL_RE.sub("", value[:cut])
     parts = core.split(".")
     if len(parts) != 3 or len(parts[0]) < 11 or min(len(parts[1]), len(parts[2])) < 8:
@@ -663,25 +828,39 @@ def _sub_jwt_split(m: re.Match, orig: str, ctx: _Ctx) -> Optional[str]:
     return ctx.mask(core, "eyJ") + orig[vs + cut:ve]
 
 
-# ---- `PASS <password>`: the FTP / POP3 / IRC command, upper case, the last word on its line or
-# of a C string (`"PASS hunter2\r\n"`), where a command starts: a line start, a quote, `>`, an
-# escaped line break, or `: ` / `> ` (`Request: PASS x`, `C> PASS x`). One space before the
-# value: a test runner's `PASS  src/a.test.js` is not a command, nor is `"test PASS ok"`.
+# ---- `PASS <password>`: the FTP / POP3 / IRC command, the last word on its line or of a C string
+# (`"PASS hunter2\r\n"`), where a command starts: at a line start (indented or not), after a
+# quote, an escaped line break, or `:` `=` `>` `]` `|` `(` and spaces (`Request: PASS x`,
+# `C> PASS x`, `[12:00:01] PASS x`). One or two spaces or a tab before the value. Not a command:
+# `"test PASS ok"`, `#define PASS 1`, a format (`PASS %s`), a count, ratio or duration
+# (`PASS 3/3`, `PASS (0.02s)`), a status word (`PASS OK`), a test file (`PASS  src/a.test.js`).
+# Lower or mixed case (`pass x`) counts only on the line after a `USER` command.
 _PASS_CMD = re.compile(
-    r"(?:(?<![^\r\n\"'`>])|(?<=\\n)|(?<=[:>] ))PASS :?" + _NOT_A_MASK
-    + r"(?P<v>(?:\\[^rn\s]|[^\s\"'`\\])+)(?=[ \t]*(?:\r?\n|\\[rn]|\Z|[\"'`]))")
+    r"(?:(?<![^\s\"'`>\]|(:=])|(?<=\\[nrt]))(?P<cmd>[Pp][Aa][Ss][Ss])[ \t]{1,2}:?" + _NOT_A_MASK
+    + r"(?P<v>(?:" + _MASK_TOKEN + r"|\\[^rn\s]|[^\s\"'`\\])+)"
+    r"(?=[ \t]*(?:[\r\n]|\\[rnt0]|\\x00|\Z|[\"'`)]))")
 _PASS_PLACEHOLDER = re.compile(r"(?:\{\d*\}|<[A-Za-z_ ]{1,32}>|\?|\*+)\Z")
+_PASS_NOT_VALUE = re.compile(
+    r"(?i)(?:\(?\d[\d.:/]*(?:m?s)?\)?|OK|FAIL(?:ED)?|SKIP(?:PED)?"
+    r"|(?:[\w.\-]+/)*[\w.\-]+\.(?:test|spec)\.[jt]sx?)\Z")
+_USER_BEFORE = re.compile(r"(?i)\buser[ \t]+[^\s\\]+[ \t]*(?:\r?\n|(?:\\r)?\\n)[ \t\"'>]*\Z")
 
 
-def _sub_pass_cmd(m: re.Match, orig: str, ctx: _Ctx) -> Optional[str]:
+def _sub_pass_cmd(m: re.Match, orig: str, ctx: _Ctx):
     norm = m.string
     value = m.group("v")
-    if _PLACEHOLDER.match(value) or _PASS_PLACEHOLDER.match(value):
+    if _PLACEHOLDER.match(value) or _PASS_PLACEHOLDER.match(value) or _PASS_NOT_VALUE.match(value):
         return None
-    lo = max(0, m.start() - 96)                      # bounded: no rescan of a long line
-    before = norm[max(lo, norm.rfind("\n", lo, m.start()) + 1):m.start()]
+    s = m.start()
+    lo = max(0, s - 96)                              # bounded: no rescan of a long line
+    before = norm[max(lo, norm.rfind("\n", lo, s) + 1):s]
     if before.lstrip().startswith("#"):
         return None                                  # `#define PASS 1` is a constant
+    tail = before.rstrip(" \t")
+    if tail and not (tail[-1] in "\"'`>:])|(=\r" or tail.endswith(("\\n", "\\r", "\\t"))):
+        return None                                  # a word in a sentence: `test PASS ok`
+    if m.group("cmd") != "PASS" and not _USER_BEFORE.search(norm, max(0, s - 256), s):
+        return None
     return _sub_values(m, orig, ctx)
 
 
@@ -760,14 +939,14 @@ def _rules() -> List[Tuple[re.Pattern, _Repl, Optional[str]]]:
     """(pattern, replacement, cheap pre-check on the lower-cased text or None)."""
     rules: List[Tuple[re.Pattern, _Repl, Optional[str]]] = [
         (_PEM, _sub_pem, "private key"),
-        (_PUTTY, _sub_pem, "private-lines"),
+        (_PUTTY, _sub_putty, "private-lines"),
         (_KEY_ROWS, _sub_rows, "private"),
         (_URL_CRED, _sub_values, "://"),
         (_AUTH_HEADER, _sub_values, "authorization"),
         (_BEARER, _sub_values, "bearer"),
         (_SMTP_AUTH, _sub_values, "auth"),
-        (_PROVIDER, _sub_provider, None),
         (_JWT_SPLIT, _sub_jwt_split, "eyj"),
+        (_PROVIDER, _sub_provider, None),
         (_NTLM_DUMP, _sub_values, ":"),
         (_KRB_KEYS, _sub_values, "-"),
         (_NETNTLM, _sub_values, "::"),
@@ -775,7 +954,7 @@ def _rules() -> List[Tuple[re.Pattern, _Repl, Optional[str]]]:
         (_CRYPT, _sub_values, "$"),
     ]
     rules += [(p, _sub_values, None) for p in _CLI]
-    rules.append((_PASS_CMD, _sub_pass_cmd, "pass "))
+    rules.append((_PASS_CMD, _sub_pass_cmd, "pass"))
     rules += [
         (_XML_ADD, _sub_values, "<add"),
         (_CRED_XML, _sub_values, "<"),
@@ -807,6 +986,8 @@ def _apply(orig: str, norm: str, marks: Optional[str], pat: re.Pattern, repl: _R
             pos = m.start() + 1
             continue
         s, e = m.span()
+        if isinstance(r, tuple):                     # (replacement, end past the match)
+            r, e = r
         spans.append((s, e, r))
         pos = e if e > s else e + 1
     if not spans:
@@ -972,6 +1153,7 @@ def redact(text: str, profile: str = "outbound", fp_key: Optional[bytes] = None)
     # mask less than it did before W1-5, and the rules still see the same text as ingest.
     marks = _pre_w15_marks(out) if profile == "outbound" else None
     out, marks = _sub_marked(_INVIS_IN_WORD, lambda m: "", out, marks)
+    out, marks = _drop_key_noise(out, marks)
     norm = _norm(out)
     low = norm.lower()
     for pat, repl, needle in _RULES:
@@ -988,8 +1170,14 @@ def redact(text: str, profile: str = "outbound", fp_key: Optional[bytes] = None)
     if profile == "outbound":
         # A hex run first, while it is whole: the marks below can mask one piece of a run that a
         # dropped zero-width character joined (`g<20 hex>`ZWSP`<44 hex>g`) and leave the rest
-        # shorter than 40.
-        out, marks = _sub_marked(_HEX_RUN, lambda m: _MASK, out, marks)
+        # shorter than 40. Matched on the normalised copy without invisible characters and
+        # combining marks (`_hex_spans`), so fullwidth or mathematical digits and look-alike
+        # letters spell hex too, and a mark inside a run does not split it.
+        spans = [(a, b, _MASK) for a, b in _hex_spans(out)]
+        if spans:
+            if marks is not None:
+                marks = _splice(marks, [(a, b, "0" * len(_MASK)) for a, b, _r in spans])
+            out = _splice(out, spans)
         if marks is not None and "1" in marks:
             out = _splice(out, [(m.start(), m.end(), _MASK) for m in _MARKED.finditer(marks)])
             out = _MASK_RUN.sub(_MASK, out)          # a key and its value: one mask, as before
