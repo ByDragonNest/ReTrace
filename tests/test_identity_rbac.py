@@ -434,3 +434,110 @@ def test_no_route_returns_the_unfiltered_project_list():
         encoding="utf-8")
     assert "store.list_projects()" not in source, \
         "a route calls the unfiltered listing; use store.list_projects_for(principal)"
+
+
+# --------------------------------------------------------------------------- W25-3: ownerless, Q3
+# Owner decision Q3 (2026-12-02): on the team profile a project created before ownership existed
+# is visible only to `project:share` holders until an administrator assigns an owner. The
+# workstation profile is unchanged.
+def test_on_a_workstation_an_ownerless_project_stays_visible_to_every_reader(monkeypatch):
+    monkeypatch.setattr(config, "DEPLOYMENT_PROFILE", "workstation")
+    for role in (Role.READ_ONLY, Role.REVIEWER, Role.ANALYST, Role.SECURITY_MANAGER,
+                 Role.ADMINISTRATOR):
+        assert can_access(who(role, "bob"), _project(owner=""))
+
+
+@pytest.mark.parametrize("profile", ["team", "", "enterprise"])
+def test_on_a_shared_install_an_ownerless_project_needs_project_share(monkeypatch, profile):
+    monkeypatch.setattr(config, "DEPLOYMENT_PROFILE", profile)
+    for role in (Role.READ_ONLY, Role.REVIEWER, Role.ANALYST):
+        assert not can_access(who(role, "bob"), _project(owner="")), role
+    for role in (Role.SECURITY_MANAGER, Role.ADMINISTRATOR):
+        assert can_access(who(role, "carol"), _project(owner="")), role
+    # Owned projects are unaffected.
+    assert can_access(who(Role.ANALYST, "alice"), _project(owner="alice"))
+    assert not can_access(who(Role.ANALYST, "bob"), _project(owner="alice"))
+    assert not can_access(ANONYMOUS, _project(owner=""))
+
+
+class _Caller:
+    """The principal the auth middleware resolves, swapped per block: on `team` the local
+    operator does not exist, so the identity provider itself is replaced."""
+
+    def __init__(self, monkeypatch):
+        self.principal = LOCAL_OPERATOR
+        monkeypatch.setattr(idp, "resolve", lambda request, cfg: self.principal)
+
+    def __call__(self, role, subject):
+        self.principal = Principal(subject=subject, roles=frozenset({role}),
+                                   auth_method="oidc_bearer")
+        return self
+
+
+@pytest.fixture()
+def legacy_project(api):
+    from reforge.server import store
+
+    s = store.create(name="from-before-ownership")       # no owner, persisted
+    assert s.owner == ""
+    return s.id
+
+
+def _listed(client):
+    return {p["id"] for p in client.get("/api/projects").json()["projects"]}
+
+
+def test_on_team_an_analyst_neither_lists_nor_opens_an_ownerless_project(
+        api, legacy_project, monkeypatch):
+    caller = _Caller(monkeypatch)
+    monkeypatch.setattr(config, "DEPLOYMENT_PROFILE", "team")
+    caller(Role.ANALYST, "bob")
+    assert legacy_project not in _listed(api)
+    r = api.get(f"/api/projects/{legacy_project}")
+    assert r.status_code == 404 and r.json()["error"]["code"] == "not_found"
+    caller(Role.SECURITY_MANAGER, "carol")
+    assert legacy_project in _listed(api)
+    assert api.get(f"/api/projects/{legacy_project}").status_code == 200
+
+
+def test_on_a_workstation_the_listing_still_shows_it(api, legacy_project, monkeypatch):
+    caller = _Caller(monkeypatch)
+    monkeypatch.setattr(config, "DEPLOYMENT_PROFILE", "workstation")
+    caller(Role.ANALYST, "bob")
+    assert legacy_project in _listed(api)
+    assert api.get(f"/api/projects/{legacy_project}").status_code == 200
+
+
+def test_an_administrator_assigns_the_owner_and_the_owner_sees_it_again(
+        api, legacy_project, monkeypatch):
+    caller = _Caller(monkeypatch)
+    monkeypatch.setattr(config, "DEPLOYMENT_PROFILE", "team")
+    caller(Role.ADMINISTRATOR, "admin")
+    row = [p for p in api.get("/api/projects").json()["projects"] if p["id"] == legacy_project]
+    assert row and row[0]["owner"] == "", "the listing shows which projects still need an owner"
+    # An analyst cannot assign one (not even to themselves).
+    caller(Role.ANALYST, "bob")
+    r = api.post(f"/api/projects/{legacy_project}/owner", json={"owner": "bob"})
+    assert r.status_code == 403 and r.json()["error"]["context"]["permission"] == "project:share"
+    caller(Role.ADMINISTRATOR, "admin")
+    r = api.post(f"/api/projects/{legacy_project}/owner", json={"owner": "bob"})
+    assert r.status_code == 200 and r.json()["owner"] == "bob"
+    caller(Role.ANALYST, "bob")
+    assert legacy_project in _listed(api)
+    assert api.get(f"/api/projects/{legacy_project}").status_code == 200
+    caller(Role.ANALYST, "eve")
+    assert legacy_project not in _listed(api)
+    # Only an ownerless project can be assigned: no transfer through this route.
+    caller(Role.ADMINISTRATOR, "admin")
+    r = api.post(f"/api/projects/{legacy_project}/owner", json={"owner": "eve"})
+    assert r.status_code == 409
+    assigned = [e for e in audit.read(limit=50) if e["action"] == "project.owner_assigned"]
+    assert assigned and assigned[0]["project_id"] == legacy_project
+
+
+@pytest.mark.parametrize("owner", ["", "   ", "a\nb", "x" * 257])
+def test_an_unusable_owner_is_refused(api, legacy_project, owner):
+    r = api.post(f"/api/projects/{legacy_project}/owner", json={"owner": owner})
+    assert r.status_code == 400
+    from reforge.server import store
+    assert store.get(legacy_project).owner == ""

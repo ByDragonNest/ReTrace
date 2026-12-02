@@ -400,6 +400,110 @@ async def _validation_error_handler(_request: Request, exc: RequestValidationErr
         status_code=422)
 
 
+# ---------------------------------------------------------------- request body limit (W25-3)
+#: Largest request body of an API route that is not a file upload, in bytes (R1-36). Every JSON
+#: route used to read whatever arrived: one request could hold the server's memory hostage
+#: before any handler ran. Sized from the largest per-field cap a JSON body can legitimately
+#: fill: the bridge's posted tool output (`agent_bridge._MAX_RAW`, 400,000 characters), which
+#: JSON-escaped as \uXXXX is up to 2.4 MB, plus the rest of the record. Every other field cap
+#: (intake: 20,000-character texts, 50-item lists) is far below it.
+MAX_JSON_BODY_BYTES = 4 << 20
+#: `POST /api/report/export` carries a whole rendered report in its body, so it gets more room.
+MAX_REPORT_BODY_BYTES = 16 << 20
+_BODY_LIMIT_OVERRIDES = {("POST", "/api/report/export"): MAX_REPORT_BODY_BYTES}
+#: Uploads stream to disk under their own limits (`artifacts.check_can_accept`): excluded here.
+_UPLOAD_ROUTE = re.compile(r"^/api(?:/v\d+)?/projects/[^/]+/(?:upload|artifacts)$")
+_BODY_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def request_body_limit(method: str, path: str) -> int | None:
+    """The byte limit for a request's body, or None when it is not capped here (not an API
+    path, or an upload route)."""
+    method = (method or "").upper()
+    if not path.startswith("/api"):
+        return None
+    if method == "POST" and _UPLOAD_ROUTE.match(path):
+        return None
+    canonical = "/api" + path[len(API_PREFIX):] if path.startswith(API_PREFIX + "/") else path
+    return _BODY_LIMIT_OVERRIDES.get((method, canonical), MAX_JSON_BODY_BYTES)
+
+
+class _RequestBodyLimit:
+    """413 for an API request body over `request_body_limit`, judged twice: by the declared
+    `Content-Length`, before a byte is read, and by the bytes actually counted as they arrive (a
+    chunked body declares nothing, and a declared length is the client's word). The body is
+    read, up to the limit, before the route runs and replayed to it unchanged.
+
+    Plain ASGI, registered first so it sits inside the authentication and route-policy
+    middlewares: a caller who may not reach the route is refused before anything is buffered."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        method = str(scope.get("method") or "").upper()
+        path = str(scope.get("path") or "")
+        limit = request_body_limit(method, path)
+        if limit is None:
+            await self.app(scope, receive, send)
+            return
+        declared = None
+        for key, value in scope.get("headers") or []:
+            if key == b"content-length":
+                try:
+                    declared = int(value)
+                except ValueError:
+                    declared = None
+        if declared is not None and declared > limit:
+            await self._refuse(scope, receive, send, method, path, limit)
+            return
+        if method not in _BODY_METHODS:
+            await self.app(scope, receive, send)
+            return
+        chunks, total, ended = [], 0, None
+        while True:
+            message = await receive()
+            if message.get("type") != "http.request":
+                ended = message                    # the client went away: let the route see it
+                break
+            body = message.get("body", b"") or b""
+            total += len(body)
+            if total > limit:
+                await self._refuse(scope, receive, send, method, path, limit)
+                return
+            chunks.append(body)
+            if not message.get("more_body", False):
+                break
+        replay = [{"type": "http.request", "body": b"".join(chunks),
+                   "more_body": ended is not None}]
+        if ended is not None:
+            replay.append(ended)
+
+        async def replayed():
+            if replay:
+                return replay.pop(0)
+            return await receive()
+
+        await self.app(scope, replayed, send)
+
+    @staticmethod
+    async def _refuse(scope, receive, send, method, path, limit):
+        logging.getLogger("reforge").warning(
+            "refused a %s %s request body over %d bytes (413)", method, path, limit)
+        response = JSONResponse(
+            _error_body("payload_too_large",
+                        f"The request body is larger than the {limit} bytes this endpoint "
+                        "accepts.", 413, limit_bytes=limit),
+            status_code=413)
+        await response(scope, receive, send)
+
+
+app.add_middleware(_RequestBodyLimit)
+
+
 @app.middleware("http")
 async def _version_prefix(request: Request, call_next):
     """Serve the canonical `/api/v1/...` paths from the existing unversioned handlers.
@@ -1666,6 +1770,32 @@ async def create_project(body: ProjectIn, request: Request):
     # client's name, which a deletion at contract end must not leave behind.
     audit.record("project.create", principal=actor, project_id=s.id)
     return {"id": s.id, "name": s.name, "owner": s.owner}
+
+
+class OwnerIn(BaseModel):
+    owner: str                     # the identity provider's subject, as /api/whoami reports it
+
+
+@app.post("/api/projects/{pid}/owner")
+async def assign_project_owner(pid: str, body: OwnerIn, request: Request):
+    """Give an ownerless project (created before ownership existed) its owner.
+
+    Owner decision Q3 (2026-12-02): on the team profile such a project is visible only to
+    `project:share` holders until one of them assigns an owner here; then the owner sees it as
+    their own. Only an ownerless project: moving an owned project to someone else is a different
+    decision, not taken, and is refused (409).
+    """
+    actor, s = require_project(request, pid, Permission.PROJECT_SHARE)
+    owner = (body.owner or "").strip()
+    if not owner or len(owner) > 256 or any(ord(c) < 32 or ord(c) == 127 for c in owner):
+        raise HTTPException(400, "owner must be a subject identifier (1-256 printable characters)")
+    if s.owner:
+        raise APIError("conflict", "this project already has an owner; only an ownerless "
+                       "project can be assigned one", status=409)
+    s.owner = owner
+    s.persist()
+    audit.record("project.owner_assigned", principal=actor, project_id=s.id, owner=owner)
+    return {"id": s.id, "owner": s.owner}
 
 
 @app.get("/api/projects/{pid}")
