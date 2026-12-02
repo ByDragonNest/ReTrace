@@ -9,8 +9,25 @@ ReTrace UI with a local model one day and from Claude Code the next, against the
 Talks to a running ReTrace over HTTP (`/api/v1/...`). Configure with environment variables:
 
     RETRACE_URL      default http://127.0.0.1:8000
-    RETRACE_TOKEN    X-Reforge-Token; not needed on a workstation with loopback trust
+    RETRACE_HARNESS_TOKEN_FILE
+                     the file holding ReTrace's harness token; default
+                     $REFORGE_STATE_DIR/.reforge_harness_token (ReTrace creates it at start on
+                     the workstation profile; `retrace harness-token` prints where it is)
+    RETRACE_TOKEN    the harness token itself, instead of the file (a harness on another host)
     RETRACE_PROJECT  the project id this session works on (or pass project= on each call)
+
+Authentication (owner decision Q1): this server sends the HARNESS token, never the analyst's
+access token, and never rides on loopback trust. ReTrace resolves it to its own principal
+(subject `harness` in the audit trail) holding only `project:read`, `finding:write`,
+`egress:declare` and `evidence:record`: it cannot change settings, grant approvals, choose the
+target or run anything. Every request also carries `X-Retrace-Harness`, so ReTrace refuses one
+that comes with any other credential instead of serving it as the analyst. With no harness token
+every tool answers with an error that says where to find it; nothing is sent.
+
+ReTrace gates every answer to the harness principal on its side too: redacted, classified,
+decided under the operating profile and recorded in the egress ledger before it leaves. A
+refused read answers 403 `egress_withheld`; a refused write answers `{"applied": true,
+"withheld": ...}`.
 
 Findings are proposed with an `llm` origin and go through ReTrace's admission, which applies the
 same rules as to ReTrace's own model (ADR 0006 as amended by ADR 0007). The model owns judgement:
@@ -92,12 +109,70 @@ def _base() -> str:
     return os.environ.get("RETRACE_URL", "http://127.0.0.1:8000").rstrip("/") + "/api/v1"
 
 
-def _headers() -> Dict[str, str]:
-    h = {"Content-Type": "application/json"}
-    tok = os.environ.get("RETRACE_TOKEN", "")
+#: The harness token's file name in ReTrace's state directory (reforge/harness.py
+#: TOKEN_FILENAME; a test keeps the two equal). Mirrored: this server runs without reforge too.
+HARNESS_TOKEN_FILENAME = ".reforge_harness_token"
+TOKEN_FILE_ENV = "RETRACE_HARNESS_TOKEN_FILE"
+#: Tells ReTrace this request is the harness's, so any credential but the harness token is refused.
+HARNESS_HEADER = "X-Retrace-Harness"
+
+
+def _token_file() -> str:
+    """Where the harness token is read from: RETRACE_HARNESS_TOKEN_FILE, else the state
+    directory (REFORGE_STATE_DIR, else the one the `reforge` package next to this server uses)."""
+    env = os.environ.get(TOKEN_FILE_ENV, "").strip()
+    if env:
+        return os.path.expanduser(env)
+    state = os.environ.get("REFORGE_STATE_DIR", "").strip()
+    if state:
+        return os.path.join(os.path.expanduser(state), HARNESS_TOKEN_FILENAME)
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        from _reforge_locator import ensure_reforge
+
+        root, _tried = ensure_reforge()
+        if root:
+            from reforge import config
+
+            return str(config.STATE_ROOT / HARNESS_TOKEN_FILENAME)
+    except SystemExit:
+        raise ToolError("ReTrace's settings file cannot be read (ReTrace refuses to load it and "
+                        "says why when it starts), so its state directory and the harness token "
+                        f"in it are unknown. Fix settings.json, or set {TOKEN_FILE_ENV}.") from None
+    except Exception:  # noqa: BLE001 - a broken reforge must not take the server down
+        pass
+    return ""
+
+
+def _harness_token() -> str:
+    """The harness token, or a ToolError saying where to get it. Never the analyst's token:
+    ReTrace refuses that from this server (`X-Retrace-Harness`)."""
+    tok = os.environ.get("RETRACE_TOKEN", "").strip()
     if tok:
-        h["X-Reforge-Token"] = tok
-    return h
+        return tok
+    path = _token_file()
+    if not path:
+        raise ToolError(f"no harness token: set {TOKEN_FILE_ENV} to the file `retrace "
+                        "harness-token` prints (or REFORGE_STATE_DIR to ReTrace's state "
+                        "directory), then retry. Nothing was sent.")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            tok = fh.read(4096).strip()
+    except OSError:
+        tok = ""
+    if not tok:
+        raise ToolError(f"no harness token at {path}. Start ReTrace (it creates the token on the "
+                        "workstation profile), or run `retrace harness-token rotate`, or set "
+                        f"{TOKEN_FILE_ENV} to the file `retrace harness-token` prints. Nothing "
+                        "was sent.")
+    return tok
+
+
+def _headers() -> Dict[str, str]:
+    return {"Content-Type": "application/json", HARNESS_HEADER: "retrace_mcp",
+            "X-Reforge-Token": _harness_token()}
 
 
 # A project id is spliced into a URL path. Unchecked, `x/../../retention/purge?...#` from a
@@ -354,7 +429,11 @@ def _served(fn):
             try:
                 out = fn(*a, **k)
             except ApiRefusal as exc:
-                raise ToolError(_refusal_message(fn.__name__, _ledger_project(k), exc)) from None
+                message = _refusal_message(fn.__name__, _ledger_project(k), exc)
+                if isinstance(exc.detail, dict) and exc.detail.get("code") == "egress_withheld":
+                    # ReTrace's own gate withheld the answer: say how to ask for less.
+                    message = (message + " " + _NARROW.get(fn.__name__, "")).rstrip()
+                raise ToolError(message) from None
             except CallTimeout:
                 if fn.__name__ not in _WRITES:
                     raise
@@ -447,11 +526,13 @@ def retrace_record_evidence(tool: str, output: str, args_json: str = "{}", agent
 @_served
 def retrace_list_evidence(contains: str = "", limit: int = 40, project: str = "") -> str:
     """List evidence records (id, tool, summary, location), newest first; filter by substring."""
-    data = _call("GET", f"/projects/{_pid(project)}/evidence")
+    # ReTrace filters, cuts and projects (newest first, summary fields only), so the answer its
+    # egress gate classifies is the list handed over, not every record with its excerpt.
+    limit = max(1, min(int(limit or 40), 1000))
+    data = _call("GET", f"/projects/{_pid(project)}/evidence",
+                 params={"contains": contains, "limit": limit, "view": "summary"})
     if isinstance(data, dict) and "evidence" in data:
-        rows = list(reversed(data["evidence"]))
-        if contains:
-            rows = [e for e in rows if contains.lower() in json.dumps(e, default=str).lower()]
+        rows = data["evidence"]
         data = [{k: e.get(k) for k in ("id", "tool_name", "summary", "location",
                                        "external_agent")} for e in rows[:limit]]
     return _out(data)
@@ -577,7 +658,11 @@ def retrace_raw_export(save_to: str, project: str = "") -> str:
 
     save_to: a new file name such as 'raw-export.md', written under the project's exports folder
     (workspace/<project>/exports, or RETRACE_EXPORT_DIR). It must end in .md and must not exist:
-    nothing is overwritten. It is unredacted project data and stays in the engagement folder."""
+    nothing is overwritten. It is unredacted project data and stays in the engagement folder.
+
+    Needs `raw:export`, which the harness token does not hold (owner decision Q1): with it,
+    ReTrace refuses this call (HTTP 403) and nothing is written. The analyst exports the raw
+    dump from the ReTrace window (Reports & exports) instead."""
     path, refused = _export_path(_pid(project), save_to)
     if refused:
         raise ToolError(refused)

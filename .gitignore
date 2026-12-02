@@ -34,6 +34,8 @@ env/
 
 # -- secrets -------------------------------------------------------------------------------------
 .reforge_secrets.json
+.reforge_harness_token
+.reforge_harness_token.*
 .env
 .env.*
 *.pem

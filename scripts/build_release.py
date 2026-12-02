@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # Anything matching these is a release-blocking defect, not a warning.
 FORBIDDEN_NAMES = {
-    ".reforge_secrets.json", ".env", ".env.local", "servers_state.json",
+    ".reforge_secrets.json", ".reforge_harness_token", ".env", ".env.local", "servers_state.json",
     "reforge.db", "reforge.db-wal", "reforge.db-shm", ".DS_Store", "Thumbs.db",
 }
 FORBIDDEN_SUFFIXES = (".pem", ".key", ".pyc", ".pyo", ".db", ".sqlite", ".sqlite3", ".wal")

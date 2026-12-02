@@ -24,9 +24,9 @@ const $ = (s) => document.querySelector(s);
       "box-shadow:0 2px 12px rgba(0,0,0,.4)";
     banner.innerHTML =
       "<strong>Not authenticated.</strong> The API is refusing this browser (HTTP 401). " +
-      "Open the one-time link printed in the server log " +
-      "(<code style=\"background:rgba(255,255,255,.15);padding:1px 5px;border-radius:3px\">" +
-      "http://host:port/?token=&hellip;</code>) to authenticate this browser, then reload." +
+      "Open the one-time sign-in link printed where ReTrace was started, or run " +
+      "<code style=\"background:rgba(255,255,255,.15);padding:1px 5px;border-radius:3px\">" +
+      "retrace login</code> for a new one, to authenticate this browser, then reload." +
       "<br><span style=\"opacity:.85\">On a shared machine, set " +
       "<code>auth_trust_localhost=false</code> and use that link every time.</span>";
     const close = document.createElement("button");
@@ -40,11 +40,45 @@ const $ = (s) => document.querySelector(s);
     (document.body || document.documentElement).appendChild(banner);
   }
 
+  /* Loopback trust lets this browser use the API without signing in, except to change settings
+   * and grant approvals (and leave static mode, which needs approval rights). Those answer 403
+   * `session_required`; say how to sign in rather than failing quietly. */
+  let sessionBanner = null;
+  function showSessionBanner() {
+    if (sessionBanner) return;
+    sessionBanner = document.createElement("div");
+    sessionBanner.setAttribute("role", "alert");
+    sessionBanner.style.cssText =
+      "position:fixed;top:0;left:0;right:0;z-index:99999;padding:12px 18px;" +
+      "background:#78350f;color:#fff;font:14px/1.5 system-ui,sans-serif;" +
+      "box-shadow:0 2px 12px rgba(0,0,0,.4)";
+    sessionBanner.innerHTML =
+      "<strong>Sign in to change settings or approve actions.</strong> This browser reaches " +
+      "ReTrace through loopback trust only, which does not allow those. Open the one-time " +
+      "sign-in link printed where ReTrace was started, or run " +
+      "<code style=\"background:rgba(255,255,255,.15);padding:1px 5px;border-radius:3px\">" +
+      "retrace login</code> in a terminal for a new one, then retry.";
+    const close = document.createElement("button");
+    close.textContent = "×";
+    close.setAttribute("aria-label", "Dismiss");
+    close.style.cssText =
+      "position:absolute;top:6px;right:12px;background:none;border:0;color:#fff;" +
+      "font-size:22px;line-height:1;cursor:pointer";
+    close.onclick = () => { sessionBanner.remove(); sessionBanner = null; };
+    sessionBanner.appendChild(close);
+    (document.body || document.documentElement).appendChild(sessionBanner);
+  }
+
   window.fetch = async function (input, init) {
     const response = await realFetch(input, init);
     try {
       const url = typeof input === "string" ? input : (input && input.url) || "";
       if (response.status === 401 && url.indexOf("/api/") !== -1) showAuthBanner();
+      if (response.status === 403 && url.indexOf("/api/") !== -1) {
+        response.clone().json().then((j) => {
+          if (j && j.error && j.error.code === "session_required") showSessionBanner();
+        }).catch(() => {});
+      }
     } catch (e) { /* never let the wrapper break a request */ }
     return response;
   };
@@ -2894,6 +2928,13 @@ function renderApproval(e){
       const r=await fetch("/api/approve",{method:"POST",headers:{"Content-Type":"application/json"},
         body:JSON.stringify({session_id:sessionId,approval_id:e.approval_id,decision:d})});
       const j=await r.json().catch(()=>({}));
+      if(r.status===403 && j.error && j.error.code==="session_required"){
+        // Loopback trust cannot grant approvals: sign the browser in, then decide again.
+        resolved=false; bar.querySelectorAll("button").forEach(b=>b.disabled=false);
+        addNote("Not sent: approving or denying needs this browser signed in. Open the one-time "+
+                "sign-in link printed where ReTrace was started, or run `retrace login`, then "+
+                "click again.","warn"); return;
+      }
       if(!j.ok){   // approval expired / turn already ended: let the operator retry
         resolved=false; bar.querySelectorAll("button").forEach(b=>b.disabled=false);
         addNote("This approval is no longer valid — the turn ended or it expired.","warn"); return;

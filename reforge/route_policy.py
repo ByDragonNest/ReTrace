@@ -100,8 +100,11 @@ ROUTE_PERMISSIONS: Dict[Tuple[str, str], Policy] = {
     ("POST", "/api/projects/{pid}/graph/neo4j/sync"): Permission.ANALYSIS_RUN.value,
     # External-agent bridge (reforge/agent_bridge.py): evidence and meta-tools from an agent that
     # runs outside ReTrace (e.g. Claude Code). Findings are a separate, narrower permission.
-    ("POST", "/api/projects/{pid}/evidence"): Permission.ANALYSIS_RUN.value,
-    ("POST", "/api/projects/{pid}/agent-tools/{name}"): Permission.ANALYSIS_RUN.value,
+    # `evidence:record`, not `analysis:run` (owner decision Q1): the harness token holds it, and
+    # must not reach the target, chat, analysis or mode routes above. Every role that held
+    # `analysis:run` holds `evidence:record`, so no analyst lost or gained anything.
+    ("POST", "/api/projects/{pid}/evidence"): Permission.EVIDENCE_RECORD.value,
+    ("POST", "/api/projects/{pid}/agent-tools/{name}"): Permission.EVIDENCE_RECORD.value,
     ("POST", "/api/projects/{pid}/findings"): Permission.FINDING_WRITE.value,
     ("GET", "/api/projects/{pid}/findings"): Permission.PROJECT_READ.value,
     # Deterministic fallback on demand, and the team-mode role catalogue.

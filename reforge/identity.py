@@ -46,6 +46,11 @@ class Permission(str, Enum):
     #: Declare a read served to an external agent harness (servers/retrace_mcp.py) into the
     #: egress ledger. Its own permission: it writes to the ledger, which reading does not.
     EGRESS_DECLARE = "egress:declare"
+    #: Record evidence and Evidence-Graph facts (a data flow, the workflow phase) through the
+    #: external-agent bridge, and run its analysis meta-tools (`reforge/agent_bridge.py`). Split
+    #: from `analysis:run` (owner decision Q1) so the harness token can work a project without
+    #: being able to choose the target, start an analysis, send a chat turn or change the mode.
+    EVIDENCE_RECORD = "evidence:record"
     # --- findings
     FINDING_WRITE = "finding:write"
     FINDING_REVIEW = "finding:review"          # accept risk, suppress, sign off
@@ -83,6 +88,7 @@ _ANALYST: FrozenSet[Permission] = _READ_ONLY | frozenset({
     Permission.ANALYSIS_RUN,
     Permission.ARTIFACT_UPLOAD,
     Permission.EGRESS_DECLARE,
+    Permission.EVIDENCE_RECORD,
     Permission.FINDING_WRITE,
     Permission.APPROVAL_GRANT,
     Permission.REPORT_EXPORT,
@@ -127,13 +133,23 @@ class Principal:
     project_roles: Dict[str, Role] = field(default_factory=dict)
     is_local_operator: bool = False
     auth_method: str = "none"
+    #: Permissions held outright, not through a role: the harness token's fixed set. Kept out of
+    #: `Role` on purpose, so no identity-provider group can ever be mapped onto it.
+    grants: FrozenSet[Permission] = field(default_factory=frozenset)
+    #: Permissions this credential does not carry even though a role grants them. The loopback
+    #: caller is the local operator without `settings:write` and `approval:grant`: those need the
+    #: analyst's session cookie or token (owner decision Q1). Applied last, project roles included.
+    withheld: FrozenSet[Permission] = field(default_factory=frozenset)
+    #: Whose projects this principal works on. The harness is its own subject in the audit trail
+    #: but sees the projects the local operator owns, since it works them on the operator's behalf.
+    acts_for: str = ""
 
     # ---------------------------------------------------------------- permissions
     def global_permissions(self) -> FrozenSet[Permission]:
-        out: FrozenSet[Permission] = frozenset()
+        out: FrozenSet[Permission] = frozenset(self.grants)
         for role in self.roles:
             out = out | ROLE_PERMISSIONS.get(role, frozenset())
-        return out
+        return out - self.withheld
 
     def permissions_for(self, project_id: Optional[str] = None) -> FrozenSet[Permission]:
         out = self.global_permissions()
@@ -141,7 +157,16 @@ class Principal:
             role = self.project_roles.get(project_id)
             if role:
                 out = out | ROLE_PERMISSIONS.get(role, frozenset())
-        return out
+        return out - self.withheld
+
+    def needs_session(self, permission: Permission) -> bool:
+        """True when `permission` is refused only because this request was admitted by loopback
+        trust rather than the analyst's session: signing the browser in would grant it."""
+        return permission in self.withheld and permission in SESSION_ONLY
+
+    def is_harness(self) -> bool:
+        """The harness token's principal (whose every response passes the egress gate)."""
+        return self.auth_method == HARNESS_AUTH_METHOD and self.subject == HARNESS_SUBJECT
 
     def can(self, permission: Permission, project_id: Optional[str] = None) -> bool:
         return permission in self.permissions_for(project_id)
@@ -151,7 +176,7 @@ class Principal:
 
     def describe(self) -> Dict[str, Any]:
         """For the audit log and /api/whoami. Never includes a credential."""
-        return {
+        out = {
             "subject": self.subject,
             "display_name": self.display_name,
             "email": self.email,
@@ -159,6 +184,9 @@ class Principal:
             "auth_method": self.auth_method,
             "is_local_operator": self.is_local_operator,
         }
+        if self.acts_for:
+            out["acts_for"] = self.acts_for
+        return out
 
 
 class AccessDenied(PermissionError):
@@ -197,6 +225,53 @@ LOCAL_OPERATOR = Principal(
 )
 
 ANONYMOUS = Principal(subject="", display_name="anonymous", roles=frozenset(), auth_method="none")
+
+#: What loopback trust alone no longer grants (owner decision Q1, R1-16). On the workstation
+#: profile any local process reaches the API as the local operator; changing the settings
+#: (`finding_authority`, the egress profile, the safety mode) and authorising a gated tool call
+#: are the two acts a local process must not be able to perform by merely reaching the port. They
+#: need the analyst's session cookie (the sign-in link) or the access token.
+SESSION_ONLY: FrozenSet[Permission] = frozenset({
+    Permission.SETTINGS_WRITE,
+    Permission.APPROVAL_GRANT,
+})
+
+#: The local operator as loopback trust admits it: no credential was presented.
+LOOPBACK_OPERATOR = Principal(
+    subject=LOCAL_OPERATOR.subject,
+    display_name=LOCAL_OPERATOR.display_name,
+    roles=LOCAL_OPERATOR.roles,
+    is_local_operator=True,
+    auth_method="loopback",
+    withheld=SESSION_ONLY,
+)
+
+# --------------------------------------------------------------------------- the external harness
+HARNESS_SUBJECT = "harness"
+HARNESS_AUTH_METHOD = "harness_token"
+
+#: Everything the harness token may do (owner decision Q1, R1-51), and nothing a role adds to it.
+#: `project:read`, `finding:write` and `egress:declare` are the owner's set; `evidence:record` is
+#: the bridge's own write (posted evidence, a data flow, the workflow phase, the meta-tools), split
+#: from `analysis:run` so the harness cannot choose the target, run an analysis or a chat turn,
+#: change the mode, upload, export, read the settings or the audit trail, or grant an approval.
+HARNESS_PERMISSIONS: FrozenSet[Permission] = frozenset({
+    Permission.PROJECT_READ,
+    Permission.FINDING_WRITE,
+    Permission.EGRESS_DECLARE,
+    Permission.EVIDENCE_RECORD,
+})
+
+#: The principal a request bearing the harness token resolves to (workstation profile only). Its
+#: own subject in the audit trail; it sees the projects the local operator owns.
+HARNESS = Principal(
+    subject=HARNESS_SUBJECT,
+    display_name="External agent harness",
+    roles=frozenset(),
+    auth_method=HARNESS_AUTH_METHOD,
+    grants=HARNESS_PERMISSIONS,
+    acts_for=LOCAL_OPERATOR.subject,
+)
 
 
 def parse_roles(values: Any) -> FrozenSet[Role]:
