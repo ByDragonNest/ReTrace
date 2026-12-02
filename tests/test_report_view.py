@@ -285,24 +285,31 @@ def test_the_engine_review_shows_its_verdict_beside_a_contested_model_claim(auth
         assert "| Status | HYPOTHESIS |" in entry
 
 
-def test_a_model_rejection_the_evidence_contests_is_shown(authority):
+def test_a_model_rejection_of_a_located_lead_is_not_a_disagreement(authority):
+    """W2-7 review (engine): a precise location (`FUN_x`) is location syntax, not evidence that
+    the bug exists. It used to lift the rejected finding's evidence ceiling to HYPOTHESIS and
+    every located rejection read as "disagrees" beside a review saying REJECTED/REJECTED."""
     s, g, x = _session()
     s.add_finding({"title": "Overflow in parse_hdr", "status": "REJECTED", "severity": "HIGH",
                    "location": "FUN_00405000", "evidence_refs": [g],
                    "description": "Bounded by the caller."}, origin=intake.ORIGIN_LLM)
+    stored = s.findings[0]["deterministic_review"]
+    assert stored["agrees"] is True
     body = _body(s)
     entry = _entry(body, "Overflow in parse_hdr")
     assert "**Reason (written by the AI model):** Bounded by the caller." in entry
-    if authority == "llm":
-        assert "**Engine review: disagrees.** The AI model rejected this finding, but the " \
-               "evidence it cites supports up to HYPOTHESIS" in entry
-        assert "**1** refuted finding was rejected by the AI model although the cited " \
-               "evidence supports more" in body
-    else:
-        # The deterministic gate honours a rejection; the evidence ceiling is still stated.
-        assert "Engine review: applied. A rejection is its owner's decision and the engine " \
-               "keeps it; the cited evidence alone would support up to HYPOTHESIS" in entry
-        assert "rejected by the AI model although" not in body
+    assert "disagrees" not in entry and "Engine review: agrees" not in entry
+    assert "rejected by the AI model although" not in body
+    # One wording in both modes: "agrees" would read as independent corroboration.
+    assert ("Engine review: no objection. A rejection is its owner's decision and the engine "
+            "keeps it; it does not derive source->sink, fingerprints or anti-FP observations "
+            "from the AI model's evidence, so the rejection rests on the AI model's "
+            "reasoning.") in entry
+    assert "runtime" not in entry.split("Engine review: no objection", 1)[1].split("\n", 1)[0]
+    assert assessment.snapshot(s)["counts"]["engine_disagreements"] == 0
+    view = next(f for f in report_pt.report_view(s)["refuted"]
+                if f.get("title") == "Overflow in parse_hdr")
+    assert report_pt._engine_cell(view) == "no objection"
 
 
 def test_a_model_dispute_is_shown_labelled_and_filtered(authority):

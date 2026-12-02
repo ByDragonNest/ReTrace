@@ -172,6 +172,27 @@ def bound(bundle: Dict[str, Any], provenance: Optional[Dict[str, Any]], location
     return out, why
 
 
+def is_rejection(f: Mapping[str, Any]) -> bool:
+    """Whether `f` is a rejected finding: its status, its declared status or its review's."""
+    dr = f.get("deterministic_review")
+    dr = dr if isinstance(dr, Mapping) else {}
+    return any(v not in (None, "") and st.normalize(v) == st.REJECTED
+               for v in (f.get("status"), f.get("declared_status"), dr.get("status")))
+
+
+def disagrees(f: Mapping[str, Any]) -> bool:
+    """Whether the engine review carried by `f` (stored or viewed) disagrees with its status.
+
+    Every reader of a stored review asks this, not `agrees` directly: a rejection never
+    disagrees (`review`), and a REJECTED finding stored with `agrees: False` before that rule
+    (admission does not recompute a stored record) is read as agreeing too.
+    """
+    dr = f.get("deterministic_review")
+    if not isinstance(dr, Mapping) or dr.get("agrees") is not False:
+        return False
+    return not is_rejection(f)
+
+
 def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
            known: Optional[Mapping[str, Mapping[str, Any]]] = None,
            grounding: Optional["_grounding.Context"] = None,
@@ -193,6 +214,23 @@ def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
     says why. The reasons carry fixed wording only (`grounding.reason`); names read from the
     target stay in the check details. Engine-authored findings (`provenance=None`) are not
     reviewed against the engine's own facts.
+
+    Agreement under LLM authority (`agrees`). A declared status other than REJECTED agrees when
+    it does not exceed the engine's status (the evidence ceiling) and no grounding check failed.
+    The ceiling is an upper bound here, so a call site read from `location` syntax can only make
+    a HYPOTHESIS agree, never manufacture a disagreement; an invented location is caught by the
+    grounding checks. Under deterministic authority `agrees` is always True: the stored status
+    is the review.
+
+    A REJECTED declaration always agrees, in both modes. To object to a rejection the engine
+    would need a positive signal that the bug is real, and it has none to offer: a model's or an
+    analyst's bundle is bounded (`bound`) to keys that can only place a lead (a call site read
+    from `location`, a string in context) or that the author asserted (a runtime observation
+    inferred from its own words), never a source->sink, fingerprints or an anti-FP observation;
+    and no trusted origin emits REJECTED (no analyzer rejects; an analyst's write is untrusted).
+    Comparing the rejection with the evidence ceiling, as before, made every precisely located
+    rejection a "disagreement" because of the location's syntax alone. Revisit this when
+    ReTrace derives source->sink from evidence records: a derived chain would be such a signal.
     """
     g = dict(f)
     declared = st.normalize(g.get("status"))
@@ -243,10 +281,9 @@ def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
         # LLM-first (settings.finding_authority = "llm"): the deterministic verdict is kept
         # as advice for the analyst and the report, and the model's declared status stands.
         if declared == st.REJECTED:
-            # A model rejecting something the evidence holds above INDICATOR is a disagreement
-            # too, not only a model promoting past the evidence.
-            evidence_ceiling, _ = st.max_attainable(g)
-            agrees = st.rank(evidence_ceiling) <= st.rank(st.INDICATOR)
+            # No positive signal against a rejection exists (see the docstring); a failed
+            # grounding check on a rejected finding supports the rejection.
+            agrees = True
         else:
             # A fact the engine found wrong in the binary is a disagreement even when the
             # status itself is within what the evidence allows.

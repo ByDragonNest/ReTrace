@@ -218,13 +218,21 @@ def test_a_location_that_is_not_a_call_site_is_named_as_missing(llm_first):
 
 
 @pytest.mark.usefixtures("provider")
-def test_a_rejection_the_evidence_does_not_support_is_explained(llm_first):
+def test_rejecting_a_located_lead_is_not_contested(llm_first):
+    """W2-7 review (engine): this test used to require agrees=False here. The only thing above
+    INDICATOR was the call site read from the syntax of `location` ("0x401200"), which says
+    where the model looked, not that the bug exists; the model rejecting its own lead after
+    looking is its judgement (ADR 0007), and the engine has nothing against it."""
     s, eid = _session_with_ghidra()
     _record(s, status="HYPOTHESIS", location="0x401200", evidence_refs=[eid])
     out = _record(s, status="REJECTED", location="0x401200")
-    assert s.findings[0]["deterministic_review"]["agrees"] is False
-    assert "above INDICATOR" in out["text"] and "which check or condition" in out["text"]
+    review = s.findings[0]["deterministic_review"]
+    assert review["agrees"] is True
+    assert "which check or condition" not in out["text"]
+    assert "above INDICATOR" not in out["text"]
     assert "REJECTED, because" not in out["text"], "the engine's REJECTED echo explains nothing"
+    assert "engine: REJECTED, no objection" in agent.findings_review(s)
+    assert "[engine" not in team.project_status(s), "the lead sees no contest either"
 
 
 # --------------------------------------------------------------------------- (c) refusal

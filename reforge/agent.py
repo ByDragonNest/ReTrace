@@ -1269,12 +1269,8 @@ def _admission_feedback(session, args, stored: Dict[str, Any], last: str, *,
     disagrees = review.get("agrees") is False
     capped = declared != _st.REJECTED and _st.rank(stored_status) < _st.rank(declared)
     if declared == _st.REJECTED:
-        if disagrees:
-            # The engine's status for a rejection is REJECTED itself; what disagrees is the
-            # evidence ceiling, which sits above INDICATOR.
-            parts.append(head + "the cited evidence holds this above INDICATOR, so the engine "
-                         "does not see a false positive. Say in the description which check or "
-                         "condition stops it.")
+        # A rejection always agrees (adapter.review): the engine has nothing to add to it.
+        pass
     elif (disagrees and not capped and not applied and _grounding_fixes(stored)
           and _st.rank(stored_status) <= _st.rank(review.get("status"))):
         # The status is within what the evidence allows; what does not hold are facts the
@@ -1494,16 +1490,17 @@ def findings_review(session) -> str:
     untrusted before the model sees it, like project_status. Unresolved ids are the model's
     strings, so only well-formed ones are shown (`_ids_text`).
     """
-    from .engine import status as _st
+    from .engine import adapter as _adapter, status as _st
     findings = list(getattr(session, "findings", None) or [])
     if not findings:
         return "No findings recorded yet."
 
     def order(item):
+        # `adapter.disagrees`: a rejection never disagrees, even on a review stored before
+        # that rule, so it never sorts first as a disagreement.
         i, f = item
-        dr = f.get("deterministic_review") or {}
         rejected = _st.normalize(f.get("status")) == _st.REJECTED
-        return (dr.get("agrees") is not False, rejected, i)
+        return (not _adapter.disagrees(f), rejected, i)
 
     lines: List[str] = []
     used = shown = 0
@@ -1523,7 +1520,9 @@ def findings_review(session) -> str:
         entry.append("   " + ev)
         dr = f.get("deterministic_review") or {}
         if dr:
-            if dr.get("agrees") is False:
+            if _adapter.is_rejection(f):
+                entry.append(f"   engine: {_st.normalize(dr.get('status'))}, no objection")
+            elif _adapter.disagrees(f):
                 why = _reason_text(_engine_reasons(f),
                                    _st.normalize(f.get("declared_status") or f.get("status")))
                 entry.append(f"   engine: {_st.normalize(dr.get('status'))}, disagrees"

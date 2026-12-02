@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "441d437",
+  "commit": "cc233d0",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -553,7 +553,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "54acfb77e3b1dc1a",
+    "history": "680038a8390e35c4",
     "messages": 22,
     "system": "e88108666305c837",
     "tools": [
@@ -595,7 +595,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "3bf415d362bd2e31",
+    "history": "ce9dbc15908307b1",
     "messages": 24,
     "system": "e88108666305c837",
     "tools": [
