@@ -409,6 +409,8 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
     report = {"role": role_name, "task": agent._cut(agent._evidence_redact(task, session), 1000),
               "summary": summary, "ts": time.time(), "findings_added": added, "paused": paused,
               "resume": resume,
+              # What the role had to work with (W2-10), for the report's coverage limits.
+              "servers": [dict(r) for r in servers],
               **_role_usage(session, role_name, usage_from, t_role)}
     session.role_reports.append(report)
     await session.emit("role_end", **report)
