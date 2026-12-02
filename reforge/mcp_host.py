@@ -260,6 +260,10 @@ class ToolInfo:
         self.qualified = f"{server}{NS_SEP}{name}"
         self.description = description or ""
         self.schema = schema or {"type": "object", "properties": {}}
+        #: Whether the server declared an input schema at all. Without one, the gateway cannot
+        #: tell a declared argument from an undeclared one (`agent.path_arg_refusal` then walks
+        #: every value instead).
+        self.schema_declared = bool(schema)
         m = server_meta or {}
         self.tags: List[str] = m.get("tags") or []           # topic tags from mcp.servers.json
         # The CATALOGUE HINT, one class for the whole server, from mcp.servers.json. It is an

@@ -535,12 +535,13 @@ def test_the_workspace_entry_is_found_by_identity_not_spelling(tmp_path, monkeyp
     d = workspace.project_dir("0a1b2c3d4e5f")
     (d / "f.bin").write_bytes(b"x")
     ws = workspace.workspace_dir()
-    assert workspace.project_of_path(d / "f.bin") == "0a1b2c3d4e5f"
-    assert workspace.project_of_path(ws / "f.bin") == ""
-    assert workspace.project_of_path(tmp_path / "elsewhere" / "f.bin") == ""
+    # `project_of_path` was folded into `workspace.foreign_project` (W25-4), the one check.
+    assert workspace.foreign_project(d / "f.bin") == "0a1b2c3d4e5f"
+    assert workspace.foreign_project(ws / "f.bin") == ""
+    assert workspace.foreign_project(tmp_path / "elsewhere" / "f.bin") == ""
     if _case_insensitive(ws):
         upper = str(ws).replace("/workspace", "/WORKSPACE") + "/0A1B2C3D4E5F/f.bin"
-        assert workspace.project_of_path(upper) == "0a1b2c3d4e5f"
+        assert workspace.foreign_project(upper) == "0a1b2c3d4e5f"
 
 
 # --------------------------------------------------------------------------- W25-3 H1: /api/v1

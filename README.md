@@ -160,6 +160,7 @@ ReTrace ships closed and is opened deliberately. The full posture is printed at 
 | `auth_required` | `true` | `/api` is authenticated |
 | `operating_profile` | `frontier` on `workstation`, forced `hybrid` on `team` | what may leave this machine when a model is called |
 | `allow_unisolated_execution` | `true` on `workstation`, forced `false` on `team` | whether target code may run in the ReTrace process |
+| `approval_timeout_minutes` | `30` | an approval nobody answers in time expires; the call is not run |
 | `report_use_llm_enrichment` | `false` | the report is deterministic |
 
 To run unattended on a sample you have already assessed as safe:

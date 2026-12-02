@@ -289,7 +289,11 @@ async def call_meta_tool(pid: str, name: str, body: MetaIn, request: Request):
         "attack_surface": _agent._handle_attack_surface,
         "consult_methodology": _agent._handle_consult,
     }[name]
-    text = await handler(session, args)
+    try:
+        text = await handler(session, args)
+    except _agent.DataflowIncomplete as exc:
+        # Nothing was stored: the caller named no source or no sink (R2-06).
+        raise APIError("bad_request", str(exc), status=422)
     if writes:
         _persist(session)
     return {"result": text}

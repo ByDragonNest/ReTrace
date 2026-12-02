@@ -132,10 +132,15 @@ ANALYSIS_MODES = ("auto", "static", "dynamic")
 #: What every caller is told when a static project asks to run the target: the agent loop, a team
 #: role, a server route, a background job. Fixed text, nothing from the target or the model in
 #: it, so it reads the same in the model's tool result, the investigation log and an HTTP error.
+#: The runtime check goes into `missing_validation_steps` (W25-4, R2-22d): said only "in your
+#: result", it stayed in the chat and never reached the finding or the report's "Still to
+#: validate".
 STATIC_MODE_REFUSAL = (
     "Refused: this project is in static analysis mode, and a static project never runs the "
-    "target. Continue with static analysis; if runtime proof is needed, say so in your result. "
-    "To run the target, the analyst switches the project's analysis mode to dynamic or auto.")
+    "target. Continue with static analysis. If runtime proof is needed, record the finding as "
+    "HYPOTHESIS and put the runtime check that would confirm it in add_finding's "
+    "missing_validation_steps, so it reaches the report. To run the target, the analyst "
+    "switches the project's analysis mode to dynamic or auto.")
 #: The same refusal for a tool ReTrace cannot vouch for: its server ships no manifest and it is
 #: not a plain read, or its manifest does not declare it (W2-16 F2/F7). Such a tool might run
 #: the target under a name no heuristic recognises (`run_command`, `start_process`).

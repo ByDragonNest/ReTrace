@@ -38,8 +38,10 @@ def _catalog():
             meta = dict(tags.get(srv, {}))
             meta["risk_class"] = t.get("risk_class") or meta.get("risk_class")
             meta["cost"] = t.get("cost") or meta.get("cost")
+            # No argument list: the manifests do not carry the servers' schemas, so the
+            # gateway walks every argument rather than refusing undeclared ones (W25-4 H1).
             infos.append(ToolInfo(srv, t["name"], t.get("capability", ""),
-                                  {"type": "object", "properties": {}}, meta))
+                                  {"type": "object"}, meta))
     return infos
 
 

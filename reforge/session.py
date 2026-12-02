@@ -146,8 +146,11 @@ class Session:
                                risk_class: str = "", consequence: str = "",
                                risk_level: str = "",
                                provenance: Optional[Dict[str, Any]] = None,
-                               target_name: str = "") -> bool:
-        """Pause the turn until the operator decides.
+                               target_name: str = "",
+                               target_identity: Optional[Dict[str, Any]] = None,
+                               timeout: Optional[float] = None) -> Optional[bool]:
+        """Pause the turn until the operator decides: True approved, False denied, None when
+        nobody answered within `timeout` seconds (W25-4).
 
         The risk metadata travels with the event so the UI can present *informed* consent — which
         tool, which operation, on what target, why, and what approving it permits — instead of a
@@ -155,18 +158,33 @@ class Session:
         older callers keep working unchanged. `provenance` says which model (and, in team mode,
         which role, briefed by the lead model) proposed the call (`agent.approval_provenance`).
         `target_name` is the binary's cleaned basename (`policy.card_basename`) when the call
-        would run it unisolated; the card shows it in its own element.
+        would run it unisolated; the card shows it in its own element. `target_identity` is what
+        the host read from that file itself (`binary_identity.identify`: SHA-256 and, when the
+        file carries one, its code-signing identity, unverified); never anything a model wrote.
+
+        `timeout` (seconds; None or 0: no limit) bounds the wait for an unattended run. When it
+        passes, the card is withdrawn (`approval_expired`), a late click finds nothing to answer
+        (`resolve_approval` returns False) and the caller does not run the call.
         """
         approval_id = uuid.uuid4().hex[:8]
         fut: asyncio.Future = asyncio.get_event_loop().create_future()
         self.pending[approval_id] = fut
         self.pending_meta[approval_id] = {"tool": tool, "risk_class": risk_class}
+        limit = float(timeout) if timeout and float(timeout) > 0 else None
         await self.emit("awaiting_approval", approval_id=approval_id, tool=tool, args=args,
                         reason=reason, risk_class=risk_class, consequence=consequence,
                         risk_level=risk_level, provenance=dict(provenance or {}),
-                        **({"target_name": target_name} if target_name else {}))
+                        **({"target_name": target_name} if target_name else {}),
+                        **({"target_identity": dict(target_identity)} if target_identity else {}),
+                        **({"expires_in_s": int(limit)} if limit else {}))
         try:
-            return await fut
+            if limit is None:
+                return bool(await fut)
+            try:
+                return bool(await asyncio.wait_for(fut, limit))
+            except asyncio.TimeoutError:
+                await self.emit("approval_expired", approval_id=approval_id, tool=tool)
+                return None
         finally:
             self.pending.pop(approval_id, None)
             self.pending_meta.pop(approval_id, None)
