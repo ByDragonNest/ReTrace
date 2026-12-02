@@ -568,11 +568,57 @@ def current_settings() -> Dict[str, Any]:
         "project_budget_problem": PROJECT_BUDGET_UNREADABLE,
         # Configured keys that could not be read and run on their defaults (names only).
         "settings_unreadable": list(SETTINGS_DROPPED),
+        # Why the MCP server catalogue was refused (its permissions), "" when it was not.
+        "mcp_catalogue_problem": SERVERS_CONFIG_PROBLEM,
     }
 
 
 def active_model() -> str:
     return LOCAL_MODEL if LLM_PROVIDER == "local" else ANTHROPIC_MODEL
+
+
+#: Why the MCP server catalogue was not loaded, when it was refused for its permissions; "" else.
+#: Reported by `current_settings` so the UI can say it, not only the log.
+SERVERS_CONFIG_PROBLEM = ""
+
+#: The catalogue shipped inside the package. It is code, protected like the code next to it, so
+#: the operator-file checks below do not apply to it (an install made with a group-writable umask
+#: would otherwise lose every server).
+_PACKAGED_CATALOGUE = Path(__file__).resolve().parent / "mcp.servers.default.json"
+
+
+def catalogue_problem(path: Path, st: Any) -> str:
+    """Why an operator's MCP catalogue must not be loaded, from its `os.stat` result; "" when it
+    may be. POSIX only (Windows ACLs are not mode bits).
+
+    The catalogue names the commands ReTrace spawns, with the analyst's rights, for every MCP
+    server. A file another user can write (group- or world-writable) or that another user owns
+    is a way for them to run code as the analyst at the next start. Root may own it (a system
+    install); nobody else but the analyst."""
+    if _os.name != "posix" or not hasattr(_os, "getuid"):
+        return ""
+    try:
+        if Path(path).resolve() == _PACKAGED_CATALOGUE:
+            return ""
+    except OSError:
+        pass
+    import stat as _stat
+
+    mode = _stat.S_IMODE(st.st_mode)
+    me = _os.getuid()
+    head = f"MCP server catalogue {path} is not loaded: "
+    tail = (" It defines the commands ReTrace starts, so ReTrace starts with no MCP servers "
+            "until it is fixed. Deterministic analysis and reporting still work.")
+    if st.st_uid not in (me, 0):
+        return (head + f"it is owned by user id {st.st_uid}, not by you (user id {me}). Fix: "
+                f"check its content, replace it with a copy you own (`cp {path} {path}.new && "
+                f"mv {path}.new {path}`), then `chmod 600 {path}` and restart ReTrace." + tail)
+    writers = [who for bit, who in ((_stat.S_IWOTH, "any user"), (_stat.S_IWGRP, "its group"))
+               if mode & bit]
+    if writers:
+        return (head + f"it is writable by {' and '.join(writers)} (mode {mode:04o}). Fix: "
+                f"`chmod 600 {path}`, then restart ReTrace." + tail)
+    return ""
 
 
 def load_server_config() -> Dict[str, Dict[str, Any]]:
@@ -581,14 +627,27 @@ def load_server_config() -> Dict[str, Dict[str, Any]]:
     A missing or malformed catalogue means "no MCP servers", which the product is designed to
     survive: the deterministic analyzers, the Evidence Graph and the report all work without any
     MCP server at all. Raising here used to turn a packaging detail into a dead application.
+
+    An operator's catalogue that another user could have written (`catalogue_problem`) is
+    refused the same way, with the reason and the fix logged and kept in
+    SERVERS_CONFIG_PROBLEM: it defines the commands ReTrace spawns.
     """
+    global SERVERS_CONFIG_PROBLEM
+    SERVERS_CONFIG_PROBLEM = ""
     if not SERVERS_CONFIG.is_file():
         _log.warning("No MCP server catalogue at %s - starting with no MCP servers. "
                      "Deterministic analysis and reporting still work.", SERVERS_CONFIG)
         return {}
     try:
-        data = json.loads(SERVERS_CONFIG.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        # Checked on the open file, then read from it: the file judged is the file read.
+        with open(SERVERS_CONFIG, "rb") as fh:
+            problem = catalogue_problem(SERVERS_CONFIG, _os.fstat(fh.fileno()))
+            if problem:
+                SERVERS_CONFIG_PROBLEM = problem
+                _log.error("%s", problem)
+                return {}
+            data = json.loads(fh.read().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         _log.error("MCP server catalogue %s is unreadable (%s) - starting with no MCP servers.",
                    SERVERS_CONFIG, exc)
         return {}

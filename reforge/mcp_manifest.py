@@ -156,12 +156,29 @@ class ServerManifest(BaseModel):
                     "dangerous value on purpose: forgetting to classify a tool must not make it "
                     "safe.")
     tools: List[ToolDeclaration] = Field(default_factory=list)
+    classify_only: List[ToolDeclaration] = Field(
+        default_factory=list,
+        description="Tools reviewed and classified, but NOT allow-listed: a third-party build of "
+                    "the server offers them, the bundled one does not. Under an allow-listing "
+                    "manifest they stay refused, and the refusal carries their reviewed class and "
+                    "capability instead of the unknown-tool default. Only a classifying manifest "
+                    "(`allow_undeclared_tools`) lets them run, at the class declared here. Nothing "
+                    "else reads them: they are not in `tools`, so no permission rule, preload or "
+                    "catalogue entry is generated for them.")
 
     def tool(self, name: str) -> Optional[ToolDeclaration]:
         """The declaration for `name`, matched after strip and casefold: `debugrun ` is DebugRun,
         not an undeclared tool that a heuristic or a default could class lower (W2-16 F2)."""
         key = str(name or "").strip().casefold()
         for declared in self.tools:
+            if declared.name.strip().casefold() == key:
+                return declared
+        return None
+
+    def classified(self, name: str) -> Optional[ToolDeclaration]:
+        """The classify-only declaration for `name` (same matching as `tool`), or None."""
+        key = str(name or "").strip().casefold()
+        for declared in self.classify_only:
             if declared.name.strip().casefold() == key:
                 return declared
         return None
@@ -248,6 +265,24 @@ class ManifestRegistry:
             }
 
         declared = manifest.tool(tool)
+        classified = manifest.classified(tool) if declared is None else None
+        if classified is not None and not manifest.allow_undeclared_tools:
+            # Reviewed and classified, not allow-listed: refused, but the refusal says what the
+            # tool is (its reviewed class, raised by the name floor) rather than "unknown".
+            return {
+                "allowed": False,
+                "risk_class": with_name_floor(classified.risk_class, name_heuristic),
+                "source": "manifest",
+                "reason": (f"'{tool}' is classified in the manifest for server '{server}' "
+                           f"(version {manifest.version}) but not allow-listed: the bundled "
+                           "server does not offer it, so it is refused until it is reviewed "
+                           "for the allow-list"),
+                "server_version": manifest.version,
+                "capability": classified.capability,
+                "requires_approval_always": True,
+            }
+        if classified is not None:
+            declared = classified
         if declared is None:
             if manifest.declares_tools() and not manifest.allow_undeclared_tools:
                 # Allow-list: a manifested server that did not declare this tool does not get to

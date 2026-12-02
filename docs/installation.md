@@ -447,7 +447,26 @@ still has the Ghidra `PATH/TO/...` placeholder: copy the new entries across, or 
 The `findings`, `libs` and `floss` servers were removed (W1-9). ReTrace refuses to start a
 catalogue entry with one of those names, so delete them from an older `mcp.servers.json`.
 **Ghidra** needs the GhidraMCP plugin in Ghidra (the bridge is bundled); **x64dbg** needs its
-HTTP plugin in the debugger.
+HTTP plugin in the debugger. The bridge connects whether or not Ghidra runs, so ReTrace also
+checks the plugin's port on this machine (a TCP connect of at most 0.25 s, repeated after 5 s):
+while nothing listens there, the Servers panel and the team roles report `ghidra degraded (the
+GhidraMCP plugin is not answering; ...)`, and it turns `connected` once you open the target in
+Ghidra. A plugin on another machine (`--allow-remote-ghidra`) is not checked.
+
+**Permissions.** The catalogue names the commands ReTrace starts with your rights, so on macOS
+and Linux an `mcp.servers.json` that another user could change is not loaded: one that is group-
+or world-writable, or owned by a user other than you (or root). ReTrace then starts with no MCP
+servers and logs one line such as:
+
+```
+MCP server catalogue /path/to/mcp.servers.json is not loaded: it is writable by any user and its
+group (mode 0666). Fix: `chmod 600 /path/to/mcp.servers.json`, then restart ReTrace. It defines
+the commands ReTrace starts, so ReTrace starts with no MCP servers until it is fixed.
+Deterministic analysis and reporting still work.
+```
+
+The same text is in `/api/settings` as `mcp_catalogue_problem`. Run `chmod 600` on the file and
+restart. The packaged default is not checked this way: it is part of the installed code.
 
 A server that will not start, crashes, or has no catalogue at all is **not fatal**: the host logs
 it, reports it in the UI, and the deterministic analyzers, the Evidence Graph and the report keep

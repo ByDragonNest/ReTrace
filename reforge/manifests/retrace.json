@@ -1,7 +1,7 @@
 {
   "manifest_version": 1,
   "server": "retrace",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "ReTrace",
   "description": "ReTrace as the system of record for an external harness (servers/retrace_mcp.py): reads the project's assessment, evidence and findings over ReTrace's local API, and proposes findings and evidence through the same admission.",
   "default_risk_class": "write_or_patch",
@@ -90,9 +90,15 @@
       "cost": "fast"
     },
     {
-      "name": "retrace_workflow",
+      "name": "retrace_set_phase",
       "risk_class": "write_or_patch",
-      "capability": "Reads the current workflow phase; with set_phase it pins or unpins the phase stored in the project.",
+      "capability": "Pins the project's workflow phase, or unpins it with 'auto'.",
+      "cost": "fast"
+    },
+    {
+      "name": "retrace_workflow",
+      "risk_class": "safe_read",
+      "capability": "Reads the current workflow phase and its guidance; changes nothing.",
       "cost": "fast"
     }
   ]

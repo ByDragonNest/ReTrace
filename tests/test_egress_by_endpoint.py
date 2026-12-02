@@ -342,9 +342,13 @@ def test_the_harness_gets_redacted_data_and_each_read_is_declared(monkeypatch):
 
 
 def test_a_result_the_profile_refuses_is_withheld(monkeypatch):
+    from mcp.server.fastmcp.exceptions import ToolError
+
     bridge, _sent = _load_bridge(monkeypatch, answer={"allowed": False,
                                                       "reason": "nothing may leave"})
-    out = bridge.retrace_findings(project="p0a1b2")
+    with pytest.raises(ToolError) as exc:          # nothing usable: isError (R2-13)
+        bridge.retrace_findings(project="p0a1b2")
+    out = str(exc.value)
     assert out.startswith("withheld:") and "nothing may leave" in out
     assert "W111SENTINEL" not in out and "Hardcoded key" not in out
 
@@ -357,8 +361,11 @@ def test_the_harness_result_is_redacted_before_it_is_cut(monkeypatch):
 
 
 def test_a_message_the_bridge_writes_itself_is_not_declared(monkeypatch):
+    from mcp.server.fastmcp.exceptions import ToolError
+
     bridge, sent = _load_bridge(monkeypatch)
-    assert "invalid project id" in bridge.retrace_findings(project="../x")
+    with pytest.raises(ToolError, match="invalid project id"):
+        bridge.retrace_findings(project="../x")
     assert sent == []
 
 

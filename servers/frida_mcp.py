@@ -169,8 +169,81 @@ def spawn_argv(target: str, args: str = "") -> Tuple[Optional[List[str]], str]:
     return [real] + [a for a in (args or "").split() if a], ""
 
 
-def attach_pid(frida, target: str) -> Tuple[Optional[int], str]:
-    """(pid, "") for a running process Frida may attach to, else (None, why).
+def _file_key(path: str) -> Optional[Tuple[int, int, int, int]]:
+    """(device, inode, size, mtime) of the file at `path`, or None when it cannot be read."""
+    try:
+        st = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _enumerate(frida) -> List[Any]:
+    try:
+        return list(frida.enumerate_processes(scope="full"))
+    except TypeError:                        # older frida: no scope parameter
+        return list(frida.enumerate_processes())
+
+
+def _image_of(frida, pid: int) -> Tuple[str, str]:
+    """(executable path, start time) frida reports for `pid`; ("", "") when it is not listed.
+    The start time is "" on a frida that does not report one."""
+    try:
+        procs = _enumerate(frida)
+    except Exception:  # noqa: BLE001 - "cannot tell" is a refusal, decided by the caller
+        return "", ""
+    for proc in procs:
+        if int(proc.pid) == int(pid):
+            params = getattr(proc, "parameters", None) or {}
+            return str(params.get("path") or ""), str(params.get("started") or "")
+    return "", ""
+
+
+def _same_file(key: Optional[Tuple[int, int, int, int]], path: str) -> bool:
+    """Whether `path` is still the file `key` was taken from: same device, inode, size and mtime.
+    A replaced file has another inode; a file rewritten in place has another size or mtime."""
+    return key is not None and bool(path) and _file_key(path) == key
+
+
+#: Said when a re-check after spawn or attach fails. Nothing of the target ran under
+#: instrumentation: a spawned process is killed before it is resumed, an attach is detached
+#: before any script is loaded.
+_CHANGED = ("Run the call again; if this repeats, something is replacing files or processes in "
+            "the target folder, and the target should be copied somewhere only you can write.")
+
+
+def _spawned_is_target(frida, pid: int, real: str, key) -> str:
+    """"" when the suspended process `pid` runs the file that was checked, else why not.
+
+    `confine_binary` checked a path; `frida.spawn` opens that path again. Between the two, the
+    file (or a folder on its path) can be swapped for something else, and the swap undone after.
+    So, with the process still suspended: the checked path must still be the same file (inode,
+    size, mtime), it must still pass the confinement, and the image the process was started from
+    must be that same file. On a frida that cannot report the image, the spawn is refused: the
+    same rule as an attach whose image is unknown. Spawning from an open file descriptor would
+    close the window instead of checking it, but `frida.spawn` takes a path (frida's own helper
+    opens it), so this re-check before resume is the closest the API allows."""
+    if not _same_file(key, real):
+        return (f"refused: {real} changed between the check and the spawn; the process was "
+                f"killed before it was resumed. {_CHANGED}")
+    _again, refused = confine_binary(real, "frida")
+    if refused:
+        return (f"refused: {real} no longer passes the target checks after the spawn; the "
+                f"process was killed before it was resumed. {refused}")
+    image, _started = _image_of(frida, pid)
+    if not image:
+        return (f"refused: frida cannot tell which executable the spawned process {pid} runs, "
+                "so it cannot be checked against the target; the process was killed before it "
+                "was resumed. Update frida (frida-tools 12 or later reports it).")
+    if not _same_file(key, image):
+        return (f"refused: the spawned process {pid} runs {image}, not the checked target "
+                f"{real}; it was killed before it was resumed. {_CHANGED}")
+    return ""
+
+
+def _attach_candidate(frida, target: str) -> Tuple[Optional[Tuple[int, str, str, Any]], str]:
+    """((pid, image, start time, image file key), "") for a running process Frida may attach
+    to, else (None, why).
 
     Attaching injects code into a live process, so it is limited to processes running a target
     this server could have spawned itself: one whose executable passes the same confinement as a
@@ -179,10 +252,7 @@ def attach_pid(frida, target: str) -> Tuple[Optional[int], str]:
     what was asked for.
     """
     try:
-        try:
-            procs = frida.enumerate_processes(scope="full")
-        except TypeError:                        # older frida: no scope parameter
-            procs = frida.enumerate_processes()
+        procs = _enumerate(frida)
     except Exception as e:  # noqa: BLE001
         return None, f"frida: {e}"
     wanted = str(target or "").strip()
@@ -197,7 +267,8 @@ def attach_pid(frida, target: str) -> Tuple[Optional[int], str]:
         return None, (f"refused: {len(matches)} processes are named {wanted!r} (PIDs {pids}); "
                       "pass the PID of the one that runs the target.")
     proc = matches[0]
-    image = str((getattr(proc, "parameters", None) or {}).get("path") or "")
+    params = getattr(proc, "parameters", None) or {}
+    image = str(params.get("path") or "")
     who = f"PID {proc.pid} ({proc.name})"
     if not image:
         return None, (f"refused: cannot tell which executable {who} runs, so it cannot be "
@@ -206,33 +277,89 @@ def attach_pid(frida, target: str) -> Tuple[Optional[int], str]:
     if refused:
         return None, (f"refused: {who} runs {image}, which is not a target this server may "
                       f"instrument. {refused}")
-    return int(proc.pid), ""
+    return (int(proc.pid), image, str(params.get("started") or ""), _file_key(image)), ""
 
 
-def _instrument(frida, target: str, spawn: bool, args: str, script_src: str,
-                duration: int) -> Tuple[Optional[Dict[str, Any]], str]:
-    """Spawn (or attach to) a confined target, run the script for `duration`, detach."""
-    if spawn:
-        argv, refused = spawn_argv(target, args)
-        if refused:
-            return None, refused
-        pid = frida.spawn(argv)
-        session = frida.attach(pid)
-        result = _collect(session, script_src, duration, resume_fn=lambda: frida.resume(pid))
-        try:
-            frida.kill(pid)
-        except Exception:  # noqa: BLE001
-            pass
-    else:
-        pid, refused = attach_pid(frida, target)
-        if refused:
-            return None, refused
-        session = frida.attach(pid)
-        result = _collect(session, script_src, duration)
+def attach_pid(frida, target: str) -> Tuple[Optional[int], str]:
+    """(pid, "") for a running process Frida may attach to, else (None, why)."""
+    found, refused = _attach_candidate(frida, target)
+    return (found[0], "") if found else (None, refused)
+
+
+def _attached_is_target(frida, pid: int, image: str, started: str, key) -> str:
+    """"" when the process now attached as `pid` is still the one that was checked, else why.
+
+    Between the check and `frida.attach` the checked process can exit and its PID be given to
+    another program. So the process is listed again right before the attach (frida's agent goes
+    into whatever holds the PID) and once more after it, when the PID can no longer change hands:
+    it must report the same executable (the same file on disk, still inside the target roots)
+    and, where frida reports it, the same start time. Our script is loaded only after both."""
+    now, now_started = _image_of(frida, pid)
+    if not now or os.path.realpath(now) != os.path.realpath(image):
+        return (f"refused: PID {pid} no longer runs {image} (it now reports "
+                f"{now or 'no executable'}); the process exited and its PID was reused, so "
+                f"no script was loaded. {_CHANGED}")
+    if started and now_started and started != now_started:
+        return (f"refused: PID {pid} was restarted between the check and the attach (start time "
+                f"{started} became {now_started}); no script was loaded. {_CHANGED}")
+    if not _same_file(key, now):
+        return (f"refused: {image} changed on disk between the check and the attach; no "
+                f"script was loaded. {_CHANGED}")
+    _again, refused = confine_binary(now, "frida")
+    if refused:
+        return (f"refused: PID {pid} runs {now}, which no longer passes the target checks; "
+                f"no script was loaded. {refused}")
+    return ""
+
+
+def _detach(session) -> None:
     try:
         session.detach()
     except Exception:  # noqa: BLE001
         pass
+
+
+def _instrument(frida, target: str, spawn: bool, args: str, script_src: str,
+                duration: int) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Spawn (or attach to) a confined target, re-check it, run the script for `duration`,
+    detach. A spawned process is killed whatever happens."""
+    if spawn:
+        argv, refused = spawn_argv(target, args)
+        if refused:
+            return None, refused
+        key = _file_key(argv[0])
+        pid = frida.spawn(argv)
+        try:
+            refused = _spawned_is_target(frida, pid, argv[0], key)
+            if refused:
+                return None, refused
+            session = frida.attach(pid)
+            try:
+                result = _collect(session, script_src, duration,
+                                  resume_fn=lambda: frida.resume(pid))
+            finally:
+                _detach(session)
+        finally:
+            try:
+                frida.kill(pid)
+            except Exception:  # noqa: BLE001
+                pass
+        return result, ""
+    found, refused = _attach_candidate(frida, target)
+    if refused:
+        return None, refused
+    pid, image, started, key = found
+    refused = _attached_is_target(frida, pid, image, started, key)
+    if refused:
+        return None, refused
+    session = frida.attach(pid)
+    try:
+        refused = _attached_is_target(frida, pid, image, started, key)
+        if refused:
+            return None, refused
+        result = _collect(session, script_src, duration)
+    finally:
+        _detach(session)
     return result, ""
 
 
@@ -332,10 +459,7 @@ def frida_list_processes(filter_name: str = "") -> str:
     if err:
         raise ToolError(err)
     try:
-        try:
-            procs = frida.enumerate_processes(scope="full")
-        except TypeError:                        # older frida: no scope parameter
-            procs = frida.enumerate_processes()
+        procs = _enumerate(frida)
     except Exception as e:  # noqa: BLE001
         raise ToolError(f"frida: {e}") from None
     targets = []
