@@ -150,8 +150,10 @@ def test_redact_default_closes_the_w25_gaps():
         "password -> Hunter2!x": "Hunter2!x",
         "\u0440\u0430ssword: Hunter2!x": "Hunter2!x",
         "eyJh" "bGciOiJIUzI1NiJ9\n.eyJzdWIiOiIxMjM0In0\n.dozjgNryP4J3jVmNHl0w5N_XgL0n3": "dozjgNry",
-        "Private-" "Lines: 1\nAAABAQDk9Lw2Rz7Hq1Tn5Vb8Xc3Ys6Mf0Ga4Pj2Ue7\nPrivate-MAC: 00": "AAABAQDk",
-        '00403000: "-----BEGIN PRIVATE' ' KEY-----"\n00403024: "MIIEvQIBADANBgkqhkiG9w0BAQEF"': "MIIEvQ",
+        "Public-Lines: 1\nAAAAB3Nz\nPrivate-" "Lines: 1\nAAABAQDk9Lw2Rz7Hq1Tn5Vb8Xc3Ys6Mf0Ga4Pj2Ue7\n"
+        "Private-MAC: 00": "AAABAQDk",
+        '00403000: "-----BEGIN PRIVATE' ' KEY-----"\n00403024: "MIIEvQIBADANBgkqhkiG9w0BAQEF'
+        'AASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj"': "MIIEvQ",
         "--password .sk-" "ABCDEFGHIJKLMNOPQRS": "ABCDEFGHIJKLMNOPQRS",
     }
     for text, secret in cases.items():
