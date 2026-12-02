@@ -1181,12 +1181,12 @@ def _evidence_gaps(session, stored: Dict[str, Any], refs: Dict[str, List[str]]) 
     return gaps
 
 
-#: Said when the engine accepted a dynamic confirmation: `runtime_relevant` (R1-01) ties a
-#: runtime record to the finding only by an address, an API or a process name, never by the
-#: function's bounds, so "agrees" would overstate it.
-_RUNTIME_ACCEPTED = ("Engine review: the cited runtime record was accepted. ReTrace ties it to the "
-                     "finding's location only by an address, an API or a process name; make sure "
-                     "it shows this call site.")
+#: Said when the engine accepted a dynamic confirmation. `runtime_relevant` (R1-01) is advice
+#: that can only find a tie (an address, an API or a process name), never rule one out, so
+#: "agrees" would overstate it, and the sentence must not say a tie was made.
+_RUNTIME_ACCEPTED = ("Engine review: the cited runtime record was accepted as runtime proof. "
+                     "ReTrace does not check it against the call site in the finding's location; "
+                     "make sure it shows this call site.")
 
 
 #: What the model can do about a check of the grounded review (W2-9) that failed.
@@ -1195,7 +1195,6 @@ _GROUNDING_FIX = {
     "function_known": "Correct the location",
     "callsite_located": "Correct the location",
     "evidence_relevant": "Cite the record that shows this location",
-    "runtime_relevant": "Cite a runtime record of the target itself",
     "evidence_is_tool_output": "Cite the tool record that shows it",
     "cvss_consistent": "Correct the CVSS vector or the severity",
     "cwe_matches_sink": "Correct the CWE or the location",

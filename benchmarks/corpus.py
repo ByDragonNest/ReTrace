@@ -500,6 +500,22 @@ def fixtures() -> List[Fixture]:
             arch="x86_64",
             tags=["malformed", "robustness", "mitigations", "elf"],
         ),
+        # R2-25d fix round 1 (S4): headers whole, file cut before its symbols.
+        Fixture(
+            "malformed_cut_elf_symbols",
+            lambda: synth.build_elf(synth.ELFSpec(
+                pie=True, nx=True, relro=True, bind_now=True,
+                strings=b"Sensor daemon ready\x00" + b"\x00" * 64
+                        + b"__stack_chk_fail\x00__memcpy_chk\x00"))[:-34],
+            expected=set(),
+            rationale="A hardened ELF64 (PIE, non-executable GNU_STACK, RELRO) that links "
+                      "__stack_chk_fail and __memcpy_chk, cut just before those two names. The "
+                      "program headers are whole, but the PT_LOAD segment runs past the end of "
+                      "the file, so the missing canary and FORTIFY symbols may be in the part "
+                      "that is gone: a coverage gap, not two missing-mitigation findings.",
+            arch="x86_64",
+            tags=["malformed", "robustness", "mitigations", "elf"],
+        ),
         Fixture(
             "malformed_header_only.bin",
             lambda: b"MZ" + bytes(range(256)) * 2,

@@ -159,11 +159,11 @@ def _audit_elf(data: bytes) -> Dict[str, Any]:
         return {"error": "truncated ELF: the file is shorter than its ELF header"}
     e_type = struct.unpack_from(en + "H", data, 16)[0]   # 2=EXEC, 3=DYN
     if is64:
-        e_phoff = struct.unpack_from(en + "Q", data, 32)[0]
-        e_phentsize, e_phnum = struct.unpack_from(en + "HH", data, 54)
+        e_phoff, e_shoff = struct.unpack_from(en + "QQ", data, 32)
+        e_phentsize, e_phnum, e_shentsize, e_shnum = struct.unpack_from(en + "HHHH", data, 54)
     else:
-        e_phoff = struct.unpack_from(en + "I", data, 28)[0]
-        e_phentsize, e_phnum = struct.unpack_from(en + "HH", data, 42)
+        e_phoff, e_shoff = struct.unpack_from(en + "II", data, 28)
+        e_phentsize, e_phnum, e_shentsize, e_shnum = struct.unpack_from(en + "HHHH", data, 42)
 
     gnu_stack_x = None      # None = header absent
     relro = False
@@ -172,13 +172,20 @@ def _audit_elf(data: bytes) -> Dict[str, Any]:
     # 0xFFFF) leaves the table unread past that point: a GNU_STACK or GNU_RELRO header could be
     # in the part not read, so its absence is not known and is a coverage gap, never a finding.
     # One unreadable header used to raise and fail the whole audit.
+    #
+    # The file is CUT when what its headers say it holds is not in it: a program header, a
+    # PT_LOAD segment's bytes (p_offset + p_filesz) or the section-header table. Then a symbol not
+    # found in it (the canary, FORTIFY) may be in the part that is missing, and its absence is a
+    # coverage gap too. A table that is merely unusable (a bad entry size, extended numbering) in
+    # a whole file says nothing about the symbols, which are still scanned (fix round 1, S4/L6).
     min_entry = 56 if is64 else 32
     used = 8 if is64 else 28          # p_type and p_flags: the bytes of a header this audit reads
     table_whole = e_phnum < 0xFFFF and (e_phnum == 0 or (e_phoff > 0 and e_phentsize >= min_entry))
+    cut = bool(e_shoff) and e_shoff + e_shnum * e_shentsize > len(data)
     for i in range(e_phnum if table_whole else 0):
         off = e_phoff + i * e_phentsize
         if off + used > len(data):
-            table_whole = False
+            table_whole, cut = False, True
             break
         p_type = struct.unpack_from(en + "I", data, off)[0]
         if is64:
@@ -189,14 +196,28 @@ def _audit_elf(data: bytes) -> Dict[str, Any]:
             gnu_stack_x = bool(p_flags & 0x1)        # X bit
         elif p_type == _PT_GNU_RELRO:
             relro = True
+        elif p_type == 1:                            # PT_LOAD: are its bytes in the file?
+            if off + min_entry > len(data):
+                cut = True
+            else:
+                p_off, p_filesz = (struct.unpack_from(en + "Q", data, off + 8)[0],
+                                   struct.unpack_from(en + "Q", data, off + 32)[0]) if is64 else (
+                    struct.unpack_from(en + "I", data, off + 4)[0],
+                    struct.unpack_from(en + "I", data, off + 16)[0])
+                cut = cut or p_off + p_filesz > len(data)
     coverage_gaps: List[str] = []
     if not table_whole:
         coverage_gaps.append(
             f"The program-header table (e_phoff 0x{e_phoff:x}, {e_phnum} entries of "
-            f"{e_phentsize} bytes) is not wholly in the file's {len(data)} bytes: "
-            "GNU_STACK (NX) and GNU_RELRO (RELRO) were not found in the part read, and the file "
-            "may be cut short, so the absence of those headers and of the canary and FORTIFY "
-            "symbols is not known and is not reported.")
+            f"{e_phentsize} bytes) could not be read whole from the file's {len(data)} bytes: "
+            "GNU_STACK (NX) and GNU_RELRO (RELRO) were not found in the part read, so the absence "
+            "of those headers is not known and is not reported.")
+    if cut:
+        coverage_gaps.append(
+            f"The file ({len(data)} bytes) is shorter than its headers say (a program header, a "
+            "loaded segment or the section-header table lies past its end): the canary and "
+            "FORTIFY symbols were not found in the part present, so their absence is not known "
+            "and is not reported.")
 
     nx = gnu_stack_x is False                         # NX on only if GNU_STACK exists and not X
     pie = e_type == 3
@@ -225,14 +246,13 @@ def _audit_elf(data: bytes) -> Dict[str, Any]:
     add(relro, "RELRO", "GNU_RELRO segment present (at least partial).",
         "No RELRO: writable GOT, GOT overwrite possible.", "MEDIUM", "CWE-693",
         known=table_whole or relro)
-    # A table that runs past the data means the file may be cut short: a symbol not found in it
-    # may be in the part that is missing.
+    # In a cut file a symbol not found may be in the part that is missing.
     add(canary, "Stack canary", "__stack_chk_fail detected.",
         "No canary detected: stack overflows are not detected at runtime (CWE-121).", "MEDIUM", "CWE-693",
-        known=table_whole or canary)
+        known=not cut or canary)
     add(fortify, "FORTIFY_SOURCE", "*_chk functions detected.",
         "FORTIFY_SOURCE not detected: no bounds checks on libc str/mem functions.", "LOW", "CWE-693",
-        known=table_whole or fortify)
+        known=not cut or fortify)
 
     profile = {"format": "ELF", "arch": elf_arch(data), "bits": 64 if is64 else 32,
                "kind": "PIE" if pie else "EXEC",

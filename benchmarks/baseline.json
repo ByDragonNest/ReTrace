@@ -1,6 +1,6 @@
 {
   "environment": {
-    "peak_rss_mb": 51.2,
+    "peak_rss_mb": 51.8,
     "platform": "Darwin",
     "python": "3.14.5"
   },
@@ -22,7 +22,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.314,
+      "elapsed_ms": 1.211,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -68,7 +68,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.188,
+      "elapsed_ms": 1.027,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -120,7 +120,7 @@
         "weak-crypto/rc4": "CWE-327"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 42.423,
+      "elapsed_ms": 37.221,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -170,7 +170,7 @@
         "third-party-component/openssl-3-0-13": "CWE-1395"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.21,
+      "elapsed_ms": 1.039,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -214,7 +214,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.32,
+      "elapsed_ms": 1.144,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -258,7 +258,7 @@
         "packing/high-entropy-resource-section-informational": "none"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 3.095,
+      "elapsed_ms": 2.492,
       "error": "",
       "evidence_completeness": 0.6667,
       "f1": 1.0,
@@ -307,7 +307,7 @@
         "packing/likely-packed-obfuscated": "none"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 2.191,
+      "elapsed_ms": 1.966,
       "error": "",
       "evidence_completeness": 0.8571,
       "f1": 1.0,
@@ -353,7 +353,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.12,
+      "elapsed_ms": 1.237,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -396,7 +396,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.029,
+      "elapsed_ms": 0.974,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -443,7 +443,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.095,
+      "elapsed_ms": 0.922,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -488,7 +488,7 @@
         "hardening/authenticode-signature": "CWE-347"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.398,
+      "elapsed_ms": 1.208,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -531,7 +531,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.205,
+      "elapsed_ms": 1.045,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -571,7 +571,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.045,
+      "elapsed_ms": 0.962,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -613,7 +613,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.997,
+      "elapsed_ms": 0.926,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -653,7 +653,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.981,
+      "elapsed_ms": 1.002,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -696,7 +696,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.13,
+      "elapsed_ms": 0.992,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -736,7 +736,7 @@
         "hardening/stack-canary": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.195,
+      "elapsed_ms": 0.168,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -780,7 +780,7 @@
         "hardening/stack-canary": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.161,
+      "elapsed_ms": 0.134,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -820,7 +820,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.164,
+      "elapsed_ms": 0.136,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -862,7 +862,7 @@
         "hardening/stack-canary": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.138,
+      "elapsed_ms": 0.114,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -903,7 +903,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 6.181,
+      "elapsed_ms": 5.62,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -939,7 +939,7 @@
         "hardening/pie": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.127,
+      "elapsed_ms": 0.132,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -967,6 +967,42 @@
     },
     {
       "arch_mismatches": [],
+      "bytes": 337,
+      "callsite_max_confidence": 0.0,
+      "callsite_rows": 0,
+      "callsites_declared": 0,
+      "callsites_located": 0,
+      "chain_rows": 0,
+      "chain_violations": [],
+      "crashed": false,
+      "cwe": {},
+      "cwe_mismatches": [],
+      "elapsed_ms": 0.167,
+      "error": "",
+      "evidence_completeness": 1.0,
+      "f1": 1.0,
+      "false_negatives": [],
+      "false_positives": [],
+      "findings": 0,
+      "fixture": "malformed_cut_elf_symbols",
+      "fn": 0,
+      "fp": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "severity_overclaims": [],
+      "severity_understatements": [],
+      "tags": [
+        "malformed",
+        "robustness",
+        "mitigations",
+        "elf"
+      ],
+      "tp": 0,
+      "tp_keys": [],
+      "unparseable_severities": []
+    },
+    {
+      "arch_mismatches": [],
       "bytes": 514,
       "callsite_max_confidence": 0.0,
       "callsite_rows": 0,
@@ -977,7 +1013,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 5.049,
+      "elapsed_ms": 4.001,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1011,7 +1047,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 1.059,
+      "elapsed_ms": 0.872,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1045,7 +1081,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.083,
+      "elapsed_ms": 0.067,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1071,12 +1107,12 @@
   "review": {
     "blind_spots": 1,
     "false_alarm_rate": 0.0,
-    "findings": 57,
+    "findings": 58,
     "flagged_grounded": 0,
-    "flagged_ungrounded": 18,
-    "grounded": 38,
-    "hallucination_recall": 0.9474,
-    "ungrounded": 19,
+    "flagged_ungrounded": 16,
+    "grounded": 41,
+    "hallucination_recall": 0.9412,
+    "ungrounded": 17,
     "violations": []
   },
   "schema": 2,
@@ -1196,7 +1232,7 @@
     "claim_defects": [],
     "crashes": 0,
     "cwe_mismatches": 0,
-    "evidence_completeness": 0.981,
+    "evidence_completeness": 0.9817,
     "f1": 1.0,
     "false_negatives": 0,
     "false_positive_ids": [],
@@ -1204,12 +1240,12 @@
     "false_positives_on_negative_fixtures": 0,
     "false_positives_per_artifact": 0.0,
     "latency_ms": {
-      "max": 42.423,
-      "mean": 3.036,
-      "p50": 1.12,
-      "p95": 6.181,
-      "p99": 42.423,
-      "total": 75.9
+      "max": 37.221,
+      "mean": 2.568,
+      "p50": 0.992,
+      "p95": 5.62,
+      "p99": 37.221,
+      "total": 66.78
     },
     "llm": {
       "calls": 0,

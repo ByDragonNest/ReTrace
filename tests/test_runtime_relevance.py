@@ -1,16 +1,16 @@
-"""R1-01 (W25-5): a cited runtime record is tied to the claim (`grounding.runtime_relevant`).
+"""R1-01 (W25-5): whether a cited runtime record is about the claim (`grounding.runtime_relevant`).
 
-The check is advice. It is `ok: True` when a cited host runtime record observed the target's
-process, or an address, API or frame of the claim; `ok: False` only when the engine KNOWS every
-cited host runtime record observed another program; `None` whenever function bounds or process
-identity are unknown. A model's CONFIRMED_DYNAMIC loses its runtime proof only in the `False`
-case (stored as CONFIRMED_STATIC under LLM authority, gated as before under deterministic
-authority); an analyst's finding is annotated, never lowered; the strcpy/memcpy anti-FP rule is
-not lifted by any runtime record.
+Advice only (fix round 1, lead's decision). `ok: True` ("tied") when a cited host runtime record
+observed the target's process, or an address, API or frame of the claim; `ok: None`
+("unverifiable") otherwise. It never fails and never lowers a status in either authority: a
+process name other than the target's is not proof of another program (a query filtered to the
+child an injection started, a relaunch under another name, an 8.3 or renamed file). The
+strcpy/memcpy anti-FP rule is still not lifted by any runtime record.
 """
 from __future__ import annotations
 
 import json
+import unicodedata
 
 import pytest
 
@@ -24,9 +24,9 @@ IMPORTS = {"kernel32.dll": ["CreateFileW", "ReadFile", "CreateProcessW"],
 RUNTIME_BASE = 0x7FF6A0000000
 
 
-def _pe_bytes(*, dll: bool = False, subsystem: int = synth.SUBSYSTEM_WINDOWS_CUI) -> bytes:
+def _pe_bytes(*, dll: bool = False) -> bytes:
     data = bytearray(synth.build_pe(synth.PESpec(
-        dll_characteristics=synth.FULLY_HARDENED, imports=IMPORTS, subsystem=subsystem,
+        dll_characteristics=synth.FULLY_HARDENED, imports=IMPORTS,
         sections=[synth.Section(".text", b"\x90" * 0x600, _CODE),
                   synth.Section(".rdata", b"Ready\x00", _RDATA)])))
     if dll:
@@ -49,9 +49,9 @@ def _rec(eid, source, tool, raw, *, produced_by="host", location=None):
     return eid, {"id": eid, **rec}
 
 
-def _procmon(eid, *processes, produced_by="host"):
-    events = [{"Process_Name": p, "PID": "4242", "Operation": "CreateFile",
-               "Path": "C:\\ProgramData\\app\\cfg.ini", "Result": "SUCCESS", "Detail": ""}
+def _procmon(eid, *processes, produced_by="host", operation="CreateFile"):
+    events = [{"Process_Name": p, "PID": "4242", "Operation": operation,
+               "Path": "C:\\Users\\Public\\pwned.txt", "Result": "SUCCESS", "Detail": ""}
               for p in processes]
     return _rec(eid, "procmon", "procmon__procmon_query_events",
                 json.dumps({"count": len(events), "events": events}, indent=2),
@@ -92,9 +92,9 @@ def _ctx(path, **kw):
 
 
 # --------------------------------------------------------------------------- the check
-def test_runtime_relevant_is_one_of_the_checks():
+def test_runtime_relevant_is_advice_that_never_caps():
     assert g.RUNTIME_RELEVANT in g.CHECKS
-    assert g.RUNTIME_RELEVANT not in g.CAPPING, "advice: it never caps at HYPOTHESIS"
+    assert g.RUNTIME_RELEVANT not in g.CAPPING
 
 
 def test_procmon_events_of_the_target_process_tie_the_record(exe):
@@ -103,38 +103,30 @@ def test_procmon_events_of_the_target_process_tie_the_record(exe):
     assert c["detail"] == "E-0001 observed the target's process (BILLING.EXE)"
 
 
-def test_procmon_events_of_another_program_only_fail(exe):
+def test_another_process_is_unverifiable_never_a_failure(exe):
     c = _check(_f(), dict([_procmon("E-0001", "svchost.exe", "explorer.exe")]), _ctx(exe))
-    assert c["ok"] is False
-    assert c["detail"] == ("every cited host runtime record observed another program: E-0001 "
-                           "observed svchost.exe, explorer.exe, not the target")
-    # The reason (what goes unframed to the model) carries ids and fixed wording only.
-    assert c["reason"] == ("grounding runtime_relevant failed: every cited runtime record "
-                           "(E-0001) observed another program, not the target")
-    assert "svchost" not in c["reason"]
+    assert c["ok"] is None and "reason" not in c
+    assert c["detail"] == ("unverifiable: E-0001 (observed svchost.exe, explorer.exe; no address, "
+                           "API, frame or process of the claim)")
 
 
-@pytest.mark.parametrize("why, build, name", [
-    ("library", lambda: _pe_bytes(dll=True), "plugin.dll"),
-    ("driver", lambda: _pe_bytes(subsystem=synth.SUBSYSTEM_NATIVE), "filter.sys"),
-    ("generated", _pe_bytes, "A-0123456789.exe"),
+@pytest.mark.parametrize("target, seen, ok", [
+    ("Contabilit\u00e0.exe", unicodedata.normalize("NFD", "Contabilit\u00e0.exe"), True),
+    ("Vendor.Agent.exe", "Vendor.Agent", True),                 # a dotted stem, no extension
+    ("vendor.agent.exe", "VENDOR.AGENT.EXE", True),
+    ("billing.exe.bin", "billing.exe", True),                   # a renamed delivery
+    ("application.exe", "APPLIC~1.EXE", None),                  # an 8.3 name
+    ("billing_unpacked.exe", "billing.exe", None),              # renamed: proves nothing
+    ("A-0123456789.exe", "billing.exe", None),                  # an upload's stored name
 ])
-def test_a_process_name_is_not_known_to_be_another_program(tmp_path, why, build, name):
-    """A DLL runs in a host process, a driver's activity is the System process's, an upload is
-    stored under a generated name: another name is not another program there."""
-    path = tmp_path / name
-    path.write_bytes(build())
-    c = _check(_f(), dict([_procmon("E-0001", "host.exe")]), _ctx(path))
-    assert c["ok"] is None and c["detail"].startswith("unverifiable: E-0001 (observed host.exe;")
+def test_name_matching_ties_or_is_unverifiable_never_fails(tmp_path, target, seen, ok):
+    path = tmp_path / target
+    path.write_bytes(_pe_bytes())
+    assert _check(_f(), dict([_procmon("E-0001", seen)]), _ctx(path))["ok"] is ok
+    assert _check(_f(), dict([_frida("E-0001", seen)]), _ctx(path))["ok"] is ok
 
 
-def test_an_elf_target_never_fails_on_a_process_name(tmp_path):
-    path = tmp_path / "daemon"
-    path.write_bytes(synth.build_elf(synth.ELFSpec()))
-    assert _check(_f(), dict([_procmon("E-0001", "other")]), _ctx(path))["ok"] is None
-
-
-def test_an_uploads_original_name_ties_but_another_name_is_unknown(tmp_path):
+def test_an_uploads_original_name_ties(tmp_path):
     from reforge.session import Session
 
     path = tmp_path / "A-0123456789.exe"
@@ -143,60 +135,36 @@ def test_an_uploads_original_name_ties_but_another_name_is_unknown(tmp_path):
     s.target_path = str(path)
     s.artifacts = [{"id": "A-0123456789", "path": str(path), "original_name": "Billing.exe"}]
     ctx = g.context_for_session(s)
-    assert not ctx.target_name_reliable and "billing.exe" in ctx.target_aliases
+    assert "billing.exe" in ctx.target_aliases
     assert _check(_f(), dict([_procmon("E-0001", "billing.exe")]), ctx)["ok"] is True
     assert _check(_f(), dict([_procmon("E-0001", "svchost.exe")]), ctx)["ok"] is None
 
 
-def test_a_child_process_start_is_not_known_to_be_another_program(exe):
-    """The command an injection ran is a child of the target: its "Process Start" names the
-    parent only by PID, so its events are not known to be unrelated to the target."""
-    eid, rec = _procmon("E-0001", "cmd.exe")
-    events = json.loads(rec["raw_excerpt"])["events"]
-    events[0]["Operation"] = "Process Start"
-    raw = json.dumps({"count": len(events), "events": events}, indent=2)
-    known = dict([_rec("E-0001", "procmon", "procmon__procmon_query_events", raw)])
-    assert _check(_f(), known, _ctx(exe))["ok"] is None
+def test_a_dll_target_under_its_host_process_is_unverifiable(tmp_path):
+    path = tmp_path / "plugin.dll"
+    path.write_bytes(_pe_bytes(dll=True))
+    assert _check(_f(), dict([_procmon("E-0001", "host.exe")]), _ctx(path))["ok"] is None
 
 
-def test_an_event_without_a_process_name_leaves_identity_unknown(exe):
-    c = _check(_f(), dict([_procmon("E-0001", "svchost.exe", "")]), _ctx(exe))
-    assert c["ok"] is None
-
-
-def test_a_behaviour_summary_is_a_sample_never_a_failure(exe):
-    raw = json.dumps({"trace_id": "t", "events_considered": 40, "top_operations": [],
-                      "process_start_events": [{"Process_Name": "svchost.exe"}],
-                      "loaded_images_sample": []}, indent=2)
-    known = dict([_rec("E-0001", "procmon", "procmon__procmon_behavior_summary", raw)])
-    assert known["E-0001"][evidence.RUNTIME_FLAG] is True
-    assert _check(_f(), known, _ctx(exe))["ok"] is None
-
-
-def test_frida_trace_of_the_target_ties_and_of_another_program_fails(exe):
-    assert _check(_f(), dict([_frida("E-0001", "billing.exe")]), _ctx(exe))["ok"] is True
-    assert _check(_f(), dict([_frida("E-0001", "billing")]), _ctx(exe))["ok"] is True
-    assert _check(_f(), dict([_frida("E-0001", "notepad.exe")]), _ctx(exe))["ok"] is False
-    # A PID names no program; a caller frame in the claimed function still ties the trace.
+def test_a_frida_pid_is_unverifiable_and_a_frame_or_hook_ties(exe):
     assert _check(_f(), dict([_frida("E-0001", "4242")]), _ctx(exe))["ok"] is None
     framed = _frida("E-0001", "4242", "0x7ff6a0001230 billing.exe!FUN_140001200+0x30")
     c = _check(_f(), dict([framed]), _ctx(exe))
-    assert c["ok"] is True and "the claimed function" in c["detail"]
-    # A hook on the sink the finding names ties it too.
+    assert c["ok"] is True and "names 'fun_140001200'" not in c["detail"]
     hooked = _rec("E-0001", "frida", "frida__trace_sinks",
                   "# Trace sink: 4242 (command_exec)\n"
                   "hooks installed: 8  |  events captured: 1\n\n"
-                  "\n## CreateProcessW — 1 calls\n  - cmd.exe /c dir\n")
+                  "\n## CreateProcessW \u2014 1 calls\n  - cmd.exe /c dir\n")
     c = _check(_f(), dict([hooked]), _ctx(exe))
-    assert c["ok"] is True and "the sink the finding names" in c["detail"]
+    assert c["ok"] is True and c["detail"] == ("E-0001 broke on or hooked CreateProcessW, a sink "
+                                               "the finding names")
 
 
 def test_a_breakpoint_at_the_claimed_address_ties_and_one_elsewhere_is_unknown(exe):
     hit = _x64("E-0001", "BreakAndInspect", {
         "breakpoint": hex(RUNTIME_BASE + 0x1220), "hit": True,
         "stopped_at": hex(RUNTIME_BASE + 0x1220), "arguments": [{"index": 1, "value": "0x1"}]})
-    known = dict([hit, MODULES])
-    c = _check(_f(evidence_refs=["E-0001", "E-0090"]), known, _ctx(exe))
+    c = _check(_f(evidence_refs=["E-0001", "E-0090"]), dict([hit, MODULES]), _ctx(exe))
     assert c["ok"] is True
     assert c["detail"] == ("E-0001 observed 0x7ff6a0001220, a form of the claimed address or "
                            "function entry")
@@ -204,24 +172,33 @@ def test_a_breakpoint_at_the_claimed_address_ties_and_one_elsewhere_is_unknown(e
         "breakpoint": hex(RUNTIME_BASE + 0x1500), "hit": True,
         "stopped_at": hex(RUNTIME_BASE + 0x1500), "arguments": [{"index": 1, "value": "0x1"}]})
     c = _check(_f(evidence_refs=["E-0001", "E-0090"]), dict([elsewhere, MODULES]), _ctx(exe))
-    assert c["ok"] is None, "function bounds are not known: never a failure"
+    assert c["ok"] is None, "function bounds are not known"
 
 
-def test_a_breakpoint_on_the_claimed_sink_and_a_frame_of_the_claimed_function_tie(exe):
-    api = _x64("E-0001", "BreakAtApiAndInspect", {
-        "breakpoint": "0x7ffb10002000", "hit": True, "stopped_at": "0x7ffb10002000",
-        "arguments": [{"index": 1, "value": "0x1"}], "api": "kernel32.dll!CreateProcessW",
-        "api_address": "0x7ffb10002000"})
-    assert _check(_f(), dict([api]), _ctx(exe))["ok"] is True
+def test_a_frame_ties_only_by_a_name_that_says_where_the_bug_is(exe):
+    def stack(comment):
+        return _x64("E-0001", "GetCallStack", {"total": 1, "entries": [
+            {"addr": "0x7ffb10002000", "from": "0x7ff6a0009999", "to": "0x7ffb10002000",
+             "comment": comment}]})
+
+    named = _f(location="parse_request()", title="Overflow", cwe="CWE-121")
+    c = _check(named, dict([stack("billing.exe.parse_request+0x20")]), _ctx(exe))
+    assert c["ok"] is True
+    assert c["detail"] == "E-0001 has a frame that names parse_request, as the location does"
+    # L3: an import, a sink or an entry point every program has is not a tie.
+    for location, comment in (("CreateFileW()", "kernel32.CreateFileW+0x10"),
+                              ("main()", "billing.exe.main+0x40"),
+                              ("strcpy()", "msvcrt.strcpy+0x8")):
+        c = _check(_f(location=location, title="Overflow", cwe="CWE-121"),
+                   dict([stack(comment)]), _ctx(exe))
+        assert c["ok"] is None, location
+
+
+def test_a_breakpoint_on_another_api_is_unverifiable(exe):
     other_api = _x64("E-0001", "BreakAtApiAndInspect", {
         "breakpoint": "0x7ffb10002000", "hit": True, "stopped_at": "0x7ffb10002000",
         "arguments": [{"index": 1, "value": "0x1"}], "api": "kernel32.dll!ReadFile"})
     assert _check(_f(), dict([other_api]), _ctx(exe))["ok"] is None
-    stack = _x64("E-0001", "GetCallStack", {"total": 2, "entries": [
-        {"addr": "0x7ffb10002000", "from": "0x7ff6a0009999", "to": "0x7ffb10002000",
-         "comment": "billing.exe.parse_request+0x20"}]})
-    named = _f(location="parse_request()", title="Overflow", cwe="CWE-121")
-    assert _check(named, dict([stack]), _ctx(exe))["ok"] is True
 
 
 def test_a_triage_of_the_target_ties(exe):
@@ -237,7 +214,9 @@ def test_a_triage_of_the_target_ties(exe):
 def test_a_bridge_posted_runtime_record_never_grounds_a_claim_alone(exe):
     known = dict([_procmon("E-0001", "billing.exe", produced_by="bridge")])
     c = _check(_f(), known, _ctx(exe))
-    assert c["ok"] is None and "never ground a claim alone" in c["detail"]
+    assert c["ok"] is None and c["detail"] == (
+        "unverifiable: only bridge-posted or unlabelled runtime-tool records (E-0001); ReTrace "
+        "did not observe them, so they never ground a claim alone")
 
 
 def test_no_runtime_record_is_not_applicable(exe):
@@ -246,87 +225,63 @@ def test_no_runtime_record_is_not_applicable(exe):
         "not applicable: no cited host runtime record"
 
 
-def test_one_unknown_record_beside_another_programs_keeps_it_unverifiable(exe):
-    known = dict([_procmon("E-0001", "svchost.exe"),
-                  _x64("E-0002", "WaitForBreak", {"paused": True, "cip": "0x7ffb10001000"})])
-    c = _check(_f(evidence_refs=["E-0001", "E-0002"]), known, _ctx(exe))
-    assert c["ok"] is None
+def test_at_most_32_records_are_read_and_the_rest_is_unknown(exe):
+    known = dict(_procmon(f"E-{i:04d}", "svchost.exe") for i in range(1, 41))
+    known["E-0040"] = _procmon("E-0040", "billing.exe")[1]
+    c = _check(_f(evidence_refs=sorted(known)), known, _ctx(exe))
+    assert c["ok"] is None and "past the first 32 were not read" in c["detail"]
 
 
-# --------------------------------------------------------------------------- the lowering
-def test_provenance_drops_only_records_known_to_be_about_another_program(exe):
-    other, target, unknown = (_procmon("E-0001", "svchost.exe"),
-                              _procmon("E-0002", "billing.exe"),
-                              _x64("E-0003", "WaitForBreak", {"paused": True, "cip": "0x1000"}))
-    known = dict([other, target, unknown])
-    ctx = _ctx(exe)
-    prov = intake.provenance(["E-0001"], known, ctx)
-    assert not prov["host_runtime"] and prov["foreign_runtime_refs"] == ["E-0001"]
-    assert intake.provenance(["E-0001"], known)["host_runtime"], "without a context: unchanged"
-    assert intake.provenance(["E-0001", "E-0002"], known, ctx)["host_runtime_refs"] == ["E-0002"]
-    assert intake.provenance(["E-0001", "E-0003"], known, ctx)["host_runtime_refs"] == ["E-0003"]
+def test_the_subject_is_memoised_not_the_raw_text(exe):
+    eid, rec = _procmon("E-0001", "svchost.exe")
+    rec = dict(rec, truncated=True, raw_excerpt=rec["raw_excerpt"][:40])
+    reads = []
+    full = json.dumps({"count": 1, "events": [{"Process_Name": "billing.exe"}]})
+    ctx = _ctx(exe, read_raw=lambda r: reads.append(1) or full)
+    for _ in range(3):
+        assert g.check_runtime_relevant(_f(), {eid: rec}, ctx)["ok"] is True
+    assert len(reads) == 1 and not ctx._raw, "the subject is cached, the raw text is not"
 
 
-def _session(exe, sid):
+# --------------------------------------------------------------------------- nothing is lowered
+def _session(path, sid):
     from reforge.session import Session
 
     s = Session(sid, sid)
-    s.target_path = str(exe)
+    s.target_path = str(path)
     return s
 
 
 def _add(s, rec):
-    eid, body = rec
-    body = {k: v for k, v in body.items() if k != "id"}
-    return s.add_evidence(evidence.EvidenceRecord(body))
+    _eid, body = rec
+    return s.add_evidence(evidence.EvidenceRecord({k: v for k, v in body.items() if k != "id"}))
 
 
 @pytest.mark.parametrize("mode", ["llm", "deterministic"])
-def test_a_models_dynamic_claim_on_another_programs_events_is_lowered(monkeypatch, exe, mode):
+def test_the_injected_commands_own_events_do_not_lower_a_dynamic_claim(monkeypatch, exe, mode):
+    """Regression (code review B1, security M1): CWE-78 proved with
+    procmon_query_events(process_name="cmd.exe"), cmd.exe writing pwned.txt. The events name only
+    the child the injection started; that is not another program's evidence."""
     from reforge import config
 
     monkeypatch.setattr(config, "FINDING_AUTHORITY", mode)
-    s = _session(exe, f"rr-low-{mode}")
-    eid = _add(s, _procmon("E-x", "svchost.exe"))
-    s.add_finding(_f(evidence_refs=[eid]), origin=intake.ORIGIN_LLM, tool="llm")
-    f = s.findings[0]
-    assert f["status"] != st.CONFIRMED_DYNAMIC
-    dr = f["deterministic_review"]
-    assert dr["agrees"] is (mode != "llm")
-    assert any(r.startswith("grounding runtime_relevant failed") for r in dr["reasons"])
-    if mode == "llm":
-        assert f["status"] == st.CONFIRMED_STATIC
-        assert adapter.FOREIGN_RUNTIME in f["status_capped_note"] and eid in f["status_capped_note"]
-    else:
-        assert adapter.FOREIGN_RUNTIME in dr["reasons"]
-
-
-@pytest.mark.parametrize("mode", ["llm", "deterministic"])
-def test_a_models_dynamic_claim_with_unknown_identity_is_not_lowered(monkeypatch, tmp_path,
-                                                                      mode):
-    from reforge import config
-
-    monkeypatch.setattr(config, "FINDING_AUTHORITY", mode)
-    path = tmp_path / "A-0123456789.exe"
-    path.write_bytes(_pe_bytes())
-    s = _session(path, f"rr-keep-{mode}")
-    eid = _add(s, _procmon("E-x", "billing.exe"))
-    s.add_finding(_f(evidence_refs=[eid]), origin=intake.ORIGIN_LLM, tool="llm")
-    assert s.findings[0]["status"] == st.CONFIRMED_DYNAMIC
-
-
-def test_an_analysts_dynamic_finding_is_annotated_not_lowered(monkeypatch, exe):
-    from reforge import config
-
-    monkeypatch.setattr(config, "FINDING_AUTHORITY", "deterministic")
-    s = _session(exe, "rr-human")
-    eid = _add(s, _procmon("E-x", "svchost.exe"))
-    s.add_finding(_f(evidence_refs=[eid], evidence="observed at runtime in procmon"),
-                  origin=intake.ORIGIN_HUMAN, tool="analyst:a")
+    s = _session(exe, f"rr-cmd-{mode}")
+    eid = _add(s, _procmon("E-x", "cmd.exe"))
+    s.add_finding(_f(evidence_refs=[eid], evidence="cmd.exe wrote pwned.txt at runtime"),
+                  origin=intake.ORIGIN_LLM, tool="llm")
     f = s.findings[0]
     assert f["status"] == st.CONFIRMED_DYNAMIC
-    assert any(c["check"] == g.RUNTIME_RELEVANT and c["ok"] is False
-               for c in f["deterministic_review"]["grounding"])
+    check = next(c for c in f["deterministic_review"]["grounding"]
+                 if c["check"] == g.RUNTIME_RELEVANT)
+    assert check["ok"] is None
+    assert not any("runtime_relevant" in r for r in f["deterministic_review"]["reasons"])
+    assert "status_capped_note" not in f
+
+
+def test_provenance_no_longer_takes_a_grounding_context():
+    import inspect
+    assert list(inspect.signature(intake.provenance).parameters) == ["refs", "known"]
+    assert not hasattr(adapter, "FOREIGN_RUNTIME")
 
 
 def test_a_tied_runtime_record_does_not_lift_the_strcpy_rule(exe):
@@ -339,7 +294,7 @@ def test_a_tied_runtime_record_does_not_lift_the_strcpy_rule(exe):
                  evidence_refs=["E-0001", "E-0090"])
     ctx = _ctx(exe)
     out = adapter.review(dict(finding), provenance=intake.provenance(
-        finding["evidence_refs"], known, ctx), known=known, grounding=ctx)
+        finding["evidence_refs"], known), known=known, grounding=ctx)
     check = next(c for c in out["deterministic_review"]["grounding"]
                  if c["check"] == g.RUNTIME_RELEVANT)
     assert check["ok"] is True
@@ -348,9 +303,9 @@ def test_a_tied_runtime_record_does_not_lift_the_strcpy_rule(exe):
 
 
 def test_the_runtime_subject_parsers_are_bounded():
-    """A huge Procmon answer is read once, its process list capped."""
     events = [{"Process_Name": f"p{i}.exe"} for i in range(5000)]
-    eid, rec = _rec("E-0001", "procmon", "procmon__procmon_query_events",
-                    json.dumps({"count": 5000, "events": events}))
-    subj = evidence.runtime_subject(rec, json.dumps({"count": 5000, "events": events}))
-    assert len(subj["processes"]) <= 256 and subj["complete"] is False
+    raw = json.dumps({"count": 5000, "events": events})
+    _eid, rec = _rec("E-0001", "procmon", "procmon__procmon_query_events", raw)
+    subj = evidence.runtime_subject(rec, raw)
+    assert len(subj["processes"]) <= 256
+    assert set(subj) == {"processes", "addresses", "apis", "words"}

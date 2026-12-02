@@ -19,10 +19,11 @@ What a secret value is (W2-14), stated because it is a deliberate trade-off:
   followed by the next NUL-terminated UI string is not a password. The cost: a credential stored
   with an embedded control byte, or split across two strings, is not reported.
 * A quoted value (`Password="..."`, `'...'`) may contain spaces; an unquoted one may not.
-* An unquoted value followed, in the same C string, by another word that is not a `key=` pair
-  is a UI message, not a credential: "Password: must be at least 8 characters" has "must" as its
-  "value" (R2-25c). The cost: `Password: letmein now` is not reported either. A value followed
-  by nothing, a delimiter, punctuation or another `key=value` pair is still a credential.
+* An unquoted, all-letter value followed, in the same C string, by another word that is not a
+  `key=` pair is a UI message, not a credential: "Password: must be at least 8 characters" has
+  "must" as its "value" (R2-25c). The cost: `Password: letmein now` is not reported either. A
+  value with a digit or a symbol, or one followed by nothing, a delimiter, punctuation or another
+  `key=value` pair, is still a credential.
 * A connection string is one C string; its parts are bounded (the server part 1024 bytes, then up
   to 10 `key=value;` pairs of 128 bytes before the password), so the scan is linear in the size of
   the image. A password match at a connection string's own `Pwd=` is that connection string's
@@ -123,7 +124,8 @@ _SECRETS = [
 ]
 
 
-#: The non-secret head a provider token keeps (its documented format prefix); the rest is masked.
+#: The non-secret head a provider token keeps (its documented format prefix). The mask covers the
+#: whole token, as the ingest redaction's does, so its length and fingerprint match the evidence.
 _TOKEN_PREFIX = {
     "AWS Access Key": re.compile(rb"AKIA"),
     "Google API key": re.compile(rb"AIza"),
@@ -132,9 +134,22 @@ _TOKEN_PREFIX = {
     "JWT": re.compile(rb"eyJ"),
     "Bearer token": re.compile(rb"(?i)bearer "),
 }
-#: Keys whose value a connection string's context also masks (besides its `Pwd=` credential).
-_SECRET_KEY = re.compile(rb"(?i)pass|pwd|secret|token|key|cred|auth|sig")
-_PAIR = re.compile(rb"([^;=" + _CTRL + rb"]{1,128})=([^;" + _CTRL + rb"]*)")
+#: Connection-string keys whose value is not a secret and is kept in the context (server, port,
+#: database, provider, account name, options). Every other pair value is masked (security M2):
+#: an allow-list, because a deny-list of secret-looking keys misses `AccountKey`, `Extended
+#: Properties="...Password=..."` and the next vendor's spelling. Compared lower case, with `_`
+#: and runs of spaces read as one space.
+_NON_SECRET_KEYS = frozenset({
+    "server", "data source", "datasource", "address", "addr", "network address", "host",
+    "hostname", "port", "database", "initial catalog", "provider", "driver", "dsn", "uid",
+    "user id", "userid", "user", "username", "connect timeout", "connection timeout", "timeout",
+    "command timeout", "encrypt", "trustservercertificate", "trusted connection",
+    "integrated security", "multipleactiveresultsets", "application name", "app",
+    "workstation id", "pooling", "min pool size", "max pool size", "persist security info",
+    "network library", "failover partner", "charset", "sslmode", "mars connection",
+    "connection lifetime", "packet size", "language", "current language", "applicationintent",
+    "multisubnetfailover", "protocol", "service name", "sid",
+})
 
 
 def _text(b: bytes) -> str:
@@ -166,33 +181,53 @@ def _redact(m: "re.Match[bytes]", label: str, fp_key: Optional[bytes] = None) ->
     prefix = _TOKEN_PREFIX.get(label)
     head = prefix.match(whole) if prefix else None
     cut = head.end() if head else 0
-    return _text(whole[:cut]) + _mask(whole[cut:], fp_key)
+    # The format prefix is shown; the mask is of the whole token, like the ingest redaction's.
+    return _text(whole[:cut]) + _mask(whole, fp_key)
+
+
+def _key_name(key: bytes) -> str:
+    return " ".join(_text(key).replace("_", " ").lower().split())
+
+
+def _pair_context(segment: bytes, fp_key: Optional[bytes]) -> str:
+    """One `key=value` part of a connection string: the value kept only when the key is on the
+    allow-list and the value holds no second pair (`Uid=app Password=x`), no quote (a nested
+    `Extended Properties="..."`) and no `user:pass@` / `user/pass@` (the part before `@` is
+    masked). A part without `=` is masked whole."""
+    eq = segment.find(b"=")
+    if eq < 0:
+        return _mask(segment, fp_key) if segment.strip() else _text(segment)
+    key, value = segment[:eq], segment[eq + 1:]
+    if not value.strip():
+        return _text(segment)
+    if _key_name(key) not in _NON_SECRET_KEYS or any(c in value for c in b"=\"'"):
+        return _text(key) + "=" + _mask(_unquote(value.strip()), fp_key)
+    at = value.rfind(b"@")
+    if at > 0:
+        return _text(key) + "=" + _mask(value[:at], fp_key) + _text(value[at:])
+    return _text(segment)
 
 
 def _connection_context(m: "re.Match[bytes]", fp_key: Optional[bytes]) -> str:
-    """A connection string with its `Pwd=` value masked, and any other pair whose key names a
-    secret (`Token=`, `AccountKey=`) masked too; server, database and user names stay."""
+    """A connection string with no secret in it (security M2): its `Pwd=` credential masked,
+    every other pair value masked unless its key is on `_NON_SECRET_KEYS` (`_pair_context`),
+    then the ingest redaction over the whole as a backstop."""
+    from .redact import redact
     whole = m.group(0)
-    c0, c1 = m.start("cval") - m.start(), m.end("cval") - m.start()
-    spans = [(c0, c1)]
-    for pair in _PAIR.finditer(whole[:c0]):           # the pairs before the credential
-        a, b = pair.span(2)
-        if b > a and _SECRET_KEY.search(pair.group(1)):
-            spans.append((a, b))
-    out: List[str] = []
-    pos = 0
-    for a, b in sorted(spans):
-        out.append(_text(whole[pos:a]) + _mask(_unquote(whole[a:b]), fp_key))
-        pos = b
-    out.append(_text(whole[pos:]))
-    return "".join(out)
+    cred = m.start("cred") - m.start()
+    c0 = m.start("cval") - m.start()
+    head = whole[:cred]
+    parts = [_pair_context(seg, fp_key) for seg in head.split(b";")]
+    text = ";".join(parts) + _text(whole[cred:c0]) + _mask(_unquote(m.group("cval")), fp_key)
+    return redact(text, profile="ingest", fp_key=fp_key)
 
 
 def _ui_message(data: bytes, m: "re.Match[bytes]") -> bool:
-    """An unquoted `key: value` followed, in the same C string, by another word that is not a
-    `key=` / `key:` pair: prose ("Password: must be at least 8 characters"), not a credential.
-    Reads at most 64 bytes past the match."""
-    if "val" not in m.re.groupindex or m.group("val")[:1] in (b'"', b"'"):
+    """An unquoted, all-letter `key: value` followed, in the same C string, by another word that
+    is not a `key=` / `key:` pair: prose ("Password: must be at least 8 characters"), not a
+    credential. A value with a digit or a symbol (`password=Bkp#2024!x now`, `password: admin1
+    for user`) is a credential whatever follows it. Reads at most 64 bytes past the match."""
+    if "val" not in m.re.groupindex or not m.group("val").isalpha():
         return False
     rest = data[m.end():m.end() + 64]
     stop = re.search(rb"[\x00-\x08\x0a-\x1f\x7f]", rest)
@@ -209,23 +244,46 @@ def _ref(offset: int) -> str:
     return f"file offset 0x{offset:X} ({offset})"
 
 
+#: Bytes searched on either side of a weak-crypto match: the bound of its C string and of the
+#: search for a secret that reaches into its window.
+_CONTEXT_MARGIN = 512
+#: Bytes that end a key or a value: the window never starts or ends inside a token.
+_WINDOW_SEP = frozenset(b";, \t&\"'()<>|")
+
+
+def _is_ctrl(b: int) -> bool:
+    return b < 0x20 or b == 0x7F
+
+
 def _context(data: bytes, offset: int, span: int = 40, fp_key: Optional[bytes] = None) -> str:
     """A short printable window around a weak-crypto match so the analyst can locate/verify it
     immediately. A secret match never gets a window (its context is `_redact`), and none shows
-    through this one (R1-42): the window stays inside the match's own C string, every byte of a
-    secret match that reaches into it (searched _CONTEXT_MARGIN bytes either side) becomes `*`,
-    and the ingest redaction runs over the rest."""
+    through this one (R1-42, security L1):
+
+    * the window stays inside the match's own C string (read at most _CONTEXT_MARGIN bytes either
+      side), and is widened to whole tokens, so it never starts in the middle of a key
+      (`...ntKey=<value>`) whose value the redaction would then not recognise; a token cut by
+      the margin itself is dropped;
+    * every byte of a secret match that reaches into it becomes `*`;
+    * the ingest redaction runs over the result."""
     from .redact import redact
-    lo = max(0, offset - span)
-    hi = min(len(data), offset + span)
-    for i in range(offset - 1, lo - 1, -1):
-        if data[i] < 0x20 or data[i] == 0x7F:
-            lo = i + 1
-            break
-    for i in range(offset, hi):
-        if data[i] < 0x20 or data[i] == 0x7F:
-            hi = i
-            break
+    s_lo, floor = offset, max(0, offset - _CONTEXT_MARGIN)
+    while s_lo > floor and not _is_ctrl(data[s_lo - 1]):
+        s_lo -= 1
+    s_hi, ceil = offset, min(len(data), offset + _CONTEXT_MARGIN)
+    while s_hi < ceil and not _is_ctrl(data[s_hi]):
+        s_hi += 1
+    lo, hi = max(s_lo, offset - span), min(s_hi, offset + span)
+    while lo > s_lo and data[lo - 1] not in _WINDOW_SEP:
+        lo -= 1
+    while hi < s_hi and data[hi] not in _WINDOW_SEP:
+        hi += 1
+    if lo == s_lo == floor and floor > 0 and not _is_ctrl(data[floor - 1]):
+        while lo < offset and data[lo] not in _WINDOW_SEP:   # the margin cut a token: drop it
+            lo += 1
+    if hi == s_hi == ceil and ceil < len(data) and not _is_ctrl(data[ceil]):
+        while hi > offset + 1 and data[hi - 1] not in _WINDOW_SEP:
+            hi -= 1
     window = bytearray(data[lo:hi])
     base = max(0, lo - _CONTEXT_MARGIN)
     region = data[base:min(len(data), hi + _CONTEXT_MARGIN)]
@@ -234,12 +292,8 @@ def _context(data: bytes, offset: int, span: int = 40, fp_key: Optional[bytes] =
             a, b = base + m.start(), base + m.end()
             for k in range(max(a, lo), min(b, hi)):
                 window[k - lo] = 0x2A                                   # "*"
-    printable = "".join(chr(c) if 32 <= c < 127 else "\u00b7" for c in window)
-    return f"\u2026{redact(printable, profile='ingest', fp_key=fp_key)}\u2026"
-
-
-#: Bytes searched on either side of a weak-crypto window for a secret that reaches into it.
-_CONTEXT_MARGIN = 512
+    printable = "".join(chr(c) if 32 <= c < 127 else "·" for c in window)
+    return f"…{redact(printable, profile='ingest', fp_key=fp_key)}…"
 
 
 #: Loose key=value matches that restate a connection string's own password: a match of these

@@ -24,8 +24,7 @@ Rules the rest of the code cannot opt out of:
    - CONFIRMED_* needs at least one cited evidence id resolving to a tool record. A model claim
      without one is refused (`EvidenceRequired`) and nothing is stored, in both authority modes;
    - CONFIRMED_DYNAMIC also needs a cited runtime-tool record the host produced; without one the
-     finding is stored as CONFIRMED_STATIC with a `status_capped_note`. For a model's finding, a
-     record the grounded review KNOWS observed another program does not count (R1-01);
+     finding is stored as CONFIRMED_STATIC with a `status_capped_note`;
    - a model cannot change the status or severity of a finding it does not own: the change is
      stored as `model_dispute`, and `origin_history` records every writer instead of `origin`
      being overwritten.
@@ -427,45 +426,27 @@ def _engine_gap(value: Any) -> bool:
     return text in exact
 
 
-def provenance(refs: Iterable[Any], known: Optional[Mapping[str, Mapping[str, Any]]],
-               grounding: Optional[Any] = None) -> Dict[str, Any]:
+def provenance(refs: Iterable[Any], known: Optional[Mapping[str, Mapping[str, Any]]]
+               ) -> Dict[str, Any]:
     """What the cited evidence records prove, read from the records alone.
 
     `tool_refs`: cited ids resolving to a tool's output (not `llm`, not `user`, not an echo
     server). `host_runtime_refs`: the subset produced by a runtime tool that ReTrace's own host ran.
-
-    With a `grounding` context (passed for a model-owned finding only), a host runtime record the
-    engine KNOWS observed another program (`grounding.runtime_identity`: a Procmon or Frida record
-    naming only other processes, for a Windows executable stored under its own name) is moved to
-    `foreign_runtime_refs` and is not runtime proof of this target. A record whose process is
-    unknown stays runtime proof: a true dynamic confirmation is never lowered on a guess (R1-01).
+    Whether a runtime record is about the claim is the grounded review's advice
+    (`grounding.runtime_relevant`); it never removes runtime proof here (W25-5 fix round 1).
     """
     known = known or {}
     tool_refs: List[str] = []
     runtime_refs: List[str] = []
-    foreign_refs: List[str] = []
     for ref in refs or []:
         rec = known.get(str(ref))
         if rec is None or not _ev.is_tool_record(rec):
             continue
         tool_refs.append(str(ref))
         if _ev.is_runtime_record(rec) and _ev.is_host_produced(rec):
-            if grounding is not None and _runtime_elsewhere(rec, grounding):
-                foreign_refs.append(str(ref))
-            else:
-                runtime_refs.append(str(ref))
+            runtime_refs.append(str(ref))
     return {"tool_evidence": bool(tool_refs), "host_runtime": bool(runtime_refs),
-            "tool_refs": tool_refs, "host_runtime_refs": runtime_refs,
-            "foreign_runtime_refs": foreign_refs}
-
-
-def _runtime_elsewhere(rec: Mapping[str, Any], ctx: Any) -> bool:
-    """True only when the grounded review knows the record observed another program."""
-    from . import grounding as _grounding
-    try:
-        return _grounding.runtime_identity(rec, ctx)[0] is False
-    except Exception:  # noqa: BLE001 - unknown is never "another program"
-        return False
+            "tool_refs": tool_refs, "host_runtime_refs": runtime_refs}
 
 
 def _evidence_gap(cited: List[str], unresolved: List[str],
@@ -616,11 +597,6 @@ def _provenance_cap(declared: str, prov: Mapping[str, Any], unresolved: List[str
         return st.HYPOTHESIS, f"declared {declared}, stored as HYPOTHESIS: {gap}"
     if declared == st.CONFIRMED_DYNAMIC and not prov.get("host_runtime"):
         # The "confirmed" judgement stays the model's; only the "dynamic" label is corrected.
-        if prov.get("foreign_runtime_refs"):
-            return st.CONFIRMED_STATIC, (
-                f"declared {st.CONFIRMED_DYNAMIC}, stored as {st.CONFIRMED_STATIC}: "
-                f"{adapter.FOREIGN_RUNTIME} ("
-                + ", ".join(r for r in prov["foreign_runtime_refs"][:5]) + ")")
         return st.CONFIRMED_STATIC, (
             f"declared {st.CONFIRMED_DYNAMIC}, stored as {st.CONFIRMED_STATIC}: "
             f"{adapter.NO_HOST_RUNTIME} (a bridge-posted or static record does not show "
@@ -807,10 +783,7 @@ def admit(candidate: Dict[str, Any], *, origin: str,
     declared = st.normalize(merged.get("status"))
     # A note describes THIS write's cap; an earlier one must not be shown again as if it were.
     merged.pop("status_capped_note", None)
-    # A runtime record known to be about another program is not runtime proof of a model's
-    # finding (R1-01); an analyst's finding is annotated by the review, never lowered by it.
-    prov = (provenance(merged.get("evidence_refs") or [], known,
-                       grounding if owner == ORIGIN_LLM else None)
+    prov = (provenance(merged.get("evidence_refs") or [], known)
             if owner in UNTRUSTED_ORIGINS else None)
     capped_note = ""
     if prov is not None and st.is_confirmed(declared):
@@ -929,8 +902,7 @@ def engine_review(finding: Mapping[str, Any], *,
     refs = [str(r) for r in g.get("evidence_refs") or []]
     resolved = [r for r in refs if r in known] if known is not None else refs
     owner = _origin_of(g)
-    prov = (provenance(resolved, known, grounding if owner == ORIGIN_LLM else None)
-            if owner in UNTRUSTED_ORIGINS else None)
+    prov = provenance(resolved, known) if owner in UNTRUSTED_ORIGINS else None
     note = ""
     if owner == ORIGIN_LLM and _llm_has_authority():
         g["status_authority"] = "llm"

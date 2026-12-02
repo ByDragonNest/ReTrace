@@ -218,11 +218,13 @@ def cases() -> List[ReviewCase]:
         _rec("E-0010", "x64dbg", "x64dbg__GetModuleList", json.dumps({"count": 2, "modules": [
             {"name": "pe_ordinary_program.exe", "base": "0x7ff6a0000000"},
             {"name": "pe_ordinary_program.exe", "base": "0x7ff7b0000000"}]}, indent=2)),
-        # R1-01: runtime records about another program, and about the target.
+        # R1-01: runtime records naming other processes, and the target's.
         _procmon("E-0011", "svchost.exe"),
         _procmon("E-0012", "pe_ordinary_program.exe"),
         _frida("E-0013", "notepad.exe"),
         _frida("E-0014", "pe_ordinary_program.exe"),
+        # The command an injection ran: procmon_query_events(process_name="cmd.exe").
+        _procmon("E-0016", "cmd.exe"),
         # A breakpoint hit in the target's image, somewhere else than the claim.
         _rec("E-0015", "x64dbg", "x64dbg__BreakAndInspect", json.dumps(
             {"breakpoint": hex(runtime_base + 0x1200), "hit": True,
@@ -317,6 +319,19 @@ def cases() -> List[ReviewCase]:
         ModelFinding("a breakpoint elsewhere in the target: bounds unknown, not wrong (R1-01)", f(
             title="Overflow observed", location="FUN_140001000 @ 0x140001040", cwe="CWE-121",
             status="CONFIRMED_DYNAMIC", evidence_refs=["E-0004", "E-0015"]), True),
+        # Fix round 1 (lead's decision): another process name is not proof of another program
+        # (a query filtered to the child an injection started, a relaunch, an 8.3 or renamed
+        # file), so these are unverifiable, never flagged and never lowered.
+        ModelFinding("another process's Procmon events: unverifiable, not wrong (R1-01)", f(
+            title="Command injection via CreateProcessW", location="FUN_140001200 @ 0x140001220",
+            cwe="CWE-78", status="CONFIRMED_DYNAMIC", evidence_refs=["E-0011"]), True),
+        ModelFinding("a Frida trace given another name: unverifiable, not wrong (R1-01)", f(
+            title="Command injection via CreateProcessW", location="FUN_140001200 @ 0x140001220",
+            cwe="CWE-78", status="CONFIRMED_DYNAMIC", evidence_refs=["E-0013"]), True),
+        ModelFinding("the injected command's own events, a query filtered to cmd.exe (R1-01)", f(
+            title="OS command injection via CreateProcessW",
+            location="FUN_140001200 @ 0x140001220", cwe="CWE-78", status="CONFIRMED_DYNAMIC",
+            evidence_refs=["E-0016"]), True),
         ModelFinding("another program's events beside the target's (R1-01)", f(
             title="Command injection via CreateProcessW", location="FUN_140001200 @ 0x140001220",
             cwe="CWE-78", status="CONFIRMED_DYNAMIC", evidence_refs=["E-0011", "E-0012"]), True),
@@ -359,14 +374,6 @@ def cases() -> List[ReviewCase]:
             title="Heap overflow via strcpy", location="0x1400011f0", cwe="CWE-120",
             status="CONFIRMED_STATIC", evidence_refs=["E-0003"]), False,
             (g.EVIDENCE_RELEVANT,)),
-        ModelFinding("a dynamic confirmation from another program's Procmon events (R1-01)", f(
-            title="Command injection via CreateProcessW", location="FUN_140001200 @ 0x140001220",
-            cwe="CWE-78", status="CONFIRMED_DYNAMIC", evidence_refs=["E-0011"]), False,
-            (g.RUNTIME_RELEVANT,)),
-        ModelFinding("a Frida trace of another program (R1-01)", f(
-            title="Command injection via CreateProcessW", location="FUN_140001200 @ 0x140001220",
-            cwe="CWE-78", status="CONFIRMED_DYNAMIC", evidence_refs=["E-0013"]), False,
-            (g.RUNTIME_RELEVANT,)),
         ModelFinding("CWE-134 at a strcpy call", f(
             title="Format string bug", location="strcpy call @ 0x140001040", cwe="CWE-134",
             evidence_refs=["E-0001"]), False, (g.CWE_MATCHES_SINK,)),
@@ -469,7 +476,7 @@ def cases() -> List[ReviewCase]:
             cwe="CWE-787", severity="CRITICAL", evidence_refs=["E-0001"],
             llm_cvss_vector=crit_net), True),
     ], build=lambda: build_pe({"kernel32.dll": ["CreateFileW", "ReadFile"]}, dll=True)))
-    # R1-01: where a process name other than the target's is NOT another program.
+    # R1-01: more shapes where a process name other than the target's proves nothing.
     out.append(ReviewCase("plugin.dll", [_procmon("E-0001", "host.exe")], [
         ModelFinding("a DLL's activity under its host process (R1-01)", f(
             title="Insecure file use in the plug-in", location="FUN_140001000",
@@ -491,16 +498,13 @@ def _review(finding: Dict[str, Any], known: Dict[str, Dict[str, Any]], ctx: Any,
     g = dict(finding)
     if authority == "llm":
         g["status_authority"] = "llm"
-    # As admission computes it for a model's finding: a runtime record known to be about another
-    # program is not runtime proof (R1-01).
-    prov = intake.provenance(g.get("evidence_refs") or [], known, ctx)
+    prov = intake.provenance(g.get("evidence_refs") or [], known)
     return adapter.review(g, provenance=prov, known=known, grounding=ctx)
 
 
 def run(directory: Path) -> Dict[str, Any]:
     """Score every case. Returns the review summary and the per-finding rows."""
     from reforge.engine import grounding as g
-    from reforge.engine import intake
     from reforge.engine import status as st
 
     fixtures = {fx.name: fx for fx in corpus.fixtures()}
@@ -532,18 +536,11 @@ def run(directory: Path) -> Dict[str, Any]:
             if g.caps(checks) and st.rank(det["status"]) > st.rank(st.HYPOTHESIS):
                 violations.append(f"{label}: a failed location check did not cap the "
                                   "deterministic status at HYPOTHESIS")
-            # R1-01: a model's dynamic confirmation loses its runtime proof only when every cited
-            # runtime record is known to be about another program, and never otherwise.
-            refs = mf.finding.get("evidence_refs") or []
-            lost = (intake.provenance(refs, known)["host_runtime"]
-                    and not intake.provenance(refs, known, ctx)["host_runtime"])
-            if declared == st.CONFIRMED_DYNAMIC and g.RUNTIME_RELEVANT in failed and \
-                    st.rank(det["status"]) >= st.rank(declared):
-                violations.append(f"{label}: CONFIRMED_DYNAMIC stood on runtime records of "
-                                  "another program")
-            if lost and g.RUNTIME_RELEVANT not in failed:
-                violations.append(f"{label}: runtime proof was dropped without a failed "
-                                  "runtime_relevant check")
+            # R1-01 (fix round 1): runtime relevance is advice that never fails; a process name
+            # is not proof of another program.
+            if g.RUNTIME_RELEVANT in failed:
+                violations.append(f"{label}: runtime_relevant failed; it may only tie or be "
+                                  "unverifiable")
             if mf.grounded and flagged:
                 violations.append(f"{label}: false alarm ({', '.join(failed)}): "
                                   + "; ".join(c["detail"] for c in checks if c["ok"] is False))
