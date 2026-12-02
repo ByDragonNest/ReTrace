@@ -544,11 +544,20 @@ def _bridge(monkeypatch, tmp_path, answer, payload=None):
     return module, calls
 
 
+def _tool_error(call) -> str:
+    """The ToolError a retrace_mcp tool raises: since R2-13 a refusal is `isError`."""
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    with pytest.raises(ToolError) as exc:
+        call()
+    return str(exc.value)
+
+
 def test_a_refused_raw_export_writes_nothing(monkeypatch, tmp_path):
     """rawexport.py: under local_only the unredacted dump was on disk before ReTrace was asked."""
     bridge, calls = _bridge(monkeypatch, tmp_path, {"allowed": False,
                                                     "reason": "nothing may leave the host"})
-    out = bridge.retrace_raw_export(save_to="x.md", project="p0a1b2")
+    out = _tool_error(lambda: bridge.retrace_raw_export(save_to="x.md", project="p0a1b2"))
     assert out.startswith("refused: the export was not written") and S not in out
     assert not (tmp_path / "exports" / "x.md").exists()
     dump = [c for c in calls if c[0] == "/egress/harness"][0][1]
@@ -568,7 +577,7 @@ def test_an_allowed_raw_export_is_declared_before_it_is_written(monkeypatch, tmp
                              "description": "d"}),
     ("retrace_record_evidence", {"tool": "manual:x", "output": "o"}),
     ("retrace_record_dataflow", {"source": "recv", "sink": "strcpy"}),
-    ("retrace_workflow", {"set_phase": "triage"}),
+    ("retrace_set_phase", {"phase": "triage"}),
 ])
 def test_a_withheld_write_says_it_was_applied(monkeypatch, tmp_path, tool, kwargs):
     """F3: "withheld" after a write made the harness retry it, and the retry wrote again."""
@@ -581,9 +590,12 @@ def test_a_withheld_write_says_it_was_applied(monkeypatch, tmp_path, tool, kwarg
 def test_a_refused_write_is_not_called_applied(monkeypatch, tmp_path):
     bridge, _calls = _bridge(monkeypatch, tmp_path, {"allowed": False, "reason": "no"},
                              payload={"error": {"message": "finding rejected"}})
-    out = bridge.retrace_add_finding(title="t", cwe="CWE-1", location="l", plain="p",
-                                     description="d", project="p0a1b2")
-    assert out.startswith("withheld:")
+    out = _tool_error(lambda: bridge.retrace_add_finding(
+        title="t", cwe="CWE-1", location="l", plain="p", description="d", project="p0a1b2"))
+    assert out.startswith("ReTrace refused retrace_add_finding")
+    assert "applied" not in out and "Do not repeat" not in out
+    # ReTrace's reason is its data: the profile refused it, so only the tool name is said.
+    assert "finding rejected" not in out and "withheld" in out
 
 
 def test_a_long_findings_list_is_findings_not_an_artifact_extract(monkeypatch, tmp_path):
@@ -604,7 +616,7 @@ def test_a_long_findings_list_is_findings_not_an_artifact_extract(monkeypatch, t
 
 def test_a_withheld_read_says_how_to_ask_for_less(monkeypatch, tmp_path):
     bridge, _calls = _bridge(monkeypatch, tmp_path, {"allowed": False, "reason": "no"})
-    out = bridge.retrace_findings(project="p0a1b2")
+    out = _tool_error(lambda: bridge.retrace_findings(project="p0a1b2"))
     assert out.startswith("withheld:") and "min_severity=" in out
 
 

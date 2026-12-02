@@ -232,6 +232,11 @@ def confine_binary(binary: str, purpose: str = "triage") -> Tuple[Optional[str],
         st = os.stat(real)
     except OSError as e:
         return None, f"cannot stat {binary}: {e}"
+    twin = interpreter_twin(real, st.st_size)
+    if twin:
+        return None, (f"refused: {binary} has the same contents as the interpreter {twin} "
+                      f"(SHA-256 match): renamed, it still runs whatever its arguments say. "
+                      f"{point}")
     if st.st_nlink > 1:
         return None, (f"refused: {binary} has {st.st_nlink} hard links, so it may be a system "
                       "program linked into the folder. Copy the target in instead.")
@@ -249,6 +254,93 @@ _INTERPRETER = re.compile(
     r"|busybox[\w.-]*|toybox|awk|gawk|mawk|nawk|sed|git|ssh|gdb|lldb|sqlite3|wsl"
     r"|pwsh|powershell(_ise)?|cmd|wscript|cscript|mshta|rundll32|regsvr32|msiexec)"
     r"(\.exe)?", re.IGNORECASE)
+
+#: Folders searched for interpreters besides PATH: the MCP SDK may start this server with a short
+#: PATH, and a copy of /bin/sh is still /bin/sh whatever PATH says.
+_SYSTEM_BIN = ["/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/sbin", "/usr/sbin",
+               os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32"),
+               os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32",
+                            "WindowsPowerShell", "v1.0")]
+#: (resolved path, size, mtime_ns) -> SHA-256 of an interpreter. An interpreter is hashed once per
+#: version on disk, and only when a candidate has its exact size.
+_INTERPRETER_SHA: Dict[Tuple[str, int, int], str] = {}
+#: The last folder listing and when it was made: frida_list_processes confines every process it
+#: sees, and one listing serves them all.
+_INTERPRETER_LIST: List[Any] = [0.0, {}]
+_INTERPRETER_LIST_TTL = 10.0
+
+
+def _interpreters_by_size() -> Dict[int, List[Tuple[str, int]]]:
+    """size -> [(resolved path, mtime_ns)] of every interpreter or launcher (by `_INTERPRETER`
+    name) found on PATH, in the usual system folders, and the interpreter running this server.
+    Listing a folder and stat-ing the few matching names is cheap; nothing is hashed here."""
+    made, listing = _INTERPRETER_LIST
+    if listing and time.monotonic() - made < _INTERPRETER_LIST_TTL:
+        return listing
+    listing = _list_interpreters()
+    _INTERPRETER_LIST[:] = [time.monotonic(), listing]
+    return listing
+
+
+def _list_interpreters() -> Dict[int, List[Tuple[str, int]]]:
+    dirs = [d for d in os.environ.get("PATH", "").split(os.pathsep) if d] + _SYSTEM_BIN
+    paths = [sys.executable] if sys.executable else []
+    seen_dirs = set()
+    for d in dirs:
+        if not os.path.isabs(d):
+            continue
+        real_dir = _real(d)
+        if real_dir in seen_dirs:
+            continue
+        seen_dirs.add(real_dir)
+        try:
+            with os.scandir(real_dir) as entries:
+                paths.extend(e.path for e in entries if _INTERPRETER.fullmatch(e.name.lower()))
+        except OSError:
+            continue
+    out: Dict[int, List[Tuple[str, int]]] = defaultdict(list)
+    seen = set()
+    for p in paths:
+        real = _real(p)
+        if real in seen:
+            continue
+        seen.add(real)
+        try:
+            st = os.stat(real)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            out[st.st_size].append((real, st.st_mtime_ns))
+    return out
+
+
+def interpreter_twin(real: str, size: int) -> str:
+    """The interpreter whose contents equal the file `real` (of `size` bytes), else "".
+
+    The name check above stops `python3` and `sh.exe`; a copy of /bin/sh renamed `parser` in the
+    workspace has a native header, one link and the user as owner, and passed every check. Its
+    bytes are still the interpreter's. Only interpreters of the same size are hashed, and their
+    hashes are cached, so a target with no same-size interpreter is never read here. A modified
+    copy (one byte patched) is not caught: the name check and the target roots remain the guard
+    for that."""
+    same = _interpreters_by_size().get(size) or []
+    if not same:
+        return ""
+    try:
+        mine = _sha(real)
+    except OSError:
+        return ""
+    for path, mtime in same:
+        key = (path, size, mtime)
+        theirs = _INTERPRETER_SHA.get(key)
+        if theirs is None:
+            try:
+                theirs = _INTERPRETER_SHA[key] = _sha(path)
+            except OSError:
+                continue
+        if theirs == mine:
+            return path
+    return ""
 
 
 #: cmd.exe metacharacters. The argv is passed without a shell, but on Windows a program may hand
