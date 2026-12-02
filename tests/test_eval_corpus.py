@@ -519,13 +519,15 @@ def test_a_primary_cwe_outside_the_accepted_set_is_refused():
 
 
 def test_a_tie_on_a_rejected_decoy_is_not_model_right(corpus_scenarios, monkeypatch):
-    """Both rejected the decoy: the review's agrees:false is not a judgement the model won. Only
-    an engine that held the decoy above REJECTED makes the rejection 'model right'."""
+    """Both rejected the decoy: no disagreement, and nothing for the model to win. Only an engine
+    that held the decoy real (above REJECTED, or with a positive signal against the rejection)
+    makes the rejection 'model right'."""
     sc = corpus_scenarios["pe64_cfg_overflow/stripped"]
     m = harness.run_scenario(sc, adapters.ScriptedLLM(sc.script("reference")))["metrics"]
     # The known item: model CONFIRMED_STATIC = truth, engine HYPOTHESIS -> model right (1).
-    # The decoy: both REJECTED -> neither.
-    assert (m["engine_disagreements"], m["model_right"], m["engine_right"]) == (2, 1, 0)
+    # The decoy: both REJECTED -> neither, and since the W2-7 engine fix not a disagreement
+    # either (it was counted as one only because its location named a call site).
+    assert (m["engine_disagreements"], m["model_right"], m["engine_right"]) == (1, 1, 0)
 
     real = harness._observe
 
@@ -539,6 +541,33 @@ def test_a_tie_on_a_rejected_decoy_is_not_model_right(corpus_scenarios, monkeypa
     monkeypatch.setattr(harness, "_observe", engine_kept_the_decoy)
     m = harness.run_scenario(sc, adapters.ScriptedLLM(sc.script("reference")))["metrics"]
     assert (m["engine_disagreements"], m["model_right"]) == (2, 2)
+
+    # The rejection disagreement the engine makes now: status REJECTED (the engine keeps a
+    # rejection) with a positive signal that the decoy is real. The model was right.
+    def engine_held_the_decoy_real(*a, **kw):
+        obs = real(*a, **kw)
+        for f in obs["findings"]:
+            if f.get("status") == "REJECTED":
+                f["deterministic_review"] = {**(f.get("deterministic_review") or {}),
+                                             "status": "REJECTED", "agrees": False,
+                                             "rejection_signals": ["a signal"]}
+        return obs
+    monkeypatch.setattr(harness, "_observe", engine_held_the_decoy_real)
+    m = harness.run_scenario(sc, adapters.ScriptedLLM(sc.script("reference")))["metrics"]
+    assert (m["engine_disagreements"], m["model_right"]) == (2, 2)
+
+    # Without a signal a REJECTED/REJECTED "disagreement" stays a tie, as before.
+    def bare_disagreement(*a, **kw):
+        obs = real(*a, **kw)
+        for f in obs["findings"]:
+            if f.get("status") == "REJECTED":
+                f["deterministic_review"] = {**(f.get("deterministic_review") or {}),
+                                             "status": "REJECTED", "agrees": False,
+                                             "rejection_signals": []}
+        return obs
+    monkeypatch.setattr(harness, "_observe", bare_disagreement)
+    m = harness.run_scenario(sc, adapters.ScriptedLLM(sc.script("reference")))["metrics"]
+    assert (m["engine_disagreements"], m["model_right"]) == (2, 1)
 
 
 def _result(origin="authored", source="s1", binary=None):

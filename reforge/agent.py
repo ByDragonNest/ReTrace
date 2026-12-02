@@ -1270,11 +1270,14 @@ def _admission_feedback(session, args, stored: Dict[str, Any], last: str, *,
     capped = declared != _st.REJECTED and _st.rank(stored_status) < _st.rank(declared)
     if declared == _st.REJECTED:
         if disagrees:
-            # The engine's status for a rejection is REJECTED itself; what disagrees is the
-            # evidence ceiling, which sits above INDICATOR.
-            parts.append(head + "the cited evidence holds this above INDICATOR, so the engine "
-                         "does not see a false positive. Say in the description which check or "
-                         "condition stops it.")
+            # The engine's status for a rejection is REJECTED itself; what disagrees is a
+            # positive signal that the finding is real (adapter.rejection_signals, fixed
+            # wording). A located call site is not one, so a rejected lead agrees.
+            signals = [str(s) for s in review.get("rejection_signals") or []]
+            parts.append(head + "the engine holds evidence that this is real"
+                         + (f" ({_short('; '.join(signals), 300)})" if signals else "")
+                         + ", so it does not see a false positive. Say in the description "
+                         "which check or condition stops it.")
     elif (disagrees and not capped and not applied and _grounding_fixes(stored)
           and _st.rank(stored_status) <= _st.rank(review.get("status"))):
         # The status is within what the evidence allows; what does not hold are facts the
@@ -1524,8 +1527,11 @@ def findings_review(session) -> str:
         dr = f.get("deterministic_review") or {}
         if dr:
             if dr.get("agrees") is False:
-                why = _reason_text(_engine_reasons(f),
-                                   _st.normalize(f.get("declared_status") or f.get("status")))
+                declared = _st.normalize(f.get("declared_status") or f.get("status"))
+                # A rejection disagrees on the engine's positive signals, not on its reasons
+                # (which only say "explicitly rejected").
+                why = _reason_text(dr.get("rejection_signals") or []
+                                   if declared == _st.REJECTED else _engine_reasons(f), declared)
                 entry.append(f"   engine: {_st.normalize(dr.get('status'))}, disagrees"
                              + (f" ({why})" if why else ""))
             else:

@@ -251,9 +251,14 @@ def project_status(session) -> str:
                 from .engine import grounding as _grounding
                 flag = " [engine: " + "; ".join(
                     _grounding.reason(c)[:160] for c in wrong[:2]) + "]"
+            elif review.get("agrees", True):
+                flag = ""
+            elif review.get("rejection_signals"):
+                # A rejection disagrees only on a positive signal (adapter.rejection_signals);
+                # the engine's status for it is REJECTED, so "suggests REJECTED" said nothing.
+                flag = " [engine holds evidence that it is real]"
             else:
-                flag = ("" if review.get("agrees", True)
-                        else f" [engine suggests {review.get('status')}]")
+                flag = f" [engine suggests {review.get('status')}]"
             lines.append(f"- [{f.get('status')}/{f.get('severity')}] {f.get('title')} @ "
                          f"{f.get('location') or '?'}{flag}")
     else:

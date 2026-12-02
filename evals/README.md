@@ -223,7 +223,10 @@ and from the session (what was stored):
 - Engine review: **engine_disagreements**, and of those whether the engine or the model was closer
   to the truth (**engine_right**, **model_right**): the number ADR 0006 needs. A decoy both
   rejected is neither (harness version 3); the model is right on a rejected decoy only when the
-  engine held it above REJECTED.
+  engine held it real (above REJECTED, or with a positive signal in
+  `deterministic_review.rejection_signals`). Since the W2-7 engine fix a rejection disagrees only
+  on such a signal; a call site read from the location is not one, so a located decoy the model
+  rejected no longer counts as a disagreement.
 - Tool use: **tool_errors** (W2-5 host codes for failures and host refusals, role scope),
   **unoffered_calls**, **repeat_blocked**, **denied**, **admission_refusals**, **tape_misses**
   (code `tape_miss`), **stagnation_stops**, **step_limit_hits**, **crashes**, **replay_drift**.
