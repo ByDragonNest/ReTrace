@@ -70,7 +70,9 @@ def test_a_quoted_password_is_found_spaces_and_all():
     data = b'<add key="db" value="Password=' + b'\"correct horse battery\"' + b'"/>\x00'
     secrets = cryptosec.scan(data)["secrets"]
     assert [s["type"] for s in secrets] == ["Plaintext password"]
-    assert secrets[0]["evidence"].endswith("(32 char)"), secrets[0]["evidence"]
+    # The whole quoted value, spaces and all (21 characters), and none of its characters (R1-42).
+    assert secrets[0]["evidence"] == "Password=<value withheld, 21 characters>", \
+        secrets[0]["evidence"]
     assert _secret_types(b"Password='" b"tiger tiger'\x00") == ["Plaintext password"]
     assert _secret_types(b'api_key="' b'AbC dEf 0123"\x00') == ["API/secret key"]
     # A quoted value is still one C string and still has a minimum length.
@@ -78,14 +80,13 @@ def test_a_quoted_password_is_found_spaces_and_all():
     assert _secret_types(b'Password="abc\x00defgh"\x00') == []
 
 
-def test_a_password_label_followed_by_prose_is_still_reported():
-    """Known limit, kept on purpose: "Password: must be at least 8 characters" matches, with
-    "must" as the value. Telling a label followed by prose from `Password: <value>` followed by
-    more text ("Password: letmein (default)") needs more than the bytes of one string; the finding
-    stays a LOW INDICATOR whose first validation step is to confirm a concrete value."""
-    secrets = cryptosec.scan(b"Password: must be at least 8 characters\x00")["findings"]
-    assert [f["severity"] for f in secrets] == ["LOW"]
-    assert secrets[0]["status"] == "INDICATOR"
+def test_a_password_label_followed_by_prose_is_a_ui_message():
+    """R2-25c (W25-5): "Password: must be at least 8 characters" used to match, with "must" as
+    the value. An unquoted value followed, in the same C string, by another word that is not a
+    `key=` pair is a UI message; the cost, kept on purpose, is that `Password: letmein now` is
+    not reported either (benchmarks fixture `pe_password_policy_message.exe`)."""
+    assert cryptosec.scan(b"Password: must be at least 8 characters\x00")["findings"] == []
+    assert _secret_types(b"Password: " b"letmein (default)\x00") == ["Plaintext password"]
 
 
 def test_a_password_value_is_still_found_and_ends_at_the_string_end():
@@ -93,8 +94,9 @@ def test_a_password_value_is_still_found_and_ends_at_the_string_end():
     secrets = cryptosec.scan(data)["secrets"]
     assert [s["type"] for s in secrets] == ["Plaintext password"]
     assert secrets[0]["offset"] == 2
-    # 9 + 13 bytes: the match stops at the NUL instead of running on into "\0Next".
-    assert secrets[0]["evidence"].endswith("(22 char)"), secrets[0]["evidence"]
+    # A 13-byte value: the match stops at the NUL instead of running on into "\0Next".
+    assert secrets[0]["evidence"] == "password=<value withheld, 13 characters>", \
+        secrets[0]["evidence"]
     keyed = cryptosec.scan(b"api_key=" b"abcdef0123456789\x00")["secrets"]
     assert [s["type"] for s in keyed] == ["API/secret key"]
 

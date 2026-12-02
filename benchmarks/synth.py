@@ -310,6 +310,15 @@ class ELFSpec:
     bits: int = 64
 
 
+_BIND_NOW = b"\x00" * 16 + b"BIND_NOW\x00"
+
+
+def _file_size(ehsize: int, phentsize: int, n_phdrs: int, spec: ELFSpec) -> int:
+    """The size of the file `build_elf` writes for `spec`."""
+    return (ehsize + phentsize * n_phdrs + (len(_BIND_NOW) if spec.bind_now else 0)
+            + len(spec.strings))
+
+
 def build_elf(spec: ELFSpec) -> bytes:
     """A minimal ELF carrying the program headers the hardening audit reads.
 
@@ -320,10 +329,16 @@ def build_elf(spec: ELFSpec) -> bytes:
         return _build_elf32(spec)
     phdrs: List[bytes] = []
 
-    def phdr(p_type: int, flags: int, offset: int = 0, vaddr: int = 0, filesz: int = 0) -> bytes:
-        return struct.pack("<IIQQQQQQ", p_type, flags, offset, vaddr, vaddr, filesz, filesz, 8)
+    def phdr(p_type: int, flags: int, offset: int = 0, vaddr: int = 0, filesz: int = 0,
+             memsz: int = -1) -> bytes:
+        memsz = filesz if memsz < 0 else memsz
+        return struct.pack("<IIQQQQQQ", p_type, flags, offset, vaddr, vaddr, filesz, memsz, 8)
 
-    phdrs.append(phdr(_PT_LOAD, 5, 0, 0x400000, 0x1000))
+    # The one PT_LOAD maps the whole file: its p_filesz is the file's size, as a linker writes it
+    # (the hardening audit reads a segment that runs past the data as a cut file); p_memsz stays
+    # one page, the image the grounded review maps.
+    n_phdrs = 2 + (1 if spec.relro else 0)
+    phdrs.append(phdr(_PT_LOAD, 5, 0, 0x400000, _file_size(64, 56, n_phdrs, spec), 0x1000))
     if spec.nx:
         phdrs.append(phdr(_PT_GNU_STACK, 6))              # RW, not X
     else:
@@ -342,7 +357,7 @@ def build_elf(spec: ELFSpec) -> bytes:
     )
     body = header + b"".join(phdrs)
     if spec.bind_now:
-        body += b"\x00" * 16 + b"BIND_NOW\x00"
+        body += _BIND_NOW
     return body + spec.strings
 
 
@@ -350,11 +365,14 @@ def _build_elf32(spec: ELFSpec) -> bytes:
     """ELFCLASS32, little-endian: the layout of 32-bit ARM Linux user space."""
     phdrs: List[bytes] = []
 
-    def phdr(p_type: int, flags: int, offset: int = 0, vaddr: int = 0, filesz: int = 0) -> bytes:
+    def phdr(p_type: int, flags: int, offset: int = 0, vaddr: int = 0, filesz: int = 0,
+             memsz: int = -1) -> bytes:
+        memsz = filesz if memsz < 0 else memsz
         # p_type, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags, p_align
-        return struct.pack("<IIIIIIII", p_type, offset, vaddr, vaddr, filesz, filesz, flags, 4)
+        return struct.pack("<IIIIIIII", p_type, offset, vaddr, vaddr, filesz, memsz, flags, 4)
 
-    phdrs.append(phdr(_PT_LOAD, 5, 0, 0x10000, 0x1000))
+    n_phdrs = 2 + (1 if spec.relro else 0)
+    phdrs.append(phdr(_PT_LOAD, 5, 0, 0x10000, _file_size(52, 32, n_phdrs, spec), 0x1000))
     phdrs.append(phdr(_PT_GNU_STACK, 6 if spec.nx else 7))
     if spec.relro:
         phdrs.append(phdr(_PT_GNU_RELRO, 4, 0, 0x10000, 0x100))
@@ -371,5 +389,5 @@ def _build_elf32(spec: ELFSpec) -> bytes:
     )
     body = header + b"".join(phdrs)
     if spec.bind_now:
-        body += b"\x00" * 16 + b"BIND_NOW\x00"
+        body += _BIND_NOW
     return body + spec.strings

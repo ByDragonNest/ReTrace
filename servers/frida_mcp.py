@@ -8,10 +8,14 @@ Requires frida + frida-tools (`pip install frida frida-tools`).
 """
 from __future__ import annotations
 
+import atexit
+import hashlib
 import json
 import os
+import signal
 import sys
 import threading
+import unicodedata
 from typing import Annotated, Any, Dict, List, Optional, Tuple
 
 from pydantic import Field
@@ -23,7 +27,9 @@ from mcp.server.fastmcp.exceptions import ToolError
 # project workspace, ReTrace's external_roots or REFORGE_TARGET_ROOTS; native executables only;
 # no interpreters or launchers), reused rather than copied so the two cannot drift apart.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from fuzz_mcp import check_args_template, confine_binary  # noqa: E402
+from fuzz_mcp import (  # noqa: E402
+    check_args_template, confine_binary, confine_binary_stat, file_key, macho_signature,
+    unchanged)
 
 
 def _readiness() -> "str | None":
@@ -128,6 +134,40 @@ send({ _meta: 'ready' });
 """
 
 
+_HIDDEN = ("Cc", "Cf", "Zl", "Zp")
+
+
+def _one_line(value: Any) -> str:
+    """A value from the target (an argument string, a symbol, a process name) on one line:
+    newlines, CR, tab, NEL, U+2028/U+2029, bidi and other control or format characters are
+    written as escapes. readCString keeps a "\\n", so a target string could otherwise start a
+    line of its own and forge a `## <api>` heading or a `called from:` line."""
+    text = str(value)
+    if text.isascii() and text.isprintable():
+        return text
+    out = []
+    for ch in text:
+        if ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif unicodedata.category(ch) in _HIDDEN:
+            out.append(f"\\u{ord(ch):04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _subject(ident: Dict[str, Any]) -> str:
+    """What ran, in the title: the verified image's name, never what the model typed."""
+    name = os.path.basename(str(ident.get("path") or "")) or str(ident.get("name") or "?")
+    if ident.get("mode") == "attach":
+        return f"{ident.get('name') or name} (PID {ident.get('pid')})"
+    return name
+
+
 def _cap(s: str) -> str:
     return s[:CAP] + "\n…(truncated)" if len(s) > CAP else s
 
@@ -153,24 +193,137 @@ def _build_hooks(apis: List[str]) -> List[Dict[str, Any]]:
     return hooks
 
 
-def spawn_argv(target: str, args: str = "") -> Tuple[Optional[List[str]], str]:
-    """(argv, "") for a target Frida may spawn, else (None, why).
+def spawn_argv(target: str, args: str = "") -> Tuple[Optional[List[str]], str, Any]:
+    """(argv, "", file key of the checked stat) for a target Frida may spawn, else
+    (None, why, None).
 
     Without this the model, or text planted in the target and echoed by the model, could pass
     `/bin/sh` or `cmd.exe` as `target` with an argument string and run any command on the
-    analyst's machine under instrumentation. The RESOLVED path is the one spawned.
+    analyst's machine under instrumentation. The RESOLVED path is the one spawned, and the key
+    comes from the very stat the checks were made on.
     """
-    real, refused = confine_binary(target, "frida")
+    real, refused, checked = confine_binary_stat(target, "frida")
     if refused:
-        return None, refused
+        return None, refused, None
     bad = check_args_template(args or "")
     if bad:
-        return None, bad.replace("args_template", "args")
-    return [real] + [a for a in (args or "").split() if a], ""
+        return None, bad.replace("args_template", "args"), None
+    return [real] + [a for a in (args or "").split() if a], "", file_key(checked)
 
 
-def attach_pid(frida, target: str) -> Tuple[Optional[int], str]:
-    """(pid, "") for a running process Frida may attach to, else (None, why).
+def _enumerate(frida) -> List[Any]:
+    """The process list with each process's executable path and start time. "metadata" has
+    both; "full" also renders icons, which is slow while a spawned target sits suspended."""
+    try:
+        return list(frida.enumerate_processes(scope="metadata"))
+    except TypeError:                        # older frida: no scope parameter
+        return list(frida.enumerate_processes())
+
+
+def _image_of(frida, pid: int) -> Tuple[str, str]:
+    """(executable path, start time) frida reports for `pid`; ("", "") when it is not listed.
+    The start time is "" on a frida that does not report one."""
+    try:
+        procs = _enumerate(frida)
+    except Exception:  # noqa: BLE001 - "cannot tell" is a refusal, decided by the caller
+        return "", ""
+    for proc in procs:
+        if int(proc.pid) == int(pid):
+            params = getattr(proc, "parameters", None) or {}
+            return str(params.get("path") or ""), str(params.get("started") or "")
+    return "", ""
+
+
+#: Linux names the file a process was started from here; stat() on it reaches that file even
+#: after a rename or delete. Absent elsewhere (and in tests, which point it at nothing).
+_PROC_EXE = "/proc/{pid}/exe"
+
+
+def _proc_exe_is(pid: int, key) -> Optional[bool]:
+    """Whether the kernel's own record of `pid`'s executable is the checked file (device and
+    inode); None when the platform has no such record or it cannot be read."""
+    try:
+        st = os.stat(_PROC_EXE.format(pid=int(pid)))
+    except (OSError, ValueError):
+        return None
+    return key is not None and (st.st_dev, st.st_ino) == tuple(key[:2])
+
+
+def _sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _identity(mode: str, path: str, key, pid: int, name: str = "") -> Tuple[Dict[str, Any], str]:
+    """What was instrumented, from the file this server verified: ({mode, path, name, pid,
+    sha256, device, inode, signing}, "") or ({}, why). The hash is taken after the checks and the
+    file is re-checked after hashing, so the hash is of the verified file."""
+    try:
+        digest = _sha256(path)
+    except OSError as e:
+        return {}, f"cannot read {path} to hash it: {e}"
+    if not unchanged(path, key):
+        return {}, f"{path} changed while it was being hashed."
+    ident: Dict[str, Any] = {"mode": mode, "path": path, "name": name or os.path.basename(path),
+                             "pid": int(pid), "sha256": digest,
+                             "device": key[0], "inode": key[1]}
+    signature = macho_signature(path)
+    if signature:
+        # Read from the file, not verified: anyone can sign with any identifier and team id
+        # (ad hoc or with a stolen name). It tells which build this was, not who made it.
+        ident["signing"] = {"identifier": signature.get("identifier", ""),
+                            "team_id": signature.get("team_id", ""), "verified": False}
+    return ident, ""
+
+
+#: Said when a re-check after spawn or attach fails. Nothing of the target ran under
+#: instrumentation: a spawned process is killed before it is resumed, an attach is detached
+#: before any script is loaded.
+_CHANGED = ("Run the call again; if this repeats, something is replacing files or processes in "
+            "the target folder, and the target should be copied somewhere only you can write.")
+
+
+def _spawned_is_target(frida, pid: int, real: str, key) -> str:
+    """"" when the suspended process `pid` runs the file that was checked, else why not.
+
+    `confine_binary` checked a path; `frida.spawn` opens that path again. Between the two, the
+    file (or a folder on its path) can be swapped for something else, and the swap undone after.
+    So, with the process still suspended: the checked path must still be the same file (device,
+    inode, size, mtime, ctime), it must still pass the confinement, and the image the process
+    was started from must be that same file, by frida's report and, on Linux, by the kernel's
+    (/proc/<pid>/exe). On a frida that cannot report the image, the spawn is refused: the same
+    rule as an attach whose image is unknown. Spawning from an open file descriptor would close
+    the window instead of checking it, but `frida.spawn` takes a path (frida's own helper opens
+    it), so this re-check before resume is the closest the API allows.
+
+    Residual on macOS and Windows: there is no /proc, so the image check trusts the path frida
+    reports, which frida reads back from the kernel by path. Comparing the file actually mapped
+    (proc_pidinfo PROC_PIDREGIONPATHINFO on the main image, or the Windows section object) by
+    device and inode would not; that is future work."""
+    if not unchanged(real, key):
+        return (f"refused: {real} changed between the check and the spawn; the process was "
+                f"killed before it was resumed. {_CHANGED}")
+    _again, refused = confine_binary(real, "frida")
+    if refused:
+        return (f"refused: {real} no longer passes the target checks after the spawn; the "
+                f"process was killed before it was resumed. {refused}")
+    image, _started = _image_of(frida, pid)
+    if not image:
+        return (f"refused: frida cannot tell which executable the spawned process {pid} runs, "
+                "so it cannot be checked against the target; the process was killed before it "
+                "was resumed. Update frida (frida-tools 12 or later reports it).")
+    if not unchanged(image, key) or _proc_exe_is(pid, key) is False:
+        return (f"refused: the spawned process {pid} runs {image}, not the checked target "
+                f"{real}; it was killed before it was resumed. {_CHANGED}")
+    return ""
+
+
+def _attach_candidate(frida, target: str) -> Tuple[Optional[Tuple[int, str, str, Any, str]], str]:
+    """((pid, image, start time, image file key, name), "") for a running process Frida may
+    attach to, else (None, why).
 
     Attaching injects code into a live process, so it is limited to processes running a target
     this server could have spawned itself: one whose executable passes the same confinement as a
@@ -179,10 +332,7 @@ def attach_pid(frida, target: str) -> Tuple[Optional[int], str]:
     what was asked for.
     """
     try:
-        try:
-            procs = frida.enumerate_processes(scope="full")
-        except TypeError:                        # older frida: no scope parameter
-            procs = frida.enumerate_processes()
+        procs = _enumerate(frida)
     except Exception as e:  # noqa: BLE001
         return None, f"frida: {e}"
     wanted = str(target or "").strip()
@@ -191,49 +341,171 @@ def attach_pid(frida, target: str) -> Tuple[Optional[int], str]:
     else:
         matches = [p for p in procs if str(p.name).lower() == wanted.lower()]
     if not matches:
-        return None, f"refused: no running process matches {wanted!r}."
+        return None, f"refused: no running process matches {_one_line(wanted)!r}."
     if len(matches) > 1:
         pids = ", ".join(str(p.pid) for p in matches[:10])
-        return None, (f"refused: {len(matches)} processes are named {wanted!r} (PIDs {pids}); "
-                      "pass the PID of the one that runs the target.")
+        return None, (f"refused: {len(matches)} processes are named {_one_line(wanted)!r} "
+                      f"(PIDs {pids}); pass the PID of the one that runs the target.")
     proc = matches[0]
-    image = str((getattr(proc, "parameters", None) or {}).get("path") or "")
-    who = f"PID {proc.pid} ({proc.name})"
+    params = getattr(proc, "parameters", None) or {}
+    image = str(params.get("path") or "")
+    who = f"PID {proc.pid} ({_one_line(proc.name)})"
     if not image:
         return None, (f"refused: cannot tell which executable {who} runs, so it cannot be "
                       "checked against the target roots. Spawn the target instead (spawn=true).")
-    _real, refused = confine_binary(image, "frida")
+    _real, refused, checked = confine_binary_stat(image, "frida")
     if refused:
         return None, (f"refused: {who} runs {image}, which is not a target this server may "
                       f"instrument. {refused}")
-    return int(proc.pid), ""
+    return (int(proc.pid), image, str(params.get("started") or ""), file_key(checked),
+            str(proc.name)), ""
+
+
+def _attached_is_target(frida, pid: int, image: str, started: str, key) -> str:
+    """"" when the process now attached as `pid` is still the one that was checked, else why.
+
+    Between the check and `frida.attach` the checked process can exit and its PID be given to
+    another program. So the process is listed again right before the attach (frida's agent goes
+    into whatever holds the PID) and once more after it, when the PID can no longer change hands:
+    it must report the same executable (the same file on disk, still inside the target roots;
+    on Linux also by /proc/<pid>/exe) and, where frida reports it, the same start time. Our
+    script is loaded only after both."""
+    now, now_started = _image_of(frida, pid)
+    if not now or os.path.realpath(now) != os.path.realpath(image):
+        return (f"refused: PID {pid} no longer runs {image} (it now reports "
+                f"{now or 'no executable'}); the process exited and its PID was reused, so "
+                f"no script was loaded. {_CHANGED}")
+    if started and now_started and started != now_started:
+        return (f"refused: PID {pid} was restarted between the check and the attach (start time "
+                f"{started} became {now_started}); no script was loaded. {_CHANGED}")
+    if not unchanged(now, key):
+        return (f"refused: {image} changed on disk between the check and the attach; no "
+                f"script was loaded. {_CHANGED}")
+    if _proc_exe_is(pid, key) is False:
+        return (f"refused: PID {pid} was not started from {image} (the kernel names another "
+                f"file); no script was loaded. {_CHANGED}")
+    _again, refused = confine_binary(now, "frida")
+    if refused:
+        return (f"refused: PID {pid} runs {now}, which no longer passes the target checks; "
+                f"no script was loaded. {refused}")
+    return ""
+
+
+def _detach(session) -> None:
+    try:
+        session.detach()
+    except Exception:  # noqa: BLE001 - detaching a session that is gone is fine
+        pass
+
+
+# --------------------------------------------------------------------------- spawned processes
+#: PIDs this server spawned and has not killed yet, with the frida module that can kill them. If
+#: the server itself is stopped mid-trace (the host closes it, SIGTERM), they are killed on the
+#: way out rather than left suspended or running uninstrumented.
+_SPAWNED: Dict[int, Any] = {}
+#: Re-entrant: the SIGTERM handler runs on the main thread, which may be inside `_track` or
+#: `_kill` at that moment; a plain Lock would deadlock the shutdown. The handler itself takes no
+#: lock at all (`kill_spawned` copies the dict, an atomic operation under the GIL).
+_SPAWNED_LOCK = threading.RLock()
+
+
+def _track(frida, pid: int) -> None:
+    with _SPAWNED_LOCK:
+        _SPAWNED[int(pid)] = frida
+
+
+def _kill(frida, pid: int) -> None:
+    try:
+        frida.kill(pid)
+    except Exception:  # noqa: BLE001 - already gone
+        pass
+    with _SPAWNED_LOCK:
+        _SPAWNED.pop(int(pid), None)
+
+
+def kill_spawned() -> None:
+    """Kill every process this server spawned and still holds (atexit, SIGTERM). Lock-free, so
+    it can run from a signal handler whatever the interrupted code was holding."""
+    for pid, frida in list(_SPAWNED.items()):
+        try:
+            frida.kill(pid)
+        except Exception:  # noqa: BLE001 - already gone
+            pass
+        _SPAWNED.pop(pid, None)
+
+
+atexit.register(kill_spawned)
+
+
+def _on_terminate(signum, _frame) -> None:
+    """Kill the spawned processes, then end at once. Not `raise SystemExit`: the signal can land
+    inside code that catches SystemExit (the reforge import guard in fuzz_mcp does), and the
+    server would keep running after it was told to stop."""
+    kill_spawned()
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:  # noqa: BLE001 - closed pipes on the way out
+        pass
+    os._exit(128 + int(signum))
+
+
+def install_signal_handlers() -> None:
+    """SIGTERM (and SIGHUP where it exists) kill the spawned processes first. Called by
+    `__main__` only: a test importing this module keeps its own handlers."""
+    for name in ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, name, None)
+        if sig is not None:
+            signal.signal(sig, _on_terminate)
 
 
 def _instrument(frida, target: str, spawn: bool, args: str, script_src: str,
-                duration: int) -> Tuple[Optional[Dict[str, Any]], str]:
-    """Spawn (or attach to) a confined target, run the script for `duration`, detach."""
+                duration: int) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any], str]:
+    """Spawn (or attach to) a confined target, re-check it, run the script for `duration`,
+    detach: (result, identity of what was instrumented, ""), or (None, {}, why). A spawned
+    process is killed whatever happens."""
     if spawn:
-        argv, refused = spawn_argv(target, args)
+        argv, refused, key = spawn_argv(target, args)
         if refused:
-            return None, refused
+            return None, {}, refused
         pid = frida.spawn(argv)
-        session = frida.attach(pid)
-        result = _collect(session, script_src, duration, resume_fn=lambda: frida.resume(pid))
+        _track(frida, pid)               # first thing: a stop from here on kills it
         try:
-            frida.kill(pid)
-        except Exception:  # noqa: BLE001
-            pass
-    else:
-        pid, refused = attach_pid(frida, target)
-        if refused:
-            return None, refused
-        session = frida.attach(pid)
-        result = _collect(session, script_src, duration)
+            refused = _spawned_is_target(frida, pid, argv[0], key)
+            ident, why = ({}, "") if refused else _identity("spawn", argv[0], key, pid)
+            if why:
+                refused = (f"refused: {why} The process was killed before it was resumed. "
+                           f"{_CHANGED}")
+            if refused:
+                return None, {}, refused
+            session = frida.attach(pid)
+            try:
+                result = _collect(session, script_src, duration,
+                                  resume_fn=lambda: frida.resume(pid))
+            finally:
+                _detach(session)
+        finally:
+            _kill(frida, pid)
+        return result, ident, ""
+    found, refused = _attach_candidate(frida, target)
+    if refused:
+        return None, {}, refused
+    pid, image, started, key, name = found
+    refused = _attached_is_target(frida, pid, image, started, key)
+    if refused:
+        return None, {}, refused
+    session = frida.attach(pid)
     try:
-        session.detach()
-    except Exception:  # noqa: BLE001
-        pass
-    return result, ""
+        refused = _attached_is_target(frida, pid, image, started, key)
+        ident, why = ({}, "") if refused else _identity("attach", image, key, pid, name)
+        if why:
+            refused = f"refused: {why} No script was loaded. {_CHANGED}"
+        if refused:
+            return None, {}, refused
+        result = _collect(session, script_src, duration)
+    finally:
+        _detach(session)
+    return result, ident, ""
 
 
 def _collect(session, script_src: str, duration: int, resume_fn=None) -> Dict[str, Any]:
@@ -268,32 +540,39 @@ def _collect(session, script_src: str, duration: int, resume_fn=None) -> Dict[st
     return {"events": events, "meta": meta}
 
 
-def _format(result: Dict[str, Any], title: str) -> str:
+def _format(result: Dict[str, Any], title: str, ident: Optional[Dict[str, Any]] = None) -> str:
+    """The trace as text. Line 1 is the title, line 2 `instrumented: {json}`: the image this
+    server verified and ran (path, name, pid, sha256, device, inode, and the signing identity
+    when known, marked unverified), for provenance by hash rather than by name. Every value from
+    the target is `_one_line`d."""
     events = result["events"]
     meta = result["meta"]
     hooked = [m["api"] for m in meta if m.get("_meta") == "hooked"]
     failed = [m for m in meta if m.get("_meta") == "hook_failed"]
     errors = [m for m in meta if m.get("_meta") == "script_error"]
 
-    lines = [f"# {title}",
-             f"hooks installed: {len(hooked)}  |  events captured: {len(events)}"]
+    lines = [f"# {_one_line(title)}"]
+    if ident:
+        lines.append("instrumented: " + json.dumps(ident, ensure_ascii=True, sort_keys=True))
+    lines.append(f"hooks installed: {len(hooked)}  |  events captured: {len(events)}")
     if errors:
-        lines.append(f"\n⚠ script errors: {errors[0].get('error', '')[:300]}")
+        lines.append(f"\n⚠ script errors: {_one_line(str(errors[0].get('error', ''))[:300])}")
     if not events:
         lines.append("\nNo call intercepted. Possible causes: the APIs were not "
                      "invoked during the observation window, the binary resolves them "
                      "dynamically through GetProcAddress, or it has anti-hooking protection.")
         if failed:
-            lines.append(f"failed hooks: {', '.join(m['api'] for m in failed[:15])}")
+            lines.append("failed hooks: "
+                         + ", ".join(_one_line(m.get("api", "?")) for m in failed[:15]))
         return "\n".join(lines)
 
     by_api: Dict[str, List[dict]] = {}
     for e in events:
-        by_api.setdefault(e.get("api", "?"), []).append(e)
+        by_api.setdefault(str(e.get("api", "?")), []).append(e)
 
     lines.append("")
     for api, evs in sorted(by_api.items(), key=lambda kv: -len(kv[1])):
-        lines.append(f"\n## {api} — {len(evs)} calls")
+        lines.append(f"\n## {_one_line(api)} — {len(evs)} calls")
         seen = set()
         shown = 0
         for e in evs:
@@ -307,18 +586,19 @@ def _format(result: Dict[str, Any], title: str) -> str:
             if shown > 12:
                 break
             if strs:
-                lines.append(f"  - {'  ||  '.join(str(s)[:160] for s in strs)}")
+                lines.append(f"  - {'  ||  '.join(_one_line(str(s)[:160]) for s in strs)}")
             else:
-                ptrs = ", ".join(str(a.get("value")) for a in e.get("args", [])[:4])
+                ptrs = ", ".join(_one_line(a.get("value")) for a in e.get("args", [])[:4])
                 lines.append(f"  - (no string) args: {ptrs}")
             if e.get("stack"):
-                lines.append(f"      called from: {e['stack'][0]}")
+                lines.append(f"      called from: {_one_line(e['stack'][0])}")
         dupes = len(evs) - len(seen)
         if dupes > 0:
             lines.append(f"  _({dupes} calls with identical arguments omitted)_")
     if failed:
         lines.append(f"\n<details>hooks not installed ({len(failed)}): "
-                     + ", ".join(m["api"] for m in failed[:20]) + "</details>")
+                     + ", ".join(_one_line(m.get("api", "?")) for m in failed[:20])
+                     + "</details>")
     return _cap("\n".join(lines))
 
 
@@ -332,10 +612,7 @@ def frida_list_processes(filter_name: str = "") -> str:
     if err:
         raise ToolError(err)
     try:
-        try:
-            procs = frida.enumerate_processes(scope="full")
-        except TypeError:                        # older frida: no scope parameter
-            procs = frida.enumerate_processes()
+        procs = _enumerate(frida)
     except Exception as e:  # noqa: BLE001
         raise ToolError(f"frida: {e}") from None
     targets = []
@@ -393,7 +670,7 @@ def trace_sinks(target: str, categories: str = "command_exec,library_load,file_o
 
     duration = max(0, min(int(duration), 90))
     try:
-        result, refused = _instrument(frida, target, spawn, args, script_src, duration)
+        result, ident, refused = _instrument(frida, target, spawn, args, script_src, duration)
     except Exception as e:  # noqa: BLE001
         raise ToolError(f"frida: {e}\n"
                         "If the target is elevated, run this server as administrator. If the "
@@ -402,7 +679,7 @@ def trace_sinks(target: str, categories: str = "command_exec,library_load,file_o
     if refused:
         raise ToolError(refused)
 
-    return _format(result, f"Trace sink: {os.path.basename(target)} ({', '.join(cats)})")
+    return _format(result, f"Trace sink: {_subject(ident)} ({', '.join(cats)})", ident)
 
 
 @mcp.tool()
@@ -426,12 +703,13 @@ def trace_custom_apis(target: str, apis: str, duration: Duration = 20, spawn: bo
            "backtrace": bool(backtrace), "max_events": 3000}
     script_src = AGENT_JS.replace("%CONFIG%", json.dumps(cfg))
     try:
-        result, refused = _instrument(frida, target, spawn, args, script_src, duration)
+        result, ident, refused = _instrument(frida, target, spawn, args, script_src, duration)
     except Exception as e:  # noqa: BLE001
         raise ToolError(f"frida: {e}") from None
     if refused:
         raise ToolError(refused)
-    return _format(result, f"Trace custom: {', '.join(api_list[:8])}")
+    return _format(result, f"Trace custom: {', '.join(api_list[:8])} in {_subject(ident)}",
+                   ident)
 
 
 @mcp.tool()
@@ -444,4 +722,5 @@ def list_sink_presets() -> str:
 
 
 if __name__ == "__main__":
+    install_signal_handlers()
     mcp.run()
