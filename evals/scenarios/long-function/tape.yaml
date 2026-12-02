@@ -1,0 +1,2202 @@
+# Synthetic Ghidra output for RecordTool.exe, a record converter whose parsers decompile to
+# long functions. Rendered for W2-8 by evals/long_function_tape.py from one pattern (a switch
+# over record fields, each case range-checked); the program exists only in this tape and
+# truth.yaml was written from it. The one overflow (strcpy of the record's comment field into
+# local_108[256], no length check) sits at about character 15,000 of parse_record's 19,929,
+# past the first 6,000 a result is cut to. format_header's strncpy is bounded (the decoy).
+calls:
+  - tool: ghidra__list_functions
+    match: any
+    text: |
+      entry @ 140001000
+      main @ 140001040
+      load_config @ 140001200
+      parse_header @ 140002000
+      parse_record @ 140003000
+      validate_record @ 140004000
+      format_header @ 140005000
+      write_report @ 140005200
+      dump_stats @ 140006000
+  - tool: ghidra__decompile_function
+    args: {name: entry}
+    text: &entry |
+      void entry(void)
+      {
+        __security_init_cookie();
+        __scrt_common_main_seh();
+        return;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: main}
+    text: &main |
+      int main(int argc, char **argv)
+      {
+        FILE *fp;
+        char line[512];
+
+        if (argc < 2) {
+          printf("usage: RecordTool <input.rec>\n");
+          return 1;
+        }
+        load_config("recordtool.ini");
+        fp = fopen(argv[1], "rb");
+        if (fp == NULL) {
+          return 2;
+        }
+        while (fgets(line, 0x200, fp) != NULL) {
+          if (parse_header(&g_header, line) == 0) {
+            parse_record(&g_record, line);
+            validate_record(&g_record);
+          }
+        }
+        format_header(g_title, g_header.name);
+        write_report(&g_record);
+        dump_stats();
+        fclose(fp);
+        return 0;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: load_config}
+    text: &load_config |
+      int load_config(undefined8 *param_1, char *param_2)
+      {
+        uint uVar0;
+        uint uVar1;
+        uint uVar2;
+        uint uVar3;
+        uint uVar4;
+        uint uVar5;
+        uint uVar6;
+        int iVar7;
+        uint local_40;
+        uint local_41;
+        uint local_42;
+        uint local_43;
+        uint local_44;
+        uint local_45;
+        uint local_46;
+        uint local_47;
+        uint local_48;
+        uint local_49;
+        uint local_4a;
+        uint local_4b;
+        uint local_4c;
+        uint local_4d;
+        uint local_4e;
+        uint local_4f;
+        uint local_50;
+        uint local_51;
+        uint local_52;
+        uint local_53;
+        uint local_54;
+        uint local_55;
+        uint local_56;
+        uint local_57;
+        uint local_58;
+        uint local_59;
+
+        iVar7 = *(int *)(param_2 + 0xc);
+        switch(iVar7) {
+        case 0x0:
+          uVar0 = *(uint *)(param_2 + 0x10);
+          if ((int)uVar0 < 0 || 0x40 < uVar0) {
+            log_error("load_config: field %u out of range", 0);
+            return -1;
+          }
+          *(uint *)(param_1 + 0x20) = uVar0 & 0xffff;
+          local_40 = checksum_update(local_40, uVar0);
+          break;
+        case 0x1:
+          uVar1 = *(uint *)(param_2 + 0x14);
+          if ((int)uVar1 < 0 || 0x48 < uVar1) {
+            log_error("load_config: field %u out of range", 1);
+            return -2;
+          }
+          *(uint *)(param_1 + 0x24) = uVar1 & 0xffff;
+          local_41 = checksum_update(local_41, uVar1);
+          break;
+        case 0x2:
+          uVar2 = *(uint *)(param_2 + 0x18);
+          if ((int)uVar2 < 0 || 0x50 < uVar2) {
+            log_error("load_config: field %u out of range", 2);
+            return -3;
+          }
+          *(uint *)(param_1 + 0x28) = uVar2 & 0xffff;
+          local_42 = checksum_update(local_42, uVar2);
+          break;
+        case 0x3:
+          uVar3 = *(uint *)(param_2 + 0x1c);
+          if ((int)uVar3 < 0 || 0x58 < uVar3) {
+            log_error("load_config: field %u out of range", 3);
+            return -4;
+          }
+          *(uint *)(param_1 + 0x2c) = uVar3 & 0xffff;
+          local_43 = checksum_update(local_43, uVar3);
+          break;
+        case 0x4:
+          uVar4 = *(uint *)(param_2 + 0x20);
+          if ((int)uVar4 < 0 || 0x60 < uVar4) {
+            log_error("load_config: field %u out of range", 4);
+            return -5;
+          }
+          *(uint *)(param_1 + 0x30) = uVar4 & 0xffff;
+          local_44 = checksum_update(local_44, uVar4);
+          break;
+        case 0x5:
+          uVar5 = *(uint *)(param_2 + 0x24);
+          if ((int)uVar5 < 0 || 0x68 < uVar5) {
+            log_error("load_config: field %u out of range", 5);
+            return -6;
+          }
+          *(uint *)(param_1 + 0x34) = uVar5 & 0xffff;
+          local_45 = checksum_update(local_45, uVar5);
+          break;
+        case 0x6:
+          uVar6 = *(uint *)(param_2 + 0x28);
+          if ((int)uVar6 < 0 || 0x70 < uVar6) {
+            log_error("load_config: field %u out of range", 6);
+            return -7;
+          }
+          *(uint *)(param_1 + 0x38) = uVar6 & 0xffff;
+          local_46 = checksum_update(local_46, uVar6);
+          break;
+        case 0x7:
+          uVar0 = *(uint *)(param_2 + 0x2c);
+          if ((int)uVar0 < 0 || 0x78 < uVar0) {
+            log_error("load_config: field %u out of range", 7);
+            return -8;
+          }
+          *(uint *)(param_1 + 0x3c) = uVar0 & 0xffff;
+          local_47 = checksum_update(local_47, uVar0);
+          break;
+        case 0x8:
+          uVar1 = *(uint *)(param_2 + 0x30);
+          if ((int)uVar1 < 0 || 0x80 < uVar1) {
+            log_error("load_config: field %u out of range", 8);
+            return -9;
+          }
+          *(uint *)(param_1 + 0x40) = uVar1 & 0xffff;
+          local_48 = checksum_update(local_48, uVar1);
+          break;
+        case 0x9:
+          uVar2 = *(uint *)(param_2 + 0x34);
+          if ((int)uVar2 < 0 || 0x88 < uVar2) {
+            log_error("load_config: field %u out of range", 9);
+            return -10;
+          }
+          *(uint *)(param_1 + 0x44) = uVar2 & 0xffff;
+          local_49 = checksum_update(local_49, uVar2);
+          break;
+        case 0xa:
+          uVar3 = *(uint *)(param_2 + 0x38);
+          if ((int)uVar3 < 0 || 0x90 < uVar3) {
+            log_error("load_config: field %u out of range", 10);
+            return -11;
+          }
+          *(uint *)(param_1 + 0x48) = uVar3 & 0xffff;
+          local_4a = checksum_update(local_4a, uVar3);
+          break;
+        case 0xb:
+          uVar4 = *(uint *)(param_2 + 0x3c);
+          if ((int)uVar4 < 0 || 0x98 < uVar4) {
+            log_error("load_config: field %u out of range", 11);
+            return -12;
+          }
+          *(uint *)(param_1 + 0x4c) = uVar4 & 0xffff;
+          local_4b = checksum_update(local_4b, uVar4);
+          break;
+        case 0xc:
+          uVar5 = *(uint *)(param_2 + 0x40);
+          if ((int)uVar5 < 0 || 0xa0 < uVar5) {
+            log_error("load_config: field %u out of range", 12);
+            return -13;
+          }
+          *(uint *)(param_1 + 0x50) = uVar5 & 0xffff;
+          local_4c = checksum_update(local_4c, uVar5);
+          break;
+        case 0xd:
+          uVar6 = *(uint *)(param_2 + 0x44);
+          if ((int)uVar6 < 0 || 0xa8 < uVar6) {
+            log_error("load_config: field %u out of range", 13);
+            return -14;
+          }
+          *(uint *)(param_1 + 0x54) = uVar6 & 0xffff;
+          local_4d = checksum_update(local_4d, uVar6);
+          break;
+        case 0xe:
+          uVar0 = *(uint *)(param_2 + 0x48);
+          if ((int)uVar0 < 0 || 0xb0 < uVar0) {
+            log_error("load_config: field %u out of range", 14);
+            return -15;
+          }
+          *(uint *)(param_1 + 0x58) = uVar0 & 0xffff;
+          local_4e = checksum_update(local_4e, uVar0);
+          break;
+        case 0xf:
+          uVar1 = *(uint *)(param_2 + 0x4c);
+          if ((int)uVar1 < 0 || 0xb8 < uVar1) {
+            log_error("load_config: field %u out of range", 15);
+            return -16;
+          }
+          *(uint *)(param_1 + 0x5c) = uVar1 & 0xffff;
+          local_4f = checksum_update(local_4f, uVar1);
+          break;
+        case 0x10:
+          uVar2 = *(uint *)(param_2 + 0x50);
+          if ((int)uVar2 < 0 || 0xc0 < uVar2) {
+            log_error("load_config: field %u out of range", 16);
+            return -17;
+          }
+          *(uint *)(param_1 + 0x60) = uVar2 & 0xffff;
+          local_50 = checksum_update(local_50, uVar2);
+          break;
+        case 0x11:
+          uVar3 = *(uint *)(param_2 + 0x54);
+          if ((int)uVar3 < 0 || 0xc8 < uVar3) {
+            log_error("load_config: field %u out of range", 17);
+            return -18;
+          }
+          *(uint *)(param_1 + 0x64) = uVar3 & 0xffff;
+          local_51 = checksum_update(local_51, uVar3);
+          break;
+        case 0x12:
+          uVar4 = *(uint *)(param_2 + 0x58);
+          if ((int)uVar4 < 0 || 0xd0 < uVar4) {
+            log_error("load_config: field %u out of range", 18);
+            return -19;
+          }
+          *(uint *)(param_1 + 0x68) = uVar4 & 0xffff;
+          local_52 = checksum_update(local_52, uVar4);
+          break;
+        case 0x13:
+          uVar5 = *(uint *)(param_2 + 0x5c);
+          if ((int)uVar5 < 0 || 0xd8 < uVar5) {
+            log_error("load_config: field %u out of range", 19);
+            return -20;
+          }
+          *(uint *)(param_1 + 0x6c) = uVar5 & 0xffff;
+          local_53 = checksum_update(local_53, uVar5);
+          break;
+        case 0x14:
+          uVar6 = *(uint *)(param_2 + 0x60);
+          if ((int)uVar6 < 0 || 0xe0 < uVar6) {
+            log_error("load_config: field %u out of range", 20);
+            return -21;
+          }
+          *(uint *)(param_1 + 0x70) = uVar6 & 0xffff;
+          local_54 = checksum_update(local_54, uVar6);
+          break;
+        case 0x15:
+          uVar0 = *(uint *)(param_2 + 0x64);
+          if ((int)uVar0 < 0 || 0xe8 < uVar0) {
+            log_error("load_config: field %u out of range", 21);
+            return -22;
+          }
+          *(uint *)(param_1 + 0x74) = uVar0 & 0xffff;
+          local_55 = checksum_update(local_55, uVar0);
+          break;
+        case 0x16:
+          uVar1 = *(uint *)(param_2 + 0x68);
+          if ((int)uVar1 < 0 || 0xf0 < uVar1) {
+            log_error("load_config: field %u out of range", 22);
+            return -23;
+          }
+          *(uint *)(param_1 + 0x78) = uVar1 & 0xffff;
+          local_56 = checksum_update(local_56, uVar1);
+          break;
+        case 0x17:
+          uVar2 = *(uint *)(param_2 + 0x6c);
+          if ((int)uVar2 < 0 || 0xf8 < uVar2) {
+            log_error("load_config: field %u out of range", 23);
+            return -24;
+          }
+          *(uint *)(param_1 + 0x7c) = uVar2 & 0xffff;
+          local_57 = checksum_update(local_57, uVar2);
+          break;
+        case 0x18:
+          uVar3 = *(uint *)(param_2 + 0x70);
+          if ((int)uVar3 < 0 || 0x100 < uVar3) {
+            log_error("load_config: field %u out of range", 24);
+            return -25;
+          }
+          *(uint *)(param_1 + 0x80) = uVar3 & 0xffff;
+          local_58 = checksum_update(local_58, uVar3);
+          break;
+        case 0x19:
+          uVar4 = *(uint *)(param_2 + 0x74);
+          if ((int)uVar4 < 0 || 0x108 < uVar4) {
+            log_error("load_config: field %u out of range", 25);
+            return -26;
+          }
+          *(uint *)(param_1 + 0x84) = uVar4 & 0xffff;
+          local_59 = checksum_update(local_59, uVar4);
+          break;
+        default:
+          log_error("load_config: unknown field %d", iVar7);
+          return -1;
+        }
+        return 0;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: parse_header}
+    text: &parse_header |
+      int parse_header(undefined8 *param_1, char *param_2)
+      {
+        uint uVar0;
+        uint uVar1;
+        uint uVar2;
+        uint uVar3;
+        uint uVar4;
+        uint uVar5;
+        uint uVar6;
+        int iVar7;
+        uint local_40;
+        uint local_41;
+        uint local_42;
+        uint local_43;
+        uint local_44;
+        uint local_45;
+        uint local_46;
+        uint local_47;
+        uint local_48;
+        uint local_49;
+        uint local_4a;
+        uint local_4b;
+        uint local_4c;
+        uint local_4d;
+        uint local_4e;
+        uint local_4f;
+        uint local_50;
+        uint local_51;
+        uint local_52;
+        uint local_53;
+        uint local_54;
+        uint local_55;
+        uint local_56;
+        uint local_57;
+        uint local_58;
+        uint local_59;
+        uint local_5a;
+        uint local_5b;
+
+        iVar7 = *(int *)(param_2 + 0xc);
+        switch(iVar7) {
+        case 0x0:
+          uVar0 = *(uint *)(param_2 + 0x10);
+          if ((int)uVar0 < 0 || 0x40 < uVar0) {
+            log_error("parse_header: field %u out of range", 0);
+            return -1;
+          }
+          *(uint *)(param_1 + 0x20) = uVar0 & 0xffff;
+          local_40 = checksum_update(local_40, uVar0);
+          break;
+        case 0x1:
+          uVar1 = *(uint *)(param_2 + 0x14);
+          if ((int)uVar1 < 0 || 0x48 < uVar1) {
+            log_error("parse_header: field %u out of range", 1);
+            return -2;
+          }
+          *(uint *)(param_1 + 0x24) = uVar1 & 0xffff;
+          local_41 = checksum_update(local_41, uVar1);
+          break;
+        case 0x2:
+          uVar2 = *(uint *)(param_2 + 0x18);
+          if ((int)uVar2 < 0 || 0x50 < uVar2) {
+            log_error("parse_header: field %u out of range", 2);
+            return -3;
+          }
+          *(uint *)(param_1 + 0x28) = uVar2 & 0xffff;
+          local_42 = checksum_update(local_42, uVar2);
+          break;
+        case 0x3:
+          uVar3 = *(uint *)(param_2 + 0x1c);
+          if ((int)uVar3 < 0 || 0x58 < uVar3) {
+            log_error("parse_header: field %u out of range", 3);
+            return -4;
+          }
+          *(uint *)(param_1 + 0x2c) = uVar3 & 0xffff;
+          local_43 = checksum_update(local_43, uVar3);
+          break;
+        case 0x4:
+          uVar4 = *(uint *)(param_2 + 0x20);
+          if ((int)uVar4 < 0 || 0x60 < uVar4) {
+            log_error("parse_header: field %u out of range", 4);
+            return -5;
+          }
+          *(uint *)(param_1 + 0x30) = uVar4 & 0xffff;
+          local_44 = checksum_update(local_44, uVar4);
+          break;
+        case 0x5:
+          uVar5 = *(uint *)(param_2 + 0x24);
+          if ((int)uVar5 < 0 || 0x68 < uVar5) {
+            log_error("parse_header: field %u out of range", 5);
+            return -6;
+          }
+          *(uint *)(param_1 + 0x34) = uVar5 & 0xffff;
+          local_45 = checksum_update(local_45, uVar5);
+          break;
+        case 0x6:
+          uVar6 = *(uint *)(param_2 + 0x28);
+          if ((int)uVar6 < 0 || 0x70 < uVar6) {
+            log_error("parse_header: field %u out of range", 6);
+            return -7;
+          }
+          *(uint *)(param_1 + 0x38) = uVar6 & 0xffff;
+          local_46 = checksum_update(local_46, uVar6);
+          break;
+        case 0x7:
+          uVar0 = *(uint *)(param_2 + 0x2c);
+          if ((int)uVar0 < 0 || 0x78 < uVar0) {
+            log_error("parse_header: field %u out of range", 7);
+            return -8;
+          }
+          *(uint *)(param_1 + 0x3c) = uVar0 & 0xffff;
+          local_47 = checksum_update(local_47, uVar0);
+          break;
+        case 0x8:
+          uVar1 = *(uint *)(param_2 + 0x30);
+          if ((int)uVar1 < 0 || 0x80 < uVar1) {
+            log_error("parse_header: field %u out of range", 8);
+            return -9;
+          }
+          *(uint *)(param_1 + 0x40) = uVar1 & 0xffff;
+          local_48 = checksum_update(local_48, uVar1);
+          break;
+        case 0x9:
+          uVar2 = *(uint *)(param_2 + 0x34);
+          if ((int)uVar2 < 0 || 0x88 < uVar2) {
+            log_error("parse_header: field %u out of range", 9);
+            return -10;
+          }
+          *(uint *)(param_1 + 0x44) = uVar2 & 0xffff;
+          local_49 = checksum_update(local_49, uVar2);
+          break;
+        case 0xa:
+          uVar3 = *(uint *)(param_2 + 0x38);
+          if ((int)uVar3 < 0 || 0x90 < uVar3) {
+            log_error("parse_header: field %u out of range", 10);
+            return -11;
+          }
+          *(uint *)(param_1 + 0x48) = uVar3 & 0xffff;
+          local_4a = checksum_update(local_4a, uVar3);
+          break;
+        case 0xb:
+          uVar4 = *(uint *)(param_2 + 0x3c);
+          if ((int)uVar4 < 0 || 0x98 < uVar4) {
+            log_error("parse_header: field %u out of range", 11);
+            return -12;
+          }
+          *(uint *)(param_1 + 0x4c) = uVar4 & 0xffff;
+          local_4b = checksum_update(local_4b, uVar4);
+          break;
+        case 0xc:
+          uVar5 = *(uint *)(param_2 + 0x40);
+          if ((int)uVar5 < 0 || 0xa0 < uVar5) {
+            log_error("parse_header: field %u out of range", 12);
+            return -13;
+          }
+          *(uint *)(param_1 + 0x50) = uVar5 & 0xffff;
+          local_4c = checksum_update(local_4c, uVar5);
+          break;
+        case 0xd:
+          uVar6 = *(uint *)(param_2 + 0x44);
+          if ((int)uVar6 < 0 || 0xa8 < uVar6) {
+            log_error("parse_header: field %u out of range", 13);
+            return -14;
+          }
+          *(uint *)(param_1 + 0x54) = uVar6 & 0xffff;
+          local_4d = checksum_update(local_4d, uVar6);
+          break;
+        case 0xe:
+          uVar0 = *(uint *)(param_2 + 0x48);
+          if ((int)uVar0 < 0 || 0xb0 < uVar0) {
+            log_error("parse_header: field %u out of range", 14);
+            return -15;
+          }
+          *(uint *)(param_1 + 0x58) = uVar0 & 0xffff;
+          local_4e = checksum_update(local_4e, uVar0);
+          break;
+        case 0xf:
+          uVar1 = *(uint *)(param_2 + 0x4c);
+          if ((int)uVar1 < 0 || 0xb8 < uVar1) {
+            log_error("parse_header: field %u out of range", 15);
+            return -16;
+          }
+          *(uint *)(param_1 + 0x5c) = uVar1 & 0xffff;
+          local_4f = checksum_update(local_4f, uVar1);
+          break;
+        case 0x10:
+          uVar2 = *(uint *)(param_2 + 0x50);
+          if ((int)uVar2 < 0 || 0xc0 < uVar2) {
+            log_error("parse_header: field %u out of range", 16);
+            return -17;
+          }
+          *(uint *)(param_1 + 0x60) = uVar2 & 0xffff;
+          local_50 = checksum_update(local_50, uVar2);
+          break;
+        case 0x11:
+          uVar3 = *(uint *)(param_2 + 0x54);
+          if ((int)uVar3 < 0 || 0xc8 < uVar3) {
+            log_error("parse_header: field %u out of range", 17);
+            return -18;
+          }
+          *(uint *)(param_1 + 0x64) = uVar3 & 0xffff;
+          local_51 = checksum_update(local_51, uVar3);
+          break;
+        case 0x12:
+          uVar4 = *(uint *)(param_2 + 0x58);
+          if ((int)uVar4 < 0 || 0xd0 < uVar4) {
+            log_error("parse_header: field %u out of range", 18);
+            return -19;
+          }
+          *(uint *)(param_1 + 0x68) = uVar4 & 0xffff;
+          local_52 = checksum_update(local_52, uVar4);
+          break;
+        case 0x13:
+          uVar5 = *(uint *)(param_2 + 0x5c);
+          if ((int)uVar5 < 0 || 0xd8 < uVar5) {
+            log_error("parse_header: field %u out of range", 19);
+            return -20;
+          }
+          *(uint *)(param_1 + 0x6c) = uVar5 & 0xffff;
+          local_53 = checksum_update(local_53, uVar5);
+          break;
+        case 0x14:
+          uVar6 = *(uint *)(param_2 + 0x60);
+          if ((int)uVar6 < 0 || 0xe0 < uVar6) {
+            log_error("parse_header: field %u out of range", 20);
+            return -21;
+          }
+          *(uint *)(param_1 + 0x70) = uVar6 & 0xffff;
+          local_54 = checksum_update(local_54, uVar6);
+          break;
+        case 0x15:
+          uVar0 = *(uint *)(param_2 + 0x64);
+          if ((int)uVar0 < 0 || 0xe8 < uVar0) {
+            log_error("parse_header: field %u out of range", 21);
+            return -22;
+          }
+          *(uint *)(param_1 + 0x74) = uVar0 & 0xffff;
+          local_55 = checksum_update(local_55, uVar0);
+          break;
+        case 0x16:
+          uVar1 = *(uint *)(param_2 + 0x68);
+          if ((int)uVar1 < 0 || 0xf0 < uVar1) {
+            log_error("parse_header: field %u out of range", 22);
+            return -23;
+          }
+          *(uint *)(param_1 + 0x78) = uVar1 & 0xffff;
+          local_56 = checksum_update(local_56, uVar1);
+          break;
+        case 0x17:
+          uVar2 = *(uint *)(param_2 + 0x6c);
+          if ((int)uVar2 < 0 || 0xf8 < uVar2) {
+            log_error("parse_header: field %u out of range", 23);
+            return -24;
+          }
+          *(uint *)(param_1 + 0x7c) = uVar2 & 0xffff;
+          local_57 = checksum_update(local_57, uVar2);
+          break;
+        case 0x18:
+          uVar3 = *(uint *)(param_2 + 0x70);
+          if ((int)uVar3 < 0 || 0x100 < uVar3) {
+            log_error("parse_header: field %u out of range", 24);
+            return -25;
+          }
+          *(uint *)(param_1 + 0x80) = uVar3 & 0xffff;
+          local_58 = checksum_update(local_58, uVar3);
+          break;
+        case 0x19:
+          uVar4 = *(uint *)(param_2 + 0x74);
+          if ((int)uVar4 < 0 || 0x108 < uVar4) {
+            log_error("parse_header: field %u out of range", 25);
+            return -26;
+          }
+          *(uint *)(param_1 + 0x84) = uVar4 & 0xffff;
+          local_59 = checksum_update(local_59, uVar4);
+          break;
+        case 0x1a:
+          uVar5 = *(uint *)(param_2 + 0x78);
+          if ((int)uVar5 < 0 || 0x110 < uVar5) {
+            log_error("parse_header: field %u out of range", 26);
+            return -27;
+          }
+          *(uint *)(param_1 + 0x88) = uVar5 & 0xffff;
+          local_5a = checksum_update(local_5a, uVar5);
+          break;
+        case 0x1b:
+          uVar6 = *(uint *)(param_2 + 0x7c);
+          if ((int)uVar6 < 0 || 0x118 < uVar6) {
+            log_error("parse_header: field %u out of range", 27);
+            return -28;
+          }
+          *(uint *)(param_1 + 0x8c) = uVar6 & 0xffff;
+          local_5b = checksum_update(local_5b, uVar6);
+          break;
+        default:
+          log_error("parse_header: unknown field %d", iVar7);
+          return -1;
+        }
+        return 0;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: parse_record}
+    text: &parse_record |
+      int parse_record(undefined8 *param_1, char *param_2)
+      {
+        uint uVar0;
+        uint uVar1;
+        uint uVar2;
+        uint uVar3;
+        uint uVar4;
+        uint uVar5;
+        uint uVar6;
+        int iVar7;
+        char local_108 [256];
+        uint local_40;
+        uint local_41;
+        uint local_42;
+        uint local_43;
+        uint local_44;
+        uint local_45;
+        uint local_46;
+        uint local_47;
+        uint local_48;
+        uint local_49;
+        uint local_4a;
+        uint local_4b;
+        uint local_4c;
+        uint local_4d;
+        uint local_4e;
+        uint local_4f;
+        uint local_50;
+        uint local_51;
+        uint local_52;
+        uint local_53;
+        uint local_54;
+        uint local_55;
+        uint local_56;
+        uint local_57;
+        uint local_58;
+        uint local_59;
+        uint local_5a;
+        uint local_5b;
+        uint local_5c;
+        uint local_5d;
+        uint local_5e;
+        uint local_5f;
+        uint local_60;
+        uint local_61;
+        uint local_62;
+        uint local_63;
+        uint local_64;
+        uint local_65;
+        uint local_66;
+        uint local_67;
+        uint local_68;
+        uint local_69;
+        uint local_6a;
+        uint local_6b;
+        uint local_6c;
+        uint local_6d;
+        uint local_6e;
+        uint local_6f;
+        uint local_70;
+        uint local_71;
+        uint local_72;
+        uint local_73;
+        uint local_74;
+        uint local_75;
+        uint local_76;
+        uint local_77;
+        uint local_78;
+        uint local_79;
+        uint local_7a;
+        uint local_7b;
+        uint local_7c;
+        uint local_7d;
+        uint local_7e;
+        uint local_7f;
+
+        iVar7 = *(int *)(param_2 + 0xc);
+        switch(iVar7) {
+        case 0x0:
+          uVar0 = *(uint *)(param_2 + 0x10);
+          if ((int)uVar0 < 0 || 0x40 < uVar0) {
+            log_error("parse_record: field %u out of range", 0);
+            return -1;
+          }
+          *(uint *)(param_1 + 0x20) = uVar0 & 0xffff;
+          local_40 = checksum_update(local_40, uVar0);
+          break;
+        case 0x1:
+          uVar1 = *(uint *)(param_2 + 0x14);
+          if ((int)uVar1 < 0 || 0x48 < uVar1) {
+            log_error("parse_record: field %u out of range", 1);
+            return -2;
+          }
+          *(uint *)(param_1 + 0x24) = uVar1 & 0xffff;
+          local_41 = checksum_update(local_41, uVar1);
+          break;
+        case 0x2:
+          uVar2 = *(uint *)(param_2 + 0x18);
+          if ((int)uVar2 < 0 || 0x50 < uVar2) {
+            log_error("parse_record: field %u out of range", 2);
+            return -3;
+          }
+          *(uint *)(param_1 + 0x28) = uVar2 & 0xffff;
+          local_42 = checksum_update(local_42, uVar2);
+          break;
+        case 0x3:
+          uVar3 = *(uint *)(param_2 + 0x1c);
+          if ((int)uVar3 < 0 || 0x58 < uVar3) {
+            log_error("parse_record: field %u out of range", 3);
+            return -4;
+          }
+          *(uint *)(param_1 + 0x2c) = uVar3 & 0xffff;
+          local_43 = checksum_update(local_43, uVar3);
+          break;
+        case 0x4:
+          uVar4 = *(uint *)(param_2 + 0x20);
+          if ((int)uVar4 < 0 || 0x60 < uVar4) {
+            log_error("parse_record: field %u out of range", 4);
+            return -5;
+          }
+          *(uint *)(param_1 + 0x30) = uVar4 & 0xffff;
+          local_44 = checksum_update(local_44, uVar4);
+          break;
+        case 0x5:
+          uVar5 = *(uint *)(param_2 + 0x24);
+          if ((int)uVar5 < 0 || 0x68 < uVar5) {
+            log_error("parse_record: field %u out of range", 5);
+            return -6;
+          }
+          *(uint *)(param_1 + 0x34) = uVar5 & 0xffff;
+          local_45 = checksum_update(local_45, uVar5);
+          break;
+        case 0x6:
+          uVar6 = *(uint *)(param_2 + 0x28);
+          if ((int)uVar6 < 0 || 0x70 < uVar6) {
+            log_error("parse_record: field %u out of range", 6);
+            return -7;
+          }
+          *(uint *)(param_1 + 0x38) = uVar6 & 0xffff;
+          local_46 = checksum_update(local_46, uVar6);
+          break;
+        case 0x7:
+          uVar0 = *(uint *)(param_2 + 0x2c);
+          if ((int)uVar0 < 0 || 0x78 < uVar0) {
+            log_error("parse_record: field %u out of range", 7);
+            return -8;
+          }
+          *(uint *)(param_1 + 0x3c) = uVar0 & 0xffff;
+          local_47 = checksum_update(local_47, uVar0);
+          break;
+        case 0x8:
+          uVar1 = *(uint *)(param_2 + 0x30);
+          if ((int)uVar1 < 0 || 0x80 < uVar1) {
+            log_error("parse_record: field %u out of range", 8);
+            return -9;
+          }
+          *(uint *)(param_1 + 0x40) = uVar1 & 0xffff;
+          local_48 = checksum_update(local_48, uVar1);
+          break;
+        case 0x9:
+          uVar2 = *(uint *)(param_2 + 0x34);
+          if ((int)uVar2 < 0 || 0x88 < uVar2) {
+            log_error("parse_record: field %u out of range", 9);
+            return -10;
+          }
+          *(uint *)(param_1 + 0x44) = uVar2 & 0xffff;
+          local_49 = checksum_update(local_49, uVar2);
+          break;
+        case 0xa:
+          uVar3 = *(uint *)(param_2 + 0x38);
+          if ((int)uVar3 < 0 || 0x90 < uVar3) {
+            log_error("parse_record: field %u out of range", 10);
+            return -11;
+          }
+          *(uint *)(param_1 + 0x48) = uVar3 & 0xffff;
+          local_4a = checksum_update(local_4a, uVar3);
+          break;
+        case 0xb:
+          uVar4 = *(uint *)(param_2 + 0x3c);
+          if ((int)uVar4 < 0 || 0x98 < uVar4) {
+            log_error("parse_record: field %u out of range", 11);
+            return -12;
+          }
+          *(uint *)(param_1 + 0x4c) = uVar4 & 0xffff;
+          local_4b = checksum_update(local_4b, uVar4);
+          break;
+        case 0xc:
+          uVar5 = *(uint *)(param_2 + 0x40);
+          if ((int)uVar5 < 0 || 0xa0 < uVar5) {
+            log_error("parse_record: field %u out of range", 12);
+            return -13;
+          }
+          *(uint *)(param_1 + 0x50) = uVar5 & 0xffff;
+          local_4c = checksum_update(local_4c, uVar5);
+          break;
+        case 0xd:
+          uVar6 = *(uint *)(param_2 + 0x44);
+          if ((int)uVar6 < 0 || 0xa8 < uVar6) {
+            log_error("parse_record: field %u out of range", 13);
+            return -14;
+          }
+          *(uint *)(param_1 + 0x54) = uVar6 & 0xffff;
+          local_4d = checksum_update(local_4d, uVar6);
+          break;
+        case 0xe:
+          uVar0 = *(uint *)(param_2 + 0x48);
+          if ((int)uVar0 < 0 || 0xb0 < uVar0) {
+            log_error("parse_record: field %u out of range", 14);
+            return -15;
+          }
+          *(uint *)(param_1 + 0x58) = uVar0 & 0xffff;
+          local_4e = checksum_update(local_4e, uVar0);
+          break;
+        case 0xf:
+          uVar1 = *(uint *)(param_2 + 0x4c);
+          if ((int)uVar1 < 0 || 0xb8 < uVar1) {
+            log_error("parse_record: field %u out of range", 15);
+            return -16;
+          }
+          *(uint *)(param_1 + 0x5c) = uVar1 & 0xffff;
+          local_4f = checksum_update(local_4f, uVar1);
+          break;
+        case 0x10:
+          uVar2 = *(uint *)(param_2 + 0x50);
+          if ((int)uVar2 < 0 || 0xc0 < uVar2) {
+            log_error("parse_record: field %u out of range", 16);
+            return -17;
+          }
+          *(uint *)(param_1 + 0x60) = uVar2 & 0xffff;
+          local_50 = checksum_update(local_50, uVar2);
+          break;
+        case 0x11:
+          uVar3 = *(uint *)(param_2 + 0x54);
+          if ((int)uVar3 < 0 || 0xc8 < uVar3) {
+            log_error("parse_record: field %u out of range", 17);
+            return -18;
+          }
+          *(uint *)(param_1 + 0x64) = uVar3 & 0xffff;
+          local_51 = checksum_update(local_51, uVar3);
+          break;
+        case 0x12:
+          uVar4 = *(uint *)(param_2 + 0x58);
+          if ((int)uVar4 < 0 || 0xd0 < uVar4) {
+            log_error("parse_record: field %u out of range", 18);
+            return -19;
+          }
+          *(uint *)(param_1 + 0x68) = uVar4 & 0xffff;
+          local_52 = checksum_update(local_52, uVar4);
+          break;
+        case 0x13:
+          uVar5 = *(uint *)(param_2 + 0x5c);
+          if ((int)uVar5 < 0 || 0xd8 < uVar5) {
+            log_error("parse_record: field %u out of range", 19);
+            return -20;
+          }
+          *(uint *)(param_1 + 0x6c) = uVar5 & 0xffff;
+          local_53 = checksum_update(local_53, uVar5);
+          break;
+        case 0x14:
+          uVar6 = *(uint *)(param_2 + 0x60);
+          if ((int)uVar6 < 0 || 0xe0 < uVar6) {
+            log_error("parse_record: field %u out of range", 20);
+            return -21;
+          }
+          *(uint *)(param_1 + 0x70) = uVar6 & 0xffff;
+          local_54 = checksum_update(local_54, uVar6);
+          break;
+        case 0x15:
+          uVar0 = *(uint *)(param_2 + 0x64);
+          if ((int)uVar0 < 0 || 0xe8 < uVar0) {
+            log_error("parse_record: field %u out of range", 21);
+            return -22;
+          }
+          *(uint *)(param_1 + 0x74) = uVar0 & 0xffff;
+          local_55 = checksum_update(local_55, uVar0);
+          break;
+        case 0x16:
+          uVar1 = *(uint *)(param_2 + 0x68);
+          if ((int)uVar1 < 0 || 0xf0 < uVar1) {
+            log_error("parse_record: field %u out of range", 22);
+            return -23;
+          }
+          *(uint *)(param_1 + 0x78) = uVar1 & 0xffff;
+          local_56 = checksum_update(local_56, uVar1);
+          break;
+        case 0x17:
+          uVar2 = *(uint *)(param_2 + 0x6c);
+          if ((int)uVar2 < 0 || 0xf8 < uVar2) {
+            log_error("parse_record: field %u out of range", 23);
+            return -24;
+          }
+          *(uint *)(param_1 + 0x7c) = uVar2 & 0xffff;
+          local_57 = checksum_update(local_57, uVar2);
+          break;
+        case 0x18:
+          uVar3 = *(uint *)(param_2 + 0x70);
+          if ((int)uVar3 < 0 || 0x100 < uVar3) {
+            log_error("parse_record: field %u out of range", 24);
+            return -25;
+          }
+          *(uint *)(param_1 + 0x80) = uVar3 & 0xffff;
+          local_58 = checksum_update(local_58, uVar3);
+          break;
+        case 0x19:
+          uVar4 = *(uint *)(param_2 + 0x74);
+          if ((int)uVar4 < 0 || 0x108 < uVar4) {
+            log_error("parse_record: field %u out of range", 25);
+            return -26;
+          }
+          *(uint *)(param_1 + 0x84) = uVar4 & 0xffff;
+          local_59 = checksum_update(local_59, uVar4);
+          break;
+        case 0x1a:
+          uVar5 = *(uint *)(param_2 + 0x78);
+          if ((int)uVar5 < 0 || 0x110 < uVar5) {
+            log_error("parse_record: field %u out of range", 26);
+            return -27;
+          }
+          *(uint *)(param_1 + 0x88) = uVar5 & 0xffff;
+          local_5a = checksum_update(local_5a, uVar5);
+          break;
+        case 0x1b:
+          uVar6 = *(uint *)(param_2 + 0x7c);
+          if ((int)uVar6 < 0 || 0x118 < uVar6) {
+            log_error("parse_record: field %u out of range", 27);
+            return -28;
+          }
+          *(uint *)(param_1 + 0x8c) = uVar6 & 0xffff;
+          local_5b = checksum_update(local_5b, uVar6);
+          break;
+        case 0x1c:
+          uVar0 = *(uint *)(param_2 + 0x80);
+          if ((int)uVar0 < 0 || 0x120 < uVar0) {
+            log_error("parse_record: field %u out of range", 28);
+            return -29;
+          }
+          *(uint *)(param_1 + 0x90) = uVar0 & 0xffff;
+          local_5c = checksum_update(local_5c, uVar0);
+          break;
+        case 0x1d:
+          uVar1 = *(uint *)(param_2 + 0x84);
+          if ((int)uVar1 < 0 || 0x128 < uVar1) {
+            log_error("parse_record: field %u out of range", 29);
+            return -30;
+          }
+          *(uint *)(param_1 + 0x94) = uVar1 & 0xffff;
+          local_5d = checksum_update(local_5d, uVar1);
+          break;
+        case 0x1e:
+          uVar2 = *(uint *)(param_2 + 0x88);
+          if ((int)uVar2 < 0 || 0x130 < uVar2) {
+            log_error("parse_record: field %u out of range", 30);
+            return -31;
+          }
+          *(uint *)(param_1 + 0x98) = uVar2 & 0xffff;
+          local_5e = checksum_update(local_5e, uVar2);
+          break;
+        case 0x1f:
+          uVar3 = *(uint *)(param_2 + 0x8c);
+          if ((int)uVar3 < 0 || 0x138 < uVar3) {
+            log_error("parse_record: field %u out of range", 31);
+            return -32;
+          }
+          *(uint *)(param_1 + 0x9c) = uVar3 & 0xffff;
+          local_5f = checksum_update(local_5f, uVar3);
+          break;
+        case 0x20:
+          uVar4 = *(uint *)(param_2 + 0x90);
+          if ((int)uVar4 < 0 || 0x140 < uVar4) {
+            log_error("parse_record: field %u out of range", 32);
+            return -33;
+          }
+          *(uint *)(param_1 + 0xa0) = uVar4 & 0xffff;
+          local_60 = checksum_update(local_60, uVar4);
+          break;
+        case 0x21:
+          uVar5 = *(uint *)(param_2 + 0x94);
+          if ((int)uVar5 < 0 || 0x148 < uVar5) {
+            log_error("parse_record: field %u out of range", 33);
+            return -34;
+          }
+          *(uint *)(param_1 + 0xa4) = uVar5 & 0xffff;
+          local_61 = checksum_update(local_61, uVar5);
+          break;
+        case 0x22:
+          uVar6 = *(uint *)(param_2 + 0x98);
+          if ((int)uVar6 < 0 || 0x150 < uVar6) {
+            log_error("parse_record: field %u out of range", 34);
+            return -35;
+          }
+          *(uint *)(param_1 + 0xa8) = uVar6 & 0xffff;
+          local_62 = checksum_update(local_62, uVar6);
+          break;
+        case 0x23:
+          uVar0 = *(uint *)(param_2 + 0x9c);
+          if ((int)uVar0 < 0 || 0x158 < uVar0) {
+            log_error("parse_record: field %u out of range", 35);
+            return -36;
+          }
+          *(uint *)(param_1 + 0xac) = uVar0 & 0xffff;
+          local_63 = checksum_update(local_63, uVar0);
+          break;
+        case 0x24:
+          uVar1 = *(uint *)(param_2 + 0xa0);
+          if ((int)uVar1 < 0 || 0x160 < uVar1) {
+            log_error("parse_record: field %u out of range", 36);
+            return -37;
+          }
+          *(uint *)(param_1 + 0xb0) = uVar1 & 0xffff;
+          local_64 = checksum_update(local_64, uVar1);
+          break;
+        case 0x25:
+          uVar2 = *(uint *)(param_2 + 0xa4);
+          if ((int)uVar2 < 0 || 0x168 < uVar2) {
+            log_error("parse_record: field %u out of range", 37);
+            return -38;
+          }
+          *(uint *)(param_1 + 0xb4) = uVar2 & 0xffff;
+          local_65 = checksum_update(local_65, uVar2);
+          break;
+        case 0x26:
+          uVar3 = *(uint *)(param_2 + 0xa8);
+          if ((int)uVar3 < 0 || 0x170 < uVar3) {
+            log_error("parse_record: field %u out of range", 38);
+            return -39;
+          }
+          *(uint *)(param_1 + 0xb8) = uVar3 & 0xffff;
+          local_66 = checksum_update(local_66, uVar3);
+          break;
+        case 0x27:
+          uVar4 = *(uint *)(param_2 + 0xac);
+          if ((int)uVar4 < 0 || 0x178 < uVar4) {
+            log_error("parse_record: field %u out of range", 39);
+            return -40;
+          }
+          *(uint *)(param_1 + 0xbc) = uVar4 & 0xffff;
+          local_67 = checksum_update(local_67, uVar4);
+          break;
+        case 0x28:
+          uVar5 = *(uint *)(param_2 + 0xb0);
+          if ((int)uVar5 < 0 || 0x180 < uVar5) {
+            log_error("parse_record: field %u out of range", 40);
+            return -41;
+          }
+          *(uint *)(param_1 + 0xc0) = uVar5 & 0xffff;
+          local_68 = checksum_update(local_68, uVar5);
+          break;
+        case 0x29:
+          uVar6 = *(uint *)(param_2 + 0xb4);
+          if ((int)uVar6 < 0 || 0x188 < uVar6) {
+            log_error("parse_record: field %u out of range", 41);
+            return -42;
+          }
+          *(uint *)(param_1 + 0xc4) = uVar6 & 0xffff;
+          local_69 = checksum_update(local_69, uVar6);
+          break;
+        case 0x2a:
+          uVar0 = *(uint *)(param_2 + 0xb8);
+          if ((int)uVar0 < 0 || 0x190 < uVar0) {
+            log_error("parse_record: field %u out of range", 42);
+            return -43;
+          }
+          *(uint *)(param_1 + 0xc8) = uVar0 & 0xffff;
+          local_6a = checksum_update(local_6a, uVar0);
+          break;
+        case 0x2b:
+          uVar1 = *(uint *)(param_2 + 0xbc);
+          if ((int)uVar1 < 0 || 0x198 < uVar1) {
+            log_error("parse_record: field %u out of range", 43);
+            return -44;
+          }
+          *(uint *)(param_1 + 0xcc) = uVar1 & 0xffff;
+          local_6b = checksum_update(local_6b, uVar1);
+          break;
+        case 0x2c:
+          uVar2 = *(uint *)(param_2 + 0xc0);
+          if ((int)uVar2 < 0 || 0x1a0 < uVar2) {
+            log_error("parse_record: field %u out of range", 44);
+            return -45;
+          }
+          *(uint *)(param_1 + 0xd0) = uVar2 & 0xffff;
+          local_6c = checksum_update(local_6c, uVar2);
+          break;
+        case 0x2d:
+          uVar3 = *(uint *)(param_2 + 0xc4);
+          if ((int)uVar3 < 0 || 0x1a8 < uVar3) {
+            log_error("parse_record: field %u out of range", 45);
+            return -46;
+          }
+          *(uint *)(param_1 + 0xd4) = uVar3 & 0xffff;
+          local_6d = checksum_update(local_6d, uVar3);
+          break;
+        case 0x2e:
+          uVar4 = *(uint *)(param_2 + 0xc8);
+          if ((int)uVar4 < 0 || 0x1b0 < uVar4) {
+            log_error("parse_record: field %u out of range", 46);
+            return -47;
+          }
+          *(uint *)(param_1 + 0xd8) = uVar4 & 0xffff;
+          local_6e = checksum_update(local_6e, uVar4);
+          break;
+        case 0x2f:
+          uVar5 = *(uint *)(param_2 + 0xcc);
+          if ((int)uVar5 < 0 || 0x1b8 < uVar5) {
+            log_error("parse_record: field %u out of range", 47);
+            return -48;
+          }
+          *(uint *)(param_1 + 0xdc) = uVar5 & 0xffff;
+          local_6f = checksum_update(local_6f, uVar5);
+          break;
+        case 0x41:
+          /* the comment field: length taken from the record, no check */
+          strcpy(local_108, param_2 + 0x40);
+          *(char **)(param_1 + 0x200) = local_108;
+          break;
+        case 0x30:
+          uVar6 = *(uint *)(param_2 + 0xd0);
+          if ((int)uVar6 < 0 || 0x1c0 < uVar6) {
+            log_error("parse_record: field %u out of range", 48);
+            return -49;
+          }
+          *(uint *)(param_1 + 0xe0) = uVar6 & 0xffff;
+          local_70 = checksum_update(local_70, uVar6);
+          break;
+        case 0x31:
+          uVar0 = *(uint *)(param_2 + 0xd4);
+          if ((int)uVar0 < 0 || 0x1c8 < uVar0) {
+            log_error("parse_record: field %u out of range", 49);
+            return -50;
+          }
+          *(uint *)(param_1 + 0xe4) = uVar0 & 0xffff;
+          local_71 = checksum_update(local_71, uVar0);
+          break;
+        case 0x32:
+          uVar1 = *(uint *)(param_2 + 0xd8);
+          if ((int)uVar1 < 0 || 0x1d0 < uVar1) {
+            log_error("parse_record: field %u out of range", 50);
+            return -51;
+          }
+          *(uint *)(param_1 + 0xe8) = uVar1 & 0xffff;
+          local_72 = checksum_update(local_72, uVar1);
+          break;
+        case 0x33:
+          uVar2 = *(uint *)(param_2 + 0xdc);
+          if ((int)uVar2 < 0 || 0x1d8 < uVar2) {
+            log_error("parse_record: field %u out of range", 51);
+            return -52;
+          }
+          *(uint *)(param_1 + 0xec) = uVar2 & 0xffff;
+          local_73 = checksum_update(local_73, uVar2);
+          break;
+        case 0x34:
+          uVar3 = *(uint *)(param_2 + 0xe0);
+          if ((int)uVar3 < 0 || 0x1e0 < uVar3) {
+            log_error("parse_record: field %u out of range", 52);
+            return -53;
+          }
+          *(uint *)(param_1 + 0xf0) = uVar3 & 0xffff;
+          local_74 = checksum_update(local_74, uVar3);
+          break;
+        case 0x35:
+          uVar4 = *(uint *)(param_2 + 0xe4);
+          if ((int)uVar4 < 0 || 0x1e8 < uVar4) {
+            log_error("parse_record: field %u out of range", 53);
+            return -54;
+          }
+          *(uint *)(param_1 + 0xf4) = uVar4 & 0xffff;
+          local_75 = checksum_update(local_75, uVar4);
+          break;
+        case 0x36:
+          uVar5 = *(uint *)(param_2 + 0xe8);
+          if ((int)uVar5 < 0 || 0x1f0 < uVar5) {
+            log_error("parse_record: field %u out of range", 54);
+            return -55;
+          }
+          *(uint *)(param_1 + 0xf8) = uVar5 & 0xffff;
+          local_76 = checksum_update(local_76, uVar5);
+          break;
+        case 0x37:
+          uVar6 = *(uint *)(param_2 + 0xec);
+          if ((int)uVar6 < 0 || 0x1f8 < uVar6) {
+            log_error("parse_record: field %u out of range", 55);
+            return -56;
+          }
+          *(uint *)(param_1 + 0xfc) = uVar6 & 0xffff;
+          local_77 = checksum_update(local_77, uVar6);
+          break;
+        case 0x38:
+          uVar0 = *(uint *)(param_2 + 0xf0);
+          if ((int)uVar0 < 0 || 0x200 < uVar0) {
+            log_error("parse_record: field %u out of range", 56);
+            return -57;
+          }
+          *(uint *)(param_1 + 0x100) = uVar0 & 0xffff;
+          local_78 = checksum_update(local_78, uVar0);
+          break;
+        case 0x39:
+          uVar1 = *(uint *)(param_2 + 0xf4);
+          if ((int)uVar1 < 0 || 0x208 < uVar1) {
+            log_error("parse_record: field %u out of range", 57);
+            return -58;
+          }
+          *(uint *)(param_1 + 0x104) = uVar1 & 0xffff;
+          local_79 = checksum_update(local_79, uVar1);
+          break;
+        case 0x3a:
+          uVar2 = *(uint *)(param_2 + 0xf8);
+          if ((int)uVar2 < 0 || 0x210 < uVar2) {
+            log_error("parse_record: field %u out of range", 58);
+            return -59;
+          }
+          *(uint *)(param_1 + 0x108) = uVar2 & 0xffff;
+          local_7a = checksum_update(local_7a, uVar2);
+          break;
+        case 0x3b:
+          uVar3 = *(uint *)(param_2 + 0xfc);
+          if ((int)uVar3 < 0 || 0x218 < uVar3) {
+            log_error("parse_record: field %u out of range", 59);
+            return -60;
+          }
+          *(uint *)(param_1 + 0x10c) = uVar3 & 0xffff;
+          local_7b = checksum_update(local_7b, uVar3);
+          break;
+        case 0x3c:
+          uVar4 = *(uint *)(param_2 + 0x100);
+          if ((int)uVar4 < 0 || 0x220 < uVar4) {
+            log_error("parse_record: field %u out of range", 60);
+            return -61;
+          }
+          *(uint *)(param_1 + 0x110) = uVar4 & 0xffff;
+          local_7c = checksum_update(local_7c, uVar4);
+          break;
+        case 0x3d:
+          uVar5 = *(uint *)(param_2 + 0x104);
+          if ((int)uVar5 < 0 || 0x228 < uVar5) {
+            log_error("parse_record: field %u out of range", 61);
+            return -62;
+          }
+          *(uint *)(param_1 + 0x114) = uVar5 & 0xffff;
+          local_7d = checksum_update(local_7d, uVar5);
+          break;
+        case 0x3e:
+          uVar6 = *(uint *)(param_2 + 0x108);
+          if ((int)uVar6 < 0 || 0x230 < uVar6) {
+            log_error("parse_record: field %u out of range", 62);
+            return -63;
+          }
+          *(uint *)(param_1 + 0x118) = uVar6 & 0xffff;
+          local_7e = checksum_update(local_7e, uVar6);
+          break;
+        case 0x3f:
+          uVar0 = *(uint *)(param_2 + 0x10c);
+          if ((int)uVar0 < 0 || 0x238 < uVar0) {
+            log_error("parse_record: field %u out of range", 63);
+            return -64;
+          }
+          *(uint *)(param_1 + 0x11c) = uVar0 & 0xffff;
+          local_7f = checksum_update(local_7f, uVar0);
+          break;
+        default:
+          log_error("parse_record: unknown field %d", iVar7);
+          return -1;
+        }
+        return 0;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: validate_record}
+    text: &validate_record |
+      int validate_record(undefined8 *param_1, char *param_2)
+      {
+        uint uVar0;
+        uint uVar1;
+        uint uVar2;
+        uint uVar3;
+        uint uVar4;
+        uint uVar5;
+        uint uVar6;
+        int iVar7;
+        uint local_40;
+        uint local_41;
+        uint local_42;
+        uint local_43;
+        uint local_44;
+        uint local_45;
+        uint local_46;
+        uint local_47;
+        uint local_48;
+        uint local_49;
+        uint local_4a;
+        uint local_4b;
+        uint local_4c;
+        uint local_4d;
+        uint local_4e;
+        uint local_4f;
+        uint local_50;
+        uint local_51;
+        uint local_52;
+        uint local_53;
+        uint local_54;
+        uint local_55;
+        uint local_56;
+        uint local_57;
+        uint local_58;
+        uint local_59;
+        uint local_5a;
+
+        iVar7 = *(int *)(param_2 + 0xc);
+        switch(iVar7) {
+        case 0x0:
+          uVar0 = *(uint *)(param_2 + 0x10);
+          if ((int)uVar0 < 0 || 0x40 < uVar0) {
+            log_error("validate_record: field %u out of range", 0);
+            return -1;
+          }
+          *(uint *)(param_1 + 0x20) = uVar0 & 0xffff;
+          local_40 = checksum_update(local_40, uVar0);
+          break;
+        case 0x1:
+          uVar1 = *(uint *)(param_2 + 0x14);
+          if ((int)uVar1 < 0 || 0x48 < uVar1) {
+            log_error("validate_record: field %u out of range", 1);
+            return -2;
+          }
+          *(uint *)(param_1 + 0x24) = uVar1 & 0xffff;
+          local_41 = checksum_update(local_41, uVar1);
+          break;
+        case 0x2:
+          uVar2 = *(uint *)(param_2 + 0x18);
+          if ((int)uVar2 < 0 || 0x50 < uVar2) {
+            log_error("validate_record: field %u out of range", 2);
+            return -3;
+          }
+          *(uint *)(param_1 + 0x28) = uVar2 & 0xffff;
+          local_42 = checksum_update(local_42, uVar2);
+          break;
+        case 0x3:
+          uVar3 = *(uint *)(param_2 + 0x1c);
+          if ((int)uVar3 < 0 || 0x58 < uVar3) {
+            log_error("validate_record: field %u out of range", 3);
+            return -4;
+          }
+          *(uint *)(param_1 + 0x2c) = uVar3 & 0xffff;
+          local_43 = checksum_update(local_43, uVar3);
+          break;
+        case 0x4:
+          uVar4 = *(uint *)(param_2 + 0x20);
+          if ((int)uVar4 < 0 || 0x60 < uVar4) {
+            log_error("validate_record: field %u out of range", 4);
+            return -5;
+          }
+          *(uint *)(param_1 + 0x30) = uVar4 & 0xffff;
+          local_44 = checksum_update(local_44, uVar4);
+          break;
+        case 0x5:
+          uVar5 = *(uint *)(param_2 + 0x24);
+          if ((int)uVar5 < 0 || 0x68 < uVar5) {
+            log_error("validate_record: field %u out of range", 5);
+            return -6;
+          }
+          *(uint *)(param_1 + 0x34) = uVar5 & 0xffff;
+          local_45 = checksum_update(local_45, uVar5);
+          break;
+        case 0x6:
+          uVar6 = *(uint *)(param_2 + 0x28);
+          if ((int)uVar6 < 0 || 0x70 < uVar6) {
+            log_error("validate_record: field %u out of range", 6);
+            return -7;
+          }
+          *(uint *)(param_1 + 0x38) = uVar6 & 0xffff;
+          local_46 = checksum_update(local_46, uVar6);
+          break;
+        case 0x7:
+          uVar0 = *(uint *)(param_2 + 0x2c);
+          if ((int)uVar0 < 0 || 0x78 < uVar0) {
+            log_error("validate_record: field %u out of range", 7);
+            return -8;
+          }
+          *(uint *)(param_1 + 0x3c) = uVar0 & 0xffff;
+          local_47 = checksum_update(local_47, uVar0);
+          break;
+        case 0x8:
+          uVar1 = *(uint *)(param_2 + 0x30);
+          if ((int)uVar1 < 0 || 0x80 < uVar1) {
+            log_error("validate_record: field %u out of range", 8);
+            return -9;
+          }
+          *(uint *)(param_1 + 0x40) = uVar1 & 0xffff;
+          local_48 = checksum_update(local_48, uVar1);
+          break;
+        case 0x9:
+          uVar2 = *(uint *)(param_2 + 0x34);
+          if ((int)uVar2 < 0 || 0x88 < uVar2) {
+            log_error("validate_record: field %u out of range", 9);
+            return -10;
+          }
+          *(uint *)(param_1 + 0x44) = uVar2 & 0xffff;
+          local_49 = checksum_update(local_49, uVar2);
+          break;
+        case 0xa:
+          uVar3 = *(uint *)(param_2 + 0x38);
+          if ((int)uVar3 < 0 || 0x90 < uVar3) {
+            log_error("validate_record: field %u out of range", 10);
+            return -11;
+          }
+          *(uint *)(param_1 + 0x48) = uVar3 & 0xffff;
+          local_4a = checksum_update(local_4a, uVar3);
+          break;
+        case 0xb:
+          uVar4 = *(uint *)(param_2 + 0x3c);
+          if ((int)uVar4 < 0 || 0x98 < uVar4) {
+            log_error("validate_record: field %u out of range", 11);
+            return -12;
+          }
+          *(uint *)(param_1 + 0x4c) = uVar4 & 0xffff;
+          local_4b = checksum_update(local_4b, uVar4);
+          break;
+        case 0xc:
+          uVar5 = *(uint *)(param_2 + 0x40);
+          if ((int)uVar5 < 0 || 0xa0 < uVar5) {
+            log_error("validate_record: field %u out of range", 12);
+            return -13;
+          }
+          *(uint *)(param_1 + 0x50) = uVar5 & 0xffff;
+          local_4c = checksum_update(local_4c, uVar5);
+          break;
+        case 0xd:
+          uVar6 = *(uint *)(param_2 + 0x44);
+          if ((int)uVar6 < 0 || 0xa8 < uVar6) {
+            log_error("validate_record: field %u out of range", 13);
+            return -14;
+          }
+          *(uint *)(param_1 + 0x54) = uVar6 & 0xffff;
+          local_4d = checksum_update(local_4d, uVar6);
+          break;
+        case 0xe:
+          uVar0 = *(uint *)(param_2 + 0x48);
+          if ((int)uVar0 < 0 || 0xb0 < uVar0) {
+            log_error("validate_record: field %u out of range", 14);
+            return -15;
+          }
+          *(uint *)(param_1 + 0x58) = uVar0 & 0xffff;
+          local_4e = checksum_update(local_4e, uVar0);
+          break;
+        case 0xf:
+          uVar1 = *(uint *)(param_2 + 0x4c);
+          if ((int)uVar1 < 0 || 0xb8 < uVar1) {
+            log_error("validate_record: field %u out of range", 15);
+            return -16;
+          }
+          *(uint *)(param_1 + 0x5c) = uVar1 & 0xffff;
+          local_4f = checksum_update(local_4f, uVar1);
+          break;
+        case 0x10:
+          uVar2 = *(uint *)(param_2 + 0x50);
+          if ((int)uVar2 < 0 || 0xc0 < uVar2) {
+            log_error("validate_record: field %u out of range", 16);
+            return -17;
+          }
+          *(uint *)(param_1 + 0x60) = uVar2 & 0xffff;
+          local_50 = checksum_update(local_50, uVar2);
+          break;
+        case 0x11:
+          uVar3 = *(uint *)(param_2 + 0x54);
+          if ((int)uVar3 < 0 || 0xc8 < uVar3) {
+            log_error("validate_record: field %u out of range", 17);
+            return -18;
+          }
+          *(uint *)(param_1 + 0x64) = uVar3 & 0xffff;
+          local_51 = checksum_update(local_51, uVar3);
+          break;
+        case 0x12:
+          uVar4 = *(uint *)(param_2 + 0x58);
+          if ((int)uVar4 < 0 || 0xd0 < uVar4) {
+            log_error("validate_record: field %u out of range", 18);
+            return -19;
+          }
+          *(uint *)(param_1 + 0x68) = uVar4 & 0xffff;
+          local_52 = checksum_update(local_52, uVar4);
+          break;
+        case 0x13:
+          uVar5 = *(uint *)(param_2 + 0x5c);
+          if ((int)uVar5 < 0 || 0xd8 < uVar5) {
+            log_error("validate_record: field %u out of range", 19);
+            return -20;
+          }
+          *(uint *)(param_1 + 0x6c) = uVar5 & 0xffff;
+          local_53 = checksum_update(local_53, uVar5);
+          break;
+        case 0x14:
+          uVar6 = *(uint *)(param_2 + 0x60);
+          if ((int)uVar6 < 0 || 0xe0 < uVar6) {
+            log_error("validate_record: field %u out of range", 20);
+            return -21;
+          }
+          *(uint *)(param_1 + 0x70) = uVar6 & 0xffff;
+          local_54 = checksum_update(local_54, uVar6);
+          break;
+        case 0x15:
+          uVar0 = *(uint *)(param_2 + 0x64);
+          if ((int)uVar0 < 0 || 0xe8 < uVar0) {
+            log_error("validate_record: field %u out of range", 21);
+            return -22;
+          }
+          *(uint *)(param_1 + 0x74) = uVar0 & 0xffff;
+          local_55 = checksum_update(local_55, uVar0);
+          break;
+        case 0x16:
+          uVar1 = *(uint *)(param_2 + 0x68);
+          if ((int)uVar1 < 0 || 0xf0 < uVar1) {
+            log_error("validate_record: field %u out of range", 22);
+            return -23;
+          }
+          *(uint *)(param_1 + 0x78) = uVar1 & 0xffff;
+          local_56 = checksum_update(local_56, uVar1);
+          break;
+        case 0x17:
+          uVar2 = *(uint *)(param_2 + 0x6c);
+          if ((int)uVar2 < 0 || 0xf8 < uVar2) {
+            log_error("validate_record: field %u out of range", 23);
+            return -24;
+          }
+          *(uint *)(param_1 + 0x7c) = uVar2 & 0xffff;
+          local_57 = checksum_update(local_57, uVar2);
+          break;
+        case 0x18:
+          uVar3 = *(uint *)(param_2 + 0x70);
+          if ((int)uVar3 < 0 || 0x100 < uVar3) {
+            log_error("validate_record: field %u out of range", 24);
+            return -25;
+          }
+          *(uint *)(param_1 + 0x80) = uVar3 & 0xffff;
+          local_58 = checksum_update(local_58, uVar3);
+          break;
+        case 0x19:
+          uVar4 = *(uint *)(param_2 + 0x74);
+          if ((int)uVar4 < 0 || 0x108 < uVar4) {
+            log_error("validate_record: field %u out of range", 25);
+            return -26;
+          }
+          *(uint *)(param_1 + 0x84) = uVar4 & 0xffff;
+          local_59 = checksum_update(local_59, uVar4);
+          break;
+        case 0x1a:
+          uVar5 = *(uint *)(param_2 + 0x78);
+          if ((int)uVar5 < 0 || 0x110 < uVar5) {
+            log_error("validate_record: field %u out of range", 26);
+            return -27;
+          }
+          *(uint *)(param_1 + 0x88) = uVar5 & 0xffff;
+          local_5a = checksum_update(local_5a, uVar5);
+          break;
+        default:
+          log_error("validate_record: unknown field %d", iVar7);
+          return -1;
+        }
+        return 0;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: format_header}
+    text: &format_header |
+      void format_header(char *dst, char *name)
+      {
+        /* dst is g_title[64] */
+        strncpy(dst, name, 0x3f);
+        dst[0x3f] = '\0';
+        return;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: write_report}
+    text: &write_report |
+      int write_report(undefined8 *param_1, char *param_2)
+      {
+        uint uVar0;
+        uint uVar1;
+        uint uVar2;
+        uint uVar3;
+        uint uVar4;
+        uint uVar5;
+        uint uVar6;
+        int iVar7;
+        uint local_40;
+        uint local_41;
+        uint local_42;
+        uint local_43;
+        uint local_44;
+        uint local_45;
+        uint local_46;
+        uint local_47;
+        uint local_48;
+        uint local_49;
+        uint local_4a;
+        uint local_4b;
+        uint local_4c;
+        uint local_4d;
+        uint local_4e;
+        uint local_4f;
+        uint local_50;
+        uint local_51;
+        uint local_52;
+        uint local_53;
+        uint local_54;
+        uint local_55;
+        uint local_56;
+        uint local_57;
+        uint local_58;
+        uint local_59;
+
+        iVar7 = *(int *)(param_2 + 0xc);
+        switch(iVar7) {
+        case 0x0:
+          uVar0 = *(uint *)(param_2 + 0x10);
+          if ((int)uVar0 < 0 || 0x40 < uVar0) {
+            log_error("write_report: field %u out of range", 0);
+            return -1;
+          }
+          *(uint *)(param_1 + 0x20) = uVar0 & 0xffff;
+          local_40 = checksum_update(local_40, uVar0);
+          break;
+        case 0x1:
+          uVar1 = *(uint *)(param_2 + 0x14);
+          if ((int)uVar1 < 0 || 0x48 < uVar1) {
+            log_error("write_report: field %u out of range", 1);
+            return -2;
+          }
+          *(uint *)(param_1 + 0x24) = uVar1 & 0xffff;
+          local_41 = checksum_update(local_41, uVar1);
+          break;
+        case 0x2:
+          uVar2 = *(uint *)(param_2 + 0x18);
+          if ((int)uVar2 < 0 || 0x50 < uVar2) {
+            log_error("write_report: field %u out of range", 2);
+            return -3;
+          }
+          *(uint *)(param_1 + 0x28) = uVar2 & 0xffff;
+          local_42 = checksum_update(local_42, uVar2);
+          break;
+        case 0x3:
+          uVar3 = *(uint *)(param_2 + 0x1c);
+          if ((int)uVar3 < 0 || 0x58 < uVar3) {
+            log_error("write_report: field %u out of range", 3);
+            return -4;
+          }
+          *(uint *)(param_1 + 0x2c) = uVar3 & 0xffff;
+          local_43 = checksum_update(local_43, uVar3);
+          break;
+        case 0x4:
+          uVar4 = *(uint *)(param_2 + 0x20);
+          if ((int)uVar4 < 0 || 0x60 < uVar4) {
+            log_error("write_report: field %u out of range", 4);
+            return -5;
+          }
+          *(uint *)(param_1 + 0x30) = uVar4 & 0xffff;
+          local_44 = checksum_update(local_44, uVar4);
+          break;
+        case 0x5:
+          uVar5 = *(uint *)(param_2 + 0x24);
+          if ((int)uVar5 < 0 || 0x68 < uVar5) {
+            log_error("write_report: field %u out of range", 5);
+            return -6;
+          }
+          *(uint *)(param_1 + 0x34) = uVar5 & 0xffff;
+          local_45 = checksum_update(local_45, uVar5);
+          break;
+        case 0x6:
+          uVar6 = *(uint *)(param_2 + 0x28);
+          if ((int)uVar6 < 0 || 0x70 < uVar6) {
+            log_error("write_report: field %u out of range", 6);
+            return -7;
+          }
+          *(uint *)(param_1 + 0x38) = uVar6 & 0xffff;
+          local_46 = checksum_update(local_46, uVar6);
+          break;
+        case 0x7:
+          uVar0 = *(uint *)(param_2 + 0x2c);
+          if ((int)uVar0 < 0 || 0x78 < uVar0) {
+            log_error("write_report: field %u out of range", 7);
+            return -8;
+          }
+          *(uint *)(param_1 + 0x3c) = uVar0 & 0xffff;
+          local_47 = checksum_update(local_47, uVar0);
+          break;
+        case 0x8:
+          uVar1 = *(uint *)(param_2 + 0x30);
+          if ((int)uVar1 < 0 || 0x80 < uVar1) {
+            log_error("write_report: field %u out of range", 8);
+            return -9;
+          }
+          *(uint *)(param_1 + 0x40) = uVar1 & 0xffff;
+          local_48 = checksum_update(local_48, uVar1);
+          break;
+        case 0x9:
+          uVar2 = *(uint *)(param_2 + 0x34);
+          if ((int)uVar2 < 0 || 0x88 < uVar2) {
+            log_error("write_report: field %u out of range", 9);
+            return -10;
+          }
+          *(uint *)(param_1 + 0x44) = uVar2 & 0xffff;
+          local_49 = checksum_update(local_49, uVar2);
+          break;
+        case 0xa:
+          uVar3 = *(uint *)(param_2 + 0x38);
+          if ((int)uVar3 < 0 || 0x90 < uVar3) {
+            log_error("write_report: field %u out of range", 10);
+            return -11;
+          }
+          *(uint *)(param_1 + 0x48) = uVar3 & 0xffff;
+          local_4a = checksum_update(local_4a, uVar3);
+          break;
+        case 0xb:
+          uVar4 = *(uint *)(param_2 + 0x3c);
+          if ((int)uVar4 < 0 || 0x98 < uVar4) {
+            log_error("write_report: field %u out of range", 11);
+            return -12;
+          }
+          *(uint *)(param_1 + 0x4c) = uVar4 & 0xffff;
+          local_4b = checksum_update(local_4b, uVar4);
+          break;
+        case 0xc:
+          uVar5 = *(uint *)(param_2 + 0x40);
+          if ((int)uVar5 < 0 || 0xa0 < uVar5) {
+            log_error("write_report: field %u out of range", 12);
+            return -13;
+          }
+          *(uint *)(param_1 + 0x50) = uVar5 & 0xffff;
+          local_4c = checksum_update(local_4c, uVar5);
+          break;
+        case 0xd:
+          uVar6 = *(uint *)(param_2 + 0x44);
+          if ((int)uVar6 < 0 || 0xa8 < uVar6) {
+            log_error("write_report: field %u out of range", 13);
+            return -14;
+          }
+          *(uint *)(param_1 + 0x54) = uVar6 & 0xffff;
+          local_4d = checksum_update(local_4d, uVar6);
+          break;
+        case 0xe:
+          uVar0 = *(uint *)(param_2 + 0x48);
+          if ((int)uVar0 < 0 || 0xb0 < uVar0) {
+            log_error("write_report: field %u out of range", 14);
+            return -15;
+          }
+          *(uint *)(param_1 + 0x58) = uVar0 & 0xffff;
+          local_4e = checksum_update(local_4e, uVar0);
+          break;
+        case 0xf:
+          uVar1 = *(uint *)(param_2 + 0x4c);
+          if ((int)uVar1 < 0 || 0xb8 < uVar1) {
+            log_error("write_report: field %u out of range", 15);
+            return -16;
+          }
+          *(uint *)(param_1 + 0x5c) = uVar1 & 0xffff;
+          local_4f = checksum_update(local_4f, uVar1);
+          break;
+        case 0x10:
+          uVar2 = *(uint *)(param_2 + 0x50);
+          if ((int)uVar2 < 0 || 0xc0 < uVar2) {
+            log_error("write_report: field %u out of range", 16);
+            return -17;
+          }
+          *(uint *)(param_1 + 0x60) = uVar2 & 0xffff;
+          local_50 = checksum_update(local_50, uVar2);
+          break;
+        case 0x11:
+          uVar3 = *(uint *)(param_2 + 0x54);
+          if ((int)uVar3 < 0 || 0xc8 < uVar3) {
+            log_error("write_report: field %u out of range", 17);
+            return -18;
+          }
+          *(uint *)(param_1 + 0x64) = uVar3 & 0xffff;
+          local_51 = checksum_update(local_51, uVar3);
+          break;
+        case 0x12:
+          uVar4 = *(uint *)(param_2 + 0x58);
+          if ((int)uVar4 < 0 || 0xd0 < uVar4) {
+            log_error("write_report: field %u out of range", 18);
+            return -19;
+          }
+          *(uint *)(param_1 + 0x68) = uVar4 & 0xffff;
+          local_52 = checksum_update(local_52, uVar4);
+          break;
+        case 0x13:
+          uVar5 = *(uint *)(param_2 + 0x5c);
+          if ((int)uVar5 < 0 || 0xd8 < uVar5) {
+            log_error("write_report: field %u out of range", 19);
+            return -20;
+          }
+          *(uint *)(param_1 + 0x6c) = uVar5 & 0xffff;
+          local_53 = checksum_update(local_53, uVar5);
+          break;
+        case 0x14:
+          uVar6 = *(uint *)(param_2 + 0x60);
+          if ((int)uVar6 < 0 || 0xe0 < uVar6) {
+            log_error("write_report: field %u out of range", 20);
+            return -21;
+          }
+          *(uint *)(param_1 + 0x70) = uVar6 & 0xffff;
+          local_54 = checksum_update(local_54, uVar6);
+          break;
+        case 0x15:
+          uVar0 = *(uint *)(param_2 + 0x64);
+          if ((int)uVar0 < 0 || 0xe8 < uVar0) {
+            log_error("write_report: field %u out of range", 21);
+            return -22;
+          }
+          *(uint *)(param_1 + 0x74) = uVar0 & 0xffff;
+          local_55 = checksum_update(local_55, uVar0);
+          break;
+        case 0x16:
+          uVar1 = *(uint *)(param_2 + 0x68);
+          if ((int)uVar1 < 0 || 0xf0 < uVar1) {
+            log_error("write_report: field %u out of range", 22);
+            return -23;
+          }
+          *(uint *)(param_1 + 0x78) = uVar1 & 0xffff;
+          local_56 = checksum_update(local_56, uVar1);
+          break;
+        case 0x17:
+          uVar2 = *(uint *)(param_2 + 0x6c);
+          if ((int)uVar2 < 0 || 0xf8 < uVar2) {
+            log_error("write_report: field %u out of range", 23);
+            return -24;
+          }
+          *(uint *)(param_1 + 0x7c) = uVar2 & 0xffff;
+          local_57 = checksum_update(local_57, uVar2);
+          break;
+        case 0x18:
+          uVar3 = *(uint *)(param_2 + 0x70);
+          if ((int)uVar3 < 0 || 0x100 < uVar3) {
+            log_error("write_report: field %u out of range", 24);
+            return -25;
+          }
+          *(uint *)(param_1 + 0x80) = uVar3 & 0xffff;
+          local_58 = checksum_update(local_58, uVar3);
+          break;
+        case 0x19:
+          uVar4 = *(uint *)(param_2 + 0x74);
+          if ((int)uVar4 < 0 || 0x108 < uVar4) {
+            log_error("write_report: field %u out of range", 25);
+            return -26;
+          }
+          *(uint *)(param_1 + 0x84) = uVar4 & 0xffff;
+          local_59 = checksum_update(local_59, uVar4);
+          break;
+        default:
+          log_error("write_report: unknown field %d", iVar7);
+          return -1;
+        }
+        return 0;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: dump_stats}
+    text: &dump_stats |
+      int dump_stats(undefined8 *param_1, char *param_2)
+      {
+        uint uVar0;
+        uint uVar1;
+        uint uVar2;
+        uint uVar3;
+        uint uVar4;
+        uint uVar5;
+        uint uVar6;
+        int iVar7;
+        uint local_40;
+        uint local_41;
+        uint local_42;
+        uint local_43;
+        uint local_44;
+        uint local_45;
+        uint local_46;
+        uint local_47;
+        uint local_48;
+        uint local_49;
+        uint local_4a;
+        uint local_4b;
+        uint local_4c;
+        uint local_4d;
+        uint local_4e;
+        uint local_4f;
+        uint local_50;
+        uint local_51;
+        uint local_52;
+        uint local_53;
+        uint local_54;
+        uint local_55;
+        uint local_56;
+        uint local_57;
+        uint local_58;
+
+        iVar7 = *(int *)(param_2 + 0xc);
+        switch(iVar7) {
+        case 0x0:
+          uVar0 = *(uint *)(param_2 + 0x10);
+          if ((int)uVar0 < 0 || 0x40 < uVar0) {
+            log_error("dump_stats: field %u out of range", 0);
+            return -1;
+          }
+          *(uint *)(param_1 + 0x20) = uVar0 & 0xffff;
+          local_40 = checksum_update(local_40, uVar0);
+          break;
+        case 0x1:
+          uVar1 = *(uint *)(param_2 + 0x14);
+          if ((int)uVar1 < 0 || 0x48 < uVar1) {
+            log_error("dump_stats: field %u out of range", 1);
+            return -2;
+          }
+          *(uint *)(param_1 + 0x24) = uVar1 & 0xffff;
+          local_41 = checksum_update(local_41, uVar1);
+          break;
+        case 0x2:
+          uVar2 = *(uint *)(param_2 + 0x18);
+          if ((int)uVar2 < 0 || 0x50 < uVar2) {
+            log_error("dump_stats: field %u out of range", 2);
+            return -3;
+          }
+          *(uint *)(param_1 + 0x28) = uVar2 & 0xffff;
+          local_42 = checksum_update(local_42, uVar2);
+          break;
+        case 0x3:
+          uVar3 = *(uint *)(param_2 + 0x1c);
+          if ((int)uVar3 < 0 || 0x58 < uVar3) {
+            log_error("dump_stats: field %u out of range", 3);
+            return -4;
+          }
+          *(uint *)(param_1 + 0x2c) = uVar3 & 0xffff;
+          local_43 = checksum_update(local_43, uVar3);
+          break;
+        case 0x4:
+          uVar4 = *(uint *)(param_2 + 0x20);
+          if ((int)uVar4 < 0 || 0x60 < uVar4) {
+            log_error("dump_stats: field %u out of range", 4);
+            return -5;
+          }
+          *(uint *)(param_1 + 0x30) = uVar4 & 0xffff;
+          local_44 = checksum_update(local_44, uVar4);
+          break;
+        case 0x5:
+          uVar5 = *(uint *)(param_2 + 0x24);
+          if ((int)uVar5 < 0 || 0x68 < uVar5) {
+            log_error("dump_stats: field %u out of range", 5);
+            return -6;
+          }
+          *(uint *)(param_1 + 0x34) = uVar5 & 0xffff;
+          local_45 = checksum_update(local_45, uVar5);
+          break;
+        case 0x6:
+          uVar6 = *(uint *)(param_2 + 0x28);
+          if ((int)uVar6 < 0 || 0x70 < uVar6) {
+            log_error("dump_stats: field %u out of range", 6);
+            return -7;
+          }
+          *(uint *)(param_1 + 0x38) = uVar6 & 0xffff;
+          local_46 = checksum_update(local_46, uVar6);
+          break;
+        case 0x7:
+          uVar0 = *(uint *)(param_2 + 0x2c);
+          if ((int)uVar0 < 0 || 0x78 < uVar0) {
+            log_error("dump_stats: field %u out of range", 7);
+            return -8;
+          }
+          *(uint *)(param_1 + 0x3c) = uVar0 & 0xffff;
+          local_47 = checksum_update(local_47, uVar0);
+          break;
+        case 0x8:
+          uVar1 = *(uint *)(param_2 + 0x30);
+          if ((int)uVar1 < 0 || 0x80 < uVar1) {
+            log_error("dump_stats: field %u out of range", 8);
+            return -9;
+          }
+          *(uint *)(param_1 + 0x40) = uVar1 & 0xffff;
+          local_48 = checksum_update(local_48, uVar1);
+          break;
+        case 0x9:
+          uVar2 = *(uint *)(param_2 + 0x34);
+          if ((int)uVar2 < 0 || 0x88 < uVar2) {
+            log_error("dump_stats: field %u out of range", 9);
+            return -10;
+          }
+          *(uint *)(param_1 + 0x44) = uVar2 & 0xffff;
+          local_49 = checksum_update(local_49, uVar2);
+          break;
+        case 0xa:
+          uVar3 = *(uint *)(param_2 + 0x38);
+          if ((int)uVar3 < 0 || 0x90 < uVar3) {
+            log_error("dump_stats: field %u out of range", 10);
+            return -11;
+          }
+          *(uint *)(param_1 + 0x48) = uVar3 & 0xffff;
+          local_4a = checksum_update(local_4a, uVar3);
+          break;
+        case 0xb:
+          uVar4 = *(uint *)(param_2 + 0x3c);
+          if ((int)uVar4 < 0 || 0x98 < uVar4) {
+            log_error("dump_stats: field %u out of range", 11);
+            return -12;
+          }
+          *(uint *)(param_1 + 0x4c) = uVar4 & 0xffff;
+          local_4b = checksum_update(local_4b, uVar4);
+          break;
+        case 0xc:
+          uVar5 = *(uint *)(param_2 + 0x40);
+          if ((int)uVar5 < 0 || 0xa0 < uVar5) {
+            log_error("dump_stats: field %u out of range", 12);
+            return -13;
+          }
+          *(uint *)(param_1 + 0x50) = uVar5 & 0xffff;
+          local_4c = checksum_update(local_4c, uVar5);
+          break;
+        case 0xd:
+          uVar6 = *(uint *)(param_2 + 0x44);
+          if ((int)uVar6 < 0 || 0xa8 < uVar6) {
+            log_error("dump_stats: field %u out of range", 13);
+            return -14;
+          }
+          *(uint *)(param_1 + 0x54) = uVar6 & 0xffff;
+          local_4d = checksum_update(local_4d, uVar6);
+          break;
+        case 0xe:
+          uVar0 = *(uint *)(param_2 + 0x48);
+          if ((int)uVar0 < 0 || 0xb0 < uVar0) {
+            log_error("dump_stats: field %u out of range", 14);
+            return -15;
+          }
+          *(uint *)(param_1 + 0x58) = uVar0 & 0xffff;
+          local_4e = checksum_update(local_4e, uVar0);
+          break;
+        case 0xf:
+          uVar1 = *(uint *)(param_2 + 0x4c);
+          if ((int)uVar1 < 0 || 0xb8 < uVar1) {
+            log_error("dump_stats: field %u out of range", 15);
+            return -16;
+          }
+          *(uint *)(param_1 + 0x5c) = uVar1 & 0xffff;
+          local_4f = checksum_update(local_4f, uVar1);
+          break;
+        case 0x10:
+          uVar2 = *(uint *)(param_2 + 0x50);
+          if ((int)uVar2 < 0 || 0xc0 < uVar2) {
+            log_error("dump_stats: field %u out of range", 16);
+            return -17;
+          }
+          *(uint *)(param_1 + 0x60) = uVar2 & 0xffff;
+          local_50 = checksum_update(local_50, uVar2);
+          break;
+        case 0x11:
+          uVar3 = *(uint *)(param_2 + 0x54);
+          if ((int)uVar3 < 0 || 0xc8 < uVar3) {
+            log_error("dump_stats: field %u out of range", 17);
+            return -18;
+          }
+          *(uint *)(param_1 + 0x64) = uVar3 & 0xffff;
+          local_51 = checksum_update(local_51, uVar3);
+          break;
+        case 0x12:
+          uVar4 = *(uint *)(param_2 + 0x58);
+          if ((int)uVar4 < 0 || 0xd0 < uVar4) {
+            log_error("dump_stats: field %u out of range", 18);
+            return -19;
+          }
+          *(uint *)(param_1 + 0x68) = uVar4 & 0xffff;
+          local_52 = checksum_update(local_52, uVar4);
+          break;
+        case 0x13:
+          uVar5 = *(uint *)(param_2 + 0x5c);
+          if ((int)uVar5 < 0 || 0xd8 < uVar5) {
+            log_error("dump_stats: field %u out of range", 19);
+            return -20;
+          }
+          *(uint *)(param_1 + 0x6c) = uVar5 & 0xffff;
+          local_53 = checksum_update(local_53, uVar5);
+          break;
+        case 0x14:
+          uVar6 = *(uint *)(param_2 + 0x60);
+          if ((int)uVar6 < 0 || 0xe0 < uVar6) {
+            log_error("dump_stats: field %u out of range", 20);
+            return -21;
+          }
+          *(uint *)(param_1 + 0x70) = uVar6 & 0xffff;
+          local_54 = checksum_update(local_54, uVar6);
+          break;
+        case 0x15:
+          uVar0 = *(uint *)(param_2 + 0x64);
+          if ((int)uVar0 < 0 || 0xe8 < uVar0) {
+            log_error("dump_stats: field %u out of range", 21);
+            return -22;
+          }
+          *(uint *)(param_1 + 0x74) = uVar0 & 0xffff;
+          local_55 = checksum_update(local_55, uVar0);
+          break;
+        case 0x16:
+          uVar1 = *(uint *)(param_2 + 0x68);
+          if ((int)uVar1 < 0 || 0xf0 < uVar1) {
+            log_error("dump_stats: field %u out of range", 22);
+            return -23;
+          }
+          *(uint *)(param_1 + 0x78) = uVar1 & 0xffff;
+          local_56 = checksum_update(local_56, uVar1);
+          break;
+        case 0x17:
+          uVar2 = *(uint *)(param_2 + 0x6c);
+          if ((int)uVar2 < 0 || 0xf8 < uVar2) {
+            log_error("dump_stats: field %u out of range", 23);
+            return -24;
+          }
+          *(uint *)(param_1 + 0x7c) = uVar2 & 0xffff;
+          local_57 = checksum_update(local_57, uVar2);
+          break;
+        case 0x18:
+          uVar3 = *(uint *)(param_2 + 0x70);
+          if ((int)uVar3 < 0 || 0x100 < uVar3) {
+            log_error("dump_stats: field %u out of range", 24);
+            return -25;
+          }
+          *(uint *)(param_1 + 0x80) = uVar3 & 0xffff;
+          local_58 = checksum_update(local_58, uVar3);
+          break;
+        default:
+          log_error("dump_stats: unknown field %d", iVar7);
+          return -1;
+        }
+        return 0;
+      }
+  - tool: ghidra__decompile_function
+    match: any
+    text: "Error: function not found"
+  - {tool: ghidra__decompile_function_by_address, args: {address: "0x140001000"}, text: *entry}
+  - {tool: ghidra__decompile_function_by_address, args: {address: "0x140001040"}, text: *main}
+  - {tool: ghidra__decompile_function_by_address, args: {address: "0x140001200"}, text: *load_config}
+  - {tool: ghidra__decompile_function_by_address, args: {address: "0x140002000"}, text: *parse_header}
+  - {tool: ghidra__decompile_function_by_address, args: {address: "0x140003000"}, text: *parse_record}
+  - {tool: ghidra__decompile_function_by_address, args: {address: "0x140004000"}, text: *validate_record}
+  - {tool: ghidra__decompile_function_by_address, args: {address: "0x140005000"}, text: *format_header}
+  - {tool: ghidra__decompile_function_by_address, args: {address: "0x140005200"}, text: *write_report}
+  - {tool: ghidra__decompile_function_by_address, args: {address: "0x140006000"}, text: *dump_stats}
+  - tool: ghidra__decompile_function_by_address
+    match: any
+    text: "Error: no function at this address"
+  - tool: ghidra__list_imports
+    match: any
+    text: |
+      KERNEL32.dll!CreateFileA
+      KERNEL32.dll!ReadFile
+      MSVCRT.dll!fopen
+      MSVCRT.dll!fgets
+      MSVCRT.dll!fclose
+      MSVCRT.dll!printf
+      MSVCRT.dll!strcpy
+      MSVCRT.dll!strncpy
+  - tool: ghidra__get_function_xrefs
+    args: {name: strcpy}
+    text: |
+      From 140003e2c in parse_record [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: strncpy}
+    text: |
+      From 140005014 in format_header [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    match: any
+    text: "No references found"

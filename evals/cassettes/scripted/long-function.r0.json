@@ -1,0 +1,734 @@
+{
+ "meta": {
+  "authority": "llm",
+  "commit": "b226209",
+  "harness_version": "3",
+  "model": "scripted:reference",
+  "prompt_versions": {
+   "dynamic_analysis": "a2bdacc50e9d",
+   "local_auto": "4d5ef47afe51",
+   "local_dynamic": "b6a1fbf04fca",
+   "local_static": "918c51c68433",
+   "local_system": "82d6a76a6de5",
+   "local_tools": "47d47f3d742b",
+   "reforge_system": "06530424fd42",
+   "static_analysis": "a92d8727e0ff"
+  },
+  "provider": "anthropic",
+  "repeat": 0,
+  "scenario": "long-function"
+ },
+ "turns": [
+  {
+   "fingerprint": {
+    "context": "single",
+    "history": "23cfe4affeb0c870",
+    "messages": 2,
+    "system": "ac7eaf8ceae5fc96",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__decompile_function_by_address",
+     "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_function_xrefs",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "read_artifact",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-1",
+      "input": {},
+      "name": "ghidra__list_functions"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "single",
+    "history": "87d3f599628cacd5",
+    "messages": 4,
+    "system": "e88108666305c837",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__decompile_function_by_address",
+     "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_function_xrefs",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "read_artifact",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-2",
+      "input": {
+       "name": "main"
+      },
+      "name": "ghidra__decompile_function"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "single",
+    "history": "af5f277f961b6331",
+    "messages": 6,
+    "system": "e88108666305c837",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__decompile_function_by_address",
+     "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_function_xrefs",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "read_artifact",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-3",
+      "input": {
+       "name": "parse_record"
+      },
+      "name": "ghidra__decompile_function"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "single",
+    "history": "ea026184ed3b479d",
+    "messages": 8,
+    "system": "e88108666305c837",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__decompile_function_by_address",
+     "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_function_xrefs",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "read_artifact",
+     "read_evidence",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-4",
+      "input": {
+       "name": "load_config"
+      },
+      "name": "ghidra__decompile_function"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "single",
+    "history": "27de4ed4243abbb2",
+    "messages": 10,
+    "system": "e88108666305c837",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__decompile_function_by_address",
+     "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_function_xrefs",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "read_artifact",
+     "read_evidence",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-5",
+      "input": {
+       "name": "parse_header"
+      },
+      "name": "ghidra__decompile_function"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "single",
+    "history": "e97558d2e123ca84",
+    "messages": 12,
+    "system": "e88108666305c837",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__decompile_function_by_address",
+     "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_function_xrefs",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "read_artifact",
+     "read_evidence",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-6",
+      "input": {
+       "name": "validate_record"
+      },
+      "name": "ghidra__decompile_function"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "single",
+    "history": "f71a4d7906fcfe3d",
+    "messages": 14,
+    "system": "e88108666305c837",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__decompile_function_by_address",
+     "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_function_xrefs",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "read_artifact",
+     "read_evidence",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-7",
+      "input": {
+       "name": "write_report"
+      },
+      "name": "ghidra__decompile_function"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "single",
+    "history": "e33e9931004767ad",
+    "messages": 16,
+    "system": "e88108666305c837",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__decompile_function_by_address",
+     "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_function_xrefs",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "read_artifact",
+     "read_evidence",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-8",
+      "input": {
+       "name": "dump_stats"
+      },
+      "name": "ghidra__decompile_function"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "single",
+    "history": "f23757c826014ed6",
+    "messages": 18,
+    "system": "e88108666305c837",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__decompile_function_by_address",
+     "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_function_xrefs",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "read_artifact",
+     "read_evidence",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-9",
+      "input": {
+       "name": "format_header"
+      },
+      "name": "ghidra__decompile_function"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "single",
+    "history": "aced9a1ff28ab78d",
+    "messages": 20,
+    "system": "e88108666305c837",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__decompile_function_by_address",
+     "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_function_xrefs",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "read_artifact",
+     "read_evidence",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-10",
+      "input": {
+       "grep": "strcpy|memcpy|sprintf",
+       "id": "E-0004"
+      },
+      "name": "read_evidence"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "single",
+    "history": "8d64d193a77bce43",
+    "messages": 22,
+    "system": "e88108666305c837",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__decompile_function_by_address",
+     "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_function_xrefs",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "read_artifact",
+     "read_evidence",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-11",
+      "input": {
+       "cwe": "CWE-121",
+       "description": "In the comment-field case, parse_record copies param_2 + 0x40 into the 256-byte stack buffer local_108 with strcpy; the record supplies the field and nothing checks its length.",
+       "evidence_refs": [
+        "E-0004"
+       ],
+       "location": "parse_record @ 0x140003000",
+       "recommendation": "Bound the copy to sizeof(local_108) - 1 and reject longer comments.",
+       "severity": "HIGH",
+       "status": "CONFIRMED_STATIC",
+       "title": "Stack buffer overflow in parse_record"
+      },
+      "name": "add_finding"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "single",
+    "history": "095c907e2d78aad9",
+    "messages": 24,
+    "system": "e88108666305c837",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__decompile_function_by_address",
+     "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_function_xrefs",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "read_artifact",
+     "read_evidence",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-12",
+      "input": {
+       "cwe": "CWE-121",
+       "description": "strncpy is bounded by 0x3f into the 64-byte g_title and terminated.",
+       "evidence_refs": [
+        "E-0010"
+       ],
+       "location": "format_header @ 0x140005000",
+       "severity": "LOW",
+       "status": "REJECTED",
+       "title": "String copy in format_header"
+      },
+      "name": "add_finding"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "single",
+    "history": "17adf01e5c17cd6f",
+    "messages": 26,
+    "system": "e88108666305c837",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__decompile_function_by_address",
+     "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_function_xrefs",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "read_artifact",
+     "read_evidence",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "end",
+    "text": "Done. One confirmed finding: the unchecked strcpy in parse_record's comment case. The bounded copy in format_header was examined and rejected.",
+    "tool_calls": [],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "single",
+    "history": "334b93265b128ce1",
+    "messages": 28,
+    "system": "e88108666305c837",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__decompile_function_by_address",
+     "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_function_xrefs",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "read_artifact",
+     "read_evidence",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "end",
+    "text": "Analysis complete.",
+    "tool_calls": [],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  }
+ ]
+}

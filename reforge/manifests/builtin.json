@@ -63,6 +63,12 @@
       "cost": "fast"
     },
     {
+      "name": "read_evidence",
+      "risk_class": "safe_read",
+      "capability": "Re-reads a stored tool result of this project by evidence id (offset, length, plain-text grep).",
+      "cost": "fast"
+    },
+    {
       "name": "record_dataflow",
       "risk_class": "write_or_patch",
       "capability": "Records a source-to-sink chain on the project.",

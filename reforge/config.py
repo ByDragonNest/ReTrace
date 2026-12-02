@@ -71,6 +71,9 @@ LOCAL_KEEP_ALIVE = "30m"
 # Cap each tool result fed back into the model history (full output still goes to the logs),
 # to keep the context window from filling up across many steps.
 TOOL_RESULT_MAX_CHARS = 6000
+# Context window of the cloud model (tokens): what the agent's history view is fitted to
+# (reforge/llm_context.py). A local model's is LOCAL_NUM_CTX, or what the server serves.
+CLOUD_CONTEXT_TOKENS = 200000
 # Tools preloaded at the start of every investigation so the agent can act immediately
 # without spending a turn on search_tools. Keep this focused — too many tools confuse
 # small models and bloat the prompt. Empty the list to restore pure lazy retrieval.
@@ -309,6 +312,7 @@ def _export() -> None:
         REPEAT_CALL_LIMIT=s.repeat_call_limit,
         LOOP_STALL_LIMIT=s.loop_stall_limit,
         TOOL_RESULT_MAX_CHARS=s.tool_result_max_chars,
+        CLOUD_CONTEXT_TOKENS=s.cloud_context_tokens,
         LLM_TIMEOUT_S=s.llm_timeout_s,
         LLM_MAX_RETRIES=s.llm_max_retries,
         LOCAL_TIMEOUT_S=s.local_timeout_s,
