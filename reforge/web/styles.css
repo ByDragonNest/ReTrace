@@ -1579,6 +1579,13 @@ pre,.ev-ex,.tl-out,.tool-args,.tool-out,.ap-args pre,.art-result-pre,
 .srv-name{font-family:var(--mono);font-size:var(--fs-mono);font-weight:500;flex:none;color:var(--text)}
 .srv-state{font-size:var(--fs-label);color:var(--muted);flex:none}
 .srv-card.down .srv-state{color:var(--deny)}
+.srv-card.degraded .led{background:var(--gate)}
+.srv-card.degraded .srv-state{color:var(--gate)}
+.srv-reason{margin:calc(-1 * var(--sp-2)) var(--sp-4) var(--sp-3);font-size:var(--fs-label);
+  color:var(--muted)}
+.srv-problem{padding:var(--sp-3) var(--sp-4);border:1px solid var(--line);border-radius:var(--r-md);
+  font-size:var(--fs-label);color:var(--muted);overflow-wrap:anywhere}
+.srv-problem.refused{border-color:var(--deny-line);background:var(--deny-soft);color:var(--text)}
 .srv-meta{flex:1;min-width:0;font-size:var(--fs-label);color:var(--faint);
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .srv-err{margin:0 var(--sp-4) var(--sp-3);font-size:var(--fs-mono-sm);color:var(--muted)}

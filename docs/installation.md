@@ -451,12 +451,16 @@ HTTP plugin in the debugger. The bridge connects whether or not Ghidra runs, so 
 checks the plugin's port on this machine (a TCP connect of at most 0.25 s, repeated after 5 s):
 while nothing listens there, the Servers panel and the team roles report `ghidra degraded (the
 GhidraMCP plugin is not answering; ...)`, and it turns `connected` once you open the target in
-Ghidra. A plugin on another machine (`--allow-remote-ghidra`) is not checked.
+Ghidra. A plugin on another machine (`--allow-remote-ghidra`) is not checked; a remote
+`--ghidra-server` without `--allow-remote-ghidra` is reported `degraded`, because the bridge
+refuses every call to it.
 
 **Permissions.** The catalogue names the commands ReTrace starts with your rights, so on macOS
 and Linux an `mcp.servers.json` that another user could change is not loaded: one that is group-
-or world-writable, or owned by a user other than you (or root). ReTrace then starts with no MCP
-servers and logs one line such as:
+or world-writable, owned by a user other than you (or root), named through a symbolic link, or
+inside a folder (any folder up to `/`) that another user owns or can write without the sticky
+bit, as `ssh` checks its key files. ReTrace then starts with no MCP servers and logs one line
+(once, until the problem changes) such as:
 
 ```
 MCP server catalogue /path/to/mcp.servers.json is not loaded: it is writable by any user and its
@@ -465,8 +469,26 @@ the commands ReTrace starts, so ReTrace starts with no MCP servers until it is f
 Deterministic analysis and reporting still work.
 ```
 
-The same text is in `/api/settings` as `mcp_catalogue_problem`. Run `chmod 600` on the file and
-restart. The packaged default is not checked this way: it is part of the installed code.
+The Servers panel shows the same text above the (empty) server list, and `/api/settings`
+returns it as `mcp_catalogue_problem`. Run `chmod 600` on the file and restart. A copy made on
+Linux with the common `umask 002` is `0664`, group-writable, and is refused the same way.
+
+The packaged default is not checked this way: it is part of the installed code, and is
+recognised by the identity (device and inode) of the file opened, not by its name. Only POSIX
+mode bits and owners are checked: macOS ACLs (`chmod +a`) and Windows ACLs are not, and on
+Windows the check does not run.
+
+**Which programs Frida and fuzz triage may run.** Both run only a native executable inside the
+project's target roots, owned by you, with one link, re-checked right before it runs (and, for a
+Frida spawn, again before the suspended process is resumed). They refuse interpreters and
+launchers by name (Python, shells, `nohup`, `xargs`, `xcrun`, `forfiles`, `msbuild` and similar),
+any file whose SHA-256 equals such a program found on PATH, in the system folders or in the
+Python and Xcode frameworks, and on any OS a Mach-O whose code signature marks it an Apple
+platform binary (read in-process; `codesign` is never run). Microsoft-signed Windows binaries
+are not detected: most of System32 is catalog-signed, which an in-process check cannot read.
+These checks narrow the choice of program; the control is still W2-16's: running the target
+outside a VM always asks the operator, in every safety mode. A Frida trace starts with an
+`instrumented:` line giving the path, process, SHA-256, device and inode of the file it verified.
 
 A server that will not start, crashes, or has no catalogue at all is **not fatal**: the host logs
 it, reports it in the UI, and the deterministic analyzers, the Evidence Graph and the report keep

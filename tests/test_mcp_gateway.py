@@ -1117,6 +1117,46 @@ def test_retrace_unreachable_is_a_tool_error_that_says_what_to_do(retrace_server
     assert said in out and "retry" in out.lower()
 
 
+@pytest.mark.parametrize("tool,kwargs,check", [
+    ("retrace_record_evidence", {"tool": "manual:x", "output": "o"}, "retrace_list_evidence"),
+    ("retrace_add_finding", {"title": "t", "cwe": "CWE-1", "location": "l", "plain": "p",
+                             "description": "d"}, "retrace_findings"),
+    ("retrace_record_dataflow", {"source": "recv", "sink": "strcpy"}, "retrace_graph_gaps"),
+    ("retrace_set_phase", {"phase": "triage"}, "retrace_workflow"),
+])
+def test_a_write_that_timed_out_says_it_may_have_been_applied(retrace_server, tool, kwargs,
+                                                              check):
+    """C2: "Retry once" after a timed-out POST made the harness write twice."""
+    def request(method, url, **kw):
+        raise retrace_server.requests.Timeout("slow")
+
+    retrace_server.requests.request = request
+    out = _harness_refusal(lambda: getattr(retrace_server, tool)(project="p0a1b2", **kwargs))
+    assert "MAY HAVE BEEN" in out and check in out and "Retry once" not in out
+
+
+# The window a refusal is classified on must be the text that is sent (S-L1): redaction shortens,
+# so text cut after redaction reached past the window classified before it.
+_CODE = ("void FUN_00401000(char *param_1) {\n  char local_108[256];\n  strcpy(local_108, "
+         "param_1);\n  if (iVar1 == 0) { return; }\n}\n") * 3
+_SHRINKS = ("x " * 10) + " ".join(["a" * 64] * 24) + " "
+
+
+def test_an_error_is_declared_at_the_class_of_what_is_sent(retrace_server):
+    declared = _answering(retrace_server, 422, {"error": {"message": _SHRINKS + _CODE}})
+    out = _harness_refusal(lambda: retrace_server.retrace_findings(project="p0a1b2"))
+    assert declared[0]["data_class"] == "derived_analysis"
+    assert "strcpy(local_108" in out          # it is sent, so it was declared as code
+
+
+def test_a_result_is_declared_at_the_class_of_what_is_sent(retrace_server):
+    long_shrinking = ("a" * 64 + " ") * 300           # ~19.5k chars, redacts to a few thousand
+    declared = _answering(retrace_server, 200, {"note": long_shrinking + _CODE})
+    out = retrace_server.retrace_list_evidence(project="p0a1b2")
+    assert "strcpy(local_108" in out
+    assert declared[0]["data_class"] in ("derived_analysis", "artifact_bytes")
+
+
 def test_a_successful_result_is_still_text(retrace_server):
     out = retrace_server.retrace_projects()
     assert isinstance(out, str) and json.loads(out) == {"ok": True}
@@ -1141,19 +1181,38 @@ def test_upstream_ghidramcp_2x_tools_are_classified_but_stay_refused(tool):
     assert policy.requires_approval(f"ghidra__{tool}", "autonomous")[0] is True
 
 
-def test_a_classifying_manifest_runs_a_classify_only_tool_at_its_declared_class(tmp_path):
+def test_classify_only_never_changes_a_decision_that_allows_a_tool(tmp_path):
+    """C4: under a classifying manifest a classify-only entry must not lower an undeclared tool
+    below the server default; it only ever describes a refusal."""
+    def resolve(classify_only):
+        (tmp_path / "up.json").write_text(json.dumps({
+            "manifest_version": 1, "server": "up", "version": "2.0.0",
+            "allow_undeclared_tools": True, "default_risk_class": "write_or_patch",
+            "tools": [{"name": "list_functions", "risk_class": "safe_read"}],
+            "classify_only": classify_only,
+        }), encoding="utf-8")
+        return ManifestRegistry(tmp_path).resolve("up", "read_memory")
+
+    with_entry = resolve([{"name": "read_memory", "risk_class": "safe_read",
+                           "capability": "reads the program image"}])
+    without = resolve([])
+    assert with_entry["allowed"] is True and with_entry["risk_class"] == "write_or_patch"
+    assert {k: with_entry[k] for k in ("allowed", "risk_class", "source")} == \
+        {k: without[k] for k in ("allowed", "risk_class", "source")}
+
+
+def test_a_tool_cannot_be_both_allow_listed_and_classify_only(tmp_path):
     (tmp_path / "up.json").write_text(json.dumps({
         "manifest_version": 1, "server": "up", "version": "2.0.0",
-        "allow_undeclared_tools": True, "default_risk_class": "write_or_patch",
-        "tools": [{"name": "list_functions", "risk_class": "safe_read"}],
-        "classify_only": [{"name": "read_memory", "risk_class": "safe_read",
-                           "capability": "reads the program image"}],
+        "tools": [{"name": "read_memory", "risk_class": "safe_read"}],
+        "classify_only": [{"name": "Read_Memory ", "risk_class": "safe_read"}],
     }), encoding="utf-8")
     registry = ManifestRegistry(tmp_path)
-    decision = registry.resolve("up", "read_memory")
-    assert decision["allowed"] is True and decision["risk_class"] == "safe_read"
-    assert decision["capability"] == "reads the program image"
-    # The name floor still applies to a classify-only declaration.
+    assert registry.get("up") is None
+    assert "both allow-listed and classify-only" in registry.errors["up"]
+
+
+def test_a_classify_only_refusal_keeps_the_name_floor(tmp_path):
     (tmp_path / "up.json").write_text(json.dumps({
         "manifest_version": 1, "server": "up", "version": "2.0.0",
         "tools": [{"name": "list_functions", "risk_class": "safe_read"}],

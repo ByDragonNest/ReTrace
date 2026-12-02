@@ -580,45 +580,107 @@ def active_model() -> str:
 #: Why the MCP server catalogue was not loaded, when it was refused for its permissions; "" else.
 #: Reported by `current_settings` so the UI can say it, not only the log.
 SERVERS_CONFIG_PROBLEM = ""
+#: The problem last written to the log, so a refused catalogue is logged once per change and not
+#: on every /api/servers call.
+_LOGGED_CATALOGUE_PROBLEM = ""
 
 #: The catalogue shipped inside the package. It is code, protected like the code next to it, so
-#: the operator-file checks below do not apply to it (an install made with a group-writable umask
-#: would otherwise lose every server).
+#: the operator-file checks below do not apply to it (an install made with a group-writable umask,
+#: Linux's 002 for example, would otherwise lose every server). Recognised by the identity
+#: (device, inode) of the file actually opened, never by its name.
 _PACKAGED_CATALOGUE = Path(__file__).resolve().parent / "mcp.servers.default.json"
+
+_CATALOGUE_TAIL = (" It defines the commands ReTrace starts, so ReTrace starts with no MCP "
+                   "servers until it is fixed. Deterministic analysis and reporting still work.")
+
+
+def _is_packaged_catalogue(st: Any) -> bool:
+    try:
+        packaged = _os.stat(_PACKAGED_CATALOGUE)
+    except OSError:
+        return False
+    ident = (getattr(st, "st_dev", None), getattr(st, "st_ino", None))
+    return None not in ident and ident == (packaged.st_dev, packaged.st_ino)
+
+
+def _folder_problem(path: Path, me: int) -> str:
+    """Why a folder holding the catalogue lets another user replace it, or "" (ssh StrictModes).
+
+    Every folder from the file's own up to `/` must be owned by the analyst or root and not
+    group- or world-writable, unless it has the sticky bit (/tmp): there only an entry's owner
+    may rename or delete it."""
+    import stat as _stat
+
+    try:
+        folder = Path(path).parent.resolve()
+    except OSError as exc:
+        return f"its folder cannot be resolved ({exc})."
+    for current in (folder, *folder.parents):
+        try:
+            st = _os.stat(current)
+        except OSError as exc:
+            return f"its folder {current} cannot be checked ({exc})."
+        if st.st_uid not in (me, 0):
+            return (f"its folder {current} is owned by user id {st.st_uid}, so that user can "
+                    f"replace the file. Fix: move the catalogue to a folder you own (for example "
+                    f"$REFORGE_STATE_DIR), then `chmod 600` it.")
+        mode = _stat.S_IMODE(st.st_mode)
+        if mode & (_stat.S_IWGRP | _stat.S_IWOTH) and not mode & _stat.S_ISVTX:
+            return (f"its folder {current} is writable by others (mode {mode:04o}), so they can "
+                    f"replace the file. Fix: `chmod go-w {current}`, or move the catalogue to a "
+                    f"folder only you can write.")
+    return ""
 
 
 def catalogue_problem(path: Path, st: Any) -> str:
-    """Why an operator's MCP catalogue must not be loaded, from its `os.stat` result; "" when it
-    may be. POSIX only (Windows ACLs are not mode bits).
+    """Why an operator's MCP catalogue must not be loaded, from the `os.fstat` of the opened
+    file; "" when it may be. POSIX mode bits and owners only: macOS ACLs and Windows ACLs are
+    not checked.
 
     The catalogue names the commands ReTrace spawns, with the analyst's rights, for every MCP
-    server. A file another user can write (group- or world-writable) or that another user owns
-    is a way for them to run code as the analyst at the next start. Root may own it (a system
-    install); nobody else but the analyst."""
+    server. A file another user can write (group- or world-writable), that another user owns, or
+    that sits in a folder another user can write, is a way for them to run code as the analyst
+    at the next start. Root may own the file and its folders (a system install); nobody else but
+    the analyst. The packaged default is exempt (see `_PACKAGED_CATALOGUE`)."""
     if _os.name != "posix" or not hasattr(_os, "getuid"):
         return ""
-    try:
-        if Path(path).resolve() == _PACKAGED_CATALOGUE:
-            return ""
-    except OSError:
-        pass
+    if _is_packaged_catalogue(st):
+        return ""
     import stat as _stat
 
     mode = _stat.S_IMODE(st.st_mode)
     me = _os.getuid()
     head = f"MCP server catalogue {path} is not loaded: "
-    tail = (" It defines the commands ReTrace starts, so ReTrace starts with no MCP servers "
-            "until it is fixed. Deterministic analysis and reporting still work.")
     if st.st_uid not in (me, 0):
         return (head + f"it is owned by user id {st.st_uid}, not by you (user id {me}). Fix: "
                 f"check its content, replace it with a copy you own (`cp {path} {path}.new && "
-                f"mv {path}.new {path}`), then `chmod 600 {path}` and restart ReTrace." + tail)
+                f"mv {path}.new {path}`), then `chmod 600 {path}` and restart ReTrace."
+                + _CATALOGUE_TAIL)
     writers = [who for bit, who in ((_stat.S_IWOTH, "any user"), (_stat.S_IWGRP, "its group"))
                if mode & bit]
     if writers:
         return (head + f"it is writable by {' and '.join(writers)} (mode {mode:04o}). Fix: "
-                f"`chmod 600 {path}`, then restart ReTrace." + tail)
+                f"`chmod 600 {path}`, then restart ReTrace." + _CATALOGUE_TAIL)
+    folder = _folder_problem(path, me)
+    if folder:
+        return head + folder + " Then restart ReTrace." + _CATALOGUE_TAIL
     return ""
+
+
+def _open_catalogue(path: Path) -> int:
+    """A read-only descriptor on the catalogue. The last component is never followed when it is
+    a symbolic link (O_NOFOLLOW): the file judged must be the file named."""
+    flags = _os.O_RDONLY | getattr(_os, "O_NOFOLLOW", 0) | getattr(_os, "O_CLOEXEC", 0)
+    return _os.open(str(path), flags)
+
+
+def _catalogue_refused(problem: str) -> Dict[str, Dict[str, Any]]:
+    global SERVERS_CONFIG_PROBLEM, _LOGGED_CATALOGUE_PROBLEM
+    SERVERS_CONFIG_PROBLEM = problem
+    if problem != _LOGGED_CATALOGUE_PROBLEM:
+        _log.error("%s", problem)
+        _LOGGED_CATALOGUE_PROBLEM = problem
+    return {}
 
 
 def load_server_config() -> Dict[str, Dict[str, Any]]:
@@ -628,29 +690,41 @@ def load_server_config() -> Dict[str, Dict[str, Any]]:
     survive: the deterministic analyzers, the Evidence Graph and the report all work without any
     MCP server at all. Raising here used to turn a packaging detail into a dead application.
 
-    An operator's catalogue that another user could have written (`catalogue_problem`) is
-    refused the same way, with the reason and the fix logged and kept in
-    SERVERS_CONFIG_PROBLEM: it defines the commands ReTrace spawns.
+    An operator's catalogue that another user could have written (`catalogue_problem`), or one
+    named through a symbolic link, is refused the same way: the reason and the fix are logged
+    (once per change) and kept in SERVERS_CONFIG_PROBLEM, for /api/settings and the Servers
+    panel. It defines the commands ReTrace spawns.
     """
-    global SERVERS_CONFIG_PROBLEM
+    global SERVERS_CONFIG_PROBLEM, _LOGGED_CATALOGUE_PROBLEM
     SERVERS_CONFIG_PROBLEM = ""
     if not SERVERS_CONFIG.is_file():
         _log.warning("No MCP server catalogue at %s - starting with no MCP servers. "
                      "Deterministic analysis and reporting still work.", SERVERS_CONFIG)
         return {}
     try:
+        try:
+            fd = _open_catalogue(SERVERS_CONFIG)
+        except OSError as exc:
+            import errno
+
+            if exc.errno == errno.ELOOP:
+                return _catalogue_refused(
+                    f"MCP server catalogue {SERVERS_CONFIG} is not loaded: it is a symbolic link, "
+                    "so the file read may not be the file checked. Fix: replace the link with the "
+                    "file itself (`cp` the target over it), `chmod 600` it, then restart "
+                    "ReTrace." + _CATALOGUE_TAIL)
+            raise
         # Checked on the open file, then read from it: the file judged is the file read.
-        with open(SERVERS_CONFIG, "rb") as fh:
+        with _os.fdopen(fd, "rb") as fh:
             problem = catalogue_problem(SERVERS_CONFIG, _os.fstat(fh.fileno()))
             if problem:
-                SERVERS_CONFIG_PROBLEM = problem
-                _log.error("%s", problem)
-                return {}
+                return _catalogue_refused(problem)
             data = json.loads(fh.read().decode("utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         _log.error("MCP server catalogue %s is unreadable (%s) - starting with no MCP servers.",
                    SERVERS_CONFIG, exc)
         return {}
+    _LOGGED_CATALOGUE_PROBLEM = ""
     servers = data.get("mcpServers")
     if not isinstance(servers, dict):
         _log.error("MCP server catalogue %s has no 'mcpServers' object - starting with none.",

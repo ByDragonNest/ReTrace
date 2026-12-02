@@ -162,13 +162,11 @@ _PROBES: Dict[Tuple[str, int], Tuple[float, bool]] = {}
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
-def ghidra_plugin_address(name: str, spec: Dict[str, Any]) -> Optional[Tuple[str, int]]:
-    """(host, port) of the GhidraMCP plugin behind a Ghidra bridge entry, else None.
+def _ghidra_plugin(name: str, spec: Dict[str, Any]) -> Optional[Tuple[str, int, bool]]:
+    """(host, port, remote allowed) of the plugin behind a Ghidra bridge entry, else None.
 
     A bridge entry is one named `ghidra` or one whose script is `bridge_mcp_ghidra.py` (the
-    bundled bridge and upstream's share the name and the `--ghidra-server` flag). Only a plugin
-    on this machine is returned: a remote one is not probed, so the report never waits on the
-    network."""
+    bundled bridge and upstream's share the name and the `--ghidra-server` flag)."""
     from urllib.parse import urlsplit
 
     args = [str(a) for a in (spec.get("args") or [])]
@@ -186,7 +184,22 @@ def ghidra_plugin_address(name: str, spec: Dict[str, Any]) -> Optional[Tuple[str
         port = parts.port or (443 if parts.scheme == "https" else 80)
     except ValueError:
         return None
-    return (host, port) if host in _LOOPBACK_HOSTS else None
+    return host, port, "--allow-remote-ghidra" in args
+
+
+def ghidra_plugin_address(name: str, spec: Dict[str, Any]) -> Optional[Tuple[str, int]]:
+    """(host, port) of the GhidraMCP plugin behind a Ghidra bridge entry, when it is on this
+    machine; else None. A remote plugin is not probed, so the report never waits on the
+    network."""
+    plugin = _ghidra_plugin(name, spec)
+    return (plugin[0], plugin[1]) if plugin and plugin[0] in _LOOPBACK_HOSTS else None
+
+
+def ghidra_remote_refused(name: str, spec: Dict[str, Any]) -> bool:
+    """A Ghidra bridge pointed at a plugin on another machine without --allow-remote-ghidra:
+    the bundled bridge refuses every call (`_check_target`)."""
+    plugin = _ghidra_plugin(name, spec)
+    return bool(plugin) and plugin[0] not in _LOOPBACK_HOSTS and not plugin[2]
 
 
 def plugin_listening(host: str, port: int) -> bool:
@@ -587,7 +600,11 @@ class MCPHost:
                 return "degraded", f"{missing} is not installed; its tools answer an install hint"
             # The Ghidra bridge connects whether or not Ghidra runs, and the plugin may start
             # after it: ask the plugin's port each time (bounded, cached for a few seconds).
-            plugin = ghidra_plugin_address(name, self._servers.get(name) or {})
+            spec = self._servers.get(name) or {}
+            if ghidra_remote_refused(name, spec):
+                return "degraded", ("its --ghidra-server is not on this machine and "
+                                    "--allow-remote-ghidra is not set, so every call is refused")
+            plugin = ghidra_plugin_address(name, spec)
             if plugin and not plugin_listening(*plugin):
                 return "degraded", ("the GhidraMCP plugin is not answering; open the target in "
                                     "Ghidra with the plugin enabled")
