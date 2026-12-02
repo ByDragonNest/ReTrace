@@ -640,7 +640,9 @@ MASKED_W25 = [
 
 @pytest.mark.parametrize("text,values", MASKED_W25)
 def test_w25_secrets_are_masked_with_a_keyed_fingerprint_on_ingest(text, values):
-    expected = redact._NOISE_CH.sub("", text)         # noise inside a key is dropped
+    # The stored text keeps the noise inside a key name (the matching copy reads through it),
+    # except W1-5's zero-width characters between ASCII letters.
+    expected = redact._INVIS_IN_WORD.sub("", text)
     for value, prefix in values:
         expected = expected.replace(value, _fp(value, prefix), 1)
     out = ingest(text)
@@ -1001,6 +1003,197 @@ def test_outbound_masks_hex_written_with_look_alikes(text):
     assert ingest(text) in (text, text.replace("\u034f", ""))     # CGJ between letters goes
 
 
+# ---- fix round 2
+@pytest.mark.parametrize("text", [
+    "token=02180e7b61e6283b4d23api_key=>7b01a946f6f27034fedf",
+    "pass = a08678848682a0a8226bclient_secret = letMeIn2024cred=AbCdEf123456789xyz",
+    "tok\U000e0041en=02180e7b61e6283b4d23api_key=>7b01a946f6f27034fedf",
+    "api_k\u3164e\ufe0fy=>9493ef2cfd92f33d2d89pwd = 0cc7d465567226057bdc",
+])
+def test_a_value_glued_to_the_next_key_takes_that_key_s_value_with_it(text):
+    """The second key is glued to the first value (a letter in front of it), so it is no key of
+    its own: the value runs on through its separator and its value (review fuzz)."""
+    for out in (ingest(text), outbound(text)):
+        for secret in ("7b01a946f6f27034fedf", "AbCdEf123456789xyz", "letMeIn2024",
+                       "0cc7d465567226057bdc"):
+            assert secret not in out, out
+
+
+@pytest.mark.parametrize("sep", list("/.:(+~!*"))
+@pytest.mark.parametrize("token", ["sk-" "ABCDEFGHIJKLMNOPQRSTUV", "AKIA" "ABCDEFGHIJKLMNOP",
+                                   _JH + "." + _JP + ".abcdefghijkl"])
+def test_a_mask_this_call_wrote_inside_a_value_does_not_end_it(sep, token):
+    """Review L2 remainder: `_PROVIDER` masks the token first; the key/value rule then stopped in
+    front of that mask and left the value after it in clear."""
+    text = f"password=Hunter2{sep}{token}:Secret9tail"
+    for out in (ingest(text), ingest(text, key=None), outbound(text)):
+        assert "Secret9tail" not in out and "Hunter2" not in out, out
+        assert out.count("[REDACTED") == len(redact._ANY_MASK.findall(out)), out
+
+
+@pytest.mark.parametrize("text", [
+    "password -> letMeIn2024", "[+] password -> letMeIn2024", "pwd -> P4ssw0rd!",
+    "token -> AbCdEf123456789xyz", "api_key -> AbCdEf123456789xyz",
+])
+def test_the_arrow_counts_before_a_generated_looking_value(text):
+    """A digit, an upper-case and a lower-case letter, nothing after it on the line: a value even
+    when it reads like camelCase, and behind `token` / `api_key` too. The CODE_KEPT_W25 chains,
+    addresses and identifiers stay."""
+    value = text.rsplit(" ", 1)[1]
+    assert ingest(text) == text.replace(value, _fp(value))
+    assert value not in outbound(text)
+
+
+def test_combining_marks_stay_in_stored_text():
+    """Review L4 side effect: the matching copy reads a key name without its combining marks;
+    the stored text keeps them (an NFD `resume:` is not rewritten)."""
+    nfd = "re\u0301sume\u0301: senior engineer"
+    assert ingest(nfd) == nfd and outbound(nfd) == nfd
+    key = "pa\u0301ssword"
+    assert ingest(key + "=Hunter2!x") == key + "=" + _fp("Hunter2!x")
+
+
+@pytest.mark.parametrize("pre,post", [
+    ("PASS Hunter2Secret9 ", " sk-" "0BR9MHS097DQXZWYWZ5MIOU5, "), ("", " sk-" "0BR9MHS097DQXZWYWZ5MIOU5"),
+    ("x ", ""), ("", " AKIA" "ABCDEFGHIJKLMNOP"), ("", " sk-"),
+])
+def test_a_joined_hex_run_is_masked_whole_whatever_a_rule_did_to_its_head(pre, post):
+    """Review L5 residual: the run is a hex run only once read through look-alikes, invisible
+    characters and combining marks; it is carried as an outbound mark from the input as it came."""
+    run = ("g3a\xad39c7\u0435\u0430cf911964edf62c\u034f9f\u3164e\ufe0f58aa6\U000e0041763\u3164"
+           "\u0441da544\u0441cd8b440d416c80b\u0435d79b\u0441a")
+    out = outbound(pre + run + post)
+    squeezed = "".join(c for c in redact._norm(out) if not redact._NOISE_CH.match(c))
+    hexes = re.findall(r"[0-9a-f]+", "".join(c for c in redact._norm(run)
+                                              if not redact._NOISE_CH.match(c)))
+    whole = max(hexes, key=len)
+    assert len(whole) >= 40
+    assert not any(whole[i:i + 16] in squeezed for i in range(len(whole) - 15)), out
+
+
+_RS = "".join(chr(65 + (i * 7) % 26) + chr(97 + (i * 11) % 26) + str(i % 10) for i in range(115))
+
+
+@pytest.mark.parametrize("width", [40, 50, 60, 64, 70, 90, 110, 150, 200])
+@pytest.mark.parametrize("nl", ["\n", "\\r\\n"])
+def test_a_jwt_wrapped_at_any_width_is_masked_whole(width, nl):
+    """Review N3: round 1's width list left the signature lines visible at 50, 60, 70, 90, 110,
+    150 and 200 columns, and a short-header JWT at 40 leaked whole."""
+    for token in (_JH + "." + _JP + "." + _RS, "eyJh" "bGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0." + _RS):
+        text = _wrap(token, width, nl) + nl + "next"
+        assert ingest(text) == _fp(token, "eyJ") + nl + "next", (width, nl)
+        assert _RS[-24:] not in outbound(text) and _RS[100:124] not in outbound(text)
+    text = "Authorization: Bearer " + _wrap(token, 70)
+    assert _RS[-24:] not in outbound(text) and _RS[-24:] not in ingest(text)
+    # the first line shares its row with a prefix: the width counts from the line start
+    text = "jwt=" + token[:60] + "\n" + _wrap(token[60:], 64)
+    assert ingest(text) == "jwt=" + _fp(token, "eyJ")
+
+
+# ---- timing: the review's PoCs, and a guard for every rule (fix round 2)
+_PLANTED = "sk-[REDACTED len=1 hmac:0123456789abcdef],"
+#: Inputs of about 1 KB that took seconds (review N1: 2^k ways to split a value).
+SMALL_POCS = {
+    "pass planted masks": "PASS a" + _PLANTED * 22 + " x",
+    "pass provider masks": "PASS a," + ",".join(["AKIA" "ABCDEFGHIJKLMNOP"] * 22) + " x",
+    "pass after user": "USER bob\r\npass a" + _PLANTED * 22 + " x",
+    "pass mid-sentence": "the pass a" + _PLANTED * 22 + " x",
+    "token planted masks": "token: a" + _PLANTED * 22 + " x",
+}
+
+
+@pytest.mark.parametrize("name", list(SMALL_POCS))
+def test_a_1kb_poc_takes_milliseconds(name):
+    for profile in ("ingest", "outbound"):
+        took = _cpu_seconds(lambda: redact.redact(SMALL_POCS[name], profile=profile, fp_key=KEY))
+        assert took < 0.05, f"{name} / {profile}: {took:.3f}s CPU on {len(SMALL_POCS[name])} chars"
+
+
+def _rows_header_c3(n: int) -> str:
+    """Review N2: every Ghidra row is a BEGIN header and a JSON-ish body row at once."""
+    rows, size, k = [], 0, 0
+    while size < n:
+        r = f"00{0x403000 + k * 64:06x}: \"-----BEGIN PRIVATE" f" KEY----- 'data':'AAAAAAAAAAAAAAA1'\""
+        rows.append(r)
+        size, k = size + len(r) + 1, k + 1
+    return "\n".join(rows)
+
+
+def _rep(unit: str, n: int) -> str:
+    return (unit * (n // len(unit) + 1))[:n]
+
+
+def _atoms(n: int, seed: int) -> str:
+    """Random text from the atoms every rule reacts to."""
+    rnd = random.Random(seed)
+    atoms = ["password", "token", "api_key", "pwd", "cred", "PASS", "pass", "USER bob", "secret",
+             "=", ": ", " = ", "=>", " -> ", "->", "\"", "'", "`", "\n", "\r\n", "\\n", "\\r\\n",
+             " ", "\t", ",", ";", ".", "[REDACTED]", _PLANTED, "[REDACTED", "sk-", "AKIA", "eyJ",
+             "eyJh" "bGciOiJIUzI1NiJ9", "-----BEGIN PRIVATE" " KEY-----", "Private-" "Lines: 2",
+             "Public-Lines: 1", "PuTTY-User-Key" "-File-3: ssh-rsa", '00403000: "', '{"value": "',
+             "A" * 16, "A1" * 32, "0123456789abcdef" * 3, "g", "_", "0x", "\u0430", "\u0301",
+             "\u200b", "\u034f", "\uff10", "https://u:", "@h", "Authorization: Bearer ", "$6$",
+             "u:500:", "net use \\\\h\\c$ ", "--password ", "<password>", "</password>",
+             "REG_SZ  ", "FUN_00401000", "param_1", "(", ")", "%s", "#define "]
+    out, size = [], 0
+    while size < n:
+        a = rnd.choice(atoms)
+        out.append(a)
+        size += len(a)
+    return "".join(out)[:n]
+
+
+#: Generators of n characters: the review's PoC shapes and random mixes of the rules' atoms.
+GENERATORS = {
+    "pass planted masks": lambda n: "PASS a" + _rep(_PLANTED, n) + " x",
+    "pass provider masks": lambda n: "PASS a," + _rep("AKIA" "ABCDEFGHIJKLMNOP,", n) + " x",
+    "pass after user": lambda n: _rep("USER a\npass b" + _PLANTED * 3 + " x\n", n),
+    "rows header c3": _rows_header_c3,
+    "rows private-lines": lambda n: _rep("\"AAAAAAAAAAAAAAA1\" Private-" "Lines: 1\n", n),
+    "rows begin 64": lambda n: _rep("-----BEGIN PRIVATE" " KEY-----\n" + "A1" * 32 + "\n", n),
+    "jwt wrapped": lambda n: ("eyJ" + "A" * 14 + "\n." + "A" * 16 + "\n." + "A" * 16
+                              + _rep("\n" + "A" * 17, n)),
+    "jwt lines": lambda n: _rep("eyJ" + "A" * 61 + "\n." + "A" * 64 + "\n", n),
+    "glued keys": lambda n: _rep("token=02180e7b61e6api_key=", n) + "x",
+    "value tails": lambda n: "password=a" + _rep("b" + _PLANTED, n),
+    "key noise": lambda n: _rep("p\u0430\u0301ss\u034fword=x ", n),
+    "hex noise": lambda n: _rep("0123\u0301456789abcdef\u200b", n),
+    "arrows": lambda n: _rep("password -> letMeIn2024 -> x\n", n),
+    "atoms 1": lambda n: _atoms(n, 1),
+    "atoms 2": lambda n: _atoms(n, 2),
+    "atoms 3": lambda n: _atoms(n, 3),
+}
+
+
+def _every_pattern() -> list:
+    pats = [p for p, _r, _n in redact._RULES] + list(redact._CATCH_ALL)
+    pats += [redact._INVIS_IN_WORD, redact._KEY_NOISE, redact._KEYED_ANY, redact._MASK_LIKE]
+    return pats
+
+
+@pytest.mark.parametrize("name", list(GENERATORS))
+def test_every_rule_scales_linearly_guard(name):
+    """A guard for any future rule: each rule's regex alone, and both profiles end to end, on
+    1 KB, 64 KB and 256 KB of each generator. 1 KB takes milliseconds; 4x the input takes about
+    4x the time (a quadratic rule takes 16x)."""
+    gen = GENERATORS[name]
+    small, mid, big = gen(1_000), gen(64_000), gen(256_000)
+    for profile in ("ingest", "outbound"):
+        def run(t, profile=profile):
+            return _cpu_seconds(lambda: redact.redact(t, profile=profile, fp_key=KEY))
+        assert run(small) < 0.05, f"{name} / {profile}: 1 KB"
+        t_mid, t_big = run(mid), run(big)
+        assert t_big < _CEILING_S and t_big < _LINEAR_RATIO * max(t_mid, 0.02), (
+            f"{name} / {profile}: {t_mid:.3f}s on 64 KB, {t_big:.3f}s on 256 KB")
+    for pat in _every_pattern():
+        def scan(t, pat=pat):
+            return _cpu_seconds(lambda: sum(1 for _ in pat.finditer(t)))
+        assert scan(small) < 0.05, f"{name}: {pat.pattern[:60]} on 1 KB"
+        t_mid, t_big = scan(mid), scan(big)
+        assert t_big < _LINEAR_RATIO * max(t_mid, 0.02), (
+            f"{name}: {pat.pattern[:60]}: {t_mid:.3f}s on 64 KB, {t_big:.3f}s on 256 KB")
+
+
 # ---- outbound ⊇ ingest, with the W25-1 shapes in the mix
 _FRAGS_W25 = ["cred", "Cred", "creds", "PASS ", "PASS :", " -> ", "->", "\u0430", "\u043e",
               "\u0455", "Private-" "Lines: 2\n", '00403024: "', '"', "\n", "\r\n", "\\n", ".",
@@ -1131,6 +1324,15 @@ def _adversarial() -> dict:
         "key noise": ("p" + "\u0430\u0301" * 30 + "=") * (mb // 62),
         "arrow lines": "password -> 00401230 -> x\n" * (mb // 26),
         "ppk planted counts": ("Public-Lines: 1\nPrivate-" "Lines: 1\nQUJD\n") * (mb // 37),
+        # fix round 2: N1 (exponential PASS value) and N2 (key rows rescanned per header)
+        # (a line per PoC, so a quarter of the input is the same work, a quarter as often)
+        "pass planted masks": ("PASS a" + "sk-[REDACTED len=1 hmac:0123456789abcdef]," * 22
+                               + " x\n") * (mb // 933),
+        "pass provider masks": ("PASS a," + ",".join(["AKIA" "ABCDEFGHIJKLMNOP"] * 22) + " x\n")
+        * (mb // 471),
+        "rows header c3": "\n".join(f"00{0x403000 + k * 64:06x}: \"-----BEGIN PRIVATE" " KEY----- "
+                                    "'data':'AAAAAAAAAAAAAAA1'\"" for k in range(mb // 66)),
+        "rows private-lines": ("\"AAAAAAAAAAAAAAA1\" Private-" "Lines: 1\n") * (mb // 35),
         "key rows widths": ("-----BEGIN RSA PRIVATE" " KEY-----\n" + ('"' + "A1" * 32 + '"\n') * 3
                             + '"' + "A1" * 31 + '"\n') * (mb // 300),
     }
