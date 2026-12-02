@@ -832,13 +832,17 @@ class FakeFrida:
 
     def __init__(self, procs):
         self.procs = procs
-        self.spawned, self.attached = [], []
+        self.spawned, self.attached, self.killed = [], [], []
 
     def enumerate_processes(self, scope=None):
         return self.procs
 
     def spawn(self, argv):
+        """A spawned process is listed, suspended, with the image it was started from, as frida
+        lists it (W25-2: the image is re-checked before the process is resumed)."""
         self.spawned.append(list(argv))
+        self.procs = self.procs + [SimpleNamespace(pid=4242, name=os.path.basename(argv[0]),
+                                                   parameters={"path": argv[0]})]
         return 4242
 
     def attach(self, pid):
@@ -850,7 +854,7 @@ class FakeFrida:
         pass
 
     def kill(self, pid):
-        pass
+        self.killed.append(pid)
 
 
 @pytest.fixture()
@@ -861,6 +865,7 @@ def frida_env(monkeypatch, tmp_path):
     target = root / "parser"
     target.write_bytes(b"\x7fELF synthetic, never executed")
     monkeypatch.setenv("REFORGE_TARGET_ROOTS", str(root))
+    monkeypatch.setattr(module, "_PROC_EXE", str(tmp_path / "no-proc" / "{pid}"))  # fake PIDs
     procs = [SimpleNamespace(pid=100, name="parser", parameters={"path": str(target)}),
              SimpleNamespace(pid=200, name="sh", parameters={"path": "/bin/sh"}),
              SimpleNamespace(pid=300, name="dup", parameters={"path": str(target)}),

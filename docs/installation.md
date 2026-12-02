@@ -447,7 +447,62 @@ still has the Ghidra `PATH/TO/...` placeholder: copy the new entries across, or 
 The `findings`, `libs` and `floss` servers were removed (W1-9). ReTrace refuses to start a
 catalogue entry with one of those names, so delete them from an older `mcp.servers.json`.
 **Ghidra** needs the GhidraMCP plugin in Ghidra (the bridge is bundled); **x64dbg** needs its
-HTTP plugin in the debugger.
+HTTP plugin in the debugger. The bridge connects whether or not Ghidra runs, so ReTrace also
+checks the plugin's port on this machine (a TCP connect of at most 0.25 s, repeated after 5 s):
+while nothing listens there, the Servers panel and the team roles report `ghidra degraded (the
+GhidraMCP plugin is not answering; ...)`, and it turns `connected` once you open the target in
+Ghidra. A plugin on another machine (`--allow-remote-ghidra`) is not checked; a remote
+`--ghidra-server` without `--allow-remote-ghidra` is reported `degraded`, because the bridge
+refuses every call to it.
+
+**Permissions.** The catalogue names the commands ReTrace starts with your rights, so on macOS
+and Linux an `mcp.servers.json` that another user could change is not loaded: one that is group-
+or world-writable, owned by a user other than you (or root), named through a symbolic link, not
+a regular file (a FIFO cannot hang start-up), or inside a folder that another user owns or can
+write without the sticky bit, as `ssh` checks its key files. Every folder up to `/` is checked,
+both along the path as written and along the path with its links resolved, so a folder link
+sitting in a shared folder is refused too. ReTrace then starts with no MCP servers and logs one line
+(once, until the problem changes) such as:
+
+```
+MCP server catalogue /path/to/mcp.servers.json is not loaded: it is writable by any user and its
+group (mode 0666). Fix: `chmod 600 /path/to/mcp.servers.json`, then restart ReTrace. It defines
+the commands ReTrace starts, so ReTrace starts with no MCP servers until it is fixed.
+Deterministic analysis and reporting still work.
+```
+
+The Servers panel shows the same text above the (empty) server list, and `/api/settings`
+returns it as `mcp_catalogue_problem`. Run `chmod 600` on the file and restart. A copy made on
+Linux with the common `umask 002` is `0664`, group-writable, and is refused the same way.
+
+The packaged default is not checked this way: it is part of the installed code, and is
+recognised by the identity (device and inode) of the file opened, not by its name. Only POSIX
+mode bits and owners are checked: macOS ACLs (`chmod +a`) and Windows ACLs are not, and on
+Windows the check does not run.
+
+**Which programs Frida and fuzz triage may run.** Both run only a native executable inside the
+project's target roots, owned by you, with one link, re-checked right before it runs (and, for a
+Frida spawn, again before the suspended process is resumed). They refuse interpreters and
+launchers by name (Python, shells, `nohup`, `xargs`, `xcrun`, `tar`, `rsync`, `zip`, `forfiles`,
+`msbuild` and similar), any file whose SHA-256 equals such a program found on PATH, in the
+system folders or in the Python and Xcode frameworks, and on any OS a Mach-O whose code
+signature marks it an Apple platform binary. All checks read the one file opened. The Mach-O
+signature is parsed in-process (`codesign` is never run) and fails closed: a Mach-O whose
+architectures (more than 64) or signature cannot be read is refused, and so, on a Mac, is an
+unsigned arm64 slice. A Frida trace starts with an `instrumented:` line giving the path, process,
+SHA-256, device and inode of the file it verified; its `signing` identifier and team id are read
+from the file and marked `"verified": false`, because anyone can sign with any name.
+
+These checks narrow the choice of program; they are not the control. The name check in
+particular guards against a model steered into running a system tool; it is not a security
+boundary. If the product under assessment happens to carry such a name (a vendor's patched
+`scp`, say), copy it under another name inside the target root and point at the copy. Known gaps: a modified
+copy of an interpreter (one byte changed), an Apple binary re-signed ad hoc (which clears the
+platform flag), interpreters installed off PATH by pyenv, conda, nvm or uv, Microsoft-signed
+Windows binaries (most of System32 is catalog-signed, which an in-process check cannot read),
+and on macOS and Windows the spawn check trusts the image path Frida reports (Linux also compares
+`/proc/<pid>/exe`). The control is W2-16's: running the target outside a VM always asks the
+operator, in every safety mode.
 
 A server that will not start, crashes, or has no catalogue at all is **not fatal**: the host logs
 it, reports it in the UI, and the deterministic analyzers, the Evidence Graph and the report keep
