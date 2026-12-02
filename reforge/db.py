@@ -248,6 +248,9 @@ def list_projects() -> List[Dict[str, Any]]:
             "name": row["name"],
             "created": row["created"],
             "updated": row["updated"],
+            # As `_summary` has it: an empty owner is how a `project:share` holder finds the
+            # projects that still need one (`POST /api/projects/{pid}/owner`).
+            "owner": payload.get("owner", "") or "",
             "findings": len(payload.get("findings", []) or []),
             "messages": len(payload.get("messages", []) or []),
             "usage": payload.get("llm_usage", []) or [],

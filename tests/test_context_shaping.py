@@ -585,6 +585,25 @@ def test_a_secret_split_across_pages_never_passes_the_outbound_mask(env):
             assert visible in (0, 64) or visible < 17, (split, visible)   # whole or none
 
 
+@pytest.mark.parametrize("glue", ["key_", "g", "0x", "s_"])
+def test_a_glued_hex_secret_split_across_pages_never_passes_the_outbound_mask(env, glue):
+    """W25-1 (M-06): the outbound hex mask now bounds a run by any non-hex character, so a run
+    glued to a letter (`key_<64 hex>`) is masked whole. A page cut keeps it whole too: the hex
+    run lies inside one run of token characters (`safe_bounds`). Before, `\\b` let it through."""
+    text = ("x " * 50) + glue + _HEX64 + "_tail " + ("y " * 3000)
+    assert _hex_run(_sent(text)) < 40
+    s, _res = _one_result(env, text=text)
+    eid = s.evidence[0]["id"]
+    at = text.index(_HEX64)
+    for split in range(at - len(glue) - 3, at + 70, 3):
+        for args in ({"offset": 0, "length": split}, {"offset": split, "length": 200}):
+            out, err = agent.read_evidence(s, {"id": eid, **args})
+            assert not err
+            assert _hex_run(_sent(out)) < 40, (split, out[:300])
+            assert _hex_run(out) in (0, 64) or _hex_run(out) < 17, (split, out[:300])
+    assert _hex_run(_sent(llm_context.clip(("q " * 55) + glue + _HEX64, 120))) < 40
+
+
 def test_grep_rows_and_stub_lines_never_end_inside_a_secret(env):
     line = ("x " * 110) + _HEX64 + " end"            # the hex straddles the 240-character row cut
     s, _res = _one_result(env, text=line + "\n" + ("z " * 4000))

@@ -63,21 +63,44 @@ def test_config_set_never_stores_a_secret(tmp_path, capsys, monkeypatch):
 
 
 def test_switching_to_team_hardens_and_says_so(tmp_path, capsys, monkeypatch):
-    """The documented command for a shared install. The hardening is the model's, not the CLI's:
-    the file it writes already carries the forced values, so a start-up that reads it cannot
-    come up relaxed."""
+    """The documented command for a shared install. The hardening is the model's, not the CLI's,
+    and it is applied every time the file is read: a start-up that reads it cannot come up
+    relaxed. The file holds what the operator set (W25-3: it used to carry the forced values
+    too, which then stayed behind when the profile was switched back)."""
+    from reforge import settings as settings_mod
+
     monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
     assert cli.main(["config", "set", "deployment_profile", "team"]) == 0
     saved = json.loads((tmp_path / "settings.json").read_text())
-    assert saved["deployment_profile"] == "team"
-    assert saved["auth_trust_localhost"] is False
-    assert saved["allow_unisolated_execution"] is False
-    assert saved["operating_profile"] == "hybrid"
+    assert saved == {"deployment_profile": "team"}
+    s, _notes, _dropped = settings_mod.load_report(tmp_path)
+    assert s.deployment_profile == "team"
+    assert s.auth_trust_localhost is False
+    assert s.allow_unisolated_execution is False
+    assert s.operating_profile == "hybrid"
+
+
+def test_switching_back_to_workstation_does_not_keep_the_team_values(tmp_path, monkeypatch):
+    """Review finding: `config set` started from the team-forced effective settings and saved all
+    of them, so going back to workstation persisted hybrid, no loopback trust and no unisolated
+    execution as if chosen."""
+    from reforge import settings as settings_mod
+
+    monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
+    (tmp_path / "settings.json").write_text(json.dumps({"deployment_profile": "team",
+                                                        "local_model": "kept"}))
+    monkeypatch.setattr(config, "SETTINGS", settings_mod.load_report(tmp_path)[0])
+    assert cli.main(["config", "set", "deployment_profile", "workstation"]) == 0
+    saved = json.loads((tmp_path / "settings.json").read_text())
+    assert saved == {"deployment_profile": "workstation", "local_model": "kept"}
+    s, _notes, _dropped = settings_mod.load_report(tmp_path, environ={})
+    assert (s.operating_profile, s.auth_trust_localhost, s.allow_unisolated_execution) == (
+        settings_mod.Settings().operating_profile, True, True)
 
 
 def test_a_value_the_profile_forces_back_is_reported(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
-    monkeypatch.setattr(config, "SETTINGS", config.SETTINGS.model_copy(update={"deployment_profile": "team"}))
+    (tmp_path / "settings.json").write_text(json.dumps({"deployment_profile": "team"}))
     assert cli.main(["config", "set", "auth_trust_localhost", "true"]) == 0
     out = capsys.readouterr().out
     assert "auth_trust_localhost = False" in out and "forced" in out

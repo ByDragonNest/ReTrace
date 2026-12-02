@@ -67,15 +67,27 @@ def cmd_config_set(args: argparse.Namespace) -> int:
     if key not in settings_mod.Settings.model_fields:
         print(f"unknown setting '{key}'. `retrace config show` lists the valid ones.", file=sys.stderr)
         return 2
-    current = config.SETTINGS.model_dump()
+    requested = _parse_value(args.value)
+    # Validated on its own and written on its own. This used to start from the EFFECTIVE settings
+    # (team-forced values, environment values, defaults) and save all of them: `config set
+    # deployment_profile workstation` on a team install then persisted hybrid, no loopback trust
+    # and no unisolated execution as if the operator had chosen them (W25-3).
     try:
-        candidate = settings_mod.Settings(**{**current, key: _parse_value(args.value)})
+        value = settings_mod.Settings(**{key: requested}).model_dump(mode="json")[key]
     except Exception as exc:  # pydantic ValidationError, kept generic so the message is the model's
-        print(f"rejected: {exc}", file=sys.stderr)
+        print(f"rejected: {settings_mod.describe_errors(exc)}", file=sys.stderr)
         return 2
-    path = candidate.save(config.STATE_ROOT)
-    effective = getattr(candidate, key)
-    note = "" if effective == _parse_value(args.value) else f"  (forced to {effective!r} by the {candidate.deployment_profile} profile)"
+    try:
+        path = settings_mod.Settings().save(config.STATE_ROOT, changes={key: value})
+    except ValueError as exc:
+        print(f"not saved: {exc}", file=sys.stderr)
+        return 2
+    effective_settings, _notes, _dropped = settings_mod.load_report(config.STATE_ROOT)
+    effective = getattr(effective_settings, key)
+    note = ""
+    if effective != value:
+        note = (f"  (forced to {effective!r} by the {effective_settings.deployment_profile} "
+                "profile or the environment)")
     print(f"{key} = {effective!r}{note}\nsaved to {path}")
     return 0
 
