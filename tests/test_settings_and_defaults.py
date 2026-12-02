@@ -81,11 +81,20 @@ def test_invalid_settings_are_rejected(kwargs):
         Settings(**kwargs)
 
 
-def test_a_broken_settings_file_falls_back_to_safe_defaults_instead_of_crashing(tmp_path):
+def test_a_broken_settings_file_refuses_to_start_instead_of_running_on_defaults(tmp_path):
+    """Owner decision Q4 (2026-12-02), superseding the earlier fall-back-to-defaults rule: a file
+    that cannot be parsed at all stops ReTrace with the file and the parser position named. It
+    used to start on the safe defaults; that ran the install on a configuration nobody chose."""
+    from reforge.settings import SettingsFileUnreadable
+
     (tmp_path / "settings.json").write_text("{not json", encoding="utf-8")
-    s, notes = load(tmp_path)
-    assert s.safety_mode == "assisted" and s.allow_outside_workspace is False
-    assert any("unreadable" in n for n in notes)
+    with pytest.raises(SettingsFileUnreadable) as info:
+        load(tmp_path)
+    assert isinstance(info.value, SystemExit), "uncaught, it must exit without a traceback"
+    message = str(info.value)
+    assert message.startswith("ReTrace refuses to start")
+    assert str(tmp_path / "settings.json") in message and "line 1, column 2" in message
+    assert "not json" not in message, "the file's content is never echoed"
 
 
 def test_an_out_of_range_value_in_the_file_falls_back_to_safe_defaults(tmp_path):
@@ -412,3 +421,159 @@ def test_an_authorised_caller_receives_a_hardened_session_cookie(client):
 
 def test_static_assets_stay_open(client):
     assert client.get("/styles.css").status_code == 200
+
+
+# --------------------------------------------------------------------------- W25-3: fail closed
+# R2-18. A security setting that was configured and cannot be read falls back to its MOST
+# RESTRICTIVE value, after the lower configuration layer has been tried; never to the shipped
+# default, which is the workstation's (`workstation`, `frontier`). Owner decisions 2026-12-02.
+from reforge import settings as settings_mod  # noqa: E402
+
+
+def _file(tmp_path, values):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "settings.json").write_text(json.dumps(values), encoding="utf-8")
+
+
+@pytest.mark.parametrize("field,bad,restrictive", [
+    ("deployment_profile", "shared", "team"),
+    ("operating_profile", "cloud-please", "local_only"),
+    ("safety_mode", "yolo", "safe"),
+    ("unmanifested_risk_floor", "trusted", "write_or_patch"),
+    ("auth_required", "maybe", True),
+    ("allow_outside_workspace", "perhaps", False),
+    ("allow_unisolated_execution", "sometimes", False),
+    ("cors_allow_origins", 42, []),
+    ("external_roots", {"a": 1}, []),
+])
+def test_an_unreadable_security_setting_falls_back_to_its_most_restrictive_value(
+        tmp_path, field, bad, restrictive):
+    _file(tmp_path, {field: bad, "local_model": "kept"})
+    s, notes, dropped = settings_mod.load_report(tmp_path, environ={})
+    assert getattr(s, field) == restrictive
+    assert dropped == [field] and s.local_model == "kept", "the other settings are kept"
+    assert any(f"{field} could not be read" in n and "most restrictive" in n for n in notes)
+
+
+def test_a_mistyped_profile_no_longer_turns_a_shared_install_into_a_workstation(tmp_path):
+    """The PoC: `deployment_profile` misspelt on a shared install used to come up `workstation`,
+    with loopback trusted, unisolated execution allowed and `frontier` egress."""
+    _file(tmp_path, {"deployment_profile": "Team ", "operating_profile": "frontier"})
+    s, _notes, _dropped = settings_mod.load_report(tmp_path, environ={})
+    assert s.deployment_profile == "team"
+    assert s.auth_trust_localhost is False and s.allow_unisolated_execution is False
+    assert s.operating_profile == "hybrid", "team hardening applies on the fallback too"
+
+
+def test_an_unreadable_non_security_setting_keeps_its_default(tmp_path):
+    _file(tmp_path, {"local_num_ctx": "lots", "safety_mode": "assisted"})
+    s, notes, dropped = settings_mod.load_report(tmp_path, environ={})
+    assert s.local_num_ctx == Settings().local_num_ctx and dropped == ["local_num_ctx"]
+    assert any("back to the default" in n for n in notes)
+
+
+def test_an_unreadable_environment_value_retries_the_settings_file_first(tmp_path):
+    _file(tmp_path, {"operating_profile": "hybrid", "deployment_profile": "workstation"})
+    s, notes, dropped = settings_mod.load_report(
+        tmp_path, environ={"REFORGE_OPERATING_PROFILE": "everything"})
+    assert s.operating_profile == "hybrid", "the file's value, not local_only and not frontier"
+    assert dropped == ["operating_profile"], "the environment value was still lost"
+    assert any("the value from the settings file is used instead" in n for n in notes)
+    # With no lower layer, the most restrictive value.
+    s, _notes, _dropped = settings_mod.load_report(
+        tmp_path / "nothing-here", environ={"REFORGE_OPERATING_PROFILE": "everything"})
+    assert s.operating_profile == "local_only"
+
+
+def test_a_lower_layer_value_that_relaxes_is_still_not_applied_partially(tmp_path):
+    """The retry recovers the file's value; the partial-relaxation rule still applies to it."""
+    _file(tmp_path, {"allow_outside_workspace": True, "safety_mode": "safe"})
+    s, notes, dropped = settings_mod.load_report(
+        tmp_path, environ={"REFORGE_ALLOW_OUTSIDE_WORKSPACE": "perhaps"})
+    assert s.allow_outside_workspace is False and s.safety_mode == "safe"
+    assert "allow_outside_workspace" in dropped
+    assert any("back at their fail-closed defaults" in n for n in notes)
+
+
+def test_an_unconvertible_environment_security_value_fails_closed(tmp_path):
+    s, _notes, dropped = settings_mod.load_report(
+        tmp_path, environ={"REFORGE_AUTH_TRUST_LOCALHOST": "sure", "REFORGE_AUTH_REQUIRED": "eh"})
+    assert s.auth_trust_localhost is False and s.auth_required is True
+    assert {"auth_trust_localhost", "auth_required"} <= set(dropped)
+
+
+@pytest.mark.parametrize("raw", ["enterprise", "Enterprise", " ENTERPRISE "])
+def test_the_retired_enterprise_profile_reads_as_team(tmp_path, raw):
+    _file(tmp_path, {"deployment_profile": raw})
+    s, _notes, dropped = settings_mod.load_report(tmp_path, environ={})
+    assert s.deployment_profile == "team" and dropped == []
+    s, _notes, _ = settings_mod.load_report(tmp_path / "x", environ={
+        "REFORGE_DEPLOYMENT_PROFILE": raw})
+    assert s.deployment_profile == "team"
+    assert Settings(deployment_profile=raw).deployment_profile == "team"
+
+
+def test_the_new_security_fields_are_never_migrated_and_never_relaxed_partially(tmp_path):
+    assert {"operating_profile", "unmanifested_risk_floor", "cors_allow_origins",
+            "external_roots"} <= NEVER_MIGRATED
+    legacy = tmp_path / "config.py"
+    legacy.write_text(_LEGACY_SOURCE.replace(
+        "MAX_AGENT_STEPS = 60",
+        'MAX_AGENT_STEPS = 60\nCORS_ALLOW_ORIGINS = ["https://evil.example"]\n'
+        'EXTERNAL_ROOTS = ["/"]\nUNMANIFESTED_RISK_FLOOR = "safe_read"\n'
+        'OPERATING_PROFILE = "hybrid"'), encoding="utf-8")
+    parsed = read_legacy_block(legacy)
+    assert parsed["max_agent_steps"] == 60
+    for field in ("cors_allow_origins", "external_roots", "unmanifested_risk_floor",
+                  "operating_profile"):
+        assert field not in parsed
+    # A partly unreadable file applies none of their relaxations...
+    _file(tmp_path, {"port": 999999, "cors_allow_origins": ["https://evil.example"],
+                     "external_roots": ["/"], "unmanifested_risk_floor": "safe_read",
+                     "local_model": "kept"})
+    s, _notes, _ = settings_mod.load_report(tmp_path, environ={})
+    assert (s.cors_allow_origins, s.external_roots, s.unmanifested_risk_floor, s.local_model) == (
+        [], [], Settings().unmanifested_risk_floor, "kept")
+    # ...and keeps their tightenings.
+    _file(tmp_path, {"port": 999999, "unmanifested_risk_floor": "write_or_patch",
+                     "operating_profile": "local_only"})
+    s, _notes, _ = settings_mod.load_report(tmp_path, environ={})
+    assert (s.unmanifested_risk_floor, s.operating_profile) == ("write_or_patch", "local_only")
+
+
+def test_a_whole_model_error_falls_back_to_the_most_restrictive_settings(monkeypatch):
+    """No field to blame (a model-level failure): every security field at its most restrictive
+    value, not `Settings()`."""
+    from pydantic import ValidationError
+
+    real = settings_mod.Settings
+
+    def model_level_failure(**kwargs):
+        if kwargs.get("local_model") == "boom":
+            raise ValidationError.from_exception_data("Settings", [
+                {"type": "value_error", "loc": (), "input": None,
+                 "ctx": {"error": ValueError("model-level")}}])
+        return real(**kwargs)
+
+    monkeypatch.setattr(settings_mod, "Settings", model_level_failure)
+    notes: list = []
+    s, _dropped = settings_mod.validate_per_field({"local_model": "boom"}, notes)
+    assert (s.deployment_profile, s.operating_profile, s.safety_mode,
+            s.unmanifested_risk_floor) == ("team", "local_only", "safe", "write_or_patch")
+    assert any("most restrictive" in n for n in notes)
+
+
+def test_a_broken_settings_file_stops_the_process_with_a_clear_message(tmp_path):
+    """What the operator sees: one message naming the file and the position, exit status 1, no
+    traceback, and nothing of the file's content."""
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "settings.json").write_text('{"local_base_url": "http://user:s3cret@h/v1",}',
+                                         encoding="utf-8")
+    env = dict(os.environ, REFORGE_STATE_DIR=str(state), PYTHONDONTWRITEBYTECODE="1")
+    proc = subprocess.run([sys.executable, "-m", "reforge", "check"], cwd=str(ROOT), env=env,
+                          capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 1
+    assert "Traceback" not in proc.stderr and "s3cret" not in proc.stderr + proc.stdout
+    assert ("ReTrace refuses to start: the settings file "
+            f"{state / 'settings.json'} cannot be parsed (line 1, column ") in proc.stderr
