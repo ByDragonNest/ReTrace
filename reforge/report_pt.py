@@ -187,12 +187,28 @@ def _prose_text(text: Any, trusted: bool = False) -> str:
     while lines and not lines[-1].strip():
         lines.pop()
     if not trusted:
+        lines = [_paired_backticks(ln) for ln in lines]
         lines = _inert_lines(neutralise_labels("\n".join(lines), QUOTED_WORDS).split("\n"))
     # Escaped over the text joined: CommonMark pairs backticks across the lines of a paragraph,
     # so a code span is found where its reader finds it (W25-6 review M2a). The first line
     # follows the label; a `<` opening any later line is left to `lead_escape`.
     lines = escape_inline_html("\n".join(lines), keep_lead_lt=True, from_line=1).split("\n")
     return "\n".join(lines[:1] + [lead_escape(line) for line in lines[1:]])
+
+
+def _paired_backticks(line: str) -> str:
+    """One line of untrusted prose whose backticks every reader pairs the same way (W25-6
+    review N3): a line with an odd number of backticks, a run of two or more, or an escaped
+    backtick has all of them printed as U+02CB. What is left is pairs of single backticks on one
+    line, which CommonMark, GFM and ReTrace's own reader (`report_export._atoms`, per line) all
+    read as the same code spans, so no span crosses a line and the `<`/`&` escapes
+    (`escape_inline_html`) are read back exactly. The analyst's text and evidence excerpts are
+    not passed through this."""
+    if "`" not in line:
+        return line
+    if line.count("`") % 2 or "``" in line or "\\`" in line:
+        return line.replace("`", "ˋ")
+    return line
 
 
 def _inert_lines(lines: List[str]) -> List[str]:
@@ -207,7 +223,8 @@ def _inert_lines(lines: List[str]) -> List[str]:
 def _inert_line(line: Any) -> str:
     """One line of prose the report did not write, its code spans kept (see `_inert_lines`),
     ReTrace's label phrases quoted (`QUOTED_WORDS`) and `<`, `&` escaped."""
-    text = neutralise_labels(defang_backticks(_strip_controls(_one_line(line))), QUOTED_WORDS)
+    text = _paired_backticks(defang_backticks(_strip_controls(_one_line(line))))
+    text = neutralise_labels(text, QUOTED_WORDS)
     return escape_inline_html(_inert_lines([text])[0])
 
 
@@ -226,14 +243,19 @@ def _is_analyst(f: Dict[str, Any]) -> bool:
     return str(f.get("origin") or "") == "human"
 
 
-def _owner_line(f: Dict[str, Any], value: Any) -> str:
+def _owner_line(f: Dict[str, Any], value: Any, clip: int = 0) -> str:
     """A text of `f`'s owner on one line: the AI model's through the claim filter, the
-    analyst's as written, anyone else's neutralised."""
+    analyst's as written, anyone else's neutralised. `clip` shortens the text BEFORE label
+    phrases are quoted and characters escaped, so a cut never drops an attribution or leaves
+    half an escape."""
     if _is_model(f):
-        return _model_text(value, f.get("evidence_refs"))
+        return _model_text(value, f.get("evidence_refs"), clip=clip)
+    flat = _one_line(_strip_controls(str(value if value is not None else "")))
+    if clip:
+        flat = _clip(flat, clip)
     if _is_analyst(f):
-        return _trusted_line(value)
-    return _neutral(neutralise_labels(_one_line(_strip_controls(str(value or ""))), QUOTED_WORDS))
+        return _trusted_line(flat)
+    return _neutral(neutralise_labels(flat, QUOTED_WORDS))
 
 
 def _code(text: Any) -> str:
@@ -433,18 +455,18 @@ def _is_model(f: Dict[str, Any]) -> bool:
 TITLE_ONLY_LABELS = "(title removed: it consisted only of ReTrace's own label words)"
 
 
-def _title(f: Dict[str, Any]) -> str:
+def _title(f: Dict[str, Any], clip: int = 0) -> str:
     """A finding's title as the report prints it. The AI model's passes the claim filter and
-    loses ReTrace's label phrases (`neutralise_labels(strip=True)`)."""
+    loses ReTrace's label phrases (`neutralise_labels(strip=True)`). `clip`: see `_owner_line`."""
     if _is_model(f):
         refs = f.get("evidence_refs")
-        t = _model_text(f.get("title"), refs, title=True)
+        t = _model_text(f.get("title"), refs, title=True, clip=clip)
         if t:
             return t
         if _model_text(f.get("title"), refs):
             return TITLE_ONLY_LABELS
         return "(title removed by the unsupported-claim filter)"
-    return _owner_line(f, f.get("title")) or "(no title)"
+    return _owner_line(f, f.get("title"), clip=clip) or "(no title)"
 
 
 def _title_cell(f: Dict[str, Any]) -> str:
@@ -463,7 +485,7 @@ def _text_cell(f: Dict[str, Any], key: str, n: int) -> str:
     if _is_model(f):
         text = _model_text(v, f.get("evidence_refs"), clip=n)
     elif _is_analyst(f):
-        text = _clip(_trusted_line(v), n)
+        text = _trusted_line(_clip(_one_line(_strip_controls(str(v or ""))), n))
     else:
         text = _inert_line(_clip(_one_line(_strip_controls(str(v or ""))), n))
     if not text:
@@ -489,7 +511,8 @@ def _clip(text: str, n: int) -> str:
     if len(t) <= n:
         return t
     cut = t[:n].rsplit(" ", 1)[0].rstrip(",;:.")
-    return (cut or t[:n]) + "…"
+    # A backslash left at the cut escaped what was cut off: it would print before the "…".
+    return (cut or t[:n]).rstrip("\\") + "…"
 
 
 def _cwe_links(cwe_display: str) -> str:
@@ -1551,7 +1574,7 @@ def _remediation_plan(rv: Dict[str, Any]) -> List[str]:
           "| --- | --- | --- | --- | --- | --- | --- |"]
     notitle = "(no title)"
     for i, f in enumerate(ordered, 1):
-        title = _clip(_title(f), 48) + (" (model)" if _is_model(f) else "")
+        title = _title(f, clip=48) + (" (model)" if _is_model(f) else "")
         L.append(_row(i, f.get("remediation_priority") or "—", title, _BASIS[bucket_of(f)],
                       _sev_label(f), _cvss_cell(f), _text_cell(f, "recommendation", 90)))
     return L + [""]
@@ -1843,12 +1866,12 @@ def _prose(f: Dict[str, Any], key: str) -> str:
     return _prose_text(v, trusted=_is_analyst(f))
 
 
-def _prose_line(f: Dict[str, Any], key: str) -> str:
+def _prose_line(f: Dict[str, Any], key: str, clip: int = 0) -> str:
     """The owner's text for `key` on one line, for a sentence or a list item."""
     v = f.get(key)
     if isinstance(v, (list, tuple)):
         v = " ".join(str(x) for x in v)
-    return _owner_line(f, v) if v else ""
+    return _owner_line(f, v, clip=clip) if v else ""
 
 
 def _limits(f: Dict[str, Any]) -> List[str]:
@@ -1998,7 +2021,7 @@ def _detailed(session: Session, rv: Dict[str, Any]) -> List[str]:
         L += [T["none_observations"], ""]
     for f in rv["observations"]:
         refs = _ids(f.get("evidence_refs")) or "none"
-        rec = _clip(_prose_line(f, "recommendation"), 160)
+        rec = _prose_line(f, "recommendation", clip=160)
         L.append(f"- **{_title(f)}** — {_status_label(f)}; "
                  f"{_code(f.get('location')) or 'no location'}; claimed by "
                  f"{_origin_label(f.get('origin'))}; evidence: {refs}."
@@ -2711,7 +2734,8 @@ def ai_appendix(text: Any, known: Any = ()) -> List[str]:
             removed += n
             if not kept:
                 continue
-            lines = neutralise_labels(defang_backticks("\n".join(kept))).split("\n")
+            lines = neutralise_labels("\n".join(
+                _paired_backticks(defang_backticks(ln)) for ln in kept)).split("\n")
             if shown[key]:
                 shown[key].append("")
             for ln in lines:
