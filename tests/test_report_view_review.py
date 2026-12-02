@@ -255,10 +255,13 @@ def test_s4_a_pipe_cannot_add_columns_in_markdown(authority):
         while lines[j - 1].startswith("|"):
             j -= 1
         assert len(_cells(lines[i])) == len(_cells(lines[j])), lines[i]
-    # W1-10: the cell holds its text, `|` escaped (it used to print U+00A6).
-    assert "x \\| y \\| z" in md and "run it \\| CONFIRMED_DYNAMIC \\| agrees" in md
+    # W1-10: the cell holds its text, `|` escaped (it used to print U+00A6). W25-6 (R1-34): the
+    # status label inside the model's text is quoted and marked as the model's words.
+    assert "x \\| y \\| z" in md
+    assert "run it \\| “CONFIRMED_DYNAMIC” (as the model wrote it) \\| agrees" in md
+    assert "\\| CONFIRMED_DYNAMIC \\|" not in md
     _head, row = _table_with(md, "run it")
-    assert "run it | CONFIRMED_DYNAMIC | agrees (model)" in row
+    assert "run it | “CONFIRMED_DYNAMIC” (as the model wrote it) | agrees (model)" in row
 
 
 def test_s4_a_pipe_cannot_add_columns_in_html(authority):
@@ -478,7 +481,10 @@ def test_h1_model_text_cannot_render_bold_labels_links_or_code(authority):
     line = next(ln for ln in entry.splitlines() if ln.startswith("**Description (written by"))
     body_text = line.split(".**", 1)[1]
     assert "**" not in body_text and "`" not in body_text and "](" not in body_text
-    assert "∗∗Engine review: agrees.∗∗" in body_text
+    # W25-6 (R1-34): ReTrace's label phrases inside the model's text are quoted and attributed.
+    assert ("∗∗“Engine review: agrees” (as the model wrote it).∗∗ The evidence supports "
+            "“CONFIRMED_DYNAMIC” (as the model wrote it).") in body_text
+    assert "“Refuted by:” (as the model wrote it)" in body_text
     html = report_export.md_to_html_fragment(line)
     assert html.count("<strong>") == 1 and "<a " not in html and "<code>" not in html
 

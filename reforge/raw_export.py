@@ -85,6 +85,10 @@ _STATED_SOURCE_LABEL = {"model": "authored by the AI model",
                         "analyzer": "recorded by an analyzer"}
 #: Marks a piece of the AI model's prose from which the claim filter removed something.
 FILTERED = "(filtered: unsupported claims removed)"
+#: Marks a piece of the AI model's prose from which admission's claim filter removed something
+#: before it was stored (`intake.FILTERED_FIELD`, R1-33): the stored text no longer shows it.
+FILTERED_AT_ADMISSION = ("(filtered when recorded: unsupported claims removed before the text "
+                         "was stored)")
 #: How the JSON bundle labels exact text: as stored by its writer, not checked by anything.
 _UNVERIFIED = "not applied"
 #: The owner's prose, in the order printed, with its label.
@@ -264,6 +268,24 @@ def _filtered(f: Dict[str, Any], value: Any) -> bool:
     return bool(claims.review(flat, known).get("removed"))
 
 
+def _admission_marks(f: Dict[str, Any]) -> List[str]:
+    """The model-text fields admission's claim filter shortened (`intake.FILTERED_FIELD`): the
+    finding's own fields when the AI model owns it, else keys of its `model_enrichment`."""
+    from .engine import intake
+    return [str(k) for k in _list(f.get(intake.FILTERED_FIELD)) if isinstance(k, str)]
+
+
+def _own_marks(f: Dict[str, Any]) -> List[str]:
+    """Admission marks on the text of a finding the AI model owns."""
+    return _admission_marks(f) if rp._is_model(f) else []
+
+
+def _note_marks(f: Dict[str, Any]) -> List[str]:
+    """Admission marks on the model note (`model_enrichment`) of a finding the model does not
+    own."""
+    return [] if rp._is_model(f) else _admission_marks(f)
+
+
 def _note_filtered(f: Dict[str, Any]) -> bool:
     """True when the claim filter removed a sentence from the model note (`model_enrichment`,
     the model's prose on a finding it does not own)."""
@@ -287,13 +309,15 @@ def _in_report(f: Dict[str, Any], value: Any) -> str:
     return rp._neutral(value)
 
 
-def _prose(f: Dict[str, Any], value: Any) -> str:
-    """`_in_report`, with `FILTERED` appended when the claim filter removed something, so a
-    reader of the export knows the model wrote more than is shown (W1-8 review C1)."""
+def _prose(f: Dict[str, Any], value: Any, key: str = "") -> str:
+    """`_in_report`, with `FILTERED` appended when the claim filter removed something now, and
+    `FILTERED_AT_ADMISSION` when admission's filter removed something from field `key` before it
+    was stored, so a reader of the export knows the model wrote more than is shown (W1-8 review
+    C1, R1-33)."""
     text = _in_report(f, value)
-    if _filtered(f, value):
-        return f"{text} {FILTERED}" if text else FILTERED
-    return text
+    marks = [m for m, hit in ((FILTERED_AT_ADMISSION, key and key in _own_marks(f)),
+                              (FILTERED, _filtered(f, value))) if hit]
+    return " ".join([text] + marks if text else marks)
 
 
 def _cvss_md(f: Dict[str, Any], bucket: str) -> List[str]:
@@ -435,7 +459,7 @@ def _finding_md(f: Dict[str, Any], bucket: str, n: int, rv: Dict[str, Any],
         L.append(_kv(f"Blocked at admission ({len(blocked)}; as the writer supplied them)",
                      "; ".join(rp._clip(rp._neutral(b), 100) for b in blocked)))
     for key, label in _TEXT_FIELDS:
-        text = _prose(f, f.get(key))
+        text = _prose(f, f.get(key), key)
         if text:
             L.append(_kv(label + who, text))
     for key, label in _LIMIT_FIELDS:
@@ -444,8 +468,10 @@ def _finding_md(f: Dict[str, Any], bucket: str, n: int, rv: Dict[str, Any],
         if items:
             L.append(_kv(label + who, "; ".join(items)))
     note = rp._model_note(f)
-    if note or _note_filtered(f):
-        note = f"{note} {FILTERED}".strip() if _note_filtered(f) else note
+    marks = ([FILTERED_AT_ADMISSION] if _note_marks(f) else []) + (
+        [FILTERED] if _note_filtered(f) else [])
+    if note or marks:
+        note = " ".join(([note] if note else ["(no text remains)"]) + marks)
         L.append(_kv("Model note (written by the AI model, not verified by the engine)", note))
     L.append("\n")
     if bucket == "refuted":
@@ -543,8 +569,10 @@ def build_markdown(session) -> str:
         "and the exact text of every finding.\n"
         "> Text written by the AI model is shown as the client report shows it: on one line, "
         "through the unsupported-claim filter, and marked "
-        f"\"{FILTERED}\" where the filter removed a sentence. The JSON bundle carries it "
-        "exactly as stored, labelled unverified.\n"
+        f"\"{FILTERED}\" where the filter removed a sentence, or "
+        f"\"{FILTERED_AT_ADMISSION}\" where it removed one when the text was recorded. ReTrace's "
+        f"own label phrases inside it are quoted and marked {rp.MODEL_WORDS}. The JSON bundle "
+        "carries it exactly as stored, labelled unverified.\n"
         f"> Caps: evidence excerpts hold at most {_ev.EXCERPT_CAP} characters of each tool "
         f"output; string groups list {STRINGS_PER_GROUP} items each; the Evidence Graph lists "
         f"{GRAPH_ROWS} nodes and {GRAPH_ROWS} relationships; the investigation log lists the "
@@ -566,6 +594,11 @@ def build_markdown(session) -> str:
     if not prof and not getattr(session, "target_path", None):
         parts.append("_(no target binary set)_\n")
     parts.append("\n")
+    # What the team's roles and their servers covered (R2-19b): the client report's Appendix C.
+    coverage = rp._coverage_lines(rp.analysis_coverage(session))
+    if coverage:
+        parts.append(_h(3, "Analysis coverage (team roles and their servers)"))
+        parts.append("\n" + "\n".join(coverage) + "\n")
 
     # ---- Findings and evidence ---------------------------------------------
     parts += _findings_md(session, rv)
@@ -758,11 +791,15 @@ def _dispute_json(f: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 def _enrichment_json(f: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """`model_enrichment` (the model's prose on a finding it does not own): the model note as
-    the report shows it, the exact fields labelled."""
+    the report shows it, the fields admission's claim filter shortened before storing them
+    (R1-33), and the exact stored fields labelled."""
     e = f.get("model_enrichment")
-    if not isinstance(e, dict) or not e:
+    e = e if isinstance(e, dict) else {}
+    marks = _note_marks(f)
+    if not e and not marks:
         return None
     return {"note_in_report": rp._model_note(f) or None,
+            "claim_filter_removed_at_admission": marks,
             "as_stored_unverified": _unverified("llm", fields=e)}
 
 
@@ -788,6 +825,7 @@ def _texts_json(f: Dict[str, Any]) -> Dict[str, Any]:
         if hit:
             filtered.append(key)
     return {"text_in_report": in_report, "claim_filter_removed_from": filtered,
+            "claim_filter_removed_at_admission": _own_marks(f),
             "as_stored_unverified": _unverified(f.get("origin"), title=f.get("title"),
                                                 text=stored)}
 
@@ -887,16 +925,23 @@ def build_bundle(session) -> Dict[str, Any]:
                   "true) and never scored; cvss.justified is the engine's per-metric reading. Prose is given "
                   "twice: text_in_report (and title, reason_in_report, note_in_report) is what "
                   "the client report shows, with the AI model's text through the "
-                  "unsupported-claim filter (claim_filter_removed_from names the fields it cut); "
+                  "unsupported-claim filter (claim_filter_removed_from names the fields it cut "
+                  "now; claim_filter_removed_at_admission, here and under model_enrichment, the "
+                  "fields it cut when the text was recorded, before it was stored, so the stored "
+                  "text no longer shows what was removed); "
                   "as_stored_unverified is the exact text as its writer stored it "
                   "(written_by; 'llm' is the AI model), checked by nothing (claim_filter: 'not "
                   "applied'). Never present as_stored_unverified text as a verified fact. "
+                  "analysis_coverage lists, for a team run, the roles not run, the roles paused "
+                  "and the servers not fully available to a role (offline, degraded, disabled, "
+                  "not configured): scope limits of this assessment. "
                   f"Evidence excerpts hold at most {_ev.EXCERPT_CAP} characters of the tool "
                   "output, given exactly."),
         "target": {"path": getattr(session, "target_path", None),
                    **{k: prof.get(k) for k in ("file", "format", "arch", "size", "md5",
                                                "sha256", "import_count", "mitigations")}},
         "reproducibility": repro,
+        "analysis_coverage": rp.analysis_coverage(session),
         "counts": rv["counts"],
         "severity": rv["severity"],
         "risk": rv["risk"],

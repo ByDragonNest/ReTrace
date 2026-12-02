@@ -11,15 +11,19 @@ One bucketing feeds all of it: `report_view()` splits the engine view of the fin
 confirmed, unconfirmed, refuted and observations, and the dashboard (`assessment.snapshot`) and
 the SARIF export read the same buckets. Each detailed finding carries its provenance: who claimed
 it, the evidence ids behind it, the deterministic engine's review, any model dispute, merged or
-related look-alikes and a capped status. Text the AI model wrote is labelled as the model's and
-passes the unsupported-claim filter. CVSS is shown only for confirmed findings, with its source,
+related look-alikes and a capped status. Text the AI model wrote is labelled as the model's,
+passes the unsupported-claim filter, and has ReTrace's own label phrases in it quoted and marked
+(`neutralise_labels`). CVSS is shown only for confirmed findings, with its source,
 and is never estimated (`cvss_assessment`, the function W1-7 replaces).
 
 The backbone is fully DETERMINISTIC — built from the structured findings and the target profile —
 so a complete, well-formatted report exists even with no LLM configured. If an LLM provider is
 configured AND report enrichment is explicitly enabled (`REPORT_USE_LLM_ENRICHMENT`), an optional
-executive narrative and prioritized remediation plan are appended; this never changes the
-deterministic numbers, tables or structure above.
+executive narrative and prioritized remediation plan are appended through the model-text path
+(`ai_appendix`: claim filter with no fallback, no block of the model's own, a size cap, an
+"AI-assisted (model)" label); this never changes the deterministic numbers, tables or structure
+above. Appendix C states a team run's coverage limits: roles not run, roles paused, servers not
+fully available (`analysis_coverage`).
 
 Output is Markdown, consumed by report_export.py (HTML/PDF) and report_docx.py (Word). A blank
 fill-in template (same structure, placeholder values) is produced by `template()`.
@@ -266,19 +270,112 @@ def _ident(text: Any, n: int = 80) -> str:
     return re.sub(r"[^A-Za-z0-9_.:+@$?~<>/\\=,-]", "", str(text or ""))[:n]
 
 
+#: What follows a ReTrace label phrase found inside text the AI model wrote (R1-34).
+MODEL_WORDS = "(as the model wrote it)"
+
+#: ReTrace's own label phrases: the words the report uses for the engine's verdict and for who
+#: produced a record. Matched case-insensitively on the folded text (`_fold`), so a Cyrillic
+#: "е" or a full-width letter does not get one past. "Engine review" takes the verdict word
+#: after it when there is one ("Engine review: no objection").
+_LABEL_RX = _re.compile(
+    r"engine[\s_-]*review(?:\s*[:.\-–—]\s*(?:agrees|disagrees|applied|no\s+objection|"
+    r"not\s+recorded))?"
+    r"|(?:not\s+)?(?:verified|checked|confirmed|justified)\s+by\s+the\s+(?:deterministic\s+)?"
+    r"engine"
+    r"|engine[\s_-]*(?:justified|verdict|verified|applied)"
+    r"|analyst[\s_-]*assessed"
+    r"|produced\s+by\s+retrace"
+    r"|posted\s+by\s+an\s+external\s+agent"
+    r"|status\s+(?:authority|capped)"
+    r"|refuted\s+by\s*:", _re.I)
+#: The engine's status labels, as the report prints them (`engine.status`). Case-sensitive: the
+#: word "hypothesis" in a sentence is not the label HYPOTHESIS.
+_STATUS_LABEL_RX = _re.compile(
+    r"(?<![A-Za-z0-9])(?:CONFIRMED[\s_-]?(?:DYNAMIC|STATIC)|PROBABLE|HYPOTHESIS|INDICATOR|"
+    r"OBSERVATION|REJECTED)(?![A-Za-z0-9])")
+
+
+#: Cyrillic and Greek capitals and letters that print like Latin ones, folded to them. The same
+#: table as `agent._CONFUSABLES` (the marker defuser), copied so the reporting path does not
+#: import the agent; `tests/test_report_honesty.py` keeps the two equal.
+_CONFUSABLES = str.maketrans({
+    "\u0410": "A", "\u0412": "B", "\u0415": "E", "\u041a": "K", "\u041c": "M", "\u041d": "H",
+    "\u041e": "O", "\u0420": "P", "\u0421": "C", "\u0422": "T", "\u0423": "Y", "\u0425": "X",
+    "\u0405": "S", "\u0406": "I", "\u0408": "J", "\u0500": "D", "\u0430": "a", "\u0435": "e",
+    "\u043e": "o", "\u0440": "p", "\u0441": "c", "\u0443": "y", "\u0445": "x", "\u0455": "s",
+    "\u0456": "i", "\u0458": "j", "\u0501": "d", "\u051b": "q", "\u051c": "W", "\u051d": "w",
+    "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z", "\u0397": "H", "\u0399": "I",
+    "\u039a": "K", "\u039c": "M", "\u039d": "N", "\u039f": "O", "\u03a1": "P", "\u03a4": "T",
+    "\u03a5": "Y", "\u03a7": "X", "\u03bf": "o", "\u03bd": "v", "\u03b9": "i", "\u03ba": "k",
+    "\u03c4": "t", "\u03c1": "p", "\u03c5": "u",
+})
+
+
+def _fold(text: str) -> tuple:
+    """`text` as a reader sees its letters (NFKC, format and combining characters dropped,
+    Cyrillic and Greek look-alikes folded to Latin), with the index in `text` of each folded
+    character, so a match in the folded text maps back to a span of the original."""
+    import unicodedata
+    out: List[str] = []
+    where: List[int] = []
+    for i, ch in enumerate(text):
+        for c in unicodedata.normalize("NFKC", ch):
+            if unicodedata.category(c) in ("Cf", "Mn", "Me"):
+                continue
+            out.append(c.translate(_CONFUSABLES))
+            where.append(i)
+    return "".join(out), where
+
+
+def neutralise_labels(text: str) -> str:
+    """Text the AI model wrote with every ReTrace label phrase in it quoted and attributed:
+    "Engine review: agrees." becomes "“Engine review: agrees” (as the model wrote it)." (R1-34).
+
+    The report prints the engine's verdict, the producer of each record and each status in
+    those words; inside model text they would read as ReTrace's own ("Possibly. Engine review:
+    agrees. The evidence supports CONFIRMED_DYNAMIC."). The claim filter keeps such a sentence
+    (it is not an overclaim by its words), so the report marks it instead: the words stay, a
+    reader sees they are the model's. One pass, linear in the text."""
+    text = str(text or "")
+    if not text:
+        return text
+    folded, where = _fold(text)
+    spans = [(m.start(), m.end()) for rx in (_LABEL_RX, _STATUS_LABEL_RX)
+             for m in rx.finditer(folded) if m.end() > m.start()]
+    if not spans:
+        return text
+    merged: List[List[int]] = []
+    for a, b in sorted(spans):
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    out: List[str] = []
+    pos = 0
+    for a, b in merged:
+        start, end = where[a], where[b - 1] + 1
+        out.append(text[pos:start])
+        out.append(f"“{text[start:end]}” {MODEL_WORDS}")
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
+
+
 def _model_text(text: Any, known: Any = ()) -> str:
     """Text the AI model wrote, made safe to print inside a labelled line.
 
     The unsupported-claim filter (`claims.review`, which drops overclaims, fabricated context and
-    citations of evidence ids that do not exist), newline collapsing, and `_neutral`, so the text
-    cannot render a bold label, a link or a code span of its own. Returns "" when nothing
-    survives the filter.
+    citations of evidence ids that do not exist), newline collapsing, ReTrace's own label
+    phrases quoted and attributed (`neutralise_labels`), and `_neutral`, so the text cannot
+    render a bold label, a link or a code span of its own. Returns "" when nothing survives the
+    filter.
     """
     from .engine import claims
     flat = _one_line(text)
     if not flat:
         return ""
-    return _neutral(claims.review(flat, {str(r) for r in known or []})["clean_text"])
+    clean = claims.review(flat, {str(r) for r in known or []})["clean_text"]
+    return _neutral(neutralise_labels(_strip_controls(clean)))
 
 
 def _origin_label(origin: Any) -> str:
@@ -2019,12 +2116,118 @@ def _appendices(session: Session, rv: Dict[str, Any]) -> List[str]:
                   " not cited by any finding in this report and not listed here; the raw export "
                   "lists every record."]
     L += ["", f"### {T['appC']}", ""]
+    L += _coverage_lines(analysis_coverage(session))
     warns = _validation_warnings(session, rv)
     if warns:
         # The messages quote finding titles: neutralised like any prose the report did not write.
         L += [f"- {'⚠️' if w['level'] == 'warn' else 'ℹ️'} {_neutral(w['msg'])}" for w in warns]
     else:
         L.append(none_warn)
+    return L + [""]
+
+
+def analysis_coverage(session) -> Dict[str, Any]:
+    """What the team's roles and their servers covered, from the role reports (R2-19b).
+
+    Only for a project run in team mode (a role report is on record, or the project's mode is
+    `team`); a single-agent project returns `team_mode: False` and nothing else is listed.
+    - `roles_run`: each role with a report, its delegations, and whether its last one paused
+      (waiting for the operator, not finished);
+    - `roles_not_run`: the roles of the current roster with no report, and the servers each
+      names. A delegation refused because none of a role's servers was connected leaves no
+      report, so it is counted here;
+    - `servers_not_connected`: per role and server, the delegations in which the server was not
+      connected (offline, degraded, disabled, not configured) with the states and the fixed
+      reasons the host gave (`team.server_report`), and the delegations recorded;
+    - `delegations_without_server_record`: reports stored before role reports carried their
+      server rows, for which no server state is known.
+    """
+    reports = [r for r in getattr(session, "role_reports", None) or [] if isinstance(r, dict)]
+    team_mode = bool(reports) or getattr(session, "agent_mode", None) == "team"
+    out: Dict[str, Any] = {"team_mode": team_mode, "roles_run": [], "roles_not_run": [],
+                           "servers_not_connected": [], "delegations_without_server_record": 0}
+    if not team_mode:
+        return out
+    try:
+        from . import team as _team
+        roster = _team.load_roles()
+    except Exception:  # noqa: BLE001 - the report still lists what the reports show
+        roster = {}
+    by_role: Dict[str, List[Dict[str, Any]]] = {}
+    for rep in reports:
+        by_role.setdefault(str(rep.get("role") or ""), []).append(rep)
+    for name in sorted(roster):
+        if name not in by_role:
+            out["roles_not_run"].append({"role": name, "servers": [
+                str(s) for s in roster[name].get("servers") or []]})
+    for name in sorted(by_role):
+        reps = by_role[name]
+        out["roles_run"].append({"role": name, "delegations": len(reps),
+                                 "paused": bool(reps[-1].get("paused"))})
+        seen: Dict[str, Dict[str, Any]] = {}
+        for rep in reps:
+            rows = rep.get("servers")
+            if not isinstance(rows, list):
+                out["delegations_without_server_record"] += 1
+                continue
+            for row in rows:
+                if not isinstance(row, dict) or not row.get("server"):
+                    continue
+                server = str(row["server"])
+                e = seen.setdefault(server, {"role": name, "server": server, "delegations": 0,
+                                             "not_connected": 0, "states": {}, "reasons": []})
+                e["delegations"] += 1
+                state = str(row.get("state") or "unknown")
+                if state == "connected":
+                    continue
+                e["not_connected"] += 1
+                e["states"][state] = e["states"].get(state, 0) + 1
+                reason = str(row.get("reason") or "")
+                if reason and reason not in e["reasons"]:
+                    e["reasons"].append(reason)
+        out["servers_not_connected"] += [seen[s] for s in sorted(seen)
+                                         if seen[s]["not_connected"]]
+    return out
+
+
+def _coverage_lines(cov: Dict[str, Any]) -> List[str]:
+    """Appendix C's coverage limits of a team run (`analysis_coverage`): roles not run, roles
+    paused, and servers not fully available to a role (offline, degraded, ...). Names are identifiers (`_ident`); the host's reasons
+    are fixed phrases, printed neutralised. [] for a single-agent project."""
+    if not cov.get("team_mode"):
+        return []
+    L = ["**Analysis coverage (team mode).** What the AI roles could examine depends on the "
+         "roles the lead delegated to and on the servers each had. What a role not run, or a "
+         "server not connected, would have examined is not covered by this report.", ""]
+    if cov["roles_not_run"]:
+        parts = []
+        for r in cov["roles_not_run"]:
+            servers = ", ".join(f"`{s}`" for s in (_ident(x, 40) for x in r["servers"]) if s)
+            parts.append(f"`{_ident(r['role'], 40) or '?'}`"
+                         + (f" (its servers: {servers})" if servers else ""))
+        L.append("- Roles not run (no delegation to them is on record; a delegation refused "
+                 "because none of the role's servers was connected leaves none): "
+                 + "; ".join(parts) + ".")
+    paused = [r["role"] for r in cov["roles_run"] if r["paused"]]
+    if paused:
+        L.append("- Roles whose last delegation paused, waiting for the operator, and did not "
+                 "finish: " + ", ".join(f"`{_ident(p, 40) or '?'}`" for p in paused) + ".")
+    for s in cov["servers_not_connected"]:
+        states = ", ".join(f"{st.replace('_', ' ')} in {n}"
+                           for st, n in sorted(s["states"].items()))
+        reasons = "; ".join(_clip(_neutral(x), 80) for x in s["reasons"][:3])
+        L.append(f"- Role `{_ident(s['role'], 40) or '?'}`: server "
+                 f"`{_ident(s['server'], 40) or '?'}` was not fully available in "
+                 f"{s['not_connected']} of "
+                 f"{_plural(s['delegations'], 'delegation', 'delegations')} ({states})"
+                 + (f"; reason given by the host: {reasons}" if reasons else "") + ".")
+    if cov["delegations_without_server_record"]:
+        n = cov["delegations_without_server_record"]
+        L.append(f"- Server states are not recorded for {_plural(n, 'delegation', 'delegations')}"
+                 " (made before role reports recorded them).")
+    if not (cov["roles_not_run"] or paused or cov["servers_not_connected"]
+            or cov["delegations_without_server_record"]):
+        L.append("- Every role of the roster ran, and each had all its servers connected.")
     return L + [""]
 
 
@@ -2171,7 +2374,7 @@ async def generate(session: Session, lang: str | None = None) -> str:
     The structure, numbers, tables and CVSS mapping are always deterministic, and built in a
     worker thread from a snapshot of the project. If an LLM provider is configured AND
     `config.REPORT_USE_LLM_ENRICHMENT` is enabled, an optional AI-assisted management summary and
-    remediation plan are appended — purely additive. The call that drafts them is recorded in the
+    remediation plan are appended (`ai_appendix`) — purely additive. The call that drafts them is recorded in the
     project's usage, and the report is rendered again after it, so its scope section lists that
     call and names the sections it wrote (W1-10 review C1). Safe to call with no LLM configured:
     returns the deterministic report unchanged.
@@ -2226,23 +2429,108 @@ async def generate(session: Session, lang: str | None = None) -> str:
                 pass
         entry = metered.last_row or {}
         if extra and extra.strip():
-            # §15 claim reviewer: strip UNSUPPORTED/overclaim sentences before appending.
-            try:
-                from .engine import claims as _cl
-                known = {r for f in view for r in (f.get("evidence_refs") or [])}
-                extra = _cl.review(extra, known)["clean_text"] or extra
-            except Exception:
-                pass
+            # The model-text path (R1-27): the claim filter line by line with no fallback to
+            # the unfiltered text, ReTrace's label phrases quoted, nothing that opens a block,
+            # a size cap, and an "AI-assisted (model)" label under ReTrace's own headings.
+            known = {str(r) for f in view for r in (f.get("evidence_refs") or [])}
+            appendix = ai_appendix(extra, known)
             base = await _render(session, enrichment=entry)
-            marker = f"\n*{T['end']}"
-            idx = base.rfind(marker)
-            if idx != -1:
-                return base[:idx] + "\n" + extra.strip() + "\n" + base[idx:]
-            return base + "\n\n" + extra.strip()
+            return _with_note(base, "\n".join(appendix))
         return await _render(session)
     except Exception:
         pass
     return base
+
+
+#: At most this many characters of the model's text are printed in the AI-assisted sections.
+AI_APPENDIX_MAX_CHARS = 8000
+#: The label under each AI-assisted heading (R1-27).
+AI_LABEL = ("> **AI-assisted (model).** Written by the AI model when this report was generated, "
+            "from the findings above; not verified by the engine. The sections above are the "
+            "deterministic report and take precedence. Sentences the unsupported-claim filter "
+            "flagged were removed; ReTrace's own label phrases in the text are quoted and "
+            f"marked {MODEL_WORDS}.")
+_AI_EMPTY = ("No text from the model remains in this section: it wrote none, or the "
+             "unsupported-claim filter removed all of it.")
+#: The words of each AI-assisted heading, matched with or without its number and "(AI-assisted)".
+_AI_HEADS = {"management summary": "ai_h1", "prioritized remediation plan": "ai_h2",
+             "prioritised remediation plan": "ai_h2"}
+
+
+def _ai_heading(line: str) -> str:
+    """The `T` key of the AI-assisted section a model's heading line opens, or ""."""
+    t = line.strip()
+    if not t.startswith("#"):
+        return ""
+    t = _re.sub(r"^#+\s*", "", t).strip(" *_").lower()
+    t = _re.sub(r"^\d{1,2}\s*[.)]\s*", "", t)
+    t = _re.sub(r"\s*\(ai[- ]assisted\)\s*$", "", t).strip()
+    return _AI_HEADS.get(t, "")
+
+
+def ai_appendix(text: Any, known: Any = ()) -> List[str]:
+    """The AI-assisted management summary and remediation plan, as report lines (R1-27).
+
+    The model's text goes through the same path as every other model text, line by line so its
+    paragraphs and numbered steps survive:
+    - the unsupported-claim filter (`claims.review`) on each line, with no fallback to the
+      unfiltered text: a line the filter empties is dropped;
+    - control and invisible characters removed, backtick runs defanged, ReTrace's label phrases
+      quoted (`neutralise_labels`), emphasis and links disarmed across the text (`_inert_lines`),
+      and every line escaped where it would open a block (`lead_escape`): the model's `##`,
+      `>`, `|` or `-` print as text;
+    - at most `AI_APPENDIX_MAX_CHARS` characters, with a note when it was cut.
+    Only ReTrace writes the headings: the two section titles of `T` (`ai_h1`, `ai_h2`), each
+    followed by the "AI-assisted (model)" label. A heading line of the model's that names one of
+    them starts that section; text before any goes to the first. Returns [] for empty text.
+    """
+    from .engine import claims
+    raw = str(text if text is not None else "").replace("\r\n", "\n").replace("\r", "\n")
+    if not raw.strip():
+        return []
+    refs = {str(r) for r in known or []}
+    sections: Dict[str, List[str]] = {"ai_h1": [], "ai_h2": []}
+    current, removed, used, cut = "ai_h1", 0, 0, False
+    for line in raw.split("\n"):
+        key = _ai_heading(line)
+        if key:
+            current = key
+            continue
+        flat = _one_line(_strip_controls(line))
+        if not flat:
+            if sections[current] and sections[current][-1]:
+                sections[current].append("")
+            continue
+        review = claims.review(flat, refs)
+        removed += len(review["removed"])
+        clean = _one_line(review["clean_text"])
+        if not clean:
+            continue
+        if used + len(clean) > AI_APPENDIX_MAX_CHARS:
+            cut = True
+            break
+        used += len(clean)
+        sections[current].append(neutralise_labels(defang_backticks(clean)))
+    L: List[str] = []
+    for key in ("ai_h1", "ai_h2"):
+        lines = sections[key]
+        while lines and not lines[-1]:
+            lines.pop()
+        L += [f"## {T[key]}", "", AI_LABEL, ""]
+        if lines:
+            L += [lead_escape(ln) if ln else "" for ln in _inert_lines(lines)] + [""]
+        else:
+            L += [_AI_EMPTY, ""]
+    tail = []
+    if removed:
+        tail.append(f"The unsupported-claim filter removed "
+                    f"{_plural(removed, 'sentence', 'sentences')} of the model's text in these "
+                    "two sections.")
+    if cut:
+        tail.append(f"The model's text was cut at {AI_APPENDIX_MAX_CHARS} characters.")
+    if tail:
+        L += [f"*{' '.join(tail)}*", ""]
+    return L
 
 
 _CEILING_NOTE = ("> Note: the AI-assisted summary sections were not generated for this edition: the "

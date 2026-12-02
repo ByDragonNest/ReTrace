@@ -455,8 +455,9 @@ def test_model_emphasis_cannot_mimic_the_reports_own_italic_markers(authority):
     html = report_export.to_html(report_pt._deterministic(s))
     assert "<em>(verified by the engine)</em>" not in html
     # Disarmed in the Markdown (U+2217), printed back as a plain `*` (review C5: the PDF font
-    # has no U+2217).
-    assert "*(verified by the engine)*" in html and "∗" not in html
+    # has no U+2217). ReTrace's label phrase is quoted as the model's (W25-6, R1-34).
+    assert "*(“verified by the engine” (as the model wrote it))*" in html and "∗" not in html
+    assert "*(verified by the engine)*" not in html
 
 
 def test_the_html_exporter_has_no_placeholder():
