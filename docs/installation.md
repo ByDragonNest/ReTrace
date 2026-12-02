@@ -141,7 +141,7 @@ shipped default and never the value of a lower layer:
 | `allow_outside_workspace` / `allow_unisolated_execution` | `false` / `false` |
 | `cors_allow_origins` / `external_roots` | none |
 | `llm_provider` | `none` (no model; deterministic analysis still runs) |
-| `oidc_audience` / `oidc_roles_claim` / `oidc_role_map` / `oidc_default_role` | empty: bearer tokens are refused on `team` until the audience is set |
+| `oidc_audience` / `oidc_roles_claim` / `oidc_role_map` / `oidc_default_role` | empty: bearer tokens are refused until the audience is set |
 
 Any other setting whose environment value is unreadable takes the value in `settings.json`, then
 its default, with a warning in the log. An unreadable `retention_days` means **no** retention
@@ -178,7 +178,8 @@ afterwards cannot loosen the posture back:
 | `operating_profile=hybrid` | `frontier` | no binary and no full decompilation leaves the machine on one person's decision |
 
 The startup log names every value it overrode, so a posture you did not expect is visible rather
-than silent.
+than silent. Switching from `team` back to `workstation` in the Settings UI keeps the team-forced
+values in the running process; the looser workstation posture applies from the next start.
 
 **Projects from before ownership existed.** A project created before projects had owners has an
 empty `owner`. On `team` it is visible only to principals holding `project:share` (security
@@ -199,8 +200,11 @@ visible to anyone who can read projects.
 
 What you still have to provide: an OIDC issuer and this API's audience
 (`identity_provider=oidc_bearer`, `oidc_issuer`, `oidc_audience`; `pip install 'retrace[oidc]'`)
-— with no audience every bearer token is refused, because one would otherwise accept tokens the
-issuer signed for any application — and a backup of the state directory — see
+— with no audience every bearer token is refused, on any profile, because one would otherwise
+accept tokens the issuer signed for any application. Groups in the roles claim grant a role only
+through `oidc_role_map` (`{"sec-team": "security_manager"}`); an unmapped group grants nothing,
+even one spelled like a ReTrace role, so a provider that already emits `analyst` needs
+`{"analyst": "analyst"}`. And a backup of the state directory — see
 [Where state lives](#where-state-lives). What you do
 **not** have to provide: a database server, a queue, or a reverse proxy. SQLite with optimistic
 locking handles a handful of analysts; the limit is concurrent *writers*, and the symptom when you
@@ -501,8 +505,10 @@ that actually arrive, and answered `413 payload_too_large` (with `limit_bytes`) 
 | `POST /api/report/export` (a whole rendered report) | 16 MiB |
 | the two upload routes (`/upload`, `/artifacts`) | `max_upload_bytes` + 1 MiB of multipart framing, streamed and counted, never buffered |
 
-The bridge keeps at most 400,000 characters of a posted tool output, which stays under 4 MiB
-however it is escaped, so the cap refuses abuse, not a real post.
+The bridge keeps at most 400,000 characters of a posted tool output. Escaped as `\uXXXX` that is
+2.4 MB, under the cap; an output made mostly of characters outside the Basic Multilingual Plane
+(emoji, some CJK) escapes to 12 bytes each and can exceed it, so a client should send UTF-8
+(`ensure_ascii=False`) rather than escaped JSON.
 
 ## MCP servers
 
@@ -632,6 +638,14 @@ coming from a build that predates the typed settings, the `USER SETTINGS` block 
 **Safety settings are deliberately not migrated.** An install running with the approval gate off
 and no workspace confinement goes back to the fail-closed defaults, and you re-grant explicitly.
 This is the one intentional breaking change in the P0 series.
+
+**Upgrading past W25-3.** An install that uses `identity_provider=oidc_bearer` with no
+`oidc_audience` refuses every bearer token (503, "oidc_audience is not configured") until the
+audience is set; an `oidc_role_map` that relied on groups named like ReTrace roles granting those
+roles must now map them explicitly. A custom playbook saved under the id of a bundled one is
+ignored with a warning in the log (rename it to keep it), and an ownerless project on `team` is
+hidden from analysts until an owner is assigned (see the `team` section). A `settings.json` that
+cannot be parsed now stops the start instead of falling back to defaults.
 
 ## Verifying a release
 
