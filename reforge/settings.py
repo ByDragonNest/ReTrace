@@ -18,12 +18,14 @@ upgrades overwrite customer settings, and made a packaged or read-only install i
 """
 from __future__ import annotations
 
+import contextvars
 import copy
 import json
 import logging
 import math
 import os
 import re
+import stat
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Tuple
 
@@ -64,6 +66,16 @@ FAIL_CLOSED_VALUES: Dict[str, Any] = {
     "allow_unisolated_execution": False,
     "cors_allow_origins": [],
     "external_roots": [],
+    # A mistyped provider must not become `auto`, which picks the cloud provider when a key is
+    # set: no model at all until it is corrected (deterministic analysis still runs).
+    "llm_provider": "none",
+    # Identity: an unreadable audience is empty, and an empty audience refuses every bearer token
+    # outside the workstation profile (`identity_providers.validate_bearer`); an unreadable roles
+    # claim reads no roles rather than the conventional `roles` claim nobody configured.
+    "oidc_audience": "",
+    "oidc_roles_claim": "",
+    "oidc_role_map": {},
+    "oidc_default_role": "",
 }
 
 
@@ -501,7 +513,7 @@ class Settings(BaseModel):
             # reaching an external provider. `hybrid` still allows the model to help.
             object.__setattr__(self, "operating_profile", "hybrid")
             forced.append("operating_profile=hybrid")
-        if forced:
+        if forced and not _QUIET.get():
             log.warning("deployment_profile=%s overrode: %s",
                         self.deployment_profile, ", ".join(forced))
         return self
@@ -526,11 +538,31 @@ class Settings(BaseModel):
         return "none"
 
     # -------------------------------------------------------------------------- persistence
-    def save(self, state_root: Path) -> Path:
-        """Write to STATE_ROOT/settings.json. Never touches the source tree."""
+    def save(self, state_root: Path, changes: Dict[str, Any] | None = None,
+             environ: Dict[str, str] | None = None) -> Path:
+        """Write to STATE_ROOT/settings.json. Never touches the source tree.
+
+        Writes what the operator set, not every field. It used to dump the whole effective
+        object, which put the shipped (workstation, permissive) defaults, values that came from
+        the environment and values the `team` profile had forced into the file as if someone had
+        chosen them: a lower layer that then defeated the fail-closed fallback, and a profile
+        switch that kept the old profile's forced values (W25-3 B1).
+
+        `changes`: exactly these keys are written over the file's current content. Without it,
+        the keys written are the ones in which this object differs from what the file and the
+        environment already give, less any that the rest of the write produces by itself (a value
+        the profile forces, for instance)."""
         path = Path(state_root) / SETTINGS_FILENAME
         path.parent.mkdir(parents=True, exist_ok=True)
-        payload = self.model_dump(mode="json")
+        try:
+            existing = read_settings_file(path) if settings_file_present(path) else {}
+        except SettingsFileUnreadable as exc:
+            # Never a SystemExit from a running server; and an unreadable file is not overwritten.
+            raise ValueError(str(exc)) from None
+        if changes is not None:
+            payload = {**existing, **changes}
+        else:
+            payload = self._minimal_file(existing, environ)
         text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
         # Atomic: a crash mid-write must not leave a truncated file, which `load` cannot read
         # (and ReTrace refuses to start on a file it cannot parse: `SettingsFileUnreadable`).
@@ -550,6 +582,44 @@ class Settings(BaseModel):
                 pass
             raise
         return path
+
+    def _minimal_file(self, existing: Dict[str, Any],
+                      environ: Dict[str, str] | None) -> Dict[str, Any]:
+        """The settings file content that, under the current environment, gives this object:
+        the file as it is, plus the keys in which this object differs from what it gives now,
+        minus those the rest of that write produces anyway."""
+        env_values, _problems = env_overrides(environ)
+        target = self.model_dump(mode="json")
+
+        def simulate(file_values: Dict[str, Any]) -> Dict[str, Any]:
+            token = _QUIET.set(True)
+            try:
+                s, _n, _d = resolve_layers({}, file_values, env_values, [], environ=environ,
+                                           quiet=True)
+            finally:
+                _QUIET.reset(token)
+            return s.model_dump(mode="json")
+
+        now = simulate(existing)
+        changed = sorted(k for k in target if target[k] != now.get(k))
+        candidate = dict(existing)
+        candidate.update({k: target[k] for k in changed})
+        reached = simulate(candidate)
+        for key in changed:
+            trial = dict(candidate)
+            if key in existing:
+                trial[key] = existing[key]
+            else:
+                trial.pop(key, None)
+            result = simulate(trial)
+            if result == reached and result.get(key) == target[key]:
+                candidate = trial                 # redundant: forced or implied by another key
+        return candidate
+
+
+# Set while `save` simulates a load, so the simulation does not repeat the profile warnings.
+_QUIET: "contextvars.ContextVar[bool]" = contextvars.ContextVar("reforge_settings_quiet",
+                                                                default=False)
 
 
 # ------------------------------------------------------------------------------ model hosts
@@ -802,7 +872,8 @@ def load_report(state_root: Path, legacy_config: Path | None = None,
     file_values: Dict[str, Any] = {}
 
     settings_file = Path(state_root) / SETTINGS_FILENAME
-    if not settings_file.is_file() and legacy_config and legacy_config.is_file():
+    present = settings_file_present(settings_file)
+    if not present and legacy_config and legacy_config.is_file():
         legacy = read_legacy_block(legacy_config)
         defaults = Settings()
         carried = {k: v for k, v in legacy.items()
@@ -815,24 +886,37 @@ def load_report(state_root: Path, legacy_config: Path | None = None,
                 f"Safety settings were NOT carried over ({', '.join(sorted(NEVER_MIGRATED))}) "
                 "and are back at their fail-closed defaults.")
 
-    if settings_file.is_file():
+    if present:
         file_values = read_settings_file(settings_file)
 
     env_values, env_problems = env_overrides(environ)
     notes.extend(env_problems)
+    # Unknown keys (a stale settings file from an older version) must not take the app down.
+    unknown = sorted((set(legacy_values) | set(file_values)) - set(Settings.model_fields))
+    if unknown:
+        notes.append(f"ignored unknown settings: {', '.join(unknown)}")
+    return resolve_layers(legacy_values, file_values, env_values, notes, environ=environ)
+
+
+def resolve_layers(legacy_values: Dict[str, Any], file_values: Dict[str, Any],
+                   env_values: Dict[str, Any], notes: List[str], *,
+                   environ: Dict[str, str] | None = None,
+                   quiet: bool = False) -> Tuple[Settings, List[str], List[str]]:
+    """The effective Settings from the three configuration layers, lowest first. Returns
+    (settings, notes, dropped keys). `quiet` keeps warnings off the log (a simulation by `save`).
+    """
     # An environment value that could not even be converted (`REFORGE_PROJECT_BUDGET_USD=ten`)
     # was configured and is lost, like a value that fails validation.
     env = dict(os.environ if environ is None else environ)
     unconverted = [f for f in Settings.model_fields
                    if f"REFORGE_{f.upper()}" in env and f not in env_values]
 
-    # Unknown keys (a stale settings file from an older version) must not take the app down.
     known = set(Settings.model_fields)
-    unknown = sorted((set(legacy_values) | set(file_values)) - known)
-    if unknown:
-        notes.append(f"ignored unknown settings: {', '.join(unknown)}")
     # Lowest layer first. A value that cannot be read falls back to the next layer down before
-    # any default (`validate_per_field`).
+    # any default (`validate_per_field`) - except a security setting, which goes straight to its
+    # most restrictive value: a lower layer may hold a permissive default written by an older
+    # `save` that wrote every field, and an operator who set the value in the environment wanted
+    # it to win over the file.
     layers = [("the legacy USER SETTINGS block", legacy_values),
               ("the settings file", file_values),
               ("the environment", env_values)]
@@ -843,18 +927,28 @@ def load_report(state_root: Path, legacy_config: Path | None = None,
         for key, value in layer.items():
             if key not in known:
                 continue
-            if key in values:
+            if key in values and key not in FAIL_CLOSED_VALUES:
                 fallbacks.setdefault(key, []).insert(0, (source[key], values[key]))
             values[key], source[key] = value, layer_name
     for field in unconverted:
-        if field in values:
-            notes.append(f"{field}: the environment value could not be read; the value from a "
-                         "lower configuration layer is used instead")
-        elif field in FAIL_CLOSED_VALUES:
+        if field in FAIL_CLOSED_VALUES:
             values[field] = copy.deepcopy(FAIL_CLOSED_VALUES[field])
             note = (f"{field}: the environment value could not be read; as a security setting "
                     f"it falls back to its most restrictive value ({FAIL_CLOSED_VALUES[field]!r})")
-            log.warning("settings: %s", note)
+            if not quiet:
+                log.warning("settings: %s", note)
+            notes.append(note)
+        elif field in values:
+            note = (f"{field}: the environment value could not be read; the value from a lower "
+                    "configuration layer is used instead")
+            if not quiet:
+                log.warning("settings: %s", note)
+            notes.append(note)
+        else:
+            note = (f"{field}: the environment value could not be read; it falls back to the "
+                    "default")
+            if not quiet:
+                log.warning("settings: %s", note)
             notes.append(note)
 
     if "local_model_hosts" in values:
@@ -864,12 +958,31 @@ def load_report(state_root: Path, legacy_config: Path | None = None,
             notes.append(f"local_model_hosts: ignored {len(dropped)} entr"
                          f"{'y' if len(dropped) == 1 else 'ies'} (not a host name, an IP "
                          "address or a CIDR network)")
-            logging.getLogger("reforge.content.settings").warning(
-                "local_model_hosts: ignored %s", ", ".join(repr(d) for d in dropped))
+            if not quiet:
+                logging.getLogger("reforge.content.settings").warning(
+                    "local_model_hosts: ignored %s", ", ".join(repr(d) for d in dropped))
 
     settings, dropped = validate_per_field(values, notes, fallbacks=fallbacks,
-                                           already_dropped=unconverted)
+                                           already_dropped=unconverted, quiet=quiet)
     return settings, notes, sorted(set(dropped) | set(unconverted))
+
+
+def settings_file_present(path: Path) -> bool:
+    """Whether a settings file is there to read. Anything at the path that is not a readable
+    regular file (a directory left by a container bind mount, a dangling symlink) is
+    `SettingsFileUnreadable`, not "no file": starting on the defaults, or migrating the legacy
+    block, would run the install on a configuration nobody chose."""
+    path = Path(path)
+    if not os.path.lexists(path):
+        return False
+    try:
+        mode = os.stat(path).st_mode                  # follows a symlink
+    except OSError as exc:
+        raise SettingsFileUnreadable(
+            path, f"it cannot be read: {exc.strerror or type(exc).__name__}")
+    if not stat.S_ISREG(mode):
+        raise SettingsFileUnreadable(path, "it is not a regular file")
+    return True
 
 
 def read_settings_file(path: Path) -> Dict[str, Any]:
@@ -882,13 +995,17 @@ def read_settings_file(path: Path) -> Dict[str, Any]:
         raise SettingsFileUnreadable(
             path, f"it cannot be read: {exc.strerror or type(exc).__name__}")
     try:
-        text = raw.decode("utf-8")
+        text = raw.decode("utf-8-sig")           # a byte-order mark from a Windows editor is fine
     except UnicodeDecodeError as exc:
         raise SettingsFileUnreadable(path, f"it is not UTF-8 text: byte {exc.start}")
     try:
         parsed = json.loads(text)
     except json.JSONDecodeError as exc:
         raise SettingsFileUnreadable(path, f"line {exc.lineno}, column {exc.colno}: {exc.msg}")
+    except RecursionError:
+        raise SettingsFileUnreadable(path, "it is nested too deeply to parse")
+    except MemoryError:
+        raise SettingsFileUnreadable(path, "it is too large to parse")
     except ValueError as exc:                    # e.g. a number too long to convert
         raise SettingsFileUnreadable(path, f"it is not valid JSON: {type(exc).__name__}")
     if not isinstance(parsed, dict):
@@ -898,15 +1015,8 @@ def read_settings_file(path: Path) -> Dict[str, Any]:
 
 def budget_unreadable_message(dropped: List[str]) -> str:
     """The operator-facing reason every non-own-compute call is refused, when a configured
-    `project_budget_usd` could not be read (`load_report`'s dropped keys); "" otherwise.
-
-    `settings.json` itself in `dropped` is still answered, for a caller that records it; since
-    owner decision Q4, `load_report` refuses to start on such a file instead of listing it."""
+    `project_budget_usd` could not be read (`load_report`'s dropped keys); "" otherwise."""
     dropped = list(dropped or [])
-    if SETTINGS_FILENAME in dropped:
-        return ("settings.json could not be read; whatever spend ceiling it set is unknown, so "
-                "until the file is corrected and ReTrace restarted, every model call that is not "
-                "on your own compute is refused")
     if "project_budget_usd" not in dropped:
         return ""
     return ("the configured spend ceiling (project_budget_usd) could not be read; until it is "
@@ -929,6 +1039,8 @@ def _relaxes(field: str, value: Any, default: Any) -> bool:
     if field == "safety_mode":
         return _SAFETY_RANK.get(str(value), 99) > _SAFETY_RANK.get(str(default), 0)
     if field == "operating_profile":
+        # Against the shipped default (`frontier`, the most permissive) no valid value relaxes,
+        # so this cannot fire today; it is here so a stricter default would be protected too.
         return _EGRESS_RANK.get(str(value), 99) > _EGRESS_RANK.get(str(default), 0)
     if field == "unmanifested_risk_floor":
         return _RISK_RANK.get(str(value), -1) < _RISK_RANK.get(str(default), 99)
@@ -968,24 +1080,31 @@ def fail_closed_settings() -> Settings:
 
 def validate_per_field(values: Dict[str, Any], notes: List[str], *,
                        fallbacks: Dict[str, List[Tuple[str, Any]]] | None = None,
-                       already_dropped: List[str] | None = None) -> Tuple[Settings, List[str]]:
+                       already_dropped: List[str] | None = None,
+                       quiet: bool = False) -> Tuple[Settings, List[str]]:
     """Validate `values`, replacing only the keys that fail and keeping the rest: one unreadable
     field must not reset the deployment profile, the operating profile, the declared model hosts
     or the spend ceiling to the workstation defaults.
 
-    A key that fails takes, in order: the value of the next lower configuration layer
-    (`fallbacks`, highest first, e.g. the settings file under an unreadable environment value);
-    then, for a security setting (FAIL_CLOSED_VALUES), its most restrictive value; otherwise its
-    default. Either way it is reported as dropped: the value configured at the top was lost.
+    A security setting (FAIL_CLOSED_VALUES) that fails takes its most restrictive value at once.
+    Any other key that fails takes the value of the next lower configuration layer (`fallbacks`,
+    highest first, e.g. the settings file under an unreadable environment value), then its
+    default, with a warning. Either way it is reported as dropped: the value configured at the top
+    was lost.
 
     When anything was dropped (here, or before: `already_dropped`), a safety setting
     (NEVER_MIGRATED) that would RELAX the shipped posture is dropped too: a configuration that is
-    partly wrong does not get to apply a partial relaxation. A setting that tightens it is kept.
-    Returns (settings, dropped keys)."""
+    partly wrong does not get to apply a partial relaxation (an extra CORS origin or external root
+    included). A setting that tightens it is kept. Returns (settings, dropped keys)."""
     from pydantic import ValidationError
 
+    def warn(note: str) -> None:
+        if not quiet:
+            log.warning("settings: %s", note)
+        notes.append(note)
+
     values = dict(values)
-    pending = {k: list(v) for k, v in (fallbacks or {}).items()}
+    pending = {k: list(v) for k, v in (fallbacks or {}).items() if k not in FAIL_CLOSED_VALUES}
     dropped: List[str] = []
     restricted: set = set()
     bound = len(values) + sum(len(v) for v in pending.values()) + 2 * len(FAIL_CLOSED_VALUES) + 2
@@ -998,51 +1117,48 @@ def validate_per_field(values: Dict[str, Any], notes: List[str], *,
                                                                      include_url=False)
                              if e.get("loc")} & set(values))
             if not fields:
-                note = (f"invalid configuration ({describe_errors(exc)}); falling back to the "
-                        "most restrictive security settings and the defaults for the rest")
-                log.warning("settings: %s", note)
-                notes.append(note)
+                warn(f"invalid configuration ({describe_errors(exc)}); falling back to the most "
+                     "restrictive security settings and the defaults for the rest")
                 return fail_closed_settings(), sorted(set(dropped) | set(values))
-            lower = [f for f in fields if pending.get(f)]
-            secure = [f for f in fields if f not in lower and f in FAIL_CLOSED_VALUES
-                      and f not in restricted]
-            plain = [f for f in fields if f not in lower and f not in secure]
+            secure = [f for f in fields if f in FAIL_CLOSED_VALUES and f not in restricted]
+            lower = [f for f in fields if f not in secure and pending.get(f)]
+            plain = [f for f in fields if f not in secure and f not in lower]
             reason = describe_errors(exc)
-            for f in lower:
-                layer_name, values[f] = pending[f].pop(0)
-                notes.append(f"invalid configuration: {f} could not be read ({reason}); the value "
-                             f"from {layer_name} is used instead, the other settings are kept")
             for f in secure:
                 values[f] = copy.deepcopy(FAIL_CLOSED_VALUES[f])
                 restricted.add(f)
-                note = (f"invalid configuration: {f} could not be read ({reason}); as a security "
-                        f"setting it falls back to its most restrictive value "
-                        f"({FAIL_CLOSED_VALUES[f]!r}), not to the default; the other settings "
-                        "are kept")
-                log.warning("settings: %s", note)
-                notes.append(note)
+                warn(f"invalid configuration: {f} could not be read ({reason}); as a security "
+                     f"setting it falls back to its most restrictive value "
+                     f"({FAIL_CLOSED_VALUES[f]!r}), not to the default; the other settings are "
+                     "kept")
+            for f in lower:
+                layer_name, values[f] = pending[f].pop(0)
+                warn(f"invalid configuration: {f} could not be read ({reason}); the value from "
+                     f"{layer_name} is used instead, the other settings are kept")
             if plain:
-                notes.append(f"invalid configuration: {', '.join(plain)} could not be read "
-                             f"({reason}); "
-                             f"{'it falls' if len(plain) == 1 else 'they fall'} back to the "
-                             "default, the other settings are kept")
+                warn(f"invalid configuration: {', '.join(plain)} could not be read ({reason}); "
+                     f"{'it falls' if len(plain) == 1 else 'they fall'} back to the default, the "
+                     "other settings are kept")
+            if "retention_days" in plain:
+                # Not silently "keep forever": the operator is told the policy is not applied.
+                # Expiry is not guessed instead: it hides an engagement's findings on a timer.
+                warn("retention_days could not be read: NO retention policy is applied (projects "
+                     "are kept until deleted) until it is corrected and ReTrace restarted")
             for f in plain:
                 values.pop(f, None)
             dropped.extend(f for f in fields if f not in dropped)
     else:                                             # pragma: no cover - bounded above
-        note = ("invalid configuration; falling back to the most restrictive security settings "
-                "and the defaults for the rest")
-        log.warning("settings: %s", note)
-        notes.append(note)
+        warn("invalid configuration; falling back to the most restrictive security settings and "
+             "the defaults for the rest")
         return fail_closed_settings(), sorted(set(dropped) | set(values))
     if dropped or already_dropped:
         defaults = Settings()
         relaxing = sorted(f for f in NEVER_MIGRATED
                           if f in values and _relaxes(f, values[f], getattr(defaults, f)))
         if relaxing:
-            notes.append(f"invalid configuration: the safety settings {', '.join(relaxing)} are "
-                         "back at their fail-closed defaults, because a configuration that could "
-                         "not be read in full does not apply a partial relaxation")
+            warn(f"invalid configuration: the safety settings {', '.join(relaxing)} are back at "
+                 "their fail-closed defaults, because a configuration that could not be read in "
+                 "full does not apply a partial relaxation")
             for f in relaxing:
                 values.pop(f, None)
             settings = Settings(**values)

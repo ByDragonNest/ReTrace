@@ -73,11 +73,16 @@ def _looks_like_a_jwt(token: str) -> bool:
 
 
 def validate_bearer(token: str, *, issuer: str, audience: str,
-                    jwks_url: str = "") -> Dict[str, Any]:
+                    jwks_url: str = "", require_audience: bool = False) -> Dict[str, Any]:
     """Verify a JWT's signature, issuer, audience and expiry. Returns its claims.
 
     Everything here is a hard failure. A token that cannot be verified is not a token with fewer
     privileges, it is an unauthenticated request.
+
+    `require_audience` (every profile but workstation): with no audience configured, any token
+    the issuer signed for ANY application would be accepted (`verify_aud` off). An empty or
+    unreadable `oidc_audience` (the settings fall back to "") refuses every token instead
+    (W25-3 M3).
     """
     try:
         import jwt
@@ -92,6 +97,14 @@ def validate_bearer(token: str, *, issuer: str, audience: str,
         raise AuthenticationError("the bearer token is not valid")
     if not issuer:
         raise IdentityProviderUnavailable("oidc_issuer is not configured")
+    if not isinstance(audience, str):
+        audience = ""
+    audience = audience.strip()
+    if require_audience and not audience:
+        log.error("oidc_audience is empty; every bearer token is refused until it is set to "
+                  "this API's audience")
+        raise IdentityProviderUnavailable(
+            "oidc_audience is not configured; bearer tokens are refused until it is")
 
     url = jwks_url or _discover_jwks_url(issuer)
     try:
@@ -167,6 +180,7 @@ def resolve(request, cfg) -> Principal:
             issuer=getattr(cfg, "OIDC_ISSUER", ""),
             audience=getattr(cfg, "OIDC_AUDIENCE", ""),
             jwks_url=getattr(cfg, "OIDC_JWKS_URL", ""),
+            require_audience=profile != "workstation",
         )
         return principal_from_claims(
             claims,

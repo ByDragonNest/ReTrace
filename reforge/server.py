@@ -411,28 +411,41 @@ MAX_JSON_BODY_BYTES = 4 << 20
 #: `POST /api/report/export` carries a whole rendered report in its body, so it gets more room.
 MAX_REPORT_BODY_BYTES = 16 << 20
 _BODY_LIMIT_OVERRIDES = {("POST", "/api/report/export"): MAX_REPORT_BODY_BYTES}
-#: Uploads stream to disk under their own limits (`artifacts.check_can_accept`): excluded here.
+#: The two upload routes stream to disk under their own limits (`artifacts.check_can_accept`),
+#: and are never buffered here; their body is still counted, against the largest upload plus the
+#: multipart framing, so a body far past any acceptable file is cut off before the form parser
+#: spools it to a temporary file.
 _UPLOAD_ROUTE = re.compile(r"^/api(?:/v\d+)?/projects/[^/]+/(?:upload|artifacts)$")
+MULTIPART_OVERHEAD_BYTES = 1 << 20
 _BODY_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def is_upload_route(method: str, path: str) -> bool:
+    return (method or "").upper() == "POST" and bool(_UPLOAD_ROUTE.match(path or ""))
 
 
 def request_body_limit(method: str, path: str) -> int | None:
     """The byte limit for a request's body, or None when it is not capped here (not an API
-    path, or an upload route)."""
+    path)."""
     method = (method or "").upper()
     if not path.startswith("/api"):
         return None
-    if method == "POST" and _UPLOAD_ROUTE.match(path):
-        return None
+    if is_upload_route(method, path):
+        return int(getattr(config, "MAX_UPLOAD_BYTES", 0) or 0) + MULTIPART_OVERHEAD_BYTES
     canonical = "/api" + path[len(API_PREFIX):] if path.startswith(API_PREFIX + "/") else path
     return _BODY_LIMIT_OVERRIDES.get((method, canonical), MAX_JSON_BODY_BYTES)
+
+
+class _BodyTooLarge(Exception):
+    """Raised from the counting `receive` of a streamed (upload) body past its limit."""
 
 
 class _RequestBodyLimit:
     """413 for an API request body over `request_body_limit`, judged twice: by the declared
     `Content-Length`, before a byte is read, and by the bytes actually counted as they arrive (a
-    chunked body declares nothing, and a declared length is the client's word). The body is
-    read, up to the limit, before the route runs and replayed to it unchanged.
+    chunked body declares nothing, and a declared length is the client's word). A JSON body is
+    read, up to the limit, before the route runs and replayed to it unchanged; an upload is
+    streamed through and only counted.
 
     Plain ASGI, registered first so it sits inside the authentication and route-policy
     middlewares: a caller who may not reach the route is refused before anything is buffered."""
@@ -463,6 +476,9 @@ class _RequestBodyLimit:
         if method not in _BODY_METHODS:
             await self.app(scope, receive, send)
             return
+        if is_upload_route(method, path):
+            await self._stream_counted(scope, receive, send, method, path, limit)
+            return
         chunks, total, ended = [], 0, None
         while True:
             message = await receive()
@@ -489,6 +505,34 @@ class _RequestBodyLimit:
 
         await self.app(scope, replayed, send)
 
+    async def _stream_counted(self, scope, receive, send, method, path, limit):
+        """Pass the body through as it arrives, counting it. Past the limit the route's own
+        answer (the form parser's error) is discarded and a 413 sent instead."""
+        state = {"total": 0, "over": False, "started": False}
+
+        async def counted():
+            message = await receive()
+            if message.get("type") == "http.request":
+                state["total"] += len(message.get("body", b"") or b"")
+                if state["total"] > limit:
+                    state["over"] = True
+                    raise _BodyTooLarge()
+            return message
+
+        async def guarded(message):
+            if state["over"] and not state["started"]:
+                return                             # replaced by the 413 below
+            if message.get("type") == "http.response.start":
+                state["started"] = True
+            await send(message)
+
+        try:
+            await self.app(scope, counted, guarded)
+        except _BodyTooLarge:
+            pass
+        if state["over"] and not state["started"]:
+            await self._refuse(scope, receive, send, method, path, limit)
+
     @staticmethod
     async def _refuse(scope, receive, send, method, path, limit):
         logging.getLogger("reforge").warning(
@@ -504,23 +548,56 @@ class _RequestBodyLimit:
 app.add_middleware(_RequestBodyLimit)
 
 
-@app.middleware("http")
-async def _version_prefix(request: Request, call_next):
+def canonical_api_path(path: str) -> str:
+    """`/api/v1/...` as the unversioned `/api/...` the routes are registered under; any other
+    path unchanged."""
+    if path.startswith(API_PREFIX + "/") or path == API_PREFIX:
+        return "/api" + path[len(API_PREFIX):]
+    return path
+
+
+class _VersionPrefix:
     """Serve the canonical `/api/v1/...` paths from the existing unversioned handlers.
 
     Rewriting here rather than re-registering ~70 routes keeps one implementation of each
     endpoint: the alternative is two route tables that drift. The response carries the API version
     so a client can tell what answered it.
+
+    OUTERMOST, and plain ASGI (registered after every other middleware, below `_auth_guard`). It
+    used to be the innermost `http` middleware, so authentication, the route policy and the
+    central project check all saw `/api/v1/projects/<pid>/...` before the rewrite: the policy
+    matched it to the PUBLIC catch-all `/api/{rest:path}` with no project id, and the rewrite then
+    dispatched it to the real handler (W25-3 H1). Every layer now sees the path the router sees.
     """
-    path = request.url.path
-    if path.startswith(API_PREFIX + "/") or path == API_PREFIX:
-        rewritten = "/api" + path[len(API_PREFIX):]
-        request.scope["path"] = rewritten
-        request.scope["raw_path"] = rewritten.encode("utf-8")
-    response = await call_next(request)
-    if path.startswith("/api"):
-        response.headers["X-API-Version"] = API_VERSION
-    return response
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        root = scope.get("root_path", "") or ""
+        path = str(scope.get("path") or "")
+        relative = path[len(root):] if root and path.startswith(root) else path
+        canonical = canonical_api_path(relative)
+        if canonical != relative:
+            scope = dict(scope)
+            scope["path"] = root + canonical
+            scope["raw_path"] = (root + canonical).encode("utf-8")
+        if not canonical.startswith("/api"):
+            await self.app(scope, receive, send)
+            return
+
+        async def versioned(message):
+            if message.get("type") == "http.response.start":
+                headers = [(k, v) for k, v in message.get("headers", [])
+                           if k.lower() != b"x-api-version"]
+                headers.append((b"x-api-version", API_VERSION.encode("ascii")))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, versioned)
 
 from . import auth as _auth
 
@@ -819,11 +896,38 @@ def _match(request: Request):
     """
     from starlette.routing import Match
 
+    # The path the router dispatches on. `_VersionPrefix` has already rewritten `/api/v1/...`
+    # (outermost); canonicalising again here means the policy can never be matched against a
+    # different path than the handler, whatever order the middlewares end up in.
+    scope = request.scope
+    canonical = canonical_api_path(str(scope.get("path") or ""))
+    if canonical != scope.get("path"):
+        scope = {**scope, "path": canonical}
     for route in app.router.routes:
-        match, child = route.matches(request.scope)
+        match, child = route.matches(scope)
         if match is not Match.NONE:
             return route, (child or {}).get("path_params", {}) or {}
     return None, {}
+
+
+#: The uniform-404 route (`_unknown_api_route`), PUBLIC in `route_policy`.
+_CATCH_ALL = "/api/{rest:path}"
+
+
+def _real_route_matches(request: Request) -> bool:
+    """Whether any route other than the catch-all matches this request's canonical path."""
+    from starlette.routing import Match
+
+    scope = {**request.scope, "path": canonical_api_path(str(request.scope.get("path") or ""))}
+    for route in app.router.routes:
+        if getattr(route, "path", "") in (_CATCH_ALL, ""):
+            continue
+        if not str(getattr(route, "path", "")).startswith("/api"):
+            continue
+        match, _child = route.matches(scope)
+        if match is not Match.NONE:
+            return True
+    return False
 
 
 #: Path parameters that name a project. `session_id` is the same thing under an older name.
@@ -885,6 +989,17 @@ async def _route_policy(request: Request, call_next):
     route, path_params = _match(request)
     template = getattr(route, "path", "") if route else ""
     declared, policy = route_policy.lookup(request.method, template)
+    if template == _CATCH_ALL and _real_route_matches(request):
+        # The PUBLIC catch-all stands for "no such route" only. If a real route also matches
+        # the path the router will dispatch on, the catch-all's policy must not be the one
+        # applied (W25-3 H1: `/api/v1/...` reached real handlers through it).
+        logging.getLogger("reforge").error(
+            "route policy matched the catch-all for %s %s, which a real route serves; refused",
+            request.method, path)
+        return JSONResponse(
+            _error_body("route_not_authorized",
+                        "This endpoint's authorization policy could not be resolved.", 403),
+            status_code=403)
 
     if not declared:
         logging.getLogger("reforge").error(
@@ -991,6 +1106,11 @@ async def _auth_guard(request: Request, call_next):
                         "header.", 401),
             status_code=401)
     return await call_next(request)
+
+
+# Registered LAST, so it is the outermost middleware: every layer above, authentication and the
+# route policy included, sees the path the router dispatches on (W25-3 H1).
+app.add_middleware(_VersionPrefix)
 
 
 class MessageIn(BaseModel):
@@ -1776,6 +1896,24 @@ class OwnerIn(BaseModel):
     owner: str                     # the identity provider's subject, as /api/whoami reports it
 
 
+def _owner_subject(raw: str) -> str:
+    """An owner subject, NFC-normalised, or "" when it is not one: empty, over 256 characters,
+    or holding a control, format (zero-width, bidirectional override), surrogate, private-use or
+    unassigned character, or a line or paragraph separator. Two strings that look alike must not
+    name two different owners, nor one owner look like another."""
+    import unicodedata
+
+    owner = unicodedata.normalize("NFC", str(raw or ""))
+    # Checked before any trimming: `str.strip` would quietly remove a C1 "next line" (U+0085).
+    for ch in owner:
+        if unicodedata.category(ch)[0] == "C" or unicodedata.category(ch) in ("Zl", "Zp"):
+            return ""
+    owner = owner.strip(" ")
+    if not owner or len(owner) > 256:
+        return ""
+    return owner
+
+
 @app.post("/api/projects/{pid}/owner")
 async def assign_project_owner(pid: str, body: OwnerIn, request: Request):
     """Give an ownerless project (created before ownership existed) its owner.
@@ -1784,11 +1922,15 @@ async def assign_project_owner(pid: str, body: OwnerIn, request: Request):
     `project:share` holders until one of them assigns an owner here; then the owner sees it as
     their own. Only an ownerless project: moving an owned project to someone else is a different
     decision, not taken, and is refused (409).
+
+    `owner` is the identity provider's subject for that person, exactly as `GET /api/whoami`
+    reports it to them (`subject`), not their name or e-mail: ask them to read it from there.
     """
     actor, s = require_project(request, pid, Permission.PROJECT_SHARE)
-    owner = (body.owner or "").strip()
-    if not owner or len(owner) > 256 or any(ord(c) < 32 or ord(c) == 127 for c in owner):
-        raise HTTPException(400, "owner must be a subject identifier (1-256 printable characters)")
+    owner = _owner_subject(body.owner)
+    if not owner:
+        raise HTTPException(400, "owner must be a subject identifier as /api/whoami reports it "
+                                 "(1-256 printable characters)")
     if s.owner:
         raise APIError("conflict", "this project already has an owner; only an ownerless "
                        "project can be assigned one", status=409)
