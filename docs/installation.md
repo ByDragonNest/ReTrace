@@ -457,9 +457,11 @@ refuses every call to it.
 
 **Permissions.** The catalogue names the commands ReTrace starts with your rights, so on macOS
 and Linux an `mcp.servers.json` that another user could change is not loaded: one that is group-
-or world-writable, owned by a user other than you (or root), named through a symbolic link, or
-inside a folder (any folder up to `/`) that another user owns or can write without the sticky
-bit, as `ssh` checks its key files. ReTrace then starts with no MCP servers and logs one line
+or world-writable, owned by a user other than you (or root), named through a symbolic link, not
+a regular file (a FIFO cannot hang start-up), or inside a folder that another user owns or can
+write without the sticky bit, as `ssh` checks its key files. Every folder up to `/` is checked,
+both along the path as written and along the path with its links resolved, so a folder link
+sitting in a shared folder is refused too. ReTrace then starts with no MCP servers and logs one line
 (once, until the problem changes) such as:
 
 ```
@@ -481,14 +483,23 @@ Windows the check does not run.
 **Which programs Frida and fuzz triage may run.** Both run only a native executable inside the
 project's target roots, owned by you, with one link, re-checked right before it runs (and, for a
 Frida spawn, again before the suspended process is resumed). They refuse interpreters and
-launchers by name (Python, shells, `nohup`, `xargs`, `xcrun`, `forfiles`, `msbuild` and similar),
-any file whose SHA-256 equals such a program found on PATH, in the system folders or in the
-Python and Xcode frameworks, and on any OS a Mach-O whose code signature marks it an Apple
-platform binary (read in-process; `codesign` is never run). Microsoft-signed Windows binaries
-are not detected: most of System32 is catalog-signed, which an in-process check cannot read.
-These checks narrow the choice of program; the control is still W2-16's: running the target
-outside a VM always asks the operator, in every safety mode. A Frida trace starts with an
-`instrumented:` line giving the path, process, SHA-256, device and inode of the file it verified.
+launchers by name (Python, shells, `nohup`, `xargs`, `xcrun`, `tar`, `rsync`, `zip`, `forfiles`,
+`msbuild` and similar), any file whose SHA-256 equals such a program found on PATH, in the
+system folders or in the Python and Xcode frameworks, and on any OS a Mach-O whose code
+signature marks it an Apple platform binary. All checks read the one file opened. The Mach-O
+signature is parsed in-process (`codesign` is never run) and fails closed: a Mach-O whose
+architectures (more than 64) or signature cannot be read is refused, and so, on a Mac, is an
+unsigned arm64 slice. A Frida trace starts with an `instrumented:` line giving the path, process,
+SHA-256, device and inode of the file it verified; its `signing` identifier and team id are read
+from the file and marked `"verified": false`, because anyone can sign with any name.
+
+These checks narrow the choice of program; they are not the control. Known gaps: a modified
+copy of an interpreter (one byte changed), an Apple binary re-signed ad hoc (which clears the
+platform flag), interpreters installed off PATH by pyenv, conda, nvm or uv, Microsoft-signed
+Windows binaries (most of System32 is catalog-signed, which an in-process check cannot read),
+and on macOS and Windows the spawn check trusts the image path Frida reports (Linux also compares
+`/proc/<pid>/exe`). The control is W2-16's: running the target outside a VM always asks the
+operator, in every safety mode.
 
 A server that will not start, crashes, or has no catalogue at all is **not fatal**: the host logs
 it, reports it in the UI, and the deterministic analyzers, the Evidence Graph and the report keep

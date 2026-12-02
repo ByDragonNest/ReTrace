@@ -1257,3 +1257,68 @@ def test_driver_static_tools_refuse_devices_and_oversized_files(tmp_path, monkey
     small = tmp_path / "x.sys"
     small.write_bytes("\\Device\\XYZ".encode("utf-16-le") + b"\x00\x00")
     assert "over the" not in _call(driver.find_device_names, str(small))
+
+
+# --------------------------------------------------------------------------- W25-3 interplay
+class _SettingsRefused(SystemExit):
+    """Stands in for W25-3's SettingsFileUnreadable: a SystemExit raised at reforge import."""
+
+
+def _settings_refused(monkeypatch):
+    import types
+
+    def ensure_reforge():
+        raise _SettingsRefused("settings.json line 3: {\"local_base_url\": \"SECRETVALUE\"")
+
+    monkeypatch.setitem(sys.modules, "_reforge_locator",
+                        types.SimpleNamespace(ensure_reforge=ensure_reforge))
+
+
+def test_an_unreadable_settings_file_is_a_tool_error_not_a_dead_server(retrace_server,
+                                                                       monkeypatch):
+    """W25-3: reforge raises SystemExit at import for an unreadable settings.json. Caught by
+    `except Exception` it was not, and the harness lost the server mid-call with no reason."""
+    _settings_refused(monkeypatch)
+    out = _harness_refusal(lambda: retrace_server.retrace_findings(project="p0a1b2"))
+    assert out.startswith("withheld: ReTrace's settings file cannot be read")
+    assert "SECRETVALUE" not in out and "REFORGE_PATH" not in out
+    monkeypatch.delenv(retrace_server.EXPORT_DIR_ENV, raising=False)
+    out = _harness_refusal(lambda: retrace_server.retrace_raw_export(save_to="x.md",
+                                                                     project="p0a1b2"))
+    assert "settings file cannot be read" in out and "SECRETVALUE" not in out
+
+
+def test_an_unreadable_settings_file_leaves_fuzz_on_its_environment_roots(monkeypatch, tmp_path):
+    fuzz = _load("servers/fuzz_mcp.py", "fuzz_srv_w253")
+    _settings_refused(monkeypatch)
+    assert fuzz._retrace_roots() == []
+    root = tmp_path / "roots"
+    root.mkdir()
+    monkeypatch.setenv(fuzz.TARGET_ROOTS_ENV, str(root))
+    assert fuzz.target_roots() == [os.path.realpath(root)]
+
+
+def test_a_large_pasted_log_is_recorded_cut_not_refused(retrace_server):
+    """W25-3 answers 413 past 4 MiB; ReTrace keeps 400,000 characters of a record anyway."""
+    from reforge import agent_bridge
+
+    assert retrace_server.MAX_EVIDENCE_CHARS == agent_bridge._MAX_RAW
+    bodies = []
+    real = retrace_server.requests.request
+
+    def recording(method, url, json=None, **kwargs):
+        bodies.append((url.rsplit("/api/v1", 1)[1], json))
+        if url.endswith("/evidence"):
+            return _Response({"evidence_id": "E-0001", "recorded": True})
+        return real(method, url, json=json, **kwargs)
+
+    retrace_server.requests.request = recording
+    big = "x" * (5 * 1024 * 1024)
+    out = json.loads(retrace_server.retrace_record_evidence(tool="manual:log", output=big,
+                                                            project="p0a1b2"))
+    sent = [b for path, b in bodies if path.endswith("/evidence")][0]
+    assert len(sent["output"]) == retrace_server.MAX_EVIDENCE_CHARS
+    assert out["evidence_id"] == "E-0001" and out["truncated"] is True
+    small = json.loads(retrace_server.retrace_record_evidence(tool="manual:log", output="ok",
+                                                              project="p0a1b2"))
+    assert "truncated" not in small
