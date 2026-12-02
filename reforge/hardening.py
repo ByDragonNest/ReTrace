@@ -5,7 +5,7 @@ of any memory-corruption finding: a stack overflow is far more dangerous with no
 cookie and no DEP/ASLR. Produces a mitigations table + CWE findings for the gaps.
 """
 import struct
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 # PE DllCharacteristics bits
 _DYNAMICBASE = 0x0040      # ASLR
@@ -155,6 +155,8 @@ def _audit_elf(data: bytes) -> Dict[str, Any]:
     ei_data = data[5]                       # 1=LE, 2=BE
     en = "<" if ei_data == 1 else ">"
     is64 = ei_class == 2
+    if len(data) < (64 if is64 else 52):
+        return {"error": "truncated ELF: the file is shorter than its ELF header"}
     e_type = struct.unpack_from(en + "H", data, 16)[0]   # 2=EXEC, 3=DYN
     if is64:
         e_phoff = struct.unpack_from(en + "Q", data, 32)[0]
@@ -165,8 +167,19 @@ def _audit_elf(data: bytes) -> Dict[str, Any]:
 
     gnu_stack_x = None      # None = header absent
     relro = False
-    for i in range(e_phnum):
+    # The program-header table is read only as far as the file holds it (R2-25d). A header past
+    # the end of the data, an entry size too small for a header, or extended numbering (e_phnum
+    # 0xFFFF) leaves the table unread past that point: a GNU_STACK or GNU_RELRO header could be
+    # in the part not read, so its absence is not known and is a coverage gap, never a finding.
+    # One unreadable header used to raise and fail the whole audit.
+    min_entry = 56 if is64 else 32
+    used = 8 if is64 else 28          # p_type and p_flags: the bytes of a header this audit reads
+    table_whole = e_phnum < 0xFFFF and (e_phnum == 0 or (e_phoff > 0 and e_phentsize >= min_entry))
+    for i in range(e_phnum if table_whole else 0):
         off = e_phoff + i * e_phentsize
+        if off + used > len(data):
+            table_whole = False
+            break
         p_type = struct.unpack_from(en + "I", data, off)[0]
         if is64:
             p_flags = struct.unpack_from(en + "I", data, off + 4)[0]
@@ -176,6 +189,14 @@ def _audit_elf(data: bytes) -> Dict[str, Any]:
             gnu_stack_x = bool(p_flags & 0x1)        # X bit
         elif p_type == _PT_GNU_RELRO:
             relro = True
+    coverage_gaps: List[str] = []
+    if not table_whole:
+        coverage_gaps.append(
+            f"The program-header table (e_phoff 0x{e_phoff:x}, {e_phnum} entries of "
+            f"{e_phentsize} bytes) is not wholly in the file's {len(data)} bytes: "
+            "GNU_STACK (NX) and GNU_RELRO (RELRO) were not found in the part read, and the file "
+            "may be cut short, so the absence of those headers and of the canary and FORTIFY "
+            "symbols is not known and is not reported.")
 
     nx = gnu_stack_x is False                         # NX on only if GNU_STACK exists and not X
     pie = e_type == 3
@@ -186,27 +207,40 @@ def _audit_elf(data: bytes) -> Dict[str, Any]:
 
     mit, findings = [], []
 
-    def add(present, label, detail_on, detail_off, sev, cwe):
+    def add(present, label, detail_on, detail_off, sev, cwe, known=True):
+        if not known:
+            return                    # not determined: a coverage gap, neither present nor absent
         mit.append({"name": label, "present": present,
                     "detail": detail_on if present else detail_off})
         if not present:
             findings.append(_f(f"Missing mitigation: {label}", sev, "CONFIRMED", cwe, detail_off))
 
+    # A GNU_STACK header that was read decides NX either way; its absence decides it only when
+    # the whole table was read. The same for GNU_RELRO.
     add(nx, "NX (GNU_STACK)", "Stack is non-executable.",
-        "Executable stack or GNU_STACK absent: shellcode in stack is possible.", "MEDIUM", "CWE-693")
+        "Executable stack or GNU_STACK absent: shellcode in stack is possible.", "MEDIUM", "CWE-693",
+        known=table_whole or gnu_stack_x is not None)
     add(pie, "PIE", "Position-independent executable (full ASLR).",
         "No-PIE: code base at a fixed address, ROP made easier.", "MEDIUM", "CWE-693")
     add(relro, "RELRO", "GNU_RELRO segment present (at least partial).",
-        "No RELRO: writable GOT, GOT overwrite possible.", "MEDIUM", "CWE-693")
+        "No RELRO: writable GOT, GOT overwrite possible.", "MEDIUM", "CWE-693",
+        known=table_whole or relro)
+    # A table that runs past the data means the file may be cut short: a symbol not found in it
+    # may be in the part that is missing.
     add(canary, "Stack canary", "__stack_chk_fail detected.",
-        "No canary detected: stack overflows are not detected at runtime (CWE-121).", "MEDIUM", "CWE-693")
+        "No canary detected: stack overflows are not detected at runtime (CWE-121).", "MEDIUM", "CWE-693",
+        known=table_whole or canary)
     add(fortify, "FORTIFY_SOURCE", "*_chk functions detected.",
-        "FORTIFY_SOURCE not detected: no bounds checks on libc str/mem functions.", "LOW", "CWE-693")
+        "FORTIFY_SOURCE not detected: no bounds checks on libc str/mem functions.", "LOW", "CWE-693",
+        known=table_whole or fortify)
 
     profile = {"format": "ELF", "arch": elf_arch(data), "bits": 64 if is64 else 32,
                "kind": "PIE" if pie else "EXEC",
                "note": "canary/FORTIFY detected heuristically from symbols"}
-    return {"profile": profile, "mitigations": mit, "findings": findings}
+    out = {"profile": profile, "mitigations": mit, "findings": findings}
+    if coverage_gaps:
+        out["coverage_gaps"] = coverage_gaps
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -238,9 +272,12 @@ def render(res: Dict[str, Any]) -> str:
     for m in res["mitigations"]:
         L.append(f"| {m['name']} | {'✅' if m['present'] else '❌'} | {m['detail']} |")
     missing = [f for f in res["findings"]]
+    gaps = res.get("coverage_gaps") or []
     L.append("")
     if missing:
         L.append(f"**{len(missing)} missing mitigations** (see findings).")
-    else:
+    elif not gaps:
         L.append("All main mitigations are active.")
+    for gap in gaps:
+        L.append(f"Coverage gap: {gap}")
     return "\n".join(L)

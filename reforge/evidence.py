@@ -225,6 +225,125 @@ RUNTIME_TOOLS: Dict[str, frozenset] = {
 RUNTIME_SERVERS = frozenset(RUNTIME_TOOLS)
 
 
+# --------------------------------------------------------------------------- runtime subject
+# What a runtime record says it observed, read from the same server output strings as the
+# predicates above: the process or binary it ran, code addresses (a breakpoint, a stop, a call
+# stack frame, a fault), the API it broke on or hooked, and the words of frame comments. The
+# grounded review (`engine.grounding.check_runtime_relevant`) ties these to a finding's claim;
+# nothing here judges relevance. Bounded: at most _SUBJECT_MAX of each kind, names clipped.
+_SUBJECT_MAX = 256
+_SUBJECT_NAME = 260
+_HEXVAL = re.compile(r"(?<![0-9A-Za-z_])(?:0x)?([0-9a-fA-F]{1,16})(?![0-9A-Za-z_])")
+_FRIDA_TITLE = re.compile(r"^# Trace sink: (.{1,260}?) \([^()\n]{0,400}\)$")
+_FRIDA_API = re.compile(r"^## (\S{1,128}) — \d+ calls?$", re.M)
+_FRIDA_FROM = re.compile(r"^[ \t]*called from: (0x[0-9a-fA-F]{1,16})([^\n]{0,300})", re.M)
+_TRIAGE_FAULT = re.compile(r"\bfault at (0x[0-9a-fA-F]{1,16})")
+
+
+def _hexint(value: Any) -> Optional[int]:
+    """An address the bridge printed: an int, or a `0x`-prefixed hex string (a bare word such as
+    `1234` or `add` is not read as one)."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value if value >= 0 else None
+    text = value.strip() if isinstance(value, str) else ""
+    if not text[:2].lower() == "0x":
+        return None
+    m = _HEXVAL.fullmatch(text)
+    return int(m.group(1), 16) if m else None
+
+
+def _clip_name(value: Any) -> str:
+    text = "".join(ch for ch in str(value or "") if ch.isprintable()).strip()
+    return text[:_SUBJECT_NAME]
+
+
+def runtime_subject(rec: Mapping[str, Any], raw: Optional[str] = None) -> Dict[str, Any]:
+    """What a runtime record observed, from its FULL output (`raw`) or its excerpt.
+
+    Returns `{"processes", "complete", "binaries", "addresses", "apis", "words"}`:
+
+    * `processes`: the process image names the output attributes its events to, "" for an event
+      without one; `complete` is True when that list names every process the output is about (a
+      `procmon_query_events` answer read whole with no "Process Start" event, whose parent may
+      be the target; a Frida trace's one target), False for a sample;
+    * `binaries`: paths of the binary the tool ran (a triage report's `target:`);
+    * `addresses`: code addresses the output observed (a breakpoint hit, the stop, call-stack
+      frames, a fault, a Frida caller);
+    * `apis`: the API a breakpoint was set on or a hook intercepted (`module!api` -> `api`);
+    * `words`: the text of call-stack frame comments (x64dbg's symbol for the frame).
+    """
+    out: Dict[str, Any] = {"processes": [], "complete": False, "binaries": [],
+                           "addresses": [], "apis": [], "words": []}
+    text = str(raw if raw is not None else rec.get("raw_excerpt") or "")
+    if not text.strip():
+        return out
+    server, tool = server_of(rec), tool_of(rec)
+
+    def addr(value: Any) -> None:
+        v = _hexint(value)
+        if v is not None and v not in out["addresses"] and len(out["addresses"]) < _SUBJECT_MAX:
+            out["addresses"].append(v)
+
+    try:
+        if server == "x64dbg":
+            doc = _as_json(text) or {}
+            for key in ("breakpoint", "stopped_at", "cip", "address", "api_address"):
+                addr(doc.get(key))
+            api = str(doc.get("api") or "")
+            if api:
+                out["apis"].append(_clip_name(api.split("!")[-1]))
+            entries = doc.get("entries") if isinstance(doc.get("entries"), list) else []
+            for entry in entries[:_SUBJECT_MAX]:
+                if isinstance(entry, Mapping):
+                    for key in ("addr", "from", "to"):
+                        addr(entry.get(key))
+                    if entry.get("comment") and len(out["words"]) < _SUBJECT_MAX:
+                        out["words"].append(_clip_name(entry.get("comment")))
+        elif server == "procmon":
+            doc = _as_json(text)
+            if doc is not None and tool == "procmon_query_events":
+                events = doc.get("events") if isinstance(doc.get("events"), list) else []
+                names = [_clip_name(e.get("Process_Name")) if isinstance(e, Mapping) else ""
+                         for e in events[:_SUBJECT_MAX * 4]]
+                out["processes"] = list(dict.fromkeys(names))[:_SUBJECT_MAX]
+                # A "Process Start" event names its parent by PID only: the process may be a
+                # child the target started (the command an injection ran), so the events are
+                # not known to be about a program unrelated to the target.
+                child = any(isinstance(e, Mapping) and str(e.get("Operation") or "").strip()
+                            .lower() == "process start" for e in events[:_SUBJECT_MAX * 4])
+                out["complete"] = (bool(events) and len(events) <= _SUBJECT_MAX * 4
+                                   and not child)
+            elif doc is not None and tool == "procmon_behavior_summary":
+                sample = [e for key in ("process_start_events", "loaded_images_sample")
+                          for e in (doc.get(key) if isinstance(doc.get(key), list) else [])]
+                names = [_clip_name(e.get("Process_Name")) for e in sample[:_SUBJECT_MAX]
+                         if isinstance(e, Mapping)]
+                out["processes"] = list(dict.fromkeys(names))
+        elif server == "frida":
+            m = _FRIDA_TITLE.match(_first_line(text))
+            if m:
+                # The one program the trace ran (spawned) or attached to, as it was given: a
+                # path's file name, a process name, or a PID (which names no program).
+                out["processes"] = [_clip_name(m.group(1))]
+                out["complete"] = True
+            out["apis"] = [_clip_name(a) for a in _FRIDA_API.findall(text)[:_SUBJECT_MAX]]
+            for value, symbol in _FRIDA_FROM.findall(text)[:_SUBJECT_MAX]:
+                addr(value)
+                if symbol.strip():
+                    out["words"].append(_clip_name(symbol))
+        elif server == "fuzz":
+            named = _TRIAGE_TARGET.search(text)
+            if named:
+                out["binaries"] = [_clip_name(named.group(1))]
+            fault = _TRIAGE_FAULT.search(text)
+            if fault:
+                addr(fault.group(1))
+    except Exception:  # noqa: BLE001 - an output this cannot read says nothing
+        return {"processes": [], "complete": False, "binaries": [], "addresses": [],
+                "apis": [], "words": []}
+    return out
+
+
 class EvidenceRecord(dict):
     """A record built by `make()`, whose runtime flag was computed on the full tool output.
 

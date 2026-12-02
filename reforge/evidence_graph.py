@@ -17,6 +17,7 @@ is the persistent, queryable representation. `sync_from_session()` projects a se
 into the graph idempotently.
 """
 import json
+import re
 import sqlite3
 import time
 from contextlib import closing
@@ -104,6 +105,29 @@ def nid(node_type: str, key: str) -> str:
     return f"{node_type}:{key}"
 
 
+_GHIDRA_ENTRY = re.compile(r"(?:thunk_)?(?:FUN|sub)_([0-9a-fA-F]{4,16})", re.I)
+
+
+def function_key(name: str, callsite: str = "", entry: Any = None) -> str:
+    """The key of a function node: its entry address (`0x401200`) when known, from `entry` or a
+    Ghidra `FUN_`/`sub_` name; otherwise `name@callsite` for a named function (two functions with
+    one name must not merge), or the call site alone (R2-08)."""
+    value: Optional[int] = None
+    if isinstance(entry, int) and not isinstance(entry, bool) and entry >= 0:
+        value = entry
+    elif isinstance(entry, str) and re.fullmatch(r"(?:0x)?[0-9a-fA-F]{1,16}", entry.strip()):
+        value = int(entry.strip(), 16)
+    else:
+        m = _GHIDRA_ENTRY.fullmatch(str(name or "").strip())
+        if m:
+            value = int(m.group(1), 16)
+    if value is not None:
+        return f"0x{value:x}"
+    if name:
+        return f"{name}@{callsite}" if callsite else str(name)
+    return str(callsite)
+
+
 class _NoCloseProxy:
     """Wrap a shared connection (an in-memory DB) so that `closing()` does not close it.
     Delegates everything to the underlying connection; `close()` is a no-op."""
@@ -181,11 +205,16 @@ class EvidenceGraph:
         """Persist located call sites (`xref_enrich`) in ONE transaction: function -> sink
         `FUNCTION_CALLS_IMPORT` edges carrying the call sites.
 
-        A function node is keyed by its name when there is one (several call sites in one function
-        are one node), else by the call-site address. Call sites, reference types and evidence ids
-        accumulate on the edge. A sink node created here starts `validated: False`; an existing
-        one keeps its validation. No `SOURCE_FLOWS_TO_SINK` edge is written: a located call site
-        establishes no flow from any source. Returns the number of rows written.
+        A function node is keyed by its entry address when it is known (R2-08): a row's
+        `function_entry`, or the address a Ghidra `FUN_`/`sub_` name encodes. Several call sites
+        in one function are then one node, and two functions that share a name (C++ overloads,
+        `static` functions of two translation units) are two. A named function whose entry is not
+        known is keyed by its name and the call site, never by the name alone; a row without a
+        function by the call site. The name stays the node's label. Call sites, reference types
+        and evidence ids accumulate on the edge. A sink node created here starts
+        `validated: False`; an existing one keeps its validation. No `SOURCE_FLOWS_TO_SINK` edge
+        is written: a located call site establishes no flow from any source. Returns the number
+        of rows written.
         """
         written = 0
         with closing(self._conn()) as c:
@@ -197,7 +226,9 @@ class EvidenceGraph:
                     continue
                 snk = self._upsert_in(c, "sink", sym.lower(), sym, {"located": True},
                                       new_attrs={"validated": False})
-                fnode = self._upsert_in(c, "function", fn or cs, fn or cs)
+                fnode = self._upsert_in(c, "function", function_key(fn, cs,
+                                                                     row.get("function_entry")),
+                                        fn or cs)
                 if binary_id:
                     c.execute("INSERT OR IGNORE INTO edge(src,dst,type,attrs,created) "
                               "VALUES(?,?,?,?,?)",

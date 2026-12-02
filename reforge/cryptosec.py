@@ -5,8 +5,12 @@ Signature-based scan over the binary's bytes/strings (+ imports) for:
   - insecure RNG (rand/srand for security)                              -> CWE-338/330
   - hardcoded secrets (private keys, cloud/API tokens, passwords)       -> CWE-798/321
 
-Secrets are REDACTED in the output (only a short prefix + length), so the report never
-dumps a usable credential. As always, presence is a strong lead, not proof of misuse.
+Secrets are REDACTED in the output: no character of a value is kept, only its length and, with
+the project's fingerprint key (`fp_key`), its keyed fingerprint (`engine.secrets.mask_value`, the
+shape `redact.fingerprint` writes into evidence). A key name, a separator and a known non-secret
+format prefix (`AKIA`, `ghp_`, `eyJ`, ...) are kept. The context shown for a secret is the match
+itself with the value masked, never the bytes around it. As always, presence is a strong lead,
+not proof of misuse.
 
 What a secret value is (W2-14), stated because it is a deliberate trade-off:
 
@@ -15,6 +19,10 @@ What a secret value is (W2-14), stated because it is a deliberate trade-off:
   followed by the next NUL-terminated UI string is not a password. The cost: a credential stored
   with an embedded control byte, or split across two strings, is not reported.
 * A quoted value (`Password="..."`, `'...'`) may contain spaces; an unquoted one may not.
+* An unquoted value followed, in the same C string, by another word that is not a `key=` pair
+  is a UI message, not a credential: "Password: must be at least 8 characters" has "must" as its
+  "value" (R2-25c). The cost: `Password: letmein now` is not reported either. A value followed
+  by nothing, a delimiter, punctuation or another `key=value` pair is still a credential.
 * A connection string is one C string; its parts are bounded (the server part 1024 bytes, then up
   to 10 `key=value;` pairs of 128 bytes before the password), so the scan is linear in the size of
   the image. A password match at a connection string's own `Pwd=` is that connection string's
@@ -77,7 +85,7 @@ def _key_value(keys: bytes, min_len: int) -> "re.Pattern[bytes]":
     """`key = value`, the value unquoted (`_VALUE`) or quoted, bounded (Oracle and .NET quote
     passwords: `Password="..."`)."""
     quoted = (rb'"[^"' + _CTRL + rb"]{%d,256}\"|'[^'" + _CTRL + rb"]{%d,256}'") % (min_len, min_len)
-    return re.compile(rb"(?i)(?:" + keys + rb")" + _SEP + rb"(?:" + quoted + rb"|" + _VALUE
+    return re.compile(rb"(?i)(?:" + keys + rb")" + _SEP + rb"(?P<val>" + quoted + rb"|" + _VALUE
                       + rb"{%d,})" % min_len)
 
 
@@ -93,7 +101,8 @@ _PART = rb"[^;" + _CTRL + rb"]"
 _CONNECTION_STRING = re.compile(
     rb"(?i)(?:(?<=[\x00-\x20;\"'(])|^)(?:data source|server|initial catalog)[ \t]*=" + _PART
     + rb"{2,1024};(?:" + _PART + rb"{0,128};){0,10}?[ \t]*(?P<cred>(?:pwd|password)[ \t]*=[ \t]*"
-    rb"(?:\"[^\"" + _CTRL + rb"]{1,256}\"|'[^'" + _CTRL + rb"]{1,256}'|" + _PART + rb"{2,256}))")
+    rb"(?P<cval>\"[^\"" + _CTRL + rb"]{1,256}\"|'[^'" + _CTRL + rb"]{1,256}'|" + _PART
+    + rb"{2,256}))")
 
 # (label, byte-regex, cwe, severity)
 _SECRETS = [
@@ -114,12 +123,85 @@ _SECRETS = [
 ]
 
 
-def _redact(b: bytes) -> str:
-    s = b.decode("ascii", "ignore")
-    s = s.replace("\n", " ").strip()
-    if len(s) <= 10:
-        return s[:3] + "…"
-    return s[:8] + "…" + f" ({len(s)} char)"
+#: The non-secret head a provider token keeps (its documented format prefix); the rest is masked.
+_TOKEN_PREFIX = {
+    "AWS Access Key": re.compile(rb"AKIA"),
+    "Google API key": re.compile(rb"AIza"),
+    "Slack token": re.compile(rb"xox[baprs]-"),
+    "GitHub token": re.compile(rb"github_pat_|ghp_"),
+    "JWT": re.compile(rb"eyJ"),
+    "Bearer token": re.compile(rb"(?i)bearer "),
+}
+#: Keys whose value a connection string's context also masks (besides its `Pwd=` credential).
+_SECRET_KEY = re.compile(rb"(?i)pass|pwd|secret|token|key|cred|auth|sig")
+_PAIR = re.compile(rb"([^;=" + _CTRL + rb"]{1,128})=([^;" + _CTRL + rb"]*)")
+
+
+def _text(b: bytes) -> str:
+    """Printable ASCII of a key or a format prefix (everything else becomes "?"), one line."""
+    return "".join(chr(c) if 32 <= c < 127 else "?" for c in b)
+
+
+def _unquote(b: bytes) -> bytes:
+    return b[1:-1] if len(b) >= 2 and b[:1] in (b'"', b"'") and b[-1:] == b[:1] else b
+
+
+def _mask(value: bytes, fp_key: Optional[bytes]) -> str:
+    from .engine.secrets import mask_value
+    return mask_value(value.decode("latin-1"), fp_key)
+
+
+def _redact(m: "re.Match[bytes]", label: str, fp_key: Optional[bytes] = None) -> str:
+    """A secret match with no character of its value: the key and separator (or the provider's
+    format prefix) as written, the value as its length and keyed fingerprint (R1-42)."""
+    whole = m.group(0)
+    if label == "Private key":
+        return _text(whole) + " (key body not shown)"
+    groups = m.re.groupindex
+    if "cval" in groups:                              # a connection string: mask the credential
+        return _connection_context(m, fp_key)
+    if "val" in groups:                               # key = value
+        start = m.start("val") - m.start()
+        return _text(whole[:start]) + _mask(_unquote(m.group("val")), fp_key)
+    prefix = _TOKEN_PREFIX.get(label)
+    head = prefix.match(whole) if prefix else None
+    cut = head.end() if head else 0
+    return _text(whole[:cut]) + _mask(whole[cut:], fp_key)
+
+
+def _connection_context(m: "re.Match[bytes]", fp_key: Optional[bytes]) -> str:
+    """A connection string with its `Pwd=` value masked, and any other pair whose key names a
+    secret (`Token=`, `AccountKey=`) masked too; server, database and user names stay."""
+    whole = m.group(0)
+    c0, c1 = m.start("cval") - m.start(), m.end("cval") - m.start()
+    spans = [(c0, c1)]
+    for pair in _PAIR.finditer(whole[:c0]):           # the pairs before the credential
+        a, b = pair.span(2)
+        if b > a and _SECRET_KEY.search(pair.group(1)):
+            spans.append((a, b))
+    out: List[str] = []
+    pos = 0
+    for a, b in sorted(spans):
+        out.append(_text(whole[pos:a]) + _mask(_unquote(whole[a:b]), fp_key))
+        pos = b
+    out.append(_text(whole[pos:]))
+    return "".join(out)
+
+
+def _ui_message(data: bytes, m: "re.Match[bytes]") -> bool:
+    """An unquoted `key: value` followed, in the same C string, by another word that is not a
+    `key=` / `key:` pair: prose ("Password: must be at least 8 characters"), not a credential.
+    Reads at most 64 bytes past the match."""
+    if "val" not in m.re.groupindex or m.group("val")[:1] in (b'"', b"'"):
+        return False
+    rest = data[m.end():m.end() + 64]
+    stop = re.search(rb"[\x00-\x08\x0a-\x1f\x7f]", rest)
+    rest = (rest[:stop.start()] if stop else rest).lstrip(b" \t")
+    if not rest or not rest[:1].isalpha():
+        return False
+    word = re.match(rb"[A-Za-z][A-Za-z0-9_.-]{0,63}", rest)
+    after = rest[word.end():].lstrip(b" \t") if word else b""
+    return after[:1] not in (b"=", b":")
 
 
 def _ref(offset: int) -> str:
@@ -127,13 +209,37 @@ def _ref(offset: int) -> str:
     return f"file offset 0x{offset:X} ({offset})"
 
 
-def _context(data: bytes, offset: int, span: int = 40) -> str:
-    """A short printable window around the match so the analyst can locate/verify it immediately."""
+def _context(data: bytes, offset: int, span: int = 40, fp_key: Optional[bytes] = None) -> str:
+    """A short printable window around a weak-crypto match so the analyst can locate/verify it
+    immediately. A secret match never gets a window (its context is `_redact`), and none shows
+    through this one (R1-42): the window stays inside the match's own C string, every byte of a
+    secret match that reaches into it (searched _CONTEXT_MARGIN bytes either side) becomes `*`,
+    and the ingest redaction runs over the rest."""
+    from .redact import redact
     lo = max(0, offset - span)
     hi = min(len(data), offset + span)
-    window = data[lo:hi]
-    printable = "".join(chr(b) if 32 <= b < 127 else "·" for b in window)
-    return f"…{printable}…"
+    for i in range(offset - 1, lo - 1, -1):
+        if data[i] < 0x20 or data[i] == 0x7F:
+            lo = i + 1
+            break
+    for i in range(offset, hi):
+        if data[i] < 0x20 or data[i] == 0x7F:
+            hi = i
+            break
+    window = bytearray(data[lo:hi])
+    base = max(0, lo - _CONTEXT_MARGIN)
+    region = data[base:min(len(data), hi + _CONTEXT_MARGIN)]
+    for _label, pat, _cwe, _sev in _SECRETS:
+        for m in pat.finditer(region):
+            a, b = base + m.start(), base + m.end()
+            for k in range(max(a, lo), min(b, hi)):
+                window[k - lo] = 0x2A                                   # "*"
+    printable = "".join(chr(c) if 32 <= c < 127 else "\u00b7" for c in window)
+    return f"\u2026{redact(printable, profile='ingest', fp_key=fp_key)}\u2026"
+
+
+#: Bytes searched on either side of a weak-crypto window for a secret that reaches into it.
+_CONTEXT_MARGIN = 512
 
 
 #: Loose key=value matches that restate a connection string's own password: a match of these
@@ -156,8 +262,9 @@ class _Tally:
     `_MAX_PER_TYPE` entries per type, and at most `_MAX_PER_TYPE` per type plus `_MAX_TRACKED`
     digests in `seen`, whatever the number of matches."""
 
-    def __init__(self, data: bytes):
+    def __init__(self, data: bytes, fp_key: Optional[bytes] = None):
         self.data = data
+        self.fp_key = fp_key
         self.entries: Dict[str, List[Dict[str, Any]]] = {label: [] for label, *_ in _SECRETS}
         self.meta = {label: (cwe, sev) for label, _pat, cwe, sev in _SECRETS}
         self.seen = set()
@@ -175,10 +282,10 @@ class _Tally:
         if len(shown) < _MAX_PER_TYPE:
             self.seen.add(key)
             cwe, sev = self.meta[label]
+            masked = _redact(m, label, self.fp_key)
             shown.append({"type": label, "cwe": cwe, "severity": sev,
                           "strong": label in _STRONG_SECRETS, "offset": offset,
-                          "match_offset": m.start(), "context": _context(self.data, m.start()),
-                          "evidence": _redact(m.group(0))})
+                          "match_offset": m.start(), "context": masked, "evidence": masked})
             return
         if self.tracked >= _MAX_TRACKED:
             # Stop remembering: the count becomes a lower bound (this match is new, so >= 1).
@@ -193,7 +300,7 @@ class _Tally:
             offsets.append(offset)
 
 
-def _scan_secrets(data: bytes) -> _Tally:
+def _scan_secrets(data: bytes, fp_key: Optional[bytes] = None) -> _Tally:
     """Every secret rule over `data`, in one linear pass per rule and bounded memory.
 
     * The connection-string matches are walked alongside the `Plaintext password` matches (both
@@ -204,7 +311,7 @@ def _scan_secrets(data: bytes) -> _Tally:
     * Past `_MAX_PER_TYPE` distinct matches the scan keeps counting (it never stops early) and
       the overflow is returned, not dropped; past `_MAX_TRACKED` the count is a lower bound.
     """
-    tally = _Tally(data)
+    tally = _Tally(data, fp_key)
     conns = _CONNECTION_STRING.finditer(data)
 
     def next_conn():
@@ -218,6 +325,8 @@ def _scan_secrets(data: bytes) -> _Tally:
         if pat is _CONNECTION_STRING:
             continue
         for m in pat.finditer(data):
+            if _ui_message(data, m):
+                continue                  # "Password: must be at least 8 characters"
             if label in _SAME_AS_CONNECTION_CREDENTIAL:
                 while conn is not None and conn.start("cred") < m.start():
                     conn = next_conn()
@@ -252,13 +361,17 @@ def _truncation_note(tally: _Tally) -> Dict[str, Any]:
     }
 
 
-def scan(data: bytes, imports: Optional[List[str]] = None) -> Dict[str, Any]:
+def scan(data: bytes, imports: Optional[List[str]] = None,
+         fp_key: Optional[bytes] = None) -> Dict[str, Any]:
+    """Weak crypto, insecure RNG and hardcoded secrets in `data`. `fp_key` is the project's
+    fingerprint key: with it a masked secret carries its keyed fingerprint, without it only its
+    length."""
     weak: List[Dict[str, Any]] = []
     for label, strong_pat, weak_pat, cwe, sev, note in _WEAK:
         m = strong_pat.search(data)
         if m:
             weak.append({"algo": label, "cwe": cwe, "severity": sev, "note": note, "strong": True,
-                         "offset": m.start(), "context": _context(data, m.start()),
+                         "offset": m.start(), "context": _context(data, m.start(), fp_key=fp_key),
                          "evidence": m.group(0).decode("ascii", "ignore")})
             continue
         m = weak_pat.search(data)
@@ -267,10 +380,10 @@ def scan(data: bytes, imports: Optional[List[str]] = None) -> Dict[str, Any]:
             # become a finding — a lone "MD5"/"RC4" string in a large binary is almost always a
             # resource/UI/protocol-option string, i.e. a false positive as a vulnerability.
             weak.append({"algo": label, "cwe": cwe, "severity": "INFO", "note": note, "strong": False,
-                         "offset": m.start(), "context": _context(data, m.start()),
+                         "offset": m.start(), "context": _context(data, m.start(), fp_key=fp_key),
                          "evidence": m.group(0).decode("ascii", "ignore")})
     rng = sorted({s for s in (imports or []) if s.lower() in _RNG_SYMS})
-    tally = _scan_secrets(data)
+    tally = _scan_secrets(data, fp_key)
     secrets = [entry for label, *_ in _SECRETS for entry in tally.entries[label]]
     truncated = tally.truncated
 

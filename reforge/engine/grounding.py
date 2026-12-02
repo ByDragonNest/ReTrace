@@ -48,12 +48,23 @@ The checks:
    past its function's entry. Rule 2 admits any host tool record, including one a background job
    wrote that the model never read; this check does not ask whether a record was read (ReTrace
    cannot know), it asks whether the record supports what is claimed.
-6. `cvss_consistent`: the stated vector parses strictly (`engine.cvss`), its score band is the
+6. `runtime_relevant` (R1-01): a cited host runtime record is about the claim - it observed the
+   target's process (a Procmon event query, a Frida trace, a triage of the target), or an
+   address it holds (breakpoint, stop, call-stack frame, fault, Frida caller) is the claimed
+   address or function entry in some form, or it broke on or hooked the sink the finding names,
+   or a frame's symbol names the claimed function. It fails only when every cited host runtime
+   record is KNOWN to have observed another program: the record names the process of every
+   event it holds, none is one of the target's names, and the target is a Windows executable
+   stored under its own name. Function bounds are not known, x64dbg does not name its debuggee
+   and a capture does not say where it was taken: those are unverifiable, never failures. Under
+   any authority, a model-owned CONFIRMED_DYNAMIC whose every cited runtime record observed
+   another program has no host runtime proof (`intake.provenance`).
+7. `cvss_consistent`: the stated vector parses strictly (`engine.cvss`), its score band is the
    declared severity (CVSS "NONE" is ReTrace's "INFO"), and `AV:N` on an executable has a network
    input in the imports (delay-loaded ones too) or the attack surface, or a cited capture. A
    library takes its input through its exports, so AV:N is not judged there. AV:L, PR and UI are
    not second-guessed.
-7. `cwe_matches_sink`: memory corruption (CWE-119/120/121/122/787) fits a copy, unbounded-input,
+8. `cwe_matches_sink`: memory corruption (CWE-119/120/121/122/787) fits a copy, unbounded-input,
    format, allocation or input sink; CWE-134 a printf-family sink; CWE-77/78/88 an exec sink;
    CWE-426/427 a load or exec sink. A sink counts when the finding names it or the binary
    imports it; a location naming only sinks of another class contradicts the CWE.
@@ -89,10 +100,11 @@ FUNCTION_KNOWN = "function_known"
 CALLSITE_LOCATED = "callsite_located"
 EVIDENCE_IS_TOOL_OUTPUT = "evidence_is_tool_output"
 EVIDENCE_RELEVANT = "evidence_relevant"
+RUNTIME_RELEVANT = "runtime_relevant"
 CVSS_CONSISTENT = "cvss_consistent"
 CWE_MATCHES_SINK = "cwe_matches_sink"
 CHECKS = (ADDRESS_IN_IMAGE, FUNCTION_KNOWN, CALLSITE_LOCATED, EVIDENCE_IS_TOOL_OUTPUT,
-          EVIDENCE_RELEVANT, CVSS_CONSISTENT, CWE_MATCHES_SINK)
+          EVIDENCE_RELEVANT, RUNTIME_RELEVANT, CVSS_CONSISTENT, CWE_MATCHES_SINK)
 #: Failures that cap a model's finding at HYPOTHESIS under deterministic authority: a location
 #: that does not exist in the target cannot be the location of a confirmed vulnerability.
 CAPPING = frozenset({ADDRESS_IN_IMAGE, FUNCTION_KNOWN})
@@ -167,6 +179,7 @@ class ImageMap:
     elf_dyn: bool = False
     library: bool = False                  # PE DLL; ELF shared object without PT_INTERP
     managed: bool = False                  # .NET: the import table does not show what it calls
+    driver: bool = False                   # PE native subsystem: kernel code, not a process
     exports: FrozenSet[str] = frozenset()
     symbols: FrozenSet[str] = frozenset()  # ELF defined function/object symbols
     imports: FrozenSet[str] = frozenset()
@@ -292,6 +305,7 @@ def _pe_map(buf: bytes, file_size: int, complete: bool) -> Optional[ImageMap]:
                         bits=64 if int(opt.Magic) == 0x20B else 32,
                         relocatable=(bool(dc & 0x0040) or relocs) and not stripped,
                         library=bool(chars & 0x2000), managed=managed,
+                        driver=int(opt.Subsystem) == 1,
                         exports=frozenset(exports), imports=frozenset(imports),
                         demangled=_demangle_index(names), symbols_complete=False,
                         import_dlls=frozenset(dlls), ordinal_dlls=frozenset(ordinal))
@@ -581,6 +595,11 @@ class Context:
     `sources` are the binary's import names and the attack surface's input sources
     ({symbol: description}). A Context lives for one admission or one report; what it derives
     from the target and the records is memoised across contexts by content.
+
+    `target_aliases` are the file names the target may have run under (its own and, for an
+    upload, the name it was uploaded with), lower case. `target_name_reliable` is False when the
+    target's own file name is not one it ran under (an upload is stored as `A-<hex>.<ext>`): a
+    process with another name may then be the target, so it is never known to be another program.
     """
     image: Optional[ImageMap] = None
     imports: FrozenSet[str] = frozenset()
@@ -589,7 +608,10 @@ class Context:
     read_raw: Optional[Callable[[Mapping[str, Any]], Optional[str]]] = None
     #: The project id the caches tag entries with (dropped when the project is deleted).
     project: str = ""
+    target_aliases: FrozenSet[str] = frozenset()
+    target_name_reliable: bool = True
     _raw: Dict[Any, Optional[str]] = field(default_factory=dict, repr=False)
+    _subjects: Dict[Any, Dict[str, Any]] = field(default_factory=dict, repr=False)
 
     @property
     def info(self) -> ImportInfo:
@@ -609,11 +631,24 @@ class Context:
         return self._raw[key]
 
 
+#: The name `artifacts._finalize` gives an upload: generated, never one the program ran under.
+_UPLOAD_NAME = re.compile(r"A-[0-9a-f]{10}\.[A-Za-z0-9]{1,8}", re.I)
+
+
+def _basename(path: Any) -> str:
+    """The last component of a Windows or POSIX path, lower case, printable, bounded."""
+    text = "".join(ch for ch in str(path or "") if ch.isprintable()).strip()
+    return text.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1][:MAX_STORED_NAME].lower()
+
+
 def build_context(*, target_path: Optional[str] = None, image: Optional[ImageMap] = None,
                   imports: Iterable[str] = (), attack_surface: Optional[Mapping[str, Any]] = None,
                   read_raw: Optional[Callable[[Mapping[str, Any]], Optional[str]]] = None,
-                  project: str = "") -> Context:
-    """A Context from a target path (parsed and cached) and what the session already knows."""
+                  project: str = "", target_aliases: Iterable[str] = (),
+                  uploaded: bool = False) -> Context:
+    """A Context from a target path (parsed and cached) and what the session already knows.
+    `target_aliases`: other names the target ran under (an upload's original name); `uploaded`:
+    the target's own file name was generated when it was stored."""
     img = image if image is not None else image_map(target_path, project)
     names = {str(i) for i in imports or () if isinstance(i, str) and i}
     if img is not None:
@@ -623,9 +658,13 @@ def build_context(*, target_path: Optional[str] = None, image: Optional[ImageMap
     sources = surface.get("sources") if isinstance(surface.get("sources"), Mapping) else {}
     if not sources and frozen:
         sources = _import_info(frozen, project).sources
+    own = _basename(target_path)
+    aliases = {own} | {_basename(a) for a in target_aliases or () if isinstance(a, str)}
+    reliable = bool(own) and not uploaded and not _UPLOAD_NAME.fullmatch(own)
     return Context(image=img, imports=frozen, sources=dict(sources),
                    target_name=os.path.basename(target_path or ""), read_raw=read_raw,
-                   project=project)
+                   project=project, target_aliases=frozenset(a for a in aliases if a),
+                   target_name_reliable=reliable)
 
 
 def context_for_session(session: Any) -> Context:
@@ -635,10 +674,22 @@ def context_for_session(session: Any) -> Context:
     if sid:
         def reader(rec: Mapping[str, Any], _sid: str = str(sid)) -> Optional[str]:
             return _read_raw_ref(_sid, rec)
-    return build_context(target_path=getattr(session, "target_path", None),
+    target = getattr(session, "target_path", None)
+    aliases: List[str] = []
+    uploaded = False
+    for art in getattr(session, "artifacts", None) or []:
+        # An uploaded target is stored under a generated name; the name it was uploaded with is
+        # the one it most likely ran under.
+        if isinstance(art, Mapping) and target and art.get("path") and \
+                _ev._same_path(str(art.get("path")), str(target)):
+            uploaded = True
+            if isinstance(art.get("original_name"), str):
+                aliases.append(art["original_name"])
+    return build_context(target_path=target,
                          imports=getattr(session, "static_imports", None) or (),
                          attack_surface=getattr(session, "attack_surface", None) or {},
-                         read_raw=reader, project=str(sid or ""))
+                         read_raw=reader, project=str(sid or ""), target_aliases=aliases,
+                         uploaded=uploaded)
 
 
 def prewarm(session: Any, refs: Iterable[Any]) -> None:
@@ -1496,21 +1547,12 @@ def check_evidence_is_tool_output(finding: Mapping[str, Any],
 
 
 # --------------------------------------------------------------------------- 4. relevance
-def check_evidence_relevant(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]],
-                            ctx: Context, claims: Optional[Claims] = None) -> Dict[str, Any]:
-    claims = claims or location_claims(finding.get("location"), ctx.target_name)
-    if not (claims.addresses or claims.coded or claims.names()):
-        return _result(EVIDENCE_RELEVANT, None,
-                       "not applicable: the location names no address or function")
-    tools = _host_cited(finding, known)                   # host records only (ADR 0007)
-    if not tools:
-        return _result(EVIDENCE_RELEVANT, None, "not applicable: no cited host tool record")
-    img = ctx.image
-    refs = [str(r) for r in finding.get("evidence_refs") or []]
-    bases = runtime_bases(known, refs, ctx.target_name, ctx)[0] if img else []
-    # Every form a claimed address can take in a record: as written, its preferred-base VA, its
-    # RVA, its runtime (rebased) address and its address at Ghidra's default PIE base. A
-    # record's hex values are then looked up in this set (no per-value resolution).
+def _claim_forms(img: Optional[ImageMap], claims: Claims, bases: List[Tuple[int, str]]
+                 ) -> Tuple[Set[int], Set[int]]:
+    """(forms, preferred): every form a claimed address (or a FUN_/sub_ entry) can take in a
+    record - as written, its preferred-base VA, its RVA, its runtime (rebased) address and its
+    address at Ghidra's default PIE base - and the preferred-base VAs alone. A record's values
+    are then looked up in this set (no per-value resolution)."""
     forms: Set[int] = set()
     preferred: Set[int] = set()
 
@@ -1531,6 +1573,22 @@ def check_evidence_relevant(finding: Mapping[str, Any], known: Mapping[str, Mapp
         add_forms(value, kind)
     for _n, value in claims.coded:
         add_forms(value, coded=True)
+    return forms, preferred
+
+
+def check_evidence_relevant(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]],
+                            ctx: Context, claims: Optional[Claims] = None) -> Dict[str, Any]:
+    claims = claims or location_claims(finding.get("location"), ctx.target_name)
+    if not (claims.addresses or claims.coded or claims.names()):
+        return _result(EVIDENCE_RELEVANT, None,
+                       "not applicable: the location names no address or function")
+    tools = _host_cited(finding, known)                   # host records only (ADR 0007)
+    if not tools:
+        return _result(EVIDENCE_RELEVANT, None, "not applicable: no cited host tool record")
+    img = ctx.image
+    refs = [str(r) for r in finding.get("evidence_refs") or []]
+    bases = runtime_bases(known, refs, ctx.target_name, ctx)[0] if img else []
+    forms, preferred = _claim_forms(img, claims, bases)
     # lower-case form -> the name as the finding wrote it (for the detail)
     want_names = {n.lower(): n for n, _v in claims.coded}
     want_names.update({n.lower(): n for n in claims.names()})
@@ -1601,6 +1659,166 @@ def check_evidence_relevant(finding: Mapping[str, Any], known: Mapping[str, Mapp
                    f"no cited tool record mentions {claimed}: {listed}",
                    f"no cited host tool record ({_ids(r for r, _ in tools) or 'cited'}) mentions "
                    "the claimed address, function or sink")
+
+
+# --------------------------------------------------------------------------- 5. runtime relevance
+def _subject(rec: Mapping[str, Any], ctx: Context) -> Dict[str, Any]:
+    """`evidence.runtime_subject` of a record, on its full output when it can be read whole,
+    memoised per Context. A record that cannot be read whole lists no complete process set."""
+    key = (rec.get("id"), rec.get("hash"), rec.get("raw_ref"))
+    hit = ctx._subjects.get(key)
+    if hit is not None:
+        return hit
+    raw: Optional[str] = None
+    whole = not rec.get("truncated")
+    if not whole:
+        full = ctx.full_text(rec)
+        if full is not None and len(full) <= MAX_TEXT:
+            raw, whole = full, True
+    subj = _ev.runtime_subject(rec, raw)
+    if not whole:
+        subj["complete"] = False
+    ctx._subjects[key] = subj
+    return subj
+
+
+def _same_program(name: str, aliases: FrozenSet[str]) -> bool:
+    """Whether a process or binary name is one of the target's names (case-insensitive, with or
+    without its extension: Frida is given `app` or `app.exe`)."""
+    base = _basename(name)
+    if not base:
+        return False
+    stem = base.rsplit(".", 1)[0]
+    return base in aliases or any(stem == a.rsplit(".", 1)[0] for a in aliases)
+
+
+def _identity_unknown(ctx: Context) -> str:
+    """Why a process name other than the target's does not show another program, or "" when it
+    does. Only a Windows executable runs as a process named after its own file; a library runs
+    inside a host process, a driver's activity is the System process's, managed code may run in
+    a host, and an upload's stored name is not the one it ran under."""
+    img = ctx.image
+    if not ctx.target_aliases:
+        return "the project has no target"
+    if img is None:
+        return "the target image is not available to the engine"
+    if img.fmt != "PE":
+        return "only a Windows executable is known to run as a process named after its file"
+    if img.library:
+        return "the target is a library, which runs inside a host process"
+    if img.driver:
+        return "the target is a driver, whose activity belongs to the System process"
+    if img.managed:
+        return "the target is managed code, which may run inside a host process"
+    if not ctx.target_name_reliable:
+        return ("the target was stored under a generated name, so the name it ran under is not "
+                "known")
+    return ""
+
+
+def runtime_identity(rec: Mapping[str, Any], ctx: Context) -> Tuple[Optional[bool], str]:
+    """Whether a host runtime record observed the target: (True, how), (False, what it observed
+    instead) only when the engine KNOWS it observed another program, or (None, why unknown).
+
+    Known means: the record names every process its events belong to (a Procmon event query read
+    whole, without a "Process Start" event whose parent may be the target; a Frida trace's
+    target), none of them is one of the target's names, and the target is a Windows executable
+    stored under its own name (`_identity_unknown`). A triage report counts
+    as runtime proof only when its binary is the project's target (`evidence._triage_ok`). The
+    detail may quote names read from the record; callers keep it out of `reason`.
+    """
+    if _ev.server_of(rec) == "fuzz" and _ev.tool_of(rec) == "triage_crash":
+        return True, "the triaged binary is the project's target"
+    subj = _subject(rec, ctx)
+    names = [n for n in subj.get("processes") or []]
+    if not names:
+        return None, "the record does not name the process it observed"
+    hit = next((n for n in names if n and _same_program(n, ctx.target_aliases)), None)
+    if hit is not None:
+        return True, f"observed the target's process ({_q(hit)})"
+    shown = ", ".join(_q(n) for n in names[:3] if n) or "unnamed processes"
+    why = _identity_unknown(ctx)
+    if why:
+        return None, f"observed {shown}; {why}"
+    if "" in names or not subj.get("complete") or any(n.isdigit() for n in names):
+        return None, f"observed {shown}, and does not name the process of every event it holds"
+    return False, f"observed {shown}, not the target"
+
+
+def check_runtime_relevant(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]],
+                           ctx: Context, claims: Optional[Claims] = None) -> Dict[str, Any]:
+    """The cited runtime records are about the claim (R1-01).
+
+    A host runtime record is tied to the claim when it observed the target's process (a Procmon
+    event query, a Frida trace, a triage of the target), or when it observed the claim itself:
+    an address it records (a breakpoint hit, the stop, a call-stack frame, a fault, a Frida
+    caller) is the claimed address or function entry in any of its forms; the API a breakpoint
+    was set on, or a hook intercepted, is the sink the finding names; a frame's symbol names the
+    claimed function. It fails only when EVERY cited host runtime record is known to have
+    observed another program (`runtime_identity`). Anything else is unverifiable: function
+    bounds are not known (a breakpoint elsewhere may be in the claimed function or its caller),
+    x64dbg does not name its debuggee, a capture does not say where it was taken. A
+    bridge-posted record never grounds a claim alone.
+    """
+    cited = _cited(finding, known)
+    host = [(r, rec) for r, rec in cited if _ev.is_host_produced(rec) and
+            _ev.is_runtime_record(rec)]
+    if not host:
+        bridge = [r for r, rec in cited if _ev.server_of(rec) in _ev.RUNTIME_SERVERS
+                  and not _ev.is_host_produced(rec)]
+        if bridge:
+            return _result(RUNTIME_RELEVANT, None,
+                           "unverifiable: only bridge-posted or unlabelled runtime-tool records ("
+                           + ", ".join(bridge[:MAX_LISTED]) + "); ReTrace did not observe them, "
+                           "so they never ground a claim alone")
+        return _result(RUNTIME_RELEVANT, None, "not applicable: no cited host runtime record")
+    unread = len(host) > MAX_CITED
+    host = host[:MAX_CITED]
+    claims = claims or location_claims(finding.get("location"), ctx.target_name)
+    img = ctx.image
+    refs = [str(r) for r in finding.get("evidence_refs") or []]
+    bases = runtime_bases(known, refs, ctx.target_name, ctx)[0] if img else []
+    forms, _preferred = _claim_forms(img, claims, bases)
+    want_names = {n.lower() for n, _v in claims.coded}
+    want_names.update(n.lower() for n in claims.names())
+    want_names.update(re.split(r"::|\.", n.lower())[-1] for n in claims.names())
+    sinks = {_canon(s): s for s in named_sinks(finding)}
+    tied: List[str] = []
+    other: List[Tuple[str, str]] = []
+    unknown: List[str] = []
+    for ref, rec in host:
+        ident, how = runtime_identity(rec, ctx)
+        if ident is False:
+            other.append((ref, how))
+            continue
+        if ident is True:
+            tied.append(f"{ref} {how}")
+            continue
+        subj = _subject(rec, ctx)
+        shared = sorted(forms & set(subj.get("addresses") or []))
+        api = next((a for a in subj.get("apis") or [] if _canon(a) in sinks), None)
+        words = _words_of(" ".join(subj.get("words") or [])) & want_names
+        if shared:
+            tied.append(f"{ref} observed {_hexs(shared[0])}, a form of the claimed address or "
+                        "function entry")
+        elif api is not None:
+            tied.append(f"{ref} broke on or hooked {_q(api)}, the sink the finding names")
+        elif words:
+            tied.append(f"{ref} has a frame of {_q(sorted(words)[0])}, the claimed function")
+        else:
+            unknown.append(f"{ref} ({how}; no address, API or frame of the claim in it)")
+    if tied:
+        return _result(RUNTIME_RELEVANT, True, "; ".join(tied))
+    if other and not unknown and not unread:
+        return _result(RUNTIME_RELEVANT, False,
+                       "every cited host runtime record observed another program: "
+                       + "; ".join(f"{r} {how}" for r, how in other),
+                       f"every cited runtime record ({_ids(r for r, _h in other) or 'cited'}) "
+                       "observed another program, not the target")
+    parts = unknown + [f"{r} {how}" for r, how in other]
+    if unread:
+        parts.append(f"the host runtime records past the first {MAX_CITED} were not read")
+    return _result(RUNTIME_RELEVANT, None, "unverifiable: " + "; ".join(parts))
 
 
 # --------------------------------------------------------------------------- sink families
@@ -1727,7 +1945,7 @@ def _cwe_ids(value: Any) -> List[int]:
     return out[:8]
 
 
-# --------------------------------------------------------------------------- 5. CVSS
+# --------------------------------------------------------------------------- 6. CVSS
 def _network_evidence(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]],
                       ctx: Context) -> Optional[str]:
     for sym, desc in (ctx.sources or {}).items():
@@ -1795,7 +2013,7 @@ def check_cvss_consistent(finding: Mapping[str, Any], known: Mapping[str, Mappin
                    f"{canonical} scores {score} ({band})" + (", as declared" if declared else ""))
 
 
-# --------------------------------------------------------------------------- 6. CWE to sink
+# --------------------------------------------------------------------------- 7. CWE to sink
 def check_cwe_matches_sink(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]],
                            ctx: Context) -> Dict[str, Any]:
     ids = [c for c in _cwe_ids(finding.get("cwe")) if c in _RULES]
@@ -1888,6 +2106,8 @@ def review(finding: Mapping[str, Any], known: Optional[Mapping[str, Mapping[str,
                 out.append(check_evidence_is_tool_output(finding, known, ctx, status))
             elif name == EVIDENCE_RELEVANT:
                 out.append(check_evidence_relevant(finding, known, ctx, claims))
+            elif name == RUNTIME_RELEVANT:
+                out.append(check_runtime_relevant(finding, known, ctx, claims))
             elif name == CVSS_CONSISTENT:
                 out.append(check_cvss_consistent(finding, known, ctx))
             elif name == CWE_MATCHES_SINK:
