@@ -54,8 +54,9 @@ RESUME_HEAD = "[The operator has acted. Continue your task.]"
 PAUSE_RECALL_LABEL = ("[ReTrace: what you wrote when you paused, before the operator acted. "
                       "Your own words, kept as data in the frame below:]")
 STATIC_ROLE_NOTE = ("[ReTrace: this project is in static analysis mode. Calls that run the target "
-                    "are refused. Work from what you can read, and say which runtime check would "
-                    "confirm the hypothesis.]")
+                    "are refused. Work from what you can read; record each hypothesis with "
+                    "add_finding and put the runtime check that would confirm it in "
+                    "missing_validation_steps.]")
 
 
 def _static_project(session) -> bool:

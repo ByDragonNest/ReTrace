@@ -24,8 +24,9 @@ persistence, audit and resume.
   If the stubs are not enough, whole steps (a model turn and its results, never one without the
   other) are left out from the oldest, down to a lower mark so the cut moves in chunks.
 * While anything is shortened, a working memory closes the view: step count, what was left out,
-  loaded Procmon trace ids, and inside a frame the target line, attack-surface sinks, findings
-  recorded so far with their evidence ids, and the tool and argument of each left-out record.
+  loaded Procmon trace ids, and inside a frame the target line, attack-surface sinks, the call
+  sites the xref job located (where to start reading), findings recorded so far with their
+  evidence ids, and the tool and argument of each left-out record.
   It is rebuilt every step from the session, never from the history.
 
 Deterministic, no model call: an LLM summary of old turns would be an unverifiable claim. A stub
@@ -69,6 +70,8 @@ STUB_LINE_CHARS = 120
 WM_FINDINGS = 12
 WM_DROPPED = 24
 WM_FRAME_CHARS = 2400
+#: Located call sites listed as "start here" hints (W25-4, R2-04a).
+WM_CALLSITES = 6
 #: A cut never ends inside a run of these (a digest, a key, a base64 blob): split across two
 #: pieces, each half of a 64-hex secret is shorter than the outbound mask's 40 and passes it.
 #: The cut moves out to the run's edge within this window, or else drops the partial run.
@@ -89,6 +92,7 @@ STUB_NOTE = "[Shortened by ReTrace to save context: "
 #: redacted (`agent._gated_mcp_call`): its masks are ReTrace's own.
 MASKS_DEFUSED = "masks_defused"
 _TRACE_ID = re.compile(r'"trace_id":\s*"(pm-[0-9a-f]{12})"')
+_ADDRESS = re.compile(r"0x[0-9a-fA-F]{1,16}")
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9_.-]")
 
 
@@ -553,6 +557,60 @@ def trace_ids(session: Any) -> List[str]:
     return out
 
 
+def located_callsites(session: Any) -> Tuple[List[Tuple[str, str, str, List[str]]], int]:
+    """Call sites the xref job located (`xref_enrich`, the graph's `FUNCTION_CALLS_IMPORT` edges
+    carrying call sites) that no recorded dataflow chain names yet: ([(sink, function, call site,
+    evidence ids)], how many more). At most WM_CALLSITES rows, in the order the job wrote them
+    (most promising first).
+
+    Sink and function names are the target's text: the caller puts them inside the frame. The
+    call site is kept only in ReTrace's own `0x` form; an evidence id only when the record exists
+    and the running agent may read it (`team.evidence_allowed`). The project's graph is read only
+    when it exists (never created here); any failure answers nothing."""
+    from . import team, workspace
+
+    try:
+        pid = str(getattr(session, "id", "") or "")
+        if not workspace.is_project_id(pid) or workspace.is_deleted(pid):
+            return [], 0
+        path = workspace.workspace_dir() / pid / "graph.sqlite"
+        if not path.is_file():
+            return [], 0
+        from .evidence_graph import EvidenceGraph
+
+        g = EvidenceGraph(str(path))
+        edges = [e for e in g.query_edges("FUNCTION_CALLS_IMPORT")
+                 if isinstance(e.get("attrs"), dict) and e["attrs"].get("callsites")]
+        if not edges:
+            return [], 0
+        traced = {str(c.get("callsite") or "").lower() for c in g.chains()}
+        records = {str(e.get("id")): e for e in session.evidence or []}
+        labels: Dict[str, str] = {}
+        rows: List[Tuple[str, str, str, List[str]]] = []
+        more = 0
+        for e in edges:
+            attrs = e["attrs"]
+            refs = [r for r in (attrs.get("evidence_refs") or []) if isinstance(r, str)
+                    and _EVIDENCE_ID.fullmatch(r) and r in records
+                    and not team.evidence_allowed(session, records[r])]
+            for cs in attrs.get("callsites") or []:
+                cs = str(cs or "")
+                if not _ADDRESS.fullmatch(cs) or cs.lower() in traced:
+                    continue
+                if len(rows) >= WM_CALLSITES:
+                    more += 1
+                    continue
+                dst = str(e.get("dst") or "")
+                if dst not in labels:
+                    labels[dst] = str((g.get_node(dst) or {}).get("label") or
+                                      dst.split(":", 1)[-1])
+                rows.append((labels[dst], str(attrs.get("function") or ""), cs, refs[:2]))
+        return rows, more
+    except Exception as exc:  # noqa: BLE001 - a hint, never a reason to fail a step
+        log.debug("located call sites not read: %s", type(exc).__name__)
+        return [], 0
+
+
 def _clip(value: Any, n: int) -> str:
     return clip(" ".join(str(value or "").split()), n)
 
@@ -605,6 +663,12 @@ def working_memory(session: Any, view: View, *, step: int = 0, max_steps: int = 
         data.append(f"Target: {_clip(prof.get('file'), 80)} ({_clip(prof.get('format'), 20)} "
                     f"{_clip(prof.get('arch'), 20)})"
                     + (f"; missing mitigations: {_clip(', '.join(missing), 160)}" if missing else ""))
+    sites, more_sites = located_callsites(session)
+    if sites:
+        lines.append("Call sites located by the xref job are listed in the block below: start "
+                     "there. Decompile the function, follow the sink's argument back to its "
+                     "source, and cite the xref evidence id. A located call site is not a "
+                     "vulnerability until that path is shown.")
     surf = session.attack_surface or {}
     sinks = surf.get("sinks") if isinstance(surf, dict) else None
     if isinstance(sinks, dict) and sinks:
@@ -626,6 +690,14 @@ def working_memory(session: Any, view: View, *, step: int = 0, max_steps: int = 
     if named:
         data.append("Not shown, by evidence id:")
         data.extend(_record_line(session, eid) for eid in named)
+    if sites:
+        # Last: a hint, so the frame's cap cuts it before the memory above.
+        data.append("Located call sites, not yet traced:")
+        data.extend(f"- {_clip(sink, 40)} called in {_clip(fn, 60) or '?'} at {cs}"
+                    + (f" ({', '.join(refs)})" if refs else "")
+                    for sink, fn, cs, refs in sites)
+        if more_sites:
+            data.append(f"... {more_sites} more located call site(s)")
     if not data:
         return "\n".join(lines)
     return "\n".join(lines) + frame_untrusted("working_memory", "\n".join(data),

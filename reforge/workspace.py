@@ -151,6 +151,72 @@ def project_of_path(resolved: Path) -> str:
     return first
 
 
+def foreign_project(path, own_project: str = "") -> str:
+    """The workspace entry `path` lies under when that entry is not `own_project`, else "".
+
+    The one foreign-project check, shared by the API (`server.require_path_project`, which then
+    lets through a project the caller can see) and the agent (`agent._gated_mcp_call`, which lets
+    through nothing but the calling project's own directory). A file under ``workspace/<name>/``
+    is project `name`'s data (its uploads, artifacts, evidence and exports), so a path there that
+    is not the caller's own is another project's, whatever the spelling: ``..`` components and
+    symbolic links are resolved first, and `project_of_path` maps a case variant to the real
+    directory entry. A file directly in the workspace root, or outside the workspace, is no
+    project's and answers "". A relative path is taken relative to the workspace, as
+    `safe_resolve` takes it. Never raises: a path that cannot be resolved answers "".
+    """
+    try:
+        p = Path(str(path)).expanduser()
+        if not p.is_absolute():
+            p = workspace_dir() / p
+        resolved = p.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return ""
+    name = project_of_path(resolved)
+    return name if name and name != own_project else ""
+
+
+#: A path inside a longer text (a debugger command line, an argument template): a run of
+#: characters up to whitespace or a quote, after the workspace root's own spelling.
+_PATH_TAIL = re.compile(r"""[\\/]+([^\\/\s"'`<>|;,]+)""")
+
+
+def foreign_project_in_text(text: str, own_project: str = "") -> str:
+    """`foreign_project` for paths written INSIDE a longer string, such as an x64dbg command
+    (``init /…/workspace/<pid>/x.exe``) or a Frida argument line: the first workspace entry other
+    than `own_project` that the text names after the workspace root's spelling, else "".
+
+    Lexical (the text is not one path), case-insensitive (APFS and NTFS are), and both the
+    configured and the resolved spelling of the root are looked for, with either separator."""
+    raw = str(text or "")
+    if not raw:
+        return ""
+    low = raw.casefold()
+    roots = set()
+    for root in (workspace_dir(), workspace_dir().resolve()):
+        for spelling in (str(root), str(root).replace("\\", "/"), str(root).replace("/", "\\")):
+            spelling = spelling.rstrip("\\/")
+            if spelling:
+                roots.add(spelling.casefold())
+    own = str(own_project or "").casefold()
+    for root in roots:
+        start = 0
+        while True:
+            at = low.find(root, start)
+            if at < 0:
+                break
+            start = at + len(root)
+            m = _PATH_TAIL.match(raw, start)
+            if not m:
+                continue
+            name = m.group(1)
+            rest = raw[m.end():m.end() + 1]
+            if not rest or rest not in "\\/":
+                continue                     # a file directly in the workspace root
+            if name.casefold() != own:
+                return name
+    return ""
+
+
 def remove_project_dir(project_id: str) -> dict:
     """Delete ``workspace/<project_id>/`` (artifacts, evidence, exports, graph files), confined.
 

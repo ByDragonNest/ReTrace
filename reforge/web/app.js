@@ -2647,6 +2647,7 @@ function handle(e){
       break;
     }
     case "awaiting_approval": renderApproval(e); break;
+    case "approval_expired": expireApproval(e); break;
     case "mode": if(["auto","static","dynamic"].includes(e.mode)) setMode(e.mode); break;
     case "awaiting_reload": renderReloadWait(e); break;
     case "status": { const b=$("#status"); b.hidden=false; $("#statusText").textContent=e.text; b.classList.toggle("busy",!!e.busy); break; }
@@ -2777,6 +2778,30 @@ function visibleText(s){
     c=>"⟨U+"+c.codePointAt(0).toString(16).toUpperCase().padStart(4,"0")+"⟩");
 }
 
+/* The signing identity the host read from the file that will run (W25-4): Mach-O identifier and
+   team id, or the PE Authenticode signer's subject and organisation. Never verified. */
+function approvalSigner(ident){
+  const sg=ident && ident.signing;
+  if(!sg || typeof sg!=="object") return "";
+  const main=sg.identifier || sg.subject || "";
+  const extra=sg.team_id ? `team ${sg.team_id}` : (sg.organization || "");
+  if(!main && !extra) return sg.format ? `${sg.format} signature present, signer not readable` : "";
+  return [main, extra?`(${extra})`:""].filter(Boolean).join(" ");
+}
+
+/* An approval nobody answered in time: the call was not run (W25-4). The card stays, decided. */
+function expireApproval(e){
+  const card=[...document.querySelectorAll(".approval-card")].find(c=>c.dataset.approvalId===String(e.approval_id||""));
+  if(!card) return;
+  const bar=card.querySelector(".ap-actions");
+  if(!bar) return;
+  bar.remove();
+  const res=document.createElement("div");
+  res.className="ap-resolved no";
+  res.innerHTML=icon("x")+esc("Expired: nobody answered in time, so the action was not run");
+  card.appendChild(res);
+}
+
 /* Who proposed the call. Always a model; in team mode a role whose task the lead MODEL wrote. */
 function approvalProvenance(p){
   if(!p || typeof p!=="object" || !p.proposed_by) return null;
@@ -2800,9 +2825,13 @@ function renderApproval(e){
   const payloads=approvalPayloads(e.tool, e.args);
   const prov=approvalProvenance(e.provenance);
   const argsJson=JSON.stringify(e.args??{}, null, 2);
+  const ident=(e.target_identity && typeof e.target_identity==="object") ? e.target_identity : null;
+  const signer=approvalSigner(ident);
+  const expiresMin=Number.isFinite(e.expires_in_s) && e.expires_in_s>0 ? Math.round(e.expires_in_s/60) : 0;
 
   const card=document.createElement("div");
   card.className=`approval-card tone-${tone}`;
+  if(e.approval_id) card.dataset.approvalId=String(e.approval_id);
   card.setAttribute("role","alertdialog");
   card.setAttribute("aria-label","Action requires approval");
   card.innerHTML=`
@@ -2818,6 +2847,8 @@ function renderApproval(e){
     </div>
     <dl class="ap-grid">
       ${e.target_name?`<dt>Binary that will run</dt><dd><code class="mono">${esc(visibleText(e.target_name))}</code></dd>`:""}
+      ${ident&&ident.sha256?`<dt>SHA-256</dt><dd><code class="mono">${esc(visibleText(ident.sha256))}</code></dd>`:""}
+      ${signer?`<dt>Signed as</dt><dd>${esc(visibleText(signer))}<br><span class="ap-prov-note">Read from the file, not verified: anyone can sign with any name.</span></dd>`:""}
       ${target?`<dt>Target</dt><dd class="mono">${esc(visibleText(target.value))}</dd>`:""}
       <dt>Operation</dt><dd>${esc(visibleText(operation))}</dd>
       ${payloads.map(p=>`<dt>${esc(p.label)}</dt><dd class="mono ap-command" style="white-space:pre-wrap">${p.long?`<strong>Long ${esc(p.label.toLowerCase())} (${p.text.length} characters): read all of it before approving.</strong><br>`:""}${esc(visibleText(p.text))}</dd>`).join("")}
@@ -2825,6 +2856,7 @@ function renderApproval(e){
       ${e.reason?`<dt>Reason</dt><dd>${esc(e.reason)}</dd>`:""}
     </dl>
     ${e.consequence?`<p class="ap-consequence"><strong>What approving this permits:</strong> ${esc(e.consequence)}</p>`:""}
+    ${expiresMin?`<p class="ap-prov-note">If nobody answers within ${expiresMin} minute${expiresMin===1?"":"s"}, the action is not run.</p>`:""}
     <details class="ap-args">
       <summary>Full arguments (${Object.keys(e.args||{}).length})</summary>
       <pre class="mono">${esc(argsJson)}</pre>
