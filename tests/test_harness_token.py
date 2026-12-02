@@ -1,15 +1,18 @@
-"""The harness token and the end of loopback-as-analyst (owner decision Q1, R1-16 / R1-51).
+"""The harness token, browser sessions and the end of loopback-as-analyst (owner decision Q1,
+R1-16 / R1-51, and fix round 1).
 
 On the workstation profile any loopback process counted as the analyst: an external harness
 (Claude Code) could POST /api/settings, grant approvals, and read project data past
 retrace_mcp's egress declaration by calling the API directly. Now:
 
-* loopback trust without the analyst's credential is the local operator WITHOUT
-  `settings:write` and `approval:grant` (403 `session_required`); a signed-in browser (one-time
-  link, or the access token) has them;
-* `GET /` no longer hands the session cookie to whoever fetches it from loopback;
+* loopback trust without a signed-in session is the local operator WITHOUT `settings:write`,
+  `approval:grant`, `project:delete` and `raw:export` (403 `session_required`);
+* a sign-in creates a server-side browser session: the cookie is a random id, never the access
+  token; the session-only acts also need the tab's check value (a header), so a replayed cookie
+  is not enough;
 * the harness token is its own principal (subject `harness`) with four permissions, and every
-  answer it gets passes a server-side egress gate that records it in the ledger.
+  answer it gets passes a server-side egress gate that records it in the ledger, at no less than
+  its route's declared class.
 """
 from __future__ import annotations
 
@@ -27,35 +30,41 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from reforge import auth, config, harness, model_gateway as mg            # noqa: E402
+from reforge import auth, browser_session, config, harness, model_gateway as mg  # noqa: E402
 from reforge.identity import (HARNESS, HARNESS_PERMISSIONS, LOCAL_OPERATOR,  # noqa: E402
-                              LOOPBACK_OPERATOR, ROLE_PERMISSIONS, SESSION_ONLY, Permission,
-                              Role)
+                              LOOPBACK_OPERATOR, ROLE_PERMISSIONS, SESSION_COOKIE_OPERATOR,
+                              SESSION_ONLY, SESSION_OPERATOR, Permission, Role)
 
 SECRET = "sk-a" "nt-api03-HARNESSGATE0123456789abcdef"
 LOOPBACK_CLIENT = ("127.0.0.1", 50123)
+CHECK = browser_session.CHECK_HEADER
 
 
 # --------------------------------------------------------------------------- the door (pure)
-def _admit(tok="", *, host="127.0.0.1", required=True, trust=True, harness_token="h" * 40):
+def _admit(tok="", *, host="127.0.0.1", required=True, trust=True, harness_token="h" * 40,
+           session=False):
     return auth.admitted_by("/api/projects", "GET", host, token_provided=tok,
                             token_expected="a" * 40, auth_required=required,
-                            trust_localhost=trust, harness_token=harness_token)
+                            trust_localhost=trust, harness_token=harness_token,
+                            session_valid=session)
 
 
 def test_the_harness_token_is_recognised_before_anything_that_would_grant_more():
     assert _admit("h" * 40) == auth.HARNESS
     assert _admit("h" * 40, required=False) == auth.HARNESS      # auth off: still the harness
-    assert _admit("h" * 40, host="203.0.113.9", trust=False) == auth.HARNESS
+    assert _admit("h" * 40, host="203.0.113.9", trust=False, session=True) == auth.HARNESS
 
 
-def test_the_analyst_token_loopback_trust_and_refusal_are_told_apart():
+def test_token_session_loopback_and_refusal_are_told_apart():
     assert _admit("a" * 40) == auth.TOKEN
+    assert _admit("a" * 40, session=True) == auth.TOKEN
+    assert _admit("", session=True) == auth.SESSION
+    assert _admit("", host="203.0.113.9", session=True) == auth.SESSION
     assert _admit("") == auth.LOOPBACK_TRUST
-    assert _admit("wrong") == auth.LOOPBACK_TRUST                # a stale cookie on loopback
+    assert _admit("wrong") == auth.LOOPBACK_TRUST                # a stale header on loopback
     assert _admit("", host="203.0.113.9") == ""
     assert _admit("", trust=False) == ""
-    assert _admit("", harness_token="") == auth.LOOPBACK_TRUST    # no harness token configured
+    assert _admit("", harness_token="") == auth.LOOPBACK_TRUST
     assert _admit("", harness_token="", host="203.0.113.9") == ""
 
 
@@ -76,16 +85,54 @@ def test_a_one_time_sign_in_code_works_once_and_only_with_its_key():
         assert auth.check_login_code(junk, "k" * 40, {}) is False
 
 
+def test_the_sign_in_link_names_the_address_it_is_given():
+    assert auth.sign_in_url("c", "0.0.0.0", 9000) == "http://127.0.0.1:9000/?login=c"
+    assert auth.sign_in_url("c", "::1", 8000) == "http://[::1]:8000/?login=c"
+
+
+# --------------------------------------------------------------------------- browser sessions
+def test_a_session_expires_on_the_server_and_can_be_revoked():
+    browser_session.clear()
+    sid, check = browser_session.create("t", now=1000.0)
+    assert sid != check and len(sid) >= 40
+    live = browser_session.lookup(sid, now=1001.0)
+    assert live and browser_session.check_ok(live, check)
+    assert not browser_session.check_ok(live, "x" * len(check))
+    assert not browser_session.check_ok(live, "")
+    assert browser_session.lookup(sid, now=1000.0 + browser_session.SESSION_TTL_S + 1) is None
+    sid2, _ = browser_session.create("t")
+    assert browser_session.revoke(sid2) and browser_session.lookup(sid2) is None
+    assert browser_session.lookup("") is None and browser_session.lookup("x" * 500) is None
+
+
+def test_the_session_table_is_bounded_and_holds_no_usable_id():
+    browser_session.clear()
+    first, _ = browser_session.create("t")
+    for _ in range(browser_session.MAX_SESSIONS):
+        browser_session.create("t")
+    assert len(browser_session._sessions) == browser_session.MAX_SESSIONS
+    assert browser_session.lookup(first) is None, "the oldest session is dropped"
+    assert first not in browser_session._sessions
+
+
 # --------------------------------------------------------------------------- principals
-def test_loopback_trust_is_the_operator_without_settings_and_approvals():
+def test_the_session_only_set_is_the_owners():
+    assert SESSION_ONLY == {Permission.SETTINGS_WRITE, Permission.APPROVAL_GRANT,
+                            Permission.PROJECT_DELETE, Permission.RAW_EXPORT}
+
+
+@pytest.mark.parametrize("principal", [LOOPBACK_OPERATOR, SESSION_COOKIE_OPERATOR])
+def test_without_a_checked_session_the_operator_loses_only_the_session_only_acts(principal):
     admin = ROLE_PERMISSIONS[Role.ADMINISTRATOR]
-    assert SESSION_ONLY == {Permission.SETTINGS_WRITE, Permission.APPROVAL_GRANT}
-    assert LOOPBACK_OPERATOR.global_permissions() == admin - SESSION_ONLY
-    assert LOOPBACK_OPERATOR.subject == LOCAL_OPERATOR.subject       # still owns its projects
+    assert principal.global_permissions() == admin - SESSION_ONLY
+    assert principal.subject == LOCAL_OPERATOR.subject           # still owns its projects
     for perm in SESSION_ONLY:
-        assert not LOOPBACK_OPERATOR.can(perm, "anyproject")
-        assert LOOPBACK_OPERATOR.needs_session(perm)
-        assert LOCAL_OPERATOR.can(perm)
+        assert not principal.can(perm, "anyproject")
+        assert principal.needs_session(perm)
+        assert LOCAL_OPERATOR.can(perm) and SESSION_OPERATOR.can(perm)
+    for kept in (Permission.SERVER_MANAGE, Permission.AUDIT_READ, Permission.PROJECT_SHARE,
+                 Permission.PROJECT_WRITE):
+        assert principal.can(kept), "owner decision: stays with loopback trust"
 
 
 def test_the_harness_holds_exactly_its_four_permissions():
@@ -97,7 +144,8 @@ def test_the_harness_holds_exactly_its_four_permissions():
     assert HARNESS.describe()["acts_for"] == LOCAL_OPERATOR.subject
     for perm in (Permission.SETTINGS_WRITE, Permission.SETTINGS_READ, Permission.APPROVAL_GRANT,
                  Permission.ANALYSIS_RUN, Permission.RAW_EXPORT, Permission.REPORT_EXPORT,
-                 Permission.ARTIFACT_UPLOAD, Permission.PROJECT_WRITE, Permission.AUDIT_READ):
+                 Permission.ARTIFACT_UPLOAD, Permission.PROJECT_WRITE, Permission.AUDIT_READ,
+                 Permission.PROJECT_DELETE):
         assert not HARNESS.can(perm)
         assert not HARNESS.needs_session(perm), "signing in must not be offered to the harness"
 
@@ -116,8 +164,10 @@ def state(tmp_path, monkeypatch):
     monkeypatch.delenv(harness.TOKEN_ENV, raising=False)
     harness._cache.update(key=None, token="")
     mg._SUMMARY_CACHE.clear()
+    browser_session.clear()
     yield tmp_path
     harness._cache.update(key=None, token="")
+    browser_session.clear()
 
 
 def test_the_token_is_minted_once_private_and_rotated(state):
@@ -135,17 +185,24 @@ def test_the_token_is_minted_once_private_and_rotated(state):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX modes and links")
-def test_a_link_or_a_readable_file_is_not_trusted_blindly(state, tmp_path_factory):
+def test_a_link_is_never_written_through(state, tmp_path_factory):
     elsewhere = tmp_path_factory.mktemp("elsewhere") / "t"
     elsewhere.write_text("z" * 40)
     (state / harness.TOKEN_FILENAME).symlink_to(elsewhere)
     assert harness.current() == ""
     assert harness.ensure() is False, "a planted link must not be written through"
-    (state / harness.TOKEN_FILENAME).unlink()
+    assert elsewhere.read_text() == "z" * 40
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX modes")
+def test_a_token_others_could_read_is_refused_and_replaced(state):
+    """Review L3: tightening the mode would not take back a token someone already read."""
     loose = state / harness.TOKEN_FILENAME
     loose.write_text("y" * 40)
     loose.chmod(0o644)
-    assert harness.current() == "y" * 40
+    assert harness.current() == "", "a readable token must not be used"
+    assert harness.ensure() is True
+    assert harness.current() not in ("", "y" * 40)
     assert stat.S_IMODE(loose.stat().st_mode) == 0o600
 
 
@@ -156,6 +213,16 @@ def test_a_short_or_empty_token_is_never_accepted(state, monkeypatch):
     monkeypatch.setenv(harness.TOKEN_ENV, "tiny")
     assert harness.current() == ""
     assert _admit("", harness_token=harness.current(), host="203.0.113.9") == ""
+
+
+def test_a_harness_token_equal_to_the_access_token_is_refused(state, monkeypatch):
+    """Review L2: with REFORGE_HARNESS_TOKEN equal to the access token the analyst became the
+    harness. ReTrace refuses to start on it, and never accepts it."""
+    monkeypatch.setenv(harness.TOKEN_ENV, config.AUTH_TOKEN)
+    assert harness.env_conflict() and config.AUTH_TOKEN not in harness.env_conflict()
+    assert harness.current() == ""
+    monkeypatch.setenv(harness.TOKEN_ENV, "d" * 40)
+    assert harness.env_conflict() == "" and harness.current() == "d" * 40
 
 
 # --------------------------------------------------------------------------- over HTTP
@@ -170,6 +237,7 @@ def app_state(state, monkeypatch):
     monkeypatch.setattr(config, "OPERATING_PROFILE", "frontier")
     monkeypatch.setattr(agent_bridge, "_decl_times", {})
     monkeypatch.setattr(server, "_USED_LOGIN_CODES", {})
+    monkeypatch.setattr(server, "_sign_in_limiter", server._RateLimiter())
     return server
 
 
@@ -180,10 +248,14 @@ def _client(server, *, loopback=True, headers=None):
                       follow_redirects=False, headers=headers or {})
 
 
+def _analyst(server, **kw):
+    return _client(server, headers={"X-Reforge-Token": config.AUTH_TOKEN}, **kw)
+
+
 @pytest.fixture()
 def project(app_state):
     """A project the local operator owns, with a finding that carries a secret."""
-    with _client(app_state, headers={"X-Reforge-Token": config.AUTH_TOKEN}) as c:
+    with _analyst(app_state) as c:
         pid = c.post("/api/projects", json={"name": "harness-gate"}).json()["id"]
         r = c.post(f"/api/projects/{pid}/findings", json={"finding": {
             "title": f"Hardcoded key {SECRET}", "cwe": "CWE-798", "location": "a.exe+0x10",
@@ -197,59 +269,154 @@ def _ledger_entries(purpose_prefix="harness-api:"):
             .startswith(purpose_prefix)]
 
 
-def test_loopback_without_a_session_cannot_change_settings_or_approve(app_state, project):
+def _session_only_calls(pid):
+    return [("POST", "/settings", {"finding_authority": "llm"}),
+            ("POST", "/approve", {"session_id": pid, "approval_id": "A-1", "decision": "approve"}),
+            ("DELETE", f"/projects/{pid}", None),
+            ("GET", f"/projects/{pid}/raw-export", None)]
+
+
+def _sign_in(c):
+    """Redeem a fresh sign-in link in client `c`; (session id, check value)."""
+    r = c.get(f"/?login={auth.mint_login_code(config.AUTH_TOKEN)}")
+    assert r.status_code == 303, r.text
+    location = r.headers["location"]
+    assert location.startswith(f"/#{browser_session.FRAGMENT_KEY}=")
+    sid = r.headers["set-cookie"].split(f"{browser_session.COOKIE}=", 1)[1].split(";", 1)[0]
+    return sid, location.split("=", 1)[1]
+
+
+def test_loopback_without_a_session_cannot_perform_the_session_only_acts(app_state, project):
     with _client(app_state) as c:
         assert c.get("/api/projects").status_code == 200        # the SPA still works
         who = c.get("/api/whoami").json()
-        assert who["auth_method"] == "loopback"
-        assert not {"settings:write", "approval:grant"} & set(who["permissions"])
+        assert who["auth_method"] == "loopback" and who["sign_in_needed"] is True
+        assert not {p.value for p in SESSION_ONLY} & set(who["permissions"])
         for prefix in ("/api", "/api/v1"):
-            r = c.post(f"{prefix}/settings", json={"finding_authority": "llm"})
-            assert r.status_code == 403 and r.json()["error"]["code"] == "session_required"
-            r = c.post(f"{prefix}/approve", json={"session_id": project, "approval_id": "A-1",
-                                                  "decision": "approve"})
-            assert r.status_code == 403 and r.json()["error"]["code"] == "session_required"
-            assert "retrace login" in r.json()["error"]["message"]
+            for method, path, body in _session_only_calls(project):
+                r = c.request(method, prefix + path, json=body)
+                assert r.status_code == 403, (method, path, r.text)
+                assert r.json()["error"]["code"] == "session_required"
+                assert "retrace login" in r.json()["error"]["message"]
+    with _analyst(app_state) as c:
+        assert c.get(f"/api/projects/{project}").status_code == 200, "nothing was deleted"
 
 
-def test_the_analyst_token_still_approves_over_loopback(app_state, project):
-    with _client(app_state, headers={"X-Reforge-Token": config.AUTH_TOKEN}) as c:
+def test_the_access_token_header_keeps_full_rights(app_state, project):
+    with _analyst(app_state) as c:
+        assert c.get("/api/whoami").json()["sign_in_needed"] is False
         r = c.post("/api/approve", json={"session_id": project, "approval_id": "A-1",
                                          "decision": "deny"})
         assert r.status_code == 200 and r.json() == {"ok": False}
+        assert c.get(f"/api/projects/{project}/raw-export").status_code == 200
 
 
-def test_loading_the_page_from_loopback_no_longer_hands_out_the_session_cookie(app_state):
+def test_loading_the_page_from_loopback_no_longer_hands_out_a_session(app_state):
     with _client(app_state) as c:
         r = c.get("/")
         assert r.status_code == 200 and "reforge_token=" not in r.headers.get("set-cookie", "")
-    with _client(app_state, headers={"X-Reforge-Token": config.AUTH_TOKEN}) as c:
-        assert "reforge_token=" in c.get("/").headers.get("set-cookie", "")
+    with _analyst(app_state) as c:
+        cookie = c.get("/").headers.get("set-cookie", "")
+        assert "reforge_token=" in cookie and config.AUTH_TOKEN not in cookie
 
 
-def test_a_sign_in_link_works_once_and_its_cookie_can_approve(app_state, project):
+def test_a_sign_in_gives_a_session_never_the_access_token(app_state, project):
+    """PoC A (review M1): the redeemed link's Set-Cookie held the permanent access token."""
+    with _client(app_state) as c:
+        r = c.get(f"/?login={auth.mint_login_code(config.AUTH_TOKEN)}")
+        cookie = r.headers.get("set-cookie", "")
+        assert config.AUTH_TOKEN not in cookie and config.AUTH_TOKEN not in r.headers["location"]
+        assert "httponly" in cookie.lower() and "samesite=strict" in cookie.lower()
+        sid = cookie.split("reforge_token=", 1)[1].split(";", 1)[0]
+        check = r.headers["location"].split("=", 1)[1]
+        assert r.headers.get("cache-control") == "no-store"
+        # The cookie and the check value from this tab: full rights.
+        who = c.get("/api/whoami", headers={CHECK: check}).json()
+        assert who["auth_method"] == "session" and who["sign_in_needed"] is False
+        r = c.post("/api/approve", headers={CHECK: check},
+                   json={"session_id": project, "approval_id": "A-1", "decision": "deny"})
+        assert r.status_code == 200
+    # The lifted cookie value is not a token anywhere.
+    with _client(app_state, loopback=False, headers={"X-Reforge-Token": sid}) as c:
+        assert c.get("/api/projects").status_code == 401
+    with _client(app_state, headers={"X-Reforge-Token": sid}) as c:
+        r = c.post("/api/settings", json={"finding_authority": "deterministic"})
+        assert r.status_code == 403 and r.json()["error"]["code"] == "session_required"
+
+
+def test_a_replayed_session_cookie_without_the_tabs_check_value_is_not_enough(app_state,
+                                                                             project):
+    """The browser sends a 127.0.0.1 cookie to every port (RFC 6265 §8.5): another local
+    listener, or a process that captured it, holds the cookie but not the tab's check value."""
+    with _client(app_state) as c:
+        sid, check = _sign_in(c)
+    for loopback in (True, False):
+        with _client(app_state, loopback=loopback) as thief:
+            thief.cookies.set(browser_session.COOKIE, sid)
+            who = thief.get("/api/whoami").json()
+            assert who["auth_method"] == "session_cookie" and who["sign_in_needed"] is True
+            assert thief.get("/api/projects").status_code == 200     # everyday rights
+            for method, path, body in _session_only_calls(project):
+                r = thief.request(method, "/api/v1" + path, json=body)
+                assert r.status_code == 403 and r.json()["error"]["code"] == "session_required"
+            wrong = thief.post("/api/settings", headers={CHECK: "x" * len(check)}, json={})
+            assert wrong.json()["error"]["code"] == "session_required"
+
+
+def test_logout_and_restart_end_a_session(app_state):
+    with _client(app_state, loopback=False) as c:
+        sid, check = _sign_in(c)
+        assert c.get("/api/whoami", headers={CHECK: check}).json()["auth_method"] == "session"
+        out = c.post("/api/session/logout")
+        assert out.status_code == 200 and out.json() == {"signed_out": True}
+    with _client(app_state, loopback=False) as c:
+        c.cookies.set(browser_session.COOKIE, sid)
+        assert c.get("/api/whoami").status_code == 401, "a revoked session is no credential"
+    with _client(app_state, loopback=False) as c:
+        sid, _check = _sign_in(c)
+        browser_session.clear()                         # what a restart does
+        assert c.get("/api/whoami").status_code == 401
+
+
+def test_a_cookie_from_before_the_upgrade_is_cleared(app_state):
+    """The old cookie held the access token itself; it matches no session and is removed."""
+    with _client(app_state) as c:
+        c.cookies.set(browser_session.COOKIE, config.AUTH_TOKEN)
+        assert c.get("/api/whoami").json()["auth_method"] == "loopback"
+        r = c.get("/")
+        assert 'reforge_token=""' in r.headers.get("set-cookie", "") or \
+            "max-age=0" in r.headers.get("set-cookie", "").lower()
+
+
+def test_a_sign_in_link_works_once(app_state):
     code = auth.mint_login_code(config.AUTH_TOKEN)
     with _client(app_state) as c:
-        r = c.get(f"/?login={code}")
-        assert r.status_code == 303 and r.headers["location"] == "/"
-        cookie = r.headers.get("set-cookie", "").lower()
-        assert "reforge_token=" in cookie and "httponly" in cookie and "samesite=strict" in cookie
-        assert c.get("/api/whoami").json()["auth_method"] == "local"
-        r = c.post("/api/approve", json={"session_id": project, "approval_id": "A-1",
-                                         "decision": "deny"})
-        assert r.status_code == 200
+        assert c.get(f"/?login={code}").status_code == 303
     with _client(app_state) as fresh:
         again = fresh.get(f"/?login={code}")
         assert again.status_code == 200 and "reforge_token=" not in again.headers.get(
             "set-cookie", ""), "a sign-in link must work once"
 
 
-def test_the_sign_in_link_is_printed_not_logged_and_never_carries_a_token(app_state, capsys,
-                                                                          caplog):
+def test_sign_in_attempts_are_rate_limited_and_not_logged_one_by_one(app_state, caplog):
+    """Review L6."""
+    with caplog.at_level("INFO"), _client(app_state) as c:
+        for i in range(app_state._SIGN_IN_ATTEMPTS_PER_MINUTE):
+            assert c.get(f"/?login=1.{i}.junk").status_code == 200
+        good = c.get(f"/?login={auth.mint_login_code(config.AUTH_TOKEN)}")
+        assert good.status_code == 200, "past the limit even a valid code is not checked"
+    assert not [r for r in caplog.records if "sign-in link was refused" in r.getMessage()
+                and r.levelno >= 20]
+
+
+def test_the_sign_in_link_is_printed_not_logged_and_names_the_served_address(
+        app_state, capsys, caplog, monkeypatch):
+    monkeypatch.setenv(app_state.SERVE_HOST_ENV, "127.0.0.1")
+    monkeypatch.setenv(app_state.SERVE_PORT_ENV, "8766")
     with caplog.at_level("INFO"), _client(app_state) as c:
         c.get("/api/status")
     err = capsys.readouterr().err
-    assert "/?login=" in err and config.AUTH_TOKEN not in err
+    assert "http://127.0.0.1:8766/?login=" in err and config.AUTH_TOKEN not in err
     logged = "\n".join(r.getMessage() for r in caplog.records)
     assert "?login=" not in logged and config.AUTH_TOKEN not in logged
     assert harness.current() and harness.current() not in logged + err
@@ -277,15 +444,12 @@ def test_the_harness_token_is_its_own_principal(app_state, project):
         who = c.get("/api/whoami").json()
         assert who["subject"] == "harness" and who["auth_method"] == "harness_token"
         assert set(who["permissions"]) == {p.value for p in HARNESS_PERMISSIONS}
+        assert who["sign_in_needed"] is False
         for prefix in ("/api", "/api/v1"):
-            for method, path, body in (
-                    ("POST", "/settings", {"finding_authority": "llm"}),
+            for method, path, body in _session_only_calls(project) + [
                     ("GET", "/settings", None),
-                    ("POST", "/approve", {"session_id": project, "approval_id": "A-1",
-                                          "decision": "approve"}),
                     ("POST", f"/projects/{project}/target", {"path": "/bin/ls"}),
-                    ("POST", f"/projects/{project}/mode", {"mode": "dynamic"}),
-                    ("GET", f"/projects/{project}/raw-export", None)):
+                    ("POST", f"/projects/{project}/mode", {"mode": "dynamic"})]:
                 r = c.request(method, prefix + path, json=body)
                 assert r.status_code == 403, (method, path, r.text)
                 assert r.json()["error"]["code"] == "forbidden", "never 'sign in' for the harness"
@@ -306,9 +470,10 @@ def test_the_harness_works_the_operators_project_and_every_answer_is_ledgered(ap
                     json={"tool": "manual:icacls", "output": "BUILTIN\\Users:(F)"})
         assert ev.status_code == 200 and ev.json()["recorded"] is True
         listing = c.get(f"/api/v1/projects/{project}/evidence",
-                        params={"limit": 5, "view": "summary"}).json()["evidence"]
-        assert listing[0]["id"] == ev.json()["evidence_id"]
-        assert set(listing[0]) == {"id", "tool_name", "summary", "location", "external_agent"}
+                        params={"limit": 5, "view": "summary", "order": "newest"}).json()
+        assert listing["evidence"][0]["id"] == ev.json()["evidence_id"]
+        assert set(listing["evidence"][0]) == {"id", "tool_name", "summary", "location",
+                                               "external_agent"}
     entries = _ledger_entries()
     purposes = [e["detail"]["purpose"] for e in entries]
     assert "harness-api:GET /api/projects/{pid}/findings" in purposes
@@ -318,8 +483,7 @@ def test_the_harness_works_the_operators_project_and_every_answer_is_ledgered(ap
     findings_entry = next(e for e in entries if e["detail"]["purpose"].endswith("/findings"))
     assert findings_entry["detail"]["data_class"] == "findings"
     assert findings_entry["detail"]["redactions"] >= 1
-    # The analyst still sees the record as stored.
-    with _client(app_state, headers={"X-Reforge-Token": config.AUTH_TOKEN}) as c:
+    with _analyst(app_state) as c:
         assert SECRET in c.get(f"/api/projects/{project}/findings").text
 
 
@@ -337,7 +501,15 @@ def test_under_local_only_nothing_reaches_the_harness_but_writes_still_apply(app
         bad = c.post(f"/api/projects/{project}/findings", json={"finding": {
             "title": "x", "location": "y", "status": "CONFIRMED", "cwe": "CWE-1"}})
         assert bad.status_code == 422 and bad.json()["error"]["code"] == "egress_withheld"
-        # The gate's own verdict is not gated: retrace_mcp must learn it was refused.
+        # A read-only meta-tool changed nothing: it must not be called applied (review L7).
+        ro = c.post(f"/api/projects/{project}/agent-tools/vuln_checklist",
+                    json={"args": {"vuln_class": "buffer_overflow"}})
+        assert ro.status_code == 403 and "applied" not in ro.text.lower()
+        wf = c.post(f"/api/projects/{project}/agent-tools/workflow_status", json={"args": {}})
+        assert wf.status_code == 403 and "Do not repeat" not in wf.text
+        setp = c.post(f"/api/projects/{project}/agent-tools/workflow_status",
+                      json={"args": {"set": "triage"}})
+        assert setp.status_code == 200 and setp.json()["applied"] is True
         d = c.post("/api/egress/harness", json={"tool": "retrace_findings",
                                                  "data_class": "findings", "payload_chars": 5,
                                                  "sent_chars": 5, "redactions": 0})
@@ -348,24 +520,118 @@ def test_under_local_only_nothing_reaches_the_harness_but_writes_still_apply(app
     assert len(denied) >= 3
 
 
+def test_under_hybrid_target_content_is_withheld_whatever_its_text_looks_like(app_state,
+                                                                              project,
+                                                                              monkeypatch):
+    """PoC B (review M2): strings and the full project left as "findings" because the text
+    passed the heuristics. Every route now has a least class."""
+    s = app_state.store.get(project)
+    s.static_strings = ["SELECT * FROM users WHERE name='%s'", "C:\\ProgramData\\license.key"]
+    s.static_imports = ["strcpy", "system", "CreateProcessA"]
+    s.persist()
+    monkeypatch.setattr(config, "OPERATING_PROFILE", "hybrid")
+    with _as_harness(app_state) as c:
+        for path in (f"/api/projects/{project}/strings", f"/api/projects/{project}",
+                     f"/api/projects/{project}/evidence", f"/api/projects/{project}/toollog",
+                     f"/api/projects/{project}/graph", f"/api/projects/{project}/source-to-sink",
+                     "/api/jobs"):
+            r = c.get(path)
+            assert r.status_code == 403, (path, r.status_code, r.text[:120])
+            assert "license.key" not in r.text and "strcpy" not in r.text
+        assert c.get(f"/api/projects/{project}/findings").status_code == 200
+    classes = {e["detail"]["purpose"]: e["detail"]["data_class"] for e in _ledger_entries()}
+    assert classes["harness-api:GET /api/projects/{pid}/strings"] == "derived_analysis"
+    assert classes["harness-api:GET /api/projects/{pid}"] == "derived_analysis"
+
+
 def test_under_hybrid_code_is_withheld_from_the_harness(app_state, project, monkeypatch):
     monkeypatch.setattr(config, "OPERATING_PROFILE", "hybrid")
     code = ("void FUN_00401000(char *param_1) {\n  char local_108[256];\n  strcpy(local_108, "
             "param_1);\n  if (iVar1 == 0) { return; }\n}\n")
-    with _client(app_state, headers={"X-Reforge-Token": config.AUTH_TOKEN}) as c:
+    with _analyst(app_state) as c:
         c.post(f"/api/projects/{project}/evidence",
                json={"tool": "mcp__ghidra__decompile_function", "output": code,
                      "args": {"name": "FUN_00401000"}})
     with _as_harness(app_state) as c:
         full = c.get(f"/api/projects/{project}/evidence")
         assert full.status_code == 403 and "strcpy" not in full.text
-        assert c.get(f"/api/projects/{project}/findings").status_code == 200
 
 
-def test_the_event_stream_is_refused_to_the_harness(app_state, project):
+def test_contains_is_no_oracle_past_a_refused_read(app_state, project, monkeypatch):
+    """PoC C (review M3): `contains` matched the whole record, excerpt included, so the count
+    of a summary listing answered whether a text was in a refused excerpt."""
+    code = ("Ghidra output for the license check\nundefined4 FUN_00401000(void) {\n"
+            "  local_c = check(\"LICENSE-KEY-7Q4Z\");\n  return 0;\n}\n")
+    with _analyst(app_state) as c:
+        c.post(f"/api/projects/{project}/evidence", json={
+            "tool": "mcp__ghidra__decompile_function", "args": {"address": "0x401000"},
+            "output": code})
+    monkeypatch.setattr(config, "OPERATING_PROFILE", "hybrid")
     with _as_harness(app_state) as c:
-        r = c.get(f"/api/stream/{project}")
-        assert r.status_code == 403 and r.json()["error"]["code"] == "egress_withheld"
+        assert c.get(f"/api/projects/{project}/evidence").status_code == 403
+
+        def probe(needle):
+            r = c.get(f"/api/projects/{project}/evidence",
+                      params={"contains": needle, "view": "summary", "limit": 1})
+            return r.status_code, r.json().get("evidence")
+
+        assert probe("LICENSE-KEY-7Q") == probe("LICENSE-KEY-7X") == (200, [])
+        assert probe("license check")[1], "what is returned can still be searched"
+    with _analyst(app_state) as c:
+        assert c.get(f"/api/projects/{project}/evidence",
+                     params={"contains": "LICENSE-KEY-7Q"}).json()["evidence"]
+
+
+def test_a_secret_known_only_by_its_key_is_redacted(app_state, project):
+    """Review CR1: each value was redacted alone, so `{"password": "Tr0ub4dor&3xyz"}` left."""
+    with _analyst(app_state) as c:
+        c.post(f"/api/projects/{project}/evidence", json={
+            "tool": "manual:config", "output": "configuration dump",
+            "args": {"password": "Tr0ub4dor&3xyz", "api_key": "abcd1234efgh5678"}})
+    with _as_harness(app_state) as c:
+        log = c.get(f"/api/projects/{project}/toollog")
+        assert log.status_code == 200
+        assert "Tr0ub4dor" not in log.text and "abcd1234efgh5678" not in log.text
+        assert "manual" in log.text
+
+
+def test_redaction_keeps_the_json_and_masks_whole_values():
+    from reforge.redact import _MASK, redact
+
+    out, n = harness.redact_json({"args": {"password": "Tr0ub4dor&3xyz", "name": "FUN_1"},
+                                  "list": ["plain", f"key {SECRET}"]}, redact, _MASK)
+    assert out["args"] == {"password": _MASK, "name": "FUN_1"} and n == 2
+    assert out["list"][0] == "plain" and SECRET not in out["list"][1]
+
+
+def test_every_route_the_harness_can_reach_has_an_egress_class():
+    """A route the harness's permissions reach is either classed, ungated (no data) or refused
+    before dispatch; nothing is released at whatever class its text happens to look like."""
+    from reforge import route_policy
+
+    for (method, path), pol in route_policy.ROUTE_PERMISSIONS.items():
+        if pol != route_policy.PUBLIC and Permission(pol) not in HARNESS_PERMISSIONS:
+            continue
+        key = (method, path)
+        assert (key in harness.ROUTE_CLASSES or key in harness.UNGATED
+                or key in harness.STREAMING), f"{method} {path} has no egress class"
+    assert not set(harness.ROUTE_CLASSES) - set(route_policy.ROUTE_PERMISSIONS), "stale entry"
+
+
+def test_a_route_without_a_class_is_refused_to_the_harness(app_state, project, monkeypatch):
+    monkeypatch.delitem(harness.ROUTE_CLASSES, ("GET", "/api/projects/{pid}/findings"))
+    with _as_harness(app_state) as c:
+        r = c.get(f"/api/projects/{project}/findings")
+        assert r.status_code == 403 and "no egress class" in r.json()["error"]["message"]
+
+
+def test_head_and_the_event_stream_are_refused_to_the_harness(app_state, project):
+    with _as_harness(app_state) as c:
+        for method, path in (("GET", f"/api/stream/{project}"),
+                             ("HEAD", f"/api/projects/{project}/strings"),
+                             ("HEAD", "/api/v1/settings")):
+            r = c.request(method, path)
+            assert r.status_code == 403, (method, path, r.status_code)
 
 
 def test_a_harness_declaration_is_audited_not_counted_twice(app_state, project):
@@ -378,9 +644,12 @@ def test_a_harness_declaration_is_audited_not_counted_twice(app_state, project):
     assert not _ledger_entries("harness:retrace_findings")
     declared = [e for e in audit.read(limit=50) if e.get("action") == "harness.declared"]
     assert declared and declared[0]["actor"]["subject"] == "harness"
-    with _client(app_state, headers={"X-Reforge-Token": config.AUTH_TOKEN}) as c:
+    with _analyst(app_state) as c:
         assert c.post("/api/egress/harness", json=body).json()["allowed"] is True
-    assert _ledger_entries("harness:retrace_findings"), "the analyst's declaration is egress"
+    entries = _ledger_entries("harness:retrace_findings")
+    assert entries, "the analyst's declaration is egress"
+    # Review CR2: the declaring principal is the ledger entry's actor, not "system".
+    assert entries[0]["actor"]["subject"] == "local-operator"
 
 
 def test_the_bridge_header_refuses_any_credential_but_the_harness_token(app_state):
@@ -389,6 +658,9 @@ def test_the_bridge_header_refuses_any_credential_but_the_harness_token(app_stat
         with _client(app_state, headers=headers) as c:
             r = c.get("/api/projects")
             assert r.status_code == 401 and r.json()["error"]["code"] == "harness_token_required"
+    with _client(app_state, loopback=False, headers={harness.CLIENT_HEADER: "x"}) as c:
+        r = c.get("/api/projects")
+        assert str(config.STATE_ROOT) not in r.text, "review L1: no path to an anonymous caller"
 
 
 def test_the_harness_token_is_refused_off_the_workstation_profile(app_state, monkeypatch):
@@ -396,6 +668,20 @@ def test_the_harness_token_is_refused_off_the_workstation_profile(app_state, mon
     monkeypatch.setattr(config, "DEPLOYMENT_PROFILE", "team")
     with _client(app_state, headers={"X-Reforge-Token": harness.current()}) as c:
         assert c.get("/api/projects").status_code == 401
+
+
+def test_the_access_token_as_harness_token_never_makes_the_analyst_the_harness(app_state,
+                                                                              monkeypatch):
+    """PoC F."""
+    monkeypatch.setenv(harness.TOKEN_ENV, config.AUTH_TOKEN)
+    harness._cache.update(key=None, token="")
+    with pytest.raises(BaseException):                  # review L2: ReTrace refuses to start
+        with _client(app_state):
+            pass
+    # And a process already running never takes the access token for the harness token.
+    c = _client(app_state, loopback=False, headers={"X-Reforge-Token": config.AUTH_TOKEN})
+    who = c.get("/api/whoami").json()                   # no lifespan: the request path only
+    assert who["subject"] == "local-operator" and who["auth_method"] == "local"
 
 
 def test_a_rotated_token_stops_working_at_the_next_request(app_state):
@@ -408,6 +694,31 @@ def test_a_rotated_token_stops_working_at_the_next_request(app_state):
     with _client(app_state, loopback=False,
                  headers={"X-Reforge-Token": harness.current()}) as c:
         assert c.get("/api/whoami").json()["subject"] == "harness"
+
+
+# --------------------------------------------------------------------------- hygiene (L4, L5)
+def test_the_token_file_is_not_analysable_through_the_workspace(monkeypatch):
+    from reforge import workspace
+    from reforge.workspace import UnsafePathError
+
+    for name in (".reforge_harness_token", ".reforge_harness_token.1a2b3c4d.tmp"):
+        path = Path(config.ROOT) / name
+        monkeypatch.setattr(config, "STATE_ROOT", Path(config.ROOT))
+        with pytest.raises(UnsafePathError):
+            workspace._reject_if_state(path, Path(config.ROOT) / "workspace")
+
+
+def test_an_isolated_child_gets_no_credentials(monkeypatch):
+    from reforge import execution
+
+    for name in ("REFORGE_TOKEN", "REFORGE_HARNESS_TOKEN", "REFORGE_NEO4J_PASSWORD",
+                 "RETRACE_TOKEN", "ANTHROPIC_API_KEY"):
+        monkeypatch.setenv(name, "secret-value")
+    env = execution.child_environment()
+    assert not {"REFORGE_TOKEN", "REFORGE_HARNESS_TOKEN", "REFORGE_NEO4J_PASSWORD",
+                "RETRACE_TOKEN", "ANTHROPIC_API_KEY"} & set(env)
+    assert env.get("REFORGE_STATE_DIR") == os.environ["REFORGE_STATE_DIR"]
+    assert execution.run_isolated("os", "getenv", args=["REFORGE_TOKEN"]) is None
 
 
 # --------------------------------------------------------------------------- retrace_mcp
@@ -470,8 +781,23 @@ def test_retrace_mcp_finds_the_token_in_the_state_directory(monkeypatch, tmp_pat
     assert sent[0][2]["X-Reforge-Token"] == "w" * 43
 
 
-def test_retrace_mcp_asks_for_the_evidence_summary_view(monkeypatch, tmp_path):
-    bridge, sent = _bridge(monkeypatch)
+def test_retrace_mcp_without_a_state_dir_uses_reforges_default_without_its_config(
+        monkeypatch, tmp_path):
+    """Review CR6: REFORGE_STATE_DIR unset means STATE_ROOT is the folder that contains
+    `reforge`; found without importing `reforge.config` (which reads the secrets store), so a
+    monkeypatched `config.STATE_ROOT` has no say."""
+    bridge, _sent = _bridge(monkeypatch)
+    monkeypatch.delenv(bridge.TOKEN_FILE_ENV, raising=False)
+    monkeypatch.delenv("REFORGE_STATE_DIR", raising=False)
+    monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
+    assert bridge._token_file() == os.path.join(os.path.realpath(config.ROOT),
+                                                harness.TOKEN_FILENAME)
+    import inspect
+    assert "reforge import config" not in inspect.getsource(bridge._token_file)
+
+
+def test_retrace_mcp_asks_for_the_newest_evidence_summaries(monkeypatch):
+    bridge, _sent = _bridge(monkeypatch)
     calls = []
     monkeypatch.setattr(bridge, "_call",
                         lambda method, path, body=None, params=None:
@@ -479,7 +805,7 @@ def test_retrace_mcp_asks_for_the_evidence_summary_view(monkeypatch, tmp_path):
     monkeypatch.setattr(bridge, "_hand_over", lambda tool, project, text, wrote=False: text)
     bridge.retrace_list_evidence(contains="icacls", limit=7, project="p0a1b2")
     assert calls == [("GET", "/projects/p0a1b2/evidence",
-                      {"contains": "icacls", "limit": 7, "view": "summary"})]
+                      {"contains": "icacls", "limit": 7, "view": "summary", "order": "newest"})]
 
 
 # --------------------------------------------------------------------------- CLI

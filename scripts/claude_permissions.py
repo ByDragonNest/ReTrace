@@ -75,7 +75,6 @@ TARGET_WRITES = re.compile(r"(MemoryWrite|RegisterSet|MiscParseExpression|write_
 # on. Even on a research VM that machine holds the engagement data, and a planted string written to
 # a shell rc file is code execution at the next login.
 HOST_WRITES = {
-    "retrace__retrace_raw_export",
     "sbom__generate_sbom",
     "fuzz__corpus_minimize",
 }

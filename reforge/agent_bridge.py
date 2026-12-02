@@ -274,6 +274,9 @@ async def call_meta_tool(pid: str, name: str, body: MetaIn, request: Request):
                        status=404)
     writes = name == "record_dataflow" or (name == "workflow_status" and bool(body.args.get("set")))
     _actor, session = _project(request, pid, Permission.EVIDENCE_RECORD, write=writes)
+    # For the harness egress gate: a read-only meta-tool whose answer is withheld must not be
+    # called "applied, do not repeat" (review L7).
+    request.state.egress_write = writes
     args = dict(body.args)
     if name == "workflow_status":
         from . import workflow as _wf
@@ -381,7 +384,7 @@ async def harness_egress(body: HarnessEgressIn, request: Request):
     decision.extra.update(redactions=body.redactions,
                           sent_chars=body.sent_chars if decision.allowed else 0,
                           project=body.project_id,
-                          principal=getattr(actor, "subject", "") or "")
+                          principal=actor)
     if decision.allowed:
         decision.redacted_chars = max(0, body.payload_chars - body.sent_chars)
     is_harness = getattr(actor, "is_harness", None)

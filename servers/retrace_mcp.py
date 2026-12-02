@@ -46,15 +46,14 @@ redacted with the outbound profile, cut to `CAP`, then declared to ReTrace
 (`POST /api/v1/egress/harness`), which applies the operating profile to it, as to ReTrace's own
 providers, and records it in the egress ledger. A result the profile refuses (e.g. decompiled code
 under `hybrid`, anything under `local_only`) is withheld. Messages this server writes itself
-(an invalid project id, a refused export path) carry no ReTrace data and are raised as they are.
-A write tool whose answer is withheld says that the write was applied, so the harness does not
-retry it. `retrace_raw_export` declares the unredacted dump's own class first and writes the file
-only if the profile allows that class (the harness can read any file it is pointed at); then only
-the path and size reach the harness.
+(an invalid project id, a missing harness token) carry no ReTrace data and are raised as they
+are. A write tool whose answer is withheld says that the write was applied, so the harness does
+not retry it. There is no raw-export tool: the unredacted dump needs `raw:export`, which the
+harness token does not hold (owner decision Q1); the analyst exports it from the ReTrace window.
 
 Errors follow the bundled servers' contract (`servers/_contract.py`, W2-5): a call that did not do
 its job raises `ToolError`, so the harness sees `isError` and never takes a refusal for data. That
-covers a bad project id, ReTrace unreachable, a refused export path, a read the profile withholds,
+covers a bad project id, ReTrace unreachable, a missing harness token, a read the profile withholds,
 and ReTrace answering with an error. ReTrace's own error text is ReTrace data: it is redacted, cut
 and declared like a result, and when the profile does not release it the harness gets the HTTP
 status and the tool name only.
@@ -118,14 +117,19 @@ HARNESS_HEADER = "X-Retrace-Harness"
 
 
 def _token_file() -> str:
-    """Where the harness token is read from: RETRACE_HARNESS_TOKEN_FILE, else the state
-    directory (REFORGE_STATE_DIR, else the one the `reforge` package next to this server uses)."""
+    """Where the harness token is read from: RETRACE_HARNESS_TOKEN_FILE, else ReTrace's state
+    directory: REFORGE_STATE_DIR, else the folder that contains the `reforge` package next to
+    this server (ReTrace's own default, `config.STATE_ROOT` = `config.ROOT`).
+
+    Found without importing `reforge.config`, which reads ReTrace's settings and secrets store
+    (and creates the access token when there is none): finding the harness token must not touch
+    the analyst's credential. Redaction (`_gateway`) does import `reforge`, as before."""
     env = os.environ.get(TOKEN_FILE_ENV, "").strip()
     if env:
         return os.path.expanduser(env)
     state = os.environ.get("REFORGE_STATE_DIR", "").strip()
     if state:
-        return os.path.join(os.path.expanduser(state), HARNESS_TOKEN_FILENAME)
+        return os.path.join(os.path.realpath(os.path.expanduser(state)), HARNESS_TOKEN_FILENAME)
     try:
         here = os.path.dirname(os.path.abspath(__file__))
         if here not in sys.path:
@@ -134,14 +138,8 @@ def _token_file() -> str:
 
         root, _tried = ensure_reforge()
         if root:
-            from reforge import config
-
-            return str(config.STATE_ROOT / HARNESS_TOKEN_FILENAME)
-    except SystemExit:
-        raise ToolError("ReTrace's settings file cannot be read (ReTrace refuses to load it and "
-                        "says why when it starts), so its state directory and the harness token "
-                        f"in it are unknown. Fix settings.json, or set {TOKEN_FILE_ENV}.") from None
-    except Exception:  # noqa: BLE001 - a broken reforge must not take the server down
+            return os.path.join(os.path.realpath(root), HARNESS_TOKEN_FILENAME)
+    except Exception:  # noqa: BLE001 - a broken locator must not take the server down
         pass
     return ""
 
@@ -530,7 +528,8 @@ def retrace_list_evidence(contains: str = "", limit: int = 40, project: str = ""
     # egress gate classifies is the list handed over, not every record with its excerpt.
     limit = max(1, min(int(limit or 40), 1000))
     data = _call("GET", f"/projects/{_pid(project)}/evidence",
-                 params={"contains": contains, "limit": limit, "view": "summary"})
+                 params={"contains": contains, "limit": limit, "view": "summary",
+                         "order": "newest"})
     if isinstance(data, dict) and "evidence" in data:
         rows = data["evidence"]
         data = [{k: e.get(k) for k in ("id", "tool_name", "summary", "location",
@@ -648,120 +647,6 @@ def retrace_methodology(query: str = "", vuln_class: str = "", k: int = 4,
                           {"args": {"vuln_class": vuln_class}}))
     return _out(_call("POST", f"/projects/{pid}/agent-tools/consult_methodology",
                       {"args": {"query": query, "k": k}}))
-
-
-@mcp.tool()
-@_served
-def retrace_raw_export(save_to: str, project: str = "") -> str:
-    """Write the whole investigation as one Markdown document (target, findings, strings, imports,
-    evidence, graph) and return its path - too large to return inline. Input for the reporter.
-
-    save_to: a new file name such as 'raw-export.md', written under the project's exports folder
-    (workspace/<project>/exports, or RETRACE_EXPORT_DIR). It must end in .md and must not exist:
-    nothing is overwritten. It is unredacted project data and stays in the engagement folder.
-
-    Needs `raw:export`, which the harness token does not hold (owner decision Q1): with it,
-    ReTrace refuses this call (HTTP 403) and nothing is written. The analyst exports the raw
-    dump from the ReTrace window (Reports & exports) instead."""
-    path, refused = _export_path(_pid(project), save_to)
-    if refused:
-        raise ToolError(refused)
-    data = _call("GET", f"/projects/{_pid(project)}/raw-export")
-    if not isinstance(data, dict) or "markdown" not in data:
-        raise ToolError("ReTrace's raw export answered without a document; nothing was written. "
-                        "Retry once; if it repeats, export from the ReTrace window instead.")
-    # The file is unredacted, and the harness can read any file it is pointed at, so the dump is
-    # declared at its own class BEFORE it is written, and written only if the profile allows it.
-    refused = _declare_dump(_pid(project), str(data["markdown"]))
-    if refused:
-        # This message is ours and carries no ReTrace data: raised as it is, not gated.
-        raise ToolError(refused)
-    try:
-        # "x": never overwrite, and never follow a link planted at the final name.
-        with open(path, "x", encoding="utf-8") as fh:
-            fh.write(data["markdown"])
-    except FileExistsError:
-        raise ToolError(f"refused: {path} already exists; pass a new file name") from None
-    return _out({"saved_to": path, "bytes": data.get("bytes")})
-
-
-def _declare_dump(pid: str, markdown: str) -> str:
-    """"" when the profile lets the unredacted dump be written where the harness can read it."""
-    gateway = _gateway()
-    if gateway is None:
-        if _NO_GATEWAY[0] is _SETTINGS_UNREADABLE:
-            return ("refused: the export was not written. ReTrace's settings file cannot be "
-                    "read, so the dump cannot be classified. Fix settings.json, then retry.")
-        return ("refused: the export was not written. The `reforge` package is not importable "
-                "here, so the dump cannot be classified. Set REFORGE_PATH.")
-    _redact, classify, _mask = gateway
-    size = min(len(markdown), 50_000_000)
-    why = _declare("retrace_raw_export.file", pid, classify(markdown).value, size, size, 0)
-    if why:
-        return (f"refused: the export was not written ({why}). The dump holds strings, "
-                "decompiled code and evidence verbatim; the operating profile does not let it "
-                "reach the harness.")
-    return ""
-
-
-#: Overrides the folder raw exports are written to (absolute path).
-EXPORT_DIR_ENV = "RETRACE_EXPORT_DIR"
-
-
-def _export_dir(pid: str) -> Optional[str]:
-    """The engagement folder for exports: RETRACE_EXPORT_DIR, else <workspace>/<pid>/exports."""
-    env = os.environ.get(EXPORT_DIR_ENV, "").strip()
-    if env:
-        env = os.path.expanduser(env)
-        return os.path.realpath(env) if os.path.isabs(env) else None
-    try:
-        here = os.path.dirname(os.path.abspath(__file__))
-        if here not in sys.path:
-            sys.path.insert(0, here)
-        from _reforge_locator import ensure_reforge
-
-        root, _tried = ensure_reforge()
-        if not root:
-            return None
-        from reforge import workspace
-
-        return os.path.realpath(str(workspace.project_dir(pid) / "exports"))
-    except SystemExit:
-        # reforge refuses to load an unreadable settings.json with SystemExit; that must not end
-        # this server. Said without the file's content.
-        raise ToolError("refused: ReTrace's settings file cannot be read (ReTrace refuses to "
-                        "load it and says why when it starts), so the project's export folder "
-                        f"is unknown. Fix settings.json, or set {EXPORT_DIR_ENV} to an absolute "
-                        "folder.") from None
-    except Exception:  # noqa: BLE001 - a broken reforge must not take the server down
-        return None
-
-
-def _export_path(pid: str, save_to: str):
-    """(absolute path, "") for a new Markdown file inside the export folder, else (None, why).
-
-    The export holds target strings verbatim, one per line. Written to `~/.zshrc` it is a shell
-    script the analyst runs at the next login, so the destination is confined and never replaced.
-    """
-    base = _export_dir(pid)
-    if not base:
-        return None, (f"refused: no export folder. Set {EXPORT_DIR_ENV} to an absolute folder, or "
-                      "run this server next to ReTrace so the project workspace can be found.")
-    name = (save_to or "").strip() or "raw-export.md"
-    target = os.path.realpath(os.path.join(base, name))
-    try:
-        inside = os.path.commonpath([target, base]) == base and target != base
-    except ValueError:
-        inside = False
-    if not inside:
-        return None, (f"refused: {save_to!r} is outside the export folder {base}. Pass a file "
-                      "name such as 'raw-export.md'; it is written there.")
-    if not target.lower().endswith(".md"):
-        return None, "refused: the export is Markdown; give the file name a .md extension"
-    if os.path.lexists(target):
-        return None, f"refused: {target} already exists; pass a new file name"
-    os.makedirs(os.path.dirname(target), exist_ok=True)
-    return target, ""
 
 
 if __name__ == "__main__":

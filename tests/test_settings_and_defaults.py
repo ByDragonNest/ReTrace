@@ -371,10 +371,14 @@ def test_bootstrap_link_exchanges_the_token_for_a_hardened_cookie_and_clears_the
     from reforge import config
     r = client.get(f"/?token={config.AUTH_TOKEN}")
     assert r.status_code == 303, "the bootstrap link must redirect so the token leaves the URL"
-    assert r.headers["location"] == "/"
+    # The redirect is to "/" with the session's check value in the fragment (owner decision Q1,
+    # review M1): never the token. It used to be exactly "/".
+    location = r.headers["location"]
+    assert location.split("#", 1)[0] == "/" and config.AUTH_TOKEN not in location
 
     cookie = r.headers.get("set-cookie", "")
     assert "reforge_token=" in cookie
+    assert config.AUTH_TOKEN not in cookie, "the cookie is a session id, not the access token"
     assert "httponly" in cookie.lower(), "the session cookie must not be readable by page scripts"
     assert "samesite=strict" in cookie.lower(), "the cookie must not ride cross-site requests"
     assert "max-age=" in cookie.lower(), "the browser session must expire"

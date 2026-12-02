@@ -540,7 +540,6 @@ def _bridge(monkeypatch, tmp_path, answer, payload=None):
         request=request, ConnectionError=real_requests.ConnectionError,
         Timeout=real_requests.Timeout))
     monkeypatch.delenv("RETRACE_PROJECT", raising=False)
-    monkeypatch.setenv(module.EXPORT_DIR_ENV, str(tmp_path / "exports"))
     return module, calls
 
 
@@ -551,25 +550,6 @@ def _tool_error(call) -> str:
     with pytest.raises(ToolError) as exc:
         call()
     return str(exc.value)
-
-
-def test_a_refused_raw_export_writes_nothing(monkeypatch, tmp_path):
-    """rawexport.py: under local_only the unredacted dump was on disk before ReTrace was asked."""
-    bridge, calls = _bridge(monkeypatch, tmp_path, {"allowed": False,
-                                                    "reason": "nothing may leave the host"})
-    out = _tool_error(lambda: bridge.retrace_raw_export(save_to="x.md", project="p0a1b2"))
-    assert out.startswith("refused: the export was not written") and S not in out
-    assert not (tmp_path / "exports" / "x.md").exists()
-    dump = [c for c in calls if c[0] == "/egress/harness"][0][1]
-    assert dump["tool"] == "retrace_raw_export.file" and dump["data_class"] == "artifact_bytes"
-
-
-def test_an_allowed_raw_export_is_declared_before_it_is_written(monkeypatch, tmp_path):
-    bridge, calls = _bridge(monkeypatch, tmp_path, {"allowed": True})
-    out = json.loads(bridge.retrace_raw_export(save_to="x.md", project="p0a1b2"))
-    assert Path(out["saved_to"]).read_text(encoding="utf-8").startswith("# dump")
-    assert [c[0] for c in calls] == ["/projects/p0a1b2/raw-export", "/egress/harness",
-                                     "/egress/harness"]
 
 
 @pytest.mark.parametrize("tool,kwargs", [

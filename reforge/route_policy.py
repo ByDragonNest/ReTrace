@@ -43,6 +43,10 @@ ROUTE_PERMISSIONS: Dict[Tuple[str, str], Policy] = {
     ("PATCH", "/api/{rest:path}"): PUBLIC,
     ("DELETE", "/api/{rest:path}"): PUBLIC,
 
+    # Ends the caller's own browser session (the cookie it presents; nobody else's). Not PUBLIC,
+    # since it changes state: `project:read` is what every signed-in role holds.
+    ("POST", "/api/session/logout"): Permission.PROJECT_READ.value,
+
     # --- reading ---------------------------------------------------------------------------
     ("GET", "/api/projects"): Permission.PROJECT_READ.value,
     ("GET", "/api/projects/{pid}"): Permission.PROJECT_READ.value,

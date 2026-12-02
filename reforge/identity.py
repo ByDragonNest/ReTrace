@@ -226,14 +226,19 @@ LOCAL_OPERATOR = Principal(
 
 ANONYMOUS = Principal(subject="", display_name="anonymous", roles=frozenset(), auth_method="none")
 
-#: What loopback trust alone no longer grants (owner decision Q1, R1-16). On the workstation
-#: profile any local process reaches the API as the local operator; changing the settings
-#: (`finding_authority`, the egress profile, the safety mode) and authorising a gated tool call
-#: are the two acts a local process must not be able to perform by merely reaching the port. They
-#: need the analyst's session cookie (the sign-in link) or the access token.
+#: What loopback trust alone no longer grants (owner decision Q1, R1-16, and its addendum). On
+#: the workstation profile any local process reaches the API as the local operator. Changing the
+#: settings (`finding_authority`, the egress profile, the safety mode), authorising a gated tool
+#: call, deleting a project (and purging retained ones) and taking the unredacted raw export are
+#: the acts a local process must not be able to perform by merely reaching the port. They need a
+#: signed-in browser tab (session cookie plus the tab's check value) or the access token.
+#: Deliberately NOT here (owner decision): `server:manage`, `audit:read`, `project:share` and
+#: writing custom playbooks (`project:write`).
 SESSION_ONLY: FrozenSet[Permission] = frozenset({
     Permission.SETTINGS_WRITE,
     Permission.APPROVAL_GRANT,
+    Permission.PROJECT_DELETE,
+    Permission.RAW_EXPORT,
 })
 
 #: The local operator as loopback trust admits it: no credential was presented.
@@ -243,6 +248,27 @@ LOOPBACK_OPERATOR = Principal(
     roles=LOCAL_OPERATOR.roles,
     is_local_operator=True,
     auth_method="loopback",
+    withheld=SESSION_ONLY,
+)
+
+#: The local operator through a signed-in browser session whose request carries the session's
+#: check value (`browser_session`): full rights, like the access token.
+SESSION_OPERATOR = Principal(
+    subject=LOCAL_OPERATOR.subject,
+    display_name=LOCAL_OPERATOR.display_name,
+    roles=LOCAL_OPERATOR.roles,
+    is_local_operator=True,
+    auth_method="session",
+)
+
+#: The same session cookie WITHOUT the check value: a tab that never received it, or the cookie
+#: replayed by another process or from another port. Everyday rights only, as loopback trust.
+SESSION_COOKIE_OPERATOR = Principal(
+    subject=LOCAL_OPERATOR.subject,
+    display_name=LOCAL_OPERATOR.display_name,
+    roles=LOCAL_OPERATOR.roles,
+    is_local_operator=True,
+    auth_method="session_cookie",
     withheld=SESSION_ONLY,
 )
 

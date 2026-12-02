@@ -3,11 +3,12 @@
 Kept dependency-free and side-effect-free so it is trivially unit-testable. The HTTP middleware
 in server.py extracts the request fields and delegates the decision here.
 
-Two credentials exist besides loopback trust (owner decision Q1):
+Three credentials exist besides loopback trust (owner decision Q1):
 
-* the **access token** (`X-Reforge-Token`, or the `reforge_token` session cookie a sign-in link
-  sets): the analyst. It is the only way to `settings:write` and `approval:grant` on the
-  workstation profile, loopback trust or not;
+* the **access token** in the `X-Reforge-Token` header: the analyst, with full rights;
+* a **browser session** (`browser_session`): the cookie a sign-in link or `?token=` sets holds a
+  random session id, never the access token. `settings:write` and `approval:grant` also need the
+  session's check value in a header, which only the signed-in tab holds;
 * the **harness token** (`servers/retrace_mcp.py`): the external agent harness, with its own
   narrow permissions (`identity.HARNESS_PERMISSIONS`). Checked before anything else, so a request
   bearing it is the harness whatever else would have let it in.
@@ -23,7 +24,8 @@ LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 #: How a request was let through the door (`admitted_by`). "" means refused.
 PUBLIC_PATH = "public_path"      # not an API path, or a preflight
 OPEN = "open"                    # auth_required is off
-TOKEN = "token"                  # the analyst's access token (header or session cookie)
+TOKEN = "token"                  # the analyst's access token (X-Reforge-Token header)
+SESSION = "session"              # a live browser session (cookie)
 HARNESS = "harness"              # the harness token
 LOOPBACK_TRUST = "loopback"      # no valid credential; a loopback client with loopback trusted
 
@@ -39,8 +41,11 @@ def _same(provided: str, expected: str) -> bool:
 def admitted_by(path: str, method: str, client_host: str, *,
                 token_provided: str, token_expected: str,
                 auth_required: bool, trust_localhost: bool,
-                harness_token: str = "") -> str:
+                harness_token: str = "", session_valid: bool = False) -> str:
     """Why the request may pass the door, or "" when it may not.
+
+    `token_provided` is the `X-Reforge-Token` header; `session_valid` says whether the request
+    carries a live browser session (`browser_session.lookup`).
 
     The harness token is recognised first, even with authentication off, so a request bearing it
     always gets the harness's permissions and its egress gate, never more because something else
@@ -56,25 +61,11 @@ def admitted_by(path: str, method: str, client_host: str, *,
         return OPEN
     if _same(token_provided, token_expected):
         return TOKEN
+    if session_valid:
+        return SESSION
     if trust_localhost and (client_host or "") in LOOPBACK:
         return LOOPBACK_TRUST
     return ""
-
-
-def authorize(path: str, method: str, client_host: str, *,
-              token_provided: str, token_expected: str,
-              auth_required: bool, trust_localhost: bool,
-              harness_token: str = "") -> bool:
-    """Return True if the request is allowed through the door.
-
-    Rules: non-/api paths and OPTIONS are always allowed (static assets, preflight). When auth is
-    required, the provided token must equal the access token or the harness token (each must be
-    non-empty), or the client is loopback and loopback is trusted. What the caller may then DO
-    is the route policy's question: loopback trust is not the analyst's session.
-    """
-    return bool(admitted_by(path, method, client_host, token_provided=token_provided,
-                            token_expected=token_expected, auth_required=auth_required,
-                            trust_localhost=trust_localhost, harness_token=harness_token))
 
 
 # --------------------------------------------------------------------------- sign-in links
