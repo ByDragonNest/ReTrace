@@ -664,10 +664,11 @@ def _sub_jwt_split(m: re.Match, orig: str, ctx: _Ctx) -> Optional[str]:
 
 
 # ---- `PASS <password>`: the FTP / POP3 / IRC command, upper case, the last word on its line or
-# of a C string (`"PASS hunter2\r\n"`), after a line start, a space, a quote, `>` or an escaped
-# line break. One space before the value: a test runner's `PASS  src/a.test.js` is not a command.
+# of a C string (`"PASS hunter2\r\n"`), where a command starts: a line start, a quote, `>`, an
+# escaped line break, or `: ` / `> ` (`Request: PASS x`, `C> PASS x`). One space before the
+# value: a test runner's `PASS  src/a.test.js` is not a command, nor is `"test PASS ok"`.
 _PASS_CMD = re.compile(
-    r"(?:(?<![^\s\"'`>])|(?<=\\n))PASS :?" + _NOT_A_MASK
+    r"(?:(?<![^\r\n\"'`>])|(?<=\\n)|(?<=[:>] ))PASS :?" + _NOT_A_MASK
     + r"(?P<v>(?:\\[^rn\s]|[^\s\"'`\\])+)(?=[ \t]*(?:\r?\n|\\[rn]|\Z|[\"'`]))")
 _PASS_PLACEHOLDER = re.compile(r"(?:\{\d*\}|<[A-Za-z_ ]{1,32}>|\?|\*+)\Z")
 
