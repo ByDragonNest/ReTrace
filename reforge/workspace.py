@@ -151,69 +151,279 @@ def project_of_path(resolved: Path) -> str:
     return first
 
 
-def foreign_project(path, own_project: str = "") -> str:
-    """The workspace entry `path` lies under when that entry is not `own_project`, else "".
+#: What `foreign_project` answers for the workspace root itself or a directory above it, when
+#: the caller treats those as foreign (the agent): they hold every project at once.
+WORKSPACE_ITSELF = "(workspace)"
+#: What it answers when a path cannot be resolved or checked at all; callers refuse it.
+UNCHECKABLE = "(unresolvable)"
+#: Path-like tokens checked in one text before the check gives up and answers UNCHECKABLE.
+MAX_TEXT_PATHS = 2048
+_SPLIT = re.compile(r"""[\s"'`=,;|<>()\[\]{}]+""")
+
+
+class PathScope:
+    """One check's view of the workspace: its spellings, its resolved path, and (built on first
+    need) the map from a directory's file identity to its real entry name. Built once per tool
+    call, so checking many arguments does not scan the workspace once per argument."""
+
+    def __init__(self, bases=()):
+        import os
+
+        self.ws = workspace_dir()                        # raises: the caller fails closed
+        self.ws_real = self.ws.resolve()
+        self._entries = None
+        self.bases = [self.ws_real]
+        for base in bases or ():
+            try:
+                b = Path(str(base)).expanduser()
+                b = (b if b.is_absolute() else Path(os.getcwd()) / b).resolve()
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if b not in self.bases:
+                self.bases.append(b)
+        spellings = set()
+        for root in (self.ws, self.ws_real):
+            text = str(root).replace("\\", "/")
+            text = re.sub(r"/+", "/", text).rstrip("/")
+            if text:
+                spellings.add(text)
+        self.root_spellings = sorted(spellings, key=len, reverse=True)
+
+    def _entry(self, first: str) -> str:
+        """The real directory entry `first` names (a case variant maps to it), or `first`."""
+        import os
+
+        try:
+            st = os.stat(self.ws_real / first)
+        except (OSError, ValueError):
+            return first
+        if self._entries is None:
+            self._entries = {}
+            try:
+                with os.scandir(self.ws_real) as it:
+                    for entry in it:
+                        try:
+                            est = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        self._entries[(est.st_dev, est.st_ino)] = entry.name
+            except OSError:
+                pass
+        return self._entries.get((st.st_dev, st.st_ino), first)
+
+    def _anchor(self, resolved: Path):
+        """The ancestor of `resolved` that is the workspace (by spelling, else file identity)."""
+        import os
+
+        try:
+            resolved.relative_to(self.ws_real)
+            return self.ws_real
+        except ValueError:
+            pass
+        for ancestor in resolved.parents:
+            try:
+                if os.path.samefile(ancestor, self.ws_real):
+                    return ancestor
+            except OSError:
+                continue
+        return None
+
+    def _above_workspace(self, resolved: Path) -> bool:
+        """`resolved` is the workspace or a directory that contains it."""
+        import os
+
+        try:
+            self.ws_real.relative_to(resolved)
+            return True
+        except ValueError:
+            pass
+        for candidate in (self.ws_real, *self.ws_real.parents):
+            try:
+                if os.path.samefile(candidate, resolved):
+                    return True
+            except OSError:
+                continue
+        return False
+
+    def classify(self, resolved: Path, own_project: str, *, root_is_foreign: bool,
+                 relative: bool = False) -> str:
+        """The workspace entry other than `own_project` that `resolved` names or lies under;
+        WORKSPACE_ITSELF for the workspace or a directory above it (when `root_is_foreign`);
+        "" for the caller's own entry, a file directly in the workspace root, or anything
+        outside the workspace. `relative`: the path was a relative one joined to a base here,
+        so an entry that does not exist is not taken as one (`text/html` is not a path)."""
+        anchor = self._anchor(resolved)
+        if anchor is None:
+            if root_is_foreign and self._above_workspace(resolved):
+                return WORKSPACE_ITSELF
+            return ""
+        rest = resolved.parts[len(anchor.parts):]
+        if not rest:
+            return WORKSPACE_ITSELF if root_is_foreign else ""
+        first = rest[0]
+        entry_path = anchor / first
+        exists = entry_path.exists()
+        if relative and not exists:
+            return ""
+        if len(rest) == 1:
+            # `ws/<name>` itself: a project's whole directory is that project's. A file directly
+            # in the workspace root is no project's.
+            if exists and not entry_path.is_dir():
+                return ""
+            if not exists and not is_project_id(first):
+                return ""
+        name = self._entry(first) if exists else first
+        return name if name != own_project else ""
+
+    def check(self, path, own_project: str, *, root_is_foreign: bool = False,
+              base=None) -> tuple:
+        """(foreign entry or "", the resolved path or None). UNCHECKABLE when it cannot be
+        resolved and its text holds the workspace root's spelling."""
+        raw = str(path)
+        try:
+            p = Path(raw).expanduser()
+            relative = not p.is_absolute()
+            if relative:
+                p = Path(base or self.ws_real) / p
+            resolved = p.resolve()
+            return self.classify(resolved, own_project, root_is_foreign=root_is_foreign,
+                                 relative=relative), resolved
+        except (OSError, RuntimeError, ValueError):
+            return (UNCHECKABLE if self.mentions_root(raw) else ""), None
+
+    def mentions_root(self, text: str) -> bool:
+        norm = _normalise_separators(text)
+        return any(re.search(re.escape(s), norm, re.IGNORECASE) for s in self.root_spellings)
+
+
+def _normalise_separators(text: str) -> str:
+    """`\\` as `/`, runs of `/` as one, `/./` as `/`: so a spelling of the root is found however
+    the separators were written. Length-preserving case handling is left to `re.IGNORECASE`
+    (`str.casefold` turns `ß` into `ss` and shifts every offset after it)."""
+    text = str(text or "").replace("\\", "/")
+    text = re.sub(r"/+", "/", text)
+    while "/./" in text:
+        text = text.replace("/./", "/")
+    return text
+
+
+def foreign_project(path, own_project: str = "", *, root_is_foreign: bool = False,
+                    scope: "PathScope | None" = None) -> str:
+    """The workspace entry `path` names or lies under when that entry is not `own_project`.
 
     The one foreign-project check, shared by the API (`server.require_path_project`, which then
-    lets through a project the caller can see) and the agent (`agent._gated_mcp_call`, which lets
-    through nothing but the calling project's own directory). A file under ``workspace/<name>/``
-    is project `name`'s data (its uploads, artifacts, evidence and exports), so a path there that
-    is not the caller's own is another project's, whatever the spelling: ``..`` components and
-    symbolic links are resolved first, and `project_of_path` maps a case variant to the real
-    directory entry. A file directly in the workspace root, or outside the workspace, is no
-    project's and answers "". A relative path is taken relative to the workspace, as
-    `safe_resolve` takes it. Never raises: a path that cannot be resolved answers "".
+    lets through a project the caller can see) and the agent (`agent.path_arg_refusal`, which lets
+    through nothing but the calling project's own directory). ``workspace/<name>`` and anything
+    under it is project `name`'s data, whatever the spelling: ``..`` components and symbolic
+    links are resolved first, and a case variant maps to the real directory entry. A file
+    directly in the workspace root, or anything outside the workspace, answers "".
+    `root_is_foreign` (the agent): the workspace root and every directory above it answer
+    WORKSPACE_ITSELF, since they hold every project. A relative path is taken relative to the
+    workspace, as `safe_resolve` takes it. A path that cannot be resolved answers UNCHECKABLE when
+    it spells the workspace root, else ""; a workspace that cannot be found raises.
     """
-    try:
-        p = Path(str(path)).expanduser()
-        if not p.is_absolute():
-            p = workspace_dir() / p
-        resolved = p.resolve()
-    except (OSError, RuntimeError, ValueError):
-        return ""
-    name = project_of_path(resolved)
-    return name if name and name != own_project else ""
+    scope = scope or PathScope()
+    return scope.check(path, own_project, root_is_foreign=root_is_foreign)[0]
 
 
-#: A path inside a longer text (a debugger command line, an argument template): a run of
-#: characters up to whitespace or a quote, after the workspace root's own spelling.
-_PATH_TAIL = re.compile(r"""[\\/]+([^\\/\s"'`<>|;,]+)""")
+def _tokens(text: str) -> set:
+    """Every piece of `text` that could be a path: the whole text, shell words (POSIX and
+    Windows rules), and pieces split at whitespace, quotes, `=`, `,`, `;`, `|` and brackets.
+    `file:` URLs and percent-encoding are decoded; `\\` is also read as `/`."""
+    import shlex
+    from urllib.parse import unquote, urlparse
 
-
-def foreign_project_in_text(text: str, own_project: str = "") -> str:
-    """`foreign_project` for paths written INSIDE a longer string, such as an x64dbg command
-    (``init /…/workspace/<pid>/x.exe``) or a Frida argument line: the first workspace entry other
-    than `own_project` that the text names after the workspace root's spelling, else "".
-
-    Lexical (the text is not one path), case-insensitive (APFS and NTFS are), and both the
-    configured and the resolved spelling of the root are looked for, with either separator."""
     raw = str(text or "")
-    if not raw:
-        return ""
-    low = raw.casefold()
-    roots = set()
-    for root in (workspace_dir(), workspace_dir().resolve()):
-        for spelling in (str(root), str(root).replace("\\", "/"), str(root).replace("/", "\\")):
-            spelling = spelling.rstrip("\\/")
-            if spelling:
-                roots.add(spelling.casefold())
-    own = str(own_project or "").casefold()
-    for root in roots:
-        start = 0
-        while True:
-            at = low.find(root, start)
-            if at < 0:
-                break
-            start = at + len(root)
-            m = _PATH_TAIL.match(raw, start)
-            if not m:
-                continue
-            name = m.group(1)
-            rest = raw[m.end():m.end() + 1]
-            if not rest or rest not in "\\/":
-                continue                     # a file directly in the workspace root
-            if name.casefold() != own:
+    pieces = {raw, raw.strip()}
+    for posix in (True, False):
+        try:
+            pieces.update(shlex.split(raw, posix=posix))
+        except ValueError:
+            pass
+    pieces.update(_SPLIT.split(raw))
+    out = set()
+    for piece in pieces:
+        piece = piece.strip().strip("\"'")
+        if not piece:
+            continue
+        variants = {piece}
+        if piece.lower().startswith("file:"):
+            try:
+                variants.add(unquote(urlparse(piece).path))
+            except ValueError:
+                pass
+        if "%" in piece:
+            variants.add(unquote(piece))
+        if "\\" in piece:
+            variants.add(piece.replace("\\", "/"))
+        for v in variants:
+            if "/" in v or "\\" in v or v.startswith("~"):
+                out.add(v)
+    return out
+
+
+def foreign_project_in_text(text: str, own_project: str = "", *, scope: "PathScope | None" = None,
+                            exempt=None) -> str:
+    """`foreign_project` for every path a string holds: the string itself, each word of a command
+    line (``init <ws>/<other>/x.exe``, ``--in=<ws>/<other>``), each line of a script. Every
+    path-like token is resolved against the workspace, this process's working directory and the
+    bases of `scope` (an MCP server's own working directory); the workspace root and directories
+    above it count as foreign. Then a lexical pass over the text with its separators normalised
+    looks for the root's spelling followed by another entry.
+
+    `exempt(resolved)` lets one file through (the project's target the operator chose). Answers
+    the first foreign entry, WORKSPACE_ITSELF, UNCHECKABLE (a token that cannot be resolved but
+    spells the root, or more than MAX_TEXT_PATHS path-like tokens), or "".
+    """
+    import os
+
+    scope = scope or PathScope()
+    raw = str(text or "")
+    tokens = _tokens(raw)
+    if raw.strip() in (".", ".."):
+        tokens.add(raw.strip())                  # a directory argument: a server's own cwd
+    if len(tokens) > MAX_TEXT_PATHS:
+        return UNCHECKABLE
+    bases = list(scope.bases)
+    try:
+        cwd = Path(os.getcwd()).resolve()
+        if cwd not in bases:
+            bases.append(cwd)
+    except (OSError, RuntimeError):
+        pass
+    for token in sorted(tokens):
+        # A bare separator, `.` or `..` inside a longer text is punctuation (a division in a
+        # script), not a directory argument; the argument's own value is checked whole.
+        bare = not token.strip("/\\.~")
+        root_is_foreign = not bare or token == raw.strip()
+        absolute = Path(token).expanduser().is_absolute() if token else False
+        for base in ([None] if absolute else bases):
+            name, resolved = scope.check(token, own_project, root_is_foreign=root_is_foreign,
+                                         base=base)
+            if name and not (resolved is not None and exempt and exempt(resolved)):
                 return name
+    # Lexical pass: the root's spelling followed by an entry, however the separators were
+    # written. Catches what tokenising missed.
+    norm = _normalise_separators(raw)
+    for spelling in scope.root_spellings:
+        pattern = re.escape(spelling) + r"""(?=$|/|[\s"'`])(?:/([^/\s"'`<>|;,=]*))?(/?)"""
+        for m in re.finditer(pattern, norm, re.IGNORECASE):
+            name, slash = m.group(1) or "", m.group(2)
+            end = re.search(r"""[\s"'`]|$""", norm[m.end():])
+            token = norm[m.start():m.end() + (end.start() if end else 0)]
+            if exempt:
+                try:
+                    if exempt(Path(token).resolve()):
+                        continue
+                except (OSError, RuntimeError, ValueError):
+                    pass
+            if not name:
+                return WORKSPACE_ITSELF
+            if name.casefold() == str(own_project or "").casefold():
+                continue
+            entry = scope.ws_real / name
+            if slash or entry.is_dir() or (not entry.exists() and is_project_id(name)):
+                return scope._entry(name) if entry.exists() else name
     return ""
 
 

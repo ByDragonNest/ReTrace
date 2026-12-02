@@ -264,18 +264,28 @@ Two settings decide whether a tool call that runs the target (`dynamic_execution
   own field. With a VM target, `autonomous` runs it without asking. After three denials of
   running the target in one turn, ReTrace stops asking and refuses further runs until the next
   message. The card shows the SHA-256 of the file that will run and, when the file carries one,
-  its code-signing identity (Mach-O identifier and team id, or the Authenticode signer's name),
-  read by ReTrace from the file itself and labelled unverified: anyone can sign with any name.
+  its code-signing identity (Mach-O identifier and team id of the slice this machine runs, or the
+  Authenticode signer's name), read by ReTrace from the file itself and labelled unverified:
+  anyone can sign with any name. The file is the one the tool's manifest declares
+  (`run_file_arg`: fuzz's `binary`, frida's `target`); when ReTrace cannot tell which file a call
+  runs (a debugger runs what is loaded in it; frida attaching to a PID) the card says so and
+  shows no hash. If the file, or a path the call names, changes while the card is open, the
+  approved call is not run. After eight denials of any kind in one turn ReTrace stops asking
+  until the next message.
 - the **approval timeout** (`approval_timeout_minutes`, default 30, 1 to 1440): a card nobody
   answers in that time expires and its call is **not run**. The model is told to record the
   hypothesis with the runtime check that would confirm it (`missing_validation_steps`, shown in
   the report as "Still to validate"), and ReTrace asks nothing else in that turn: nobody is
   there to answer. An unreadable value falls back to 5 minutes.
-- **project paths**: a tool argument the model chooses may not name a file under another
-  project's workspace directory (its uploads, artifacts, evidence). Such a call is refused
-  before any approval is asked, whatever its argument name, nested lists and command lines
-  included. The project's own target is always usable, even when the analyst set it to a file
-  another project uploaded.
+- **project paths**: a tool argument the model chooses may not name another project's workspace
+  directory or anything in it (its uploads, artifacts, evidence), nor the workspace root or a
+  directory above it. Such a call is refused before any approval is asked, whatever the argument
+  name: nested lists, dictionary keys and every word or line of a command are resolved against
+  the workspace, ReTrace's working directory and the server's own `cwd`. An argument the tool
+  does not declare is refused too, and so are arguments too many or too deeply nested to check.
+  Frida may attach only to a PID whose program ReTrace reads as this project's (attach by name
+  is refused), and its process list leaves out other projects' processes. The project's own
+  target is always usable, even when the analyst set it to a file another project uploaded.
 
 | project mode | safe | assisted | autonomous, no VM (today) | autonomous, VM |
 |---|---|---|---|---|

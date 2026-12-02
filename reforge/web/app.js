@@ -2694,8 +2694,14 @@ const APPROVAL_TARGET_KEYS = ["address","addr","va","rva","offset","path","file"
   "filename","target","module","dll","process","pid","key","registry","url","host","endpoint",
   "function","name","symbol"];
 
-function approvalTarget(args){
+function approvalTarget(args, declared){
   if(!args || typeof args!=="object") return null;
+  /* The argument the tool's manifest declares as the file it runs comes first (W25-4): an extra
+     `path` beside frida's `target` must not be what the card calls the target. */
+  if(declared && args[declared]!=null && args[declared]!==""){
+    const v=args[declared];
+    return {key:declared, value:(typeof v==="object")?JSON.stringify(v):String(v)};
+  }
   for(const k of APPROVAL_TARGET_KEYS){
     if(args[k]!=null && args[k]!==""){
       const v=args[k];
@@ -2784,7 +2790,8 @@ function approvalSigner(ident){
   const sg=ident && ident.signing;
   if(!sg || typeof sg!=="object") return "";
   const main=sg.identifier || sg.subject || "";
-  const extra=sg.team_id ? `team ${sg.team_id}` : (sg.organization || "");
+  const extra=[sg.team_id ? `team ${sg.team_id}` : (sg.organization || ""),
+    sg.slice ? `${sg.slice} slice` : ""].filter(Boolean).join(", ");
   if(!main && !extra) return sg.format ? `${sg.format} signature present, signer not readable` : "";
   return [main, extra?`(${extra})`:""].filter(Boolean).join(" ");
 }
@@ -2820,12 +2827,12 @@ function renderApproval(e){
     ? e.tool.split("__") : ["", e.tool||""];
   const level=(e.risk_level||"").toUpperCase();
   const tone=RISK_TONE[level]||"high";
-  const target=approvalTarget(e.args);
+  const ident=(e.target_identity && typeof e.target_identity==="object") ? e.target_identity : null;
+  const target=approvalTarget(e.args, ident && ident.run_file_arg);
   const operation=approvalOperation(e.tool, e.args);
   const payloads=approvalPayloads(e.tool, e.args);
   const prov=approvalProvenance(e.provenance);
   const argsJson=JSON.stringify(e.args??{}, null, 2);
-  const ident=(e.target_identity && typeof e.target_identity==="object") ? e.target_identity : null;
   const signer=approvalSigner(ident);
   const expiresMin=Number.isFinite(e.expires_in_s) && e.expires_in_s>0 ? Math.round(e.expires_in_s/60) : 0;
 
@@ -2846,8 +2853,10 @@ function renderApproval(e){
       ${e.risk_class?`<span class="ap-class">${esc(String(e.risk_class).replace(/_/g," "))}</span>`:""}
     </div>
     <dl class="ap-grid">
-      ${e.target_name?`<dt>Binary that will run</dt><dd><code class="mono">${esc(visibleText(e.target_name))}</code></dd>`:""}
+      ${e.target_name?`<dt>${ident&&ident.run_file&&ident.run_file!=="known"?"Project target":"Binary that will run"}</dt><dd><code class="mono">${esc(visibleText(e.target_name))}</code></dd>`:""}
       ${ident&&ident.sha256?`<dt>SHA-256</dt><dd><code class="mono">${esc(visibleText(ident.sha256))}</code></dd>`:""}
+      ${ident&&ident.too_large?`<dt>SHA-256</dt><dd>Too large to hash (${esc(String(ident.size||""))} bytes)</dd>`:""}
+      ${ident&&ident.note?`<dt>File</dt><dd>${esc(visibleText(ident.note))}</dd>`:""}
       ${signer?`<dt>Signed as</dt><dd>${esc(visibleText(signer))}<br><span class="ap-prov-note">Read from the file, not verified: anyone can sign with any name.</span></dd>`:""}
       ${target?`<dt>Target</dt><dd class="mono">${esc(visibleText(target.value))}</dd>`:""}
       <dt>Operation</dt><dd>${esc(visibleText(operation))}</dd>

@@ -583,7 +583,7 @@ def located_callsites(session: Any) -> Tuple[List[Tuple[str, str, str, List[str]
                  if isinstance(e.get("attrs"), dict) and e["attrs"].get("callsites")]
         if not edges:
             return [], 0
-        traced = {str(c.get("callsite") or "").lower() for c in g.chains()}
+        traced = {_address_value(c.get("callsite")) for c in g.chains()} - {None}
         records = {str(e.get("id")): e for e in session.evidence or []}
         labels: Dict[str, str] = {}
         rows: List[Tuple[str, str, str, List[str]]] = []
@@ -595,7 +595,7 @@ def located_callsites(session: Any) -> Tuple[List[Tuple[str, str, str, List[str]
                     and not team.evidence_allowed(session, records[r])]
             for cs in attrs.get("callsites") or []:
                 cs = str(cs or "")
-                if not _ADDRESS.fullmatch(cs) or cs.lower() in traced:
+                if not _ADDRESS.fullmatch(cs) or _address_value(cs) in traced:
                     continue
                 if len(rows) >= WM_CALLSITES:
                     more += 1
@@ -609,6 +609,52 @@ def located_callsites(session: Any) -> Tuple[List[Tuple[str, str, str, List[str]
     except Exception as exc:  # noqa: BLE001 - a hint, never a reason to fail a step
         log.debug("located call sites not read: %s", type(exc).__name__)
         return [], 0
+
+
+def _address_value(value: Any) -> Optional[int]:
+    """An address as a number (`0x00401234`, `0X401234` and `401234h`-free hex alike), or None:
+    a chain recorded with `0x00401234` traces the call site the xref job wrote as `0x401234`."""
+    text = str(value or "").strip().lower()
+    if text.startswith("0x"):
+        text = text[2:]
+    try:
+        return int(text, 16) if text else None
+    except ValueError:
+        return None
+
+
+#: ReTrace's own line before the call-site block (outside the frame).
+CALLSITE_HINT_HEAD = ("Call sites located by the xref job are listed in the block below: start "
+                      "there. Decompile the function, follow the sink's argument back to its "
+                      "source, and cite the xref evidence id. A located call site is not a "
+                      "vulnerability until that path is shown.")
+
+
+def callsite_hint_lines(session: Any) -> List[str]:
+    """The located call sites as data lines (sink and function names are the target's: the
+    caller frames them), [] when there are none."""
+    sites, more = located_callsites(session)
+    if not sites:
+        return []
+    lines = ["Located call sites, not yet traced:"]
+    lines.extend(f"- {_clip(sink, 40)} called in {_clip(fn, 60) or '?'} at {cs}"
+                 + (f" ({', '.join(refs)})" if refs else "")
+                 for sink, fn, cs, refs in sites)
+    if more:
+        lines.append(f"... {more} more located call site(s)")
+    return lines
+
+
+def callsite_hints(session: Any) -> str:
+    """ReTrace's line and the framed call-site block, for an answer the model reads from its
+    first step (`attack_surface`); "" when the xref job located nothing."""
+    from .agent import frame_untrusted
+
+    lines = callsite_hint_lines(session)
+    if not lines:
+        return ""
+    return CALLSITE_HINT_HEAD + frame_untrusted("located_call_sites", "\n".join(lines),
+                                                max_chars=WM_FRAME_CHARS, session=session)
 
 
 def _clip(value: Any, n: int) -> str:
@@ -663,12 +709,9 @@ def working_memory(session: Any, view: View, *, step: int = 0, max_steps: int = 
         data.append(f"Target: {_clip(prof.get('file'), 80)} ({_clip(prof.get('format'), 20)} "
                     f"{_clip(prof.get('arch'), 20)})"
                     + (f"; missing mitigations: {_clip(', '.join(missing), 160)}" if missing else ""))
-    sites, more_sites = located_callsites(session)
-    if sites:
-        lines.append("Call sites located by the xref job are listed in the block below: start "
-                     "there. Decompile the function, follow the sink's argument back to its "
-                     "source, and cite the xref evidence id. A located call site is not a "
-                     "vulnerability until that path is shown.")
+    site_lines = callsite_hint_lines(session)
+    if site_lines:
+        lines.append(CALLSITE_HINT_HEAD)
     surf = session.attack_surface or {}
     sinks = surf.get("sinks") if isinstance(surf, dict) else None
     if isinstance(sinks, dict) and sinks:
@@ -690,14 +733,8 @@ def working_memory(session: Any, view: View, *, step: int = 0, max_steps: int = 
     if named:
         data.append("Not shown, by evidence id:")
         data.extend(_record_line(session, eid) for eid in named)
-    if sites:
-        # Last: a hint, so the frame's cap cuts it before the memory above.
-        data.append("Located call sites, not yet traced:")
-        data.extend(f"- {_clip(sink, 40)} called in {_clip(fn, 60) or '?'} at {cs}"
-                    + (f" ({', '.join(refs)})" if refs else "")
-                    for sink, fn, cs, refs in sites)
-        if more_sites:
-            data.append(f"... {more_sites} more located call site(s)")
+    # Last: a hint, so the frame's cap cuts it before the memory above.
+    data.extend(site_lines)
     if not data:
         return "\n".join(lines)
     return "\n".join(lines) + frame_untrusted("working_memory", "\n".join(data),

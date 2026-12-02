@@ -367,8 +367,14 @@ class EvidenceGraph:
         Creates the missing source/sink/function nodes and, when the chain cites a call site,
         marks the sink as 'located' (validation stays a separate confirmation). Returns the
         node IDs."""
-        src = self.add_source(chain.get("source", "input"))
-        snk = self.add_sink(chain.get("sink", "sink"))
+        # No invented end (R2-06): a chain names the source and the sink it traced, or it is not
+        # a chain. The agent refuses such a call before it gets here.
+        source = str(chain.get("source") or "").strip()
+        sink = str(chain.get("sink") or "").strip()
+        if not source or not sink:
+            raise ValueError("a source-to-sink chain needs both a source and a sink")
+        src = self.add_source(source)
+        snk = self.add_sink(sink)
         attrs = {
             "function": chain.get("function", ""),
             "callsite": chain.get("callsite", ""),
