@@ -9,11 +9,14 @@ PyYAML is preferred but optional: without it, `.json` playbooks still load and a
 is attempted for `.yaml`. No hard dependency.
 """
 import json
+import logging
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 PLAYBOOK_DIR = Path(__file__).resolve().parent / "playbooks"
+log = logging.getLogger("reforge.playbook")
+
 CUSTOM_DIR = PLAYBOOK_DIR / "custom"          # user-authored playbooks (writable, never bundled)
 
 REQUIRED_FIELDS = ("id", "name", "steps", "safety_mode")
@@ -128,12 +131,16 @@ def _validate(pb: Dict[str, Any], source: str) -> List[str]:
 def load_all(directory: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
     """Load every valid playbook (bundled + custom). Returns {id: playbook}.
 
-    Playbooks in `playbooks/custom/` are marked `_custom=True` and may override a bundled one
-    with the same id (the operator has the last word on their own procedures).
+    Playbooks in `playbooks/custom/` are marked `_custom=True`. A custom playbook can NEVER take
+    the place of a bundled one: one stored under a bundled id (saved before W25-3 refused that)
+    is skipped with a warning. A playbook's system prompt reaches every engagement that runs it,
+    so letting anyone with `project:write` replace a bundled one install-wide was an injection
+    channel into every other analyst's work.
     """
     out: Dict[str, Dict[str, Any]] = {}
     errors: List[str] = []
     dirs = [Path(directory)] if directory else [PLAYBOOK_DIR, CUSTOM_DIR]
+    bundled: set = set()
     for d in dirs:
         if not d.is_dir():
             continue
@@ -148,12 +155,28 @@ def load_all(directory: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
             if errs:
                 errors.extend(errs)
                 continue
+            if is_custom and data["id"] in bundled:
+                log.warning("custom playbook %s uses the id of a bundled playbook (%s) and is "
+                            "ignored; rename or delete it", p.name, data["id"])
+                errors.append(f"{p.name}: id {data['id']!r} is a bundled playbook's; ignored")
+                continue
             data["_source"] = p.name
             data["_custom"] = is_custom
             out[data["id"]] = data
+            if not is_custom:
+                bundled.add(data["id"])
     if errors:
         out["_errors"] = errors  # type: ignore
     return out
+
+
+def bundled_ids() -> set:
+    """The ids of the playbooks shipped with ReTrace."""
+    return {pid for pid in load_all(PLAYBOOK_DIR) if pid != "_errors"}
+
+
+class PlaybookIdTaken(ValueError):
+    """A custom playbook asked for the id of a bundled one."""
 
 
 def get(playbook_id: str) -> Optional[Dict[str, Any]]:
@@ -209,9 +232,10 @@ def validate_payload(pb: Dict[str, Any]) -> List[str]:
 def save_custom(pb: Dict[str, Any]) -> Dict[str, Any]:
     """Persist a custom playbook to playbooks/custom/<id>.yaml. Returns the stored record.
 
-    Bundled playbooks are never overwritten on disk: a custom playbook with a bundled id simply
-    shadows it (load_all gives custom precedence). LLM/user input is validated and the steps are
-    treated as free-text guidance to the agent — NOT executable code.
+    Bundled playbooks are never overwritten, and never shadowed: a custom playbook may not take a
+    bundled playbook's id (`PlaybookIdTaken`), and `load_all` ignores one that has it. LLM/user
+    input is validated and the steps are treated as free-text guidance to the agent — NOT
+    executable code.
     """
     pb = dict(pb)
     if not pb.get("id"):
@@ -220,6 +244,10 @@ def save_custom(pb: Dict[str, Any]) -> Dict[str, Any]:
     errs = validate_payload(pb)
     if errs:
         raise ValueError("; ".join(errs))
+    if str(pb["id"]) in bundled_ids():
+        raise PlaybookIdTaken(
+            f"the id {pb['id']!r} belongs to a playbook shipped with ReTrace; bundled playbooks "
+            "cannot be replaced. Save yours under another id.")
     # Whitelist the persisted fields (drop runtime/internal keys).
     allowed = ("id", "name", "description", "safety_mode", "requires_dynamic", "steps",
                "expected_outputs", "modules", "system_prompt", "min_validation")

@@ -1896,18 +1896,39 @@ class OwnerIn(BaseModel):
     owner: str                     # the identity provider's subject, as /api/whoami reports it
 
 
+#: Scripts that one writing system legitimately mixes (Japanese, Korean) count as one.
+_SCRIPT_GROUPS = {"CJK": "CJK", "HIRAGANA": "CJK", "KATAKANA": "CJK", "HANGUL": "CJK"}
+
+
+def _letter_script(ch: str) -> str:
+    """The script of a letter, from its Unicode name ("LATIN SMALL LETTER A" -> LATIN,
+    "CYRILLIC SMALL LETTER A" -> CYRILLIC); "" for anything that is not a letter."""
+    import unicodedata
+
+    if not unicodedata.category(ch).startswith("L"):
+        return ""
+    word = unicodedata.name(ch, "").split(" ", 1)[0]
+    return _SCRIPT_GROUPS.get(word, word)
+
+
 def _owner_subject(raw: str) -> str:
     """An owner subject, NFC-normalised, or "" when it is not one: empty, over 256 characters,
     or holding a control, format (zero-width, bidirectional override), surrogate, private-use or
-    unassigned character, or a line or paragraph separator. Two strings that look alike must not
-    name two different owners, nor one owner look like another."""
+    unassigned character, any whitespace but the plain space (no-break space, ideographic space,
+    line and paragraph separators), or letters of more than one script (a Latin subject with a
+    Cyrillic look-alike in it). Two strings that look alike must not name two different owners,
+    nor one owner look like another."""
     import unicodedata
 
     owner = unicodedata.normalize("NFC", str(raw or ""))
-    # Checked before any trimming: `str.strip` would quietly remove a C1 "next line" (U+0085).
+    # Checked before any trimming: `str.strip` would quietly remove a C1 "next line" (U+0085),
+    # a no-break space or an ideographic space.
     for ch in owner:
-        if unicodedata.category(ch)[0] == "C" or unicodedata.category(ch) in ("Zl", "Zp"):
+        category = unicodedata.category(ch)
+        if category[0] == "C" or category in ("Zl", "Zp") or (category == "Zs" and ch != " "):
             return ""
+    if len({s for s in map(_letter_script, owner) if s}) > 1:
+        return ""
     owner = owner.strip(" ")
     if not owner or len(owner) > 256:
         return ""
@@ -2581,6 +2602,10 @@ async def create_custom_playbook(body: PlaybookSaveIn):
     payload = {k: v for k, v in body.model_dump().items() if v is not None}
     try:
         rec = _pb.save_custom(payload)
+    except _pb.PlaybookIdTaken as exc:
+        # A bundled playbook's system prompt reaches every engagement that runs it; a custom
+        # one may not replace it install-wide (W25-3).
+        raise APIError("conflict", str(exc), status=409)
     except ValueError as exc:
         raise HTTPException(400, f"invalid playbook: {exc}")
     return {"ok": True, "playbook": {k: v for k, v in rec.items() if not k.startswith("_")},

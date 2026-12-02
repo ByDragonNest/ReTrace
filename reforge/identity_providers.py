@@ -73,16 +73,16 @@ def _looks_like_a_jwt(token: str) -> bool:
 
 
 def validate_bearer(token: str, *, issuer: str, audience: str,
-                    jwks_url: str = "", require_audience: bool = False) -> Dict[str, Any]:
+                    jwks_url: str = "", require_audience: bool = True) -> Dict[str, Any]:
     """Verify a JWT's signature, issuer, audience and expiry. Returns its claims.
 
     Everything here is a hard failure. A token that cannot be verified is not a token with fewer
     privileges, it is an unauthenticated request.
 
-    `require_audience` (every profile but workstation): with no audience configured, any token
-    the issuer signed for ANY application would be accepted (`verify_aud` off). An empty or
-    unreadable `oidc_audience` (the settings fall back to "") refuses every token instead
-    (W25-3 M3).
+    `require_audience` (always, on every profile, from `resolve`): with no audience configured,
+    any token the issuer signed for ANY application would be accepted (`verify_aud` off). An
+    empty or unreadable `oidc_audience` (the settings fall back to "") refuses every token instead
+    (W25-3 M3). Only a direct caller that verifies the audience itself may pass False.
     """
     try:
         import jwt
@@ -146,8 +146,13 @@ def principal_from_claims(claims: Dict[str, Any], *, roles_claim: str = "roles",
     elif isinstance(raw, (list, tuple)):
         values = [str(v) for v in raw]
 
-    mapping = {k.lower(): v for k, v in (role_map or {}).items()}
-    mapped = [mapping.get(str(v).lower(), v) for v in values]
+    # Only a mapped group grants anything. Unmapped values used to pass through unchanged, so a
+    # group the identity provider happened to call "Administrator" became ReTrace's
+    # administrator with an empty `oidc_role_map` (W25-3 N1). `{}` means no roles from groups;
+    # a deployment whose provider already emits ReTrace's role names maps them explicitly,
+    # e.g. {"analyst": "analyst"}.
+    mapping = {str(k).lower(): v for k, v in (role_map or {}).items()}
+    mapped = [mapping[str(v).lower()] for v in values if str(v).lower() in mapping]
     roles = parse_roles(mapped)
     if not roles and default_role:
         roles = parse_roles([default_role])
@@ -180,7 +185,7 @@ def resolve(request, cfg) -> Principal:
             issuer=getattr(cfg, "OIDC_ISSUER", ""),
             audience=getattr(cfg, "OIDC_AUDIENCE", ""),
             jwks_url=getattr(cfg, "OIDC_JWKS_URL", ""),
-            require_audience=profile != "workstation",
+            require_audience=True,
         )
         return principal_from_claims(
             claims,

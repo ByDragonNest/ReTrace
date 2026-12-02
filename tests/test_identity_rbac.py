@@ -165,8 +165,30 @@ def test_an_unmapped_group_grants_nothing():
 def test_a_default_role_applies_only_when_nothing_mapped():
     assert idp.principal_from_claims({"sub": "x"}, default_role="read_only").roles == \
         frozenset({Role.READ_ONLY})
-    mapped = idp.principal_from_claims({"sub": "x", "roles": ["analyst"]}, default_role="read_only")
+    # W25-3 N1: the role is granted by the map, not by the claim spelling a role name.
+    mapped = idp.principal_from_claims({"sub": "x", "roles": ["analyst"]},
+                                       role_map={"analyst": "analyst"}, default_role="read_only")
     assert mapped.roles == frozenset({Role.ANALYST})
+    unmapped = idp.principal_from_claims({"sub": "x", "roles": ["analyst"]},
+                                         default_role="read_only")
+    assert unmapped.roles == frozenset({Role.READ_ONLY})
+
+
+@pytest.mark.parametrize("claims,kwargs", [
+    ({"sub": "x", "groups": ["Administrator"]}, {"roles_claim": "groups", "role_map": {}}),
+    ({"sub": "x", "roles": ["administrator", "security_manager"]}, {}),
+])
+def test_a_group_that_spells_a_role_name_grants_nothing_unmapped(claims, kwargs):
+    """Review N1 PoCs: an unmapped claim value naming a ReTrace role used to grant it."""
+    p = idp.principal_from_claims(claims, **kwargs)
+    assert p.roles == frozenset()
+    assert not p.can(Permission.PROJECT_READ)
+
+
+def test_a_mapped_group_still_grants_its_role_case_insensitively():
+    p = idp.principal_from_claims({"sub": "x", "groups": ["SEC-Team", "Administrator"]},
+                                  roles_claim="groups", role_map={"sec-team": "security_manager"})
+    assert p.roles == frozenset({Role.SECURITY_MANAGER})
 
 
 def test_an_empty_bearer_is_not_an_identity(monkeypatch):
@@ -197,6 +219,8 @@ def test_a_malformed_token_is_rejected_without_calling_the_identity_provider(mon
 def test_the_rejection_reason_is_not_handed_back_to_the_caller(monkeypatch):
     monkeypatch.setattr(config, "IDENTITY_PROVIDER", "oidc_bearer")
     monkeypatch.setattr(config, "OIDC_ISSUER", "https://issuer.test")
+    # An audience is required on every profile since W25-3; without it this would stop earlier.
+    monkeypatch.setattr(config, "OIDC_AUDIENCE", "retrace-api", raising=False)
 
     class _Req:
         headers = {"authorization": "Bearer aaa.bbb.ccc"}
@@ -212,11 +236,14 @@ def test_an_unreachable_identity_provider_is_not_reported_as_a_bad_credential(mo
     """503, not 401. Otherwise an IdP outage looks like every user's login breaking at once."""
     monkeypatch.setattr(config, "IDENTITY_PROVIDER", "oidc_bearer")
     monkeypatch.setattr(config, "OIDC_ISSUER", "https://unreachable.invalid")
+    # An audience is required on every profile since W25-3; without it the 503 would come from
+    # the missing audience, not from the unreachable provider this test is about.
+    monkeypatch.setattr(config, "OIDC_AUDIENCE", "retrace-api", raising=False)
 
     class _Req:
         headers = {"authorization": "Bearer aaa.bbb.ccc"}
 
-    with pytest.raises(idp.IdentityProviderUnavailable):
+    with pytest.raises(idp.IdentityProviderUnavailable, match="could not reach"):
         idp.resolve(_Req(), config)
 
 
@@ -540,12 +567,29 @@ def test_an_administrator_assigns_the_owner_and_the_owner_sees_it_again(
                                    "‮bob",            # right-to-left override (Cf)
                                    "bob\u0085",            # C1 control (next line)
                                    "bob x",           # line separator (Zl)
-                                   "bob"])           # private use (Co)
+                                   "bob",            # private use (Co)
+                                   " bob",            # leading no-break space
+                                   "bob ",            # trailing no-break space
+                                   "bob　",            # ideographic space
+                                   "b ob",            # no-break space inside
+                                   "bоb",             # Latin with a Cyrillic "o"
+                                   "аlice@example.org"])  # Cyrillic "a" + Latin
 def test_an_unusable_owner_is_refused(api, legacy_project, owner):
     r = api.post(f"/api/projects/{legacy_project}/owner", json={"owner": owner})
     assert r.status_code == 400
     from reforge.server import store
     assert store.get(legacy_project).owner == ""
+
+
+@pytest.mark.parametrize("owner", ["auth0|5f1c2e", "1b2c3d4e-0000-4000-8000-000000000001",
+                                   "alice@example.org", "борис",
+                                   "田中さん", "j. doe"])
+def test_a_plain_subject_in_one_script_is_accepted(api, owner):
+    from reforge.server import store
+
+    pid = store.create(name="legacy").id
+    r = api.post(f"/api/projects/{pid}/owner", json={"owner": owner})
+    assert r.status_code == 200 and r.json()["owner"] == owner
 
 
 def test_the_owner_is_stored_nfc_normalised(api, legacy_project):
@@ -572,6 +616,19 @@ def test_a_shared_install_refuses_bearer_tokens_with_no_audience(monkeypatch, au
         raise AssertionError("the identity provider was contacted")
 
     monkeypatch.setattr(idp, "_discover_jwks_url", _must_not_be_called)
+    with pytest.raises(idp.IdentityProviderUnavailable, match="oidc_audience"):
+        idp.resolve(_Bearer(), config)
+
+
+def test_a_workstation_using_oidc_also_needs_an_audience(monkeypatch):
+    """Fix round 2: OIDC without an audience accepts any token for any application of that
+    issuer; the workstation profile is no exception once it chose oidc_bearer."""
+    monkeypatch.setattr(config, "DEPLOYMENT_PROFILE", "workstation")
+    monkeypatch.setattr(config, "IDENTITY_PROVIDER", "oidc_bearer")
+    monkeypatch.setattr(config, "OIDC_ISSUER", "https://issuer.test")
+    monkeypatch.setattr(config, "OIDC_AUDIENCE", "", raising=False)
+    monkeypatch.setattr(idp, "_discover_jwks_url",
+                        lambda issuer: (_ for _ in ()).throw(AssertionError("contacted")))
     with pytest.raises(idp.IdentityProviderUnavailable, match="oidc_audience"):
         idp.resolve(_Bearer(), config)
 
