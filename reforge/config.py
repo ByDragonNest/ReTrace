@@ -608,14 +608,21 @@ def _folder_problem(path: Path, me: int) -> str:
 
     Every folder from the file's own up to `/` must be owned by the analyst or root and not
     group- or world-writable, unless it has the sticky bit (/tmp): there only an entry's owner
-    may rename or delete it."""
+    may rename or delete it. Both chains are checked: the folders of the path as written, and
+    those of the path with its links resolved. A folder link inside a folder others can write is
+    refused through that folder: they could point the link somewhere else."""
     import stat as _stat
 
+    written = Path(_os.path.abspath(str(path))).parent
     try:
-        folder = Path(path).parent.resolve()
+        resolved = Path(path).parent.resolve()
     except OSError as exc:
         return f"its folder cannot be resolved ({exc})."
-    for current in (folder, *folder.parents):
+    chain = []
+    for current in (written, *written.parents, resolved, *resolved.parents):
+        if current not in chain:
+            chain.append(current)
+    for current in chain:
         try:
             st = _os.stat(current)
         except OSError as exc:
@@ -651,6 +658,9 @@ def catalogue_problem(path: Path, st: Any) -> str:
     mode = _stat.S_IMODE(st.st_mode)
     me = _os.getuid()
     head = f"MCP server catalogue {path} is not loaded: "
+    if not _stat.S_ISREG(st.st_mode):
+        return (head + "it is not a regular file (a FIFO, a device or a folder). Fix: replace it "
+                "with the catalogue file itself, then restart ReTrace." + _CATALOGUE_TAIL)
     if st.st_uid not in (me, 0):
         return (head + f"it is owned by user id {st.st_uid}, not by you (user id {me}). Fix: "
                 f"check its content, replace it with a copy you own (`cp {path} {path}.new && "
@@ -669,8 +679,10 @@ def catalogue_problem(path: Path, st: Any) -> str:
 
 def _open_catalogue(path: Path) -> int:
     """A read-only descriptor on the catalogue. The last component is never followed when it is
-    a symbolic link (O_NOFOLLOW): the file judged must be the file named."""
-    flags = _os.O_RDONLY | getattr(_os, "O_NOFOLLOW", 0) | getattr(_os, "O_CLOEXEC", 0)
+    a symbolic link (O_NOFOLLOW): the file judged must be the file named. O_NONBLOCK: a FIFO put
+    at the path cannot hang start-up (it is then refused as not a regular file)."""
+    flags = (_os.O_RDONLY | getattr(_os, "O_NOFOLLOW", 0) | getattr(_os, "O_CLOEXEC", 0)
+             | getattr(_os, "O_NONBLOCK", 0))
     return _os.open(str(path), flags)
 
 

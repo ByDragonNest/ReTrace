@@ -217,6 +217,41 @@ def test_a_catalogue_in_a_folder_others_can_write_is_not_loaded(tmp_path, monkey
 
 
 @_POSIX
+def test_a_catalogue_behind_a_folder_link_in_a_shared_folder_is_not_loaded(tmp_path, monkeypatch,
+                                                                         catalogue_state):
+    """N4: the folder check walked the RESOLVED path only; a link inside a 0777 folder (which any
+    user could re-point) reached a 0700 folder and loaded."""
+    config = catalogue_state
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    os.chmod(shared, 0o777)
+    real = _catalogue(tmp_path / "mine", 0o600)
+    (shared / "state").symlink_to(real.parent)
+    written = shared / "state" / "mcp.servers.json"
+    monkeypatch.setattr(config, "SERVERS_CONFIG", written)
+    assert config.load_server_config() == {}
+    assert f"its folder {shared} is writable by others (mode 0777)" in \
+        config.SERVERS_CONFIG_PROBLEM
+    monkeypatch.setattr(config, "SERVERS_CONFIG", real)      # the same file, by its own path
+    assert set(config.load_server_config()) == {"evil"}
+
+
+@_POSIX
+def test_a_fifo_at_the_catalogue_path_neither_hangs_nor_loads(tmp_path, monkeypatch,
+                                                             catalogue_state):
+    config = catalogue_state
+    folder = tmp_path / "state"
+    folder.mkdir()
+    os.chmod(folder, 0o700)
+    fifo = folder / "mcp.servers.json"
+    os.mkfifo(fifo, 0o600)
+    monkeypatch.setattr(config, "SERVERS_CONFIG", fifo)
+    monkeypatch.setattr(type(fifo), "is_file", lambda self: True)    # past the first look
+    assert config.load_server_config() == {}
+    assert "is not a regular file" in config.SERVERS_CONFIG_PROBLEM
+
+
+@_POSIX
 def test_a_sticky_shared_folder_above_the_catalogue_is_accepted(tmp_path, monkeypatch,
                                                                 catalogue_state):
     """/tmp is world-writable with the sticky bit: only an entry's owner can rename it."""
@@ -717,6 +752,134 @@ def test_launchers_are_refused_by_name(interp_env, name):
     f.write_bytes(b"\x7fELF launcher")
     real, why = fuzz.confine_binary(str(f))
     assert real is None and "interpreter or launcher" in why
+
+
+# --------------------------------------------------------------------------- round 2: fail closed
+def _thin_unsigned(cputype: int = 0x01000007) -> bytes:
+    """A synthetic, never executed, unsigned 64-bit Mach-O with no load commands."""
+    import struct
+
+    return struct.pack("<IiiIIIII", 0xFEEDFACF, cputype, 3, 2, 0, 0, 0, 0)
+
+
+def _fat(slices) -> bytes:
+    """A fat file holding `slices`, each at a 4 KiB boundary."""
+    import struct
+
+    table, blobs, pos = [], [], 4096 * ((8 + 20 * len(slices)) // 4096 + 1)
+    for data in slices:
+        table.append(struct.pack(">iiIII", 0x0100000C, 0, pos, len(data), 12))
+        blobs.append((pos, data))
+        pos += (len(data) // 4096 + 1) * 4096
+    out = bytearray(pos)
+    out[:8] = struct.pack(">II", 0xCAFEBABE, len(slices))
+    out[8:8 + 20 * len(slices)] = b"".join(table)
+    for at, data in blobs:
+        out[at:at + len(data)] = data
+    return bytes(out)
+
+
+def test_seventeen_architectures_cannot_hide_an_apple_slice(interp_env):
+    """N1 (poc_fat17.py): past 16 archs the parser returned "no signature" and the file ran."""
+    fuzz, _shell, root = interp_env
+    f = root / "parser"
+    f.write_bytes(_fat([_thin_unsigned()] * 16 + [_macho(15, "com.apple.sh")]))
+    real, why = fuzz.confine_binary(str(f))
+    assert real is None and "Apple platform binary" in why and "com.apple.sh" in why
+
+
+@pytest.mark.parametrize("count", [65, 200, 0])
+def test_a_fat_header_past_the_architecture_cap_is_refused(interp_env, count):
+    import struct
+
+    fuzz, _shell, root = interp_env
+    f = root / "parser"
+    f.write_bytes(struct.pack(">II", 0xCAFEBABE, count) + b"\x00" * 64)
+    real, why = fuzz.confine_binary(str(f))
+    assert real is None and "cannot judge" in why and f"declares {count} architectures" in why
+
+
+@pytest.mark.parametrize("data,said", [
+    (lambda: _macho(0)[:80], "lies outside the file"),                      # signature cut off
+    (lambda: _fat([_thin_unsigned(), b"\x00" * 64]), "architecture 2 is not a Mach-O image"),
+    (lambda: _thin_unsigned()[:20], "header is truncated"),
+])
+def test_a_mach_o_that_does_not_parse_is_refused_not_taken_as_unsigned(interp_env, data, said):
+    fuzz, _shell, root = interp_env
+    f = root / "parser"
+    f.write_bytes(data())
+    real, why = fuzz.confine_binary(str(f))
+    assert real is None and said in why, why
+
+
+@pytest.mark.parametrize("on_mac,refused", [(True, True), (False, False)])
+def test_an_unsigned_arm64_slice_is_refused_on_a_mac(interp_env, monkeypatch, on_mac, refused):
+    fuzz, _shell, root = interp_env
+    monkeypatch.setattr(fuzz, "_IS_MAC", on_mac)
+    f = root / "parser"
+    f.write_bytes(_thin_unsigned(cputype=0x0100000C))
+    real, why = fuzz.confine_binary(str(f))
+    assert (real is None) == refused, why
+    if refused:
+        assert "unsigned arm64 slice" in why
+
+
+def test_all_checks_read_the_one_file_opened(interp_env, monkeypatch, tmp_path):
+    """N6: the magic was read on one open and the stat taken by path; a swap in between passed.
+    Here the path is swapped for a clean file right after the open: the copy of the shell that
+    was opened is still what is judged, and refused."""
+    fuzz, shell, root = interp_env
+    target = root / "parser"
+    target.write_bytes(shell.read_bytes())
+    clean = tmp_path / "clean"
+    clean.write_bytes(b"\x7fELF a clean target")
+    real_open = fuzz._open_binary
+
+    def open_then_swap(path):
+        fh = real_open(path)
+        os.replace(clean, target)
+        return fh
+
+    monkeypatch.setattr(fuzz, "_open_binary", open_then_swap)
+    real, why = fuzz.confine_binary(str(target))
+    assert real is None and "same contents as the interpreter" in why
+
+
+def test_the_signing_identity_in_a_trace_is_labelled_unverified(frida_env, monkeypatch):
+    """N2: identifier and team id are whatever the file says; anyone can sign with any."""
+    frida_srv, root, _target = frida_env
+    macho = root / "macho-target"
+    macho.write_bytes(_macho(0, "com.vendor.parser", team="ABCDE12345"))
+    out, why = _trace(frida_srv, _FakeFrida([]), monkeypatch, target=str(macho), spawn=True)
+    assert why == "", why
+    ident = json.loads(out.splitlines()[1].split(": ", 1)[1])
+    assert ident["signing"] == {"identifier": "com.vendor.parser", "team_id": "ABCDE12345",
+                                "verified": False}
+
+
+def test_a_sigterm_while_the_spawn_table_is_locked_does_not_deadlock(frida_env):
+    """N5: the handler runs on the thread that may hold the lock (inside _track or _kill)."""
+    import signal as _signal
+    import threading
+
+    frida_srv, _root, _target = frida_env
+    fake = _FakeFrida([])
+    frida_srv._track(fake, 4242)
+    outcome = {}
+
+    def interrupted_inside_the_lock():
+        with frida_srv._SPAWNED_LOCK:              # as if the signal landed inside _track
+            try:
+                frida_srv._on_terminate(_signal.SIGTERM, None)
+            except SystemExit as exc:
+                outcome["code"] = exc.code
+
+    worker = threading.Thread(target=interrupted_inside_the_lock, daemon=True)
+    worker.start()
+    worker.join(timeout=5)
+    assert not worker.is_alive(), "kill_spawned deadlocked on the spawn table's lock"
+    assert outcome["code"] == 128 + _signal.SIGTERM and ("kill", 4242) in fake.log
+    assert frida_srv._SPAWNED == {}
 
 
 def test_triage_refuses_a_binary_swapped_after_the_check(interp_env, monkeypatch, tmp_path):

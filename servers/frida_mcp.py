@@ -272,8 +272,10 @@ def _identity(mode: str, path: str, key, pid: int, name: str = "") -> Tuple[Dict
                              "device": key[0], "inode": key[1]}
     signature = macho_signature(path)
     if signature:
+        # Read from the file, not verified: anyone can sign with any identifier and team id
+        # (ad hoc or with a stolen name). It tells which build this was, not who made it.
         ident["signing"] = {"identifier": signature.get("identifier", ""),
-                            "team_id": signature.get("team_id", "")}
+                            "team_id": signature.get("team_id", ""), "verified": False}
     return ident, ""
 
 
@@ -295,7 +297,12 @@ def _spawned_is_target(frida, pid: int, real: str, key) -> str:
     (/proc/<pid>/exe). On a frida that cannot report the image, the spawn is refused: the same
     rule as an attach whose image is unknown. Spawning from an open file descriptor would close
     the window instead of checking it, but `frida.spawn` takes a path (frida's own helper opens
-    it), so this re-check before resume is the closest the API allows."""
+    it), so this re-check before resume is the closest the API allows.
+
+    Residual on macOS and Windows: there is no /proc, so the image check trusts the path frida
+    reports, which frida reads back from the kernel by path. Comparing the file actually mapped
+    (proc_pidinfo PROC_PIDREGIONPATHINFO on the main image, or the Windows section object) by
+    device and inode would not; that is future work."""
     if not unchanged(real, key):
         return (f"refused: {real} changed between the check and the spawn; the process was "
                 f"killed before it was resumed. {_CHANGED}")
@@ -396,7 +403,10 @@ def _detach(session) -> None:
 #: the server itself is stopped mid-trace (the host closes it, SIGTERM), they are killed on the
 #: way out rather than left suspended or running uninstrumented.
 _SPAWNED: Dict[int, Any] = {}
-_SPAWNED_LOCK = threading.Lock()
+#: Re-entrant: the SIGTERM handler runs on the main thread, which may be inside `_track` or
+#: `_kill` at that moment; a plain Lock would deadlock the shutdown. The handler itself takes no
+#: lock at all (`kill_spawned` copies the dict, an atomic operation under the GIL).
+_SPAWNED_LOCK = threading.RLock()
 
 
 def _track(frida, pid: int) -> None:
@@ -414,11 +424,14 @@ def _kill(frida, pid: int) -> None:
 
 
 def kill_spawned() -> None:
-    """Kill every process this server spawned and still holds (atexit, SIGTERM)."""
-    with _SPAWNED_LOCK:
-        pending = list(_SPAWNED.items())
-    for pid, frida in pending:
-        _kill(frida, pid)
+    """Kill every process this server spawned and still holds (atexit, SIGTERM). Lock-free, so
+    it can run from a signal handler whatever the interrupted code was holding."""
+    for pid, frida in list(_SPAWNED.items()):
+        try:
+            frida.kill(pid)
+        except Exception:  # noqa: BLE001 - already gone
+            pass
+        _SPAWNED.pop(pid, None)
 
 
 atexit.register(kill_spawned)
@@ -448,7 +461,7 @@ def _instrument(frida, target: str, spawn: bool, args: str, script_src: str,
         if refused:
             return None, {}, refused
         pid = frida.spawn(argv)
-        _track(frida, pid)
+        _track(frida, pid)               # first thing: a stop from here on kills it
         try:
             refused = _spawned_is_target(frida, pid, argv[0], key)
             ident, why = ({}, "") if refused else _identity("spawn", argv[0], key, pid)
@@ -521,8 +534,9 @@ def _collect(session, script_src: str, duration: int, resume_fn=None) -> Dict[st
 
 def _format(result: Dict[str, Any], title: str, ident: Optional[Dict[str, Any]] = None) -> str:
     """The trace as text. Line 1 is the title, line 2 `instrumented: {json}`: the image this
-    server verified and ran (path, name, pid, sha256, device, inode, signing when known), for
-    provenance by hash rather than by name. Every value from the target is `_one_line`d."""
+    server verified and ran (path, name, pid, sha256, device, inode, and the signing identity
+    when known, marked unverified), for provenance by hash rather than by name. Every value from
+    the target is `_one_line`d."""
     events = result["events"]
     meta = result["meta"]
     hooked = [m["api"] for m in meta if m.get("_meta") == "hooked"]

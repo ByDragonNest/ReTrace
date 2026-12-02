@@ -86,7 +86,9 @@ def _retrace_roots() -> List[str]:
         from reforge import workspace
 
         return [str(workspace.workspace_dir())] + [str(p) for p in workspace.allowed_roots()]
-    except Exception:  # noqa: BLE001 - a broken reforge must not take the server down
+    except (Exception, SystemExit):  # noqa: BLE001 - a broken reforge must not take the server down
+        # SystemExit too: ReTrace refuses to load an unreadable settings.json by raising one at
+        # import. Fail closed: only the roots named in this server's environment remain.
         return []
 
 
@@ -226,39 +228,58 @@ def confine_binary_stat(binary: str, purpose: str = "triage"
     if os.path.splitext(real)[1].lower() in _SCRIPT_EXT:
         return None, (f"refused: {binary} is a script; {purpose} runs native executables only "
                       f"(PE, ELF, Mach-O). {point}"), None
-    try:
-        with open(real, "rb") as fh:
-            head = fh.read(4)
-    except OSError as e:
-        return None, f"cannot read {binary}: {e}", None
-    if not head.startswith(_EXEC_MAGIC):
-        return None, (f"refused: {binary} is not a native executable (no PE, ELF or Mach-O "
-                      "header). Scripts and data files are not run."), None
     for name in {os.path.basename(binary), os.path.basename(real)}:
         if _INTERPRETER.fullmatch(name.lower()):
             return None, (f"refused: {name} is an interpreter or launcher, which runs whatever "
                           f"its arguments say. {point}"), None
+    # Every check below reads ONE open file: its fstat, its header, its signature, its hash. A
+    # file swapped in at the path between two checks cannot pass half of them.
     try:
-        st = os.stat(real)
+        fh = _open_binary(real)
     except OSError as e:
-        return None, f"cannot stat {binary}: {e}", None
-    signature = macho_signature(real)
+        return None, f"cannot open {binary}: {e}", None
+    with fh:
+        why, st = _judge_open_binary(binary, real, fh, point)
+    return (None, why, None) if why else (real, "", st)
+
+
+def _open_binary(path: str):
+    """The binary opened for the checks: read-only, never through a final symbolic link, never
+    blocking on a FIFO swapped in at the path."""
+    flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+             | getattr(os, "O_BINARY", 0))
+    return os.fdopen(os.open(path, flags), "rb")
+
+
+def _judge_open_binary(binary: str, real: str, fh, point: str
+                       ) -> Tuple[str, Optional[os.stat_result]]:
+    """("", fstat) when the open file may run, else (why, None)."""
+    st = os.fstat(fh.fileno())
+    if not stat.S_ISREG(st.st_mode):
+        return f"refused: {binary} is not a regular file.", None
+    head = fh.read(4)
+    if not head.startswith(_EXEC_MAGIC):
+        return (f"refused: {binary} is not a native executable (no PE, ELF or Mach-O header). "
+                "Scripts and data files are not run."), None
+    signature, problem = macho_check(fh, st.st_size)
+    if problem:
+        return (f"refused: {binary} is a Mach-O file this server cannot judge: {problem}. A "
+                "file whose architectures or code signature cannot be read is not run."), None
     if signature and signature.get("platform"):
-        return None, (f"refused: {binary} is an Apple platform binary (its code signature, "
-                      f"identifier {signature.get('identifier') or '?'}, marks it part of "
-                      f"macOS): a system program, not the assessed target. {point}"), None
-    twin = interpreter_twin(real, st.st_size)
+        return (f"refused: {binary} is an Apple platform binary (its code signature, identifier "
+                f"{signature.get('identifier') or '?'}, marks it part of macOS): a system "
+                f"program, not the assessed target. {point}"), None
+    twin = interpreter_twin(real, st.st_size, fh=fh)
     if twin:
-        return None, (f"refused: {binary} has the same contents as the interpreter {twin} "
-                      f"(SHA-256 match): renamed, it still runs whatever its arguments say. "
-                      f"{point}"), None
+        return (f"refused: {binary} has the same contents as the interpreter {twin} (SHA-256 "
+                f"match): renamed, it still runs whatever its arguments say. {point}"), None
     if st.st_nlink > 1:
-        return None, (f"refused: {binary} has {st.st_nlink} hard links, so it may be a system "
-                      "program linked into the folder. Copy the target in instead."), None
+        return (f"refused: {binary} has {st.st_nlink} hard links, so it may be a system program "
+                "linked into the folder. Copy the target in instead."), None
     if not IS_WIN and hasattr(os, "getuid") and st.st_uid != os.getuid():
-        return None, (f"refused: {binary} is not owned by the current user. Copy the target into "
-                      "the project workspace (or a target root you own) and run that copy."), None
-    return real, "", st
+        return (f"refused: {binary} is not owned by the current user. Copy the target into the "
+                "project workspace (or a target root you own) and run that copy."), None
+    return "", st
 
 
 def file_key(st: os.stat_result) -> Tuple[int, int, int, int, int]:
@@ -291,10 +312,22 @@ _LC_CODE_SIGNATURE = 0x1D
 _CSMAGIC_EMBEDDED_SIGNATURE = 0xFADE0CC0
 _CSMAGIC_CODEDIRECTORY = 0xFADE0C02
 _CS_MAX = 4 * 1024 * 1024          # the most of a signature or load-command area read
+#: The most architectures a fat file may declare. Real ones carry two or three; past this the
+#: file is refused rather than partly read (a slice not read is a slice not judged).
+_MAX_ARCHS = 64
+_CPU_ARM64 = 0x0100000C
+_THIN_MAGIC = (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce")
+#: Apple silicon runs no unsigned arm64 code, so on a Mac such a slice is not a target as built.
+_IS_MAC = sys.platform == "darwin"
 
 
-def _macho_slices(fh, size: int) -> List[int]:
-    """File offsets of the Mach-O images in a thin or fat file ([] when it is neither)."""
+class _MachOProblem(Exception):
+    """A Mach-O whose slices or signature cannot be read: refused, never taken as unsigned."""
+
+
+def _macho_slices(fh, size: int) -> List[Tuple[int, int]]:
+    """(offset, size) of each Mach-O image in a thin or fat file; [] when it is neither. Raises
+    _MachOProblem for a fat header this parser cannot account for in full."""
     fh.seek(0)
     head = fh.read(8)
     if len(head) < 8:
@@ -302,56 +335,70 @@ def _macho_slices(fh, size: int) -> List[int]:
     magic = int.from_bytes(head[:4], "big")
     if magic in (0xCAFEBABE, 0xCAFEBABF):                 # fat (also a Java class's magic)
         count = int.from_bytes(head[4:8], "big")
-        if not 0 < count <= 16:
-            return []
+        if not 0 < count <= _MAX_ARCHS:
+            raise _MachOProblem(f"its fat header declares {count} architectures (1 to "
+                                f"{_MAX_ARCHS} are read)")
         entry = 20 if magic == 0xCAFEBABE else 32
         table = fh.read(count * entry)
-        offsets = []
+        if len(table) < count * entry:
+            raise _MachOProblem("its fat header is truncated")
+        slices = []
         for i in range(count):
             rec = table[i * entry:(i + 1) * entry]
-            if len(rec) < entry:
-                break
             off = int.from_bytes(rec[8:12] if entry == 20 else rec[8:16], "big")
-            if 0 < off < size:
-                offsets.append(off)
-        return offsets
-    if head[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf",
-                    b"\xfe\xed\xfa\xce"):
-        return [0]
+            length = int.from_bytes(rec[12:16] if entry == 20 else rec[16:24], "big")
+            if off <= 0 or length <= 0 or off + length > size:
+                raise _MachOProblem(f"architecture {i + 1} lies outside the file")
+            fh.seek(off)
+            if fh.read(4) not in _THIN_MAGIC:
+                raise _MachOProblem(f"architecture {i + 1} is not a Mach-O image")
+            slices.append((off, length))
+        return slices
+    if head[:4] in _THIN_MAGIC:
+        return [(0, size)]
     return []
 
 
-def _code_directory(fh, base: int, size: int) -> Optional[Dict[str, Any]]:
-    """{platform, identifier, team_id} from one Mach-O slice's embedded signature, else None."""
+def _slice_signature(fh, base: int, size: int) -> Dict[str, Any]:
+    """{signed, cputype, platform, identifier, team_id} of one Mach-O image. Raises
+    _MachOProblem when its load commands or its signature do not parse."""
     fh.seek(base)
     hdr = fh.read(32)
     if len(hdr) < 28:
-        return None
+        raise _MachOProblem("its Mach-O header is truncated")
     order = "little" if hdr[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe") else "big"
     is64 = hdr[:4] in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf")
+    cputype = int.from_bytes(hdr[4:8], order)
     ncmds = int.from_bytes(hdr[16:20], order)
     sizeofcmds = int.from_bytes(hdr[20:24], order)
     if ncmds > 4096 or sizeofcmds > _CS_MAX:
-        return None
+        raise _MachOProblem("its load commands are larger than any real program's")
     fh.seek(base + (32 if is64 else 28))
     cmds = fh.read(sizeofcmds)
+    if len(cmds) < sizeofcmds:
+        raise _MachOProblem("its load commands are truncated")
     pos = 0
     for _ in range(ncmds):
-        if pos + 16 > len(cmds):
-            return None
+        if pos + 8 > len(cmds):
+            raise _MachOProblem("its load commands are truncated")
         cmd = int.from_bytes(cmds[pos:pos + 4], order)
         cmdsize = int.from_bytes(cmds[pos + 4:pos + 8], order)
-        if cmdsize < 8:
-            return None
+        if cmdsize < 8 or pos + cmdsize > len(cmds):
+            raise _MachOProblem("a load command has an impossible size")
         if cmd == _LC_CODE_SIGNATURE:
+            if cmdsize < 16:
+                raise _MachOProblem("its code-signature command is truncated")
             dataoff = int.from_bytes(cmds[pos + 8:pos + 12], order)
             datasize = int.from_bytes(cmds[pos + 12:pos + 16], order)
             if datasize > _CS_MAX or base + dataoff + datasize > size:
-                return None
+                raise _MachOProblem("its code signature lies outside the file")
             fh.seek(base + dataoff)
-            return _parse_superblob(fh.read(datasize))
+            parsed = _parse_superblob(fh.read(datasize))
+            if parsed is None:
+                raise _MachOProblem("its code signature does not parse")
+            return {"signed": True, "cputype": cputype, **parsed}
         pos += cmdsize
-    return None
+    return {"signed": False, "cputype": cputype, "platform": 0, "identifier": "", "team_id": ""}
 
 
 def _parse_superblob(blob: bytes) -> Optional[Dict[str, Any]]:
@@ -386,21 +433,43 @@ def _cstr(data: bytes, offset: int) -> str:
     return data[offset:end if end > 0 else offset + 256].decode("ascii", "replace")
 
 
-def macho_signature(path: str) -> Optional[Dict[str, Any]]:
-    """The embedded code signature of a Mach-O file, read in-process (nothing is executed, not
-    even codesign): {"platform": the CodeDirectory platform byte (non-zero for Apple's own OS
-    binaries), "identifier", "team_id"}. With several slices, a platform slice wins. None for a
-    file that is not Mach-O, is unsigned, or does not parse."""
+def macho_check(fh, size: int) -> Tuple[Optional[Dict[str, Any]], str]:
+    """(signature, "") of an open Mach-O file, read in-process (nothing is executed, not even
+    codesign); (None, "") for a file that is not Mach-O or carries no signature; (None, why) for
+    one that must be refused because it cannot be judged: slices or a signature that do not
+    parse, more than _MAX_ARCHS architectures, or on a Mac an unsigned arm64 slice. The
+    signature is {"platform": the CodeDirectory platform byte (non-zero for Apple's own OS
+    binaries), "identifier", "team_id"}; a platform slice wins over the others."""
     try:
-        size = os.path.getsize(path)
+        slices = _macho_slices(fh, size)
+        found: Optional[Dict[str, Any]] = None
+        for base, _length in slices:
+            sig = _slice_signature(fh, base, size)
+            if not sig["signed"]:
+                if _IS_MAC and sig["cputype"] == _CPU_ARM64:
+                    return None, ("it has an unsigned arm64 slice, which Apple silicon does not "
+                                  "run; re-sign the target (`codesign -s - <file>`) if it is "
+                                  "yours")
+                continue
+            if found is None or sig.get("platform"):
+                found = sig
+    except _MachOProblem as exc:
+        return None, str(exc)
+    except (OSError, ValueError) as exc:
+        return None, f"it cannot be read ({exc})"
+    if found is None:
+        return None, ""
+    return {k: found[k] for k in ("platform", "identifier", "team_id")}, ""
+
+
+def macho_signature(path: str) -> Optional[Dict[str, Any]]:
+    """The embedded code signature of a Mach-O file (see `macho_check`), or None for a file that
+    is not Mach-O, is unsigned, or cannot be judged."""
+    try:
         with open(path, "rb") as fh:
-            found = None
-            for base in _macho_slices(fh, size)[:16]:
-                cd = _code_directory(fh, base, size)
-                if cd and (found is None or cd.get("platform")):
-                    found = cd
-            return found
-    except (OSError, ValueError):
+            signature, _problem = macho_check(fh, os.fstat(fh.fileno()).st_size)
+            return signature
+    except OSError:
         return None
 
 
@@ -419,7 +488,10 @@ _INTERPRETER = re.compile(
     r"|forfiles|pcalua|msbuild|cmstp|installutil|regasm|regsvcs|mavinject|wmic|schtasks"
     r"|explorer|conhost|hh|control|odbcconf|msxsl|presentationhost|ieexec|runonce|scriptrunner"
     r"|syncappvpublishingserver|wt|bitsadmin|certutil|msdt|infdefaultinstall|appvlp|ftp"
-    r"|runscripthelper|dnscmd|diskshadow|esentutl|extexport|register-cimprovider|msconfig)"
+    r"|runscripthelper|dnscmd|diskshadow|esentutl|extexport|register-cimprovider|msconfig"
+    # Tools whose options run a command (tar --to-command, rsync -e, zip -TT, scp -S, ...).
+    r"|g?tar|bsdtar|rsync|zip|scp|sftp|tmux|screen|systemd-run|pkexec|runuser|crontab|at"
+    r"|batch|ed|busctl|dbus-send|nsenter|unshare|xdg-open|gio|run-parts|start-stop-daemon)"
     r"(\.exe)?", re.IGNORECASE)
 
 #: Folders searched for interpreters besides PATH: the MCP SDK may start this server with a short
@@ -501,7 +573,7 @@ def _list_interpreters() -> Dict[int, List[Tuple[str, int]]]:
     return out
 
 
-def interpreter_twin(real: str, size: int) -> str:
+def interpreter_twin(real: str, size: int, fh=None) -> str:
     """The interpreter whose contents equal the file `real` (of `size` bytes), else "".
 
     The name check above stops `python3` and `sh.exe`; a copy of /bin/sh renamed `parser` in the
@@ -514,7 +586,14 @@ def interpreter_twin(real: str, size: int) -> str:
     if not same:
         return ""
     try:
-        mine = _sha(real)
+        if fh is not None:                     # the file the other checks read, not the path
+            fh.seek(0)
+            h = hashlib.sha256()
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+            mine = h.hexdigest()
+        else:
+            mine = _sha(real)
     except OSError:
         return ""
     for path, mtime in same:

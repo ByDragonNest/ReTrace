@@ -59,6 +59,9 @@ mcp = FastMCP("retrace")
 CAP = 14000
 #: ReTrace's error text is short; anything longer is cut before it is declared.
 ERROR_CAP = 1500
+#: The most of one evidence output ReTrace keeps (reforge/agent_bridge.py `_MAX_RAW`; a test
+#: keeps the two equal). Mirrored, not imported: this server runs without reforge too.
+MAX_EVIDENCE_CHARS = 400_000
 _TIMEOUT = 30
 
 #: The workflow phases `retrace_set_phase` accepts (reforge/workflow.py PHASES), and "auto".
@@ -156,10 +159,22 @@ def _out(data: Any) -> str:
 _FETCHED: contextvars.ContextVar = contextvars.ContextVar("retrace_fetched", default=0)
 
 
+#: Why ReTrace data cannot be redacted here, said in place of the data.
+_NOT_IMPORTABLE = ("the `reforge` package is not importable here, so this result cannot be "
+                   "redacted before it reaches the harness's model. Set REFORGE_PATH to the "
+                   "folder that contains `reforge`.")
+_SETTINGS_UNREADABLE = ("ReTrace's settings file cannot be read (ReTrace refuses to load it and "
+                        "says why when it starts), so this result cannot be redacted before it "
+                        "reaches the harness's model. Fix settings.json, then retry.")
+_NO_GATEWAY = [_NOT_IMPORTABLE]
+
+
 def _gateway():
     """(redact, classify, mask) from the `reforge` package, or None when it is not importable.
 
-    Without it there is no outbound redaction, and ReTrace data is not handed over at all.
+    Without it there is no outbound redaction, and ReTrace data is not handed over at all. An
+    unreadable settings.json makes `reforge.config` raise SystemExit at import: caught too, so a
+    tool call answers instead of ending the server (and the harness's connection) with no word.
     """
     try:
         here = os.path.dirname(os.path.abspath(__file__))
@@ -171,7 +186,11 @@ def _gateway():
         from reforge import model_gateway, redact
 
         return redact.redact, model_gateway.classify, redact._MASK
+    except SystemExit:
+        _NO_GATEWAY[0] = _SETTINGS_UNREADABLE
+        return None
     except Exception:  # noqa: BLE001 - degrade to "withheld", never crash the server
+        _NO_GATEWAY[0] = _NOT_IMPORTABLE
         return None
 
 
@@ -278,9 +297,7 @@ def _hand_over(tool: str, project: str, text: str, wrote: bool = False) -> str:
     retry = (" Do not repeat the call: it would apply again." if wrote else "")
     gateway = _gateway()
     if gateway is None:
-        msg = ((done or "withheld: ") + "the `reforge` package is not importable here, so this "
-               "result cannot be redacted before it reaches the harness's model. Set "
-               "REFORGE_PATH to the folder that contains `reforge`." + retry)
+        msg = (done or "withheld: ") + _NO_GATEWAY[0] + retry
         if wrote:
             return msg
         raise ToolError(msg)
@@ -314,8 +331,7 @@ def _refusal_message(tool: str, project: str, exc: ApiRefusal) -> str:
                                                              default=str)
     gateway = _gateway()
     if gateway is None:
-        return (head + ". Its reason is withheld: the `reforge` package is not importable here, "
-                "so it cannot be redacted. Set REFORGE_PATH.")
+        return head + ". Its reason is withheld: " + _NO_GATEWAY[0]
     redact, classify, mask = gateway
     original = text[:ERROR_CAP]
     sent = redact(text)[:ERROR_CAP]
@@ -409,8 +425,22 @@ def retrace_record_evidence(tool: str, output: str, args_json: str = "{}", agent
         args = json.loads(args_json or "{}")
     except ValueError:
         args = {"raw_args": args_json}
-    return _out(_call("POST", f"/projects/{_pid(project)}/evidence",
-                      {"tool": tool, "args": args, "output": output, "agent": agent}))
+    pid = _pid(project)
+    # ReTrace keeps at most MAX_EVIDENCE_CHARS of one record (agent_bridge._MAX_RAW) and refuses
+    # a request body over 4 MiB: cut here, so a large pasted log is recorded, marked truncated,
+    # instead of refused whole.
+    output = output or ""
+    cut = len(output) > MAX_EVIDENCE_CHARS
+    if cut:
+        output = output[:MAX_EVIDENCE_CHARS]
+    reply = _call("POST", f"/projects/{pid}/evidence",
+                  {"tool": tool, "args": args, "output": output, "agent": agent})
+    if cut and isinstance(reply, dict):
+        reply = {**reply, "truncated": True,
+                 "note": f"output cut to its first {MAX_EVIDENCE_CHARS:,} characters before it "
+                         "was sent; record the rest as a separate piece of evidence if it "
+                         "matters"}
+    return _out(reply)
 
 
 @mcp.tool()
@@ -574,6 +604,9 @@ def _declare_dump(pid: str, markdown: str) -> str:
     """"" when the profile lets the unredacted dump be written where the harness can read it."""
     gateway = _gateway()
     if gateway is None:
+        if _NO_GATEWAY[0] is _SETTINGS_UNREADABLE:
+            return ("refused: the export was not written. ReTrace's settings file cannot be "
+                    "read, so the dump cannot be classified. Fix settings.json, then retry.")
         return ("refused: the export was not written. The `reforge` package is not importable "
                 "here, so the dump cannot be classified. Set REFORGE_PATH.")
     _redact, classify, _mask = gateway
@@ -608,6 +641,13 @@ def _export_dir(pid: str) -> Optional[str]:
         from reforge import workspace
 
         return os.path.realpath(str(workspace.project_dir(pid) / "exports"))
+    except SystemExit:
+        # reforge refuses to load an unreadable settings.json with SystemExit; that must not end
+        # this server. Said without the file's content.
+        raise ToolError("refused: ReTrace's settings file cannot be read (ReTrace refuses to "
+                        "load it and says why when it starts), so the project's export folder "
+                        f"is unknown. Fix settings.json, or set {EXPORT_DIR_ENV} to an absolute "
+                        "folder.") from None
     except Exception:  # noqa: BLE001 - a broken reforge must not take the server down
         return None
 
