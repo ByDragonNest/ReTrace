@@ -56,14 +56,6 @@ def _version(st: os.stat_result) -> Tuple[int, ...]:
             getattr(st, "st_ctime_ns", int(st.st_ctime)))
 
 
-def sha256_of(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def identify(path: str) -> Dict[str, Any]:
     """{"name", "sha256", "size", "signing"?} of the file at `path`, or {} when it cannot be read;
     {"name", "size", "too_large": True} past HASH_MAX_BYTES.
@@ -445,12 +437,21 @@ def process_image(pid: int) -> str:
             n = lib.proc_pidpath(ctypes.c_int(pid), buf, ctypes.c_uint32(4096))
             return os.path.realpath(buf.raw[:n].decode("utf-8", "surrogateescape")) if n > 0 else ""
         if sys.platform == "win32":
+            from ctypes import wintypes
+
             k32 = ctypes.windll.kernel32                     # type: ignore[attr-defined]
+            # A HANDLE is pointer-sized: without restype it is cut to a 32-bit int on x64.
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+            k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+            k32.QueryFullProcessImageNameW.argtypes = (
+                wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD))
+            k32.CloseHandle.argtypes = (wintypes.HANDLE,)
             handle = k32.OpenProcess(0x1000, False, pid)     # PROCESS_QUERY_LIMITED_INFORMATION
             if not handle:
                 return ""
             try:
-                size = ctypes.c_uint32(32768)
+                size = wintypes.DWORD(32768)
                 buf = ctypes.create_unicode_buffer(size.value)
                 if not k32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
                     return ""
@@ -462,4 +463,4 @@ def process_image(pid: int) -> str:
     return ""
 
 
-__all__ = ["identify", "signing_identity", "card_identity", "sha256_of", "process_image"]
+__all__ = ["identify", "signing_identity", "card_identity", "process_image"]

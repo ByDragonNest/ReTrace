@@ -814,7 +814,7 @@ def require_path_project(request: Request, raw_path: str, *, own_project: str = 
     * a file under ``workspace/<name>/`` passes only when `name` is `own_project` or a live
       project the caller can see. Any other directory there - another member's project, a
       deleted or soft-deleted project's leftovers, something that is not a project - is a 404.
-      `name` is the real directory entry, found by file identity (`workspace.project_of_path`),
+      `name` is the real directory entry, found by file identity (`workspace.foreign_project`),
       so a case variant of the path on a case-insensitive file system names the same project;
     * the project check runs BEFORE the file's existence is checked, so "no such file" and
       "a file in a project you cannot see" are the same answer: no existence oracle.

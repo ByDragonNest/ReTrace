@@ -867,10 +867,6 @@ def test_the_process_list_leaves_out_other_projects(env):
 
 
 def test_the_manifests_declare_run_files_the_servers_take():
-    import inspect
-    import importlib.util
-    import sys as _sys
-
     from reforge import mcp_manifest
     reg = mcp_manifest.registry()
     declared = {("frida", "trace_sinks"): "target", ("frida", "trace_custom_apis"): "target",
@@ -883,7 +879,6 @@ def test_the_manifests_declare_run_files_the_servers_take():
     assert "def triage_crash(binary: str" in src and "def dedup_crashes(binary: str" in src
     src = (ROOT / "servers" / "frida_mcp.py").read_text(encoding="utf-8")
     assert "def trace_sinks(target: str" in src and "spawn: bool = True" in src
-    del inspect, importlib, _sys
 
 
 # L1: re-checked after the approval wait.
@@ -1061,3 +1056,117 @@ def test_a_server_that_declares_no_schema_gets_every_value_walked(env):
     assert _gate(s, host, READ, {"anything": "main"})["executed"]
     out = _gate(s, host, READ, {"anything": str(env / OTHER / "client.exe")})
     assert out.get("foreign_project") and "another project" in out["content"]
+
+
+# =========================================================================== fix round 2
+def test_a_pid_reused_while_the_card_was_open_is_not_attached(env, monkeypatch):
+    from reforge import binary_identity
+
+    host = Host()
+    s = _session(env, [])
+    images = iter([s.target_path, str(env / OTHER / "client.exe")])
+    monkeypatch.setattr(binary_identity, "process_image", lambda pid: next(images))
+
+    async def approve(tool, args, reason, **kw):
+        return True
+
+    s.request_approval = approve
+    out = _gate(s, host, "frida__trace_sinks", {"target": "4242", "spawn": False})
+    assert out.get("changed_after_approval") and host.calls == []
+
+
+def test_a_file_too_large_to_hash_swapped_while_the_card_was_open_is_not_run(env, monkeypatch):
+    monkeypatch.setattr(binary_identity, "HASH_MAX_BYTES", 4)
+    host = Host()
+    s = _session(env, [])
+    Path(s.target_path).write_bytes(b"MZ approved build, large")
+    seen = []
+
+    async def approve_then_swap(tool, args, reason, **kw):
+        seen.append(kw["target_identity"])
+        Path(s.target_path).write_bytes(b"MZ another build, same size")
+        return True
+
+    s.request_approval = approve_then_swap
+    out = _gate(s, host, EXEC, {"binary": s.target_path})
+    assert seen[0].get("too_large") and "sha256" not in seen[0]
+    assert out.get("changed_after_approval") and host.calls == []
+
+
+def test_an_unchanged_file_too_large_to_hash_still_runs(env, monkeypatch):
+    monkeypatch.setattr(binary_identity, "HASH_MAX_BYTES", 4)
+    host, approvals = Host(), []
+    s = _session(env, approvals)
+    assert _gate(s, host, EXEC, {"binary": s.target_path})["executed"]
+
+
+def test_a_remapped_alias_is_not_left_behind_as_an_undeclared_argument(env):
+    """`{"name", "addr"}` used to become `{"name", "addr", "address"}` and then be refused."""
+    assert agent._remap_args({"name": "f", "addr": "0x401000"},
+                             {"properties": {"name": {}, "address": {}}}) \
+        == {"name": "f", "address": "0x401000"}
+    assert agent._remap_args({"function_name": "f"}, {"properties": {"name": {}}}) == {"name": "f"}
+    # An alias the tool declares as well stays.
+    assert agent._remap_args({"addr": "1"}, {"properties": {"address": {}, "addr": {}}}) \
+        == {"addr": "1", "address": "1"}
+    host, approvals = Host(), []
+    host.tools[READ].schema = {"type": "object", "properties": {"name": {}, "address": {}}}
+    s = _session(env, approvals)
+    out = asyncio.run(agent._dispatch(s, host, Registry(host),
+                                      ToolCall("r1", READ, {"name": "f", "addr": "0x401000"}),
+                                      offered={READ}))
+    assert not out["is_error"], out["content"]
+    assert host.calls == [(READ, {"name": "f", "address": "0x401000"})]
+
+
+@pytest.mark.parametrize("value", [".", "..", "/", "~", "//"])
+def test_a_bare_separator_in_a_text_argument_passes(env, value):
+    host, approvals = Host(), []
+    s = _session(env, approvals)
+    assert _gate(s, host, READ, {"query": value})["executed"], value
+    assert _gate(s, host, READ, {"expr": value})["executed"], value
+
+
+@pytest.mark.parametrize("value", [".", "/", "~"])
+def test_a_bare_directory_in_a_path_argument_is_refused_when_it_holds_the_workspace(
+        env, monkeypatch, value):
+    monkeypatch.chdir(env.parent)                # this process's cwd holds the workspace
+    monkeypatch.setenv("HOME", str(env.parent))  # so does the home directory
+    host, approvals = Host(), []
+    s = _session(env, approvals)
+    out = _gate(s, host, READ, {"directory": value})
+    assert out.get("foreign_project") and host.calls == [], value
+
+
+def test_every_declared_run_file_names_a_parameter_of_its_server_tool():
+    """Generic over every bundled manifest: `run_file_arg` and `spawn_flag_arg` must name a
+    parameter of the server function that implements the tool (the spawn flag a bool)."""
+    import ast as _ast
+
+    checked = 0
+    for mpath in sorted((ROOT / "reforge" / "manifests").glob("*.json")):
+        manifest = json.loads(mpath.read_text(encoding="utf-8"))
+        tools = [t for t in manifest.get("tools", [])
+                 if t.get("run_file_arg") or t.get("spawn_flag_arg")]
+        if not tools:
+            continue
+        server = manifest["server"]
+        candidates = [ROOT / "servers" / f"{server}_mcp.py", ROOT / "servers" / f"{server}.py"]
+        source = next((c for c in candidates if c.is_file()), None)
+        assert source is not None, f"no server source for {server}"
+        tree = _ast.parse(source.read_text(encoding="utf-8"))
+        funcs = {f.name: f for f in _ast.walk(tree)
+                 if isinstance(f, (_ast.FunctionDef, _ast.AsyncFunctionDef))}
+        for tool in tools:
+            fn = funcs.get(tool["name"])
+            assert fn is not None, (server, tool["name"])
+            params = {a.arg: a for a in fn.args.args + fn.args.kwonlyargs}
+            for key in ("run_file_arg", "spawn_flag_arg"):
+                if tool.get(key):
+                    assert tool[key] in params, (server, tool["name"], key, tool[key])
+                    checked += 1
+            flag = tool.get("spawn_flag_arg")
+            if flag:
+                ann = params[flag].annotation
+                assert isinstance(ann, _ast.Name) and ann.id == "bool", (server, tool["name"])
+    assert checked >= 6

@@ -103,54 +103,6 @@ def project_dir(project_id: str) -> Path:
     return d
 
 
-def project_of_path(resolved: Path) -> str:
-    """The real name of the workspace entry `resolved` sits under (``workspace/<name>/...``), or "".
-
-    A file directly in the workspace root, or a path outside the workspace, belongs to no entry
-    and answers "". The caller decides whether the name is a project it may see.
-
-    Matched by file identity, not by spelling. On a case-insensitive file system (APFS, NTFS)
-    ``.../WORKSPACE/<pid>/...`` or ``<ws>/<PID>/...`` is the same file as the canonical path but
-    not a string prefix of it, which made a lexical check answer "no project". The workspace is
-    found as the ancestor that is the same directory (`os.path.samefile`), and the next component
-    is mapped to the real directory entry by ``(st_dev, st_ino)``.
-    """
-    import os
-
-    p = Path(resolved)
-    ws = workspace_dir()
-    anchor = None
-    for ancestor in p.parents:
-        try:
-            if os.path.samefile(ancestor, ws):
-                anchor = ancestor
-                break
-        except OSError:
-            continue
-    if anchor is None:
-        return ""
-    rest = p.parts[len(anchor.parts):]
-    if len(rest) < 2:                          # the workspace root itself, or a file directly in it
-        return ""
-    first = rest[0]
-    try:
-        st = os.stat(anchor / first)
-        with os.scandir(ws) as entries:
-            for entry in entries:
-                try:
-                    # The real directory, not a link to it: `resolved` has no links left in it.
-                    est = entry.stat(follow_symlinks=False)
-                except OSError:
-                    continue
-                if (est.st_dev, est.st_ino) == (st.st_dev, st.st_ino):
-                    return entry.name
-    except OSError:
-        pass
-    # Not an existing entry: report the spelling given. The caller fails closed on a name that is
-    # not a live project it may see.
-    return first
-
-
 #: What `foreign_project` answers for the workspace root itself or a directory above it, when
 #: the caller treats those as foreign (the agent): they hold every project at once.
 WORKSPACE_ITSELF = "(workspace)"
@@ -363,7 +315,7 @@ def _tokens(text: str) -> set:
 
 
 def foreign_project_in_text(text: str, own_project: str = "", *, scope: "PathScope | None" = None,
-                            exempt=None) -> str:
+                            exempt=None, path_arg: bool = False) -> str:
     """`foreign_project` for every path a string holds: the string itself, each word of a command
     line (``init <ws>/<other>/x.exe``, ``--in=<ws>/<other>``), each line of a script. Every
     path-like token is resolved against the workspace, this process's working directory and the
@@ -371,7 +323,10 @@ def foreign_project_in_text(text: str, own_project: str = "", *, scope: "PathSco
     above it count as foreign. Then a lexical pass over the text with its separators normalised
     looks for the root's spelling followed by another entry.
 
-    `exempt(resolved)` lets one file through (the project's target the operator chose). Answers
+    `path_arg`: the text is an argument that takes a path, so a bare `.`, `..`, `/` or `~` (the
+    server's cwd, the root, the home directory) is a directory and is checked like one; in any
+    other argument it is punctuation. `exempt(resolved)` lets one file through (the project's
+    target the operator chose). Answers
     the first foreign entry, WORKSPACE_ITSELF, UNCHECKABLE (a token that cannot be resolved but
     spells the root, or more than MAX_TEXT_PATHS path-like tokens), or "".
     """
@@ -380,7 +335,7 @@ def foreign_project_in_text(text: str, own_project: str = "", *, scope: "PathSco
     scope = scope or PathScope()
     raw = str(text or "")
     tokens = _tokens(raw)
-    if raw.strip() in (".", ".."):
+    if path_arg and raw.strip() in (".", "..", "~"):
         tokens.add(raw.strip())                  # a directory argument: a server's own cwd
     if len(tokens) > MAX_TEXT_PATHS:
         return UNCHECKABLE
@@ -395,7 +350,7 @@ def foreign_project_in_text(text: str, own_project: str = "", *, scope: "PathSco
         # A bare separator, `.` or `..` inside a longer text is punctuation (a division in a
         # script), not a directory argument; the argument's own value is checked whole.
         bare = not token.strip("/\\.~")
-        root_is_foreign = not bare or token == raw.strip()
+        root_is_foreign = not bare or (path_arg and token == raw.strip())
         absolute = Path(token).expanduser().is_absolute() if token else False
         for base in ([None] if absolute else bases):
             name, resolved = scope.check(token, own_project, root_is_foreign=root_is_foreign,
