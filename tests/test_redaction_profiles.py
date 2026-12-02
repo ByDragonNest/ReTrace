@@ -657,6 +657,8 @@ CODE_KEPT_W25 = [
     "#  define PASS 0x1",
     "PASS  src/app.test.js",
     "TEST PASS",
+    'LOG("test PASS ok");',
+    "  result: all checks PASS today",
     "  bypass x",
     "pass the buffer to FUN_00401000",
     # other scripts are not look-alikes; ZWNJ inside a Persian word stays
