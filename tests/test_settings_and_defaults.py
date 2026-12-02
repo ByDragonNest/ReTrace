@@ -413,13 +413,23 @@ def test_loopback_trust_is_allowed_on_a_workstation_and_forced_off_elsewhere():
                         auth_trust_localhost=True).auth_trust_localhost is False
 
 
-def test_an_authorised_caller_receives_a_hardened_session_cookie(client):
-    """The cookie - not the reason the caller was let in - is the durable credential."""
+def test_a_signed_in_caller_receives_a_hardened_session_cookie(client):
+    """The cookie - not the reason the caller was let in - is the durable credential.
+
+    Owner decision Q1, round 2: the cookie comes from a sign-in (`?token=` here, or a one-time
+    link), whose redirect hands the page the session's check value. `GET /` with the token in
+    the header used to set one too; that session's check value could never reach a page, so it
+    only filled the session table (64 such requests evicted the analyst's session). The header
+    caller keeps full rights through its header, and gets no cookie."""
     from reforge import config
 
-    r = client.get("/", headers={"X-Reforge-Token": config.AUTH_TOKEN})
+    header_only = client.get("/", headers={"X-Reforge-Token": config.AUTH_TOKEN})
+    assert "reforge_token=" not in header_only.headers.get("set-cookie", "")
+    assert client.get("/api/status",
+                      headers={"X-Reforge-Token": config.AUTH_TOKEN}).status_code == 200
+    r = client.get(f"/?token={config.AUTH_TOKEN}")
     cookie = r.headers.get("set-cookie", "")
-    assert "reforge_token=" in cookie
+    assert "reforge_token=" in cookie and config.AUTH_TOKEN not in cookie
     assert "httponly" in cookie.lower() and "samesite=strict" in cookie.lower()
 
 

@@ -39,6 +39,8 @@ CHECK_HEADER = "X-Retrace-Session"
 FRAGMENT_KEY = "retrace-session"
 SESSION_TTL_S = 12 * 3600
 #: Oldest sessions are dropped past this many: a sign-in loop cannot grow memory without bound.
+#: Only a valid sign-in creates one (a single-use link, or `?token=`), never a request that
+#: merely carries the token, so nobody without a credential can push the analyst's out.
 MAX_SESSIONS = 64
 
 
@@ -47,7 +49,6 @@ class BrowserSession:
     check: str
     created: float
     expires: float
-    method: str
 
 
 _lock = threading.Lock()
@@ -59,7 +60,7 @@ def _key(sid: str) -> str:
     return hashlib.sha256(sid.encode("utf-8", "surrogatepass")).hexdigest()
 
 
-def create(method: str, *, now: Optional[float] = None) -> Tuple[str, str]:
+def create(*, now: Optional[float] = None) -> Tuple[str, str]:
     """A new session: (session id for the cookie, check value for the SPA)."""
     now = time.time() if now is None else now
     sid = secrets.token_urlsafe(32)
@@ -69,7 +70,7 @@ def create(method: str, *, now: Optional[float] = None) -> Tuple[str, str]:
         while len(_sessions) >= MAX_SESSIONS:
             oldest = min(_sessions, key=lambda k: _sessions[k].created)
             _sessions.pop(oldest, None)
-        _sessions[_key(sid)] = BrowserSession(check, now, now + SESSION_TTL_S, method)
+        _sessions[_key(sid)] = BrowserSession(check, now, now + SESSION_TTL_S)
     return sid, check
 
 

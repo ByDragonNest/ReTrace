@@ -586,7 +586,9 @@ def test_claude_code_merge_removes_rules_it_wrote_for_retired_servers():
     allows an earlier merge recorded in the sidecar must still be removed, not adopted as the
     user's: someone running an old copy of findings_mcp would otherwise call it unattended."""
     cp = _load("scripts/claude_permissions.py", "claude_permissions_t")
-    assert set(cp.RETIRED_SERVERS) == set(cp.RETIRED_TOOLS) == {"findings", "libs", "floss"}
+    assert set(cp.RETIRED_SERVERS) == {"findings", "libs", "floss"}
+    # Round 2: RETIRED_TOOLS also lists tools removed from a server still shipped (retrace).
+    assert set(cp.RETIRED_TOOLS) == set(cp.RETIRED_SERVERS) | {"retrace"}
     old = ["mcp__findings__finding_add", "mcp__libs__fingerprint_libraries",
            "mcp__floss__floss_obfuscated_strings"]
     settings = {"permissions": {"allow": old + ["mcp__libs", "mcp__someone_elses__tool"]}}
@@ -614,7 +616,7 @@ def test_retired_tool_allows_are_dropped_without_a_sidecar_and_ask_and_deny_are_
     assert "mcp__findings__mine" in perms["allow"]
     assert "mcp__libs__fingerprint_libraries" in perms["ask"]
     assert perms["deny"] == ["mcp__findings__export_report"]
-    assert "no longer ships these servers" in capsys.readouterr().err
+    assert "no longer ships these servers or tools" in capsys.readouterr().err
 
 
 def test_a_sidecar_may_claim_only_the_exact_retired_tools():

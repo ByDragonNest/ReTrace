@@ -460,15 +460,24 @@ class SubprocessFailed(RuntimeError):
     """The child did not complete."""
 
 
-#: Credentials a child never needs: the access token, the harness token, the Neo4j password and
-#: provider API keys (review L5). Everything else (REFORGE_STATE_DIR among it) is passed on.
-_CREDENTIAL_ENV = re.compile(r"^(REFORGE_.*(TOKEN|PASSWORD|SECRET|KEY).*|RETRACE_TOKEN|"
-                             r".*_API_KEY|.*_API_TOKEN)$", re.IGNORECASE)
+#: Variables that look like a credential, whatever program they belong to (review L5, round 2):
+#: any name holding TOKEN, SECRET, PASSWORD/PASSWD/PASSPHRASE, CREDENTIAL, COOKIE, SESSION or
+#: APIKEY, or a KEY / AUTH word (`AWS_ACCESS_KEY_ID`, `ANTHROPIC_AUTH_TOKEN`, `GITHUB_TOKEN`,
+#: `NEO4J_PASSWORD`, `SSH_AUTH_SOCK`). A child runs a named function on its arguments; it needs
+#: none of them. Matched on the upper-cased name.
+_CREDENTIAL_ENV = re.compile(
+    r"TOKEN|SECRET|PASSW|PASSPHRASE|CREDENTIAL|COOKIE|SESSION|APIKEY|"
+    r"(^|_)(KEY|KEYS|AUTH|AUTHORIZATION)(_|$)")
+#: Passed on even if a future pattern matched them: what a child needs to run ReTrace's code
+#: against the right state directory.
+_CHILD_ENV_KEEP = frozenset({"REFORGE_STATE_DIR", "REFORGE_PATH", "PATH", "HOME", "TMPDIR",
+                             "TEMP", "TMP", "LANG", "LC_ALL", "PYTHONPATH", "SYSTEMROOT"})
 
 
 def child_environment() -> Dict[str, str]:
     """This process's environment without the credentials in it."""
-    return {k: v for k, v in os.environ.items() if not _CREDENTIAL_ENV.match(k)}
+    return {k: v for k, v in os.environ.items()
+            if k.upper() in _CHILD_ENV_KEEP or not _CREDENTIAL_ENV.search(k.upper())}
 
 
 def run_isolated(fn_module: str, fn_name: str, payload: Optional[Dict[str, Any]] = None,
