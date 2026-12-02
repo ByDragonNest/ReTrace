@@ -488,6 +488,14 @@ function md(src, opts){
     const href=safeHref(unesc(url));
     return href ? `<a href="${href}" target="_blank" rel="noopener noreferrer">${text}</a>` : m;
   });
+  // An escaped < or & (report_export.escape_inline_html) reads as itself anywhere in a line,
+  // as in CommonMark: each backslash pair is one backslash. A < that opens a line is left to the
+  // leading-escape rule below. Code spans were set aside above and keep their backslashes.
+  src = src.replace(/(\\+)(&lt;|&amp;)/g,(m,bs,ch,off,str)=>{
+    const ls=str.lastIndexOf("\n",off-1)+1;
+    if(ch==="&lt;" && /^\s*$/.test(str.slice(ls,off))) return m;
+    return "\\".repeat(bs.length>>1)+ch;
+  });
   src = src.replace(/\u0000c(\d+)\u0000/g,(m,n)=>codes[+n]);
   const lines=src.split("\n"); let html="",list=null,para=[],i=0;
   const flushP=()=>{ if(para.length){html+=`<p>${para.join("<br>")}</p>`;para=[];} };
@@ -513,7 +521,9 @@ function md(src, opts){
     if(m=line.match(/^(#{1,4})\s+(.*)$/)){flushP();closeL();const n=m[1].length;html+=`<h${n}>${m[2]}</h${n}>`;i++;continue;}
     if(/^\s*[-*]\s+/.test(line)){flushP();if(list!=="ul"){closeL();html+="<ul>";list="ul";}html+=`<li>${line.replace(/^\s*[-*]\s+/,"")}</li>`;i++;continue;}
     if(/^\s*\d+\.\s+/.test(line)){flushP();if(list!=="ol"){closeL();html+="<ol>";list="ol";}html+=`<li>${line.replace(/^\s*\d+\.\s+/,"")}</li>`;i++;continue;}
-    if(/^\s*[-_*=─—]{3,}\s*$/.test(line)){flushP();closeL();if(!opts.chat)html+="<hr>";i++;continue;}
+    // A rule as the exporters read one (report_export._RULE): `─` and `—` lines are text, so
+    // a line of them in prose the report did not write is no rule here either (W25-6 L7).
+    if(/^\s*[-_*=]{3,}\s*$/.test(line)){flushP();closeL();if(!opts.chat)html+="<hr>";i++;continue;}
     if(t===""){flushP();closeL();i++;continue;}
     // A leading escape (report_export.lead_escape): each backslash pair is one backslash and an
     // odd one escapes the block character after it, which is printed as text.

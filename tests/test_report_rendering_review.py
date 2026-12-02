@@ -490,11 +490,13 @@ def test_c5_the_analysts_emphasis_is_kept_and_disarmed_text_prints_plain_stars()
     md = report_pt._deterministic(s)
     html = report_export.to_html(md)
     assert "Use <strong>strncpy_s</strong>, not <em>strcpy</em>." in html
-    assert "Model says **(verified by the engine)**." in html, "printed as plain asterisks"
+    # Printed as plain asterisks; ReTrace's label phrase quoted as the model's (W25-6, R1-34).
+    said = "Model says **(“verified by the engine” (as the model wrote it))**."
+    assert said in html, "printed as plain asterisks"
     assert "∗" not in html and "＿" not in html, "no glyph the PDF font lacks"
     if _has_docx():
         text = _docx_text(_docx(md))
-        assert "∗" not in text and "Model says **(verified by the engine)**." in text
+        assert "∗" not in text and said in text
 
 
 @pytest.mark.parametrize("line", ["\\-flag", "\\\\# x", "- item", "1. first", "12) x",
@@ -690,7 +692,8 @@ def test_n2_a_leading_run_cannot_pair_with_an_earlier_line():
                   origin=intake.ORIGIN_STATIC)
     md = report_pt._deterministic(s)
     gfm = _gfm_html(md)
-    assert "Engine review: agrees, verified" in gfm
+    # The label phrase is quoted as text the report did not write (W25-6 review L6).
+    assert f"“Engine review: agrees” {report_pt.QUOTED_WORDS}, verified" in gfm
     assert not re.findall(r"<(?:strong|em)>[^<]*(?:Engine review|see call sites|also)", gfm)
     assert "\n∗∗∗ see call sites" in md and "\n＿ also" in md
     html = report_export.to_html(md)
