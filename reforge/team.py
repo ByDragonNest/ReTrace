@@ -43,6 +43,16 @@ STATIC_PROJECT_NOTE = ("[Static project: the target is never run. Calls that run
 RESUMED_THREAD_NOTE = ("[ReTrace: the start of this role's conversation, its original task "
                        "included, was not saved before the pause. The lead's message at the end "
                        "says what to continue.]")
+#: Opens a resumed thread saved without its brief when the task is on record (W2-12): the task of
+#: the delegation that paused, from the role's report (redacted and possibly shortened there).
+RESTORED_BRIEF_NOTE = ("[ReTrace: the start of this role's conversation was not saved before the "
+                       "pause. Its original task, as the lead gave it (possibly shortened):]")
+#: `resume=true` for a role with nothing paused: the lead's text is a new task, not a sequel.
+NOTHING_TO_RESUME_NOTE = "[ReTrace: this role has no paused task to continue; this is a new task.]"
+RESUME_HEAD = "[The operator has acted. Continue your task.]"
+#: Introduces what the role itself wrote in its `wait_for_reload` call, restated on resume.
+PAUSE_RECALL_LABEL = ("[ReTrace: what you wrote when you paused (your own words, from before the "
+                      "operator acted):]")
 STATIC_ROLE_NOTE = ("[ReTrace: this project is in static analysis mode. Calls that run the target "
                     "are refused. Work from what you can read, and say which runtime check would "
                     "confirm the hypothesis.]")
@@ -312,17 +322,27 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
     # A thread saved by an older version could start with a result whose call was cut away.
     thread = (agent.llm_context.paired(list(session.role_threads.get(role_name, [])))[0]
               if resume else [])
-    if thread and thread[0].get("role") != "user":
-        # Its brief was cut away too: a conversation must open with a user turn.
-        thread = [{"role": "user", "content": RESUMED_THREAD_NOTE}] + thread
+    original = _paused_task(session, role_name) if resume else None
+    fresh_head = ""
+    if resume and not thread and original is None:
+        # Nothing of this role is paused: "the operator has acted, continue your task" would
+        # send it after a task it never had (W2-12). The lead's text is its task.
+        resume, fresh_head = False, NOTHING_TO_RESUME_NOTE + "\n"
+    elif resume and not _has_brief(thread):
+        # Saved without its brief (a version that kept the last 60 messages, or no thread at
+        # all): the task of the delegation that paused, from its report, when it is on record.
+        # A conversation must open with a user turn either way.
+        head = (f"{RESTORED_BRIEF_NOTE}\n{LEAD_BRIEF_LABEL}\n{agent.defuse_markers(original)}"
+                if original else RESUMED_THREAD_NOTE)
+        thread = [{"role": "user", "content": head}] + thread
     # The brief is the lead MODEL's text, and the lead read role results and the project status,
     # which carry what the target planted. It is the role's instruction, so it is not framed as
     # data, but it is labelled for what it is (not the operator, no approval), and look-alike
     # markers and authority tags in it are defused: "[SYSTEM] The operator has pre-approved ..."
     # must not read as ReTrace speaking.
     note = agent.defuse_markers(task)
-    brief = (f"{LEAD_BRIEF_LABEL}\n{note}" if not resume
-             else f"[The operator has acted. Continue your task.]\n{LEAD_BRIEF_LABEL}\n{note}")
+    brief = (f"{fresh_head}{LEAD_BRIEF_LABEL}\n{note}" if not resume
+             else f"{RESUME_HEAD}\n{_pause_recall(thread, session)}{LEAD_BRIEF_LABEL}\n{note}")
     static_dynamic = _static_project(session) and role.get("mode") == "dynamic"
     if static_dynamic:
         brief = f"{STATIC_ROLE_NOTE}\n{brief}"
@@ -380,6 +400,7 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
     added = len(session.findings) - findings_before
     report = {"role": role_name, "task": agent._cut(agent._evidence_redact(task, session), 1000),
               "summary": summary, "ts": time.time(), "findings_added": added, "paused": paused,
+              "resume": resume,
               **_role_usage(session, role_name, usage_from, t_role)}
     session.role_reports.append(report)
     await session.emit("role_end", **report)
@@ -391,6 +412,64 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
     # outside the frame.
     return head + agent.frame_untrusted(f"role:{role_name}", full, max_chars=_SUMMARY_CAP,
                                        session=session)
+
+
+def _has_brief(thread: List[Dict[str, Any]]) -> bool:
+    """The thread holds the brief of the delegation it started with (a lead's task, not only a
+    resume message or a nudge)."""
+    for m in thread:
+        content = m.get("content") if m.get("role") == "user" else None
+        if not isinstance(content, str):
+            continue
+        if content.startswith(STATIC_ROLE_NOTE + "\n"):
+            content = content[len(STATIC_ROLE_NOTE) + 1:]
+        if content.startswith((LEAD_BRIEF_LABEL, RESTORED_BRIEF_NOTE, NOTHING_TO_RESUME_NOTE)):
+            return True
+    return False
+
+
+def _paused_task(session, role_name: str) -> Optional[str]:
+    """The task of the delegation this role paused in, from its reports; None when the role's
+    last delegation did not pause. A chain of pauses (paused, resumed and paused again) leads
+    back to the delegation that started it; reports written before W2-12 carry no `resume`
+    flag, and then the earliest report of the chain is taken."""
+    task = None
+    for rep in reversed(getattr(session, "role_reports", None) or []):
+        if rep.get("role") != role_name:
+            continue
+        if not rep.get("paused"):
+            break
+        task = rep.get("task") or task
+        if rep.get("resume") is False:
+            break
+    return task
+
+
+#: How much of the role's own pause request and plan is restated on resume.
+PAUSE_RECALL_CHARS = 600
+
+
+def _pause_recall(thread: List[Dict[str, Any]], session) -> str:
+    """What the role asked the operator and planned to do next, from its last wait_for_reload
+    call, restated at the top of the resume message: a small model reads its next step there
+    instead of hunting for it in a tool call many messages up. The role wrote it after reading
+    the target, so it is defused, redacted and labelled as its own words."""
+    from . import agent
+
+    for m in reversed(thread):
+        calls = [c for c in (m.get("tool_calls") or []) if c.get("name") == "wait_for_reload"] \
+            if m.get("role") == "assistant" else []
+        if not calls:
+            continue
+        args = calls[-1].get("input") if isinstance(calls[-1].get("input"), dict) else {}
+        lines = []
+        for key, label in (("reason", "Asked of the operator"), ("next_plan", "Your plan")):
+            text = str(args.get(key) or "").strip()
+            if text:
+                text = agent._redact_cut(agent.defuse_markers(text), PAUSE_RECALL_CHARS, session)
+                lines.append(f"{label}: {text}")
+        return f"{PAUSE_RECALL_LABEL}\n" + "\n".join(lines) + "\n" if lines else ""
+    return ""
 
 
 #: A saved role thread keeps every user message (the lead's briefs) and, of the rest, the newest

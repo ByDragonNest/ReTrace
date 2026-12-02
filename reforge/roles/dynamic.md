@@ -13,5 +13,5 @@ Use Frida's trace_sinks only to confirm what reaches the sinks of a hypothesis y
 Report every address as module+RVA. Benign PoCs only (a marker file, a recognisable crash);
 nothing that writes to databases or persists. When the operator must act (relaunch, attach, type
 in the GUI, start a capture, approve a risky step), arm breakpoints first, then call
-wait_for_reload with numbered steps and what you will do when resumed. Update findings with the
+wait_for_reload (kind=operator_action) with numbered steps and what you will do when resumed. Update findings with the
 runtime evidence: confirm, downgrade or reject them.

@@ -8,8 +8,12 @@ read* as termination, then call wait_for_reload and stall the investigation.
 
 SOLUTION
 --------
-Termination is a fact the debugger can answer directly. The x64dbg MCP server exposes
-`IsDebugging` and `IsDebugActive`. This module turns raw tool results into one of:
+Termination is a fact the debugger can answer directly. The x64dbg MCP server registers one
+state tool, `x64dbg_state` (`tool_registry.DEBUGGER_STATE_TOOL`); `read_state_tool` reads its
+answer, and `wait_for_reload` asks it before pausing on a model's "the process has terminated"
+(W2-12). `IsDebugging` and `IsDebugActive` are not MCP tools of the shipped server; the
+`parse_isdebugging`/`classify_state` pair below still reads their output for other callers.
+This module turns raw tool results into one of:
 
     RUNNING            - debuggee is alive (or we have no proof it isn't)
     TERMINATED         - strong evidence the debuggee ended
@@ -155,3 +159,54 @@ def classify_state(
 def is_terminated(verdict: Dict[str, Any]) -> bool:
     """True only when the verdict is an actual TERMINATED state."""
     return verdict.get("state") == TERMINATED
+
+
+# --------------------------------------------------------------------------- x64dbg_state
+#: What `servers/x64dbg.py` `x64dbg_state` answers in `state` (its `_classify_process_state`).
+#: Only `terminated_confirmed` (two probes of the debugger agreeing no debuggee is present) is an
+#: exit; `unknown` and `timeout` are what a stalled bridge, a missed breakpoint or an empty read
+#: look like, and are never one.
+_ALIVE_STATES = {"running", "paused"}
+_EXIT_STATES = {"terminated_confirmed"}
+_STATE_KEY = re.compile(r'^\{\s*"state"\s*:\s*"([A-Za-z_]{1,40})"')
+_ALIVE_KEY = re.compile(r'"is_alive"\s*:\s*(true|false|null)')
+
+
+def read_state_tool(result: Any) -> Dict[str, Any]:
+    """Read an `x64dbg_state` result: {state (RUNNING / TERMINATED / UNKNOWN), debugger_state,
+    alive, reason}. RUNNING covers both "running" and "paused" (the debuggee exists).
+
+    A failed call, a timeout or output that is not the tool's answer is UNKNOWN, never
+    TERMINATED: silence from the debugger is not death of the debuggee. Only the tool's own two
+    top-level fields are read (`state`, `is_alive`), never text elsewhere in the answer
+    (registers, disassembly and thread names can hold what the target wrote)."""
+    if _is_error_or_timeout(result):
+        return {"state": UNKNOWN, "debugger_state": None, "alive": None,
+                "reason": "the debugger state check failed or timed out"}
+    text = _as_text(result).strip()
+    state: Optional[str] = None
+    alive: Optional[bool] = None
+    try:
+        obj = json.loads(text)
+    except (ValueError, TypeError):
+        obj = None
+    if isinstance(obj, dict):
+        state = obj.get("state") if isinstance(obj.get("state"), str) else None
+        alive = obj.get("is_alive") if isinstance(obj.get("is_alive"), bool) else None
+    elif obj is None and text.startswith("{"):
+        # A JSON answer cut short: the tool writes `state` then `is_alive` first, so only a
+        # `state` key that opens the object is read, and `is_alive` from just after it.
+        m = _STATE_KEY.match(text)
+        if m:
+            state = m.group(1)
+            a = _ALIVE_KEY.match(text[m.end():m.end() + 40].lstrip(", \n\t"))
+            alive = {"true": True, "false": False}.get(a.group(1)) if a else None
+    low = (state or "").lower()
+    if low in _ALIVE_STATES and alive is not False:
+        return {"state": RUNNING, "debugger_state": low, "alive": True,
+                "reason": f"x64dbg_state reports the debuggee {low}"}
+    if low in _EXIT_STATES and alive is not True:
+        return {"state": TERMINATED, "debugger_state": low, "alive": False,
+                "reason": "x64dbg_state confirms the debuggee has ended (terminated_confirmed)"}
+    return {"state": UNKNOWN, "debugger_state": low or None, "alive": None,
+            "reason": f"x64dbg_state answered {low or 'no state'}: inconclusive, not an exit"}
