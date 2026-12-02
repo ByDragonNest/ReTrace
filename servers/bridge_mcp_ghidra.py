@@ -44,7 +44,7 @@ import threading
 import time
 import unicodedata
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
 
 import requests
 from mcp.server.fastmcp import FastMCP
@@ -171,11 +171,24 @@ class _Reply:
         self.text = text
 
 
+#: A plugin endpoint: a path relative to the plugin URL, of plain words. Nothing in it can name
+#: another host (no scheme, no `//`, no `@`, no `..`), whatever a caller passes.
+_ENDPOINT = _re.compile(r"[A-Za-z0-9_]+(?:/[A-Za-z0-9_]+)*")
+
+
+def _plugin_path(endpoint: str) -> str:
+    if not _ENDPOINT.fullmatch(endpoint or ""):
+        raise ToolError(f"Refusing the plugin endpoint {str(endpoint)[:60]!r}: an endpoint is a "
+                        "relative path of letters, digits and '_'.")
+    return endpoint
+
+
 def _request(method: str, endpoint: str, *, params: Optional[dict] = None,
              data: Any = None) -> _Reply:
-    """One HTTP request to the plugin: no proxy, no redirects, at most MAX_REPLY_BYTES read."""
+    """One HTTP request to the plugin: no proxy, no redirects, at most MAX_REPLY_BYTES read.
+    The URL is the plugin URL (which ends in '/') plus a checked relative endpoint."""
     _check_target()
-    url = urljoin(ghidra_server_url, endpoint)
+    url = ghidra_server_url + _plugin_path(endpoint)
     try:
         if method == "GET":
             response = _session().get(url, params=params, timeout=_timeout(endpoint),
@@ -961,7 +974,8 @@ def main():
     # Use the global variable to ensure it's properly updated
     global ghidra_server_url, allow_remote
     if args.ghidra_server:
-        ghidra_server_url = args.ghidra_server
+        # Always ending in '/': endpoints are appended to it.
+        ghidra_server_url = args.ghidra_server.rstrip("/") + "/"
     allow_remote = bool(args.allow_remote_ghidra)
 
     if args.transport == "sse":

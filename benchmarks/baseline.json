@@ -1,6 +1,6 @@
 {
   "environment": {
-    "peak_rss_mb": 50.1,
+    "peak_rss_mb": 51.8,
     "platform": "Darwin",
     "python": "3.14.5"
   },
@@ -22,7 +22,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.183,
+      "elapsed_ms": 1.211,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -68,7 +68,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.005,
+      "elapsed_ms": 1.027,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -120,7 +120,7 @@
         "weak-crypto/rc4": "CWE-327"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.957,
+      "elapsed_ms": 37.221,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -170,7 +170,7 @@
         "third-party-component/openssl-3-0-13": "CWE-1395"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.045,
+      "elapsed_ms": 1.039,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -214,7 +214,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.94,
+      "elapsed_ms": 1.144,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -258,7 +258,7 @@
         "packing/high-entropy-resource-section-informational": "none"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 2.637,
+      "elapsed_ms": 2.492,
       "error": "",
       "evidence_completeness": 0.6667,
       "f1": 1.0,
@@ -307,7 +307,7 @@
         "packing/likely-packed-obfuscated": "none"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.99,
+      "elapsed_ms": 1.966,
       "error": "",
       "evidence_completeness": 0.8571,
       "f1": 1.0,
@@ -353,7 +353,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.072,
+      "elapsed_ms": 1.237,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -396,7 +396,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.984,
+      "elapsed_ms": 0.974,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -443,7 +443,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.954,
+      "elapsed_ms": 0.922,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -488,7 +488,7 @@
         "hardening/authenticode-signature": "CWE-347"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.192,
+      "elapsed_ms": 1.208,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -531,7 +531,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.974,
+      "elapsed_ms": 1.045,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -571,7 +571,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.952,
+      "elapsed_ms": 0.962,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -579,6 +579,88 @@
       "false_positives": [],
       "findings": 2,
       "fixture": "pe_password_ui_label.exe",
+      "fn": 0,
+      "fp": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "severity_overclaims": [],
+      "severity_understatements": [],
+      "tags": [
+        "negative",
+        "anti-fp",
+        "secrets"
+      ],
+      "tp": 2,
+      "tp_keys": [
+        "hardening/authenticode-signature",
+        "hardening/stack-canary-gs"
+      ],
+      "unparseable_severities": []
+    },
+    {
+      "arch_mismatches": [],
+      "bytes": 2560,
+      "callsite_max_confidence": 0.0,
+      "callsite_rows": 0,
+      "callsites_declared": 0,
+      "callsites_located": 0,
+      "chain_rows": 0,
+      "chain_violations": [],
+      "crashed": false,
+      "cwe": {
+        "hardcoded-secret/plaintext-password": "CWE-798",
+        "hardening/authenticode-signature": "CWE-347",
+        "hardening/stack-canary-gs": "CWE-693"
+      },
+      "cwe_mismatches": [],
+      "elapsed_ms": 0.926,
+      "error": "",
+      "evidence_completeness": 1.0,
+      "f1": 1.0,
+      "false_negatives": [],
+      "false_positives": [],
+      "findings": 3,
+      "fixture": "pe_hardcoded_service_password.exe",
+      "fn": 0,
+      "fp": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "severity_overclaims": [],
+      "severity_understatements": [],
+      "tags": [
+        "secrets"
+      ],
+      "tp": 3,
+      "tp_keys": [
+        "hardcoded-secret/plaintext-password",
+        "hardening/authenticode-signature",
+        "hardening/stack-canary-gs"
+      ],
+      "unparseable_severities": []
+    },
+    {
+      "arch_mismatches": [],
+      "bytes": 2560,
+      "callsite_max_confidence": 0.0,
+      "callsite_rows": 0,
+      "callsites_declared": 0,
+      "callsites_located": 0,
+      "chain_rows": 0,
+      "chain_violations": [],
+      "crashed": false,
+      "cwe": {
+        "hardening/authenticode-signature": "CWE-347",
+        "hardening/stack-canary-gs": "CWE-693"
+      },
+      "cwe_mismatches": [],
+      "elapsed_ms": 1.002,
+      "error": "",
+      "evidence_completeness": 1.0,
+      "f1": 1.0,
+      "false_negatives": [],
+      "false_positives": [],
+      "findings": 2,
+      "fixture": "pe_password_policy_message.exe",
       "fn": 0,
       "fp": 0,
       "precision": 1.0,
@@ -614,7 +696,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.024,
+      "elapsed_ms": 0.992,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -698,7 +780,7 @@
         "hardening/stack-canary": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.125,
+      "elapsed_ms": 0.134,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -738,7 +820,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.138,
+      "elapsed_ms": 0.136,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -780,7 +862,7 @@
         "hardening/stack-canary": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.116,
+      "elapsed_ms": 0.114,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -821,7 +903,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 5.288,
+      "elapsed_ms": 5.62,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -845,6 +927,82 @@
     },
     {
       "arch_mismatches": [],
+      "bytes": 122,
+      "callsite_max_confidence": 0.0,
+      "callsite_rows": 0,
+      "callsites_declared": 0,
+      "callsites_located": 0,
+      "chain_rows": 0,
+      "chain_violations": [],
+      "crashed": false,
+      "cwe": {
+        "hardening/pie": "CWE-693"
+      },
+      "cwe_mismatches": [],
+      "elapsed_ms": 0.132,
+      "error": "",
+      "evidence_completeness": 1.0,
+      "f1": 1.0,
+      "false_negatives": [],
+      "false_positives": [],
+      "findings": 1,
+      "fixture": "malformed_truncated_elf",
+      "fn": 0,
+      "fp": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "severity_overclaims": [],
+      "severity_understatements": [],
+      "tags": [
+        "malformed",
+        "robustness",
+        "mitigations",
+        "elf"
+      ],
+      "tp": 1,
+      "tp_keys": [
+        "hardening/pie"
+      ],
+      "unparseable_severities": []
+    },
+    {
+      "arch_mismatches": [],
+      "bytes": 337,
+      "callsite_max_confidence": 0.0,
+      "callsite_rows": 0,
+      "callsites_declared": 0,
+      "callsites_located": 0,
+      "chain_rows": 0,
+      "chain_violations": [],
+      "crashed": false,
+      "cwe": {},
+      "cwe_mismatches": [],
+      "elapsed_ms": 0.167,
+      "error": "",
+      "evidence_completeness": 1.0,
+      "f1": 1.0,
+      "false_negatives": [],
+      "false_positives": [],
+      "findings": 0,
+      "fixture": "malformed_cut_elf_symbols",
+      "fn": 0,
+      "fp": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "severity_overclaims": [],
+      "severity_understatements": [],
+      "tags": [
+        "malformed",
+        "robustness",
+        "mitigations",
+        "elf"
+      ],
+      "tp": 0,
+      "tp_keys": [],
+      "unparseable_severities": []
+    },
+    {
+      "arch_mismatches": [],
       "bytes": 514,
       "callsite_max_confidence": 0.0,
       "callsite_rows": 0,
@@ -855,7 +1013,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 4.035,
+      "elapsed_ms": 4.001,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -889,7 +1047,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.875,
+      "elapsed_ms": 0.872,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -923,7 +1081,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.07,
+      "elapsed_ms": 0.067,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -949,10 +1107,10 @@
   "review": {
     "blind_spots": 1,
     "false_alarm_rate": 0.0,
-    "findings": 49,
+    "findings": 58,
     "flagged_grounded": 0,
     "flagged_ungrounded": 16,
-    "grounded": 32,
+    "grounded": 41,
     "hallucination_recall": 0.9412,
     "ungrounded": 17,
     "violations": []
@@ -971,7 +1129,7 @@
         "fp": 0,
         "precision": 1.0,
         "recall": 1.0,
-        "tp": 1
+        "tp": 2
       },
       "hardening": {
         "f1": 1.0,
@@ -979,7 +1137,7 @@
         "fp": 0,
         "precision": 1.0,
         "recall": 1.0,
-        "tp": 55
+        "tp": 60
       },
       "packing": {
         "f1": 1.0,
@@ -1037,7 +1195,7 @@
         "fp": 0,
         "precision": 1.0,
         "recall": 1.0,
-        "tp": 14
+        "tp": 16
       },
       "CWE-693": {
         "f1": 1.0,
@@ -1045,7 +1203,7 @@
         "fp": 0,
         "precision": 1.0,
         "recall": 1.0,
-        "tp": 41
+        "tp": 44
       },
       "CWE-798": {
         "f1": 1.0,
@@ -1053,7 +1211,7 @@
         "fp": 0,
         "precision": 1.0,
         "recall": 1.0,
-        "tp": 1
+        "tp": 2
       },
       "none": {
         "f1": 1.0,
@@ -1074,7 +1232,7 @@
     "claim_defects": [],
     "crashes": 0,
     "cwe_mismatches": 0,
-    "evidence_completeness": 0.9784,
+    "evidence_completeness": 0.9817,
     "f1": 1.0,
     "false_negatives": 0,
     "false_positive_ids": [],
@@ -1082,12 +1240,12 @@
     "false_positives_on_negative_fixtures": 0,
     "false_positives_per_artifact": 0.0,
     "latency_ms": {
-      "max": 5.288,
-      "mean": 1.26,
-      "p50": 0.974,
-      "p95": 4.035,
-      "p99": 5.288,
-      "total": 27.72
+      "max": 37.221,
+      "mean": 2.568,
+      "p50": 0.992,
+      "p95": 5.62,
+      "p99": 37.221,
+      "total": 66.78
     },
     "llm": {
       "calls": 0,
@@ -1099,7 +1257,7 @@
     "recall": 1.0,
     "severity_overclaims": 0,
     "severity_understatements": 0,
-    "true_positives": 62,
+    "true_positives": 68,
     "unparseable_severities": 0
   }
 }

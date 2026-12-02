@@ -3,7 +3,7 @@
   "server": "ghidra",
   "version": "1.2.0",
   "author": "ReTrace (servers/bridge_mcp_ghidra.py, vendored from LaurieWired/GhidraMCP's 1.x bridge, Apache-2.0)",
-  "description": "Static analysis through the bundled Ghidra bridge (servers/bridge_mcp_ghidra.py), which speaks the GhidraMCP plugin's 1.x and 2.x HTTP APIs and returns one text format. This manifest ALLOW-LISTS the bundled bridge's 30 tools: a tool it does not declare is refused. An operator who points the 'ghidra' entry at the upstream GhidraMCP server keeps every tool the two share; tools only upstream has are refused until they are reviewed here. legacy_error_text stays on for the upstream 1.x bridge, which reports a failed HTTP call as ordinary text; the bundled bridge raises ToolError instead and never answers in those shapes.",
+  "description": "Static analysis through the bundled Ghidra bridge (servers/bridge_mcp_ghidra.py), which speaks the GhidraMCP plugin's 1.x and 2.x HTTP APIs and returns one text format. This manifest ALLOW-LISTS the bundled bridge's 30 tools: a tool it does not declare is refused. An operator who points the 'ghidra' entry at the upstream GhidraMCP server keeps every tool the two share; tools only upstream has are refused until they are reviewed here. Three upstream GhidraMCP 2.x tools are reviewed and listed under classify_only with their class (get_program_info, get_function_calls, read_memory: all read Ghidra's program database, never a live process); they stay refused, because the bundled bridge does not offer them. legacy_error_text stays on for the upstream 1.x bridge, which reports a failed HTTP call as ordinary text; the bundled bridge raises ToolError instead and never answers in those shapes.",
   "default_risk_class": "write_or_patch",
   "prerequisites": [
     "Ghidra with the GhidraMCP plugin (release 1.x or 2.x) enabled, listening on 127.0.0.1:8080, and the target program open"
@@ -192,6 +192,26 @@
       "capability": "Lists the code that references a string.",
       "cost": "medium",
       "timeout_seconds": 240
+    }
+  ],
+  "classify_only": [
+    {
+      "name": "get_function_calls",
+      "risk_class": "safe_read",
+      "capability": "Upstream GhidraMCP 2.x: lists a function's callers and callees, one level deep, from the Ghidra program database.",
+      "cost": "fast"
+    },
+    {
+      "name": "get_program_info",
+      "risk_class": "safe_read",
+      "capability": "Upstream GhidraMCP 2.x: names the program loaded in Ghidra (format, architecture, image base, entry points, hashes).",
+      "cost": "fast"
+    },
+    {
+      "name": "read_memory",
+      "risk_class": "safe_read",
+      "capability": "Upstream GhidraMCP 2.x: reads up to 4096 bytes of the program image as Ghidra loaded it (hex and ASCII); not a live process.",
+      "cost": "fast"
     }
   ]
 }

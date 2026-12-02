@@ -151,6 +151,75 @@ def readiness_gap(instructions: Any) -> str:
     return m.group("what") if m else ""
 
 
+#: The GhidraMCP plugin a Ghidra bridge talks to when its entry does not say (`--ghidra-server`).
+GHIDRA_PLUGIN_DEFAULT = "http://127.0.0.1:8080/"
+#: How long the plugin probe waits for a TCP connection. On loopback an open port answers at once
+#: and a closed one is refused at once; the bound only matters for a host that drops packets.
+PLUGIN_PROBE_TIMEOUT = 0.25
+#: Seconds a probe answer is reused: the Servers panel and every role report ask again.
+PLUGIN_PROBE_TTL = 5.0
+_PROBES: Dict[Tuple[str, int], Tuple[float, bool]] = {}
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _ghidra_plugin(name: str, spec: Dict[str, Any]) -> Optional[Tuple[str, int, bool]]:
+    """(host, port, remote allowed) of the plugin behind a Ghidra bridge entry, else None.
+
+    A bridge entry is one named `ghidra` or one whose script is `bridge_mcp_ghidra.py` (the
+    bundled bridge and upstream's share the name and the `--ghidra-server` flag)."""
+    from urllib.parse import urlsplit
+
+    args = [str(a) for a in (spec.get("args") or [])]
+    if name != "ghidra" and not any(os.path.basename(a) == "bridge_mcp_ghidra.py" for a in args):
+        return None
+    url = GHIDRA_PLUGIN_DEFAULT
+    for i, arg in enumerate(args):
+        if arg == "--ghidra-server" and i + 1 < len(args):
+            url = args[i + 1]
+        elif arg.startswith("--ghidra-server="):
+            url = arg.split("=", 1)[1]
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+    except ValueError:
+        return None
+    return host, port, "--allow-remote-ghidra" in args
+
+
+def ghidra_plugin_address(name: str, spec: Dict[str, Any]) -> Optional[Tuple[str, int]]:
+    """(host, port) of the GhidraMCP plugin behind a Ghidra bridge entry, when it is on this
+    machine; else None. A remote plugin is not probed, so the report never waits on the
+    network."""
+    plugin = _ghidra_plugin(name, spec)
+    return (plugin[0], plugin[1]) if plugin and plugin[0] in _LOOPBACK_HOSTS else None
+
+
+def ghidra_remote_refused(name: str, spec: Dict[str, Any]) -> bool:
+    """A Ghidra bridge pointed at a plugin on another machine without --allow-remote-ghidra:
+    the bundled bridge refuses every call (`_check_target`)."""
+    plugin = _ghidra_plugin(name, spec)
+    return bool(plugin) and plugin[0] not in _LOOPBACK_HOSTS and not plugin[2]
+
+
+def plugin_listening(host: str, port: int) -> bool:
+    """Whether something accepts a TCP connection at host:port, bounded by PLUGIN_PROBE_TIMEOUT
+    and cached for PLUGIN_PROBE_TTL. Loopback only (see `ghidra_plugin_address`)."""
+    import socket
+
+    now = time.monotonic()
+    cached = _PROBES.get((host, port))
+    if cached and now - cached[0] < PLUGIN_PROBE_TTL:
+        return cached[1]
+    try:
+        with socket.create_connection((host, port), timeout=PLUGIN_PROBE_TIMEOUT):
+            up = True
+    except OSError:
+        up = False
+    _PROBES[(host, port)] = (now, up)
+    return up
+
+
 #: `sys.platform` prefixes per catalogue `platforms` value.
 _PLATFORM_PREFIX = {"windows": "win", "macos": "darwin", "linux": "linux"}
 
@@ -511,10 +580,12 @@ class MCPHost:
             await conn.stop()
 
     def server_state(self, name: str) -> Tuple[str, str]:
-        """(state, reason) of one server, in ReTrace's words: `connected`, `offline` (it was
-        started and failed, or stopped), `disabled` (in the catalogue, not started) or
-        `not_configured`. The reason is a fixed phrase, never the error text: that can carry
-        paths and a server's own words, and it goes to a model (team.server_report)."""
+        """(state, reason) of one server, in ReTrace's words: `connected`, `degraded` (up, but
+        a dependency it reported missing, or the Ghidra plugin behind a Ghidra bridge not
+        answering on its loopback port), `offline` (it was started and failed, or stopped),
+        `disabled` (in the catalogue, not started) or `not_configured`. The reason is a fixed
+        phrase, never the error text: that can carry paths and a server's own words, and it goes
+        to a model (team.server_report)."""
         if name not in self._servers:
             return "not_configured", "not in the server catalogue"
         conn = self._conns.get(name)
@@ -527,6 +598,16 @@ class MCPHost:
             missing = getattr(conn, "missing", "")
             if missing:
                 return "degraded", f"{missing} is not installed; its tools answer an install hint"
+            # The Ghidra bridge connects whether or not Ghidra runs, and the plugin may start
+            # after it: ask the plugin's port each time (bounded, cached for a few seconds).
+            spec = self._servers.get(name) or {}
+            if ghidra_remote_refused(name, spec):
+                return "degraded", ("its --ghidra-server is not on this machine and "
+                                    "--allow-remote-ghidra is not set, so every call is refused")
+            plugin = ghidra_plugin_address(name, spec)
+            if plugin and not plugin_listening(*plugin):
+                return "degraded", ("the GhidraMCP plugin is not answering; open the target in "
+                                    "Ghidra with the plugin enabled")
             return "connected", ""
         error = (self.errors.get(name) or conn.error or "").lower()
         if not error:

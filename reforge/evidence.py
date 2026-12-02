@@ -13,8 +13,9 @@ Admission reads provenance only from these records, never from what a finding sa
 A record without `produced_by` (stored before ADR 0007) is treated as not host-produced.
 """
 import hashlib
+import itertools
 import re
-from typing import Any, Dict, Iterable, Mapping, Optional, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Union
 
 EXCERPT_CAP = 1500
 VALID_SOURCES = {"ghidra", "x64dbg", "tshark", "procmon",
@@ -223,6 +224,121 @@ RUNTIME_TOOLS: Dict[str, frozenset] = {
 }
 #: Kept for callers that only need the server families with runtime tools.
 RUNTIME_SERVERS = frozenset(RUNTIME_TOOLS)
+
+
+# --------------------------------------------------------------------------- runtime subject
+# What a runtime record says it observed, read from the same server output strings as the
+# predicates above: the process or binary it ran, code addresses (a breakpoint, a stop, a call
+# stack frame, a fault), the API it broke on or hooked, and the words of frame comments. The
+# grounded review (`engine.grounding.check_runtime_relevant`) ties these to a finding's claim
+# (advice only); nothing here judges relevance. Bounded: at most _SUBJECT_MAX of each kind, names clipped.
+_SUBJECT_MAX = 256
+_SUBJECT_NAME = 260
+_HEXVAL = re.compile(r"(?<![0-9A-Za-z_])(?:0x)?([0-9a-fA-F]{1,16})(?![0-9A-Za-z_])")
+_FRIDA_TITLE = re.compile(r"^# Trace sink: (.{1,260}?) \([^()\n]{0,400}\)$")
+_FRIDA_API = re.compile(r"^## (\S{1,128}) — \d+ calls?$", re.M)
+_FRIDA_FROM = re.compile(r"^[ \t]*called from: (0x[0-9a-fA-F]{1,16})([^\n]{0,300})", re.M)
+_TRIAGE_FAULT = re.compile(r"\bfault at (0x[0-9a-fA-F]{1,16})")
+
+
+def _hexint(value: Any) -> Optional[int]:
+    """An address the bridge printed: an int, or a `0x`-prefixed hex string (a bare word such as
+    `1234` or `add` is not read as one)."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value if value >= 0 else None
+    text = value.strip() if isinstance(value, str) else ""
+    if not text[:2].lower() == "0x":
+        return None
+    m = _HEXVAL.fullmatch(text)
+    return int(m.group(1), 16) if m else None
+
+
+def _clip_name(value: Any) -> str:
+    text = "".join(ch for ch in str(value or "") if ch.isprintable()).strip()
+    return text[:_SUBJECT_NAME]
+
+
+def _empty_subject() -> Dict[str, Any]:
+    return {"processes": [], "addresses": [], "apis": [], "words": []}
+
+
+def runtime_subject(rec: Mapping[str, Any], raw: Optional[str] = None) -> Dict[str, Any]:
+    """What a runtime record observed, from its FULL output (`raw`) or its excerpt.
+
+    Returns `{"processes", "addresses", "apis", "words"}`, each a bounded list:
+
+    * `processes`: the process image names the output attributes its events to (a Procmon event
+      query or behaviour summary), or the program a Frida trace was given (a file name, a process
+      name or a PID, as the caller passed it);
+    * `addresses`: code addresses the output observed (a breakpoint hit, the stop, call-stack
+      frames, a fault, a Frida caller);
+    * `apis`: the API a breakpoint was set on or a hook intercepted (`module!api` -> `api`);
+    * `words`: the text of call-stack frame comments and Frida caller symbols.
+
+    Only positive ties are read from these (`grounding.check_runtime_relevant`): a name that is
+    not the target's says nothing, since a query may be filtered to a child process and a
+    program may run under another name.
+    """
+    out = _empty_subject()
+    text = str(raw if raw is not None else rec.get("raw_excerpt") or "")
+    if not text.strip():
+        return out
+    server, tool = server_of(rec), tool_of(rec)
+
+    def addr(value: Any) -> None:
+        v = _hexint(value)
+        if v is not None and v not in out["addresses"] and len(out["addresses"]) < _SUBJECT_MAX:
+            out["addresses"].append(v)
+
+    def word(value: Any) -> None:
+        if len(out["words"]) < _SUBJECT_MAX:
+            out["words"].append(_clip_name(value))
+
+    try:
+        if server == "x64dbg":
+            doc = _as_json(text) or {}
+            for key in ("breakpoint", "stopped_at", "cip", "address", "api_address"):
+                addr(doc.get(key))
+            api = str(doc.get("api") or "")
+            if api:
+                out["apis"].append(_clip_name(api.split("!")[-1]))
+            entries = doc.get("entries") if isinstance(doc.get("entries"), list) else []
+            for entry in entries[:_SUBJECT_MAX]:
+                if isinstance(entry, Mapping):
+                    for key in ("addr", "from", "to"):
+                        addr(entry.get(key))
+                    if entry.get("comment"):
+                        word(entry.get("comment"))
+        elif server == "procmon":
+            doc = _as_json(text)
+            events: List[Any] = []
+            if doc is not None and tool == "procmon_query_events":
+                events = doc.get("events") if isinstance(doc.get("events"), list) else []
+            elif doc is not None and tool == "procmon_behavior_summary":
+                events = [e for key in ("process_start_events", "loaded_images_sample")
+                          for e in (doc.get(key) if isinstance(doc.get(key), list) else [])]
+            names = [_clip_name(e.get("Process_Name")) for e in events[:_SUBJECT_MAX * 4]
+                     if isinstance(e, Mapping)]
+            out["processes"] = [n for n in dict.fromkeys(names) if n][:_SUBJECT_MAX]
+        elif server == "frida":
+            m = _FRIDA_TITLE.match(_first_line(text))
+            if m:
+                out["processes"] = [_clip_name(m.group(1))]
+            out["apis"] = [_clip_name(a.group(1)) for a in
+                           itertools.islice(_FRIDA_API.finditer(text), _SUBJECT_MAX)]
+            for n, found in enumerate(_FRIDA_FROM.finditer(text)):
+                if n >= _SUBJECT_MAX:
+                    break
+                addr(found.group(1))
+                if found.group(2).strip():
+                    word(found.group(2))
+        elif server == "fuzz":
+            fault = _TRIAGE_FAULT.search(text)
+            if fault:
+                addr(fault.group(1))
+    except Exception:  # noqa: BLE001 - an output this cannot read says nothing
+        return _empty_subject()
+    return out
 
 
 class EvidenceRecord(dict):
