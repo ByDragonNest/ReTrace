@@ -20,23 +20,23 @@ from reforge.session import Session                                 # noqa: E402
 
 # ----------------------- 0.1 auth -----------------------
 def test_auth_blocks_remote_without_token():
-    assert auth.authorize("/api/status", "GET", "203.0.113.9", token_provided="",
-                          token_expected="secret", auth_required=True, trust_localhost=True) is False
+    assert bool(auth.admitted_by("/api/status", "GET", "203.0.113.9", token_provided="",
+                                 token_expected="secret", auth_required=True, trust_localhost=True)) is False
 
 
 def test_auth_allows_remote_with_token():
-    assert auth.authorize("/api/status", "GET", "203.0.113.9", token_provided="secret",
-                          token_expected="secret", auth_required=True, trust_localhost=True) is True
+    assert bool(auth.admitted_by("/api/status", "GET", "203.0.113.9", token_provided="secret",
+                                 token_expected="secret", auth_required=True, trust_localhost=True)) is True
 
 
 def test_auth_allows_loopback():
-    assert auth.authorize("/api/message", "POST", "127.0.0.1", token_provided="",
-                          token_expected="secret", auth_required=True, trust_localhost=True) is True
+    assert bool(auth.admitted_by("/api/message", "POST", "127.0.0.1", token_provided="",
+                                 token_expected="secret", auth_required=True, trust_localhost=True)) is True
 
 
 def test_auth_static_always_open():
-    assert auth.authorize("/styles.css", "GET", "203.0.113.9", token_provided="",
-                          token_expected="secret", auth_required=True, trust_localhost=False) is True
+    assert bool(auth.admitted_by("/styles.css", "GET", "203.0.113.9", token_provided="",
+                                 token_expected="secret", auth_required=True, trust_localhost=False)) is True
 
 
 # ----------------------- 0.2 path sandbox -----------------------

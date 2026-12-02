@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -459,6 +460,17 @@ class SubprocessFailed(RuntimeError):
     """The child did not complete."""
 
 
+#: Credentials a child never needs: the access token, the harness token, the Neo4j password and
+#: provider API keys (review L5). Everything else (REFORGE_STATE_DIR among it) is passed on.
+_CREDENTIAL_ENV = re.compile(r"^(REFORGE_.*(TOKEN|PASSWORD|SECRET|KEY).*|RETRACE_TOKEN|"
+                             r".*_API_KEY|.*_API_TOKEN)$", re.IGNORECASE)
+
+
+def child_environment() -> Dict[str, str]:
+    """This process's environment without the credentials in it."""
+    return {k: v for k, v in os.environ.items() if not _CREDENTIAL_ENV.match(k)}
+
+
 def run_isolated(fn_module: str, fn_name: str, payload: Optional[Dict[str, Any]] = None,
                  quotas: Optional[Quotas] = None, cwd: Optional[Path] = None,
                  args: Optional[List[Any]] = None) -> Any:
@@ -484,7 +496,8 @@ def run_isolated(fn_module: str, fn_name: str, payload: Optional[Dict[str, Any]]
     try:
         completed = subprocess.run(
             [sys.executable, "-c", _BOOTSTRAP], input=spec, capture_output=True, text=True,
-            timeout=quotas.wall_clock_seconds, cwd=str(cwd) if cwd else None, check=False)
+            timeout=quotas.wall_clock_seconds, cwd=str(cwd) if cwd else None, check=False,
+            env=child_environment())
     except subprocess.TimeoutExpired:
         # subprocess.run already killed it; say what happened rather than leaving a bare timeout.
         raise SubprocessFailed(

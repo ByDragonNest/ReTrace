@@ -664,9 +664,11 @@ def test_the_harness_token_is_refused_every_route_outside_its_permissions(
     assert err["context"]["permission"] == route_policy.ROUTE_PERMISSIONS[(method, template)]
 
 
-def test_the_harness_reaches_exactly_the_bridge_routes_retrace_mcp_uses():
-    """What `servers/retrace_mcp.py` calls, by permission: a change here is a change to what the
-    external harness may do, and must be deliberate."""
+def test_the_harness_write_surface_is_pinned():
+    """Every state-changing route the harness token reaches, by permission: a change here is a
+    change to what the external harness may do, and must be deliberate. `leads/promote`
+    (finding:write) and `session/logout` (its own session; the harness has none) are reachable
+    though `retrace_mcp` does not call them."""
     reachable = sorted((m, p) for (m, p), pol in route_policy.ROUTE_PERMISSIONS.items()
                        if pol != route_policy.PUBLIC and Permission(pol) in HARNESS_PERMISSIONS
                        and m != "GET")
@@ -676,7 +678,16 @@ def test_the_harness_reaches_exactly_the_bridge_routes_retrace_mcp_uses():
         ("POST", "/api/projects/{pid}/evidence"),
         ("POST", "/api/projects/{pid}/findings"),
         ("POST", "/api/projects/{pid}/leads/promote"),
+        ("POST", "/api/session/logout"),
     ]
+
+
+@pytest.mark.parametrize("prefix", ["/api", "/api/v1"])
+def test_logout_is_declared_and_ends_only_the_callers_session(door, prefix):
+    c = door("", loopback=True)
+    r = c.post(f"{prefix}/session/logout")
+    assert r.status_code == 200 and r.json() == {"signed_out": False}
+    assert door("", loopback=False).post(f"{prefix}/session/logout").status_code == 401
 
 
 _SESSION_ONLY_ROUTES = sorted((m, p) for (m, p), pol in route_policy.ROUTE_PERMISSIONS.items()

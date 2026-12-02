@@ -37,10 +37,14 @@ def _parse_value(raw: str) -> Any:
 def cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
 
+    import os
+
     from . import config
 
-    uvicorn.run("reforge.server:app", host=args.host or config.HOST,
-                port=args.port or config.PORT, reload=config.RELOAD)
+    host, port = args.host or config.HOST, args.port or config.PORT
+    # The sign-in link printed at start must name the address actually served.
+    os.environ["RETRACE_SERVE_HOST"], os.environ["RETRACE_SERVE_PORT"] = str(host), str(port)
+    uvicorn.run("reforge.server:app", host=host, port=port, reload=config.RELOAD)
     return 0
 
 

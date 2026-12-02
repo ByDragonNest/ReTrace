@@ -29,6 +29,9 @@ FORBIDDEN_NAMES = {
     ".reforge_secrets.json", ".reforge_harness_token", ".env", ".env.local", "servers_state.json",
     "reforge.db", "reforge.db-wal", "reforge.db-shm", ".DS_Store", "Thumbs.db",
 }
+#: Name prefixes refused like FORBIDDEN_NAMES: the harness token's temporary files
+#: (`.reforge_harness_token.<hex>.tmp`, left behind if a rotation is interrupted).
+FORBIDDEN_PREFIXES = (".reforge_harness_token.",)
 FORBIDDEN_SUFFIXES = (".pem", ".key", ".pyc", ".pyo", ".db", ".sqlite", ".sqlite3", ".wal")
 FORBIDDEN_PARTS = (
     ".git", ".pytest_cache", ".ruff_cache", ".mypy_cache", "__pycache__",
@@ -63,7 +66,7 @@ def inspect(path: Path) -> List[str]:
     for name in names:
         inner = _strip_root(name)
         leaf = inner.rsplit("/", 1)[-1]
-        if leaf in FORBIDDEN_NAMES:
+        if leaf in FORBIDDEN_NAMES or leaf.startswith(FORBIDDEN_PREFIXES):
             problems.append(f"{path.name}: forbidden file {inner}")
         elif inner.endswith(FORBIDDEN_SUFFIXES):
             problems.append(f"{path.name}: forbidden suffix {inner}")
