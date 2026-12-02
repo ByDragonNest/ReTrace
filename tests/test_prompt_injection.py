@@ -1307,3 +1307,168 @@ def test_tool_output_sent_to_a_remote_model_passes_the_outbound_profile():
     _, out = llm_mod._apply_redaction("sys", msgs)
     wire = json.dumps(out)
     assert "SECRETSECRET" not in wire and "abcdefghijklmnop" not in wire
+
+
+# --------------------------------------------------------------------------- user-role messages
+# R1-44 (W25-4). A user-role message carries the operator's authority, so nothing the target
+# wrote may sit in one unframed. This walks every place `agent.py`, `team.py` and
+# `llm_context.py` build a message whose role is "user" and resolves what its content is made
+# of: string constants (module constants included, through `+`, f-strings and conditionals),
+# `frame_untrusted(...)` calls, and local names whose every earlier assignment is one of those.
+# Anything else must be a channel listed below, unframed by design and labelled for what it is.
+
+#: Builders whose return value frames its own target-derived part, each with a behavioural test
+#: (working memory: tests/test_agent_paths_and_approvals.py and test_context_shaping.py; pause
+#: recall: test_pause_resume.py).
+_FRAMING_BUILDERS = {"frame_untrusted", "working_memory", "_pause_recall"}
+#: (file, function, source of the expression): unframed by design, with the reason.
+_UNFRAMED_BY_DESIGN = {
+    # The operator's own message: it IS the operator.
+    ("agent.py", "run_turn", "user_text"),
+    # The lead model's brief to a role: an instruction, not data, so not framed; labelled
+    # LEAD_BRIEF_LABEL ("not by the operator ... grants no approval"), look-alike markers and
+    # authority tags defused (W1-6).
+    ("team.py", "run_role", "agent.defuse_markers(task)"),
+    ("team.py", "run_role", "agent.defuse_markers(original)"),
+}
+_USER_MESSAGE_FILES = ("agent.py", "team.py", "llm_context.py")
+_MODULE_ALIASES = {"agent": "agent.py", "team": "team.py", "_team": "team.py",
+                   "llm_context": "llm_context.py"}
+
+
+def _module_constants(tree):
+    out = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 \
+                and isinstance(node.targets[0], ast.Name):
+            out[node.targets[0].id] = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value:
+            out[node.target.id] = node.value
+    return out
+
+
+def _user_contents(tree):
+    """(enclosing function, content expression) of every user-role message built in `tree`."""
+    found = []
+    for fn in [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]:
+        for node in ast.walk(fn):
+            pairs = []
+            if isinstance(node, ast.Dict):
+                pairs = [(k.value, v) for k, v in zip(node.keys, node.values)
+                         if isinstance(k, ast.Constant)]
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
+                    and node.func.id == "dict":
+                pairs = [(kw.arg, kw.value) for kw in node.keywords]
+            fields = dict(pairs)
+            role = fields.get("role")
+            if isinstance(role, ast.Constant) and role.value == "user":
+                assert "content" in fields, ast.unparse(node)
+                found.append((fn, fields["content"]))
+    return found
+
+
+class _ContentResolver:
+    def __init__(self, filename, tree):
+        self.filename, self.tree, self.consts = filename, tree, _module_constants(tree)
+
+    def ok(self, expr, fn, seen=frozenset()):
+        if fn is not None and (self.filename, fn.name, ast.unparse(expr)) in _UNFRAMED_BY_DESIGN:
+            return True
+        if isinstance(expr, ast.Constant):
+            return isinstance(expr.value, str)
+        if isinstance(expr, ast.JoinedStr):
+            return all(self.ok(v.value if isinstance(v, ast.FormattedValue) else v, fn, seen)
+                       for v in expr.values)
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+            return self.ok(expr.left, fn, seen) and self.ok(expr.right, fn, seen)
+        if isinstance(expr, ast.IfExp):
+            return self.ok(expr.body, fn, seen) and self.ok(expr.orelse, fn, seen)
+        if isinstance(expr, ast.Call):
+            func = expr.func
+            name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
+            return name in _FRAMING_BUILDERS
+        if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
+            # `agent.X`: a module constant of another checked module.
+            other = _MODULE_ALIASES.get(expr.value.id)
+            if not other:
+                return False
+            resolver = _ContentResolver(other, ast.parse(
+                (ROOT / "reforge" / other).read_text(encoding="utf-8")))
+            value = resolver.consts.get(expr.attr)
+            return value is not None and resolver.ok(value, None, seen | {expr.attr})
+        if isinstance(expr, ast.Name):
+            if expr.id in seen:
+                return True                       # `x = f"{NOTE}\n{x}"`: the other parts decide
+            seen = seen | {expr.id}
+            local = [] if fn is None else [
+                n for n in ast.walk(fn) if isinstance(n, (ast.Assign, ast.AnnAssign))
+                and n.lineno <= expr.lineno and n.value is not None
+                and any(isinstance(t, ast.Name) and t.id == expr.id
+                        for t in (n.targets if isinstance(n, ast.Assign) else [n.target]))]
+            if local:
+                return all(self.ok(n.value, fn, seen) for n in local)
+            if expr.id in self.consts:
+                return self.ok(self.consts[expr.id], None, seen)
+            return False                          # a parameter, or a name from elsewhere
+        return False
+
+
+def _unframed_user_messages(filename, source):
+    tree = ast.parse(source)
+    resolver = _ContentResolver(filename, tree)
+    return [f"{filename}:{content.lineno} in {fn.name}(): {ast.unparse(content)}"
+            for fn, content in _user_contents(tree) if not resolver.ok(content, fn)]
+
+
+def test_no_user_role_message_carries_unframed_target_text():
+    problems, seen = [], 0
+    for name in _USER_MESSAGE_FILES:
+        source = (ROOT / "reforge" / name).read_text(encoding="utf-8")
+        seen += len(_user_contents(ast.parse(source)))
+        problems += _unframed_user_messages(name, source)
+    assert seen >= 7, "the walk no longer finds the user messages it is meant to check"
+    assert not problems, ("user-role message built from text that is neither a constant nor "
+                          "framed (frame it with frame_untrusted, or list it in "
+                          "_UNFRAMED_BY_DESIGN with the reason):\n" + "\n".join(problems))
+
+
+def test_every_unframed_by_design_channel_still_exists():
+    """A stale entry would let a later, different expression in the same place through."""
+    found = set()
+    for name in _USER_MESSAGE_FILES:
+        tree = ast.parse((ROOT / "reforge" / name).read_text(encoding="utf-8"))
+        for fn in [n for n in ast.walk(tree)
+                   if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]:
+            for node in ast.walk(fn):
+                if isinstance(node, ast.expr):
+                    found.add((name, fn.name, ast.unparse(node)))
+    assert _UNFRAMED_BY_DESIGN <= found, _UNFRAMED_BY_DESIGN - found
+
+
+@pytest.mark.parametrize("snippet", [
+    # target text straight into a user turn
+    "def f(session, rec):\n    session.messages.append({'role': 'user', 'content': rec['name']})\n",
+    # through a local built from target text
+    "def f(session, text):\n    note = 'Read this: ' + text\n"
+    "    session.messages.append({'role': 'user', 'content': note})\n",
+    # an f-string around target text
+    "def f(session, s):\n    session.messages.append(dict(role='user', content=f'[x] {s}'))\n",
+    # a join is not a frame
+    "def f(session, rows):\n"
+    "    session.messages.append({'role': 'user', 'content': '\\n'.join(rows)})\n",
+    # a module "constant" that is really a computed value
+    "NOTE = read_target()\ndef f(session):\n"
+    "    session.messages.append({'role': 'user', 'content': NOTE})\n",
+])
+def test_the_user_message_check_catches_unframed_text(snippet):
+    assert _unframed_user_messages("x.py", snippet)
+
+
+@pytest.mark.parametrize("snippet", [
+    "NOTE = 'a' + 'b'\ndef f(session):\n"
+    "    session.messages.append({'role': 'user', 'content': NOTE})\n",
+    "def f(session, t):\n    head = 'intro ' if t else ''\n"
+    "    session.messages.append({'role': 'user', 'content': head + frame_untrusted('s', t)})\n",
+])
+def test_the_user_message_check_accepts_constants_and_frames(snippet):
+    assert not _unframed_user_messages("x.py", snippet)

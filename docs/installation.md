@@ -139,6 +139,7 @@ shipped default and never the value of a lower layer:
 | `unmanifested_risk_floor` | `write_or_patch` |
 | `auth_required` / `auth_trust_localhost` | `true` / `false` |
 | `allow_outside_workspace` / `allow_unisolated_execution` | `false` / `false` |
+| `approval_timeout_minutes` | `5` |
 | `cors_allow_origins` / `external_roots` | none |
 | `llm_provider` | `none` (no model; deterministic analysis still runs) |
 | `oidc_audience` / `oidc_roles_claim` / `oidc_role_map` / `oidc_default_role` | empty: bearer tokens are refused until the audience is set |
@@ -262,7 +263,19 @@ Two settings decide whether a tool call that runs the target (`dynamic_execution
   approval card says the target will run unisolated on this machine and names the binary in its
   own field. With a VM target, `autonomous` runs it without asking. After three denials of
   running the target in one turn, ReTrace stops asking and refuses further runs until the next
-  message.
+  message. The card shows the SHA-256 of the file that will run and, when the file carries one,
+  its code-signing identity (Mach-O identifier and team id, or the Authenticode signer's name),
+  read by ReTrace from the file itself and labelled unverified: anyone can sign with any name.
+- the **approval timeout** (`approval_timeout_minutes`, default 30, 1 to 1440): a card nobody
+  answers in that time expires and its call is **not run**. The model is told to record the
+  hypothesis with the runtime check that would confirm it (`missing_validation_steps`, shown in
+  the report as "Still to validate"), and ReTrace asks nothing else in that turn: nobody is
+  there to answer. An unreadable value falls back to 5 minutes.
+- **project paths**: a tool argument the model chooses may not name a file under another
+  project's workspace directory (its uploads, artifacts, evidence). Such a call is refused
+  before any approval is asked, whatever its argument name, nested lists and command lines
+  included. The project's own target is always usable, even when the analyst set it to a file
+  another project uploaded.
 
 | project mode | safe | assisted | autonomous, no VM (today) | autonomous, VM |
 |---|---|---|---|---|

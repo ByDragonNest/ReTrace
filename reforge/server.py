@@ -823,8 +823,11 @@ def require_path_project(request: Request, raw_path: str, *, own_project: str = 
         resolved = workspace.safe_resolve(raw_path, must_exist=False)
     except UnsafePathError as exc:
         raise HTTPException(400, f"invalid path: {exc}")
-    name = workspace.project_of_path(resolved)
-    if name and name != own_project:
+    # The shared check (`workspace.foreign_project`, also the agent's): which workspace entry
+    # other than `own_project` the file lies under. The API then lets through a live project the
+    # caller can see; the agent lets through none.
+    name = workspace.foreign_project(resolved, own_project)
+    if name:
         permission = _declared_permission(request)
         if not workspace.is_project_id(name) or store.get(name) is None:
             actor = require(request, permission)

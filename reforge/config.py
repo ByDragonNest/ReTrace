@@ -348,6 +348,7 @@ def _export() -> None:
         MAX_PROJECT_BYTES=s.max_project_bytes,
         MIN_FREE_DISK_BYTES=s.min_free_disk_bytes,
         ALLOW_UNISOLATED_EXECUTION=s.allow_unisolated_execution,
+        APPROVAL_TIMEOUT_MINUTES=s.approval_timeout_minutes,
         UNMANIFESTED_RISK_FLOOR=s.unmanifested_risk_floor,
         TOOL_CALL_TIMEOUT=s.tool_call_timeout,
         TOOL_OUTPUT_MAX_CHARS=s.tool_output_max_chars,
@@ -388,6 +389,7 @@ EXTERNAL_ROOTS: list = list(SETTINGS.external_roots)
 LOCAL_MODEL_HOSTS: list = list(SETTINGS.local_model_hosts)
 UNMANIFESTED_RISK_FLOOR: str = SETTINGS.unmanifested_risk_floor
 ALLOW_UNISOLATED_EXECUTION: bool = SETTINGS.allow_unisolated_execution
+APPROVAL_TIMEOUT_MINUTES: int = SETTINGS.approval_timeout_minutes
 LOG_FORMAT: str = SETTINGS.log_format
 CORS_ALLOW_ORIGINS: list = list(SETTINGS.cors_allow_origins)
 RATE_LIMIT_PER_MINUTE: int = SETTINGS.rate_limit_per_minute
