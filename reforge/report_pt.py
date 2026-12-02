@@ -35,7 +35,7 @@ from collections import Counter
 from typing import Any, Dict, List
 
 from . import findings as fx
-from .report_export import disarm_emphasis, escape_cell, lead_escape
+from .report_export import disarm_emphasis, escape_cell, escape_inline_html, lead_escape
 from .session import Session
 
 CLASSIFICATION = "INTERNAL USE — CONFIDENTIAL"
@@ -152,11 +152,13 @@ def _neutral(text: Any) -> str:
     (`disarm_emphasis`, one linear pass), which the exporters print back as `*` / `_`;
     `[x](https://...)` is not a link (`](` is split), and a backtick becomes an apostrophe. A `*`
     that pairs with nothing (`char *buf`, `*argv[1] into char *buf`) and `__`
-    (`__vsnprintf_wrapper`) are left alone, so a symbol survives byte for byte. Never used for a
-    location or a symbol name: those go through `_code`.
+    (`__vsnprintf_wrapper`) are left alone, so a symbol survives byte for byte. `<` and `&` are
+    escaped (`escape_inline_html`), so a CommonMark reader renders no HTML, autolink or
+    character reference of the writer's. Never used for a location or a symbol name: those go
+    through `_code`.
     """
     t = disarm_emphasis(_one_line(_strip_controls(str(text or ""))))
-    return t.replace("`", "'").replace("](", "] (")
+    return escape_inline_html(t.replace("`", "'").replace("](", "] ("))
 
 
 def _prose_text(text: Any, trusted: bool = False) -> str:
@@ -171,9 +173,11 @@ def _prose_text(text: Any, trusted: bool = False) -> str:
     - every line after the first, which follows the label, has its first character escaped
       when it would open a heading, a callout, a table row, a list item, an ordered list, a
       rule, an HTML block or a fence (`lead_escape`); the exporters print it as text;
-    - unless `trusted` (the analyst's own text, W1-10 review C5), emphasis is disarmed across
-      the whole text, as CommonMark pairs it across lines, and `](` is split (`_inert_lines`),
-      so no bold label, emphasis or link of its own.
+    - unless `trusted` (the analyst's own text, W1-10 review C5): ReTrace's label phrases are
+      quoted (`neutralise_labels`, `QUOTED_WORDS`: target strings reach this text), emphasis is
+      disarmed across the whole text, as CommonMark pairs it across lines, `](` is split
+      (`_inert_lines`), and `<` and `&` are escaped (`escape_inline_html`), so no bold label,
+      emphasis, link or HTML of its own.
     Leading and trailing blank lines are dropped.
     """
     raw = str(text if text is not None else "").replace("\r\n", "\n").replace("\r", "\n")
@@ -182,9 +186,12 @@ def _prose_text(text: Any, trusted: bool = False) -> str:
         lines.pop(0)
     while lines and not lines[-1].strip():
         lines.pop()
-    if not trusted:
-        lines = _inert_lines(lines)
-    return "\n".join(lines[:1] + [lead_escape(line) for line in lines[1:]])
+    if trusted:
+        return "\n".join(lines[:1] + [lead_escape(line) for line in lines[1:]])
+    lines = _inert_lines(neutralise_labels("\n".join(lines), QUOTED_WORDS).split("\n"))
+    return "\n".join([escape_inline_html(ln) for ln in lines[:1]]
+                     + [lead_escape(escape_inline_html(ln, keep_lead_lt=True))
+                        for ln in lines[1:]])
 
 
 def _inert_lines(lines: List[str]) -> List[str]:
@@ -197,8 +204,10 @@ def _inert_lines(lines: List[str]) -> List[str]:
 
 
 def _inert_line(line: Any) -> str:
-    """One line of prose the report did not write, its code spans kept (see `_inert_lines`)."""
-    return _inert_lines([defang_backticks(_strip_controls(_one_line(line)))])[0]
+    """One line of prose the report did not write, its code spans kept (see `_inert_lines`),
+    ReTrace's label phrases quoted (`QUOTED_WORDS`) and `<`, `&` escaped."""
+    text = neutralise_labels(defang_backticks(_strip_controls(_one_line(line))), QUOTED_WORDS)
+    return escape_inline_html(_inert_lines([text])[0])
 
 
 def _trusted_line(text: Any) -> str:
@@ -220,7 +229,7 @@ def _owner_line(f: Dict[str, Any], value: Any) -> str:
         return _model_text(value, f.get("evidence_refs"))
     if _is_analyst(f):
         return _trusted_line(value)
-    return _neutral(value)
+    return _neutral(neutralise_labels(_one_line(_strip_controls(str(value or ""))), QUOTED_WORDS))
 
 
 def _code(text: Any) -> str:
@@ -272,110 +281,113 @@ def _ident(text: Any, n: int = 80) -> str:
 
 #: What follows a ReTrace label phrase found inside text the AI model wrote (R1-34).
 MODEL_WORDS = "(as the model wrote it)"
+#: What follows one found inside other text the report did not write: an analyzer's prose, which
+#: can carry strings of the target (W25-6 review L6).
+QUOTED_WORDS = "(quoted text, not a ReTrace label)"
 
-#: ReTrace's own label phrases: the words the report uses for the engine's verdict and for who
-#: produced a record. Matched case-insensitively on the folded text (`_fold`), so a Cyrillic
-#: "е" or a full-width letter does not get one past. "Engine review" takes the verdict word
-#: after it when there is one ("Engine review: no objection").
+#: Identifier boundaries on the folded text: a label phrase is never part of a symbol
+#: (`ERROR_REJECTED`, `PROBABLE_CAUSE`, `engine_verified` stay as they are).
+_B = r"(?<![A-Za-z0-9_])"
+_E = r"(?![A-Za-z0-9_])"
+#: ReTrace's own label phrases, as the report and the hand-off export write them, matched
+#: case-insensitively on the folded text (`textfold.fold`: look-alike letters, odd spaces and
+#: dashes read as what they print). Only the forms ReTrace writes: "The script engine verified
+#: the signature" is not one ("verified by the engine" is), nor is "the template engine
+#: applied no escaping".
 _LABEL_RX = _re.compile(
-    r"engine[\s_-]*review(?:\s*[:.\-–—]\s*(?:agrees|disagrees|applied|no\s+objection|"
+    _B + r"(?:"
+    r"engine(?:['’]s)?[\s-]*review(?:\s*[:.-]\s*(?:agrees|disagrees|applied|no\s+objection|"
     r"not\s+recorded))?"
-    r"|(?:not\s+)?(?:verified|checked|confirmed|justified)\s+by\s+the\s+(?:deterministic\s+)?"
-    r"engine"
-    r"|engine[\s_-]*(?:justified|verdict|verified|applied)"
-    r"|analyst[\s_-]*assessed"
+    r"|engine\s*:\s*(?:agrees|disagrees|applied|no\s+objection)"
+    r"|engine-+(?:justified|confirmed|verified)"
+    r"|engine\s+verdict\s*:"
+    r"|deterministic\s+review\s*:"
+    r"|(?:not\s+)?(?:verified|confirmed|validated)\s+by\s+(?:the\s+)?"
+    r"(?:retrace(?:\s+engine)?|(?:deterministic\s+)?engine)"
+    r"|analyst-+assessed"
     r"|produced\s+by\s+retrace"
     r"|posted\s+by\s+an\s+external\s+agent"
     r"|status\s+(?:authority|capped)"
-    r"|refuted\s+by\s*:", _re.I)
-#: The engine's status labels, as the report prints them (`engine.status`). Case-sensitive: the
-#: word "hypothesis" in a sentence is not the label HYPOTHESIS.
+    r"|status\s+kept\s+as\s+declared"
+    r"|model\s+dispute"
+    r"|(?:refuted|claimed)\s+by\s*:"
+    r"|written\s+by\s+the\s+analyst"
+    r"|recorded\s+by\s+an\s+analyzer"
+    r"|authored\s+by\s+the\s+ai\s+model"
+    r")" + r"(?![A-Za-z0-9_])", _re.I)
+#: The engine's status labels (`engine.status`). CONFIRMED with DYNAMIC or STATIC in any case and
+#: with any short run of separators between ("Confirmed (dynamic)", "CONFIRMED / STATIC"), but
+#: not across a sentence or a list ("confirmed, static analysis"); the single words only in
+#: capitals: the word "hypothesis" in a sentence is not the label HYPOTHESIS.
 _STATUS_LABEL_RX = _re.compile(
-    r"(?<![A-Za-z0-9])(?:CONFIRMED[\s_-]?(?:DYNAMIC|STATIC)|PROBABLE|HYPOTHESIS|INDICATOR|"
-    r"OBSERVATION|REJECTED)(?![A-Za-z0-9])")
+    _B + r"(?:(?i:confirmed(?:[^\w,.!?;]|_){0,6}?(?:dynamic|static))"
+    r"|CONFIRMED|PROBABLE|HYPOTHESIS|INDICATOR|OBSERVATION|REJECTED)" + _E)
 
 
-#: Cyrillic and Greek capitals and letters that print like Latin ones, folded to them. The same
-#: table as `agent._CONFUSABLES` (the marker defuser), copied so the reporting path does not
-#: import the agent; `tests/test_report_honesty.py` keeps the two equal.
-_CONFUSABLES = str.maketrans({
-    "\u0410": "A", "\u0412": "B", "\u0415": "E", "\u041a": "K", "\u041c": "M", "\u041d": "H",
-    "\u041e": "O", "\u0420": "P", "\u0421": "C", "\u0422": "T", "\u0423": "Y", "\u0425": "X",
-    "\u0405": "S", "\u0406": "I", "\u0408": "J", "\u0500": "D", "\u0430": "a", "\u0435": "e",
-    "\u043e": "o", "\u0440": "p", "\u0441": "c", "\u0443": "y", "\u0445": "x", "\u0455": "s",
-    "\u0456": "i", "\u0458": "j", "\u0501": "d", "\u051b": "q", "\u051c": "W", "\u051d": "w",
-    "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z", "\u0397": "H", "\u0399": "I",
-    "\u039a": "K", "\u039c": "M", "\u039d": "N", "\u039f": "O", "\u03a1": "P", "\u03a4": "T",
-    "\u03a5": "Y", "\u03a7": "X", "\u03bf": "o", "\u03bd": "v", "\u03b9": "i", "\u03ba": "k",
-    "\u03c4": "t", "\u03c1": "p", "\u03c5": "u",
-})
-
-
-def _fold(text: str) -> tuple:
-    """`text` as a reader sees its letters (NFKC, format and combining characters dropped,
-    Cyrillic and Greek look-alikes folded to Latin), with the index in `text` of each folded
-    character, so a match in the folded text maps back to a span of the original."""
-    import unicodedata
-    out: List[str] = []
-    where: List[int] = []
-    for i, ch in enumerate(text):
-        for c in unicodedata.normalize("NFKC", ch):
-            if unicodedata.category(c) in ("Cf", "Mn", "Me"):
-                continue
-            out.append(c.translate(_CONFUSABLES))
-            where.append(i)
-    return "".join(out), where
-
-
-def neutralise_labels(text: str) -> str:
-    """Text the AI model wrote with every ReTrace label phrase in it quoted and attributed:
-    "Engine review: agrees." becomes "“Engine review: agrees” (as the model wrote it)." (R1-34).
-
-    The report prints the engine's verdict, the producer of each record and each status in
-    those words; inside model text they would read as ReTrace's own ("Possibly. Engine review:
-    agrees. The evidence supports CONFIRMED_DYNAMIC."). The claim filter keeps such a sentence
-    (it is not an overclaim by its words), so the report marks it instead: the words stay, a
-    reader sees they are the model's. One pass, linear in the text."""
-    text = str(text or "")
-    if not text:
-        return text
-    folded, where = _fold(text)
-    spans = [(m.start(), m.end()) for rx in (_LABEL_RX, _STATUS_LABEL_RX)
-             for m in rx.finditer(folded) if m.end() > m.start()]
-    if not spans:
-        return text
+def _label_spans(text: str) -> List[List[int]]:
+    """Spans of `text` that are ReTrace label phrases (merged when they touch)."""
+    from .textfold import fold
+    folded, where = fold(text)
+    spans = sorted((where[m.start()], where[m.end() - 1] + 1)
+                   for rx in (_LABEL_RX, _STATUS_LABEL_RX)
+                   for m in rx.finditer(folded) if m.end() > m.start())
     merged: List[List[int]] = []
-    for a, b in sorted(spans):
+    for a, b in spans:
         if merged and a <= merged[-1][1]:
             merged[-1][1] = max(merged[-1][1], b)
         else:
             merged.append([a, b])
+    return merged
+
+
+def neutralise_labels(text: str, marker: str = MODEL_WORDS, strip: bool = False) -> str:
+    """Text the report did not write with every ReTrace label phrase in it quoted and attributed:
+    "Engine review: agrees." becomes "“Engine review: agrees” (as the model wrote it)."
+    (R1-34).
+
+    The report prints the engine's verdict, the producer of each record and each status in
+    those words; inside other text they would read as ReTrace's own ("Possibly. Engine review:
+    agrees. The evidence supports CONFIRMED_DYNAMIC."). The claim filter keeps such a sentence
+    (it is not an overclaim by its words), so the report marks it instead: the words stay, a
+    reader sees whose they are. `marker` names the writer (`MODEL_WORDS`, `QUOTED_WORDS`).
+    `strip` removes the phrases instead, for a title (a heading and the table of contents carry
+    no marker; the report prints the real status beside it). Linear in the text."""
+    text = str(text or "")
+    if not text:
+        return text
+    spans = _label_spans(text)
+    if not spans:
+        return text
     out: List[str] = []
     pos = 0
-    for a, b in merged:
-        start, end = where[a], where[b - 1] + 1
+    for start, end in spans:
         out.append(text[pos:start])
-        out.append(f"“{text[start:end]}” {MODEL_WORDS}")
+        if not strip:
+            out.append(f"“{text[start:end]}” {marker}")
         pos = end
     out.append(text[pos:])
-    return "".join(out)
+    joined = "".join(out)
+    return " ".join(joined.split()) if strip else joined
 
 
-def _model_text(text: Any, known: Any = ()) -> str:
+def _model_text(text: Any, known: Any = (), clip: int = 0, title: bool = False) -> str:
     """Text the AI model wrote, made safe to print inside a labelled line.
 
     The unsupported-claim filter (`claims.review`, which drops overclaims, fabricated context and
     citations of evidence ids that do not exist), newline collapsing, ReTrace's own label
-    phrases quoted and attributed (`neutralise_labels`), and `_neutral`, so the text cannot
-    render a bold label, a link or a code span of its own. Returns "" when nothing survives the
-    filter.
+    phrases quoted and attributed (`neutralise_labels`; removed from a `title`), and `_neutral`,
+    so the text cannot render a bold label, a link, a code span or HTML of its own. `clip`
+    shortens the filtered text BEFORE the phrases are quoted, so no cut falls inside a quoted
+    phrase and its attribution. Returns "" when nothing survives the filter.
     """
     from .engine import claims
     flat = _one_line(text)
     if not flat:
         return ""
-    clean = claims.review(flat, {str(r) for r in known or []})["clean_text"]
-    return _neutral(neutralise_labels(_strip_controls(clean)))
+    clean = _strip_controls(claims.review(flat, {str(r) for r in known or []})["clean_text"])
+    if clip:
+        clean = _clip(clean, clip)
+    return _neutral(neutralise_labels(clean, strip=title))
 
 
 def _origin_label(origin: Any) -> str:
@@ -392,7 +404,7 @@ def _is_model(f: Dict[str, Any]) -> bool:
 def _title(f: Dict[str, Any]) -> str:
     """A finding's title as the report prints it. The AI model's passes the claim filter."""
     if _is_model(f):
-        return (_model_text(f.get("title"), f.get("evidence_refs"))
+        return (_model_text(f.get("title"), f.get("evidence_refs"), title=True)
                 or "(title removed by the unsupported-claim filter)")
     return _owner_line(f, f.get("title")) or "(no title)"
 
@@ -408,11 +420,17 @@ def _text_cell(f: Dict[str, Any], key: str, n: int) -> str:
     v = f.get(key)
     if isinstance(v, (list, tuple)):
         v = v[0] if v else ""
-    text = (_model_text(v, f.get("evidence_refs")) if _is_model(f)
-            else _trusted_line(v) if _is_analyst(f) else _inert_line(v))
+    # Clipped BEFORE label phrases are quoted and characters escaped: a cut never falls inside
+    # a quoted phrase and drops its attribution, nor between a backslash and what it escapes.
+    if _is_model(f):
+        text = _model_text(v, f.get("evidence_refs"), clip=n)
+    elif _is_analyst(f):
+        text = _clip(_trusted_line(v), n)
+    else:
+        text = _inert_line(_clip(_one_line(_strip_controls(str(v or ""))), n))
     if not text:
         return "—"
-    return _clip(text, n) + (" (model)" if _is_model(f) else "")
+    return text + (" (model)" if _is_model(f) else "")
 
 
 def _cwe_str(f, default="—") -> str:
@@ -1721,7 +1739,7 @@ def _provenance(f: Dict[str, Any], rv: Dict[str, Any], index: Dict[str, Any]) ->
     blocked = [str(b) for b in f.get("blocked_enrichment") or []]
     if blocked:
         # The entries quote field names the writer chose: one line, clipped, neutralised.
-        shown = "; ".join(_clip(_neutral(b), 100) for b in blocked[:5])
+        shown = "; ".join(_neutral(_clip(_one_line(b), 100)) for b in blocked[:5])
         more = f"; and {len(blocked) - 5} more" if len(blocked) > 5 else ""
         L.append(f"- Blocked at admission ({len(blocked)}; field names as the writer supplied "
                  f"them): {shown}{more}.")
@@ -2106,7 +2124,7 @@ def _appendices(session: Session, rv: Dict[str, Any]) -> List[str]:
             # and a code span (W1-10 review S4).
             L.append(_row(_ident(e.get("id"), 40) or "?", _neutral(e.get("source", "?")),
                           _code(loc) if loc != "—" else loc,
-                          _clip(_neutral(e.get("summary") or ""), 90)))
+                          _neutral(_clip(_one_line(e.get("summary")), 90))))
         L += [""] + _cited_excerpts(evs, rv)
     else:
         L.append(none_ev if not others else "No evidence record is cited by a finding in this "
@@ -2126,16 +2144,75 @@ def _appendices(session: Session, rv: Dict[str, Any]) -> List[str]:
     return L + [""]
 
 
+#: Role reports a project keeps (`Session.to_dict`): with this many on record, earlier ones may
+#: have been dropped.
+ROLE_REPORTS_KEPT = 200
+
+#: What each built-in team role does, in the client's terms, and what its absence means for
+#: coverage (W25-6 mission review: capability first, tools second). A role of the operator's own
+#: is named by its id.
+ROLE_CAPABILITY = {
+    "recon": ("Reconnaissance of the binary (mitigations, imports and dangerous calls, embedded "
+              "libraries, hard-coded secrets)",
+              "The attack-surface map and the inventory of embedded components may be "
+              "incomplete."),
+    "deployment": ("Review of the deployment (install-directory and file permissions, services, "
+                   "configuration files, DLL search order, drivers)",
+                   "Weaknesses in how the application is installed and configured may be "
+                   "under-represented."),
+    "reconstruct": ("Reconstruction of the decompiled code (symbol and type recovery)",
+                    "Where decompilation was poor, code may have been read with less context."),
+    "static": ("Static source-to-sink analysis",
+               "Weaknesses found by tracing input to dangerous calls in the code may be "
+               "under-represented."),
+    "dynamic": ("Runtime (dynamic) validation",
+                "Weaknesses that only runtime testing confirms may be under-represented, and no "
+                "finding can be confirmed at runtime."),
+    "artifacts": ("Analysis of uploaded captures (process-monitor and network traces)",
+                  "Behaviour visible only in such captures was not examined."),
+    "validator": ("Adversarial validation review of the recorded findings",
+                  "The findings were not challenged by a separate validation pass."),
+}
+#: What each server is for, in the client's terms.
+SERVER_PURPOSE = {
+    "ghidra": "decompilation", "x64dbg": "debugger", "frida": "instrumentation",
+    "fuzz": "fuzzing", "reach": "reachability analysis",
+    "attack_surface": "attack-surface mapping",
+    "hardening": "mitigation audit", "crypto": "cryptography checks",
+    "sbom": "component inventory", "bindiff": "version comparison", "driver": "driver analysis",
+    "winsec": "Windows permission checks", "procmon": "process-monitor analysis",
+    "tshark": "network-capture analysis",
+}
+#: A server state in words (`team.server_report`).
+_STATE_WORDS = {"offline": "offline", "degraded": "degraded",
+                "disabled": "disabled", "not_configured": "not configured"}
+
+
+def _role_label(role: Any) -> str:
+    name = str(role or "")
+    if name in ROLE_CAPABILITY:
+        return ROLE_CAPABILITY[name][0]
+    return f"The `{_ident(name, 40) or '?'}` analysis activity"
+
+
+def _server_label(server: Any) -> str:
+    name = _ident(server, 40) or "?"
+    purpose = SERVER_PURPOSE.get(str(server or ""))
+    return f"{purpose} ({name})" if purpose else f"the `{name}` tool"
+
+
 def analysis_coverage(session) -> Dict[str, Any]:
     """What the team's roles and their servers covered, from the role reports (R2-19b).
 
-    Only for a project run in team mode (a role report is on record, or the project's mode is
-    `team`); a single-agent project returns `team_mode: False` and nothing else is listed.
+    Only for a project run in team mode (a role report is on record, or the project runs in
+    team mode, `team.effective_mode`); otherwise `team_mode: False` and nothing else is listed.
     - `roles_run`: each role with a report, its delegations, and whether its last one paused
       (waiting for the operator, not finished);
     - `roles_not_run`: the roles of the current roster with no report, and the servers each
       names. A delegation refused because none of a role's servers was connected leaves no
       report, so it is counted here;
+    - `reports_trimmed`: as many reports as a project keeps are on record (`ROLE_REPORTS_KEPT`),
+      so a role in `roles_not_run` may have run before the oldest one;
     - `servers_not_connected`: per role and server, the delegations in which the server was not
       connected (offline, degraded, disabled, not configured) with the states and the fixed
       reasons the host gave (`team.server_report`), and the delegations recorded;
@@ -2143,14 +2220,19 @@ def analysis_coverage(session) -> Dict[str, Any]:
       server rows, for which no server state is known.
     """
     reports = [r for r in getattr(session, "role_reports", None) or [] if isinstance(r, dict)]
-    team_mode = bool(reports) or getattr(session, "agent_mode", None) == "team"
+    try:
+        from . import team as _team
+        team_mode = bool(reports) or _team.effective_mode(session) == "team"
+    except Exception:  # noqa: BLE001 - the stored mode is the fallback
+        _team = None
+        team_mode = bool(reports) or getattr(session, "agent_mode", None) == "team"
     out: Dict[str, Any] = {"team_mode": team_mode, "roles_run": [], "roles_not_run": [],
+                           "reports_trimmed": len(reports) >= ROLE_REPORTS_KEPT,
                            "servers_not_connected": [], "delegations_without_server_record": 0}
     if not team_mode:
         return out
     try:
-        from . import team as _team
-        roster = _team.load_roles()
+        roster = _team.load_roles() if _team is not None else {}
     except Exception:  # noqa: BLE001 - the report still lists what the reports show
         roster = {}
     by_role: Dict[str, List[Dict[str, Any]]] = {}
@@ -2190,44 +2272,62 @@ def analysis_coverage(session) -> Dict[str, Any]:
     return out
 
 
-def _coverage_lines(cov: Dict[str, Any]) -> List[str]:
-    """Appendix C's coverage limits of a team run (`analysis_coverage`): roles not run, roles
-    paused, and servers not fully available to a role (offline, degraded, ...). Names are identifiers (`_ident`); the host's reasons
-    are fixed phrases, printed neutralised. [] for a single-agent project."""
+def _coverage_lines(cov: Dict[str, Any], handoff: bool = False) -> List[str]:
+    """The coverage limits of a team run (`analysis_coverage`), for Appendix C: each limit as
+    the capability first (`ROLE_CAPABILITY`, `SERVER_PURPOSE`), then the tools, then what it
+    means for coverage. `handoff` (the analyst's export) adds the role ids and how a refused
+    delegation is counted. Names are identifiers (`_ident`); the host's reasons are fixed
+    phrases, printed neutralised. [] for a single-agent project."""
     if not cov.get("team_mode"):
         return []
-    L = ["**Analysis coverage (team mode).** What the AI roles could examine depends on the "
-         "roles the lead delegated to and on the servers each had. What a role not run, or a "
-         "server not connected, would have examined is not covered by this report.", ""]
-    if cov["roles_not_run"]:
-        parts = []
-        for r in cov["roles_not_run"]:
-            servers = ", ".join(f"`{s}`" for s in (_ident(x, 40) for x in r["servers"]) if s)
-            parts.append(f"`{_ident(r['role'], 40) or '?'}`"
-                         + (f" (its servers: {servers})" if servers else ""))
-        L.append("- Roles not run (no delegation to them is on record; a delegation refused "
-                 "because none of the role's servers was connected leaves none): "
-                 + "; ".join(parts) + ".")
-    paused = [r["role"] for r in cov["roles_run"] if r["paused"]]
-    if paused:
-        L.append("- Roles whose last delegation paused, waiting for the operator, and did not "
-                 "finish: " + ", ".join(f"`{_ident(p, 40) or '?'}`" for p in paused) + ".")
+    L = ["**Analysis coverage.** What this assessment examined depends on which analysis "
+         "activities ran and on the tools each had available. What an activity that did not "
+         "run, or a tool that was not available, would have examined is not covered by this "
+         "report.", ""]
+    for r in cov["roles_not_run"]:
+        servers = [x for x in r["servers"] if _ident(x, 40)]
+        needs = ", ".join(_server_label(x) for x in servers)
+        what = ROLE_CAPABILITY.get(r["role"], ("", ""))[1]
+        where = ("not on record among the last "
+                 f"{ROLE_REPORTS_KEPT} analysis runs (it may have run earlier)"
+                 if cov.get("reports_trimmed") else "not performed in this assessment")
+        L.append(f"- {_role_label(r['role'])} was {where}"
+                 + (f" (it uses: {needs})" if needs else "") + "."
+                 + (f" {what}" if what else "")
+                 + (f" Role `{_ident(r['role'], 40) or '?'}`." if handoff else ""))
+    for r in cov["roles_run"]:
+        if r["paused"]:
+            L.append(f"- {_role_label(r['role'])} was started but did not finish: it was "
+                     "waiting for an operator action."
+                     + (f" Role `{_ident(r['role'], 40) or '?'}`." if handoff else ""))
     for s in cov["servers_not_connected"]:
-        states = ", ".join(f"{st.replace('_', ' ')} in {n}"
+        states = ", ".join(f"{_STATE_WORDS.get(st, _ident(st, 30) or '?')} in {n}"
                            for st, n in sorted(s["states"].items()))
-        reasons = "; ".join(_clip(_neutral(x), 80) for x in s["reasons"][:3])
-        L.append(f"- Role `{_ident(s['role'], 40) or '?'}`: server "
-                 f"`{_ident(s['server'], 40) or '?'}` was not fully available in "
-                 f"{s['not_connected']} of "
-                 f"{_plural(s['delegations'], 'delegation', 'delegations')} ({states})"
-                 + (f"; reason given by the host: {reasons}" if reasons else "") + ".")
+        reasons = "; ".join(_neutral(_clip(_one_line(x), 80)) for x in s["reasons"][:3])
+        tool = _server_label(s["server"])
+        L.append(f"- {tool[:1].upper() + tool[1:]} was not fully available during "
+                 f"{s['not_connected']} of {s['delegations']} "
+                 f"{'run' if s['delegations'] == 1 else 'runs'} of "
+                 f"{_role_label(s['role'])[:1].lower() + _role_label(s['role'])[1:]} "
+                 f"({states})" + (f"; reported reason: {reasons}" if reasons else "")
+                 + (". What it would have shown in that run is not covered."
+                    if s["not_connected"] == 1 else
+                    ". What it would have shown in those runs is not covered.")
+                 + (f" Role `{_ident(s['role'], 40) or '?'}`, server "
+                    f"`{_ident(s['server'], 40) or '?'}`." if handoff else ""))
     if cov["delegations_without_server_record"]:
         n = cov["delegations_without_server_record"]
-        L.append(f"- Server states are not recorded for {_plural(n, 'delegation', 'delegations')}"
-                 " (made before role reports recorded them).")
-    if not (cov["roles_not_run"] or paused or cov["servers_not_connected"]
-            or cov["delegations_without_server_record"]):
-        L.append("- Every role of the roster ran, and each had all its servers connected.")
+        L.append("- Tool availability is not recorded for "
+                 f"{_plural(n, 'analysis run', 'analysis runs')} (made before ReTrace recorded "
+                 "it).")
+    if not (cov["roles_not_run"] or any(r["paused"] for r in cov["roles_run"])
+            or cov["servers_not_connected"] or cov["delegations_without_server_record"]):
+        L.append("- All planned analysis activities ran with their tools available.")
+    if handoff:
+        L.append("- How this is counted: a delegation to a role is refused, and leaves no role "
+                 "report, when none of the role's servers is connected; such a role is listed "
+                 "as not performed. Single-agent runs record no role reports, so no limit is "
+                 "stated for them.")
     return L + [""]
 
 
@@ -2374,7 +2474,8 @@ async def generate(session: Session, lang: str | None = None) -> str:
     The structure, numbers, tables and CVSS mapping are always deterministic, and built in a
     worker thread from a snapshot of the project. If an LLM provider is configured AND
     `config.REPORT_USE_LLM_ENRICHMENT` is enabled, an optional AI-assisted management summary and
-    remediation plan are appended (`ai_appendix`) — purely additive. The call that drafts them is recorded in the
+    remediation plan are appended (`ai_appendix`) — purely additive. The call that drafts them
+    is recorded in the
     project's usage, and the report is rendered again after it, so its scope section lists that
     call and names the sections it wrote (W1-10 review C1). Safe to call with no LLM configured:
     returns the deterministic report unchanged.
@@ -2442,16 +2543,19 @@ async def generate(session: Session, lang: str | None = None) -> str:
     return base
 
 
-#: At most this many characters of the model's text are printed in the AI-assisted sections.
+#: At most this many characters of the model's text (as printed, label phrases quoted) are
+#: shown in the AI-assisted sections.
 AI_APPENDIX_MAX_CHARS = 8000
 #: The label under each AI-assisted heading (R1-27).
 AI_LABEL = ("> **AI-assisted (model).** Written by the AI model when this report was generated, "
             "from the findings above; not verified by the engine. The sections above are the "
             "deterministic report and take precedence. Sentences the unsupported-claim filter "
-            "flagged were removed; ReTrace's own label phrases in the text are quoted and "
-            f"marked {MODEL_WORDS}.")
+            "flagged were removed; label phrases of ReTrace's that it recognises in the text are "
+            f"quoted and marked {MODEL_WORDS}.")
 _AI_EMPTY = ("No text from the model remains in this section: it wrote none, or the "
              "unsupported-claim filter removed all of it.")
+_AI_CUT = ("Not shown: the model's text reached the size limit of the AI-assisted sections "
+           "before this section.")
 #: The words of each AI-assisted heading, matched with or without its number and "(AI-assisted)".
 _AI_HEADS = {"management summary": "ai_h1", "prioritized remediation plan": "ai_h2",
              "prioritised remediation plan": "ai_h2"}
@@ -2468,57 +2572,99 @@ def _ai_heading(line: str) -> str:
     return _AI_HEADS.get(t, "")
 
 
+def _filter_paragraph(lines: List[str], refs: set) -> tuple:
+    """(the lines of one paragraph with the sentences the claim filter removes taken out, the
+    number of sentences removed).
+
+    The filter reads the paragraph joined, so a sentence the model broke over two lines is
+    judged whole ("definitely" and "exploitable" on two lines); what it keeps is split back into
+    the original lines. A line left empty is dropped. Nothing falls back to the unfiltered text:
+    a removed sentence that cannot be located drops the whole paragraph."""
+    from .engine import claims
+    joined = "\n".join(lines)
+    spaced = joined.replace("\n", " ")
+    review = claims.review(spaced, refs)
+    removed = len(review["removed"])
+    if not removed:
+        return lines, 0
+    keep = [True] * len(joined)
+    cursor = 0
+    for c in review["claims"]:
+        at = spaced.find(c["claim"], cursor)
+        if at < 0:
+            return [], removed
+        cursor = at + len(c["claim"])
+        if c["action"] == claims.REMOVE:
+            keep[at:cursor] = [False] * (cursor - at)
+    kept = "".join(ch if k or ch == "\n" else "" for ch, k in zip(joined, keep))
+    return [_one_line(ln) for ln in kept.split("\n") if _one_line(ln)], removed
+
+
 def ai_appendix(text: Any, known: Any = ()) -> List[str]:
     """The AI-assisted management summary and remediation plan, as report lines (R1-27).
 
-    The model's text goes through the same path as every other model text, line by line so its
-    paragraphs and numbered steps survive:
-    - the unsupported-claim filter (`claims.review`) on each line, with no fallback to the
-      unfiltered text: a line the filter empties is dropped;
+    The model's text goes through the same path as every other model text, paragraph by
+    paragraph so its paragraphs and numbered steps survive:
+    - the unsupported-claim filter (`claims.review`) on each paragraph joined
+      (`_filter_paragraph`), with no fallback to the unfiltered text;
     - control and invisible characters removed, backtick runs defanged, ReTrace's label phrases
-      quoted (`neutralise_labels`), emphasis and links disarmed across the text (`_inert_lines`),
-      and every line escaped where it would open a block (`lead_escape`): the model's `##`,
-      `>`, `|` or `-` print as text;
-    - at most `AI_APPENDIX_MAX_CHARS` characters, with a note when it was cut.
+      quoted over the paragraph joined (`neutralise_labels`, so a phrase broken over two lines
+      too), emphasis and links disarmed across the text (`_inert_lines`), `<` and `&` escaped
+      (`escape_inline_html`), and every line escaped where it would open a block
+      (`lead_escape`): the model's `##`, `>`, `|` or `-` print as text;
+    - at most `AI_APPENDIX_MAX_CHARS` characters as printed (counted after the quoting), with
+      a note saying where the text was cut.
     Only ReTrace writes the headings: the two section titles of `T` (`ai_h1`, `ai_h2`), each
     followed by the "AI-assisted (model)" label. A heading line of the model's that names one of
     them starts that section; text before any goes to the first. Returns [] for empty text.
     """
-    from .engine import claims
     raw = str(text if text is not None else "").replace("\r\n", "\n").replace("\r", "\n")
     if not raw.strip():
         return []
     refs = {str(r) for r in known or []}
-    sections: Dict[str, List[str]] = {"ai_h1": [], "ai_h2": []}
-    current, removed, used, cut = "ai_h1", 0, 0, False
+    paragraphs: Dict[str, List[List[str]]] = {"ai_h1": [[]], "ai_h2": [[]]}
+    current = "ai_h1"
     for line in raw.split("\n"):
         key = _ai_heading(line)
         if key:
             current = key
+            paragraphs[current].append([])
             continue
         flat = _one_line(_strip_controls(line))
-        if not flat:
-            if sections[current] and sections[current][-1]:
-                sections[current].append("")
-            continue
-        review = claims.review(flat, refs)
-        removed += len(review["removed"])
-        clean = _one_line(review["clean_text"])
-        if not clean:
-            continue
-        if used + len(clean) > AI_APPENDIX_MAX_CHARS:
-            cut = True
-            break
-        used += len(clean)
-        sections[current].append(neutralise_labels(defang_backticks(clean)))
+        if flat:
+            paragraphs[current][-1].append(flat)
+        elif paragraphs[current][-1]:
+            paragraphs[current].append([])
+    removed, used, cut = 0, 0, ""
+    shown: Dict[str, List[str]] = {"ai_h1": [], "ai_h2": []}
+    for key in ("ai_h1", "ai_h2"):
+        for para in paragraphs[key]:
+            if cut or not para:
+                continue
+            kept, n = _filter_paragraph(para, refs)
+            removed += n
+            if not kept:
+                continue
+            lines = neutralise_labels(defang_backticks("\n".join(kept))).split("\n")
+            if shown[key]:
+                shown[key].append("")
+            for ln in lines:
+                if used + len(ln) > AI_APPENDIX_MAX_CHARS:
+                    cut = key
+                    break
+                used += len(ln)
+                shown[key].append(ln)
     L: List[str] = []
     for key in ("ai_h1", "ai_h2"):
-        lines = sections[key]
+        lines = shown[key]
         while lines and not lines[-1]:
             lines.pop()
         L += [f"## {T[key]}", "", AI_LABEL, ""]
         if lines:
-            L += [lead_escape(ln) if ln else "" for ln in _inert_lines(lines)] + [""]
+            L += [lead_escape(escape_inline_html(ln, keep_lead_lt=True)) if ln else ""
+                  for ln in _inert_lines(lines)] + [""]
+        elif cut and cut != key:
+            L += [_AI_CUT, ""]
         else:
             L += [_AI_EMPTY, ""]
     tail = []
@@ -2527,7 +2673,9 @@ def ai_appendix(text: Any, known: Any = ()) -> List[str]:
                     f"{_plural(removed, 'sentence', 'sentences')} of the model's text in these "
                     "two sections.")
     if cut:
-        tail.append(f"The model's text was cut at {AI_APPENDIX_MAX_CHARS} characters.")
+        tail.append(f"The model's text was cut where it reached the size limit of these "
+                    f"sections ({AI_APPENDIX_MAX_CHARS} characters as printed); the rest is "
+                    "not shown.")
     if tail:
         L += [f"*{' '.join(tail)}*", ""]
     return L

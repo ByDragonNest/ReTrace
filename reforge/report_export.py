@@ -115,15 +115,22 @@ DISPLAY = str.maketrans({v: k for k, v in DISARMED.items()})
 #: printed as missing-glyph boxes. After parsing (never before: three `ˋ` read as ``` would open
 #: a code block), each is printed as the ASCII it stands for: `ˋ` (U+02CB, a defanged backtick,
 #: `report_pt.defang_backticks`) as a backtick, `″` (U+2033, a quote inside a quoted title,
-#: `report_pt._unquote`) as two apostrophes `''` (never as `"`: the title still cannot close its
-#: own quotes and go on with labels of its own, W1-8 review H2), `→` as `->`, the overview bar
-#: `█` as `#`, and `ℹ` with its emoji selector as `i`.
-PDF_DISPLAY = str.maketrans({**{v: k for k, v in DISARMED.items()},
-                             "\u02cb": "`", "\u2033": "''", "\u2192": "->", "\u2588": "#",
+#: `report_pt._unquote`) as `\"`, a visibly escaped quote (never as `"` or `''`: the title
+#: still cannot seem to close its own quotes and go on with labels of its own, W1-8 review H2),
+#: `→` as `->`, the overview bar `█` as `#`, `ℹ` with its emoji selector as `i`, and the
+#: emoji the report and the chat use as words or as nothing (`_EMOJI_PDF`). The emoji used to
+#: be deleted from the whole Markdown BEFORE parsing, which put a `#`, `|`, `-` or a fence that
+#: `lead_escape` had left alone behind an emoji at the start of a line (W25-6 review H1).
+_EMOJI_PDF = {"✅": "Yes", "❌": "No", "⚠": "!", "🔬": "", "🎯": "", "⟳": "", "⏹": "", "📚": "",
+              "🧩": "", "💬": "", "⚑": "", "📁": ""}
+PDF_DISPLAY = str.maketrans({**{v: k for k, v in DISARMED.items()}, **_EMOJI_PDF,
+                             "\u02cb": "`", "\u2033": '\\"', "\u2192": "->", "\u2588": "#",
                              "\u2139": "i", "\ufe0f": ""})
-#: In a code block (an evidence excerpt) the PDF maps only the defanged backtick: every other
-#: character of an excerpt is the tool output's own and is printed as it is.
-_PDF_PRE_DISPLAY = str.maketrans({"\u02cb": "`"})
+#: In a code block (an evidence excerpt) the PDF maps only a run of three or more `ˋ`: that is
+#: what `defang_backticks` writes for a backtick run, and a tool output with such a run of real
+#: U+02CB is not told apart from it (documented limit; the JSON bundle has the exact bytes).
+#: Every other character of an excerpt is the tool output's own and is printed as it is.
+_PDF_PRE_DEFANGED = re.compile("\u02cb{3,}")
 
 #: A code span, the same pattern for the writer (which keeps code spans as written) and the
 #: reader (which reads them first), so both see the same spans.
@@ -170,6 +177,54 @@ def lead_escape(line: str) -> str:
         return (m.group(1) + m.group(2) + "\\" * (2 * len(m.group(3)) + 1) + m.group(4)
                 + line[m.end():])
     return line
+
+
+#: `<` or `&` with the backslashes in front of it (W25-6 review M2).
+_HTML_CH = re.compile(r"(\\*)([<&])")
+
+
+def escape_inline_html(text: str, keep_lead_lt: bool = False) -> str:
+    """`text` (prose the report did not write) with every `<` and `&` written as `\\<` and
+    `\\&`, backslashes already in front of one doubled first, so a CommonMark reader of the
+    downloaded .md shows them as text: no raw HTML (`<b>`, `<h2>`), no autolink
+    (`<https://...>`) and no character reference (`&#32;`) of the writer's. The exporters and
+    the SPA read the escape back anywhere in a line (`inline_tokens`, `md()`), so they print
+    exactly the text that was given.
+
+    Code spans are left alone (CommonMark keeps backslashes in them, and shows `<b>` there as
+    text), but only when the code spans are unambiguous: with a `` `` `` run or an escaped
+    backtick in the text, the readers could disagree on where a span is, so everything is
+    escaped. `keep_lead_lt` leaves a `<` that opens the line to `lead_escape`, which escapes it
+    as a block character. Linear in the length of the text."""
+    text = text or ""
+    if "<" not in text and "&" not in text:
+        return text
+    skip: List[Tuple[int, int]] = []
+    if "``" not in text and "\\`" not in text:
+        skip = [m.span() for m in CODE_RE.finditer(text)]
+    lead = len(text) - len(text.lstrip()) if keep_lead_lt else -1
+    out: List[str] = []
+    pos, k = 0, 0
+    for m in _HTML_CH.finditer(text):
+        while k < len(skip) and skip[k][1] <= m.start():
+            k += 1
+        if k < len(skip) and skip[k][0] <= m.start(2) < skip[k][1]:
+            continue
+        if m.start() == lead and m.group(2) == "<":
+            continue
+        out.append(text[pos:m.start()])
+        out.append("\\" * (2 * len(m.group(1)) + 1) + m.group(2))
+        pos = m.end()
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def unescape_inline_html(text: str) -> str:
+    """The reader's side of `escape_inline_html`, as CommonMark reads it: a run of backslashes
+    before `<` or `&` prints half of them (an odd one escapes the character)."""
+    if "\\" not in text:
+        return text
+    return _HTML_CH.sub(lambda m: "\\" * (len(m.group(1)) // 2) + m.group(2), text)
 
 
 def disarm_emphasis(text: str, protected=()) -> str:
@@ -423,14 +478,21 @@ def _emphasis_pairs(masked: str) -> dict:
     return pairs
 
 
-def inline_tokens(text: str, _bold: bool = False, _italic: bool = False,
-                  _href: Optional[str] = None, _link: int = -1,
-                  _counter: Optional[list] = None) -> List[Token]:
+def inline_tokens(text: str) -> List[Token]:
     """`text` (one line) as tokens: code spans first (their content is literal), links between
     them, then bold and italic found with both masked, so `**\\`strcpy\\`**` is bold code (review
     C4). A refused link stays as its literal text, URL included; a link whose text is not its
-    URL prints as `text (URL)`. Linear in the length of the line; a line over MAX_INLINE
+    URL prints as `text (URL)`. Outside code spans an escaped `<` or `&` reads as itself
+    (`unescape_inline_html`). Linear in the length of the line; a line over MAX_INLINE
     characters is one plain token."""
+    return [t if t.code else t._replace(text=unescape_inline_html(t.text))
+            for t in _inline_tokens(text)]
+
+
+def _inline_tokens(text: str, _bold: bool = False, _italic: bool = False,
+                   _href: Optional[str] = None, _link: int = -1,
+                   _counter: Optional[list] = None) -> List[Token]:
+    """`inline_tokens` before the escapes are read; the recursion for a link's text."""
     text = text or ""
     counter = _counter if _counter is not None else [0]
     plain = [Token(text, _bold, _italic, False, _href, _link)] if text else []
@@ -467,9 +529,9 @@ def inline_tokens(text: str, _bold: bool = False, _italic: bool = False,
                 counter[0] += 1
                 flags = (_bold or bold, _italic or italic)
                 if _shows_its_target(plain_text(label), href):
-                    out.extend(inline_tokens(label, *flags, href, counter[0], counter))
+                    out.extend(_inline_tokens(label, *flags, href, counter[0], counter))
                 else:
-                    out.extend(inline_tokens(label, *flags, None, -1, counter))
+                    out.extend(_inline_tokens(label, *flags, None, -1, counter))
                     add(" (", href=None, link=-1)
                     add(href, href=href, link=counter[0])
                     add(")", href=None, link=-1)
@@ -604,7 +666,7 @@ def md_to_html_fragment(src: str, display: dict = DISPLAY) -> str:
             code, i = block
             body = "\n".join(c.rstrip("\r") for c in code).rstrip()
             if display is PDF_DISPLAY:
-                body = body.translate(_PDF_PRE_DISPLAY)
+                body = _PDF_PRE_DEFANGED.sub(lambda m: "`" * len(m.group()), body)
             blocks.append("<pre><code>" + _esc(body) + "</code></pre>")
             continue
         if is_table_start(lines, i):
@@ -690,19 +752,10 @@ def to_html(md: str, title: str = "ReTrace Report", display: dict = DISPLAY) -> 
             "</body></html>")
 
 
-_EMOJI_PDF = {"✅": "Yes", "❌": "No", "⚠": "!", "🔬": "", "🎯": "", "⟳": "", "⏹": "", "📚": "", "🧩": "", "💬": "", "⚑": "", "📁": ""}
-
-
-def _for_pdf(md: str) -> str:
-    for k, v in _EMOJI_PDF.items():
-        md = md.replace(k, v)
-    return md
-
-
 def pdf_html(md: str, title: str = "ReTrace Report") -> str:
     """The HTML the PDF is drawn from: `to_html` with the PDF's character mapping
     (`PDF_DISPLAY`), so the body font has a glyph for every character the report writes."""
-    return to_html(_for_pdf(md), title, display=PDF_DISPLAY)
+    return to_html(md, title, display=PDF_DISPLAY)
 
 
 def to_pdf(md: str, title: str = "ReTrace Report") -> Tuple[bytes, str]:

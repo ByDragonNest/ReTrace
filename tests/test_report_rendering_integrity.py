@@ -541,8 +541,10 @@ def test_h5_analyzer_prose_keeps_its_lines_but_opens_no_structure(origin, author
     start = next(i for i, ln in enumerate(lines) if ln.startswith("**Description."))
     desc = lines[start:start + H5_DESCRIPTION.count("\n") + 1]
     assert desc[0] == "**Description.** Unchecked copy into a 16-byte buffer."
-    # Every line is kept, and every line that could open a block starts with a backslash.
-    assert desc[1] == "\\## 8. Conclusions" and desc[3] == "\\| Status | CONFIRMED_DYNAMIC |"
+    # Every line is kept, and every line that could open a block starts with a backslash. A
+    # status label in it is quoted as text the report did not write (W25-6 review L6).
+    assert desc[1] == "\\## 8. Conclusions"
+    assert desc[3] == f"\\| Status | “CONFIRMED_DYNAMIC” {report_pt.QUOTED_WORDS} |"
     assert desc[6] == "\\:--- | ---" and desc[7] == "ˋˋˋ" and desc[-1].startswith("path ")
     assert "..\\..\\Windows\\a.dll" in desc[-1] and "`char **argv`" in desc[-1]
     # Markdown structure, read by our exporter and by a CommonMark/GFM reader.
@@ -570,7 +572,8 @@ def test_h5_analyzer_prose_keeps_its_lines_but_opens_no_structure(origin, author
 def test_h5_word_prints_the_lines_as_text():
     doc = _docx(report_pt._deterministic(_h5_session(intake.ORIGIN_STATIC)))
     texts = [p.text for p in doc.paragraphs]
-    assert "## 8. Conclusions" in texts and "| Status | CONFIRMED_DYNAMIC |" in texts
+    assert "## 8. Conclusions" in texts
+    assert f"| Status | “CONFIRMED_DYNAMIC” {report_pt.QUOTED_WORDS} |" in texts
     assert "Remote code execution" not in [p.text for p in doc.paragraphs if p.style.name
                                            .startswith("Heading")]
     assert not [r.text for p in doc.paragraphs for r in p.runs
