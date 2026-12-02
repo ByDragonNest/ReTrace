@@ -1009,13 +1009,16 @@ def test_outbound_masks_hex_written_with_look_alikes(text):
     "pass = a08678848682a0a8226bclient_secret = letMeIn2024cred=AbCdEf123456789xyz",
     "tok\U000e0041en=02180e7b61e6283b4d23api_key=>7b01a946f6f27034fedf",
     "api_k\u3164e\ufe0fy=>9493ef2cfd92f33d2d89pwd = 0cc7d465567226057bdc",
+    # a provider token glued to a key (fix round 3)
+    "sk-" "OTIADJDDVZW2EJFX8QC4UNURclient_secret=>0c2e3d5c786d0fcbc00d",
+    "sk-" "OTIADJDDVZW2EJFX8QC4UNURcli\u0435n\u2060t\u2060_secret=>0c2e3d5c786d0fcbc00d",
 ])
 def test_a_value_glued_to_the_next_key_takes_that_key_s_value_with_it(text):
     """The second key is glued to the first value (a letter in front of it), so it is no key of
     its own: the value runs on through its separator and its value (review fuzz)."""
     for out in (ingest(text), outbound(text)):
         for secret in ("7b01a946f6f27034fedf", "AbCdEf123456789xyz", "letMeIn2024",
-                       "0cc7d465567226057bdc"):
+                       "0cc7d465567226057bdc", "0c2e3d5c786d0fcbc00d"):
             assert secret not in out, out
 
 
@@ -1090,6 +1093,74 @@ def test_a_jwt_wrapped_at_any_width_is_masked_whole(width, nl):
     assert ingest(text) == "jwt=" + _fp(token, "eyJ")
 
 
+#: Review R3-1: a glued-key hop swallowed decompiled code. These come out as on main (the first
+#: value of a C assignment chain is masked as before; the code after it is kept).
+GLUED_CODE = [
+    ("user_password = cached_password = DecryptBlob(local_28,0x40);", "cached_password",
+     " = DecryptBlob(local_28,0x40);"),
+    ('admin_pass = default_password = strdup("x");', "default_password", ' = strdup("x");'),
+    ("g_token = session_token = get_token(param_1);", "session_token", " = get_token(param_1);"),
+    ("token = local_secret = FUN_00401a30(param_1);", "local_secret", " = FUN_00401a30(param_1);"),
+    ("pass = token = param_1;", "token", " = param_1;"),
+    ("password=abcdpwd=> /bin/sh -c id", "abcdpwd=", "> /bin/sh -c id"),
+]
+
+
+@pytest.mark.parametrize("text,first,code", GLUED_CODE)
+def test_a_glued_key_hop_never_takes_code(text, first, code):
+    head = text[:text.index(first)]
+    assert ingest(text) == head + _fp(first) + code
+    assert outbound(text).endswith(code)
+
+
+@pytest.mark.parametrize("text,token", [
+    ("PASS x1y2z3w4 ghp_" "YEJ1T06LWPVEI5GKQZ4L2V6Jgcbe929f4eb2\ufe0f038f693dec1\u20607d\u043054f69"
+     "\u3164e6\u03011d7c1CheckPassword -> 00401a30 ", "YEJ1T06LWPVEI5GKQZ4L2V6Jgcbe929f4eb2"),
+    ("ghp_" "3WUD4K2BZY08PGTHN6FP8XL00xed60558ff655a82\u2060ecba5ac84fb\u200b5dd620cd32862_zcl"
+     "\u3164i\u0435\u0301nt_s\u0435\u0441r\u0435t: 34c39bd4d723b1973d56", "3WUD4K2BZY08PGTHN6FP8"),
+])
+def test_a_key_name_view_never_splits_a_provider_token(text, token):
+    """Fix round 3 fuzz: a provider token that runs into a noisy key name right before a
+    separator was split by that key's padding in the matching copy, and left in clear."""
+    for out in (ingest(text), outbound(text)):
+        assert token not in out, out
+
+
+def test_a_glued_key_hop_stops_at_an_api_name():
+    text = "token=xsecret: GetProcAddress password: LoadLibraryA"
+    assert ingest(text) == ("token=" + _fp("xsecret:") + " GetProcAddress password: "
+                            + _fp("LoadLibraryA"))
+
+
+def test_a_glued_key_hop_keeps_the_next_field():
+    text = "token=02180e7b61e6api_key = 7b01a946f6f27034fedf next_field=evidence"
+    out = ingest(text)
+    assert "7b01a946f6f27034fedf" not in out and out.endswith(" next_field=evidence")
+
+
+def _random_rows(count: int, seed: int) -> list:
+    import base64
+    rnd = random.Random(seed)
+    body = base64.b64encode(bytes(rnd.randrange(256) for _ in range(48 * count - 7))).decode()
+    return [body[i:i + 64] for i in range(0, len(body), 64)]
+
+
+@pytest.mark.parametrize("count", [129, 150, 200, 1000])
+@pytest.mark.parametrize("layout", ["strings", "ghidra"])
+def test_a_key_body_longer_than_the_regex_cap_is_masked_whole(count, layout):
+    """Review R3-2: the regex takes 128 rows; the rows after them are read on and consumed."""
+    rows = _random_rows(count, count)
+    lines = [_BEGIN, *rows, _END]
+    if layout == "strings":
+        text = "\n".join(f"  {0x3000 + k * 65:x} {r}" for k, r in enumerate(lines))
+    else:
+        text = "\n".join(f'{0x403000 + k * 65:08x}: "{r}"' for k, r in enumerate(lines))
+    for out in (ingest(text), outbound(text)):
+        assert not any(r[:16] in out for r in rows), sum(r[:16] in out for r in rows)
+    assert ingest(text).count("[REDACTED len=") == len(rows)
+    assert ingest(text).endswith(_END + ("" if layout == "strings" else '"'))
+
+
 # ---- timing: the review's PoCs, and a guard for every rule (fix round 2)
 _PLANTED = "sk-[REDACTED len=1 hmac:0123456789abcdef],"
 #: Inputs of about 1 KB that took seconds (review N1: 2^k ways to split a value).
@@ -1155,6 +1226,9 @@ GENERATORS = {
                               + _rep("\n" + "A" * 17, n)),
     "jwt lines": lambda n: _rep("eyJ" + "A" * 61 + "\n." + "A" * 64 + "\n", n),
     "glued keys": lambda n: _rep("token=02180e7b61e6api_key=", n) + "x",
+    "glued keys spaced": lambda n: _rep("token=asecret = b ", n),
+    "key rows past the cap": lambda n: _rep("-----BEGIN RSA PRIVATE" " KEY-----\n"
+                                            + ("A1" * 32 + "\n") * 300, n),
     "value tails": lambda n: "password=a" + _rep("b" + _PLANTED, n),
     "key noise": lambda n: _rep("p\u0430\u0301ss\u034fword=x ", n),
     "hex noise": lambda n: _rep("0123\u0301456789abcdef\u200b", n),
@@ -1333,6 +1407,11 @@ def _adversarial() -> dict:
         "rows header c3": "\n".join(f"00{0x403000 + k * 64:06x}: \"-----BEGIN PRIVATE" " KEY----- "
                                     "'data':'AAAAAAAAAAAAAAA1'\"" for k in range(mb // 66)),
         "rows private-lines": ("\"AAAAAAAAAAAAAAA1\" Private-" "Lines: 1\n") * (mb // 35),
+        # fix round 3: key bodies past the regex's 128 rows are read on (R3-1, R3-2)
+        "key rows long bodies": ("-----BEGIN RSA PRIVATE" " KEY-----\n" + ("A1" * 32 + "\n") * 1000)
+        * (mb // 65_031),
+        "glued key hops": "token=x" + "secret = y" * (mb // 10),
+        "glued key hops spaced": "token=asecret = b " * (mb // 18),
         "key rows widths": ("-----BEGIN RSA PRIVATE" " KEY-----\n" + ('"' + "A1" * 32 + '"\n') * 3
                             + '"' + "A1" * 31 + '"\n') * (mb // 300),
     }

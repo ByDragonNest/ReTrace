@@ -511,10 +511,15 @@ _KEY_ROWS = re.compile(
 _ROW_LINE = re.compile(_row_alts(True))
 
 
+_ROW_MAX = 400          # a longer line is no key row
+
+
 def _sub_rows(m: re.Match, orig: str, ctx: _Ctx):
-    """Mask the rows of a key body. A refused body is returned unchanged as a replacement, so the
-    scan moves past it: a header row that is also a body row (review N2) is not rescanned with
-    every row after it."""
+    """Mask the rows of a key body. The regex takes at most 128 rows; the rows after them are
+    read here, one line at a time, and consumed with the body (review R3-2), so a long body is
+    masked whole and still scanned once. A refused body is returned unchanged as a replacement,
+    so the scan moves past it: a header row that is also a body row (review N2) is not rescanned
+    with every row after it."""
     norm = m.string
     unchanged = (orig[m.start():m.end()], m.end())
     limit = None
@@ -522,14 +527,23 @@ def _sub_rows(m: re.Match, orig: str, ctx: _Ctx):
         limit = int(m.group("n"))
         if limit < 1 or not _in_ppk(norm, m.start()):
             return unchanged
-    bs, be = m.span("body")
+    bs = m.start("body")
+    n = len(norm)
     chunks: List[Tuple[int, int]] = []
     width = 0
-    pos = bs
-    while pos < be and (limit is None or len(chunks) < limit):
-        ls = norm.index("\n", pos, be) + 1
-        le = norm.find("\n", ls, be)
-        le = be if le < 0 else le
+    pos = end = bs
+    while limit is None or len(chunks) < limit:
+        if norm.startswith("\r\n", pos):
+            ls = pos + 2
+        elif norm.startswith("\n", pos):
+            ls = pos + 1
+        else:
+            break
+        le = norm.find("\n", ls, ls + _ROW_MAX + 2)
+        if le < 0:
+            if n - ls > _ROW_MAX + 1:
+                break
+            le = n
         if le > ls and norm[le - 1] == "\r":
             le -= 1
         row = _ROW_LINE.fullmatch(norm, ls, le)
@@ -543,17 +557,18 @@ def _sub_rows(m: re.Match, orig: str, ctx: _Ctx):
         elif ce - cs > width:
             break
         chunks.append((cs, ce))
+        pos = end = le
         if ce - cs < width:
             break                                    # the last, shorter row
-        pos = le
     if not chunks:
         return unchanged
     out, last = [orig[m.start():bs]], bs
     for cs, ce in chunks:
         out += [orig[last:cs], ctx.mask(orig[cs:ce])]
         last = ce
-    out.append(orig[last:m.end()])
-    return "".join(out)
+    stop = max(end, m.end())
+    out.append(orig[last:stop])
+    return ("".join(out), stop) if stop > m.end() else "".join(out)
 
 
 # ---- the key/value credential rule
@@ -579,13 +594,24 @@ _KEY = (r"(?P<key>(?<![A-Za-z0-9_.\-$])(?=[A-Za-z0-9_.\-$]{1,72}[\"']?[ \t]*(?:[
 # member access (`param_1->password->len`) has none, and is code.
 _SEP = r"(?P<sep>[\"']?(?:[ \t]*(?::=|=>|[:=])[ \t]*|[ \t]+->[ \t]+))"
 _VALUE_CH = r"[^\s\"'`,;&<>|]"
-_GLUED_KEY = re.compile(r"(?i)(?:" + _CRED_WORDS + r")\Z")
-_SEP_VALUE = re.compile(r"[\"']?[ \t]*(?::=|=>|[:=])[ \t]*(?:->|" + _VALUE_CH + r")+")
+#: The key glued to the end of a value: a credential word and the snake_case words in front of
+#: it (`…6bclient_secret`), so `cached_password` is one identifier, not `cached_` and a key.
+#: Inside a value, a glued `pass` / `cred` needs no border of its own (`Hunter2Secret9pass = …`).
+_GLUED_KEY = re.compile(r"(?i)(?:[A-Za-z]+_)*(?:" + _CRED_WORDS + r"|pass|creds?)\Z")
+#: After a spaced separator the next value counts only as one word ending its line, or when it
+#: looks generated (a digit and a letter, 8 characters or more).
+_HOP_END = re.compile(r"[ \t\r)\]};,]*(?:\n|\Z)")
+_HOP_STRONG = re.compile(r"(?=[^\n]*?\d)(?=[^\n]*?[A-Za-z])[^\n]{8,}\Z")
 #: What follows a mask the input carried inside a value: more value, masks included.
 _VALUE_TAIL = re.compile(r"(?:" + _MASK_TOKEN + r"|" + _VALUE_CH + r")*")
 # W1-6's frame markers (`[UNTRUSTED DATA <nonce> …]`, `[END UNTRUSTED DATA <nonce>]`): a value
 # that runs to the end of its line or of an unterminated literal stops before one.
 _FRAME = r"\[(?:END )?UNTRUSTED DATA\b"
+#: A glued key's separator and value: one word, or the rest of the line when only words follow,
+#: as for a key of its own (`_CRED_KV`).
+_SEP_VALUE = re.compile(
+    r"(?P<s>[\"']?[ \t]*(?::=|=>|[:=])[ \t]*)(?P<hv>(?:->|" + _VALUE_CH + r")+"
+    r"(?:(?:[ \t]+(?!" + _FRAME + r")[^\s\"'`,;&<>|=:]+)+(?=[ \t]*(?:\r?\n|\Z)))?)")
 _CRED_KV = re.compile(
     r"(?i)" + _KEY + _SEP + _NOT_A_MASK + r"(?!=)"
     # A quoted value (`L"…"`, `u8"…"` too) runs to its closing quote, backslash escapes included,
@@ -725,6 +751,37 @@ def _arrow_refused(m: re.Match, value_end: int) -> bool:
     return bool(_ARROW_LINE.search(norm, ls, ks) or _ARROW_LINE.search(norm, value_end, le))
 
 
+def _glued_hops(norm: str, orig: str, vs: int, ve: int, ctx: _Ctx) -> int:
+    """A value glued to the next key (`token=02180e7b61e6api_key=>7b01a9…`): the key is not a
+    key of its own (a character in front of it), so the value runs on through its separator and
+    its value. Only when a value character other than `_` is glued to the key
+    (`cached_password` is one identifier), and the next value is no code
+    (`= DecryptBlob(local_28,0x40);`); after a spaced separator it must also be one word that
+    ends its line, or look generated (`/bin/sh -c id` is a command). A few hops at most, each
+    bounded (review R3-1). Returns the value's new end."""
+    for _hop in range(8):
+        ke = ve
+        while ke > vs and norm[ke - 1] in "=:":
+            ke -= 1                                  # `…pwd=>`: the value class took the `=`
+        nxt = _SEP_VALUE.match(norm, ke)             # cheap, anchored: first
+        if not nxt or not norm[ke - 1:ke].isalpha():
+            break
+        g = _GLUED_KEY.search(norm, max(vs, ke - 48), ke)
+        if not g or g.start() <= vs or norm[g.start() - 1] in "_.-$":
+            break
+        hs, he = nxt.span("hv")
+        hop_sep = nxt.group("s")
+        hop_rest = norm[hs:max(he + 1, hs + 256)].split("\n", 1)[0]
+        if _is_code(norm[hs:he], hop_sep, hop_rest) or _CAST.match(norm, hs):
+            break
+        spaced = hop_sep != hop_sep.strip()
+        if spaced and not (_HOP_STRONG.match(norm, hs, he) or (
+                _HOP_END.match(norm, he) and not any(c in " \t" for c in norm[hs:he]))):
+            break                                    # one word ending its line, or generated
+        ve = _value_end(orig, vs, he, ctx)
+    return ve
+
+
 def _kv_repl(m: re.Match, orig: str, ctx: _Ctx):
     norm = m.string
     sep = m.group("sep")
@@ -758,19 +815,7 @@ def _kv_repl(m: re.Match, orig: str, ctx: _Ctx):
     rest = norm[vs:max(ve + 1, vs + 256)].split("\n", 1)[0]       # bounded: no rescans
     if _is_code(norm[vs:ve], sep, rest):
         return None
-    # A value glued to the next key (`token=02180e7b61e6api_key = 7b01a9…`): the key is not a key
-    # of its own (a letter is in front of it), so the value runs on through its separator and its
-    # value. A few hops at most, each bounded.
-    for _hop in range(8):
-        ke = ve
-        while ke > vs and norm[ke - 1] in "=:":
-            ke -= 1                                  # `…pwd=>`: the value class took the `=`
-        if not _GLUED_KEY.search(norm, max(vs, ke - 72), ke):
-            break
-        nxt = _SEP_VALUE.match(norm, ke)
-        if not nxt:
-            break
-        ve = _value_end(orig, vs, nxt.end(), ctx)
+    ve = _glued_hops(norm, orig, vs, ve, ctx)
     value = orig[vs:ve]
     if ve > m.end():
         return key + sep_o + ctx.mask(value), ve     # a planted mask took the value past the match
@@ -815,11 +860,16 @@ _PROVIDER_PFX = re.compile(r"sk-|AKIA|ASIA|gh[pousr]_|github_pat_|glpat-|xox[abp
                            r"|[rsp]k_(?:live|test)_|eyJ")
 
 
-def _sub_provider(m: re.Match, orig: str, ctx: _Ctx) -> Optional[str]:
-    value = orig[m.start("v"):m.end("v")]
+def _sub_provider(m: re.Match, orig: str, ctx: _Ctx):
+    vs, ve = m.span("v")
+    value = orig[vs:ve]
     if _already_masked(value):
         return None
     p = _PROVIDER_PFX.match(value)
+    # A token glued to a key (`sk-…client_secret=>0c2e…`): that key's value goes with it.
+    end = _glued_hops(m.string, orig, vs, ve, ctx)
+    if end > ve:
+        return orig[m.start():vs] + ctx.mask(orig[vs:end], p.group(0) if p else ""), end
     return ctx.mask(value, p.group(0) if p else "")
 
 
@@ -1032,6 +1082,7 @@ def _rules() -> List[Tuple[re.Pattern, _Repl, Optional[str]]]:
 
 
 _RULES = _rules()
+_KEY_RULES_FROM = _XML_ADD          # the first rule that reads key names through `_key_noise_view`
 
 
 def _apply(orig: str, norm: str, marks: Optional[str], pat: re.Pattern, repl: _Repl,
@@ -1233,9 +1284,14 @@ def redact(text: str, profile: str = "outbound", fp_key: Optional[bytes] = None)
     # mask less than it did before W1-5, and the rules still see the same text as ingest.
     marks = _outbound_marks(out) if profile == "outbound" else None
     out, marks = _sub_marked(_INVIS_IN_WORD, lambda m: "", out, marks)
-    norm = _key_noise_view(_norm(out))
+    norm = _norm(out)
     low = norm.lower()
     for pat, repl, needle in _RULES:
+        if pat is _KEY_RULES_FROM:
+            # The key-name rules read key tokens without their noise; the rules before them
+            # (provider tokens, JWTs, key bodies) see every character where it is, so a key
+            # token's padding never splits a token that ends right before a separator.
+            norm = _key_noise_view(norm)
         if needle is not None and needle not in low:
             continue
         out, norm, marks = _apply(out, norm, marks, pat, repl, ctx)
