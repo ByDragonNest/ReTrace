@@ -172,6 +172,53 @@ def bound(bundle: Dict[str, Any], provenance: Optional[Dict[str, Any]], location
     return out, why
 
 
+def rejection_signals(f: Dict[str, Any], provenance: Optional[Dict[str, Any]]) -> List[str]:
+    """What the engine holds that says a finding is REAL: the test of a rejection.
+
+    A rejection disagrees with the engine only on a positive signal, never because the finding
+    could still be a lead. Read from the gated copy (`review`: the bounded bundle, after the
+    anti-FP rules), each signal is fixed wording:
+
+    * the bundle supports PROBABLE or above: a complete source->sink with the call reachable and
+      the control observed absent, >=2 independent fingerprints, or a runtime observation;
+    * an anti-FP rule is corroborated: its trigger matches and every observation it requires
+      (`antifp.RULES`) is in the bundle.
+
+    What does NOT count, and why:
+
+    * HYPOTHESIS. A located call site (`call_site`, which for a model's or an analyst's finding
+      comes only from the syntax of `location`, `FUN_x @ 0x..`) and a string in a coherent
+      context are what a lead is made of. Rejecting a lead after looking at it is the model's
+      judgement (ADR 0007), not a contradiction of the evidence.
+    * `runtime_observed` on an untrusted author's finding. `infer_bundle` sets it from the
+      author's own mention of a runtime check plus any cited host runtime record; on a rejection
+      that record is usually the test that showed nothing, and the engine cannot tell.
+    * The grounded review (W2-9). A passed `address_in_image`, `function_known` or
+      `callsite_located` says the location or the sink call exists, not that the bug does; a
+      failed check on a rejected finding supports the rejection.
+    * A deterministic analyzer's finding at the same location. Analyzer findings top out at
+      HYPOTHESIS (leads), and a model rejecting the analyzer's own finding is a `model_dispute`
+      (intake), shown on its own.
+
+    For an untrusted author the bounded bundle keeps no source->sink, fingerprint or anti-FP
+    observation key (`bound`): until ReTrace derives them from evidence records, a model's or an
+    analyst's rejection has no positive signal and agrees. A trusted origin's bundle can carry
+    them.
+    """
+    bundle = dict(f.get("evidence_bundle") or {})
+    if provenance is not None:
+        bundle.pop("runtime_observed", None)
+    out: List[str] = []
+    ceiling, why = st.max_attainable({"evidence_bundle": bundle})
+    if st.rank(ceiling) > st.rank(st.HYPOTHESIS):
+        out.append(f"the evidence bundle supports {ceiling} ({'; '.join(why)})")
+    required = {name: req for name, _t, req, _w in antifp.RULES}
+    for name in antifp.corroborated(f):
+        out.append(f"anti-FP rule {name} is corroborated ({', '.join(required[name])} "
+                   "observed)")
+    return out
+
+
 def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
            known: Optional[Mapping[str, Mapping[str, Any]]] = None,
            grounding: Optional["_grounding.Context"] = None,
@@ -193,6 +240,15 @@ def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
     says why. The reasons carry fixed wording only (`grounding.reason`); names read from the
     target stay in the check details. Engine-authored findings (`provenance=None`) are not
     reviewed against the engine's own facts.
+
+    Agreement under LLM authority (`agrees`). A declared status other than REJECTED agrees when
+    it does not exceed the engine's status (the evidence ceiling) and no grounding check failed.
+    The ceiling is an upper bound here, so a call site read from `location` syntax can only make
+    a HYPOTHESIS agree, never manufacture a disagreement; an invented location is caught by the
+    grounding checks. A REJECTED declaration agrees unless the engine holds a positive signal
+    that the finding is real (`rejection_signals`, recorded as
+    `deterministic_review.rejection_signals` in both modes); reaching HYPOTHESIS is not one.
+    Under deterministic authority `agrees` is always True: the stored status is the review.
     """
     g = dict(f)
     declared = st.normalize(g.get("status"))
@@ -239,14 +295,15 @@ def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
             g["status"] = st.HYPOTHESIS
             g["status_capped"] = True
     engine_status = g["status"]
+    signals = rejection_signals(g, provenance) if declared == st.REJECTED else None
     if llm_authority:
         # LLM-first (settings.finding_authority = "llm"): the deterministic verdict is kept
         # as advice for the analyst and the report, and the model's declared status stands.
         if declared == st.REJECTED:
-            # A model rejecting something the evidence holds above INDICATOR is a disagreement
-            # too, not only a model promoting past the evidence.
-            evidence_ceiling, _ = st.max_attainable(g)
-            agrees = st.rank(evidence_ceiling) <= st.rank(st.INDICATOR)
+            # A rejection disagrees only when the engine holds a positive signal that the
+            # finding is real (`rejection_signals`); a located call site is not one. A failed
+            # grounding check on a rejected finding supports the rejection.
+            agrees = not signals
         else:
             # A fact the engine found wrong in the binary is a disagreement even when the
             # status itself is within what the evidence allows.
@@ -265,6 +322,9 @@ def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
         "agrees": agrees, "applied": not llm_authority,
         "reasons": list(g.get("status_reasons") or []),
     }
+    if signals is not None:
+        # Recorded in both authority modes: the report states them beside a kept rejection.
+        g["deterministic_review"]["rejection_signals"] = signals
     if checks is not None:
         g["deterministic_review"]["grounding"] = checks
     # `known` ({id: record}) lets the CVSS justification check that each metric's evidence id is

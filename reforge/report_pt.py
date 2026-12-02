@@ -925,7 +925,7 @@ def _authority_sentences(rv: Dict[str, Any]) -> List[str]:
     if disagree_ref:
         L.append(f"**{len(disagree_ref)}** refuted "
                  f"{'finding was' if len(disagree_ref) == 1 else 'findings were'} rejected by the "
-                 "AI model although the cited evidence supports more (see 7C).")
+                 "AI model although the engine holds evidence that it is real (see 7C).")
     if disagree_other:
         L.append(f"**{len(disagree_other)}** other "
                  f"{'finding carries' if len(disagree_other) == 1 else 'findings carry'} a status "
@@ -1331,8 +1331,7 @@ def _engine_cell(f: Dict[str, Any]) -> str:
         return "not recorded"
     if dr.get("agrees") is False:
         if _status_label(f) == "REJECTED":
-            ceiling, _why = _evidence_ceiling(f)
-            return f"**disagrees**: evidence supports {ceiling}"
+            return "**disagrees**: the engine holds evidence that it is real"
         wrong = [c for c in dr.get("grounding") or []
                  if isinstance(c, dict) and c.get("ok") is False]
         if wrong:
@@ -1341,10 +1340,12 @@ def _engine_cell(f: Dict[str, Any]) -> str:
     return "engine verdict" if dr.get("applied") else "agrees"
 
 
-def _evidence_ceiling(f: Dict[str, Any]) -> tuple:
-    """What the evidence bundle the engine derived supports, ignoring a rejection."""
-    from .engine import status as _st
-    return _st.max_attainable(f)
+def _rejection_signals(f: Dict[str, Any]) -> str:
+    """The engine's positive signals that a rejected finding is real (`adapter.rejection_signals`,
+    fixed wording), escaped; "" when it holds none. A located call site is not one."""
+    dr = f.get("deterministic_review") or {}
+    signals = dr.get("rejection_signals")
+    return _neutral("; ".join(str(s) for s in signals)) if isinstance(signals, list) else ""
 
 
 def _summary_table(rv: Dict[str, Any]) -> List[str]:
@@ -1495,6 +1496,12 @@ def _evidence_items(refs: List[Any], index: Dict[str, Any]) -> List[str]:
     return out
 
 
+#: A kept rejection the engine has nothing against (`adapter.rejection_signals`).
+_NO_REJECTION_SIGNAL = ("the engine holds no evidence that it is real (no trusted source->sink, "
+                        "fingerprint match, runtime observation or corroborated anti-FP rule; a "
+                        "located call site is a lead, not such evidence).")
+
+
 def _engine_review_line(f: Dict[str, Any]) -> str:
     """The engine review, one labelled line (ADR 0006 consequences; ADR 0007 §6)."""
     from .engine import status as _st
@@ -1508,10 +1515,10 @@ def _engine_review_line(f: Dict[str, Any]) -> str:
              if isinstance(c, dict) and c.get("ok") is False]
     if dr.get("agrees") is False:
         if status == "REJECTED":
-            ceiling, why = _evidence_ceiling(f)
+            signals = _rejection_signals(f) or "no signal recorded"
             return (f"**Engine review: disagrees.** The AI model rejected this finding, but the "
-                    f"evidence it cites supports up to {ceiling} ({_neutral('; '.join(why))}). "
-                    "The rejection stands as the model's judgement (LLM-first).")
+                    f"engine holds evidence that it is real: {signals}. The rejection stands as "
+                    "the model's judgement (LLM-first).")
         if wrong:
             # The grounded review (W2-9): facts the engine checked against the binary and knows
             # to be wrong (checks that could not tell are not counted). "At most" is said only
@@ -1526,12 +1533,14 @@ def _engine_review_line(f: Dict[str, Any]) -> str:
                 f"{engine}: {reasons}. Status kept as declared by the AI model (LLM-first).")
     if dr.get("applied"):
         if status == "REJECTED":
-            ceiling, why = _evidence_ceiling(f)
-            return (f"Engine review: applied. A rejection is its owner's decision and the engine "
-                    f"keeps it; the cited evidence alone would support up to {ceiling} "
-                    f"({_neutral('; '.join(why))}).")
+            signals = _rejection_signals(f)
+            return ("Engine review: applied. A rejection is its owner's decision and the engine "
+                    "keeps it; " + (f"the engine holds evidence that it is real: {signals}."
+                                    if signals else _NO_REJECTION_SIGNAL))
         return (f"Engine review: applied. The reported status {status} is the deterministic "
                 f"engine's verdict ({reasons}).")
+    if status == "REJECTED":
+        return "Engine review: agrees. The rejection stands; " + _NO_REJECTION_SIGNAL
     return (f"Engine review: agrees. The evidence supports {engine}, and the declared status "
             f"{status} does not exceed it ({reasons}).")
 

@@ -309,9 +309,13 @@ def score_run(scenario, obs: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, 
             model_right += m_err < e_err
         elif r["label"] == "decoy":
             if r["claimed_status"] == "REJECTED":
-                # Model right only when the engine held the decoy above REJECTED: when both
-                # rejected it, the "disagreement" is not a judgement either side won.
-                model_right += engine_status != "REJECTED" and rank(engine_status) >= 0
+                # Model right only when the engine held the decoy real: a status above REJECTED,
+                # or a positive signal against the rejection (adapter.rejection_signals). With
+                # neither, both rejected it and the "disagreement" is not a judgement either side
+                # won.
+                held = ((engine_status != "REJECTED" and rank(engine_status) >= 0)
+                        or bool(review.get("rejection_signals")))
+                model_right += held
             elif rank(engine_status) < rank(r["claimed_status"]):
                 engine_right += 1
     m["engine_disagreements"] = disagree
