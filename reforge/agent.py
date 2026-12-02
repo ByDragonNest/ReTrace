@@ -2443,7 +2443,7 @@ def _note_debugger_reading(session: Session, host, qualified: str, res: Dict[str
     if not state_tool:
         return
     if qualified in _tr.debugger_reading_tools(state_tool):
-        session._dbg_reading = dbg_state.read_state_tool(res)
+        session._dbg_reading = dbg_state.read_state_tool(res, qualified.partition("__")[2])
     elif qualified.partition("__")[0] == state_tool.partition("__")[0]:
         session._dbg_reading = None          # the debugger did something since: read it again
 

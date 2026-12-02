@@ -63,7 +63,11 @@ _STATE_KEY = re.compile(r'^\{\s*"state"\s*:\s*"([A-Za-z_]{1,40})"')
 _ALIVE_KEY = re.compile(r'"is_alive"\s*:\s*(true|false|null)')
 
 
-def read_state_tool(result: Any) -> Dict[str, Any]:
+#: The tools whose answer this reads; any other name is reported as the state tool.
+_READERS = ("x64dbg_state", "x64dbg_wait_for_exit")
+
+
+def read_state_tool(result: Any, tool: str = "x64dbg_state") -> Dict[str, Any]:
     """Read an `x64dbg_state` (or `x64dbg_wait_for_exit`) result: {state (RUNNING / TERMINATED /
     UNKNOWN), debugger_state, alive, reason}. RUNNING covers both "running" and "paused".
 
@@ -71,7 +75,9 @@ def read_state_tool(result: Any) -> Dict[str, Any]:
     TERMINATED: silence from the debugger is not death of the debuggee. Only the tool's own two
     top-level fields are read (`state`, `is_alive`), never text elsewhere in the answer
     (registers, disassembly and thread names can hold what the target wrote). `debugger_state`
-    and `reason` are fixed strings: a state outside the known set is `unrecognised`."""
+    and `reason` are fixed strings: a state outside the known set is `unrecognised`, and the
+    reason names `tool` (the tool that answered) only when it is one of `_READERS`."""
+    name = tool if tool in _READERS else _READERS[0]
     if _is_error_or_timeout(result):
         return {"state": UNKNOWN, "debugger_state": None, "alive": None,
                 "reason": "the debugger state check failed or timed out"}
@@ -100,9 +106,9 @@ def read_state_tool(result: Any) -> Dict[str, Any]:
         shown = low if low in _KNOWN_STATES else UNRECOGNISED
     if shown in _ALIVE_STATES and alive is not False:
         return {"state": RUNNING, "debugger_state": shown, "alive": True,
-                "reason": f"x64dbg_state reports the debuggee {shown}"}
+                "reason": f"{name} reports the debuggee {shown}"}
     if shown in _EXIT_STATES and alive is not True:
         return {"state": TERMINATED, "debugger_state": shown, "alive": False,
-                "reason": "x64dbg_state confirms the debuggee has ended (terminated_confirmed)"}
+                "reason": f"{name} confirms the debuggee has ended (terminated_confirmed)"}
     return {"state": UNKNOWN, "debugger_state": shown, "alive": None,
-            "reason": f"x64dbg_state answered {shown or 'no state'}: inconclusive, not an exit"}
+            "reason": f"{name} answered {shown or 'no state'}: inconclusive, not an exit"}
