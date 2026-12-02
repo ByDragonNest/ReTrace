@@ -651,6 +651,9 @@ def test_three_denials_stop_the_prompts_for_the_rest_of_the_turn(env, monkeypatc
     host, approvals = Host(), []
     s = _session("dynamic", approvals, answer=False)
     s.loaded_tools = {"x64dbg__DebugRun"}
+    # The repeater varies an argument so the repeat guard does not stop it; the tool declares it
+    # (an undeclared argument is refused before any approval, W25-4 H1).
+    host.tools["x64dbg__DebugRun"].schema = {"type": "object", "properties": {"n": {}}}
     monkeypatch.setattr(agent, "get_llm", lambda route=None: _Repeater())
     asyncio.run(agent.run_turn(s, host=host, registry=Registry(host), user_text="Run it"))
     assert len(approvals) == agent.EXEC_DENIAL_LIMIT and host.calls == []

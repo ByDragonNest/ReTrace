@@ -1378,10 +1378,14 @@ async def upload_artifact(pid: str, request: Request, file: UploadFile = File(..
             if routing.get("server") and routing.get("tool")
             else f" Use read_artifact(artifact_id=\"{rec['id']}\") to inspect it.")
     try:
+        # The name and the detected type come from the uploaded file: inside a frame (R1-44).
         session.messages.append({"role": "user", "content":
-            (f"[SYSTEM] The operator uploaded an artifact: id={rec['id']}, "
-             f"name={rec['name']}, type={rec['type']}, size={rec['size']} bytes.{hint} "
-             "Do not guess paths on disk: use the artifact meta-tools.")})
+            (f"[ReTrace: the operator uploaded an artifact, id={rec['id']}, size={rec['size']} "
+             f"bytes.{hint} Do not guess paths on disk: use the artifact meta-tools. Its name "
+             "and detected type are in the block below.]")
+            + agent.frame_untrusted("artifact_upload",
+                                    f"name={rec['name']}\ntype={rec['type']}",
+                                    session=session)})
         session.persist()
     except Exception:
         pass
@@ -2290,10 +2294,14 @@ async def approve(body: ApproveIn, request: Request):
     # grant.
     actor, sessions = require_body_project(request, body)
     session = sessions["session_id"]
-    audit.record("approval." + ("grant" if body.decision == "approve" else "deny"),
-                 principal=actor, project_id=body.session_id,
-                 approval_id=body.approval_id, decision=body.decision)
     ok = session.resolve_approval(body.approval_id, body.decision == "approve")
+    # What happened, not what was clicked: a click on a card that expired, was withdrawn or
+    # answered already decided nothing, and is recorded as such (W25-4 L6).
+    action = ("approval." + ("grant" if body.decision == "approve" else "deny")) if ok \
+        else "approval.late"
+    audit.record(action, principal=actor, project_id=body.session_id,
+                 approval_id=body.approval_id, decision=body.decision,
+                 outcome="applied" if ok else "no open approval")
     return {"ok": ok}
 
 
