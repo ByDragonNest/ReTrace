@@ -125,6 +125,23 @@ class ToolDeclaration(BaseModel):
                     "path. Only parsers may be named in parse_artifact's explicit `tool`: the "
                     "override exists to pick a parser when type detection failed, not to reach "
                     "any tool whose arguments a path happens to satisfy.")
+    run_file_arg: Optional[str] = Field(
+        None,
+        description="The input property that names the program file this tool runs (fuzz's "
+                    "`binary`, frida's `target`). The approval card hashes that file and reads "
+                    "its signing identity, and nothing else: no other argument, and never the "
+                    "project's target as a stand-in. Undeclared: the card says ReTrace cannot "
+                    "tell which file runs, and shows no hash.")
+    spawn_flag_arg: Optional[str] = Field(
+        None,
+        description="A boolean input property that, when false, makes `run_file_arg` a running "
+                    "process's PID instead of a file (frida's `spawn`). ReTrace then reads the "
+                    "PID's executable itself and refuses one that is not this project's.")
+    scoped_output: bool = Field(
+        False,
+        description="The output lists things across the whole machine (a process list): lines "
+                    "naming another project's files are left out before the model, the evidence "
+                    "or the log sees them.")
 
 
 class ServerManifest(BaseModel):
@@ -336,6 +353,9 @@ class ManifestRegistry:
             "parser": declared.parser,
             "max_output_chars": declared.max_output_chars,
             "timeout_seconds": declared.timeout_seconds,
+            "run_file_arg": declared.run_file_arg,
+            "spawn_flag_arg": declared.spawn_flag_arg,
+            "scoped_output": declared.scoped_output,
         }
 
 

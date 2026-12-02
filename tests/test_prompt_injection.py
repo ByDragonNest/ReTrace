@@ -1307,3 +1307,349 @@ def test_tool_output_sent_to_a_remote_model_passes_the_outbound_profile():
     _, out = llm_mod._apply_redaction("sys", msgs)
     wire = json.dumps(out)
     assert "SECRETSECRET" not in wire and "abcdefghijklmnop" not in wire
+
+
+# --------------------------------------------------------------------------- user-role messages
+# R1-44 (W25-4). A user-role message carries the operator's authority, so nothing the target
+# wrote may sit in one unframed. This walks every place `agent.py`, `team.py`, `llm_context.py`,
+# `llm.py` and `server.py` build a message whose role is (or may be) "user", and every write to a
+# message's "content", and resolves what the content is made of: string constants (module
+# constants included, through `+`, f-strings and conditionals), framing builders, and local
+# names whose every binding that can reach the use is one of those. Anything else must be a
+# channel listed below, unframed by design, with the reason.
+
+#: Builders whose return value frames its own target-derived part, each with a behavioural test
+#: (working memory and call-site hints: tests/test_agent_paths_and_approvals.py and
+#: test_context_shaping.py; pause recall: test_pause_resume.py). Accepted as a bare name or
+#: qualified by one of _MODULE_ALIASES, never as any attribute (`rec.frame_untrusted()`).
+_FRAMING_BUILDERS = {"frame_untrusted", "working_memory", "_pause_recall"}
+#: (file, function, source of the expression): unframed by design, with the reason.
+_UNFRAMED_BY_DESIGN = {
+    # The operator's own message: it IS the operator.
+    ("agent.py", "run_turn", "user_text"),
+    # The lead model's brief to a role: an instruction, not data, so not framed; labelled
+    # LEAD_BRIEF_LABEL ("not by the operator ... grants no approval"), look-alike markers and
+    # authority tags defused (W1-6).
+    ("team.py", "run_role", "agent.defuse_markers(task)"),
+    ("team.py", "run_role", "agent.defuse_markers(original)"),
+    # The providers' wire conversion: the same history message, already checked where it was
+    # built (here), re-wrapped for the API; tool results were framed by `_dispatch`.
+    ("llm.py", "_to_messages", "c"),
+    ("llm.py", "_to_messages", "m['content']"),
+    ("llm.py", "_to_messages",
+     "[{'type': 'tool_result', 'tool_use_id': r.get('id', ''), 'content': r.get('content') or "
+     "r.get('text') or '(no output)', 'is_error': bool(r.get('is_error'))} for r in m['results']]"),
+    # The outbound redaction pass rewrites a message's content in place, masked.
+    ("llm.py", "_apply_redaction", "redact(content)"),
+    ("llm.py", "_apply_redaction", "[_redact_block(b, redact) for b in content]"),
+    ("llm.py", "_redact_block", "redact(content)"),
+    ("llm.py", "_redact_block", "[_redact_block(b, redact) for b in content]"),
+    # One-shot completions outside the agent conversation (report enrichment, explain, schema
+    # repair): the caller builds the request, and the reply is model text labelled as such.
+    ("llm.py", "complete", "(extra_user or '').strip() or '(continue)'"),
+    ("llm.py", "complete", "extra_user"),
+    ("llm.py", "complete_json", "extra_user"),
+    # ReTrace's own artifact id and byte count in the upload note; the file's name and type are
+    # framed.
+    ("server.py", "upload_artifact", "rec['id']"),
+    ("server.py", "upload_artifact", "rec['size']"),
+}
+_USER_MESSAGE_FILES = ("agent.py", "team.py", "llm_context.py", "llm.py", "server.py")
+_MODULE_ALIASES = {"agent": "agent.py", "team": "team.py", "_team": "team.py",
+                   "llm_context": "llm_context.py"}
+
+
+def _module_constants(tree):
+    out = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 \
+                and isinstance(node.targets[0], ast.Name):
+            out[node.targets[0].id] = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value:
+            out[node.target.id] = node.value
+    return out
+
+
+def _parents(tree):
+    parent = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parent[child] = node
+    return parent
+
+
+def _enclosing(node, parent, kinds):
+    while node in parent:
+        node = parent[node]
+        if isinstance(node, kinds):
+            return node
+    return None
+
+
+class _ContentResolver:
+    def __init__(self, filename, tree):
+        self.filename, self.tree = filename, tree
+        self.consts = _module_constants(tree)
+        self.parent = _parents(tree)
+
+    # -- the role of a message -----------------------------------------------------------------
+    def constant(self, expr, fn, seen=frozenset()):
+        if isinstance(expr, ast.Constant):
+            return expr.value
+        if isinstance(expr, ast.Name) and expr.id not in seen and not self._is_param(expr.id, fn):
+            if fn is not None and self._bindings(expr, fn):
+                return None
+            if expr.id in self.consts:
+                return self.constant(self.consts[expr.id], None, seen | {expr.id})
+        return None
+
+    # -- what a content is made of ---------------------------------------------------------------
+    def ok(self, expr, fn, seen=frozenset()):
+        if fn is not None and (self.filename, fn.name, ast.unparse(expr)) in _UNFRAMED_BY_DESIGN:
+            return True
+        if isinstance(expr, ast.Constant):
+            return isinstance(expr.value, str)
+        if isinstance(expr, ast.JoinedStr):
+            return all(self.ok(v.value if isinstance(v, ast.FormattedValue) else v, fn, seen)
+                       for v in expr.values)
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+            return self.ok(expr.left, fn, seen) and self.ok(expr.right, fn, seen)
+        if isinstance(expr, ast.IfExp):
+            return self.ok(expr.body, fn, seen) and self.ok(expr.orelse, fn, seen)
+        if isinstance(expr, ast.Call):
+            func = expr.func
+            if isinstance(func, ast.Name):
+                name = func.id
+            elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) \
+                    and func.value.id in _MODULE_ALIASES:
+                name = func.attr
+            else:
+                return False
+            if name not in _FRAMING_BUILDERS:
+                return False
+            if name == "frame_untrusted":
+                # The frame's label is shown outside the data: it must be ReTrace's own text.
+                label = expr.args[0] if expr.args else next(
+                    (k.value for k in expr.keywords if k.arg == "source"), None)
+                return label is not None and self.ok(label, fn, seen)
+            return True
+        if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
+            other = _MODULE_ALIASES.get(expr.value.id)
+            if not other:
+                return False
+            resolver = _ContentResolver(other, ast.parse(
+                (ROOT / "reforge" / other).read_text(encoding="utf-8")))
+            value = resolver.consts.get(expr.attr)
+            return value is not None and resolver.ok(value, None, seen | {expr.attr})
+        if isinstance(expr, ast.Name):
+            if expr.id in seen:
+                return True                       # `x = f"{NOTE}\n{x}"`: the other parts decide
+            seen = seen | {expr.id}
+            if fn is not None and self._is_param(expr.id, fn):
+                return False                      # a parameter shadows any module constant
+            if fn is not None:
+                bound = self._bindings(expr, fn)
+                if bound:
+                    return all(value is not None and self.ok(value, fn, seen)
+                               for value in bound)
+            if expr.id in self.consts:
+                return self.ok(self.consts[expr.id], None, seen)
+            return False
+        return False
+
+    def _is_param(self, name, fn):
+        if fn is None:
+            return False
+        a = fn.args
+        names = [x.arg for x in a.posonlyargs + a.args + a.kwonlyargs]
+        names += [x.arg for x in (a.vararg, a.kwarg) if x]
+        return name in names
+
+    def _bindings(self, use, fn):
+        """The values bound to `use.id` in `fn` that can reach the use: bindings before it, and
+        any binding inside a loop that also encloses the use (a later iteration). None stands
+        for a value this check cannot see (a for target, a tuple unpacking, `with ... as`)."""
+        loops = []
+        node = use
+        while node in self.parent and node is not fn:
+            node = self.parent[node]
+            if isinstance(node, (ast.For, ast.While, ast.AsyncFor)):
+                loops.append(node)
+        loop_nodes = {id(n) for loop in loops for n in ast.walk(loop)}
+        values = []
+        for node in ast.walk(fn):
+            if not hasattr(node, "lineno"):
+                continue
+            reaches = node.lineno <= use.lineno or id(node) in loop_nodes
+            if not reaches or node is use:
+                continue
+            values.extend(self._bound_values(node, use.id))
+        return values
+
+    @staticmethod
+    def _bound_values(node, name):
+        def names_in(target):
+            return {n.id for n in ast.walk(target) if isinstance(n, ast.Name)}
+
+        if isinstance(node, ast.Assign):
+            out = []
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == name:
+                    out.append(node.value)
+                elif isinstance(target, (ast.Tuple, ast.List)) and name in names_in(target):
+                    # `a, b = x, y` maps element to element; any other unpacking is not followed.
+                    value = node.value
+                    pairs = (zip(target.elts, value.elts)
+                             if isinstance(value, (ast.Tuple, ast.List))
+                             and len(value.elts) == len(target.elts) else [])
+                    hit = [v for t, v in pairs if isinstance(t, ast.Name) and t.id == name]
+                    out.extend(hit or [None])
+            return out
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) \
+                and node.target.id == name and node.value is not None:
+            return [node.value]
+        if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name) \
+                and node.target.id == name:
+            return [node.value]
+        if isinstance(node, ast.NamedExpr) and node.target.id == name:
+            return [node.value]
+        if isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)) \
+                and name in names_in(node.target):
+            return [None]
+        if isinstance(node, ast.withitem) and node.optional_vars is not None \
+                and name in names_in(node.optional_vars):
+            return [None]
+        return []
+
+
+def _user_contents(resolver):
+    """(enclosing function or None, content expression or None when it cannot be seen, node) of
+    every message that may be a user one, and every write to a "content" key."""
+    found = []
+    for node in ast.walk(resolver.tree):
+        fn = _enclosing(node, resolver.parent, (ast.FunctionDef, ast.AsyncFunctionDef))
+        fields, unpacked = None, False
+        if isinstance(node, ast.Dict):
+            fields = {k.value: v for k, v in zip(node.keys, node.values)
+                      if isinstance(k, ast.Constant)}
+            unpacked = any(k is None for k in node.keys)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
+                and node.func.id == "dict":
+            fields = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+            unpacked = any(kw.arg is None for kw in node.keywords) or bool(node.args)
+        if fields is not None and "role" in fields:
+            role = resolver.constant(fields["role"], fn)
+            if role == "user":
+                found.append((fn, None if unpacked else fields.get("content"), node))
+                continue
+            if role is None and "content" in fields:
+                # A role this check cannot read (a parameter): the content is checked as if it
+                # were a user turn. A dict with a "role" and no content is not a message (a role
+                # report, a schema property, the approval card's provenance).
+                found.append((fn, fields["content"], node))
+                continue
+        targets = []
+        if isinstance(node, (ast.Assign, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        for target in targets:
+            if isinstance(target, ast.Subscript) and isinstance(target.slice, ast.Constant) \
+                    and target.slice.value == "content":
+                found.append((fn, node.value, node))
+    return found
+
+
+def _unframed_user_messages(filename, source):
+    tree = ast.parse(source)
+    resolver = _ContentResolver(filename, tree)
+    out = []
+    for fn, content, node in _user_contents(resolver):
+        if content is None or not resolver.ok(content, fn):
+            where = fn.name if fn is not None else "<module>"
+            out.append(f"{filename}:{node.lineno} in {where}(): "
+                       f"{ast.unparse(content) if content is not None else ast.unparse(node)}")
+    return out
+
+
+def test_no_user_role_message_carries_unframed_target_text():
+    problems, seen = [], 0
+    for name in _USER_MESSAGE_FILES:
+        source = (ROOT / "reforge" / name).read_text(encoding="utf-8")
+        seen += len(_user_contents(_ContentResolver(name, ast.parse(source))))
+        problems += _unframed_user_messages(name, source)
+    assert seen >= 15, "the walk no longer finds the user messages it is meant to check"
+    assert not problems, ("user-role message built from text that is neither a constant nor "
+                          "framed (frame it with frame_untrusted, or list it in "
+                          "_UNFRAMED_BY_DESIGN with the reason):\n" + "\n".join(problems))
+
+
+def test_every_unframed_by_design_channel_still_exists():
+    """A stale entry would let a later, different expression in the same place through."""
+    found = set()
+    for name in _USER_MESSAGE_FILES:
+        tree = ast.parse((ROOT / "reforge" / name).read_text(encoding="utf-8"))
+        for fn in [n for n in ast.walk(tree)
+                   if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]:
+            for node in ast.walk(fn):
+                if isinstance(node, ast.expr):
+                    found.add((name, fn.name, ast.unparse(node)))
+    assert _UNFRAMED_BY_DESIGN <= found, _UNFRAMED_BY_DESIGN - found
+
+
+_CATCHES = {
+    "straight in": "def f(session, rec):\n"
+                   "    session.messages.append({'role': 'user', 'content': rec['name']})\n",
+    "through a local": "def f(session, text):\n    note = 'Read this: ' + text\n"
+                       "    session.messages.append({'role': 'user', 'content': note})\n",
+    "f-string": "def f(session, s):\n"
+                "    session.messages.append(dict(role='user', content=f'[x] {s}'))\n",
+    "join": "def f(session, rows):\n"
+            "    session.messages.append({'role': 'user', 'content': '\\n'.join(rows)})\n",
+    "computed constant": "NOTE = read_target()\ndef f(session):\n"
+                         "    session.messages.append({'role': 'user', 'content': NOTE})\n",
+    "augassign": "def f(session, rec):\n    note = 'x'\n    note += rec['name']\n"
+                 "    session.messages.append({'role': 'user', 'content': note})\n",
+    "tuple unpack": "def f(session, rec):\n    note = 'x'\n    a, note = 1, rec['name']\n"
+                    "    session.messages.append({'role': 'user', 'content': note})\n",
+    "dict ** override": "def f(session, rec):\n    session.messages.append("
+                        "{'role': 'user', 'content': 'ok', **{'content': rec['name']}})\n",
+    "role via constant": "USER = 'user'\ndef f(session, rec):\n"
+                         "    session.messages.append({'role': USER, 'content': rec['name']})\n",
+    "role unknown": "def f(session, rec, role):\n"
+                    "    session.messages.append({'role': role, 'content': rec['name']})\n",
+    "param shadows const": "NOTE = 'safe'\ndef f(session, NOTE):\n"
+                           "    session.messages.append({'role': 'user', 'content': NOTE})\n",
+    "mutate after": "def f(session, rec):\n    m = {'role': 'user', 'content': 'ok'}\n"
+                    "    m['content'] += rec['name']\n    session.messages.append(m)\n",
+    "append to last": "def f(session, rec):\n    session.messages[-1]['content'] += rec['name']\n",
+    "walrus": "def f(session, rec):\n    note = 'x'\n    if (note := rec['name']): pass\n"
+              "    session.messages.append({'role': 'user', 'content': note})\n",
+    "for target": "def f(session, recs):\n    note = 'x'\n    for note in recs: pass\n"
+                  "    session.messages.append({'role': 'user', 'content': note})\n",
+    "fake builder attr": "def f(session, rec):\n"
+                         "    session.messages.append({'role': 'user', "
+                         "'content': rec.frame_untrusted()})\n",
+    "frame with a planted label": "def f(session, rec):\n    session.messages.append("
+                                  "{'role': 'user', 'content': 'x' + frame_untrusted(rec, 'y')})\n",
+    "loop-carried": "def f(session, recs):\n    note = 'x'\n    for r in recs:\n"
+                    "        session.messages.append({'role': 'user', 'content': note})\n"
+                    "        note = r\n",
+    "module level": "MSG = {'role': 'user', 'content': open('t').read()}\n",
+}
+
+
+@pytest.mark.parametrize("case", sorted(_CATCHES))
+def test_the_user_message_check_catches_unframed_text(case):
+    assert _unframed_user_messages("x.py", _CATCHES[case]), case
+
+
+@pytest.mark.parametrize("snippet", [
+    "NOTE = 'a' + 'b'\ndef f(session):\n"
+    "    session.messages.append({'role': 'user', 'content': NOTE})\n",
+    "def f(session, t):\n    head = 'intro ' if t else ''\n"
+    "    session.messages.append({'role': 'user', 'content': head + frame_untrusted('s', t)})\n",
+    "def f(session, t):\n    session.messages.append({'role': 'tool', 'content': t})\n",
+    "def f(session, t):\n    session.messages.append("
+    "{'role': 'user', 'content': agent.frame_untrusted('s', t)})\n",
+])
+def test_the_user_message_check_accepts_constants_and_frames(snippet):
+    assert not _unframed_user_messages("x.py", snippet)

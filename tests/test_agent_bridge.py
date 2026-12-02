@@ -228,6 +228,17 @@ def test_record_dataflow_lands_in_the_evidence_graph(api, pid):
     assert "Evidence Graph" in r.json()["result"]
 
 
+@pytest.mark.parametrize("args", [{"sink": "LoadLibraryA"}, {"source": " ", "sink": "x"},
+                                  {"source": "config file"}])
+def test_record_dataflow_without_a_source_or_sink_is_refused_not_invented(api, pid, args):
+    """R2-06 (W25-4): the chain used to be stored with source "input" (or sink "sink")."""
+    r = api.post(f"/api/projects/{pid}/agent-tools/record_dataflow", json={"args": args})
+    assert r.status_code == 422, r.text
+    assert "source" in r.text and "sink" in r.text
+    from reforge import evidence_graph
+    assert evidence_graph.for_session(store.get(pid)).chains() == []
+
+
 def test_unknown_meta_tool_is_a_404(api, pid):
     r = api.post(f"/api/projects/{pid}/agent-tools/run_anything", json={"args": {}})
     assert r.status_code == 404

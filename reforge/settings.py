@@ -45,6 +45,7 @@ Profile = Literal["workstation", "team"]
 NEVER_MIGRATED = frozenset({
     "safety_mode", "allow_outside_workspace", "auth_required", "auth_trust_localhost",
     "operating_profile", "unmanifested_risk_floor", "cors_allow_origins", "external_roots",
+    "approval_timeout_minutes",
 })
 
 # The value a SECURITY setting takes when its configured value cannot be read (W25-3, R2-18). The
@@ -64,6 +65,10 @@ FAIL_CLOSED_VALUES: Dict[str, Any] = {
     "auth_trust_localhost": False,
     "allow_outside_workspace": False,
     "allow_unisolated_execution": False,
+    # An approval card nobody answers expires and its call is NOT run (W25-4). An unreadable
+    # timeout takes the shortest window an operator at the desk can still answer in: a card left
+    # open for hours can be approved long after anyone remembers why the model asked.
+    "approval_timeout_minutes": 5,
     "cors_allow_origins": [],
     "external_roots": [],
     # A mistyped provider must not become `auto`, which picks the cloud provider when a key is
@@ -211,6 +216,15 @@ class Settings(BaseModel):
         "assisted",
         description="FAIL-CLOSED DEFAULT. Was shipped as 'autonomous', which disabled the "
                     "approval gate entirely while the README promised it was on.")
+
+    approval_timeout_minutes: int = Field(
+        30, ge=1, le=1440,
+        description="Minutes an approval request waits for the operator. When nobody answers in "
+                    "time the card expires, the call is NOT run, and the model is told to record "
+                    "the hypothesis with the runtime check that would confirm it; no further "
+                    "approval is asked in that turn. Bounds an unattended run, which used to wait "
+                    "forever, and a card approved long after anyone remembers why the model asked. "
+                    "1 to 1440. An unreadable value falls back to 5 minutes, the safe side.")
 
     # ---- language --------------------------------------------------------------------------
     #: English only, by design. It is a field rather than a constant so the value is reported in
@@ -1044,6 +1058,12 @@ def _relaxes(field: str, value: Any, default: Any) -> bool:
         return _EGRESS_RANK.get(str(value), 99) > _EGRESS_RANK.get(str(default), 0)
     if field == "unmanifested_risk_floor":
         return _RISK_RANK.get(str(value), -1) < _RISK_RANK.get(str(default), 99)
+    if field == "approval_timeout_minutes":
+        # A longer window keeps a card approvable for longer.
+        try:
+            return float(value) > float(default)
+        except (TypeError, ValueError):
+            return True
     if field in ("allow_outside_workspace", "auth_trust_localhost"):
         return bool(value) and not bool(default)
     if field == "auth_required":

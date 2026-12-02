@@ -814,7 +814,7 @@ def require_path_project(request: Request, raw_path: str, *, own_project: str = 
     * a file under ``workspace/<name>/`` passes only when `name` is `own_project` or a live
       project the caller can see. Any other directory there - another member's project, a
       deleted or soft-deleted project's leftovers, something that is not a project - is a 404.
-      `name` is the real directory entry, found by file identity (`workspace.project_of_path`),
+      `name` is the real directory entry, found by file identity (`workspace.foreign_project`),
       so a case variant of the path on a case-insensitive file system names the same project;
     * the project check runs BEFORE the file's existence is checked, so "no such file" and
       "a file in a project you cannot see" are the same answer: no existence oracle.
@@ -823,8 +823,11 @@ def require_path_project(request: Request, raw_path: str, *, own_project: str = 
         resolved = workspace.safe_resolve(raw_path, must_exist=False)
     except UnsafePathError as exc:
         raise HTTPException(400, f"invalid path: {exc}")
-    name = workspace.project_of_path(resolved)
-    if name and name != own_project:
+    # The shared check (`workspace.foreign_project`, also the agent's): which workspace entry
+    # other than `own_project` the file lies under. The API then lets through a live project the
+    # caller can see; the agent lets through none.
+    name = workspace.foreign_project(resolved, own_project)
+    if name:
         permission = _declared_permission(request)
         if not workspace.is_project_id(name) or store.get(name) is None:
             actor = require(request, permission)
@@ -1375,10 +1378,14 @@ async def upload_artifact(pid: str, request: Request, file: UploadFile = File(..
             if routing.get("server") and routing.get("tool")
             else f" Use read_artifact(artifact_id=\"{rec['id']}\") to inspect it.")
     try:
+        # The name and the detected type come from the uploaded file: inside a frame (R1-44).
         session.messages.append({"role": "user", "content":
-            (f"[SYSTEM] The operator uploaded an artifact: id={rec['id']}, "
-             f"name={rec['name']}, type={rec['type']}, size={rec['size']} bytes.{hint} "
-             "Do not guess paths on disk: use the artifact meta-tools.")})
+            (f"[ReTrace: the operator uploaded an artifact, id={rec['id']}, size={rec['size']} "
+             f"bytes.{hint} Do not guess paths on disk: use the artifact meta-tools. Its name "
+             "and detected type are in the block below.]")
+            + agent.frame_untrusted("artifact_upload",
+                                    f"name={rec['name']}\ntype={rec['type']}",
+                                    session=session)})
         session.persist()
     except Exception:
         pass
@@ -2287,10 +2294,14 @@ async def approve(body: ApproveIn, request: Request):
     # grant.
     actor, sessions = require_body_project(request, body)
     session = sessions["session_id"]
-    audit.record("approval." + ("grant" if body.decision == "approve" else "deny"),
-                 principal=actor, project_id=body.session_id,
-                 approval_id=body.approval_id, decision=body.decision)
     ok = session.resolve_approval(body.approval_id, body.decision == "approve")
+    # What happened, not what was clicked: a click on a card that expired, was withdrawn or
+    # answered already decided nothing, and is recorded as such (W25-4 L6).
+    action = ("approval." + ("grant" if body.decision == "approve" else "deny")) if ok \
+        else "approval.late"
+    audit.record(action, principal=actor, project_id=body.session_id,
+                 approval_id=body.approval_id, decision=body.decision,
+                 outcome="applied" if ok else "no open approval")
     return {"ok": ok}
 
 
