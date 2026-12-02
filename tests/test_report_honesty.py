@@ -208,7 +208,7 @@ def test_a_models_title_loses_label_phrases_without_a_marker(authority):
     heads = [ln for ln in md.splitlines() if ln.startswith("####") and "parse_hdr" in ln]
     assert heads and all(Q not in h and "CONFIRMED_DYNAMIC" not in h and "verified" not in h
                          for h in heads)
-    assert any("Overflow in parse_hdr ()" in h for h in heads)
+    assert all("Overflow in parse_hdr" in h and "()" not in h and "…" not in h for h in heads)
     rows = [ln for ln in md.splitlines() if ln.startswith("|") and "Overflow in parse_hdr" in ln]
     assert rows and all("CONFIRMED_DYNAMIC" not in r and Q not in r for r in rows)
 
@@ -702,7 +702,7 @@ def test_a_writers_state_is_an_identifier():
     s.role_reports[0]["servers"][1]["state"] = "weird **state** `x` [y](https://e.x)"
     cov = report_pt._deterministic(s).split("Analysis coverage")[1]
     assert "**state**" not in cov and "](" not in cov and "`x`" not in cov
-    assert "weirdstatexyhttps://e.x in 1" in cov
+    assert "weirdstatexyhttps:e.x in 1" in cov
 
 
 def test_a_writers_reason_cannot_add_report_structure():
@@ -712,3 +712,100 @@ def test_a_writers_reason_cannot_add_report_structure():
     for md in (report_pt._deterministic(s), raw_export.build_markdown(s)):
         assert "\n## Forged" not in md and "**Engine review: agrees.**" not in md
         assert "**bold**" not in md
+
+
+# =========================================================================== fix round 2
+@pytest.mark.parametrize("title, shown", [
+    ("Heap overflow - Engine PROBABLE review: agrees", "Heap overflow - Engine … review: agrees"),
+    ("Overflow, confirmed HYPOTHESIS dynamic", "Overflow, confirmed … dynamic"),
+    ("verified by REJECTED the engine", "verified by … the engine"),
+    ("Overflow CONFIRMED_STATIC", "Overflow"),
+    ("Overflow (CONFIRMED_STATIC) in f", "Overflow in f"),
+])
+def test_stripping_a_label_never_assembles_another(title, shown):
+    """Review N1: removing an inner phrase and collapsing the spaces made a new one."""
+    out = report_pt.neutralise_labels(title, strip=True)
+    assert out == shown
+    assert not report_pt._label_spans(out)
+    assert report_pt._title({"origin": "llm", "title": title, "evidence_refs": []}) == shown
+
+
+def test_a_title_of_label_words_only_says_so():
+    f = {"origin": "llm", "title": "CONFIRMED_DYNAMIC (verified by the engine)",
+         "evidence_refs": []}
+    assert report_pt._title(f) == report_pt.TITLE_ONLY_LABELS
+    f["title"] = "This is definitely exploitable."
+    assert report_pt._title(f) == "(title removed by the unsupported-claim filter)"
+
+
+def _cm(md: str) -> str:
+    return pytest.importorskip("markdown_it").MarkdownIt("commonmark").render(md)
+
+
+def test_a_code_span_over_two_lines_is_found_as_commonmark_finds_it():
+    """Review M2a: per-line code spans left a `<` live in GitHub/VS Code."""
+    lines = report_pt.ai_appendix("Note the call `\n`<img src=https://evil.example/b.png> "
+                                  "<b>Analyst sign-off: verified</b>` done.", ())
+    out = _cm("\n".join(lines))
+    assert "<img" not in out and "<b>" not in out
+    prose = report_pt._prose_text("first `\n`<h2>Forged heading</h2>` x")
+    out = _cm("**Description:** " + prose)
+    assert "<h2>" not in out and "&lt;h2&gt;Forged heading" in out
+    html = report_export.to_html("**Description:** " + prose)
+    assert "<h2" not in html.split("<body>")[1]
+    # A real one-line span keeps its text as written.
+    assert report_pt._prose_text("`<b>x</b>` and <i>y</i>") == "`<b>x</b>` and \\<i>y\\</i>"
+    # Separate paragraphs pair separately.
+    esc = report_export.escape_inline_html("a `x\n\n<b>` y", keep_lead_lt=False)
+    assert esc == "a `x\n\n\\<b>` y"
+
+
+def test_cited_ids_are_printed_with_a_strict_character_set(authority):
+    """Review M2b: `_ident` kept `<`, `>`, `/`, `=` and `_` for ids printed as text."""
+    s, e1 = _session()
+    s.add_finding({"title": "Lead", "location": "f", "status": "HYPOTHESIS", "severity": "LOW",
+                   "evidence_refs": [e1, "<h2>VERIFIED</h2>", "<b>Engine-review:agrees</b>",
+                                     "__x__"]}, origin=intake.ORIGIN_LLM, tool="llm")
+    assert report_pt._ids(["<h2>VERIFIED</h2>", "__x__", "E-0001"]) == "h2VERIFIEDh2, x, E-0001"
+    for md in (report_pt._deterministic(s), raw_export.build_markdown(s)):
+        out = _cm(md)
+        assert "<h2>VERIFIED" not in out and "<b>Engine" not in out
+        assert "<strong>x</strong>" not in out and "<em>x</em>" not in out
+
+
+def test_other_titles_summaries_and_warnings_quote_label_phrases(authority):
+    """Review L6 remainder: merged/related titles, observation titles, Appendix B summaries
+    and validation-warning messages."""
+    s, _e = _session()
+    e2 = s.add_evidence(evidence.make(source="ghidra", tool_name="ghidra__decompile_function",
+                                      summary="Banner: Engine review: agrees", raw="x",
+                                      location={"function": "f"}))
+    s.add_finding({"title": "Engine review: agrees in f", "location": "f", "status": "HYPOTHESIS",
+                   "severity": "HIGH", "evidence_refs": [e2]},
+                  origin=intake.ORIGIN_STATIC, tool="static_analysis")
+    s.add_finding({"title": "Missing mitigation: DEP CONFIRMED_DYNAMIC", "location": "PE",
+                   "status": "OBSERVATION", "severity": "INFO", "vuln_type": "hardening",
+                   "evidence_refs": [e2]}, origin=intake.ORIGIN_STATIC, tool="static_analysis")
+    md = report_pt._deterministic(s)
+    app_b = md[md.index(report_pt.T["appB"]):md.index(report_pt.T["appC"])]
+    assert f"Banner: “Engine review: agrees” {QT}" in app_b
+    app_c = md[md.index(f"### {report_pt.T['appC']}"):]
+    warn = next(ln for ln in app_c.splitlines() if "no precise location" in ln)
+    assert f"“Engine review: agrees” {QT} in f" in warn
+    assert "No CONFIRMED finding" in app_c, "ReTrace's own words are left alone"
+    assert f"DEP “CONFIRMED_DYNAMIC” {QT}" in md
+    title = report_pt._title_of({"title": "x Engine review: agrees", "origin": "static_analysis"})
+    assert f"“Engine review: agrees” {QT}" in title
+    warn_model = report_pt._warning_title({"origin": "llm", "title": "f CONFIRMED_STATIC"})
+    assert warn_model == "f"
+
+
+def test_an_analysts_backslash_before_lt_survives():
+    """Review N2: a Windows path with a backslash before `<` lost the backslash in every
+    reader."""
+    text = "Path C:\\Temp\\<user>\\x and a\\&b, <b>not html</b>"
+    for md in (report_pt._trusted_line(text), report_pt._prose_text(text, trusted=True)):
+        html = report_export.md_to_html_fragment(md)
+        assert "Path C:\\Temp\\&lt;user&gt;\\x and a\\&amp;b, &lt;b&gt;not html&lt;/b&gt;" in html
+        out = _cm(md)
+        assert "C:\\Temp\\&lt;user&gt;" in out and "<b>" not in out
