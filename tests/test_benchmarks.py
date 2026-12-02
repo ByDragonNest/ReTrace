@@ -442,8 +442,11 @@ _FIXTURE_DIGESTS = {
     "pe_packed.exe": "5cdf23591428b3a5",
     "pe_ordinary_program.exe": "3777b62a8e748f3c",
     "pe_bounded_string_api.exe": "5afee7217397d829",
-    "elf_hardened": "be1d9d16e7fd5de9",
-    "elf_unhardened": "a873939ebc88828f",
+    # W25-5 fix round 1 (S4): the PT_LOAD segment's p_filesz is the file's size, as a linker
+    # writes it (it was 0x1000, past the end of these ~250-byte files, which the hardening audit
+    # now reads as a cut file). p_memsz is unchanged; every per-fixture number is unchanged.
+    "elf_hardened": "100de4635c759ad5",
+    "elf_unhardened": "739658e82ee9f0f1",
     "malformed_truncated_pe.exe": "a8910caf80440fbd",
     "malformed_header_only.bin": "a0a894d0a4bb6389",
     "negative_plain_text.txt": "5c55569318f61cca",

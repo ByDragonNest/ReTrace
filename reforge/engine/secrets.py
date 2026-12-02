@@ -9,9 +9,9 @@ replaces that with a strict confirmation gate. A candidate is a CONFIRMED secret
   * it is NOT a UI resource / property name / error message / placeholder;
   * it has an xref to an auth / connection / decryption function.
 
-Anything failing these stays at INDICATOR/HYPOTHESIS. The report shows ONLY a redacted value and a
-keyed fingerprint (`value_hash`: HMAC under the project key passed as `fp_key`, empty without
-one) — never the plaintext. The engine also refuses to auto-infer shared passwords, DB/API access,
+Anything failing these stays at INDICATOR/HYPOTHESIS. The report shows ONLY a redacted value
+(its length, no character of it: `mask_value`) and a keyed fingerprint (`value_hash`: HMAC under
+the project key passed as `fp_key`, empty without one) — never the plaintext. The engine also refuses to auto-infer shared passwords, DB/API access,
 production environment, breach or compliance impact from mere presence.
 """
 from __future__ import annotations
@@ -53,10 +53,23 @@ def _looks_like_value(v: str) -> bool:
     return True
 
 
-def _redact(v: str) -> str:
-    v = v.strip()
-    keep = 2 if len(v) <= 8 else 3
-    return v[:keep] + "…" + f"({len(v)} chars)"
+def mask_value(value: str, fp_key: Optional[bytes] = None) -> str:
+    """A secret value as ReTrace shows it: no character of it (R1-42), only its length and, with
+    the project key, its keyed fingerprint. Keyed, the mask is exactly the one `redact` writes
+    into evidence (``[REDACTED len=N hmac:<16 hex>]``), so a finding and its evidence match and
+    a later redaction pass keeps it; without a key it is ``<value withheld, N characters>``,
+    a shape the redaction passes also keep."""
+    # The value as given, not stripped: the length and the digest are counted exactly as
+    # `redact.fingerprint` counts them, so a finding and its evidence carry the same mask.
+    v = str(value or "")
+    digest = _hash(v, fp_key) if v else ""
+    if digest:
+        return f"[REDACTED len={len(v)} {digest}]"
+    return f"<value withheld, {len(v)} characters>"
+
+
+def _redact(v: str, fp_key: Optional[bytes] = None) -> str:
+    return mask_value(v, fp_key)
 
 
 def _hash(v: str, fp_key: Optional[bytes] = None) -> str:
@@ -118,7 +131,7 @@ def classify_secret(candidate: Dict[str, Any], *,
         "evidence_bundle": bundle,
         "potential_severity": "HIGH",
         # Report shows ONLY redacted + hash. Plaintext is never stored on the finding.
-        "value_redacted": _redact(raw) if has_value else "(no value)",
+        "value_redacted": _redact(raw, fp_key) if has_value else "(no value)",
         "value_hash": _hash(raw, fp_key) if raw else "",
         "assumptions": [],
         "missing_validation_steps": [r for r in reasons] if status != st.CONFIRMED_STATIC else [],

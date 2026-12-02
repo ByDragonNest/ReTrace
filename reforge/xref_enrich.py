@@ -53,6 +53,7 @@ import re
 import unicodedata
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
+from . import evidence_graph as _eg
 from .evidence import is_transport_failure as _is_transport_failure
 
 #: An xref reply whose text OPENS with failure prose ("Error: function not found near 0x401000",
@@ -506,6 +507,11 @@ def localize(chains: List[Dict[str, Any]], results: Dict[str, Dict[str, Any]],
                                   callsite=site.get("callsite", ""))
             fn, cs = ch.get("function", ""), ch.get("callsite", "")
             ch["location"] = f"{fn} @ {cs}" if fn else cs
+            # The entry Ghidra gives: only a FUN_/sub_ name encodes one (its xref lines name a
+            # function, not its entry). The graph keys the function node by it (R2-08).
+            entry = _eg.function_entry(fn)
+            if entry:
+                ch["function_entry"] = entry
             ch["evidence_refs"] = [eid] if eid else []
             ch["xref_tool"] = xref_tool
             if site.get("ref_type"):

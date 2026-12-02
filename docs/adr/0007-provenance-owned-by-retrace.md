@@ -168,7 +168,8 @@ severity, and its CVSS vector.
 ## Implementation notes (W2-9)
 - `reforge/engine/grounding.py` checks the facts a finding states against the binary and the
   project's evidence: `address_in_image`, `function_known`, `callsite_located`,
-  `evidence_is_tool_output`, `evidence_relevant`, `cvss_consistent`, `cwe_matches_sink`. Each
+  `evidence_is_tool_output`, `evidence_relevant`, `runtime_relevant` (W25-5),
+  `cvss_consistent`, `cwe_matches_sink`. Each
   result is `{check, ok, detail}` with the value seen, plus a `reason` when it fails. `ok:
   None` means not applicable or unverifiable: anything the engine cannot see, or on which its
   sources disagree (no target, a section header and its segment that disagree, several readings
@@ -248,8 +249,11 @@ severity, and its CVSS vector.
   site (`Chain.callsite_reviewed`). A located xref row is not reviewed. `record_dataflow` counts
   as a review only when the model states `validation_seen` explicitly.
 - Still open: deriving source-to-sink from evidence records (the Consequences below still
-  apply), and tying a runtime record to the claimed function by its bounds, a Procmon record to
-  the target process, a Frida trace to its target, and a capture to where it came from.
+  apply), and tying a runtime record to the claimed function by its bounds and a capture to
+  where it came from, and ruling a runtime record out as another program's (it needs the
+  identity of the instrumented image, not its name). A Procmon record of the target process, a
+  Frida trace of the target and a breakpoint, frame or API of the claim are tied by
+  `runtime_relevant` (advice only, W25-5, Consequences).
 
 ## Consequences
 - Some stored findings will be re-derived on their next update and may drop in status. No
@@ -271,6 +275,22 @@ severity, and its CVSS vector.
   and no trusted origin emits REJECTED. The rejection side of `engine_disagreements` and
   `model_right` (evals) therefore stays at zero until source-to-sink is derived from evidence
   records; revisit the rule then.
+
+- Whether a cited runtime record is about the claim is advice (`runtime_relevant`, W25-5, R1-01):
+  tied (`ok: True`) when a host runtime record observed a process named like the target (a
+  Procmon event query or a Frida trace naming one of the target's names, NFC and lower case,
+  with an executable extension dropped on one side only; a name is not proof of identity), a
+  triage of the target, or an address, API or frame of the claim;
+  otherwise unverifiable (`None`). It never fails and never lowers a status, in either
+  authority (fix round 1, lead's decision): a process name other than the target's is not proof
+  of another program. A query may be filtered to the child an injection started
+  (`process_name="cmd.exe"`), a target may relaunch under another name (elevation, a copy in
+  %TEMP%, a launcher and its worker), Frida names what the caller passed it (an 8.3 name, a
+  symlink), and a delivery may be renamed (`billing.exe.bin`). A record about another program
+  may take the runtime proof away from CONFIRMED_DYNAMIC again once the tool reports the
+  identity of the image it actually instrumented (Frida's SHA-256 or inode, W25-2): provenance,
+  not a guess from a name. The strcpy/memcpy anti-FP rule is still not lifted by any runtime
+  record.
 
 **Release note.**
 - The report and the validator show the lower, evidence-derived verdict immediately, for every

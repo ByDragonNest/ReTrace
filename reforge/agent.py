@@ -1181,11 +1181,12 @@ def _evidence_gaps(session, stored: Dict[str, Any], refs: Dict[str, List[str]]) 
     return gaps
 
 
-#: Said when the engine accepted a dynamic confirmation: nothing checks yet that the runtime
-#: record is about this location (W2-9 grounding), so "agrees" would overstate it.
-_RUNTIME_ACCEPTED = ("Engine review: the cited runtime record was accepted, but ReTrace does not "
-                     "yet check it against the finding's location; make sure it shows this call "
-                     "site.")
+#: Said when the engine accepted a dynamic confirmation. `runtime_relevant` (R1-01) is advice
+#: that can only find a tie (an address, an API or a process name), never rule one out, so
+#: "agrees" would overstate it, and the sentence must not say a tie was made.
+_RUNTIME_ACCEPTED = ("Engine review: the cited runtime record was accepted as runtime proof. "
+                     "ReTrace does not check it against the call site in the finding's location; "
+                     "make sure it shows this call site.")
 
 
 #: What the model can do about a check of the grounded review (W2-9) that failed.
