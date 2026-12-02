@@ -111,15 +111,19 @@ def _remap_args(args: Dict[str, Any], schema: Dict[str, Any]) -> Dict[str, Any]:
         if key not in args:
             return {key: next(iter(args.values()))}
     # also map obvious aliases when the key is absent but expected
+    # The alias itself is dropped unless the tool declares it too: an argument the tool does not
+    # declare is refused at the gate (W25-4 H1), so keeping it would refuse the call it fixes.
     if "name" in props and "name" not in args:
         for alias in ("function_name", "func", "function", "fn"):
             if alias in args:
-                args = {**args, "name": args[alias]}
+                args = {**{k: v for k, v in args.items() if k != alias or alias in props},
+                        "name": args[alias]}
                 break
     if "address" in props and "address" not in args:
         for alias in ("addr", "ea", "offset"):
             if alias in args:
-                args = {**args, "address": args[alias]}
+                args = {**{k: v for k, v in args.items() if k != alias or alias in props},
+                        "address": args[alias]}
                 break
     return args
 
@@ -2358,6 +2362,21 @@ def run_file(session: Any, qualified: str, args: Dict[str, Any]) -> Tuple[str, s
         return "", "unreadable"
 
 
+def _run_file_version(session: Any, qualified: str, args: Dict[str, Any]):
+    """(path, device, inode, size, mtime, ctime) of the declared run file, or None."""
+    import os
+
+    path, _why = run_file(session, qualified, args)
+    if not path:
+        return None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (path, st.st_dev, st.st_ino, st.st_size, getattr(st, "st_mtime_ns", st.st_mtime),
+            getattr(st, "st_ctime_ns", st.st_ctime))
+
+
 def _card_identity(path: str) -> Dict[str, Any]:
     """SHA-256 and signing identity of `path` for the card, {} when it cannot be read. Only a
     path `run_file` confined is read."""
@@ -2517,6 +2536,13 @@ def server_cwds(host: Any, qualified: str) -> List[str]:
     return [str(cwd)] if cwd else []
 
 
+#: Argument names that take a file or a directory. In one of these a bare `.`, `..`, `/` or `~`
+#: names a directory (the server's cwd, the filesystem root, the home directory) and is refused
+#: when it holds the workspace; anywhere else (a regex, a separator) it is just text.
+_PATH_ARG_NAME = re.compile(r"path|dir|file|folder|root|cwd|binary|target|output|input|corpus|"
+                            r"crash|exe|program|pcap|xml|capture|dest|src", re.IGNORECASE)
+
+
 def _safe_arg(name: str) -> str:
     return _SOURCE_SAFE.sub("_", str(name))[:60] or "arguments"
 
@@ -2561,7 +2587,8 @@ def path_arg_refusal(session: Any, args: Dict[str, Any], schema: Optional[Dict[s
             continue
         try:
             found = workspace.foreign_project_in_text(
-                text, own, scope=scope, exempt=lambda p: _is_own_target(session, p))
+                text, own, scope=scope, exempt=lambda p: _is_own_target(session, p),
+                path_arg=bool(_PATH_ARG_NAME.search(name)))
         except Exception:  # noqa: BLE001 - fail closed
             found = workspace.UNCHECKABLE
         if found == workspace.WORKSPACE_ITSELF:
@@ -2739,12 +2766,13 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
         await session.emit("status", code="awaiting_approval", tool=qualified, risk=rclass,
                            text=f"Awaiting approval: {qualified} ({rclass})", busy=True)
         log.info("[%s] ⏸ awaiting approval for %s (%s)", session.id, qualified, reason)
-        card_name, identity = "", {}
+        card_name, identity, run_version = "", {}, None
         if reason == policy.UNISOLATED_REASON:
             # The file that will run, and what the host reads from it: its SHA-256 and the
             # signing identity it carries (unverified). Only the argument the manifest declares
             # names it; never anything else the model wrote, never the project's target instead.
             card_name, identity = await asyncio.to_thread(card_run_file, session, qualified, args)
+            run_version = await asyncio.to_thread(_run_file_version, session, qualified, args)
         minutes = approval_timeout_minutes()
         approved = await session.request_approval(
             qualified, shown, reason, risk_class=rclass,
@@ -2781,10 +2809,17 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
         # The wait may have been long. What was approved is checked again now (L1): the paths
         # (a link swapped into the project since), and the file the card showed.
         changed = await asyncio.to_thread(path_arg_refusal, session, args, schema, bases=bases)
+        if not changed:
+            # A PID can be reused by another program while the card was open.
+            changed = await asyncio.to_thread(attach_refusal, session, qualified, args)
         if not changed and identity.get("run_file") == "known":
+            # The file the card named, by version (device, inode, size, mtime, ctime: also for a
+            # file too large to hash) and by hash.
+            now_version = await asyncio.to_thread(_run_file_version, session, qualified, args)
             _now_name, now_ident = await asyncio.to_thread(card_run_file, session, qualified,
                                                            args)
-            if now_ident.get("sha256") != identity.get("sha256"):
+            if now_version != run_version or now_version is None \
+                    or now_ident.get("sha256") != identity.get("sha256"):
                 changed = CHANGED_AFTER_APPROVAL
         if changed:
             session.log_tool(qualified, _withheld_args(args), changed, True, None,
