@@ -679,7 +679,13 @@ def can_access(principal, session) -> bool:
         if ownerless_projects_restricted():
             return principal.can(Permission.PROJECT_SHARE)
         return True
-    if principal.subject == owner or principal.subject in (getattr(session, "members", {}) or {}):
+    members = getattr(session, "members", {}) or {}
+    if principal.subject == owner or principal.subject in members:
+        return True
+    # The harness works the local operator's projects on the operator's behalf (owner decision
+    # Q1): it is its own subject in the audit trail, and sees what the operator sees.
+    acts_for = getattr(principal, "acts_for", "") or ""
+    if acts_for and (acts_for == owner or acts_for in members):
         return True
     return principal.can(Permission.PROJECT_DELETE) or principal.can(Permission.PROJECT_SHARE)
 
@@ -794,9 +800,9 @@ class SessionStore:
             try:
                 from . import db
 
-                return db.list_projects_owned_by(
-                    [principal.subject] if principal.subject else [],
-                    include_ownerless=not restricted)
+                subjects = [s for s in (principal.subject,
+                                        getattr(principal, "acts_for", "")) if s]
+                return db.list_projects_owned_by(subjects, include_ownerless=not restricted)
             except Exception:
                 # The query needs migration 1. If it is not applied - an old database, a failed
                 # migration - fall back to the scan rather than showing the analyst nothing.

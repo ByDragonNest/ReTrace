@@ -607,3 +607,120 @@ def test_the_version_rewrite_is_the_outermost_middleware():
     """Order is the control: anything outside it decides on a path the router never sees."""
     from reforge import server
     assert app.user_middleware[0].cls is server._VersionPrefix
+
+
+# --------------------------------------------------------------------------- owner decision Q1
+# The harness token and loopback trust are principals of their own, checked through the real
+# door (the token, the client address), not by replacing `principal_of`.
+from reforge import harness as _harness_mod  # noqa: E402
+from reforge.identity import HARNESS_PERMISSIONS, SESSION_ONLY  # noqa: E402
+
+
+@pytest.fixture()
+def door(tmp_path, monkeypatch):
+    """A client factory: (credential, loopback) -> TestClient on the workstation profile."""
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(config, "WORKSPACE_DIR", tmp_path)
+    monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
+    monkeypatch.setattr(config, "AUTH_REQUIRED", True)
+    monkeypatch.setattr(config, "AUTH_TRUST_LOCALHOST", True)
+    monkeypatch.setattr(config, "DEPLOYMENT_PROFILE", "workstation")
+    monkeypatch.setattr(config, "IDENTITY_PROVIDER", "local")
+    monkeypatch.delenv(_harness_mod.TOKEN_ENV, raising=False)
+    _harness_mod._cache.update(key=None, token="")
+    _harness_mod.ensure()
+    clients = []
+
+    def make(token: str = "", loopback: bool = True):
+        c = TestClient(app, client=("127.0.0.1", 5) if loopback else ("203.0.113.9", 5))
+        if token:
+            c.headers.update({"X-Reforge-Token": token})
+        clients.append(c.__enter__())
+        return c
+
+    yield make
+    for c in clients:
+        c.__exit__(None, None, None)
+    _harness_mod._cache.update(key=None, token="")
+
+
+_HARNESS_REFUSED = sorted((m, p) for (m, p), pol in route_policy.ROUTE_PERMISSIONS.items()
+                          if pol != route_policy.PUBLIC
+                          and Permission(pol) not in HARNESS_PERMISSIONS)
+
+
+@pytest.mark.parametrize("prefix", ["/api", "/api/v1"])
+@pytest.mark.parametrize("method,template", _HARNESS_REFUSED)
+def test_the_harness_token_is_refused_every_route_outside_its_permissions(
+        door, method, template, prefix):
+    """Loopback or not, the harness token gets its four permissions and nothing else."""
+    c = door(_harness_mod.current(), loopback=True)
+    path = prefix + _concrete(template)[len("/api"):]
+    r = c.request(method, path, json={})
+    assert r.status_code == 403, f"{method} {path} answered {r.status_code}: {r.text[:120]}"
+    err = r.json()["error"]
+    assert err["code"] == "forbidden"
+    assert err["context"]["permission"] == route_policy.ROUTE_PERMISSIONS[(method, template)]
+
+
+def test_the_harness_write_surface_is_pinned():
+    """Every state-changing route the harness token reaches, by permission: a change here is a
+    change to what the external harness may do, and must be deliberate. `leads/promote`
+    (finding:write) and `session/logout` (its own session; the harness has none) are reachable
+    though `retrace_mcp` does not call them."""
+    reachable = sorted((m, p) for (m, p), pol in route_policy.ROUTE_PERMISSIONS.items()
+                       if pol != route_policy.PUBLIC and Permission(pol) in HARNESS_PERMISSIONS
+                       and m != "GET")
+    assert reachable == [
+        ("POST", "/api/egress/harness"),
+        ("POST", "/api/projects/{pid}/agent-tools/{name}"),
+        ("POST", "/api/projects/{pid}/evidence"),
+        ("POST", "/api/projects/{pid}/findings"),
+        ("POST", "/api/projects/{pid}/leads/promote"),
+        ("POST", "/api/session/logout"),
+    ]
+
+
+@pytest.mark.parametrize("prefix", ["/api", "/api/v1"])
+def test_logout_is_declared_and_ends_only_the_callers_session(door, prefix):
+    c = door("", loopback=True)
+    r = c.post(f"{prefix}/session/logout")
+    assert r.status_code == 200 and r.json() == {"signed_out": False}
+    assert door("", loopback=False).post(f"{prefix}/session/logout").status_code == 401
+
+
+_SESSION_ONLY_ROUTES = sorted((m, p) for (m, p), pol in route_policy.ROUTE_PERMISSIONS.items()
+                              if pol != route_policy.PUBLIC
+                              and Permission(pol) in SESSION_ONLY)
+
+
+@pytest.mark.parametrize("prefix", ["/api", "/api/v1"])
+@pytest.mark.parametrize("method,template", _SESSION_ONLY_ROUTES)
+def test_loopback_trust_alone_cannot_change_settings_or_grant_approvals(
+        door, method, template, prefix):
+    assert {("POST", "/api/settings"), ("POST", "/api/approve")} <= set(_SESSION_ONLY_ROUTES)
+    c = door("", loopback=True)
+    path = prefix + _concrete(template)[len("/api"):]
+    r = c.request(method, path, json={})
+    assert r.status_code == 403, f"{method} {path} answered {r.status_code}: {r.text[:120]}"
+    assert r.json()["error"]["code"] == "session_required"
+
+
+def test_leaving_static_mode_needs_the_session_too(door):
+    """`POST /projects/{pid}/mode` is analysis:run at the gate, approval:grant in the handler."""
+    analyst = door(config.AUTH_TOKEN)
+    pid = analyst.post("/api/projects", json={"name": "mode"}).json()["id"]
+    assert analyst.post(f"/api/projects/{pid}/mode", json={"mode": "static"}).status_code == 200
+    r = door("", loopback=True).post(f"/api/projects/{pid}/mode", json={"mode": "dynamic"})
+    assert r.status_code == 403 and r.json()["error"]["code"] == "session_required"
+    assert analyst.post(f"/api/projects/{pid}/mode", json={"mode": "dynamic"}).status_code == 200
+
+
+def test_loopback_trust_still_reads_and_runs(door):
+    """The SPA on the workstation keeps working before it signs in: only the two acts above
+    need the session."""
+    c = door("", loopback=True)
+    assert c.get("/api/projects").status_code == 200
+    assert c.get("/api/v1/settings").status_code == 200
+    assert c.post("/api/projects", json={"name": "loopback"}).status_code == 200

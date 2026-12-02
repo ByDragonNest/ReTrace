@@ -59,13 +59,6 @@
       "cost": "fast"
     },
     {
-      "name": "retrace_raw_export",
-      "risk_class": "write_or_patch",
-      "capability": "Writes the whole unredacted project (findings, strings, imports, evidence, graph) as a new Markdown file under the project's exports folder; never overwrites.",
-      "cost": "medium",
-      "requires_approval_always": true
-    },
-    {
       "name": "retrace_record_dataflow",
       "risk_class": "write_or_patch",
       "capability": "Persists a source-to-sink chain into the project's Evidence Graph.",

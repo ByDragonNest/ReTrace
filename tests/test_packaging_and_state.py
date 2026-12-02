@@ -373,7 +373,8 @@ def test_the_operator_catalogue_in_the_state_dir_wins_over_the_packaged_default(
 # .gitignore refuses: whole state directories, the operator's catalogue, caches, build output,
 # bytecode, and any analysed sample by extension.
 _FORBIDDEN_TRACKED = re.compile(
-    r"(^|/)(\.reforge_secrets\.json|\.env(\..*)?|servers_state\.json|settings\.json|\.DS_Store|\.gitkeep"
+    r"(^|/)(\.reforge_secrets\.json|\.reforge_harness_token(\..*)?|\.env(\..*)?|servers_state\.json"
+    r"|settings\.json|\.DS_Store|\.gitkeep"
     r"|.*\.(db|db-wal|db-shm|sqlite|sqlite3|pem|key|pyc|pyo|exe|dll|sys|so|dylib|bin|msi|pcap|pcapng|pml"
     r"|zip|7z|rar|tar|tgz|tar\.gz)|.*\.backup-.*)$"
     r"|^mcp\.servers\.json$|^(projects|sessions|jobs|workspace|uploads|audit|cache)/"
@@ -396,8 +397,8 @@ def test_no_runtime_state_or_archive_is_tracked_by_git():
 
 # One path of each kind that must never be committed, and a few shipped ones that must.
 _MUST_BE_IGNORED = [
-    ".reforge_secrets.json", ".env", ".env.local", "settings.json", "servers_state.json",
-    "mcp.servers.json", "reforge.db", "reforge.db-wal", "reforge.db-shm",
+    ".reforge_secrets.json", ".reforge_harness_token", ".reforge_harness_token.1a2b.tmp",
+    ".env", ".env.local", "settings.json", "servers_state.json", "mcp.servers.json", "reforge.db", "reforge.db-wal", "reforge.db-shm",
     "reforge.db.backup-20261013-191551", "projects/49971d6d25b4.json", "projects/.gitkeep",
     "sessions/s", "jobs/j.json", "workspace/p/sample.exe", "workspace/p/graph.sqlite",
     "workspace/p/artifacts/A-1.bin", "uploads/u", "audit/audit.jsonl",

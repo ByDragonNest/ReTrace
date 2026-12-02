@@ -272,22 +272,38 @@ check the next caller forgets.
 
 ### Authenticating the browser
 
-**On a workstation**, just open `http://127.0.0.1:8000`. The first page load hands your browser an
-`HttpOnly`, `SameSite=Strict` session cookie valid for 12 hours, and everything works — no token
-to copy.
+**On a workstation**, open the one-time sign-in link ReTrace prints on the console at start (or
+run `retrace login [--open]` for a new one) in the tab you work in. It starts a browser session:
+an `HttpOnly`, `SameSite=Strict` cookie holding a random session id (never the access token),
+which expires on the server after 12 hours, at restart or at logout, plus a check value the tab
+keeps in `sessionStorage` and sends with every call. Without signing in, a browser on this
+machine still uses ReTrace through loopback trust, except for **changing settings, granting
+approvals** (leaving static mode included), **deleting projects and the raw export**: those need
+a signed-in tab or the access token (owner decision Q1), so a local process that merely reaches
+the port, or replays the session cookie without the tab's check value, cannot do them. The link
+carries a single-use code (not the access token) that expires after 15 minutes, and is printed,
+not logged. With `auth_required=false` anyone who can reach the port has full rights.
 
 **When loopback is not trusted** (the `team` profile, or `auth_trust_localhost=false` on a shared
-machine), open the one-time link the startup log describes. The log never prints the token
-itself (log lines reach files, collectors and the support bundle); it says where to read it:
+machine), the sign-in link, `retrace login` or `?token=` is how a browser gets any credential. The
+log never prints the token itself (log lines reach files, collectors and the support bundle); it
+says where to read it:
 
 ```
 Auth enabled. The access token (…x7Qd) is in <state dir>/.reforge_secrets.json (key 'auth_token');
-REFORGE_TOKEN overrides it. To authenticate a browser once, open http://127.0.0.1:8000/?token=<that token>.
+REFORGE_TOKEN overrides it. To sign a browser in, open the one-time link printed below, run
+`retrace login`, or open http://127.0.0.1:8000/?token=<that token>.
 ```
 
-The link exchanges the token for the same cookie and redirects to a clean URL, so the credential
-does not stay in the address bar, history or any `Referer` header; uvicorn's access log masks the
-`token=` value of that one request.
+Either link exchanges its secret for a browser session and redirects to a clean URL, so it does
+not stay in the address bar, history or any `Referer` header; uvicorn's access log masks the
+`token=` and `login=` values of that one request.
+
+**An external harness** (Claude Code through `servers/retrace_mcp.py`) authenticates with its own
+harness token (`<state dir>/.reforge_harness_token`, `retrace harness-token`), as the principal
+`harness` with `project:read`, `finding:write`, `evidence:record` and `egress:declare` only; every
+answer it gets is redacted, classified and recorded in the egress ledger by ReTrace itself. See
+`docs/installation.md` → *External agent harness*.
 
 The cookie — not the reason you were let in — is the credential. That means tightening
 `auth_trust_localhost` later does not break an already-open tab, and a tunnelled session keeps
@@ -563,8 +579,9 @@ The same project can be worked from another harness through `servers/retrace_mcp
 through the same admission). `scripts/claude_permissions.py` turns the MCP manifests into Claude
 Code permission rules, so the servers have one policy whichever front-end drives them. It imports
 `reforge`, so run it with the project's dependencies installed (the ReTrace venv).
-`retrace_raw_export` writes only new `.md` files under `workspace/<project>/exports/`, or under
-`RETRACE_EXPORT_DIR` when that is set.
+`retrace_mcp` authenticates with the harness token (`docs/installation.md` → *External agent
+harness*). It has no raw-export tool: the unredacted dump needs `raw:export`, which the harness
+token does not hold; export it from a signed-in ReTrace tab.
 
 The fuzz server (`servers/fuzz_mcp.py`) runs the target on crash inputs, so it runs only a native
 executable (PE, ELF, Mach-O) that sits, with its crash files and output folders, inside the
@@ -610,10 +627,16 @@ A random access token protects `/api` (`reforge/auth.py`, enforced by middleware
 - Read from `REFORGE_TOKEN`, else the git-ignored `.reforge_secrets.json`, else generated on first
   start and saved there. It is never printed: the startup log names the file that holds it.
 - **Loopback is trusted by default** (`AUTH_TRUST_LOCALHOST=True`) — the local browser needs no
-  token. Set it to `False` to require the token even locally.
-- Remote/tunnel callers must present the token: header `X-Reforge-Token`, cookie
-  `reforge_token`, or open the app once as `http://host:8000/?token=<TOKEN>`.
-- Disable entirely (**not recommended**) with `AUTH_REQUIRED=False`.
+  token, except to change settings, grant approvals, delete projects or take the raw export,
+  which need a signed-in tab (the one-time sign-in link, `retrace login`) or the token. Set it to
+  `False` to require a credential even locally.
+- The external harness (`servers/retrace_mcp.py`) uses a separate harness token
+  (`.reforge_harness_token` in the state directory) with four permissions of its own.
+- Remote/tunnel callers must present the token in the `X-Reforge-Token` header, or sign the
+  browser in once (`http://host:8000/?token=<TOKEN>`, or a `retrace login` link): the
+  `reforge_token` cookie then holds a browser-session id, never the token.
+- Disable entirely (**not recommended**) with `AUTH_REQUIRED=False`: anyone who can reach the
+  port then has full rights.
 
 ### Workspace & safe paths
 File paths from the UI/API are resolved through `reforge/workspace.py:safe_resolve()`: traversal

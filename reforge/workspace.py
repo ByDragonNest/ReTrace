@@ -514,7 +514,8 @@ def _reject_if_deny_listed(resolved: Path) -> None:
 #: Entries of STATE_ROOT that are ReTrace's state, refused even when STATE_ROOT is the source
 #: tree (the default without REFORGE_STATE_DIR), where the rest of the tree may hold samples.
 _STATE_NAMES = {"projects", "sessions", "jobs", "audit", "cache", "roles", "settings.json",
-                "servers_state.json", "mcp.servers.json", ".reforge_secrets.json"}
+                "servers_state.json", "mcp.servers.json", ".reforge_secrets.json",
+                ".reforge_harness_token"}
 
 
 def _same_or_inside(path: Path, directory: Path) -> bool:
@@ -559,7 +560,8 @@ def _reject_if_state(resolved: Path, ws: Path) -> None:
             first = resolved.relative_to(state).parts[0] if resolved != state else ""
         except ValueError:
             first = ""                              # a case variant: refuse, do not guess
-        if first and first not in _STATE_NAMES and not first.startswith("reforge.db"):
+        if (first and first not in _STATE_NAMES and not first.startswith("reforge.db")
+                and not first.startswith(".reforge_harness_token.")):
             return
     raise UnsafePathError("ReTrace's state directory (projects database, mirrors, audit trail, "
                           "settings) is not analysable; only the workspace inside it is")

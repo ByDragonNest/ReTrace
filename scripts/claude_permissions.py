@@ -32,8 +32,10 @@ a user `ask` or `deny` is never weakened: a tool the user asks for or denies is 
     script wrote before it emitted per-tool rules, is dropped from `allow` and reported on stderr.
     It would auto-allow any tool the server grows. The same rule in `ask` or `deny` is kept.
     Servers ReTrace no longer ships (RETIRED_SERVERS) count as manifested here.
-  * an `allow` for a tool of a retired server (RETIRED_TOOLS, the exact names its last manifest
-    declared) is dropped and reported, with or without a sidecar. `ask` and `deny` are kept.
+  * an `allow` for a tool ReTrace no longer ships (RETIRED_TOOLS: the exact names a retired
+    server's last manifest declared, and tools removed from a server still shipped) is dropped
+    and reported, with or without a sidecar. `ask` and `deny` are kept, unless a sidecar shows
+    this script wrote them.
   * the sidecar is trusted only for rules this script could have generated
     (`mcp__<manifested server>__<declared tool>`, or a RETIRED_TOOLS rule); any other entry is
     ignored, so an edited sidecar cannot remove an unrelated user rule. A sidecar that is not valid JSON of the
@@ -75,7 +77,6 @@ TARGET_WRITES = re.compile(r"(MemoryWrite|RegisterSet|MiscParseExpression|write_
 # on. Even on a research VM that machine holds the engagement data, and a planted string written to
 # a shell rc file is code execution at the next login.
 HOST_WRITES = {
-    "retrace__retrace_raw_export",
     "sbom__generate_sbom",
     "fuzz__corpus_minimize",
 }
@@ -89,14 +90,17 @@ RETIRED_SERVERS = {
     "libs": "W1-9: superseded by sbom (detect_components, then cve_lookup by version range)",
     "floss": "W1-9: obfuscated-string recovery is malware-analysis tooling",
 }
-#: The exact tools the retired servers' last manifests declared (reforge/manifests at f34277e).
-#: Frozen here because the manifests are deleted: these are the only rules an earlier run could
-#: have written for them, so they are the only ones a sidecar may claim.
+#: Tools no longer shipped: the exact tools the retired servers' last manifests declared
+#: (reforge/manifests at f34277e), and tools removed from a server that still ships. Frozen here
+#: because their manifest entries are gone: these are the only rules an earlier run could have
+#: written for them, so they are the only ones a sidecar may claim.
 RETIRED_TOOLS = {
     "findings": ("cvss_calculate", "export_report", "finding_add", "finding_delete", "finding_get",
                  "finding_list", "finding_update"),
     "libs": ("fingerprint_libraries",),
     "floss": ("floss_obfuscated_strings",),
+    # Owner decision Q1: the harness token holds no raw:export, so the tool could never succeed.
+    "retrace": ("retrace_raw_export",),
 }
 RETIRED_RULES = frozenset(f"mcp__{s}__{t}" for s, tools in RETIRED_TOOLS.items() for t in tools)
 
@@ -184,8 +188,8 @@ def merge(current: dict, generated: dict,
     if retired:
         user["allow"] = [r for r in user["allow"] if r not in retired]
         print(f"dropped allow rule(s) {', '.join(sorted(retired))}: ReTrace no longer ships "
-              f"these servers ({', '.join(sorted({r.split('__')[1] for r in retired}))}); an old "
-              f"copy must not run unattended", file=sys.stderr)
+              f"these servers or tools ({', '.join(sorted({r.split('__')[1] for r in retired}))}); "
+              f"an old copy must not run unattended", file=sys.stderr)
     deny = set(perms.get("deny", []))
     added: Dict[str, List[str]] = {"allow": [], "ask": []}
 

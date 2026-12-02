@@ -24,9 +24,9 @@ const $ = (s) => document.querySelector(s);
       "box-shadow:0 2px 12px rgba(0,0,0,.4)";
     banner.innerHTML =
       "<strong>Not authenticated.</strong> The API is refusing this browser (HTTP 401). " +
-      "Open the one-time link printed in the server log " +
-      "(<code style=\"background:rgba(255,255,255,.15);padding:1px 5px;border-radius:3px\">" +
-      "http://host:port/?token=&hellip;</code>) to authenticate this browser, then reload." +
+      "Open the one-time sign-in link printed where ReTrace was started, or run " +
+      "<code style=\"background:rgba(255,255,255,.15);padding:1px 5px;border-radius:3px\">" +
+      "retrace login</code> for a new one, to authenticate this browser, then reload." +
       "<br><span style=\"opacity:.85\">On a shared machine, set " +
       "<code>auth_trust_localhost=false</code> and use that link every time.</span>";
     const close = document.createElement("button");
@@ -40,14 +40,107 @@ const $ = (s) => document.querySelector(s);
     (document.body || document.documentElement).appendChild(banner);
   }
 
+  /* Browser session (owner decision Q1). The sign-in redirect hands this tab the session's check
+   * value in the URL fragment; it is kept in sessionStorage (per origin, so per port: a page on
+   * another local port cannot read it) and sent with every API call. The session cookie alone,
+   * replayed from elsewhere, cannot change settings or grant approvals. */
+  const SESSION_KEY = "retrace.session-check";
+  const FRAGMENT = "#retrace-session=";
+  try {
+    if (window.location.hash.indexOf(FRAGMENT) === 0) {
+      sessionStorage.setItem(SESSION_KEY, decodeURIComponent(window.location.hash.slice(FRAGMENT.length)));
+      history.replaceState(null, "", window.location.pathname + window.location.search);
+    }
+  } catch (e) { /* storage blocked: this tab works without approvals, and says so */ }
+  function sessionCheck() {
+    try { return sessionStorage.getItem(SESSION_KEY) || ""; } catch (e) { return ""; }
+  }
+
+  /* Without a signed-in session (loopback trust, or a tab that never got the check value) the
+   * API answers everything except changing settings, granting approvals (and leaving static mode,
+   * which needs approval rights), deleting projects and the raw export: those answer 403
+   * `session_required`. The banner says how
+   * to sign in, before an approval card is waiting and whenever a session expires. */
+  let sessionBanner = null;
+  function showSessionBanner() {
+    if (sessionBanner) return;
+    sessionBanner = document.createElement("div");
+    sessionBanner.setAttribute("role", "status");
+    sessionBanner.style.cssText =
+      "position:fixed;bottom:0;left:0;right:0;z-index:99998;padding:10px 18px;" +
+      "background:#78350f;color:#fff;font:14px/1.5 system-ui,sans-serif;" +
+      "box-shadow:0 -2px 12px rgba(0,0,0,.4)";
+    sessionBanner.innerHTML =
+      "<strong>Sign in to approve actions and change settings.</strong> This tab can read and " +
+      "run analyses, but not approve, change settings, delete projects or take the raw export. " +
+      "Open the one-time sign-in link printed where ReTrace " +
+      "was started, or run " +
+      "<code style=\"background:rgba(255,255,255,.15);padding:1px 5px;border-radius:3px\">" +
+      "retrace login</code> in a terminal for a new one, in this tab.";
+    const close = document.createElement("button");
+    close.textContent = "×";
+    close.setAttribute("aria-label", "Dismiss");
+    close.style.cssText =
+      "position:absolute;top:6px;right:12px;background:none;border:0;color:#fff;" +
+      "font-size:22px;line-height:1;cursor:pointer";
+    close.onclick = () => { sessionBanner.remove(); sessionBanner = null; };
+    sessionBanner.appendChild(close);
+    (document.body || document.documentElement).appendChild(sessionBanner);
+  }
+
   window.fetch = async function (input, init) {
+    const url = typeof input === "string" ? input : (input && input.url) || "";
+    const check = sessionCheck();
+    if (check && url.indexOf("/api/") !== -1) {
+      init = Object.assign({}, init || {});
+      const headers = new Headers(init.headers || (input instanceof Request ? input.headers : undefined));
+      headers.set("X-Retrace-Session", check);
+      init.headers = headers;
+    }
     const response = await realFetch(input, init);
     try {
-      const url = typeof input === "string" ? input : (input && input.url) || "";
       if (response.status === 401 && url.indexOf("/api/") !== -1) showAuthBanner();
+      if (response.status === 403 && url.indexOf("/api/") !== -1) {
+        response.clone().json().then((j) => {
+          if (j && j.error && j.error.code === "session_required") showSessionBanner();
+        }).catch(() => {});
+      }
     } catch (e) { /* never let the wrapper break a request */ }
     return response;
   };
+
+  /* "Sign out" ends this browser's session on the server (POST /api/session/logout). Shown only
+   * while this tab is signed in. */
+  let signOutButton = null;
+  function showSignOut(on) {
+    if (!on) { if (signOutButton) { signOutButton.remove(); signOutButton = null; } return; }
+    if (signOutButton) return;
+    signOutButton = document.createElement("button");
+    signOutButton.type = "button";
+    signOutButton.textContent = "Sign out";
+    signOutButton.setAttribute("aria-label", "Sign out of this browser session");
+    signOutButton.style.cssText =
+      "position:fixed;bottom:10px;right:12px;z-index:99997;padding:4px 10px;" +
+      "font:12px/1.4 system-ui,sans-serif;border-radius:6px;cursor:pointer;opacity:.8";
+    signOutButton.onclick = async () => {
+      try { await window.fetch("/api/session/logout", { method: "POST" }); } catch (e) { }
+      try { sessionStorage.removeItem(SESSION_KEY); } catch (e) { }
+      window.location.reload();
+    };
+    (document.body || document.documentElement).appendChild(signOutButton);
+  }
+
+  /* Ask once at load, and again every five minutes (a session expires after 12 hours). */
+  function checkSignIn() {
+    window.fetch("/api/whoami").then((r) => r.ok ? r.json() : null).then((j) => {
+      if (j && j.sign_in_needed) showSessionBanner();
+      else if (j && sessionBanner) { sessionBanner.remove(); sessionBanner = null; }
+      showSignOut(!!(j && j.auth_method === "session"));
+    }).catch(() => {});
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", checkSignIn);
+  else checkSignIn();
+  setInterval(checkSignIn, 5 * 60 * 1000);
 })();
 
 /* ---------- UI strings (English) ---------- */
@@ -2894,6 +2987,13 @@ function renderApproval(e){
       const r=await fetch("/api/approve",{method:"POST",headers:{"Content-Type":"application/json"},
         body:JSON.stringify({session_id:sessionId,approval_id:e.approval_id,decision:d})});
       const j=await r.json().catch(()=>({}));
+      if(r.status===403 && j.error && j.error.code==="session_required"){
+        // Loopback trust cannot grant approvals: sign the browser in, then decide again.
+        resolved=false; bar.querySelectorAll("button").forEach(b=>b.disabled=false);
+        addNote("Not sent: approving or denying needs this browser signed in. Open the one-time "+
+                "sign-in link printed where ReTrace was started, or run `retrace login`, then "+
+                "click again.","warn"); return;
+      }
       if(!j.ok){   // approval expired / turn already ended: let the operator retry
         resolved=false; bar.querySelectorAll("button").forEach(b=>b.disabled=false);
         addNote("This approval is no longer valid — the turn ended or it expired.","warn"); return;

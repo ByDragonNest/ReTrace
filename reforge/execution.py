@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -459,6 +460,26 @@ class SubprocessFailed(RuntimeError):
     """The child did not complete."""
 
 
+#: Variables that look like a credential, whatever program they belong to (review L5, round 2):
+#: any name holding TOKEN, SECRET, PASSWORD/PASSWD/PASSPHRASE, CREDENTIAL, COOKIE, SESSION or
+#: APIKEY, or a KEY / AUTH word (`AWS_ACCESS_KEY_ID`, `ANTHROPIC_AUTH_TOKEN`, `GITHUB_TOKEN`,
+#: `NEO4J_PASSWORD`, `SSH_AUTH_SOCK`). A child runs a named function on its arguments; it needs
+#: none of them. Matched on the upper-cased name.
+_CREDENTIAL_ENV = re.compile(
+    r"TOKEN|SECRET|PASSW|PASSPHRASE|CREDENTIAL|COOKIE|SESSION|APIKEY|"
+    r"(^|_)(KEY|KEYS|AUTH|AUTHORIZATION)(_|$)")
+#: Passed on even if a future pattern matched them: what a child needs to run ReTrace's code
+#: against the right state directory.
+_CHILD_ENV_KEEP = frozenset({"REFORGE_STATE_DIR", "REFORGE_PATH", "PATH", "HOME", "TMPDIR",
+                             "TEMP", "TMP", "LANG", "LC_ALL", "PYTHONPATH", "SYSTEMROOT"})
+
+
+def child_environment() -> Dict[str, str]:
+    """This process's environment without the credentials in it."""
+    return {k: v for k, v in os.environ.items()
+            if k.upper() in _CHILD_ENV_KEEP or not _CREDENTIAL_ENV.search(k.upper())}
+
+
 def run_isolated(fn_module: str, fn_name: str, payload: Optional[Dict[str, Any]] = None,
                  quotas: Optional[Quotas] = None, cwd: Optional[Path] = None,
                  args: Optional[List[Any]] = None) -> Any:
@@ -484,7 +505,8 @@ def run_isolated(fn_module: str, fn_name: str, payload: Optional[Dict[str, Any]]
     try:
         completed = subprocess.run(
             [sys.executable, "-c", _BOOTSTRAP], input=spec, capture_output=True, text=True,
-            timeout=quotas.wall_clock_seconds, cwd=str(cwd) if cwd else None, check=False)
+            timeout=quotas.wall_clock_seconds, cwd=str(cwd) if cwd else None, check=False,
+            env=child_environment())
     except subprocess.TimeoutExpired:
         # subprocess.run already killed it; say what happened rather than leaving a bare timeout.
         raise SubprocessFailed(
