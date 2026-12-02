@@ -110,9 +110,51 @@ The `retrace` console script is the whole automation surface besides the API:
 | `retrace config set KEY VALUE` | validate one setting through the same model the server uses and persist it to `settings.json` in the state directory |
 | `retrace check` | import the app and report profile, state directory, settings file and route count — the thing to run after an upgrade |
 
-`config set` refuses a value the server would refuse, applies the `team` hardening to what it
-writes, and never accepts a secret (those go in the secrets store). It never touches the source
-tree.
+`config set` refuses a value the server would refuse, writes that one key and nothing else, and
+never accepts a secret (those go in the secrets store). It never touches the source tree. The
+value it prints is the effective one after the file and the environment are read again; when the
+`team` profile or an environment variable overrides it, it says so. The Settings UI saves the same
+way: only the keys you changed, never the defaults, the values the profile forces or the values
+that come from the environment.
+
+## Settings that cannot be read
+
+**A `settings.json` that cannot be parsed stops ReTrace.** A trailing comma, a file that is not a
+JSON object, a directory or a dangling symlink where the file should be, or a file ReTrace cannot
+read: the process exits with status 1 and one line, and nothing of the file's content:
+
+```
+ReTrace refuses to start: the settings file /srv/retrace/settings.json cannot be parsed (line 1, column 23: Illegal trailing comma before end of object). Correct the file, or move it aside to start from the shipped defaults, then start ReTrace again.
+```
+
+**A single value that cannot be read fails closed.** A security setting whose value is unreadable
+(a typo in the file or in a `REFORGE_*` variable) takes its most restrictive value, never the
+shipped default and never the value of a lower layer:
+
+| setting | falls back to |
+|---|---|
+| `deployment_profile` | `team` |
+| `operating_profile` | `local_only` |
+| `safety_mode` | `safe` |
+| `unmanifested_risk_floor` | `write_or_patch` |
+| `auth_required` / `auth_trust_localhost` | `true` / `false` |
+| `allow_outside_workspace` / `allow_unisolated_execution` | `false` / `false` |
+| `cors_allow_origins` / `external_roots` | none |
+| `llm_provider` | `none` (no model; deterministic analysis still runs) |
+| `oidc_audience` / `oidc_roles_claim` / `oidc_role_map` / `oidc_default_role` | empty: bearer tokens are refused on `team` until the audience is set |
+
+Any other setting whose environment value is unreadable takes the value in `settings.json`, then
+its default, with a warning in the log. An unreadable `retention_days` means **no** retention
+policy is applied until it is corrected (the log says so); expiry is never guessed. When anything
+could not be read, the settings that would relax the posture are not applied either (`autonomous`,
+paths outside the workspace, loopback trust, a lower unmanifested floor, extra CORS origins and
+extra `external_roots`): a configuration read in part does not apply a partial relaxation. The
+retired profile name `enterprise` is read as `team`.
+
+**Recovering a misspelt workstation profile.** `deployment_profile: "workstaton"` comes up as
+`team`, which has no local operator: every API call answers 401 and the log names the field. Fix
+the value in `settings.json` (or the `REFORGE_DEPLOYMENT_PROFILE` variable) and restart, or run
+`retrace config set deployment_profile workstation`, which writes only that key.
 
 ## Shared install (the `team` profile)
 
@@ -138,8 +180,28 @@ afterwards cannot loosen the posture back:
 The startup log names every value it overrode, so a posture you did not expect is visible rather
 than silent.
 
-What you still have to provide: an OIDC issuer for `auth_mode=oidc` (`pip install 'retrace[oidc]'`),
-and a backup of the state directory — see [Where state lives](#where-state-lives). What you do
+**Projects from before ownership existed.** A project created before projects had owners has an
+empty `owner`. On `team` it is visible only to principals holding `project:share` (security
+manager, administrator) until one of them assigns an owner; analysts do not see it until then. The
+project list shows `owner: ""` for those. To assign one:
+
+```bash
+curl -X POST https://retrace.example/api/v1/projects/<pid>/owner \
+     -H "Authorization: Bearer <token>" -H "Content-Type: application/json" \
+     -d '{"owner": "<subject>"}'
+```
+
+`<subject>` is the identity provider's subject for that person exactly as `GET /api/whoami`
+reports it to them (`subject`), not their name or e-mail. Only an ownerless project can be
+assigned (an owned one answers 409; there is no transfer), and each assignment is in the audit
+trail as `project.owner_assigned`. The workstation profile is unchanged: an ownerless project stays
+visible to anyone who can read projects.
+
+What you still have to provide: an OIDC issuer and this API's audience
+(`identity_provider=oidc_bearer`, `oidc_issuer`, `oidc_audience`; `pip install 'retrace[oidc]'`)
+— with no audience every bearer token is refused, because one would otherwise accept tokens the
+issuer signed for any application — and a backup of the state directory — see
+[Where state lives](#where-state-lives). What you do
 **not** have to provide: a database server, a queue, or a reverse proxy. SQLite with optimistic
 locking handles a handful of analysts; the limit is concurrent *writers*, and the symptom when you
 reach it is write contention, not data loss.
@@ -425,9 +487,22 @@ so a crash in the middle of a turn does not lose it.
 The ceiling must be a finite amount. If a configured value cannot be read at startup (`inf`,
 `nan`, a negative or a non-number, in `settings.json` or `REFORGE_PROJECT_BUDGET_USD`), ReTrace
 does not fall back to "unlimited": every call that is not on your own compute is refused until
-the value is corrected and ReTrace restarted, and the status banner and Settings say so. Other
-settings that could not be read fall back to their defaults one by one; the rest of the
-configuration is kept.
+the value is corrected and ReTrace restarted, and the status banner and Settings say so. For the
+other settings see [Settings that cannot be read](#settings-that-cannot-be-read).
+
+## Request size limits
+
+Every API request body is capped, judged both on the declared `Content-Length` and on the bytes
+that actually arrive, and answered `413 payload_too_large` (with `limit_bytes`) past the cap:
+
+| route | limit |
+|---|---|
+| JSON routes, the external-agent bridge included | 4 MiB |
+| `POST /api/report/export` (a whole rendered report) | 16 MiB |
+| the two upload routes (`/upload`, `/artifacts`) | `max_upload_bytes` + 1 MiB of multipart framing, streamed and counted, never buffered |
+
+The bridge keeps at most 400,000 characters of a posted tool output, which stays under 4 MiB
+however it is escaped, so the cap refuses abuse, not a real post.
 
 ## MCP servers
 

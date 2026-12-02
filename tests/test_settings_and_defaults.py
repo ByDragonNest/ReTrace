@@ -473,26 +473,49 @@ def test_an_unreadable_non_security_setting_keeps_its_default(tmp_path):
 
 
 def test_an_unreadable_environment_value_retries_the_settings_file_first(tmp_path):
-    _file(tmp_path, {"operating_profile": "hybrid", "deployment_profile": "workstation"})
+    """A non-security setting: the file's value before the default."""
+    _file(tmp_path, {"local_num_ctx": 8192, "deployment_profile": "workstation"})
     s, notes, dropped = settings_mod.load_report(
-        tmp_path, environ={"REFORGE_OPERATING_PROFILE": "everything"})
-    assert s.operating_profile == "hybrid", "the file's value, not local_only and not frontier"
-    assert dropped == ["operating_profile"], "the environment value was still lost"
+        tmp_path, environ={"REFORGE_LOCAL_NUM_CTX": "1"})
+    assert s.local_num_ctx == 8192, "the file's value, not the default"
+    assert dropped == ["local_num_ctx"], "the environment value was still lost"
     assert any("the value from the settings file is used instead" in n for n in notes)
-    # With no lower layer, the most restrictive value.
-    s, _notes, _dropped = settings_mod.load_report(
-        tmp_path / "nothing-here", environ={"REFORGE_OPERATING_PROFILE": "everything"})
-    assert s.operating_profile == "local_only"
 
 
-def test_a_lower_layer_value_that_relaxes_is_still_not_applied_partially(tmp_path):
-    """The retry recovers the file's value; the partial-relaxation rule still applies to it."""
-    _file(tmp_path, {"allow_outside_workspace": True, "safety_mode": "safe"})
-    s, notes, dropped = settings_mod.load_report(
-        tmp_path, environ={"REFORGE_ALLOW_OUTSIDE_WORKSPACE": "perhaps"})
-    assert s.allow_outside_workspace is False and s.safety_mode == "safe"
-    assert "allow_outside_workspace" in dropped
+def test_an_unreadable_environment_security_value_never_falls_back_to_the_file(tmp_path):
+    """Review B1: a security value set in the environment wins over the file, so a typo there
+    must not hand the decision back to the file - which may hold the permissive defaults an
+    older `save` wrote for every field. Straight to the most restrictive value."""
+    _file(tmp_path, {"operating_profile": "frontier", "allow_outside_workspace": True,
+                     "safety_mode": "autonomous"})
+    s, notes, dropped = settings_mod.load_report(tmp_path, environ={
+        "REFORGE_OPERATING_PROFILE": "everything", "REFORGE_ALLOW_OUTSIDE_WORKSPACE": "perhaps"})
+    assert s.operating_profile == "local_only" and s.allow_outside_workspace is False
+    assert {"operating_profile", "allow_outside_workspace"} <= set(dropped)
+    assert s.safety_mode == "assisted", "and the partly unreadable file relaxes nothing"
     assert any("back at their fail-closed defaults" in n for n in notes)
+
+
+@pytest.mark.parametrize("env,field,restrictive", [
+    ({"REFORGE_DEPLOYMENT_PROFILE": "tema"}, "deployment_profile", "team"),
+    ({"REFORGE_OPERATING_PROFILE": "localonly"}, "operating_profile", "local_only"),
+    ({"REFORGE_AUTH_TRUST_LOCALHOST": "sure"}, "auth_trust_localhost", False),
+    ({"REFORGE_SAFETY_MODE": "saef"}, "safety_mode", "safe"),
+])
+@pytest.mark.parametrize("file_kind", ["full-dump", "save"])
+def test_an_environment_typo_over_a_saved_file_fails_closed(tmp_path, env, field, restrictive,
+                                                            file_kind):
+    """The review's PoC: a settings.json holding every default (what `save` wrote before W25-3,
+    and what `Settings().save()` must no longer reintroduce) plus a typo in the environment."""
+    if file_kind == "full-dump":
+        _file(tmp_path, Settings().model_dump(mode="json"))
+    else:
+        Settings().save(tmp_path, environ={})
+        assert json.loads((tmp_path / "settings.json").read_text()) == {}, \
+            "save writes what was set, not the defaults"
+    s, _notes, dropped = settings_mod.load_report(tmp_path, environ=env)
+    assert getattr(s, field) == restrictive
+    assert field in dropped
 
 
 def test_an_unconvertible_environment_security_value_fails_closed(tmp_path):
@@ -577,3 +600,109 @@ def test_a_broken_settings_file_stops_the_process_with_a_clear_message(tmp_path)
     assert "Traceback" not in proc.stderr and "s3cret" not in proc.stderr + proc.stdout
     assert ("ReTrace refuses to start: the settings file "
             f"{state / 'settings.json'} cannot be parsed (line 1, column ") in proc.stderr
+
+
+# --------------------------------------------------------------------------- W25-3 fix round 1
+@pytest.mark.parametrize("kind", ["directory", "dangling-symlink"])
+def test_a_settings_path_that_is_not_a_regular_file_refuses_to_start(tmp_path, kind):
+    """Review M2: a directory left by a container bind mount, or a dangling symlink, used to
+    start silently on the defaults (and migrate the legacy block)."""
+    target = tmp_path / "settings.json"
+    if kind == "directory":
+        target.mkdir()
+    else:
+        os.symlink(tmp_path / "missing" / "settings.json", target)
+    legacy = tmp_path / "config.py"
+    legacy.write_text(_LEGACY_SOURCE, encoding="utf-8")
+    with pytest.raises(settings_mod.SettingsFileUnreadable) as info:
+        settings_mod.load_report(tmp_path, legacy_config=legacy, environ={})
+    assert str(target) in str(info.value)
+
+
+def test_no_settings_file_still_means_defaults_and_migration(tmp_path):
+    legacy = tmp_path / "config.py"
+    legacy.write_text(_LEGACY_SOURCE, encoding="utf-8")
+    s, _notes, dropped = settings_mod.load_report(tmp_path / "state", legacy_config=legacy,
+                                                  environ={})
+    assert s.local_model == "qwen3:30b" and dropped == []
+
+
+def test_a_deeply_nested_settings_file_is_a_clean_refusal(tmp_path):
+    """Review L1: RecursionError escaped as a traceback."""
+    (tmp_path / "settings.json").write_text('{"x": ' + "[" * 100000 + "]" * 100000 + "}",
+                                            encoding="utf-8")
+    with pytest.raises(settings_mod.SettingsFileUnreadable) as info:
+        settings_mod.load_report(tmp_path, environ={})
+    assert "nested too deeply" in str(info.value)
+
+
+def test_a_byte_order_mark_is_not_a_parse_error(tmp_path):
+    (tmp_path / "settings.json").write_bytes(b"\xef\xbb\xbf" + b'{"local_model": "bom"}')
+    assert settings_mod.load_report(tmp_path, environ={})[0].local_model == "bom"
+
+
+def test_a_mistyped_provider_fails_closed_to_no_model(tmp_path, caplog):
+    """Review L2: `auto` picks the cloud provider when a key is set."""
+    _file(tmp_path, {"llm_provider": "ollama"})
+    s, _notes, dropped = settings_mod.load_report(tmp_path, environ={})
+    assert s.llm_provider == "none" and s.resolve_provider(True) == "none"
+    assert dropped == ["llm_provider"]
+
+
+def test_a_mistyped_retention_is_not_silently_keep_forever(tmp_path, caplog):
+    """Review L2. Expiry is not guessed (it hides findings on a timer); the operator is told, at
+    WARNING, that no retention policy is applied."""
+    import logging
+
+    _file(tmp_path, {"retention_days": "30d"})
+    with caplog.at_level(logging.WARNING, logger="reforge.settings"):
+        s, _notes, dropped = settings_mod.load_report(tmp_path, environ={})
+    assert s.retention_days == 0 and dropped == ["retention_days"]
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any("NO retention policy is applied" in w for w in warnings)
+    assert any("retention_days could not be read" in w for w in warnings)
+
+
+@pytest.mark.parametrize("field,bad", [("oidc_audience", ["retrace-api"]),
+                                       ("oidc_roles_claim", {"a": 1}),
+                                       ("oidc_role_map", "sec-team=admin")])
+def test_an_unreadable_identity_setting_fails_closed(tmp_path, field, bad):
+    """Review M3: a list audience dropped to "", which switched audience verification off."""
+    _file(tmp_path, {"deployment_profile": "team", "identity_provider": "oidc_bearer",
+                     field: bad})
+    s, _notes, dropped = settings_mod.load_report(tmp_path, environ={})
+    assert getattr(s, field) == settings_mod.FAIL_CLOSED_VALUES[field] and field in dropped
+
+
+def test_save_writes_only_what_was_set(tmp_path):
+    """Review B1: `save` used to dump every field, defaults and environment values included."""
+    env = {"REFORGE_LOCAL_MODEL": "from-env"}
+    s, _n, _d = settings_mod.load_report(tmp_path, environ=env)
+    s.model_copy(update={"anthropic_model": "chosen"}).save(tmp_path, environ=env)
+    assert json.loads((tmp_path / "settings.json").read_text()) == {"anthropic_model": "chosen"}
+
+
+def test_save_does_not_persist_what_the_profile_forces(tmp_path):
+    s = Settings(deployment_profile="team")            # forces hybrid, no loopback trust, ...
+    s.save(tmp_path, environ={})
+    assert json.loads((tmp_path / "settings.json").read_text()) == {"deployment_profile": "team"}
+    assert settings_mod.load_report(tmp_path, environ={})[0] == s
+    # Back to workstation: nothing of team's forced posture stays behind.
+    Settings().save(tmp_path, environ={})
+    back = settings_mod.load_report(tmp_path, environ={})[0]
+    assert back.auth_trust_localhost is True and back.operating_profile == "frontier"
+
+
+def test_save_keeps_a_change_the_environment_currently_overrides(tmp_path):
+    """The operator's choice is kept for when the environment value goes; it is not active
+    while the environment sets the field."""
+    env = {"REFORGE_LOCAL_MODEL": "from-env"}
+    Settings(local_model="chosen").save(tmp_path, environ=env)
+    assert json.loads((tmp_path / "settings.json").read_text()) == {"local_model": "chosen"}
+
+
+def test_save_refuses_to_overwrite_an_unreadable_file(tmp_path):
+    (tmp_path / "settings.json").write_text("{broken", encoding="utf-8")
+    with pytest.raises(ValueError, match="cannot be parsed"):
+        Settings(local_model="x").save(tmp_path, environ={})
+    assert (tmp_path / "settings.json").read_text() == "{broken"

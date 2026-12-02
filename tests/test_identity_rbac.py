@@ -535,9 +535,58 @@ def test_an_administrator_assigns_the_owner_and_the_owner_sees_it_again(
     assert assigned and assigned[0]["project_id"] == legacy_project
 
 
-@pytest.mark.parametrize("owner", ["", "   ", "a\nb", "x" * 257])
+@pytest.mark.parametrize("owner", ["", "   ", "a\nb", "x" * 257,
+                                   "bob​",            # zero-width space (Cf)
+                                   "‮bob",            # right-to-left override (Cf)
+                                   "bob\u0085",            # C1 control (next line)
+                                   "bob x",           # line separator (Zl)
+                                   "bob"])           # private use (Co)
 def test_an_unusable_owner_is_refused(api, legacy_project, owner):
     r = api.post(f"/api/projects/{legacy_project}/owner", json={"owner": owner})
     assert r.status_code == 400
     from reforge.server import store
     assert store.get(legacy_project).owner == ""
+
+
+def test_the_owner_is_stored_nfc_normalised(api, legacy_project):
+    """Two spellings of the same subject name one owner: `e` + combining acute is `é`."""
+    r = api.post(f"/api/projects/{legacy_project}/owner", json={"owner": "josé"})
+    assert r.status_code == 200 and r.json()["owner"] == "josé"
+
+
+# --------------------------------------------------------------------------- W25-3 M3: audience
+class _Bearer:
+    headers = {"authorization": "Bearer aaa.bbb.ccc"}
+
+
+@pytest.mark.parametrize("audience", ["", "   ", ["retrace-api"], None])
+def test_a_shared_install_refuses_bearer_tokens_with_no_audience(monkeypatch, audience):
+    """An empty or unreadable audience switched `verify_aud` off: any token the issuer signed
+    for any application was accepted. Refused before the identity provider is contacted."""
+    monkeypatch.setattr(config, "DEPLOYMENT_PROFILE", "team")
+    monkeypatch.setattr(config, "IDENTITY_PROVIDER", "oidc_bearer")
+    monkeypatch.setattr(config, "OIDC_ISSUER", "https://issuer.test")
+    monkeypatch.setattr(config, "OIDC_AUDIENCE", audience, raising=False)
+
+    def _must_not_be_called(issuer):
+        raise AssertionError("the identity provider was contacted")
+
+    monkeypatch.setattr(idp, "_discover_jwks_url", _must_not_be_called)
+    with pytest.raises(idp.IdentityProviderUnavailable, match="oidc_audience"):
+        idp.resolve(_Bearer(), config)
+
+
+def test_a_configured_audience_goes_on_to_verification(monkeypatch):
+    monkeypatch.setattr(config, "DEPLOYMENT_PROFILE", "team")
+    monkeypatch.setattr(config, "IDENTITY_PROVIDER", "oidc_bearer")
+    monkeypatch.setattr(config, "OIDC_ISSUER", "https://issuer.test")
+    monkeypatch.setattr(config, "OIDC_AUDIENCE", "retrace-api", raising=False)
+    monkeypatch.setattr(idp, "_discover_jwks_url", lambda issuer: "https://issuer.test/jwks")
+    with pytest.raises(idp.AuthenticationError):        # a junk token, verified and refused
+        idp.resolve(_Bearer(), config)
+
+
+def test_an_empty_roles_claim_reads_no_roles():
+    """The fail-closed value of an unreadable `oidc_roles_claim` is "", not `roles`."""
+    claims = {"sub": "x", "roles": ["administrator"]}
+    assert idp.principal_from_claims(claims, roles_claim="").roles == frozenset()

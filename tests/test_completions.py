@@ -1550,12 +1550,3 @@ def test_an_unreadable_settings_file_refuses_to_start(tmp_path, content):
         tmp_path, environ={})[2]) == ""
 
 
-def test_an_unreadable_settings_file_is_shown_and_refuses(monkeypatch, tmp_path, api):
-    from reforge import settings as settings_mod
-    message = settings_mod.budget_unreadable_message([settings_mod.SETTINGS_FILENAME])
-    monkeypatch.setattr(config, "PROJECT_BUDGET_UNREADABLE", message, raising=False)
-    assert api.get("/api/status").json()["settings_problem"] == message
-    fake = _ScriptedModel(usage={"input_tokens": 1, "output_tokens": 1})
-    _, events = _turn(monkeypatch, tmp_path, provider="anthropic", model="claude-sonnet-4-5",
-                      ceiling=0.0, fake=fake)
-    assert fake.calls == [] and _budget_notes(events)
