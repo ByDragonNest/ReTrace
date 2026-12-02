@@ -506,16 +506,19 @@ def test_graph_writes_are_one_transaction_off_the_event_loop(monkeypatch):
     assert calls == [(False, xe.DEFAULT_SITES_PER_SINK)]
 
 
-def test_function_nodes_are_keyed_by_name_and_new_sinks_need_validation():
+def test_function_nodes_are_keyed_by_entry_and_new_sinks_need_validation():
+    """One node per function, keyed by the entry its FUN_ name encodes (R2-08, W25-5: keyed by
+    name, two same-named functions merged); the name is the label."""
     from reforge import evidence_graph as eg
 
     text = "\n".join([_ref("00401234", "FUN_00401200"), _ref("00401260", "FUN_00401200")])
     sess = _Sess(["recv", "memcpy"], sid="xref-w24-keys")
     _run(xe.enrich_chains(sess, _Host({"memcpy": text})))
     g = eg.for_session(sess)
-    assert g.get_node(eg.nid("function", "FUN_00401200")), "one node per function, by name"
+    node = g.get_node(eg.nid("function", "0x401200"))
+    assert node and node["label"] == "FUN_00401200", "one node per function, by entry"
     edge = next(e for e in g.query_edges("FUNCTION_CALLS_IMPORT")
-                if e["src"] == eg.nid("function", "FUN_00401200"))
+                if e["src"] == eg.nid("function", "0x401200"))
     assert edge["attrs"]["callsites"] == ["0x401234", "0x401260"]
     sink = g.get_node(eg.nid("sink", "memcpy"))
     assert sink["attrs"]["validated"] is False and sink["attrs"]["located"] is True

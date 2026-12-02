@@ -24,10 +24,13 @@ Rules the rest of the code cannot opt out of:
    - CONFIRMED_* needs at least one cited evidence id resolving to a tool record. A model claim
      without one is refused (`EvidenceRequired`) and nothing is stored, in both authority modes;
    - CONFIRMED_DYNAMIC also needs a cited runtime-tool record the host produced; without one the
-     finding is stored as CONFIRMED_STATIC with a `status_capped_note`;
+     finding is stored as CONFIRMED_STATIC with a `status_capped_note`. For a model's finding, a
+     record the grounded review KNOWS observed another program does not count (R1-01);
    - a model cannot change the status or severity of a finding it does not own: the change is
      stored as `model_dispute`, and `origin_history` records every writer instead of `origin`
      being overwritten.
+   - the model's text kept beside a finding passes the unsupported-claim filter, and the fields
+     it shortened are recorded in `model_enrichment_filtered` (R1-33);
 3. **Under `finding_authority = deterministic` an LLM may only enrich prose.** Status, severity,
    CVSS, confidence and CWE come from deterministic logic; `llm_safety.sanitize_enrichment()`
    restores any of them the model touched, and the attempt is recorded on the finding.
@@ -64,7 +67,15 @@ ANALYZER_ORIGINS = {ORIGIN_STATIC, ORIGIN_HEURISTIC, ORIGIN_DYNAMIC}
 #: A model's descriptive text on a finding it created; moved aside when an analyzer takes over.
 _MODEL_TEXT = ("description", "impact", "recommendation", "plain", "narrative", "evidence")
 #: Bookkeeping an analyzer takeover keeps from the model's record.
-_TAKEOVER_KEEP = ("admitted_at", "origin_history", "blocked_enrichment", "model_enrichment")
+_TAKEOVER_KEEP = ("admitted_at", "origin_history", "blocked_enrichment", "model_enrichment",
+                  "model_enrichment_filtered")
+#: The model-text fields from which admission's unsupported-claim filter removed something
+#: (R1-33): keys of `model_enrichment`, and `description` of a model's own finding written on the
+#: prose-only path. The stored text is the filtered text, so a reader (the hand-off export) cannot
+#: re-derive the removal from it; this list says which fields lost a sentence. Only admission
+#: writes it; it accumulates per field across writes, and a field rewritten without a removal
+#: loses its mark.
+FILTERED_FIELD = "model_enrichment_filtered"
 
 #: Origins that author a finding by judgement rather than by running a tool. What they say about
 #: their own proof is not evidence (ADR 0007 §1). The external bridge admits as `llm`.
@@ -78,7 +89,8 @@ _PROOF_FIELDS = ("runtime_observed", "fingerprints")
 #: (`dedup.py`, `_foreign_write`). A candidate never supplies them: believed, a forged
 #: `merged_verdicts` entry rendered as an analyst's verdict, and a string `merged_from` crashed
 #: the report, the dashboard and the SARIF export (W1-4 review S1). Removed for every origin.
-_BOOKKEEPING_FIELDS = ("merged_verdicts", "related", "merged_from", "model_enrichment", "id")
+_BOOKKEEPING_FIELDS = ("merged_verdicts", "related", "merged_from", "model_enrichment",
+                       FILTERED_FIELD, "id")
 #: A CWE id and any slash-joined siblings ("CWE-120/121/122", "CWE-78/CWE-88").
 _CWE_RX = re.compile(r"CWE-(\d{1,5})(?!\d)((?:\s*/\s*(?:CWE-)?\d{1,5}(?!\d))*)", re.I)
 
@@ -415,25 +427,45 @@ def _engine_gap(value: Any) -> bool:
     return text in exact
 
 
-def provenance(refs: Iterable[Any], known: Optional[Mapping[str, Mapping[str, Any]]]
-               ) -> Dict[str, Any]:
+def provenance(refs: Iterable[Any], known: Optional[Mapping[str, Mapping[str, Any]]],
+               grounding: Optional[Any] = None) -> Dict[str, Any]:
     """What the cited evidence records prove, read from the records alone.
 
     `tool_refs`: cited ids resolving to a tool's output (not `llm`, not `user`, not an echo
     server). `host_runtime_refs`: the subset produced by a runtime tool that ReTrace's own host ran.
+
+    With a `grounding` context (passed for a model-owned finding only), a host runtime record the
+    engine KNOWS observed another program (`grounding.runtime_identity`: a Procmon or Frida record
+    naming only other processes, for a Windows executable stored under its own name) is moved to
+    `foreign_runtime_refs` and is not runtime proof of this target. A record whose process is
+    unknown stays runtime proof: a true dynamic confirmation is never lowered on a guess (R1-01).
     """
     known = known or {}
     tool_refs: List[str] = []
     runtime_refs: List[str] = []
+    foreign_refs: List[str] = []
     for ref in refs or []:
         rec = known.get(str(ref))
         if rec is None or not _ev.is_tool_record(rec):
             continue
         tool_refs.append(str(ref))
         if _ev.is_runtime_record(rec) and _ev.is_host_produced(rec):
-            runtime_refs.append(str(ref))
+            if grounding is not None and _runtime_elsewhere(rec, grounding):
+                foreign_refs.append(str(ref))
+            else:
+                runtime_refs.append(str(ref))
     return {"tool_evidence": bool(tool_refs), "host_runtime": bool(runtime_refs),
-            "tool_refs": tool_refs, "host_runtime_refs": runtime_refs}
+            "tool_refs": tool_refs, "host_runtime_refs": runtime_refs,
+            "foreign_runtime_refs": foreign_refs}
+
+
+def _runtime_elsewhere(rec: Mapping[str, Any], ctx: Any) -> bool:
+    """True only when the grounded review knows the record observed another program."""
+    from . import grounding as _grounding
+    try:
+        return _grounding.runtime_identity(rec, ctx)[0] is False
+    except Exception:  # noqa: BLE001 - unknown is never "another program"
+        return False
 
 
 def _evidence_gap(cited: List[str], unresolved: List[str],
@@ -541,20 +573,26 @@ def _foreign_write(prior: Mapping[str, Any], candidate: Mapping[str, Any]
     return record, blocked, enrichment
 
 
-def _reviewed_enrichment(enrichment: Mapping[str, Any], refs: Iterable[Any]) -> Dict[str, Any]:
+def _reviewed_enrichment(enrichment: Mapping[str, Any], refs: Iterable[Any]
+                         ) -> Tuple[Dict[str, Any], List[str]]:
     """The unsupported-claim filter `sanitize_enrichment` applies to descriptions, applied to
-    every text the model leaves beside a finding."""
+    every text the model leaves beside a finding. Returns (kept text, the fields the filter
+    removed a sentence from, or dropped entirely)."""
     from . import claims as cl
 
     known = {str(r) for r in refs or []}
     out: Dict[str, Any] = {}
+    filtered: List[str] = []
     for key, value in enrichment.items():
         if isinstance(value, str):
-            value = cl.review(value, known)["clean_text"]
+            review = cl.review(value, known)
+            if review.get("removed"):
+                filtered.append(str(key))
+            value = review["clean_text"]
             if not value:
                 continue
         out[key] = value
-    return out
+    return out, filtered
 
 
 def _trim_history(history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -578,6 +616,11 @@ def _provenance_cap(declared: str, prov: Mapping[str, Any], unresolved: List[str
         return st.HYPOTHESIS, f"declared {declared}, stored as HYPOTHESIS: {gap}"
     if declared == st.CONFIRMED_DYNAMIC and not prov.get("host_runtime"):
         # The "confirmed" judgement stays the model's; only the "dynamic" label is corrected.
+        if prov.get("foreign_runtime_refs"):
+            return st.CONFIRMED_STATIC, (
+                f"declared {st.CONFIRMED_DYNAMIC}, stored as {st.CONFIRMED_STATIC}: "
+                f"{adapter.FOREIGN_RUNTIME} ("
+                + ", ".join(r for r in prov["foreign_runtime_refs"][:5]) + ")")
         return st.CONFIRMED_STATIC, (
             f"declared {st.CONFIRMED_DYNAMIC}, stored as {st.CONFIRMED_STATIC}: "
             f"{adapter.NO_HOST_RUNTIME} (a bridge-posted or static record does not show "
@@ -689,6 +732,10 @@ def admit(candidate: Dict[str, Any], *, origin: str,
 
     prose_only = prior is not None and origin == ORIGIN_LLM and not llm_authority
     enrichment: Dict[str, Any] = {}
+    #: Model-text fields this write supplied (their filter mark is decided again) and those the
+    #: claim filter removed something from (FILTERED_FIELD).
+    rewritten: List[str] = []
+    filtered_now: List[str] = []
     if prior is not None:
         if foreign:
             # A model writing on a finding it does not own: nothing of the record changes. Its
@@ -697,12 +744,17 @@ def admit(candidate: Dict[str, Any], *, origin: str,
             # someone else's finding again at report time and on the owner's next write.
             merged, blocked, enrichment = _foreign_write(prior, merged)
             rejected.extend(blocked)
+            rewritten.extend(enrichment)
         elif prose_only:
             # Deterministic mode, on the model's OWN finding: prose only. (A finding it does not
             # own took the branch above.) The status the candidate asked for is blocked here, so
             # it is never stored.
             merged, blocked = llm_safety.sanitize_enrichment(prior, merged)
             rejected.extend(blocked)
+            if clean_candidate.get("description"):
+                rewritten.append("description")
+                if any(str(b).startswith("removed unsupported claim") for b in blocked):
+                    filtered_now.append("description")
             if (clean_candidate.get("cvss_rationale")
                     and clean_candidate["cvss_rationale"] != prior.get("cvss_rationale")):
                 # CVSS is the engine's under deterministic authority, like `cvss_vector` above;
@@ -719,6 +771,8 @@ def admit(candidate: Dict[str, Any], *, origin: str,
                 enrichment["evidence_refs"] = list(prior["evidence_refs"])
             merged = {**{k: prior[k] for k in _TAKEOVER_KEEP if k in prior}, **merged}
         else:
+            # A field this write replaces carries no earlier filter mark (FILTERED_FIELD).
+            rewritten.extend(k for k in _MODEL_TEXT if merged.get(k) not in (None, "", [], {}))
             base = dict(prior)
             base.update({k: v for k, v in merged.items() if v not in (None, "", [], {})})
             if "evidence_bundle" not in clean_candidate:
@@ -753,7 +807,10 @@ def admit(candidate: Dict[str, Any], *, origin: str,
     declared = st.normalize(merged.get("status"))
     # A note describes THIS write's cap; an earlier one must not be shown again as if it were.
     merged.pop("status_capped_note", None)
-    prov = (provenance(merged.get("evidence_refs") or [], known)
+    # A runtime record known to be about another program is not runtime proof of a model's
+    # finding (R1-01); an analyst's finding is annotated by the review, never lowered by it.
+    prov = (provenance(merged.get("evidence_refs") or [], known,
+                       grounding if owner == ORIGIN_LLM else None)
             if owner in UNTRUSTED_ORIGINS else None)
     capped_note = ""
     if prov is not None and st.is_confirmed(declared):
@@ -808,7 +865,15 @@ def admit(candidate: Dict[str, Any], *, origin: str,
             else:
                 admitted.pop(key, None)
 
-    enrichment = _reviewed_enrichment(enrichment, (prior or {}).get("evidence_refs") or [])
+    enrichment, filtered = _reviewed_enrichment(enrichment,
+                                                (prior or {}).get("evidence_refs") or [])
+    filtered_now.extend(filtered)
+    marks = [k for k in (prior or {}).get(FILTERED_FIELD) or []
+             if isinstance(k, str) and k not in rewritten] + filtered_now
+    if marks:
+        admitted[FILTERED_FIELD] = list(dict.fromkeys(marks))
+    else:
+        admitted.pop(FILTERED_FIELD, None)
     if enrichment:
         # The report shows the description as the model's note (report_pt); full rendering of
         # the rest is W1-4. Passed through the unsupported-claim filter before it is stored.
@@ -864,7 +929,8 @@ def engine_review(finding: Mapping[str, Any], *,
     refs = [str(r) for r in g.get("evidence_refs") or []]
     resolved = [r for r in refs if r in known] if known is not None else refs
     owner = _origin_of(g)
-    prov = provenance(resolved, known) if owner in UNTRUSTED_ORIGINS else None
+    prov = (provenance(resolved, known, grounding if owner == ORIGIN_LLM else None)
+            if owner in UNTRUSTED_ORIGINS else None)
     note = ""
     if owner == ORIGIN_LLM and _llm_has_authority():
         g["status_authority"] = "llm"
@@ -962,10 +1028,17 @@ def admit_legacy(finding: Dict[str, Any], *, binary_sha256: str = "",
         # The stored record is not a candidate: its `model_enrichment` was written by admission
         # (and passed the claim filter then), so it is carried over, not stripped as a
         # candidate's would be. Otherwise a schema bump would silently drop the model's notes.
+        carried = []
         if isinstance(finding.get("model_enrichment"), dict) and finding["model_enrichment"]:
             admitted["model_enrichment"] = dict(finding["model_enrichment"])
-            note = "ignored bookkeeping field 'model_enrichment' supplied by the candidate"
-            blocked = [b for b in admitted.get("blocked_enrichment") or [] if b != note]
+            carried.append("model_enrichment")
+        if isinstance(finding.get(FILTERED_FIELD), list) and finding[FILTERED_FIELD]:
+            # Admission's own record of what it filtered, carried as the notes are.
+            admitted[FILTERED_FIELD] = [k for k in finding[FILTERED_FIELD] if isinstance(k, str)]
+            carried.append(FILTERED_FIELD)
+        if carried:
+            notes = {f"ignored bookkeeping field '{k}' supplied by the candidate" for k in carried}
+            blocked = [b for b in admitted.get("blocked_enrichment") or [] if b not in notes]
             if blocked:
                 admitted["blocked_enrichment"] = blocked
             else:

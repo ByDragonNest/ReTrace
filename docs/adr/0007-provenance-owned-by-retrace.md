@@ -168,7 +168,8 @@ severity, and its CVSS vector.
 ## Implementation notes (W2-9)
 - `reforge/engine/grounding.py` checks the facts a finding states against the binary and the
   project's evidence: `address_in_image`, `function_known`, `callsite_located`,
-  `evidence_is_tool_output`, `evidence_relevant`, `cvss_consistent`, `cwe_matches_sink`. Each
+  `evidence_is_tool_output`, `evidence_relevant`, `runtime_relevant` (W25-5),
+  `cvss_consistent`, `cwe_matches_sink`. Each
   result is `{check, ok, detail}` with the value seen, plus a `reason` when it fails. `ok:
   None` means not applicable or unverifiable: anything the engine cannot see, or on which its
   sources disagree (no target, a section header and its segment that disagree, several readings
@@ -248,8 +249,9 @@ severity, and its CVSS vector.
   site (`Chain.callsite_reviewed`). A located xref row is not reviewed. `record_dataflow` counts
   as a review only when the model states `validation_seen` explicitly.
 - Still open: deriving source-to-sink from evidence records (the Consequences below still
-  apply), and tying a runtime record to the claimed function by its bounds, a Procmon record to
-  the target process, a Frida trace to its target, and a capture to where it came from.
+  apply), and tying a runtime record to the claimed function by its bounds and a capture to
+  where it came from. A Procmon record to the target process, a Frida trace to its target and a
+  breakpoint, frame or API to the claim are tied by `runtime_relevant` (W25-5, Consequences).
 
 ## Consequences
 - Some stored findings will be re-derived on their next update and may drop in status. No
@@ -271,6 +273,18 @@ severity, and its CVSS vector.
   and no trusted origin emits REJECTED. The rejection side of `engine_disagreements` and
   `model_right` (evals) therefore stays at zero until source-to-sink is derived from evidence
   records; revisit the rule then.
+
+- A cited runtime record is tied to the claim by the grounded review (`runtime_relevant`, W25-5,
+  R1-01): it holds when a host runtime record observed the target's process (a Procmon event
+  query, a Frida trace, a triage of the target) or an address, API or frame of the claim, and
+  fails only when every cited host runtime record is KNOWN to have observed another program
+  (it names the process of every event, none is one of the target's names, and the target is a
+  Windows executable stored under its own name). Unknown function bounds, an unnamed debuggee, a
+  library, driver or managed target, and an upload's generated name are unverifiable, never a
+  failure. Only that known case takes the runtime proof away from a model's CONFIRMED_DYNAMIC:
+  stored as CONFIRMED_STATIC with a note under LLM authority, gated as before under
+  deterministic authority. An analyst's finding is annotated, never lowered, and the strcpy/memcpy
+  anti-FP rule is still not lifted by any runtime record.
 
 **Release note.**
 - The report and the validator show the lower, evidence-derived verdict immediately, for every
