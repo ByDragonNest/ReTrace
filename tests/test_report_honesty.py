@@ -809,3 +809,54 @@ def test_an_analysts_backslash_before_lt_survives():
         assert "Path C:\\Temp\\&lt;user&gt;\\x and a\\&amp;b, &lt;b&gt;not html&lt;/b&gt;" in html
         out = _cm(md)
         assert "C:\\Temp\\&lt;user&gt;" in out and "<b>" not in out
+
+
+# =========================================================================== fix round 3
+def _shown(html: str) -> str:
+    import html as _h
+    return _h.unescape(re.sub(r"<[^>]+>", "", html))
+
+
+def test_a_span_over_two_lines_loses_no_backslash_in_retraces_reader():
+    """Review N3 (poc17): the writer found the span per paragraph, ReTrace's reader per line,
+    so a backslash before `&` inside it was lost."""
+    out = report_pt._prose_text("open `quote\nC:\\&dir` then `a<b` end")
+    shown = _shown(report_export.md_to_html_fragment("**D:** " + out))
+    assert "C:\\&dir" in shown and "a<b" in shown and "\\<" not in shown
+    # A line with an odd count, a double run or an escaped backtick has no code span at all.
+    assert report_pt._paired_backticks("a `b` c `d") == "a ˋbˋ c ˋd"
+    assert report_pt._paired_backticks("uses ``x`` here") == "uses ˋˋxˋˋ here"
+    assert report_pt._paired_backticks("a \\` `b`") == "a \\ˋ ˋbˋ"
+    assert report_pt._paired_backticks("`char **argv` and `x`") == "`char **argv` and `x`"
+    # The analyst's text keeps its backticks.
+    assert report_pt._prose_text("a `b\nc` d", trusted=True) == "a `b\nc` d"
+
+
+def test_writer_and_readers_agree_on_every_backslash():
+    """A slice of the review's poc15 fuzz: ReTrace's reader shows exactly the backslashes the
+    writer was given, and CommonMark renders no HTML of the writer's."""
+    import random
+    rnd = random.Random(7)
+    alpha = ["\\", "<", ">", "&", "a", "b", " ", "`", "``", "#", "&#32;", "<b>", "</b>", "x",
+             "\n", "\n\n", "-", "|", "*", "_", "1.", "<img src=x>"]
+    try:
+        from markdown_it import MarkdownIt
+        cm = MarkdownIt("commonmark")
+    except ImportError:
+        cm = None
+    for _ in range(1500):
+        s = "".join(rnd.choice(alpha) for _ in range(rnd.randint(1, 30)))
+        out = "**D:** " + report_pt._prose_text(s)
+        shown = _shown(report_export.md_to_html_fragment(out))
+        assert shown.count("\\") == s.count("\\"), (s, out, shown)
+        if cm is not None:
+            for md in (out, "\n".join(report_pt.ai_appendix(s, ()))):
+                assert not re.search(r"<(b|/b|img)[\s>/]", cm.render(md)), (s, md)
+
+
+def test_a_cut_never_leaves_half_an_escape():
+    assert report_pt._clip("abc \\\\\\<def ghi", 6) == "abc…"
+    assert report_pt._clip("word\\\\ more text here", 6) == "word…"
+    f = {"origin": "human", "title": "A" * 44 + " <b> tail text here"}
+    shown = report_pt._title(f, clip=48)
+    assert shown.endswith("…") and not shown.endswith("\\…")
