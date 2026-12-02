@@ -865,6 +865,7 @@ def frida_env(monkeypatch, tmp_path):
     target = root / "parser"
     target.write_bytes(b"\x7fELF synthetic, never executed")
     monkeypatch.setenv("REFORGE_TARGET_ROOTS", str(root))
+    monkeypatch.setattr(module, "_PROC_EXE", str(tmp_path / "no-proc" / "{pid}"))  # fake PIDs
     procs = [SimpleNamespace(pid=100, name="parser", parameters={"path": str(target)}),
              SimpleNamespace(pid=200, name="sh", parameters={"path": "/bin/sh"}),
              SimpleNamespace(pid=300, name="dup", parameters={"path": str(target)}),

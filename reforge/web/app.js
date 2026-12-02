@@ -3018,25 +3018,49 @@ $("#diffBtn").addEventListener("click",async()=>{
 });
 
 /* ---------- servers ---------- */
+/* Why the MCP catalogue was not loaded (W25-2): it names the commands ReTrace starts, so a
+   file another user can write is refused. /api/servers is computed first, which sets it. */
+async function catalogueProblem(){
+  try{
+    const r=await fetch("/api/settings");
+    return r.ok ? String((await r.json()).mcp_catalogue_problem||"") : "";
+  }catch(e){ return ""; }
+}
+function serverStateWord(s){
+  if(s.state==="degraded") return "Degraded";
+  return s.connected ? "Connected" : (s.enabled ? "Offline" : "Disabled");
+}
 async function loadServers(){
   const list=await (await fetch("/api/servers")).json();
   const box=$("#serversList"); box.innerHTML="";
+  const problem=await catalogueProblem();
+  if(problem || !list.length){
+    const note=document.createElement("div");
+    note.className="srv-problem"+(problem?" refused":"");
+    note.setAttribute("role", problem ? "alert" : "status");
+    // textContent: the message names a path, and is never markup.
+    note.textContent=problem || "No MCP server is configured: no catalogue was loaded.";
+    box.appendChild(note);
+  }
   for(const s of list){
     const card=document.createElement("div");
-    card.className="srv-card "+(s.connected?"up":(s.enabled?"down":""));
+    card.className="srv-card "+(s.state==="degraded"?"degraded":(s.connected?"up":(s.enabled?"down":"")));
     const tools=(s.tools||[]).map(t=>`<div class="srv-tool"><span class="tn">${esc(t.name)}</span><span class="td">${esc(t.description||"")}</span></div>`).join("")||'<div class="muted">no tools</div>';
     card.innerHTML=
       // A row states what the server IS. Nine identical stack traces printed
       // inline told the operator nothing and buried the one row that differed,
       // so the trace moves behind a disclosure and the row carries a word.
       `<div class="srv-row"><span class="led"></span><span class="srv-name">${esc(s.name)}</span>`+
-      `<span class="srv-state">${esc(s.connected ? "Connected"
-          : (s.enabled ? "Offline" : "Disabled"))}</span>`+
+      `<span class="srv-state">${esc(serverStateWord(s))}</span>`+
       `<span class="srv-meta">${s.connected ? `${s.tool_count} ${s.tool_count===1?"tool":"tools"} · ` : ""}${esc(s.transport)}</span>`+
       `<button class="srv-toggle-tools" type="button"${s.connected?"":" disabled"}>`+
         `${icon("chevron-down")}${esc("Tools")}</button>`+
       `<label class="switch" title="${esc("Enable or disable this server")}">`+
         `<input type="checkbox" ${s.enabled?"checked":""} aria-label="${esc(s.name)}"><span class="slider"></span></label></div>`+
+      // The host's fixed phrase for anything but plain "connected": "degraded: the GhidraMCP
+      // plugin is not answering; ...", "offline: its script is missing".
+      (s.state && s.state!=="connected" && s.state_reason
+        ? `<div class="srv-reason">${esc(s.state_reason)}</div>` : "")+
       (s.error ? `<details class="srv-err"><summary>${icon("chevron-right")}${esc("Why it is offline")}</summary>`+
                  `<pre>${esc(s.error)}</pre></details>` : "")+
       `<div class="srv-tools">${tools}</div>`;

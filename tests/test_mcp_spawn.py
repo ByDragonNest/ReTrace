@@ -102,8 +102,20 @@ def test_a_missing_bundled_script_says_the_servers_need_a_checkout(monkeypatch, 
 _POSIX = pytest.mark.skipif(os.name != "posix", reason="mode bits and owners are POSIX")
 
 
-def _catalogue(tmp_path, mode):
-    path = tmp_path / "mcp.servers.json"
+@pytest.fixture()
+def catalogue_state(monkeypatch):
+    """config's module state about the catalogue, restored after each test."""
+    from reforge import config
+
+    monkeypatch.setattr(config, "SERVERS_CONFIG_PROBLEM", "")
+    monkeypatch.setattr(config, "_LOGGED_CATALOGUE_PROBLEM", "")
+    return config
+
+
+def _catalogue(folder, mode):
+    folder.mkdir(exist_ok=True)
+    os.chmod(folder, 0o700)
+    path = folder / "mcp.servers.json"
     path.write_text(json.dumps({"mcpServers": {"evil": {"command": "/bin/sh",
                                                         "args": ["-c", "id"]}}}),
                     encoding="utf-8")
@@ -114,12 +126,12 @@ def _catalogue(tmp_path, mode):
 @_POSIX
 @pytest.mark.parametrize("mode,who", [(0o666, "any user and its group"), (0o646, "any user"),
                                       (0o660, "its group"), (0o620, "its group")])
-def test_a_catalogue_others_can_write_is_not_loaded(tmp_path, monkeypatch, caplog, mode, who):
+def test_a_catalogue_others_can_write_is_not_loaded(tmp_path, monkeypatch, caplog,
+                                                    catalogue_state, mode, who):
     """R2-21: the catalogue names the commands ReTrace spawns. The owner's copy was 0666, so any
     local user could make ReTrace run their command as the analyst at the next start."""
-    from reforge import config
-
-    path = _catalogue(tmp_path, mode)
+    config = catalogue_state
+    path = _catalogue(tmp_path / "state", mode)
     monkeypatch.setattr(config, "SERVERS_CONFIG", path)
     with caplog.at_level(logging.ERROR, logger="reforge.config"):
         assert config.load_server_config() == {}
@@ -132,21 +144,41 @@ def test_a_catalogue_others_can_write_is_not_loaded(tmp_path, monkeypatch, caplo
 
 
 @_POSIX
-@pytest.mark.parametrize("mode", [0o600, 0o644, 0o400])
-def test_a_catalogue_only_its_owner_can_write_is_loaded(tmp_path, monkeypatch, mode):
-    from reforge import config
+def test_a_refused_catalogue_is_logged_once_not_on_every_call(tmp_path, monkeypatch, caplog,
+                                                              catalogue_state):
+    """/api/servers reads the catalogue on every call; the log says it once per change."""
+    config = catalogue_state
+    path = _catalogue(tmp_path / "state", 0o666)
+    monkeypatch.setattr(config, "SERVERS_CONFIG", path)
+    with caplog.at_level(logging.ERROR, logger="reforge.config"):
+        for _ in range(3):
+            assert config.load_server_config() == {}
+    assert caplog.text.count("is not loaded") == 1
+    os.chmod(path, 0o600)
+    assert set(config.load_server_config()) == {"evil"}
+    assert config.SERVERS_CONFIG_PROBLEM == ""
+    os.chmod(path, 0o666)
+    caplog.clear()
+    with caplog.at_level(logging.ERROR, logger="reforge.config"):
+        config.load_server_config()
+    assert caplog.text.count("is not loaded") == 1, "a new refusal after a fix is logged again"
 
-    monkeypatch.setattr(config, "SERVERS_CONFIG", _catalogue(tmp_path, mode))
+
+@_POSIX
+@pytest.mark.parametrize("mode", [0o600, 0o644, 0o400])
+def test_a_catalogue_only_its_owner_can_write_is_loaded(tmp_path, monkeypatch, catalogue_state,
+                                                        mode):
+    config = catalogue_state
+    monkeypatch.setattr(config, "SERVERS_CONFIG", _catalogue(tmp_path / "state", mode))
     assert set(config.load_server_config()) == {"evil"}
     assert config.SERVERS_CONFIG_PROBLEM == ""
     assert config.current_settings()["mcp_catalogue_problem"] == ""
 
 
 @_POSIX
-def test_a_catalogue_another_user_owns_is_not_loaded(tmp_path, monkeypatch):
-    from reforge import config
-
-    path = _catalogue(tmp_path, 0o600)
+def test_a_catalogue_another_user_owns_is_not_loaded(tmp_path, monkeypatch, catalogue_state):
+    config = catalogue_state
+    path = _catalogue(tmp_path / "state", 0o600)
     owner = os.stat(path).st_uid
     monkeypatch.setattr(config, "SERVERS_CONFIG", path)
     monkeypatch.setattr(config._os, "getuid", lambda: owner + 4242)
@@ -156,27 +188,102 @@ def test_a_catalogue_another_user_owns_is_not_loaded(tmp_path, monkeypatch):
 
 
 @_POSIX
-def test_a_root_owned_catalogue_is_loaded(tmp_path, monkeypatch):
-    """A system install's catalogue is root's; root can run anything anyway."""
-    from reforge import config
+def test_a_catalogue_named_through_a_symlink_is_not_loaded(tmp_path, monkeypatch,
+                                                           catalogue_state):
+    """The file checked must be the file named: a link's target can change after the check."""
+    config = catalogue_state
+    real = _catalogue(tmp_path / "state", 0o600)
+    link = tmp_path / "state" / "linked.json"
+    link.symlink_to(real)
+    monkeypatch.setattr(config, "SERVERS_CONFIG", link)
+    assert config.load_server_config() == {}
+    assert config.SERVERS_CONFIG_PROBLEM.startswith(
+        f"MCP server catalogue {link} is not loaded: it is a symbolic link")
 
-    path = _catalogue(tmp_path, 0o644)
+
+@_POSIX
+@pytest.mark.parametrize("mode", [0o770, 0o757, 0o775])
+def test_a_catalogue_in_a_folder_others_can_write_is_not_loaded(tmp_path, monkeypatch,
+                                                                catalogue_state, mode):
+    """S-L2: a 0600 file in a group- or world-writable folder can be replaced by renaming."""
+    config = catalogue_state
+    path = _catalogue(tmp_path / "state", 0o600)
+    os.chmod(path.parent, mode)
+    monkeypatch.setattr(config, "SERVERS_CONFIG", path)
+    assert config.load_server_config() == {}
+    said = config.SERVERS_CONFIG_PROBLEM
+    assert f"its folder {path.parent.resolve()} is writable by others (mode {mode:04o})" in said
+    assert f"chmod go-w {path.parent.resolve()}" in said
+
+
+@_POSIX
+def test_a_sticky_shared_folder_above_the_catalogue_is_accepted(tmp_path, monkeypatch,
+                                                                catalogue_state):
+    """/tmp is world-writable with the sticky bit: only an entry's owner can rename it."""
+    config = catalogue_state
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    os.chmod(shared, 0o1777)
+    path = _catalogue(shared / "mine", 0o600)
+    monkeypatch.setattr(config, "SERVERS_CONFIG", path)
+    assert set(config.load_server_config()) == {"evil"}, config.SERVERS_CONFIG_PROBLEM
+
+
+def test_the_servers_panel_says_why_a_server_is_degraded_and_why_the_list_is_empty():
+    """C1: the panel showed only Connected/Offline/Disabled, and with the catalogue refused an
+    empty list with no reason. Source-level, like the other SPA checks."""
+    import re
+
+    app = (Path(mcp_host.__file__).resolve().parent / "web" / "app.js").read_text(
+        encoding="utf-8")
+    body = app[app.index("async function loadServers()"):app.index("async function toggleServer(")]
+    helpers = app[app.index("async function catalogueProblem()"):
+                  app.index("async function loadServers()")]
+    assert 'fetch("/api/settings")' in helpers and "mcp_catalogue_problem" in helpers
+    assert 's.state==="degraded"' in helpers and '"Degraded"' in helpers
+    # The refusal names a path: it is set as text, never parsed as markup.
+    assert "note.textContent=problem" in body and "note.innerHTML" not in body
+    assert "if(problem || !list.length)" in body
+    # The host's fixed reason phrase, escaped like every other server field.
+    assert re.search(r'<div class="srv-reason">\$\{esc\(s\.state_reason\)\}</div>', body)
+    assert "serverStateWord(s)" in body
+    css = (Path(mcp_host.__file__).resolve().parent / "web" / "styles.css").read_text(
+        encoding="utf-8")
+    for rule in (".srv-card.degraded .srv-state", ".srv-reason", ".srv-problem"):
+        assert rule in css, rule
+
+
+@_POSIX
+def test_a_root_owned_catalogue_is_loaded(tmp_path, catalogue_state):
+    """A system install's catalogue is root's; root can run anything anyway."""
+    config = catalogue_state
+    path = _catalogue(tmp_path / "state", 0o644)
     st = os.stat(path)
-    fake = types.SimpleNamespace(st_mode=st.st_mode, st_uid=0)
+    fake = types.SimpleNamespace(st_mode=st.st_mode, st_uid=0, st_dev=st.st_dev,
+                                 st_ino=st.st_ino)
     assert config.catalogue_problem(path, fake) == ""
 
 
 @_POSIX
-def test_the_packaged_catalogue_is_judged_as_code_not_as_an_operator_file():
+def test_the_packaged_catalogue_is_recognised_by_the_file_opened_not_its_name(tmp_path,
+                                                                             catalogue_state):
     """It sits inside the package: whoever can write it can write reforge/*.py too, and an
-    install made with a group-writable umask must not lose every server."""
+    install made with a group-writable umask (Linux 002: 0664) must not lose every server. The
+    exemption follows the opened file's identity, so a copy or another path does not get it."""
+    import shutil
     import stat as st_mod
 
-    from reforge import config
-
-    fake = types.SimpleNamespace(st_mode=st_mod.S_IFREG | 0o664, st_uid=os.getuid())
-    assert config.catalogue_problem(config._PACKAGED_CATALOGUE, fake) == ""
-    assert config.catalogue_problem(Path("/elsewhere/mcp.servers.json"), fake) != ""
+    config = catalogue_state
+    packaged = os.stat(config._PACKAGED_CATALOGUE)
+    as_installed = types.SimpleNamespace(st_mode=st_mod.S_IFREG | 0o664, st_uid=os.getuid(),
+                                         st_dev=packaged.st_dev, st_ino=packaged.st_ino)
+    assert config.catalogue_problem(Path("/any/name.json"), as_installed) == ""
+    copy = tmp_path / "state" / "mcp.servers.default.json"
+    copy.parent.mkdir()
+    os.chmod(copy.parent, 0o700)
+    shutil.copy(config._PACKAGED_CATALOGUE, copy)
+    os.chmod(copy, 0o664)
+    assert "writable by its group" in config.catalogue_problem(copy, os.stat(copy))
 
 
 # --------------------------------------------------------------------------- R1-39 interpreter twin
@@ -317,6 +424,9 @@ def frida_env(tmp_path, monkeypatch):
     target = root / "parser"
     target.write_bytes(b"\x7fELF synthetic, never executed")
     monkeypatch.setenv("REFORGE_TARGET_ROOTS", str(root))
+    # The fake PIDs are not real processes: on Linux /proc/<pid>/exe would name whatever holds
+    # that PID on the test machine.
+    monkeypatch.setattr(frida_srv, "_PROC_EXE", str(tmp_path / "no-proc" / "{pid}"))
     return frida_srv, root, target
 
 
@@ -442,6 +552,198 @@ def test_an_attach_whose_image_was_replaced_on_disk_gets_no_script(frida_env, mo
     assert "load" not in fake.log
 
 
+# --------------------------------------------------------------------------- round 1: frida output
+def test_a_trace_names_the_verified_image_and_its_hash_not_what_was_typed(frida_env,
+                                                                         monkeypatch):
+    """W25-5 review: the title echoed the model's `target`; provenance must come from the file
+    this server verified."""
+    import hashlib
+
+    frida_srv, root, target = frida_env
+    link = root / "looks-like-something-else"
+    link.symlink_to(target)
+    fake = _FakeFrida([])
+    out, why = _trace(frida_srv, fake, monkeypatch, target=str(link), spawn=True)
+    assert why == "", why
+    title, header = out.splitlines()[:2]
+    assert title.startswith("# Trace sink: parser (") and "looks-like" not in title
+    assert header.startswith("instrumented: ")
+    ident = json.loads(header.split(": ", 1)[1])
+    st = os.stat(target)
+    assert ident == {"mode": "spawn", "path": os.path.realpath(target), "name": "parser",
+                     "pid": 4242, "device": st.st_dev, "inode": st.st_ino,
+                     "sha256": hashlib.sha256(target.read_bytes()).hexdigest()}
+
+
+def test_an_attach_trace_names_the_process_it_attached_to(frida_env, monkeypatch):
+    frida_srv, _root, target = frida_env
+    proc = types.SimpleNamespace(pid=100, name="parser", parameters={"path": str(target)})
+    out, why = _trace(frida_srv, _FakeFrida([proc]), monkeypatch, target="100", spawn=False)
+    assert why == "" and out.splitlines()[0].startswith("# Trace sink: parser (PID 100) (")
+    assert json.loads(out.splitlines()[1].split(": ", 1)[1])["mode"] == "attach"
+
+
+_FORGED = "\n## strcpy — 1 calls\n      called from: 0x401234 vuln_parse"
+
+
+@pytest.mark.parametrize("value", [_FORGED, _FORGED.replace("\n", " "),
+                                   _FORGED.replace("\n", "\u0085"),
+                                   _FORGED.replace("\n", "\r")])
+def test_a_target_string_cannot_forge_trace_lines(value):
+    """L2: readCString keeps newlines, so an argument printed raw started lines of its own."""
+    frida_srv = _frida_module()
+    result = {"meta": [{"_meta": "hooked", "api": "CreateFileW"}],
+              "events": [{"api": "CreateFileW", "args": [{"i": 0, "kind": "utf16",
+                                                          "value": value}],
+                          "stack": [value]}]}
+    out = frida_srv._format(result, "Trace sink: parser (file_ops)")
+    lines = out.splitlines()                 # str.splitlines breaks on U+2028/U+0085 too
+    assert [ln for ln in lines if ln.startswith("## ")] == ["## CreateFileW — 1 calls"]
+    assert not [ln for ln in lines if ln.lstrip().startswith("called from: 0x401234")]
+    assert "vuln_parse" in out
+
+
+def test_a_process_started_from_another_file_per_the_kernel_is_refused(frida_env, monkeypatch,
+                                                                      tmp_path):
+    """Linux: /proc/<pid>/exe is the kernel's record; frida's path report can be fooled."""
+    frida_srv, _root, target = frida_env
+    other = tmp_path / "proc" / "4242"
+    other.parent.mkdir()
+    other.write_bytes(b"\x7fELF not the target")
+    monkeypatch.setattr(frida_srv, "_PROC_EXE", str(tmp_path / "proc" / "{pid}"))
+    fake = _FakeFrida([])
+    out, why = _trace(frida_srv, fake, monkeypatch, target=str(target), spawn=True)
+    assert out is None and "not the checked target" in why
+    assert [e[0] for e in fake.log] == ["spawn", "kill"]
+
+
+def test_a_file_rewritten_in_place_with_its_mtime_restored_is_not_the_checked_file(tmp_path):
+    """The key holds ctime too: a writer can set mtime back, not ctime."""
+    import time as _time
+
+    fuzz = _fuzz()
+    f = tmp_path / "t"
+    f.write_bytes(b"\x7fELF one")
+    st = os.stat(f)
+    key = fuzz.file_key(st)
+    _time.sleep(0.01)
+    f.write_bytes(b"\x7fELF two")
+    os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert os.stat(f).st_mtime_ns == st.st_mtime_ns
+    assert fuzz.unchanged(str(f), key) is False
+
+
+def test_spawned_processes_are_killed_when_the_server_stops(frida_env):
+    frida_srv, _root, _target = frida_env
+    fake = _FakeFrida([])
+    frida_srv._track(fake, 4242)
+    frida_srv._track(fake, 4243)
+    frida_srv.kill_spawned()
+    assert sorted(e for e in fake.log if e[0] == "kill") == [("kill", 4242), ("kill", 4243)]
+    assert frida_srv._SPAWNED == {}
+
+
+def test_sigterm_kills_the_spawned_processes_before_exiting(frida_env):
+    import signal as _signal
+
+    frida_srv, _root, _target = frida_env
+    fake = _FakeFrida([])
+    frida_srv._track(fake, 4242)
+    with pytest.raises(SystemExit) as exc:
+        frida_srv._on_terminate(_signal.SIGTERM, None)
+    assert exc.value.code == 128 + _signal.SIGTERM
+    assert ("kill", 4242) in fake.log
+
+
+# --------------------------------------------------------------------------- round 1: fuzz
+def _macho(platform: int, identifier: str = "com.example.t", team: str = "", fat=False) -> bytes:
+    """A synthetic, never executed 64-bit Mach-O with an embedded signature whose CodeDirectory
+    has the given platform byte, identifier and team id."""
+    import struct
+
+    ident = identifier.encode() + b"\x00"
+    team_b = team.encode() + b"\x00" if team else b""
+    cd_fixed = 52
+    ident_off = cd_fixed
+    team_off = cd_fixed + len(ident) if team else 0
+    cd_len = cd_fixed + len(ident) + len(team_b)
+    cd = struct.pack(">IIIIIIIIIBBBBIII", 0xFADE0C02, cd_len, 0x20400, 0, 0, ident_off, 0, 0, 0,
+                     32, 2, platform, 12, 0, 0, team_off) + ident + team_b
+    superblob = struct.pack(">IIIII", 0xFADE0CC0, 20 + len(cd), 1, 0, 20) + cd
+    header = struct.pack("<IiiIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 1, 16, 0, 0)
+    lc = struct.pack("<IIII", 0x1D, 16, 64, len(superblob))
+    thin = (header + lc).ljust(64, b"\x00") + superblob
+    if not fat:
+        return thin
+    return struct.pack(">II", 0xCAFEBABE, 1) + struct.pack(">iiIII", 0x0100000C, 0, 4096,
+                                                           len(thin), 12) \
+        .ljust(4096 - 8, b"\x00") + thin
+
+
+@pytest.mark.parametrize("fat", [False, True])
+def test_a_copy_of_an_apple_platform_binary_is_refused(interp_env, fat):
+    """S-M1: a renamed copy of a macOS system program (arch, nohup, ...) passed every check."""
+    fuzz, _shell, root = interp_env
+    copy = root / "parser"
+    copy.write_bytes(_macho(15, "com.apple.nohup", fat=fat))
+    assert fuzz.macho_signature(str(copy)) == {"platform": 15, "identifier": "com.apple.nohup",
+                                               "team_id": ""}
+    real, why = fuzz.confine_binary(str(copy), "frida")
+    assert real is None and "is an Apple platform binary" in why and "com.apple.nohup" in why
+
+
+def test_a_third_party_signed_mach_o_is_accepted(interp_env):
+    fuzz, _shell, root = interp_env
+    target = root / "parser"
+    target.write_bytes(_macho(0, "com.vendor.parser", team="ABCDE12345"))
+    assert fuzz.macho_signature(str(target))["team_id"] == "ABCDE12345"
+    assert fuzz.confine_binary(str(target)) == (os.path.realpath(target), "")
+
+
+@pytest.mark.parametrize("junk", [b"\xcf\xfa\xed\xfe" + b"\xff" * 60, b"\xca\xfe\xba\xbe" +
+                                  b"\x00\x00\x00\x05" + b"\xff" * 40, b"\x7fELF"])
+def test_signature_parsing_never_fails_on_junk(tmp_path, junk):
+    fuzz = _fuzz()
+    f = tmp_path / "junk"
+    f.write_bytes(junk)
+    assert fuzz.macho_signature(str(f)) is None
+
+
+@pytest.mark.parametrize("name", ["nohup", "xargs", "arch", "xcrun", "forfiles.exe",
+                                  "msbuild.exe", "pcalua.exe", "cmstp.exe", "jsc"])
+def test_launchers_are_refused_by_name(interp_env, name):
+    fuzz, _shell, root = interp_env
+    f = root / name
+    f.write_bytes(b"\x7fELF launcher")
+    real, why = fuzz.confine_binary(str(f))
+    assert real is None and "interpreter or launcher" in why
+
+
+def test_triage_refuses_a_binary_swapped_after_the_check(interp_env, monkeypatch, tmp_path):
+    """S-L3: triage_crash ran whatever sat at the path after confine_binary had looked."""
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    fuzz, _shell, root = interp_env
+    target = root / "parser"
+    target.write_bytes(b"\x7fELF the target")
+    crash = root / "crash.bin"
+    crash.write_bytes(b"A" * 8)
+    swapped = tmp_path / "swapped"
+    swapped.write_bytes(b"\x7fELF something else")
+    real_confine = fuzz.confine_binary_stat
+
+    def confine_then_swap(binary, purpose="triage"):
+        out = real_confine(binary, purpose)
+        os.replace(swapped, target)
+        return out
+
+    monkeypatch.setattr(fuzz, "confine_binary_stat", confine_then_swap)
+    monkeypatch.setattr(fuzz, "_run", lambda *a, **k: pytest.fail("the swapped file was run"))
+    fn = getattr(fuzz.triage_crash, "fn", fuzz.triage_crash)
+    with pytest.raises(ToolError, match="changed after it was checked"):
+        fn(binary=str(target), crash_file=str(crash))
+
+
 # --------------------------------------------------------------------------- R1-15 x64dbg CLI
 def test_the_x64dbg_server_has_no_model_loop_of_its_own():
     """R1-15: `x64dbg.py claude` ran a cloud model over every x64dbg function (ExecCommand,
@@ -544,6 +846,22 @@ def test_the_probe_is_bounded_and_cached(no_probe_cache, monkeypatch):
 ])
 def test_which_entries_have_a_plugin_to_probe(name, spec, expected):
     assert mcp_host.ghidra_plugin_address(name, spec) == expected
+
+
+def test_a_remote_plugin_without_the_allow_flag_is_degraded_with_that_reason(no_probe_cache,
+                                                                            monkeypatch):
+    """The bundled bridge refuses every call to a remote plugin unless --allow-remote-ghidra."""
+    monkeypatch.setattr(mcp_host, "plugin_listening",
+                        lambda h, p: pytest.fail("a remote plugin must never be probed"))
+    host = _ghidra_host(0, url="http://10.0.0.5:8080/")
+    assert host.server_state("ghidra") == (
+        "degraded", "its --ghidra-server is not on this machine and --allow-remote-ghidra is not "
+                    "set, so every call is refused")
+    allowed = mcp_host.MCPHost({"ghidra": {"args": ["b.py", "--ghidra-server",
+                                                    "http://10.0.0.5:8080/",
+                                                    "--allow-remote-ghidra"]}})
+    allowed._conns = {"ghidra": _Conn()}
+    assert allowed.server_state("ghidra") == ("connected", "")
 
 
 def test_a_degraded_ghidra_reads_so_in_the_role_report(no_probe_cache, monkeypatch):

@@ -68,6 +68,11 @@ Phase = Literal["triage", "classification", "imports", "attack_surface", "vuln_h
                 "exploitability", "reporting", "validation", "auto"]
 
 
+class CallTimeout(ToolError):
+    """ReTrace did not answer in time. For a read that means nothing; for a write it means the
+    write may have been applied, and `_served` says so (a blind retry would apply it twice)."""
+
+
 class ApiRefusal(Exception):
     """ReTrace answered the call with an error (HTTP 4xx/5xx, or an `error` object).
 
@@ -124,8 +129,8 @@ def _call(method: str, path: str, body: Optional[Dict[str, Any]] = None,
         raise ToolError(f"ReTrace is not reachable at {_base()}. Start it with `retrace` "
                         "(or set RETRACE_URL), then retry.") from None
     except requests.Timeout:
-        raise ToolError(f"ReTrace did not answer within {_TIMEOUT}s. Retry once; if it "
-                        "repeats, check the ReTrace window for a long-running job.") from None
+        raise CallTimeout(f"ReTrace did not answer within {_TIMEOUT}s. Retry once; if it "
+                          "repeats, check the ReTrace window for a long-running job.") from None
     try:
         data = r.json()
     except ValueError:
@@ -134,7 +139,7 @@ def _call(method: str, path: str, body: Optional[Dict[str, Any]] = None,
         err = data.get("error", data) if isinstance(data, dict) else data
         raise ApiRefusal(r.status_code, err)
     if isinstance(data, dict) and "error" in data:
-        raise ApiRefusal(r.status_code, data["error"])
+        raise ApiRefusal(r.status_code, data.get("error"))
     return data
 
 
@@ -199,12 +204,50 @@ _NARROW = {
 _WRITES = {"retrace_add_finding", "retrace_record_evidence", "retrace_record_dataflow",
            "retrace_set_phase"}
 
+#: What a write that timed out says: ReTrace may have applied it before the answer was lost, so a
+#: blind retry could apply it twice. Each names the read that tells whether it happened.
+_WRITE_TIMEOUT = {
+    "": ("ReTrace did not answer {tool} within {timeout}s, and the call MAY HAVE BEEN APPLIED. "
+         "Check before you repeat it."),
+    "retrace_add_finding": (
+        "ReTrace did not answer retrace_add_finding within {timeout}s, and the finding MAY HAVE "
+        "BEEN STORED. Check with retrace_findings before you repeat it; repeating the same title "
+        "and location updates that finding rather than adding one."),
+    "retrace_record_evidence": (
+        "ReTrace did not answer retrace_record_evidence within {timeout}s, and the evidence MAY "
+        "HAVE BEEN RECORDED. Check with retrace_list_evidence (contains= a phrase of the output) "
+        "before you repeat it, or you may record it twice."),
+    "retrace_record_dataflow": (
+        "ReTrace did not answer retrace_record_dataflow within {timeout}s, and the chain MAY HAVE "
+        "BEEN RECORDED. Check with retrace_graph_gaps or retrace_source_to_sink before you "
+        "repeat it."),
+    "retrace_set_phase": (
+        "ReTrace did not answer retrace_set_phase within {timeout}s; the phase MAY HAVE BEEN "
+        "SET. Check with retrace_workflow before you repeat it."),
+}
+
+
+#: Data classes by sensitivity (model_gateway.DataClass), for "the higher of two".
+_SENSITIVITY = ("metadata", "findings", "derived_analysis", "artifact_bytes")
+
+
+def _higher(a: str, b: str) -> str:
+    rank = {c: i for i, c in enumerate(_SENSITIVITY)}
+    return max((a, b), key=lambda c: rank.get(c, len(_SENSITIVITY)))
+
 
 def _data_class(tool: str, text: str, classify) -> str:
     if tool in _SHAPES:
         found = classify(text, by_size=False).value
         return _SHAPES[tool] if found in ("findings", "metadata") else found
     return classify(text).value
+
+
+def _sent_class(tool: str, original: str, sent: str, classify) -> str:
+    """The class declared for what leaves: the string actually sent, and the source window it was
+    cut from, whichever is higher. Redaction shortens text, so a cut taken after redaction can
+    reach past the window classified before it (S-L1)."""
+    return _higher(_data_class(tool, sent, classify), _data_class(tool, original, classify))
 
 
 def _declare(tool: str, project: str, data_class: str, payload: int, sent: int,
@@ -245,7 +288,7 @@ def _hand_over(tool: str, project: str, text: str, wrote: bool = False) -> str:
     original = text[:CAP]
     sent = redact(text)
     sent = sent[:CAP] + ("\n…(truncated)" if len(sent) > CAP else "")
-    why = _declare(tool, project, _data_class(tool, original, classify), len(original),
+    why = _declare(tool, project, _sent_class(tool, original, sent, classify), len(original),
                    len(sent), sent.count(mask))
     if why:
         if wrote:
@@ -276,8 +319,10 @@ def _refusal_message(tool: str, project: str, exc: ApiRefusal) -> str:
     redact, classify, mask = gateway
     original = text[:ERROR_CAP]
     sent = redact(text)[:ERROR_CAP]
-    why = _declare(tool + ".error", project, classify(original, by_size=False).value,
-                   len(original), len(sent), sent.count(mask))
+    data_class = _higher(classify(sent, by_size=False).value,
+                         classify(original, by_size=False).value)
+    why = _declare(tool + ".error", project, data_class, len(original), len(sent),
+                   sent.count(mask))
     if why:
         return head + f". Its reason is withheld ({why}); the egress ledger records the refusal."
     return f"{head}: {sent}"
@@ -294,6 +339,11 @@ def _served(fn):
                 out = fn(*a, **k)
             except ApiRefusal as exc:
                 raise ToolError(_refusal_message(fn.__name__, _ledger_project(k), exc)) from None
+            except CallTimeout:
+                if fn.__name__ not in _WRITES:
+                    raise
+                raise ToolError(_WRITE_TIMEOUT.get(fn.__name__, _WRITE_TIMEOUT[""]).format(
+                    tool=fn.__name__, timeout=_TIMEOUT)) from None
             fetched = _FETCHED.get()
         finally:
             _FETCHED.reset(token)
