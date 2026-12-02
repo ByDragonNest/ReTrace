@@ -22,7 +22,8 @@ The dialect is the subset `report_pt` and `raw_export` emit:
   line of multi-line prose it did not write (`lead_escape`). No other backslash is special, so a
   Windows path such as `..\\..\\a.dll` prints as written;
 - U+2217 and U+FF3F, which `disarm_emphasis` writes for an emphasis marker in text the report
-  did not write, print as `*` and `_` once the line is parsed (`DISPLAY`).
+  did not write, print as `*` and `_` once the line is parsed (`DISPLAY`). The PDF also prints
+  the report's own characters its font lacks (`ˋ`, `″`, `→`, ...) as ASCII (`PDF_DISPLAY`).
 
 There is no placeholder: each block is parsed from the source lines, and inline markup is
 tokenised per line, so nothing in the input can be mistaken for the renderer's own bookkeeping.
@@ -109,6 +110,27 @@ _LEAD_ESC_OL = re.compile(r"^(\s*)(\d{1,9})(\\+)([.)])")
 DISARMED = {"*": "∗", "_": "＿"}
 #: Applied to inline text after parsing, in HTML, PDF and Word.
 DISPLAY = str.maketrans({v: k for k, v in DISARMED.items()})
+#: The PDF's version of `DISPLAY` (R1-49). The PDF body font is Helvetica, one of the standard
+#: PDF fonts, whose glyphs cover WinAnsi only: the characters the report itself writes outside it
+#: printed as missing-glyph boxes. After parsing (never before: three `ˋ` read as ``` would open
+#: a code block), each is printed as the ASCII it stands for: `ˋ` (U+02CB, a defanged backtick,
+#: `report_pt.defang_backticks`) as a backtick, `″` (U+2033, a quote inside a quoted title,
+#: `report_pt._unquote`) as `\"`, a visibly escaped quote (never as `"` or `''`: the title
+#: still cannot seem to close its own quotes and go on with labels of its own, W1-8 review H2),
+#: `→` as `->`, the overview bar `█` as `#`, `ℹ` with its emoji selector as `i`, and the
+#: emoji the report and the chat use as words or as nothing (`_EMOJI_PDF`). The emoji used to
+#: be deleted from the whole Markdown BEFORE parsing, which put a `#`, `|`, `-` or a fence that
+#: `lead_escape` had left alone behind an emoji at the start of a line (W25-6 review H1).
+_EMOJI_PDF = {"✅": "Yes", "❌": "No", "⚠": "!", "🔬": "", "🎯": "", "⟳": "", "⏹": "", "📚": "",
+              "🧩": "", "💬": "", "⚑": "", "📁": ""}
+PDF_DISPLAY = str.maketrans({**{v: k for k, v in DISARMED.items()}, **_EMOJI_PDF,
+                             "\u02cb": "`", "\u2033": '\\"', "\u2192": "->", "\u2588": "#",
+                             "\u2139": "i", "\ufe0f": ""})
+#: In a code block (an evidence excerpt) the PDF maps only a run of three or more `ˋ`: that is
+#: what `defang_backticks` writes for a backtick run, and a tool output with such a run of real
+#: U+02CB is not told apart from it (documented limit; the JSON bundle has the exact bytes).
+#: Every other character of an excerpt is the tool output's own and is printed as it is.
+_PDF_PRE_DEFANGED = re.compile("\u02cb{3,}")
 
 #: A code span, the same pattern for the writer (which keeps code spans as written) and the
 #: reader (which reads them first), so both see the same spans.
@@ -155,6 +177,67 @@ def lead_escape(line: str) -> str:
         return (m.group(1) + m.group(2) + "\\" * (2 * len(m.group(3)) + 1) + m.group(4)
                 + line[m.end():])
     return line
+
+
+#: `<` or `&` with the backslashes in front of it (W25-6 review M2).
+_HTML_CH = re.compile(r"(\\*)([<&])")
+
+
+#: A paragraph: a run of lines that are not blank (CommonMark pairs backticks within one).
+_PARAGRAPH = re.compile(r"[^\n]*\S[^\n]*(?:\n[^\n]*\S[^\n]*)*")
+
+
+def escape_inline_html(text: str, keep_lead_lt: bool = False, from_line: int = 0) -> str:
+    """`text` (one line, or several) with every `<` and `&` written as `\\<` and `\\&`,
+    backslashes already in front of one doubled first, so a CommonMark reader of the downloaded
+    .md shows them as text: no raw HTML (`<b>`, `<h2>`), no autolink (`<https://...>`) and no
+    character reference (`&#32;`). The exporters and the SPA read the escape back anywhere in a
+    line (`inline_tokens`, `md()`), so they print exactly the text that was given.
+
+    Code spans are left alone (CommonMark keeps backslashes in them, and shows `<b>` there as
+    text). They are found on each paragraph joined, as CommonMark pairs backticks across the
+    lines of a paragraph (W25-6 review M2a: per line, a `<` on the second line of a span opened
+    on the first was taken for code and left live); and only when they are unambiguous: with a
+    `` `` `` run or an escaped backtick in the text, readers could disagree on where a span is,
+    so everything is escaped. `keep_lead_lt` leaves a `<` that opens a line (from line
+    `from_line` on) to `lead_escape`, which escapes it as a block character. Linear in the
+    length of the text."""
+    text = text or ""
+    if "<" not in text and "&" not in text:
+        return text
+    skip: List[Tuple[int, int]] = []
+    if "``" not in text and "\\`" not in text:
+        for para in _PARAGRAPH.finditer(text):
+            skip += [m.span() for m in CODE_RE.finditer(text, para.start(), para.end())]
+    leads = set()
+    if keep_lead_lt:
+        at = 0
+        for i, line in enumerate(text.split("\n")):
+            if i >= from_line:
+                leads.add(at + len(line) - len(line.lstrip(" \t")))
+            at += len(line) + 1
+    out: List[str] = []
+    pos, k = 0, 0
+    for m in _HTML_CH.finditer(text):
+        while k < len(skip) and skip[k][1] <= m.start():
+            k += 1
+        if k < len(skip) and skip[k][0] <= m.start(2) < skip[k][1]:
+            continue
+        if m.group(2) == "<" and m.start() in leads:
+            continue
+        out.append(text[pos:m.start()])
+        out.append("\\" * (2 * len(m.group(1)) + 1) + m.group(2))
+        pos = m.end()
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def unescape_inline_html(text: str) -> str:
+    """The reader's side of `escape_inline_html`, as CommonMark reads it: a run of backslashes
+    before `<` or `&` prints half of them (an odd one escapes the character)."""
+    if "\\" not in text:
+        return text
+    return _HTML_CH.sub(lambda m: "\\" * (len(m.group(1)) // 2) + m.group(2), text)
 
 
 def disarm_emphasis(text: str, protected=()) -> str:
@@ -408,14 +491,21 @@ def _emphasis_pairs(masked: str) -> dict:
     return pairs
 
 
-def inline_tokens(text: str, _bold: bool = False, _italic: bool = False,
-                  _href: Optional[str] = None, _link: int = -1,
-                  _counter: Optional[list] = None) -> List[Token]:
+def inline_tokens(text: str) -> List[Token]:
     """`text` (one line) as tokens: code spans first (their content is literal), links between
     them, then bold and italic found with both masked, so `**\\`strcpy\\`**` is bold code (review
     C4). A refused link stays as its literal text, URL included; a link whose text is not its
-    URL prints as `text (URL)`. Linear in the length of the line; a line over MAX_INLINE
+    URL prints as `text (URL)`. Outside code spans an escaped `<` or `&` reads as itself
+    (`unescape_inline_html`). Linear in the length of the line; a line over MAX_INLINE
     characters is one plain token."""
+    return [t if t.code else t._replace(text=unescape_inline_html(t.text))
+            for t in _inline_tokens(text)]
+
+
+def _inline_tokens(text: str, _bold: bool = False, _italic: bool = False,
+                   _href: Optional[str] = None, _link: int = -1,
+                   _counter: Optional[list] = None) -> List[Token]:
+    """`inline_tokens` before the escapes are read; the recursion for a link's text."""
     text = text or ""
     counter = _counter if _counter is not None else [0]
     plain = [Token(text, _bold, _italic, False, _href, _link)] if text else []
@@ -452,9 +542,9 @@ def inline_tokens(text: str, _bold: bool = False, _italic: bool = False,
                 counter[0] += 1
                 flags = (_bold or bold, _italic or italic)
                 if _shows_its_target(plain_text(label), href):
-                    out.extend(inline_tokens(label, *flags, href, counter[0], counter))
+                    out.extend(_inline_tokens(label, *flags, href, counter[0], counter))
                 else:
-                    out.extend(inline_tokens(label, *flags, None, -1, counter))
+                    out.extend(_inline_tokens(label, *flags, None, -1, counter))
                     add(" (", href=None, link=-1)
                     add(href, href=href, link=counter[0])
                     add(")", href=None, link=-1)
@@ -482,9 +572,10 @@ _BULLET = re.compile(r"^(\s*)[-*]\s+(.*)$")
 _RULE = re.compile(r"^\s*(---|___)\s*$")
 
 
-def _inline_html(text: str) -> str:
+def _inline_html(text: str, display: dict = DISPLAY) -> str:
     """One line of inline Markdown as HTML. Adjacent tokens share their <a>, <strong> and <em>,
-    nested in that order."""
+    nested in that order. `display` is applied to the text once it is parsed (`PDF_DISPLAY` for
+    the PDF)."""
     html: List[str] = []
     link, bold, italic = -1, False, False
 
@@ -516,17 +607,17 @@ def _inline_html(text: str) -> str:
                 html.append("</em>"); italic = False
             else:
                 html.append("<em>"); italic = True
-        s = _esc(tok.text.translate(DISPLAY))
+        s = _esc(tok.text.translate(display))
         html.append(f"<code>{s}</code>" if tok.code else s)
     close(True, True)
     return "".join(html)
 
 
-def _para_html(line: str) -> str:
+def _para_html(line: str, display: dict = DISPLAY) -> str:
     lead = lead_unescape(line)
     if lead is not None:
-        return _esc(lead[0]) + _inline_html(lead[1])
-    return _inline_html(line)
+        return _esc(lead[0]) + _inline_html(lead[1], display)
+    return _inline_html(line, display)
 
 
 def _indent(prefix: str) -> int:
@@ -539,8 +630,9 @@ def _first_link_line(lines) -> int:
     return next((k for k, ln in enumerate(lines) if "](#" in ln), len(lines))
 
 
-def md_to_html_fragment(src: str) -> str:
-    """The report's Markdown as an HTML fragment (no <html>/<body>)."""
+def md_to_html_fragment(src: str, display: dict = DISPLAY) -> str:
+    """The report's Markdown as an HTML fragment (no <html>/<body>). `display` maps characters
+    of the parsed text for the output's font (`PDF_DISPLAY` for the PDF)."""
     lines = _SURROGATES.sub("\ufffd", _CONTROLS.sub("", src or "")).split("\n")
     closers = fence_closers(lines)
     blocks: List[object] = []       # HTML strings, and [level, inner HTML, plain text] headings
@@ -573,7 +665,7 @@ def md_to_html_fragment(src: str) -> str:
             else:
                 items.append("<ul>")
                 depth.append(indent)
-        items.append("<li>" + _inline_html(content))
+        items.append("<li>" + _inline_html(content, display))
 
     toc_line = _first_link_line(lines)
     heading_line: List[int] = []
@@ -585,8 +677,10 @@ def md_to_html_fragment(src: str) -> str:
         if block is not None:
             flush_p(); close_list()
             code, i = block
-            blocks.append("<pre><code>" + _esc("\n".join(c.rstrip("\r") for c in code).rstrip())
-                          + "</code></pre>")
+            body = "\n".join(c.rstrip("\r") for c in code).rstrip()
+            if display is PDF_DISPLAY:
+                body = _PDF_PRE_DEFANGED.sub(lambda m: "`" * len(m.group()), body)
+            blocks.append("<pre><code>" + _esc(body) + "</code></pre>")
             continue
         if is_table_start(lines, i):
             flush_p(); close_list()
@@ -597,16 +691,18 @@ def md_to_html_fragment(src: str) -> str:
                 rows.append(fit_row(split_row(lines[i]), len(head)))
                 i += 1
             blocks.append("<table><thead><tr>"
-                          + "".join(f"<th>{_inline_html(h)}</th>" for h in head)
+                          + "".join(f"<th>{_inline_html(h, display)}</th>" for h in head)
                           + "</tr></thead><tbody>"
-                          + "".join("<tr>" + "".join(f"<td>{_inline_html(c)}</td>" for c in r)
+                          + "".join("<tr>" + "".join(f"<td>{_inline_html(c, display)}</td>"
+                                                     for c in r)
                                     + "</tr>" for r in rows)
                           + "</tbody></table>")
             continue
         mh = _HEADING.match(line)
         if mh:
             flush_p(); close_list()
-            blocks.append([len(mh.group(1)), _inline_html(mh.group(2)), plain_text(mh.group(2))])
+            blocks.append([len(mh.group(1)), _inline_html(mh.group(2), display),
+                           plain_text(mh.group(2))])
             heading_line.append(i)
             i += 1
             continue
@@ -614,7 +710,7 @@ def md_to_html_fragment(src: str) -> str:
             flush_p(); close_list()
             buf = []
             while i < len(lines) and lines[i].strip().startswith(">"):
-                buf.append(_inline_html(re.sub(r"^\s*>\s?", "", lines[i].rstrip("\r"))))
+                buf.append(_inline_html(re.sub(r"^\s*>\s?", "", lines[i].rstrip("\r")), display))
                 i += 1
             blocks.append(f"<blockquote class='callout'>{'<br>'.join(buf)}</blockquote>")
             continue
@@ -631,7 +727,7 @@ def md_to_html_fragment(src: str) -> str:
             flush_p(); close_list(); i += 1
             continue
         close_list()
-        para.append(_para_html(line))
+        para.append(_para_html(line, display))
         i += 1
     flush_p(); close_list()
 
@@ -663,18 +759,16 @@ def md_to_html_fragment(src: str) -> str:
     return "\n".join(out)
 
 
-def to_html(md: str, title: str = "ReTrace Report") -> str:
+def to_html(md: str, title: str = "ReTrace Report", display: dict = DISPLAY) -> str:
     return (f"<!doctype html><html><head><meta charset='utf-8'><title>{_esc(title)}</title>"
-            f"<style>{_PRINT_CSS}</style></head><body>{md_to_html_fragment(md)}</body></html>")
+            f"<style>{_PRINT_CSS}</style></head><body>{md_to_html_fragment(md, display)}"
+            "</body></html>")
 
 
-_EMOJI_PDF = {"✅": "Yes", "❌": "No", "⚠": "!", "🔬": "", "🎯": "", "⟳": "", "⏹": "", "📚": "", "🧩": "", "💬": "", "⚑": "", "📁": ""}
-
-
-def _for_pdf(md: str) -> str:
-    for k, v in _EMOJI_PDF.items():
-        md = md.replace(k, v)
-    return md
+def pdf_html(md: str, title: str = "ReTrace Report") -> str:
+    """The HTML the PDF is drawn from: `to_html` with the PDF's character mapping
+    (`PDF_DISPLAY`), so the body font has a glyph for every character the report writes."""
+    return to_html(md, title, display=PDF_DISPLAY)
 
 
 def to_pdf(md: str, title: str = "ReTrace Report") -> Tuple[bytes, str]:
@@ -683,5 +777,5 @@ def to_pdf(md: str, title: str = "ReTrace Report") -> Tuple[bytes, str]:
     except ImportError:
         return b"", "PDF export unavailable — install the optional dependency: pip install xhtml2pdf"
     out = io.BytesIO()
-    pisa.CreatePDF(to_html(_for_pdf(md), title), dest=out, encoding="utf-8")
+    pisa.CreatePDF(pdf_html(md, title), dest=out, encoding="utf-8")
     return out.getvalue(), ""
