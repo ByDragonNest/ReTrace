@@ -65,6 +65,7 @@ retrace
 $REFORGE_STATE_DIR/
 ├── settings.json            # typed settings (the Settings UI writes here)
 ├── .reforge_secrets.json    # access token + provider keys, chmod 600
+├── .reforge_harness_token   # the external harness's token (retrace_mcp), chmod 600
 ├── reforge.db               # project database
 ├── projects/ sessions/ jobs/
 ├── workspace/<project>/artifacts/   # uploaded samples, 0600, never executable
@@ -79,20 +80,41 @@ ReTrace never writes inside its own installation directory. The test suite asser
 ```
 Profile: workstation | safety=assisted (approval gate ON) | workspace=… | external paths=False
 Auth enabled. The access token (…x7Qd) is in <state dir>/.reforge_secrets.json (key 'auth_token');
-REFORGE_TOKEN overrides it. To authenticate a browser once, open http://127.0.0.1:8000/?token=<that token>.
+REFORGE_TOKEN overrides it. To sign a browser in, open the one-time link printed below, run
+`retrace login`, or open http://127.0.0.1:8000/?token=<that token>.
+Harness token (for servers/retrace_mcp.py) is in <state dir>/.reforge_harness_token.
+
+  Sign in to ReTrace (one-time link, valid 15 minutes):
+    http://127.0.0.1:8000/?login=1764…
+  Run `retrace login` for a new one.
 ```
 
-The token itself is never logged: read it from the file the line names (an older install may
-keep it in `.reforge_secrets.json` next to the source; the line names whichever file holds it).
+Neither token is ever logged: read the access token from the file the line names (an older
+install may keep it in `.reforge_secrets.json` next to the source; the line names whichever file
+holds it). The sign-in link is printed on the console only, never written to the log, and does
+not carry the token: it carries a single-use code that expires after 15 minutes and exchanges for
+the session cookie once.
 
-On the `workstation` profile, open `http://127.0.0.1:8000` — the first page load gives your
-browser an `HttpOnly`, `SameSite=Strict` session cookie valid for 12 hours and you are done.
+**Signing in on the workstation.** Open the sign-in link once. Your browser gets an `HttpOnly`,
+`SameSite=Strict` session cookie valid for 12 hours. When the link has expired, or the cookie
+has, run `retrace login` (add `--open` to open it in your default browser) for a fresh link; it
+works against a running ReTrace that uses the same state directory or the same `REFORGE_TOKEN`.
 
-The link matters when loopback is **not** trusted: the `team` profile forces that, and you
-can set `auth_trust_localhost=false` on a workstation you share with other local processes or
-users. Then the link is how a browser gets its first credential. Either way it
-is the cookie that authenticates afterwards, so tightening the setting later will not break a tab
-that is already open.
+**What changed for the workstation analyst (owner decision Q1).** Loopback trust
+(`auth_trust_localhost=true`, the workstation default) still lets a browser on this machine use
+ReTrace without signing in: projects, analysis, chat, findings and reports work as before. Two
+things now need the signed-in browser (or the `X-Reforge-Token` header): **changing settings**
+(`POST /api/settings`) and **granting or denying an approval** (`POST /api/approve`), which
+includes leaving static mode. Without a session they answer `403 session_required`, and the UI
+shows a banner saying how to sign in. Loading the page from loopback no longer hands the session
+cookie to whoever fetches it: before, any local process could `curl /` and become you. `retrace
+config set` writes `settings.json` directly, not through the API, and is unaffected.
+
+When loopback is **not** trusted (the `team` profile forces that, and you can set
+`auth_trust_localhost=false` on a workstation you share with other local processes or users),
+the sign-in link, `retrace login` or `?token=` is how a browser gets any credential at all.
+Either way it is the cookie that authenticates afterwards, so tightening the setting later will
+not break a tab that is already open.
 
 Automation uses the `X-Reforge-Token` header; the API does not accept a token in the query string.
 
@@ -109,6 +131,8 @@ The `retrace` console script is the whole automation surface besides the API:
 | `retrace config show` | the effective settings as JSON, secrets masked |
 | `retrace config set KEY VALUE` | validate one setting through the same model the server uses and persist it to `settings.json` in the state directory |
 | `retrace check` | import the app and report profile, state directory, settings file and route count — the thing to run after an upgrade |
+| `retrace login [--open]` | print (and open) a one-time browser sign-in link; never prints the token |
+| `retrace harness-token [path\|rotate]` | print where the external harness's token is, or replace it; never prints the token |
 
 `config set` refuses a value the server would refuse, writes that one key and nothing else, and
 never accepts a secret (those go in the secrets store). It never touches the source tree. The
@@ -228,12 +252,16 @@ Two settings decide whether a tool call that runs the target (`dynamic_execution
   end, and the SPA asks for confirmation first. The audit record is written before the change
   takes effect, and a change that cannot be saved is rolled back. A stored mode outside the three
   values reads as `static`.
-  **On the `workstation` profile `approval:grant` does not tell people apart.** Every local
-  caller resolves to the local operator, including an agent harness with shell access on the
-  same machine (it can read the token file and call the API). So the permission records who
-  is meant to leave static mode; it does not stop a local process from doing so. The audit
-  record and the mode event in every open tab are what make such a switch visible. On the
-  `team` profile, with authentication on and loopback not trusted, it is a real check.
+  **On the `workstation` profile `approval:grant` needs the analyst's session (owner decision
+  Q1).** A local caller admitted by loopback trust alone is the local operator without
+  `approval:grant` and `settings:write`: it cannot leave static mode, answer an approval card or
+  change the settings (`403 session_required`). A signed-in browser (the one-time sign-in link,
+  `retrace login`) or the `X-Reforge-Token` header can. The external harness has its own token
+  and never holds the permission. This stops a process that only reaches the port; one that runs
+  as you and reads `.reforge_secrets.json` holds your token and is you, so keep an agent
+  harness from reading the state directory (see *External agent harness* below). The audit
+  record and the mode event in every open tab still make every switch visible. On the `team`
+  profile, with authentication on and loopback not trusted, it is a check per person.
   A project in `static` mode **never runs the target**: every call whose resolved class is
   `dynamic_execution` is refused with a fixed message, whatever the safety mode, the role, the
   model provider or the caller (the agent, a team role, a server route, a background job). There
@@ -611,6 +639,83 @@ operator, in every safety mode.
 A server that will not start, crashes, or has no catalogue at all is **not fatal**: the host logs
 it, reports it in the UI, and the deterministic analyzers, the Evidence Graph and the report keep
 working. The product is designed to run with zero MCP servers.
+
+### External agent harness (Claude Code through `retrace_mcp`)
+
+`servers/retrace_mcp.py` lets an external harness work a ReTrace project: it reads findings,
+evidence and the assessment, records evidence and data flows, sets the workflow phase and
+proposes findings, which go through the same admission as ReTrace's own model.
+
+**It authenticates with the harness token, never with your access token or loopback trust**
+(owner decision Q1). ReTrace creates the token at start on the `workstation` profile, in
+`<state dir>/.reforge_harness_token` (mode 0600, separate from `.reforge_secrets.json`, which the
+harness never needs). `retrace harness-token` prints where it is. A request bearing it is the
+principal `harness` in the audit trail, holding only:
+
+| permission | what it lets the harness do |
+|---|---|
+| `project:read` | read the projects you own: findings, evidence, assessment, graph, workflow |
+| `finding:write` | propose or update a finding (admitted with an `llm` origin), promote leads |
+| `evidence:record` | record evidence (`produced_by: bridge`), a data flow, the workflow phase; run the meta-tools (exploitability, checklists, methodology) |
+| `egress:declare` | declare what `retrace_mcp` hands its model |
+
+It cannot change settings (or read them), grant approvals, change a project's mode, choose the
+target, run an analysis or a chat turn, upload, export reports, or write the raw export:
+`retrace_raw_export` answers 403 with the harness token; export the raw dump from the ReTrace
+window instead. `evidence:record` is new: the two bridge routes used to need `analysis:run`,
+which would have let the harness choose the target; every role that held `analysis:run` holds
+`evidence:record`, so no analyst's rights changed.
+
+**ReTrace gates what it serves the harness, on its side.** Every answer to the harness
+principal is redacted with the outbound profile, classified, decided under the operating profile
+and recorded in the egress ledger (`GET /api/egress`, purpose `harness-api:<METHOD> <route>`,
+actor `harness`) before it leaves. A refused read answers `403 egress_withheld`; a refused
+write answers `{"applied": true, "withheld": ...}` (it was applied: do not repeat it). The event
+stream is never served to the harness. `retrace_mcp` still redacts, cuts and declares what it
+hands its model; with the harness token that declaration is audited (`harness.declared`) and not
+counted twice. Under `local_only` and `offline_deterministic` nothing reaches the harness; under
+`hybrid` only findings and metadata do.
+
+**Setup.** Point the MCP server at the token file (or at the state directory) in the harness's
+MCP configuration, e.g. Claude Code's `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "retrace": {
+      "command": "/path/to/retrace/.venv/bin/python",
+      "args": ["/path/to/retrace/servers/retrace_mcp.py"],
+      "env": {
+        "RETRACE_URL": "http://127.0.0.1:8000",
+        "RETRACE_HARNESS_TOKEN_FILE": "/path/printed/by/retrace-harness-token",
+        "RETRACE_PROJECT": "<project id>"
+      }
+    }
+  }
+}
+```
+
+Without `RETRACE_HARNESS_TOKEN_FILE`, `retrace_mcp` reads `$REFORGE_STATE_DIR/.reforge_harness_token`,
+else the state directory of the `reforge` package next to it. `RETRACE_TOKEN` may carry the
+harness token itself (a harness on another host). With no token every tool answers an error that
+says where to find it, and nothing is sent. `retrace_mcp` marks its requests with
+`X-Retrace-Harness`, and ReTrace refuses such a request unless it bears the harness token: the
+analyst's token in `RETRACE_TOKEN` is refused (401 `harness_token_required`), not served as you
+past the gate. The token is honoured on the `workstation` profile only; a `team` deployment
+refuses it (a harness there needs a bearer token from the identity provider, not yet supported).
+
+**Rotation.** `retrace harness-token rotate` writes a new token (0600, atomically). The running
+ReTrace uses it from the next request and the old one stops working; restart the harness's MCP
+server so it reads the new file. `REFORGE_HARNESS_TOKEN` overrides the file for ReTrace (a
+read-only state directory); rotate it there.
+
+**What this does not stop.** A process running as you can read anything you can, including
+`.reforge_secrets.json` and the project database. The boundary holds against a harness that
+reaches ReTrace only through the API (HTTP or `retrace_mcp`); keep the harness from reading the
+state directory (a sandbox, or deny rules for its file tools and shell) if it must not act as
+you. Over loopback, without a token, a local process still reads project data as the operator
+(loopback trust is kept for reads by the owner's decision); such reads are not in the egress
+ledger, since ReTrace cannot tell them from your own browser.
 
 ## Air-gapped use
 

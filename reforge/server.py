@@ -74,11 +74,30 @@ def _masked_token(token: str) -> str:
     return f"…{token[-4:]}" if token and len(token) >= 16 else "(set)"
 
 
+def _print_sign_in_link() -> None:
+    """Print a one-time sign-in link on the console the analyst started ReTrace from.
+
+    Printed, not logged: log lines reach files, collectors and the support bundle. The link
+    carries a single-use code that expires (`auth.LOGIN_TTL_S`), never the access token, and
+    exchanges for the browser's session cookie once. Signing in is what lets the browser change
+    settings and grant approvals; loopback trust alone no longer does (owner decision Q1).
+    """
+    import sys
+
+    try:
+        code = _auth.mint_login_code(config.AUTH_TOKEN)
+    except ValueError:
+        return
+    print(f"\n  Sign in to ReTrace (one-time link, valid {_auth.LOGIN_TTL_S // 60} minutes):\n"
+          f"    {_auth.sign_in_url(code, config.HOST, config.PORT)}\n"
+          "  Run `retrace login` for a new one.\n", file=sys.stderr, flush=True)
+
+
 class _TokenQueryFilter(logging.Filter):
     """Masks `token=` in uvicorn's access log: `GET /?token=…` (the one-time browser bootstrap)
     was written there verbatim, and from there to files, collectors and the support bundle."""
 
-    _TOKEN = re.compile(r"(?i)([?&](?:token|reforge_token)=)[^&\s\"']*")
+    _TOKEN = re.compile(r"(?i)([?&](?:token|reforge_token|login)=)[^&\s\"']*")
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
@@ -281,15 +300,28 @@ async def lifespan(app: FastAPI):
     if config.AUTH_REQUIRED:
         if config.AUTH_TRUST_LOCALHOST:
             _log.warning("auth_trust_localhost=true - ANY local process reaches the API "
-                         "unauthenticated. Intended for single-user workstations only.")
+                         "unauthenticated, except to change settings or grant approvals, which "
+                         "need a signed-in browser or the access token. Intended for "
+                         "single-user workstations only.")
         # Secrets are never logged: log lines reach files, collectors and the support bundle.
         # The token is named by where it lives, with a masked tail to tell two tokens apart.
         _log.info("Auth enabled. The access token (%s) is in %s; REFORGE_TOKEN overrides it. "
-                  "To authenticate a browser once, open http://%s:%s/?token=<that token>.",
+                  "To sign a browser in, open the one-time link printed below, run "
+                  "`retrace login`, or open http://%s:%s/?token=<that token>.",
                   _masked_token(config.AUTH_TOKEN), config.auth_token_location(), config.HOST,
                   config.PORT)
     else:
         _log.warning("AUTH DISABLED - the /api endpoints are open to anyone who can reach them.")
+    # The harness token (owner decision Q1): servers/retrace_mcp.py authenticates with it, as a
+    # principal of its own. Only the workstation profile honours it; never logged, only located.
+    if config.DEPLOYMENT_PROFILE == "workstation" and config.IDENTITY_PROVIDER == "local":
+        if _harness.ensure():
+            _log.info("Harness token (for servers/retrace_mcp.py) is in %s.", _harness.location())
+        else:
+            _log.warning("No usable harness token at %s: servers/retrace_mcp.py cannot "
+                         "authenticate. Run `retrace harness-token rotate`.", _harness.location())
+    if config.AUTH_REQUIRED and config.AUTH_TOKEN:
+        _print_sign_in_link()
     if config.RETENTION_DAYS:
         try:
             from . import db as _db
@@ -600,6 +632,7 @@ class _VersionPrefix:
         await self.app(scope, receive, versioned)
 
 from . import auth as _auth
+from . import harness as _harness
 
 _LOOPBACK = _auth.LOOPBACK
 
@@ -699,6 +732,58 @@ async def _request_policy(request: Request, call_next):
     return await call_next(request)
 
 
+@app.middleware("http")
+async def _harness_gate(request: Request, call_next):
+    """The egress gate for the harness principal, server-side (owner decision Q1, R1-51).
+
+    `retrace_mcp` declares every result it hands its model, but that was voluntary: whoever held
+    a credential read project data straight from the API. Every answer to the harness principal
+    now leaves through `harness.release` (redacted, classified, decided under the operating
+    profile, recorded in the egress ledger) whatever client sent the request. A refused answer
+    is replaced: a read by 403 `egress_withheld`, a write by 200 `{"applied": true,
+    "withheld": ...}` (it was applied; a retry would apply it again), an error by its status
+    with the reason withheld. Registered inside the route policy, so it sees only authorised
+    requests, and outside `_observe`, so the metrics count what the harness actually got.
+    """
+    path = request.url.path
+    if not path.startswith("/api") or request.method in ("OPTIONS", "HEAD"):
+        return await call_next(request)
+    actor = principal_of(request)
+    is_harness = getattr(actor, "is_harness", None)
+    if not (callable(is_harness) and is_harness()):
+        return await call_next(request)
+    route, params = _match(request)
+    template = getattr(route, "path", "") if route else ""
+    key = (request.method.upper(), template)
+    if key in _harness.UNGATED:
+        return await call_next(request)
+    project = _project_id_of(params)
+    write = _harness.is_write(request.method)
+    if key in _harness.STREAMING:
+        _harness.release(request.method, template, 200, b"", "text/event-stream",
+                         project=project, cfg=config)
+        return JSONResponse(
+            _error_body("egress_withheld", _harness.withheld_message(
+                "an event stream cannot pass the egress gate", write=False), 403),
+            status_code=403)
+    response = await call_next(request)
+    body = b""
+    async for chunk in response.body_iterator:
+        body += chunk if isinstance(chunk, bytes) else chunk.encode("utf-8")
+    allowed, payload, reason = await asyncio.to_thread(
+        _harness.release, request.method, template, response.status_code, body,
+        response.headers.get("content-type", ""), project=project, cfg=config)
+    if allowed:
+        return JSONResponse(payload, status_code=response.status_code)
+    message = _harness.withheld_message(reason, write=write and response.status_code < 400)
+    if response.status_code >= 400:
+        return JSONResponse(_error_body("egress_withheld", message, response.status_code),
+                            status_code=response.status_code)
+    if write:
+        return JSONResponse({"applied": True, "withheld": message}, status_code=200)
+    return JSONResponse(_error_body("egress_withheld", message, 403), status_code=403)
+
+
 # ---------------------------------------------------------------------------- identity / authz
 def principal_of(request: Request):
     """Who is calling. Resolved once per request by the auth middleware."""
@@ -724,9 +809,25 @@ def require(request: Request, permission, project_id: str = ""):
         audit.record("authz.denied", principal=actor, project_id=project_id,
                      outcome="denied", permission=permission.value,
                      path=request.url.path, method=request.method)
+        if _needs_session(actor, permission):
+            raise APIError("session_required", SESSION_REQUIRED_MESSAGE, status=403,
+                           permission=permission.value) from None
         raise APIError("forbidden", str(exc), status=403,
                        permission=permission.value) from None
     return actor
+
+
+#: What a loopback caller without the analyst's session is told when it tries to change the
+#: settings or grant an approval (owner decision Q1). The SPA shows it as a banner.
+SESSION_REQUIRED_MESSAGE = (
+    "Changing settings and granting approvals need a signed-in browser or the access token; "
+    "loopback trust is not enough. Open the one-time sign-in link printed where ReTrace was "
+    "started, or run `retrace login` for a new one, then retry.")
+
+
+def _needs_session(actor, permission) -> bool:
+    check = getattr(actor, "needs_session", None)
+    return bool(check(permission)) if callable(check) else False
 
 
 def require_project(request: Request, pid: str, permission):
@@ -1031,6 +1132,11 @@ async def _route_policy(request: Request, call_next):
         if not actor.can(permission):
             audit.record("authz.denied", principal=actor, outcome="denied",
                          permission=permission.value, path=path, method=request.method)
+            if _needs_session(actor, permission):
+                return JSONResponse(
+                    _error_body("session_required", SESSION_REQUIRED_MESSAGE, 403,
+                                permission=permission.value),
+                    status_code=403)
             return JSONResponse(
                 _error_body("forbidden",
                             f"{actor.subject or 'anonymous'} lacks {permission.value}", 403,
@@ -1070,20 +1176,57 @@ async def _auth_guard(request: Request, call_next):
     headers. `GET /` still accepts `?token=` once, to exchange it for the cookie.
 
     Static assets stay open; the SPA itself is not a secret.
+
+    Who the caller is depends on how they got through the door (owner decision Q1):
+
+    * the harness token resolves to `identity.HARNESS` (workstation profile only), whatever else
+      would have let the request in; its answers then pass the egress gate (`_harness_gate`);
+    * loopback trust without the analyst's credential resolves to `identity.LOOPBACK_OPERATOR`,
+      the local operator without `settings:write` and `approval:grant`;
+    * the access token (header, or the session cookie a sign-in link set) is the analyst.
     """
     tok = (request.headers.get("X-Reforge-Token")
            or request.cookies.get("reforge_token") or "")
     client = (request.client.host if request.client else "") or ""
-    allowed = _auth.authorize(
+    is_api = request.url.path.startswith("/api")
+    admitted = _auth.admitted_by(
         request.url.path, request.method, client,
         token_provided=tok, token_expected=config.AUTH_TOKEN,
-        auth_required=config.AUTH_REQUIRED, trust_localhost=config.AUTH_TRUST_LOCALHOST)
-    if allowed and request.url.path.startswith("/api"):
+        auth_required=config.AUTH_REQUIRED, trust_localhost=config.AUTH_TRUST_LOCALHOST,
+        harness_token=_harness.current() if is_api and tok else "")
+    allowed = bool(admitted)
+    if (is_api and request.method != "OPTIONS" and request.headers.get(_harness.CLIENT_HEADER)
+            and admitted != _auth.HARNESS):
+        # retrace_mcp says it is the harness but does not hold the harness token (the analyst's
+        # token in RETRACE_TOKEN, or none over loopback): refused, never served as the analyst
+        # past the egress gate.
+        return JSONResponse(
+            _error_body("harness_token_required",
+                        "The external harness must authenticate with the harness token "
+                        f"({_harness.location()}), not the analyst's token or loopback trust.",
+                        401),
+            status_code=401)
+    if admitted == _auth.HARNESS:
+        from .identity import HARNESS
+
+        if config.DEPLOYMENT_PROFILE != "workstation" or config.IDENTITY_PROVIDER != "local":
+            return JSONResponse(
+                _error_body("unauthenticated",
+                            "The harness token is accepted on the workstation profile only. "
+                            "Present a bearer token from the configured identity provider.",
+                            401),
+                status_code=401)
+        request.state.principal = HARNESS
+    elif allowed and is_api:
         from . import identity_providers as _idp
-        from .identity import ANONYMOUS
+        from .identity import ANONYMOUS, LOCAL_OPERATOR, LOOPBACK_OPERATOR
 
         try:
             request.state.principal = _idp.resolve(request, config)
+            if (admitted == _auth.LOOPBACK_TRUST
+                    and request.state.principal is LOCAL_OPERATOR):
+                # Loopback trust is not the analyst's session: no settings, no approvals.
+                request.state.principal = LOOPBACK_OPERATOR
         except _idp.AuthenticationError as exc:
             return JSONResponse(_error_body("unauthorized", str(exc), 401), status_code=401)
         except _idp.IdentityProviderUnavailable as exc:
@@ -1104,9 +1247,9 @@ async def _auth_guard(request: Request, call_next):
     if not allowed:
         return JSONResponse(
             _error_body("unauthorized",
-                        "Missing or invalid credential. Open the bootstrap link printed at "
-                        "startup once to authenticate this browser, or send the X-Reforge-Token "
-                        "header.", 401),
+                        "Missing or invalid credential. Open the one-time sign-in link printed "
+                        "at startup (or run `retrace login` for a new one) to authenticate this "
+                        "browser, or send the X-Reforge-Token header.", 401),
             status_code=401)
     return await call_next(request)
 
@@ -2114,12 +2257,33 @@ async def get_imports(pid: str):
     return {"imports": getattr(s, "static_imports", [])}
 
 
+#: The fields of an evidence record in the `view=summary` listing: no excerpt, no raw output.
+_EVIDENCE_SUMMARY_FIELDS = ("id", "tool_name", "summary", "location", "external_agent")
+
+
 @app.get("/api/projects/{pid}/evidence")
-async def list_evidence(pid: str):
+async def list_evidence(pid: str, contains: str = "", limit: int = 0, view: str = ""):
+    """Every evidence record, oldest first; or, with any of the parameters, newest first:
+    `contains` (a case-insensitive substring of the record), `limit` (at most 1000) and
+    `view=summary` (id, tool, summary, location and agent only). `retrace_mcp` asks for the
+    summary view, so what passes the harness's egress gate is what it hands its model."""
     s = store.get(pid)
     if not s:
         raise HTTPException(404, "project not found")
-    return {"evidence": getattr(s, "evidence", [])}
+    rows = list(getattr(s, "evidence", []))
+    if not (contains or limit or view):
+        return {"evidence": rows}
+    if view not in ("", "summary"):
+        raise HTTPException(400, "view must be 'summary' or omitted")
+    rows.reverse()
+    if contains:
+        needle = contains.lower()
+        rows = [e for e in rows if needle in json.dumps(e, default=str).lower()]
+    if view == "summary":
+        rows = [{k: e.get(k) for k in _EVIDENCE_SUMMARY_FIELDS} for e in rows]
+    if limit:
+        rows = rows[:max(1, min(int(limit), 1000))]
+    return {"evidence": rows}
 
 
 @app.get("/api/tools")
@@ -2728,6 +2892,20 @@ async def index(request: Request):
         redirect: Response = RedirectResponse(url="/", status_code=303)
         _set_session_cookie(redirect, request)
         return redirect
+    # The one-time sign-in link (startup console, `retrace login`): a single-use code keyed
+    # with the access token, never the token itself. Exchanged once for the session cookie.
+    code = request.query_params.get("login")
+    if code and config.AUTH_TOKEN:
+        if _auth.check_login_code(code, config.AUTH_TOKEN, _USED_LOGIN_CODES):
+            redirect = RedirectResponse(url="/", status_code=303)
+            _set_session_cookie(redirect, request)
+            audit.record("session.sign_in", outcome="ok", method="one_time_link",
+                         client=(request.client.host if request.client else "") or "")
+            return redirect
+        # Not audited: "/" is unauthenticated, and an audit write per junk code is a cheap way to
+        # flood the trail. The page loads without a cookie; the SPA says how to sign in.
+        logging.getLogger("reforge").info("A sign-in link was refused: invalid, expired or "
+                                          "already used. `retrace login` prints a new one.")
 
     resp: Response = FileResponse(WEB / "index.html")
     resp.headers["Cache-Control"] = "no-cache, must-revalidate"
@@ -2741,16 +2919,25 @@ async def index(request: Request):
     # The point of issuing it at all: the SPA carries no token, so when loopback is not trusted it
     # had no credential whatsoever - the page loaded and every /api call 401'd. With the cookie as
     # the durable credential, tightening `auth_trust_localhost` later cannot break an open tab.
+    #
+    # Only to a caller that presented the access token. Loopback trust used to be enough, which
+    # handed the analyst's credential to any local process that fetched "/" (owner decision Q1:
+    # loopback trust alone must not reach settings or approvals). A loopback browser that has
+    # not signed in still uses the API under loopback trust, without those two.
     if config.AUTH_REQUIRED and config.AUTH_TOKEN and not request.cookies.get("reforge_token"):
-        would_be_allowed = _auth.authorize(
+        admitted = _auth.admitted_by(
             "/api/status", "GET", (request.client.host if request.client else "") or "",
             token_provided=request.headers.get("X-Reforge-Token") or "",
             token_expected=config.AUTH_TOKEN,
             auth_required=config.AUTH_REQUIRED,
             trust_localhost=config.AUTH_TRUST_LOCALHOST)
-        if would_be_allowed:
+        if admitted == _auth.TOKEN:
             _set_session_cookie(resp, request)
     return resp
+
+
+#: Nonces of sign-in codes already exchanged (nonce -> expiry), so each link works once.
+_USED_LOGIN_CODES: dict = {}
 
 
 @app.get("/favicon.ico", include_in_schema=False)

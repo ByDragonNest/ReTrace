@@ -39,3 +39,16 @@ for _cat in (_ROOT / "mcp.servers.json", _ROOT / "reforge" / "mcp.servers.defaul
         except (OSError, ValueError):
             pass
         break
+
+# The harness token (owner decision Q1) as a started ReTrace leaves it in the state directory, so
+# a test that loads servers/retrace_mcp.py finds one whatever ran before it. Tests of the token
+# itself point RETRACE_HARNESS_TOKEN_FILE or REFORGE_STATE_DIR elsewhere.
+import secrets as _secrets
+_harness_token = _Path(os.environ["REFORGE_STATE_DIR"]) / ".reforge_harness_token"
+if not _harness_token.exists():
+    try:
+        _fd = os.open(_harness_token, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(_fd, "w", encoding="utf-8") as _fh:
+            _fh.write(_secrets.token_urlsafe(32) + "\n")
+    except OSError:
+        pass
