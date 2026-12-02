@@ -273,7 +273,6 @@ def test_manifest_tool_names_match_the_servers_actual_source():
     ("sbom__scan_vulnerabilities", "network"),            # grype updates its DB online
     ("sbom__generate_sbom", "write_or_patch"),            # writes output_path
     ("driver__device_access_check", "dynamic_execution"), # opens a live device: driver code runs
-    ("retrace__retrace_raw_export", "write_or_patch"),    # writes the unredacted dump anywhere
     ("retrace__retrace_add_finding", "write_or_patch"),
 ])
 def test_a_tool_that_runs_writes_or_egresses_is_classed_and_gated_so(tool, expected):
@@ -449,9 +448,13 @@ def test_reading_the_workflow_cannot_write_it(retrace_server):
     assert sent == [{"args": {}}, {"args": {"set": "exploitability"}}]
 
 
-def test_raw_export_always_asks():
-    requires, _, reason = policy.requires_approval("retrace__retrace_raw_export", "autonomous")
-    assert requires is True and "always" in reason
+def test_the_harness_has_no_raw_export_tool():
+    """Owner decision Q1: the harness token holds no `raw:export`, so the tool that wrote the
+    unredacted dump could never succeed; it is gone from the server and the manifest."""
+    manifest = mcp_manifest.registry().get("retrace")
+    assert manifest.tool("retrace_raw_export") is None
+    module = _load("servers/retrace_mcp.py", "retrace_srv_noexport")
+    assert not hasattr(module, "retrace_raw_export")
 
 
 # --------------------------------------------------------------------------- claude_permissions
@@ -491,11 +494,12 @@ def test_claude_code_gets_no_whole_server_allow():
 
 
 def test_claude_code_asks_for_host_writes_in_every_mode():
-    """raw_export wrote a planted .zshrc; generate_sbom and corpus_minimize write or delete files."""
+    """raw_export wrote a planted .zshrc (that tool is gone, owner decision Q1); generate_sbom
+    and corpus_minimize write or delete files."""
     cp = _load("scripts/claude_permissions.py", "claude_permissions_t")
     for mode in ("assisted", "research"):
         perms = cp.build(mode)["permissions"]
-        for rule in ("mcp__retrace__retrace_raw_export", "mcp__sbom__generate_sbom",
+        for rule in ("mcp__sbom__generate_sbom",
                      "mcp__fuzz__corpus_minimize", "mcp__x64dbg__MiscParseExpression"):
             assert rule in perms["ask"] and rule not in perms["allow"], (mode, rule)
 
@@ -582,7 +586,9 @@ def test_claude_code_merge_removes_rules_it_wrote_for_retired_servers():
     allows an earlier merge recorded in the sidecar must still be removed, not adopted as the
     user's: someone running an old copy of findings_mcp would otherwise call it unattended."""
     cp = _load("scripts/claude_permissions.py", "claude_permissions_t")
-    assert set(cp.RETIRED_SERVERS) == set(cp.RETIRED_TOOLS) == {"findings", "libs", "floss"}
+    assert set(cp.RETIRED_SERVERS) == {"findings", "libs", "floss"}
+    # Round 2: RETIRED_TOOLS also lists tools removed from a server still shipped (retrace).
+    assert set(cp.RETIRED_TOOLS) == set(cp.RETIRED_SERVERS) | {"retrace"}
     old = ["mcp__findings__finding_add", "mcp__libs__fingerprint_libraries",
            "mcp__floss__floss_obfuscated_strings"]
     settings = {"permissions": {"allow": old + ["mcp__libs", "mcp__someone_elses__tool"]}}
@@ -610,7 +616,7 @@ def test_retired_tool_allows_are_dropped_without_a_sidecar_and_ask_and_deny_are_
     assert "mcp__findings__mine" in perms["allow"]
     assert "mcp__libs__fingerprint_libraries" in perms["ask"]
     assert perms["deny"] == ["mcp__findings__export_report"]
-    assert "no longer ships these servers" in capsys.readouterr().err
+    assert "no longer ships these servers or tools" in capsys.readouterr().err
 
 
 def test_a_sidecar_may_claim_only_the_exact_retired_tools():
@@ -1003,64 +1009,6 @@ def test_the_bridge_refuses_a_dot_segment_or_query_in_any_path(retrace_server):
     assert retrace_server.sent == []
 
 
-def test_raw_export_cannot_write_outside_the_engagement_folder(retrace_server, tmp_path,
-                                                               monkeypatch):
-    """PoC raw_export_rc.py wrote target strings verbatim into a planted .zshrc."""
-    exports = tmp_path / "exports"
-    monkeypatch.setenv(retrace_server.EXPORT_DIR_ENV, str(exports))
-    home = tmp_path / "fake_home"
-    home.mkdir()
-    for dest in (str(home / ".zshrc"), "../fake_home/.zshrc", str(exports / ".." / "x.md"),
-                 "notes.sh"):
-        out = _harness_refusal(
-            lambda d=dest: retrace_server.retrace_raw_export(save_to=d, project="abc123"))
-        assert out.startswith("refused:"), (dest, out)
-    assert not (home / ".zshrc").exists()
-
-    out = json.loads(retrace_server.retrace_raw_export(save_to="engagement.md", project="abc123"))
-    written = exports / "engagement.md"
-    assert out["saved_to"] == os.path.realpath(written)
-    assert written.read_text(encoding="utf-8").startswith("# export")
-    again = _harness_refusal(
-        lambda: retrace_server.retrace_raw_export(save_to="engagement.md", project="abc123"))
-    assert again.startswith("refused:") and "already exists" in again
-
-
-def test_a_refused_export_path_fetches_nothing(retrace_server, tmp_path, monkeypatch):
-    """The destination is checked before the unredacted dump is requested."""
-    monkeypatch.setenv(retrace_server.EXPORT_DIR_ENV, str(tmp_path / "exports"))
-    out = _harness_refusal(
-        lambda: retrace_server.retrace_raw_export(save_to="/etc/profile", project="abc123"))
-    assert out.startswith("refused:")
-    assert retrace_server.sent == []
-
-
-def test_raw_export_will_not_follow_a_planted_link(retrace_server, tmp_path, monkeypatch):
-    exports = tmp_path / "exports"
-    exports.mkdir()
-    monkeypatch.setenv(retrace_server.EXPORT_DIR_ENV, str(exports))
-    victim = tmp_path / "victim.md"
-    victim.write_text("original", encoding="utf-8")
-    try:
-        (exports / "report.md").symlink_to(victim)
-    except (OSError, NotImplementedError):
-        pytest.skip("symlinks unavailable")
-    out = _harness_refusal(
-        lambda: retrace_server.retrace_raw_export(save_to="report.md", project="abc123"))
-    assert out.startswith("refused:")
-    assert victim.read_text(encoding="utf-8") == "original"
-
-
-def test_raw_export_defaults_to_the_project_workspace(retrace_server, monkeypatch):
-    from reforge import workspace
-
-    monkeypatch.delenv(retrace_server.EXPORT_DIR_ENV, raising=False)
-    out = json.loads(retrace_server.retrace_raw_export(save_to="w12-default.md",
-                                                       project="w12proj"))
-    expected = workspace.project_dir("w12proj") / "exports" / "w12-default.md"
-    assert out["saved_to"] == os.path.realpath(expected)
-
-
 # --------------------------------------------------------------------------- R2-13 retrace errors
 _KEY = "sk-a" "nt-api03-W252SECRET0123456789abcdef"
 
@@ -1282,10 +1230,6 @@ def test_an_unreadable_settings_file_is_a_tool_error_not_a_dead_server(retrace_s
     out = _harness_refusal(lambda: retrace_server.retrace_findings(project="p0a1b2"))
     assert out.startswith("withheld: ReTrace's settings file cannot be read")
     assert "SECRETVALUE" not in out and "REFORGE_PATH" not in out
-    monkeypatch.delenv(retrace_server.EXPORT_DIR_ENV, raising=False)
-    out = _harness_refusal(lambda: retrace_server.retrace_raw_export(save_to="x.md",
-                                                                     project="p0a1b2"))
-    assert "settings file cannot be read" in out and "SECRETVALUE" not in out
 
 
 def test_an_unreadable_settings_file_leaves_fuzz_on_its_environment_roots(monkeypatch, tmp_path):

@@ -9,7 +9,7 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Response, Request, UploadFile, File
+from fastapi import FastAPI, HTTPException, Query, Response, Request, UploadFile, File
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -20,6 +20,7 @@ from pydantic import BaseModel
 from . import agent, audit, config, execution, model_gateway, observability, support_bundle, static_analysis, llm, bindiff, report_export, workspace
 from . import route_policy
 from .identity import Permission
+from .identity import SESSION_ONLY as _SESSION_ONLY
 from . import artifacts as artifacts_mod
 from . import mcp_host as mcp_host_mod
 from . import artifact_overview as overview_mod
@@ -74,11 +75,44 @@ def _masked_token(token: str) -> str:
     return f"…{token[-4:]}" if token and len(token) >= 16 else "(set)"
 
 
+#: Set by `retrace serve --host/--port` (environment, so a reloading worker sees it too): the
+#: address actually served, which the sign-in link must name.
+SERVE_HOST_ENV, SERVE_PORT_ENV = "RETRACE_SERVE_HOST", "RETRACE_SERVE_PORT"
+
+
+def _served_address():
+    host = os.environ.get(SERVE_HOST_ENV) or config.HOST
+    try:
+        port = int(os.environ.get(SERVE_PORT_ENV) or config.PORT)
+    except ValueError:
+        port = config.PORT
+    return host, port
+
+
+def _print_sign_in_link() -> None:
+    """Print a one-time sign-in link on the console the analyst started ReTrace from.
+
+    Printed, not logged: log lines reach files, collectors and the support bundle. The link
+    carries a single-use code that expires (`auth.LOGIN_TTL_S`), never the access token, and
+    exchanges for the browser's session cookie once. Signing in is what lets the browser change
+    settings and grant approvals; loopback trust alone no longer does (owner decision Q1).
+    """
+    import sys
+
+    try:
+        code = _auth.mint_login_code(config.AUTH_TOKEN)
+    except ValueError:
+        return
+    print(f"\n  Sign in to ReTrace (one-time link, valid {_auth.LOGIN_TTL_S // 60} minutes):\n"
+          f"    {_auth.sign_in_url(code, *_served_address())}\n"
+          "  Run `retrace login` for a new one.\n", file=sys.stderr, flush=True)
+
+
 class _TokenQueryFilter(logging.Filter):
     """Masks `token=` in uvicorn's access log: `GET /?token=…` (the one-time browser bootstrap)
     was written there verbatim, and from there to files, collectors and the support bundle."""
 
-    _TOKEN = re.compile(r"(?i)([?&](?:token|reforge_token)=)[^&\s\"']*")
+    _TOKEN = re.compile(r"(?i)([?&](?:token|reforge_token|login)=)[^&\s\"']*")
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
@@ -281,15 +315,33 @@ async def lifespan(app: FastAPI):
     if config.AUTH_REQUIRED:
         if config.AUTH_TRUST_LOCALHOST:
             _log.warning("auth_trust_localhost=true - ANY local process reaches the API "
-                         "unauthenticated. Intended for single-user workstations only.")
+                         "unauthenticated, except to change settings, grant approvals, delete "
+                         "projects or take the raw export, which need a signed-in browser or the "
+                         "access token. Intended for single-user workstations only.")
         # Secrets are never logged: log lines reach files, collectors and the support bundle.
         # The token is named by where it lives, with a masked tail to tell two tokens apart.
         _log.info("Auth enabled. The access token (%s) is in %s; REFORGE_TOKEN overrides it. "
-                  "To authenticate a browser once, open http://%s:%s/?token=<that token>.",
+                  "To sign a browser in, open the one-time link printed below, run "
+                  "`retrace login`, or open http://%s:%s/?token=<that token>.",
                   _masked_token(config.AUTH_TOKEN), config.auth_token_location(), config.HOST,
                   config.PORT)
     else:
         _log.warning("AUTH DISABLED - the /api endpoints are open to anyone who can reach them.")
+    # The harness token (owner decision Q1): servers/retrace_mcp.py authenticates with it, as a
+    # principal of its own. Only the workstation profile honours it; never logged, only located.
+    _conflict = _harness.env_conflict()
+    if _conflict:
+        # Review L2: the analyst would become the harness, and the harness the analyst.
+        _log.error("Refusing to start: %s", _conflict)
+        raise SystemExit(1)
+    if config.DEPLOYMENT_PROFILE == "workstation" and config.IDENTITY_PROVIDER == "local":
+        if _harness.ensure():
+            _log.info("Harness token (for servers/retrace_mcp.py) is in %s.", _harness.location())
+        else:
+            _log.warning("No usable harness token at %s: servers/retrace_mcp.py cannot "
+                         "authenticate. Run `retrace harness-token rotate`.", _harness.location())
+    if config.AUTH_REQUIRED and config.AUTH_TOKEN:
+        _print_sign_in_link()
     if config.RETENTION_DAYS:
         try:
             from . import db as _db
@@ -600,6 +652,8 @@ class _VersionPrefix:
         await self.app(scope, receive, versioned)
 
 from . import auth as _auth
+from . import browser_session as _browser_session
+from . import harness as _harness
 
 _LOOPBACK = _auth.LOOPBACK
 
@@ -699,6 +753,72 @@ async def _request_policy(request: Request, call_next):
     return await call_next(request)
 
 
+@app.middleware("http")
+async def _harness_gate(request: Request, call_next):
+    """The egress gate for the harness principal, server-side (owner decision Q1, R1-51).
+
+    `retrace_mcp` declares every result it hands its model, but that was voluntary: whoever held
+    a credential read project data straight from the API. Every answer to the harness principal
+    now leaves through `harness.release` (redacted, declared at the higher of the route's least
+    class and what its content shows, decided under the operating profile, recorded in the
+    egress ledger) whatever client sent the request; a route with no declared class is not
+    served at all. A refused answer is replaced: a read by 403 `egress_withheld`, a write by 200
+    `{"applied": true, "withheld": ...}` (it was applied; a retry would apply it again), an error
+    by its status with the reason withheld. A handler that answers a POST without changing
+    anything (a read-only meta-tool) says so in `request.state.egress_write`. Registered inside
+    the route policy, so it sees only authorised requests, and inside `_observe`, which
+    therefore counts the status the harness actually got.
+    """
+    path = request.url.path
+    if not path.startswith("/api") or request.method == "OPTIONS":
+        return await call_next(request)
+    actor = principal_of(request)
+    is_harness = getattr(actor, "is_harness", None)
+    if not (callable(is_harness) and is_harness()):
+        return await call_next(request)
+    route, params = _match(request)
+    template = getattr(route, "path", "") if route else ""
+    key = (request.method.upper(), template)
+    if key in _harness.UNGATED:
+        return await call_next(request)
+    project = _project_id_of(params)
+    purpose = f"harness-api:{request.method.upper()} {template}"
+    refused_before = ""
+    if request.method == "HEAD":
+        # The route policy does not look at HEAD; nothing the harness needs answers it.
+        refused_before = "HEAD requests are not served to the external harness"
+    elif key in _harness.STREAMING:
+        refused_before = "an event stream cannot pass the egress gate"
+    if refused_before:
+        await asyncio.to_thread(_harness._record_refusal, config, purpose, 0, refused_before,
+                                project=project, status=403)
+        return JSONResponse(
+            _error_body("egress_withheld",
+                        _harness.withheld_message(refused_before, write=False), 403),
+            status_code=403)
+    response = await call_next(request)
+    body = b""
+    async for chunk in response.body_iterator:
+        body += chunk if isinstance(chunk, bytes) else chunk.encode("utf-8")
+    allowed, payload, reason = await asyncio.to_thread(
+        _harness.release, request.method, template, response.status_code, body,
+        response.headers.get("content-type", ""), project=project, cfg=config,
+        query=dict(request.query_params))
+    if allowed:
+        return JSONResponse(payload, status_code=response.status_code)
+    write = getattr(request.state, "egress_write", None)
+    if write is None:
+        write = _harness.is_write(request.method)
+    write = bool(write) and response.status_code < 400
+    message = _harness.withheld_message(reason, write=write)
+    if response.status_code >= 400:
+        return JSONResponse(_error_body("egress_withheld", message, response.status_code),
+                            status_code=response.status_code)
+    if write:
+        return JSONResponse({"applied": True, "withheld": message}, status_code=200)
+    return JSONResponse(_error_body("egress_withheld", message, 403), status_code=403)
+
+
 # ---------------------------------------------------------------------------- identity / authz
 def principal_of(request: Request):
     """Who is calling. Resolved once per request by the auth middleware."""
@@ -724,9 +844,26 @@ def require(request: Request, permission, project_id: str = ""):
         audit.record("authz.denied", principal=actor, project_id=project_id,
                      outcome="denied", permission=permission.value,
                      path=request.url.path, method=request.method)
+        if _needs_session(actor, permission):
+            raise APIError("session_required", SESSION_REQUIRED_MESSAGE, status=403,
+                           permission=permission.value) from None
         raise APIError("forbidden", str(exc), status=403,
                        permission=permission.value) from None
     return actor
+
+
+#: What a caller without a signed-in session is told when it tries one of `identity.SESSION_ONLY`
+#: (owner decision Q1 and addendum). The SPA shows a banner.
+SESSION_REQUIRED_MESSAGE = (
+    "Changing settings, granting approvals, deleting projects and the raw export need a "
+    "signed-in browser tab or the access token; loopback trust, or a session cookie without this "
+    "tab's sign-in, is not enough. Open the one-time sign-in link printed where ReTrace was "
+    "started in this tab, or run `retrace login` for a new one, then retry.")
+
+
+def _needs_session(actor, permission) -> bool:
+    check = getattr(actor, "needs_session", None)
+    return bool(check(permission)) if callable(check) else False
 
 
 def require_project(request: Request, pid: str, permission):
@@ -1031,6 +1168,11 @@ async def _route_policy(request: Request, call_next):
         if not actor.can(permission):
             audit.record("authz.denied", principal=actor, outcome="denied",
                          permission=permission.value, path=path, method=request.method)
+            if _needs_session(actor, permission):
+                return JSONResponse(
+                    _error_body("session_required", SESSION_REQUIRED_MESSAGE, 403,
+                                permission=permission.value),
+                    status_code=403)
             return JSONResponse(
                 _error_body("forbidden",
                             f"{actor.subject or 'anonymous'} lacks {permission.value}", 403,
@@ -1064,26 +1206,75 @@ async def _route_policy(request: Request, call_next):
 async def _auth_guard(request: Request, call_next):
     """Centralized auth for the API.
 
-    The credential is taken from the `X-Reforge-Token` header (automation) or the `reforge_token`
-    cookie set by the bootstrap link (browser). It is deliberately NOT read from the query string
-    any more: a token in a URL ends up in access logs, shell history, browser history and Referer
-    headers. `GET /` still accepts `?token=` once, to exchange it for the cookie.
+    The credential is the `X-Reforge-Token` header (automation, the harness) or the browser
+    session cookie a sign-in link or `?token=` set (`browser_session`: a session id, never the
+    access token). Neither is read from the query string: a token in a URL ends up in access
+    logs, shell history, browser history and Referer headers.
 
     Static assets stay open; the SPA itself is not a secret.
+
+    Who the caller is depends on how they got through the door (owner decision Q1):
+
+    * the harness token resolves to `identity.HARNESS` (workstation profile only), whatever else
+      would have let the request in; its answers then pass the egress gate (`_harness_gate`);
+    * the access token in the header is the analyst, with full rights;
+    * a browser session is the analyst too, but `settings:write` and `approval:grant` need the
+      session's check value in `X-Retrace-Session` as well (`SESSION_COOKIE_OPERATOR` without it);
+    * loopback trust without any of these resolves to `identity.LOOPBACK_OPERATOR`, the local
+      operator without `settings:write` and `approval:grant`.
     """
-    tok = (request.headers.get("X-Reforge-Token")
-           or request.cookies.get("reforge_token") or "")
+    tok = request.headers.get("X-Reforge-Token") or ""
     client = (request.client.host if request.client else "") or ""
-    allowed = _auth.authorize(
+    is_api = request.url.path.startswith("/api")
+    session = (_browser_session.lookup(request.cookies.get(_browser_session.COOKIE) or "")
+               if is_api else None)
+    admitted = _auth.admitted_by(
         request.url.path, request.method, client,
         token_provided=tok, token_expected=config.AUTH_TOKEN,
-        auth_required=config.AUTH_REQUIRED, trust_localhost=config.AUTH_TRUST_LOCALHOST)
-    if allowed and request.url.path.startswith("/api"):
+        auth_required=config.AUTH_REQUIRED, trust_localhost=config.AUTH_TRUST_LOCALHOST,
+        harness_token=_harness.current() if is_api and tok else "",
+        session_valid=session is not None)
+    allowed = bool(admitted)
+    if (is_api and request.method != "OPTIONS" and request.headers.get(_harness.CLIENT_HEADER)
+            and admitted != _auth.HARNESS):
+        # retrace_mcp says it is the harness but does not hold the harness token (the analyst's
+        # token in RETRACE_TOKEN, or none over loopback): refused, never served as the analyst
+        # past the egress gate.
+        return JSONResponse(
+            _error_body("harness_token_required",
+                        "The external harness must authenticate with the harness token (the "
+                        "harness token file; `retrace harness-token` prints where it is), not "
+                        "the analyst's token or loopback trust.", 401),
+            status_code=401)
+    if admitted == _auth.HARNESS:
+        from .identity import HARNESS
+
+        if config.DEPLOYMENT_PROFILE != "workstation" or config.IDENTITY_PROVIDER != "local":
+            return JSONResponse(
+                _error_body("unauthenticated",
+                            "The harness token is accepted on the workstation profile only. "
+                            "Present a bearer token from the configured identity provider.",
+                            401),
+                status_code=401)
+        request.state.principal = HARNESS
+    elif allowed and is_api:
         from . import identity_providers as _idp
-        from .identity import ANONYMOUS
+        from .identity import (ANONYMOUS, LOCAL_OPERATOR, LOOPBACK_OPERATOR,
+                               SESSION_COOKIE_OPERATOR, SESSION_OPERATOR)
 
         try:
             request.state.principal = _idp.resolve(request, config)
+            if request.state.principal is LOCAL_OPERATOR:
+                if admitted == _auth.LOOPBACK_TRUST:
+                    # Loopback trust is not the analyst's session: no settings, no approvals.
+                    request.state.principal = LOOPBACK_OPERATOR
+                elif admitted == _auth.SESSION:
+                    # The cookie alone could have been replayed (another process, another port
+                    # the browser visited); the check value only the signed-in tab holds.
+                    checked = _browser_session.check_ok(
+                        session, request.headers.get(_browser_session.CHECK_HEADER) or "")
+                    request.state.principal = (SESSION_OPERATOR if checked
+                                               else SESSION_COOKIE_OPERATOR)
         except _idp.AuthenticationError as exc:
             return JSONResponse(_error_body("unauthorized", str(exc), 401), status_code=401)
         except _idp.IdentityProviderUnavailable as exc:
@@ -1104,9 +1295,9 @@ async def _auth_guard(request: Request, call_next):
     if not allowed:
         return JSONResponse(
             _error_body("unauthorized",
-                        "Missing or invalid credential. Open the bootstrap link printed at "
-                        "startup once to authenticate this browser, or send the X-Reforge-Token "
-                        "header.", 401),
+                        "Missing or invalid credential. Open the one-time sign-in link printed "
+                        "at startup (or run `retrace login` for a new one) to authenticate this "
+                        "browser, or send the X-Reforge-Token header.", 401),
             status_code=401)
     return await call_next(request)
 
@@ -1733,6 +1924,9 @@ async def whoami(request: Request):
     return {
         **actor.describe(),
         "permissions": sorted(p.value for p in actor.global_permissions()),
+        # The SPA shows "sign in to approve actions and change settings" when this is true:
+        # loopback trust, or a session cookie without this tab's check value (owner decision Q1).
+        "sign_in_needed": any(_needs_session(actor, p) for p in _SESSION_ONLY),
         "deployment_profile": config.DEPLOYMENT_PROFILE,
         "identity_provider": config.IDENTITY_PROVIDER,
     }
@@ -2114,12 +2308,54 @@ async def get_imports(pid: str):
     return {"imports": getattr(s, "static_imports", [])}
 
 
+#: The fields of an evidence record in the `view=summary` listing: no excerpt, no raw output.
+_EVIDENCE_SUMMARY_FIELDS = ("id", "tool_name", "summary", "location", "external_agent")
+
+
 @app.get("/api/projects/{pid}/evidence")
-async def list_evidence(pid: str):
+async def list_evidence(pid: str, request: Request, contains: str = "",
+                        limit: int = Query(0, ge=0, le=1000),
+                        view: Literal["", "summary"] = "",
+                        order: Literal["oldest", "newest"] = "oldest"):
+    """Evidence records in `order` (oldest first by default, as the SPA reads them).
+
+    `view=summary` keeps the id, tool, summary, location and agent only (no excerpt);
+    `contains` keeps the records whose RETURNED fields contain the text (case-insensitive);
+    `limit` keeps the first n after filtering. `retrace_mcp` asks for the newest summaries.
+
+    `contains` matches only what is returned, and for the external harness only what is returned
+    after outbound redaction (review M3): matching the whole record would answer "is this text in
+    an excerpt" past a read the egress gate refuses, one bit per probe.
+    """
     s = store.get(pid)
     if not s:
         raise HTTPException(404, "project not found")
-    return {"evidence": getattr(s, "evidence", [])}
+    rows = list(getattr(s, "evidence", []))
+    if order == "newest":
+        rows.reverse()
+    actor = principal_of(request)
+    harness_caller = callable(getattr(actor, "is_harness", None)) and actor.is_harness()
+    if view == "summary":
+        fields = _EVIDENCE_SUMMARY_FIELDS
+        if harness_caller and model_gateway.active_profile(config) is not \
+                model_gateway.Profile.FRONTIER:
+            # A summary is "<tool>: <first line of the output>", up to 300 characters of the
+            # target's output. Under any profile that keeps derived analysis on the host, the
+            # harness gets the id, the tool, where and by whom, not that line (round 2).
+            fields = tuple(f for f in fields if f != "summary")
+        rows = [{k: e.get(k) for k in fields} for e in rows]
+    if contains:
+        needle = contains.lower()
+        if harness_caller:
+            from .redact import _MASK, redact as _redact
+            seen = [_harness.redact_json(e, _redact, _MASK)[0] for e in rows]
+        else:
+            seen = rows
+        rows = [e for e, shown in zip(rows, seen)
+                if needle in json.dumps(shown, default=str, ensure_ascii=False).lower()]
+    if limit:
+        rows = rows[:limit]
+    return {"evidence": rows}
 
 
 @app.get("/api/tools")
@@ -2693,64 +2929,115 @@ async def cancel_job(job_id: str, request: Request):
     return {"cancelled": _jm.cancel(job.id)}
 
 
-# How long a bootstrapped browser session stays authenticated before the link must be used again.
-_SESSION_MAX_AGE = 12 * 3600
+# How long a browser session stays signed in, on the server and in the cookie alike.
+_SESSION_MAX_AGE = _browser_session.SESSION_TTL_S
 
 
-def _set_session_cookie(response, request: Request) -> None:
-    """Attach the session credential: HttpOnly, SameSite=Strict, expiring.
+def _set_session_cookie(response, request: Request) -> str:
+    """Start a browser session and attach its cookie: HttpOnly, SameSite=Strict, expiring.
+
+    The cookie holds a random session id (`browser_session`), never the access token: a cookie
+    captured by another process, or sent by the browser to another port on this host, is not the
+    analyst's permanent credential, expires on the server and dies at restart or logout. Returns
+    the session's check value, which only the sign-in redirect hands to the SPA.
 
     HttpOnly because no page script needs to read it and an XSS should not be able to exfiltrate
     it; SameSite=Strict so it never rides a cross-site request; Secure only over HTTPS, since
     setting it on plain http would make the cookie silently undeliverable for local use.
     """
+    sid, check = _browser_session.create()
     response.set_cookie(
-        "reforge_token", config.AUTH_TOKEN,
+        _browser_session.COOKIE, sid,
         httponly=True,
         samesite="strict",
         secure=request.url.scheme == "https",
         max_age=_SESSION_MAX_AGE,
         path="/",
     )
+    return check
+
+
+def _signed_in(request: Request, method: str) -> Response:
+    """The sign-in redirect: a new session cookie, and the check value in the URL fragment.
+
+    A fragment is never sent to a server and the SPA removes it from the address bar at once; it
+    keeps the value in `sessionStorage`, which another port's page cannot read."""
+    redirect: Response = RedirectResponse(url="/", status_code=303)
+    check = _set_session_cookie(redirect, request)
+    redirect.headers["location"] = f"/#{_browser_session.FRAGMENT_KEY}={check}"
+    redirect.headers["Cache-Control"] = "no-store"
+    audit.record("session.sign_in", outcome="ok", method=method,
+                 client=(request.client.host if request.client else "") or "")
+    return redirect
+
+
+#: Refused sign-in attempts per client per minute (`?login=` and `?token=`). A valid code is
+#: verified first and always accepted: every loopback caller shares 127.0.0.1, so counting all
+#: attempts let any local process lock the analyst out with ten junk codes a minute (round 2).
+#: Past the limit, a refused attempt is answered 429 instead of the page.
+_SIGN_IN_FAILURES_PER_MINUTE = 10
+_sign_in_failures = _RateLimiter()
 
 
 @app.get("/")
 async def index(request: Request):
-    """Serve the SPA, and exchange a bootstrap ?token= for a session cookie.
+    """Serve the SPA, and exchange a sign-in link (`?login=`) or `?token=` for a browser session.
 
-    The token used to be left in the URL and stored in a JS-readable cookie. That put a long-lived
-    credential into the address bar, browser history and any Referer header, and exposed it to any
-    script running on the page. It is now swapped for an HttpOnly, SameSite=Strict cookie and the
-    browser is redirected to a clean URL, so the secret appears exactly once, in one request.
+    The token used to be left in the URL and stored in a JS-readable cookie, and later in an
+    HttpOnly cookie as itself. The cookie now holds a server-side session id (`browser_session`)
+    and the browser is redirected to a clean URL, so the secret appears exactly once, in one
+    request.
     """
+    client = (request.client.host if request.client else "") or ""
     tok = request.query_params.get("token")
-    if tok and config.AUTH_TOKEN and secrets.compare_digest(tok, config.AUTH_TOKEN):
-        redirect: Response = RedirectResponse(url="/", status_code=303)
-        _set_session_cookie(redirect, request)
-        return redirect
+    code = request.query_params.get("login")
+    if (tok or code) and config.AUTH_TOKEN:
+        # Compared as bytes: `secrets.compare_digest` raises on a non-ASCII str, which answered
+        # 500 before the failure was counted (round 3).
+        if tok and _auth._same(tok, config.AUTH_TOKEN):
+            return _signed_in(request, "access_token_link")
+        # The one-time sign-in link (startup console, `retrace login`): a single-use code keyed
+        # with the access token, never the token itself. Exchanged once for a browser session.
+        if code and _auth.check_login_code(code, config.AUTH_TOKEN, _USED_LOGIN_CODES):
+            return _signed_in(request, "one_time_link")
+        # Neither audited nor logged per attempt: "/" is unauthenticated, and a write per junk
+        # code is a cheap way to flood the trail. The SPA says how to sign in.
+        logging.getLogger("reforge").debug("a sign-in attempt was refused")
+        if not _sign_in_failures.allow(client or "unknown", _SIGN_IN_FAILURES_PER_MINUTE):
+            return JSONResponse(
+                _error_body("rate_limited", "Too many refused sign-in attempts from this "
+                            "client in the last minute. A valid sign-in link still works.", 429),
+                status_code=429)
 
     resp: Response = FileResponse(WEB / "index.html")
     resp.headers["Cache-Control"] = "no-cache, must-revalidate"
-    # Hand the browser a credential of its own, but ONLY if this request would have been allowed
-    # to call the API. Reaching this line does not mean the caller is authorised: the middleware
-    # deliberately lets every non-/api path through so the SPA and its assets load for anyone, so
-    # issuing the cookie here unconditionally would give the session credential to any client that
-    # can fetch "/" - which is everyone. The check below asks the same question the middleware
-    # asks of an API call, and only then issues it.
-    #
-    # The point of issuing it at all: the SPA carries no token, so when loopback is not trusted it
-    # had no credential whatsoever - the page loaded and every /api call 401'd. With the cookie as
-    # the durable credential, tightening `auth_trust_localhost` later cannot break an open tab.
-    if config.AUTH_REQUIRED and config.AUTH_TOKEN and not request.cookies.get("reforge_token"):
-        would_be_allowed = _auth.authorize(
-            "/api/status", "GET", (request.client.host if request.client else "") or "",
-            token_provided=request.headers.get("X-Reforge-Token") or "",
-            token_expected=config.AUTH_TOKEN,
-            auth_required=config.AUTH_REQUIRED,
-            trust_localhost=config.AUTH_TRUST_LOCALHOST)
-        if would_be_allowed:
-            _set_session_cookie(resp, request)
+    cookie = request.cookies.get(_browser_session.COOKIE)
+    if cookie and _browser_session.lookup(cookie) is None:
+        # Expired, revoked, from before a restart, or a pre-upgrade cookie holding the access
+        # token itself: none of them is a credential any more.
+        resp.delete_cookie(_browser_session.COOKIE, path="/")
+    # No session is started here, not even for a caller with the access token in the header (a
+    # tunnel or proxy that adds it): such a session's check value could never reach the page, so
+    # it would only fill the session table (round 2: 64 header clients evicted the analyst's
+    # session). That caller keeps full rights through its header; a browser signs in with a link.
+    # Loopback trust alone never got one either: that handed the analyst's credential to any
+    # local process that fetched "/" (owner decision Q1).
     return resp
+
+
+@app.post("/api/session/logout")
+async def logout(request: Request):
+    """End this browser's session: the cookie it presents stops working at once."""
+    revoked = _browser_session.revoke(request.cookies.get(_browser_session.COOKIE) or "")
+    if revoked:
+        audit.record("session.sign_out", principal=principal_of(request), outcome="ok")
+    resp = JSONResponse({"signed_out": revoked})
+    resp.delete_cookie(_browser_session.COOKIE, path="/")
+    return resp
+
+
+#: Nonces of sign-in codes already exchanged (nonce -> expiry), so each link works once.
+_USED_LOGIN_CODES: dict = {}
 
 
 @app.get("/favicon.ico", include_in_schema=False)

@@ -119,7 +119,7 @@ async def post_evidence(pid: str, body: EvidenceIn, request: Request):
     from .redact import project_key, redact
     from .server import APIError
 
-    _actor, session = _project(request, pid, Permission.ANALYSIS_RUN, write=True)
+    _actor, session = _project(request, pid, Permission.EVIDENCE_RECORD, write=True)
     # Ingest profile (W1-5): this output becomes evidence, so digests, byte runs and hex dumps are
     # kept, and secrets are masked with the project's keyed fingerprint. Masked here, once: what
     # is stored is what the investigation log, the SPA, the client report, the hand-off export
@@ -273,7 +273,10 @@ async def call_meta_tool(pid: str, name: str, body: MetaIn, request: Request):
         raise APIError("not_found", f"unknown agent tool {name!r}; available: {list(META_TOOLS)}",
                        status=404)
     writes = name == "record_dataflow" or (name == "workflow_status" and bool(body.args.get("set")))
-    _actor, session = _project(request, pid, Permission.ANALYSIS_RUN, write=writes)
+    _actor, session = _project(request, pid, Permission.EVIDENCE_RECORD, write=writes)
+    # For the harness egress gate: a read-only meta-tool whose answer is withheld must not be
+    # called "applied, do not repeat" (review L7).
+    request.state.egress_write = writes
     args = dict(body.args)
     if name == "workflow_status":
         from . import workflow as _wf
@@ -302,10 +305,10 @@ async def call_meta_tool(pid: str, name: str, body: MetaIn, request: Request):
 #: Route templates added by this module. Declared again, by hand, in route_policy.ROUTE_PERMISSIONS:
 #: the authorization surface stays readable in one table (and the route-policy tests check both).
 ROUTES = {
-    ("POST", "/api/projects/{pid}/evidence"): Permission.ANALYSIS_RUN.value,
+    ("POST", "/api/projects/{pid}/evidence"): Permission.EVIDENCE_RECORD.value,
     ("POST", "/api/projects/{pid}/findings"): Permission.FINDING_WRITE.value,
     ("GET", "/api/projects/{pid}/findings"): Permission.PROJECT_READ.value,
-    ("POST", "/api/projects/{pid}/agent-tools/{name}"): Permission.ANALYSIS_RUN.value,
+    ("POST", "/api/projects/{pid}/agent-tools/{name}"): Permission.EVIDENCE_RECORD.value,
     ("POST", "/api/egress/harness"): Permission.EGRESS_DECLARE.value,
 }
 
@@ -381,10 +384,24 @@ async def harness_egress(body: HarnessEgressIn, request: Request):
     decision.extra.update(redactions=body.redactions,
                           sent_chars=body.sent_chars if decision.allowed else 0,
                           project=body.project_id,
-                          principal=getattr(actor, "subject", "") or "")
+                          principal=actor)
     if decision.allowed:
         decision.redacted_chars = max(0, body.payload_chars - body.sent_chars)
-    model_gateway.record(decision)
+    is_harness = getattr(actor, "is_harness", None)
+    if callable(is_harness) and is_harness():
+        # The harness token's reads were already decided and recorded in the egress ledger by
+        # the server as they were served (`harness.release`, owner decision Q1). This
+        # declaration is retrace_mcp's narrower statement of what it handed its model: still
+        # decided under the profile (retrace_mcp withholds on `allowed: false`), audited, and
+        # not counted a second time as egress.
+        from . import audit
+
+        entry = {k: v for k, v in decision.as_ledger_entry().items()
+                 if k not in ("principal", "project", "outcome")}
+        audit.record("harness.declared", principal=actor, project_id=body.project_id,
+                     outcome="ok" if decision.allowed else "denied", **entry)
+    else:
+        model_gateway.record(decision)
     return {"allowed": decision.allowed, "reason": decision.reason,
             "profile": decision.profile.value, "data_class": decision.data_class.value}
 
