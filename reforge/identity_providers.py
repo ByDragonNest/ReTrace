@@ -73,11 +73,16 @@ def _looks_like_a_jwt(token: str) -> bool:
 
 
 def validate_bearer(token: str, *, issuer: str, audience: str,
-                    jwks_url: str = "") -> Dict[str, Any]:
+                    jwks_url: str = "", require_audience: bool = True) -> Dict[str, Any]:
     """Verify a JWT's signature, issuer, audience and expiry. Returns its claims.
 
     Everything here is a hard failure. A token that cannot be verified is not a token with fewer
     privileges, it is an unauthenticated request.
+
+    `require_audience` (always, on every profile, from `resolve`): with no audience configured,
+    any token the issuer signed for ANY application would be accepted (`verify_aud` off). An
+    empty or unreadable `oidc_audience` (the settings fall back to "") refuses every token instead
+    (W25-3 M3). Only a direct caller that verifies the audience itself may pass False.
     """
     try:
         import jwt
@@ -92,6 +97,14 @@ def validate_bearer(token: str, *, issuer: str, audience: str,
         raise AuthenticationError("the bearer token is not valid")
     if not issuer:
         raise IdentityProviderUnavailable("oidc_issuer is not configured")
+    if not isinstance(audience, str):
+        audience = ""
+    audience = audience.strip()
+    if require_audience and not audience:
+        log.error("oidc_audience is empty; every bearer token is refused until it is set to "
+                  "this API's audience")
+        raise IdentityProviderUnavailable(
+            "oidc_audience is not configured; bearer tokens are refused until it is")
 
     url = jwks_url or _discover_jwks_url(issuer)
     try:
@@ -133,8 +146,13 @@ def principal_from_claims(claims: Dict[str, Any], *, roles_claim: str = "roles",
     elif isinstance(raw, (list, tuple)):
         values = [str(v) for v in raw]
 
-    mapping = {k.lower(): v for k, v in (role_map or {}).items()}
-    mapped = [mapping.get(str(v).lower(), v) for v in values]
+    # Only a mapped group grants anything. Unmapped values used to pass through unchanged, so a
+    # group the identity provider happened to call "Administrator" became ReTrace's
+    # administrator with an empty `oidc_role_map` (W25-3 N1). `{}` means no roles from groups;
+    # a deployment whose provider already emits ReTrace's role names maps them explicitly,
+    # e.g. {"analyst": "analyst"}.
+    mapping = {str(k).lower(): v for k, v in (role_map or {}).items()}
+    mapped = [mapping[str(v).lower()] for v in values if str(v).lower() in mapping]
     roles = parse_roles(mapped)
     if not roles and default_role:
         roles = parse_roles([default_role])
@@ -167,6 +185,7 @@ def resolve(request, cfg) -> Principal:
             issuer=getattr(cfg, "OIDC_ISSUER", ""),
             audience=getattr(cfg, "OIDC_AUDIENCE", ""),
             jwks_url=getattr(cfg, "OIDC_JWKS_URL", ""),
+            require_audience=True,
         )
         return principal_from_claims(
             claims,
