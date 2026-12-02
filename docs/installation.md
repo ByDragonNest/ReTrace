@@ -206,6 +206,17 @@ Two settings decide whether a tool call that runs the target (`dynamic_execution
 A shared install (`team` profile, `allow_unisolated_execution=false`) refuses unisolated
 execution outright, before any of this.
 
+**Pausing for a reload.** A model's `wait_for_reload` with `kind=process_ended` (also the kind
+when it gives none) is checked with the debugger before the turn pauses: x64dbg's `x64dbg_state`
+reporting the process running or paused refuses the pause, only `terminated_confirmed` confirms
+it, and a timeout or an unknown state is never an exit (the first such claim in a turn is
+refused, the next one pauses and the chat says the exit was not confirmed). ReTrace's own check
+never asks for approval: in `autonomous` mode it reads `x64dbg_state` itself; in `assisted` and
+`safe` modes, where that read needs approval, it is skipped, and the only deterministic check is
+the model's own `x64dbg_state` or `x64dbg_wait_for_exit` result, approved by the operator, read
+since the debugger last acted. `kind=operator_action` (relaunch with new input, a GUI step)
+pauses without a check.
+
 ## Local model (Ollama or any OpenAI-compatible server)
 
 ReTrace talks to a local model through the OpenAI-compatible API, which needs the `local` extra
@@ -355,7 +366,8 @@ A local model gets only the meta tools its mode needs (`agent.LOCAL_META_TOOLS`)
 - `static` - search_tools, add_finding, attack_surface, record_dataflow and exploitability;
 - `dynamic` - search_tools, add_finding, exploitability, record_dataflow and wait_for_reload;
 - `auto` (a project's mode; roles are `static` or `dynamic`) - the static set, plus
-  wait_for_reload once the model has loaded a debugger tool other than the always-on probes.
+  wait_for_reload once the model has loaded a debugger tool other than the always-on memory
+  map and module list (loading `x64dbg_state` counts).
 
 In every mode, read_evidence comes once a tool result was cut or shortened to a stub (never to
 the team lead), review_leads comes only while deterministic leads are pending, uploaded artifacts

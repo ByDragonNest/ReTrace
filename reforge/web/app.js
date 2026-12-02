@@ -2662,15 +2662,21 @@ function handle(e){
     case "done": endAssistant(); setIdle(); break;
   }
 }
+/* A pause has two kinds (W2-12): the process ended and must be reloaded, or the operator must do
+   something the model cannot (relaunch with new input, a GUI step, a step in Ghidra). The reason
+   and plan are the model's words. `verified === false`: the debugger did not confirm the exit. */
 function renderReloadWait(e){
   clearEmpty(); endAssistant();
+  const action=e.pause_kind==="operator_action";
   const card=document.createElement("div");
   card.className="reload-wait";
   card.innerHTML=`<div class="rw-icon">${icon("alert","ic ic-lg")}</div><div class="rw-body">`+
-    `<strong>Waiting for the binary to be reloaded</strong>`+
-    `<span>${esc(e.reason||"The process has terminated.")}</span>`+
-    (e.next_plan?`<span class="rw-plan">On reload: ${esc(e.next_plan)}</span>`:"")+
-    `<span class="rw-hint">Reload the target in x64dbg and send a message (e.g. «reloaded») to continue.</span>`+
+    `<strong>${action?"Waiting for you to act":"Waiting for the binary to be reloaded"}</strong>`+
+    (!action&&e.verified===false?`<span><span class="badge badge-gate">Exit not confirmed by the debugger</span></span>`:"")+
+    `<span>Written by the model: ${esc(e.reason||(action?"The operator must act.":"The process has terminated."))}</span>`+
+    (e.next_plan?`<span class="rw-plan">The model's plan ${action?"afterwards":"on reload"}: ${esc(e.next_plan)}</span>`:"")+
+    `<span class="rw-hint">${action?"Do the steps above, then send a message (e.g. «done») to continue."
+      :(e.verified===false?"Check the process in x64dbg first. ":"")+"Reload the target in x64dbg and send a message (e.g. «reloaded») to continue."}</span>`+
     `</div>`;
   stream.appendChild(card); scrollDown();
 }

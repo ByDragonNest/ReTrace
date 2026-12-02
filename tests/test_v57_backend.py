@@ -168,33 +168,38 @@ def test_procmon_parser_counts_events(tmp_path):
 
 
 # --------------------------------------------------------------------------- x64dbg state oracle
+# The oracle reads the registered x64dbg_state answer (W2-12). IsDebugging is not an MCP tool of
+# the shipped server, and its classify_state reader had no caller left, so the same properties
+# are checked on read_state_tool.
 def test_timeout_is_not_terminated():
-    v = D.classify_state(isdebugging_result={"is_error": True, "timeout": True, "text": "timeout"})
-    assert v["state"] == D.RUNNING
+    v = D.read_state_tool({"is_error": True, "timeout": True, "text": "timeout"})
+    assert v["state"] == D.UNKNOWN
+    v = D.read_state_tool({"is_error": False, "text": '{"state": "timeout", "is_alive": null}'})
+    assert v["state"] == D.UNKNOWN
 
 
 def test_no_event_is_not_terminated():
-    v = D.classify_state(isdebugging_result={"is_error": False, "text": "(no output)"})
-    assert v["state"] == D.RUNNING
-    v2 = D.classify_state(last_text="")
-    assert v2["state"] != D.TERMINATED
+    for text in ("(no output)", "", '{"state": "unknown", "is_alive": null}'):
+        assert D.read_state_tool({"is_error": False, "text": text})["state"] != D.TERMINATED
 
 
 def test_terminated_requires_strong_evidence():
-    v = D.classify_state(isdebugging_result={"text": '{"isDebugging": false}'})
+    v = D.read_state_tool({"text": '{"state": "terminated_confirmed", "is_alive": false}'})
     assert v["state"] == D.TERMINATED
-    v2 = D.classify_state(last_text="The process has exited with exit code 0")
-    assert v2["state"] == D.TERMINATED
+    # Words are not evidence: an exit is the debugger's confirmed state, not a sentence.
+    v2 = D.read_state_tool({"text": "The process has exited with exit code 0"})
+    assert v2["state"] != D.TERMINATED
 
 
-def test_terminated_confirmed_high_on_second_negative():
-    v = D.classify_state(isdebugging_result={"text": "false"}, consecutive_negative=1)
-    assert v["state"] == D.TERMINATED and v["confidence"] == "high"
+def test_terminated_confirmed_needs_the_server_to_agree_with_itself():
+    v = D.read_state_tool({"text": '{"state": "terminated_confirmed", "is_alive": true}'})
+    assert v["state"] != D.TERMINATED
 
 
 def test_alive_markers_keep_running():
-    assert D.classify_state(last_text="Breakpoint hit at 0x401000")["state"] == D.RUNNING
-    assert D.classify_state(isdebugging_result={"text": "true"})["state"] == D.RUNNING
+    for state in ("paused", "running"):
+        v = D.read_state_tool({"text": '{"state": "%s", "is_alive": true}' % state})
+        assert v["state"] == D.RUNNING
 
 
 # --------------------------------------------------------------------------- intent loading
