@@ -301,12 +301,15 @@ def _note_filtered(f: Dict[str, Any]) -> bool:
 
 def _in_report(f: Dict[str, Any], value: Any) -> str:
     """One piece of the owner's prose as the client report shows it: the AI model's through the
-    claim filter (`_model_text`), anyone else's neutralised. One line either way."""
+    claim filter (`_model_text`), an analyzer's or a record's without an origin with ReTrace's
+    label phrases quoted (`QUOTED_WORDS`), and neutralised. One line either way."""
     if isinstance(value, (list, tuple)):
         value = " ".join(str(x) for x in value)
     if rp._is_model(f):
         return rp._model_text(value, f.get("evidence_refs"))
-    return rp._neutral(value)
+    if rp._is_analyst(f):
+        return rp._neutral(value)
+    return rp._neutral(rp.neutralise_labels(rp._one_line(value), rp.QUOTED_WORDS))
 
 
 def _prose(f: Dict[str, Any], value: Any, key: str = "") -> str:
@@ -457,7 +460,7 @@ def _finding_md(f: Dict[str, Any], bucket: str, n: int, rv: Dict[str, Any],
     blocked = [str(b) for b in _list(f.get("blocked_enrichment"))]
     if blocked:
         L.append(_kv(f"Blocked at admission ({len(blocked)}; as the writer supplied them)",
-                     "; ".join(rp._clip(rp._neutral(b), 100) for b in blocked)))
+                     "; ".join(rp._neutral(rp._clip(rp._one_line(b), 100)) for b in blocked)))
     for key, label in _TEXT_FIELDS:
         text = _prose(f, f.get(key), key)
         if text:
@@ -595,7 +598,7 @@ def build_markdown(session) -> str:
         parts.append("_(no target binary set)_\n")
     parts.append("\n")
     # What the team's roles and their servers covered (R2-19b): the client report's Appendix C.
-    coverage = rp._coverage_lines(rp.analysis_coverage(session))
+    coverage = rp._coverage_lines(rp.analysis_coverage(session), handoff=True)
     if coverage:
         parts.append(_h(3, "Analysis coverage (team roles and their servers)"))
         parts.append("\n" + "\n".join(coverage) + "\n")

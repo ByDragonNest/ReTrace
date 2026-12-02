@@ -692,7 +692,8 @@ def test_n2_a_leading_run_cannot_pair_with_an_earlier_line():
                   origin=intake.ORIGIN_STATIC)
     md = report_pt._deterministic(s)
     gfm = _gfm_html(md)
-    assert "Engine review: agrees, verified" in gfm
+    # The label phrase is quoted as text the report did not write (W25-6 review L6).
+    assert f"“Engine review: agrees” {report_pt.QUOTED_WORDS}, verified" in gfm
     assert not re.findall(r"<(?:strong|em)>[^<]*(?:Engine review|see call sites|also)", gfm)
     assert "\n∗∗∗ see call sites" in md and "\n＿ also" in md
     html = report_export.to_html(md)
