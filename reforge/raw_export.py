@@ -339,9 +339,9 @@ def _cvss_md(f: Dict[str, Any], bucket: str) -> List[str]:
             m, v, text, ref = row[:4]
         else:
             continue
-        L.append(f"  - {rp._ident(m, 4)}:{rp._ident(v, 2)} — "
+        L.append(f"  - {rp._id_text(m, 4)}:{rp._id_text(v, 2)} — "
                  f"{rp._neutral(text) or 'no rationale recorded'}"
-                 f"{' (evidence ' + rp._ident(ref, 40) + ')' if ref else ''}\n")
+                 f"{' (evidence ' + rp._id_text(ref, 40) + ')' if ref else ''}\n")
     if a.get("note"):
         L.append(_kv("CVSS note", rp._neutral(a["note"])))
     if c["stated_source"]:
@@ -350,10 +350,10 @@ def _cvss_md(f: Dict[str, Any], bucket: str) -> List[str]:
         L.append(_kv("CVSS scoring error", rp._neutral(c["error"])))
     j = c["justified"]
     if j:
-        yes = [f"{rp._ident(m['metric'], 4)}:{rp._ident(m['value'], 2)} by host record "
+        yes = [f"{rp._id_text(m['metric'], 4)}:{rp._id_text(m['value'], 2)} by host record "
                f"{rp._code(m['evidence_id']) or '(id not recorded)'}"
                for m in j["metrics"] if m["justified"]]
-        no = [rp._ident(m["metric"], 4) for m in j["metrics"] if not m["justified"]]
+        no = [rp._id_text(m["metric"], 4) for m in j["metrics"] if not m["justified"]]
         L.append(_kv("CVSS metrics justified by cited evidence (engine)",
                      ("; ".join(yes) or "none") + "; not justified: " + (", ".join(no) or "none")
                      + (f"; note: {rp._neutral(j['note'])}" if j["note"] else "")))
@@ -401,7 +401,7 @@ def _finding_md(f: Dict[str, Any], bucket: str, n: int, rv: Dict[str, Any],
     by = f"{rp._origin_label(f.get('origin'))} ({rp._code(f.get('origin')) or 'no origin'})"
     tool = rp._code(f.get("produced_by_tool"))
     if tool:
-        ver = rp._ident(f.get("produced_by_tool_version"), 30)
+        ver = rp._id_text(f.get("produced_by_tool_version"), 30)
         by += f", via {tool}{' version ' + ver if ver else ''}"
     L.append(_kv("Origin", by))
     history = [h for h in _list(f.get("origin_history")) if isinstance(h, dict)]
@@ -420,7 +420,7 @@ def _finding_md(f: Dict[str, Any], bucket: str, n: int, rv: Dict[str, Any],
     cv = f.get("confidence", fx.confidence(f))
     L.append(_kv("Confidence", f"{fx.confidence_pct(cv, fx.confidence(f))}%"))
     if f.get("remediation_priority"):
-        L.append(_kv("Remediation priority", rp._ident(f["remediation_priority"], 4)))
+        L.append(_kv("Remediation priority", rp._id_text(f["remediation_priority"], 4)))
     refs = [str(r) for r in _list(f.get("evidence_refs"))]
     L.append(_kv("Evidence ids", rp._ids(refs) or "none cited"))
     if refs:
@@ -518,7 +518,7 @@ def _evidence_md(session, rv: Dict[str, Any]) -> List[str]:
     if not recs:
         L.append("_(no evidence recorded)_\n\n")
     for rec in recs:
-        rid = rp._ident(rec.get("id"), 40)
+        rid = rp._id_text(rec.get("id"), 40)
         L.append(_h(3, rid or "(record without an id)"))
         L.append("\n")
         L.append(_kv("Evidence id", rp._code(rid) or "none"))
@@ -532,7 +532,8 @@ def _evidence_md(session, rv: Dict[str, Any]) -> List[str]:
                       else "no")))
         L.append(_kv("Kind", _kind(rec)))
         L.append(_kv("Location", rp._code(_location_text(rec.get("location"))) or "none"))
-        L.append(_kv("Summary", rp._neutral(rec.get("summary")) or "none"))
+        L.append(_kv("Summary", rp._neutral(rp.neutralise_labels(
+            rp._one_line(rec.get("summary")), rp.QUOTED_WORDS)) or "none"))
         if rec.get("hash"):
             L.append(_kv("Hash of the full output", rp._code(rec["hash"])))
         refs = cited.get(str(rec.get("id")), [])

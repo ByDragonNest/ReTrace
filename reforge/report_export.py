@@ -183,26 +183,39 @@ def lead_escape(line: str) -> str:
 _HTML_CH = re.compile(r"(\\*)([<&])")
 
 
-def escape_inline_html(text: str, keep_lead_lt: bool = False) -> str:
-    """`text` (prose the report did not write) with every `<` and `&` written as `\\<` and
-    `\\&`, backslashes already in front of one doubled first, so a CommonMark reader of the
-    downloaded .md shows them as text: no raw HTML (`<b>`, `<h2>`), no autolink
-    (`<https://...>`) and no character reference (`&#32;`) of the writer's. The exporters and
-    the SPA read the escape back anywhere in a line (`inline_tokens`, `md()`), so they print
-    exactly the text that was given.
+#: A paragraph: a run of lines that are not blank (CommonMark pairs backticks within one).
+_PARAGRAPH = re.compile(r"[^\n]*\S[^\n]*(?:\n[^\n]*\S[^\n]*)*")
+
+
+def escape_inline_html(text: str, keep_lead_lt: bool = False, from_line: int = 0) -> str:
+    """`text` (one line, or several) with every `<` and `&` written as `\\<` and `\\&`,
+    backslashes already in front of one doubled first, so a CommonMark reader of the downloaded
+    .md shows them as text: no raw HTML (`<b>`, `<h2>`), no autolink (`<https://...>`) and no
+    character reference (`&#32;`). The exporters and the SPA read the escape back anywhere in a
+    line (`inline_tokens`, `md()`), so they print exactly the text that was given.
 
     Code spans are left alone (CommonMark keeps backslashes in them, and shows `<b>` there as
-    text), but only when the code spans are unambiguous: with a `` `` `` run or an escaped
-    backtick in the text, the readers could disagree on where a span is, so everything is
-    escaped. `keep_lead_lt` leaves a `<` that opens the line to `lead_escape`, which escapes it
-    as a block character. Linear in the length of the text."""
+    text). They are found on each paragraph joined, as CommonMark pairs backticks across the
+    lines of a paragraph (W25-6 review M2a: per line, a `<` on the second line of a span opened
+    on the first was taken for code and left live); and only when they are unambiguous: with a
+    `` `` `` run or an escaped backtick in the text, readers could disagree on where a span is,
+    so everything is escaped. `keep_lead_lt` leaves a `<` that opens a line (from line
+    `from_line` on) to `lead_escape`, which escapes it as a block character. Linear in the
+    length of the text."""
     text = text or ""
     if "<" not in text and "&" not in text:
         return text
     skip: List[Tuple[int, int]] = []
     if "``" not in text and "\\`" not in text:
-        skip = [m.span() for m in CODE_RE.finditer(text)]
-    lead = len(text) - len(text.lstrip()) if keep_lead_lt else -1
+        for para in _PARAGRAPH.finditer(text):
+            skip += [m.span() for m in CODE_RE.finditer(text, para.start(), para.end())]
+    leads = set()
+    if keep_lead_lt:
+        at = 0
+        for i, line in enumerate(text.split("\n")):
+            if i >= from_line:
+                leads.add(at + len(line) - len(line.lstrip(" \t")))
+            at += len(line) + 1
     out: List[str] = []
     pos, k = 0, 0
     for m in _HTML_CH.finditer(text):
@@ -210,7 +223,7 @@ def escape_inline_html(text: str, keep_lead_lt: bool = False) -> str:
             k += 1
         if k < len(skip) and skip[k][0] <= m.start(2) < skip[k][1]:
             continue
-        if m.start() == lead and m.group(2) == "<":
+        if m.group(2) == "<" and m.start() in leads:
             continue
         out.append(text[pos:m.start()])
         out.append("\\" * (2 * len(m.group(1)) + 1) + m.group(2))

@@ -186,12 +186,13 @@ def _prose_text(text: Any, trusted: bool = False) -> str:
         lines.pop(0)
     while lines and not lines[-1].strip():
         lines.pop()
-    if trusted:
-        return "\n".join(lines[:1] + [lead_escape(line) for line in lines[1:]])
-    lines = _inert_lines(neutralise_labels("\n".join(lines), QUOTED_WORDS).split("\n"))
-    return "\n".join([escape_inline_html(ln) for ln in lines[:1]]
-                     + [lead_escape(escape_inline_html(ln, keep_lead_lt=True))
-                        for ln in lines[1:]])
+    if not trusted:
+        lines = _inert_lines(neutralise_labels("\n".join(lines), QUOTED_WORDS).split("\n"))
+    # Escaped over the text joined: CommonMark pairs backticks across the lines of a paragraph,
+    # so a code span is found where its reader finds it (W25-6 review M2a). The first line
+    # follows the label; a `<` opening any later line is left to `lead_escape`.
+    lines = escape_inline_html("\n".join(lines), keep_lead_lt=True, from_line=1).split("\n")
+    return "\n".join(lines[:1] + [lead_escape(line) for line in lines[1:]])
 
 
 def _inert_lines(lines: List[str]) -> List[str]:
@@ -212,8 +213,11 @@ def _inert_line(line: Any) -> str:
 
 def _trusted_line(text: Any) -> str:
     """The analyst's own text on one line: control characters removed, backtick runs defanged,
-    whitespace collapsed; its Markdown is theirs (W1-10 review C5)."""
-    return defang_backticks(_one_line(_strip_controls(str(text if text is not None else ""))))
+    whitespace collapsed; its Markdown is theirs (W1-10 review C5). `<` and `&` are escaped like
+    everyone's (`escape_inline_html`), so `C:\\Temp\\<user>` prints with its backslash and no
+    reader renders HTML (W25-6 review N2)."""
+    return escape_inline_html(defang_backticks(_one_line(_strip_controls(
+        str(text if text is not None else "")))))
 
 
 def _is_analyst(f: Dict[str, Any]) -> bool:
@@ -351,23 +355,47 @@ def neutralise_labels(text: str, marker: str = MODEL_WORDS, strip: bool = False)
     (it is not an overclaim by its words), so the report marks it instead: the words stay, a
     reader sees whose they are. `marker` names the writer (`MODEL_WORDS`, `QUOTED_WORDS`).
     `strip` removes the phrases instead, for a title (a heading and the table of contents carry
-    no marker; the report prints the real status beside it). Linear in the text."""
+    no marker; the report prints the real status beside it): each phrase is replaced by
+    `STRIP_SEP`, which joins no words, and the text is checked again until no phrase is left, so
+    removing an inner phrase cannot assemble a new one ("Engine PROBABLE review: agrees"). A
+    title of label words only comes back empty. Linear in the text per pass."""
     text = str(text or "")
     if not text:
         return text
+    if strip:
+        for _ in range(_STRIP_PASSES):
+            spans = _label_spans(text)
+            if not spans:
+                break
+            text = _replace_spans(text, spans, lambda _t: STRIP_SEP)
+        else:
+            if _label_spans(text):
+                return ""
+        for _ in range(2):          # a bracket left empty goes, then the separators merge
+            text = _re.sub(r"(?:\s*…\s*)+", " … ", " ".join(text.split()))
+            text = _re.sub(r"[(\[]\s*(?:…\s*)?[)\]]", " ", text)
+        text = " ".join(text.split()).strip(" …")
+        return text if any(ch.isalnum() for ch in text) else ""
     spans = _label_spans(text)
     if not spans:
         return text
+    return _replace_spans(text, spans, lambda t: f"“{t}” {marker}")
+
+
+#: What a label phrase removed from a title is replaced with: it cannot join two words.
+STRIP_SEP = " … "
+_STRIP_PASSES = 8
+
+
+def _replace_spans(text: str, spans: List[List[int]], make) -> str:
     out: List[str] = []
     pos = 0
     for start, end in spans:
         out.append(text[pos:start])
-        if not strip:
-            out.append(f"“{text[start:end]}” {marker}")
+        out.append(make(text[start:end]))
         pos = end
     out.append(text[pos:])
-    joined = "".join(out)
-    return " ".join(joined.split()) if strip else joined
+    return "".join(out)
 
 
 def _model_text(text: Any, known: Any = (), clip: int = 0, title: bool = False) -> str:
@@ -401,11 +429,21 @@ def _is_model(f: Dict[str, Any]) -> bool:
     return str(f.get("origin") or "") == "llm"
 
 
+#: A model's title made only of ReTrace's label words.
+TITLE_ONLY_LABELS = "(title removed: it consisted only of ReTrace's own label words)"
+
+
 def _title(f: Dict[str, Any]) -> str:
-    """A finding's title as the report prints it. The AI model's passes the claim filter."""
+    """A finding's title as the report prints it. The AI model's passes the claim filter and
+    loses ReTrace's label phrases (`neutralise_labels(strip=True)`)."""
     if _is_model(f):
-        return (_model_text(f.get("title"), f.get("evidence_refs"), title=True)
-                or "(title removed by the unsupported-claim filter)")
+        refs = f.get("evidence_refs")
+        t = _model_text(f.get("title"), refs, title=True)
+        if t:
+            return t
+        if _model_text(f.get("title"), refs):
+            return TITLE_ONLY_LABELS
+        return "(title removed by the unsupported-claim filter)"
     return _owner_line(f, f.get("title")) or "(no title)"
 
 
@@ -825,7 +863,7 @@ def _rationale_rows(f, values: Dict[str, str], rationale: Dict[str, Any],
             continue
         text = rationale.get(m)
         text = _owner_line(f, text)
-        rows.append((m, values[m], text, _ident(refs.get(m), 40)))
+        rows.append((m, values[m], text, _id_text(refs.get(m), 40)))
     return rows
 
 
@@ -848,7 +886,8 @@ def _app_name(session: Session) -> str:
 def _missing_mitigations(rv: Dict[str, Any]) -> List[str]:
     """Mitigation gaps that stand: observations only, so a refuted gap ("DEP is enforced by
     policy") is not listed as missing (W1-4 review C3)."""
-    return [_neutral(f["title"].split(":", 1)[1]) for f in rv["observations"]
+    return [_neutral(neutralise_labels(f["title"].split(":", 1)[1], QUOTED_WORDS))
+            for f in rv["observations"]
             if f.get("vuln_type") == "hardening"
             and str(f.get("title") or "").startswith("Missing mitigation")]
 
@@ -1537,7 +1576,9 @@ def _title_of(entry: Dict[str, Any]) -> str:
     if str(entry.get("origin") or "") == "llm":
         t = _model_text(entry.get("title"), entry.get("evidence_refs"))
         return f"\"{_unquote(t)}\"" if t else "(title removed by the unsupported-claim filter)"
-    t = (_trusted_line if _is_analyst(entry) else _neutral)(entry.get("title"))
+    t = (_trusted_line(entry.get("title")) if _is_analyst(entry)
+         else _neutral(neutralise_labels(_one_line(_strip_controls(str(entry.get("title") or ""))),
+                                         QUOTED_WORDS)))
     return f"\"{_unquote(t)}\"" if t else "(no title)"
 
 
@@ -1547,11 +1588,22 @@ def _unquote(text: str) -> str:
     return text.replace('"', "″")
 
 
+_ID_DROP = _re.compile(r"[^A-Za-z0-9.:-]")
+
+
+def _id_text(value: Any, n: int = 40) -> str:
+    """An evidence or finding id printed as text (not in a code span): letters, digits, `.`,
+    `:` and `-` only (E-0001, F-1a2b3c...). A writer's cited id such as `<h2>VERIFIED</h2>` or
+    `__x__` can then open no HTML and no emphasis (W25-6 review M2b); `_ident` keeps `<`, `>`,
+    `/`, `=` and `_` for locations, which are printed in code spans."""
+    return _ID_DROP.sub("", str(value or ""))[:n]
+
+
 def _ids(values: Any, n: int = 40) -> str:
-    """Evidence or finding ids as one comma-separated list of identifier characters."""
+    """Evidence or finding ids as one comma-separated list (`_id_text`)."""
     if not isinstance(values, (list, tuple)):
         values = [values] if values else []
-    return ", ".join(i for i in (_ident(v, n) for v in values) if i)
+    return ", ".join(i for i in (_id_text(v, n) for v in values) if i)
 
 
 def _location_text(loc: Any) -> str:
@@ -1578,7 +1630,7 @@ def _evidence_items(refs: List[Any], index: Dict[str, Any]) -> List[str]:
     from . import evidence as _ev
     out = []
     for r in refs:
-        rid = _ident(r, 40) or "?"
+        rid = _id_text(r, 40) or "?"
         rec = index.get(str(r))
         if rec is None:
             out.append(f"{rid} (not in the evidence store)")
@@ -1591,7 +1643,7 @@ def _evidence_items(refs: List[Any], index: Dict[str, Any]) -> List[str]:
             kind = "not tool output"
         producer = PRODUCER_LABEL.get(str(rec.get("produced_by") or ""), "producer not recorded")
         tool = _ident(rec.get("tool_name"), 60)
-        src = _ident(rec.get("source"), 20) or "?"
+        src = _id_text(rec.get("source"), 20) or "?"
         loc = _location_text(rec.get("location"))
         # Writer-influenced parts (tool name, location) come first, in code spans of identifier
         # characters; the labels ReTrace computed come last.
@@ -1844,7 +1896,7 @@ def _finding_table(f: Dict[str, Any], bucket: str) -> List[str]:
     refs = _ids(f.get("evidence_refs")) or "—"
     conf = f.get("confidence", fx.confidence(f))
     pot = _SEV_LABEL[_band(f.get("potential_severity") or f.get("severity"))]
-    pairs = [(T["fid"], _ident(f.get("id"), 60) or "—"), ("CWE", _cwe_str(f))]
+    pairs = [(T["fid"], _id_text(f.get("id"), 60) or "—"), ("CWE", _cwe_str(f))]
     if bucket == "confirmed":
         pairs += [(T["conf_sev"], _SEV_LABEL[_band(f.get("confirmed_severity")
                                                    or f.get("severity"))]),
@@ -1987,10 +2039,23 @@ def _validation_warnings(session: Session, rv: Dict[str, Any]) -> List[Dict[str,
     """
     original = session.findings
     try:
-        session.findings = rv["confirmed"] + rv["unconfirmed"]
+        # The messages quote each title: the title as the report shows it, before escaping (the
+        # caller neutralises the whole message), so ReTrace's label phrases in it are quoted or
+        # removed as everywhere else, and ReTrace's own words in the message are left alone.
+        session.findings = [{**f, "title": _warning_title(f)}
+                            for f in rv["confirmed"] + rv["unconfirmed"]]
         return fx.validate(session)
     finally:
         session.findings = original
+
+
+def _warning_title(f: Dict[str, Any]) -> str:
+    raw = _one_line(_strip_controls(str(f.get("title") or "")))
+    if _is_model(f):
+        return neutralise_labels(raw, strip=True) or TITLE_ONLY_LABELS
+    if _is_analyst(f):
+        return raw
+    return neutralise_labels(raw, QUOTED_WORDS)
 
 
 #: Appendix B prints at most this many lines of each cited evidence excerpt (W1-8).
@@ -2032,10 +2097,10 @@ def _excerpt_block(rec: Dict[str, Any]) -> List[str]:
     The raw export carries the excerpt exactly.
     """
     from . import evidence as _ev
-    rid = _ident(rec.get("id"), 40) or "?"
+    rid = _id_text(rec.get("id"), 40) or "?"
     lines = _excerpt_lines(rec.get("raw_excerpt"))
     tool = _ident(rec.get("tool_name"), 60)
-    src = _ident(rec.get("source"), 20) or "?"
+    src = _id_text(rec.get("source"), 20) or "?"
     kind = ("runtime observation" if _ev.is_runtime_record(rec)
             else "tool output" if _ev.is_tool_record(rec)
             else "not tool output: text written by the AI model or an analyst")
@@ -2122,9 +2187,10 @@ def _appendices(session: Session, rv: Dict[str, Any]) -> List[str]:
             # neutralised like prose, so it cannot render a bold label or a link in its cell.
             # Id, source and location are the writer's too: identifier characters, prose,
             # and a code span (W1-10 review S4).
-            L.append(_row(_ident(e.get("id"), 40) or "?", _neutral(e.get("source", "?")),
+            L.append(_row(_id_text(e.get("id"), 40) or "?", _neutral(e.get("source", "?")),
                           _code(loc) if loc != "—" else loc,
-                          _neutral(_clip(_one_line(e.get("summary")), 90))))
+                          _neutral(neutralise_labels(_clip(_one_line(e.get("summary")), 90),
+                                                     QUOTED_WORDS))))
         L += [""] + _cited_excerpts(evs, rv)
     else:
         L.append(none_ev if not others else "No evidence record is cited by a finding in this "
@@ -2196,7 +2262,7 @@ def _role_label(role: Any) -> str:
 
 
 def _server_label(server: Any) -> str:
-    name = _ident(server, 40) or "?"
+    name = disarm_emphasis(_re.sub(r"[^A-Za-z0-9_.:-]", "", str(server or ""))[:40]) or "?"
     purpose = SERVER_PURPOSE.get(str(server or ""))
     return f"{purpose} ({name})" if purpose else f"the `{name}` tool"
 
@@ -2301,7 +2367,7 @@ def _coverage_lines(cov: Dict[str, Any], handoff: bool = False) -> List[str]:
                      "waiting for an operator action."
                      + (f" Role `{_ident(r['role'], 40) or '?'}`." if handoff else ""))
     for s in cov["servers_not_connected"]:
-        states = ", ".join(f"{_STATE_WORDS.get(st, _ident(st, 30) or '?')} in {n}"
+        states = ", ".join(f"{_STATE_WORDS.get(st, _id_text(st, 30) or '?')} in {n}"
                            for st, n in sorted(s["states"].items()))
         reasons = "; ".join(_neutral(_clip(_one_line(x), 80)) for x in s["reasons"][:3])
         tool = _server_label(s["server"])
@@ -2661,8 +2727,10 @@ def ai_appendix(text: Any, known: Any = ()) -> List[str]:
             lines.pop()
         L += [f"## {T[key]}", "", AI_LABEL, ""]
         if lines:
-            L += [lead_escape(escape_inline_html(ln, keep_lead_lt=True)) if ln else ""
-                  for ln in _inert_lines(lines)] + [""]
+            # Escaped over the section joined, so code spans are found as CommonMark pairs
+            # backticks across the lines of a paragraph (W25-6 review M2a).
+            joined = escape_inline_html("\n".join(_inert_lines(lines)), keep_lead_lt=True)
+            L += [lead_escape(ln) if ln else "" for ln in joined.split("\n")] + [""]
         elif cut and cut != key:
             L += [_AI_CUT, ""]
         else:
