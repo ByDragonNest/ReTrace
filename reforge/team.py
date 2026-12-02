@@ -38,6 +38,11 @@ LEAD_BRIEF_LABEL = ("[Task from the lead model. Written by the lead AI model, no
 #: project_status and in the role's result, the role in its brief.
 STATIC_PROJECT_NOTE = ("[Static project: the target is never run. Calls that run it are refused "
                        "for every role; the analyst can switch the project to dynamic or auto.]")
+#: Opens a resumed thread that was saved without its brief (by a version that kept only the last
+#: 60 messages).
+RESUMED_THREAD_NOTE = ("[ReTrace: the start of this role's conversation, its original task "
+                       "included, was not saved before the pause. The lead's message at the end "
+                       "says what to continue.]")
 STATIC_ROLE_NOTE = ("[ReTrace: this project is in static analysis mode. Calls that run the target "
                     "are refused. Work from what you can read, and say which runtime check would "
                     "confirm the hypothesis.]")
@@ -304,7 +309,12 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
              list(getattr(session, "loaded_order", []) or []),
              list(getattr(session, "mode_tools", []) or []),
              list(getattr(session, "last_search", []) or []))
-    thread = list(session.role_threads.get(role_name, [])) if resume else []
+    # A thread saved by an older version could start with a result whose call was cut away.
+    thread = (agent.llm_context.paired(list(session.role_threads.get(role_name, [])))[0]
+              if resume else [])
+    if thread and thread[0].get("role") != "user":
+        # Its brief was cut away too: a conversation must open with a user turn.
+        thread = [{"role": "user", "content": RESUMED_THREAD_NOTE}] + thread
     # The brief is the lead MODEL's text, and the lead read role results and the project status,
     # which carry what the target planted. It is the role's instruction, so it is not framed as
     # data, but it is labelled for what it is (not the operator, no approval), and look-alike
@@ -341,6 +351,7 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
     session.last_search = []
     session.active_role = role
     session._call_counts = {}
+    agent.llm_context.reset_floor(session, role_name)     # a new thread: no earlier view cut
     findings_before = len(session.findings)
     await session.emit("role_start", role=role_name,
                        task=agent._cut(agent._evidence_redact(task, session), 500), resume=resume)
@@ -354,7 +365,7 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
                                  system_prompt=lambda base: role_system_prompt(role, base))
         paused = bool(getattr(session, "awaiting_reload", False))
         if paused:
-            session.role_threads[role_name] = session.messages[-60:]
+            session.role_threads[role_name] = thread_to_save(session.messages)
         else:
             session.role_threads.pop(role_name, None)
     finally:
@@ -380,6 +391,41 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
     # outside the frame.
     return head + agent.frame_untrusted(f"role:{role_name}", full, max_chars=_SUMMARY_CAP,
                                        session=session)
+
+
+#: A saved role thread keeps every user message (the lead's briefs) and, of the rest, the newest
+#: messages up to these ceilings: a role paused and resumed many times must not grow the project
+#: record without bound (W2-8 fix round 1).
+THREAD_MAX_MESSAGES = 240
+THREAD_MAX_CHARS = 400_000
+
+
+def thread_to_save(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The conversation a paused role is resumed from (W2-8).
+
+    It used to be the last 60 messages; a role paused after about 30 steps lost the lead's brief
+    (which hypothesis, what counts as proof), and the cut could leave a tool result without its
+    call at the head. Now every user message is kept (the brief first), and of the model turns
+    and results the newest, within THREAD_MAX_MESSAGES and THREAD_MAX_CHARS, cut where a model
+    turn starts so no result loses its call. The model is not sent the thread as stored:
+    `llm_context.shape` builds the view each step and fits it to the budget. W2-12 owns what the
+    resumed role is told."""
+    from . import llm_context
+
+    msgs = list(messages)
+    count, chars, cut = 0, 0, 0
+    for k in range(len(msgs) - 1, -1, -1):
+        if msgs[k].get("role") == "user":
+            continue
+        count += 1
+        chars += llm_context._message_chars(msgs[k])
+        if count > THREAD_MAX_MESSAGES or chars > THREAD_MAX_CHARS:
+            cut = k + 1
+            break
+    while cut < len(msgs) and msgs[cut].get("role") == "tool":
+        cut += 1                                   # never a result without its model turn
+    kept = [m for k, m in enumerate(msgs) if k >= cut or m.get("role") == "user"]
+    return llm_context.paired(kept)[0]
 
 
 def _role_usage(session, role_name: str, usage_from: int, t_role: float) -> Dict[str, Any]:
@@ -505,6 +551,34 @@ def artifact_allowed(session, rec: Dict[str, Any]) -> str:
     return (f"Refused: the {role.get('name', '?')} role may not read artifact "
             f"{(rec or {}).get('id', '?')} (type {(rec or {}).get('type', '?')}). Say in your "
             "result what you need from it; the lead can delegate it to the artifacts role.")
+
+
+def evidence_allowed(session, rec: Dict[str, Any]) -> str:
+    """"" when the active role may read this evidence record again (agent.read_evidence), else
+    why not. Evidence is the memory roles share: a role reads what another role's tools produced
+    (the validator checks a dynamic finding's runtime record). The exception is output of an
+    artifact parser's server (procmon, tshark): it is the uploaded artifact's content, and a role
+    reads that only within its `artifacts:` scope, as with read_artifact. No role: allowed."""
+    role = getattr(session, "active_role", None)
+    if not role:
+        return ""
+    from . import evidence as _evidence
+    rec = rec or {}
+    # Every name the record carries: its server, its source and its tool name, qualified or not
+    # ("procmon_load_xml" names procmon as surely as "procmon__procmon_load_xml" does).
+    words = " ".join(str(x or "") for x in (_evidence.server_of(rec), rec.get("source"),
+                                             rec.get("tool_name"))).lower()
+    servers = [srv for srv in sorted(_artifact_servers()) if srv and srv.lower() in words]
+    if not servers:
+        return ""
+    scope = role.get("artifacts", ARTIFACT_SCOPE_DEFAULT)
+    if scope == "all" or (scope == "routed"
+                          and all(srv in set(role.get("servers") or []) for srv in servers)):
+        return ""
+    server = servers[0]
+    return (f"Refused: {(rec or {}).get('id', '?')} holds {server} output from an uploaded "
+            f"artifact, which the {role.get('name', '?')} role may not read. Say in your result "
+            "what you need from it; the lead can delegate it to the artifacts role.")
 
 
 def tool_allowed(session, qualified: str) -> bool:

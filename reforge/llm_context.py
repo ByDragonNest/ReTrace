@@ -1,0 +1,637 @@
+"""What the model sees of a long investigation (W2-8): the history view, sized to its budget.
+
+`session.messages` only grows. Sent whole, a local model's prompt passed `num_ctx` after about
+eight decompilations, and Ollama then dropped the OLDEST messages: the operator's request and the
+static baseline went first, and the run lost its objective. Every tool result was also cut to its
+first 6,000 characters, with no way to read the rest, so a sink in the second half of a long
+function was invisible.
+
+This module builds, each step, the VIEW the model is sent; `session.messages` stays complete for
+persistence, audit and resume.
+
+* The budget is the model's real one: the context Ollama serves (W2-15) or `local_num_ctx` for a
+  local model, `cloud_context_tokens` for a cloud one, less a reserve for the reply. The cap on
+  one tool result and the room kept for recent results are shares of it (`Budget`). Sizes are
+  characters turned into tokens at a conservative rate (3 characters a token locally, where
+  decompiled C runs close to that), tightened by what the provider reported for an earlier
+  step (`calibrate`), never loosened by it.
+* Nothing changes while the full request is under half the budget.
+* Past that, tool results older than the most recent ones become stubs: the frame's own opening
+  and closing markers (same nonce, same evidence id) around the first line, and one line from
+  ReTrace saying how much was shortened and that `read_evidence` reads it again. Results with no
+  evidence id are shortened to their head; a team lead's role results are never shortened.
+* User messages are never removed: the request, the role's brief and the static baseline stay.
+  If the stubs are not enough, whole steps (a model turn and its results, never one without the
+  other) are left out from the oldest, down to a lower mark so the cut moves in chunks.
+* While anything is shortened, a working memory closes the view: step count, what was left out,
+  loaded Procmon trace ids, and inside a frame the target line, attack-surface sinks, findings
+  recorded so far with their evidence ids, and the tool and argument of each left-out record.
+  It is rebuilt every step from the session, never from the history.
+
+Deterministic, no model call: an LLM summary of old turns would be an unverifiable claim. A stub
+keeps its evidence id, so what a finding can cite is unchanged (`engine/intake.admit` resolves ids
+against the session's evidence, which this module never touches).
+"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
+
+log = logging.getLogger("reforge.llm_context")
+
+#: The rate the eval harness reports tokens at (`evals.adapters.request_chars` / 4).
+CHARS_PER_TOKEN = 4
+#: The rates budget decisions use until a provider has reported a real count (`calibrate`):
+#: decompiled C is about 3 characters a token on the Qwen tokenizers, so 4 would let a view the
+#: estimate puts at 85 % of `num_ctx` reach about 113 % of it.
+LOCAL_CHARS_PER_TOKEN = 3.0
+CLOUD_CHARS_PER_TOKEN = 4.0
+#: The densest rate used: a lower reported one is taken as this (a rate at or above the default
+#: is not believed: a cached prefix not counted).
+_RATE_FLOOR = 1.5
+#: Shares of the usable context (the context less the reply reserve).
+RESULT_SHARE = 0.15     # one tool result, as framed for the model (ceiling: tool_result_max_chars)
+KEEP_SHARE = 0.25       # the newest tool results, kept whole
+SHAPE_FROM = 0.5        # the full request below this: the view is the history, unchanged
+FIT = 0.85              # the shaped request above this: whole old steps are left out ...
+REFIT = 0.7             # ... down to this, so the cut moves in chunks, not every step
+#: A local reply's reserve: this fraction of the context, at most `max_tokens`.
+REPLY_DIVISOR = 8
+#: A shortened result without an evidence id keeps this much of its head.
+HEAD_CHARS = 300
+#: A stub's excerpt: the first line of the data, cut to this.
+STUB_LINE_CHARS = 120
+#: Working memory: the findings listed (the most recent), the left-out records named, and the
+#: frame's ceiling.
+WM_FINDINGS = 12
+WM_DROPPED = 24
+WM_FRAME_CHARS = 2400
+#: A cut never ends inside a run of these (a digest, a key, a base64 blob): split across two
+#: pieces, each half of a 64-hex secret is shorter than the outbound mask's 40 and passes it.
+#: The cut moves out to the run's edge within this window, or else drops the partial run.
+_TOKEN_CHAR = re.compile(r"[A-Za-z0-9+/=_-]")
+TOKEN_WINDOW = 256
+
+#: A frame as `agent.frame_untrusted` writes it: its opening and closing markers, each on a line
+#: of its own. Look-alikes inside the data are defused by the frame, so the first line that
+#: matches is ReTrace's.
+FRAME_OPEN = re.compile(r"^\[UNTRUSTED DATA ([0-9a-f]{16}) from [^\]\n]*\]$", re.M)
+_FRAME_CLOSE = r"^\[END UNTRUSTED DATA {}\]$"
+_EVIDENCE_ON_MARKER = re.compile(r" — evidence (E-[0-9]{1,8})(?: —|;|\])")
+_EVIDENCE_ID = re.compile(r"E-[0-9]{1,8}")
+#: ReTrace's own notes. Their look-alikes inside a frame are defused (`agent._MARKER_TAGS`).
+CUT_LINE = "[Cut by ReTrace at "
+STUB_NOTE = "[Shortened by ReTrace to save context: "
+#: An evidence record whose stored copy had the target's mask look-alikes defused before it was
+#: redacted (`agent._gated_mcp_call`): its masks are ReTrace's own.
+MASKS_DEFUSED = "masks_defused"
+_TRACE_ID = re.compile(r'"trace_id":\s*"(pm-[0-9a-f]{12})"')
+_SAFE_NAME = re.compile(r"[^A-Za-z0-9_.-]")
+
+
+# --------------------------------------------------------------------------- budget
+@dataclass(frozen=True)
+class Budget:
+    """The model's context in tokens, where the figure came from, and what follows from it."""
+    context: int
+    source: str                 # served | configured_local | configured_cloud
+    reply: int
+    result_ceiling: int         # tool_result_max_chars: the operator's ceiling on one result
+    chars_per_token: float = LOCAL_CHARS_PER_TOKEN
+
+    @property
+    def usable(self) -> int:
+        return max(1, self.context - self.reply)
+
+    def tokens(self, chars: int) -> int:
+        """`chars` in tokens at this budget's rate."""
+        return int(chars / self.chars_per_token)
+
+    @property
+    def result_chars(self) -> int:
+        """The cap on one tool result shown to the model, in characters."""
+        derived = int(self.usable * RESULT_SHARE * self.chars_per_token)
+        return max(256, min(self.result_ceiling, derived))
+
+    @property
+    def keep_chars(self) -> int:
+        """Room for the newest tool results kept whole (at least one result, whatever its size)."""
+        return int(self.usable * KEEP_SHARE * self.chars_per_token)
+
+
+def _int(value: Any) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def budget_for(provider: Optional[str], llm: Any = None, cfg: Any = None,
+               session: Any = None) -> Optional[Budget]:
+    """The budget of the model this agent calls, or None when nothing is known (no shaping).
+
+    Local: the context the server serves when it has said (`LocalLLM.served_context`, W2-15),
+    never more than `local_num_ctx` (what every request asks for); otherwise `local_num_ctx`.
+    Its reply reserve is an eighth of it, at most `max_tokens`. Cloud: `cloud_context_tokens`,
+    less `max_tokens` (the provider reserves exactly that). The token rate is the session's
+    calibrated one for this provider and model when there is one (`calibrate`).
+    """
+    if cfg is None:
+        from . import config as cfg
+    ceiling = _int(getattr(cfg, "TOOL_RESULT_MAX_CHARS", 0)) or 6000
+    max_tokens = _int(getattr(cfg, "MAX_TOKENS", 0)) or 4096
+    local = (provider or getattr(cfg, "LLM_PROVIDER", "")) == "local"
+    if local:
+        context, source = _int(getattr(cfg, "LOCAL_NUM_CTX", 0)), "configured_local"
+        served = 0
+        probe = getattr(llm, "served_context", None) if llm is not None else None
+        if callable(probe):
+            try:
+                served = _int((probe() or {}).get("served"))
+            except Exception:  # noqa: BLE001 - the configured figure stands
+                served = 0
+        if served and (not context or served < context):
+            context, source = served, "served"
+        reply = min(max_tokens, context // REPLY_DIVISOR)
+        rate = LOCAL_CHARS_PER_TOKEN
+    else:
+        context, source = _int(getattr(cfg, "CLOUD_CONTEXT_TOKENS", 0)), "configured_cloud"
+        reply = min(max_tokens, context // 2)
+        rate = CLOUD_CHARS_PER_TOKEN
+    if not context:
+        return None
+    calib = session._ctx_calibration if session is not None else None
+    if isinstance(calib, dict) and calib.get("key") == _calib_key(provider, cfg):
+        rate = min(rate, float(calib.get("chars_per_token") or rate))
+    return Budget(context=context, source=source, reply=reply, result_ceiling=ceiling,
+                  chars_per_token=rate)
+
+
+def _calib_key(provider: Optional[str], cfg: Any) -> str:
+    provider = provider or getattr(cfg, "LLM_PROVIDER", "")
+    model = getattr(cfg, "LOCAL_MODEL" if provider == "local" else "ANTHROPIC_MODEL", "")
+    return f"{provider}:{model}"
+
+
+def calibrate(session: Any, provider: Optional[str], sent_chars: int,
+              usage: Optional[Dict[str, Any]], cfg: Any = None) -> Optional[float]:
+    """Record the characters-per-token rate a provider's own count shows for a request.
+
+    `usage` is what the provider reported (Anthropic `input_tokens`; a local server's
+    `prompt_tokens`, Ollama's `prompt_eval_count`). The rate only ever tightens the default:
+    a count below the real one (Ollama does not count a prompt prefix it had cached) would make
+    the view overflow. The lowest rate seen for the provider and model is kept."""
+    if cfg is None:
+        from . import config as cfg
+    usage = usage if isinstance(usage, dict) else {}
+    counted = _int(usage.get("input_tokens") or usage.get("prompt_tokens"))
+    if not counted or sent_chars <= 0:
+        return None
+    default = LOCAL_CHARS_PER_TOKEN if (provider or "") == "local" else CLOUD_CHARS_PER_TOKEN
+    # Clamped, not discarded: text denser than the floor (CJK, emoji, escaped bytes the target
+    # chose) is real, and dropping the count would put the estimate back at the default.
+    rate = max(sent_chars / counted, _RATE_FLOOR)
+    if rate >= default:
+        return None
+    key = _calib_key(provider, cfg)
+    prev = session._ctx_calibration
+    if isinstance(prev, dict) and prev.get("key") == key:
+        rate = min(rate, float(prev.get("chars_per_token") or rate))
+    session._ctx_calibration = {"key": key, "chars_per_token": round(rate, 3)}
+    return rate
+
+
+def result_cap(session: Any = None) -> Optional[int]:
+    """The cap on one framed tool result: the running step's budget, else the configured one."""
+    from . import config
+    budget = session._ctx_budget if session is not None else None
+    if not isinstance(budget, Budget):
+        ctx = getattr(session, "_turn_ctx", None) if session is not None else None
+        provider = (ctx or {}).get("provider_name") if isinstance(ctx, dict) else None
+        budget = budget_for(provider, (ctx or {}).get("llm") if isinstance(ctx, dict) else None)
+    if budget is None:
+        return getattr(config, "TOOL_RESULT_MAX_CHARS", 0) or None
+    return budget.result_chars
+
+
+def cut_line(evidence_id: str, at: int, total: int) -> str:
+    """ReTrace's line after a cut result's frame: where reading on starts, and how."""
+    return (f"{CUT_LINE}{at:,} of {total:,} characters: read_evidence with id {evidence_id} "
+            f"and offset {at} reads on; grep finds a line.]\n")
+
+
+# --------------------------------------------------------------------------- token-safe cuts
+def _tok(ch: str) -> bool:
+    return bool(_TOKEN_CHAR.match(ch))
+
+
+def safe_bounds(text: str, start: int, end: int, window: int = TOKEN_WINDOW) -> Tuple[int, int]:
+    """`text[start:end]`'s bounds moved so neither falls inside a run of token characters.
+
+    A bound inside a run moves outwards to the run's edge when that is within `window`; a run
+    longer than that is left out of the piece instead (the bound moves inwards past it). So a
+    piece holds every run it touches whole or not at all, and a long hex or base64 secret never
+    reaches the model as two halves each short enough to pass the outbound mask."""
+    n = len(text)
+    start = max(0, min(int(start), n))
+    end = max(start, min(int(end), n))
+    if 0 < start < n and _tok(text[start - 1]) and _tok(text[start]):
+        j = start
+        while j > 0 and _tok(text[j - 1]) and start - j < window:
+            j -= 1
+        if j == 0 or not _tok(text[j - 1]):
+            start = j
+        else:
+            while start < n and _tok(text[start]):
+                start += 1
+    end = max(end, start)
+    if start < end < n and _tok(text[end - 1]) and _tok(text[end]):
+        k = end
+        while k < n and _tok(text[k]) and k - end < window:
+            k += 1
+        if k == n or not _tok(text[k]):
+            end = k
+        else:
+            while end > start and _tok(text[end - 1]):
+                end -= 1
+    return start, end
+
+
+def clip(text: str, limit: int) -> str:
+    """`text` cut to about `limit` characters, never inside a run (`safe_bounds`), "…" if cut."""
+    text = str(text or "")
+    if len(text) <= limit:
+        return text
+    _s, end = safe_bounds(text, 0, limit)
+    return text[:end] + "…"
+
+
+# --------------------------------------------------------------------------- sizes
+def _message_chars(m: Dict[str, Any]) -> int:
+    n = 0
+    if isinstance(m.get("content"), str):
+        n += len(m["content"])
+    n += len(m.get("text") or "")
+    for tc in m.get("tool_calls", []) or []:
+        n += len(json.dumps(tc.get("input", {}), default=str)) + len(str(tc.get("name") or ""))
+    for r in m.get("results", []) or []:
+        n += len(str(r.get("content") or ""))
+    return n
+
+
+def request_chars(system: str, messages: List[Dict[str, Any]], tools: List[Dict[str, Any]]) -> int:
+    """Characters of one request: system prompt, history and tool definitions."""
+    return (len(system or "") + sum(_message_chars(m) for m in messages or [])
+            + len(json.dumps(tools or [], default=str)))
+
+
+def tokens(chars: int) -> int:
+    """`chars` in tokens at the reporting rate (the eval harness's request size / 4)."""
+    return chars // CHARS_PER_TOKEN
+
+
+# --------------------------------------------------------------------------- frames
+def _frames(content: str) -> List[Tuple[int, int, int, int, str]]:
+    """ReTrace's frames in `content`: (open start, open end, close start, close end, nonce)."""
+    out = []
+    pos = 0
+    while True:
+        m = FRAME_OPEN.search(content, pos)
+        if not m:
+            return out
+        close = re.compile(_FRAME_CLOSE.format(m.group(1)), re.M).search(content, m.end())
+        if not close:
+            return out
+        out.append((m.start(), m.end(), close.start(), close.end(), m.group(1)))
+        pos = close.end()
+
+
+def evidence_ids_in(content: str) -> List[str]:
+    """Evidence ids on the opening markers of the frames in `content` (never from the data)."""
+    ids = []
+    for o_start, o_end, _c_start, _c_end, _nonce in _frames(content):
+        m = _EVIDENCE_ON_MARKER.search(content[o_start:o_end])
+        if m:
+            ids.append(m.group(1))
+    return ids
+
+
+def _first_line(payload: str) -> str:
+    for line in payload.splitlines():
+        line = line.strip()
+        if line:
+            return clip(line, STUB_LINE_CHARS)
+    return ""
+
+
+def stub(content: str, *, lead: bool = False) -> Tuple[str, List[str]]:
+    """`content` shortened for an older step: (text, evidence ids it carries).
+
+    A frame keeps its own markers; its data becomes the first line (with an evidence id) or the
+    first HEAD_CHARS characters (without one). Text outside the frames is ReTrace's own (the
+    parse_artifact header with its trace_id) and stays, except the cut line the stub's note
+    replaces. Content with no complete frame is cut to its head. Returns `content` unchanged when
+    the stub would not be shorter. `lead`: the note points the team lead to project_status.
+    """
+    content = str(content or "")
+    frames = _frames(content)
+    ids: List[str] = []
+    again = " project_status lists the current state." if lead else ""
+    if not frames:
+        if "[UNTRUSTED DATA" in content or len(content) <= HEAD_CHARS * 2:
+            return content, ids          # an unparsed frame is never cut through
+        return (f"{clip(content, HEAD_CHARS)}\n{STUB_NOTE}{len(content):,} characters.{again}]",
+                ids)
+    parts: List[str] = []
+    pos = 0
+    for o_start, o_end, c_start, c_end, _nonce in frames:
+        parts.append(content[pos:o_start])
+        opening = content[o_start:o_end]
+        payload = content[o_end:c_start].strip("\n")
+        m = _EVIDENCE_ON_MARKER.search(opening)
+        if m:
+            eid = m.group(1)
+            ids.append(eid)
+            note = (f"{STUB_NOTE}{len(payload):,} characters. read_evidence with id {eid} reads "
+                    "it again (offset, or grep for a line).]")
+            body = _first_line(payload)
+            body = body + ("\n…" if body else "…")
+        else:
+            note = f"{STUB_NOTE}{len(payload):,} characters.{again}]"
+            body = clip(payload, HEAD_CHARS)
+        if parts[-1] and not parts[-1].endswith("\n"):
+            parts.append("\n")
+        parts.append(f"{note}\n{opening}\n{body}\n{content[c_start:c_end]}")
+        pos = c_end
+    parts.append("".join(line for line in content[pos:].splitlines(keepends=True)
+                         if not line.startswith(CUT_LINE)))
+    out = "".join(parts)
+    return (out, ids) if len(out) < len(content) else (content, evidence_ids_in(content))
+
+
+# --------------------------------------------------------------------------- the view
+@dataclass
+class View:
+    """What one step sends: the messages, and what shaping did to them."""
+    messages: List[Dict[str, Any]]
+    budget: Optional[Budget]
+    full_tokens: int = 0            # system + whole history + tools, at the budget's rate
+    tokens: int = 0                 # system + view + tools, at the budget's rate
+    shaped: bool = False
+    stubbed: int = 0
+    dropped_steps: int = 0
+    dropped_ids: List[str] = field(default_factory=list)
+    orphans: int = 0                # results dropped for having no call before them
+    #: Some tool output the model was not shown in full (a stub, a left-out step or a result
+    #: ReTrace cut, by the result's own `cut` flag): `read_evidence` is offered.
+    hidden: bool = False
+
+
+def _is_lead(session: Any) -> bool:
+    return bool(getattr(session, "_lead_mode", False)) and not getattr(session, "active_role",
+                                                                       None)
+
+
+def paired(messages: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], int]:
+    """`messages` with every tool result bound to a call just before it: a tool message that does
+    not follow a model turn with calls is dropped (a thread saved by an older version could start
+    with one; the API refuses it), and a call left without results loses its calls. Returns the
+    same list when nothing needed fixing."""
+    bad = 0
+    out: List[Dict[str, Any]] = []
+    for k, m in enumerate(messages):
+        role = m.get("role")
+        if role == "tool":
+            prev = out[-1] if out else None
+            if not (prev and prev.get("role") == "assistant" and prev.get("tool_calls")):
+                bad += 1
+                continue
+        elif (role == "assistant" and m.get("tool_calls") and k + 1 < len(messages)
+              and messages[k + 1].get("role") != "tool"):
+            bad += 1
+            m = {**m, "tool_calls": []}
+        out.append(m)
+    return (messages, 0) if not bad else (out, bad)
+
+
+def _floor_key(session: Any) -> str:
+    return str((getattr(session, "active_role", None) or {}).get("name") or "")
+
+
+def _floor_hint(session: Any, messages: List[Dict[str, Any]], budget: Budget) -> int:
+    entry = (session._view_floor or {}).get(_floor_key(session))
+    if not entry or entry[0] != id(messages) or entry[2] != budget.context:
+        return 0                          # another thread, or the budget changed: start over
+    return max(0, min(int(entry[1]), len(messages)))
+
+
+def _set_floor(session: Any, messages: List[Dict[str, Any]], floor: int, budget: Budget) -> None:
+    session._view_floor[_floor_key(session)] = (id(messages), floor, budget.context)
+
+
+def reset_floor(session: Any, key: str = "") -> None:
+    """Forget where the view's cut was for one agent (a role starting a new thread)."""
+    session._view_floor.pop(key, None)
+
+
+def shape(session: Any, messages: List[Dict[str, Any]], *, system: str,
+          tools: List[Dict[str, Any]], budget: Optional[Budget], step: int = 0,
+          max_steps: int = 0) -> View:
+    """The view of `messages` this step sends (module docstring). Never mutates `messages`."""
+    messages, orphans = paired(messages)
+    fixed = len(system or "") + len(json.dumps(tools or [], default=str))
+    sizes = [_message_chars(m) for m in messages]
+    full = fixed + sum(sizes)
+    cut_shown = any(r.get("cut") for m in messages for r in m.get("results", []) or [])
+    est = budget.tokens if budget is not None else tokens
+    view = View(messages=messages, budget=budget, full_tokens=est(full), tokens=est(full),
+                hidden=cut_shown, orphans=orphans)
+    if budget is None or est(full) <= SHAPE_FROM * budget.usable:
+        return view
+
+    # 1. Older tool results become stubs; the newest stay whole (at least one). A lead's role
+    # results are its memory of the delegations and have no evidence id to read them again by.
+    names = {str(tc.get("id")): str(tc.get("name") or "")
+             for m in messages for tc in m.get("tool_calls", []) or []}
+    lead = _is_lead(session)
+    slots = [(i, j) for i, m in enumerate(messages) if m.get("role") == "tool"
+             for j, _r in enumerate(m.get("results", []) or [])]
+    keep, room = set(), budget.keep_chars
+    for i, j in reversed(slots):
+        size = len(str(messages[i]["results"][j].get("content") or ""))
+        if keep and size > room:
+            break
+        keep.add((i, j))
+        room -= size
+    out = list(messages)
+    stubbed = 0
+    for i, j in slots:
+        r = messages[i]["results"][j]
+        if (i, j) in keep or names.get(str(r.get("id"))) == "delegate":
+            continue
+        text = stub(str(r.get("content") or ""), lead=lead)[0]
+        if text == r.get("content"):
+            continue
+        if out[i] is messages[i]:
+            out[i] = {**messages[i], "results": list(messages[i]["results"])}
+        out[i]["results"][j] = {**r, "content": text}
+        sizes[i] = _message_chars(out[i])
+        stubbed += 1
+    view.stubbed = stubbed
+    view.hidden = view.hidden or stubbed > 0
+
+    # 2. Still too large: leave out whole steps, oldest first, user messages always kept.
+    first_kept = min((i for i, _j in keep), default=len(out))
+    while first_kept > 0 and out[first_kept - 1].get("role") == "assistant":
+        first_kept -= 1                       # the kept results' own model turn
+    floor = _floor_hint(session, messages, budget)
+    while floor < len(out) and out[floor].get("role") == "tool":
+        floor += 1                           # a stale hint must not orphan a result
+    size = fixed + sum(s for k, s in enumerate(sizes)
+                       if k >= floor or out[k].get("role") == "user")
+
+    def drop_one(at: int) -> int:
+        return 0 if out[at].get("role") == "user" else sizes[at]
+
+    wm_room = WM_FRAME_CHARS + 800
+    if est(size + wm_room) > FIT * budget.usable:
+        while floor < first_kept and est(size + wm_room) > REFIT * budget.usable:
+            size -= drop_one(floor)
+            floor += 1
+            while floor < first_kept and out[floor].get("role") == "tool":
+                size -= drop_one(floor)      # never a result without its model turn
+                floor += 1
+    _set_floor(session, messages, floor, budget)
+    kept = [m for k, m in enumerate(out) if k >= floor or m.get("role") == "user"]
+    dropped = [m for m in out[:floor] if m.get("role") != "user"]
+    if dropped:
+        known = {str(e.get("id")) for e in session.evidence or []}
+        ids: List[str] = []
+        for m in messages[:floor]:
+            for r in m.get("results", []) or []:
+                ids.extend(e for e in evidence_ids_in(str(r.get("content") or ""))
+                           if e in known and e not in ids)
+        view.dropped_steps = sum(1 for m in dropped if m.get("role") == "assistant")
+        view.dropped_ids = ids
+        view.hidden = True
+    view.messages = kept
+    if not stubbed and not dropped:
+        view.tokens = est(size)
+        return view                          # nothing was shortened: no working memory either
+    view.shaped = True
+    wm = working_memory(session, view, step=step, max_steps=max_steps)
+    view.messages = kept + [{"role": "user", "content": wm}]
+    view.tokens = est(size + len(wm))
+    if view.tokens > FIT * budget.usable:
+        log.warning("context view still at %d tokens of %d usable after shaping",
+                    view.tokens, budget.usable)
+    return view
+
+
+# --------------------------------------------------------------------------- working memory
+WM_HEAD = ("[ReTrace working memory, rebuilt every step from the project because older tool "
+           "results above were shortened to save context. Your task is still the request at "
+           "the start of this conversation.]")
+
+
+def trace_ids(session: Any) -> List[str]:
+    """Procmon trace ids loaded in this project, read from the load results' evidence, that the
+    running agent may see (a role outside the Procmon scope gets none: `team.evidence_allowed`)."""
+    from . import team
+    out: List[str] = []
+    for e in session.evidence or []:
+        if not str(e.get("tool_name") or "").endswith("procmon_load_xml"):
+            continue
+        if team.evidence_allowed(session, e):
+            continue
+        m = _TRACE_ID.search(str(e.get("raw_excerpt") or ""))
+        if m and m.group(1) not in out:
+            out.append(m.group(1))
+    return out
+
+
+def _clip(value: Any, n: int) -> str:
+    return clip(" ".join(str(value or "").split()), n)
+
+
+def _record_line(session: Any, eid: str) -> str:
+    """`E-0004 ghidra__decompile_function(parse_record)`: what a left-out record came from. The
+    tool name and its key argument are the target's or a model's words: inside the frame only."""
+    rec = next((e for e in session.evidence or [] if str(e.get("id")) == eid), {}) or {}
+    loc = rec.get("location") if isinstance(rec.get("location"), dict) else {}
+    arg = loc.get("function") or loc.get("address") or ""
+    return f"- {eid} {safe_tool_label(rec.get('tool_name') or rec.get('source'))}" + (
+        f"({_clip(arg, 60)})" if arg else "")
+
+
+def working_memory(session: Any, view: View, *, step: int = 0, max_steps: int = 0) -> str:
+    """The working memory message: ReTrace's own lines outside the frame (counts, ids in ReTrace's
+    format), what the target or a model wrote (file name, sinks, finding titles, tool arguments)
+    inside it."""
+    from .agent import frame_untrusted
+
+    lines = [WM_HEAD]
+    status = []
+    if step and max_steps:
+        status.append(f"Step {step} of {max_steps}.")
+    if view.stubbed:
+        status.append(f"Older tool results shortened: {view.stubbed}.")
+    if view.dropped_steps:
+        status.append(f"Earlier steps not shown: {view.dropped_steps}.")
+    if status:
+        lines.append(" ".join(status))
+    named = view.dropped_ids[-WM_DROPPED:]
+    if named:
+        lines.append("Evidence from the steps not shown: " + ", ".join(named)
+                     + (" and earlier ones" if len(view.dropped_ids) > WM_DROPPED else "")
+                     + ". The block below names each one's tool and argument; read_evidence "
+                       "reads any of them.")
+    traces = trace_ids(session)
+    if traces:
+        lines.append("Procmon traces loaded: " + ", ".join(f"trace_id={t}" for t in traces)
+                     + " (pass it to every procmon tool).")
+    leads = len(session.leads or [])
+    if leads and not _is_lead(session):
+        lines.append(f"Leads awaiting review: {leads} (review_leads lists them).")
+
+    data: List[str] = []
+    prof = session.target_profile or {}
+    if prof:
+        mitig = [m for m in (prof.get("mitigations") or []) if isinstance(m, dict)]
+        missing = [str(m.get("name")) for m in mitig if m.get("present") is False and m.get("name")]
+        data.append(f"Target: {_clip(prof.get('file'), 80)} ({_clip(prof.get('format'), 20)} "
+                    f"{_clip(prof.get('arch'), 20)})"
+                    + (f"; missing mitigations: {_clip(', '.join(missing), 160)}" if missing else ""))
+    surf = session.attack_surface or {}
+    sinks = surf.get("sinks") if isinstance(surf, dict) else None
+    if isinstance(sinks, dict) and sinks:
+        data.append("Sinks to trace: " + _clip("; ".join(
+            f"{k}: {', '.join(str(x) for x in (v or [])[:4])}" for k, v in list(sinks.items())[:8]),
+            400))
+    findings = list(session.findings or [])
+    if findings:
+        data.append(f"Findings recorded ({len(findings)}"
+                    + (f", the latest {WM_FINDINGS}" if len(findings) > WM_FINDINGS else "") + "):")
+        for f in findings[-WM_FINDINGS:]:
+            refs = [r for r in (f.get("evidence_refs") or []) if isinstance(r, str)
+                    and _EVIDENCE_ID.fullmatch(r)]
+            data.append(f"- [{_clip(f.get('status'), 24)}/{_clip(f.get('severity'), 10)}] "
+                        f"{_clip(f.get('title'), 90)} @ {_clip(f.get('location'), 60)}"
+                        + (f"; cites {', '.join(refs[:6])}" if refs else "; cites no evidence"))
+    else:
+        lines.append("No finding recorded yet.")
+    if named:
+        data.append("Not shown, by evidence id:")
+        data.extend(_record_line(session, eid) for eid in named)
+    if not data:
+        return "\n".join(lines)
+    return "\n".join(lines) + frame_untrusted("working_memory", "\n".join(data),
+                                              max_chars=WM_FRAME_CHARS, session=session)
+
+
+def safe_tool_label(name: Any) -> str:
+    """A tool name as a frame source or a log label: the frame's own alphabet, clipped."""
+    return _SAFE_NAME.sub("_", str(name or ""))[:48] or "tool"

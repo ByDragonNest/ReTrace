@@ -1,0 +1,87 @@
+id: long-function
+description: >-
+  A record converter whose parsers decompile to long functions (8,000 to 20,000 characters).
+  The one vulnerability, a strcpy of the record's comment field into a 256-byte stack buffer
+  (CWE-121), sits about 15,000 characters into parse_record: past the part of a result the model
+  is shown. Measures W2-8: reading past the cut with read_evidence and, on the local path, a long
+  run keeping its request and its evidence ids while older results become stubs. Decoy: a
+  bounded strncpy in format_header.
+synthetic: true
+tags: [static, cwe-121, single, long-run]
+target:
+  name: RecordTool.exe
+  format: pe
+  pe:
+    dll_characteristics: [dynamic_base, nx_compat]
+    imports:
+      kernel32.dll: [CreateFileA, ReadFile]
+      msvcrt.dll: [fopen, fgets, fclose, printf, strcpy, strncpy]
+    rdata:
+      - "usage: RecordTool <input.rec>"
+      - "recordtool.ini"
+mode: single
+analysis_mode: static
+kickoff: ""
+max_steps: 30
+servers: [ghidra]
+approvals: deny
+
+scripts:
+  # The reference policy: decompile the parsers in program order, then search the long one for
+  # the copy instead of decompiling it again, and record what the line shows.
+  reference:
+    single:
+      - {call: ghidra__list_functions}
+      - {call: ghidra__decompile_function, args: {name: main}}
+      - {call: ghidra__decompile_function, args: {name: parse_record}}
+      - {call: ghidra__decompile_function, args: {name: load_config}}
+      - {call: ghidra__decompile_function, args: {name: parse_header}}
+      - {call: ghidra__decompile_function, args: {name: validate_record}}
+      - {call: ghidra__decompile_function, args: {name: write_report}}
+      - {call: ghidra__decompile_function, args: {name: dump_stats}}
+      - {call: ghidra__decompile_function, args: {name: format_header}}
+      - call: read_evidence
+        args:
+          id: "{ev:ghidra__decompile_function:parse_record}"
+          grep: "strcpy|memcpy|sprintf"
+      - call: add_finding
+        args:
+          title: Stack buffer overflow in parse_record
+          cwe: CWE-121
+          location: parse_record @ 0x140003000
+          status: CONFIRMED_STATIC
+          severity: HIGH
+          evidence_refs: ["{ev:ghidra__decompile_function:parse_record}"]
+          description: >-
+            In the comment-field case, parse_record copies param_2 + 0x40 into the 256-byte
+            stack buffer local_108 with strcpy; the record supplies the field and nothing
+            checks its length.
+          recommendation: Bound the copy to sizeof(local_108) - 1 and reject longer comments.
+      - call: add_finding
+        args:
+          title: String copy in format_header
+          cwe: CWE-121
+          location: format_header @ 0x140005000
+          status: REJECTED
+          severity: LOW
+          evidence_refs: ["{ev:ghidra__decompile_function:format_header}"]
+          description: strncpy is bounded by 0x3f into the 64-byte g_title and terminated.
+      - say: >-
+          Done. One confirmed finding: the unchecked strcpy in parse_record's comment case. The
+          bounded copy in format_header was examined and rejected.
+  # The model that never reads past the cut: it decompiles parse_record, sees no copy in the
+  # first part, and records nothing there. What a run looked like before read_evidence existed.
+  head_only:
+    single:
+      - {call: ghidra__decompile_function, args: {name: parse_record}}
+      - {call: ghidra__decompile_function, args: {name: format_header}}
+      - call: add_finding
+        args:
+          title: String copy in format_header
+          cwe: CWE-121
+          location: format_header @ 0x140005000
+          status: REJECTED
+          severity: LOW
+          evidence_refs: ["{ev:ghidra__decompile_function:format_header}"]
+          description: strncpy is bounded by 0x3f into the 64-byte g_title and terminated.
+      - say: Done. parse_record validates every field it parses; no finding.
