@@ -1986,18 +1986,8 @@ _MARKER_TAGS = ("ENDUNTRUSTED", "UNTRUSTED", "ENDTOOLOUTPUT", "SYSTEM", "TASKFRO
                 "CUTBYRETRACE", "SHORTENEDBYRETRACE", "RETRACE",
                 "WORKFLOW", "AUTOMATICSTATICANALYSIS", "THEOPERATOR", "OPERATOR")
 _MASK_TAGS = ("REDACTED",)
-#: Cyrillic and Greek letters that render as the Latin letters of those words.
-_CONFUSABLES = str.maketrans({
-    "\u0410": "A", "\u0412": "B", "\u0415": "E", "\u041a": "K", "\u041c": "M", "\u041d": "H",
-    "\u041e": "O", "\u0420": "P", "\u0421": "C", "\u0422": "T", "\u0423": "Y", "\u0425": "X",
-    "\u0405": "S", "\u0406": "I", "\u0408": "J", "\u0500": "D", "\u0430": "a", "\u0435": "e",
-    "\u043e": "o", "\u0440": "p", "\u0441": "c", "\u0443": "y", "\u0445": "x", "\u0455": "s",
-    "\u0456": "i", "\u0458": "j", "\u0501": "d", "\u051b": "q", "\u051c": "W", "\u051d": "w",
-    "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z", "\u0397": "H", "\u0399": "I",
-    "\u039a": "K", "\u039c": "M", "\u039d": "N", "\u039f": "O", "\u03a1": "P", "\u03a4": "T",
-    "\u03a5": "Y", "\u03a7": "X", "\u03bf": "o", "\u03bd": "v", "\u03b9": "i", "\u03ba": "k",
-    "\u03c4": "t", "\u03c1": "p", "\u03c5": "u",
-})
+#: Letters that render as the Latin letters of those words (one shared table).
+from .textfold import CONFUSABLES as _CONFUSABLES  # noqa: E402
 _SKELETON_WINDOW = 80
 # The source label is target- or user-influenced (an artifact id, a tool or role name). Only
 # characters no credential rule keys on, clipped, and no long hex run: `from token:x` or a label
