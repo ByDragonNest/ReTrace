@@ -138,6 +138,34 @@ def test_redact_patterns():
     assert redact.mask("") == ""
 
 
+def test_redact_default_closes_the_w25_gaps():
+    """W25-1: the default (outbound) profile masks what used to leave the host in clear: a hex
+    run glued to a letter (M-06), `cred=`, `PASS x`, `password -> x`, look-alike key names, a
+    split JWT, PuTTY and `strings`-row key bodies (R1-41). Every mask in the output is whole."""
+    hexrun = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+    cases = {
+        f"digest_{hexrun}": hexrun[:20],
+        "cred=Hunter2!x": "Hunter2!x",
+        "USER bob\r\nPASS Hunter2!x\r\n": "Hunter2!x",
+        "password -> Hunter2!x": "Hunter2!x",
+        "\u0440\u0430ssword: Hunter2!x": "Hunter2!x",
+        "eyJh" "bGciOiJIUzI1NiJ9\n.eyJzdWIiOiIxMjM0In0\n.dozjgNryP4J3jVmNHl0w5N_XgL0n3": "dozjgNry",
+        "Public-Lines: 1\nAAAAB3Nz\nPrivate-" "Lines: 1\nAAABAQDk9Lw2Rz7Hq1Tn5Vb8Xc3Ys6Mf0Ga4Pj2Ue7\n"
+        "Private-MAC: 00": "AAABAQDk",
+        '00403000: "-----BEGIN PRIVATE' ' KEY-----"\n00403024: "MIIEvQIBADANBgkqhkiG9w0BAQEF'
+        'AASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj"': "MIIEvQ",
+        "--password .sk-" "ABCDEFGHIJKLMNOPQRS": "ABCDEFGHIJKLMNOPQRS",
+    }
+    for text, secret in cases.items():
+        out = redact.redact(text)
+        assert secret not in out, (text, out)
+        assert "[REDACTED]" in out and " len=" not in out and "hmac:" not in out, (text, out)
+    # Decompiled code and addresses stay.
+    for code in ("FUN_00401000(0x140001040);", "  uVar1 = param_1->password->len;",
+                 'sprintf(buf, "PASS %s\\r\\n", pw);', "#define PASS 1", "sacred=Hunter2!x"):
+        assert redact.redact(code) == code
+
+
 # ----------------------- 1.3 dedup / merge / validate -----------------------
 def test_finding_update_on_match():
     """A second add with the same (title, location) updates in place instead of appending."""
