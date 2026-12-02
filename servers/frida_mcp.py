@@ -438,8 +438,16 @@ atexit.register(kill_spawned)
 
 
 def _on_terminate(signum, _frame) -> None:
+    """Kill the spawned processes, then end at once. Not `raise SystemExit`: the signal can land
+    inside code that catches SystemExit (the reforge import guard in fuzz_mcp does), and the
+    server would keep running after it was told to stop."""
     kill_spawned()
-    raise SystemExit(128 + int(signum))
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:  # noqa: BLE001 - closed pipes on the way out
+        pass
+    os._exit(128 + int(signum))
 
 
 def install_signal_handlers() -> None:

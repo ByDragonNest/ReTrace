@@ -493,7 +493,10 @@ unsigned arm64 slice. A Frida trace starts with an `instrumented:` line giving t
 SHA-256, device and inode of the file it verified; its `signing` identifier and team id are read
 from the file and marked `"verified": false`, because anyone can sign with any name.
 
-These checks narrow the choice of program; they are not the control. Known gaps: a modified
+These checks narrow the choice of program; they are not the control. The name check in
+particular guards against a model steered into running a system tool; it is not a security
+boundary. If the product under assessment happens to carry such a name (a vendor's patched
+`scp`, say), copy it under another name inside the target root and point at the copy. Known gaps: a modified
 copy of an interpreter (one byte changed), an Apple binary re-signed ad hoc (which clears the
 platform flag), interpreters installed off PATH by pyenv, conda, nvm or uv, Microsoft-signed
 Windows binaries (most of System32 is catalog-signed, which an in-process check cannot read),

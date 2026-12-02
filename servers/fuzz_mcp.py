@@ -84,11 +84,16 @@ def _retrace_roots() -> List[str]:
         if not root:
             return []
         from reforge import workspace
-
+    except SystemExit:
+        # Only around the import: ReTrace refuses to load an unreadable settings.json by raising
+        # SystemExit there. Fail closed: only the roots in this server's environment remain.
+        # (frida's SIGTERM handler ends the process with os._exit, which nothing can swallow.)
+        return []
+    except Exception:  # noqa: BLE001 - a broken reforge must not take the server down
+        return []
+    try:
         return [str(workspace.workspace_dir())] + [str(p) for p in workspace.allowed_roots()]
-    except (Exception, SystemExit):  # noqa: BLE001 - a broken reforge must not take the server down
-        # SystemExit too: ReTrace refuses to load an unreadable settings.json by raising one at
-        # import. Fail closed: only the roots named in this server's environment remain.
+    except Exception:  # noqa: BLE001 - a broken reforge must not take the server down
         return []
 
 
@@ -231,7 +236,11 @@ def confine_binary_stat(binary: str, purpose: str = "triage"
     for name in {os.path.basename(binary), os.path.basename(real)}:
         if _INTERPRETER.fullmatch(name.lower()):
             return None, (f"refused: {name} is an interpreter or launcher, which runs whatever "
-                          f"its arguments say. {point}"), None
+                          f"its arguments say. {point} If this file IS the product under "
+                          f"assessment (a vendor's own build of {name}, say), copy it under "
+                          "another name inside the target root and point at the copy: the name "
+                          "check guards against a model steered into running a system tool, "
+                          "not against the target itself."), None
     # Every check below reads ONE open file: its fstat, its header, its signature, its hash. A
     # file swapped in at the path between two checks cannot pass half of them.
     try:
