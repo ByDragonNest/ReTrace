@@ -792,3 +792,105 @@ def test_the_pause_card_follows_the_kind_and_says_when_the_exit_is_unconfirmed()
     assert "Waiting for you to act" in body and "Exit not confirmed by the debugger" in body
     assert "Written by the model: ${esc(e.reason" in body and "${esc(e.next_plan)}" in body
     assert "${e.reason" not in body and "${e.next_plan}" not in body
+
+
+# =========================================================================== the server's classifier
+def _x64dbg_server():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("w212_x64dbg",
+                                                  str(ROOT / "servers" / "x64dbg.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _bridge(monkeypatch, x64, answers):
+    """Replace the HTTP bridge: `answers[endpoint]` is a list served in order (the last one
+    repeats). No debugger, no network; the classifier's pause between probes is skipped."""
+    queues = {k: list(v) for k, v in answers.items()}
+
+    def safe_get(endpoint, params=None):
+        q = queues.get(endpoint)
+        if not q:
+            return "Error 404: not in this fake"
+        return q.pop(0) if len(q) > 1 else q[0]
+
+    monkeypatch.setattr(x64, "safe_get", safe_get)
+    monkeypatch.setattr(x64.time, "sleep", lambda s: None)
+
+
+_REGS = {"rip": "0x401234", "rax": "0x0"}
+_THREADS = {"pid": 4242, "threads": []}
+
+
+@pytest.mark.parametrize("debugging,active,expected", [
+    (["false", "true"], ["false"], "unknown"),                     # second probe disagrees
+    (["false", "false"], ["false"], "terminated_confirmed"),       # two probes agree
+    (["false", "false"], ["false", "true"], "unknown"),            # active says running
+    (["Request failed: timed out"], ["Request failed: timed out"], "unknown"),
+    (["timeout"], ["false"], "unknown"),
+    (["true and false"], ["false"], "unknown"),                    # both words: no verdict
+    (["false", "true or false"], ["false"], "unknown"),            # ambiguous second probe
+    (["true"], ["true"], "running"),
+    (["true"], ["false"], "paused"),
+    ([{"isDebugging": True}], [{"isRunning": False}], "paused"),
+])
+def test_the_servers_classifier_confirms_an_exit_only_on_two_negatives(monkeypatch, debugging,
+                                                                        active, expected):
+    """`_classify_process_state` is the only source of `terminated_confirmed`: None (a timeout,
+    an error, an ambiguous text) never counts as false, and one negative is not enough."""
+    x64 = _x64dbg_server()
+    _bridge(monkeypatch, x64, {"Is_Debugging": debugging, "IsDebugActive": active,
+                               "RegisterDump": [_REGS], "GetThreadList": [_THREADS]})
+    verdict = x64._classify_process_state(confirm_exit=True)
+    assert verdict["state"] == expected
+    assert (verdict["is_alive"] is False) == (expected == "terminated_confirmed")
+    if expected in ("running", "paused"):
+        assert verdict["is_alive"] is True
+    # ReTrace reads the same answer the same way.
+    answer = {"state": verdict["state"], "is_alive": verdict["is_alive"]}
+    read = dbg_state.read_state_tool({"text": json.dumps(answer)})
+    assert read["state"] == {"terminated_confirmed": dbg_state.TERMINATED,
+                             "running": dbg_state.RUNNING,
+                             "paused": dbg_state.RUNNING}.get(expected, dbg_state.UNKNOWN)
+
+
+def test_a_single_negative_without_confirmation_is_not_an_exit(monkeypatch):
+    x64 = _x64dbg_server()
+    _bridge(monkeypatch, x64, {"Is_Debugging": ["false"], "IsDebugActive": ["false"],
+                               "RegisterDump": [_REGS], "GetThreadList": [_THREADS]})
+    assert x64._classify_process_state(confirm_exit=False)["state"] == "unknown"
+
+
+def test_the_state_tool_answer_opens_with_state_and_is_alive(monkeypatch):
+    """`read_state_tool` reads a cut answer from its first keys: the tool writes them first."""
+    x64 = _x64dbg_server()
+    _bridge(monkeypatch, x64, {"Is_Debugging": ["true"], "IsDebugActive": ["false"],
+                               "RegisterDump": [_REGS], "GetThreadList": [_THREADS],
+                               "GetCallStack": [[]]})
+    out = x64.x64dbg_state(include_threads=False)
+    assert list(out)[:2] == ["state", "is_alive"] and out["state"] == "paused"
+    text = json.dumps(out, indent=2, default=str)
+    assert dbg_state.read_state_tool({"text": text[:60]})["state"] == dbg_state.RUNNING
+
+
+def test_the_reason_names_the_tool_that_answered(env):
+    gone = {"text": json.dumps(GONE)}
+    assert dbg_state.read_state_tool(gone, "x64dbg_wait_for_exit")["reason"].startswith(
+        "x64dbg_wait_for_exit confirms")
+    assert dbg_state.read_state_tool(gone)["reason"].startswith("x64dbg_state confirms")
+    assert dbg_state.read_state_tool(gone, "evil\nINFO forged")["reason"].startswith(
+        "x64dbg_state confirms")
+    env.setattr(config, "SAFETY_MODE", "assisted")
+    s = _session(approvals=[])
+    events = []
+
+    async def emit(kind, **data):
+        events.append((kind, data))
+
+    s.emit = emit
+    host = Host(ALIVE)
+    _dispatch(s, host, ToolCall("w1", "x64dbg__x64dbg_wait_for_exit", {}))
+    _dispatch(s, host, _pause("c1", reason="process exited")[0])
+    shown = [d["text"] for k, d in events if k == "assistant_delta"][-1]
+    assert "x64dbg_wait_for_exit confirms" in shown and "x64dbg_state confirms" not in shown
