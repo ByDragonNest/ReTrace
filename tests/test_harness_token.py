@@ -430,6 +430,20 @@ def test_refused_sign_ins_are_rate_limited_but_a_valid_link_always_works(app_sta
     assert not [r for r in caplog.records if "sign-in" in r.getMessage() and r.levelno >= 20]
 
 
+def test_a_non_ascii_sign_in_attempt_is_refused_and_counted_not_a_500(app_state):
+    """Round 3: `secrets.compare_digest` raised TypeError on a non-ASCII `?token=`, answering 500
+    with a traceback before the failure limiter counted it."""
+    with _client(app_state) as c:
+        for i in range(app_state._SIGN_IN_FAILURES_PER_MINUTE // 2):
+            r = c.get("/", params={"token": f"jeton-\u00e9t\u00e9-{i}"})
+            assert r.status_code == 200 and "reforge_token=" not in r.headers.get("set-cookie", "")
+            r = c.get("/", params={"login": f"\u0661\u0662\u0663.\u00f1{i}.\u00fc"})
+            assert r.status_code == 200 and "reforge_token=" not in r.headers.get("set-cookie", "")
+        assert c.get("/", params={"token": "\u00e9"}).status_code == 429, "counted as failures"
+        good = c.get(f"/?login={auth.mint_login_code(config.AUTH_TOKEN)}")
+        assert good.status_code == 303
+
+
 def test_the_sign_in_link_is_printed_not_logged_and_names_the_served_address(
         app_state, capsys, caplog, monkeypatch):
     monkeypatch.setenv(app_state.SERVE_HOST_ENV, "127.0.0.1")
@@ -659,6 +673,30 @@ def test_numbers_under_a_secret_key_and_odd_keys_are_masked():
     assert out['pa"ss'] == _MASK and out["we\\ird"] == _MASK
     assert SECRET not in json.dumps(out) and out[_MASK] == _MASK
     assert out["note"] is None and n == 6
+
+
+def test_project_ids_stay_and_one_time_codes_are_masked():
+    """Round 3: `session_id` is a project id in ReTrace's API (jobs, approvals) and was masked,
+    so the harness could not tell its jobs apart; real session secrets stay masked. One-time
+    codes the rules did not know by name (`otp`, `totp`, `mfa_code`, ...) left as they were."""
+    from reforge.redact import _MASK, redact
+
+    out, _n = harness.redact_json({
+        "session_id": "0a1b2c3d4e5f", "session_a": "0a1b2c3d4e5f", "project_id": "0a1b2c3d4e5f",
+        "jobs": [{"session_id": "0a1b2c3d4e5f", "id": "J-1"}],
+        "sessionid": "abcdef123456", "session_token": "zzz-yyy-xxx",
+        "otp": "123456", "totp": 482913, "mfa_code": "654321", "verification_code": "777888",
+        "one_time_code": "111222", "2fa_code": "999000", "topic": "x", "photo": "y"},
+        redact, _MASK)
+    assert out["session_id"] == out["session_a"] == out["project_id"] == "0a1b2c3d4e5f"
+    assert out["jobs"][0]["session_id"] == "0a1b2c3d4e5f"
+    assert out["sessionid"] == out["session_token"] == _MASK
+    for key in ("otp", "totp", "mfa_code", "verification_code", "one_time_code", "2fa_code"):
+        assert out[key] == _MASK, key
+    assert out["topic"] == "x" and out["photo"] == "y"
+    odd, _n = harness.redact_json({"session_id": "not an id password=hunter2hunter2"},
+                                  redact, _MASK)
+    assert "hunter2" not in json.dumps(odd)
 
 
 def test_redaction_keeps_the_json_and_masks_whole_values():
