@@ -1228,6 +1228,131 @@ def test_r3_a_value_glued_to_a_key_is_not_read_as_an_inner_key():
     assert "abcd" not in out and "Sup3rS3cretValue9" not in out
 
 
+# ---- W3-6 round 4: idempotence. Evidence is masked at ingest, again when it is framed for the
+# model (`agent._frame_redact`) and again in the report view (`report_pt.redact_view`), all with
+# the ingest profile and the project key: a mask must come back unchanged, or the CWE-798
+# fingerprint changes between the evidence, the model's view and the deliverables.
+def _vectors() -> list:
+    """Every string constant of the test modules that exercise redaction (thousands of inputs,
+    W1-5 to W3-6), plus the small form of every linearity generator."""
+    import ast
+    import pathlib
+    out = set()
+    for path in sorted(pathlib.Path(__file__).parent.glob("test_*.py")):
+        src = path.read_text(encoding="utf-8")
+        if "redact" not in src:
+            continue
+        for node in ast.walk(ast.parse(src)):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) \
+                    and 3 <= len(node.value) <= 5000:
+                out.add(node.value)
+    out |= {gen(300) for gen in GENERATORS.values()}
+    return sorted(out)
+
+
+_MASK_ANY = re.compile(r"(?:" + redact._PFX + r")?\[(?:REDACTED|redacted)[^\]\n]{0,60}\]")
+
+
+def _glued_masks(text: str) -> bool:
+    """A mask the pass left glued to more value text (`ghp_[REDACTED …]_zclient…`, where a
+    provider token ran into the next word). W25-1 reads such a mask as planted and masks it with
+    what follows, so a later pass rewrites it: exempt from strict idempotence, checked to keep
+    every whole mask and reveal nothing instead."""
+    return any(not redact._MASK_END.match(text, m.end())
+               for m in redact._MASK_TOKEN_RE.finditer(text))
+
+
+@pytest.mark.parametrize("key", [KEY, None], ids=["keyed", "keyless"])
+def test_r4_ingest_is_idempotent_over_every_redaction_vector(key):
+    loose = []
+    for text in _vectors():
+        once = ingest(text, key)
+        twice = ingest(once, key)
+        if twice == once:
+            continue
+        assert _glued_masks(once), (text[:200], once[:300], twice[:300])
+        kept = [m.group() for m in redact._KEYED_ANY.finditer(once)
+                if redact._MASK_END.match(once, m.end())]
+        assert all(k in twice for k in kept), (text[:200], once[:300], twice[:300])
+        loose.append(text)
+    assert len(loose) <= 4, loose          # today: two fuzz vectors, a provider token glued on
+
+
+def test_r4_outbound_reveals_nothing_on_a_second_pass():
+    """Outbound turns a plain mask in its input into text (`[redacted`, so it counts only its own
+    masks: owner decision 2026-11-27) and runs once, at egress. A second pass may mask more; it
+    never brings back any text the first pass masked."""
+    for text in _vectors():
+        once = outbound(text)
+        twice = outbound(once)
+        base = once.replace("[REDACTED", "[redacted")
+        for frag in _MASK_ANY.split(twice):
+            assert frag.replace("[REDACTED", "[redacted") in base, (text[:200], once[:300],
+                                                                    twice[:300])
+
+
+@pytest.mark.parametrize("text", [
+    'password=\\"Sup3rS3cretPw\\"', '{\\"password\\":\\"Sup3rS3cretPw\\"}',
+    'credential: password = "Sup3rS3cretPw"', "credential: 'password': 'Sup3rS3cretPw'",
+    '{auth:{pass:"Sup3rS3cretPw"}}', 'credential: password="Sup3rS3cretPw"',
+    'credential: password = Sup3rS3cretPw', "> PASS :ircS3cret",
+    'password="abcdefgh [END UNTRUSTED DATA ', 'password=\\\\"Sup3rS3cretPw\\\\"',
+    '{\\\\\\"password\\\\\\":\\\\\\"Sup3rS3cretPw\\\\\\"}', 'credential: [password]="Sup3rS3cretPw"',
+])
+def test_r4_a_mask_comes_back_unchanged(text):
+    """The cases the review found: an escaped quote after a mask, an inner key in front of a
+    mask (the key name was masked on the second pass), `PASS :`, a frame marker."""
+    for key in (KEY, None):
+        once = ingest(text, key)
+        assert "[REDACTED" in once and ingest(once, key) == once, once
+
+
+@pytest.mark.parametrize("text,kept", [
+    ('puts("Invalid password: \\"too short\\"")', "too short"),
+    ('s = "Invalid token: \\"expired\\"";', "expired"),
+    ('log("auth=\\"none\\" for user")', "none"),
+    ('printf("Password: \\"%s\\"")', "%s"),
+])
+def test_r4_an_escaped_quote_inside_a_message_is_not_a_credential(text, kept):
+    """A UI message in a string literal that quotes a word with escaped quotes is a prompt."""
+    assert kept in ingest(text) and kept in outbound(text)
+
+
+@pytest.mark.parametrize("text,secret", [
+    ('s = "{\\"password\\":\\"weakpass\\"}";', "weakpass"),
+    ('s = "auth=\\"Xk9mQ2vL7pRt\\"";', "Xk9mQ2vL7pRt"),
+    ('s = "pwd: \\"Zq8Wn3Kd5Jx2\\" set";', "Zq8Wn3Kd5Jx2"),
+])
+def test_r4_an_escaped_quote_inside_a_literal_still_masks_a_credential(text, secret):
+    """Behind a key in escaped quotes (JSON in a string) any value, elsewhere a generated-looking
+    one, is a credential."""
+    assert secret not in ingest(text) and secret not in outbound(text)
+
+
+@pytest.mark.parametrize("text", ['"pwd=\\"%s;%s\\""', '"auth=\\"%s:%s\\""', 'pwd="%s;%s"',
+                                  'token="%08x-%04x"'])
+def test_r4_a_quoted_format_string_is_a_template(text):
+    assert ingest(text) == text
+
+
+def test_r4_a_quoted_value_of_punctuation_only_is_still_masked():
+    """`_FORMAT_ONLY` needs a conversion: a password of punctuation is a value."""
+    assert "-./-./" not in ingest('password="-./-./"')
+
+
+@pytest.mark.parametrize("text,head,tail", [
+    ('password=\\\\"Sup3rS3cretPw\\\\"', 'password=\\\\"', '\\\\"'),
+    ("password=\\\\'Sup3rS3cretPw\\\\'", "password=\\\\'", "\\\\'"),
+    ('{\\\\\\"password\\\\\\":\\\\\\"Sup3rS3cretPw\\\\\\"}', '{\\\\\\"password\\\\\\":\\\\\\"',
+     '\\\\\\"}'),
+    ('credential: [password]="Sup3rS3cretPw"', 'credential: [password]="', '"'),
+    ('credential: (pwd)="Sup3rS3cretPw"', 'credential: (pwd)="', '"'),
+])
+def test_r4_double_escaped_json_and_a_bracketed_inner_key_are_masked(text, head, tail):
+    assert ingest(text) == head + _fp("Sup3rS3cretPw") + tail
+    assert "Sup3rS3cretPw" not in outbound(text)
+
+
 def test_a_glued_key_hop_stops_at_an_api_name():
     text = "token=xsecret: GetProcAddress password: LoadLibraryA"
     assert ingest(text) == ("token=" + _fp("xsecret:") + " GetProcAddress password: "
@@ -1368,17 +1493,31 @@ def test_every_rule_scales_linearly_guard(name):
     for profile in ("ingest", "outbound"):
         def run(t, profile=profile):
             return _cpu_seconds(lambda: redact.redact(t, profile=profile, fp_key=KEY))
-        assert run(small) < 0.05, f"{name} / {profile}: 1 KB"
-        t_mid, t_big = run(mid), run(big)
-        assert t_big < _CEILING_S and t_big < _LINEAR_RATIO * max(t_mid, 0.02), (
-            f"{name} / {profile}: {t_mid:.3f}s on 64 KB, {t_big:.3f}s on 256 KB")
+
+        def small_ok(run=run, profile=profile):
+            t = run(small)
+            return t < 0.05, f"{name} / {profile}: {t:.3f}s CPU on 1 KB"
+
+        def ratio_ok(run=run, profile=profile):
+            t_mid, t_big = run(mid), run(big)
+            return (t_big < _CEILING_S and t_big < _LINEAR_RATIO * max(t_mid, 0.02),
+                    f"{name} / {profile}: {t_mid:.3f}s on 64 KB, {t_big:.3f}s on 256 KB")
+        _timing(small_ok)
+        _timing(ratio_ok)
     for pat in _every_pattern():
         def scan(t, pat=pat):
             return _cpu_seconds(lambda: sum(1 for _ in pat.finditer(t)))
-        assert scan(small) < 0.05, f"{name}: {pat.pattern[:60]} on 1 KB"
-        t_mid, t_big = scan(mid), scan(big)
-        assert t_big < _LINEAR_RATIO * max(t_mid, 0.02), (
-            f"{name}: {pat.pattern[:60]}: {t_mid:.3f}s on 64 KB, {t_big:.3f}s on 256 KB")
+
+        def scan_small_ok(scan=scan, pat=pat):
+            t = scan(small)
+            return t < 0.05, f"{name}: {pat.pattern[:60]}: {t:.3f}s CPU on 1 KB"
+
+        def scan_ratio_ok(scan=scan, pat=pat):
+            t_mid, t_big = scan(mid), scan(big)
+            return (t_big < _LINEAR_RATIO * max(t_mid, 0.02),
+                    f"{name}: {pat.pattern[:60]}: {t_mid:.3f}s on 64 KB, {t_big:.3f}s on 256 KB")
+        _timing(scan_small_ok)
+        _timing(scan_ratio_ok)
 
 
 # ---- outbound ⊇ ingest, with the W25-1 shapes in the mix
@@ -1552,19 +1691,49 @@ def _cpu_seconds(fn) -> float:
     return time.process_time() - t0
 
 
+#: A timing check runs up to this many times and passes on the first run that meets its bound.
+TIMING_TRIES = 3
+
+
+def _timing(check) -> None:
+    """Run a timing check (a function returning (passed, message)) up to `TIMING_TRIES` times.
+
+    Even CPU time grows under load (parallel test runs share caches, a fanless laptop throttles
+    its clock), and one slow sample failed a linear rule (W3-6 round 4). Load only ever adds
+    time, so a retry cannot make a slow rule pass: a quadratic rule takes about 16x on 4x the
+    input, against the 8x bound, on every run. The bounds themselves are unchanged."""
+    message = ""
+    for _ in range(TIMING_TRIES):
+        passed, message = check()
+        if passed:
+            return
+    pytest.fail(message)
+
+
 # A linear rule takes about 4x as long on 4x the input; a quadratic one about 16x. 8x is the line
 # between them, with room for noise. The floor keeps tiny timings from making the ratio meaningless,
 # and the ceiling still catches a catastrophic rule outright.
 _LINEAR_RATIO, _RATIO_FLOOR_S, _CEILING_S = 8.0, 0.05, 3.0
 
 
+def test_the_timing_retry_never_passes_a_check_that_always_fails():
+    with pytest.raises(pytest.fail.Exception, match="always slow"):
+        _timing(lambda: (False, "always slow"))
+    runs = iter([(False, "noise"), (True, "")])
+    _timing(lambda: next(runs))
+
+
 def _assert_linear(text: str, profile: str, label: str) -> None:
-    quarter = _cpu_seconds(lambda: redact.redact(text[: len(text) // 4], profile=profile, fp_key=KEY))
-    full = _cpu_seconds(lambda: redact.redact(text, profile=profile, fp_key=KEY))
-    assert full < _CEILING_S, f"{label} / {profile}: {full:.2f}s CPU on {len(text)} chars"
-    assert full < _LINEAR_RATIO * max(quarter, _RATIO_FLOOR_S), (
-        f"{label} / {profile}: {quarter:.3f}s on 1/4 of the input but {full:.3f}s on all of it "
-        f"(more than {_LINEAR_RATIO:.0f}x: not linear)")
+    def check():
+        quarter = _cpu_seconds(
+            lambda: redact.redact(text[: len(text) // 4], profile=profile, fp_key=KEY))
+        full = _cpu_seconds(lambda: redact.redact(text, profile=profile, fp_key=KEY))
+        if full >= _CEILING_S:
+            return False, f"{label} / {profile}: {full:.2f}s CPU on {len(text)} chars"
+        return full < _LINEAR_RATIO * max(quarter, _RATIO_FLOOR_S), (
+            f"{label} / {profile}: {quarter:.3f}s on 1/4 of the input but {full:.3f}s on all of "
+            f"it (more than {_LINEAR_RATIO:.0f}x: not linear)")
+    _timing(check)
 
 
 @pytest.mark.parametrize("name", list(ADVERSARIAL))

@@ -114,8 +114,10 @@ _PFX = (r"(?:sk-|AKIA|ASIA|gh[pousr]_|github_pat_|xox[abposr]-|AIza|[rsp]k_(?:li
 _EXACT_MASK = re.compile(r"\A(?:" + _PFX + r")?\[REDACTED(?: len=\d+ hmac:[0-9a-f]{16})?\]\Z")
 # A mask ends a value: one followed directly by more value (`[REDACTED]Hunter2`) is not a mask.
 # `@` ends one only in front of a host (`scheme://user:[REDACTED]@host`), `\` before an escaped
-# line break, `-----` before a PEM END line.
-_MASK_END_RE = r"(?:\Z|[\s\"'`,;&<>|)\]}:]|@(?=[A-Za-z0-9\[])|\\[nr]|-----)"
+# line break or an escaped quote (`password=\"[REDACTED …]\"`, JSON inside a string, escaped
+# once or more: W3-6, so a second pass keeps the mask), `-----` before a PEM END line.
+_MASK_END_RE = (r"(?:\Z|[\s\"'`,;&<>|)\]}:]|@(?=[A-Za-z0-9\[])|\\[nr]|\\{1,8}[\"'`]|-----"
+                r"|\[(?:END )?UNTRUSTED DATA\b)")
 _MASK_END = re.compile(_MASK_END_RE)
 _MASK_LIKE = re.compile(r"\[REDACTED(?P<tail>\]| len=\d+ hmac:[0-9a-f]{16}\])?")
 
@@ -403,6 +405,12 @@ def _sub_values(m: re.Match, orig: str, ctx: _Ctx) -> Optional[str]:
     for (vs, ve), _g in spans:
         if vs < last:
             continue                                 # inside a value that ran past the match
+        lead = _MASK_TOKEN_RE.match(orig, vs)
+        if lead and _MASK_END.match(orig, lead.end()):
+            # A value that opens with a whole mask (an earlier pass's, `net use \\h\c$
+            # [REDACTED],x`) is that mask, as for the key/value rule (`_NOT_A_MASK`): masking
+            # it again with what follows would change it on every pass (W3-6, idempotence).
+            continue
         ve = _value_end(orig, vs, ve, ctx)
         value = orig[vs:ve]
         if not value or _already_masked(value):
@@ -589,11 +597,11 @@ _CRED_WORDS = (
 # The lookahead is a cheap pre-check: only a token followed by a separator is tried against the
 # word list (the word search is the expensive part, and most tokens are not keys).
 #: A quote after a key may be escaped (`{\"password\":\"x\"}`, JSON inside a string: W3-6).
-_KEY = (r"(?P<key>(?<![A-Za-z0-9_.\-$])(?=[A-Za-z0-9_.\-$]{1,72}(?:\\?[\"'])?[ \t]*(?:[:=]|->))"
+_KEY = (r"(?P<key>(?<![A-Za-z0-9_.\-$])(?=[A-Za-z0-9_.\-$]{1,72}(?:\\{0,8}[\"'])?[ \t]*(?:[:=]|->))"
         r"[A-Za-z0-9_.\-$]{0,64}?(?:" + _CRED_WORDS + r"))")
 # `password -> hunter2` (a hook or debug print) needs a space on both sides of the arrow: a
 # member access (`param_1->password->len`) has none, and is code.
-_SEP = r"(?P<sep>(?:\\?[\"'])?(?:[ \t]*(?::=|=>|[:=])[ \t]*|[ \t]+->[ \t]+))"
+_SEP = r"(?P<sep>(?:\\{0,8}[\"'])?(?:[ \t]*(?::=|=>|[:=])[ \t]*|[ \t]+->[ \t]+))"
 _VALUE_CH = r"[^\s\"'`,;&<>|]"
 #: The key glued to the end of a value: a credential word and the snake_case words in front of
 #: it (`…6bclient_secret`), so `cached_password` is one identifier, not `cached_` and a key.
@@ -618,9 +626,9 @@ _CRED_KV = re.compile(
     # A quoted value (`L"…"`, `u8"…"` too) runs to its closing quote, backslash escapes included,
     # or to the end of the line when the excerpt cut it. An escaped opening quote (`password=\"x\"`,
     # JSON inside a string) runs to the escaped closing quote.
-    r"(?:(?P<cp>(?:u8|[LuU])?)(?P<eb>\\)?(?P<q>[\"'`])"
-    r"(?P<qv>(?:(?(eb)(?!\\(?P=q)))(?:\\.|(?!(?P=q)|" + _FRAME + r")[^\r\n\\])){1,4096})"
-    r"(?P<qe>(?(eb)(?:\\(?P=q))?|(?P=q)?))"
+    r"(?:(?P<cp>(?:u8|[LuU])?)(?P<eb>\\{1,8})?(?P<q>[\"'`])"
+    r"(?P<qv>(?:(?(eb)(?!(?P=eb)(?P=q)))(?:\\.|(?!(?P=q)|" + _FRAME + r")[^\r\n\\])){1,4096})"
+    r"(?P<qe>(?(eb)(?:(?P=eb)(?P=q))?|(?P=q)?))"
     # An unquoted value is one word, or the rest of the line when only words follow
     # (`password: correct horse battery staple`).
     r"|(?P<v>(?-i:" + _MASK_TOKEN + r")?(?:->|" + _VALUE_CH + r")+(?:(?:[ \t]+(?!" + _FRAME + r")[^\s\"'`,;&<>|=:]+)+"
@@ -794,8 +802,9 @@ _KEY_TOKEN = re.compile(r"[{\[(]*[A-Za-z0-9_.\-$]{1,64}(?::=|=>|[:=])(?:u8|[LuU]
 #: credential is what follows. Only a credential key counts (`_INNER_CRED`), so
 #: `token: n="Authorization"` and `auth: scheme="Negotiate"` keep their values.
 _INNER_KEY = re.compile(
-    r"[{\[(]*(?:\\?[\"'])?(?P<ik>[A-Za-z0-9_.\-$]{1,64})"
-    r"(?P<is>(?:\\?[\"'])?[ \t]*(?::=|=>|[:=]|->)[ \t]*)(?:(?:u8|[LuU])(?=\\?[\"'`]))?")
+    r"[{\[(]*(?:\\{0,8}[\"'])?(?P<ik>[A-Za-z0-9_.\-$]{1,64})"
+    r"(?P<is>(?:\\{0,8}[\"'])?[\])}]?[ \t]*(?::=|=>|[:=]|->)[ \t]*)"
+    r"(?:(?:u8|[LuU])(?=\\{0,8}[\"'`]))?")
 #: An inner key: a credential word, alone or after whole words joined by `_ . -` or in camelCase
 #: (`password`, `db_password`, `dbPassword`, `$pwd`). Not a value glued to a key
 #: (`02180e7b61e6api_key`, `abcdpwd`, `xsecret`): those keep the glued-value reading
@@ -809,13 +818,15 @@ _KEY_JOINERS = re.compile(r"[_.\-]")
 #: What follows such a key: a quoted value (to its closing quote, an escaped one after an escaped
 #: opening quote, or the end of the line), or one unquoted word. Anchored and bounded.
 _INNER_VALUE = re.compile(
-    r"(?:(?P<eb>\\)?(?P<q>[\"'`])"
-    r"(?P<qv>(?:(?(eb)(?!\\(?P=q)))(?:\\.|(?!(?P=q)|" + _FRAME + r")[^\r\n\\])){1,4096})"
-    r"(?:(?(eb)(?:\\(?P=q))?|(?P=q)?))"
+    r"(?:(?P<eb>\\{1,8})?(?P<q>[\"'`])"
+    r"(?P<qv>(?:(?(eb)(?!(?P=eb)(?P=q)))(?:\\.|(?!(?P=q)|" + _FRAME + r")[^\r\n\\])){1,4096})"
+    r"(?:(?(eb)(?:(?P=eb)(?P=q))?|(?P=q)?))"
     r"|(?P<v>" + _VALUE_CH + r"{1,4096}))")
-#: A quoted value of format conversions and punctuation only (`"%s:%s"`) is a template.
+#: A quoted value of format conversions and punctuation only, with at least one conversion
+#: (`"%s:%s"`, `"%s;%s"`), is a template.
+_FMT_CONV = r"%[-+ #0-9.*]*(?:hh|ll|[hlLqjztIw])?[diouxXeEfFgGaAcCsSpnZ]"
 _FORMAT_ONLY = re.compile(
-    r"(?:%[-+ #0-9.*]*(?:hh|ll|[hlLqjztIw])?[diouxXeEfFgGaAcCsSpnZ]|[\s:;,/|@=.\-]|\\[nrt0])+\Z")
+    r"(?=[\s:;,/|@=.\-]*" + _FMT_CONV + r")(?:" + _FMT_CONV + r"|[\s:;,/|@=.\-]|\\[nrt0])+\Z")
 
 
 def _inner_kv(m: re.Match, orig: str, ctx: _Ctx, head: str, ts: int, whole: int = -1):
@@ -843,6 +854,12 @@ def _inner_kv(m: re.Match, orig: str, ctx: _Ctx, head: str, ts: int, whole: int 
     nxt = _INNER_VALUE.match(norm, h.end())
     if not nxt:
         return None
+    gv = "qv" if nxt.group("q") is not None else "v"
+    mt = _MASK_TOKEN_RE.match(norm, nxt.start(gv))
+    if mt and _MASK_END.match(norm, mt.end()):
+        # Masked by an earlier pass (ingest, then the model's frame, then the report): the text
+        # stays exactly as it is, so the fingerprint never changes (idempotence).
+        return orig[m.start():m.end()]
     if nxt.group("q") is not None:
         ivs, ive = nxt.span("qv")
         if _PLACEHOLDER.match(norm[ivs:ive]) or _FORMAT_ONLY.match(norm, ivs, ive):
@@ -880,16 +897,25 @@ def _kv_repl(m: re.Match, orig: str, ctx: _Ctx):
         # (`printf("Password: ")`), not a key. A quoted key (`"password": "x"`) closes its literal
         # right after the key, and a value in the OTHER quote is a credential inside a string
         # (`"host=db password='Sup3r'"`).
-        if lit and m.group("q") == lit and not sep.startswith(lit) and not m.group("eb"):
-            return None
         vs, ve = m.span("qv")
+        if lit and m.group("q") == lit and not sep.startswith(lit):
+            # An escaped quote does not close the literal. Inside it, a value in escaped quotes is
+            # a credential only behind a key in escaped quotes too (JSON in a string:
+            # `"{\"password\":\"…\"}"`) or when it looks generated; otherwise it is a message
+            # (`puts("Invalid password: \"too short\"")`, `log("auth=\"none\" …")`).
+            if not m.group("eb"):
+                return None
+            json_key = sep[:1] == "\\" and sep.lstrip("\\")[:1] == m.group("q")
+            if not (json_key or _HOP_STRONG.match(norm, vs, ve)):
+                return None
         if m.group("qe"):
             # `credential: 'password': 'x'`: the quoted value is a key of its own.
             inner = _inner_kv(m, orig, ctx, key + sep_o + orig[m.start("cp"):m.end("q")], vs, ve)
             if inner is not None:
                 return inner
         value = orig[vs:ve]
-        if _already_masked(value) or _PLACEHOLDER.match(norm[vs:ve]):
+        if (_already_masked(value) or _PLACEHOLDER.match(norm[vs:ve])
+                or _FORMAT_ONLY.match(norm, vs, ve)):
             return None
         return (key + sep_o + orig[m.start("cp"):m.end("q")] + ctx.mask(value)
                 + orig[m.start("qe"):m.end("qe")])
@@ -1046,7 +1072,9 @@ _PASS_VALUE = (r"(?:\[REDACTED len=\d{1,9} hmac:[0-9a-f]{16}\]|\[(?!REDACTED len
 _PASS_CMD = re.compile(
     r"(?:(?:(?<![^\s\"'`>\]|(:=])|(?<=\\[nrt]))(?P<cmd>PASS)"
     r"|(?i:(?<![A-Za-z0-9_])user[ \t]+[^\s\\]{1,128}[ \t]*(?:\r?\n|(?:\\r)?\\n)[ \t\"'>]{0,8}pass))"
-    r"[ \t]{1,2}:?" + _NOT_A_MASK + r"(?P<v>" + _PASS_VALUE + r")"
+    # A `:` there is always the separator (`PASS :x`), never part of the value: otherwise a second
+    # pass read `:[REDACTED …]` as a new value and re-masked it (W3-6, idempotence).
+    r"[ \t]{1,2}(?::|(?!:))" + _NOT_A_MASK + r"(?P<v>" + _PASS_VALUE + r")"
     r"(?=[ \t]*(?:[\r\n]|\\[rnt0]|\\x00|\Z|[\"'`)]))")
 _PASS_PLACEHOLDER = re.compile(r"(?:\{\d*\}|<[A-Za-z_ ]{1,32}>|\?|\*+)\Z")
 _PASS_NOT_VALUE = re.compile(
