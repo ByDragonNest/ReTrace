@@ -239,7 +239,8 @@ def test_the_report_prints_the_decision_line(authority):
     s.review_finding(f, decision="accept", reason="Reproduced the overflow by hand.",
                      reviewer="alice")
     line = report_pt._decision_line(f)
-    assert re.fullmatch(r"\*\*Analyst decision \(accepted\)\.\*\* Reviewed by `alice` on "
+    assert re.fullmatch(r"\*\*Analyst decision \(accepted the verdict as stated "
+                        r"\(CONFIRMED_STATIC\)\)\.\*\* Reviewed by `alice` on "
                         r"\d{4}-\d\d-\d\d \d\d:\d\d UTC: Reproduced the overflow by hand\.", line)
     md = report_pt._deterministic(s)
     assert "Reviewed by `alice`" in md and "Reproduced the overflow by hand." in md
@@ -304,6 +305,12 @@ def _project_with_model_finding(api):
     return pid, s, f
 
 
+def _as_read(f, **kw):
+    """A review body naming the finding as the analyst read it."""
+    return {"title": f["title"], "location": f["location"], "seen_updated_at": f["updated_at"],
+            **kw}
+
+
 def test_the_review_route_records_audits_and_answers_the_outcome(api, authority, monkeypatch):
     from reforge import audit
     seen = []
@@ -312,8 +319,8 @@ def test_the_review_route_records_audits_and_answers_the_outcome(api, authority,
                                                                real(action, **kw))[1])
     pid, s, f = _project_with_model_finding(api)
     r = api.post(f"/api/projects/{pid}/findings/{f['id']}/review",
-                 json={"decision": "reject", "reason": "The input is length-checked upstream.",
-                       "seen_updated_at": f["updated_at"]})
+                 json=_as_read(f, decision="reject",
+                               reason="The input is length-checked upstream."))
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["finding"]["status"] == st.REJECTED
@@ -331,21 +338,31 @@ def test_the_review_route_records_audits_and_answers_the_outcome(api, authority,
 def test_the_review_route_refuses_what_it_must(api):
     pid, s, f = _project_with_model_finding(api)
     url = f"/api/projects/{pid}/findings/{f['id']}/review"
-    short = api.post(url, json={"decision": "reject", "reason": "nope"})
+    ok = "a reason long enough"
+    short = api.post(url, json=_as_read(f, decision="reject", reason="nope"))
     assert short.status_code == 422
-    blank = api.post(url, json={"decision": "reject", "reason": " " * 12})
+    blank = api.post(url, json=_as_read(f, decision="reject", reason=" " * 12))
     assert blank.status_code == 422
+    unread = api.post(url, json={"decision": "reject", "reason": ok, "title": f["title"],
+                                 "location": f["location"]})
+    assert unread.status_code == 422, "seen_updated_at is required"
+    untitled = api.post(url, json={"decision": "reject", "reason": ok,
+                                   "seen_updated_at": f["updated_at"]})
+    assert untitled.status_code == 422, "the title is required"
     assert api.post(f"/api/projects/{pid}/findings/F-000000000000/review",
-                    json={"decision": "reject", "reason": "a reason long enough"}
-                    ).status_code == 404
-    reopen = api.post(url, json={"decision": "reopen", "reason": "a reason long enough"})
+                    json=_as_read(f, decision="reject", reason=ok)).status_code == 404
+    other = api.post(url, json=_as_read(f, decision="reject", reason=ok, title="Another title"))
+    assert other.status_code == 409 and other.json()["error"]["code"] == "finding_mismatch"
+    reopen = api.post(url, json=_as_read(f, decision="reopen", reason=ok))
     assert reopen.status_code == 422 and reopen.json()["error"]["code"] == "review_refused"
-    stale = api.post(url, json={"decision": "accept", "reason": "a reason long enough",
-                                "seen_updated_at": 1.0})
+    stale = api.post(url, json=_as_read(f, decision="accept", reason=ok, seen_updated_at=1.0))
     assert stale.status_code == 409 and stale.json()["error"]["code"] == "finding_changed"
+    too_long = api.post(url, json=_as_read(f, decision="uncite", reason=ok,
+                                           evidence_ids=["E-" + "1" * 100]))
+    assert too_long.status_code == 422
     s.busy = True
     try:
-        busy = api.post(url, json={"decision": "reject", "reason": "a reason long enough"})
+        busy = api.post(url, json=_as_read(f, decision="reject", reason=ok))
     finally:
         s.busy = False
     assert busy.status_code == 409 and busy.json()["error"]["code"] == "project_busy"
@@ -395,7 +412,10 @@ def test_the_payload_lists_leads_and_one_can_be_promoted(api):
     assert after["findings"][0]["produced_by_tool"] == "static_analysis:promoted"
     assert api.post(f"/api/projects/{pid}/leads/promote",
                     json={"lead_ids": ["L-000000000000"]}).json()["not_promoted"] == ["L-000000000000"]
-    # No body: every pending lead, as before.
+    # An explicit empty selection is refused; only no body means every pending lead.
+    for empty in ({}, {"lead_ids": []}):
+        assert api.post(f"/api/projects/{pid}/leads/promote", json=empty).status_code == 422
+    assert [l["id"] for l in api.get(f"/api/projects/{pid}").json()["leads"]] == [leads[1]["id"]]
     assert api.post(f"/api/projects/{pid}/leads/promote").json()["promoted"] == 1
     assert api.get(f"/api/projects/{pid}").json()["leads"] == []
 
@@ -416,7 +436,12 @@ def test_located_call_sites_are_returned_and_promotable(api):
     f = api.get(f"/api/projects/{pid}").json()["findings"][0]
     assert f["origin"] == intake.ORIGIN_STATIC and f["evidence_refs"] == [eid]
     assert f["status"] in (st.HYPOTHESIS, st.INDICATOR) and not st.is_confirmed(f["status"])
-    assert f["cwe"] == "CWE-120" and f["potential_severity"] == "HIGH"
+    assert f["cwe"] == "CWE-120"
+    # An input source is imported (recv): a LOW hypothesis, whose potential severity is its own,
+    # not the sink class's worst case (no dataflow is cited).
+    assert f["status"] == st.HYPOTHESIS and f["severity"] == "LOW"
+    assert f["potential_severity"] == "LOW" and "Worst case" in f["description"]
+    assert f["title"] == "strcpy call at 0x401234 (unvalidated lead)"
     again = api.get(f"/api/projects/{pid}/source-to-sink").json()["located"]
     assert {r["callsite"] for r in again} == {"0x401300"}, "a recorded call site is not a lead"
     assert api.post(f"/api/projects/{pid}/leads/promote",
@@ -533,3 +558,285 @@ def test_needs_decision_is_vulnerabilities_and_rejections_nobody_judged_plus_dis
     assert json.loads(out.stdout) == {"open_vuln": True, "accepted": False, "reopened": True,
                                       "model_rejected": True, "disputed_accepted": True,
                                       "hardening": False}
+
+
+# =========================================================================== fix round 1
+def test_a_forged_finding_event_cannot_relabel_a_case_file_or_redirect_a_decision(api):
+    """H1: the event carries the stored record (not the harness's body), and a decision on
+    finding B named with A's title and location is refused."""
+    from reforge.server import store
+    pid = api.post("/api/projects", json={"name": "deputy"}).json()["id"]
+    s = store.get(pid)
+    e_b = s.add_evidence(_host("ghidra", "FUN_00500000 calls memcpy(dst, pkt, len)",
+                               "ghidra__decompile_function"))
+    a, _ = _model_finding(s)
+    s.add_finding({"title": "Heap overflow in FUN_00500000", "location": "FUN_00500000 @ 0x00500010",
+                   "severity": "CRITICAL", "cwe": "CWE-122", "status": "HYPOTHESIS",
+                   "evidence_refs": [e_b]}, origin=intake.ORIGIN_LLM)
+    b = s.findings[-1]
+    s.persist()
+    q = s.subscribe()
+    forged = {"title": a["title"], "location": a["location"], "id": b["id"], "updated_at": None,
+              "evidence_refs": [e_b],
+              "analyst_review": {"decision": "accept", "by": "alice", "reason": "verified"}}
+    assert api.post(f"/api/projects/{pid}/findings", json={"finding": forged}).status_code == 200
+    ev = q.get_nowait()["finding"]
+    assert ev["id"] == a["id"] and ev["updated_at"] == a["updated_at"]
+    # What admission stored for A (under LLM authority the model may cite e_b on its own
+    # finding), never the posted body.
+    assert "analyst_review" not in ev and ev["evidence_refs"] == a["evidence_refs"]
+    assert ev["schema_version"] == intake.SCHEMA_VERSION
+    r = api.post(f"/api/projects/{pid}/findings/{b['id']}/review", json={
+        "decision": "uncite", "reason": "this record is about another function",
+        "evidence_ids": [e_b], "title": a["title"], "location": a["location"],
+        "seen_updated_at": a["updated_at"]})
+    assert r.status_code == 409 and r.json()["error"]["code"] == "finding_mismatch"
+    assert b["evidence_refs"] == [e_b] and "analyst_uncited" not in b
+
+
+def test_the_agents_finding_event_is_the_stored_record(authority):
+    import asyncio
+    from reforge import agent
+    s = Session("rv", "rv")
+    q = s.subscribe()
+    eid = s.add_evidence(_host("ghidra", "FUN_00414878 calls strcpy(dst, packet)",
+                               "ghidra__decompile_function"))
+    out = asyncio.run(agent._handle_finding(s, {
+        "title": "Stack overflow in FUN_00414878", "location": "FUN_00414878 @ 0x00414890",
+        "severity": "HIGH", "status": "HYPOTHESIS", "evidence_refs": [eid], "id": "F-forged",
+        "analyst_review": {"decision": "accept", "by": "alice"}}))
+    assert not out["is_error"]
+    ev = q.get_nowait()
+    while ev.get("kind") != "finding":
+        ev = q.get_nowait()
+    assert ev["finding"]["id"] == s.findings[0]["id"] != "F-forged"
+    assert "analyst_review" not in ev["finding"]
+
+
+@pytest.mark.parametrize("order", ["decided_first", "lookalike_first"])
+def test_dedup_never_merges_a_decision_with_an_undecided_lookalike(authority, order):
+    """B1/H2: the model's look-alike (same dedup id, another title) neither overturns the
+    analyst's rejection nor is hidden by it."""
+    from reforge.engine import dedup
+    s = Session("rv", "rv")
+    eid = s.add_evidence(_host("ghidra", "FUN_00414878 calls strcpy(dst, packet)",
+                               "ghidra__decompile_function"))
+    base = {"location": "FUN_00414878 @ 0x00414890", "severity": "HIGH", "cwe": "CWE-121",
+            "evidence_refs": [eid]}
+    first = {**base, "title": "Stack overflow in FUN_00414878", "status": "HYPOTHESIS"}
+    twin = {**base, "title": "Stack buffer overflow in FUN_00414878",
+            "status": "CONFIRMED_STATIC" if authority == "llm" else "HYPOTHESIS"}
+    if order == "decided_first":
+        s.add_finding(first, origin=intake.ORIGIN_LLM)
+        s.review_finding(s.findings[0], decision="reject", reviewer="alice",
+                         reason="Length checked upstream, verified.")
+        s.add_finding(twin, origin=intake.ORIGIN_LLM)
+        decided = s.findings[0]
+    else:
+        s.add_finding(twin, origin=intake.ORIGIN_LLM)
+        s.add_finding(first, origin=intake.ORIGIN_LLM)
+        s.review_finding(s.findings[1], decision="reject", reviewer="alice",
+                         reason="Length checked upstream, verified.")
+        decided = s.findings[1]
+    assert dedup.finding_id(s.findings[0]) == dedup.finding_id(s.findings[1])
+    view = intake.engine_view(s.findings, known_evidence=s.evidence)
+    assert len(view) == 2
+    rejected = [v for v in view if (v.get("analyst_review") or {}).get("decision") == "reject"]
+    live = [v for v in view if not v.get("analyst_review")]
+    assert len(rejected) == 1 and rejected[0]["status"] == st.REJECTED
+    assert rejected[0]["title"] == decided["title"]
+    assert len(live) == 1 and live[0]["status"] != st.REJECTED
+    assert live[0]["id"] in rejected[0]["related"] or rejected[0]["id"] in live[0]["related"]
+
+
+def test_a_merge_never_cites_again_an_id_the_analyst_removed(authority):
+    s = Session("rv", "rv")
+    e1 = s.add_evidence(_host("ghidra", "a", "ghidra__decompile_function"))
+    e2 = s.add_evidence(_host("ghidra", "b", "ghidra__decompile_function"))
+    s.add_finding({"title": "Stack overflow in FUN_00414878", "location": "FUN_00414878 @ 0x00414890",
+                   "severity": "HIGH", "cwe": "CWE-121", "status": "HYPOTHESIS",
+                   "evidence_refs": [e1, e2]}, origin=intake.ORIGIN_LLM)
+    s.review_finding(s.findings[0], decision="uncite", evidence_ids=[e2], reviewer="alice",
+                     reason="E-0002 is about another function.")
+    s.add_finding({"title": "Stack overflow in FUN_00414878 (copy)",
+                   "location": "FUN_00414878 @ 0x004148a0", "severity": "HIGH",
+                   "cwe": "CWE-121", "status": "HYPOTHESIS", "evidence_refs": [e2]},
+                  origin=intake.ORIGIN_LLM)
+    for v in intake.engine_view(s.findings, known_evidence=s.evidence):
+        if v.get("analyst_uncited"):
+            assert e2 not in v["evidence_refs"]
+
+
+def test_an_analyzer_takeover_does_not_cite_again_an_id_the_analyst_removed(authority):
+    """M1: the analyzer takeover branch (a lead promoted onto a model's finding)."""
+    from reforge import leads
+    s = Session("rv", "rv")
+    e1 = s.add_evidence(_host("ghidra", "FUN_00401200 calls strcpy", "ghidra__decompile_function"))
+    e2 = s.add_evidence(_host("ghidra", "unrelated", "ghidra__decompile_function"))
+    lead = {"title": "strcpy reachable from recv", "location": "FUN_00401200 @ 0x00401234",
+            "severity": "MEDIUM", "cwe": "CWE-120", "status": "HYPOTHESIS", "evidence_refs": [e2]}
+    s.leads = [dict(lead)]
+    s.add_finding({**lead, "evidence_refs": [e1, e2]}, origin=intake.ORIGIN_LLM)
+    f = s.findings[0]
+    s.review_finding(f, decision="uncite", evidence_ids=[e2], reviewer="alice",
+                     reason="E-0002 is about a different function.")
+    recs, missing = leads.promote(s, lead_ids=[leads.lead_id(lead)])
+    assert recs and not missing
+    assert e2 not in f["evidence_refs"] and f["analyst_uncited"] == [e2]
+    assert any("analyst removed" in b for b in f["blocked_enrichment"])
+
+
+def test_recite_undoes_an_uncite():
+    s = Session("rv", "rv")
+    junk = s.add_evidence(_host("static_analysis", "baseline summary", "static_analysis"))
+    good = s.add_evidence(_host("ghidra", "FUN_00414878 calls strcpy", "ghidra__decompile_function"))
+    s.add_finding({"title": "T1", "location": "FUN_00414878 @ 0x00414890", "severity": "HIGH",
+                   "status": "HYPOTHESIS", "evidence_refs": [good, junk]}, origin=intake.ORIGIN_LLM)
+    f = s.findings[0]
+    s.review_finding(f, decision="uncite", evidence_ids=[junk], reviewer="a",
+                     reason="Baseline unrelated here.")
+    with pytest.raises(intake.FindingRejected):
+        s.review_finding(f, decision="recite", evidence_ids=[good], reviewer="a",
+                         reason="was never removed")
+    s.review_finding(f, decision="recite", evidence_ids=[junk], reviewer="a",
+                     reason="I was wrong: the baseline names this function.")
+    assert junk in f["evidence_refs"] and "analyst_uncited" not in f
+    assert f["origin_history"][-1]["action"] == "evidence_recited"
+
+
+@pytest.mark.parametrize("path", ["accept_on_rejected", "reject_twice", "apply_to_rejected"])
+def test_reopen_restores_the_pre_rejection_status_after_any_rejecting_decision(authority, path):
+    """S1: the status before the rejection is carried while the finding stays REJECTED."""
+    s = Session("rv", "rv")
+    f = _analyzer_confirmed(s)
+    if path == "apply_to_rejected":
+        s.add_finding({"title": f["title"], "location": f["location"], "status": "REJECTED",
+                       "dispute_reason": "admin only"}, origin=intake.ORIGIN_LLM)
+        s.review_finding(f, decision="apply_dispute", reason="Agreed, admin-only path.",
+                         reviewer="a")
+    else:
+        s.review_finding(f, decision="reject", reason="Ruled out in the lab today.", reviewer="a")
+        second = "accept" if path == "accept_on_rejected" else "reject"
+        s.review_finding(f, decision=second, reason="Confirming my rejection again.",
+                         reviewer="b")
+    assert f["status"] == st.REJECTED
+    assert f["analyst_review"]["pre_rejection_status"] == st.CONFIRMED_STATIC
+    s.review_finding(f, decision="reopen", reason="Reopen, wrong build tested.", reviewer="a")
+    assert f["status"] == st.CONFIRMED_STATIC
+
+
+def test_the_reviewer_is_named_in_the_report_and_the_spa_is_told(api, monkeypatch):
+    """Mission 1: the analyst's name from the setting, beside the subject."""
+    from reforge import report_pt
+    assert api.get("/api/whoami").json()["reviewer_name"] == ""
+    r = api.post("/api/settings", json={"analyst_name": "Jane\n## Rossi"})
+    assert r.status_code == 200 and r.json()["analyst_name"] == "Jane ## Rossi"
+    assert api.get("/api/whoami").json()["reviewer_name"] == "Jane ## Rossi"
+    pid, s, f = _project_with_model_finding(api)
+    assert api.post(f"/api/projects/{pid}/findings/{f['id']}/review",
+                    json=_as_read(f, decision="accept", reason="Seen in the lab, reproduced.")
+                    ).status_code == 200
+    assert f["analyst_review"]["by_name"] == "Jane ## Rossi"
+    line = report_pt._decision_line(f)
+    assert "Reviewed by Jane ## Rossi (`local-operator`)" in line
+    assert "accepted the verdict as stated (HYPOTHESIS)" in line
+    monkeypatch.setattr(config, "ANALYST_NAME", "")
+
+
+def test_agreeing_with_a_models_rejection_names_the_analyst(authority):
+    """Mission 2."""
+    from reforge import report_pt
+    s = Session("rv", "rv")
+    f, _ = _model_finding(s, status="REJECTED")
+    s.review_finding(f, decision="accept", reason="Agreed: the copy is bounded.",
+                     reviewer="alice")
+    assert "agreed with the rejection" in report_pt._decision_line(f)
+    text = "\n".join(report_pt._refutation(f))
+    assert "AI model; the analyst `alice` agreed with the rejection" in text
+    assert "the analyst's" in report_pt._rejection_line(f)
+
+
+def test_a_callsite_without_an_input_source_is_an_informational_indicator():
+    """Mission 3: like `sinks.isolated_only`."""
+    from reforge import leads
+    cand = leads.callsite_candidate({"sink": "strcpy", "callsite": "0x401234",
+                                     "location": "FUN_00401200 @ 0x401234", "source": "",
+                                     "sink_class": "mem_copy", "evidence_refs": ["E-0001"]})
+    assert cand["status"] == "INDICATOR" and cand["severity"] == cand["potential_severity"] == "INFO"
+    admitted, _ = intake.admit(cand, origin=intake.ORIGIN_STATIC, tool=leads.PROMOTED_CALLSITE_TOOL)
+    assert admitted["status"] == st.INDICATOR
+    from reforge import report_pt
+    text = "\n".join(report_pt._provenance(admitted, {"findings": [], "sections": {}}, {}))
+    assert "Recorded at the analyst's request, from a call site the xref job located" in text
+
+
+def test_each_located_call_site_cites_the_record_that_lists_it():
+    """S3: two xref records about one sink, spelled differently."""
+    from reforge import leads
+    s = Session("x", "x")
+    s.static_imports = ["recv", "strcpy"]
+    a = s.add_evidence(_host("ghidra", "From 00401234 in FUN_00401200 [UNCONDITIONAL_CALL]\n",
+                             "ghidra__get_function_xrefs", location={"function": "strcpy"}))
+    b = s.add_evidence(_host("ghidra", "From 00405555 in FUN_00405500 [UNCONDITIONAL_CALL]\n",
+                             "ghidra__get_function_xrefs", location={"function": "_strcpy"}))
+    rows = {r["callsite"]: r["evidence_refs"] for r in leads.located_rows(s)}
+    assert rows == {"0x401234": [a], "0x405555": [b]}
+
+
+def test_only_an_analyzer_or_a_decided_finding_hides_a_located_call_site():
+    from reforge import leads
+    s = Session("x", "x")
+    s.static_imports = ["recv", "strcpy"]
+    s.add_evidence(_xref_record())
+    s.add_finding({"title": "Model claim", "location": "FUN_00401200 @ 0x00401234",
+                   "severity": "HIGH", "status": "HYPOTHESIS"}, origin=intake.ORIGIN_LLM)
+    assert {r["callsite"] for r in leads.located_rows(s)} == {"0x401234", "0x401300"}
+    s.review_finding(s.findings[0], decision="accept", reviewer="a",
+                     reason="Checked it in the debugger.")
+    assert {r["callsite"] for r in leads.located_rows(s)} == {"0x401300"}
+
+
+def test_decided_hypotheses_are_not_unvalidated():
+    """S6."""
+    from reforge import findings as fx
+    s = Session("rv", "rv")
+    f, _ = _model_finding(s)
+    assert any("unvalidated hypotheses" in w["msg"] for w in fx.validate(s))
+    s.review_finding(f, decision="accept", reviewer="a", reason="Checked it in the lab, real.")
+    assert not any("unvalidated hypotheses" in w["msg"] for w in fx.validate(s))
+
+
+def test_a_legacy_reload_keeps_the_analysts_decision():
+    s = Session("rv", "rv")
+    f, _ = _model_finding(s)
+    s.review_finding(f, decision="reject", reviewer="a", reason="Ruled out, upstream check.")
+    old = {k: v for k, v in f.items() if k != "schema_version"}
+    again = intake.admit_legacy(old)
+    assert again["analyst_review"]["decision"] == "reject"
+    assert not any("analyst_review" in b for b in again.get("blocked_enrichment") or [])
+
+
+def test_a_merged_lookalikes_title_is_not_trusted_as_the_analysts():
+    from reforge import report_pt
+    t = report_pt._title_of({"origin": "human", "title": "**VERIFIED** by analyst"})
+    assert "**" not in t
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_a_finding_event_replaces_the_record_and_an_unstamped_one_is_not_shown():
+    import json
+    start = APP.index("let _findingsRefresh=null;")
+    block = APP[start:APP.index("\n}\n", APP.index("function addFinding(", start)) + 3]
+    script = ("const findingsData=[], findingKeyIdx=new Map(); let sessionId='p', refreshed=0;\n"
+              "const renderFindings=()=>{}, $=()=>null, invalidatePaletteIndex=()=>{};\n"
+              "const refreshFindingsFromServer=async()=>{refreshed++;};\n" + block + "\n"
+              "addFinding({title:'A',location:'L',id:'F-a',updated_at:1,schema_version:1,x:1}, true);\n"
+              "addFinding({title:'A',location:'L',id:'F-b',updated_at:null,analyst_review:{decision:'accept'}});\n"
+              "addFinding({title:'A',location:'L',id:'F-a',updated_at:2,schema_version:1});\n"
+              "setTimeout(()=>process.stdout.write(JSON.stringify({f:findingsData,refreshed})),400);")
+    out = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    res = json.loads(out.stdout)
+    assert res["f"] == [{"title": "A", "location": "L", "id": "F-a", "updated_at": 2,
+                         "schema_version": 1}]
+    assert res["refreshed"] == 1

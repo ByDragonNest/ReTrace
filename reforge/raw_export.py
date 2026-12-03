@@ -450,7 +450,11 @@ def _finding_md(f: Dict[str, Any], bucket: str, n: int, rv: Dict[str, Any],
         if other is None:
             L.append(_kv("Related entry (kept separate)", f"{rp._code(rid)}; not in this view"))
             continue
-        L.append(_kv("Related entry (kept separate: different owner and verdict)",
+        from .engine import dedup as _dedup
+        why = (rp._apart_reason(f, other)
+               if _dedup.decision_of(f) or _dedup.decision_of(other)
+               else "different owner and verdict")
+        L.append(_kv(f"Related entry (kept separate: {why})",
                      f"{rp._code(rid)} by {rp._origin_label(other.get('origin'))}, "
                      f"{rp._code(rp._status_label(other))} / {rp._band(other.get('severity'))}, "
                      f"bucket: {_BUCKET_LABEL[rp.bucket_of(other)]}; "

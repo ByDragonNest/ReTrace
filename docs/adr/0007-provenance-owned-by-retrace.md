@@ -301,6 +301,38 @@ severity, and its CVSS vector.
   `lead_ids` or one `callsite` and re-derives the lead from its id; a promoted call site is a
   static-analyzer HYPOTHESIS (LOW, the sink class's worst case as potential severity) citing the
   xref record. A call site a finding already names by address is not listed.
+- Owner decisions (2026-12-03): `finding:review` stays session-only, and "a decision is not
+  authorship; the verdict is locked until reopen" is accepted as this ADR's amendment of rule 5.
+- Fix round (W3-2 review):
+  - Only the stored record reaches the SPA: every `finding` event (the agent, the bridge, the
+    static pass, promotions, reviews) carries the admitted record, and the SPA replaces its copy
+    with it and ignores an event without the admission stamp. A review names the finding as the
+    analyst read it: `title`, `location` and `seen_updated_at` are required, and a finding whose
+    id matches but whose title or location does not is refused (409 `finding_mismatch`). Before,
+    a harness's posted `id` rode into the case file and redirected the next decision.
+  - Report-time deduplication keeps a decided finding apart from an undecided look-alike (and
+    two findings decided differently), linked with `related`, never raises a decided base's
+    status, and never re-cites an id an analyst removed (`dedup.decision_of`, `_keep_apart`,
+    `_merge_two`). With `keep_owner` both look-alikes have the same owner, so the owner test
+    alone merged them: the stronger status won, or the rejection hid the look-alike.
+  - An id in `analyst_uncited` is filtered from the final evidence of every non-analyst write,
+    the analyzer takeover included; `recite` (an analyst decision) cites it again.
+  - The status before a rejection is carried as `analyst_review.pre_rejection_status` while the
+    finding stays REJECTED (reject again, agree with the rejection, apply a dispute to REJECTED),
+    and `reopen` restores it.
+  - The analyst is named: the `analyst_name` setting (workstation) or the identity provider's
+    `display_name` is stored as `analyst_review.by_name`, printed "Reviewed by <name>
+    (`<subject>`)"; `GET /api/whoami` returns it as `reviewer_name`, and the SPA warns before a
+    decision when it is empty. "Accept" prints as "accepted the verdict as stated (<STATUS>)",
+    and on a rejected finding as "agreed with the rejection", with the analyst named in 7C.
+  - A promoted call site is a LOW HYPOTHESIS only with an input source imported, otherwise an
+    INFO INDICATOR; its potential severity is its own (the class's worst case is in its
+    description), so it does not raise the headline potential risk. The report says it was
+    recorded at the analyst's request.
+  - Decided hypotheses are not counted as "unvalidated hypotheses" in `findings.validate`.
+  - SARIF (W3-6): an analyst-rejected finding should be emitted with a `suppressions` entry
+    (`kind: "external"`, `status: "accepted"`, `justification`: the analyst's reason), not
+    dropped; an accepted one as a normal result carrying the decision in `properties`.
 - Not done, on purpose: an analyst-evidence record type. The cap on an analyst's own CONFIRMED
   comes from the bound on author-written source->sink (Consequences), not from a missing record
   type; pasted output can already be recorded through the bridge (`manual:<label>`, never

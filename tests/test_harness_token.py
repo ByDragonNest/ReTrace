@@ -276,7 +276,11 @@ def _session_only_calls(pid):
     return [("POST", "/settings", {"finding_authority": "llm"}),
             ("POST", "/approve", {"session_id": pid, "approval_id": "A-1", "decision": "approve"}),
             ("DELETE", f"/projects/{pid}", None),
-            ("GET", f"/projects/{pid}/raw-export", None)]
+            ("GET", f"/projects/{pid}/raw-export", None),
+            # W3-2: an analyst's decision on a finding (signed with the analyst's name).
+            ("POST", f"/projects/{pid}/findings/F-000000000000/review",
+             {"decision": "reject", "reason": "forged by a local process", "title": "x",
+              "seen_updated_at": 0})]
 
 
 def _sign_in(c):

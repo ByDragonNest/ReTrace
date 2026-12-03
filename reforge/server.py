@@ -13,7 +13,7 @@ from fastapi import FastAPI, HTTPException, Query, Response, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
@@ -1823,6 +1823,7 @@ class SettingsIn(BaseModel):
     require_approval: bool | None = None   # legacy toggle; can only tighten (see config.apply_runtime)
     safety_mode: str | None = None         # safe | assisted | autonomous
     deployment_profile: str | None = None  # workstation | team
+    analyst_name: str | None = Field(None, max_length=120)  # printed next to review decisions
     persist: bool = False                  # save to STATE_ROOT/settings.json (secrets -> secrets store)
 
 
@@ -1893,7 +1894,7 @@ async def update_settings(body: SettingsIn, request: Request):
             anthropic_api_key=body.anthropic_api_key, local_model=body.local_model,
             local_base_url=body.local_base_url, require_approval=body.require_approval,
             safety_mode=body.safety_mode, deployment_profile=body.deployment_profile,
-            local_model_hosts=body.local_model_hosts,
+            local_model_hosts=body.local_model_hosts, analyst_name=body.analyst_name,
             # Under local_only, a new endpoint that every call would refuse is refused here,
             # with the reason, instead of failing every turn later.
             refuse_unusable_endpoint=(body.local_base_url is not None
@@ -1911,7 +1912,8 @@ async def update_settings(body: SettingsIn, request: Request):
             "anthropic_api_key": body.anthropic_api_key, "local_model": body.local_model,
             "local_base_url": body.local_base_url, "safety_mode": body.safety_mode,
             "local_model_hosts": body.local_model_hosts,
-            "deployment_profile": body.deployment_profile}.items() if v is not None}
+            "deployment_profile": body.deployment_profile,
+            "analyst_name": body.analyst_name}.items() if v is not None}
         try:
             config.persist_settings(vals)
         except Exception as exc:
@@ -1931,6 +1933,9 @@ async def whoami(request: Request):
         "sign_in_needed": any(_needs_session(actor, p) for p in _SESSION_ONLY),
         "deployment_profile": config.DEPLOYMENT_PROFILE,
         "identity_provider": config.IDENTITY_PROVIDER,
+        # The name a decision on a finding is recorded under ("" when none: the SPA warns
+        # before recording one, W3-2 mission 1).
+        "reviewer_name": reviewer_name(actor),
     }
 
 
@@ -2790,78 +2795,105 @@ async def source_to_sink(pid: str):
 #: An analyst's reason for a decision: it is printed in the report next to the decision.
 REVIEW_REASON_MIN = 10
 REVIEW_REASON_MAX = 2000
+#: Longest evidence id accepted in a review body (`E-` and digits; generous).
+_EVIDENCE_ID_MAX = 40
 
 
 class ReviewIn(BaseModel):
-    """An analyst's decision on one finding (W3-2). `title`/`location` pick the finding when
-    two stored findings share an id; `seen_updated_at` refuses the decision when the finding
-    changed after the analyst opened it."""
+    """An analyst's decision on one finding (W3-2).
+
+    `title` and `location` must be the finding's own, as the SPA shows them, and
+    `seen_updated_at` its `updated_at` when the analyst opened it: the decision lands on that
+    finding as the analyst read it, or nowhere (W3-2 review H1). An id alone is not enough: ids
+    are derived from content, two stored findings can share one, and a case file that a forged
+    event had relabelled sent another finding's id."""
     model_config = {"extra": "forbid"}
 
-    decision: Literal["accept", "reject", "reopen", "apply_dispute", "dismiss_dispute", "uncite"]
-    reason: str = Field(..., min_length=REVIEW_REASON_MIN, max_length=REVIEW_REASON_MAX)
-    evidence_ids: list[str] = Field(default_factory=list, max_length=50)
-    title: str | None = Field(None, max_length=2000)
-    location: str | None = Field(None, max_length=2000)
-    seen_updated_at: float | None = None
+    decision: Literal["accept", "reject", "reopen", "apply_dispute", "dismiss_dispute",
+                      "uncite", "recite"]
+    # The minimum is checked in the handler, after whitespace is collapsed, so that a refusal
+    # for a too-short reason is audited like the others.
+    reason: str = Field(..., max_length=REVIEW_REASON_MAX)
+    evidence_ids: list[Annotated[str, Field(max_length=_EVIDENCE_ID_MAX)]] = Field(
+        default_factory=list, max_length=50)
+    title: str = Field(..., max_length=2000)
+    location: str = Field("", max_length=2000)
+    seen_updated_at: float
+
+
+def reviewer_name(actor) -> str:
+    """The name a decision is recorded under besides the principal's subject (mission 1: "a
+    named person judged it"). On the workstation profile the local operator has no name of its
+    own ("Local operator"), so it is the `analyst_name` setting, "" until the analyst sets it;
+    an identity provider's principal is named by its `display_name`."""
+    if getattr(actor, "is_local_operator", False):
+        return str(getattr(config, "ANALYST_NAME", "") or "")
+    return str(getattr(actor, "display_name", "") or "")
 
 
 @app.post("/api/projects/{pid}/findings/{fid}/review")
 async def review_finding(pid: str, fid: str, body: ReviewIn, request: Request):
-    """Accept, reject or reopen a finding, apply or dismiss a model dispute, or remove a wrongly
-    cited evidence id, with the analyst's reason (ADR 0007 §5, W3-2).
+    """Accept, reject or reopen a finding, apply or dismiss a model dispute, or remove (or cite
+    again) an evidence id, with the analyst's reason (ADR 0007 §5, W3-2).
 
     `finding:review`, which loopback trust alone does not carry (`identity.SESSION_ONLY`): the
     decision is recorded under the analyst's name and settles the verdict, so a local process
     reaching the port must not be able to sign one. Written through `intake.admit()`; refused
-    with 409 while a turn runs on the project; every decision and refusal is audited.
+    with 409 while a turn runs on the project; every decision and every refusal is audited.
+    The cited records are read off the event loop; the finding is changed on it (W3-2 S5).
     """
-    from .engine import intake as _intake
+    from .engine import grounding as _grounding, intake as _intake
 
     actor, session = require_project(request, pid, Permission.FINDING_REVIEW)
     subject = getattr(actor, "subject", "") or "unknown"
     detail = {"finding_id": fid[:40], "decision": body.decision}
-    if _is_busy(session):
+
+    def refuse(code: str, message: str, status: int, **context):
         audit.record("finding.review", principal=actor, project_id=pid, outcome="refused",
-                     reason="project_busy", **detail)
-        raise APIError("project_busy", "The agent is working on this project. Your decision "
-                       "will be possible when the turn ends.", status=409)
+                     reason=code, **detail)
+        return APIError(code, message, status=status, **context)
+
+    if _is_busy(session):
+        raise refuse("project_busy", "The agent is working on this project. Your decision "
+                     "will be possible when the turn ends.", 409)
     reason = " ".join(body.reason.split())
     if len(reason) < REVIEW_REASON_MIN:
-        raise APIError("validation_error", f"the reason needs at least {REVIEW_REASON_MIN} "
-                       "characters", status=422,
-                       fields=[{"loc": ["body", "reason"], "msg": "too short"}])
+        raise refuse("validation_error", f"the reason needs at least {REVIEW_REASON_MIN} "
+                     "characters", 422, fields=[{"loc": ["body", "reason"], "msg": "too short"}])
+    key = session._finding_key({"title": body.title, "location": body.location})
     matches = [f for f in session.findings if isinstance(f, dict) and str(f.get("id")) == fid]
-    if len(matches) > 1 and (body.title is not None or body.location is not None):
-        key = session._finding_key({"title": body.title or "", "location": body.location or ""})
-        matches = [f for f in matches if session._finding_key(f) == key]
     if not matches:
-        raise APIError("finding_not_found", "no finding with this id in the project",
-                       status=404)
+        raise refuse("finding_not_found", "no finding with this id in the project", 404)
+    matches = [f for f in matches if session._finding_key(f) == key]
+    if not matches:
+        raise refuse("finding_mismatch", "The finding with this id has another title or "
+                     "location than the one you decided on. Reload the project, read the "
+                     "finding again, then decide.", 409)
     if len(matches) > 1:
-        raise APIError("ambiguous_finding", "several findings share this id; send its title "
-                       "and location", status=409)
+        raise refuse("ambiguous_finding", "several findings share this id, title and location",
+                     409)
     record = matches[0]
-    if body.seen_updated_at is not None and \
-            abs(float(record.get("updated_at") or 0) - body.seen_updated_at) > 1e-3:
-        audit.record("finding.review", principal=actor, project_id=pid, outcome="refused",
-                     reason="finding_changed", **detail)
-        raise APIError("finding_changed", "The finding changed after you opened it. Read it "
-                       "again, then decide.", status=409)
+    if abs(float(record.get("updated_at") or 0) - body.seen_updated_at) > 1e-3:
+        raise refuse("finding_changed", "The finding changed after you opened it. Read it "
+                     "again, then decide.", 409)
     import copy
 
+    refs = list(record.get("evidence_refs") or []) + list(body.evidence_ids)
+    await asyncio.to_thread(_grounding.prewarm, session, refs)
+    if _is_busy(session) or abs(float(record.get("updated_at") or 0)
+                                - body.seen_updated_at) > 1e-3:
+        # Something wrote while the records were read.
+        raise refuse("finding_changed", "The finding changed after you opened it. Read it "
+                     "again, then decide.", 409)
     before = copy.deepcopy(record)
     try:
-        outcome = await asyncio.to_thread(
-            session.review_finding, record, decision=body.decision, reason=reason,
-            reviewer=subject, reviewer_name=getattr(actor, "display_name", "") or "",
-            evidence_ids=list(body.evidence_ids))
+        outcome = session.review_finding(
+            record, decision=body.decision, reason=reason, reviewer=subject,
+            reviewer_name=reviewer_name(actor), evidence_ids=list(body.evidence_ids))
     except _intake.FindingRejected as exc:
-        audit.record("finding.review", principal=actor, project_id=pid, outcome="refused",
-                     reason=exc.field or "rejected", **detail)
-        raise APIError("review_refused", str(exc), status=422,
-                       fields=[{"loc": ["body", exc.field or "decision"], "msg": exc.reason}]
-                       ) from exc
+        raise refuse("review_refused", str(exc), 422,
+                     fields=[{"loc": ["body", exc.field or "decision"], "msg": exc.reason}]
+                     ) from exc
     try:
         session.persist()
     except Exception as exc:  # noqa: BLE001 - whatever failed, the decision must not stand
