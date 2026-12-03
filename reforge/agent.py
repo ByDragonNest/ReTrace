@@ -2880,7 +2880,8 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
         return {"executed": True, "is_error": is_err, "content": out_text, "text": out_text,
                 "evidence_id": None, "raw": res}
     _note_debugger_reading(session, host, qualified, res)
-    session.log_tool(qualified, args, out_text, is_err, approved, duration_ms=tool_ms)
+    session.log_tool(qualified, args, out_text, is_err, approved, duration_ms=tool_ms,
+                     truncated=bool(res.get("truncated")))
     log.info("[%s] ← %s %s (%d char%s)", session.id, qualified, "ERR" if is_err else "ok",
              len(raw_text), ", truncated" if res.get("truncated") else "")
     content_log.debug("[%s] result(full)=%s", session.id, _log_redact(raw_text))

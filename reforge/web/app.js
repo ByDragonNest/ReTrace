@@ -4137,12 +4137,14 @@ async function deleteProject(id){
   else loadProjects();
 }
 async function setTarget(){
-  const path=$("#targetPath").value.trim(); if(!path||!sessionId) return;
+  const path=$("#targetPath").value.trim(); const pid=sessionId; if(!path||!pid) return;
   const btn=$("#targetBtn"); btn.textContent="Analyzing..."; btn.disabled=true;
   try{
-    const r=await fetch(`/api/projects/${sessionId}/target`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path})});
+    const r=await fetch(`/api/projects/${pid}/target`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path})});
     // An uploaded target keeps its original name (W3-4); a local path names itself.
     const j=r.ok ? await r.json().catch(()=>({})) : {};
+    // Another project was opened meanwhile: this answer names that project's target, not it.
+    if(sessionId!==pid) return;
     targetName=(j && j.target_name) || "";
     strAiOverrides = new Map(); strAiOverrideMeta = new Map();
     switchTab("findings");  // the static findings arrive over SSE
@@ -4159,9 +4161,12 @@ async function uploadTargetBinary(file){
   targetStatus(`${"Uploading"} "${file.name}" (${fmtBytes(file.size)})...`,"busy");
   try{
     const fd=new FormData(); fd.append("file",file,file.name);
-    const r=await fetch(`/api/projects/${sessionId}/upload`,{method:"POST",body:fd});
+    const pid=sessionId;
+    const r=await fetch(`/api/projects/${pid}/upload`,{method:"POST",body:fd});
     if(!r.ok){ const t=await r.text(); throw new Error(t||r.status); }
     const data=await r.json();
+    // Stored in the project it was uploaded to; another project open now does not get it as target.
+    if(sessionId!==pid){ targetStatus(""); return; }
     $("#targetPath").value=data.path||"";
     targetStatus(`${"Uploaded and ready for analysis"}: ${data.name||file.name}.`,"ok");
     await setTarget();
@@ -4345,7 +4350,7 @@ $("#reportBtn").addEventListener("click", generateReport);
 
 document.querySelectorAll(".rx[data-fmt]").forEach(b=>b.addEventListener("click",async()=>{
   if(!lastReportMd) return;
-  // Exporting with blockers asks once per project and page session (W3-4).
+  // Exporting with blockers asks before shipping a blocker the analyst has not agreed to (W3-4).
   if(!confirmExportWithBlockers(lastReportPid)) return;
   const fmt=b.dataset.fmt; const prev=b.textContent; b.disabled=true; b.textContent="…";
   const nm=($("#activeProj").textContent||"report");

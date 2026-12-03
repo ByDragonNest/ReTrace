@@ -17,7 +17,7 @@ What has to hold:
 - an uploaded target is named by its original file name on the report cover, the Overview and
   the project payload; the stored artefact name stays in the scope table;
 - the SPA renders one list in the Reports view, the Overview tile and the preview banner, opens
-  each row's case file, asks once before exporting with blockers, and no longer offers
+  each row's case file, asks before exporting a blocker not yet agreed to, and no longer offers
   "Add to report".
 """
 from __future__ import annotations
@@ -240,7 +240,11 @@ def test_a_confirmed_finding_the_engine_agrees_with_is_advice_not_a_blocker(auth
     assert r["state"] == "ready" and not r["blocking"]
     item = _item(r, f["title"])
     assert item in r["advisory"]
-    assert {"unreviewed", "single_source"} <= set(_kinds(item, "advice"))
+    assert "unreviewed" in _kinds(item, "advice")
+    # No "single source" advice: `findings.sources` counts evidence ids, not independent tools,
+    # so it fired on nearly every confirmation (fix round, review item 4).
+    assert "single_source" not in readiness.LABEL
+    assert "single_source" not in r["counts"]["by_kind"]
 
 
 def test_every_item_names_its_stored_finding_and_the_index_stays_internal(authority):
@@ -452,7 +456,8 @@ _JS = "\n".join([
     _block(ASSESS, "const READY_KIND"), _block(ASSESS, "const READY_BLOCK_ORDER"),
     _block(ASSESS, "function readinessKinds("), _block(ASSESS, "function readinessHeadline("),
     _block(ASSESS, "const _readyByProject"), _block(ASSESS, "const _readyConfirmed"),
-    _block(ASSESS, "function rememberReadiness("), _block(ASSESS, "function confirmExportWithBlockers("),
+    _block(ASSESS, "function rememberReadiness("), _block(ASSESS, "function readinessBlockers("),
+    _block(ASSESS, "function confirmExportWithBlockers("),
     _block(ASSESS, "function readinessRowHtml("), _block(ASSESS, "function readinessHtml("),
 ])
 
@@ -553,3 +558,404 @@ def test_warnings_carry_the_label_and_the_finding():
 def test_readiness_styles_use_tokens_only():
     block = CSS[CSS.index("/* ── report readiness (W3-4)"):]
     assert not re.search(r"#[0-9a-fA-F]{3,8}\b|rgba?\(", block)
+
+
+# =========================================================================== fix round
+def test_a_dispute_after_an_analysts_rejection_blocks(authority):
+    """An analyst rejects a confirmed finding; the model records it again: a dispute the report's
+    executive summary counts. Readiness cannot say "ready" beside it."""
+    s = Session("rd", "rd")
+    f = _analyzer_confirmed(s)
+    s.review_finding(f, decision="reject", reason="The caller checks the length upstream.",
+                     reviewer="alice")
+    eid = s.add_evidence(_host("ghidra", "FUN_00401200 calls strcpy(dst, recv_buf)",
+                               "ghidra__decompile_function"))
+    s.add_finding({"title": f["title"], "location": f["location"], "severity": "CRITICAL",
+                   "status": "CONFIRMED_STATIC", "cwe": "CWE-121", "evidence_refs": [eid],
+                   "dispute_reason": "The check is on another path."}, origin=intake.ORIGIN_LLM)
+    assert f.get("model_dispute"), f
+    rv = report_pt.report_view(s)
+    assert rv["disputes"] and not rv["confirmed"] and not rv["unconfirmed"]
+    r = readiness.compute(s, rv)
+    item = _item(r, f["title"])
+    assert r["state"] == "blocked" and item in r["blocking"], r
+    assert _kinds(item) == ["dispute"] and item["bucket"] == "refuted"
+    assert item["section"].startswith("7C.") and item["focus"] == "review"
+    assert item["open"]["id"] == f["id"]
+    # Every dispute the report counts is a blocker here.
+    assert len(rv["disputes"]) == sum("dispute" in _kinds(i) for i in r["blocking"])
+
+
+def test_a_dispute_on_a_hardening_observation_blocks(authority):
+    s = Session("rd", "rd")
+    h = _hardening(s)
+    s.add_finding({"title": h["title"], "location": h["location"], "status": "REJECTED",
+                   "dispute_reason": "ASLR is enabled by policy."}, origin=intake.ORIGIN_LLM)
+    assert h.get("model_dispute"), h
+    r = readiness.compute(s)
+    item = _item(r, h["title"])
+    assert item in r["blocking"] and _kinds(item) == ["dispute"], r
+    assert item["bucket"] == "observations"
+    hard = next(a for a in r["advisory"] if a["finding_id"] is None
+                and a["advice"][0]["kind"] == "hardening")
+    assert "a pending model proposal on one does" in hard["advice"][0]["message"]
+
+
+def test_a_models_prose_is_not_evidence_and_a_resolved_id_is(authority):
+    s = Session("rd", "rd")
+    s.add_finding({"title": "Format string in the logger", "location": "FUN_00402000 @ 0x00402010",
+                   "severity": "MEDIUM", "status": "HYPOTHESIS", "cwe": "CWE-134",
+                   "evidence": ["trust me"], "evidence_source": "ghidra"},
+                  origin=intake.ORIGIN_LLM)
+    prose = s.findings[-1]
+    s.review_finding(prose, decision="accept", reason="Kept as a lead for the client report.",
+                     reviewer="alice")
+    item = _item(readiness.compute(s), prose["title"])
+    assert item and _kinds(item) == ["no_evidence"], item
+    cited = _model_lead(s)
+    s.review_finding(cited, decision="accept", reason="Kept as a lead for the client report.",
+                     reviewer="alice")
+    item = _item(readiness.compute(s), cited["title"])
+    assert item is None or "no_evidence" not in _kinds(item)
+    # An analyst's written evidence is the analyst's signed statement; an analyzer's is ReTrace's.
+    s.add_finding({"title": "Cleartext licence key", "location": "FUN_00403000 @ 0x00403010",
+                   "severity": "MEDIUM", "status": "HYPOTHESIS", "cwe": "CWE-312",
+                   "evidence": ["Read with a hex editor on the lab copy."]},
+                  origin=intake.ORIGIN_HUMAN)
+    item = _item(readiness.compute(s), "Cleartext licence key")
+    assert item and "no_evidence" not in _kinds(item)
+    analyzer = _analyzer_confirmed(s, title="Overflow found by the analyzer")
+    item = _item(readiness.compute(s), analyzer["title"])
+    assert item is None or "no_evidence" not in _kinds(item)
+
+
+def test_no_location_says_what_the_analyst_can_do(authority):
+    s = Session("rd", "rd")
+    s.add_finding({"title": "Command injection in the updater", "location": "updater module",
+                   "severity": "HIGH", "status": "HYPOTHESIS", "cwe": "CWE-78"},
+                  origin=intake.ORIGIN_HUMAN)
+    item = _item(readiness.compute(s), "Command injection in the updater")
+    msg = next(x["message"] for x in item["reasons"] if x["kind"] == "no_location")
+    assert msg.startswith("HIGH without a precise location")
+    assert "Ask the agent to validate" in msg and "reject the finding" in msg
+
+
+def test_a_dynamic_claim_without_a_runtime_record_reads_as_status_lowered(authority):
+    """Admission caps a CONFIRMED_DYNAMIC that cites no runtime record ReTrace observed, under
+    either authority, so the report never prints it; the advice says so in words."""
+    s = Session("rd", "rd")
+    f = _model_lead(s, status="CONFIRMED_DYNAMIC", title="Heap overflow seen in a debugger")
+    assert f["status"] != st.CONFIRMED_DYNAMIC
+    r = readiness.compute(s)
+    item = _item(r, f["title"])
+    assert item["status"] != st.CONFIRMED_DYNAMIC
+    msg = next(a["message"] for a in item["advice"] if a["kind"] == "capped")
+    assert msg.startswith("The author claimed CONFIRMED_DYNAMIC, and no runtime observation "
+                          "ReTrace recorded supports it")
+    assert f"the report prints {item['status']}." in msg
+    # The blocked row's advice reaches the warnings too: every line a Reports row shows.
+    assert item in r["blocking"]
+    ws = [w for w in readiness.warnings(r) if w["finding_id"] == item["finding_id"]]
+    assert len(ws) == len(item["reasons"]) + len(item["advice"])
+    assert any(w["level"] == "info" and w["kind"] == "capped" for w in ws)
+
+
+def test_only_the_hosts_truncation_marker_reads_as_truncated_output(authority):
+    s = Session("rd", "rd")
+    _model_lead(s)
+    s.log_tool("ghidra__decompile_function", {}, "the output was truncated, said the model",
+               False, True)
+    s.investigation_log.append({"tool": "chat", "result_preview": "Truncated? No."})
+    assert "truncated" not in readiness.compute(s)["counts"]["by_kind"]
+    s.log_tool("ghidra__list_functions", {}, "first 4000 characters", False, True,
+               truncated=True)
+    assert readiness.compute(s)["counts"]["by_kind"].get("truncated") == 1
+    agent_src = (ROOT / "reforge" / "agent.py").read_text(encoding="utf-8")
+    assert 'truncated=bool(res.get("truncated")))' in agent_src
+
+
+# --------------------------------------------------------------------------- the memo
+def test_the_workflow_reads_a_memoised_view_that_every_change_invalidates(monkeypatch):
+    monkeypatch.setattr(config, "FINDING_AUTHORITY", "llm")
+    built = []
+    real = report_pt.report_view
+    monkeypatch.setattr(report_pt, "report_view", lambda s: built.append(1) or real(s))
+    s = Session("memo", "memo")
+    readiness.forget(s.id)
+    lead = _model_lead(s)
+    s.report_generated = True
+
+    def reads(n):
+        before = len(built)
+        workflow.current_key(s)
+        g = workflow.guidance(s)
+        workflow.snapshot(s)
+        assert len(built) - before == n, (len(built) - before, n)
+        return g
+
+    reads(1)
+    reads(0)                                          # nothing changed: the memo answers
+    workflow.guidance(report_pt._Snapshot(s))         # a copy shares the key
+    assert len(built) == 1
+    s.review_finding(lead, decision="accept", reason="Lead accepted as stated for the report.",
+                     reviewer="alice")
+    g = reads(1)                                      # a decision
+    assert {p["key"]: p["done"] for p in g["phases"]}["validation"] is True
+    confirmed = _analyzer_confirmed(s)
+    reads(1)                                          # a new finding
+    s.add_finding({"title": confirmed["title"], "location": confirmed["location"],
+                   "status": "REJECTED", "dispute_reason": "not reachable"},
+                  origin=intake.ORIGIN_LLM)
+    assert confirmed.get("model_dispute")
+    g = reads(1)                                      # a model dispute
+    assert {p["key"]: p["done"] for p in g["phases"]}["validation"] is False
+    s.add_evidence(_host("ghidra", "FUN_00405000 calls memcpy", "ghidra__decompile_function"))
+    reads(1)                                          # new evidence
+    monkeypatch.setattr(config, "FINDING_AUTHORITY", "deterministic")
+    reads(1)                                          # the authority
+    s.target_path = "/elsewhere/other.exe"
+    reads(1)                                          # the target
+    s.target_name = "Billing.exe"
+    reads(1)                                          # its name (a grounding alias)
+    reads(0)
+    readiness.forget(s.id)
+    reads(1)                                          # deleted projects are forgotten
+
+
+def test_the_workflow_hot_path_stays_cheap_at_a_thousand_findings(monkeypatch):
+    import copy
+    import time
+    monkeypatch.setattr(config, "FINDING_AUTHORITY", "llm")
+    s = Session("perf", "perf")
+    readiness.forget(s.id)
+    base = _model_lead(s)
+    for i in range(999):
+        s.findings.append({**copy.deepcopy(base), "title": f"Overflow {i}",
+                           "location": f"FUN_{i:08x} @ 0x{i:08x}"})
+    s.report_generated = True
+    workflow.guidance(s)                              # builds the view once
+    t = time.perf_counter()
+    for _ in range(10):
+        workflow.current_key(s)
+        workflow.guidance(s)
+    per_call = (time.perf_counter() - t) / 20
+    assert per_call < 0.05, f"{per_call * 1000:.1f} ms per call"
+
+
+def test_the_workflow_routes_build_a_stale_view_off_the_event_loop(api, monkeypatch):
+    from reforge import server
+    from reforge.server import store
+    pid = api.post("/api/projects", json={"name": "wf"}).json()["id"]
+    s = store.get(pid)
+    _model_lead(s)
+    readiness.forget(pid)
+    ran = []
+    real = server.asyncio.to_thread
+
+    async def spy(fn, *a, **k):
+        ran.append(getattr(fn, "__name__", ""))
+        return await real(fn, *a, **k)
+
+    monkeypatch.setattr(server.asyncio, "to_thread", spy)
+    assert api.get(f"/api/projects/{pid}/workflow").status_code == 200
+    assert ran.count("guidance") == 1, ran
+    assert api.get(f"/api/projects/{pid}/workflow").status_code == 200
+    assert api.post(f"/api/projects/{pid}/workflow", json={"phase": "auto"}).status_code == 200
+    assert ran.count("guidance") == 1, "a current memo is read on the loop"
+
+
+def test_the_assessment_computes_readiness_once(monkeypatch):
+    from reforge import assessment
+    s = Session("rd", "rd")
+    _model_lead(s)
+    s.report_generated = True
+    parts = []
+    real = readiness._finding_part
+    monkeypatch.setattr(readiness, "_finding_part", lambda *a: parts.append(1) or real(*a))
+    snap = assessment.snapshot(s)
+    assert len(parts) == 1 and snap["readiness"]["counts"]["blocking"] == 1
+
+
+def test_the_report_and_its_banner_come_from_one_snapshot(api, monkeypatch):
+    pid, _s = _mixed_project(api)
+    made = []
+    real = report_pt._Snapshot
+
+    class Spy(real):
+        def __init__(self, session):
+            made.append(1)
+            super().__init__(session)
+
+    monkeypatch.setattr(report_pt, "_Snapshot", Spy)
+    monkeypatch.setattr(config, "REPORT_USE_LLM_ENRICHMENT", False, raising=False)
+    rep = api.post(f"/api/report/{pid}").json()
+    assert len(made) == 1, "the Markdown and the readiness are read from one copy"
+    assert rep["readiness"]["counts"]["blocking"] == 2
+
+
+# --------------------------------------------------------------------------- the name
+def test_an_artifact_upload_set_as_the_target_is_named_too(api):
+    pid = api.post("/api/projects", json={"name": "naming"}).json()["id"]
+    up = api.post(f"/api/projects/{pid}/artifacts",
+                  files={"file": ("Billing Client.exe", io.BytesIO(_pe_bytes()),
+                                  "application/octet-stream")})
+    assert up.status_code == 200, up.text
+    rec = up.json()["artifact"]
+    t = api.post(f"/api/projects/{pid}/target", json={"path": rec["path"]})
+    assert t.status_code == 200 and t.json()["target_name"] == "Billing Client.exe"
+
+
+def test_an_upload_name_is_one_of_the_targets_names_for_the_grounded_review():
+    from reforge.engine import grounding
+    s = Session("al", "al")
+    s.target_path = "/projects/al/artifacts/A-1.bin"
+    s.target_name = "Billing.exe"
+    ctx = grounding.context_for_session(s)
+    assert any("billing" in a.lower() for a in ctx.target_aliases), ctx.target_aliases
+
+
+def test_an_upload_that_loses_a_write_race_still_records_its_name(api, monkeypatch):
+    from reforge import db
+    from reforge.server import store
+    pid = api.post("/api/projects", json={"name": "race"}).json()["id"]
+    live = store.get(pid)
+    raised = []
+    real = Session.persist
+
+    def flaky(self, **kw):
+        if self is live and not raised:
+            raised.append(1)
+            raise db.StaleWrite(pid, 1, 2)
+        return real(self, **kw)
+
+    monkeypatch.setattr(Session, "persist", flaky)
+    up = api.post(f"/api/projects/{pid}/upload",
+                  files={"file": ("sample.exe", io.BytesIO(_pe_bytes()), "application/octet-stream")})
+    assert raised and up.status_code == 200, up.text
+    fresh = store.get(pid)
+    assert fresh is not live and fresh.upload_names.get(up.json()["name"]) == "sample.exe"
+    t = api.post(f"/api/projects/{pid}/target", json={"path": up.json()["path"]})
+    assert t.json()["target_name"] == "sample.exe"
+
+
+def test_a_file_name_cannot_forge_a_label_on_the_cover():
+    s = Session("nm", "nm")
+    s.target_name = "app CONFIRMED_DYNAMIC by analyst.exe"
+    name = report_pt._app_name(s)
+    assert "“CONFIRMED_DYNAMIC”" in name and report_pt.QUOTED_WORDS in name
+    s.target_name = "billing.exe"
+    assert report_pt._app_name(s) == "billing.exe"
+
+
+def test_a_name_is_nfc_without_stacked_marks_or_unassigned_code_points():
+    assert clean_name("é.exe") == "é.exe"                    # NFC
+    assert clean_name("x" + "́" * 40 + ".exe") == "x́́.exe"   # at most two marks
+    assert clean_name("́́lead.exe") == "lead.exe"            # no base: dropped
+    assert clean_name("ab\U0010fffd͸c.exe") == "abc.exe"    # Co, Cn
+    assert clean_name("a\ud800b.exe") == "ab.exe"                      # Cs
+    assert clean_name("a​b‮.exe") == "ab.exe"                # Cf (unchanged)
+
+
+# --------------------------------------------------------------------------- the SPA
+_RD = {"state": "blocked", "counts": {"blocking": 1, "advisory": 0, "by_kind": {"contested": 1}},
+       "blocking": [{"finding_id": "F-1", "reasons": [{"kind": "contested"}]}], "advisory": []}
+_RD2 = {"state": "blocked", "counts": {"blocking": 2, "advisory": 0,
+                                       "by_kind": {"contested": 1, "unjudged": 1}},
+        "blocking": [{"finding_id": "F-1", "reasons": [{"kind": "contested"}]},
+                     {"finding_id": "F-2", "reasons": [{"kind": "unjudged"}]}], "advisory": []}
+_RD3 = {"state": "blocked", "counts": {"blocking": 1, "advisory": 0,
+                                       "by_kind": {"contested": 1, "no_evidence": 1}},
+        "blocking": [{"finding_id": "F-1",
+                      "reasons": [{"kind": "no_evidence"}, {"kind": "contested"}]}],
+        "advisory": []}
+
+
+@needs_node
+def test_an_export_asks_again_when_something_new_blocks():
+    script = _JS + "\n" + "\n".join(f"const {k} = {json.dumps(v)};" for k, v in
+                                    (("rd", _RD), ("rd2", _RD2), ("rd3", _RD3))) + r"""
+let asked = 0;
+globalThis.window = {confirm: () => { asked++; return true; }};
+const seq = [];
+const step = (r) => { const before = asked; confirmExportWithBlockers("p1", r); seq.push(asked - before); };
+step(rd);      // first export with a blocker: asks
+step(rd);      // the same blocker: agreed already
+step(rd2);     // a second finding blocks now: asks
+step(rd);      // a subset of what was agreed: no question
+step(rd3);     // the agreed finding blocks for a new reason: asks
+step({state: "blocked", counts: {blocking: 1}});   // counts only: it cannot tell, so it asks
+process.stdout.write(JSON.stringify(seq));
+"""
+    res = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0, res.stderr
+    assert json.loads(res.stdout) == [1, 0, 1, 0, 1, 1]
+
+
+@needs_node
+def test_a_reports_page_loaded_for_another_project_is_not_shown():
+    script = "\n".join([
+        _block(ASSESS, "const _readyByProject"), _block(ASSESS, "function rememberReadiness("),
+        _block(ASSESS, "async function loadReports("),
+        r"""
+let sessionId = "p1";
+const box = {dataset: {}, innerHTML: ""};
+const $ = () => box;
+const loadingSkeleton = () => "skeleton";
+const emptyState = () => "failed";
+const apiErrorText = () => "";
+const rendered = [];
+function renderReports(snap) { rendered.push(snap.pid); }
+let release;
+let gate = new Promise(r => { release = r; });
+async function api(url) { await gate; return {pid: url.split("/")[3]}; }
+(async () => {
+  const first = loadReports();
+  sessionId = "p2";                   // the analyst opened another project meanwhile
+  release(); await first;
+  gate = Promise.resolve();
+  await loadReports();                // p2's own load renders
+  process.stdout.write(JSON.stringify({rendered, remembered: [..._readyByProject.keys()]}));
+})();
+"""])
+    res = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    assert out["rendered"] == ["p2"]
+    assert out["remembered"] == ["p1", "p2"], "each list is kept under its own project"
+
+
+@needs_node
+def test_a_target_answer_for_another_project_is_not_applied():
+    script = "\n".join([
+        _block(APP, "let targetName="),
+        _block(APP, "async function setTarget("),
+        r"""
+let sessionId = "p1";
+let strAiOverrides = "old", strAiOverrideMeta = "old";
+const els = {"#targetPath": {value: "/x/A-1.bin"}, "#targetBtn": {textContent: "", disabled: false}};
+const $ = (q) => els[q];
+const t = (k) => k;
+const switched = [];
+function switchTab(x) { switched.push(x); }
+let release;
+let gate = new Promise(r => { release = r; });
+async function fetch(url) { await gate; return {ok: true, json: async () => ({target_name: "Billing.exe"})}; }
+(async () => {
+  const first = setTarget();
+  sessionId = "p2";
+  release(); await first;
+  const stale = {targetName, switched: switched.length, overrides: strAiOverrides};
+  gate = Promise.resolve();
+  await setTarget();
+  process.stdout.write(JSON.stringify({stale, fresh: {targetName, switched: switched.length},
+                                       btn: els["#targetBtn"].disabled}));
+})();
+"""])
+    res = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    assert out["stale"] == {"targetName": "", "switched": 0, "overrides": "old"}
+    assert out["fresh"] == {"targetName": "Billing.exe", "switched": 1}
+    assert out["btn"] is False, "the button is released either way"
+    up = _block(APP, "async function uploadTargetBinary(")
+    assert "const pid=sessionId;" in up and "if(sessionId!==pid)" in up

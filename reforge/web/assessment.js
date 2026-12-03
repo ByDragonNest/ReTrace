@@ -662,7 +662,7 @@ const READY_KIND = {
   contested: "Contested", dispute: "Model proposal", unjudged: "Not judged",
   no_evidence: "No evidence", no_location: "No location",
   decided_over_engine: "Decided over the engine", unreviewed: "Not reviewed",
-  single_source: "Single source", capped: "Status lowered", no_confirmed: "Nothing confirmed",
+  capped: "Status lowered", no_confirmed: "Nothing confirmed",
   coverage_limit: "Coverage limit", truncated: "Truncated output", hardening: "Hardening",
 };
 /* Blocking reasons in the order the headline names them. */
@@ -683,23 +683,34 @@ function readinessHeadline(rd) {
   return `${b} finding${b === 1 ? "" : "s"} block${b === 1 ? "s" : ""} delivery${adv}`;
 }
 
-/* The last readiness seen per project (Reports view, report preview, export), and the projects
-   whose export with blockers the analyst already confirmed in this page session. */
+/* The last readiness seen per project (Reports view, report preview, export), and, per project,
+   the blockers the analyst already agreed to export in this page session ("finding id:reasons"). */
 const _readyByProject = new Map();
-const _readyConfirmed = new Set();
+const _readyConfirmed = new Map();
 function rememberReadiness(pid, rd) { if (pid && rd) _readyByProject.set(pid, rd); }
 
-/* Exporting with blockers asks once per project and page session; without blockers it never
-   asks. The confirmation says what the client will read. */
+/* One string per blocked finding and its blocking reasons: a finding that blocks for a new
+   reason is a new blocker. null when the list carries no items (counts only). */
+function readinessBlockers(r) {
+  if (!Array.isArray(r.blocking)) return null;
+  return r.blocking.map(i => `${i.finding_id || ""}:${(i.reasons || []).map(x => x.kind).sort().join(",")}`);
+}
+
+/* Exporting with blockers asks before the first export, and again whenever something blocks
+   that the analyst has not agreed to ship: a blocker added since, or a new reason on one.
+   Without blockers it never asks. The confirmation says what the client will read. */
 function confirmExportWithBlockers(pid, rd) {
   const r = rd || _readyByProject.get(pid);
-  if (!r || !r.counts || !r.counts.blocking || _readyConfirmed.has(pid)) return true;
+  if (!r || !r.counts || !r.counts.blocking) return true;
+  const now = readinessBlockers(r);
+  const agreed = _readyConfirmed.get(pid);
+  if (now && agreed && now.every(x => agreed.has(x))) return true;
   const b = r.counts.blocking;
   const kinds = readinessKinds(r.counts.by_kind);
   const ok = window.confirm(`${b} finding${b === 1 ? " still blocks" : "s still block"} delivery`
     + (kinds ? ` (${kinds})` : "") + ". The report prints them as they stand now, with their "
     + "current status. Export anyway?");
-  if (ok) _readyConfirmed.add(pid);
+  if (ok && now) _readyConfirmed.set(pid, new Set([...(agreed || []), ...now]));
   return ok;
 }
 
@@ -780,21 +791,25 @@ function refreshReadinessViews(delay) {
 
 async function loadReports() {
   const box = $("#reportsBody");
-  if (!box || !sessionId) return;
+  const pid = sessionId;
+  if (!box || !pid) return;
   // A reload of the same project keeps the page in place; another project starts from a skeleton.
-  if (box.dataset.pid !== sessionId) box.innerHTML = loadingSkeleton(3);
-  box.dataset.pid = sessionId;
+  if (box.dataset.pid !== pid) box.innerHTML = loadingSkeleton(3);
+  box.dataset.pid = pid;
   try {
     /* The readiness list narrows the page when it fails; the failure is announced by api() and
        named on the page, never shown as "nothing blocks delivery". */
     const [snap, readyRes] = await Promise.all([
-      api(`/api/projects/${sessionId}/assessment`),
-      api(`/api/projects/${sessionId}/report/readiness`).catch(err => ({ __error: err })),
+      api(`/api/projects/${pid}/assessment`),
+      api(`/api/projects/${pid}/report/readiness`).catch(err => ({ __error: err })),
     ]);
     const ready = readyRes && !readyRes.__error ? readyRes : null;
-    if (ready) rememberReadiness(sessionId, ready);
+    if (ready) rememberReadiness(pid, ready);
+    // Another project was opened while this one loaded: its page is not this project's.
+    if (sessionId !== pid) return;
     renderReports(snap, ready, readyRes && readyRes.__error);
   } catch (err) {
+    if (sessionId !== pid) return;
     box.innerHTML = emptyState("alert", "Could not load the report centre", apiErrorText(err), []);
   }
 }
@@ -891,7 +906,8 @@ async function exportReport(fmt, btn) {
     const j = await r.json();
     const mdText = j.markdown || j.report || "";
     if (!mdText) throw new Error("the report came back empty");
-    // The readiness of the report just generated: asked once per project and page session.
+    // The readiness of the report just generated: asked unless the analyst already agreed to
+    // ship every blocker it lists.
     if (j.readiness) rememberReadiness(pid, j.readiness);
     if (!confirmExportWithBlockers(pid, j.readiness)) return;
 

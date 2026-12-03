@@ -13,44 +13,73 @@ or the target wrote into a sentence of ReTrace's.
 
 Rules, per report entry (ADR 0007 decides who judges what):
 
-Blocking (only confirmed vulnerabilities and unconfirmed leads; refuted hypotheses and
-observations never block):
+Blocking:
+  - ``dispute``: a pending `model_dispute` on ANY entry, refuted hypotheses and observations
+    included: a change the model proposed on a finding it may not change (ADR 0007 rule 4). It
+    waits for `finding:review`; applying or dismissing it is a decision, so it blocks whether or
+    not the finding was decided before. The report's executive summary counts the same disputes
+    (`report_view["disputes"]`): an analyst rejects a finding, the model re-adds it, and the
+    report says a change waits for review; readiness must not say "ready" beside it.
   - ``unjudged``: an unconfirmed lead (HYPOTHESIS, PROBABLE, or an INDICATOR above INFO) that no
     analyst has decided (`intake.decided`). The report would list it as unconfirmed; someone has
     to confirm it with evidence, or accept or reject it.
-  - ``contested``: the engine's review disagrees with the status the report prints
-    (`adapter.disagrees`; under LLM authority the model's status stands with the objection
-    beside it) and no analyst has decided. Two authorities disagree and no person settled it.
-  - ``dispute``: a pending `model_dispute`: a change the model proposed on a finding it may not
-    change (ADR 0007 rule 4). It waits for `finding:review`; applying or dismissing it is a
-    decision, so it blocks whether or not the finding was decided before.
-  - ``no_evidence``: nothing links the finding to evidence. A decision does not lift it: a
-    decision asserts no new proof (ADR 0007, W3-2 notes).
+  - ``contested``: a confirmed vulnerability or lead whose engine review disagrees with the
+    status the report prints (`adapter.disagrees`; under LLM authority the model's status
+    stands with the objection beside it), and no analyst has decided. Two authorities disagree
+    and no person settled it. The engine never derives static proof from a model's claim, so
+    under LLM authority every CONFIRMED_STATIC the model wrote is contested until an analyst
+    accepts or rejects it.
+  - ``no_evidence``: nothing ReTrace can stand behind links the finding to evidence. A model's
+    finding needs at least one cited evidence id that resolves to this project's evidence
+    store: its own prose ("evidence": ["trust me"]) and an `evidence_source` label it chose are
+    not provenance (ADR 0007: ReTrace owns provenance). An analyzer's finding is ReTrace's own
+    deterministic output, and an analyst's is that analyst's signed statement (the report names
+    the reviewer): their written evidence counts. A decision does not lift this: a decision
+    asserts no new proof (ADR 0007, W3-2 notes).
   - ``no_location``: HIGH or CRITICAL without a precise location (function or address). Not
     lifted by a decision either: a decision supplies no place in the binary.
 
-  Not blocking, on purpose: a confirmed finding the engine agrees with and no analyst reviewed.
+  Refuted hypotheses and observations block only through a pending model proposal.
+
+  Not blocking, on purpose: a confirmed finding the engine agrees with and no analyst reviewed
+  (in practice, an analyzer's confirmation or one backed by a runtime record ReTrace observed).
   The model owns judgement and ReTrace owns provenance (ADR 0007); requiring a person on every
   evidence-backed confirmation would make the analyst, not the model, the finder. It is advice
   (``unreviewed``) instead.
 
 Advisory:
   - ``unreviewed``: confirmed, the engine agrees, no analyst decision.
-  - ``single_source``: confirmed from one source (`findings.sources`).
   - ``capped``: ReTrace stored or printed a lower status than the author claimed
-    (`status_capped_note`).
+    (`status_capped_note`); the message names both statuses, and says when the claim was
+    CONFIRMED_DYNAMIC with no runtime observation ReTrace recorded (admission caps such a claim,
+    under either authority, so the report never prints it).
   - ``decided_over_engine``: an analyst decided a finding the engine still disagrees with; the
     report prints both.
-  - project level: hardening observations (counted, never blocking), no confirmed vulnerability,
-    report-level coverage limits, truncated tool outputs.
+  - project level: hardening observations (counted, never blocking on their own), no confirmed
+    vulnerability, report-level coverage limits, tool outputs ReTrace's host cut at their
+    ceiling.
+
+  Not advice, on purpose: "single source". `findings.sources` counts evidence ids and labels,
+  not independent tools, so it fired on nearly every confirmation and promised a corroboration
+  ReTrace cannot check. What counts as proof is the evidence gate's rule (a runtime confirmation
+  needs a runtime record), not a number of sources; advice that fires on every row teaches the
+  analyst to skip the advice that matters.
 
 Each finding item names the stored finding behind it (`open`: id, title, location), so the SPA
 opens its case file in one click; `focus` says which part of the case file answers the first
 reason.
+
+The report view is the expensive part (every finding reviewed, deduplicated and redacted). The
+readers that ask often (the workflow, on every agent step and every tool search) read it through
+`view`, memoised per project on `view_key`: a key built from what the view depends on, so it
+changes on a new or updated finding, a decision, a dispute, new evidence, an authority switch and
+a new target.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+import threading
+from collections import OrderedDict
+from typing import Any, Dict, List, Optional, Tuple
 
 #: Which part of the case file answers each blocking reason (the SPA scrolls there): "review" is
 #: the top (status, engine review, decision and dispute), "verdict" the engine's reasons.
@@ -58,24 +87,36 @@ _FOCUS = {"unjudged": "review", "contested": "verdict", "dispute": "review",
           "no_evidence": "evidence", "no_location": "location"}
 #: Blocking reasons, in the order a row lists them.
 BLOCKING_KINDS = ("contested", "dispute", "unjudged", "no_evidence", "no_location")
-ADVISORY_KINDS = ("decided_over_engine", "unreviewed", "single_source", "capped",
-                  "no_confirmed", "coverage_limit", "truncated", "hardening")
-_TRUNCATED_MARK = "truncat"
+ADVISORY_KINDS = ("decided_over_engine", "unreviewed", "capped", "no_confirmed",
+                  "coverage_limit", "truncated", "hardening")
 #: Each reason's name as every surface prints it (the SPA's rows, the warnings' `msg`).
 LABEL = {"contested": "Contested", "dispute": "Model proposal", "unjudged": "Not judged",
          "no_evidence": "No evidence", "no_location": "No location",
          "decided_over_engine": "Decided over the engine", "unreviewed": "Not reviewed",
-         "single_source": "Single source", "capped": "Status lowered",
-         "no_confirmed": "Nothing confirmed", "coverage_limit": "Coverage limit",
-         "truncated": "Truncated output", "hardening": "Hardening"}
+         "capped": "Status lowered", "no_confirmed": "Nothing confirmed",
+         "coverage_limit": "Coverage limit", "truncated": "Truncated output",
+         "hardening": "Hardening"}
+_BANDS = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
 
 
 def _plural(n: int, one: str, many: str) -> str:
     return f"{n} {one if n == 1 else many}"
 
 
-def _has_evidence(f: Dict[str, Any]) -> bool:
-    return bool(f.get("evidence") or f.get("evidence_source") or f.get("evidence_refs"))
+def _known_ids(session) -> set:
+    return {str(e.get("id")) for e in (getattr(session, "evidence", None) or [])
+            if isinstance(e, dict) and e.get("id")}
+
+
+def _has_evidence(f: Dict[str, Any], known: set) -> bool:
+    """Whether ReTrace can stand behind the finding's evidence (see the module docstring)."""
+    from .engine import intake as _intake
+    if any(str(r) in known for r in (f.get("evidence_refs") or [])):
+        return True
+    origin = str(f.get("origin") or "")
+    if origin in _intake.ANALYZER_ORIGINS or origin == _intake.ORIGIN_HUMAN:
+        return bool(f.get("evidence") or f.get("evidence_source"))
+    return False
 
 
 def _engine_status(f: Dict[str, Any]) -> str:
@@ -102,24 +143,41 @@ def _dispute_text(d: Dict[str, Any]) -> str:
         parts.append(f"status {_st.normalize(d.get('from_status'))} to "
                      f"{_st.normalize(d.get('status'))}")
     sev = str(d.get("severity") or "").strip().upper()
-    if sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"):
+    if sev in _BANDS:
         frm = str(d.get("from_severity") or "").strip().upper()
-        frm = frm if frm in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO") else "?"
+        frm = frm if frm in _BANDS else "?"
         parts.append(f"severity {frm} to {sev}")
     return " and ".join(parts) or "a change"
 
 
-def _reasons(f: Dict[str, Any], bucket: str) -> Dict[str, List[Dict[str, str]]]:
+def _capped_text(f: Dict[str, Any], status: str) -> str:
+    """The "Status lowered" advice: the status claimed, the one printed, and why in one line."""
+    from .engine import status as _st
+    raw = f.get("declared_at_admission") or f.get("declared_status")
+    claimed = _st.normalize(raw) if raw else ""
+    if claimed and claimed != _st.REJECTED and _st.rank(claimed) > _st.rank(status):
+        if claimed == _st.CONFIRMED_DYNAMIC:
+            return (f"The author claimed {claimed}, and no runtime observation ReTrace recorded "
+                    f"supports it: the report prints {status}. The case file says why.")
+        return (f"The author claimed {claimed}, and the cited evidence does not support it: the "
+                f"report prints {status}. The case file says why.")
+    return ("ReTrace lowered the status the author claimed, because the cited evidence does not "
+            "support it. The case file says why.")
+
+
+_DISPUTE_MSG = "The AI model proposes {} on a finding it may not change. Apply or dismiss the " \
+               "proposal."
+_NO_LOCATION_MSG = ("{} without a precise location (function or address). The location cannot be "
+                    "edited in the case file: use Ask the agent to validate there, so the agent "
+                    "records where it is, or reject the finding.")
+
+
+def _reasons(f: Dict[str, Any], bucket: str, known: set) -> Dict[str, List[Dict[str, str]]]:
     """The blocking and advisory reasons of one report entry."""
     from . import findings as fx
     from .engine import adapter as _adapter, intake as _intake, status as _st
     from .report_pt import _band, _origin_label
 
-    status = _st.normalize(f.get("status"))
-    severity = _band(f.get("severity"))
-    decided = _intake.decided(f)
-    disagrees = _adapter.disagrees(f)
-    engine = _engine_status(f)
     blocking: List[Dict[str, str]] = []
     advisory: List[Dict[str, str]] = []
 
@@ -129,44 +187,53 @@ def _reasons(f: Dict[str, Any], bucket: str) -> Dict[str, List[Dict[str, str]]]:
     def advise(kind: str, message: str) -> None:
         advisory.append({"kind": kind, "label": LABEL[kind], "message": message})
 
+    dispute = f.get("model_dispute")
+    if bucket not in ("confirmed", "unconfirmed"):
+        # A refuted hypothesis or an observation blocks only through a pending proposal.
+        if isinstance(dispute, dict) and dispute:
+            block("dispute", _DISPUTE_MSG.format(_dispute_text(dispute)))
+        return {"blocking": blocking, "advisory": advisory}
+
+    status = _st.normalize(f.get("status"))
+    severity = _band(f.get("severity"))
+    decided = _intake.decided(f)
+    disagrees = _adapter.disagrees(f)
+    engine = _engine_status(f)
     if disagrees and not decided:
         block("contested", f"{_objection(status, engine)} Accept it as stated or reject it.")
-    dispute = f.get("model_dispute")
     if isinstance(dispute, dict) and dispute:
-        block("dispute", f"The AI model proposes {_dispute_text(dispute)} on a finding it may "
-                         "not change. Apply or dismiss the proposal.")
+        block("dispute", _DISPUTE_MSG.format(_dispute_text(dispute)))
     if bucket == "unconfirmed" and not decided:
         block("unjudged", f"The report lists it as an unconfirmed lead ({status}). Confirm it "
                           "with evidence, or accept or reject it.")
-    if not _has_evidence(f):
-        block("no_evidence", "Nothing links it to evidence: the report cannot show what "
-                             "supports it.")
+    if not _has_evidence(f, known):
+        block("no_evidence", "No evidence ReTrace holds is cited: the report cannot show what "
+                             "supports it. Cite a tool result, or reject the finding.")
     if severity in ("CRITICAL", "HIGH") and not fx._has_precise_location(f):
-        block("no_location", f"{severity} without a precise location (function or address).")
+        block("no_location", _NO_LOCATION_MSG.format(severity))
 
-    if bucket == "confirmed":
-        if decided and disagrees:
-            advise("decided_over_engine", "Decided by an analyst over the engine's objection: "
-                                          "the report prints both.")
-        elif not decided and not disagrees:
-            author = _origin_label(f.get("origin"))
-            advise("unreviewed", f"Confirmed by the {author}, and the engine agrees. No analyst "
-                                 "has reviewed it: the report prints it without a reviewer.")
-        if len(fx.sources(f)) < 2:
-            advise("single_source", "Confirmed from one source: consider independent "
-                                    "corroboration.")
-    elif decided and disagrees:
+    if decided and disagrees:
         advise("decided_over_engine", "Decided by an analyst over the engine's objection: the "
                                       "report prints both.")
+    elif bucket == "confirmed" and not decided and not disagrees:
+        author = _origin_label(f.get("origin"))
+        advise("unreviewed", f"Confirmed by the {author}, and the engine agrees. No analyst "
+                             "has reviewed it: the report prints it without a reviewer.")
     if f.get("status_capped_note"):
-        advise("capped", "ReTrace lowered the status the author claimed, because the cited "
-                         "evidence does not support it. The case file says why.")
+        advise("capped", _capped_text(f, status))
     return {"blocking": blocking, "advisory": advisory}
 
 
 def _open_ref(session, rv: Dict[str, Any], f: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """The stored finding behind a report entry, as the case file finds it (id, title,
-    location), or None when it cannot be named."""
+    location), or None when it cannot be named.
+
+    The stored record's own title and location, not the view's masked ones: this is a lookup
+    handle the SPA matches against its copy of the stored findings (`findingKey`), and a masked
+    value would miss exactly the finding whose title held a secret. It discloses nothing new:
+    every reader of this list may read the stored findings themselves (`GET .../findings`, the
+    same permission and harness class), and the row prints the item's `title`, the masked one
+    the report prints."""
     index = (rv.get("stored") or {}).get(str(f.get("id") or ""))
     stored = list(getattr(session, "findings", None) or [])
     if not isinstance(index, int) or not 0 <= index < len(stored):
@@ -204,35 +271,140 @@ def _project_item(kind: str, message: str) -> Dict[str, Any]:
             "focus": "", "open": None}
 
 
-def compute(session, rv: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Readiness for delivery of one project, from its report view (`rv`, computed when not
-    given). Returns:
-
-      state       "empty" (no finding recorded), "blocked" or "ready"
-      counts      {"blocking": findings with at least one blocking reason,
-                   "advisory": advisory items, "by_kind": {kind: n}, "findings": report
-                   entries considered, "hardening": n}
-      blocking    one item per blocked finding, in report order (confirmed first)
-      advisory    one item per finding with advice only, then the project-level items
-      authority   the finding authority the view was computed under
-    """
-    if rv is None:
-        from .report_pt import report_view
-        rv = report_view(session)
-    authority = rv.get("authority") or ""
+def _finding_part(session, rv: Dict[str, Any]) -> Dict[str, Any]:
+    """The per-entry half of `compute`: the blocked and advised entries, in report order."""
+    known = _known_ids(session)
     blocking: List[Dict[str, Any]] = []
     advisory: List[Dict[str, Any]] = []
     by_kind: Dict[str, int] = {}
-    for bucket in ("confirmed", "unconfirmed"):
+    for bucket in ("confirmed", "unconfirmed", "refuted", "observations"):
         for f in rv.get(bucket) or []:
-            reasons = _reasons(f, bucket)
+            reasons = _reasons(f, bucket, known)
             for r in reasons["blocking"] + reasons["advisory"]:
                 by_kind[r["kind"]] = by_kind.get(r["kind"], 0) + 1
             if reasons["blocking"]:
                 blocking.append(_item(session, rv, f, bucket, reasons))
             elif reasons["advisory"]:
                 advisory.append(_item(session, rv, f, bucket, reasons))
-    # Refuted entries never block; a capped note on one is the reason it was refuted.
+    return {"blocking": blocking, "advisory": advisory, "by_kind": by_kind}
+
+
+def _truncated(session) -> bool:
+    """ReTrace's host cut a tool's output at its ceiling (`mcp_host`: the per-tool or the global
+    cap; the rest is not kept), recorded as `truncated` on the log entry the agent writes
+    (`Session.log_tool`). Not any text that mentions truncation: a model's message or a tool's
+    output saying "truncated" is not ReTrace's marker."""
+    return any(isinstance(e, dict) and e.get("truncated") is True and not e.get("refused")
+               for e in (getattr(session, "investigation_log", None) or []))
+
+
+# --------------------------------------------------------------------------- the memo
+#: Projects whose report view is kept (least recently used first out).
+MEMO_MAX = 16
+_MEMO: "OrderedDict[str, Tuple[tuple, Dict[str, Any], Dict[str, Any]]]" = OrderedDict()
+_MEMO_LOCK = threading.Lock()
+
+
+def view_key(session) -> tuple:
+    """What the report view of `session` depends on, cheaply: equal keys mean an equal view.
+
+    Each finding contributes the fields admission rewrites on every write (`updated_at`, the
+    status, the dispute, the title and location, its number of fields), so a new or updated
+    finding, an analyst's decision and a model's dispute all change it; the evidence store
+    contributes its size and newest id, the target its path, hash and the inputs of the grounded
+    review (imports, attack surface, the uploaded name), and the finding authority is part of
+    it. Built from values, not object identities, so a project and its `_Snapshot` (deep copies)
+    share a key. About a millisecond for a thousand findings."""
+    from .report_pt import _authority
+    prof = getattr(session, "target_profile", None) or {}
+    evidence = getattr(session, "evidence", None) or []
+    last = evidence[-1] if evidence and isinstance(evidence[-1], dict) else {}
+    surface = getattr(session, "attack_surface", None) or {}
+    surface_n = sum(len(v) for v in surface.values() if isinstance(v, (list, dict))) \
+        if isinstance(surface, dict) else 0
+    findings = tuple(
+        (f.get("updated_at"), f.get("status"), bool(f.get("model_dispute")), f.get("title"),
+         f.get("location"), len(f))
+        for f in (getattr(session, "findings", None) or []) if isinstance(f, dict))
+    return (_authority(), str(getattr(session, "id", "") or ""),
+            getattr(session, "target_path", None), prof.get("sha256") or prof.get("sha-256"),
+            getattr(session, "target_name", None), bool(getattr(session, "static_done", False)),
+            len(getattr(session, "static_imports", None) or ()), surface_n,
+            len(getattr(session, "artifacts", None) or ()),
+            len(evidence), last.get("id"), findings)
+
+
+def _memo(session) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """(report view, finding part) of `session`, from the memo when its key still matches."""
+    pid = str(getattr(session, "id", "") or "")
+    key = view_key(session)
+    with _MEMO_LOCK:
+        hit = _MEMO.get(pid)
+        if hit is not None and hit[0] == key:
+            _MEMO.move_to_end(pid)
+            return hit[1], hit[2]
+    from .report_pt import report_view
+    rv = report_view(session)
+    part = _finding_part(session, rv)
+    if pid:
+        with _MEMO_LOCK:
+            _MEMO[pid] = (key, rv, part)
+            _MEMO.move_to_end(pid)
+            while len(_MEMO) > MEMO_MAX:
+                _MEMO.popitem(last=False)
+    return rv, part
+
+
+def view(session) -> Dict[str, Any]:
+    """The report view of `session`, memoised (`view_key`). SHARED and READ-ONLY: a caller
+    that changes a finding of it, or swaps it into a session to render, must call
+    `report_pt.report_view` for a copy of its own."""
+    return _memo(session)[0]
+
+
+def fresh(session) -> bool:
+    """Whether `view(session)` would be read from the memo (no report view to build)."""
+    pid = str(getattr(session, "id", "") or "")
+    key = view_key(session)
+    with _MEMO_LOCK:
+        hit = _MEMO.get(pid)
+        return hit is not None and hit[0] == key
+
+
+def forget(pid: str) -> None:
+    """Drop a project's memoised view (the project was deleted)."""
+    with _MEMO_LOCK:
+        _MEMO.pop(str(pid or ""), None)
+
+
+def blocking_count(session, rv: Optional[Dict[str, Any]] = None) -> int:
+    """Findings that block delivery: `compute(...)["counts"]["blocking"]`, without the
+    project-level items."""
+    part = _finding_part(session, rv) if rv is not None else _memo(session)[1]
+    return len(part["blocking"])
+
+
+# --------------------------------------------------------------------------- the list
+def compute(session, rv: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Readiness for delivery of one project, from its report view (`rv`; read through the memo
+    when not given). Returns:
+
+      state       "empty" (no finding recorded), "blocked" or "ready"
+      counts      {"blocking": findings with at least one blocking reason,
+                   "advisory": advisory items, "by_kind": {kind: n}, "findings": confirmed
+                   vulnerabilities and unconfirmed leads considered, "hardening": n}
+      blocking    one item per blocked finding, in report order (confirmed first)
+      advisory    one item per finding with advice only, then the project-level items
+      authority   the finding authority the view was computed under
+    """
+    if rv is None:
+        rv, part = _memo(session)
+    else:
+        part = _finding_part(session, rv)
+    authority = rv.get("authority") or ""
+    blocking = list(part["blocking"])
+    advisory = list(part["advisory"])
+    by_kind = dict(part["by_kind"])
     counts = rv.get("counts") or {}
     project: List[Dict[str, Any]] = []
     if not rv.get("confirmed") and rv.get("unconfirmed"):
@@ -242,15 +414,16 @@ def compute(session, rv: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         # The limits are listed in the report's summary; one line here says that they are.
         project.append(_project_item("coverage_limit", "The report states a coverage limit "
                                      "found by the analyzers (see the executive summary)."))
-    log = getattr(session, "investigation_log", None) or []
-    if any(_TRUNCATED_MARK in str(e).lower() for e in log):
-        project.append(_project_item("truncated", "Some tool outputs were truncated: a manual "
-                                     "review of those calls may be needed."))
+    if _truncated(session):
+        project.append(_project_item("truncated", "ReTrace cut some tool outputs at their size "
+                                     "ceiling, and the rest was not kept: a manual review of "
+                                     "those calls may be needed."))
     hardening = int(counts.get("hardening") or 0)
     if hardening:
         what = _plural(hardening, "hardening observation is", "hardening observations are")
         project.append(_project_item("hardening", f"{what} reported in the mitigation profile. "
-                                     "They never block delivery."))
+                                     "They do not block delivery on their own; a pending model "
+                                     "proposal on one does."))
     for p in project:
         kind = p["advice"][0]["kind"]
         by_kind[kind] = by_kind.get(kind, 0) + 1
@@ -276,17 +449,21 @@ def summary(r: Dict[str, Any]) -> Dict[str, Any]:
 def warnings(r: Dict[str, Any]) -> List[Dict[str, Any]]:
     """The readiness list in the older `{level, msg}` shape of `findings.validate`, for the
     callers that print warnings (`POST /api/report/{id}`, `GET /api/report/{id}/validate`, the
-    report-generation job). `level` is "block" for a blocking reason and "info" for advice;
-    `finding_id` names the report entry (None for a project-level item)."""
+    report-generation job): every line a Reports row shows. `level` is "block" for a blocking
+    reason and "info" for advice (a blocked finding's advice included); `finding_id` names the
+    report entry (None for a project-level item)."""
     out: List[Dict[str, Any]] = []
+
+    def add(level: str, item: Dict[str, Any], reason: Dict[str, str]) -> None:
+        out.append({"level": level, "kind": reason["kind"], "finding_id": item["finding_id"],
+                    "title": item["title"], "msg": f"{reason['label']}: {reason['message']}"})
+
     for item in r.get("blocking") or []:
         for reason in item["reasons"]:
-            out.append({"level": "block", "kind": reason["kind"], "finding_id": item["finding_id"],
-                        "title": item["title"],
-                        "msg": f"{reason['label']}: {reason['message']}"})
+            add("block", item, reason)
+        for reason in item.get("advice") or []:
+            add("info", item, reason)
     for item in r.get("advisory") or []:
         for reason in item["advice"]:
-            out.append({"level": "info", "kind": reason["kind"], "finding_id": item["finding_id"],
-                        "title": item["title"],
-                        "msg": f"{reason['label']}: {reason['message']}"})
+            add("info", item, reason)
     return out

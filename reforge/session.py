@@ -90,19 +90,37 @@ def write_evidence_file(folder: Path, name: str, text: str) -> None:
 TARGET_NAME_MAX = 255
 #: Uploads whose original name a project remembers (the oldest are forgotten first).
 UPLOAD_NAMES_MAX = 200
+#: Combining marks kept after one base character (a "zalgo" name stacks hundreds).
+COMBINING_MAX = 2
+#: Removed from a name: control, format (bidi, zero-width), private-use, surrogate and
+#: unassigned code points, and line and paragraph separators.
+_NAME_DROP = ("Cc", "Cf", "Co", "Cs", "Cn", "Zl", "Zp")
 
 
 def clean_name(value: Any) -> str:
-    """An uploaded file's name as one line of text: the last path component only, control and
-    format characters (bidi, zero-width) removed, whitespace collapsed, at most
-    `TARGET_NAME_MAX` characters. "" when nothing is left. The name is the uploader's: the
-    report and the SPA still escape it wherever they print it."""
+    """An uploaded file's name as one line of text: the last path component only, in NFC,
+    without the `_NAME_DROP` categories, at most `COMBINING_MAX` combining marks per base
+    character, whitespace collapsed, at most `TARGET_NAME_MAX` characters. "" when nothing is
+    left. The name is the uploader's: the report and the SPA still escape it wherever they
+    print it."""
     import unicodedata
     if not isinstance(value, str):
         return ""
-    text = value.replace("\\", "/").rsplit("/", 1)[-1]
-    text = "".join(ch for ch in text if unicodedata.category(ch) not in ("Cc", "Cf", "Zl", "Zp"))
-    return " ".join(text.split())[:TARGET_NAME_MAX]
+    text = unicodedata.normalize("NFC", value.replace("\\", "/").rsplit("/", 1)[-1])
+    kept: List[str] = []
+    marks = 0
+    for ch in text:
+        cat = unicodedata.category(ch)
+        if cat in _NAME_DROP:
+            continue
+        if cat.startswith("M"):
+            marks += 1
+            if marks > COMBINING_MAX or not kept:
+                continue
+        else:
+            marks = 0
+        kept.append(ch)
+    return " ".join("".join(kept).split())[:TARGET_NAME_MAX]
 
 
 class Session:
@@ -307,14 +325,17 @@ class Session:
     def log_tool(self, tool: str, args: Dict[str, Any], result: str,
                  is_error: bool, approved: Optional[bool],
                  duration_ms: Optional[float] = None, refused: Optional[str] = None,
-                 produced_by: Optional[str] = None, pasted: bool = False) -> None:
+                 produced_by: Optional[str] = None, pasted: bool = False,
+                 truncated: bool = False) -> None:
         """Record one tool call. `duration_ms` is the time the tool itself took (not the wait for
         an operator's approval), when the caller measured it. `refused` names the rule that
         stopped the call before anyone was asked (`static_mode`, `denial_limit`): no operator
         decided, so `approved` is None, and the call did not run. `produced_by="bridge"` marks a
         call an external harness ran and posted, `pasted` output the analyst pasted
         (`manual:<label>`); neither is ReTrace's own observation (ADR 0007), which the workflow
-        reads (W2-16 R1/R5)."""
+        reads (W2-16 R1/R5). `truncated`: the host cut the output at its ceiling and did not
+        keep the rest (`mcp_host`, the result's `truncated`), the marker report readiness reads
+        (W3-4)."""
         entry = {
             "ts": time.time(), "tool": tool, "args": args,
             "result_preview": (result or "")[:500], "is_error": is_error, "approved": approved,
@@ -325,6 +346,8 @@ class Session:
             entry["produced_by"] = str(produced_by)
         if pasted:
             entry["pasted"] = True
+        if truncated:
+            entry["truncated"] = True
         if duration_ms is not None:
             try:
                 entry["duration_ms"] = max(0, int(round(float(duration_ms))))
@@ -668,14 +691,22 @@ class Session:
 
     def upload_name_for(self, path: Any, uploads_dir: Any) -> Optional[str]:
         """The original name of `path` when it is one of this project's uploads (a file directly
-        in `uploads_dir` whose stored name was recorded), else None."""
+        in `uploads_dir`), else None. One lookup for both ways in: a target uploaded through
+        `/upload` (`upload_names`) and a file uploaded as an artifact (`artifacts`, whose record
+        keeps `original_name`) and then set as the target."""
         try:
             p = Path(str(path))
             if p.parent.resolve() != Path(str(uploads_dir)).resolve():
                 return None
         except (OSError, ValueError):
             return None
-        return self.upload_names.get(p.name) or None
+        name = self.upload_names.get(p.name)
+        if name:
+            return name
+        for art in reversed(self.artifacts or []):
+            if isinstance(art, dict) and art.get("name") == p.name:
+                return clean_name(art.get("original_name")) or None
+        return None
 
     SCHEMA = 1
 
@@ -1116,6 +1147,11 @@ class SessionStore:
         try:
             from .engine import grounding as _grounding
             _grounding.clear_cache(sid)    # nothing parsed from the project's files is kept
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from . import readiness as _readiness
+            _readiness.forget(sid)         # nor its memoised report view (titles, evidence ids)
         except Exception:  # noqa: BLE001
             pass
         report["deleted"] = True
