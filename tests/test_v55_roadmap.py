@@ -1,9 +1,9 @@
-"""Test dei moduli v5.5: graph diff, record_chain, SARIF, CycloneDX, persistenza job."""
+"""Tests of the v5.5 modules: graph diff, record_chain, SARIF, CycloneDX, job persistence."""
 import asyncio
 import tempfile
 
 from reforge import (evidence_graph as eg, graph_diff as gd,
-                     sbom_sarif as ss, job_manager as jm)
+                     sbom_sarif as ss, job_manager as jm, evidence)
 
 
 # --------------------------- graph diff ------------------------------------
@@ -77,15 +77,28 @@ def test_record_chain_creates_function_link():
 
 
 # --------------------------- SARIF -----------------------------------------
+_HIT = '{\n  "breakpoint": "0x004012af",\n  "hit": true,\n  "stopped_at": "0x004012af"\n}'
+
+
 class _Sess:
+    """A CRITICAL confirmed by a runtime record the ReTrace host produced, and a refuted one.
+
+    (Until W3-6 this fixture cited an evidence id that did not exist, and SARIF exported the
+    unproven claim as `error` / 9.5. `_Unbacked` keeps that case: it is a lead now.)"""
     target_profile = {"file": "BimGrp24.exe"}
     target_path = None
+    evidence = [{**evidence.make("x64dbg", "command injection reproduced", _HIT,
+                                 tool_name="x64dbg__BreakAndInspect"), "id": "E-1"}]
     findings = [
         {"id": "F-1", "title": "Cmd inj", "severity": "CRITICAL", "status": "confirmed_dynamic",
          "cwe": "CWE-78", "location": "0x4012af", "description": "desc", "evidence_refs": ["E-1"]},
         {"id": "F-2", "title": "FP", "severity": "LOW", "status": "rejected",
          "location": "0x10", "description": "x"},
     ]
+
+
+class _Unbacked(_Sess):
+    evidence: list = []
 
 
 def test_sarif_structure_and_levels():
@@ -95,13 +108,27 @@ def test_sarif_structure_and_levels():
     # the REJECTED finding is excluded
     assert len(run["results"]) == 1
     assert run["results"][0]["level"] == "error"
-    assert run["tool"]["driver"]["rules"][0]["id"] == "CWE-78"
+    assert run["results"][0]["kind"] == "fail"
+    assert run["tool"]["driver"]["rules"][0]["id"] == "CWE-78/confirmed-critical"
 
 
 def test_sarif_security_severity():
     sar = ss.to_sarif(_Sess())
     rule = sar["runs"][0]["tool"]["driver"]["rules"][0]
     assert rule["properties"]["security-severity"] == "9.5"
+
+
+def test_sarif_an_unbacked_confirmed_claim_is_a_review_lead_without_severity():
+    """R1-23: the claimed CRITICAL of a claim no evidence backs is not an `error` / 9.5."""
+    run = ss.to_sarif(_Unbacked())["runs"][0]
+    [res] = run["results"]
+    assert (res["kind"], res["level"]) == ("review", "none")
+    assert "security-severity" not in res["properties"]
+    [rule] = run["tool"]["driver"]["rules"]
+    assert rule["id"] == "CWE-78/unconfirmed-lead"
+    assert "security-severity" not in rule["properties"]
+    assert res["properties"]["potential_severity"] == "CRITICAL"
+    assert res["properties"]["confirmed_severity"] is None
 
 
 # --------------------------- CycloneDX -------------------------------------
