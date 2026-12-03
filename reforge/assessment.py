@@ -384,8 +384,8 @@ def snapshot(session) -> Dict[str, Any]:
     surface = attack_surface(session)
     # The workflow and the readiness list are judged on the same report view (W3-4).
     from . import readiness as _readiness
-    phases = workflow.guidance(session, rv)
     ready = _readiness.compute(session, rv)
+    phases = workflow.guidance(session, rv, ready["counts"]["blocking"])
     cov = coverage(session, buckets, phases)
 
     profile = dict(getattr(session, "target_profile", None) or {})

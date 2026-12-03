@@ -1617,9 +1617,24 @@ async def upload_sample(pid: str, request: Request, file: UploadFile = File(...)
             1 << 20, _declared_upload_size(request))
     except artifacts_mod.UploadRejected as exc:
         raise HTTPException(exc.status, str(exc))
-    # Kept so the report can name the application once this file is the target (W3-4).
+    # Kept so the report can name the application once this file is the target (W3-4). The file
+    # is stored by now: a project write that loses a race must not leave it nameless while the
+    # upload reads as failed, so the name is recorded again, once, on the project as the other
+    # writer left it.
+    from . import db as _db
     session.record_upload(rec["name"], rec["original_name"])
-    session.persist()
+    try:
+        session.persist()
+    except _db.StaleWrite:
+        fresh = store.load(pid)
+        if fresh is None:
+            raise HTTPException(404, "project not found")
+        fresh.record_upload(rec["name"], rec["original_name"])
+        try:
+            fresh.persist()
+        except _db.StaleWrite:
+            raise APIError("stale_write", "The file was stored, but the project kept changing "
+                           "while its name was saved. Upload it again.", status=409) from None
     return {"ok": True, "path": rec["path"], "name": rec["name"], "size": rec["size"],
             "sha256": rec["sha256"], "type": rec["type"],
             "original_name": rec["original_name"], "type_mismatch": rec["type_mismatch"]}
@@ -2775,12 +2790,15 @@ async def make_report(session_id: str):
     if not session:
         raise HTTPException(404, "session not found")
     from . import report_pt, readiness as _ready
-    md = await report_pt.generate(session, lang=config.UI_LANG)
+    # The preview banner shows the same readiness the Reports view and the Overview show (W3-4),
+    # built on the report view, not `findings.validate` over the stored statuses (R1-22): the
+    # view this very Markdown was rendered from (`out`), so the two cannot disagree.
+    out: dict = {}
+    md = await report_pt.generate(session, lang=config.UI_LANG, out=out)
     session.report_generated = True
     session.persist()
-    # The preview banner shows the same readiness the Reports view and the Overview show (W3-4),
-    # built on the report view, not `findings.validate` over the stored statuses (R1-22).
-    ready = await asyncio.to_thread(_ready.compute, report_pt._Snapshot(session))
+    ready = out.get("readiness") or await asyncio.to_thread(_ready.compute,
+                                                            report_pt._Snapshot(session))
     return JSONResponse({"markdown": md, "readiness": ready, "warnings": _ready.warnings(ready),
                          "usage_summary": session.usage_summary() if hasattr(session, "usage_summary") else {}})
 
@@ -2790,8 +2808,18 @@ async def get_workflow(pid: str):
     s = store.get(pid)
     if not s:
         raise HTTPException(404, "project not found")
-    from . import workflow as _wf
-    return _wf.guidance(s)
+    return await _workflow_guidance(s)
+
+
+async def _workflow_guidance(s):
+    """`workflow.guidance` without stalling the server: on the event loop when the project's
+    memoised report view is current (a cheap read), else in a worker thread from a copy taken
+    on the loop, as the assessment does. The phases read the report view, which costs about a
+    second at a thousand findings."""
+    from . import readiness as _ready, report_pt as _rp, workflow as _wf
+    if _ready.fresh(s):
+        return _wf.guidance(s)
+    return await asyncio.to_thread(_wf.guidance, _rp._Snapshot(s))
 
 
 class PhaseIn(BaseModel):
@@ -2807,7 +2835,7 @@ async def set_workflow(pid: str, body: PhaseIn):
     if not _wf.set_phase(s, body.phase or ""):
         raise HTTPException(400, "unknown workflow phase")
     s.persist()
-    return _wf.guidance(s)
+    return await _workflow_guidance(s)
 
 
 @app.get("/api/report/{session_id}/validate")

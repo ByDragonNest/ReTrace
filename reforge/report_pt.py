@@ -32,7 +32,7 @@ import json
 import re as _re
 import time
 from collections import Counter
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from . import findings as fx
 from .report_export import disarm_emphasis, escape_cell, escape_inline_html, lead_escape
@@ -1051,10 +1051,12 @@ def _app_name(session: Session) -> str:
     """The application's name as the report prints it in headings and bold text: the original
     name of an uploaded target (`session.target_name`, W3-4: an upload is stored as
     `A-....bin`), else the target's file name, else the project's name. One line, neutralised
-    like prose (a file name is the uploader's or the target's, not the report's)."""
+    like prose, with ReTrace's label phrases quoted (`neutralise_labels`): a file name is the
+    uploader's or the target's, not the report's, and "app CONFIRMED_DYNAMIC by analyst.exe"
+    printed in bold on the cover must not read as a label of ReTrace's."""
     p = _profile(session)
     name = _stored_target_name(session) or p.get("file") or session.name or session.id
-    return _neutral(name) or "(unnamed target)"
+    return _neutral(neutralise_labels(str(name), QUOTED_WORDS)) or "(unnamed target)"
 
 
 def _stored_target_name(session: Session) -> str:
@@ -2700,16 +2702,22 @@ def _engine_view(session: Session) -> List[Dict[str, Any]]:
                                binary_sha256=sha, grounding=ctx)
 
 
-def _deterministic(session: Session, enrichment: Any = None) -> str:
+def _deterministic(session: Session, enrichment: Any = None,
+                   out: Optional[Dict[str, Any]] = None) -> str:
     """Build the full deterministic report body (no LLM), from the report view (`report_view`).
 
     Every count, band, table and section below is read from the one bucketing; the session's
     findings are swapped for the view only so the appendices' validation warnings read it too.
     `generate` passes a `_Snapshot`, so the swap never touches the live project. `enrichment` is
     the usage row of the call that drafted the AI-assisted sections, when there is one; the
-    scope section names it.
+    scope section names it. `out`, when given, receives the readiness list computed on the same
+    view (`out["readiness"]`), so the report and its preview banner cannot disagree.
     """
     rv = report_view(session)
+    if out is not None:
+        # Before the swap below: readiness names the STORED finding behind each entry.
+        from . import readiness as _readiness
+        out["readiness"] = _readiness.compute(session, rv)
     original = session.findings
     try:
         session.findings = rv["findings"]
@@ -2761,13 +2769,15 @@ class _Snapshot:
         return getattr(self._session, name)
 
 
-async def _render(session: Session, enrichment: Any = None) -> str:
+async def _render(session: Session, enrichment: Any = None,
+                  out: Optional[Dict[str, Any]] = None) -> str:
     import asyncio
     snapshot: Any = _Snapshot(session)          # duck-types the Session the report reads
-    return await asyncio.to_thread(_deterministic, snapshot, enrichment)
+    return await asyncio.to_thread(_deterministic, snapshot, enrichment, out)
 
 
-async def generate(session: Session, lang: str | None = None) -> str:
+async def generate(session: Session, lang: str | None = None,
+                   out: Optional[Dict[str, Any]] = None) -> str:
     """The single, complete report.
 
     The structure, numbers, tables and CVSS mapping are always deterministic, and built in a
@@ -2782,8 +2792,11 @@ async def generate(session: Session, lang: str | None = None) -> str:
     `lang` is accepted for call-site compatibility with the UI language setting. This module is
     currently single-language (English, ``T = _STR``); the parameter is reserved for a future
     multi-language table and is otherwise ignored.
+
+    `out`, when given, receives the readiness list (`out["readiness"]`) computed on the view of
+    the rendering returned, from the same snapshot (`_deterministic`).
     """
-    base = await _render(session)
+    base = await _render(session, out=out)
 
     try:
         from . import config
@@ -2834,9 +2847,9 @@ async def generate(session: Session, lang: str | None = None) -> str:
             # a size cap, and an "AI-assisted (model)" label under ReTrace's own headings.
             known = {str(r) for f in view for r in (f.get("evidence_refs") or [])}
             appendix = ai_appendix(extra, known, project_fp_key(session))
-            base = await _render(session, enrichment=entry)
+            base = await _render(session, enrichment=entry, out=out)
             return _with_note(base, "\n".join(appendix))
-        return await _render(session)
+        return await _render(session, out=out)
     except Exception:
         pass
     return base
