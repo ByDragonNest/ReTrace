@@ -1471,11 +1471,14 @@ async def _handle_finding(session, args) -> Dict[str, Any]:
                        and asked not in (None, "") and _st.normalize(asked) != status_now)
         if not_applied:
             text += f" Your status {_st.normalize(asked)} was not applied."
+        # An analyst's decision settles a finding even when the model created it (W3-2).
+        owner = ("an analyst's decision" if _intake.decided(stored)
+                 else f"origin '{stored.get('origin')}'")
         if last == "disputed":
-            text += (f" This finding belongs to origin '{stored.get('origin')}': your status/"
+            text += (f" This finding belongs to {owner}: your status/"
                      "severity change was stored as a dispute for the analyst, not applied.")
         elif last == "enriched":
-            text += (f" This finding belongs to origin '{stored.get('origin')}': only your "
+            text += (f" This finding belongs to {owner}: only your "
                      "descriptive text was kept, beside the finding as your enrichment; its "
                      "text, status and severity are unchanged.")
         feedback = _admission_feedback(session, args, stored, str(last or ""), noted=noted,

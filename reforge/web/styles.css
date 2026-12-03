@@ -2212,3 +2212,70 @@ main[tabindex="-1"]:focus{outline:none}
 .msg.user:hover .msg-resend,.msg.user .msg-resend:focus-visible{opacity:1}
 .msg.user .msg-resend:hover{color:var(--text);border-color:var(--text)}
 @media (hover:none){.msg.user .msg-resend{opacity:.7}}
+
+/* --------------------------------------------------------------------------
+   Analyst review (W3-2)
+   The decision, the model's proposed change and the decision form in the case
+   file; the "needs your decision" strip and the leads panel above the findings
+   list. Built from the existing tokens and button weights: the reject action
+   is the danger weight, the recorded decision is a quiet row, not a banner.
+   -------------------------------------------------------------------------- */
+.review-strip{display:flex;align-items:center;gap:var(--sp-3);flex-wrap:wrap;
+  margin:0 0 var(--sp-3);padding:var(--sp-2) var(--sp-3);
+  background:var(--gate-soft);border:1px solid var(--gate-line);border-radius:var(--r-md)}
+.review-strip-text{font-size:var(--fs-sm);color:var(--text)}
+.review-strip-text strong{font-weight:650}
+
+.leads-panel{margin:0 0 var(--sp-4);padding:var(--sp-4);background:var(--surface);
+  border:1px solid var(--line);border-left:2px solid var(--gate);border-radius:var(--r-md)}
+.leads-head{display:flex;align-items:flex-start;justify-content:space-between;gap:var(--sp-4);
+  flex-wrap:wrap}
+.leads-head + .leads-head{margin-top:var(--sp-4);padding-top:var(--sp-4);border-top:1px solid var(--line-soft)}
+.leads-h{font-size:var(--fs-h2);font-weight:650;color:var(--text);margin:0 0 var(--sp-1)}
+.leads-sub{font-size:var(--fs-sm);color:var(--muted);line-height:var(--lh-relaxed);max-width:70ch;margin:0}
+.leads-actions{display:flex;gap:var(--sp-2);flex-wrap:wrap}
+.leads-list{margin-top:var(--sp-3)}
+.leads-list summary{cursor:pointer;font-size:var(--fs-sm);color:var(--accent);width:max-content}
+.lead-rows{list-style:none;margin:var(--sp-3) 0 0;padding:0;display:flex;flex-direction:column;gap:var(--sp-2)}
+.lead-row{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:var(--sp-3);align-items:center;
+  padding:var(--sp-2) var(--sp-3);background:var(--surface-2);border:1px solid var(--line);border-radius:var(--r-md)}
+.lead-main{display:flex;flex-direction:column;gap:2px;min-width:0}
+.lead-title{font-size:var(--fs-sm);color:var(--text);overflow-wrap:anywhere}
+.lead-loc{font-size:var(--fs-label);color:var(--faint);overflow-wrap:anywhere}
+.lead-kind{font-size:var(--fs-mono-sm);color:var(--sev-high);font-weight:600}
+.leads-msg{font-size:var(--fs-label);color:var(--muted);margin:var(--sp-2) 0 0}
+.leads-msg:empty{display:none}
+
+.rv-chip{display:inline-flex;align-items:center;height:20px;padding:0 var(--sp-2);white-space:nowrap;
+  border-radius:var(--r-full);font-size:var(--fs-micro);font-weight:600;letter-spacing:.02em;
+  border:1px solid var(--line)}
+.rv-accept{background:var(--ok-soft);color:var(--ok);border-color:var(--ok-line)}
+.rv-reject{background:var(--info-soft);color:var(--muted)}
+.rv-dispute{background:var(--gate-soft);color:var(--gate);border-color:var(--gate-line)}
+
+.cf-review{display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--sp-4) 0;
+  border-bottom:1px solid var(--line)}
+.cf-decision,.cf-dispute{display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--sp-2) var(--sp-3);
+  padding:var(--sp-3);border-radius:var(--r-md);background:var(--surface-2);border:1px solid var(--line)}
+.cf-dispute{border-color:var(--gate-line);background:var(--gate-soft)}
+.cf-review-k{font-size:var(--fs-micro);text-transform:uppercase;letter-spacing:.12em;color:var(--muted);
+  font-weight:600}
+.cf-review-v{font-size:var(--fs-sm);color:var(--text);line-height:var(--lh-relaxed);flex:1 1 320px;
+  overflow-wrap:anywhere}
+.rv-actions{display:flex;gap:var(--sp-2)}
+.rv-result{font-size:var(--fs-sm);padding:var(--sp-2) var(--sp-3);border-radius:var(--r-md);
+  background:var(--ok-soft);color:var(--text);border:1px solid var(--ok-line)}
+.rv-result-capped{background:var(--gate-soft);border-color:var(--gate-line)}
+
+.rv-form{display:flex;flex-direction:column;gap:var(--sp-2);margin-top:var(--sp-3);padding:var(--sp-4);
+  background:var(--surface-2);border:1px solid var(--line);border-radius:var(--r-md)}
+.rv-consequence{font-size:var(--fs-sm);color:var(--text);line-height:var(--lh-relaxed);margin:0}
+.rv-label{font-size:var(--fs-label);color:var(--muted);font-weight:600}
+.rv-reason{height:auto;min-height:72px;padding:var(--sp-2) var(--sp-3);line-height:var(--lh-normal);
+  resize:vertical;font-family:var(--sans)}
+.rv-form-foot{display:flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap}
+.rv-count{font-size:var(--fs-label);color:var(--faint);margin-right:auto}
+.rv-msg{font-size:var(--fs-sm);color:var(--deny);padding:var(--sp-2) var(--sp-3);
+  background:var(--deny-soft);border:1px solid var(--deny-line);border-radius:var(--r-md)}
+.cf-uncite{font-size:var(--fs-label);color:var(--muted);width:max-content}
+.cf-uncite:hover{color:var(--deny)}

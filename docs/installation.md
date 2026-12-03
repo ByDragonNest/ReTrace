@@ -115,11 +115,14 @@ header, and a session whose check value could never reach a page would only push
 
 **What changed for the workstation analyst (owner decision Q1).** Loopback trust
 (`auth_trust_localhost=true`, the workstation default) still lets a browser on this machine use
-ReTrace without signing in: projects, analysis, chat, findings and reports work as before. Four
+ReTrace without signing in: projects, analysis, chat, findings and reports work as before. Five
 things now need a signed-in tab (or the `X-Reforge-Token` header): **changing settings**
 (`POST /api/settings`), **granting or denying an approval** (`POST /api/approve`, which includes
-leaving static mode), **deleting a project** (and the retention purge), and **the raw export**
-(the unredacted dump). Without a session they answer `403 session_required`, and the UI shows a
+leaving static mode), **deleting a project** (and the retention purge), **the raw export**
+(the unredacted dump), and **reviewing a finding** (`POST /api/projects/{pid}/findings/{fid}/review`:
+accept, reject, reopen, apply or dismiss a model dispute, remove a wrongly cited evidence id; W3-2).
+A review is signed with your name in the report and settles the finding's verdict, so a local
+process that only reaches the port must not be able to make one. Without a session they answer `403 session_required`, and the UI shows a
 banner saying how to sign in from the moment the page loads. The session cookie alone is not
 enough for them either: browsers send a `127.0.0.1` cookie to every port on the machine, so a
 program listening on another local port that your browser visits receives it; without the tab's
@@ -280,9 +283,9 @@ Two settings decide whether a tool call that runs the target (`dynamic_execution
   **On the `workstation` profile `approval:grant` needs the analyst's session (owner decision
   Q1).** A local caller admitted by loopback trust alone, or presenting a session cookie
   without the signed-in tab's check value, is the local operator without `approval:grant`,
-  `settings:write`, `project:delete` and `raw:export`: it cannot leave static mode, answer an
-  approval card, change the settings, delete a project or take the raw export (`403
-  session_required`). A signed-in tab (the one-time sign-in link, `retrace login`) or the
+  `settings:write`, `project:delete`, `raw:export` and `finding:review`: it cannot leave static
+  mode, answer an approval card, change the settings, delete a project, take the raw export or
+  review a finding (`403 session_required`). A signed-in tab (the one-time sign-in link, `retrace login`) or the
   `X-Reforge-Token` header can. The external harness has its own token
   and never holds the permission. This stops a process that only reaches the port; one that runs
   as you and reads `.reforge_secrets.json` holds your token and is you, so keep an agent

@@ -255,6 +255,59 @@ severity, and its CVSS vector.
   Frida trace of the target and a breakpoint, frame or API of the claim are tied by
   `runtime_relevant` (advice only, W25-5, Consequences).
 
+## Implementation notes (W3-2: analyst review actions)
+- Route: `POST /api/projects/{pid}/findings/{fid}/review` with `decision` (`accept`, `reject`,
+  `reopen`, `apply_dispute`, `dismiss_dispute`, `uncite`), a `reason` of 10 to 2,000 characters,
+  `evidence_ids` for `uncite`, and optionally `title`/`location` (two stored findings can share a
+  content-derived id) and `seen_updated_at` (409 `finding_changed` when the finding was written
+  after the analyst opened it). 409 while a turn runs; every decision and every refusal is
+  audited, with the reason's length, not its text (the audit trail outlives the project).
+- `finding:review` is in `identity.SESSION_ONLY` (lead's choice in W3-2, beyond the owner's four
+  acts of Q1): a decision is printed under the analyst's name and settles the verdict, which is
+  the "mark this as a false positive" act this ADR defends against. Under loopback trust alone
+  any local process, an agent harness running without its token included, could otherwise sign
+  one as the analyst. The harness token never holds it (`HARNESS_PERMISSIONS`). Promoting a lead
+  stays `finding:write`: it records an analyzer's unjudged lead and decides nothing.
+- **A decision is not authorship (amends the W1-1 note "an analyst write takes ownership").**
+  `intake.review_finding`, `apply_model_dispute` and `uncite_evidence` admit the analyst's write
+  with origin `human` (`origin_history`) and `keep_owner=True`: the finding keeps its author. Two
+  defects of taking ownership are avoided: an analyzer's CONFIRMED_STATIC, re-read as an
+  analyst's claim, was bounded to HYPOTHESIS by accepting it (rule 5's bound applies to what an
+  analyst *asserts*, and a decision asserts no new proof); and the model's prose, title and
+  CVSS were then printed as the analyst's trusted text and "analyst-assessed" vector (R1-24,
+  R1-32). The status a decision asks for is re-derived under the author's rules and authority, so
+  accepting never changes a status and reopening restores the one the analyst rejected.
+- **Decided findings** (`intake.decided`: an `analyst_review` whose decision is `accept`,
+  `reject`, `apply_dispute` or `dismiss_dispute`): a model's write is a dispute even on its own
+  finding, and an analyzer's re-derivation is held (`origin_history` action `held`). `reopen`
+  hands the finding back to its author. So "a model update cannot reopen an analyst-rejected
+  finding" holds whoever created it.
+- `analyst_review` (`decision`, `reason`, `by` = the principal's subject, `by_name`, `at`,
+  `previous_status`, `status`) and `analyst_uncited` are written only by these functions; a
+  candidate carrying either is stripped for every origin and, for `llm`/`human`, recorded in
+  `blocked_enrichment`. `uncite` removes cited ids, re-derives the finding without them, leaves a
+  pending dispute open and decides nothing; the ids stay in `analyst_uncited`, and no later model
+  or analyzer write cites them again.
+- Analyst Markdown is trusted per authorship, not by the current origin (R1-46): the report
+  trusts a finding's text as the analyst's only when the finding is the analyst's, the analyst
+  created it, and it is not a legacy record `admit_legacy` stamped `human`. Only the reason of a
+  decision is the analyst's text on someone else's finding; it is printed as "**Analyst decision
+  (...)**. Reviewed by `<subject>` on <date>: <reason>" in the finding's provenance and as the
+  refutation reason in 7C.
+- Leads (`reforge/leads.py`): the project payload carries the pending leads with ids (`L-...`),
+  `GET .../source-to-sink` returns `located` call sites read from host Ghidra xref records with
+  the job's own reader (`grounding.xref_answers`, never the graph's edges, which the model's
+  `record_dataflow` also writes), each with an id (`C-...`). `POST .../leads/promote` takes
+  `lead_ids` or one `callsite` and re-derives the lead from its id; a promoted call site is a
+  static-analyzer HYPOTHESIS (LOW, the sink class's worst case as potential severity) citing the
+  xref record. A call site a finding already names by address is not listed.
+- Not done, on purpose: an analyst-evidence record type. The cap on an analyst's own CONFIRMED
+  comes from the bound on author-written source->sink (Consequences), not from a missing record
+  type; pasted output can already be recorded through the bridge (`manual:<label>`, never
+  runtime proof). Lifting the cap for an analyst's attested proof changes rule 2 and is the
+  owner's decision. An analyst prose edit route does not exist; if one is added, it must record
+  per-field authorship so the report keeps labelling the fields the analyst did not write.
+
 ## Consequences
 - Some stored findings will be re-derived on their next update and may drop in status. No
   migration is run on load: findings already carrying the admission stamp are left as stored

@@ -117,8 +117,11 @@ def test_the_session_table_is_bounded_and_holds_no_usable_id():
 
 # --------------------------------------------------------------------------- principals
 def test_the_session_only_set_is_the_owners():
+    # The owner's four acts, plus `finding:review` (W3-2): an analyst's decision is signed with
+    # the analyst's name and settles a finding's verdict, so loopback trust alone cannot make one.
     assert SESSION_ONLY == {Permission.SETTINGS_WRITE, Permission.APPROVAL_GRANT,
-                            Permission.PROJECT_DELETE, Permission.RAW_EXPORT}
+                            Permission.PROJECT_DELETE, Permission.RAW_EXPORT,
+                            Permission.FINDING_REVIEW}
 
 
 @pytest.mark.parametrize("principal", [LOOPBACK_OPERATOR, SESSION_COOKIE_OPERATOR])

@@ -111,10 +111,17 @@ ROUTE_PERMISSIONS: Dict[Tuple[str, str], Policy] = {
     ("POST", "/api/projects/{pid}/agent-tools/{name}"): Permission.EVIDENCE_RECORD.value,
     ("POST", "/api/projects/{pid}/findings"): Permission.FINDING_WRITE.value,
     ("GET", "/api/projects/{pid}/findings"): Permission.PROJECT_READ.value,
-    # Deterministic fallback on demand, and the team-mode role catalogue.
+    # Deterministic fallback on demand (all leads, chosen leads, or one located call site), and
+    # the team-mode role catalogue. Promoting records an analyzer's unjudged lead; it judges
+    # nothing, so it stays `finding:write`.
     ("POST", "/api/projects/{pid}/leads/promote"): Permission.FINDING_WRITE.value,
     ("GET", "/api/roles"): Permission.PROJECT_READ.value,
     ("POST", "/api/report/{session_id}"): Permission.ANALYSIS_RUN.value,
+
+    # --- judging findings ---------------------------------------------------------------------
+    # An analyst's decision (accept, reject, reopen, apply or dismiss a model dispute, remove a
+    # wrongly cited evidence id; W3-2). `finding:review` is session-only (`identity.SESSION_ONLY`).
+    ("POST", "/api/projects/{pid}/findings/{fid}/review"): Permission.FINDING_REVIEW.value,
 
     # --- changing stored analysis -----------------------------------------------------------
     ("POST", "/api/projects/{pid}/workflow"): Permission.PROJECT_WRITE.value,

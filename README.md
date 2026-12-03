@@ -491,7 +491,15 @@ truth):
 - **Source→sink engine** (`reforge/source_to_sink.py`) — structured, semi-deterministic dataflow
   model. `build_candidate_chains()` proposes low-confidence chains from sources × sinks;
   `refine_chain()` adds the real call site; `confirm_chain()` raises confidence on dynamic
-  confirmation. API: `GET /api/projects/{pid}/source-to-sink`.
+  confirmation. API: `GET /api/projects/{pid}/source-to-sink` (its `located` rows are the call
+  sites the xref job located, read from the host Ghidra xref records; each is a lead the analyst
+  can record as a finding with `POST /api/projects/{pid}/leads/promote {"callsite": "C-..."}`).
+- **Analyst review** (`engine/intake.review_finding`, W3-2) — accept, reject or reopen a finding,
+  apply or dismiss the AI model's proposed change, or remove a wrongly cited evidence id, each with
+  a reason that the report prints next to the decision ("Reviewed by <subject> on <date>:
+  <reason>"). API: `POST /api/projects/{pid}/findings/{fid}/review` (`finding:review`, session
+  only). Pending leads are in the project payload (`leads`) and are promoted one by one
+  (`{"lead_ids": [...]}`) or all at once. UI: the case file's footer and the **Findings** view.
 - **Playbooks** (`reforge/playbook.py` + `reforge/playbooks/*.yaml`) — repeatable procedures, each
   declaring steps, required safety mode, expected outputs, minimum validation criteria and a
   system prompt. API: `GET /api/playbooks`, `POST /api/playbooks/run`. UI: **Playbook** tab (a

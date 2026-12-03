@@ -406,13 +406,40 @@ async def harness_egress(body: HarnessEgressIn, request: Request):
             "profile": decision.profile.value, "data_class": decision.data_class.value}
 
 
-async def promote_leads_route(pid: str, request: Request):
-    """Deterministic fallback on demand: record every pending lead as a finding."""
-    from . import agent as _agent
-    _actor, session = _project(request, pid, Permission.FINDING_WRITE, write=True)
-    n = _agent.promote_leads(session, "requested by the operator")
-    _persist(session)
-    return {"promoted": n}
+class PromoteIn(BaseModel):
+    """Which leads to record as findings (W3-2). No body, or neither field: every pending lead
+    (the deterministic fallback on demand). `lead_ids`: chosen pending leads (`L-...`, from the
+    project payload's `leads`). `callsite`: one located call site (`C-...`, the `lead_id` of a
+    row in `GET .../source-to-sink`'s `located`). The server re-derives each lead from its id;
+    the content of a promoted finding is never taken from the request."""
+    model_config = {"extra": "forbid"}
+
+    lead_ids: List[str] = Field(default_factory=list, max_length=500)
+    callsite: Optional[str] = Field(None, max_length=40)
+
+
+async def promote_leads_route(pid: str, request: Request, body: Optional[PromoteIn] = None):
+    """Record pending leads (all, or the chosen ones) or one located call site as findings,
+    through admission with the analyzer's origin. Answers counts and ids only."""
+    from . import agent as _agent, audit, leads as _leads
+    actor, session = _project(request, pid, Permission.FINDING_WRITE, write=True)
+    if body is None or not (body.lead_ids or body.callsite):
+        n = _agent.promote_leads(session, "requested by the operator")
+        _persist(session)
+        audit.record("lead.promote", principal=actor, project_id=pid, scope="all", promoted=n)
+        return {"promoted": n}
+    records, missing = _leads.promote(session, lead_ids=body.lead_ids, callsite=body.callsite,
+                                      reason="requested by the operator")
+    if records:
+        _persist(session)
+        for rec in records:
+            await session.emit("finding", finding=dict(rec), updated=False)
+    audit.record("lead.promote", principal=actor, project_id=pid,
+                 scope="callsite" if body.callsite else "selected", promoted=len(records),
+                 not_promoted=len(missing))
+    return {"promoted": len(records),
+            "finding_ids": [str(r.get("id") or "") for r in records],
+            "not_promoted": missing}
 
 
 async def list_roles(request: Request):

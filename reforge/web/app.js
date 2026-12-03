@@ -64,15 +64,17 @@ document.documentElement.setAttribute("lang", "en");
 
   /* Without a signed-in session (loopback trust, or a tab that never got the check value) the
    * API answers everything except changing settings, granting approvals (and leaving static mode,
-   * which needs approval rights), deleting projects and the raw export: those answer 403
+   * which needs approval rights), reviewing findings (W3-2), deleting projects and the raw
+   * export: those answer 403
    * `session_required`. The banner says how to sign in, before an approval card is waiting and
    * whenever a session expires. */
   let sessionBanner = null;
   function showSessionBanner() {
     if (sessionBanner) return;
     const b = systemBanner("session", "status",
-      "<strong>Sign in to approve actions and change settings.</strong> This tab can read and " +
-      "run analyses, but not approve, change settings, delete projects or take the raw export. " +
+      "<strong>Sign in to approve actions, review findings and change settings.</strong> This " +
+      "tab can read and run analyses, but not approve, accept or reject findings, change " +
+      "settings, delete projects or take the raw export. " +
       "Open the one-time sign-in link printed where ReTrace " +
       "was started, or run " +
       "<code>retrace login</code> in a terminal for a new one, in this tab.");
@@ -2154,7 +2156,14 @@ function findingClass(f){
 }
 
 const SEV_ORDER={CRITICAL:0,HIGH:1,MEDIUM:2,LOW:3,INFO:4};
-let findingFilter={q:"",severity:"",cls:"",status:""};
+let findingFilter={q:"",severity:"",cls:"",status:"",needsDecision:false};
+/* Analyst review state (W3-2, below): pending leads from the project payload, located call sites
+   from the source-to-sink route, and the case file's open decision form. */
+let leadsData = [];
+let _located = {forSession:null, rows:[], error:null, loading:false};
+const DECISIVE = new Set(["accept","reject","apply_dispute","dismiss_dispute"]);
+const REVIEW_MIN = 10;
+let _rv = {idx:-1, decision:null, evidenceId:"", text:"", busy:false, error:null, done:null};
 
 /* One finding = one row, in a fixed column order: severity, what it is,
    how it is classified, how well it is backed. Reading down the list is the
@@ -2174,6 +2183,7 @@ function findingCardHTML(f){
     `<div class="f-meta">`+
       `<span class="f-class f-class-${cls}">${esc(FINDING_CLASS_LABEL[cls])}</span>`+
       (f.cwe?`<span class="cwe">${esc(f.cwe)}</span>`:"")+
+      reviewChipsHtml(f)+
     `</div>`+
     `<div class="f-foot">`+
       `<span class="f-status" title="${esc("Validation status")}">${esc(findingStatusLabel(f.status))}</span>`+
@@ -2192,6 +2202,7 @@ function findingConfidence(f){
 
 function findingMatchesFilter(f){
   const g=findingFilter;
+  if(g.needsDecision && !needsDecision(f)) return false;
   if(g.severity && (f.severity||"INFO").toUpperCase()!==g.severity) return false;
   if(g.cls && findingClass(f)!==g.cls) return false;
   if(g.status && findingStatusLabel(f.status)!==g.status) return false;
@@ -2221,8 +2232,19 @@ function renderFindings(){
       : "";
   }
 
+  renderLeadsPanel();
+  renderReviewStrip();
   if(projectLoadError){
     box.innerHTML=apiErrorHtml("Findings could not be loaded. This is not an empty project.", projectLoadError);
+    return;
+  }
+  if(!findingsData.length && (leadsData.length || locatedRows().length)){
+    // Leads wait above: the project is not empty, nothing has been judged yet.
+    const n=leadsData.length+locatedRows().length;
+    box.innerHTML=`<div class="empty-state"><div class="empty-state-ic">${icon("flag","ic ic-lg")}</div>`+
+      `<h3>No findings recorded yet</h3>`+
+      `<p>${n} lead${n===1?" is":"s are"} waiting above. A lead is where to look, not a finding: `+
+      `ask the agent to review the leads, or record the ones you choose as findings.</p></div>`;
     return;
   }
   if(!findingsData.length){
@@ -2242,7 +2264,7 @@ function renderFindings(){
       `<p>${findingsData.length} finding${findingsData.length===1?"":"s"} exist in this project.</p>`+
       `<div class="empty-state-actions"><button class="btn-sm" type="button" id="fClearFilters">Clear filters</button></div></div>`;
     const c=$("#fClearFilters");
-    if(c) c.onclick=()=>{ findingFilter={q:"",severity:"",cls:"",status:""}; syncFindingFilterUI(); renderFindings(); };
+    if(c) c.onclick=()=>{ findingFilter={q:"",severity:"",cls:"",status:"",needsDecision:false}; syncFindingFilterUI(); renderFindings(); };
     return;
   }
 
@@ -2286,7 +2308,7 @@ function addFinding(f, replay){
 }
 
 function resetFindings(){
-  findingsData.length=0; findingKeyIdx.clear();
+  findingsData.length=0; findingKeyIdx.clear(); leadsData=[];
   renderFindings();
 }
 
@@ -2397,6 +2419,9 @@ function evidenceHtml(f){
       : `<p class="cf-note">No evidence is linked to this finding. It cannot be defended in a
          report until something supports it.</p>`;
   }
+  // Removing a wrongly cited id is an analyst decision (W3-2): the same form as the others.
+  const uncite=(id)=>`<button class="btn-link cf-uncite" type="button" data-uncite="${esc(id)}"
+      title="Remove this id from the finding, with a reason; the finding is re-checked without it">Remove as wrongly cited</button>`;
   return `<ul class="cf-ev-list">${refs.map(id=>{
     const e=evidenceById(id);
     return `<li class="cf-ev">
@@ -2404,10 +2429,11 @@ function evidenceHtml(f){
       ${e?`<span class="cf-ev-body">
              <strong>${esc(e.summary||"")}</strong>
              <span class="cf-ev-meta">${esc([e.source,e.tool_name,evidenceLocationText(e.location)].filter(Boolean).join(" · "))}</span>
+             ${uncite(id)}
            </span>`
         :`<span class="cf-ev-body"><span class="cf-ev-meta">${evidenceLoadError
             ? esc("Record not loaded: the evidence fetch failed ("+apiStatusLine(evidenceLoadError)+").")
-            : "Record not loaded in this view."}</span></span>`}
+            : "Record not loaded in this view."}</span>${uncite(id)}</span>`}
     </li>`;
   }).join("")}</ul>`;
 }
@@ -2438,6 +2464,7 @@ async function openFinding(idx){
   const f=findingsData[idx]; if(!f) return;
   const modal=$("#findingModal"), body=$("#findingBody");
   if(!modal||!body) return;
+  if(_rv.idx!==idx) _rv=rvFresh(idx);
   const cls=findingClass(f);
   const sevUp=(f.severity||"INFO").toUpperCase();
 
@@ -2457,6 +2484,8 @@ async function openFinding(idx){
         <h2 class="cf-title">${esc(localizeFindingText(f.title||""))}</h2>
         ${f.location?`<div class="cf-loc mono">${esc(f.location)}</div>`:""}
       </header>
+
+      ${reviewBlockHtml(f, idx)}
 
       <div class="cf-cols">
       <div class="cf-col">
@@ -2512,10 +2541,7 @@ async function openFinding(idx){
       </div>
       </div>
 
-      <footer class="cf-actions">
-        <button id="askFinding" class="ask-ai" type="button">${icon("sparkle")}Investigate with the assistant</button>
-        <span class="fd-hint">Opens the assistant with this case as context.</span>
-      </footer>
+      ${reviewFooterHtml(f, idx)}
     </article>`;
 
   body.innerHTML=shell({
@@ -2532,6 +2558,7 @@ async function openFinding(idx){
     body.querySelectorAll("[data-open-finding]").forEach(b=>{
       b.onclick=()=>openFinding(Number(b.dataset.openFinding));
     });
+    bindReview(body, idx);
   };
   bind();
 
@@ -2562,13 +2589,383 @@ function currentTargetName(){
   return p ? p.split(/[\\/]/).pop() : "";
 }
 
+/* "Ask the agent to validate": a prompt that names the finding, every evidence id it cites and
+   the engine's review, and asks for a decision recorded on this same finding. */
+function validationPrompt(f){
+  const refs=(f.evidence_refs||[]).join(", ")||"none";
+  const dr=f.deterministic_review||{};
+  const engine=dr.status
+    ? `Engine review: ${dr.agrees===false?"disagrees":"agrees"}, the evidence allows at most ${dr.status}`
+      + ((dr.reasons||[]).length?`: ${(dr.reasons||[]).slice(0,4).join("; ")}`:"")+"."
+    : "Engine review: not recorded.";
+  return "Validate this finding and decide whether it is CONFIRMED or REJECTED.\n\n"
+    + `Finding ${f.id||"(no id)"}: "${f.title||""}" - ${f.cwe||"no CWE"} - severity ${f.severity||"INFO"}`
+    + ` - status ${f.status||"unknown"} - location ${f.location||"n/a"}.\n`
+    + `Evidence cited: ${refs}.\n${engine}\n\n`
+    + "Inspect the cited evidence and the code around the location. Then update this same finding "
+    + "with add_finding (same title and location): set the status, cite the evidence ids that prove "
+    + "it, and say why. If the evidence cannot decide it, say exactly what is missing.";
+}
 function askFindingDetail(f){
-  sendMessage(
-    "Analyze this finding in detail: root cause, whether it is exploitable in the target's context, "
-    + "one concrete attack scenario, and the remediation. If useful, inspect or decompile the "
-    + "surrounding code to support the analysis.\n\n"
-    + `Finding: "${f.title||""}" - ${f.cwe||"no CWE"} - severity ${f.severity||"INFO"} - location ${f.location||"n/a"}.\n`
-    + `Current description: ${f.description||"(none)"}`);
+  sendMessage(validationPrompt(f));
+}
+
+/* ---------- analyst review (W3-2) ----------
+   The analyst judges a finding from its case file: accept, reject as a false positive, reopen,
+   apply or dismiss the AI model's proposed change, or remove a wrongly cited evidence id. Each
+   decision needs a reason (it is printed in the report next to the decision) and goes through
+   POST /api/projects/{pid}/findings/{fid}/review, which needs `finding:review` and a signed-in
+   session. Leads (pending analyzer results, located call sites) are listed above the findings
+   with one action each. */
+function rvFresh(idx){ return {idx, decision:null, evidenceId:"", text:"", busy:false, error:null, done:null}; }
+
+function decidedBy(f){
+  const r=f && f.analyst_review;
+  return r && DECISIVE.has(r.decision) ? r : null;
+}
+function isRejected(f){ return String(f.status||"").toUpperCase()==="REJECTED"; }
+/* Waiting for the analyst: a pending model dispute, or a vulnerability or a rejection nobody has
+   judged yet. Hardening and informational entries are observations, not verdicts to sign. */
+function needsDecision(f){
+  if(f.model_dispute) return true;
+  if(decidedBy(f)) return false;
+  const cls=findingClass(f);
+  return cls==="vulnerability" || cls==="rejected";
+}
+function reviewWhen(ts){
+  const n=Number(ts);
+  if(!Number.isFinite(n)||n<=0) return "";
+  try{ return new Date(n*1000).toISOString().slice(0,16).replace("T"," ")+" UTC"; }catch(e){ return ""; }
+}
+const DECISION_WORD = {accept:"Accepted", reject:"Rejected", reopen:"Reopened",
+  apply_dispute:"Model change applied", dismiss_dispute:"Model change dismissed"};
+
+function reviewChipsHtml(f){
+  const r=decidedBy(f);
+  let out="";
+  if(r){
+    const tone=r.decision==="reject"||(r.decision==="accept"&&isRejected(f))?"reject":"accept";
+    // Short: the list's class badge already says "Rejected"; the chip says an analyst decided.
+    out+=`<span class="rv-chip rv-${tone}" title="${esc(`${DECISION_WORD[r.decision]} by ${r.by_name||r.by||"an analyst"}${reviewWhen(r.at)?" on "+reviewWhen(r.at):""}`)}">${esc(tone==="reject"?"By analyst":"Accepted")}</span>`;
+  }
+  if(f.model_dispute) out+=`<span class="rv-chip rv-dispute" title="The AI model proposes a change you have not decided">Model dispute</span>`;
+  return out;
+}
+
+/* ---- the review strip and the leads panel (Findings view) ---- */
+function viewSlot(id, cls){
+  let el=document.getElementById(id);
+  if(el) return el;
+  const list=$("#findingsList");
+  if(!list||!list.parentNode) return null;
+  el=document.createElement("div");
+  el.id=id; el.className=cls;
+  list.parentNode.insertBefore(el, list);
+  return el;
+}
+function renderReviewStrip(){
+  const el=viewSlot("reviewStrip","review-strip");
+  if(!el) return;
+  const pending=findingsData.filter(needsDecision);
+  const disputes=findingsData.filter(f=>f.model_dispute).length;
+  if(!findingsData.length || (!pending.length && !findingFilter.needsDecision)){ el.hidden=true; el.innerHTML=""; return; }
+  el.hidden=false;
+  el.innerHTML=`<span class="review-strip-text"><strong>${pending.length}</strong> finding${pending.length===1?" needs":"s need"} your decision`
+    +(disputes?` · ${disputes} with a model dispute`:"")+`</span>`
+    +`<button class="btn-sm" type="button" id="rvOnly" aria-pressed="${findingFilter.needsDecision?"true":"false"}">`
+    +(findingFilter.needsDecision?"Show all findings":"Show only these")+`</button>`;
+  $("#rvOnly").onclick=()=>{ findingFilter.needsDecision=!findingFilter.needsDecision; renderFindings(); };
+}
+function locatedRows(){ return _located.forSession===sessionId ? (_located.rows||[]) : []; }
+async function loadLocated(force){
+  if(!sessionId) return;
+  if(!force && _located.forSession===sessionId && !_located.error) return;
+  const pid=sessionId;
+  _located={forSession:pid, rows:[], error:null, loading:true};
+  renderLeadsPanel();
+  try{
+    const r=await api(`/api/projects/${pid}/source-to-sink`);
+    if(sessionId!==pid) return;
+    _located={forSession:pid, rows:(r&&r.located)||[], error:null, loading:false};
+  }catch(e){
+    if(sessionId!==pid) return;
+    _located={forSession:pid, rows:[], error:e, loading:false};
+  }
+  renderFindings();
+}
+function leadRowHtml(l){
+  const sev=String(l.potential_severity||l.severity||"INFO").toUpperCase();
+  return `<li class="lead-row">
+    <span class="sev sev-${esc(sev)}" title="Worst case if reachable">${esc(sev)}</span>
+    <span class="lead-main"><span class="lead-title">${esc(localizeFindingText(l.title||""))}</span>
+      ${l.location?`<span class="lead-loc mono">${esc(l.location)}</span>`:""}</span>
+    <button class="btn-sm" type="button" data-promote-lead="${esc(l.id)}">Record as finding</button>
+  </li>`;
+}
+function callsiteRowHtml(c){
+  const ev=(c.evidence_refs||[])[0];
+  return `<li class="lead-row">
+    <span class="lead-kind mono">${esc(c.sink||"")}</span>
+    <span class="lead-main"><span class="lead-title mono">${esc(c.location||c.callsite||"")}</span>
+      <span class="lead-loc">${ev?`xref evidence <button class="cf-ev-id mono" type="button" data-ev-open="${esc(ev)}">${esc(ev)}</button>`:"no evidence id"}${c.source?` · input source imported: <span class="mono">${esc(c.source)}</span>`:""}</span></span>
+    <button class="btn-sm" type="button" data-promote-callsite="${esc(c.lead_id)}">Record as finding</button>
+  </li>`;
+}
+function renderLeadsPanel(){
+  const el=viewSlot("leadsPanel","leads-panel");
+  if(!el) return;
+  const rows=locatedRows();
+  const n=leadsData.length;
+  if(!sessionId || (!n && !rows.length && !_located.error && !_located.loading)){ el.hidden=true; el.innerHTML=""; return; }
+  el.hidden=false;
+  const open=el.dataset.open==="1";
+  let html="";
+  if(n){
+    html+=`<div class="leads-head"><div><h3 class="leads-h">Leads awaiting review (${n})</h3>
+        <p class="leads-sub">${n} result${n===1?"":"s"} from static analysis ${n===1?"is":"are"} waiting for the model to review ${n===1?"it":"them"}. ${n===1?"It is not a finding":"They are not findings"} yet.</p></div>
+      <div class="leads-actions">
+        <button class="ask-ai" type="button" id="leadsAsk">${icon("sparkle")}Ask the agent to review leads</button>
+        <button class="btn-sm" type="button" id="leadsAll">Record all as findings</button>
+      </div></div>`;
+  }
+  if(rows.length){
+    html+=`<div class="leads-head"><div><h3 class="leads-h">Call sites located by the xref job (${rows.length})</h3>
+      <p class="leads-sub">Where a dangerous API is called. A call site is not a vulnerability until the path from untrusted input to it is shown.</p></div></div>`;
+  }else if(_located.loading){
+    html+=`<p class="leads-sub">Loading located call sites…</p>`;
+  }else if(_located.error){
+    html+=apiErrorHtml("Located call sites could not be loaded, so this list may be incomplete.", _located.error);
+  }
+  if(n||rows.length){
+    html+=`<details class="leads-list"${open?" open":""}><summary>Show ${n&&rows.length?"leads and call sites":n?"leads":"call sites"}</summary>`
+      +(n?`<ul class="lead-rows">${leadsData.map(leadRowHtml).join("")}</ul>`:"")
+      +(rows.length?`<ul class="lead-rows">${rows.map(callsiteRowHtml).join("")}</ul>`:"")
+      +`</details>`;
+  }
+  html+=`<p class="leads-msg" role="status" aria-live="polite"></p>`;
+  el.innerHTML=html;
+  const det=el.querySelector("details");
+  if(det) det.addEventListener("toggle",()=>{ el.dataset.open=det.open?"1":"0"; });
+  const ask=$("#leadsAsk");
+  if(ask) ask.onclick=()=>sendMessage("Review the pending leads: call review_leads, verify each one with "
+    + "tools (decompile the call sites, trace the arguments to their source), and record the real ones "
+    + "with add_finding, citing the evidence ids. Say which leads you set aside and why.");
+  const all=$("#leadsAll");
+  if(all) all.onclick=()=>{
+    if(!confirm(`Record all ${n} leads as findings? They are recorded as coming from static analysis, as unvalidated hypotheses or below, and still need your decision.`)) return;
+    promoteLeads(null, el);
+  };
+  el.querySelectorAll("[data-promote-lead]").forEach(b=>{ b.onclick=()=>promoteLeads({lead_ids:[b.dataset.promoteLead]}, el); });
+  el.querySelectorAll("[data-promote-callsite]").forEach(b=>{ b.onclick=()=>promoteLeads({callsite:b.dataset.promoteCallsite}, el); });
+}
+async function promoteLeads(body, panel){
+  const msg=panel.querySelector(".leads-msg");
+  panel.querySelectorAll("button").forEach(b=>b.disabled=true);
+  if(msg) msg.textContent="Recording…";
+  const pid=sessionId;
+  try{
+    const r=await api(`/api/projects/${pid}/leads/promote`, body?{json:body}:{method:"POST"});
+    if(sessionId!==pid) return;
+    await refreshFindingsFromServer();
+    await loadLocated(true);
+    const missing=(r&&r.not_promoted)||[];
+    const m=panel.querySelector(".leads-msg");
+    if(m) m.textContent=`${r.promoted||0} recorded as finding${r.promoted===1?"":"s"}`
+      +(missing.length?`; ${missing.length} not recorded (already gone, or refused by admission).`:".");
+  }catch(e){
+    if(sessionId!==pid) return;
+    panel.querySelectorAll("button").forEach(b=>b.disabled=false);
+    const m=panel.querySelector(".leads-msg");
+    if(m) m.textContent=e.status===409
+      ? "The agent is working on this project. Recording leads will be possible when the turn ends."
+      : "Not recorded: "+apiErrorText(e);
+  }
+}
+/* Findings and leads as the server holds them, without reloading the chat. */
+async function refreshFindingsFromServer(){
+  const pid=sessionId;
+  const p=await api(`/api/projects/${pid}`);
+  if(sessionId!==pid) return;
+  findingsData.length=0; findingKeyIdx.clear();
+  (p.findings||[]).forEach(f=>addFinding(f,true));
+  leadsData=p.leads||[];
+  _findingAux.forSession=null;
+  renderFindings();
+  if(typeof invalidatePaletteIndex==="function") invalidatePaletteIndex();
+  if(typeof loadAssessment==="function") loadAssessment();
+}
+
+/* ---- the case file: decision, dispute, actions, form ---- */
+function disputeChanges(d){
+  const out=[];
+  if(d.status) out.push(`status ${d.from_status||"?"} → ${d.status}`);
+  if(d.severity) out.push(`severity ${d.from_severity||"?"} → ${d.severity}`);
+  return out.join("; ")||"no change";
+}
+function reviewBlockHtml(f, idx){
+  const r=f.analyst_review;
+  const parts=[];
+  if(_rv.idx===idx && _rv.done){
+    const d=_rv.done;
+    parts.push(`<div class="rv-result ${d.capped?"rv-result-capped":""}" role="status">${esc(d.text)}</div>`);
+  }
+  if(r && r.decision){
+    const who=r.by_name||r.by||"an analyst";
+    parts.push(`<div class="cf-decision"><span class="cf-review-k">Analyst decision</span>
+      <span class="cf-review-v">${esc(DECISION_WORD[r.decision]||r.decision)} by <strong>${esc(who)}</strong>${reviewWhen(r.at)?` on ${esc(reviewWhen(r.at))}`:""}: “${esc(r.reason||"")}”</span></div>`);
+  }
+  const d=f.model_dispute;
+  if(d){
+    parts.push(`<div class="cf-dispute"><span class="cf-review-k">The AI model proposes</span>
+      <span class="cf-review-v">${esc(disputeChanges(d))}. Its reason: ${esc(d.reason||"none given")}.
+      Evidence it cites: <span class="mono">${esc((d.evidence_refs||[]).join(", ")||"none")}</span>.
+      Not applied: the finding is not the model's to change.</span>
+      <span class="rv-actions"><button class="btn-sm" type="button" data-rv="apply_dispute">Apply the change</button>
+      <button class="btn-sm" type="button" data-rv="dismiss_dispute">Dismiss</button></span></div>`);
+  }
+  return parts.length ? `<section class="cf-review">${parts.join("")}</section>` : "";
+}
+function reviewFooterHtml(f, idx){
+  const rejected=isRejected(f);
+  const decided=decidedBy(f);
+  const form=(_rv.idx===idx && _rv.decision) ? reviewFormHtml(f) : "";
+  const hint=decided
+    ? "You have decided this finding: the agent's result arrives as a proposal you apply or dismiss."
+    : `Sends a validation request in ${currentAgentMode} agent mode, naming this finding and its evidence ids.`;
+  return `<footer class="cf-actions">
+      <button id="askFinding" class="ask-ai" type="button" title="${esc(hint)}">${icon("sparkle")}Ask the agent to validate</button>
+      ${rejected
+        ? `<button class="btn-sm" type="button" data-rv="accept">Confirm rejection</button>
+           <button class="btn-sm" type="button" data-rv="reopen">Reopen</button>`
+        : `<button class="btn-sm" type="button" data-rv="accept">Accept</button>
+           <button class="btn no" type="button" data-rv="reject">Reject as false positive</button>`}
+      <span class="fd-hint">${esc(hint)}</span>
+    </footer>${form}`;
+}
+function rvConsequence(f, decision){
+  const st=String(f.status||"").toUpperCase()||"its current status";
+  const prev=(f.analyst_review&&f.analyst_review.decision==="reject"&&f.analyst_review.previous_status)||"";
+  switch(decision){
+    case "accept": return isRejected(f)
+      ? "Confirming records that you agree this finding is not a vulnerability. The AI model cannot reopen it."
+      : `Accepting records that you agree with this verdict (${st}). The status does not change. After it, the AI model can only propose changes, which you apply or dismiss.`;
+    case "reject": return "Rejecting moves this finding to Refuted in the report, with your reason. The AI model cannot reopen it; you can.";
+    case "reopen": return `Reopening restores the status it had before it was rejected (${prev&&prev!=="REJECTED"?prev:"HYPOTHESIS"}), re-checked against the evidence, and hands it back for investigation.`;
+    case "apply_dispute": return `Applying sets ${disputeChanges(f.model_dispute||{})}, re-checked against the evidence: no status rises above what the cited evidence supports.`;
+    case "dismiss_dispute": return `Dismissing keeps the current verdict (${st}) and closes the model's proposal.`;
+    case "uncite": return `Removing ${_rv.evidenceId} re-checks the finding without it: the status can drop if that record was its proof. Nobody else can cite it again on this finding.`;
+  }
+  return "";
+}
+const RV_PRIMARY = {accept:"Record acceptance", reject:"Reject finding", reopen:"Reopen finding",
+  apply_dispute:"Apply the change", dismiss_dispute:"Dismiss the proposal", uncite:"Remove evidence id"};
+function reviewFormHtml(f){
+  const d=_rv.decision;
+  const label=d==="accept"&&isRejected(f) ? "Record agreement" : RV_PRIMARY[d];
+  const n=_rv.text.trim().length;
+  const ready=n>=REVIEW_MIN && !_rv.busy;
+  const danger=d==="reject"||d==="uncite";
+  return `<form class="rv-form" id="rvForm" data-decision="${esc(d)}" novalidate>
+    <p class="rv-consequence">${esc(rvConsequence(f, d))}</p>
+    <label class="rv-label" for="rvReason">Reason</label>
+    <textarea id="rvReason" class="field-in rv-reason" rows="3" maxlength="2000"
+      placeholder="Why? This text appears in the report next to the decision."${_rv.busy?" disabled":""}>${esc(_rv.text)}</textarea>
+    <div class="rv-form-foot">
+      <span class="rv-count" id="rvCount">${n<REVIEW_MIN?`${n} / ${REVIEW_MIN} characters minimum`:`${n} characters`}</span>
+      <button class="btn-sm" type="button" id="rvCancel"${_rv.busy?" disabled":""}>Cancel</button>
+      <button class="${danger?"btn no":"solid-btn"}" type="submit" id="rvSubmit"${ready?"":" disabled"}>${esc(_rv.busy?"Recording…":label)}</button>
+    </div>
+    ${_rv.error?`<div class="rv-msg" role="alert">${esc(_rv.error)}</div>`:""}
+  </form>`;
+}
+function rerenderReview(body, idx){
+  const f=findingsData[idx]; if(!f) return;
+  const foot=body.querySelector(".cf-actions");
+  const old=body.querySelector("#rvForm");
+  if(old) old.remove();
+  if(foot) foot.outerHTML=reviewFooterHtml(f, idx);
+  const block=body.querySelector(".cf-review");
+  const fresh=reviewBlockHtml(f, idx);
+  if(block) block.outerHTML=fresh;
+  else if(fresh){ const head=body.querySelector(".cf-head"); if(head) head.insertAdjacentHTML("afterend", fresh); }
+  bindReview(body, idx);
+  const ask=$("#askFinding");
+  if(ask) ask.onclick=()=>{ $("#findingModal").hidden=true; askFindingDetail(f); };
+}
+function bindReview(body, idx){
+  body.querySelectorAll("[data-rv]").forEach(b=>{
+    b.onclick=()=>{ _rv=Object.assign(rvFresh(idx), {decision:b.dataset.rv}); rerenderReview(body, idx); focusReason(body); };
+  });
+  body.querySelectorAll("[data-uncite]").forEach(b=>{
+    b.onclick=()=>{ _rv=Object.assign(rvFresh(idx), {decision:"uncite", evidenceId:b.dataset.uncite}); rerenderReview(body, idx); focusReason(body); };
+  });
+  const ta=body.querySelector("#rvReason");
+  if(ta) ta.addEventListener("input",()=>{
+    _rv.text=ta.value;
+    const n=ta.value.trim().length;
+    const c=body.querySelector("#rvCount");
+    if(c) c.textContent=n<REVIEW_MIN?`${n} / ${REVIEW_MIN} characters minimum`:`${n} characters`;
+    const s=body.querySelector("#rvSubmit");
+    if(s) s.disabled=n<REVIEW_MIN||_rv.busy;
+  });
+  const cancel=body.querySelector("#rvCancel");
+  if(cancel) cancel.onclick=()=>{ _rv=rvFresh(idx); rerenderReview(body, idx); };
+  const form=body.querySelector("#rvForm");
+  if(form) form.addEventListener("submit",(e)=>{ e.preventDefault(); submitReview(body, idx); });
+}
+function focusReason(body){ const ta=body.querySelector("#rvReason"); if(ta) ta.focus(); }
+function reviewErrorText(e){
+  if(!(e instanceof ApiError)) return String((e&&e.message)||e);
+  if(e.code==="project_busy") return "The agent is working on this project. Your decision will be possible when the turn ends.";
+  if(e.code==="finding_changed"||e.code==="stale_write") return "The finding changed after you opened it. Close and reopen it to read the current version, then decide.";
+  if(e.code==="session_required") return apiErrorText(e);
+  if(e.status===403) return "Your role cannot review findings (finding:review).";
+  if(e.status===404) return "This finding is no longer in the project. Reload the project.";
+  return "Not recorded: "+apiErrorText(e);
+}
+function outcomeText(o, rec){
+  const st=o.status||String(rec.status||"").toUpperCase();
+  const capped=o.capped ? ` The evidence gate holds the status at ${st}`+(o.capped_note?`: ${o.capped_note}`:(o.reasons&&o.reasons.length?`: ${o.reasons.join("; ")}`:"."))
+    : "";
+  switch(o.decision){
+    case "accept": return (isRejected(rec)?"Rejection confirmed.":`Accepted. Status ${st}.`)+capped;
+    case "reject": return "Rejected. The finding moves to Refuted in the report, with your reason.";
+    case "reopen": return `Reopened. Status ${st}.`+capped;
+    case "apply_dispute": return `Change applied. Status ${st}.`+capped;
+    case "dismiss_dispute": return `Proposal dismissed. Status stays ${st}.`;
+    case "uncite": return `Evidence id removed. Status ${st}`+(o.previous_status&&o.previous_status!==st?` (was ${o.previous_status}).`:".");
+  }
+  return `Recorded. Status ${st}.`;
+}
+async function submitReview(body, idx){
+  const f=findingsData[idx]; if(!f||_rv.busy) return;
+  const reason=_rv.text.trim();
+  if(reason.length<REVIEW_MIN) return;
+  const pid=sessionId, decision=_rv.decision;
+  _rv.busy=true; _rv.error=null; rerenderReview(body, idx);
+  const payload={decision, reason, title:f.title||"", location:f.location||""};
+  if(decision==="uncite") payload.evidence_ids=[_rv.evidenceId];
+  if(f.updated_at!=null) payload.seen_updated_at=Number(f.updated_at);
+  try{
+    const r=await api(`/api/projects/${pid}/findings/${encodeURIComponent(f.id||"")}/review`, {json:payload});
+    if(sessionId!==pid) return;
+    findingsData[idx]=r.finding;
+    _findingAux.forSession=null;              // validator verdicts are per finding: read again
+    _rv=Object.assign(rvFresh(idx), {done:{text:outcomeText(r.outcome||{}, r.finding), capped:!!(r.outcome&&r.outcome.capped)}});
+    renderFindings();
+    if(typeof loadAssessment==="function") loadAssessment();
+    if(typeof invalidatePaletteIndex==="function") invalidatePaletteIndex();
+    if(!$("#findingModal").hidden){
+      openFinding(idx);
+      // The outcome and the decision are at the top of the case file: bring them into view.
+      const top=$("#findingBody") && $("#findingBody").querySelector(".case-file");
+      if(top && top.scrollIntoView) top.scrollIntoView({block:"start"});
+    }
+  }catch(e){
+    if(sessionId!==pid) return;
+    _rv.busy=false; _rv.error=reviewErrorText(e);
+    rerenderReview(body, idx);
+  }
 }
 
 /* ---------- SSE ---------- */
@@ -2969,7 +3366,9 @@ async function openProject(id){
       if(it.result!=null){ const o=c.querySelector(".tool-out"); o.textContent=it.result; if(it.error)o.classList.add("err");
         c.querySelector(".tool-status").textContent=it.error?"error":"ok"; } }
   }
+  leadsData = p.leads||[];
   (p.findings||[]).forEach(f=>addFinding(f,true)); renderFindings();
+  if(typeof loadLocated==="function") loadLocated(true);
   evidenceData = p.evidence||[]; setEcount(evidenceData.length); renderEvidence("");
   toollogData = []; setTcount((p.transcript||[]).filter(it=>it.t==="tool").length);
   stringsData = p.static_strings||[]; strAiOverrides = new Map(); strAiOverrideMeta = new Map(); setCount("#scount",stringsData.length);
