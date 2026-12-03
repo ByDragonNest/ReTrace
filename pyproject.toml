@@ -42,7 +42,7 @@ dependencies = [
   "mcp>=1.2.0,<2",
   # Validates MCP tool arguments against their declared schema at the gateway. Core, not an
   # extra: the fallback check is narrower, and this is a security control.
-  "jsonschema>=4.0",
+  "jsonschema>=4.18",          # 4.18: `referencing`, which the schema-validity tests use
   "pefile>=2023.2.7",
   "requests>=2.31.0",
 ]

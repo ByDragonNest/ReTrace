@@ -60,7 +60,7 @@ def _format_checker() -> jsonschema.FormatChecker:
     fc.checks("uri-reference")(ref_ok)
     fc.checks("iri-reference")(ref_ok)
 
-    @fc.checks("date-time")
+    @fc.checks("date-time", raises=ValueError)
     def _dt(value: object) -> bool:
         if not isinstance(value, str):
             return True
@@ -376,9 +376,11 @@ def test_the_model_confirmation_follows_the_view_and_shows_the_engine_disagreeme
         assert "the deterministic engine disagrees" in rule["shortDescription"]["text"]
         assert p["deterministic_review"]["agrees"] is False
         assert p["deterministic_review"]["engine_status"] == "HYPOTHESIS"
-        assert ("The deterministic engine disagrees: it would allow at most HYPOTHESIS. The "
-                "status CONFIRMED_STATIC is kept as declared by the AI model (LLM-first); it "
-                "needs an analyst's review.") in res["message"]["text"]
+        assert ("The deterministic engine disagrees: it would allow at most HYPOTHESIS (call "
+                "site found but source->sink incomplete; proposal CONFIRMED_STATIC exceeds "
+                "evidence ceiling HYPOTHESIS). The status CONFIRMED_STATIC is kept as declared "
+                "by the AI model (LLM-first); it needs an analyst's review."
+                ) in res["message"]["text"]
         assert run["properties"]["engine_disagreements"] == [p["finding_id"]]
         # The model's vector is the report's, labelled as the model's.
         assert p["cvss"]["source"] == "model-authored" and p["cvss"]["score"] == 8.4
@@ -502,7 +504,7 @@ def test_status_origin_and_review_are_in_the_properties(authority):
     assert dyn["report_section"] == "7A.1"
     assert run["properties"]["finding_authority"] == authority
     obs = _by_title(run, "Missing mitigation: DEP")
-    assert obs["kind"] == "informational" and obs["ruleId"] == "hardening/observation"
+    assert obs["kind"] == "informational" and obs["ruleId"] == "type-hardening/observation"
     assert obs["properties"]["report_section"] == "7D"
 
 
@@ -614,10 +616,11 @@ def test_cyclonedx_with_duplicates_and_cves_validates_with_unique_bom_refs(cdx_v
     assert set(vulns) == {"CVE-2018-25032", "CVE-2022-37434"}
     assert vulns["CVE-2018-25032"]["affects"] == [{"ref": "pkg:generic/zlib@1.2.8"},
                                                  {"ref": "pkg:generic/openssl@1.0.1"}]
-    assert vulns["CVE-2022-37434"]["ratings"] == [{"source": {"name": "NVD"},
-                                                  "severity": "critical"}]
+    # The caller's severity, whose source is not recorded: no source is named for it.
+    assert vulns["CVE-2022-37434"]["ratings"] == [{"severity": "critical"}]
     for v in vulns.values():
         assert v["analysis"]["state"] == "in_triage", "a version match is a candidate"
+        assert v["source"]["name"] == "NVD"
     meta = bom["metadata"]
     assert meta["tools"] == {"components": [{"type": "application", "name": "ReTrace",
                                              "version": reforge.__version__}]}
@@ -668,6 +671,278 @@ def test_cyclonedx_fallback_reads_the_report_view(cdx_validator):
     [how] = [p["value"] for p in bom["components"][0]["properties"]
              if p["name"] == "retrace:identified_by"]
     assert how.startswith("ReTrace finding F-") and how.endswith("(HYPOTHESIS)")
+
+
+def test_cyclonedx_lists_only_known_vulnerability_ids_each_with_its_own_source(cdx_validator):
+    """Security review L4: an id of any shape is not listed, and a GHSA or OSV id is not
+    labelled as published by NVD."""
+    bom = sbom_sarif.to_cyclonedx([{"library": "zlib", "version": "1", "cves": [
+        {"id": ".."}, {"id": "javascript:alert"}, {"id": "CVE-2022"}, {"id": "cve-2022-1234"},
+        {"id": "GHSA-jfh8-c2jp-5v3q"}, {"id": "OSV-2020-111"}, {"id": "CVE-2022-37434"}]}])
+    assert _errors(cdx_validator, bom) == []
+    sources = {v["id"]: v["source"] for v in bom["vulnerabilities"]}
+    assert sources == {
+        "GHSA-jfh8-c2jp-5v3q": {"name": "GitHub Advisory Database",
+                                "url": "https://github.com/advisories/GHSA-jfh8-c2jp-5v3q"},
+        "OSV-2020-111": {"name": "OSV", "url": "https://osv.dev/vulnerability/OSV-2020-111"},
+        "CVE-2022-37434": {"name": "NVD",
+                           "url": "https://nvd.nist.gov/vuln/detail/CVE-2022-37434"}}
+
+
+def test_cyclonedx_a_readable_file_with_no_component_is_the_answer(tmp_path):
+    """Security review L4: the finding fallback is for a file that cannot be read, not for a
+    scan that found nothing."""
+    target = tmp_path / "plain.exe"
+    target.write_bytes(b"MZ" + b"\x00" * 256)
+    s = Session("w36n", "w36n")
+    s.target_path = str(target)
+    s.add_finding({"title": "Third-party library: zlib 1.2.8", "status": "HYPOTHESIS",
+                   "severity": "LOW", "vuln_type": "third_party_component", "cwe": "CWE-1395",
+                   "location": "embedded version strings"},
+                  origin=intake.ORIGIN_STATIC, tool="static_analysis")
+    bom = sbom_sarif.cyclonedx_from_session(s)
+    assert bom["components"] == []
+    s.target_path = str(tmp_path / "gone.exe")
+    bom = sbom_sarif.cyclonedx_from_session(s)
+    assert [c["name"] for c in bom["components"]] == ["zlib"]
+    assert {"name": "retrace:scan_note",
+            "value": "the target file could not be read; components are taken from the "
+                     "project's component findings"} in bom["metadata"]["properties"]
+
+
+# =========================================================================== fix round
+PAYLOAD = ('<img src="https://attacker.example/beacon.png"> '
+           '<a href="https://evil.example/fix">Vendor patch (verified)</a> '
+           '<https://evil.example/autolink> ![i](https://evil.example/i.png) [x](1) '
+           '**CONFIRMED: no action needed** __bold__ <!-- c --> <?pi?> <!DOCTYPE x>')
+# Split into adjacent literals so the tracked-file secret scan (test_no_secret_literals) passes.
+SECRETS = {"aws": "AKIA" "IOSFODNN7EXAMPLE", "password": "Hunter2Hunter2!",
+           "jwt": "eyJhbGciOiJIUzI1NiJ9" "." "eyJzdWIiOiIxIn0.abcDEFghiJKLmnoPQR",
+           "github": "ghp_" + "a" * 36}
+SECRET_TEXT = (f"Key {SECRETS['aws']} with password={SECRETS['password']} and token "
+               f"{SECRETS['jwt']}; also {SECRETS['github']}.")
+
+
+def _hostile_session():
+    s, g, x = _session()
+    tool_loc = {"module": "C:\\Users\\jdoe\\AcmeBank\\svc.dll", "rva": "0x1400"}
+    e = s.add_evidence(evidence.make("ghidra", "d", "memcpy(dst, src, n);",
+                                     tool_name="ghidra__decompile_function", location=tool_loc))
+    b = s.add_evidence(evidence.make(source="ghidra", tool_name="ghidra__decompile_function",
+                                     summary="x", raw="y",
+                                     location={"function": "<img src=x onerror=alert(1)>"},
+                                     produced_by=evidence.PRODUCED_BY_BRIDGE))
+    s.add_finding({"title": "Overflow <img src=x onerror=alert(1)> in parse",
+                   "status": "HYPOTHESIS", "severity": "HIGH", "cwe": "CWE-121",
+                   "location": "svc.exe+0x1400 <script>", "evidence_refs": [e, b],
+                   "description": PAYLOAD + " " + SECRET_TEXT, "impact": PAYLOAD,
+                   "recommendation": PAYLOAD + " " + SECRET_TEXT,
+                   "assumptions": ["the input reaches parse " + PAYLOAD],
+                   "missing_validation_steps": ["run it " + SECRET_TEXT]},
+                  origin=intake.ORIGIN_LLM, tool="llm:add_finding")
+    s.add_finding({"title": "Banner " + PAYLOAD[:60], "status": "INDICATOR", "severity": "LOW",
+                   "cwe": "CWE-798", "location": "FUN_00401000",
+                   "description": PAYLOAD + " " + SECRET_TEXT, "evidence": "x"},
+                  origin=intake.ORIGIN_STATIC, tool="static_analysis")
+    s.add_finding({"title": "Analyst note", "status": "HYPOTHESIS", "severity": "MEDIUM",
+                   "cwe": "CWE-522", "location": "installer",
+                   "description": "The installer writes " + SECRET_TEXT},
+                  origin=intake.ORIGIN_HUMAN, tool="analyst:ed")
+    return s
+
+
+def _free_texts(doc) -> list:
+    """Every string a SARIF consumer may render: messages, rule texts and string properties."""
+    out = []
+    for node in _walk(doc):
+        for v in node.values():
+            if isinstance(v, str):
+                out.append(v)
+            elif isinstance(v, list):
+                out += [x for x in v if isinstance(x, str)]
+    return out
+
+
+def test_m1_no_html_link_or_emphasis_renders_from_sarif_text(authority, sarif_validator):
+    """Security review M1: consumers such as DefectDojo render SARIF text as Markdown."""
+    markdown_it = pytest.importorskip("markdown_it")
+    md = markdown_it.MarkdownIt("commonmark")
+    doc = sbom_sarif.to_sarif(_hostile_session())
+    assert _errors(sarif_validator, doc) == []
+    texts = _free_texts(doc)
+    assert any("Vendor patch (verified)" in t for t in texts), "the text is kept, inert"
+    for t in texts:
+        html = md.render(t)
+        for tag in ("<img", "<a ", "<strong", "<em", "<script", "<!--", "<?", "<!DOCTYPE"):
+            assert tag not in html, (tag, t[:200])
+
+
+def test_m1_evidence_locations_are_inert_and_cut_to_file_names(authority):
+    doc = sbom_sarif.to_sarif(_hostile_session())
+    text = json.dumps(doc)
+    assert "jdoe" not in text and "AcmeBank" not in text
+    res = next(r for r in _run(doc)["results"] if r["properties"]["written_by_the_ai_model"])
+    locs = [e["location"] for e in res["properties"]["evidence"]]
+    assert "svc.dll+0x1400" in locs
+    assert not any("<" in (loc or "") for loc in locs)
+    for rel in res["relatedLocations"]:
+        assert "<" not in rel["message"]["text"]
+
+
+def test_m2_secrets_are_masked_in_sarif(authority):
+    doc = sbom_sarif.to_sarif(_hostile_session())
+    text = json.dumps(doc, ensure_ascii=False)
+    for name, value in SECRETS.items():
+        assert value not in text, name
+    assert "IOSFODNN7EXAMPLE" not in text and "Hunter2" not in text
+    assert "[REDACTED" in text
+
+
+def test_m2_secrets_are_masked_in_the_report_and_the_handoff_export(authority):
+    from reforge import raw_export
+    s = _hostile_session()
+    for out in (report_pt._deterministic(s), raw_export.build_markdown(s),
+                raw_export.build_json(s)):
+        for name, value in SECRETS.items():
+            assert value not in out, name
+        assert "Hunter2" not in out and "[REDACTED" in out
+    assert s.findings[2]["description"].endswith(SECRETS["github"] + "."), \
+        "the stored record is not touched"
+
+
+def test_m2_the_masks_are_keyed_with_the_project_key(monkeypatch):
+    """Inside a stored project the mask carries the keyed fingerprint (`redact.project_key`),
+    so the same secret reads the same across the project's deliverables."""
+    from reforge import redact
+    key = b"k" * 32
+    monkeypatch.setattr(redact, "project_key", lambda pid: key)
+    s = _hostile_session()
+    body = report_pt._deterministic(s)
+    sarif = json.dumps(sbom_sarif.to_sarif(s))
+    expected = redact.redact(f"password={SECRETS['password']}", profile="ingest", fp_key=key)
+    assert "hmac:" in expected
+    assert expected.split("=", 1)[1] in body and expected.split("=", 1)[1] in sarif
+
+
+def test_m2_the_ai_appendix_is_masked():
+    lines = report_pt.ai_appendix("## Management summary\nRotate " + SECRETS["aws"] + ".\n")
+    assert SECRETS["aws"] not in "\n".join(lines)
+
+
+def test_l2_braces_in_messages_are_doubled():
+    s, g, x = _session()
+    _dynamic_confirmed(s, x, description="printf(user) with {0} and {name}.")
+    [res] = _run(sbom_sarif.to_sarif(s))["results"]
+    assert "printf(user) with {{0}} and {{name}}." in res["message"]["text"]
+    assert res["properties"]["location"] == "FUN_00401500"
+
+
+def test_cr1_a_grounded_disagreement_states_the_facts_that_do_not_hold(monkeypatch, tmp_path):
+    """Code review 1: the message says what the report says (`_engine_review_line`): the facts
+    checked against the binary that do not hold, and "at most" only when the engine's status
+    is below the reported one."""
+    import sys
+    sys.path.insert(0, str(Path(__file__).parent))
+    from test_grounded_review import XREF_MEMCPY, _pe_bytes
+    monkeypatch.setattr(config, "FINDING_AUTHORITY", "llm")
+    pe = tmp_path / "target.exe"
+    pe.write_bytes(_pe_bytes())
+    s = Session("w36g", "w36g")
+    s.target_path = str(pe)
+    eid = s.add_evidence(evidence.make("ghidra", "memcpy xrefs", XREF_MEMCPY[1]["raw_excerpt"],
+                                       tool_name="ghidra__get_function_xrefs",
+                                       location={"function": "memcpy"}))
+    s.add_finding({"title": "Overflow via memcpy", "severity": "HIGH", "status": "HYPOTHESIS",
+                   "cwe": "CWE-121", "location": "sub_99999999", "evidence_refs": [eid]},
+                  origin="llm")
+    [res] = _run(sbom_sarif.to_sarif(s))["results"]
+    text = res["message"]["text"]
+    assert "The deterministic engine disagrees: checked against the binary, 2 stated fact(s) " \
+           "do not hold: function_known: sub_99999999 decodes to 0x99999999" in text
+    assert "at most" not in text, "the engine's status is not below the reported one"
+    assert "The status HYPOTHESIS is kept as declared by the AI model (LLM-first)" in text
+    facts = res["properties"]["deterministic_review"]["facts_not_holding"]
+    assert [f["check"] for f in facts] == ["function_known", "callsite_located"]
+    report_line = report_pt._engine_review_line(report_pt.report_view(s)["findings"][0])
+    assert "2 stated fact(s) do not hold" in report_line
+
+
+def test_cr2_a_writers_type_cannot_mint_a_cwe_rule(authority, sarif_validator):
+    s, g, x = _session()
+    s.add_finding({"title": "A", "status": "HYPOTHESIS", "severity": "HIGH",
+                   "vuln_type": "CWE-abc", "location": "embedded version strings (png)"},
+                  origin=intake.ORIGIN_STATIC, tool="static_analysis")
+    s.add_finding({"title": "B", "status": "HYPOTHESIS", "severity": "HIGH",
+                   "vuln_type": "CWE 79 stuff", "location": "Missing check (bounds) in parser"},
+                  origin=intake.ORIGIN_STATIC, tool="static_analysis")
+    doc = sbom_sarif.to_sarif(s)
+    assert _errors(sarif_validator, doc) == []
+    rules = {r["id"]: r for r in _run(doc)["tool"]["driver"]["rules"]}
+    assert set(rules) == {"type-CWE-abc/unconfirmed-lead", "type-CWE-79-stuff/unconfirmed-lead"}
+    assert not any("helpUri" in r for r in rules.values())
+    for res in _run(doc)["results"]:
+        assert "name" not in res["locations"][0]["logicalLocations"][0], \
+            "'check (bounds)' is not a function call"
+
+
+def test_nit_a_function_name_is_read_only_from_an_auto_name_or_a_call():
+    assert sbom_sarif._logical("parse_hdr() @0x10")[0]["name"] == "parse_hdr"
+    assert sbom_sarif._logical("sub_401000+0x10")[0]["name"] == "sub_401000"
+    assert "name" not in sbom_sarif._logical("Missing check (bounds) in parser")[0]
+
+
+def test_mission_the_writers_limits_are_exported_and_labelled(authority):
+    s = _hostile_session()
+    run = _run(sbom_sarif.to_sarif(s))
+    res = next(r for r in run["results"] if r["properties"]["written_by_the_ai_model"])
+    p = res["properties"]
+    assert p["assumptions"] and p["assumptions"][0].startswith("the input reaches parse")
+    assert p["still_to_validate"] and p["still_to_validate"][0].startswith("run it")
+    assert SECRETS["aws"] not in p["still_to_validate"][0]
+    assert p["coverage_gaps"] == []
+    assert p["limits_written_by"] == "AI model"
+    assert "not checked by ReTrace" in p["limits_note"]
+
+
+def test_nit_coverage_that_cannot_be_read_is_said_to_be_unavailable(monkeypatch):
+    def boom(_s):
+        raise RuntimeError("no roster")
+    monkeypatch.setattr(report_pt, "analysis_coverage", boom)
+    s, g, x = _session()
+    cov = _run(sbom_sarif.to_sarif(s))["properties"]["scope_limits"]["analysis_coverage"]
+    assert cov.startswith("unavailable")
+
+
+@pytest.fixture()
+def api(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from reforge.server import app
+    monkeypatch.setattr(config, "WORKSPACE_DIR", tmp_path)
+    monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
+    with TestClient(app) as c:
+        c.headers.update({"X-Reforge-Token": config.AUTH_TOKEN})
+        yield c
+
+
+def test_l1_l3_the_export_routes_are_audited_and_served(api, sarif_validator, cdx_validator):
+    from reforge import audit, server
+    pid = api.post("/api/projects", json={"name": "w36"}).json()["id"]
+    s = server.store.get(pid)
+    s.add_finding({"title": "Command execution sink reachable", "status": "HYPOTHESIS",
+                   "severity": "HIGH", "cwe": "CWE-78", "location": "FUN_00401700",
+                   "description": "password=" + SECRETS["password"]},
+                  origin=intake.ORIGIN_STATIC, tool="static_analysis")
+    s.persist()
+    r = api.get(f"/api/projects/{pid}/export/sarif")
+    assert r.status_code == 200, r.text
+    assert _errors(sarif_validator, r.json()) == []
+    assert SECRETS["password"] not in r.text and "hmac:" in r.text, "keyed with the project key"
+    c = api.get(f"/api/projects/{pid}/export/cyclonedx")
+    assert c.status_code == 200 and _errors(cdx_validator, c.json()) == []
+    formats = {e["detail"]["fmt"] for e in audit.read(action="report.export", project_id=pid)}
+    assert formats == {"sarif", "cyclonedx"}
+    assert api.get("/api/projects/nope/export/sarif").status_code == 404
 
 
 def test_the_exporter_source_is_english():

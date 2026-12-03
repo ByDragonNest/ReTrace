@@ -43,7 +43,7 @@ PyYAML>=6.0              # reforge/playbook.py
 # ----------------------------------------------------------------------------
 mcp>=1.2.0,<2
 
-jsonschema>=4.0          # MCP tool argument validation at the gateway
+jsonschema>=4.18         # MCP tool argument validation at the gateway (4.18: `referencing`)
 pefile>=2023.2.7         # PE parsing: bindiff, hardening, attack_surface, winsec, driver
 requests>=2.31.0         # HTTP client for the x64dbg bridge
 
