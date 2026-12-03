@@ -398,6 +398,25 @@ const ESC_MAP = {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"};
 const esc = (s) => (s ?? "").toString().replace(/[&<>"']/g, c => ESC_MAP[c]);
 const UNESC_MAP = {"&amp;":"&","&lt;":"<","&gt;":">","&quot;":'"',"&#39;":"'"};
 const unesc = (s) => (s ?? "").toString().replace(/&(?:amp|lt|gt|quot|#39);/g, m => UNESC_MAP[m]);
+/* The Content-Security-Policy (style-src 'self') refuses inline style attributes, including in markup
+   assigned to innerHTML. A template that needs a computed colour or width carries it as
+   data-bg / data-w instead, and this applies it through the CSSOM, which the policy allows.
+   One observer covers every template, so a renderer never has to remember to call it. Only the
+   elements that use it, and only values of the expected shape: a hex colour, a 0-100 width. */
+const DATA_STYLE = ".tm-legend-dot[data-bg],.tm-rel-dot[data-bg],.tm-d-type-badge[data-bg],.sev-fill[data-w]";
+const DATA_BG_RE = /^#[0-9a-f]{3,8}$/i;
+function applyDataStyle(el){
+  const bg = el.dataset.bg, w = el.dataset.w;
+  if(bg && DATA_BG_RE.test(bg)) el.style.background = bg;
+  if(w !== undefined) el.style.width = `${Math.min(100, Math.max(0, Number(w) || 0))}%`;
+}
+new MutationObserver((records) => {
+  for(const r of records) for(const n of r.addedNodes){
+    if(n.nodeType !== 1) continue;
+    if(n.matches(DATA_STYLE)) applyDataStyle(n);
+    n.querySelectorAll(DATA_STYLE).forEach(applyDataStyle);
+  }
+}).observe(document.documentElement, {childList:true, subtree:true});
 /* A link target is accepted only as http(s)://host[:port][/?#rest], where the host is letters,
    digits, dots and hyphens (or a bracketed IPv6 literal), the port is at most 65535, the rest is
    printable ASCII, and none of " < > ` \ | appears anywhere. report_export._HREF_OK is the same
@@ -1388,7 +1407,7 @@ async function runGraphDiff(){
     const hl=(d.highlights||[]);
     const hlHtml=hl.length?`<ul class="diff-hl">${hl.map(h=>`<li>${esc(h)}</li>`).join("")}</ul>`
       :'<div class="faint-note">No security-relevant changes.</div>';
-    box.innerHTML=summary+'<h3 class="sub-h" style="margin-top:12px">Relevant changes</h3>'+hlHtml;
+    box.innerHTML=summary+'<h3 class="sub-h sub-h-near">Relevant changes</h3>'+hlHtml;
   }catch(e){ box.innerHTML='<div class="findings-empty">Error comparing the two versions.</div>'; }
 }
 {const b=$("#runGraphDiff"); if(b) b.addEventListener("click",runGraphDiff);}
@@ -2812,7 +2831,7 @@ function renderApproval(e){
       ${signer?`<dt>Signed as</dt><dd>${esc(visibleText(signer))}<br><span class="ap-prov-note">Read from the file, not verified: anyone can sign with any name.</span></dd>`:""}
       ${target?`<dt>Target</dt><dd class="mono">${esc(visibleText(target.value))}</dd>`:""}
       <dt>Operation</dt><dd>${esc(visibleText(operation))}</dd>
-      ${payloads.map(p=>`<dt>${esc(p.label)}</dt><dd class="mono ap-command" style="white-space:pre-wrap">${p.long?`<strong>Long ${esc(p.label.toLowerCase())} (${p.text.length} characters): read all of it before approving.</strong><br>`:""}${esc(visibleText(p.text))}</dd>`).join("")}
+      ${payloads.map(p=>`<dt>${esc(p.label)}</dt><dd class="mono ap-command">${p.long?`<strong>Long ${esc(p.label.toLowerCase())} (${p.text.length} characters): read all of it before approving.</strong><br>`:""}${esc(visibleText(p.text))}</dd>`).join("")}
       ${prov?`<dt>Proposed by</dt><dd>${esc(prov.who)}<br><span class="ap-prov-note">${esc(prov.note)}</span></dd>`:""}
       ${e.reason?`<dt>Reason</dt><dd>${esc(e.reason)}</dd>`:""}
     </dl>
@@ -3245,7 +3264,7 @@ $("#dlTemplate").addEventListener("click",async()=>{
     const r=await fetch("/api/report/template?fmt=docx");
     if(!r.ok){ alert("Template unavailable (python-docx is required)"); return; }
     const blob=await r.blob(); const url=URL.createObjectURL(blob);
-    const a=document.createElement("a"); a.href=url; a.download="template_relazione.docx"; document.body.appendChild(a); a.click();
+    const a=document.createElement("a"); a.href=url; a.download="report_template.docx"; document.body.appendChild(a); a.click();
     a.remove(); URL.revokeObjectURL(url);
   } finally { b.disabled=false; b.textContent=prev; }
 });
@@ -3348,7 +3367,7 @@ const TM_CLUSTER_TYPES = new Set(["node_cluster"]);
 /* ---------- small shared utilities ---------- */
 function _shortLabel(label, n) { label = (label || "").toString(); return label.length > n ? label.slice(0, n - 1) + "…" : label; }
 function escSvg(s) { return esc(s); }  // alias: one escaping rule for the whole SPA (see esc)
-function _nodeColor(t) { return GV_COLORS[t] || "#99a0a5"; }
+function _nodeColor(t) { return Object.hasOwn(GV_COLORS, t) ? GV_COLORS[t] : "#99a0a5"; }  // own keys only: a node type named "constructor" is not a colour
 function tmTypeLabel(t) { return NODE_TYPE_LABEL[t] || t || "node"; }
 function tmEdgeSrc(e) { return e?.src ?? e?.source ?? e?.from; }
 function tmEdgeDst(e) { return e?.dst ?? e?.target ?? e?.to; }
@@ -3618,7 +3637,7 @@ function tmRenderLegend(nodes) {
   const present = new Set(nodes.filter(n => !TM_CLUSTER_TYPES.has(n.type)).map(n => n.type));
   const order = ["binary", "artifact", "component", "import", "source", "function", "sink", "process", "procmon_op", "file_path", "registry_key", "network_endpoint", "dynamic_event", "evidence", "finding", "risk", "string", "toolcall"];
   const items = order.filter(t => present.has(t));
-  box.innerHTML = items.map(t => `<span class="tm-legend-item"><span class="tm-legend-dot" style="background:${_nodeColor(t)}"></span>${escSvg(tmTypeLabel(t))}</span>`).join("")
+  box.innerHTML = items.map(t => `<span class="tm-legend-item"><span class="tm-legend-dot" data-bg="${_nodeColor(t)}"></span>${escSvg(tmTypeLabel(t))}</span>`).join("")
     || '<span class="tm-legend-item">No visible nodes</span>';
 }
 function tmRenderInsight(data) {
@@ -4092,7 +4111,7 @@ function tmRenderDossier(n) {
 
   const relItem = (e, dir) => {
     const oid = dir === "out" ? tmEdgeDst(e) : tmEdgeSrc(e), on = idx.nodes.get(oid) || {}, oc = _nodeColor(on.type);
-    return `<div class="tm-rel-row" data-id="${esc(oid)}"><span class="tm-rel-arrow">${icon("arrow-right","ic ic-sm")}</span><span class="tm-rel-type">${esc(tmRelLabel(e.type))}</span><span class="tm-rel-dot" style="background:${oc}"></span><span class="tm-rel-label">${esc(tmSafeLabel(on, 50))}</span><span class="tm-rel-kind">${esc(tmTypeLabel(on.type))}</span></div>`;
+    return `<div class="tm-rel-row" data-id="${esc(oid)}"><span class="tm-rel-arrow">${icon("arrow-right","ic ic-sm")}</span><span class="tm-rel-type">${esc(tmRelLabel(e.type))}</span><span class="tm-rel-dot" data-bg="${oc}"></span><span class="tm-rel-label">${esc(tmSafeLabel(on, 50))}</span><span class="tm-rel-kind">${esc(tmTypeLabel(on.type))}</span></div>`;
   };
   const relList = (arr, dir, limit = 80) => arr.length ? arr.slice(0, limit).map(e => relItem(e, dir)).join("") : `<div class="tm-rel-empty">${esc(L.noRel)}</div>`;
 
@@ -4114,7 +4133,7 @@ function tmRenderDossier(n) {
 
   box.innerHTML = `<div class="tm-dossier">`
     + `<div class="tm-d-head">`
-    +   `<div class="tm-d-head-row"><span class="tm-d-type-badge" style="background:${_nodeColor(n.type)}">${esc(tmTypeLabel(n.type))}</span><span class="tm-d-title">${esc(n.label || n.id)}</span><button class="tm-d-close" type="button" title="${esc(t("common.close"))}" aria-label="${esc(t("common.close"))}">${icon("close","ic")}</button></div>`
+    +   `<div class="tm-d-head-row"><span class="tm-d-type-badge" data-bg="${_nodeColor(n.type)}">${esc(tmTypeLabel(n.type))}</span><span class="tm-d-title">${esc(n.label || n.id)}</span><button class="tm-d-close" type="button" title="${esc(t("common.close"))}" aria-label="${esc(t("common.close"))}">${icon("close","ic")}</button></div>`
     +   `<div class="tm-d-id">${esc(n.id)}</div>`
     +   `<div class="tm-d-chips">${chips.join("")}</div>`
     + `</div>`
@@ -4125,7 +4144,7 @@ function tmRenderDossier(n) {
     +   `<div class="tm-section"><div class="tm-section-h"><span>Why it matters</span></div><ul class="tm-why-list">${narrative.why.map(x => `<li>${esc(x)}</li>`).join("")}</ul></div>`
 
     +   `<div class="tm-section"><div class="tm-section-h"><span>Linked context</span></div><div class="tm-rel-pills">${narrative.relationSummary.map(x => `<span class="tm-rel-pill">${esc(x)}</span>`).join("") || '<span class="tm-rel-pill">No visible relationships</span>'}</div>`
-    +     (findingRels.length ? `<div class="tm-rel-panel active" style="display:flex">${findingRels.slice(0, 10).map(e => `<div class="tm-rel-row" data-id="${esc(tmEdgeSrc(e) === n.id ? tmEdgeDst(e) : tmEdgeSrc(e))}"><span class="tm-rel-label">${esc(tmRelationExplanation(e, n))}</span></div>`).join("")}</div>` : '<p class="tm-rel-empty" style="margin-top:6px">No direct link to a finding/evidence/sink/source in the current view.</p>')
+    +     (findingRels.length ? `<div class="tm-rel-panel active">${findingRels.slice(0, 10).map(e => `<div class="tm-rel-row" data-id="${esc(tmEdgeSrc(e) === n.id ? tmEdgeDst(e) : tmEdgeSrc(e))}"><span class="tm-rel-label">${esc(tmRelationExplanation(e, n))}</span></div>`).join("")}</div>` : '<p class="tm-rel-empty tm-rel-empty-near">No direct link to a finding/evidence/sink/source in the current view.</p>')
     +   `</div>`
 
     +   `<div class="tm-section"><div class="tm-section-h"><span>Next checks</span></div><ul class="tm-next-list">${narrative.next.map(x => `<li>${esc(x)}</li>`).join("")}</ul></div>`

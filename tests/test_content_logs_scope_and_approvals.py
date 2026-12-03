@@ -347,7 +347,11 @@ def _js_const(start: str) -> str:
 def test_the_command_row_is_outside_the_collapsed_arguments():
     render = _js_function("renderApproval")
     assert render.index("payloads.map(") < render.index('<details class="ap-args">')
-    assert "esc(visibleText(p.text))" in render and "white-space:pre-wrap" in render
+    assert "esc(visibleText(p.text))" in render
+    # The command keeps its whitespace. Through a class since W3-7: the CSP refuses inline styles.
+    assert 'class="mono ap-command"' in render
+    css = (ROOT / "reforge" / "web" / "styles.css").read_text(encoding="utf-8")
+    assert ".ap-command{white-space:pre-wrap}" in css
     assert "<dt>Proposed by</dt>" in render
     # Escaped once: the operation line no longer carries an esc() of its own.
     assert "esc(" not in _js_function("approvalOperation")
