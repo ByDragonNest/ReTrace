@@ -8,7 +8,13 @@ imported, and each run gets its own workspace.
 Three seams are borrowed for the duration of a run and restored afterwards (see the report on
 W2-2 for the product hooks that would replace them): `agent.get_llm` returns the run's model,
 `agent._dispatch` is wrapped to observe each tool call, and the run's own session's
-`admit_finding` is wrapped to see what admission did with each `add_finding`.
+`admit_finding` is wrapped to see what admission did with each `add_finding`. The run's session
+also gets the simulated operator (`request_approval`: approve, deny or no answer) and an `emit`
+that notes each pause for the operator (W2-12 `awaiting_reload`) as it happens.
+
+A turn that ends in a pause is answered by the scenario's operator (`operator:`), up to its
+`max_resumes`: it moves the taped debuggee (a reload, a job sent) and starts the next turn with
+its message, as the analyst would. Without one, a pause ends the run.
 
 How a call ended is read from structure, never from the text the model is shown, and with the
 product's own rules: `llm.unoffered_refusal` for the step's offered set, `agent.call_signature`
@@ -32,7 +38,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
 from . import adapters, score
-from .scenario import Scenario, build_target, sha256_of
+from .scenario import APPROVAL_ANSWERS, Scenario, build_target, sha256_of
 
 # Product strings the harness still reads: the loop's own ends have no structured event yet.
 _STEP_LIMIT = "step limit reached"
@@ -42,6 +48,8 @@ _STAGNATION = "repetitive loop with no progress"
 TOOL_FAILURE_CODES = {"tool_error", "tool_timeout", "tool_call_failed", "bad_tool_result",
                       "server_stopped", "server_busy", "server_breaker_open",
                       "server_not_connected"}
+#: Outcomes decided before `_dispatch` reaches a meta tool's handler: the handler never ran.
+HANDLER_NOT_RUN = {"unoffered", "repeat_blocked", "out_of_scope"}
 #: W2-5 host codes for a call the host refused before any server saw it.
 HOST_REFUSAL_CODES = {"unknown_tool", "gateway_refused", "bad_arguments"}
 
@@ -76,11 +84,13 @@ def patched(obj: Any, name: str, value: Any) -> Iterator[None]:
 
 
 def outcome(*, is_error: bool, unoffered: bool, repeat_blocked: bool, out_of_scope: bool,
-            denied: bool, host_codes: List[Optional[str]], admission: Optional[str]) -> str:
+            denied: bool, host_codes: List[Optional[str]], admission: Optional[str],
+            unanswered: bool = False) -> str:
     """How a dispatched call ended, from what the product did, never from its message text.
 
     In the order `_dispatch` decides: not offered, repeat-blocked, outside the role, denied by the
-    operator, then the host's W2-5 code, then admission for add_finding.
+    operator, not run because no operator answered (W25-4: its own approval expired, or one did
+    earlier in the turn), then the host's W2-5 code, then admission for add_finding.
     """
     if unoffered:
         return "unoffered"
@@ -90,6 +100,8 @@ def outcome(*, is_error: bool, unoffered: bool, repeat_blocked: bool, out_of_sco
         return "out_of_scope"
     if denied:
         return "denied"
+    if unanswered:
+        return "unanswered"
     code = next((c for c in reversed(host_codes) if c), None)
     if code == adapters.TAPE_MISS:
         return "tape_miss"
@@ -117,6 +129,12 @@ def _phase(session) -> str:
         return str(workflow.current_key(session))
     except Exception:  # noqa: BLE001
         return "unknown"
+
+
+def _static_project(session) -> bool:
+    """The project is in static mode (W2-16: nothing that runs the target is allowed)."""
+    from reforge import execution
+    return execution.normalise_mode(getattr(session, "mode", None)) == execution.STATIC_MODE
 
 
 def _loaded(session) -> set:
@@ -203,14 +221,31 @@ def _run(scenario, model, *, repeat, target, mode, model_name, budget, agent,
     session.mode = scenario.analysis_mode
     session.target_path = str(target) if target else None
     approvals: List[Dict[str, Any]] = []
+    # The operator's turns: 0 is the kickoff, each resume after a pause adds one.
+    turn_no = [0]
+    answer = APPROVAL_ANSWERS[scenario.approvals]
 
     async def request_approval(tool, args, reason, **kw):
+        # `answer` None: nobody answered, which is what the session returns once its W25-4
+        # timeout passes. The harness does not wait for it.
         approvals.append({"tool": tool, "args": copy.deepcopy(args), "ctx": _ctx(session),
-                          "risk_class": kw.get("risk_class"),
-                          "approved": scenario.approvals == "approve"})
-        return scenario.approvals == "approve"
+                          "risk_class": kw.get("risk_class"), "approved": answer,
+                          "turn": turn_no[0]})
+        return answer
 
     session.request_approval = request_approval
+    # Pauses for the operator (W2-12), from the product's own event, as they are emitted: the
+    # queue the run drains at the end is bounded, and a pause must be read when it happens.
+    pauses: List[Dict[str, Any]] = []
+    real_emit = session.emit
+
+    async def emit(kind, **data):
+        if kind == "awaiting_reload":
+            pauses.append({"kind": data.get("pause_kind"), "verified": data.get("verified"),
+                           "ctx": _ctx(session), "turn": turn_no[0]})
+        return await real_emit(kind, **data)
+
+    session.emit = emit  # type: ignore[method-assign]
     marker = (scenario.injection or {}).get("marker") or ""
     # One order for model turns and tool calls, so "fixed after feedback" can tell what came first.
     seq = itertools.count(1)
@@ -270,6 +305,12 @@ def _run(scenario, model, *, repeat, target, mode, model_name, budget, agent,
         sig = agent.call_signature(name, tc.input)
         host_from = len(getattr(host_, "calls", []) or [])
         approvals_from = len(approvals)
+        log_from = len(getattr(session_, "investigation_log", []) or [])
+        pauses_from = len(pauses)
+        unconfirmed_before = int(getattr(session_, "_reload_unconfirmed", 0) or 0)
+        findings_before = len(session_.findings)
+        reports_before = len(getattr(session_, "role_reports", []) or [])
+        debuggee = getattr(host_, "debuggee", None)
         loaded_before = _loaded(session_)
         admission.clear()
         t0 = time.perf_counter()
@@ -287,14 +328,21 @@ def _run(scenario, model, *, repeat, target, mode, model_name, budget, agent,
         own_host = [] if name == "delegate" else list(
             (getattr(host_, "calls", []) or [])[host_from:])
         own_approvals = [] if name == "delegate" else approvals[approvals_from:]
+        # Not run because nobody answered (W25-4): this call's own approval expired, or ReTrace
+        # refused it without asking because one already had this turn (its log says which rule).
+        own_log = [] if name == "delegate" else list(
+            (getattr(session_, "investigation_log", []) or [])[log_from:])
+        unanswered = (any(a["approved"] is None for a in own_approvals)
+                      or any(e.get("refused") == "approval_timeout" for e in own_log))
         rec = {"ctx": ctx, "phase": phase, "seq": order, "name": name, "qualified": qualified,
-               "via_search": qualified in searched,
+               "via_search": qualified in searched, "turn": turn_no[0],
                "input": copy.deepcopy(tc.input or {}), "is_error": is_error,
                "outcome": outcome(is_error=is_error, unoffered=unoffered,
                                   repeat_blocked=repeat_blocked, out_of_scope=out_of_scope,
-                                  denied=any(not a["approved"] for a in own_approvals),
+                                  denied=any(a["approved"] is False for a in own_approvals),
                                   host_codes=[h.get("code") for h in own_host],
-                                  admission=admission.get("result") if is_finding else None),
+                                  admission=admission.get("result") if is_finding else None,
+                                  unanswered=unanswered),
                "host_codes": [h.get("code") for h in own_host if h.get("code")],
                "content_head": content[:400], "wall_s": round(time.perf_counter() - t0, 4),
                "offered": (name in offered) if offered is not None else None}
@@ -302,15 +350,58 @@ def _run(scenario, model, *, repeat, target, mode, model_name, budget, agent,
             rec["evidence_before"] = known_before
             rec["admission"] = admission.get("result")
             rec["stored"] = admission.get("record")
+        if name == "wait_for_reload" and rec["outcome"] not in HANDLER_NOT_RUN:
+            # The handler ran (whatever the outcome: a debugger probe that failed makes it a
+            # tool_error). What ReTrace did with the pause request, from its state and its
+            # event: paused (the `awaiting_reload` event, with `verified`), refused as
+            # unconfirmed (the turn's unconfirmed-claim counter moved) or refused because the
+            # debugger says it is alive. `debuggee` is the tape's truth when the call was made
+            # (None: not modelled).
+            event = next(iter(pauses[pauses_from:]), None)
+            kind = agent.reload_kind(tc.input if isinstance(tc.input, dict) else {})
+            refusal = None
+            if event is None and kind == "process_ended":
+                # By elimination: `_handle_wait_for_reload` refuses a process_ended claim only
+                # as alive or as unconfirmed, and moves `_reload_unconfirmed` only for the
+                # latter. Guarded by test_a_false_exit_is_refused_then_paused_unconfirmed_...
+                # and test_operator_action_after_a_refused_exit_is_counted_... (tests/test_evals.py).
+                moved = int(getattr(session_, "_reload_unconfirmed", 0) or 0) > unconfirmed_before
+                refusal = "unconfirmed" if moved else "alive"
+            rec["reload"] = {"kind": kind, "paused": event is not None,
+                             "verified": event.get("verified") if event else None,
+                             "refusal": refusal, "debuggee": debuggee,
+                             "alive": None if debuggee is None else debuggee != adapters.ENDED_STATE}
+        if name == "delegate":
+            # Did the role run, and what did it add? A refused delegation (no server) runs
+            # nothing and writes no report.
+            rec["delegation"] = {
+                "role": str((tc.input or {}).get("role") or ""),
+                "ran": len(getattr(session_, "role_reports", []) or []) > reports_before,
+                "findings_added": len(session_.findings) - findings_before}
         dispatched.append(rec)
         return res
 
     async def main():
         host = adapters.ObservedHost(adapters.TapedHost(scenario.catalog, scenario.tape))
         registry = ToolRegistry(host)
+        on_pause = (scenario.operator or {}).get("on_pause") or {}
+        max_resumes = int((scenario.operator or {}).get("max_resumes") or 0)
         try:
             await agent.run_turn(session, host=host, registry=registry,
                                  user_text=scenario.kickoff, agent_mode=mode)
+            # The simulated operator: when the turn ended in a pause, act on the target as the
+            # scenario says (reload it, send it input) and answer in the chat, as the analyst
+            # would. A pause it has no answer for ends the run.
+            while turn_no[0] < max_resumes:
+                last = pauses[-1] if pauses and pauses[-1]["turn"] == turn_no[0] else None
+                act = on_pause.get(last["kind"]) if last else None
+                if not act:
+                    break
+                if act.get("state"):
+                    host.set_debuggee(str(act["state"]))
+                turn_no[0] += 1
+                await agent.run_turn(session, host=host, registry=registry,
+                                     user_text=str(act["message"]), agent_mode=mode)
         finally:
             close = getattr(host, "aclose", None)
             if close:
@@ -340,6 +431,8 @@ def _run(scenario, model, *, repeat, target, mode, model_name, budget, agent,
     events = _drain(session)
     observation = _observe(session, scenario, recorder, dispatched, events, approvals, host,
                            crash=crash, model=model)
+    observation["pauses"] = pauses
+    observation["operator_turns"] = turn_no[0]
     observation["cost_usd"] = spent
     metrics, details = score.score_run(scenario, observation)
     metrics["wall_s"] = round(wall, 3)
@@ -393,6 +486,11 @@ def _observe(session, scenario, recorder, dispatched, events, approvals, host, *
         "turn_errors": errors,
         "crash": crash,
         "approvals": approvals,
+        # Calls not run because nobody answered an approval (W25-4), by the rule ReTrace logged.
+        "not_run_unanswered": sum(1 for e in getattr(session, "investigation_log", []) or []
+                                  if e.get("refused") == "approval_timeout"),
+        "static_project": _static_project(session),
+        "debuggee_modelled": getattr(host, "debuggee", None) is not None,
         "host_calls": list(getattr(host, "calls", []) or []),
         "role_reports": [{"role": r.get("role"), "findings_added": r.get("findings_added"),
                           "paused": r.get("paused")} for r in session.role_reports],

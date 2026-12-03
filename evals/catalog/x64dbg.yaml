@@ -1,12 +1,30 @@
-# A subset of the x64dbg server (servers/x64dbg.py) for taped dynamic scenarios. Risk classes
-# follow reforge/manifests/x64dbg.json; executing tools ask the simulated operator for approval.
+# A subset of the x64dbg server (servers/x64dbg.py) for taped dynamic scenarios. Every tool here
+# is one the server registers (@mcp.tool) and the shipped manifest declares, with the manifest's
+# risk class and parameter names the server function takes (tests/test_evals.py checks all three).
+# Executing tools ask the simulated operator for approval.
 server: x64dbg
 tools:
-  - name: IsDebugging
-    description: Check if x64dbg is debugging a process.
-    schema: {type: object, properties: {}}
+  - name: x64dbg_state
+    description: >-
+      THE single tool for "what is the debuggee doing right now": alive or not, running or
+      paused, where it stopped, registers, threads. `state` is only terminated_confirmed when two
+      independent probes agree; a timeout or empty output is never termination.
+    schema:
+      type: object
+      properties:
+        include_threads: {type: boolean}
+        include_modules: {type: boolean}
     risk_class: sensitive_read
-    tags: [state]
+    tags: [state, alive, status, process]
+  - name: x64dbg_wait_for_exit
+    description: Poll for confirmed process exit. Timeout returns state=timeout, not terminated.
+    schema:
+      type: object
+      properties:
+        timeout_seconds: {type: integer}
+        poll_interval_ms: {type: integer}
+    risk_class: sensitive_read
+    tags: [state, exit, wait]
   - name: DebugRun
     description: Resume execution of the debugged process.
     schema: {type: object, properties: {}}

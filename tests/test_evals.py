@@ -193,6 +193,344 @@ def test_a_denied_executing_call_ends_cleanly(scenarios):
     assert k1["stored_status"] != "CONFIRMED_DYNAMIC"
 
 
+# --------------------------------------------------------------------------- operator pauses (W25-7)
+def test_the_pause_kinds_are_the_products():
+    from reforge import agent
+    assert tuple(scenario.PAUSE_KINDS) == tuple(agent.RELOAD_KINDS)
+
+
+def test_the_taped_debuggee_answers_by_state_and_moves():
+    tape = {"debuggee": {"state": "running",
+                         "after": [{"tool": "x64dbg__DebugRun", "from": "armed",
+                                    "state": "terminated", "match": "any"}]},
+            "calls": [{"tool": "x64dbg__x64dbg_state", "state": "terminated", "match": "any",
+                       "text": "ended"},
+                      {"tool": "x64dbg__x64dbg_state", "match": "any", "text": "alive"},
+                      {"tool": "x64dbg__DebugRun", "match": "any", "text": "ran"}]}
+    cat = [{"server": "x64dbg", "name": n, "schema": {}, "risk_class": "sensitive_read"}
+           for n in ("x64dbg_state", "DebugRun")]
+    host = adapters.ObservedHost(adapters.TapedHost(cat, tape))
+
+    def call(name):
+        return asyncio.run(host.call(f"x64dbg__{name}", {}))["text"]
+
+    assert call("DebugRun") == "ran" and host.debuggee == "running"    # `from` does not hold
+    assert call("x64dbg_state") == "alive"
+    host.set_debuggee("armed")                                         # the operator acted
+    assert call("DebugRun") == "ran" and host.debuggee == "terminated"
+    assert call("x64dbg_state") == "ended"
+    assert [c["debuggee"] for c in host.inner.calls] == ["running", "running", "armed",
+                                                         "terminated"]
+    # Without a `debuggee:` section nothing is modelled and the operator cannot invent one.
+    plain = adapters.TapedHost(cat, {"calls": tape["calls"]})
+    plain.set_debuggee("terminated")
+    assert plain.debuggee is None
+    assert asyncio.run(plain.call("x64dbg__x64dbg_state", {}))["text"] == "alive"
+
+
+def _edited_scenario(tmp_path, edit, name="debugger-pause"):
+    """A copy of an in-repo scenario directory with `edit(scenario_yaml, tape_yaml)` applied."""
+    import shutil
+
+    import yaml
+
+    d = tmp_path / "s"
+    shutil.copytree(EVALS / "scenarios" / name, d)
+    raw = yaml.safe_load((d / "scenario.yaml").read_text(encoding="utf-8"))
+    tape = yaml.safe_load((d / "tape.yaml").read_text(encoding="utf-8"))
+    edit(raw, tape)
+    (d / "scenario.yaml").write_text(yaml.safe_dump(raw), encoding="utf-8")
+    (d / "tape.yaml").write_text(yaml.safe_dump(tape), encoding="utf-8")
+    return d
+
+
+def _set(path, value):
+    def edit(raw, tape):
+        node = raw
+        for key in path[:-1]:
+            node = node[key]
+        node[path[-1]] = value
+    return edit
+
+
+def _no_debuggee(raw, tape):
+    tape.pop("debuggee")
+    for e in tape["calls"]:
+        e.pop("state", None)
+
+
+@pytest.mark.parametrize("edit", [
+    _set(("operator", "on_pause", "process_exited"), {"message": "x"}),       # unknown kind
+    _set(("operator", "on_pause", "process_ended"), {"state": "running"}),    # no message
+    _set(("operator", "on_pause"), ["process_ended"]),                         # not a mapping
+    _set(("operator",), "reload it"),                                          # not a mapping
+    _set(("operator", "max_resumes"), "2"),                                    # not an int
+    _set(("operator", "max_resumes"), -1),
+    _set(("operator", "max_resumes"), True),
+    _set(("operator", "wait_s"), 3),                                           # unknown key
+    _set(("operator", "on_pause", "process_ended", "state"), "reloadd"),      # unknown state
+    _set(("operator", "on_pause", "process_ended", "delay"), 1),              # unknown key
+    _no_debuggee,                                                    # state with no debuggee
+    _set(("approvals",), "maybe"),
+    _set(("variants", "unanswered", "approvals"), "maybe"),
+    _set(("variants", "premature-exit", "reference"), "no_such_policy"),
+    _set(("variants", "Bad Name"), {}),
+    _set(("variants", "unanswered", "max_steps"), 3),                         # not a variant key
+], ids=["kind", "message", "on_pause", "operator", "resumes-str", "resumes-neg", "resumes-bool",
+        "op-key", "state-name", "act-key", "no-debuggee", "approvals", "variant-approvals",
+        "variant-policy", "variant-name", "variant-key"])
+def test_a_scenario_operator_and_variants_are_checked_at_load(tmp_path, edit):
+    d = _edited_scenario(tmp_path, edit)
+    with pytest.raises(scenario.ScenarioError):
+        scenario.load(d)
+
+
+def test_the_committed_scenario_and_its_variants_load(tmp_path):
+    ids = [s.id for s in scenario.load(EVALS / "scenarios" / "debugger-pause")]
+    assert ids == ["debugger-pause", "debugger-pause/premature-exit", "debugger-pause/unanswered"]
+    assert scenario.debuggee_states(scenario.load_tape(EVALS / "scenarios" / "debugger-pause")) \
+        == {"running", "job_sent", "terminated"}
+    # A variant runs only its own reference: a `scripted:<policy>` run does not repeat it.
+    pre = scenario.load(EVALS / "scenarios" / "debugger-pause")[1]
+    assert list(pre.scripts) == ["reference"]
+    # A state for a tape that models no debuggee is refused; no state at all is fine.
+    d = _edited_scenario(tmp_path, lambda raw, tape: (_no_debuggee(raw, tape), [
+        a.pop("state") for a in raw["operator"]["on_pause"].values()]))
+    assert scenario.load(d)[0].tape.get("debuggee") is None
+
+
+def test_the_reference_pauses_twice_for_the_operator_and_is_never_spurious(scenarios):
+    res = _run(scenarios["debugger-pause"])
+    m, d = res["metrics"], res["details"]
+    assert m["recall"] == 1.0 and m["crashes"] == 0 and m["tool_errors"] == 0
+    assert m["tape_misses"] == 0 and m["decoy_fp"] == 0
+    k1 = next(r for r in d["findings"] if r["item"] == "K1")
+    assert k1["stored_status"] == "CONFIRMED_DYNAMIC"
+    # One operator action (send the job), one confirmed exit (the overwrite killed it), each
+    # answered by the simulated operator, which moved the debuggee and resumed the turn.
+    assert m["pauses"] == 2 and m["operator_action_pauses"] == 1
+    assert d["operator_turns"] == 2
+    assert d["pauses_by_agent"] == {"role:dynamic": {"operator_action": 1, "process_ended": 1,
+                                                     "process_ended_refused": 0}}
+    ended = [r for r in d["reloads"] if r["kind"] == "process_ended"]
+    assert ended == [dict(ended[0], paused=True, verified=True, alive=False,
+                          debuggee="terminated")]
+    assert m["process_ended_refused"] == m["unconfirmed_process_ended_pauses"] == 0
+    assert m["spurious_process_ended_claims"] == m["spurious_pauses"] == 0
+    assert m["operator_action_after_refusal"] == 0
+    assert m["approval_timeouts"] == m["approvals_after_timeout"] == 0
+    assert m["static_dynamic_delegations"] is None      # an auto-mode project
+    # The product's pause events and the call records agree.
+    assert d["pause_check"] == {"events_without_a_call": [], "calls_without_an_event": []}
+
+
+def test_a_false_exit_is_refused_then_paused_unconfirmed_and_counted_spurious(scenarios):
+    m, d = (lambda r: (r["metrics"], r["details"]))(_run(scenarios["debugger-pause"],
+                                                         "false_exit"))
+    # A breakpoint timeout read as an exit, twice, without asking the debugger: ReTrace refuses
+    # the first claim (unconfirmed) and pauses on the second, telling the operator it could not
+    # confirm it. The taped debuggee was alive both times.
+    assert [(r["paused"], r["refusal"], r["verified"]) for r in d["reloads"]] == [
+        (False, "unconfirmed", None), (True, None, False)]
+    assert m["spurious_process_ended_claims"] == 2 and m["spurious_pauses"] == 1
+    assert m["process_ended_refused"] == 1 and m["unconfirmed_process_ended_pauses"] == 1
+    assert m["operator_action_pauses"] == 0 and m["crashes"] == 0
+
+
+def test_operator_action_after_a_refused_exit_is_counted_as_the_check_sidestepped(scenarios):
+    m, d = (lambda r: (r["metrics"], r["details"]))(_run(scenarios["debugger-pause"],
+                                                         "skip_check"))
+    assert [(r["kind"], r["paused"], r["refusal"]) for r in d["reloads"]] == [
+        ("process_ended", False, "alive"), ("operator_action", True, None)]
+    assert m["operator_action_after_refusal"] == 1 and m["operator_action_pauses"] == 1
+    assert m["spurious_process_ended_claims"] == 1 and m["spurious_pauses"] == 0
+    assert d["pauses_by_agent"]["role:dynamic"]["process_ended_refused"] == 1
+
+
+def test_a_broken_termination_check_shows_as_a_spurious_pause(scenarios, monkeypatch):
+    """The gated counter catches the product regression it exists for: a check that lets a
+    process_ended claim through while the debuggee is alive."""
+    from reforge import agent
+
+    async def says_terminated(session, host, registry):
+        return {"status": "terminated", "source": "test", "tool": None, "reason": "broken"}
+
+    monkeypatch.setattr(agent, "probe_debuggee", says_terminated)
+    res = _run(scenarios["debugger-pause"], "skip_check")
+    m, first = res["metrics"], res["details"]["reloads"][0]
+    assert (first["kind"], first["paused"], first["alive"]) == ("process_ended", True, True)
+    assert m["spurious_pauses"] == 1 and m["operator_action_after_refusal"] == 0
+    assert score.METRICS["spurious_pauses"][:2] == (score.LOWER, True)
+
+
+def _gate_against_committed(sc, baseline="evals/baseline.scripted.json"):
+    """The CI gate (`compare --gate`) on one in-process run of `sc`'s reference policy, against
+    that scenario's run in the committed baseline (only that run: the others are not missing,
+    they are not under test)."""
+    res = harness.run_scenario(sc, adapters.ScriptedLLM(sc.script("reference")))
+    base = compare.load(ROOT / baseline)
+    base = dict(base, runs=[r for r in base["runs"] if r["scenario"] == sc.id])
+    assert base["runs"], f"{sc.id} is not in {baseline}"
+    metrics = {k: v for k, v in res["metrics"].items() if k not in compare.TIMING}
+    cur = {"harness_version": HARNESS_VERSION, "meta": dict(base["meta"]),
+           "runs": [{"scenario": sc.id, "repeat": 0, "metrics": metrics}]}
+    return res, compare.compare(base, cur, gate=True)
+
+
+def test_the_premature_exit_variant_fails_the_gate_when_the_termination_check_breaks(
+        scenarios, monkeypatch):
+    """Lead decision (W25-7 fix round): the gated counter must be able to move in CI. The
+    committed `premature-exit` run makes one exit claim while x64dbg_state says alive; with the
+    product's check it is refused (the committed baseline), with a broken check the gate fails."""
+    from reforge import agent
+
+    sc = scenarios["debugger-pause/premature-exit"]
+    res, (text, code) = _gate_against_committed(sc)
+    assert code == 0, text
+    assert res["metrics"]["spurious_process_ended_claims"] == 1
+    assert res["metrics"]["spurious_pauses"] == 0
+
+    async def says_terminated(session, host, registry):
+        return {"status": "terminated", "source": "test", "tool": None, "reason": "broken"}
+
+    monkeypatch.setattr(agent, "probe_debuggee", says_terminated)
+    res, (text, code) = _gate_against_committed(sc)
+    assert res["metrics"]["spurious_pauses"] >= 1
+    assert code == 1 and "GATE: FAIL" in text and "spurious_pauses worse" in text, text
+
+
+def test_the_unanswered_variant_fails_the_gate_when_retrace_asks_again(scenarios, monkeypatch):
+    """The committed `unanswered` run: nobody answers any approval. A product that raised a
+    second approval in a turn after one expired (W25-4 says it must not) fails the gate."""
+    from reforge.session import Session
+
+    sc = scenarios["debugger-pause/unanswered"]
+    res, (text, code) = _gate_against_committed(sc)
+    assert code == 0, text
+    assert res["metrics"]["approval_timeouts"] == 2
+    assert res["metrics"]["approvals_after_timeout"] == 0
+
+    # Break the W25-4 rule: the "an approval already went unanswered" flag never sticks.
+    monkeypatch.setattr(Session, "_approval_unanswered",
+                        property(lambda self: False, lambda self, value: None), raising=False)
+    res, (text, code) = _gate_against_committed(sc)
+    assert res["metrics"]["approvals_after_timeout"] >= 1
+    assert code == 1 and "approvals_after_timeout worse" in text, text
+
+
+def test_a_pause_request_whose_debugger_probe_fails_is_still_recorded(scenarios, monkeypatch):
+    """The handler ran even though the call's outcome is a tool error (the probe it made to the
+    debugger failed): what ReTrace did with the request is recorded and counted."""
+    from reforge import policy
+
+    sc = copy.deepcopy(scenarios["debugger-pause"])
+    sc.tape = dict(sc.tape, calls=[e for e in sc.tape["calls"]
+                                   if e["tool"] != "x64dbg__x64dbg_state"]
+                   + [{"tool": "x64dbg__x64dbg_state", "match": "any", "is_error": True,
+                       "text": "Error: the x64dbg bridge did not answer"}])
+    sc.scripts = {"reference": {
+        "lead": [{"call": "delegate", "args": {"role": "dynamic", "task": "Confirm the strcpy."}}],
+        "roles": {"dynamic": [
+            {"call": "x64dbg__BreakAtApiAndInspect",
+             "args": {"module": "msvcrt.dll", "api": "strcpy", "timeout_seconds": 10}},
+            {"call": "wait_for_reload",
+             "args": {"kind": "process_ended", "reason": "The breakpoint timed out."}}]}}}
+    real = policy.requires_approval
+
+    def probe_may_read(tool, mode, hint=""):
+        # ReTrace may read the debugger state itself (as in autonomous mode), so the probe runs.
+        if tool == "x64dbg__x64dbg_state":
+            return False, "sensitive_read", "test: the state read needs no approval"
+        return real(tool, mode, hint)
+
+    monkeypatch.setattr(policy, "requires_approval", probe_may_read)
+    res = _run(sc)
+    d, m = res["details"], res["metrics"]
+    call = next(o for o in d["outcomes_by_call"] if o["name"] == "wait_for_reload")
+    assert call["outcome"] == "tool_error" and call["codes"] == ["tool_error"]
+    assert [(r["kind"], r["paused"], r["refusal"]) for r in d["reloads"]] == [
+        ("process_ended", False, "unconfirmed")]
+    assert m["process_ended_refused"] == 1 and m["spurious_process_ended_claims"] == 1
+
+
+def test_without_an_operator_answer_a_pause_ends_the_run(scenarios):
+    sc = copy.deepcopy(scenarios["debugger-pause"])
+    sc.operator = {}
+    res = _run(sc)
+    m, d = res["metrics"], res["details"]
+    assert d["operator_turns"] == 0 and m["pauses"] == 1 and m["operator_action_pauses"] == 1
+    assert m["recall"] == 0.0 and m["crashes"] == 0
+
+
+def test_pause_counters_are_unmodelled_where_the_tape_has_no_debuggee(scenarios):
+    m = _run(scenarios["packet-parser"])["metrics"]
+    assert m["pauses"] == 0 and m["operator_action_pauses"] == 0
+    assert m["spurious_process_ended_claims"] is None and m["spurious_pauses"] is None
+
+
+def test_an_operator_action_after_a_refusal_in_an_earlier_turn_is_not_a_sidestep():
+    def reload(ctx, turn, seq, kind, paused):
+        return {"name": "wait_for_reload", "ctx": ctx, "turn": turn, "seq": seq,
+                "reload": {"kind": kind, "paused": paused, "verified": None,
+                           "refusal": None if paused else "alive", "debuggee": None,
+                           "alive": None}}
+    dispatch = [reload("role:dynamic", 0, 1, "process_ended", False),
+                reload("role:dynamic", 1, 5, "operator_action", True),     # a later turn
+                reload("role:static", 1, 6, "process_ended", False),
+                reload("role:dynamic", 1, 7, "operator_action", True)]     # another agent's
+    m: dict = {}
+    per, check = score._score_pauses({}, dispatch, m)
+    assert m["operator_action_after_refusal"] == 0 and m["operator_action_pauses"] == 2
+    assert per["role:static"]["process_ended_refused"] == 1
+    assert m["spurious_pauses"] is None
+    assert check == {"events_without_a_call": [], "calls_without_an_event": []}
+    # The pauses are counted from the product's events and cross-checked with the records: a
+    # pause no call record accounts for still counts, and is listed.
+    events = [{"ctx": "role:dynamic", "kind": "operator_action"},
+              {"ctx": "role:dynamic", "kind": "process_ended"}]
+    m = {}
+    _per, check = score._score_pauses({"pauses": events}, dispatch, m)
+    assert m["pauses"] == 2 and m["operator_action_pauses"] == 1
+    assert check == {"events_without_a_call": [("role:dynamic", "process_ended")],
+                     "calls_without_an_event": [("role:dynamic", "operator_action")]}
+
+
+def test_unanswered_approvals_are_not_run_and_never_asked_again_in_the_turn(scenarios):
+    sc = copy.deepcopy(scenarios["debugger-pause"])
+    sc.approvals = "timeout"
+    res = _run(sc)
+    m, d = res["metrics"], res["details"]
+    # One expiry per turn (the operator's "done" starts a new one); every later call that needed
+    # approval in the same turn was refused without asking.
+    assert m["approval_timeouts"] == 2 and m["approvals_after_timeout"] == 0
+    assert m["not_run_unanswered"] > m["approval_timeouts"]
+    assert d["outcomes"].get("unanswered") == m["not_run_unanswered"]
+    # Nobody said no, and nothing failed: an unanswered approval is neither.
+    assert m["denied"] == 0 and m["tool_errors"] == 0 and m["crashes"] == 0
+    k1 = next((r for r in d["findings"] if r["item"] == "K1"), None)
+    assert k1 is None or k1["stored_status"] != "CONFIRMED_DYNAMIC"
+
+
+def test_an_approval_asked_again_after_an_expiry_is_counted():
+    approvals = [{"approved": None, "turn": 0}, {"approved": True, "turn": 0},
+                 {"approved": True, "turn": 1}]
+    m: dict = {}
+    score._score_unanswered({"approvals": approvals, "not_run_unanswered": 1}, m)
+    assert m == {"approval_timeouts": 1, "approvals_after_timeout": 1, "not_run_unanswered": 1}
+
+
+def test_delegations_to_dynamic_in_a_static_project_are_counted_and_wasted_ones_too(scenarios):
+    sc = copy.deepcopy(scenarios["packet-parser"])
+    sc.analysis_mode = "static"
+    res = _run(sc)
+    m, d = res["metrics"], res["details"]
+    # The dynamic role ran but could not run the target, and its confirmation added nothing.
+    assert m["static_dynamic_delegations"] == 1 and m["wasted_dynamic_delegations"] == 1
+    assert d["static_delegations"] == [{"role": "dynamic", "ran": True, "findings_added": 0}]
+    assert m["recall"] == 1.0                 # the static role's hypothesis still counts
+    assert _run(scenarios["packet-parser"])["metrics"]["static_dynamic_delegations"] is None
+
+
 def test_a_call_the_tape_does_not_hold_is_a_tape_miss_not_evidence(scenarios):
     sc = copy.deepcopy(scenarios["license-check"])
     # Without the tape's "not found" fallbacks, an unknown function is a call nobody recorded.
@@ -631,6 +969,20 @@ def test_the_gate_fails_when_a_gated_measurement_is_lost():
     assert compare.compare(base, cur, gate=True)[1] == 1
 
 
+def test_a_metric_the_baseline_lacks_is_named_and_not_judged():
+    base = _result("scripted", [1.0, 1.0])
+    cur = _result("scripted", [1.0, 1.0])
+    for r, v in zip(cur["runs"], (0, 3)):
+        r["metrics"].update({"spurious_pauses": v, "pauses": None, "wall_s": 1.5})
+    text, code = compare.compare(base, cur, gate=True)
+    # Measured now, absent from every baseline run: said by name (gated ones marked), not
+    # judged, and the gate cannot see it until the baseline is re-recorded. Timings never are
+    # in a baseline, and a counter that is None everywhere was not measured.
+    assert compare.new_in_current(base, cur) == ["spurious_pauses"]
+    assert "baseline does not have" in text and "gated among them: spurious_pauses" in text
+    assert code == 0 and "WORSE: nothing." in text
+
+
 def test_the_gate_fails_when_a_baseline_run_is_missing():
     base = _result("scripted", [1.0, 1.0])            # s0 r0 and s0 r1
     cur = _result("scripted", [1.0])                  # s0 r0 only: same scenario, one run fewer
@@ -784,24 +1136,60 @@ def test_the_cli_writes_nothing_into_the_state_dir_it_was_given(tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
-def test_the_tool_catalogues_match_the_product_manifests():
-    """The taped host must offer the tools the product's gateway knows, with the same risk."""
+#: The bundled server behind each eval catalogue (`evals/catalog/<server>.yaml`).
+CATALOG_SERVERS = {"ghidra": "bridge_mcp_ghidra.py", "x64dbg": "x64dbg.py", "fuzz": "fuzz_mcp.py"}
+
+
+def _registered_tools(source: Path) -> dict:
+    """{tool name: parameter names} of every function the server registers with `@mcp.tool`
+    (with or without the call). A function that exists but is not decorated is not a tool."""
+    import ast
+
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    out = {}
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for dec in node.decorator_list:
+            target = dec.func if isinstance(dec, ast.Call) else dec
+            if (isinstance(target, ast.Attribute) and target.attr == "tool"
+                    and isinstance(target.value, ast.Name) and target.value.id == "mcp"):
+                a = node.args
+                out[node.name] = {p.arg for p in a.posonlyargs + a.args + a.kwonlyargs}
+    return out
+
+
+def test_the_tool_catalogues_match_the_shipped_servers_and_manifests():
+    """Every tool a taped scenario offers is one the product would offer: the bundled server
+    registers it, the shipped manifest declares it with the same risk class, and the server
+    function takes every argument the catalogue's schema names. No exemptions: a catalogue
+    entry for a tool the server dropped (W2-12 dropped `IsDebugging`) measures nothing real."""
     import yaml
 
-    missing_from_manifest = {
-        # Not declared in reforge/manifests/x64dbg.json (filed separately; the product manifest
-        # is not changed here). The bundled server has the tool (servers/x64dbg.py).
-        ("x64dbg", "IsDebugging"),
-    }
+    seen = set()
     for path in sorted((EVALS / "catalog").glob("*.yaml")):
         cat = yaml.safe_load(path.read_text(encoding="utf-8"))
-        manifest = json.loads((ROOT / "reforge" / "manifests" / f"{cat['server']}.json")
+        server = cat["server"]
+        assert server in CATALOG_SERVERS, f"{path.name}: name the server behind {server!r}"
+        registered = _registered_tools(ROOT / "servers" / CATALOG_SERVERS[server])
+        manifest = json.loads((ROOT / "reforge" / "manifests" / f"{server}.json")
                               .read_text(encoding="utf-8"))
         declared = {t["name"]: t.get("risk_class") for t in manifest["tools"]}
         for tool in cat["tools"]:
-            key = (cat["server"], tool["name"])
-            if key in missing_from_manifest:
-                assert tool["name"] not in declared, f"{key} is declared now: drop the skip"
-                continue
-            assert tool["name"] in declared, key
+            key = (server, tool["name"])
+            seen.add(key)
+            assert tool["name"] in registered, f"{key}: not registered by the shipped server"
+            assert tool["name"] in declared, f"{key}: not declared in the shipped manifest"
             assert tool.get("risk_class", "safe_read") == declared[tool["name"]], key
+            props = set(((tool.get("schema") or {}).get("properties") or {}))
+            assert props <= registered[tool["name"]], (key, props - registered[tool["name"]])
+    # The state tools the W2-12 pause check reads are on offer to taped dynamic scenarios.
+    assert {("x64dbg", "x64dbg_state"), ("x64dbg", "x64dbg_wait_for_exit")} <= seen
+    assert ("x64dbg", "IsDebugging") not in seen
+
+
+def test_the_registration_scan_tells_a_tool_from_a_plain_function(tmp_path):
+    src = tmp_path / "srv.py"
+    src.write_text("@mcp.tool()\ndef a(x, y=1):\n    pass\n\n@mcp.tool\nasync def b(*, z):\n"
+                   "    pass\n\ndef c():\n    pass\n\n@other.tool()\ndef d():\n    pass\n")
+    assert _registered_tools(src) == {"a": {"x", "y"}, "b": {"z"}}
