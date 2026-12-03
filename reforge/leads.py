@@ -29,7 +29,17 @@ PROMOTED_CALLSITE_TOOL = "xref_enrich:promoted"
 #: At most this many located rows are returned (the xref job caps its own output the same way).
 MAX_LOCATED = 200
 _VIEW_TEXT = 600
-_HEX = re.compile(r"0x[0-9a-fA-F]{1,16}")
+#: The call-site address of a location written as `<function> @ 0x<address>` (or the bare
+#: address): the part after the last `@`, a whole word, nothing after it.
+_CALLSITE = re.compile(r"(?:^|@)\s*(0x[0-9a-fA-F]{1,16})\s*$")
+
+
+def callsite_of(location: str) -> Optional[int]:
+    """The call-site address a finding's location names, or None. Only the address after `@`
+    (or a location that is only an address) counts: `handler_0x401300` or a location naming
+    several addresses does not hide a located call site (W3-2 round 2)."""
+    m = _CALLSITE.search(_one_line(location))
+    return int(m.group(1), 16) if m else None
 
 
 def _one_line(text: Any) -> str:
@@ -123,7 +133,9 @@ def located_rows(session: Any) -> List[Dict[str, Any]]:
     for f in getattr(session, "findings", None) or []:
         if isinstance(f, dict) and (f.get("origin") in _intake.ANALYZER_ORIGINS
                                     or _intake.decided(f)):
-            recorded.update(int(h, 16) for h in _HEX.findall(str(f.get("location") or "")))
+            site = callsite_of(str(f.get("location") or ""))
+            if site is not None:
+                recorded.add(site)
     out = []
     for row in rows:
         try:

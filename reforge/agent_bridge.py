@@ -450,6 +450,12 @@ async def promote_leads_route(pid: str, request: Request, body: Optional[Promote
         if isinstance(lead, dict) and (body is None or _leads.lead_id(lead) in body.lead_ids):
             refs += [str(r) for r in lead.get("evidence_refs") or []]
     await asyncio.to_thread(_grounding.prewarm, session, refs)
+    if getattr(session, "busy", False) or (
+            getattr(session, "task", None) is not None and not session.task.done()):
+        # A turn started while the records were read: no write interleaves with it.
+        raise APIError("project_busy",
+                       "ReTrace's own agent is running a turn on this project; retry when it ends",
+                       status=409)
     saved_leads = copy.deepcopy(getattr(session, "leads", None) or [])
     saved_findings = copy.deepcopy(session.findings)
 

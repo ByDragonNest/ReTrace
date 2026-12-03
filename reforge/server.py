@@ -2818,7 +2818,7 @@ class ReviewIn(BaseModel):
         default_factory=list, max_length=50)
     title: str = Field(..., max_length=2000)
     location: str = Field("", max_length=2000)
-    seen_updated_at: float
+    seen_updated_at: float = Field(..., allow_inf_nan=False)   # NaN would match nothing
 
 
 def reviewer_name(actor) -> str:
