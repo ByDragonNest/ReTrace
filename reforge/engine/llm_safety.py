@@ -42,7 +42,11 @@ def sanitize_enrichment(original: Dict[str, Any], enriched: Dict[str, Any]) -> T
     if out.get("description"):
         rev = cl.review(str(out["description"]), set(original.get("evidence_refs") or []))
         if rev["removed"]:
-            rejected += [f"removed unsupported claim: {c[:60]}…" for c in rev["removed"]]
+            # Secrets masked BEFORE the cut, so no partial secret is kept in the record (no
+            # project key here: plain masks; the report view masks again with the key).
+            from .. import redact
+            rejected += [f"removed unsupported claim: {redact.redact(c, profile='ingest')[:60]}…"
+                         for c in rev["removed"]]
         out["description"] = rev["clean_text"] or original.get("description", "")
     return out, rejected
 

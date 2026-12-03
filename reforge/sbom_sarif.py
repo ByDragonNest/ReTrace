@@ -284,10 +284,11 @@ def _rule(f: Dict[str, Any], bucket: str, rid: str) -> Dict[str, Any]:
 
 
 def _file_name(value: Any) -> str:
-    """The last component of a Windows or POSIX path, one line, bounded; "binary" if none."""
+    """The last component of a Windows or POSIX path, one line, bounded, a `<` that could open
+    HTML folded (`_HTML_OPEN`); "binary" if none."""
     from . import report_pt as rp
     name = ntpath.basename(str(value or "").replace("/", "\\"))
-    return rp._one_line(rp._strip_controls(name))[:255] or "binary"
+    return _HTML_OPEN.sub("‹", rp._one_line(rp._strip_controls(name)))[:255] or "binary"
 
 
 def _artifact(session) -> Tuple[str, Dict[str, Any]]:
@@ -697,7 +698,8 @@ def _component_name(c: Dict[str, Any]) -> str:
 def _component_version(c: Dict[str, Any]) -> str:
     """The version, or "" when it is unknown (CycloneDX 1.5 makes `version` optional)."""
     from . import report_pt as rp
-    v = rp._one_line(rp._strip_controls(str(c.get("version") or "")))[:100]
+    v = _HTML_OPEN.sub("‹", rp._one_line(rp._strip_controls(str(c.get("version") or ""))))
+    v = v[:100]
     return "" if v.lower() in ("", "unknown", "n/a", "?") else v
 
 
@@ -770,7 +772,8 @@ def to_cyclonedx(components: List[Dict[str, Any]], *, binary_name: str = "binary
             else:
                 prop["value"] = ", ".join(dict.fromkeys(prop["value"].split(", ") + ids))
 
-    target_name = rp._one_line(rp._strip_controls(str(binary_name or "")))[:255] or "binary"
+    target_name = _HTML_OPEN.sub("‹", rp._one_line(rp._strip_controls(
+        str(binary_name or ""))))[:255] or "binary"
     target_ref = "retrace:target:" + quote(target_name, safe="")
     target: Dict[str, Any] = {"type": "application", "name": target_name, "bom-ref": target_ref}
     hashes = [{"alg": alg, "content": str(v).lower()}

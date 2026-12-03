@@ -1126,6 +1126,34 @@ def test_a_key_name_view_never_splits_a_provider_token(text, token):
         assert token not in out, out
 
 
+@pytest.mark.parametrize("text,value,kept", [
+    ('Hardcoded credential: password="Sup3rS3cretPw!" passed to LogonUserW', "Sup3rS3cretPw!",
+     ('Hardcoded credential: password="', '" passed to LogonUserW')),
+    ("credentials: pwd='Sup3rS3cretPw!'", "Sup3rS3cretPw!", ("credentials: pwd='", "'")),
+    ('auth: password: "Sup3rS3cretPw!"', "Sup3rS3cretPw!", ('auth: password: "', '"')),
+    ('token= api_key="Sup3rS3cretPw!" next', "Sup3rS3cretPw!", ('token= api_key="', '" next')),
+    ('secret: password=`Sup3rS3cretPw!`', "Sup3rS3cretPw!", ("secret: password=`", "`")),
+    ('credential: password=L"Sup3rS3cretPw!"', "Sup3rS3cretPw!", ('credential: password=L"', '"')),
+    ('credential: password="Sup3rS3cretPw! (cut by the excerpt', "Sup3rS3cretPw! (cut by the excerpt",
+     ('credential: password="', "")),
+])
+def test_a_key_whose_value_is_a_key_token_masks_the_value_after_it(text, value, kept):
+    """W3-6 round 2: `credential: password="…"` masked `password=` and left the quoted password
+    in clear. The inner key stays and the value after it is masked, in both profiles."""
+    head, tail = kept
+    assert ingest(text) == head + _fp(value) + tail
+    assert value not in outbound(text)
+
+
+@pytest.mark.parametrize("text", ['credential: password="%s"', "token: key=param_1;",
+                                  "token=xsecret: GetProcAddress"])
+def test_an_inner_key_token_before_no_value_is_read_as_before(text):
+    """A placeholder or code after the inner key is no value: the token is the value, as before
+    (and `%s` is not masked)."""
+    out = ingest(text)
+    assert "%s" in out or "param_1" not in out or "GetProcAddress" in out
+
+
 def test_a_glued_key_hop_stops_at_an_api_name():
     text = "token=xsecret: GetProcAddress password: LoadLibraryA"
     assert ingest(text) == ("token=" + _fp("xsecret:") + " GetProcAddress password: "
@@ -1226,6 +1254,11 @@ GENERATORS = {
                               + _rep("\n" + "A" * 17, n)),
     "jwt lines": lambda n: _rep("eyJ" + "A" * 61 + "\n." + "A" * 64 + "\n", n),
     "glued keys": lambda n: _rep("token=02180e7b61e6api_key=", n) + "x",
+    # W3-6 round 2: a key whose value is itself a key token (`credential: password="…"`).
+    "inner keys quoted": lambda n: _rep('credential: password="Sup3rS3cretPw!" ', n),
+    "inner keys unterminated": lambda n: 'credential: password="' + "a" * n,
+    "inner keys chained": lambda n: _rep("cred: pwd=", n),
+    "inner keys rejected": lambda n: _rep('auth: k="%s" token: x=param_1 ', n),
     "glued keys spaced": lambda n: _rep("token=asecret = b ", n),
     "key rows past the cap": lambda n: _rep("-----BEGIN RSA PRIVATE" " KEY-----\n"
                                             + ("A1" * 32 + "\n") * 300, n),
@@ -1309,6 +1342,11 @@ def _adversarial() -> dict:
         "kv password= spaces": ("password" + " " * 50) * (mb // 58),
         "kv -pass": "-pass" * (mb // 5),
         "kv unterminated quote": ('password="' + "a" * 5000 + "\n") * (mb // 5011),
+        # W3-6 round 2: inner key tokens, the inner value unterminated or rejected
+        "kv inner unterminated": ('credential: password="' + "a" * 5000 + "\n") * (mb // 5023),
+        "kv inner rejected": ('auth: k="%s" token: x=param_1 ' * (mb // 31)),
+        "kv inner chained": "cred: pwd=" * (mb // 10),
+        "kv inner long words": ("auth: k=" + "b" * 5000 + " ") * (mb // 5009),
         "kv quote alternation": "=\"='" * (mb // 4),
         "kv many": "password=abcd1234 " * (mb // 18),
         "kv prompt literals": 'printf("password: ") ' * (mb // 21),

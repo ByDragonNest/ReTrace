@@ -608,9 +608,10 @@ def _authority() -> str:
 
 #: Finding fields whose text the report, the exports and the dashboard print: the owner's prose,
 #: its limits and ReTrace's notes. Redacted on the view's copies (`redact_view`).
-REDACTED_FIELDS = ("title", "description", "impact", "evidence", "recommendation", "plain",
-                   "narrative", "next_step", "assumptions", "missing_validation_steps",
-                   "coverage_gaps", "status_capped_note", "merged_from")
+REDACTED_FIELDS = ("title", "location", "description", "impact", "evidence", "recommendation",
+                   "plain", "narrative", "next_step", "assumptions", "missing_validation_steps",
+                   "coverage_gaps", "status_capped_note", "merged_from", "blocked_enrichment",
+                   "evidence_source", "evidence_type")
 
 
 def project_fp_key(session) -> Any:

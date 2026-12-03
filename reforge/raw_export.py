@@ -18,13 +18,16 @@ report decides, not a second opinion of its own:
 `build_markdown` renders it for people and LLMs; `build_json` is the same content as data
 (`SCHEMA`), served by the same route with `?format=json`.
 
-The export is otherwise unredacted by design (`Permission.RAW_EXPORT`, "the unredacted dump"):
-nothing is cut or summarised for the client. The one exception is secrets: finding text comes
-from the report view, whose copies have secret-looking values masked (`report_pt.redact_view`,
-the ingest profile with the project's fingerprint key), so `as_stored_unverified` is the stored
-text with any password, key or token replaced by its keyed fingerprint; evidence excerpts were
-masked the same way when they were stored. It is plain text, deterministic and offline: no
-model is called to produce it.
+The export is the analyst's full dump (`Permission.RAW_EXPORT`): nothing is cut or summarised
+for the client. Secret-looking values are masked in finding text, graph labels and the log; the
+strings section (4) is printed as extracted (it is the analyst's plaintext source). Finding text
+comes from the report view, whose copies are masked (`report_pt.redact_view`, the ingest profile
+with the project's fingerprint key), so `as_stored_unverified` is the stored text with any
+password, key or token replaced by its keyed fingerprint; the Evidence Graph's node labels and
+the investigation log are masked the same way here (`_masked`); evidence excerpts were masked
+when they were stored. The fingerprint uses the project's key, so a masked value still matches
+the same value in evidence and in ReTrace's deterministic findings (CWE-798 proof). It is plain
+text, deterministic and offline: no model is called to produce it.
 
 Everything printed comes from the model, a bridge or the target, so the Markdown uses the
 report's helpers: `_cell` for table cells, `_neutral` / `_model_text` for prose, `_code` for
@@ -148,6 +151,13 @@ def _list(values: Any) -> List[Any]:
     if values is None or values == "":
         return []
     return list(values) if isinstance(values, (list, tuple)) else [values]
+
+
+def _masked(value: Any, key: Any) -> str:
+    """`value` as text with secret-looking values masked (`report_pt.redact_text`, the project's
+    key): for the Evidence Graph labels and the investigation log, which quote finding titles
+    and tool arguments."""
+    return str(rp.redact_text(str(value if value is not None else ""), key))
 
 
 def _yes(flag: Any) -> str:
@@ -565,13 +575,17 @@ def build_markdown(session) -> str:
 
     name = getattr(session, "name", None) or getattr(session, "id", "investigation")
     rv = rp.report_view(session)
+    key = rp.project_fp_key(session)
     parts: List[str] = []
     parts.append(_h(1, f"ReTrace — Investigation export: {rp._neutral(name)}"))
     parts.append(_kv("Generated", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")))
     parts.append(_kv("Project ID", rp._code(getattr(session, "id", "")) or "—"))
     parts.append(
-        "\n> The analyst's hand-off of this investigation (offline, deterministic, unredacted "
-        "except for secret-looking values, which are masked with a keyed fingerprint). "
+        "\n> The analyst's hand-off of this investigation (offline, deterministic). "
+        "Secret-looking values are masked in finding text, graph labels and the log; the "
+        "strings section (4) is printed as extracted. A mask carries a keyed fingerprint of "
+        "the value (the project's key), so it matches the same value in evidence and in "
+        "ReTrace's own findings. "
         "Findings are bucketed as in the client report: confirmed vulnerabilities, unconfirmed "
         "leads, refuted hypotheses and observations are kept apart, each with its status, "
         "engine review and evidence. The same findings and evidence are available as JSON "
@@ -712,13 +726,17 @@ def build_markdown(session) -> str:
         if nodes:
             parts.append("\n_Nodes_ (the severity column is the stored claim of each node, not "
                          "a rating: section 2 has each finding's status)\n\n")
-            rows = [[n.get("id", ""), n.get("type", ""), n.get("label", ""),
-                     n.get("severity", "") or ""] for n in nodes[:GRAPH_ROWS]]
+            # Node ids and labels carry finding titles: secrets masked as in section 2.
+            rows = [[_masked(n.get("id", ""), key), n.get("type", ""),
+                     _masked(n.get("label", ""), key), n.get("severity", "") or ""]
+                    for n in nodes[:GRAPH_ROWS]]
             parts.append(_table(["id", "type", "label", "stored severity"], rows))
         if edges:
             parts.append("\n_Relationships_\n\n")
-            rows = [[e.get("source", e.get("src", "")), e.get("type", e.get("edge_type", "")),
-                     e.get("target", e.get("dst", ""))] for e in edges[:GRAPH_ROWS]]
+            rows = [[_masked(e.get("source", e.get("src", "")), key),
+                     e.get("type", e.get("edge_type", "")),
+                     _masked(e.get("target", e.get("dst", "")), key)]
+                    for e in edges[:GRAPH_ROWS]]
             parts.append(_table(["from", "relationship", "to"], rows))
     except Exception as exc:  # noqa: BLE001
         parts.append(f"_(graph unavailable: {rp._neutral(exc)})_\n")
@@ -730,8 +748,15 @@ def build_markdown(session) -> str:
     if log:
         rows = []
         for e in log[-LOG_ROWS:]:
-            rows.append([e.get("ts", e.get("time", "")), e.get("kind", e.get("type", "")),
-                         str(e.get("summary", e.get("detail", e.get("text", ""))))[:LOG_DETAIL_CHARS]])
+            text = e.get("summary", e.get("detail", e.get("text", "")))
+            kind = e.get("kind", e.get("type", ""))
+            if not text and e.get("tool"):
+                # A tool call (`Session.log_tool`): the tool and its arguments.
+                kind = kind or "tool call"
+                text = f"{e['tool']} {json.dumps(e.get('args') or {}, default=str)}"
+            # Masked BEFORE the cut, so no partial secret is left at the end of a row.
+            detail = _masked(str(text or ""), key)
+            rows.append([e.get("ts", e.get("time", "")), kind, detail[:LOG_DETAIL_CHARS]])
         parts.append(_table(["when", "type", "detail"], rows))
     else:
         parts.append("_(empty log)_\n")
@@ -941,9 +966,12 @@ def build_bundle(session) -> Dict[str, Any]:
                   "text no longer shows what was removed); "
                   "as_stored_unverified is the exact text as its writer stored it "
                   "(written_by; 'llm' is the AI model), checked by nothing (claim_filter: 'not "
-                  "applied'), except that secret-looking values are masked with a keyed "
-                  "fingerprint here as everywhere. Never present as_stored_unverified text as a "
-                  "verified fact. "
+                  "applied'), except that secret-looking values are masked. Never present "
+                  "as_stored_unverified text as a verified fact. Secret-looking values are "
+                  "masked in finding text, graph labels and the log; the strings section (4) of "
+                  "the Markdown export is printed as extracted. A mask carries a keyed "
+                  "fingerprint of the value (the project's key), so it matches the same value "
+                  "in evidence and in ReTrace's own findings. "
                   "analysis_coverage lists, for a team run, the roles not run, the roles paused "
                   "and the servers not fully available to a role (offline, degraded, disabled, "
                   "not configured): scope limits of this assessment. "

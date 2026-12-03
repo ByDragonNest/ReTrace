@@ -2201,7 +2201,10 @@ async def project_assessment(pid: str):
     if not s:
         raise HTTPException(404, "project not found")
     from . import assessment as _assess
-    return _assess.snapshot(s)
+    from . import report_pt as _rp
+    # Built in a worker thread from a copy taken on the event loop, as the report and the
+    # exports are: the report view reviews and redacts every finding.
+    return await asyncio.to_thread(_assess.snapshot, _rp._Snapshot(s))
 
 
 @app.get("/api/projects/{pid}/usage")
