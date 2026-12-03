@@ -6,8 +6,8 @@
    rather than showing a plausible-looking number: a vulnerability dashboard that guesses is worse
    than no dashboard at all.
 
-   Depends on globals defined by app.js: $, esc, switchTab, sessionId, sendPromptSafe,
-   fmtBytes, downloadText, generateReport, runPlaybook.
+   Depends on globals defined by app.js: $, esc, api, apiErrorText, apiErrorHtml, switchTab,
+   sessionId, sendPromptSafe, fmtBytes, downloadText, generateReport, runPlaybook.
    ================================================================ */
 
 /* ---------- shared formatting ---------- */
@@ -102,15 +102,13 @@ async function loadAssessment() {
   if (!box || !sessionId) return;
   if (assessmentSnapshot && assessmentSnapshot.__for !== sessionId) box.innerHTML = loadingSkeleton(3);
   try {
-    const r = await fetch(`/api/projects/${sessionId}/assessment`);
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    assessmentSnapshot = await r.json();
+    assessmentSnapshot = await api(`/api/projects/${sessionId}/assessment`);
     assessmentSnapshot.__for = sessionId;
     renderAssessment(assessmentSnapshot);
     renderChatContext(assessmentSnapshot);
   } catch (err) {
     box.innerHTML = emptyState("alert", "Could not load the assessment",
-      `The assessment snapshot could not be fetched (${err.message}). The analysis itself is `
+      `The assessment snapshot could not be fetched (${apiErrorText(err)}). The analysis itself is `
       + `unaffected — this is a display problem. Retry, or open another section.`,
       [{ label: "Retry", primary: true, view: "assessment" }]);
   }
@@ -465,15 +463,13 @@ async function loadPosture() {
   if (!box || !sessionId) return;
   box.innerHTML = loadingSkeleton(3);
   try {
-    const [snapRes, projRes] = await Promise.all([
-      fetch(`/api/projects/${sessionId}/assessment`),
-      fetch(`/api/projects/${sessionId}`),
+    const [snap, proj] = await Promise.all([
+      api(`/api/projects/${sessionId}/assessment`),
+      api(`/api/projects/${sessionId}`),
     ]);
-    const snap = await snapRes.json();
-    const proj = await projRes.json();
     renderPosture(snap, proj.findings || []);
   } catch (err) {
-    box.innerHTML = emptyState("alert", "Could not load the security posture", String(err.message), []);
+    box.innerHTML = emptyState("alert", "Could not load the security posture", apiErrorText(err), []);
   }
 }
 
@@ -638,21 +634,22 @@ async function loadReports() {
   if (!box || !sessionId) return;
   box.innerHTML = loadingSkeleton(3);
   try {
-    const [snapRes, warnRes, valRes] = await Promise.all([
-      fetch(`/api/projects/${sessionId}/assessment`),
-      fetch(`/api/report/${sessionId}/validate`).catch(() => null),
-      fetch(`/api/projects/${sessionId}/validate-findings`).catch(() => null),
+    /* The pre-export warnings and the validator narrow the page when they fail; the failure is
+       announced by api() and named on the page, never shown as "no warning". */
+    const [snap, warnRes, valRes] = await Promise.all([
+      api(`/api/projects/${sessionId}/assessment`),
+      api(`/api/report/${sessionId}/validate`).catch(err => ({ __error: err })),
+      api(`/api/projects/${sessionId}/validate-findings`).catch(err => ({ __error: err })),
     ]);
-    const snap = await snapRes.json();
-    const warnings = warnRes && warnRes.ok ? (await warnRes.json()).warnings || [] : [];
-    const validator = valRes && valRes.ok ? await valRes.json() : null;
-    renderReports(snap, warnings, validator);
+    const warnings = warnRes && !warnRes.__error ? warnRes.warnings || [] : [];
+    const validator = valRes && !valRes.__error ? valRes : null;
+    renderReports(snap, warnings, validator, warnRes && warnRes.__error);
   } catch (err) {
-    box.innerHTML = emptyState("alert", "Could not load the report centre", String(err.message), []);
+    box.innerHTML = emptyState("alert", "Could not load the report centre", apiErrorText(err), []);
   }
 }
 
-function renderReports(snap, warnings, validator) {
+function renderReports(snap, warnings, validator, warningsError) {
   const box = $("#reportsBody");
   if (!box) return;
   if (!snap.target.loaded) {
@@ -666,7 +663,9 @@ function renderReports(snap, warnings, validator) {
   const cov = snap.coverage || {};
   const sevs = c.severity || {};
 
-  const warnRows = (warnings || []).length
+  const warnRows = warningsError
+    ? apiErrorHtml("The pre-export warnings could not be loaded. This is not a clean report.", warningsError)
+    : (warnings || []).length
     ? `<ul class="val-list">${warnings.map(w =>
         `<li class="val-row ${esc(w.level || "info")}"><span class="val-tag">${esc(w.level || "info")}</span>${esc(w.msg || "")}</li>`).join("")}</ul>`
     : `<p class="assess-note">No pre-export warning. Every recorded finding carries evidence and a
@@ -765,7 +764,8 @@ async function exportReport(fmt, btn) {
     });
     if (!ex.ok) {
       const detail = await ex.json().catch(() => ({}));
-      throw new Error(detail.detail || `export failed (HTTP ${ex.status})`);
+      const env = detail && detail.error && typeof detail.error === "object" ? detail.error : {};
+      throw new Error(env.message || detail.detail || `export failed (HTTP ${ex.status})`);
     }
     const blob = await ex.blob();
     const url = URL.createObjectURL(blob);

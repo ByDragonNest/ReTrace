@@ -1,43 +1,49 @@
 const $ = (s) => document.querySelector(s);
 
-/* ---------- authentication failures must be visible ----------
- * There is no central fetch helper in this file: ~90 call sites each do their own `fetch()` and
- * most do `(await fetch(...)).json()`, so an HTTP error became a JSON parse failure swallowed by
- * a `try{}catch{}`. When the API started refusing unauthenticated calls, every request returned
- * 401 and the UI showed nothing at all - it just looped creating a project called "undefined".
- *
- * Rather than touch 90 call sites, `window.fetch` is wrapped once here. It changes no behaviour
- * for successful calls; it only makes an authentication failure impossible to miss, and says what
- * to do about it. Any new call site is covered automatically.
+/* English only, by design (see the README). index.html ships lang="en"; this keeps it so whatever
+   served the page. The markup is the one source of its own text: nothing rewrites it at start-up. */
+document.documentElement.setAttribute("lang", "en");
+
+/* ---------- browser session and sign-in banners ----------
+ * `window.fetch` is wrapped once here. For every API call it sends this tab's session check value
+ * (`X-Retrace-Session`) and makes the two authentication states impossible to miss:
+ *   - 401: the API refuses this browser. Every request failed and the UI used to show nothing at
+ *     all (it looped creating a project called "undefined"); now a banner says what to do.
+ *   - 403 `session_required`: this tab may read and run analyses but not approve, change
+ *     settings, delete projects or take the raw export; a banner says how to sign in.
+ * Successful calls are unchanged. Call sites written before api() (below) still go through the
+ * wrapper, so these two states are covered everywhere; api() adds 403 and 5xx visibility.
  */
 (function () {
   const realFetch = window.fetch.bind(window);
-  let banner = null;
 
+  /* One banner component, styled from the design tokens (`.sys-banner` in styles.css). */
+  function systemBanner(kind, role, html) {
+    const el = document.createElement("div");
+    el.className = "sys-banner sys-banner-" + kind;
+    el.setAttribute("role", role);
+    el.innerHTML = '<div class="sys-banner-body">' + html + "</div>";
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "sys-banner-x";
+    close.textContent = "×";
+    close.setAttribute("aria-label", "Dismiss");
+    el.appendChild(close);
+    (document.body || document.documentElement).appendChild(el);
+    return { el, close };
+  }
+
+  let banner = null;
   function showAuthBanner() {
     if (banner) return;
-    banner = document.createElement("div");
-    banner.setAttribute("role", "alert");
-    banner.style.cssText =
-      "position:fixed;top:0;left:0;right:0;z-index:99999;padding:12px 18px;" +
-      "background:#7f1d1d;color:#fff;font:14px/1.5 system-ui,sans-serif;" +
-      "box-shadow:0 2px 12px rgba(0,0,0,.4)";
-    banner.innerHTML =
+    const b = systemBanner("auth", "alert",
       "<strong>Not authenticated.</strong> The API is refusing this browser (HTTP 401). " +
       "Open the one-time sign-in link printed where ReTrace was started, or run " +
-      "<code style=\"background:rgba(255,255,255,.15);padding:1px 5px;border-radius:3px\">" +
-      "retrace login</code> for a new one, to authenticate this browser, then reload." +
-      "<br><span style=\"opacity:.85\">On a shared machine, set " +
-      "<code>auth_trust_localhost=false</code> and use that link every time.</span>";
-    const close = document.createElement("button");
-    close.textContent = "\u00d7";
-    close.setAttribute("aria-label", "Dismiss");
-    close.style.cssText =
-      "position:absolute;top:6px;right:12px;background:none;border:0;color:#fff;" +
-      "font-size:22px;line-height:1;cursor:pointer";
-    close.onclick = () => { banner.remove(); banner = null; };
-    banner.appendChild(close);
-    (document.body || document.documentElement).appendChild(banner);
+      "<code>retrace login</code> for a new one, to authenticate this browser, then reload." +
+      '<span class="sys-banner-note">On a shared machine, set ' +
+      "<code>auth_trust_localhost=false</code> and use that link every time.</span>");
+    banner = b.el;
+    b.close.onclick = () => { banner.remove(); banner = null; };
   }
 
   /* Browser session (owner decision Q1). The sign-in redirect hands this tab the session's check
@@ -59,33 +65,19 @@ const $ = (s) => document.querySelector(s);
   /* Without a signed-in session (loopback trust, or a tab that never got the check value) the
    * API answers everything except changing settings, granting approvals (and leaving static mode,
    * which needs approval rights), deleting projects and the raw export: those answer 403
-   * `session_required`. The banner says how
-   * to sign in, before an approval card is waiting and whenever a session expires. */
+   * `session_required`. The banner says how to sign in, before an approval card is waiting and
+   * whenever a session expires. */
   let sessionBanner = null;
   function showSessionBanner() {
     if (sessionBanner) return;
-    sessionBanner = document.createElement("div");
-    sessionBanner.setAttribute("role", "status");
-    sessionBanner.style.cssText =
-      "position:fixed;bottom:0;left:0;right:0;z-index:99998;padding:10px 18px;" +
-      "background:#78350f;color:#fff;font:14px/1.5 system-ui,sans-serif;" +
-      "box-shadow:0 -2px 12px rgba(0,0,0,.4)";
-    sessionBanner.innerHTML =
+    const b = systemBanner("session", "status",
       "<strong>Sign in to approve actions and change settings.</strong> This tab can read and " +
       "run analyses, but not approve, change settings, delete projects or take the raw export. " +
       "Open the one-time sign-in link printed where ReTrace " +
       "was started, or run " +
-      "<code style=\"background:rgba(255,255,255,.15);padding:1px 5px;border-radius:3px\">" +
-      "retrace login</code> in a terminal for a new one, in this tab.";
-    const close = document.createElement("button");
-    close.textContent = "×";
-    close.setAttribute("aria-label", "Dismiss");
-    close.style.cssText =
-      "position:absolute;top:6px;right:12px;background:none;border:0;color:#fff;" +
-      "font-size:22px;line-height:1;cursor:pointer";
-    close.onclick = () => { sessionBanner.remove(); sessionBanner = null; };
-    sessionBanner.appendChild(close);
-    (document.body || document.documentElement).appendChild(sessionBanner);
+      "<code>retrace login</code> in a terminal for a new one, in this tab.");
+    sessionBanner = b.el;
+    b.close.onclick = () => { sessionBanner.remove(); sessionBanner = null; };
   }
 
   window.fetch = async function (input, init) {
@@ -117,11 +109,9 @@ const $ = (s) => document.querySelector(s);
     if (signOutButton) return;
     signOutButton = document.createElement("button");
     signOutButton.type = "button";
+    signOutButton.className = "sign-out-btn";
     signOutButton.textContent = "Sign out";
     signOutButton.setAttribute("aria-label", "Sign out of this browser session");
-    signOutButton.style.cssText =
-      "position:fixed;bottom:10px;right:12px;z-index:99997;padding:4px 10px;" +
-      "font:12px/1.4 system-ui,sans-serif;border-radius:6px;cursor:pointer;opacity:.8";
     signOutButton.onclick = async () => {
       try { await window.fetch("/api/session/logout", { method: "POST" }); } catch (e) { }
       try { sessionStorage.removeItem(SESSION_KEY); } catch (e) { }
@@ -143,115 +133,117 @@ const $ = (s) => document.querySelector(s);
   setInterval(checkSignIn, 5 * 60 * 1000);
 })();
 
-/* ---------- UI strings (English) ---------- */
+/* ---------- API client ----------
+ * One way to call the API. `api(path, init)` resolves to the parsed JSON body of a 2xx answer
+ * (null when the body is empty) and throws an ApiError for anything else. A refused or failed
+ * request can therefore never be read as an empty answer: `(await fetch(...)).json()` on a 403
+ * parsed the error envelope, found no `evidence` in it and rendered "No evidence."
+ *
+ * The error carries the HTTP status, the envelope's `code` and `message` (server._error_body),
+ * the method and the path. 403, 5xx and a request that got no answer are also announced in the
+ * problem strip under the top bar (#apiProblem); 401 and 403 `session_required` already raise
+ * the sign-in banners of the fetch wrapper above, so the strip leaves those two to them.
+ *
+ * It calls the wrapped `fetch`, so the session header is sent exactly as before. `init.json` is
+ * sent as a JSON body (POST unless a method is given); everything else goes to fetch unchanged.
+ */
+class ApiError extends Error {
+  constructor(status, code, message, method, path){
+    super(message || code || ("HTTP " + status));
+    this.name = "ApiError";
+    this.status = status;          // 0: no answer at all
+    this.code = code || "";
+    this.method = method;
+    this.path = path;
+  }
+}
+async function api(path, init){
+  init = Object.assign({}, init || {});
+  if(init.json !== undefined){
+    init.body = JSON.stringify(init.json);
+    init.headers = Object.assign({"Content-Type": "application/json"}, init.headers || {});
+    if(!init.method) init.method = "POST";
+    delete init.json;
+  }
+  const method = (init.method || "GET").toUpperCase();
+  let r, text;
+  try{
+    r = await fetch(path, init);
+    text = await r.text();
+  }catch(e){
+    throw apiProblem(new ApiError(0, "no_answer", "the API did not answer (" + ((e && e.message) || e) + ")", method, path));
+  }
+  let body = null, parsed = !text;
+  if(text){ try{ body = JSON.parse(text); parsed = true; }catch(e){ /* not JSON */ } }
+  if(!r.ok){
+    const env = body && typeof body.error === "object" && body.error ? body.error : {};
+    const message = env.message || (body && typeof body.detail === "string" ? body.detail : "") || r.statusText;
+    throw apiProblem(new ApiError(r.status, env.code || "", message, method, path));
+  }
+  if(!parsed) throw apiProblem(new ApiError(r.status, "unreadable_answer", "the answer is not JSON", method, path));
+  return body;
+}
+/* Whether an error is the strip's to announce: 403 (other than session_required), 5xx, no answer,
+   an unreadable answer. A 404 or 409 is the caller's to explain where it happened. */
+function apiAnnounces(err){
+  if(!(err instanceof ApiError)) return false;
+  if(err.status === 401 || err.code === "session_required") return false;
+  return err.status === 0 || err.status === 403 || err.status >= 500 || err.code === "unreadable_answer";
+}
+let _apiProblems = 0;
+function apiProblem(err){
+  if(!apiAnnounces(err)) return err;
+  const box = $("#apiProblem"), text = $("#apiProblemText");
+  if(!box || !text) return err;
+  _apiProblems++;
+  const head = err.status === 0 ? "The API did not answer."
+    : err.status === 403 ? "Refused by the API."
+    : err.status >= 500 ? "The API failed."
+    : "Unreadable answer from the API.";
+  text.innerHTML = `<strong>${esc(head)}</strong> <code class="api-problem-req">${esc(err.method)} ${esc(err.path)}</code> `
+    + `<span class="api-problem-code">${esc(apiStatusLine(err))}</span>`
+    + (err.message ? ` <span class="api-problem-msg">${esc(err.message)}</span>` : "")
+    + (_apiProblems > 1 ? ` <span class="api-problem-more">${esc(`(${_apiProblems - 1} earlier)`)}</span>` : "");
+  box.hidden = false;
+  return err;
+}
+function apiStatusLine(err){
+  if(!(err instanceof ApiError)) return "";
+  return (err.status ? "HTTP " + err.status : "no answer") + (err.code ? " · " + err.code : "");
+}
+/* What an error means to the analyst, in one sentence. */
+function apiErrorText(err){
+  if(!(err instanceof ApiError)) return String((err && err.message) || err || "unknown error");
+  if(err.status === 401) return "Not authenticated (HTTP 401). Open the one-time sign-in link printed where ReTrace was started, or run `retrace login`, then reload.";
+  if(err.code === "session_required") return "This needs a signed-in browser session (HTTP 403 · session_required). Open the one-time sign-in link printed where ReTrace was started, or run `retrace login`, in this tab.";
+  if(err.status === 0) return err.message;
+  return apiStatusLine(err) + (err.message ? ": " + err.message : "");
+}
+/* An error in place of the data it stopped: never an empty list that reads as "nothing found". */
+function apiErrorHtml(what, err){
+  return `<div class="load-error"><strong>${esc(what)}</strong><span>${esc(apiErrorText(err))}</span></div>`;
+}
+(function initApiProblem(){
+  const close = $("#apiProblemClose");
+  if(close) close.addEventListener("click", () => { $("#apiProblem").hidden = true; _apiProblems = 0; });
+})();
+
+/* ---------- UI strings (English) ----------
+   The strings that JavaScript builds into markup at render time. Static markup carries its own
+   text in index.html: there is no start-up pass that rewrites it, so the two cannot drift apart. */
 const I18N = {
   en: {
-    "graph.artifactsGraph":"Uploaded artifacts in the graph","graph.chains":"Source → sink chains","graph.diff":"Version diff (Evidence Graph)","graph.highSignal":"High-signal nodes","graph.map":"Interactive map","graph.runtime":"Runtime / Procmon summary","graph.sinks":"Unvalidated sinks","graph.weak":"HIGH/CRITICAL findings with insufficient evidence (&lt; 2 items)",
-    "nav.chat":"Assistant","nav.findings":"Findings","nav.evidence":"Evidence","nav.toollog":"Tool log",
-    "nav.strings":"Strings","nav.artifacts":"Artifacts","nav.imports":"Imports","nav.servers":"Servers & tools",
-    "nav.help":"How it works","nav.projects":"Projects",
-    "nav.graph":"Evidence Graph","nav.playbooks":"Playbooks","nav.jobs":"Jobs",
-    "nav.assessment":"Overview","nav.posture":"Security posture","nav.reports":"Reports & exports",
-    "view.graph":"Evidence Graph","view.playbooks":"Playbooks","view.jobs":"Jobs",
-    "top.eyebrow":"Reverse engineering · vuln audit","a11y.skip":"Skip to main content","top.report":"Report",
-    "rail.activeproj":"Active project","empty.title":"Ready to investigate.","chat.send":"Send",
-    "report.template":"Template",
-    "chat.placeholder":"E.g. \"Confirm in x64dbg the untrusted search path on CreateProcessA\"",
-    "mode.static":"Static analysis","mode.dynamic":"Dynamic analysis",
-    "empty.sub":"Open or create a project, set the target binary (static analysis starts automatically) and describe what to audit.",
-    "view.findings":"Findings","view.evidence":"Evidence","view.toollog":"Tool log","view.strings":"Strings",
-    "view.imports":"Imports","view.artifacts":"Artifacts","view.projects":"Projects","view.settings":"Settings",
+    "banner.noLlm":"No LLM configured - set it from the settings panel. Offline static analysis still works.",
+    "banner.llmUnreachable":"Local LLM configured ({model}) but {url} is not reachable - start the local server (Ollama: open the app or run `ollama serve`), then retry. Offline static analysis still works.",
+    "banner.llmProblem":"Local LLM at {url}: {error}",
+    "common.close":"Close","common.full":"Full","common.loading":"Loading...",
+    "findings.noValidate":"No findings to validate: set a target or start an analysis.",
+    "graph.dossier.empty":"Click a map node to open the investigative dossier: why it matters, relationships, linked evidence, and quick actions.",
+    "playbooks.run":"Run","playbooks.dynamic":"dynamic","playbooks.loadError":"Error loading playbooks.",
+    "playbooks.startError":"Could not start the playbook.","playbooks.networkError":"Network error.",
+    "projects.target.button":"Set & analyze",
   }
 };
-Object.assign(I18N.en, {
-  "graph.refresh":"Refresh","graph.interactive":"Interactive map","graph.resetFilters":"Reset default filters",
-  "graph.resetFilters.title":"Restore view, search and filters to the investigative default",
-  "graph.resetLayout":"Layout","graph.fit":"Fit","graph.fullscreen":"Fullscreen",
-  "graph.search.placeholder":"Search the graph: function, path, finding, artifact...",
-  "graph.ask.kicker":"Graph AI","graph.ask.placeholder":"Ask the AI about the selected node, the subgraph, or the whole map...",
-  "graph.ask.button":"Ask AI","graph.help":"Drag nodes - mouse wheel to zoom - drag background to pan - click a node to open its dossier",
-  "graph.typeFilters":"Node type filters","graph.noise":"show noise",
-  "strings.explain":"The Strings tab extracts readable text from the binary and groups it by signal: URLs, paths, registry keys, commands, diagnostics, and possible secrets. It does not prove a vulnerability by itself: it helps find clues, configuration, endpoints, and keywords to connect to functions, imports, and findings in the Evidence Graph.",
-  "strings.workflow.title":"Strings Workflow",
-  "strings.workflow.body":"Start from high-signal strings, search the reference in the Evidence Graph, then verify which function, import, or finding uses it. Strings are clues: they become evidence only when connected to callsites, evidence, or runtime behavior.",
-  "strings.search.placeholder":"filter strings by URL, path, API, token, error...",
-  "imports.explain":"Keep the Imports tab because it exposes the binary's static attack surface: process, file, network, crypto, memory, and dynamic loading APIs. It does not confirm a bug alone, but it tells you which primitives deserve callsite, source-to-sink, and playbook review.",
-  "imports.workflow.title":"Why Keep Imports",
-  "imports.workflow.body":"Imports guide the Evidence Graph: when exec, file, network, crypto, or memory APIs appear, the useful next step is to find where they are called and which inputs reach them. This tab is the fast inventory of the static attack surface.",
-  "imports.search.placeholder":"filter imports by API, DLL, risk class...",
-  "playbooks.explain":"Repeatable analysis procedures. Starting one guides the agent through the planned steps while respecting the safety mode.",
-  "jobs.explain":"Background work separated from chat: static analysis, source-to-sink, finding validation, reporting.",
-  "empty.node":"Click a map node to open the investigative dossier.",
-  "how.title":"How ReTrace Works",
-  "how.subtitle":"ReTrace is a local binary-audit workspace that combines deterministic static analysis, MCP tools, and an optional LLM agent.",
-  "how.1.title":"Project","how.1.body":"Create or open a project. Each project stores chat, findings, evidence, tool logs, and LLM usage estimates in SQLite, with a JSON compatibility mirror.",
-  "how.2.title":"Target","how.2.body":"Set the binary in Projects. Offline static analysis starts immediately: hashes, strings, imports, hardening, attack surface, and initial findings.",
-  "how.3.title":"Optional AI","how.3.body":"With Anthropic or a local model you can ask for deeper analysis. The agent uses available tools, updates findings, and shows operational reasoning in chat.",
-  "how.4.title":"MCP Tools","how.4.body":"MCP servers expose functions such as decompilation, xrefs, advanced strings, mitigation audits, diffing, and debugging. Enable or disable them from Servers & tools.",
-  "how.5.title":"Findings and Evidence","how.5.body":"Findings carry status, severity, CWE, location, and stable evidence references. The Evidence section preserves technical proof outside the chat flow.",
-  "how.6.title":"Report","how.6.body":"The Report button generates an exportable draft. Pre-export warnings help separate confirmed findings, hypotheses, and weak observations.",
-  "how.cost.title":"Claude API Cost Estimate",
-  "how.cost.body1":"When the provider is Anthropic, the API returns token usage for each request. ReTrace stores it and shows an estimate in the top bar and as a chat note after each call.",
-  "how.cost.body2":"The estimate is calculated locally from the configured model's per-million-token price list. It does not include discounts, marketplace pricing, enterprise plans, or server-side tool costs not used by ReTrace."
-});
-Object.assign(I18N.en, {
-  "common.localAi":"Local AI","common.full":"Full","common.close":"Close","common.loading":"Loading...",
-  "common.none":"No items.","common.create":"Create","common.apply":"Apply","common.cancel":"Cancel",
-  "common.newProject":"New project","common.lightDark":"Light/dark theme",
-  "banner.noLlm":"No LLM configured - set it from the settings panel. Offline static analysis still works.",
-  "banner.llmUnreachable":"Local LLM configured ({model}) but {url} is not reachable - start the local server (Ollama: open the app or run `ollama serve`), then retry. Offline static analysis still works.",
-  "banner.llmProblem":"Local LLM at {url}: {error}",
-  "chat.empty.body":"Open or create a project, set the target binary, then use the buttons to start an analysis or ask a question. You will see the agent reasoning in real time.",
-  "launcher.static":"Static analysis","launcher.dynamic":"Dynamic analysis","launcher.modeLabel":"Project analysis mode:",
-  "launcher.mode.auto":"auto","launcher.mode.static":"static","launcher.mode.dynamic":"dynamic",
-  "findings.validate":"Validate with AI","findings.validate.title":"Ask the AI to confirm or refute findings discovered offline",
-  "findings.empty":"No findings yet.","findings.ask":"Ask AI for details",
-  "findings.ask.hint":"opens the chat and shows the LLM reasoning",
-  "findings.plain":"Plain language","findings.noValidate":"No findings to validate: set a target or start an analysis.",
-  "findings.summary.one":"1 total","findings.summary.many":"{n} total",
-  "findings.field.type":"Type","findings.field.cwe":"CWE","findings.field.location":"Location",
-  "findings.field.description":"Technical description","findings.field.evidence":"Evidence","findings.field.impact":"Impact",
-  "findings.field.recommendation":"Recommendation","findings.field.references":"References",
-  "findings.field.evidenceRefs":"Evidence","findings.field.confidence":"Confidence",
-  "playbooks.none":"No playbooks.","playbooks.loadError":"Error loading playbooks.",
-  "playbooks.run":"Run","playbooks.dynamic":"dynamic","playbooks.startError":"Could not start the playbook.",
-  "playbooks.networkError":"Network error.",
-  "graph.head.desc":"Queryable analysis database: binaries, functions, imports, sinks, sources, evidence, findings, and relationships. Synced from the project state.",
-  "graph.canvas.hint":"click+drag background to move - mouse wheel to zoom - click a node to focus",
-  "graph.dossier.empty":"Click a map node to open the investigative dossier: why it matters, relationships, linked evidence, and quick actions.",
-  "graph.map":"Interactive map","graph.sinks":"Unvalidated sinks","graph.runtime":"Runtime / Procmon summary","graph.artifactsGraph":"Uploaded artifacts in the graph",
-  "graph.highSignal":"High-signal nodes","graph.weak":"HIGH/CRITICAL findings with insufficient proof (< 2 evidence items)",
-  "graph.chains":"Source -> sink chains","graph.diff":"Version diff (Evidence Graph)",
-  "graph.diff.placeholder":"- choose the previous project (A) -","graph.compare":"Compare",
-  "graph.severity.all":"Severity: all","graph.status.all":"Status: all","graph.source.all":"Source: all",
-  "graph.type.binary":"Binaries","graph.type.function":"Functions","graph.type.import":"Imports","graph.type.sink":"Sinks",
-  "graph.type.source":"Sources","graph.type.finding":"Findings","graph.type.evidence":"Evidence","graph.type.component":"Components",
-  "graph.type.string":"Strings","graph.type.artifact":"Artifacts","graph.type.toolcall":"Tool calls","graph.type.process":"Processes",
-  "graph.type.procmon_op":"Operations","graph.type.file_path":"Files","graph.type.registry_key":"Registry",
-  "graph.type.network_endpoint":"Network","graph.type.dynamic_event":"Dynamic events","graph.type.risk":"Risk",
-  "playbooks.empty":"Loading...","evidence.explain":"Each evidence item has a stable ID (E-NNNN) and records which tool/source produced it. Findings cite it through evidence_refs.",
-  "evidence.search.placeholder":"filter by ID, source, location, text...","evidence.empty":"No evidence yet.",
-  "toollog.explain":"History of MCP tool calls for this investigation, without rereading the chat.",
-  "toollog.search.placeholder":"filter by tool, arguments, result...","toollog.empty":"No calls recorded.",
-  "artifacts.explain":"Upload files to analyze (Procmon XML, pcap, logs, dumps). Files stay inside the project and can be passed to MCP servers or the agent. No file is executed.",
-  "artifacts.drop.strong":"Drop a file here","artifacts.drop.or":"or","artifacts.drop.browse":"choose from computer",
-  "artifacts.drop.note":"Procmon XML, pcap, logs, binary dumps...","artifacts.empty":"No artifacts uploaded.",
-  "imports.shortExplain":"APIs imported by the binary. Risky APIs are highlighted by CWE class.","imports.empty":"No imports available - set the target.",
-  "strings.shortExplain":"Strings extracted statically from the binary (minimum 6 chars). Search paths, URLs, keys, commands, and tokens.",
-  "strings.empty":"No strings available - set the target.",
-  "servers.title":"MCP servers & tools","servers.explain":"Enable only the servers you need; expand each one to inspect the available tools.",
-  "projects.explain":"Stored in local SQLite, with a compatibility JSON mirror.","projects.new.placeholder":"new project name...",
-  "projects.target.label":"Target binary for the active project (static analysis starts automatically):",
-  "projects.target.placeholder":"C:\\path\\to\\target.exe","projects.target.button":"Set & analyze",
-  "projects.target.drop.strong":"Drop the binary here","projects.target.drop.or":"or","projects.target.drop.browse":"choose from computer",
-  "projects.target.drop.note":"The file is copied into the project workspace and analyzed immediately.",
-  "projects.diff.label":"Patch diff - compare two versions (A = old, B = new):",
-  "projects.diffA.placeholder":"A: C:\\path\\to\\old.exe","projects.diffB.placeholder":"B: C:\\path\\to\\new.exe",
-  "settings.title":"Settings","settings.provider":"LLM provider","settings.local":"Local (Ollama / OpenAI-compatible)",
-  "settings.model":"Model","settings.baseUrl":"Base URL","settings.apiKey":"API key","settings.safety":"Safety mode",
-  "settings.none":"None","settings.safeNote":"Safe = approve every non-read action - Assisted = approve run/patch/write/network - Autonomous = no approvals, except running the target without VM isolation (not recommended).",
-  "settings.persist":"Save in config.py","finding.detail":"Vulnerability case file"
-});
 /* English only. The product is English-only by design (see the README); the bilingual machinery
    that used to live here - a language switch, a second catalogue, a per-browser preference - was
    removed rather than left switchable, because a language the product ships and does not want is
@@ -341,155 +333,6 @@ function findingStatusLabel(status){
   };
   return labels[s] || status || "";
 }
-function ensureInfoPanel(viewId, panelId, titleKey, bodyKey){
-  const view=$(viewId); if(!view) return;
-  let panel=$("#"+panelId);
-  if(!panel){
-    panel=document.createElement("div");
-    panel.id=panelId;
-    panel.className="analysis-note";
-    const head=view.querySelector(".view-head");
-    if(head && head.parentNode) head.parentNode.insertBefore(panel, head.nextSibling);
-    else view.prepend(panel);
-  }
-  panel.innerHTML=`<strong>${esc(t(titleKey))}</strong><span>${esc(t(bodyKey))}</span>`;
-}
-function applyLang(){
-  // English only. Runs once at start-up and fills every [data-i18n] element from the catalogue.
-  document.documentElement.setAttribute("lang", "en");
-  document.querySelectorAll("[data-i18n]").forEach(el=>{
-    const k=el.getAttribute("data-i18n"); const v=t(k); if(!v) return;
-    // Buttons carry an <svg> icon plus their label. Assigning textContent
-    // would drop the icon on every language refresh, so when the element has
-    // element children only the trailing text node is rewritten.
-    if(el.firstElementChild){
-      const tn=[...el.childNodes].reverse().find(n=>n.nodeType===Node.TEXT_NODE);
-      if(tn) tn.nodeValue=v; else el.append(v);
-    } else {
-      el.textContent=v;
-    }
-  });
-  document.querySelectorAll("[data-i18n-placeholder]").forEach(el=>{
-    const k=el.getAttribute("data-i18n-placeholder"); const v=t(k); if(v) el.setAttribute("placeholder",v);
-  });
-  document.querySelectorAll("[data-i18n-title]").forEach(el=>{
-    const k=el.getAttribute("data-i18n-title"); const v=t(k); if(v) el.setAttribute("title",v);
-  });
-  const setText=(sel,k)=>{const el=$(sel); if(el) el.textContent=t(k);};
-  const setPlaceholder=(sel,k)=>{const el=$(sel); if(el) el.setAttribute("placeholder",t(k));};
-  const setTitle=(sel,k)=>{const el=$(sel); if(el) el.setAttribute("title",t(k));};
-  const setTextValue=(sel,v)=>{const el=$(sel); if(el) el.textContent=v;};
-  const setAllText=(sel,k)=>document.querySelectorAll(sel).forEach(el=>{ el.textContent=t(k); });
-  const setTailText=(sel,k)=>{
-    const el=$(sel); if(!el) return;
-    const tn=[...el.childNodes].reverse().find(n=>n.nodeType===Node.TEXT_NODE);
-    if(tn) tn.nodeValue=" "+t(k); else el.append(" "+t(k));
-  };
-  const setOptionText=(sel,k)=>{const el=$(sel); if(el) el.textContent=t(k);};
-  setTailText("#gvReset","graph.resetFilters"); setTitle("#gvReset","graph.resetFilters.title");
-  setText("#graphAskBtn","graph.ask.button"); setPlaceholder("#graphAskInput","graph.ask.placeholder");
-  setPlaceholder("#graphSearch","graph.search.placeholder"); setPlaceholder("#strSearch","strings.search.placeholder"); setPlaceholder("#impSearch","imports.search.placeholder");
-  setText(".graph-ai-kicker","graph.ask.kicker"); setText(".gv-help","graph.help");
-  setTailText("#gvResetLayout","graph.resetLayout");
-  setTailText("#gvFit","graph.fit");
-  setTailText("#gvFullscreen","graph.fullscreen"); setTitle("#gvFullscreen","graph.fullscreen");
-  setTailText("#graphRefresh","graph.refresh");
-  setPlaceholder("#evSearch","evidence.search.placeholder"); setPlaceholder("#tlSearch","toollog.search.placeholder");
-  setPlaceholder("#projName","projects.new.placeholder"); setPlaceholder("#targetPath","projects.target.placeholder");
-  setPlaceholder("#diffA","projects.diffA.placeholder"); setPlaceholder("#diffB","projects.diffB.placeholder");
-  setText(".tm-ai-kicker","graph.ask.kicker"); setText(".tm-canvas-hint","graph.canvas.hint");
-  setText("#evLocalAi","common.localAi"); setText("#strLocalAi","common.localAi");
-  setTitle("#settingsBtn","settings.title"); setTitle("#railNew","common.newProject"); setTitle("#themeToggle","common.lightDark");
-  setText("#llmBanner","banner.noLlm");
-  setText("#view-chat .empty p","chat.empty.body");
-  setTailText(".launch-btn.static","launcher.static"); setTailText(".launch-btn.dynamic","launcher.dynamic");
-  setText(".mode-pills-label","launcher.modeLabel");
-  setAllText(".modepill[data-mode='auto']","launcher.mode.auto");
-  setAllText(".modepill[data-mode='static']","launcher.mode.static");
-  setAllText(".modepill[data-mode='dynamic']","launcher.mode.dynamic");
-  setText("#validateAll","findings.validate"); setTitle("#validateAll","findings.validate.title");
-  setText("#findingsList .findings-empty","findings.empty");
-  const graphHead=$("#view-graph .view-head p"); if(graphHead) graphHead.textContent=t("graph.head.desc");
-  // Headings are bound to their key via data-i18n in the markup. They used to
-  // be assigned positionally from a 7-item list over 8 headings, so every
-  // section carried the title of the one below it.
-  setOptionText("#graphSeverity option[value='']","graph.severity.all");
-  setOptionText("#graphStatus option[value='']","graph.status.all");
-  setOptionText("#graphSource option[value='']","graph.source.all");
-  setOptionText("#diffOther option[value='']","graph.diff.placeholder");
-  setText("#runGraphDiff","graph.compare");
-  const noise=$("#graphShowNoise")?.closest("label"); if(noise){ const tn=[...noise.childNodes].find(n=>n.nodeType===Node.TEXT_NODE); if(tn) tn.nodeValue=" "+t("graph.noise"); }
-  document.querySelectorAll(".tm-type-chip").forEach(chip=>{
-    const key="graph.type."+chip.dataset.t;
-    const tn=[...chip.childNodes].reverse().find(n=>n.nodeType===Node.TEXT_NODE);
-    if(tn && I18N.en[key]) tn.nodeValue=t(key);
-  });
-  const dossierEmpty=$("#graphNodeDetails .tm-dossier-empty"); if(dossierEmpty) dossierEmpty.textContent=t("graph.dossier.empty");
-  setText("#view-playbooks .view-head p","playbooks.explain");
-  setText("#view-playbooks .findings-empty","playbooks.empty");
-  const evidenceHead=$("#view-evidence .view-head p"); if(evidenceHead) evidenceHead.innerHTML=t("evidence.explain").replace("evidence_refs","<code>evidence_refs</code>");
-  setText("#evidenceList .findings-empty","evidence.empty");
-  setText("#view-toollog .view-head p","toollog.explain");
-  setText("#toollogList .findings-empty","toollog.empty");
-  const artifactsHead=$("#view-artifacts .view-head p"); if(artifactsHead) artifactsHead.textContent=t("artifacts.explain");
-  setText(".art-drop-text strong","artifacts.drop.strong"); setText("#artBrowse","artifacts.drop.browse"); setText(".art-drop-inner .faint-note","artifacts.drop.note");
-  const artDropText=$(".art-drop-text"); if(artDropText){ const tn=[...artDropText.childNodes].find(n=>n.nodeType===Node.TEXT_NODE && n.nodeValue.trim()); if(tn) tn.nodeValue=" "+t("artifacts.drop.or")+" "; }
-  setText("#artifactsList .findings-empty","artifacts.empty");
-  const stringsHead=$("#view-strings .view-head p"); if(stringsHead) stringsHead.textContent=t("strings.explain");
-  const importsHead=$("#view-imports .view-head p"); if(importsHead) importsHead.textContent=t("imports.explain");
-  setText("#stringsList .findings-empty","strings.empty"); setText("#importsList .findings-empty","imports.empty");
-  const srvH=$("#view-servers .view-head h2"); if(srvH) srvH.textContent=t("servers.title");
-  const srvP=$("#view-servers .view-head p"); if(srvP) srvP.textContent=t("servers.explain");
-  const howHead=$("#view-howto .view-head h2"); if(howHead) howHead.textContent=t("how.title");
-  const howSub=$("#view-howto .view-head p"); if(howSub) howSub.textContent=t("how.subtitle");
-  document.querySelectorAll("#view-howto .how-card").forEach((card,i)=>{
-    const idx=i+1, h=card.querySelector("h3"), p=card.querySelector("p");
-    if(h) h.textContent=t(`how.${idx}.title`);
-    if(p) p.textContent=t(`how.${idx}.body`);
-  });
-  const howPanel=$("#view-howto .how-panel");
-  if(howPanel){
-    const h=howPanel.querySelector("h3"); if(h) h.textContent=t("how.cost.title");
-    const ps=howPanel.querySelectorAll("p");
-    if(ps[0]) ps[0].textContent=t("how.cost.body1");
-    if(ps[1]) ps[1].textContent=t("how.cost.body2");
-  }
-  ensureInfoPanel("#view-strings","stringsExplainPanel","strings.workflow.title","strings.workflow.body");
-  ensureInfoPanel("#view-imports","importsExplainPanel","imports.workflow.title","imports.workflow.body");
-  const projectsP=$("#view-projects .view-head p"); if(projectsP) projectsP.textContent=t("projects.explain");
-  setText("#projCreate","common.create"); setText("#targetBtn","projects.target.button");
-  const targetLabels=document.querySelectorAll("#view-projects .target-box label");
-  if(targetLabels[0]) targetLabels[0].textContent=t("projects.target.label");
-  if(targetLabels[1]) targetLabels[1].textContent=t("projects.diff.label");
-  setText("#targetDrop .art-drop-text strong","projects.target.drop.strong");
-  setText("#targetBrowse","projects.target.drop.browse");
-  setText("#targetDrop .art-drop-inner .faint-note","projects.target.drop.note");
-  const targetDropText=$("#targetDrop .art-drop-text");
-  if(targetDropText){ const tn=[...targetDropText.childNodes].find(n=>n.nodeType===Node.TEXT_NODE && n.nodeValue.trim()); if(tn) tn.nodeValue=" "+t("projects.target.drop.or")+" "; }
-  const settingsTitle=$("#settingsModal .modal-top span"); if(settingsTitle) settingsTitle.textContent=t("settings.title");
-  const findingTitle=$("#findingModal .modal-top span"); if(findingTitle) findingTitle.textContent=t("finding.detail");
-  const setSections=document.querySelectorAll("#settingsModal .set-section h3");
-  if(setSections[0]) setSections[0].textContent=t("settings.provider");
-  if(setSections[1]) setSections[1].textContent=t("settings.local");
-  if(setSections[3]) setSections[3].textContent=t("settings.safety");
-  const settingsLabels=document.querySelectorAll("#settingsModal .field label");
-  if(settingsLabels[0]) settingsLabels[0].textContent=t("settings.model");
-  if(settingsLabels[1]) settingsLabels[1].textContent=t("settings.baseUrl");
-  if(settingsLabels[2]) settingsLabels[2].textContent=t("settings.model");
-  if(settingsLabels[3]) settingsLabels[3].textContent=t("settings.apiKey");
-  const safeNote=$("#settingsModal .set-section .muted"); if(safeNote) safeNote.textContent=t("settings.safeNote");
-  const persistLabel=$("#setPersist")?.closest("label"); if(persistLabel){ const tn=[...persistLabel.childNodes].find(n=>n.nodeType===Node.TEXT_NODE && n.nodeValue.trim()); if(tn) tn.nodeValue=" "+t("settings.persist"); }
-  setText("#closeSettings2","common.cancel"); setText("#saveSettings","common.apply");
-  const inp=$("#input"); if(inp) inp.placeholder=t("chat.placeholder");
-  const dt=$("#dlTemplate"); if(dt) dt.textContent=t("report.template");
-  try{ renderSafety(currentSafetyMode); }catch(e){}
-  try{ if(Array.isArray(playbooksData) && playbooksData.length) renderPlaybooks(); }catch(e){}
-  try{ renderFindings(); }catch(e){}
-  try{ if(Array.isArray(stringsData) && stringsData.length) renderStrings($("#strSearch")?.value||""); }catch(e){}
-  try{ if(Array.isArray(importsData) && importsData.length) renderImports($("#impSearch")?.value||""); }catch(e){}
-}
-(function initLang(){
-})();
 
 /* ---------- icons ----------
    Every glyph in generated markup resolves through here, so the set stays
@@ -523,6 +366,12 @@ function toggleTheme(){
 const stream = $("#stream");
 let sessionId = null, evSource = null, currentAssistant = null;
 const findingsData = [];
+/* Set when the project record (findings, evidence, transcript) could not be loaded. The findings
+   and evidence lists show the error instead of an empty project until a load succeeds. */
+let projectLoadError = null;
+/* Set when the last evidence fetch was refused or failed: the evidence list then says so above
+   whatever copy it still holds, and never reads "No evidence." */
+let evidenceLoadError = null;
 const sevColor = {CRITICAL:"var(--sev-crit)",HIGH:"var(--sev-high)",MEDIUM:"var(--sev-med)",LOW:"var(--sev-low)",INFO:"var(--sev-info)"};
 /* The one escaping rule, shared with report_export._esc: & < > " ' become entities, so the
    result is safe both as text and inside a quoted attribute. Target-derived text (strings,
@@ -750,14 +599,21 @@ function closeRail(){
 
 /* ---------- boot ---------- */
 async function boot(){
-  const st = await (await fetch("/api/status")).json();
-  renderModel(st.provider, st.model);
-  renderSafety(st.safety_mode);
-  renderLlmBanner(st);
+  // A refused or failed status call is announced by api(); the projects still load.
+  try{
+    const st = await api("/api/status");
+    renderModel(st.provider, st.model);
+    renderSafety(st.safety_mode);
+    renderLlmBanner(st);
+  }catch(e){ /* announced */ }
   // projects: the app always works inside a local project
-  let list = await fetchProjects();
+  let list;
+  try{ list = await fetchProjects(); }
+  catch(e){ showProjectLoadError(e); return; }
   if(!list.length){
-    const r = await (await fetch("/api/projects",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:"Assessment 1"})})).json();
+    let r;
+    try{ r = await api("/api/projects",{json:{name:"Assessment 1"}}); }
+    catch(e){ showProjectLoadError(e); return; }
     await openProject(r.id);
   } else {
     await openProject(list[0].id);
@@ -2166,46 +2022,6 @@ async function loadToollog(){
 }
 const _tlSearch=$("#tlSearch"); if(_tlSearch) _tlSearch.addEventListener("input",e=>renderToollog(e.target.value));
 
-/* ---------- workflow phases ---------- */
-// The visual phase bar was removed: it was a theoretical guide that could fail to reflect
-// the actual analysis. The workflow stays server-side to help tool retrieval.
-let _lastPhase = null;
-function renderPhase(g){
-  _lastPhase = g;
-  const chip = $("#phaseChip"); if(chip) chip.hidden = true;
-}
-function togglePhasePop(){
-  return;
-  const ex = $("#phasePop"); if(ex){ ex.remove(); return; }
-  const g = _lastPhase; if(!g) return;
-  const chip = $("#phaseChip"); const r = chip.getBoundingClientRect();
-  const steps = (g.phases||[]).map((p,i)=>{
-    const cls = p.key===g.phase ? "cur" : (p.done ? "done" : "");
-    const mark = p.done ? icon("check","ic") : (i+1);
-    return `<li class="${cls}"><span class="pp-n">${mark}</span>${esc(p.title)}</li>`;
-  }).join("");
-  const next = (g.next_steps||[]).slice(0,2).join("; ");
-  const pop = document.createElement("div");
-  pop.id = "phasePop"; pop.className = "phase-pop";
-  pop.innerHTML = `<h4>Phase ${(g.index??0)+1}/${g.total}: ${esc(g.title)}</h4>`+
-    `<div class="pp-obj">${esc(g.objective||"")}</div><ol>${steps}</ol>`+
-    (next?`<div class="pp-next">${icon("arrow-right")}${esc(next)}</div>`:"")+
-    `<div class="pp-hint">Methodology guide: phases only advance when the agent actually performs those activities. You can ignore them and work freely.</div>`;
-  document.body.appendChild(pop);
-  pop.style.top = (r.bottom+8)+"px";
-  pop.style.left = Math.max(12, Math.min(r.left, window.innerWidth - pop.offsetWidth - 12))+"px";
-  setTimeout(()=>document.addEventListener("click", function h(e){
-    if(!pop.contains(e.target) && e.target!==chip){ pop.remove(); document.removeEventListener("click",h); }
-  }),0);
-}
-async function loadPhase(){
-  if(!sessionId) return;
-  try{
-    const g = await (await fetch(`/api/projects/${sessionId}/workflow`)).json();
-    renderPhase(g);
-  }catch(e){ const c=$("#phaseChip"); if(c) c.hidden=true; }
-}
-
 /* ---------- evidence ---------- */
 function evidenceLocation(loc){
   if(loc == null) return "";
@@ -2223,8 +2039,11 @@ function setEcount(n){ setCount("#ecount", n); }
 function renderEvidence(filter){
   const box=$("#evidenceList"); if(!box) return; const q=(filter||"").toLowerCase();
   const rows=evidenceData.filter(e=>!q || JSON.stringify(e).toLowerCase().includes(q));
-  if(!rows.length){ box.innerHTML=`<div class="findings-empty">${esc("No evidence.")}</div>`; return; }
-  box.innerHTML=rows.map(e=>{
+  const err=evidenceLoadError ? apiErrorHtml(rows.length
+    ? "Evidence could not be refreshed. The records below are the last copy this tab loaded."
+    : "Evidence could not be loaded. This is not an empty evidence list.", evidenceLoadError) : "";
+  if(!rows.length){ box.innerHTML=err || `<div class="findings-empty">${esc("No evidence.")}</div>`; return; }
+  box.innerHTML=err+rows.map(e=>{
     const loc=evidenceLocation(e.location);
     return `<div class="ev-card"><div class="ev-top"><span class="ev-id">${esc(e.id||"")}</span>`+
       `<span class="ev-src">${esc(e.source||"")}</span>`+
@@ -2238,9 +2057,11 @@ function renderEvidence(filter){
 }
 async function loadEvidence(){
   if(!sessionId) return;
-  try{ const r=await (await fetch(`/api/projects/${sessionId}/evidence`)).json();
-    evidenceData=r.evidence||[]; setEcount(evidenceData.length); renderEvidence($("#evSearch")?$("#evSearch").value:""); }
-  catch(e){}
+  try{ const r=await api(`/api/projects/${sessionId}/evidence`);
+    evidenceLoadError=null;
+    evidenceData=r.evidence||[]; setEcount(evidenceData.length); }
+  catch(e){ evidenceLoadError=e; }
+  renderEvidence($("#evSearch")?$("#evSearch").value:"");
 }
 const _evSearch=$("#evSearch"); if(_evSearch) _evSearch.addEventListener("input",e=>renderEvidence(e.target.value));
 const _evAi=$("#evLocalAi"); if(_evAi) _evAi.addEventListener("click",()=>{
@@ -2377,6 +2198,10 @@ function renderFindings(){
       : "";
   }
 
+  if(projectLoadError){
+    box.innerHTML=apiErrorHtml("Findings could not be loaded. This is not an empty project.", projectLoadError);
+    return;
+  }
   if(!findingsData.length){
     box.innerHTML=`<div class="empty-state"><div class="empty-state-ic">${icon("flag","ic ic-lg")}</div>`+
       `<h3>No findings yet</h3>`+
@@ -2444,21 +2269,19 @@ function resetFindings(){
 
 /* ---------- case file ---------- */
 
-let _findingAux={validator:null, chains:null, forSession:null};
+let _findingAux={validator:null, chains:null, validatorError:null, chainsError:null, forSession:null};
 
 /* Validator verdicts and candidate source→sink chains are fetched once per project and reused by
-   every case file. A failure in either narrows the case file; it never blocks it. */
+   every case file. A failure in either narrows the case file and says so in the section it
+   empties (a refused source-to-sink call is not "no path"); it never blocks it. A failed answer
+   is not kept, so the next case file asks again. */
 async function ensureFindingAux(){
-  if(_findingAux.forSession===sessionId) return _findingAux;
-  _findingAux={validator:null, chains:null, forSession:sessionId};
-  try{
-    const r=await fetch(`/api/projects/${sessionId}/validate-findings`);
-    if(r.ok) _findingAux.validator=await r.json();
-  }catch(e){}
-  try{
-    const r=await fetch(`/api/projects/${sessionId}/source-to-sink`);
-    if(r.ok) _findingAux.chains=(await r.json()).chains||[];
-  }catch(e){}
+  if(_findingAux.forSession===sessionId && !_findingAux.validatorError && !_findingAux.chainsError) return _findingAux;
+  _findingAux={validator:null, chains:null, validatorError:null, chainsError:null, forSession:sessionId};
+  try{ _findingAux.validator=await api(`/api/projects/${sessionId}/validate-findings`); }
+  catch(e){ _findingAux.validatorError=e; }
+  try{ _findingAux.chains=((await api(`/api/projects/${sessionId}/source-to-sink`))||{}).chains||[]; }
+  catch(e){ _findingAux.chainsError=e; }
   return _findingAux;
 }
 
@@ -2484,7 +2307,8 @@ function chainsForFinding(f, chains){
   return chains.filter(c=>c.sink && hay.includes(String(c.sink).toLowerCase())).slice(0,6);
 }
 
-function sourceSinkHtml(f, chains){
+function sourceSinkHtml(f, chains, err){
+  if(err) return apiErrorHtml("Source→sink candidates could not be loaded, so this section cannot say whether a path exists.", err);
   const rows=chainsForFinding(f, chains);
   if(!rows.length){
     return `<p class="cf-note">No source→sink path has been established for this finding. A path is
@@ -2513,7 +2337,8 @@ function sourceSinkHtml(f, chains){
   }).join("");
 }
 
-function validationHtml(f, verdict){
+function validationHtml(f, verdict, err){
+  if(err) return apiErrorHtml("The validation verdict could not be loaded.", err);
   if(!verdict){
     return `<p class="cf-note">The deterministic validator is unavailable for this project, so the
       status shown is the one recorded on the finding itself.</p>`;
@@ -2557,7 +2382,9 @@ function evidenceHtml(f){
              <strong>${esc(e.summary||"")}</strong>
              <span class="cf-ev-meta">${esc([e.source,e.tool_name,evidenceLocationText(e.location)].filter(Boolean).join(" · "))}</span>
            </span>`
-        :`<span class="cf-ev-body"><span class="cf-ev-meta">Record not loaded in this view.</span></span>`}
+        :`<span class="cf-ev-body"><span class="cf-ev-meta">${evidenceLoadError
+            ? esc("Record not loaded: the evidence fetch failed ("+apiStatusLine(evidenceLoadError)+").")
+            : "Record not loaded in this view."}</span></span>`}
     </li>`;
   }).join("")}</ul>`;
 }
@@ -2690,8 +2517,8 @@ async function openFinding(idx){
   const verdict=aux.validator && aux.validator.results
     ? aux.validator.results[idx] || null : null;
   body.innerHTML=shell({
-    s2s: sourceSinkHtml(f, aux.chains),
-    validation: validationHtml(f, verdict),
+    s2s: sourceSinkHtml(f, aux.chains, aux.chainsError),
+    validation: validationHtml(f, verdict, aux.validatorError),
   });
   bind();
 }
@@ -2736,7 +2563,6 @@ function handle(e){
     case "ctx_warning": addNote(`Context at ${Math.round(e.pct*100)}% of ${e.ctx} tokens — truncation is possible.`,"warn"); break;
     case "finding": addFinding(e.finding||{}); break;
     case "evidence": if(e.evidence){ evidenceData.push(e.evidence); setEcount(evidenceData.length); if($("#view-evidence").classList.contains("active")) renderEvidence($("#evSearch")?$("#evSearch").value:""); } break;
-    case "phase": renderPhase(e); break;
     case "usage": renderUsage(e.summary, e.last); break;
     case "tool_call": if(e.meta){endAssistant();break;} addTool(e); break;
     case "tool_result": {
@@ -3021,11 +2847,16 @@ function enable(on){ $("#send").disabled=!on; $("#input").disabled=!on; }
 
 /* ---------- projects ---------- */
 function resetChat(){ stream.innerHTML=EMPTY_HTML; currentAssistant=null; cards.last=null;}
+function showProjectLoadError(err){
+  projectLoadError = err; evidenceLoadError = err;
+  renderFindings();
+  renderEvidence($("#evSearch")?$("#evSearch").value:"");
+}
 /* `GET /api/projects` answers `{"projects": [...]}` (an envelope, like every list endpoint since
    P0-S5). Four call sites here still expected a bare array and crashed with `list.map is not a
    function` - on first load, which is to say the project list never rendered. One reader. */
 async function fetchProjects(){
-  const j = await (await fetch("/api/projects")).json();
+  const j = await api("/api/projects");
   return Array.isArray(j) ? j : (j && Array.isArray(j.projects) ? j.projects : []);
 }
 /* The banner used to mean "no provider configured". A configured local server that is not
@@ -3047,7 +2878,9 @@ function renderLlmBanner(st){
 }
 
 async function loadProjects(){
-  const list=await fetchProjects();
+  let list;
+  try{ list=await fetchProjects(); }
+  catch(e){ const box=$("#projects"); if(box) box.innerHTML=apiErrorHtml("The project list could not be loaded.", e); return; }
   // rail quick-selector
   const rp=$("#railProj");
   if(rp){ rp.innerHTML=list.map(p=>`<option value="${p.id}" ${p.id===sessionId?"selected":""}>${esc(p.name||("project "+p.id.slice(0,6)))}</option>`).join(""); }
@@ -3064,7 +2897,10 @@ async function loadProjects(){
   }
 }
 async function openProject(id){
-  const p=await (await fetch(`/api/projects/${id}`)).json();
+  let p;
+  try{ p=await api(`/api/projects/${id}`); }
+  catch(e){ showProjectLoadError(e); return; }
+  projectLoadError=null; evidenceLoadError=null;
   sessionId=id; connect(id);
   $("#activeProj").textContent=p.name||("project "+id.slice(0,6));
   $("#targetPath").value=p.target_path||"";
@@ -3087,7 +2923,6 @@ async function openProject(id){
   importsData = p.static_imports||[]; importsShown=IMPORTS_PAGE; setCount("#icount",importsData.length);
   artifactsData = p.artifacts||[]; setCount("#acount",artifactsData.length||"");
   renderUsage(p.usage_summary || usageSummaryFromRows(p.llm_usage||[]));
-  loadPhase();
   // The global search index is a snapshot of one project: drop it so a search never returns
   // findings belonging to the project the operator just left.
   if(typeof invalidatePaletteIndex==="function") invalidatePaletteIndex();
@@ -3097,7 +2932,9 @@ async function openProject(id){
 }
 async function createProject(){
   const name=$("#projName").value.trim()||null;
-  const r=await (await fetch("/api/projects",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name})})).json();
+  let r;
+  try{ r=await api("/api/projects",{json:{name}}); }
+  catch(e){ const box=$("#projects"); if(box) box.insertAdjacentHTML("afterbegin", apiErrorHtml("The project was not created.", e)); return; }
   $("#projName").value=""; await openProject(r.id);
 }
 async function deleteProject(id){
@@ -3115,9 +2952,13 @@ async function deleteProject(id){
   }catch(e){ alert("Network error: the project was not deleted."); return; }
   if(res&&res.workspace_removed===false)
     alert("The project was deleted, but some of its files could not be removed from the workspace. Ask an administrator to check the server log.");
-  if(id===sessionId){ const list=await fetchProjects();
-    if(list.length) await openProject(list[0].id);
-    else { const r=await (await fetch("/api/projects",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:"Assessment 1"})})).json(); await openProject(r.id); } }
+  if(id===sessionId){
+    try{
+      const list=await fetchProjects();
+      if(list.length) await openProject(list[0].id);
+      else { const r=await api("/api/projects",{json:{name:"Assessment 1"}}); await openProject(r.id); }
+    }catch(e){ showProjectLoadError(e); }
+  }
   else loadProjects();
 }
 async function setTarget(){
@@ -3315,7 +3156,7 @@ async function generateReport(){
   try{
     const r=await (await fetch(`/api/report/${sessionId}`,{method:"POST"})).json();
     showReport(r.markdown||"(empty)", r.warnings);
-    if(r.usage_summary) renderUsage(r.usage_summary); loadPhase();
+    if(r.usage_summary) renderUsage(r.usage_summary);
   } finally { $("#reportBtn").textContent="Report"; $("#reportBtn").disabled=false; }
 }
 $("#reportBtn").addEventListener("click", generateReport);
@@ -3399,12 +3240,9 @@ $("#saveSettings").addEventListener("click",async()=>{
   } catch(e){ $("#setMsg").textContent="Error: "+e; }
   finally{ $("#saveSettings").textContent="Apply"; $("#saveSettings").disabled=false; }
 });
-for(const id of ["reportModal","findingModal","settingsModal"]) $("#"+id).addEventListener("click",e=>{if(e.target.id===id)$("#"+id).hidden=true;});
 
 $("#themeToggle").addEventListener("click", toggleTheme);
 applyTheme(document.documentElement.getAttribute("data-theme")||"light");
-applyLang();
-$("#phaseChip").addEventListener("click", togglePhasePop);
 
 boot();
 
