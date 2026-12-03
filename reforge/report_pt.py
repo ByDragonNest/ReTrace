@@ -238,9 +238,45 @@ def _trusted_line(text: Any) -> str:
 
 
 def _is_analyst(f: Dict[str, Any]) -> bool:
-    """Written by the analyst (origin `human`): trusted text. A record with no origin is not:
-    nothing says who wrote it."""
-    return str(f.get("origin") or "") == "human"
+    """Written by the analyst: trusted text (its Markdown is theirs, W1-10 review C5).
+
+    Decided by who wrote the text, not by the current origin alone (R1-46): the finding is the
+    analyst's AND the analyst created it, so no other writer's text can be on it (a model's
+    write on it is kept aside as `model_enrichment`, an analyzer's is held). Not trusted: a
+    record with no origin (nothing says who wrote it), a legacy record that admission stamped
+    `human` for that reason (`migrated_from_legacy`), and a record another writer created. An
+    analyst's decision (`analyst_review`) never makes a finding's text the analyst's: the
+    finding keeps its author (`intake.review_finding`), and only the reason is the analyst's."""
+    if str(f.get("origin") or "") != "human" or f.get("migrated_from_legacy"):
+        return False
+    history = [h for h in f.get("origin_history") or [] if isinstance(h, dict)]
+    return not history or str(history[0].get("origin") or "") == "human"
+
+
+#: An analyst's decision (`intake.review_finding`, W3-2), in the report's words.
+_DECISION_LABEL = {"accept": "accepted", "reject": "rejected as a false positive",
+                   "reopen": "reopened for investigation",
+                   "apply_dispute": "applied the AI model's dispute",
+                   "dismiss_dispute": "dismissed the AI model's dispute"}
+
+
+def _review(f: Dict[str, Any]) -> Dict[str, Any]:
+    review = f.get("analyst_review")
+    return review if isinstance(review, dict) and review.get("decision") in _DECISION_LABEL \
+        else {}
+
+
+def _decision_line(f: Dict[str, Any]) -> str:
+    """"Reviewed by <subject> on <date>: <reason>", labelled with the decision, or "". The
+    subject is an identifier in a code span; the reason is the analyst's own text."""
+    review = _review(f)
+    if not review:
+        return ""
+    by = _code(_ident(review.get("by"), 80)) or "an unidentified analyst"
+    when = _when(review.get("at"))
+    reason = _trusted_line(review.get("reason")) or "no reason recorded"
+    return (f"**Analyst decision ({_DECISION_LABEL[review['decision']]}).** Reviewed by {by}"
+            f"{' on ' + when if when else ''}: {reason}")
 
 
 def _owner_line(f: Dict[str, Any], value: Any, clip: int = 0) -> str:
@@ -1682,6 +1718,8 @@ def _rejection_line(f: Dict[str, Any]) -> str:
     rejection."""
     owner = {"llm": "the AI model's", "human": "the analyst's", "": "the analyst's"}.get(
         str(f.get("origin") or ""))
+    if _review(f).get("decision") in ("reject", "apply_dispute"):
+        owner = "the analyst's"           # the analyst decided the rejection (W3-2)
     line = "Engine review: no objection. A rejection is its owner's decision and the engine keeps it"
     if owner is None:
         return line + "."
@@ -1778,6 +1816,9 @@ def _provenance(f: Dict[str, Any], rv: Dict[str, Any], index: Dict[str, Any]) ->
              f"{'; declared at admission ' + _st.normalize(declared) if declared else ''}; "
              f"status authority: {authority}.")
     L.append("- " + _engine_review_line(f))
+    decision = _decision_line(f)
+    if decision:
+        L.append("- " + decision)
     if f.get("status_capped_note"):
         L.append(f"- Status capped: {_neutral(f['status_capped_note'])}.")
     if f.get("model_dispute"):
@@ -1956,6 +1997,17 @@ def _refutation(f: Dict[str, Any]) -> List[str]:
     owner = str(f.get("origin") or "")
     creator = str(history[0].get("origin") or "") if history else owner
     applied = [h for h in history if h.get("action") == "dispute_applied" and h.get("reason")]
+    review = _review(f)
+    if review.get("decision") == "reject":
+        # The analyst's own decision (W3-2): the reason is theirs, whoever wrote the finding.
+        by = _code(_ident(review.get("by"), 80)) or "an unidentified analyst"
+        L = [f"**{T['refuted_by']}:** analyst ({by}). **{T['reason_l']} (the analyst's):** "
+             f"{_trusted_line(review.get('reason')) or 'not recorded.'}"]
+        if creator != "human" or f.get("migrated_from_legacy"):
+            text = _owner_line({**f, "origin": creator}, f.get("description"))
+            if text:
+                L += ["", f"**Original description (by {_origin_label(creator)}).** {text}"]
+        return L + [""]
     L = [f"**{T['refuted_by']}:** {_origin_label(owner)}."]
     if applied:
         L[0] += (f" **{T['reason_l']} (the analyst's, applying the AI model's dispute):** "

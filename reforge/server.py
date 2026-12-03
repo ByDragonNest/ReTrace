@@ -15,10 +15,11 @@ from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse,
 from fastapi.staticfiles import StaticFiles
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import agent, audit, config, execution, model_gateway, observability, support_bundle, static_analysis, llm, bindiff, report_export, workspace
 from . import route_policy
+from . import leads as _leads
 from .identity import Permission
 from .identity import SESSION_ONLY as _SESSION_ONLY
 from . import artifacts as artifacts_mod
@@ -855,7 +856,8 @@ def require(request: Request, permission, project_id: str = ""):
 #: What a caller without a signed-in session is told when it tries one of `identity.SESSION_ONLY`
 #: (owner decision Q1 and addendum). The SPA shows a banner.
 SESSION_REQUIRED_MESSAGE = (
-    "Changing settings, granting approvals, deleting projects and the raw export need a "
+    "Changing settings, granting approvals, reviewing findings, deleting projects and the raw "
+    "export need a "
     "signed-in browser tab or the access token; loopback trust, or a session cookie without this "
     "tab's sign-in, is not enough. Open the one-time sign-in link printed where ReTrace was "
     "started in this tab, or run `retrace login` for a new one, then retry.")
@@ -2186,6 +2188,9 @@ async def load_project(pid: str, request: Request):
             "artifacts": getattr(s, "artifacts", []),
             "static_done": bool(getattr(s, "static_done", False)),
             "report_generated": bool(getattr(s, "report_generated", False)),
+            # Pending leads (LLM-first: the analyzers' results wait for the model). Without
+            # them a project with leads read "No findings yet" (W3-2).
+            "leads": _leads.leads_view(s),
             "transcript": _transcript(s)}
 
 
@@ -2775,7 +2780,108 @@ async def source_to_sink(pid: str):
     if not s:
         raise HTTPException(404, "project not found")
     from . import source_to_sink as _s2s
-    return {"chains": _s2s.from_session(s)}
+    # `located`: call sites read from the host Ghidra xref records (R2-04b), each a lead the
+    # analyst can promote (`POST .../leads/promote` with its `lead_id`). Off the event loop: it
+    # may read the records' full output.
+    located = await asyncio.to_thread(_leads.located_rows, s)
+    return {"chains": _s2s.from_session(s), "located": located}
+
+
+#: An analyst's reason for a decision: it is printed in the report next to the decision.
+REVIEW_REASON_MIN = 10
+REVIEW_REASON_MAX = 2000
+
+
+class ReviewIn(BaseModel):
+    """An analyst's decision on one finding (W3-2). `title`/`location` pick the finding when
+    two stored findings share an id; `seen_updated_at` refuses the decision when the finding
+    changed after the analyst opened it."""
+    model_config = {"extra": "forbid"}
+
+    decision: Literal["accept", "reject", "reopen", "apply_dispute", "dismiss_dispute", "uncite"]
+    reason: str = Field(..., min_length=REVIEW_REASON_MIN, max_length=REVIEW_REASON_MAX)
+    evidence_ids: list[str] = Field(default_factory=list, max_length=50)
+    title: str | None = Field(None, max_length=2000)
+    location: str | None = Field(None, max_length=2000)
+    seen_updated_at: float | None = None
+
+
+@app.post("/api/projects/{pid}/findings/{fid}/review")
+async def review_finding(pid: str, fid: str, body: ReviewIn, request: Request):
+    """Accept, reject or reopen a finding, apply or dismiss a model dispute, or remove a wrongly
+    cited evidence id, with the analyst's reason (ADR 0007 §5, W3-2).
+
+    `finding:review`, which loopback trust alone does not carry (`identity.SESSION_ONLY`): the
+    decision is recorded under the analyst's name and settles the verdict, so a local process
+    reaching the port must not be able to sign one. Written through `intake.admit()`; refused
+    with 409 while a turn runs on the project; every decision and refusal is audited.
+    """
+    from .engine import intake as _intake
+
+    actor, session = require_project(request, pid, Permission.FINDING_REVIEW)
+    subject = getattr(actor, "subject", "") or "unknown"
+    detail = {"finding_id": fid[:40], "decision": body.decision}
+    if _is_busy(session):
+        audit.record("finding.review", principal=actor, project_id=pid, outcome="refused",
+                     reason="project_busy", **detail)
+        raise APIError("project_busy", "The agent is working on this project. Your decision "
+                       "will be possible when the turn ends.", status=409)
+    reason = " ".join(body.reason.split())
+    if len(reason) < REVIEW_REASON_MIN:
+        raise APIError("validation_error", f"the reason needs at least {REVIEW_REASON_MIN} "
+                       "characters", status=422,
+                       fields=[{"loc": ["body", "reason"], "msg": "too short"}])
+    matches = [f for f in session.findings if isinstance(f, dict) and str(f.get("id")) == fid]
+    if len(matches) > 1 and (body.title is not None or body.location is not None):
+        key = session._finding_key({"title": body.title or "", "location": body.location or ""})
+        matches = [f for f in matches if session._finding_key(f) == key]
+    if not matches:
+        raise APIError("finding_not_found", "no finding with this id in the project",
+                       status=404)
+    if len(matches) > 1:
+        raise APIError("ambiguous_finding", "several findings share this id; send its title "
+                       "and location", status=409)
+    record = matches[0]
+    if body.seen_updated_at is not None and \
+            abs(float(record.get("updated_at") or 0) - body.seen_updated_at) > 1e-3:
+        audit.record("finding.review", principal=actor, project_id=pid, outcome="refused",
+                     reason="finding_changed", **detail)
+        raise APIError("finding_changed", "The finding changed after you opened it. Read it "
+                       "again, then decide.", status=409)
+    import copy
+
+    before = copy.deepcopy(record)
+    try:
+        outcome = await asyncio.to_thread(
+            session.review_finding, record, decision=body.decision, reason=reason,
+            reviewer=subject, reviewer_name=getattr(actor, "display_name", "") or "",
+            evidence_ids=list(body.evidence_ids))
+    except _intake.FindingRejected as exc:
+        audit.record("finding.review", principal=actor, project_id=pid, outcome="refused",
+                     reason=exc.field or "rejected", **detail)
+        raise APIError("review_refused", str(exc), status=422,
+                       fields=[{"loc": ["body", exc.field or "decision"], "msg": exc.reason}]
+                       ) from exc
+    try:
+        session.persist()
+    except Exception as exc:  # noqa: BLE001 - whatever failed, the decision must not stand
+        record.clear()
+        record.update(before)
+        audit.record("finding.review", principal=actor, project_id=pid, outcome="rolled_back",
+                     error=type(exc).__name__, **detail)
+        from . import db as _db
+        if isinstance(exc, _db.StaleWrite):
+            raise APIError("stale_write", "The project changed underneath this decision; "
+                           "reload it and decide again.", status=409) from None
+        raise APIError("review_not_saved", "The decision could not be saved; nothing changed. "
+                       "Try again.", status=503) from None
+    # The reason's text stays on the finding; the audit trail outlives the project, so it gets
+    # the decision, the statuses and the reason's length only.
+    audit.record("finding.review", principal=actor, project_id=pid, outcome="ok",
+                 previous_status=outcome.get("previous_status"), status=outcome.get("status"),
+                 reason_chars=len(reason), evidence_ids=list(body.evidence_ids)[:10], **detail)
+    await session.emit("finding", finding=dict(record), updated=True)
+    return {"finding": record, "outcome": outcome}
 
 
 class GraphDiffIn(BaseModel):
