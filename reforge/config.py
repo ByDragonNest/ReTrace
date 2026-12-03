@@ -356,6 +356,7 @@ def _export() -> None:
         TOOL_BREAKER_COOLDOWN=s.tool_breaker_cooldown,
         LOG_FORMAT=s.log_format,
         VERBOSE=s.verbose,
+        API_DOCS=s.api_docs,
         LOG_LEVEL=s.effective_log_level,
         NEO4J_ENABLED=s.neo4j_enabled,
         NEO4J_URI=s.neo4j_uri,

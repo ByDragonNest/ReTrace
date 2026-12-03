@@ -287,7 +287,7 @@ function findingsBreakdownHtml(snap) {
     const w = total ? Math.round((n / total) * 100) : 0;
     return `<div class="sev-row ${n ? "" : "zero"}">
       <span class="sev-k sev-${band}">${titleCase(band)}</span>
-      <span class="sev-bar"><span class="sev-fill sev-${band}" style="width:${w}%"></span></span>
+      <span class="sev-bar"><span class="sev-fill sev-${band}" data-w="${w}"></span></span>
       <span class="sev-n">${n}</span>
     </div>`;
   }).join("");
