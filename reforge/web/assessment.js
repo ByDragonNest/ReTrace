@@ -170,7 +170,9 @@ function heroHtml(snap) {
       ${tileHtml("Vulnerabilities", `${confirmed} <span class="tile-of">of ${vulnTotal}</span>`,
                  "Confirmed out of all recorded vulnerabilities. Hardening gaps and informational "
                  + "signals are counted separately.",
-                 vulnTotal ? "confirmed" : "none recorded")}
+                 // The engine view's own count (`report_view`), the same the report prints.
+                 vulnTotal ? "confirmed" + (c.engine_disagreements
+                   ? ` · ${c.engine_disagreements} contested by the engine` : "") : "none recorded")}
       ${tileHtml("Attack surface", num(snap.attack_surface.signal_count),
                  "Dangerous sinks plus untrusted input sources, mapped from the import table. Attack "
                  + "surface is where to look, not a count of defects.",

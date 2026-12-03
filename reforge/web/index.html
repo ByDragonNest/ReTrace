@@ -252,11 +252,12 @@
         </select>
         <select id="fClass" class="tm-select" aria-label="Finding class filter">
           <option value="">All classes</option>
-          <option value="vulnerability">Vulnerabilities</option>
+          <option value="vulnerability" selected>Vulnerabilities</option>
           <option value="hardening">Hardening weaknesses</option>
           <option value="informational">Informational</option>
           <option value="rejected">Rejected</option>
         </select>
+        <button id="fEngine" class="btn-sm f-toggle" type="button" aria-pressed="false" title="Only the findings whose stored status the engine's review disagrees with">Engine disagrees</button>
       </div>
       <div id="findingsList" class="findings-grid"></div>
     </section>
@@ -393,7 +394,7 @@
     <!-- EVIDENCE -->
     <section id="view-evidence" class="view scroll">
       <div class="view-head"><div><h2>Evidence</h2><p>Each evidence item has a stable ID (E-NNNN) and records which tool/source produced it. Findings cite it through <code>evidence_refs</code>.</p></div></div>
-      <div class="ev-filter"><input id="evSearch" class="field-in" placeholder="filter by ID, source, location, text..."><button id="evLocalAi" class="btn-sm" type="button" title="Summarise the filtered evidence with the local model"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-sparkle"/></svg>Local AI</button></div>
+      <div class="ev-filter"><input id="evSearch" class="field-in" type="search" placeholder="E-0003 for one record, or filter by source, location, text..." aria-label="Filter evidence"><button id="evLocalAi" class="btn-sm" type="button" title="Summarise the filtered evidence with the local model"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-sparkle"/></svg>Local AI</button></div>
       <div id="evAiOut" class="local-ai-out" hidden></div>
       <div id="evidenceList" class="evidence-list"><div class="findings-empty">No evidence yet.</div></div>
     </section>

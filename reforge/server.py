@@ -2458,6 +2458,12 @@ async def list_evidence(pid: str, request: Request, contains: str = "",
             # harness gets the id, the tool, where and by whom, not that line (round 2).
             fields = tuple(f for f in fields if f != "summary")
         rows = [{k: e.get(k) for k in fields} for e in rows]
+    else:
+        # Which stored findings cite each record (derived on every read, never stored): the
+        # reverse question "what does this decompilation support?" (W3-3). Copies: the stored
+        # records are not touched. The summary view keeps its fixed shape.
+        cited = cited_by(s)
+        rows = [{**e, "cited_by": cited.get(str(e.get("id")), [])} for e in rows]
     if contains:
         needle = contains.lower()
         if harness_caller:
@@ -2470,6 +2476,80 @@ async def list_evidence(pid: str, request: Request, contains: str = "",
     if limit:
         rows = rows[:limit]
     return {"evidence": rows}
+
+
+def cited_by(session) -> dict:
+    """{evidence id: [finding id, ...]} over the STORED findings' `evidence_refs`, in finding
+    order. The SPA lists stored findings, so this is the answer its links can open; the report's
+    own "Cited by" reads the report view instead (`report_pt.cited_evidence`). An id an analyst
+    removed (`analyst_uncited`) is no longer in `evidence_refs` and is not listed."""
+    out: dict = {}
+    for f in getattr(session, "findings", None) or []:
+        if not isinstance(f, dict):
+            continue
+        fid = str(f.get("id") or "")
+        refs = f.get("evidence_refs")
+        for r in refs if isinstance(refs, list) else []:
+            ids = out.setdefault(str(r), [])
+            if fid and fid not in ids:
+                ids.append(fid)
+    return out
+
+
+#: An evidence id as `Session.add_evidence` writes it (ASCII digits only).
+_EVIDENCE_ID_RE = re.compile(r"E-[0-9]{1,8}")
+#: Most characters of one record's full output the raw route returns. The bridge accepts a
+#: posted output up to 400,000 characters and the agent stores what a tool returned (capped at
+#: `TOOL_OUTPUT_MAX_CHARS`), so this is a ceiling for a damaged or hand-edited file, not a cut
+#: a real record meets.
+EVIDENCE_RAW_MAX_CHARS = 1_000_000
+
+
+@app.get("/api/projects/{pid}/evidence/{eid}/raw")
+async def evidence_raw(pid: str, eid: str, request: Request):
+    """The full stored output of one evidence record: what "Show full output" reads in the case
+    file (W3-3). The list carries an excerpt of at most 1,500 characters; a decompiled function
+    that proves a path is often longer.
+
+    Project-scoped like every project route (`require_project`: a project the caller cannot see
+    is a 404). The file is read from the project's own evidence directory, by the record's id,
+    never from a path in the record or the request (`agent.stored_output_file`). A record whose
+    output was short enough to keep inline has no file: 404 `raw_not_kept`, and the excerpt in
+    the list is then the whole output when the record is not marked truncated.
+
+    Redaction: the ingest profile with the project's fingerprint key, the profile the output was
+    stored with (`agent._evidence_redact`, the bridge's `redact(..., "ingest")`). Raw tool output
+    IS the evidence, so the outbound profile, which masks hex runs, digests and long tokens, would
+    destroy the proof (W1-5); ingest keeps them and replaces passwords, keys and tokens with their
+    keyed fingerprint, so a masked value still matches the same value in the excerpt, the report's
+    Appendix B and the hand-off export. The pass runs again on every read (it is idempotent): a
+    record stored before W1-5, or written by an older rule set, is served under today's rules.
+    The external harness reads it through the egress gate like the evidence list (outbound
+    redaction and a data-class decision on top).
+    """
+    _actor, s = require_project(request, pid, Permission.PROJECT_READ)
+    if not _EVIDENCE_ID_RE.fullmatch(eid or ""):
+        raise APIError("evidence_not_found", "No such evidence record in this project.", 404)
+    rec = next((e for e in getattr(s, "evidence", None) or []
+                if isinstance(e, dict) and str(e.get("id")) == eid), None)
+    if rec is None:
+        raise APIError("evidence_not_found",
+                       f"{eid}: no such evidence record in this project.", 404)
+    got = await asyncio.to_thread(agent.stored_output_file, s, rec, EVIDENCE_RAW_MAX_CHARS)
+    if got is None:
+        raise APIError(
+            "raw_not_kept",
+            f"The full output was not kept for {eid}: outputs short enough to keep inline are "
+            "stored as the excerpt only.", 404)
+    text, complete = got
+
+    def _masked() -> str:
+        from .redact import project_key, redact as _redact
+        return _redact(text, profile="ingest", fp_key=project_key(pid))
+
+    text = await asyncio.to_thread(_masked)
+    return {"id": eid, "tool_name": rec.get("tool_name") or "", "text": text, "chars": len(text),
+            "complete": bool(complete), "redaction": "ingest"}
 
 
 @app.get("/api/tools")
