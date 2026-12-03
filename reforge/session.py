@@ -4,12 +4,86 @@ Projects are persisted in SQLite and mirrored to JSON files for compatibility/ex
 """
 import asyncio
 import json
+import os
+import secrets
+import stat
 import time
 import uuid
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from . import config
 from . import execution as _execution
+
+# A project's stored tool outputs (`<project>/evidence/E-NNNN.txt`) are read and written without
+# following a link (W3-3 security review): the evidence directory is opened with O_NOFOLLOW and
+# the file relative to it, so a symlink or a hard link planted at E-NNNN.txt can neither make the
+# raw route serve a file outside the project nor make a write land in one.
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_AT_SUPPORTED = bool(_NOFOLLOW and _DIRECTORY and os.open in os.supports_dir_fd
+                     and os.replace in getattr(os, "supports_dir_fd", set()))
+
+
+def _open_dir_nofollow(folder: Path) -> int:
+    return os.open(str(folder), os.O_RDONLY | _DIRECTORY | _NOFOLLOW)
+
+
+def open_evidence_file(folder: Path, name: str) -> Optional[int]:
+    """A read-only fd of `folder/name`, or None when either is a link, the file is not a
+    regular file, or it has another hard link (st_nlink != 1). The caller closes the fd."""
+    try:
+        if _AT_SUPPORTED:
+            dfd = _open_dir_nofollow(folder)
+            try:
+                fd = os.open(name, os.O_RDONLY | _NOFOLLOW, dir_fd=dfd)
+            finally:
+                os.close(dfd)
+        else:                                    # no *at() calls (Windows): path checks only
+            path = folder / name
+            if folder.is_symlink() or path.is_symlink():
+                return None
+            fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        os.close(fd)
+        return None
+    return fd
+
+
+def write_evidence_file(folder: Path, name: str, text: str) -> None:
+    """Write `folder/name` as a new file: a temporary created with O_CREAT|O_EXCL|O_NOFOLLOW in
+    the (unfollowed) directory, then renamed over `name`. A symlink or hard link planted at
+    `name` is replaced, never written through. Raises OSError on failure."""
+    tmp = f".{name}.{secrets.token_hex(6)}.tmp"
+    data = text.encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW | getattr(os, "O_BINARY", 0)
+    if _AT_SUPPORTED:
+        dfd = _open_dir_nofollow(folder)
+        try:
+            fd = os.open(tmp, flags, 0o600, dir_fd=dfd)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data)
+            except BaseException:
+                os.unlink(tmp, dir_fd=dfd)
+                raise
+            os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        finally:
+            os.close(dfd)
+        return
+    if folder.is_symlink():
+        raise OSError("the evidence directory is a link")
+    fd = os.open(str(folder / tmp), flags, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+    os.replace(str(folder / tmp), str(folder / name))
 
 
 class Session:
@@ -272,13 +346,15 @@ class Session:
         self._ev_seq += 1
         eid = f"E-{self._ev_seq:04d}"
         rec = {"id": eid, "ts": time.time(), **ev}
-        if raw_full and len(raw_full) > min(2000, max(0, int(store_over))):
+        # Kept whenever the excerpt cannot hold it all (W3-3: an output of 1,501 to 2,000
+        # characters was cut to its excerpt and its rest was lost).
+        if raw_full and len(raw_full) > min(_evidence.EXCERPT_CAP, max(0, int(store_over))):
             try:
                 from . import workspace
                 d = workspace.project_dir(self.id) / "evidence"   # refuses a deleted project
                 d.mkdir(parents=True, exist_ok=True)
                 p = d / f"{eid}.txt"
-                p.write_text(raw_full, encoding="utf-8")
+                write_evidence_file(d, p.name, raw_full)
                 if workspace.is_deleted(self.id):
                     # Deleted while this was being written: do not leave it behind.
                     p.unlink(missing_ok=True)

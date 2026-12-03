@@ -340,6 +340,41 @@ severity, and its CVSS vector.
   owner's decision. An analyst prose edit route does not exist; if one is added, it must record
   per-field authorship so the report keeps labelling the fields the analyst did not write.
 
+## Implementation notes (W3-3: case file, one verdict, proof first)
+- The SPA shows one status, the stored one, everywhere (list, case file). The engine's review
+  (rule 6) is shown beside it and labelled: from `GET .../validate-findings` (computed now with the
+  project's evidence), or from the stored `deterministic_review` until that is loaded. The
+  validator's own category (`SUSPICIOUS`, `NEEDS_DYNAMIC_VALIDATION`, "exportable") is no longer a
+  second status in the UI; its warnings are listed as "What would strengthen it", without the
+  source-to-sink and runtime items for hardening and informational findings.
+- `finding_validator.validate_session` keys its results (`by_id`, id -> index, only for an id one
+  stored finding has) and each result carries the finding's title and location and `report`: the
+  report bucket, the report's CVSS line (`report_pt.cvss_assessment`, R1-29: the SPA no longer
+  reads the dropped `cvss` field), and what report-time deduplication merged into it or kept apart
+  from it (`merged`, `merged_into`, `related`, R1-10).
+- `GET /api/projects/{pid}/evidence/{eid}/raw` (`project:read`, `require_project`, egress class
+  `derived` for the harness) returns one record's full stored output, read from the project's own
+  evidence directory by id (`agent.stored_output_file`), never from `raw_ref` or the request; 404
+  `raw_not_kept` when the output was kept inline only. Redaction: the ingest profile with the
+  project's fingerprint key, applied again on every read (idempotent). Raw tool output is the
+  evidence, so the outbound profile (hex runs, digests, long tokens) would destroy the proof; ingest
+  is the profile the output was stored with, the one the excerpt, Appendix B and the hand-off
+  export carry, so a masked value matches across all of them, and a record stored before W1-5 is
+  served under today's rules. For the external harness the egress gate adds outbound redaction
+  and classes the answer: the route's least class is `derived`, and an answer over 8,000
+  characters (`model_gateway.BULK_EXTRACT_CHARS`) is classed `artifact_bytes`, so under the
+  `frontier` profile a long output can leave in full (outbound-redacted); under `hybrid` and
+  `local_only` every answer of the route is withheld, whatever its length.
+- The file is opened without following a link: the evidence directory with
+  O_DIRECTORY|O_NOFOLLOW, the file relative to it with O_NOFOLLOW, then `fstat` must show a
+  regular file with one hard link (`session.open_evidence_file`). `Session.add_evidence` writes it
+  as a new temporary (O_CREAT|O_EXCL|O_NOFOLLOW) renamed over the name, so a link planted at
+  `E-NNNN.txt` is replaced, never written through, and it keeps the full output whenever it is
+  longer than the excerpt (1,500 characters; before, outputs of 1,501 to 2,000 characters lost
+  their rest).
+- `GET .../evidence` adds `cited_by` (stored finding ids citing each record, derived on read) to
+  the full view; the `view=summary` shape is unchanged.
+
 ## Consequences
 - Some stored findings will be re-derived on their next update and may drop in status. No
   migration is run on load: findings already carrying the admission stamp are left as stored

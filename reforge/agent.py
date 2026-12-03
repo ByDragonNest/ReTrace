@@ -4,6 +4,7 @@ Emits UI status events and verbose terminal logs so you can see what the model d
 """
 import json
 import logging
+import os
 import asyncio
 import re
 import secrets
@@ -1654,27 +1655,44 @@ def _stored_output(session, rec: Dict[str, Any]) -> tuple:
     a `raw_ref` from an imported or edited project must not name a file elsewhere. A symlinked
     evidence directory or file, a path outside the directory or a deleted project is refused
     (read as the excerpt)."""
-    from . import workspace
     excerpt = str(rec.get("raw_excerpt") or rec.get("summary") or "")
     if not rec.get("raw_ref"):
         return excerpt, not rec.get("truncated")
+    got = stored_output_file(session, rec)
+    return got if got is not None else (excerpt, False)
+
+
+def stored_output_file(session, rec: Dict[str, Any], limit: Optional[int] = None):
+    """(text, complete) from the stored full-output file of one evidence record of THIS project,
+    or None when it has none or the file is refused (the rules of `_stored_output`). At most
+    `limit` characters (default: the tool-output cap plus slack); `complete` is false when the
+    file goes on past them. Also read by `GET /api/projects/{pid}/evidence/{eid}/raw` (W3-3)."""
+    from . import workspace
+    from .session import open_evidence_file
+    if not rec.get("raw_ref"):
+        return None
+    eid = str(rec.get("id") or "")
+    if not _EVIDENCE_ID.fullmatch(eid):
+        return None
     try:
         project = workspace.project_dir(session.id)
-        folder = project / "evidence"
-        if project.is_symlink() or folder.is_symlink():
-            return excerpt, False
-        base = folder.resolve()
-        path = base / f"{rec['id']}.txt"
-        if path.is_symlink() or not path.resolve().is_relative_to(base) or not path.is_file():
-            return excerpt, False
-        limit = int(getattr(config, "TOOL_OUTPUT_MAX_CHARS", 200000) or 200000) + _READ_FILE_SLACK
-        with path.open("r", encoding="utf-8", errors="replace") as fh:
+        if project.is_symlink():
+            return None
+        # Opened without following a link, and refused unless it is a regular file with a single
+        # hard link (`session.open_evidence_file`): no check-then-open window.
+        fd = open_evidence_file(project / "evidence", f"{eid}.txt")
+        if fd is None:
+            return None
+        if limit is None:
+            limit = (int(getattr(config, "TOOL_OUTPUT_MAX_CHARS", 200000) or 200000)
+                     + _READ_FILE_SLACK)
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
             text = fh.read(limit)
         return text, len(text) < limit
     except Exception as exc:  # noqa: BLE001 - unreadable: the excerpt is what there is
         log.warning("[%s] stored output of %s unreadable (%s)", session.id, rec.get("id"),
                     type(exc).__name__)
-        return excerpt, False
+        return None
 
 
 def _int_arg(value: Any, default: int) -> int:

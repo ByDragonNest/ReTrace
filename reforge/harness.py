@@ -248,6 +248,7 @@ ROUTE_CLASSES: Dict[Tuple[str, str], Tuple[str, bool]] = {
     ("GET", "/api/projects/{pid}"): (DERIVED, False),                   # strings, imports, ...
     ("GET", "/api/projects/{pid}/artifacts"): (DERIVED, False),
     ("GET", "/api/projects/{pid}/evidence"): (DERIVED, False),          # see EVIDENCE_SUMMARY
+    ("GET", "/api/projects/{pid}/evidence/{eid}/raw"): (DERIVED, False),  # full tool output
     ("GET", "/api/projects/{pid}/strings"): (DERIVED, False),
     ("GET", "/api/projects/{pid}/toollog"): (DERIVED, False),
     ("GET", "/api/projects/{pid}/graph"): (DERIVED, False),

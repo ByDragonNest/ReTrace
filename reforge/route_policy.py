@@ -53,6 +53,8 @@ ROUTE_PERMISSIONS: Dict[Tuple[str, str], Policy] = {
     ("GET", "/api/projects/{pid}/artifacts"): Permission.PROJECT_READ.value,
     ("GET", "/api/projects/{pid}/assessment"): Permission.PROJECT_READ.value,
     ("GET", "/api/projects/{pid}/evidence"): Permission.PROJECT_READ.value,
+    # The full stored output of one record (W3-3): the same data class as the excerpt above.
+    ("GET", "/api/projects/{pid}/evidence/{eid}/raw"): Permission.PROJECT_READ.value,
     ("GET", "/api/projects/{pid}/graph"): Permission.PROJECT_READ.value,
     ("GET", "/api/projects/{pid}/graph/summary"): Permission.PROJECT_READ.value,
     ("GET", "/api/projects/{pid}/graph/runtime"): Permission.PROJECT_READ.value,
