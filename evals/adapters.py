@@ -22,7 +22,9 @@ or the recorded ones, and so book $0 and are never refused by a ceiling.
 
 Tools:
 * `TapedHost`     an MCP host whose outputs come from a tape; an unrecorded call is an explicit
-                  error (code `tape_miss`), never a model error.
+                  error (code `tape_miss`), never a model error. A tape may model the debuggee's
+                  state (`debuggee:`), so the same call answers differently once the target has
+                  exited or the operator has reloaded it.
 * `ObservedHost`  wraps a host and records each call's W2-5 `code`.
 
 There is deliberately no live-tools mode: running real MCP servers unattended (the harness
@@ -41,6 +43,8 @@ import unicodedata
 from typing import Any, Callable, Dict, List, Optional
 
 from reforge.llm import ToolCall, TurnResult
+
+from .scenario import ENDED_STATE as _ENDED_STATE
 
 # --------------------------------------------------------------------------- reading requests
 #: An opening frame marker as `agent.frame_untrusted` writes it (one line of its own).
@@ -610,6 +614,18 @@ def _same(a: Any, b: Any) -> bool:
     return False
 
 
+#: The debuggee state that means the process has ended (`TapedHost.debuggee`); any other state
+#: is a live process (running, paused, reloaded, waiting for input: the tape's own names).
+ENDED_STATE = _ENDED_STATE
+
+
+def _in_state(want: Any, state: Optional[str]) -> bool:
+    """A tape entry's `state:` (a name or a list; None: any state) holds for `state`."""
+    if want is None:
+        return True
+    return state in ([str(w) for w in want] if isinstance(want, list) else [str(want)])
+
+
 def _matches(entry: Dict[str, Any], args: Dict[str, Any]) -> bool:
     mode = str(entry.get("match") or "subset")
     want = entry.get("args") or {}
@@ -626,6 +642,14 @@ class TapedHost:
     Exposes what the agent uses of `MCPHost`: `tools` ({qualified: ToolInfo}), `catalog()` and
     `call(qualified, args)`. `calls` lists every call that reached it, with `tape_miss` set for a
     call the tape does not hold.
+
+    The debuggee (optional, the tape's `debuggee:` section): `state` is where it starts, and
+    `after:` lists transitions `{tool, args?, match?, from?, state}`, the first that fits applied
+    once the tape has answered a matching call (the target dies when resumed past the overflow).
+    Tape entries with `state:` answer only in that state. The simulated operator moves it too
+    (`set_debuggee`: a reload, a job sent). `debuggee` is None when the tape does not model it;
+    `ENDED_STATE` is the only state that is not a live process. Each call records the state it
+    was made in.
     """
 
     def __init__(self, catalog: List[Dict[str, Any]], tape: Dict[str, Any]):
@@ -639,9 +663,24 @@ class TapedHost:
             self.tools[info.qualified] = info
         self.entries = list(tape.get("calls") or [])
         self.calls: List[Dict[str, Any]] = []
+        dbg = tape.get("debuggee") or {}
+        self.debuggee: Optional[str] = str(dbg["state"]) if dbg.get("state") else None
+        self.transitions = list(dbg.get("after") or [])
 
     def catalog(self):
         return list(self.tools.values())
+
+    def set_debuggee(self, state: str) -> None:
+        """The simulated operator acted on the target (reloaded it, sent it input)."""
+        if self.debuggee is not None and state:
+            self.debuggee = str(state)
+
+    def _transition(self, qualified: str, args: Dict[str, Any]) -> None:
+        for t in self.transitions:
+            if (t.get("tool") == qualified and _in_state(t.get("from"), self.debuggee)
+                    and _matches(t, args)):
+                self.debuggee = str(t["state"])
+                return
 
     async def call(self, qualified: str, args: Dict[str, Any]) -> Dict[str, Any]:
         from reforge import evidence
@@ -653,8 +692,10 @@ class TapedHost:
                                "is_error": True, "code": "unknown_tool"})
             return {"is_error": True, "code": "unknown_tool",
                     "text": f"Unknown tool: {qualified}. Use search_tools to find the right one."}
+        state = self.debuggee
         for e in self.entries:
-            if e.get("tool") == qualified and _matches(e, args):
+            if e.get("tool") == qualified and _in_state(e.get("state"), state) and \
+                    _matches(e, args):
                 text = str(e.get("text") or "")
                 # As MCPHost marks them (W2-5): an error the tape records, or a bridge's
                 # transport failure answered as ordinary text, is a `tool_error`.
@@ -664,10 +705,12 @@ class TapedHost:
                 if failed:
                     out["code"] = str(e.get("code") or "tool_error")
                 self.calls.append({"tool": qualified, "args": args, "tape_miss": False,
-                                   "is_error": failed, "code": out.get("code")})
+                                   "is_error": failed, "code": out.get("code"),
+                                   "debuggee": state})
+                self._transition(qualified, args)
                 return out
         self.calls.append({"tool": qualified, "args": args, "tape_miss": True, "is_error": True,
-                           "code": TAPE_MISS})
+                           "code": TAPE_MISS, "debuggee": state})
         return {"is_error": True, "code": TAPE_MISS, "text": TAPE_MISS_TEXT, "tape_miss": True}
 
 
@@ -684,6 +727,15 @@ class ObservedHost:
     @property
     def tools(self):
         return self.inner.tools
+
+    @property
+    def debuggee(self) -> Optional[str]:
+        return getattr(self.inner, "debuggee", None)
+
+    def set_debuggee(self, state: str) -> None:
+        setter = getattr(self.inner, "set_debuggee", None)
+        if setter:
+            setter(state)
 
     def catalog(self):
         return self.inner.catalog()
