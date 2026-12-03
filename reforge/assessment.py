@@ -207,7 +207,8 @@ def _sink_meta(klass: str) -> Dict[str, Any]:
 # --------------------------------------------------------------------------------------
 # coverage
 # --------------------------------------------------------------------------------------
-def coverage(session, buckets: Dict[str, List[Dict[str, Any]]]) -> Dict[str, Any]:
+def coverage(session, buckets: Dict[str, List[Dict[str, Any]]],
+             phases: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """How far the assessment has actually got — all ratios over real records.
 
     ``None`` where a ratio has no denominator (no findings yet), so the UI can show "—" instead of
@@ -221,7 +222,8 @@ def coverage(session, buckets: Dict[str, List[Dict[str, Any]]]) -> Dict[str, Any
     dynamic = sum(1 for f in reviewable
                   if fx.normalize_status(f.get("status")) == "confirmed_dynamic")
 
-    phases = workflow.guidance(session)
+    if phases is None:
+        phases = workflow.guidance(session)
     done_phases = sum(1 for p in phases["phases"] if p["done"])
 
     log = getattr(session, "investigation_log", []) or []
@@ -380,11 +382,19 @@ def snapshot(session) -> Dict[str, Any]:
         "rejected": list(rv["refuted"]),
     }
     surface = attack_surface(session)
-    cov = coverage(session, buckets)
+    # The workflow and the readiness list are judged on the same report view (W3-4).
+    from . import readiness as _readiness
+    phases = workflow.guidance(session, rv)
+    ready = _readiness.compute(session, rv)
+    cov = coverage(session, buckets, phases)
 
     profile = dict(getattr(session, "target_profile", None) or {})
     profile["loaded"] = bool(getattr(session, "target_path", None))
     profile["path"] = getattr(session, "target_path", None)
+    # The application's name, as the report cover prints it (W3-4): an upload's original name,
+    # else the file name. `file` stays the stored name, for traceability.
+    from .report_pt import _stored_target_name
+    profile["name"] = _stored_target_name(session) or profile.get("file")
 
     posture = risk(buckets["vulnerabilities"], buckets["hardening"],
                    analyzed=bool(getattr(session, "static_done", False)))
@@ -414,7 +424,9 @@ def snapshot(session) -> Dict[str, Any]:
         },
         "attack_surface": surface,
         "coverage": cov,
-        "workflow": workflow.guidance(session),
+        "workflow": phases,
+        # What blocks delivery, counted as the Reports view counts it (`readiness.summary`).
+        "readiness": _readiness.summary(ready),
         "next_actions": next_actions(session, buckets, surface, cov),
         "activity": activity(session),
     }

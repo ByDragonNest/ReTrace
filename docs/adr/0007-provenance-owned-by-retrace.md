@@ -375,6 +375,47 @@ severity, and its CVSS vector.
 - `GET .../evidence` adds `cited_by` (stored finding ids citing each record, derived on read) to
   the full view; the `view=summary` shape is unchanged.
 
+## Implementation notes (W3-4: report readiness)
+- One list, `reforge/readiness.py` (`compute`, `summary`, `warnings`), built on
+  `report_pt.report_view`: only confirmed vulnerabilities and unconfirmed leads are judged;
+  refuted hypotheses and observations never block; hardening is one advisory count. The
+  Overview tile (`assessment.snapshot()["readiness"]`), `GET /api/projects/{pid}/report/readiness`
+  (`project:read`; harness class `findings`, known shape: titles, statuses and bands plus fixed
+  wording, the same data as `validate-findings`), the preview banner (`POST /api/report/{id}`
+  returns `readiness`), `GET /api/report/{id}/validate`, the report job and the workflow's
+  validation phase all read it (R1-22: none of them runs `findings.validate` on stored statuses
+  any more; `findings.validate` stays for the report's own appendix, over the view).
+- **What blocks** (per report entry): `unjudged`, an unconfirmed lead not `intake.decided`;
+  `contested`, `adapter.disagrees` and not decided; `dispute`, a pending `model_dispute`
+  (decided or not: applying or dismissing it is the decision); `no_evidence`; `no_location`
+  (HIGH/CRITICAL without a precise location). The last two are not lifted by a decision, since
+  a decision asserts no proof and supplies no place (W3-2 notes).
+- **"Contested" is defined by this ADR's two authorities, not by the absence of a person.** It
+  is the engine's verdict (rule 6) disagreeing with the status the report prints, with no
+  analyst decision settling it (rule 5), or a model's proposal on a finding it may not change
+  waiting for `finding:review` (rule 4). A confirmed finding the engine agrees with and no
+  analyst reviewed is advice (`unreviewed`), not a blocker: the model owns judgement and ReTrace
+  owns provenance, so requiring a person on every evidence-backed confirmation would make the
+  analyst the finder. Under deterministic authority `agrees` is always true, so nothing is
+  contested there; a gated claim is an unconfirmed lead and blocks as `unjudged`.
+- Advice: `unreviewed`, `single_source`, `capped` (`status_capped_note`), `decided_over_engine`,
+  and project-level `no_confirmed`, `coverage_limit`, `truncated`, `hardening`.
+- Messages are fixed wording with canonical statuses and bands: no finding text, engine reason or
+  model reason is quoted (the title travels in its own field), so the list carries no
+  target- or model-written sentence into ReTrace's own.
+- Each finding item names the stored finding behind its report entry (`open`: id, title,
+  location). `_engine_view` tags each copy with its stored index (`report_pt.STORED_INDEX`);
+  `report_view` removes the tag and returns `stored` ({view id: index}).
+- The workflow (`workflow.snapshot(session, rv=None)`) judges candidates, confirmed and
+  unconfirmed findings on the report view, and the validation phase is done when the report
+  exists and nothing blocks.
+- The application's name: `POST .../upload` records the original file name under the stored
+  name (`Session.upload_names`, one clean line, last 200 kept); `POST .../target` sets
+  `Session.target_name` only when the path is one of this project's own uploads. The report
+  cover, the scope table's "Application" row, the Overview and the case file print it; the
+  scope table keeps "Stored artefact" (`A-....bin`) for traceability. SARIF and CycloneDX keep
+  the artefact's file name (it locates the file the results are about).
+
 ## Consequences
 - Some stored findings will be re-derived on their next update and may drop in status. No
   migration is run on load: findings already carrying the admission stamp are left as stored

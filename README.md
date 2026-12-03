@@ -492,6 +492,12 @@ truth):
   `…/graph/unvalidated-sinks`, `…/graph/weak-findings`. UI: **Evidence Graph** tab.
 - **Finding Validator** (`reforge/finding_validator.py`) — LLM-independent status gating with a
   confidence score and explicit warnings. API: `GET /api/projects/{pid}/validate-findings`.
+- **Report readiness** (`reforge/readiness.py`) — one list of what blocks delivery (unjudged
+  leads, findings the engine contests with no analyst decision, pending model proposals, no
+  evidence, HIGH/CRITICAL without a location) and what is only advice, computed from the
+  report's own view. API: `GET /api/projects/{pid}/report/readiness`. UI: the **Overview**
+  tile, **Reports & exports** ("Ready to deliver?", one click to each case file) and the report
+  preview.
 - **Source→sink engine** (`reforge/source_to_sink.py`) — structured, semi-deterministic dataflow
   model. `build_candidate_chains()` proposes low-confidence chains from sources × sinks;
   `refine_chain()` adds the real call site; `confirm_chain()` raises confidence on dynamic

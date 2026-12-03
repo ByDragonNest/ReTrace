@@ -5,9 +5,8 @@ suggestions. Completion is judged **deterministically** from the session state (
 static baseline) — not by the LLM. The current phase is the first not-yet-complete phase, unless the
 analyst pins one manually (session.phase). This guides the agent and is shown in the UI.
 """
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
-from . import findings as fx
 
 _SINK_TYPES = {"mem_copy", "format", "unbounded", "exec", "load", "alloc_int", "file"}
 
@@ -24,8 +23,19 @@ def s_components(ev_sources, tool_names) -> bool:
     return bool(ev_sources & {"floss"}) or any(t in tool_names for t in _INVENTORY_TOOLS)
 
 
-def snapshot(session) -> Dict[str, Any]:
+def snapshot(session, rv: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """The facts the phases are judged on. The judgements about findings (candidates, confirmed,
+    still to settle) are read from the report view (`report_pt.report_view`, given as `rv` or
+    computed here) and the readiness list built on it, not from stored statuses (W3-4, R1-22):
+    under LLM authority a stored CONFIRMED the engine contests, or a capped one, used to complete
+    the exploitability phase while the report listed it as a lead."""
     F = getattr(session, "findings", []) or []
+    from . import readiness as _readiness
+    from .engine import intake as _intake
+    if rv is None:
+        from .report_pt import report_view
+        rv = report_view(session)
+    ready = _readiness.compute(session, rv)
     E = getattr(session, "evidence", []) or []
     ev_sources = {(e.get("source") or "").lower() for e in E}
     ev_tools = " ".join((e.get("tool_name") or "") + " " + (e.get("summary") or "") for e in E).lower()
@@ -63,12 +73,17 @@ def snapshot(session) -> Dict[str, Any]:
         "imports_reviewed": "import" in tool_names or "import" in ev_tools,
         "attack_surface": "attack_surface" in ev_tools or "attack_surface" in tool_names
                           or any(f.get("vuln_type") in _SINK_TYPES for f in investigated_findings),
-        "vuln_candidates": [f for f in F if fx.category(f) in ("tentative", "confirmed")
-                            and f.get("vuln_type") not in ("hardening",)],
-        "confirmed": [f for f in F if fx.category(f) == "confirmed"],
+        # The report's buckets: confirmed vulnerabilities and unconfirmed leads (hardening and
+        # informational items are observations there).
+        "vuln_candidates": list(rv.get("confirmed") or []) + list(rv.get("unconfirmed") or []),
+        "confirmed": list(rv.get("confirmed") or []),
         "dynamic_evidence": bool(dyn_sources & {"x64dbg", "dynamic_analysis", "procmon"})
                             or any(s in dyn_tool_names for s in ("x64dbg", "procmon")),
-        "tentative": [f for f in F if fx.category(f) == "tentative"],
+        # Leads no analyst has decided (readiness `unjudged`).
+        "tentative": [f for f in rv.get("unconfirmed") or [] if not _intake.decided(f)],
+        # Report entries that block delivery (`readiness.compute`): the validation phase is done
+        # when the report exists and nothing blocks it, the count the Reports view shows.
+        "blocking": ready["counts"]["blocking"],
         "report_generated": bool(getattr(session, "report_generated", False)),
         "n_vuln": len(vuln),
     }
@@ -125,7 +140,7 @@ PHASES: List[Dict[str, Any]] = [
      "tools": ["Validate with AI", "add_finding (update)"],
      "evidence": "Updated statuses (CONFIRMED/REJECTED).",
      "next_steps": ["Validate the open hypotheses with AI."],
-     "done": lambda s: s["report_generated"] and not s["tentative"]},
+     "done": lambda s: s["report_generated"] and not s["blocking"]},
 ]
 _KEYS = [p["key"] for p in PHASES]
 
@@ -151,10 +166,13 @@ def set_phase(session, key: str) -> bool:
     return False
 
 
-def guidance(session) -> Dict[str, Any]:
-    s = snapshot(session)
+def guidance(session, rv: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """The current phase and every phase's state. `rv`: the project's report view when the
+    caller already holds it (the assessment), so it is not computed twice."""
+    s = snapshot(session, rv)
     auto_i = _auto_index(s)
-    cur = current_key(session)
+    manual = getattr(session, "phase", None)
+    cur = str(manual) if manual in _KEYS else _KEYS[auto_i]
     cur_i = _KEYS.index(cur)
     p = PHASES[cur_i]
     return {

@@ -3012,12 +3012,12 @@ async function openFinding(idx){
 
       <div class="cf-cols">
       <div class="cf-col cf-record">
-      <section class="cf-sec cf-ev-sec">
+      <section class="cf-sec cf-ev-sec" data-cf-sec="evidence">
         <h3 class="cf-h">Evidence <span class="cf-h-n${(f.evidence_refs||[]).length?"":" zero"}">${(f.evidence_refs||[]).length}</span></h3>
         <div class="cf-ev-wrap">${evidenceHtml(f)}</div>
       </section>
 
-      <section class="cf-sec">
+      <section class="cf-sec" data-cf-sec="verdict">
         <h3 class="cf-h">Verdict</h3>
         ${verdictHtml(f, x.verdict, x.validatorError, x.loading)}
       </section>
@@ -3027,7 +3027,7 @@ async function openFinding(idx){
         ${x.s2s}
       </section>
 
-      <section class="cf-sec">
+      <section class="cf-sec" data-cf-sec="location">
         <h3 class="cf-h">Location</h3>
         <dl class="kv-grid">
           ${currentTargetName()?`<dt>Binary</dt><dd class="mono">${esc(currentTargetName())}</dd>`:""}
@@ -3111,6 +3111,7 @@ async function openFinding(idx){
   });
   body.scrollTop=top;
   bind();
+  focusCaseSection(body, idx);
   // The list's engine marker and "Engine disagrees" filter read the same verdicts.
   renderFindings();
 }
@@ -3201,7 +3202,46 @@ document.addEventListener("click",(e)=>{
   openFinding(idx);
 });
 
+/* A finding named by a readiness row or the Evidence Graph (W3-4): by title and location (its
+   key), else by its id when exactly one stored finding carries it. */
+function findingIndexByRef(ref){
+  if(ref && ref.key && findingKeyIdx.has(ref.key)) return findingKeyIdx.get(ref.key);
+  if(ref && ref.id){
+    const hits=[]; findingsData.forEach((f,i)=>{ if(String(f.id||"")===String(ref.id)) hits.push(i); });
+    if(hits.length===1) return hits[0];
+  }
+  return null;
+}
+/* Where a case file opened from a readiness row scrolls: the part that answers the row's first
+   reason. Consumed by the render that shows the loaded case file. */
+const CF_FOCUS=new Set(["review","verdict","evidence","location"]);
+let _cfFocus=null;
+function focusCaseSection(body, idx){
+  const want=_cfFocus; if(!want) return;
+  const f=findingsData[idx];
+  _cfFocus=null;                    // one use: another case file opened since does not inherit it
+  if(!f || findingKey(f)!==want.key) return;
+  if(want.section==="review"){ body.scrollTop=0; return; }
+  const sec=body.querySelector(`[data-cf-sec="${want.section}"]`);
+  if(sec && sec.scrollIntoView) sec.scrollIntoView({block:"start"});
+}
+async function openFindingRef(ref, section, toList=true){
+  const idx=findingIndexByRef(ref);
+  if(idx==null){
+    // Not in this tab's copy of the findings: the Findings list instead of nothing.
+    if(toList) switchTab("findings");
+    return false;
+  }
+  _cfFocus=CF_FOCUS.has(section) ? {key:findingKey(findingsData[idx]), section} : null;
+  await openFinding(idx);
+  return true;
+}
+
+/* The application's name (W3-4): an uploaded target's original file name, from the server, else
+   the file name of the path. */
+let targetName="";
 function currentTargetName(){
+  if(targetName) return targetName;
   const el=$("#targetPath");
   const p=el && el.value ? el.value : "";
   return p ? p.split(/[\\/]/).pop() : "";
@@ -3437,6 +3477,7 @@ async function refreshFindingsFromServer(){
   renderFindings();
   if(typeof invalidatePaletteIndex==="function") invalidatePaletteIndex();
   if(typeof loadAssessment==="function") loadAssessment();
+  if(typeof refreshReadinessViews==="function") refreshReadinessViews(0);
 }
 
 /* ---- the case file: decision, dispute, actions, form ---- */
@@ -3618,6 +3659,8 @@ async function submitReview(body, idx){
     _rv=Object.assign(rvFresh(idx), {done:{text:outcomeText(r.outcome||{}, r.finding), capped:!!(r.outcome&&r.outcome.capped)}});
     renderFindings();
     if(typeof loadAssessment==="function") loadAssessment();
+    // A decision changes what blocks delivery: the Reports list behind the case file follows.
+    if(typeof refreshReadinessViews==="function") refreshReadinessViews(0);
     if(typeof invalidatePaletteIndex==="function") invalidatePaletteIndex();
     if(!$("#findingModal").hidden){
       openFinding(idx);
@@ -3647,7 +3690,8 @@ function handle(e){
     case "ctx_warning": addNote(`Context at ${Math.round(e.pct*100)}% of ${e.ctx} tokens — truncation is possible.`,"warn"); break;
     // A new or changed finding, or new evidence, changes the engine's review: the next case file
     // asks the validator again instead of showing the verdict it read before.
-    case "finding": staleFindingAux(); addFinding(e.finding||{}); break;
+    case "finding": staleFindingAux(); addFinding(e.finding||{});
+      if(typeof refreshReadinessViews==="function") refreshReadinessViews(1500); break;
     case "evidence": if(e.evidence){ staleFindingAux(); evidenceData.push(e.evidence); setEcount(evidenceData.length); syncCitedBy(); if($("#view-evidence").classList.contains("active")) renderEvidence($("#evSearch")?$("#evSearch").value:""); } break;
     case "usage": renderUsage(e.summary, e.last); break;
     case "tool_call": if(e.meta){endAssistant();break;} addTool(e); break;
@@ -3958,7 +4002,7 @@ function deselectProject(err){
   for(const r of [()=>renderStrings(""), ()=>renderImports(""), renderArtifacts, ()=>renderToollog(""), ()=>renderUsage({})]){
     try{ r(); }catch(e){ /* a view that cannot render empty keeps its markup */ }
   }
-  $("#activeProj").textContent="—"; $("#targetPath").value="";
+  $("#activeProj").textContent="—"; $("#targetPath").value=""; targetName="";
   const rp=$("#railProj"); if(rp) rp.value="";
   for(const id of ["#assessmentBody","#postureBody","#reportsBody"]){
     const box=$(id); if(box) box.innerHTML=err ? apiErrorHtml("No project is open.", err) : "";
@@ -4022,6 +4066,7 @@ async function openProject(id){
   sessionId=id; connect(id);
   $("#activeProj").textContent=p.name||("project "+id.slice(0,6));
   $("#targetPath").value=p.target_path||"";
+  targetName=p.target_name||"";
   setMode(p.mode||"auto");
   resetChat(); resetFindings();
   const items=p.transcript||[]; if(items.length) clearEmpty();
@@ -4095,7 +4140,10 @@ async function setTarget(){
   const path=$("#targetPath").value.trim(); if(!path||!sessionId) return;
   const btn=$("#targetBtn"); btn.textContent="Analyzing..."; btn.disabled=true;
   try{
-    await fetch(`/api/projects/${sessionId}/target`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path})});
+    const r=await fetch(`/api/projects/${sessionId}/target`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path})});
+    // An uploaded target keeps its original name (W3-4); a local path names itself.
+    const j=r.ok ? await r.json().catch(()=>({})) : {};
+    targetName=(j && j.target_name) || "";
     strAiOverrides = new Map(); strAiOverrideMeta = new Map();
     switchTab("findings");  // the static findings arrive over SSE
   } finally { btn.textContent=t("projects.target.button"); btn.disabled=false; }
@@ -4268,24 +4316,28 @@ $("#stopBtn").addEventListener("click",async()=>{ $("#stopBtn").disabled=true;
   finally{ $("#stopBtn").disabled=false; } });
 
 /* ---------- report ---------- */
-let lastReportMd = "";
-function showReport(mdText, warnings){
+let lastReportMd = "", lastReportPid = null;
+/* The preview's banner is the readiness list the Reports view shows (W3-4), with the same
+   headline and the same one-click rows; only nothing-blocks reports show no banner. */
+function showReport(mdText, readiness){
   lastReportMd = mdText || "";
   let banner="";
-  if(warnings && warnings.length){
-    const items=warnings.map(w=>`<li class="${w.level}">${esc(w.msg)}</li>`).join("");
-    banner=`<div class="rep-warn"><strong>Pre-export validation (${warnings.length})</strong><ul>${items}</ul>`+
-      `<span class="rep-warn-note">You can still export; the warnings exist so weak findings are not promoted.</span></div>`;
+  if(readiness && readiness.state==="blocked"){
+    banner=`<div class="rep-warn"><strong>Ready to deliver?</strong>${readinessHtml(readiness,"modal")}`+
+      `<span class="rep-warn-note">You can still export. The report prints these findings as they stand now.</span></div>`;
   }
   $("#reportBody").innerHTML=banner+md(lastReportMd||"(empty)");
   $("#reportModal").hidden=false;
 }
 async function generateReport(){
   if(!sessionId) return;
+  const pid=sessionId;
   $("#reportBtn").textContent="Generating…"; $("#reportBtn").disabled=true;
   try{
-    const r=await (await fetch(`/api/report/${sessionId}`,{method:"POST"})).json();
-    showReport(r.markdown||"(empty)", r.warnings);
+    const r=await (await fetch(`/api/report/${pid}`,{method:"POST"})).json();
+    lastReportPid=pid;
+    if(r.readiness) rememberReadiness(pid, r.readiness);
+    showReport(r.markdown||"(empty)", r.readiness);
     if(r.usage_summary) renderUsage(r.usage_summary);
   } finally { $("#reportBtn").textContent="Report"; $("#reportBtn").disabled=false; }
 }
@@ -4293,6 +4345,8 @@ $("#reportBtn").addEventListener("click", generateReport);
 
 document.querySelectorAll(".rx[data-fmt]").forEach(b=>b.addEventListener("click",async()=>{
   if(!lastReportMd) return;
+  // Exporting with blockers asks once per project and page session (W3-4).
+  if(!confirmExportWithBlockers(lastReportPid)) return;
   const fmt=b.dataset.fmt; const prev=b.textContent; b.disabled=true; b.textContent="…";
   const nm=($("#activeProj").textContent||"report");
   try{
@@ -5164,7 +5218,7 @@ function tmRenderDossier(n) {
     out:"Outgoing", inc:"Incoming",
     isolate:"Isolate neighbors", path:"Path to findings", copy:"Copy ID",
     pin:_tmManual.has(n.id) ? "Unpin position" : "Pin position",
-    parse:"Analyze artifact", useChat:"Use in chat", report:"Add to report",
+    parse:"Analyze artifact", useChat:"Use in chat", report:"Open case file",
     dossier:"Generate AI dossier for this node",
     askPlaceholder:"E.g. explain why this node matters, which evidence is missing, and which tool to use next...",
     subgraph:"Analyze subgraph", validate:"Validate evidence", send:"Send question",
@@ -5221,7 +5275,7 @@ function tmRenderDossier(n) {
     +     `<button class="tm-action-btn" data-act="neighbors">Isolate neighbors</button><button class="tm-action-btn" data-act="path">Path to finding</button>`
     +     `<button class="tm-action-btn" data-act="copy">Copy ID</button><button class="tm-action-btn" data-act="pin">${_tmManual.has(n.id) ? "Unlock position" : "Lock position"}</button>`
     +     (n.type === "artifact" ? `<button class="tm-action-btn" data-act="parse">Analyze artifact</button><button class="tm-action-btn" data-act="llm">Use in chat</button>` : "")
-    +     (n.type === "finding" ? `<button class="tm-action-btn" data-act="report">Add to report</button>` : "")
+    +     (n.type === "finding" ? `<button class="tm-action-btn" data-act="report">Open case file</button>` : "")
     +     `<button class="tm-action-btn tm-action-primary" data-act="ask-node">Generate AI dossier on this node</button>`
     +   `</div></div>`
 
@@ -5305,7 +5359,14 @@ function tmNodeAction(act, n) {
   if (act === "ask-custom") { tmAskAI("custom", n, $("#nodeAskInput")?.value || ""); return; }
   if (act === "parse") { const p = `Analyze artifact ${n.id.split(":").pop()} with the most appropriate tool, create a summary and update the graph.`; const e = tmRememberQuery(n, "parse_artifact", "Analyze artifact from the Evidence Graph", p); tmStartAnswer(e, n); sendPromptSafe(p); tmRenderDossier(n); return; }
   if (act === "llm") { const p = `Use artifact ${n.id.split(":").pop()} as context: show me what it contains and which graph nodes/evidence it generates.`; const e = tmRememberQuery(n, "use_artifact", "Use artifact in chat from the Evidence Graph", p); tmStartAnswer(e, n); sendPromptSafe(p); tmRenderDossier(n); return; }
-  if (act === "report") { const p = `Add finding ${n.id} to the report with linked evidence, confidence and limits.`; const e = tmRememberQuery(n, "report", "Add finding to the report from the Evidence Graph", p); tmStartAnswer(e, n); sendPromptSafe(p); tmRenderDossier(n); return; }
+  // Every finding is in the report already: there is nothing to add, only a case file to open
+  // (W3-4; the old action spent a model turn on "add finding ... to the report").
+  if (act === "report") {
+    const a = tmAttrs(n);
+    const ref = { key: findingKey({ title: a.title || "", location: a.location || "" }), id: String(n.id || "").replace(/^finding:/, "") };
+    openFindingRef(ref, "", false).then(ok => { if (!ok) toastNd("This finding is not in the current list"); });
+    return;
+  }
 }
 
 /* ---------- fullscreen, reset, binding UI generale ---------- */
