@@ -360,7 +360,18 @@ severity, and its CVSS vector.
   evidence, so the outbound profile (hex runs, digests, long tokens) would destroy the proof; ingest
   is the profile the output was stored with, the one the excerpt, Appendix B and the hand-off
   export carry, so a masked value matches across all of them, and a record stored before W1-5 is
-  served under today's rules.
+  served under today's rules. For the external harness the egress gate adds outbound redaction
+  and classes the answer: the route's least class is `derived`, and an answer over 8,000
+  characters (`model_gateway.BULK_EXTRACT_CHARS`) is classed `artifact_bytes`, so under the
+  `frontier` profile a long output can leave in full (outbound-redacted); under `hybrid` and
+  `local_only` every answer of the route is withheld, whatever its length.
+- The file is opened without following a link: the evidence directory with
+  O_DIRECTORY|O_NOFOLLOW, the file relative to it with O_NOFOLLOW, then `fstat` must show a
+  regular file with one hard link (`session.open_evidence_file`). `Session.add_evidence` writes it
+  as a new temporary (O_CREAT|O_EXCL|O_NOFOLLOW) renamed over the name, so a link planted at
+  `E-NNNN.txt` is replaced, never written through, and it keeps the full output whenever it is
+  longer than the excerpt (1,500 characters; before, outputs of 1,501 to 2,000 characters lost
+  their rest).
 - `GET .../evidence` adds `cited_by` (stored finding ids citing each record, derived on read) to
   the full view; the `view=summary` shape is unchanged.
 

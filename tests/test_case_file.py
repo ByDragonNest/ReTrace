@@ -38,6 +38,8 @@ NODE = shutil.which("node")
 needs_node = pytest.mark.skipif(NODE is None, reason="node is not installed")
 
 RAW = ("GET", "/api/projects/{pid}/evidence/{eid}/raw")
+#: A secret-shaped input, split into adjacent literals (tests/test_no_secret_literals.py).
+_AKID = "AKIA" "ABCDEFGHIJKLMNOP"
 
 
 @pytest.fixture()
@@ -109,6 +111,67 @@ def test_a_record_without_a_stored_file_or_no_record_is_404(api):
         assert r.status_code == 404, eid
 
 
+def test_a_truncated_record_without_its_rest_says_so(api):
+    from reforge.server import store
+    pid, s, *_ = _project(api)
+    # A record built with only its excerpt (no full output given): its rest was never stored.
+    rec = evidence.make("static_analysis", "cut", "x" * 3000, tool_name="static")
+    eid = store.get(pid).add_evidence(rec)
+    r = api.get(f"/api/projects/{pid}/evidence/{eid}/raw")
+    assert r.status_code == 404
+    assert r.json()["error"]["message"] == ("The rest of this output (beyond the first 1,500 "
+                                            "characters) was not stored.")
+
+
+@pytest.mark.parametrize("size", [evidence.EXCERPT_CAP + 1, 1800, 2000])
+def test_an_output_just_over_the_excerpt_is_kept_in_full(api, size):
+    """Outputs of 1,501 to 2,000 characters were cut to the excerpt and their rest was lost."""
+    from reforge.server import store
+    pid, *_ = _project(api)
+    raw = ("A" * (size - 3)) + "END"
+    eid = store.get(pid).add_evidence(evidence.make("ghidra", "mid", raw, tool_name="t"),
+                                      raw_full=raw)
+    body = api.get(f"/api/projects/{pid}/evidence/{eid}/raw").json()
+    assert body["chars"] == size and body["text"].endswith("END")
+
+
+@pytest.mark.skipif(not hasattr(__import__("os"), "link"), reason="no hard links")
+def test_a_hard_linked_or_symlinked_evidence_file_is_refused(api, tmp_path):
+    import os
+    from reforge import workspace
+    pid, _s, long_id, _ = _project(api)
+    path = workspace.project_dir(pid) / "evidence" / f"{long_id}.txt"
+    outside = tmp_path / "outside.txt"
+    outside.write_text("OUTSIDE-THE-PROJECT\n" * 200, encoding="utf-8")
+    path.unlink()
+    os.link(outside, path)
+    r = api.get(f"/api/projects/{pid}/evidence/{long_id}/raw")
+    assert r.status_code == 404 and "OUTSIDE" not in r.text
+    path.unlink()
+    path.symlink_to(outside)
+    r = api.get(f"/api/projects/{pid}/evidence/{long_id}/raw")
+    assert r.status_code == 404 and "OUTSIDE" not in r.text
+
+
+def test_storing_an_output_never_writes_through_a_planted_link(tmp_path, monkeypatch):
+    from reforge import workspace
+    from reforge.session import Session
+    monkeypatch.setattr(config, "WORKSPACE_DIR", tmp_path / "ws")
+    s = Session("linkproj", "linkproj")
+    folder = workspace.project_dir(s.id) / "evidence"
+    folder.mkdir(parents=True)
+    victim = tmp_path / "victim.txt"
+    victim.write_text("UNTOUCHED", encoding="utf-8")
+    (folder / "E-0001.txt").symlink_to(victim)
+    raw = "B" * 5000
+    eid = s.add_evidence(evidence.make("ghidra", "x", raw, tool_name="t"), raw_full=raw)
+    assert eid == "E-0001"
+    assert victim.read_text(encoding="utf-8") == "UNTOUCHED", "written through the symlink"
+    stored = folder / "E-0001.txt"
+    assert not stored.is_symlink() and stored.read_text(encoding="utf-8") == raw
+    assert not [p for p in folder.iterdir() if p.name.endswith(".tmp")], "no temporary left"
+
+
 def test_the_raw_route_reads_the_projects_own_file_by_id_never_the_records_path(api, tmp_path):
     pid, s, long_id, _ = _project(api)
     outside = tmp_path / "outside.txt"
@@ -124,12 +187,11 @@ def test_the_raw_route_redacts_a_file_stored_before_ingest_redaction(api):
     from reforge.redact import project_key, redact
     pid, s, long_id, _ = _project(api)
     path = workspace.project_dir(pid) / "evidence" / f"{long_id}.txt"
-    path.write_text("legacy record\napi_key=AKIAABCDEFGHIJKLMNOP\n0x00401234 strcpy",
-                    encoding="utf-8")
+    path.write_text("legacy record\napi_key=" + _AKID + "\n0x00401234 strcpy", encoding="utf-8")
     text = api.get(f"/api/projects/{pid}/evidence/{long_id}/raw").json()["text"]
-    assert "AKIAABCDEFGHIJKLMNOP" not in text and "0x00401234 strcpy" in text
+    assert _AKID not in text and "0x00401234 strcpy" in text
     # The same keyed fingerprint the stored excerpt and the report carry.
-    expected = redact("api_key=AKIAABCDEFGHIJKLMNOP", profile="ingest", fp_key=project_key(pid))
+    expected = redact("api_key=" + _AKID, profile="ingest", fp_key=project_key(pid))
     assert expected in text
 
 
@@ -193,6 +255,49 @@ def test_report_placement_names_a_merged_look_alike_and_a_kept_apart_one():
         assert "cvss" not in p and p["merged_into"]["title"]
 
 
+def _parity_session():
+    from reforge.session import Session
+    s = Session("cf", "cf")
+    eid = s.add_evidence(evidence.make("ghidra", "x", "strcpy(dst, src) at 0x00401234",
+                                       tool_name="ghidra__decompile_function"))
+    base = {"title": "Stack overflow in parse", "location": "FUN_00401200 @ 0x00401234",
+            "severity": "HIGH", "cwe": "CWE-121", "evidence_refs": [eid]}
+    # A cross-owner look-alike with the same verdict (merged) and one an analyst rejected
+    # (kept apart, related).
+    s.findings.append({**base, "id": "F-a", "status": "HYPOTHESIS", "origin": "static_analysis"})
+    s.findings.append({**base, "id": "F-b", "status": "HYPOTHESIS", "origin": "llm"})
+    s.findings.append({**base, "id": "F-c", "status": "REJECTED", "origin": "llm",
+                       "analyst_review": {"decision": "reject", "reason": "ruled out upstream"}})
+    vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"
+    s.findings.append({"title": "Weak hash", "location": "FUN_00402000", "severity": "MEDIUM",
+                       "cwe": "CWE-328", "id": "F-d", "status": "CONFIRMED_STATIC",
+                       "origin": "llm", "cvss_vector": vector, "llm_cvss_vector": vector,
+                       "evidence_refs": [eid]})
+    return s
+
+
+@pytest.mark.parametrize("authority", ["deterministic", "llm"])
+def test_report_placement_matches_the_report_view(monkeypatch, authority):
+    """The case file's "In the report" says what the report does: the same bucket and the same
+    CVSS line as `report_view` and `cvss_assessment`, for every finding."""
+    from reforge import finding_validator as fv, report_pt as rp
+    monkeypatch.setattr(config, "FINDING_AUTHORITY", authority)
+    s = _parity_session()
+    out = fv.validate_session(s)
+    view = {f["id"]: f for f in rp.report_view(s)["findings"]}
+    merged = related = 0
+    for r in out["results"]:
+        place = r["report"]
+        entry = view[place["view_id"]]
+        assert place["bucket"] == rp.bucket_of(entry), r["finding_id"]
+        if place["merged_into"] is None:
+            assert place["cvss"]["label"] == rp.cvss_assessment(entry)["label"], r["finding_id"]
+        merged += len(place["merged"]) + bool(place["merged_into"])
+        related += len(place["related"])
+    assert merged >= 2, "the cross-owner look-alike is merged, both sides say so"
+    assert related >= 2, "the rejected look-alike is kept apart, both sides say so"
+
+
 def test_two_findings_sharing_an_id_are_not_keyed_by_it():
     from reforge import finding_validator as fv
     from reforge.session import Session
@@ -247,7 +352,7 @@ def test_the_list_shows_the_stored_status_ev_0_and_vulnerabilities_first():
 def test_the_evidence_view_filters_by_exact_id_and_shows_cited_by():
     body = _block("function renderEvidence(")
     assert "EVIDENCE_ID_RE" in body and "Cited by" in body
-    assert "/^E-\\d{4,8}$/" in body
+    assert "/^E-\\d{1,8}$/" in body
 
 
 def test_the_case_file_reads_the_raw_route_through_the_client():
@@ -289,7 +394,7 @@ _BASE = "\n".join(_block(s) for s in (
     "const NOT_FOR_OBSERVATIONS", "function strengthenItems(", "const ANALYZER_LABEL",
     "function statusSetBy(", "function engineReviewOf(", "function engineDisagrees(",
     "function groundingHtml(", "function engineRowHtml(", "function validationHtml(",
-    "function provenanceHtml(", "function verdictHtml(", "function verdictFor(",
+    "function provenanceHtml(", "function verdictHtml(", "const _verdictKeys", "function verdictFor(",
 ))
 
 
@@ -358,13 +463,13 @@ def test_unresolved_references_never_look_like_records_and_ids_filter_exactly():
     blocks = "\n".join(_block(s) for s in (
         "function apiStatusLine(", "function evidenceById(", "function evidenceLocationText(",
         "function evidenceLocation(", "const CF_EXCERPT_LINES", "const CF_RENDER_MAX",
-        "function evDomId(", "function firstLine(", "function outputBlockHtml(",
+        "function cfFullOf(", "function evDomId(", "function firstLine(", "function outputBlockHtml(",
         "function producerText(", "function uncitedHtml(", "function claimedEvidenceHtml(",
         "function evidenceRowHtml(", "function evidenceListHtml(", "function evidenceHtml(",
         "function renderEvidence(",
     ))
     out = _node(blocks + r"""
-let _cf = {key:"k", open:new Set(["E-0001"]), lines:new Set(), full:new Map(), msg:""};
+let sessionId = "A"; let _cf = {key:"k", open:new Set(["E-0001"]), lines:new Set(), full:new Map(), msg:""};
 let _evLoading = false, evidenceLoadError = null;
 let evidenceData = [
   {id:"E-0001", source:"ghidra", tool_name:"ghidra__decompile_function", summary:"FUN_1 decompiled",
@@ -387,5 +492,143 @@ process.stdout.write(JSON.stringify(out));
     assert 'aria-expanded="true"' in row and "Open in Evidence view" in row
     assert "E-0001" in out["exact"] and "E-0002" not in out["exact"]
     assert "E-0002" in out["substring"], "a lower-case text search is still a text search"
+
+
+_CF_BLOCKS = ("function apiStatusLine(", "function evidenceById(", "function evidenceLocationText(",
+              "const CF_EXCERPT_LINES", "const CF_RENDER_MAX", "function cfStateFor(",
+              "function cfFullOf(", "function evDomId(", "function firstLine(",
+              "function outputBlockHtml(", "function producerText(", "function uncitedHtml(",
+              "function claimedEvidenceHtml(", "function evidenceRowHtml(",
+              "function evidenceListHtml(", "function evidenceHtml(", "function outputTextOf(",
+              "async function loadFullOutput(")
+
+
+@needs_node
+def test_one_projects_full_output_never_shows_in_anothers_case_file():
+    """Review PoC (spa_poc.py): `_cf` was keyed by title|location only, so project A's loaded
+    output showed, and was copied and downloaded, in project B's case file with the same finding
+    and evidence id; a project switch while loading left "Loading full output…" for good."""
+    blocks = "\n".join(_block(s) for s in _CF_BLOCKS)
+    out = _node(blocks + r"""
+let _cf = {key:null, open:new Set(), lines:new Set(), full:new Map(), msg:""};
+let _evLoading = false, evidenceLoadError = null, sessionId = "A";
+const findingsData = [], findingKeyIdx = new Map();
+const $ = () => ({hidden: false});
+let rendered = 0; function rerenderCaseEvidence(){ rendered++; }
+let release; const answer = new Promise(r => { release = r; });
+async function api(path){ await answer; return {text: "CLIENT-A FULL OUTPUT", chars: 20, complete: true}; }
+const out = {};
+(async () => {
+  let evidenceData = [{id:"E-0003", summary:"A", raw_excerpt:"A excerpt", truncated:true, produced_by:"host"}];
+  globalThis.evidenceData = evidenceData;
+  const f = {title:"Missing mitigation: DEP / NX", location:"PE headers", evidence_refs:["E-0003"]};
+  findingsData.push(f);
+  cfStateFor(f);
+  // A: the full output is loaded and shown.
+  const loadA = loadFullOutput({}, 0, "E-0003"); release(); await loadA;
+  out.aShows = evidenceListHtml(f).includes("CLIENT-A FULL OUTPUT");
+  // Switch to B (same finding title and location, same evidence id).
+  sessionId = "B";
+  globalThis.evidenceData = [{id:"E-0003", summary:"B", raw_excerpt:"B excerpt", truncated:true, produced_by:"host"}];
+  cfStateFor(f); _cf.open.add("E-0003");
+  out.bRow = evidenceListHtml(f);
+  out.bCopy = outputTextOf("E-0003");
+  // A load started in B, then a switch to C before the answer: nothing is left loading in C.
+  let release2; const answer2 = new Promise(r => { release2 = r; });
+  api = async () => { await answer2; return {text: "B FULL", chars: 6, complete: true}; };
+  const loadB = loadFullOutput({}, 0, "E-0003");
+  sessionId = "C"; cfStateFor(f); _cf.open.add("E-0003");
+  release2(); await loadB;
+  globalThis.evidenceData = [{id:"E-0003", summary:"C", raw_excerpt:"C excerpt", truncated:true, produced_by:"host"}];
+  out.cRow = evidenceListHtml(f);
+  process.stdout.write(JSON.stringify(out));
+})();
+""".replace("let evidenceData = [", "evidenceData = [").replace(
+        "let _evLoading", "var evidenceData = [];\nlet _evLoading"))
+    assert out["aShows"], "the loaded output shows in its own project"
+    assert "CLIENT-A FULL OUTPUT" not in out["bRow"] and "B excerpt" in out["bRow"]
+    assert out["bCopy"] == "B excerpt", "copy and download read the shown project's output"
+    assert "Loading full output" not in out["cRow"] and "B FULL" not in out["cRow"]
+    assert "Show full output" in out["cRow"]
+
+
+@needs_node
+def test_every_case_file_field_is_escaped():
+    """Review fuzz (spa_poc.py): markup in every field a model, a bridge or the target can write
+    stays text in the evidence rows, the verdict, the report placement and the model's text."""
+    extra = ("function cfFullOf(", "function evDomId(", "function firstLine(",
+             "function outputBlockHtml(", "function producerText(", "function uncitedHtml(",
+             "function claimedEvidenceHtml(", "function evidenceRowHtml(",
+             "function evidenceListHtml(", "function evidenceHtml(", "function apiStatusLine(",
+             "function evidenceById(", "function evidenceLocationText(", "const CF_EXCERPT_LINES",
+             "const CF_RENDER_MAX", "const ENRICH_LABEL", "function modelTextHtml(",
+             "function placementRefHtml(", "const BUCKET_LABEL", "function reportPlacementHtml(",
+             "function localizeFindingText(", "function evidenceLocation(", "function renderEvidence(")
+    out = _node("\n".join(_block(s) for s in extra) + r"""
+let sessionId = "A", _evLoading = false, evidenceLoadError = null;
+const findingKeyIdx = new Map();
+const P = '"><img src=x onerror=alert(1)>\'`<script>alert(2)</script>';
+var evidenceData = [{id:"E-0001", summary:P, raw_excerpt:P+"\n"+P, truncated:true, produced_by:"bridge",
+  tool_name:P, source:P, hash:P, location:{function:P, address:P}, cited_by:[P], _cited:[{id:P,title:P,key:P}]}];
+let _cf = {key:null, open:new Set(["E-0001"]), lines:new Set(), full:new Map(), msg:P};
+const fx = {title:P, location:P, evidence_refs:["E-0001", P], unresolved_evidence_refs:[P], evidence:[P],
+  analyst_uncited:[P], model_enrichment:{[P]:P, description:P}, model_enrichment_filtered:[P],
+  status:P, origin:P, declared_status:P, status_capped_note:P, blocked_enrichment:[P],
+  origin_history:[{origin:P, action:P}]};
+const out = {};
+_cf.full.set("E-0001", {state:"error", err:P, pid:"A"}); out.err = evidenceListHtml(fx);
+_cf.full.set("E-0001", {state:"ok", text:P, chars:5, complete:false, pid:"A"}); out.ok = evidenceListHtml(fx);
+out.model = modelTextHtml(fx);
+const ref = {id:P, title:P, location:P, origin:P, status:P, severity:P, kept_verdict:true};
+out.place = reportPlacementHtml(fx, {report:{bucket:P, merged_into:ref, merged:[ref], related:[ref],
+  cvss:{label:P, vector:P, note:P, score:P}}});
+out.verdict = verdictHtml(fx, {engine_status:P, engine_agrees:false, engine_applied:true, engine_reasons:[P],
+  grounding:[{check:P, ok:P, detail:P}], warnings:[P]}, null, false);
+const box = {innerHTML:""}; const $ = (s) => s === "#evidenceList" ? box : null;
+renderEvidence(""); out.list = box.innerHTML;
+process.stdout.write(JSON.stringify(out));
+""")
+    for name, html in out.items():
+        for raw in ("<img", "<script", "onerror=alert(1)>"):
+            assert raw not in html, (name, raw)
+
+
+
+
+
+@needs_node
+def test_a_rejection_never_disagrees_whoever_says_so():
+    out = _node(r"""
+const rv = {status:"HYPOTHESIS", agrees:false};
+process.stdout.write(JSON.stringify({
+  open: engineDisagrees({status:"CONFIRMED_STATIC"}, rv),
+  stored: engineDisagrees({status:"REJECTED"}, rv),
+  declared: engineDisagrees({status:"HYPOTHESIS", declared_status:"false_positive"}, rv),
+  review: engineDisagrees({status:"CONFIRMED_STATIC"}, {status:"REJECTED", agrees:false}),
+  agrees: engineDisagrees({status:"CONFIRMED_STATIC"}, {status:"HYPOTHESIS", agrees:true}),
+}));
+""")
+    assert out == {"open": True, "stored": False, "declared": False, "review": False,
+                   "agrees": False}
+
+
+@needs_node
+def test_concurrent_case_files_share_one_aux_fetch():
+    """Two case files opened while the verdicts load: one fetch, and neither reads a half-filled
+    answer as "validator unavailable" or "no source-to-sink path"."""
+    out = _node(_block("let _findingAux=") + _block("async function ensureFindingAux(") + r"""
+let sessionId = "p1", calls = 0;
+async function api(path){
+  calls++; await new Promise(r => setTimeout(r, 20));
+  return path.endsWith("validate-findings") ? {results: [], by_id: {}} : {chains: [{sink: "strcpy"}]};
+}
+(async () => {
+  const [a, b] = await Promise.all([ensureFindingAux(), ensureFindingAux()]);
+  const again = await ensureFindingAux();
+  process.stdout.write(JSON.stringify({calls, a: !!a.validator && a.chains.length, b: !!b.validator && b.chains.length,
+    same: a === b && b === again}));
+})();
+""")
+    assert out == {"calls": 2, "a": 1, "b": 1, "same": True}
 
 

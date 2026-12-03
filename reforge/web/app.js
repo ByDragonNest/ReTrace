@@ -562,7 +562,11 @@ function renderUsage(summary, last){
 
 /* ---------- tabs ---------- */
 /* ---------- navigation (rail) ---------- */
-document.querySelectorAll(".nav-item").forEach(b=>b.addEventListener("click",()=>switchTab(b.dataset.view)));
+document.querySelectorAll(".nav-item").forEach(b=>b.addEventListener("click",()=>{
+  // Reached from the rail, the Evidence view is not on the way back to a case file.
+  if(b.dataset.view==="evidence" && typeof renderEvidenceBack==="function"){ _evBack=null; renderEvidenceBack(); }
+  switchTab(b.dataset.view);
+}));
 function switchTab(name){
   document.querySelectorAll(".nav-item").forEach(t=>t.classList.toggle("active",t.dataset.view===name));
   document.querySelectorAll(".view").forEach(p=>p.classList.toggle("active",p.id==="view-"+name));
@@ -2089,7 +2093,7 @@ function renderEvidence(filter){
   // An evidence id is matched exactly (W3-3): "E-0003" lists that record, not every record whose
   // text mentions it. Any other text searches the record as the server sent it, without the
   // cited-by links this tab derives (`_cited`).
-  const EVIDENCE_ID_RE=/^E-\d{4,8}$/;
+  const EVIDENCE_ID_RE=/^E-\d{1,8}$/;   // as the server writes and accepts them
   const exact=EVIDENCE_ID_RE.test(raw);
   const text=(e)=>JSON.stringify(e, (k, v)=>k.charAt(0)==="_" ? undefined : v).toLowerCase();
   const rows=evidenceData.filter(e=>!q || (exact ? e && e.id===raw : text(e).includes(q)));
@@ -2149,7 +2153,7 @@ function renderEvidenceBack(){
   }
   if(!_evBack || _evBack.pid!==sessionId || !findingKeyIdx.has(_evBack.key)){ el.hidden=true; el.innerHTML=""; return; }
   el.hidden=false;
-  el.innerHTML=`<button class="btn-sm" type="button" id="evBackBtn">${icon("arrow-right","ic ic-sm ic-flip")}Back to “${esc(_evBack.title)}”</button>`;
+  el.innerHTML=`<button class="btn-sm" type="button" id="evBackBtn">${icon("arrow-right","ic-sm ic-flip")}Back to “${esc(_evBack.title)}”</button>`;
   $("#evBackBtn").onclick=async()=>{
     const back=_evBack; _evBack=null; renderEvidenceBack();
     const idx=findingKeyIdx.get(back.key); if(idx==null) return;
@@ -2453,6 +2457,11 @@ function addFinding(f, replay){
 
 function resetFindings(){
   findingsData.length=0; findingKeyIdx.clear(); leadsData=[];
+  // Nothing of the previous project's case file survives a project switch: its expanded rows,
+  // its loaded full outputs, its cached verdicts (W3-3 review).
+  _cf={key:null, open:new Set(), lines:new Set(), full:new Map(), msg:""};
+  staleFindingAux();
+  _evReloadedFor=null;
   renderFindings();
 }
 
@@ -2464,28 +2473,53 @@ function resetFindings(){
    source-to-sink path and the location. The secondary column is the argument: analysis, impact,
    remediation, references, the model's text kept beside the finding, and the plain summary. */
 
-let _findingAux={validator:null, chains:null, validatorError:null, chainsError:null, forSession:null};
+let _findingAux={validator:null, chains:null, validatorError:null, chainsError:null, forSession:null}, _findingAuxPending=null;
 
 /* Validator verdicts and candidate source→sink chains are fetched per project and reused by every
    case file until a `finding` or `evidence` event (or a decision) makes them stale. A failure in
    either narrows the case file and says so in the section it empties (a refused source-to-sink
    call is not "no path"); it never blocks it. A failed answer is not kept, so the next case file
-   asks again. */
+   asks again. Callers that arrive while a fetch is in flight wait for that fetch: they never read
+   a half-filled answer as "validator unavailable" or "no source→sink path" (W3-3 review). The
+   answer is installed only if nothing made it stale meanwhile. */
 async function ensureFindingAux(){
-  if(_findingAux.forSession===sessionId && !_findingAux.validatorError && !_findingAux.chainsError) return _findingAux;
-  _findingAux={validator:null, chains:null, validatorError:null, chainsError:null, forSession:sessionId};
-  try{ _findingAux.validator=await api(`/api/projects/${sessionId}/validate-findings`); }
-  catch(e){ _findingAux.validatorError=e; }
-  try{ _findingAux.chains=((await api(`/api/projects/${sessionId}/source-to-sink`))||{}).chains||[]; }
-  catch(e){ _findingAux.chainsError=e; }
-  return _findingAux;
+  if(!_findingAuxPending && _findingAux.forSession===sessionId && !_findingAux.validatorError && !_findingAux.chainsError) return _findingAux;
+  if(_findingAuxPending && _findingAuxPending.pid===sessionId) return _findingAuxPending.p;
+  const pid=sessionId;
+  const aux={validator:null, chains:null, validatorError:null, chainsError:null, forSession:pid};
+  const pending={pid, p:null};
+  pending.p=(async()=>{
+    try{ aux.validator=await api(`/api/projects/${pid}/validate-findings`); }
+    catch(e){ aux.validatorError=e; }
+    try{ aux.chains=((await api(`/api/projects/${pid}/source-to-sink`))||{}).chains||[]; }
+    catch(e){ aux.chainsError=e; }
+    if(_findingAuxPending===pending){ _findingAuxPending=null; if(sessionId===pid) _findingAux=aux; }
+    return aux;
+  })();
+  _findingAuxPending=pending;
+  return pending.p;
 }
-function staleFindingAux(){ _findingAux.forSession=null; }
+function staleFindingAux(){ _findingAux.forSession=null; _findingAuxPending=null; _verdictsOnly=null; }
+
+/* The "Engine disagrees" filter needs the verdicts only, not the source-to-sink chains. */
+let _verdictsOnly=null;
+async function ensureVerdicts(){
+  if(_findingAux.forSession===sessionId && _findingAux.validator) return _findingAux.validator;
+  if(_verdictsOnly && _verdictsOnly.pid===sessionId) return _verdictsOnly.p;
+  const pid=sessionId;
+  const entry={pid, p:null, validator:null};
+  entry.p=api(`/api/projects/${pid}/validate-findings`)
+    .then(v=>{ entry.validator=v; return v; })
+    .catch(()=>{ if(_verdictsOnly===entry) _verdictsOnly=null; return null; });
+  _verdictsOnly=entry;
+  return entry.p;
+}
 
 /* The validator's verdict for THIS finding: by id when one stored finding has it, and only when
    the title and location agree (two stored findings can share a content-derived id); otherwise
    by title and location. Never by position: a finding that arrived by a live event shifted the
-   array and read its neighbour's verdict. */
+   array and read its neighbour's verdict. The key map is built once per answer. */
+const _verdictKeys=new WeakMap();
 function verdictFor(f, v){
   if(!f || !v || !Array.isArray(v.results)) return null;
   const key=findingKey(f);
@@ -2494,10 +2528,18 @@ function verdictFor(f, v){
     const r=v.results[byId[f.id]];
     if(r && findingKey(r)===key) return r;
   }
-  return v.results.find(r=>r && findingKey(r)===key) || null;
+  let keys=_verdictKeys.get(v);
+  if(!keys){
+    keys=new Map();
+    v.results.forEach(r=>{ if(r){ const k=findingKey(r); if(!keys.has(k)) keys.set(k, r); } });
+    _verdictKeys.set(v, keys);
+  }
+  return keys.get(key) || null;
 }
 function currentVerdict(f){
-  return _findingAux.forSession===sessionId ? verdictFor(f, _findingAux.validator) : null;
+  if(_findingAux.forSession===sessionId) return verdictFor(f, _findingAux.validator);
+  if(_verdictsOnly && _verdictsOnly.pid===sessionId) return verdictFor(f, _verdictsOnly.validator);
+  return null;
 }
 
 /* The engine's review: the validator's, computed now with the project's evidence, or the one
@@ -2510,9 +2552,12 @@ function engineReviewOf(f, verdict){
     reasons:Array.isArray(dr.reasons)?dr.reasons:[], grounding:Array.isArray(dr.grounding)?dr.grounding:[], current:false};
   return null;
 }
-/* Mirrors engine/adapter.disagrees: a rejection never disagrees. */
+/* Mirrors engine/adapter.disagrees and is_rejection: a rejection never disagrees, whether the
+   stored status, the declared status or the review's status says so. */
 function engineDisagrees(f, rv){
-  return !!rv && rv.agrees===false && String((f&&f.status)||"").toUpperCase()!=="REJECTED";
+  if(!rv || rv.agrees!==false) return false;
+  const rejected=(v)=>["REJECTED","FALSE_POSITIVE","FP"].includes(String(v||"").trim().toUpperCase());
+  return !(rejected(f&&f.status) || rejected(f&&f.declared_status) || rejected(rv.status));
 }
 const ANALYZER_LABEL={static_analysis:"set by static analysis", heuristics:"set by the trace heuristics",
   dynamic_analysis:"set by dynamic analysis"};
@@ -2724,13 +2769,21 @@ function sourceSinkHtml(f, chains, err, located){
    case file never closes to show a record; "Open in Evidence view" is the secondary way. */
 const CF_EXCERPT_LINES = 12;
 const CF_RENDER_MAX = 200000;
+/* The open case file's view state, keyed by project AND finding: two projects can hold a finding
+   with the same title and location and the same evidence ids, and one project's full output
+   must never show (or be copied, or downloaded) in the other's case file (W3-3 review). Each
+   loaded output also carries the project it was read from, and is shown only in that one. */
 let _cf={key:null, open:new Set(), lines:new Set(), full:new Map(), msg:""};
 function cfStateFor(f){
-  const key=findingKey(f);
+  const key=String(sessionId)+"\u0000"+findingKey(f);
   if(_cf.key!==key){
     _cf={key, open:new Set((f.evidence_refs||[]).slice(0,1).map(String)), lines:new Set(), full:new Map(), msg:""};
   }
   return _cf;
+}
+function cfFullOf(id){
+  const x=_cf.full.get(String(id));
+  return x && x.pid===sessionId ? x : null;
 }
 function evDomId(id){ return "cfev-"+String(id).replace(/[^A-Za-z0-9_-]/g,"_"); }
 function firstLine(text){
@@ -2739,7 +2792,7 @@ function firstLine(text){
 }
 function outputBlockHtml(e){
   const id=String(e.id);
-  const full=_cf.full.get(id);
+  const full=cfFullOf(id);
   const ok=full && full.state==="ok";
   const text=ok ? full.text : String(e.raw_excerpt||"");
   const shown=text.length>CF_RENDER_MAX ? text.slice(0,CF_RENDER_MAX) : text;
@@ -2750,7 +2803,7 @@ function outputBlockHtml(e){
   const canFull=e.truncated===true && !ok;
   let state="";
   if(full && full.state==="loading") state=`<p class="cf-out-state" role="status">Loading full output…</p>`;
-  else if(full && full.state==="missing") state=`<p class="cf-out-state">The full output was not kept for this record (outputs under 2,000 characters are stored inline only).</p>`;
+  else if(full && full.state==="missing") state=`<p class="cf-out-state">The rest of this output (beyond the first 1,500 characters) was not stored.</p>`;
   else if(full && full.state==="error") state=`<p class="cf-out-state cf-out-err" role="alert">Could not load the full output (${esc(full.err||"")}). <button class="btn-link" type="button" data-ev-full="${esc(id)}">Retry</button></p>`;
   if(ok && text.length>CF_RENDER_MAX) state+=`<p class="cf-out-state">Showing the first ${CF_RENDER_MAX.toLocaleString("en-US")} characters. Download for the rest.</p>`;
   if(!text) return `<p class="cf-note">The record holds no output text.</p>`;
@@ -2911,10 +2964,14 @@ function relatedHtml(f){
 }
 
 /* The evidence list is part of the case file's proof: fetched when a cited record is missing. */
-let _evLoading=false;
+/* At most once per project load: a record still missing after that is shown as missing, not
+   fetched again by every case file. */
+let _evLoading=false, _evReloadedFor=null;
 async function ensureEvidenceFor(f){
   const refs=(f.evidence_refs||[]).map(String);
   if(!refs.length || refs.every(id=>evidenceById(id)) || _evLoading || !sessionId) return false;
+  if(_evReloadedFor===sessionId) return false;
+  _evReloadedFor=sessionId;
   _evLoading=true;
   try{ await loadEvidence(); }finally{ _evLoading=false; }
   return true;
@@ -3041,8 +3098,10 @@ async function openFinding(idx){
   if(modal.hidden) return;                       // the operator closed it while we were loading
   if(body.dataset.fidx!==String(idx)) return;    // another case file was opened meanwhile
   if(findingsData[idx]!==f){
-    // A `finding` event replaced the record while we were loading: show the stored one.
-    if(body.dataset.fidx===String(idx) && findingsData[idx]) openFinding(idx);
+    // A `finding` event (or a refresh, which can reorder the list) replaced the record while
+    // we were loading: show the stored one, found by its key, not by its old position.
+    const now=findingKeyIdx.get(findingKey(f));
+    if(now!=null && findingsData[now]) openFinding(now);
     return;
   }
   const top=body.scrollTop;
@@ -3066,21 +3125,26 @@ function rerenderCaseEvidence(body, idx){
   bindCaseEvidence(body, idx);
 }
 async function loadFullOutput(body, idx, eid){
-  const pid=sessionId;
-  _cf.full.set(eid, {state:"loading"});
+  // The case file this was asked from: the answer is written there or nowhere.
+  const pid=sessionId, st=_cf, key=st.key;
+  st.full.set(eid, {state:"loading", pid});
   rerenderCaseEvidence(body, idx);
+  let entry;
   try{
     const r=await api(`/api/projects/${pid}/evidence/${encodeURIComponent(eid)}/raw`);
-    if(sessionId!==pid) return;
-    _cf.full.set(eid, {state:"ok", text:String(r.text||""), chars:Number(r.chars)||String(r.text||"").length, complete:r.complete!==false});
+    entry={state:"ok", pid, text:String(r.text||""), chars:Number(r.chars)||String(r.text||"").length, complete:r.complete!==false};
   }catch(e){
-    if(sessionId!==pid) return;
-    _cf.full.set(eid, e.code==="raw_not_kept" ? {state:"missing"} : {state:"error", err:apiStatusLine(e)});
+    entry=e.code==="raw_not_kept" ? {state:"missing", pid} : {state:"error", pid, err:apiStatusLine(e)};
   }
-  if(findingsData[idx] && findingKey(findingsData[idx])===_cf.key) rerenderCaseEvidence(body, idx);
+  // A project switch (or another case file) meanwhile replaced the state: the answer is dropped,
+  // and nothing is left "loading" in the state now shown.
+  if(_cf!==st || st.key!==key || sessionId!==pid) return;
+  st.full.set(eid, entry);
+  const f=findingsData[idx];
+  if(f && String(sessionId)+"\u0000"+findingKey(f)===key && !$("#findingModal").hidden) rerenderCaseEvidence(body, idx);
 }
 function outputTextOf(eid){
-  const full=_cf.full.get(eid);
+  const full=cfFullOf(eid);
   if(full && full.state==="ok") return full.text;
   const e=evidenceById(eid);
   return e ? String(e.raw_excerpt||"") : "";
@@ -3123,7 +3187,7 @@ function bindCaseEvidence(body, idx){
   if(en) en.addEventListener("click",()=>{
     findingFilter.engine=!findingFilter.engine;
     // The marker and the filter read the current engine review: load it once if needed.
-    if(findingFilter.engine && sessionId && _findingAux.forSession!==sessionId) ensureFindingAux().then(()=>renderFindings());
+    if(findingFilter.engine && sessionId && _findingAux.forSession!==sessionId) ensureVerdicts().then(()=>renderFindings());
     renderFindings();
   });
 }
@@ -3369,7 +3433,7 @@ async function refreshFindingsFromServer(){
   findingsData.length=0; findingKeyIdx.clear();
   (p.findings||[]).forEach(f=>addFinding(f,true));
   leadsData=p.leads||[];
-  _findingAux.forSession=null;
+  staleFindingAux();
   renderFindings();
   if(typeof invalidatePaletteIndex==="function") invalidatePaletteIndex();
   if(typeof loadAssessment==="function") loadAssessment();
@@ -3550,7 +3614,7 @@ async function submitReview(body, idx){
     const r=await api(`/api/projects/${pid}/findings/${encodeURIComponent(f.id||"")}/review`, {json:payload});
     if(sessionId!==pid) return;
     findingsData[idx]=r.finding;
-    _findingAux.forSession=null;              // validator verdicts are per finding: read again
+    staleFindingAux();                        // validator verdicts are per finding: read again
     _rv=Object.assign(rvFresh(idx), {done:{text:outcomeText(r.outcome||{}, r.finding), capped:!!(r.outcome&&r.outcome.capped)}});
     renderFindings();
     if(typeof loadAssessment==="function") loadAssessment();

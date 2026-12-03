@@ -585,7 +585,10 @@ def retrace_validate_findings(project: str = "") -> str:
     """ReTrace's deterministic validator over every finding: the engine's verdict
     (`engine_status`, the same one stored as `deterministic_review`), confidence, and for each
     one what is still missing to promote it (call site, evidence id, source→sink, dynamic
-    confirmation from a runtime record ReTrace produced)."""
+    confirmation from a runtime record ReTrace produced). Each result also names its finding
+    (`finding_id`, `title`, `location`), says whether the engine's status is applied
+    (`engine_applied`) and where the report puts it (`report`: bucket, CVSS line, merged
+    look-alikes, related); `by_id` maps a finding id to its result's index."""
     return _out(_call("GET", f"/projects/{_pid(project)}/validate-findings"))
 
 
