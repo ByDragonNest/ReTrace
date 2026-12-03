@@ -6,7 +6,7 @@
    app. The index is built from data the backend already returned; nothing is synthesised, and a
    category with no matches is simply not shown.
 
-   Depends on globals from app.js: $, esc, switchTab, sessionId, openFinding, findingsData,
+   Depends on globals from app.js: $, esc, api, switchTab, sessionId, openFinding, findingsData,
    tmShowNode, runPlaybook, generateReport, exportRaw.
    ================================================================ */
 
@@ -60,9 +60,9 @@ async function buildPaletteIndex() {
 
   /* One project payload carries findings, evidence, strings, imports and artifacts. The
      tool log and the graph are separate endpoints; a failure in any of them narrows the search
-     rather than breaking it. */
+     rather than breaking it, and api() announces a refused or failed call. */
   try {
-    const p = await (await fetch(`/api/projects/${sessionId}`)).json();
+    const p = await api(`/api/projects/${sessionId}`);
 
     idx.findings = (p.findings || []).map((f, i) => ({
       type: "finding",
@@ -104,7 +104,7 @@ async function buildPaletteIndex() {
   } catch (err) { /* keep whatever was indexed; the palette still works on commands */ }
 
   try {
-    const log = (await (await fetch(`/api/projects/${sessionId}/toollog`)).json()).log || [];
+    const log = ((await api(`/api/projects/${sessionId}/toollog`)) || {}).log || [];
     idx.tools = log.map(e => ({
       type: "tool call",
       label: e.tool || "(tool)",
