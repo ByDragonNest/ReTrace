@@ -240,6 +240,9 @@ ROUTE_CLASSES: Dict[Tuple[str, str], Tuple[str, bool]] = {
     ("POST", "/api/projects/{pid}/findings"): (FINDINGS, True),
     ("GET", "/api/projects/{pid}/assessment"): (FINDINGS, True),
     ("GET", "/api/projects/{pid}/validate-findings"): (FINDINGS, True),
+    # Readiness (W3-4): titles, statuses and bands of the report entries plus ReTrace's fixed
+    # wording, never evidence or code. The same class as the findings it summarises.
+    ("GET", "/api/projects/{pid}/report/readiness"): (FINDINGS, True),
     ("GET", "/api/projects/{pid}/graph/unvalidated-sinks"): (FINDINGS, True),
     ("GET", "/api/projects/{pid}/graph/weak-findings"): (FINDINGS, True),
     ("GET", "/api/projects/{pid}/workflow"): (FINDINGS, False),

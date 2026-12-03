@@ -143,7 +143,6 @@ function heroHtml(snap) {
   const t = snap.target || {};
   const r = snap.risk || {};
   const c = snap.counts || {};
-  const cov = snap.coverage || {};
   const risk = RISK_COPY[r.band] || RISK_COPY.UNKNOWN;
 
   const facts = [
@@ -156,11 +155,13 @@ function heroHtml(snap) {
 
   const confirmed = (c.status || {}).confirmed || 0;
   const vulnTotal = c.vulnerabilities || 0;
+  const name = t.name || t.file || "target";
 
   return `<section class="assess-hero tone-${risk.tone}">
     <div class="hero-main">
       <span class="hero-eyebrow">Assessment</span>
-      <h1 class="hero-target">${esc(t.file || "target")}</h1>
+      <h1 class="hero-target">${esc(name)}</h1>
+      ${t.file && t.file !== name ? `<div class="hero-stored">Stored as <span class="mono">${esc(t.file)}</span></div>` : ""}
       <div class="hero-facts">${facts || "Profile not available"}</div>
       <div class="hero-hashes">${copyChip(t.sha256, "SHA-256")}${copyChip(t.md5, "MD5")}</div>
     </div>
@@ -171,18 +172,38 @@ function heroHtml(snap) {
                  "Confirmed out of all recorded vulnerabilities. Hardening gaps and informational "
                  + "signals are counted separately.",
                  // The engine view's own count (`report_view`), the same the report prints.
-                 vulnTotal ? "confirmed" + (c.engine_disagreements
-                   ? ` · ${c.engine_disagreements} contested by the engine` : "") : "none recorded")}
+                 vulnTotal ? "confirmed" : "none recorded")}
       ${tileHtml("Attack surface", num(snap.attack_surface.signal_count),
                  "Dangerous sinks plus untrusted input sources, mapped from the import table. Attack "
                  + "surface is where to look, not a count of defects.",
                  `${snap.attack_surface.sinks.length} sink classes · ${(snap.attack_surface.sources || []).length} input sources`)}
-      ${tileHtml("Coverage", pct(cov.phase_pct),
-                 "Share of the eight deterministic assessment phases whose completion criteria are "
-                 + "met by the current project state.",
-                 `${num(cov.phases_done)}/${num(cov.phases_total)} phases`)}
+      ${readinessTileHtml(snap.readiness)}
     </div>
   </section>`;
+}
+
+/* The readiness tile (W3-4): the same blocking count the Reports view and the report preview
+   show, from the same list. One click opens the list. */
+function readinessTileHtml(rd) {
+  const tip = "Findings that should be settled before the report goes to the client. "
+    + "Computed from the report itself; open the Reports view for the list.";
+  let value, foot;
+  if (!rd) {
+    value = "—"; foot = "Not computed";
+  } else if (rd.state === "empty") {
+    value = "—"; foot = "No findings recorded";
+  } else if (rd.counts.blocking) {
+    value = `<span class="ready-n">${esc(String(rd.counts.blocking))}</span> <span class="tile-of">blocking</span>`;
+    foot = readinessKinds(rd.counts.by_kind) || "Open the list";
+  } else {
+    value = `<span class="ready-ok">Ready</span>`;
+    foot = rd.counts.advisory ? `${rd.counts.advisory} advisory` : "Nothing blocks delivery";
+  }
+  return `<button class="hero-tile hero-tile-go" type="button" data-action-view="reports" title="${esc(tip)}">
+    <span class="tile-k">Ready to deliver?</span>
+    <span class="tile-v">${value}</span>
+    <span class="tile-foot">${esc(foot)}</span>
+  </button>`;
 }
 
 /* The risk tile shows the CONFIRMED band, as the report does; the band if every open lead
@@ -377,7 +398,8 @@ function targetDetailHtml(snap) {
   const cov = snap.coverage || {};
   const sections = (t.sections || []);
   const rows = [
-    ["File", t.file],
+    ["Application", t.name || t.file],
+    ["Stored as", t.file && t.file !== (t.name || t.file) ? t.file : null, true],
     ["Path", t.path, true],
     ["Format", t.format],
     ["Architecture", t.arch && t.arch !== "?" ? t.arch : null],
@@ -628,30 +650,156 @@ document.addEventListener("click", (e) => {
 });
 
 /* ================================================================
+   REPORT READINESS (W3-4)
+
+   One list, from GET /api/projects/{id}/report/readiness (or the `readiness` the report route
+   returns with the Markdown). The Overview tile, the Reports view and the report preview all
+   render this, so they cannot show three different counts. Each finding row opens its case file
+   in one click, scrolled to the part that answers its first reason.
+   ================================================================ */
+
+const READY_KIND = {
+  contested: "Contested", dispute: "Model proposal", unjudged: "Not judged",
+  no_evidence: "No evidence", no_location: "No location",
+  decided_over_engine: "Decided over the engine", unreviewed: "Not reviewed",
+  single_source: "Single source", capped: "Status lowered", no_confirmed: "Nothing confirmed",
+  coverage_limit: "Coverage limit", truncated: "Truncated output", hardening: "Hardening",
+};
+/* Blocking reasons in the order the headline names them. */
+const READY_BLOCK_ORDER = ["contested", "dispute", "unjudged", "no_evidence", "no_location"];
+
+function readinessKinds(byKind) {
+  const k = byKind || {};
+  return READY_BLOCK_ORDER.filter(x => k[x])
+    .map(x => `${k[x]} ${(READY_KIND[x] || x).toLowerCase()}`).join(" · ");
+}
+
+function readinessHeadline(rd) {
+  if (!rd) return "";
+  const b = rd.counts.blocking, a = rd.counts.advisory;
+  if (rd.state === "empty") return "No findings recorded.";
+  const adv = a ? ` · ${a} advisory` : "";
+  if (!b) return `Nothing blocks delivery.${a ? ` ${a} advisory item${a === 1 ? "" : "s"}.` : ""}`;
+  return `${b} finding${b === 1 ? "" : "s"} block${b === 1 ? "s" : ""} delivery${adv}`;
+}
+
+/* The last readiness seen per project (Reports view, report preview, export), and the projects
+   whose export with blockers the analyst already confirmed in this page session. */
+const _readyByProject = new Map();
+const _readyConfirmed = new Set();
+function rememberReadiness(pid, rd) { if (pid && rd) _readyByProject.set(pid, rd); }
+
+/* Exporting with blockers asks once per project and page session; without blockers it never
+   asks. The confirmation says what the client will read. */
+function confirmExportWithBlockers(pid, rd) {
+  const r = rd || _readyByProject.get(pid);
+  if (!r || !r.counts || !r.counts.blocking || _readyConfirmed.has(pid)) return true;
+  const b = r.counts.blocking;
+  const kinds = readinessKinds(r.counts.by_kind);
+  const ok = window.confirm(`${b} finding${b === 1 ? " still blocks" : "s still block"} delivery`
+    + (kinds ? ` (${kinds})` : "") + ". The report prints them as they stand now, with their "
+    + "current status. Export anyway?");
+  if (ok) _readyConfirmed.add(pid);
+  return ok;
+}
+
+function readinessRowHtml(item, blocking) {
+  const reasons = blocking ? item.reasons : item.advice;
+  const extra = blocking ? (item.advice || []) : [];
+  const key = item.open ? findingKey(item.open) : "";
+  const where = [item.section ? `Report ${item.section}` : "", item.status || ""].filter(Boolean).join(" · ");
+  const lines = reasons.map(r => `<li class="ready-reason ${blocking ? "block" : "adv"}">
+      <span class="ready-kind">${esc(r.label || READY_KIND[r.kind] || r.kind)}</span>
+      <span class="ready-msg">${esc(r.message)}</span></li>`).join("")
+    + extra.map(r => `<li class="ready-reason adv">
+      <span class="ready-kind">${esc(r.label || READY_KIND[r.kind] || r.kind)}</span>
+      <span class="ready-msg">${esc(r.message)}</span></li>`).join("");
+  if (!item.finding_id) {
+    return `<li class="ready-row ready-project"><ul class="ready-reasons">${lines}</ul></li>`;
+  }
+  const sev = String(item.severity || "INFO").toUpperCase();
+  const open = key
+    ? `<button class="btn-sm ready-open" type="button" data-ready-open="${esc(key)}"
+         data-ready-id="${esc(item.open.id || "")}" data-ready-focus="${esc(item.focus || "")}"
+         aria-label="${esc(`Open the case file: ${localizeFindingText(item.title || "")}`)}">Open${icon("arrow-right")}</button>`
+    : `<span class="ready-unlinked">Not linked to a stored finding</span>`;
+  return `<li class="ready-row${blocking ? " is-block" : ""}">
+    <span class="sev sev-${esc(sev)}">${esc(sev)}</span>
+    <div class="ready-body">
+      <div class="ready-title"><strong>${esc(localizeFindingText(item.title || ""))}</strong>
+        ${where ? `<span class="ready-where mono">${esc(where)}</span>` : ""}</div>
+      <ul class="ready-reasons">${lines}</ul>
+    </div>
+    ${open}
+  </li>`;
+}
+
+/* The readiness block. `where`: "page" (the Reports view) or "modal" (the report preview). */
+function readinessHtml(rd, where) {
+  if (!rd) return "";
+  const head = readinessHeadline(rd);
+  if (rd.state === "empty") {
+    return `<p class="ready-head ready-ok" role="status">${esc(head)} The report will state that no
+      vulnerabilities were identified.</p>`;
+  }
+  const b = rd.counts.blocking, a = rd.advisory.length;
+  const block = b ? `<ul class="ready-list">${rd.blocking.map(i => readinessRowHtml(i, true)).join("")}</ul>` : "";
+  const adv = a ? `<details class="ready-adv"${where === "page" && !b ? " open" : ""}>
+      <summary>${icon("chevron-right")}${esc(`${a} advisory item${a === 1 ? "" : "s"}: worth a look, never blocking`)}</summary>
+      <ul class="ready-list">${rd.advisory.map(i => readinessRowHtml(i, false)).join("")}</ul>
+    </details>` : "";
+  return `<p class="ready-head ${b ? "ready-block" : "ready-ok"}" role="status">${esc(head)}</p>
+    ${b && rd.authority === "llm" ? `<p class="assess-note">Under LLM authority the report prints the
+      AI model's status, with the engine's objection beside it where it disagrees.</p>` : ""}
+    ${block}${adv}`;
+}
+
+/* One click from a readiness row to the finding's case file, scrolled to the part that answers
+   the row's first reason. Works from the Reports view and from the report preview. */
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-ready-open]");
+  if (!btn) return;
+  openFindingRef({ key: btn.dataset.readyOpen, id: btn.dataset.readyId }, btn.dataset.readyFocus || "");
+});
+
+/* ================================================================
    REPORTS & EXPORTS
    ================================================================ */
+
+/* Re-read the Reports view when a finding changes while it is open (a decision in the case file
+   on top of it, a finding the agent records): the readiness list must not go stale. `delay`
+   coalesces a burst of finding events into one reload. */
+let _readyRefresh = null;
+function refreshReadinessViews(delay) {
+  clearTimeout(_readyRefresh);
+  _readyRefresh = setTimeout(() => {
+    const view = $("#view-reports");
+    if (view && view.classList.contains("active")) loadReports();
+  }, delay || 0);
+}
 
 async function loadReports() {
   const box = $("#reportsBody");
   if (!box || !sessionId) return;
-  box.innerHTML = loadingSkeleton(3);
+  // A reload of the same project keeps the page in place; another project starts from a skeleton.
+  if (box.dataset.pid !== sessionId) box.innerHTML = loadingSkeleton(3);
+  box.dataset.pid = sessionId;
   try {
-    /* The pre-export warnings and the validator narrow the page when they fail; the failure is
-       announced by api() and named on the page, never shown as "no warning". */
-    const [snap, warnRes, valRes] = await Promise.all([
+    /* The readiness list narrows the page when it fails; the failure is announced by api() and
+       named on the page, never shown as "nothing blocks delivery". */
+    const [snap, readyRes] = await Promise.all([
       api(`/api/projects/${sessionId}/assessment`),
-      api(`/api/report/${sessionId}/validate`).catch(err => ({ __error: err })),
-      api(`/api/projects/${sessionId}/validate-findings`).catch(err => ({ __error: err })),
+      api(`/api/projects/${sessionId}/report/readiness`).catch(err => ({ __error: err })),
     ]);
-    const warnings = warnRes && !warnRes.__error ? warnRes.warnings || [] : [];
-    const validator = valRes && !valRes.__error ? valRes : null;
-    renderReports(snap, warnings, validator, warnRes && warnRes.__error, valRes && valRes.__error);
+    const ready = readyRes && !readyRes.__error ? readyRes : null;
+    if (ready) rememberReadiness(sessionId, ready);
+    renderReports(snap, ready, readyRes && readyRes.__error);
   } catch (err) {
     box.innerHTML = emptyState("alert", "Could not load the report centre", apiErrorText(err), []);
   }
 }
 
-function renderReports(snap, warnings, validator, warningsError, validatorError) {
+function renderReports(snap, ready, readyError) {
   const box = $("#reportsBody");
   if (!box) return;
   if (!snap.target.loaded) {
@@ -665,30 +813,16 @@ function renderReports(snap, warnings, validator, warningsError, validatorError)
   const cov = snap.coverage || {};
   const sevs = c.severity || {};
 
-  const warnRows = warningsError
-    ? apiErrorHtml("The pre-export warnings could not be loaded. This is not a clean report.", warningsError)
-    : (warnings || []).length
-    ? `<ul class="val-list">${warnings.map(w =>
-        `<li class="val-row ${esc(w.level || "info")}"><span class="val-tag">${esc(w.level || "info")}</span>${esc(w.msg || "")}</li>`).join("")}</ul>`
-    : `<p class="assess-note">No pre-export warning. Every recorded finding carries evidence and a
-       location consistent with its status.</p>`;
-
-  const vs = validator && validator.summary ? validator.summary : null;
-  const validatorRow = validatorError
-    ? apiErrorHtml("The validator verdicts could not be loaded.", validatorError)
-    : vs ? `<div class="report-scope">
-      ${covChip("Validated", String(vs.confirmed || 0), "Findings the deterministic validator rates CONFIRMED")}
-      ${covChip("Suspicious", String(vs.suspicious || 0), "Supported by evidence but not confirmed")}
-      ${covChip("Hypothesis", String(vs.hypothesis || 0), "Proposed, not yet supported")}
-      ${covChip("Needs dynamic proof", String(vs.needs_dynamic || 0), "High severity awaiting runtime confirmation")}
-      ${covChip("False positive", String(vs.false_positive || 0), "Ruled out by the validator")}
-    </div>` : "";
+  const readyBody = readyError
+    ? apiErrorHtml("Could not compute readiness. Exports still work. The report will include every "
+        + "finding as recorded.", readyError)
+    : readinessHtml(ready, "page");
 
   box.innerHTML = `
     <section class="assess-card">
       <h2 class="assess-h">Report scope</h2>
       <div class="report-scope">
-        ${covChip("Target", snap.target.file || "—", "The binary this report covers")}
+        ${covChip("Target", snap.target.name || snap.target.file || "—", "The application this report covers")}
         ${covChip("Vulnerabilities", String(c.vulnerabilities || 0), "Findings classified as defects")}
         ${covChip("Hardening", String(c.hardening || 0), "Missing mitigations")}
         ${covChip("Confirmed", pct(cov.confirmed_pct), "Share of findings that reached CONFIRMED")}
@@ -698,12 +832,11 @@ function renderReports(snap, warnings, validator, warningsError, validatorError)
         `<span class="sev-pill sev-${b}" title="${b} severity vulnerabilities">${b} ${sevs[b] || 0}</span>`).join("")}</div>
     </section>
 
-    <section class="assess-card">
-      <h2 class="assess-h">Pre-export validation</h2>
-      <p class="assess-sub">Deterministic checks run before the report is delivered, so weak
-      findings are never promoted silently.</p>
-      ${validatorRow}
-      ${warnRows}
+    <section class="assess-card ready-card" aria-labelledby="readyH">
+      <h2 class="assess-h" id="readyH">Ready to deliver?</h2>
+      <p class="assess-sub">Computed from the report itself, so these are the counts the report
+      prints. Exports stay available: you decide when the report goes to the client.</p>
+      ${readyBody}
     </section>
 
     <section class="assess-card">
@@ -752,11 +885,15 @@ async function exportReport(fmt, btn) {
   const label = btn ? btn.textContent : "";
   if (btn) { btn.disabled = true; btn.textContent = "Generating…"; }
   try {
-    const r = await fetch(`/api/report/${sessionId}`, { method: "POST" });
+    const pid = sessionId;
+    const r = await fetch(`/api/report/${pid}`, { method: "POST" });
     if (!r.ok) throw new Error(`report generation failed (HTTP ${r.status})`);
     const j = await r.json();
     const mdText = j.markdown || j.report || "";
     if (!mdText) throw new Error("the report came back empty");
+    // The readiness of the report just generated: asked once per project and page session.
+    if (j.readiness) rememberReadiness(pid, j.readiness);
+    if (!confirmExportWithBlockers(pid, j.readiness)) return;
 
     if (fmt === "md") {
       downloadText(mdText, `retrace-report-${sessionId}.md`, "text/markdown");
@@ -815,7 +952,7 @@ function renderChatContext(snap) {
     <span class="cc-k">${esc(k)}</span><span class="cc-v">${esc(v)}</span></span>`;
   bar.hidden = false;
   bar.innerHTML =
-    item("Target", snap.target.file || "—", snap.target.path || "")
+    item("Target", snap.target.name || snap.target.file || "—", snap.target.path || "")
     + item("Phase", wf.title || "—", wf.objective || "")
     + item("Findings", `${c.vulnerabilities || 0} vuln · ${c.hardening || 0} hardening`,
            "Vulnerabilities and hardening weaknesses recorded on this project")

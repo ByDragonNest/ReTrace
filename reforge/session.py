@@ -86,6 +86,25 @@ def write_evidence_file(folder: Path, name: str, text: str) -> None:
     os.replace(str(folder / tmp), str(folder / name))
 
 
+#: Longest application name kept (a file name; NTFS and ext4 stop at 255).
+TARGET_NAME_MAX = 255
+#: Uploads whose original name a project remembers (the oldest are forgotten first).
+UPLOAD_NAMES_MAX = 200
+
+
+def clean_name(value: Any) -> str:
+    """An uploaded file's name as one line of text: the last path component only, control and
+    format characters (bidi, zero-width) removed, whitespace collapsed, at most
+    `TARGET_NAME_MAX` characters. "" when nothing is left. The name is the uploader's: the
+    report and the SPA still escape it wherever they print it."""
+    import unicodedata
+    if not isinstance(value, str):
+        return ""
+    text = value.replace("\\", "/").rsplit("/", 1)[-1]
+    text = "".join(ch for ch in text if unicodedata.category(ch) not in ("Cc", "Cf", "Zl", "Zp"))
+    return " ".join(text.split())[:TARGET_NAME_MAX]
+
+
 class Session:
     def __init__(self, sid: Optional[str] = None, name: Optional[str] = None):
         self.id = sid or uuid.uuid4().hex[:12]
@@ -94,6 +113,13 @@ class Session:
         self.updated = self.created
         self.target_path: Optional[str] = None       # binary under audit (drives always-on static analysis)
         self.static_done = False                     # static analysis already run for this target
+        # The application's name as the analyst knows it (W3-4): the original file name of an
+        # uploaded target (stored under a generated `A-....bin` name), None for a local path,
+        # whose own file name is the name. The report cover and the Overview print it.
+        self.target_name: Optional[str] = None
+        # {stored upload name: original file name} for this project's uploads, so setting an
+        # uploaded file as the target can recover its name (`upload_name_for`).
+        self.upload_names: Dict[str, str] = {}
         # {file,format,arch,size,md5,sha256,import_count,mitigations}
         self.target_profile: Optional[Dict[str, Any]] = None
         self.mode = "auto"                           # analysis mode: auto | static | dynamic (prompt; static never runs the target)
@@ -630,6 +656,27 @@ class Session:
         key = self._finding_key({"title": title, "location": location})
         return next((f for f in self.findings if self._finding_key(f) == key), None)
 
+    def record_upload(self, stored_name: str, original_name: Any) -> None:
+        """Remember an upload's original file name under its stored name (W3-4)."""
+        name = clean_name(original_name)
+        if not stored_name or not name:
+            return
+        self.upload_names.pop(stored_name, None)
+        self.upload_names[stored_name] = name
+        while len(self.upload_names) > UPLOAD_NAMES_MAX:
+            self.upload_names.pop(next(iter(self.upload_names)))
+
+    def upload_name_for(self, path: Any, uploads_dir: Any) -> Optional[str]:
+        """The original name of `path` when it is one of this project's uploads (a file directly
+        in `uploads_dir` whose stored name was recorded), else None."""
+        try:
+            p = Path(str(path))
+            if p.parent.resolve() != Path(str(uploads_dir)).resolve():
+                return None
+        except (OSError, ValueError):
+            return None
+        return self.upload_names.get(p.name) or None
+
     SCHEMA = 1
 
     def to_dict(self) -> Dict[str, Any]:
@@ -638,6 +685,7 @@ class Session:
             "schema": self.SCHEMA,
             "id": self.id, "name": self.name, "created": self.created, "updated": self.updated,
             "target_path": self.target_path, "static_done": self.static_done,
+            "target_name": self.target_name, "upload_names": dict(self.upload_names),
             "owner": self.owner, "members": dict(self.members),
             "target_profile": self.target_profile, "mode": self.mode,
             "phase": self.phase, "report_generated": self.report_generated,
@@ -706,6 +754,11 @@ class Session:
         s.updated = d.get("updated", s.created)
         s.target_path = d.get("target_path")
         s.static_done = d.get("static_done", False)
+        s.target_name = clean_name(d.get("target_name")) or None
+        names = d.get("upload_names")
+        s.upload_names = {str(k): clean_name(v) for k, v in names.items()
+                          if isinstance(k, str) and clean_name(v)} \
+            if isinstance(names, dict) else {}
         s.target_profile = d.get("target_profile")
         s.mode = _execution.normalise_mode(d.get("mode"))   # unknown or missing: static (W2-16)
         s.phase = d.get("phase")
