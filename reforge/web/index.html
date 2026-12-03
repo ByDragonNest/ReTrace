@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- `lang` is corrected at runtime by applyLang(); "en" is the shipped default. -->
+<!-- English only. The markup is the one source of its text: nothing rewrites it at start-up. -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -14,7 +14,7 @@
 <body>
 <!-- Skip link: the first thing a keyboard user reaches. Without it, getting to the content means
      tabbing through the whole navigation on every page load. Visually hidden until focused. -->
-<a href="#main" class="skip-link" data-i18n="a11y.skip">Skip to main content</a>
+<a href="#main" class="skip-link">Skip to main content</a>
 <svg class="icon-sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg"><defs>
 <!-- One icon set: 24x24 grid, 1.6 stroke, round caps/joins, no fills.
      Icons carry meaning only; nothing here is decorative. -->
@@ -77,7 +77,7 @@
   </div>
 
   <div class="project-box">
-    <label for="railProj" data-i18n="rail.activeproj">Active project</label>
+    <label for="railProj">Active project</label>
     <div class="project-row">
       <select id="railProj" aria-label="Active project"></select>
       <button id="railNew" class="icon-btn" title="New project" aria-label="New project" type="button"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg></button>
@@ -88,47 +88,47 @@
     <div class="nav-group">
       <div class="nav-group-label" id="navgrp-assessment">Assessment</div>
       <div role="group" aria-labelledby="navgrp-assessment">
-        <button class="nav-item active" data-view="assessment"><svg class="ic" aria-hidden="true"><use href="#i-overview"/></svg><span data-i18n="nav.assessment">Overview</span></button>
-        <button class="nav-item" data-view="findings"><svg class="ic" aria-hidden="true"><use href="#i-findings"/></svg><span data-i18n="nav.findings">Findings</span><span class="nav-badge" id="fcount">0</span></button>
-        <button class="nav-item" data-view="posture"><svg class="ic" aria-hidden="true"><use href="#i-posture"/></svg><span data-i18n="nav.posture">Security posture</span></button>
+        <button class="nav-item active" data-view="assessment"><svg class="ic" aria-hidden="true"><use href="#i-overview"/></svg><span>Overview</span></button>
+        <button class="nav-item" data-view="findings"><svg class="ic" aria-hidden="true"><use href="#i-findings"/></svg><span>Findings</span><span class="nav-badge" id="fcount">0</span></button>
+        <button class="nav-item" data-view="posture"><svg class="ic" aria-hidden="true"><use href="#i-posture"/></svg><span>Security posture</span></button>
       </div>
     </div>
     <div class="nav-group">
       <div class="nav-group-label" id="navgrp-investigation">Investigation</div>
       <div role="group" aria-labelledby="navgrp-investigation">
-        <button class="nav-item" data-view="chat"><svg class="ic" aria-hidden="true"><use href="#i-assistant"/></svg><span data-i18n="nav.chat">Assistant</span></button>
-        <button class="nav-item" data-view="graph"><svg class="ic" aria-hidden="true"><use href="#i-graph"/></svg><span data-i18n="nav.graph">Evidence Graph</span></button>
-        <button class="nav-item" data-view="evidence"><svg class="ic" aria-hidden="true"><use href="#i-evidence"/></svg><span data-i18n="nav.evidence">Evidence</span><span class="nav-badge" id="ecount">0</span></button>
-        <button class="nav-item" data-view="toollog"><svg class="ic" aria-hidden="true"><use href="#i-toollog"/></svg><span data-i18n="nav.toollog">Tool log</span><span class="nav-badge" id="tcount">0</span></button>
+        <button class="nav-item" data-view="chat"><svg class="ic" aria-hidden="true"><use href="#i-assistant"/></svg><span>Assistant</span></button>
+        <button class="nav-item" data-view="graph"><svg class="ic" aria-hidden="true"><use href="#i-graph"/></svg><span>Evidence Graph</span></button>
+        <button class="nav-item" data-view="evidence"><svg class="ic" aria-hidden="true"><use href="#i-evidence"/></svg><span>Evidence</span><span class="nav-badge" id="ecount">0</span></button>
+        <button class="nav-item" data-view="toollog"><svg class="ic" aria-hidden="true"><use href="#i-toollog"/></svg><span>Tool log</span><span class="nav-badge" id="tcount">0</span></button>
       </div>
     </div>
     <div class="nav-group">
       <div class="nav-group-label" id="navgrp-analysis">Static analysis</div>
       <div role="group" aria-labelledby="navgrp-analysis">
-        <button class="nav-item" data-view="strings"><svg class="ic" aria-hidden="true"><use href="#i-strings"/></svg><span data-i18n="nav.strings">Strings</span><span class="nav-badge" id="scount">0</span></button>
-        <button class="nav-item" data-view="imports"><svg class="ic" aria-hidden="true"><use href="#i-imports"/></svg><span data-i18n="nav.imports">Imports</span><span class="nav-badge" id="icount">0</span></button>
-        <button class="nav-item" data-view="artifacts"><svg class="ic" aria-hidden="true"><use href="#i-artifacts"/></svg><span data-i18n="nav.artifacts">Artifacts</span><span class="nav-badge" id="acount">0</span></button>
+        <button class="nav-item" data-view="strings"><svg class="ic" aria-hidden="true"><use href="#i-strings"/></svg><span>Strings</span><span class="nav-badge" id="scount">0</span></button>
+        <button class="nav-item" data-view="imports"><svg class="ic" aria-hidden="true"><use href="#i-imports"/></svg><span>Imports</span><span class="nav-badge" id="icount">0</span></button>
+        <button class="nav-item" data-view="artifacts"><svg class="ic" aria-hidden="true"><use href="#i-artifacts"/></svg><span>Artifacts</span><span class="nav-badge" id="acount">0</span></button>
       </div>
     </div>
     <div class="nav-group">
       <div class="nav-group-label" id="navgrp-automation">Automation</div>
       <div role="group" aria-labelledby="navgrp-automation">
-        <button class="nav-item" data-view="playbooks"><svg class="ic" aria-hidden="true"><use href="#i-playbooks"/></svg><span data-i18n="nav.playbooks">Playbooks</span></button>
-        <button class="nav-item" data-view="jobs"><svg class="ic" aria-hidden="true"><use href="#i-jobs"/></svg><span data-i18n="nav.jobs">Jobs</span><span class="nav-badge" id="jcount" hidden>0</span></button>
+        <button class="nav-item" data-view="playbooks"><svg class="ic" aria-hidden="true"><use href="#i-playbooks"/></svg><span>Playbooks</span></button>
+        <button class="nav-item" data-view="jobs"><svg class="ic" aria-hidden="true"><use href="#i-jobs"/></svg><span>Jobs</span><span class="nav-badge" id="jcount" hidden>0</span></button>
       </div>
     </div>
     <div class="nav-group">
       <div class="nav-group-label" id="navgrp-delivery">Delivery</div>
       <div role="group" aria-labelledby="navgrp-delivery">
-        <button class="nav-item" data-view="reports"><svg class="ic" aria-hidden="true"><use href="#i-reports"/></svg><span data-i18n="nav.reports">Reports &amp; exports</span></button>
+        <button class="nav-item" data-view="reports"><svg class="ic" aria-hidden="true"><use href="#i-reports"/></svg><span>Reports &amp; exports</span></button>
       </div>
     </div>
     <div class="nav-group">
       <div class="nav-group-label" id="navgrp-system">System</div>
       <div role="group" aria-labelledby="navgrp-system">
-        <button class="nav-item" data-view="servers"><svg class="ic" aria-hidden="true"><use href="#i-servers"/></svg><span data-i18n="nav.servers">Servers &amp; tools</span></button>
-        <button class="nav-item" data-view="projects"><svg class="ic" aria-hidden="true"><use href="#i-projects"/></svg><span data-i18n="nav.projects">Projects</span></button>
-        <button class="nav-item" data-view="howto"><svg class="ic" aria-hidden="true"><use href="#i-help"/></svg><span data-i18n="nav.help">How it works</span></button>
+        <button class="nav-item" data-view="servers"><svg class="ic" aria-hidden="true"><use href="#i-servers"/></svg><span>Servers &amp; tools</span></button>
+        <button class="nav-item" data-view="projects"><svg class="ic" aria-hidden="true"><use href="#i-projects"/></svg><span>Projects</span></button>
+        <button class="nav-item" data-view="howto"><svg class="ic" aria-hidden="true"><use href="#i-help"/></svg><span>How it works</span></button>
       </div>
     </div>
   </nav>
@@ -148,10 +148,9 @@
     <div class="topbar-left">
       <button class="nav-toggle" id="navToggle" type="button" aria-label="Open navigation" aria-expanded="false"><span></span><span></span><span></span></button>
       <div class="topbar-titles">
-        <span class="eyebrow" data-i18n="top.eyebrow">Reverse engineering · vuln audit</span>
+        <span class="eyebrow">Reverse engineering · vuln audit</span>
         <span id="activeProj">—</span>
       </div>
-      <button id="phaseChip" class="phase-chip" type="button" hidden title="Workflow phase"></button>
     </div>
     <div class="topbar-actions">
       <button id="paletteBtn" class="omni-btn" type="button" title="Search findings, functions, imports, strings, evidence, artifacts and tool calls">
@@ -162,11 +161,14 @@
       <span id="costBadge" class="cost-badge" hidden title="Estimated spend on the Anthropic API for this project">Claude <b>$0.0000</b></span>
       <button id="stopBtn" class="stop" type="button" hidden><svg class="ic ic-sm" aria-hidden="true"><use href="#i-stop"/></svg>Stop</button>
       <button id="exportRawTop" class="ghost-btn" type="button" title="Download everything recorded for this assessment as raw Markdown"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-file-down"/></svg>Raw .md</button>
-      <button id="reportBtn" class="solid-btn" type="button" data-i18n="top.report"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-reports"/></svg>Report</button>
+      <button id="reportBtn" class="solid-btn" type="button"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-reports"/></svg>Report</button>
     </div>
   </div>
 
-  <div id="llmBanner" class="banner" hidden role="status"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-info"/></svg>No language model is configured. Offline static analysis still runs in full — open Settings to add one.</div>
+  <div id="llmBanner" class="banner" hidden role="status">No LLM configured - set it from the settings panel. Offline static analysis still works.</div>
+  <!-- An API call that was refused (403), failed (5xx) or got no answer. Filled by api() in app.js;
+       401 and 403 session_required have their own sign-in banners. -->
+  <div id="apiProblem" class="banner api-problem" role="alert" hidden><svg class="ic ic-sm" aria-hidden="true"><use href="#i-alert"/></svg><span id="apiProblemText" class="api-problem-text"></span><button id="apiProblemClose" class="api-problem-x" type="button" aria-label="Dismiss the API error"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-close"/></svg></button></div>
 
   <div class="content">
     <!-- ASSESSMENT (landing) -->
@@ -197,8 +199,8 @@
       <div id="stream" class="stream">
         <div class="empty" id="empty">
           <span class="eyebrow">reverse engineering · agent</span>
-          <h1 data-i18n="empty.title">Ready to investigate.</h1>
-          <p>Open or create a project, set the target binary (static analysis starts automatically) and use the buttons to start an analysis, or write a question. You will see the agent's reasoning in real time.</p>
+          <h1>Ready to investigate.</h1>
+          <p>Open or create a project, set the target binary, then use the buttons to start an analysis or ask a question. You will see the agent reasoning in real time.</p>
         </div>
       </div>
       <!-- The agent's live status: approval requests, tool progress, errors. A screen reader
@@ -223,17 +225,17 @@
         </div>
       </div>
       <form id="composer" class="composer">
-        <textarea id="input" rows="1" placeholder="E.g. “Confirm in x64dbg the untrusted search path on CreateProcessA”"></textarea>
-        <button id="send" type="submit" data-i18n="chat.send"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-send"/></svg>Send</button>
+        <textarea id="input" rows="1" placeholder="E.g. &quot;Confirm in x64dbg the untrusted search path on CreateProcessA&quot;"></textarea>
+        <button id="send" type="submit"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-send"/></svg>Send</button>
       </form>
     </section>
 
     <!-- FINDINGS -->
     <section id="view-findings" class="view scroll">
       <div class="view-head">
-        <div><h2 data-i18n="view.findings">Findings</h2><p id="findingsSummary" class="muted"></p></div>
+        <div><h2>Findings</h2><p id="findingsSummary" class="muted"></p></div>
         <div class="f-actions">
-          <button id="validateAll" class="ask-ai" type="button" title="Asks the AI to confirm or refute findings discovered offline"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-sparkle"/></svg>Validate with AI</button>
+          <button id="validateAll" class="ask-ai" type="button" title="Ask the AI to confirm or refute findings discovered offline"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-sparkle"/></svg>Validate with AI</button>
         </div>
       </div>
       <div class="f-filters">
@@ -260,7 +262,7 @@
     <!-- EVIDENCE GRAPH -->
     <section id="view-graph" class="view scroll">
       <div class="view-head">
-        <div><h2 data-i18n="view.graph">Evidence Graph</h2><p class="muted">Queryable analysis database: binaries, functions, imports, sinks, sources, evidence, findings and relationships. Synced from the project state.</p></div>
+        <div><h2>Evidence Graph</h2><p class="muted">Queryable analysis database: binaries, functions, imports, sinks, sources, evidence, findings, and relationships. Synced from the project state.</p></div>
         <div class="g-actions">
           <button id="graphRefresh" class="solid-btn" type="button"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-refresh"/></svg>Refresh</button>
           <button id="neo4jBtn" class="btn-sm" type="button" title="Sync the graph to Neo4j (optional) or download the Cypher script">Neo4j</button>
@@ -270,7 +272,7 @@
         </div>
       </div>
       <div id="graphStats" class="graph-stats"></div>
-      <h3 class="sub-h" data-i18n="graph.map">Interactive map</h3>
+      <h3 class="sub-h">Interactive map</h3>
       <div class="tm-root" id="tmRoot">
         <div class="tm-toolbar">
           <div class="tm-views" role="tablist" aria-label="Evidence Graph views">
@@ -282,7 +284,7 @@
             <button class="tm-view-btn" type="button" data-mode="compact" title="High-relevance nodes only">Compact</button>
           </div>
           <div class="tm-controls-row">
-            <input id="graphSearch" class="tm-search" type="search" placeholder="Search the graph: function, path, finding, artifact…" autocomplete="off">
+            <input id="graphSearch" class="tm-search" type="search" placeholder="Search the graph: function, path, finding, artifact..." autocomplete="off">
             <select id="graphSeverity" class="tm-select" title="Severity filter">
               <option value="">Severity: all</option><option value="critical">Critical</option><option value="high">High</option><option value="medium">Medium</option><option value="low">Low</option><option value="info">Info</option>
             </select>
@@ -292,24 +294,24 @@
             <select id="graphSource" class="tm-select" title="Data source filter">
               <option value="">Source: all</option><option value="static">static</option><option value="ghidra">ghidra</option><option value="x64dbg">x64dbg</option><option value="procmon">procmon</option><option value="llm">llm</option><option value="tshark">tshark</option><option value="user_upload">user_upload</option>
             </select>
-            <label class="tm-toggle"><input id="graphShowNoise" type="checkbox"> Show noise</label>
-            <button id="gvReset" class="tm-btn" type="button" title="Reset filters"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-refresh"/></svg>Filters</button>
+            <label class="tm-toggle"><input id="graphShowNoise" type="checkbox"> show noise</label>
+            <button id="gvReset" class="tm-btn" type="button" title="Restore view, search and filters to the investigative default"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-refresh"/></svg>Reset default filters</button>
             <button id="gvResetLayout" class="tm-btn" type="button" title="Reset node positions"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-target"/></svg>Layout</button>
             <button id="gvFit" class="tm-btn" type="button" title="Fit map to view"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-maximize"/></svg>Fit</button>
-            <button id="gvFullscreen" class="tm-btn tm-btn-solid" type="button" title="Open or close the fullscreen workspace"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-maximize"/></svg>Fullscreen</button>
+            <button id="gvFullscreen" class="tm-btn tm-btn-solid" type="button" title="Fullscreen"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-maximize"/></svg>Fullscreen</button>
           </div>
           <details class="tm-types" id="tmTypeFilters"><summary><svg class="ic ic-sm" aria-hidden="true"><use href="#i-chevron-right"/></svg>Node types<span class="tm-count" id="tmTypeCount"></span></summary><div class="tm-types-grid">
             <label class="tm-type-chip active" data-t="binary"><input type="checkbox" class="gv-filter" data-t="binary" checked hidden><span class="tm-dot"></span>Binaries</label>
             <label class="tm-type-chip active" data-t="function"><input type="checkbox" class="gv-filter" data-t="function" checked hidden><span class="tm-dot"></span>Functions</label>
-            <label class="tm-type-chip active" data-t="import"><input type="checkbox" class="gv-filter" data-t="import" checked hidden><span class="tm-dot"></span>Import</label>
-            <label class="tm-type-chip active" data-t="sink"><input type="checkbox" class="gv-filter" data-t="sink" checked hidden><span class="tm-dot"></span>Sink</label>
-            <label class="tm-type-chip active" data-t="source"><input type="checkbox" class="gv-filter" data-t="source" checked hidden><span class="tm-dot"></span>Source</label>
-            <label class="tm-type-chip active" data-t="finding"><input type="checkbox" class="gv-filter" data-t="finding" checked hidden><span class="tm-dot"></span>Finding</label>
+            <label class="tm-type-chip active" data-t="import"><input type="checkbox" class="gv-filter" data-t="import" checked hidden><span class="tm-dot"></span>Imports</label>
+            <label class="tm-type-chip active" data-t="sink"><input type="checkbox" class="gv-filter" data-t="sink" checked hidden><span class="tm-dot"></span>Sinks</label>
+            <label class="tm-type-chip active" data-t="source"><input type="checkbox" class="gv-filter" data-t="source" checked hidden><span class="tm-dot"></span>Sources</label>
+            <label class="tm-type-chip active" data-t="finding"><input type="checkbox" class="gv-filter" data-t="finding" checked hidden><span class="tm-dot"></span>Findings</label>
             <label class="tm-type-chip active" data-t="evidence"><input type="checkbox" class="gv-filter" data-t="evidence" checked hidden><span class="tm-dot"></span>Evidence</label>
             <label class="tm-type-chip active" data-t="component"><input type="checkbox" class="gv-filter" data-t="component" checked hidden><span class="tm-dot"></span>Components</label>
             <label class="tm-type-chip inactive" data-t="string"><input type="checkbox" class="gv-filter" data-t="string" hidden><span class="tm-dot"></span>Strings</label>
-            <label class="tm-type-chip active" data-t="artifact"><input type="checkbox" class="gv-filter" data-t="artifact" checked hidden><span class="tm-dot"></span>Artifact</label>
-            <label class="tm-type-chip active" data-t="toolcall"><input type="checkbox" class="gv-filter" data-t="toolcall" checked hidden><span class="tm-dot"></span>Tool call</label>
+            <label class="tm-type-chip active" data-t="artifact"><input type="checkbox" class="gv-filter" data-t="artifact" checked hidden><span class="tm-dot"></span>Artifacts</label>
+            <label class="tm-type-chip active" data-t="toolcall"><input type="checkbox" class="gv-filter" data-t="toolcall" checked hidden><span class="tm-dot"></span>Tool calls</label>
             <label class="tm-type-chip active" data-t="process"><input type="checkbox" class="gv-filter" data-t="process" checked hidden><span class="tm-dot"></span>Processes</label>
             <label class="tm-type-chip active" data-t="procmon_op"><input type="checkbox" class="gv-filter" data-t="procmon_op" checked hidden><span class="tm-dot"></span>Operations</label>
             <label class="tm-type-chip active" data-t="file_path"><input type="checkbox" class="gv-filter" data-t="file_path" checked hidden><span class="tm-dot"></span>Files</label>
@@ -321,9 +323,9 @@
         </div>
         <div id="graphInsight" class="tm-insight"></div>
         <div class="tm-ai-bar">
-          <span class="tm-ai-kicker"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-sparkle"/></svg>AI on the graph</span>
-          <input id="graphAskInput" class="tm-ai-input" type="text" placeholder="Ask the AI something about the selected node, the subgraph, or the map…">
-          <button id="graphAskBtn" class="tm-btn tm-btn-solid" type="button">Ask</button>
+          <span class="tm-ai-kicker"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-sparkle"/></svg>Graph AI</span>
+          <input id="graphAskInput" class="tm-ai-input" type="text" placeholder="Ask the AI about the selected node, the subgraph, or the whole map...">
+          <button id="graphAskBtn" class="tm-btn tm-btn-solid" type="button">Ask AI</button>
         </div>
         <div id="graphWorkspace" class="tm-workspace">
           <div class="tm-canvas-panel" id="tmCanvasPanel">
@@ -332,26 +334,26 @@
               <button id="gvFullscreenIcon" class="tm-icon-btn" type="button" title="Fullscreen" aria-label="Fullscreen"><svg class="ic" aria-hidden="true"><use href="#i-maximize"/></svg></button>
             </div>
             <div id="tmLegend" class="tm-legend"></div>
-            <div class="tm-canvas-hint">click+drag background to pan · scroll wheel to zoom · click a node to focus</div>
+            <div class="tm-canvas-hint">click+drag background to move - mouse wheel to zoom - click a node to focus</div>
           </div>
-          <aside id="graphNodeDetails" class="tm-dossier-panel"><div class="tm-dossier-empty">Click a map node to open the investigative dossier: why it matters, relationships, linked evidence and quick actions.</div></aside>
+          <aside id="graphNodeDetails" class="tm-dossier-panel"><div class="tm-dossier-empty">Click a map node to open the investigative dossier: why it matters, relationships, linked evidence, and quick actions.</div></aside>
         </div>
       </div>
-      <h3 class="sub-h" data-i18n="graph.sinks">Unvalidated sinks</h3>
+      <h3 class="sub-h">Unvalidated sinks</h3>
       <div id="graphSinks" class="g-table"><div class="findings-empty">—</div></div>
-      <h3 class="sub-h" data-i18n="graph.runtime">Runtime / Procmon summary</h3>
+      <h3 class="sub-h">Runtime / Procmon summary</h3>
       <div id="graphRuntime" class="g-table"><div class="findings-empty">No Procmon events loaded.</div></div>
-      <h3 class="sub-h" data-i18n="graph.artifactsGraph">Uploaded artifacts in the graph</h3>
+      <h3 class="sub-h">Uploaded artifacts in the graph</h3>
       <div id="graphArtifacts" class="g-table"><div class="findings-empty">No artifacts uploaded.</div></div>
-      <h3 class="sub-h" data-i18n="graph.highSignal">High-signal nodes</h3>
+      <h3 class="sub-h">High-signal nodes</h3>
       <div id="graphHighSignal" class="g-table"><div class="findings-empty">Run static analysis or import artifacts first.</div></div>
-      <h3 class="sub-h" data-i18n="graph.weak">HIGH/CRITICAL findings with insufficient evidence (&lt; 2 items)</h3>
+      <h3 class="sub-h">HIGH/CRITICAL findings with insufficient proof (&lt; 2 evidence items)</h3>
       <div id="graphWeak" class="g-table"><div class="findings-empty">—</div></div>
-      <h3 class="sub-h" data-i18n="graph.chains">Source → sink chains</h3>
+      <h3 class="sub-h">Source -&gt; sink chains</h3>
       <div id="graphChains" class="g-table"><div class="findings-empty">—</div></div>
-      <h3 class="sub-h" data-i18n="graph.diff">Version diff (Evidence Graph)</h3>
+      <h3 class="sub-h">Version diff (Evidence Graph)</h3>
       <div class="diff-row">
-        <select id="diffOther" class="field-in"><option value="">— choose the "previous" project (A) —</option></select>
+        <select id="diffOther" class="field-in"><option value="">- choose the previous project (A) -</option></select>
         <button id="runGraphDiff" class="solid-btn" type="button"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-layout"/></svg>Compare</button>
       </div>
       <div id="graphDiff" class="g-table"></div>
@@ -360,7 +362,7 @@
     <!-- PLAYBOOK -->
     <section id="view-playbooks" class="view scroll">
       <div class="view-head">
-        <div><h2 data-i18n="view.playbooks">Playbooks</h2><p class="muted">Repeatable analysis procedures. Running one guides the agent through the expected steps, respecting the safety mode.</p></div>
+        <div><h2>Playbooks</h2><p class="muted">Repeatable analysis procedures. Starting one guides the agent through the planned steps while respecting the safety mode.</p></div>
         <button id="pbNewBtn" class="btn-sm" type="button"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-plus"/></svg>Custom playbook</button>
       </div>
       <div id="pbEditor" class="pb-editor" hidden>
@@ -388,36 +390,37 @@
 
     <!-- EVIDENCE -->
     <section id="view-evidence" class="view scroll">
-      <div class="view-head"><div><h2 data-i18n="view.evidence">Evidence</h2><p>Each evidence item has a stable ID (E-NNNN) and tracks which tool/source it came from. Findings cite it via <code>evidence_refs</code>.</p></div></div>
-      <div class="ev-filter"><input id="evSearch" class="field-in" placeholder="filter by ID, source, location, text…"><button id="evLocalAi" class="btn-sm" type="button" title="Summarise the filtered evidence with the local model"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-sparkle"/></svg>Local AI</button></div>
+      <div class="view-head"><div><h2>Evidence</h2><p>Each evidence item has a stable ID (E-NNNN) and records which tool/source produced it. Findings cite it through <code>evidence_refs</code>.</p></div></div>
+      <div class="ev-filter"><input id="evSearch" class="field-in" placeholder="filter by ID, source, location, text..."><button id="evLocalAi" class="btn-sm" type="button" title="Summarise the filtered evidence with the local model"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-sparkle"/></svg>Local AI</button></div>
       <div id="evAiOut" class="local-ai-out" hidden></div>
       <div id="evidenceList" class="evidence-list"><div class="findings-empty">No evidence yet.</div></div>
     </section>
 
     <!-- TOOL LOG -->
     <section id="view-toollog" class="view scroll">
-      <div class="view-head"><div><h2 data-i18n="view.toollog">Tool log</h2><p>History of MCP tool calls for this investigation, without having to reread the chat.</p></div></div>
-      <div class="ev-filter"><input id="tlSearch" class="field-in" placeholder="filter by tool, arguments, outcome…"></div>
+      <div class="view-head"><div><h2>Tool log</h2><p>History of MCP tool calls for this investigation, without rereading the chat.</p></div></div>
+      <div class="ev-filter"><input id="tlSearch" class="field-in" placeholder="filter by tool, arguments, result..."></div>
       <div id="toollogList" class="toollog-list"><div class="findings-empty">No calls recorded.</div></div>
     </section>
 
     <!-- STRINGS -->
     <section id="view-strings" class="view scroll">
-      <div class="view-head"><div><h2 data-i18n="view.strings">Strings</h2><p>Strings extracted statically from the binary (min 6 chars). Search paths, URLs, keys, commands, tokens.</p></div></div>
-      <div class="ev-filter"><input id="strSearch" class="field-in" placeholder="filter…"><button id="strLocalAi" class="btn-sm" type="button" title="Summarise the filtered strings with the local model"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-sparkle"/></svg>Local AI</button><span id="strTotal" class="faint-note"></span></div>
+      <div class="view-head"><div><h2>Strings</h2><p>The Strings tab extracts readable text from the binary and groups it by signal: URLs, paths, registry keys, commands, diagnostics, and possible secrets. It does not prove a vulnerability by itself: it helps find clues, configuration, endpoints, and keywords to connect to functions, imports, and findings in the Evidence Graph.</p></div></div>
+      <div id="stringsExplainPanel" class="analysis-note"><strong>Strings Workflow</strong><span>Start from high-signal strings, search the reference in the Evidence Graph, then verify which function, import, or finding uses it. Strings are clues: they become evidence only when connected to callsites, evidence, or runtime behavior.</span></div>
+      <div class="ev-filter"><input id="strSearch" class="field-in" placeholder="filter strings by URL, path, API, token, error..."><button id="strLocalAi" class="btn-sm" type="button" title="Summarise the filtered strings with the local model"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-sparkle"/></svg>Local AI</button><span id="strTotal" class="faint-note"></span></div>
       <div id="strAiOut" class="local-ai-out" hidden></div>
-      <div id="stringsList" class="strings-list"><div class="findings-empty">No strings available — set the target.</div></div>
+      <div id="stringsList" class="strings-list"><div class="findings-empty">No strings available - set the target.</div></div>
     </section>
 
     <!-- ARTIFACTS -->
     <section id="view-artifacts" class="view scroll">
-      <div class="view-head"><div><h2 data-i18n="view.artifacts">Artifacts</h2><p>Upload files to analyze (Procmon XML, pcap, logs, dumps). Files stay inside the project and can be passed to MCP servers or the agent. No file is executed.</p></div></div>
+      <div class="view-head"><div><h2>Artifacts</h2><p>Upload files to analyze (Procmon XML, pcap, logs, dumps). Files stay inside the project and can be passed to MCP servers or the agent. No file is executed.</p></div></div>
       <div id="artDrop" class="art-drop">
         <input id="artFile" type="file" hidden>
         <div class="art-drop-inner">
           <div class="art-drop-icon"><svg class="ic ic-xl" aria-hidden="true"><use href="#i-upload-cloud"/></svg></div>
           <div class="art-drop-text"><strong>Drop a file here</strong> or <label for="artFile" id="artBrowse" class="btn-link">choose from computer</label></div>
-          <div class="faint-note">Procmon XML, pcap, logs, binary dumps — nothing is executed</div>
+          <div class="faint-note">Procmon XML, pcap, logs, binary dumps...</div>
         </div>
       </div>
       <div id="artStatus" class="art-status" hidden></div>
@@ -426,9 +429,10 @@
 
     <!-- IMPORTS -->
     <section id="view-imports" class="view scroll">
-      <div class="view-head"><div><h2 data-i18n="view.imports">Imports</h2><p>APIs imported by the binary. Dangerous APIs are highlighted by CWE class.</p></div></div>
-      <div class="ev-filter"><input id="impSearch" class="field-in" placeholder="filter…"></div>
-      <div id="importsList" class="imports-list"><div class="findings-empty">No imports available — set the target.</div></div>
+      <div class="view-head"><div><h2>Imports</h2><p>Keep the Imports tab because it exposes the binary's static attack surface: process, file, network, crypto, memory, and dynamic loading APIs. It does not confirm a bug alone, but it tells you which primitives deserve callsite, source-to-sink, and playbook review.</p></div></div>
+      <div id="importsExplainPanel" class="analysis-note"><strong>Why Keep Imports</strong><span>Imports guide the Evidence Graph: when exec, file, network, crypto, or memory APIs appear, the useful next step is to find where they are called and which inputs reach them. This tab is the fast inventory of the static attack surface.</span></div>
+      <div class="ev-filter"><input id="impSearch" class="field-in" placeholder="filter imports by API, DLL, risk class..."></div>
+      <div id="importsList" class="imports-list"><div class="findings-empty">No imports available - set the target.</div></div>
     </section>
 
     <!-- JOBS -->
@@ -467,39 +471,39 @@
 
     <!-- SERVERS -->
     <section id="view-servers" class="view scroll">
-      <div class="view-head"><div><h2>MCP servers &amp; tools</h2><p>Enable only the servers you need; expand to see the available tools.</p></div></div>
+      <div class="view-head"><div><h2>MCP servers &amp; tools</h2><p>Enable only the servers you need; expand each one to inspect the available tools.</p></div></div>
       <div id="serversList" class="servers-list">…</div>
     </section>
 
     <!-- HOWTO -->
     <section id="view-howto" class="view scroll">
-      <div class="view-head"><div><h2>How ReTrace works</h2><p>ReTrace is a local binary-audit workspace: it combines deterministic static analysis, MCP tools and an optional LLM agent.</p></div></div>
+      <div class="view-head"><div><h2>How ReTrace Works</h2><p>ReTrace is a local binary-audit workspace that combines deterministic static analysis, MCP tools, and an optional LLM agent.</p></div></div>
       <div class="how-grid">
-        <article class="how-card"><span class="how-k">1</span><h3>Project</h3><p>Create or open a project. Each project stores chat, findings, evidence, tool logs and LLM usage estimates in SQLite, with a compatibility JSON mirror.</p></article>
-        <article class="how-card"><span class="how-k">2</span><h3>Target</h3><p>Set the binary in the Projects section. Offline static analysis starts immediately: hashes, strings, imports, hardening, attack surface and first findings.</p></article>
-        <article class="how-card"><span class="how-k">3</span><h3>Optional AI</h3><p>With Anthropic or a local model you can ask for deeper analysis. The agent uses the available tools, updates findings and shows its operational reasoning in the chat.</p></article>
-        <article class="how-card"><span class="how-k">4</span><h3>MCP tools</h3><p>MCP servers expose functions like decompilation, xrefs, advanced strings, mitigation audits, diffing and debugging. You can enable or disable them from Servers &amp; tools.</p></article>
-        <article class="how-card"><span class="how-k">5</span><h3>Findings &amp; evidence</h3><p>Findings have a status, severity, CWE, location and references to stable evidence. The Evidence section keeps the technical proof so it's never lost in the chat.</p></article>
-        <article class="how-card"><span class="how-k">6</span><h3>Report</h3><p>The Report button generates an exportable draft. Pre-export warnings help distinguish confirmed findings from hypotheses and weak observations.</p></article>
+        <article class="how-card"><span class="how-k">1</span><h3>Project</h3><p>Create or open a project. Each project stores chat, findings, evidence, tool logs, and LLM usage estimates in SQLite, with a JSON compatibility mirror.</p></article>
+        <article class="how-card"><span class="how-k">2</span><h3>Target</h3><p>Set the binary in Projects. Offline static analysis starts immediately: hashes, strings, imports, hardening, attack surface, and initial findings.</p></article>
+        <article class="how-card"><span class="how-k">3</span><h3>Optional AI</h3><p>With Anthropic or a local model you can ask for deeper analysis. The agent uses available tools, updates findings, and shows operational reasoning in chat.</p></article>
+        <article class="how-card"><span class="how-k">4</span><h3>MCP Tools</h3><p>MCP servers expose functions such as decompilation, xrefs, advanced strings, mitigation audits, diffing, and debugging. Enable or disable them from Servers &amp; tools.</p></article>
+        <article class="how-card"><span class="how-k">5</span><h3>Findings and Evidence</h3><p>Findings carry status, severity, CWE, location, and stable evidence references. The Evidence section preserves technical proof outside the chat flow.</p></article>
+        <article class="how-card"><span class="how-k">6</span><h3>Report</h3><p>The Report button generates an exportable draft. Pre-export warnings help separate confirmed findings, hypotheses, and weak observations.</p></article>
       </div>
       <div class="how-panel">
-        <h3>Claude API cost estimate</h3>
-        <p>When the provider is Anthropic, the API returns the tokens used by the request. ReTrace stores them and shows an estimate in the top-right corner and as a chat note after each call.</p>
-        <p>The estimate is calculated locally from the configured model's per-million-token price list. It does not include any discounts, marketplace pricing, enterprise plans, or server-side tool costs not used by ReTrace.</p>
+        <h3>Claude API Cost Estimate</h3>
+        <p>When the provider is Anthropic, the API returns token usage for each request. ReTrace stores it and shows an estimate in the top bar and as a chat note after each call.</p>
+        <p>The estimate is calculated locally from the configured model's per-million-token price list. It does not include discounts, marketplace pricing, enterprise plans, or server-side tool costs not used by ReTrace.</p>
       </div>
     </section>
 
     <!-- PROJECTS -->
     <section id="view-projects" class="view scroll">
-      <div class="view-head"><div><h2 data-i18n="view.projects">Projects</h2><p>Stored in local SQLite, with a compatibility JSON mirror.</p></div></div>
+      <div class="view-head"><div><h2>Projects</h2><p>Stored in local SQLite, with a compatibility JSON mirror.</p></div></div>
       <div class="proj-new">
-        <input id="projName" class="field-in" placeholder="new project name…">
+        <input id="projName" class="field-in" placeholder="new project name...">
         <button id="projCreate" class="solid-btn" type="button"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-plus"/></svg>Create</button>
       </div>
       <div class="target-box">
         <label>Target binary for the active project (static analysis starts automatically):</label>
         <div class="target-row">
-          <input id="targetPath" class="field-in mono" placeholder="C:\\path\\to\\target.exe">
+          <input id="targetPath" class="field-in mono" placeholder="C:\path\to\target.exe">
           <button id="targetBtn" class="solid-btn" type="button"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-target"/></svg>Set &amp; analyze</button>
         </div>
         <div id="targetDrop" class="art-drop target-drop" role="button" tabindex="0" aria-label="Upload target binary">
@@ -514,8 +518,8 @@
       </div>
       <div class="target-box">
         <label>Patch diff — compare two versions (A = old, B = new):</label>
-        <div class="target-row"><input id="diffA" class="field-in mono" placeholder="A: C:\\path\\to\\old.exe"></div>
-        <div class="target-row" style="margin-top:6px"><input id="diffB" class="field-in mono" placeholder="B: C:\\path\\to\\new.exe"><button id="diffBtn" class="solid-btn" type="button"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-layout"/></svg>Compare</button></div>
+        <div class="target-row"><input id="diffA" class="field-in mono" placeholder="A: C:\path\to\old.exe"></div>
+        <div class="target-row" style="margin-top:6px"><input id="diffB" class="field-in mono" placeholder="B: C:\path\to\new.exe"><button id="diffBtn" class="solid-btn" type="button"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-layout"/></svg>Compare</button></div>
       </div>
       <div id="projects" class="projects-list"></div>
     </section>
@@ -550,7 +554,7 @@
     <div class="modal-top"><span id="settingsModalTitle">Settings</span><button id="closeSettings" class="x" type="button" aria-label="Close"><svg class="ic" aria-hidden="true"><use href="#i-close"/></svg></button></div>
     <div class="modal-body">
       <div class="set-section">
-        <h3 id="provHeading">Language model provider</h3>
+        <h3 id="provHeading">LLM provider</h3>
         <div class="seg" role="radiogroup" aria-labelledby="provHeading">
           <label><input type="radio" name="prov" value="auto"><span>Auto</span></label>
           <label><input type="radio" name="prov" value="local"><span>Local</span></label>
