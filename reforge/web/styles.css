@@ -509,9 +509,9 @@ input[type=checkbox],input[type=radio]{accent-color:var(--accent);width:15px;hei
 
 .sev-glyph{display:none}   /* the word already carries the severity */
 
-.badge-ok,.tl-ok,.act-tag.ok,.cf-verdict-status.st-confirmed,.job-st.st-completed{
+.badge-ok,.tl-ok,.act-tag.ok,.job-st.st-completed{
   background:var(--ok-soft);color:var(--ok)}
-.badge-gate,.ev-trunc,.cf-pot,.cf-verdict-status.st-needs_dynamic_validation,
+.badge-gate,.ev-trunc,.cf-pot,
 .s2s-state{background:var(--gate-soft);color:var(--gate)}
 .badge-deny,.tl-err,.act-tag.deny,.job-st.st-failed{background:var(--deny-soft);color:var(--deny)}
 .badge-accent,.pin-badge,.ev-src,.pb-custom,.pb-dyn,.job-st.st-running,.tool-badge{
@@ -1253,7 +1253,6 @@ button.cf-ev-id{font-family:var(--mono);font-size:var(--fs-mono-sm);font-weight:
   transition:background var(--dur-fast) var(--ease),color var(--dur-fast) var(--ease)}
 button.cf-ev-id:hover{background:var(--accent);color:var(--on-accent);border-color:transparent}
 
-.cf-verdict-status.st-false_positive{background:var(--surface-3);color:var(--faint)}
 .cf-missing li{display:flex;gap:var(--sp-2);align-items:flex-start;
   font-size:var(--fs-sm);color:var(--text);padding:var(--sp-2) var(--sp-3);
   background:var(--gate-soft);border:1px solid var(--gate-line);border-radius:var(--r-sm)}

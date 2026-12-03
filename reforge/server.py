@@ -2537,10 +2537,12 @@ async def evidence_raw(pid: str, eid: str, request: Request):
                        f"{eid}: no such evidence record in this project.", 404)
     got = await asyncio.to_thread(agent.stored_output_file, s, rec, EVIDENCE_RAW_MAX_CHARS)
     if got is None:
+        from .evidence import EXCERPT_CAP
         raise APIError(
             "raw_not_kept",
-            f"The full output was not kept for {eid}: outputs short enough to keep inline are "
-            "stored as the excerpt only.", 404)
+            (f"The rest of this output (beyond the first {EXCERPT_CAP:,} characters) was not "
+             "stored." if rec.get("truncated") is True else
+             f"{eid} has no separate output file: its excerpt is the whole output."), 404)
     text, complete = got
 
     def _masked() -> str:
