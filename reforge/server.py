@@ -1302,6 +1302,70 @@ async def _auth_guard(request: Request, call_next):
     return await call_next(request)
 
 
+#: The SPA's Content-Security-Policy (W3-7), the second line behind the escaping in W1-3. The page
+#: loads nothing from another host (the fonts are vendored in web/fonts) and has no inline script,
+#: no inline style attribute and no event-handler attribute, so everything can be 'self': text a
+#: target binary plants in model output can no longer run script in the analyst's session even if
+#: it got past `esc()`. `frame-ancestors 'none'` stops another site framing the UI to click
+#: through an approval. tests/test_security_headers.py holds the page to it.
+CONTENT_SECURITY_POLICY = "; ".join((
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self'",
+    "img-src 'self'",
+    "font-src 'self'",
+    "connect-src 'self'",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+))
+
+#: Sent with every response unless the handler set its own value. `same-origin`, not
+#: `no-referrer`: under `no-referrer` a browser sends `Origin: null` on the SPA's own POSTs, which
+#: the cross-origin check would then refuse.
+_SECURITY_HEADERS = (
+    (b"content-security-policy", CONTENT_SECURITY_POLICY.encode("ascii")),
+    (b"x-content-type-options", b"nosniff"),
+    (b"referrer-policy", b"same-origin"),
+)
+
+#: FastAPI's interactive API pages load Swagger UI / ReDoc from a CDN with inline script; the
+#: strict policy would leave them blank. They are developer pages, not the SPA.
+_CSP_EXEMPT_PATHS = frozenset({"/docs", "/docs/oauth2-redirect", "/redoc"})
+
+
+class _SecurityHeaders:
+    """Plain ASGI, so streamed responses (the event stream) pass through untouched."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        root = scope.get("root_path", "") or ""
+        path = str(scope.get("path") or "")
+        relative = path[len(root):] if root and path.startswith(root) else path
+        if relative in _CSP_EXEMPT_PATHS:
+            await self.app(scope, receive, send)
+            return
+
+        async def with_headers(message):
+            if message.get("type") == "http.response.start":
+                headers = list(message.get("headers", []))
+                present = {k.lower() for k, _ in headers}
+                headers.extend(h for h in _SECURITY_HEADERS if h[0] not in present)
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, with_headers)
+
+
+app.add_middleware(_SecurityHeaders)
+
+
 # Registered LAST, so it is the outermost middleware: every layer above, authentication and the
 # route policy included, sees the path the router dispatches on (W25-3 H1).
 app.add_middleware(_VersionPrefix)
