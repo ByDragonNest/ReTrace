@@ -498,6 +498,40 @@ class Session:
         self.findings.append(admitted)
         return True, admitted
 
+    def review_finding(self, record: Dict[str, Any], *, decision: str, reason: str,
+                       reviewer: str = "", reviewer_name: str = "",
+                       evidence_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+        """An analyst's decision on a stored finding (W3-2), written through admission
+        (`intake.review_finding`, or `intake.uncite_evidence` / `recite_evidence` for `uncite` /
+        `recite`). `record` is the
+        stored dict; it is updated in place. Returns the outcome (requested and stored status,
+        and the gate's note when they differ). Raises `intake.FindingRejected` when the decision
+        does not apply; nothing is changed then."""
+        from .engine import intake as _intake
+
+        if not any(f is record for f in self.findings):
+            raise _intake.FindingRejected("the finding is not stored in this project", "finding")
+        sha = (self.target_profile or {}).get("sha256", "") if self.target_profile else ""
+        common = dict(known_evidence=self.evidence, binary_sha256=sha,
+                      grounding=self.grounding_context())
+        if decision in ("uncite", "recite"):
+            act = _intake.uncite_evidence if decision == "uncite" else _intake.recite_evidence
+            admitted, outcome = act(record, evidence_ids=evidence_ids or [], reason=reason,
+                                    reviewer=reviewer, **common)
+        else:
+            admitted, outcome = _intake.review_finding(record, decision=decision, reason=reason,
+                                                       reviewer=reviewer,
+                                                       reviewer_name=reviewer_name, **common)
+        try:
+            from . import findings as _fx
+            _fx.enrich(admitted)
+        except Exception:
+            pass
+        record.clear()
+        record.update(admitted)
+        record["validated"] = True
+        return outcome
+
     def grounding_context(self):
         """What the grounded review reads (W2-9): the target's image map, imports and attack
         surface. None when it cannot be built: the review is advice and never blocks a write."""

@@ -445,6 +445,12 @@ def _finding_md(f: Dict[str, Any], bucket: str, n: int, rv: Dict[str, Any],
                      rp._ids(f["unresolved_evidence_refs"]) or "unreadable ids"))
     if f.get("model_dispute"):
         L.append("- " + rp._dispute_line(f) + "\n")
+    decision = rp._decision_line(f)
+    if decision:
+        L.append("- " + decision + "\n")
+    if _list(f.get("analyst_uncited")):
+        L.append(_kv("Evidence ids an analyst removed as wrongly cited",
+                     rp._ids(f["analyst_uncited"]) or "unreadable ids"))
     # Another entry: the computed owner, verdict and bucket come BEFORE its writer's title, and
     # the title cannot close its own quotes (`report_pt._title_of`, W1-8 review H2).
     for m in [m for m in _list(f.get("merged_verdicts")) if isinstance(m, dict)]:
@@ -459,7 +465,11 @@ def _finding_md(f: Dict[str, Any], bucket: str, n: int, rv: Dict[str, Any],
         if other is None:
             L.append(_kv("Related entry (kept separate)", f"{rp._code(rid)}; not in this view"))
             continue
-        L.append(_kv("Related entry (kept separate: different owner and verdict)",
+        from .engine import dedup as _dedup
+        why = (rp._apart_reason(f, other)
+               if _dedup.decision_of(f) or _dedup.decision_of(other)
+               else "different owner and verdict")
+        L.append(_kv(f"Related entry (kept separate: {why})",
                      f"{rp._code(rid)} by {rp._origin_label(other.get('origin'))}, "
                      f"{rp._code(rp._status_label(other))} / {rp._band(other.get('severity'))}, "
                      f"bucket: {_BUCKET_LABEL[rp.bucket_of(other)]}; "
@@ -904,6 +914,10 @@ def _finding_json(f: Dict[str, Any], bucket: str, rv: Dict[str, Any]) -> Dict[st
         "evidence_refs": [str(r) for r in _list(f.get("evidence_refs"))],
         "unresolved_evidence_refs": [str(r) for r in _list(f.get("unresolved_evidence_refs"))],
         "model_dispute": _dispute_json(f),
+        # The analyst's decision (W3-2): who, when, what and why, as admission stored it.
+        "analyst_review": f.get("analyst_review") if isinstance(f.get("analyst_review"), dict)
+        else None,
+        "analyst_uncited": [str(r) for r in _list(f.get("analyst_uncited"))],
         "merged_verdicts": _list(f.get("merged_verdicts")),
         "related": _list(f.get("related")),
         "merged_from": _list(f.get("merged_from")),

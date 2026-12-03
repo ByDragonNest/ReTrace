@@ -13,12 +13,13 @@ from fastapi import FastAPI, HTTPException, Query, Response, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import agent, audit, config, execution, model_gateway, observability, support_bundle, static_analysis, llm, bindiff, report_export, workspace
 from . import route_policy
+from . import leads as _leads
 from .identity import Permission
 from .identity import SESSION_ONLY as _SESSION_ONLY
 from . import artifacts as artifacts_mod
@@ -861,7 +862,8 @@ def require(request: Request, permission, project_id: str = ""):
 #: What a caller without a signed-in session is told when it tries one of `identity.SESSION_ONLY`
 #: (owner decision Q1 and addendum). The SPA shows a banner.
 SESSION_REQUIRED_MESSAGE = (
-    "Changing settings, granting approvals, deleting projects and the raw export need a "
+    "Changing settings, granting approvals, reviewing findings, deleting projects and the raw "
+    "export need a "
     "signed-in browser tab or the access token; loopback trust, or a session cookie without this "
     "tab's sign-in, is not enough. Open the one-time sign-in link printed where ReTrace was "
     "started in this tab, or run `retrace login` for a new one, then retry.")
@@ -1922,6 +1924,7 @@ class SettingsIn(BaseModel):
     require_approval: bool | None = None   # legacy toggle; can only tighten (see config.apply_runtime)
     safety_mode: str | None = None         # safe | assisted | autonomous
     deployment_profile: str | None = None  # workstation | team
+    analyst_name: str | None = Field(None, max_length=120)  # printed next to review decisions
     persist: bool = False                  # save to STATE_ROOT/settings.json (secrets -> secrets store)
 
 
@@ -1992,7 +1995,7 @@ async def update_settings(body: SettingsIn, request: Request):
             anthropic_api_key=body.anthropic_api_key, local_model=body.local_model,
             local_base_url=body.local_base_url, require_approval=body.require_approval,
             safety_mode=body.safety_mode, deployment_profile=body.deployment_profile,
-            local_model_hosts=body.local_model_hosts,
+            local_model_hosts=body.local_model_hosts, analyst_name=body.analyst_name,
             # Under local_only, a new endpoint that every call would refuse is refused here,
             # with the reason, instead of failing every turn later.
             refuse_unusable_endpoint=(body.local_base_url is not None
@@ -2010,7 +2013,8 @@ async def update_settings(body: SettingsIn, request: Request):
             "anthropic_api_key": body.anthropic_api_key, "local_model": body.local_model,
             "local_base_url": body.local_base_url, "safety_mode": body.safety_mode,
             "local_model_hosts": body.local_model_hosts,
-            "deployment_profile": body.deployment_profile}.items() if v is not None}
+            "deployment_profile": body.deployment_profile,
+            "analyst_name": body.analyst_name}.items() if v is not None}
         try:
             config.persist_settings(vals)
         except Exception as exc:
@@ -2030,6 +2034,9 @@ async def whoami(request: Request):
         "sign_in_needed": any(_needs_session(actor, p) for p in _SESSION_ONLY),
         "deployment_profile": config.DEPLOYMENT_PROFILE,
         "identity_provider": config.IDENTITY_PROVIDER,
+        # The name a decision on a finding is recorded under ("" when none: the SPA warns
+        # before recording one, W3-2 mission 1).
+        "reviewer_name": reviewer_name(actor),
     }
 
 
@@ -2287,6 +2294,9 @@ async def load_project(pid: str, request: Request):
             "artifacts": getattr(s, "artifacts", []),
             "static_done": bool(getattr(s, "static_done", False)),
             "report_generated": bool(getattr(s, "report_generated", False)),
+            # Pending leads (LLM-first: the analyzers' results wait for the model). Without
+            # them a project with leads read "No findings yet" (W3-2).
+            "leads": _leads.leads_view(s),
             "transcript": _transcript(s)}
 
 
@@ -2879,7 +2889,135 @@ async def source_to_sink(pid: str):
     if not s:
         raise HTTPException(404, "project not found")
     from . import source_to_sink as _s2s
-    return {"chains": _s2s.from_session(s)}
+    # `located`: call sites read from the host Ghidra xref records (R2-04b), each a lead the
+    # analyst can promote (`POST .../leads/promote` with its `lead_id`). Off the event loop: it
+    # may read the records' full output.
+    located = await asyncio.to_thread(_leads.located_rows, s)
+    return {"chains": _s2s.from_session(s), "located": located}
+
+
+#: An analyst's reason for a decision: it is printed in the report next to the decision.
+REVIEW_REASON_MIN = 10
+REVIEW_REASON_MAX = 2000
+#: Longest evidence id accepted in a review body (`E-` and digits; generous).
+_EVIDENCE_ID_MAX = 40
+
+
+class ReviewIn(BaseModel):
+    """An analyst's decision on one finding (W3-2).
+
+    `title` and `location` must be the finding's own, as the SPA shows them, and
+    `seen_updated_at` its `updated_at` when the analyst opened it: the decision lands on that
+    finding as the analyst read it, or nowhere (W3-2 review H1). An id alone is not enough: ids
+    are derived from content, two stored findings can share one, and a case file that a forged
+    event had relabelled sent another finding's id."""
+    model_config = {"extra": "forbid"}
+
+    decision: Literal["accept", "reject", "reopen", "apply_dispute", "dismiss_dispute",
+                      "uncite", "recite"]
+    # The minimum is checked in the handler, after whitespace is collapsed, so that a refusal
+    # for a too-short reason is audited like the others.
+    reason: str = Field(..., max_length=REVIEW_REASON_MAX)
+    evidence_ids: list[Annotated[str, Field(max_length=_EVIDENCE_ID_MAX)]] = Field(
+        default_factory=list, max_length=50)
+    title: str = Field(..., max_length=2000)
+    location: str = Field("", max_length=2000)
+    seen_updated_at: float = Field(..., allow_inf_nan=False)   # NaN would match nothing
+
+
+def reviewer_name(actor) -> str:
+    """The name a decision is recorded under besides the principal's subject (mission 1: "a
+    named person judged it"). On the workstation profile the local operator has no name of its
+    own ("Local operator"), so it is the `analyst_name` setting, "" until the analyst sets it;
+    an identity provider's principal is named by its `display_name`."""
+    if getattr(actor, "is_local_operator", False):
+        return str(getattr(config, "ANALYST_NAME", "") or "")
+    return str(getattr(actor, "display_name", "") or "")
+
+
+@app.post("/api/projects/{pid}/findings/{fid}/review")
+async def review_finding(pid: str, fid: str, body: ReviewIn, request: Request):
+    """Accept, reject or reopen a finding, apply or dismiss a model dispute, or remove (or cite
+    again) an evidence id, with the analyst's reason (ADR 0007 §5, W3-2).
+
+    `finding:review`, which loopback trust alone does not carry (`identity.SESSION_ONLY`): the
+    decision is recorded under the analyst's name and settles the verdict, so a local process
+    reaching the port must not be able to sign one. Written through `intake.admit()`; refused
+    with 409 while a turn runs on the project; every decision and every refusal is audited.
+    The cited records are read off the event loop; the finding is changed on it (W3-2 S5).
+    """
+    from .engine import grounding as _grounding, intake as _intake
+
+    actor, session = require_project(request, pid, Permission.FINDING_REVIEW)
+    subject = getattr(actor, "subject", "") or "unknown"
+    detail = {"finding_id": fid[:40], "decision": body.decision}
+
+    def refuse(code: str, message: str, status: int, **context):
+        audit.record("finding.review", principal=actor, project_id=pid, outcome="refused",
+                     reason=code, **detail)
+        return APIError(code, message, status=status, **context)
+
+    if _is_busy(session):
+        raise refuse("project_busy", "The agent is working on this project. Your decision "
+                     "will be possible when the turn ends.", 409)
+    reason = " ".join(body.reason.split())
+    if len(reason) < REVIEW_REASON_MIN:
+        raise refuse("validation_error", f"the reason needs at least {REVIEW_REASON_MIN} "
+                     "characters", 422, fields=[{"loc": ["body", "reason"], "msg": "too short"}])
+    key = session._finding_key({"title": body.title, "location": body.location})
+    matches = [f for f in session.findings if isinstance(f, dict) and str(f.get("id")) == fid]
+    if not matches:
+        raise refuse("finding_not_found", "no finding with this id in the project", 404)
+    matches = [f for f in matches if session._finding_key(f) == key]
+    if not matches:
+        raise refuse("finding_mismatch", "The finding with this id has another title or "
+                     "location than the one you decided on. Reload the project, read the "
+                     "finding again, then decide.", 409)
+    if len(matches) > 1:
+        raise refuse("ambiguous_finding", "several findings share this id, title and location",
+                     409)
+    record = matches[0]
+    if abs(float(record.get("updated_at") or 0) - body.seen_updated_at) > 1e-3:
+        raise refuse("finding_changed", "The finding changed after you opened it. Read it "
+                     "again, then decide.", 409)
+    import copy
+
+    refs = list(record.get("evidence_refs") or []) + list(body.evidence_ids)
+    await asyncio.to_thread(_grounding.prewarm, session, refs)
+    if _is_busy(session) or abs(float(record.get("updated_at") or 0)
+                                - body.seen_updated_at) > 1e-3:
+        # Something wrote while the records were read.
+        raise refuse("finding_changed", "The finding changed after you opened it. Read it "
+                     "again, then decide.", 409)
+    before = copy.deepcopy(record)
+    try:
+        outcome = session.review_finding(
+            record, decision=body.decision, reason=reason, reviewer=subject,
+            reviewer_name=reviewer_name(actor), evidence_ids=list(body.evidence_ids))
+    except _intake.FindingRejected as exc:
+        raise refuse("review_refused", str(exc), 422,
+                     fields=[{"loc": ["body", exc.field or "decision"], "msg": exc.reason}]
+                     ) from exc
+    try:
+        session.persist()
+    except Exception as exc:  # noqa: BLE001 - whatever failed, the decision must not stand
+        record.clear()
+        record.update(before)
+        audit.record("finding.review", principal=actor, project_id=pid, outcome="rolled_back",
+                     error=type(exc).__name__, **detail)
+        from . import db as _db
+        if isinstance(exc, _db.StaleWrite):
+            raise APIError("stale_write", "The project changed underneath this decision; "
+                           "reload it and decide again.", status=409) from None
+        raise APIError("review_not_saved", "The decision could not be saved; nothing changed. "
+                       "Try again.", status=503) from None
+    # The reason's text stays on the finding; the audit trail outlives the project, so it gets
+    # the decision, the statuses and the reason's length only.
+    audit.record("finding.review", principal=actor, project_id=pid, outcome="ok",
+                 previous_status=outcome.get("previous_status"), status=outcome.get("status"),
+                 reason_chars=len(reason), evidence_ids=list(body.evidence_ids)[:10], **detail)
+    await session.emit("finding", finding=dict(record), updated=True)
+    return {"finding": record, "outcome": outcome}
 
 
 class GraphDiffIn(BaseModel):

@@ -98,6 +98,7 @@ INTENT_TOOL_BUDGET = 2
 #   True  -> deterministic report + an LLM-written narrative section (requires a configured LLM).
 REPORT_USE_LLM_ENRICHMENT = False
 FINDING_AUTHORITY = "llm"          # llm | deterministic (see settings.finding_authority)
+ANALYST_NAME = ""                  # printed next to an analyst's decision (settings.analyst_name)
 AGENT_MODE = "single"              # single | team
 
 # ------- safety / autonomy -------------------------------------------
@@ -321,6 +322,7 @@ def _export() -> None:
         INTENT_TOOL_BUDGET=s.intent_tool_budget,
         REPORT_USE_LLM_ENRICHMENT=s.report_use_llm_enrichment,
         FINDING_AUTHORITY=s.finding_authority,
+        ANALYST_NAME=s.analyst_name,
         AGENT_MODE=s.agent_mode,
         SAFETY_MODE=s.safety_mode,
         REQUIRE_APPROVAL=s.require_approval,
@@ -448,7 +450,7 @@ def legacy_drift() -> Dict[str, Any]:
 def apply_runtime(provider=None, anthropic_model=None, anthropic_api_key=None,
                   local_model=None, local_base_url=None, require_approval=None,
                   safety_mode=None, deployment_profile=None, local_model_hosts=None,
-                  refuse_unusable_endpoint: bool = False) -> None:
+                  refuse_unusable_endpoint: bool = False, analyst_name=None) -> None:
     """Update settings for the running process. Validation and profile hardening still apply.
 
     `refuse_unusable_endpoint`: raise ValueError, and keep the running settings, when the change
@@ -472,6 +474,8 @@ def apply_runtime(provider=None, anthropic_model=None, anthropic_api_key=None,
         update["deployment_profile"] = deployment_profile
     if safety_mode is not None:
         update["safety_mode"] = safety_mode
+    if analyst_name is not None:
+        update["analyst_name"] = analyst_name
     if require_approval is not None:
         # Legacy toggle. It can only tighten: turning the gate OFF now requires asking for
         # safety_mode="autonomous" explicitly, so a stale `require_approval: false` in an old
@@ -519,13 +523,15 @@ def persist_settings(values: Dict[str, Any]) -> Path:
               "local_model": "local_model", "local_base_url": "local_base_url",
               "local_model_hosts": "local_model_hosts",
               "safety_mode": "safety_mode", "ui_lang": "ui_lang",
-              "deployment_profile": "deployment_profile"}
+              "deployment_profile": "deployment_profile", "analyst_name": "analyst_name"}
     update = {keymap[k]: v for k, v in values.items() if k in keymap and v is not None}
     if update:
         apply_runtime(**{k: v for k, v in values.items()
                          if k in ("provider", "anthropic_model", "local_model",
                                   "local_base_url", "local_model_hosts", "safety_mode",
-                                  "deployment_profile")})
+                                  "deployment_profile", "analyst_name")})
+        if "analyst_name" in update:
+            update["analyst_name"] = SETTINGS.analyst_name      # the validated one-line form
         if "local_model_hosts" in update:
             # model_copy() does not validate: keep the normalised list apply_runtime produced.
             update["local_model_hosts"] = list(SETTINGS.local_model_hosts)
@@ -566,6 +572,7 @@ def current_settings() -> Dict[str, Any]:
         "workspace_dir": str(STATE_ROOT / s.workspace_dir)
                          if not Path(s.workspace_dir).is_absolute() else s.workspace_dir,
         "ui_lang": s.ui_lang,
+        "analyst_name": s.analyst_name,
         "settings_file": str(SETTINGS_FILE),
         "project_budget_usd": s.project_budget_usd,
         "project_budget_problem": PROJECT_BUDGET_UNREADABLE,
