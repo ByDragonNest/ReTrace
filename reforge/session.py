@@ -86,6 +86,43 @@ def write_evidence_file(folder: Path, name: str, text: str) -> None:
     os.replace(str(folder / tmp), str(folder / name))
 
 
+#: Longest application name kept (a file name; NTFS and ext4 stop at 255).
+TARGET_NAME_MAX = 255
+#: Uploads whose original name a project remembers (the oldest are forgotten first).
+UPLOAD_NAMES_MAX = 200
+#: Combining marks kept after one base character (a "zalgo" name stacks hundreds).
+COMBINING_MAX = 2
+#: Removed from a name: control, format (bidi, zero-width), private-use, surrogate and
+#: unassigned code points, and line and paragraph separators.
+_NAME_DROP = ("Cc", "Cf", "Co", "Cs", "Cn", "Zl", "Zp")
+
+
+def clean_name(value: Any) -> str:
+    """An uploaded file's name as one line of text: the last path component only, in NFC,
+    without the `_NAME_DROP` categories, at most `COMBINING_MAX` combining marks per base
+    character, whitespace collapsed, at most `TARGET_NAME_MAX` characters. "" when nothing is
+    left. The name is the uploader's: the report and the SPA still escape it wherever they
+    print it."""
+    import unicodedata
+    if not isinstance(value, str):
+        return ""
+    text = unicodedata.normalize("NFC", value.replace("\\", "/").rsplit("/", 1)[-1])
+    kept: List[str] = []
+    marks = 0
+    for ch in text:
+        cat = unicodedata.category(ch)
+        if cat in _NAME_DROP:
+            continue
+        if cat.startswith("M"):
+            marks += 1
+            if marks > COMBINING_MAX or not kept:
+                continue
+        else:
+            marks = 0
+        kept.append(ch)
+    return " ".join("".join(kept).split())[:TARGET_NAME_MAX]
+
+
 class Session:
     def __init__(self, sid: Optional[str] = None, name: Optional[str] = None):
         self.id = sid or uuid.uuid4().hex[:12]
@@ -94,6 +131,13 @@ class Session:
         self.updated = self.created
         self.target_path: Optional[str] = None       # binary under audit (drives always-on static analysis)
         self.static_done = False                     # static analysis already run for this target
+        # The application's name as the analyst knows it (W3-4): the original file name of an
+        # uploaded target (stored under a generated `A-....bin` name), None for a local path,
+        # whose own file name is the name. The report cover and the Overview print it.
+        self.target_name: Optional[str] = None
+        # {stored upload name: original file name} for this project's uploads, so setting an
+        # uploaded file as the target can recover its name (`upload_name_for`).
+        self.upload_names: Dict[str, str] = {}
         # {file,format,arch,size,md5,sha256,import_count,mitigations}
         self.target_profile: Optional[Dict[str, Any]] = None
         self.mode = "auto"                           # analysis mode: auto | static | dynamic (prompt; static never runs the target)
@@ -281,14 +325,17 @@ class Session:
     def log_tool(self, tool: str, args: Dict[str, Any], result: str,
                  is_error: bool, approved: Optional[bool],
                  duration_ms: Optional[float] = None, refused: Optional[str] = None,
-                 produced_by: Optional[str] = None, pasted: bool = False) -> None:
+                 produced_by: Optional[str] = None, pasted: bool = False,
+                 truncated: bool = False) -> None:
         """Record one tool call. `duration_ms` is the time the tool itself took (not the wait for
         an operator's approval), when the caller measured it. `refused` names the rule that
         stopped the call before anyone was asked (`static_mode`, `denial_limit`): no operator
         decided, so `approved` is None, and the call did not run. `produced_by="bridge"` marks a
         call an external harness ran and posted, `pasted` output the analyst pasted
         (`manual:<label>`); neither is ReTrace's own observation (ADR 0007), which the workflow
-        reads (W2-16 R1/R5)."""
+        reads (W2-16 R1/R5). `truncated`: the host cut the output at its ceiling and did not
+        keep the rest (`mcp_host`, the result's `truncated`), the marker report readiness reads
+        (W3-4)."""
         entry = {
             "ts": time.time(), "tool": tool, "args": args,
             "result_preview": (result or "")[:500], "is_error": is_error, "approved": approved,
@@ -299,6 +346,8 @@ class Session:
             entry["produced_by"] = str(produced_by)
         if pasted:
             entry["pasted"] = True
+        if truncated:
+            entry["truncated"] = True
         if duration_ms is not None:
             try:
                 entry["duration_ms"] = max(0, int(round(float(duration_ms))))
@@ -630,6 +679,35 @@ class Session:
         key = self._finding_key({"title": title, "location": location})
         return next((f for f in self.findings if self._finding_key(f) == key), None)
 
+    def record_upload(self, stored_name: str, original_name: Any) -> None:
+        """Remember an upload's original file name under its stored name (W3-4)."""
+        name = clean_name(original_name)
+        if not stored_name or not name:
+            return
+        self.upload_names.pop(stored_name, None)
+        self.upload_names[stored_name] = name
+        while len(self.upload_names) > UPLOAD_NAMES_MAX:
+            self.upload_names.pop(next(iter(self.upload_names)))
+
+    def upload_name_for(self, path: Any, uploads_dir: Any) -> Optional[str]:
+        """The original name of `path` when it is one of this project's uploads (a file directly
+        in `uploads_dir`), else None. One lookup for both ways in: a target uploaded through
+        `/upload` (`upload_names`) and a file uploaded as an artifact (`artifacts`, whose record
+        keeps `original_name`) and then set as the target."""
+        try:
+            p = Path(str(path))
+            if p.parent.resolve() != Path(str(uploads_dir)).resolve():
+                return None
+        except (OSError, ValueError):
+            return None
+        name = self.upload_names.get(p.name)
+        if name:
+            return name
+        for art in reversed(self.artifacts or []):
+            if isinstance(art, dict) and art.get("name") == p.name:
+                return clean_name(art.get("original_name")) or None
+        return None
+
     SCHEMA = 1
 
     def to_dict(self) -> Dict[str, Any]:
@@ -638,6 +716,7 @@ class Session:
             "schema": self.SCHEMA,
             "id": self.id, "name": self.name, "created": self.created, "updated": self.updated,
             "target_path": self.target_path, "static_done": self.static_done,
+            "target_name": self.target_name, "upload_names": dict(self.upload_names),
             "owner": self.owner, "members": dict(self.members),
             "target_profile": self.target_profile, "mode": self.mode,
             "phase": self.phase, "report_generated": self.report_generated,
@@ -706,6 +785,11 @@ class Session:
         s.updated = d.get("updated", s.created)
         s.target_path = d.get("target_path")
         s.static_done = d.get("static_done", False)
+        s.target_name = clean_name(d.get("target_name")) or None
+        names = d.get("upload_names")
+        s.upload_names = {str(k): clean_name(v) for k, v in names.items()
+                          if isinstance(k, str) and clean_name(v)} \
+            if isinstance(names, dict) else {}
         s.target_profile = d.get("target_profile")
         s.mode = _execution.normalise_mode(d.get("mode"))   # unknown or missing: static (W2-16)
         s.phase = d.get("phase")
@@ -1063,6 +1147,11 @@ class SessionStore:
         try:
             from .engine import grounding as _grounding
             _grounding.clear_cache(sid)    # nothing parsed from the project's files is kept
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from . import readiness as _readiness
+            _readiness.forget(sid)         # nor its memoised report view (titles, evidence ids)
         except Exception:  # noqa: BLE001
             pass
         report["deleted"] = True

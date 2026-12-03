@@ -441,7 +441,7 @@ input[type=checkbox],input[type=radio]{accent-color:var(--accent);width:15px;hei
   border-radius:var(--r-md);padding:var(--sp-3) var(--sp-4)}
 
 /* row — the list atom: hoverable, one line of structure, no shadow */
-.row,.surf-row,.mitig,.info-row,.val-row,.act-row,.src-group,
+.row,.surf-row,.mitig,.info-row,.act-row,.src-group,
 .cf-ev,.imp-row,.art-card,.proj,.tl-row,.ev-card,.srv-card,.job-card,
 .next-action{
   background:var(--surface);border:1px solid var(--line);border-radius:var(--r-md)}
@@ -478,7 +478,7 @@ input[type=checkbox],input[type=radio]{accent-color:var(--accent);width:15px;hei
 /* ── badges ─────────────────────────────────────────────────────────────
    A badge is a word plus a tint. Severity, status and class never rely on
    colour alone — the label always carries the meaning on its own.          */
-.badge,.sev,.sev-pill,.f-class,.f-status,.job-st,.act-tag,.val-tag,.info-tag,
+.badge,.sev,.sev-pill,.f-class,.f-status,.job-st,.act-tag,.info-tag,
 .sink-pot,.cf-sev,.cf-cwe,.cf-cvss,.cf-pot,.pal-badge,.pin-badge,
 .tool-badge,.art-type-badge,.pb-safe,.pb-dyn,.pb-custom,.ap-class,.ap-risk,
 .s2s-state,.cf-verdict-status,.tm-d-type-badge,.tm-node-badge,.imp-cls,
@@ -1015,7 +1015,7 @@ pre,.ev-ex,.tl-out,.tool-args,.tool-out,.ap-args pre,.art-result-pre,
 .kind-l{font-size:var(--fs-label);color:var(--muted);line-height:1.35}
 
 /* ── attack surface ─────────────────────────────────────────────────── */
-.surf-list,.info-list,.mitig-list,.cf-ev-list,.val-list,
+.surf-list,.info-list,.mitig-list,.cf-ev-list,
 .activity-list,.cf-missing,.cf-related,.src-groups{
   display:flex;flex-direction:column;gap:var(--sp-1);margin-top:var(--sp-3)}
 .surf-row{display:grid;grid-template-columns:56px minmax(90px,1fr) auto auto 28px;
@@ -1125,13 +1125,6 @@ pre,.ev-ex,.tl-out,.tool-args,.tool-out,.ap-args pre,.art-result-pre,
 /* ── reports ────────────────────────────────────────────────────────── */
 .reports{display:flex;flex-direction:column;gap:var(--sp-4)}
 .report-actions{display:flex;flex-wrap:wrap;gap:var(--sp-2);margin-top:var(--sp-4);align-items:center}
-.val-row{display:grid;grid-template-columns:auto 1fr;gap:var(--sp-3);align-items:start;
-  padding:var(--sp-3) var(--sp-4);background:var(--surface-2);
-  border:1px solid var(--line);border-radius:var(--r-md);border-left:2px solid var(--sev-info);
-  font-size:var(--fs-sm);color:var(--text);line-height:var(--lh-normal)}
-.val-row.warn{border-left-color:var(--gate)}
-.val-tag{align-self:flex-start}
-.val-row.warn .val-tag{background:var(--gate-soft);color:var(--gate)}
 
 /* ==========================================================================
    FINDINGS
@@ -2478,3 +2471,54 @@ pre.cf-out.clamped{max-height:calc(12 * 1.6em + 2 * var(--sp-3));overflow-y:hidd
 .ev-preview{font-family:var(--mono);font-size:var(--fs-mono-sm);color:var(--muted);margin-top:var(--sp-2);
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ev-back{margin:0 0 var(--sp-3)}
+
+/* ── report readiness (W3-4) ─────────────────────────────────────────────
+   One list: what blocks delivery, then advice. A blocking row is the deny
+   rail; advice is muted. The Overview tile opens the list in one click.   */
+.hero-tile-go{font:inherit;text-align:left;color:inherit;cursor:pointer;
+  border-top:0;border-bottom:0;border-left:0;border-radius:0}
+.hero-tile-go:hover{background:var(--surface-2)}
+.hero-tile-go:hover .tile-k{color:var(--muted)}
+.ready-n{color:var(--deny)}
+.ready-ok{color:var(--ok)}
+.hero-stored{font-size:var(--fs-label);color:var(--faint)}
+.hero-stored .mono{color:var(--muted)}
+.ready-head{font-size:var(--fs-h3);font-weight:650;margin:var(--sp-2) 0 var(--sp-3)}
+.ready-head.ready-block{color:var(--deny)}
+.ready-head.ready-ok{color:var(--ok)}
+.ready-list{display:flex;flex-direction:column;gap:var(--sp-2);margin:0;padding:0;list-style:none}
+.ready-row{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:var(--sp-3);
+  align-items:start;padding:var(--sp-3) var(--sp-4);background:var(--surface-2);
+  border:1px solid var(--line);border-left:2px solid var(--sev-info);border-radius:var(--r-md)}
+.ready-row.is-block{border-left-color:var(--deny)}
+.ready-row.ready-project{grid-template-columns:minmax(0,1fr)}
+.ready-body{display:flex;flex-direction:column;gap:var(--sp-1);min-width:0}
+.ready-title{display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--sp-1) var(--sp-3)}
+.ready-title strong{font-size:var(--fs-sm);font-weight:600;color:var(--text);overflow-wrap:anywhere}
+.ready-where{font-size:var(--fs-badge);color:var(--faint)}
+.ready-reasons{display:flex;flex-direction:column;gap:var(--sp-1);margin:0;padding:0;list-style:none}
+.ready-reason{display:grid;grid-template-columns:9.5em minmax(0,1fr);gap:var(--sp-2);
+  font-size:var(--fs-label);line-height:var(--lh-normal)}
+.ready-kind{font-weight:600}
+.ready-reason.block .ready-kind{color:var(--deny)}
+.ready-reason.adv .ready-kind{color:var(--muted)}
+.ready-reason .ready-msg{color:var(--text)}
+.ready-reason.adv .ready-msg{color:var(--muted)}
+.ready-unlinked{font-size:var(--fs-label);color:var(--faint)}
+.ready-open{white-space:nowrap}
+.ready-adv{margin-top:var(--sp-3)}
+.ready-adv summary{display:flex;align-items:center;gap:var(--sp-2);cursor:pointer;
+  font-size:var(--fs-label);color:var(--muted);padding:var(--sp-1) 0}
+.ready-adv summary:hover{color:var(--text)}
+.ready-adv summary .ic{transition:transform var(--dur-fast) var(--ease)}
+.ready-adv[open] summary .ic{transform:rotate(90deg)}
+.ready-adv .ready-list{margin-top:var(--sp-2)}
+/* inside the report preview (a Markdown container): the banner spans the page, and the
+   readiness lists keep their own spacing instead of the prose list style */
+.md > .rep-warn{max-width:none}
+.rep-warn .ready-list,.rep-warn .ready-reasons{margin:0;padding-left:0;list-style:none}
+.rep-warn .ready-list{margin-bottom:var(--sp-2)}
+.rep-warn .ready-list > li,.rep-warn .ready-reasons > li{margin:0}
+.rep-warn .ready-reasons li{color:inherit}
+@media (max-width:640px){.ready-row{grid-template-columns:minmax(0,1fr)}
+  .ready-reason{grid-template-columns:minmax(0,1fr)}}

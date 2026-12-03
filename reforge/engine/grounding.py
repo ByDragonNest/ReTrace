@@ -669,6 +669,11 @@ def context_for_session(session: Any) -> Context:
                 _ev._same_path(str(art.get("path")), str(target)):
             if isinstance(art.get("original_name"), str):
                 aliases.append(art["original_name"])
+    # A target uploaded through /upload is not an artifact record: its original name is the
+    # project's `target_name` (W3-4, set only from this project's own uploads).
+    name = getattr(session, "target_name", None)
+    if target and isinstance(name, str) and name and name not in aliases:
+        aliases.append(name)
     return build_context(target_path=target,
                          imports=getattr(session, "static_imports", None) or (),
                          attack_surface=getattr(session, "attack_surface", None) or {},

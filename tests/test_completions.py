@@ -50,7 +50,7 @@ class _As:
 @pytest.mark.parametrize("suffix", [
     "/evidence", "/strings", "/graph", "/graph/summary", "/assessment", "/usage",
     "/toollog", "/workflow", "/export/sarif", "/export/cyclonedx", "/source-to-sink",
-    "/validate-findings", "/artifacts",
+    "/validate-findings", "/artifacts", "/report/readiness",
 ])
 def test_another_analyst_cannot_read_someone_elses_project(api, suffix):
     """All of these were permission-checked and ownership-unchecked."""

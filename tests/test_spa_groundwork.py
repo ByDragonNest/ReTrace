@@ -470,10 +470,14 @@ def test_failed_case_file_loads_are_not_cached():
     assert out["recovered"] == 6 and out["cached"] == 6, "a good answer is reused per project"
 
 
-def test_the_report_centre_names_a_failed_validator_load():
+def test_the_report_centre_names_a_failed_readiness_load():
+    # W3-4: the report centre's one list is the readiness list (the validator's categories were a
+    # second, contradictory count); a failed load is still named on the page, never shown as
+    # "nothing blocks delivery".
     body = _block(ASSESS, "function renderReports(")
-    assert 'apiErrorHtml("The validator verdicts could not be loaded.", validatorError)' in body
-    assert "valRes && valRes.__error" in _block(ASSESS, "async function loadReports(")
+    assert 'apiErrorHtml("Could not compute readiness. Exports still work.' in body
+    assert "readyError)" in body
+    assert "readyRes && readyRes.__error" in _block(ASSESS, "async function loadReports(")
 
 
 def test_hardening_from_the_security_review():

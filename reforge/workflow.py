@@ -5,9 +5,8 @@ suggestions. Completion is judged **deterministically** from the session state (
 static baseline) — not by the LLM. The current phase is the first not-yet-complete phase, unless the
 analyst pins one manually (session.phase). This guides the agent and is shown in the UI.
 """
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
-from . import findings as fx
 
 _SINK_TYPES = {"mem_copy", "format", "unbounded", "exec", "load", "alloc_int", "file"}
 
@@ -24,8 +23,30 @@ def s_components(ev_sources, tool_names) -> bool:
     return bool(ev_sources & {"floss"}) or any(t in tool_names for t in _INVENTORY_TOOLS)
 
 
-def snapshot(session) -> Dict[str, Any]:
+def snapshot(session, rv: Optional[Dict[str, Any]] = None,
+             blocking: Optional[int] = None) -> Dict[str, Any]:
+    """The facts the phases are judged on. The judgements about findings (candidates, confirmed,
+    still to settle) are read from the report view (`report_pt.report_view`) and the readiness
+    list built on it, not from stored statuses (W3-4, R1-22): under deterministic authority a
+    model's CONFIRMED stored under LLM authority is a lead in the report, and used to complete
+    the exploitability phase anyway.
+
+    `rv` (and `blocking`, the readiness count on it) when the caller already holds them (the
+    assessment); otherwise the memoised view (`readiness.view`), because this runs several times
+    per agent step and on every tool search: the view is rebuilt only when a finding, a
+    decision, the evidence, the authority or the target changed. The readiness count is read
+    only when a report exists, the one phase that needs it."""
     F = getattr(session, "findings", []) or []
+    from . import readiness as _readiness
+    from .engine import intake as _intake
+    memoised = rv is None
+    if memoised:
+        rv = _readiness.view(session)
+    report_generated = bool(getattr(session, "report_generated", False))
+    if blocking is None:
+        # 0 before a report exists: only the validation phase reads it, and it waits for one.
+        blocking = (_readiness.blocking_count(session, None if memoised else rv)
+                    if report_generated else 0)
     E = getattr(session, "evidence", []) or []
     ev_sources = {(e.get("source") or "").lower() for e in E}
     ev_tools = " ".join((e.get("tool_name") or "") + " " + (e.get("summary") or "") for e in E).lower()
@@ -63,13 +84,19 @@ def snapshot(session) -> Dict[str, Any]:
         "imports_reviewed": "import" in tool_names or "import" in ev_tools,
         "attack_surface": "attack_surface" in ev_tools or "attack_surface" in tool_names
                           or any(f.get("vuln_type") in _SINK_TYPES for f in investigated_findings),
-        "vuln_candidates": [f for f in F if fx.category(f) in ("tentative", "confirmed")
-                            and f.get("vuln_type") not in ("hardening",)],
-        "confirmed": [f for f in F if fx.category(f) == "confirmed"],
+        # The report's buckets: confirmed vulnerabilities and unconfirmed leads (hardening and
+        # informational items are observations there).
+        "vuln_candidates": list(rv.get("confirmed") or []) + list(rv.get("unconfirmed") or []),
+        "confirmed": list(rv.get("confirmed") or []),
         "dynamic_evidence": bool(dyn_sources & {"x64dbg", "dynamic_analysis", "procmon"})
                             or any(s in dyn_tool_names for s in ("x64dbg", "procmon")),
-        "tentative": [f for f in F if fx.category(f) == "tentative"],
-        "report_generated": bool(getattr(session, "report_generated", False)),
+        # Leads no analyst has decided (readiness `unjudged`).
+        "tentative": [f for f in rv.get("unconfirmed") or [] if not _intake.decided(f)],
+        # Report entries that block delivery (`readiness.compute`): the validation phase is done
+        # when the report exists and nothing blocks it, the count the Reports view shows. 0
+        # while no report exists.
+        "blocking": blocking,
+        "report_generated": report_generated,
         "n_vuln": len(vuln),
     }
 
@@ -125,7 +152,7 @@ PHASES: List[Dict[str, Any]] = [
      "tools": ["Validate with AI", "add_finding (update)"],
      "evidence": "Updated statuses (CONFIRMED/REJECTED).",
      "next_steps": ["Validate the open hypotheses with AI."],
-     "done": lambda s: s["report_generated"] and not s["tentative"]},
+     "done": lambda s: s["report_generated"] and not s["blocking"]},
 ]
 _KEYS = [p["key"] for p in PHASES]
 
@@ -151,10 +178,15 @@ def set_phase(session, key: str) -> bool:
     return False
 
 
-def guidance(session) -> Dict[str, Any]:
-    s = snapshot(session)
+def guidance(session, rv: Optional[Dict[str, Any]] = None,
+             blocking: Optional[int] = None) -> Dict[str, Any]:
+    """The current phase and every phase's state. `rv` and `blocking`: the project's report
+    view and readiness count when the caller already holds them (the assessment), so they are
+    not computed twice."""
+    s = snapshot(session, rv, blocking)
     auto_i = _auto_index(s)
-    cur = current_key(session)
+    manual = getattr(session, "phase", None)
+    cur = str(manual) if manual in _KEYS else _KEYS[auto_i]
     cur_i = _KEYS.index(cur)
     p = PHASES[cur_i]
     return {

@@ -1589,10 +1589,13 @@ async def set_target(pid: str, body: TargetIn, request: Request):
     # Another project's upload is that project's data, not a target for this one.
     resolved = require_path_project(request, body.path, own_project=pid)
     session.target_path = str(resolved)
+    # The application's name (W3-4): an upload is stored as `A-....bin`, so its original name is
+    # read from this project's own uploads; any other path's file name is its name.
+    session.target_name = session.upload_name_for(resolved, artifacts_mod.artifacts_dir(pid))
     session.static_done = False
     session.persist()
     await agent._ensure_static(session)        # always-on static analysis, even with no LLM
-    return {"ok": True, "target": session.target_path,
+    return {"ok": True, "target": session.target_path, "target_name": session.target_name,
             "findings": session.findings, "static_done": session.static_done}
 
 
@@ -1614,6 +1617,24 @@ async def upload_sample(pid: str, request: Request, file: UploadFile = File(...)
             1 << 20, _declared_upload_size(request))
     except artifacts_mod.UploadRejected as exc:
         raise HTTPException(exc.status, str(exc))
+    # Kept so the report can name the application once this file is the target (W3-4). The file
+    # is stored by now: a project write that loses a race must not leave it nameless while the
+    # upload reads as failed, so the name is recorded again, once, on the project as the other
+    # writer left it.
+    from . import db as _db
+    session.record_upload(rec["name"], rec["original_name"])
+    try:
+        session.persist()
+    except _db.StaleWrite:
+        fresh = store.load(pid)
+        if fresh is None:
+            raise HTTPException(404, "project not found")
+        fresh.record_upload(rec["name"], rec["original_name"])
+        try:
+            fresh.persist()
+        except _db.StaleWrite:
+            raise APIError("stale_write", "The file was stored, but the project kept changing "
+                           "while its name was saved. Upload it again.", status=409) from None
     return {"ok": True, "path": rec["path"], "name": rec["name"], "size": rec["size"],
             "sha256": rec["sha256"], "type": rec["type"],
             "original_name": rec["original_name"], "type_mismatch": rec["type_mismatch"]}
@@ -2277,6 +2298,8 @@ async def load_project(pid: str, request: Request):
     if not s:
         raise HTTPException(404, "project not found")
     return {"id": s.id, "name": s.name, "target_path": s.target_path, "mode": getattr(s, "mode", "auto"),
+            # The application's name as uploaded (W3-4); None when the path's own name is it.
+            "target_name": getattr(s, "target_name", None),
             # Whether a turn is running right now. The SPA re-reads this whenever its event stream
             # (re)connects, so a restart mid-turn cannot leave the composer disabled.
             "busy": bool(getattr(s, "busy", False)),
@@ -2766,11 +2789,17 @@ async def make_report(session_id: str):
     session = store.get(session_id)
     if not session:
         raise HTTPException(404, "session not found")
-    from . import report_pt, findings as _fx
-    md = await report_pt.generate(session, lang=config.UI_LANG)
+    from . import report_pt, readiness as _ready
+    # The preview banner shows the same readiness the Reports view and the Overview show (W3-4),
+    # built on the report view, not `findings.validate` over the stored statuses (R1-22): the
+    # view this very Markdown was rendered from (`out`), so the two cannot disagree.
+    out: dict = {}
+    md = await report_pt.generate(session, lang=config.UI_LANG, out=out)
     session.report_generated = True
     session.persist()
-    return JSONResponse({"markdown": md, "warnings": _fx.validate(session),
+    ready = out.get("readiness") or await asyncio.to_thread(_ready.compute,
+                                                            report_pt._Snapshot(session))
+    return JSONResponse({"markdown": md, "readiness": ready, "warnings": _ready.warnings(ready),
                          "usage_summary": session.usage_summary() if hasattr(session, "usage_summary") else {}})
 
 
@@ -2779,8 +2808,18 @@ async def get_workflow(pid: str):
     s = store.get(pid)
     if not s:
         raise HTTPException(404, "project not found")
-    from . import workflow as _wf
-    return _wf.guidance(s)
+    return await _workflow_guidance(s)
+
+
+async def _workflow_guidance(s):
+    """`workflow.guidance` without stalling the server: on the event loop when the project's
+    memoised report view is current (a cheap read), else in a worker thread from a copy taken
+    on the loop, as the assessment does. The phases read the report view, which costs about a
+    second at a thousand findings."""
+    from . import readiness as _ready, report_pt as _rp, workflow as _wf
+    if _ready.fresh(s):
+        return _wf.guidance(s)
+    return await asyncio.to_thread(_wf.guidance, _rp._Snapshot(s))
 
 
 class PhaseIn(BaseModel):
@@ -2796,7 +2835,7 @@ async def set_workflow(pid: str, body: PhaseIn):
     if not _wf.set_phase(s, body.phase or ""):
         raise HTTPException(400, "unknown workflow phase")
     s.persist()
-    return _wf.guidance(s)
+    return await _workflow_guidance(s)
 
 
 @app.get("/api/report/{session_id}/validate")
@@ -2804,8 +2843,27 @@ async def validate_report(session_id: str):
     session = store.get(session_id)
     if not session:
         raise HTTPException(404, "session not found")
-    from . import findings as _fx
-    return {"warnings": _fx.validate(session)}
+    from . import readiness as _ready, report_pt as _rp
+    # The readiness list in the older warnings shape (W3-4, R1-22): from the report view.
+    ready = await asyncio.to_thread(_ready.compute, _rp._Snapshot(session))
+    return {"warnings": _ready.warnings(ready)}
+
+
+@app.get("/api/projects/{pid}/report/readiness")
+async def report_readiness(pid: str):
+    """What blocks delivery of this project's report, and what is advice (W3-4).
+
+    One list computed from the report view (`readiness.compute` over `report_pt.report_view`):
+    the Reports view, the Overview tile and the preview banner all read it, so they cannot
+    disagree. Each finding item names the stored finding behind it (`open`) for the case file.
+    Read-only and deterministic: `project:read`, like the assessment it summarises.
+    """
+    s = store.get(pid)
+    if not s:
+        raise HTTPException(404, "project not found")
+    from . import readiness as _ready, report_pt as _rp
+    # Off the event loop, from a copy taken on it, as the assessment and the report are.
+    return await asyncio.to_thread(_ready.compute, _rp._Snapshot(s))
 
 
 # ---------------------------------------------------------------------------

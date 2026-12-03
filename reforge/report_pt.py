@@ -32,7 +32,7 @@ import json
 import re as _re
 import time
 from collections import Counter
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from . import findings as fx
 from .report_export import disarm_emphasis, escape_cell, escape_inline_html, lead_escape
@@ -624,6 +624,9 @@ BUCKETS = ("confirmed", "unconfirmed", "refuted", "observations")
 BUCKET_LABEL = {"confirmed": "confirmed vulnerability", "unconfirmed": "unconfirmed lead",
                 "refuted": "refuted hypothesis", "observations": "observation"}
 _SECTION_LETTER = {"confirmed": "A", "unconfirmed": "B", "refuted": "C"}
+#: Internal key `_engine_view` puts on each copy (the stored record's position); `report_view`
+#: removes it and returns the mapping as `stored`.
+STORED_INDEX = "_stored_index"
 
 
 def bucket_of(f: Dict[str, Any]) -> str:
@@ -766,6 +769,8 @@ def report_view(session) -> Dict[str, Any]:
       coverage_limits     report-level coverage gaps (`schema.REPORT_COVERAGE_LIMIT` entries of
                           any finding not refuted, e.g. a packed image), without the prefix: while
                           one stands, the report never reads as a clean result
+      stored              {view id: index in `session.findings` of the entry's base record}, so
+                          a reader can name the stored finding behind an entry (W3-4 readiness)
     """
     from .engine import adapter as _adapter, schema as _esc
     # `_engine_view` carries each stored record's admission-time `declared_status` and
@@ -774,7 +779,13 @@ def report_view(session) -> Dict[str, Any]:
     findings = _engine_view(session)
     redact_view(findings, project_fp_key(session))
     buckets: Dict[str, List[Dict[str, Any]]] = {b: [] for b in BUCKETS}
+    stored: Dict[str, int] = {}
     for f in findings:
+        # The base record of each entry (a merged look-alike is folded into its base and named
+        # in `merged_from`). Internal: never part of a view finding a deliverable prints.
+        index = f.pop(STORED_INDEX, None)
+        if isinstance(index, int) and f.get("id"):
+            stored[str(f["id"])] = index
         if f.get("admission_capped_note") and not f.get("status_capped_note"):
             f["status_capped_note"] = str(f["admission_capped_note"])
         bucket = bucket_of(f)
@@ -827,6 +838,7 @@ def report_view(session) -> Dict[str, Any]:
         "cvss": {"confirmed": len(buckets["confirmed"]), "scored": scored},
         "authority": _authority(),
         "coverage_limits": coverage_limits(findings),
+        "stored": stored,
     }
 
 
@@ -1036,11 +1048,21 @@ def _profile(session: Session) -> Dict[str, Any]:
 
 
 def _app_name(session: Session) -> str:
-    """The target's file name (or the project's name), as the report prints it in headings and
-    bold text: one line, neutralised like prose (a file name is the target's, not the
-    report's)."""
+    """The application's name as the report prints it in headings and bold text: the original
+    name of an uploaded target (`session.target_name`, W3-4: an upload is stored as
+    `A-....bin`), else the target's file name, else the project's name. One line, neutralised
+    like prose, with ReTrace's label phrases quoted (`neutralise_labels`): a file name is the
+    uploader's or the target's, not the report's, and "app CONFIRMED_DYNAMIC by analyst.exe"
+    printed in bold on the cover must not read as a label of ReTrace's."""
     p = _profile(session)
-    return _neutral(p.get("file") or session.name or session.id) or "(unnamed target)"
+    name = _stored_target_name(session) or p.get("file") or session.name or session.id
+    return _neutral(neutralise_labels(str(name), QUOTED_WORDS)) or "(unnamed target)"
+
+
+def _stored_target_name(session: Session) -> str:
+    """The analyst-facing name of an uploaded target, or "" (a local path names itself)."""
+    from .session import clean_name
+    return clean_name(getattr(session, "target_name", None))
 
 
 def _missing_mitigations(rv: Dict[str, Any]) -> List[str]:
@@ -1580,6 +1602,11 @@ def _scope(session: Session, app_name: str, enrichment: Any = None) -> List[str]
     L += [_row("Analysed artefact", "Compiled binary; no source code"),
           *_model_use_rows(session, enrichment),
           _row("Application", app_name),
+          # The stored artefact (W3-4): an upload's generated name, kept for traceability when
+          # the application is named by its original file name.
+          *([_row("Stored artefact", _code(_ident(p.get("file"), 120)))]
+            if _stored_target_name(session) and p.get("file")
+            and p.get("file") != _stored_target_name(session) else []),
           _row("Format / Architecture",
                f"{_neutral(p.get('format', 'n/a'))} · {_neutral(p.get('arch', 'n/a'))}"),
           _row("Size", f"{p['size']} bytes" if p.get("size") is not None else "n/a"),
@@ -2653,7 +2680,7 @@ def _engine_view(session: Session) -> List[Dict[str, Any]]:
     with the project's evidence, so the report cannot trust proof a stored finding asserts.
     """
     from .engine import intake as _intake
-    prof = session.target_profile or {}
+    prof = getattr(session, "target_profile", None) or {}
     sha = prof.get("sha256") or prof.get("sha-256") or ""
     # Each copy carries its own record's admission-time fields under names the review does not
     # touch. Matching them back afterwards by (title, location) could attach another record's
@@ -2661,9 +2688,12 @@ def _engine_view(session: Session) -> List[Dict[str, Any]]:
     # Deep copies: the review copies shallowly, and deduplication appends to `merged_from` and
     # `merged_verdicts`, which wrote into the STORED record's lists on every render.
     import copy
+    # `STORED_INDEX`: the position of the stored record each copy came from, so `report_view`
+    # can name the stored finding an entry stands for (readiness opens its case file). Removed
+    # from every view finding before `report_view` returns.
     copies = [{**copy.deepcopy(f), "declared_at_admission": f.get("declared_status"),
-               "admission_capped_note": f.get("status_capped_note")}
-              for f in (session.findings or []) if isinstance(f, dict)]
+               "admission_capped_note": f.get("status_capped_note"), STORED_INDEX: i}
+              for i, f in enumerate(getattr(session, "findings", None) or []) if isinstance(f, dict)]
     ctx = None
     if callable(getattr(session, "grounding_context", None)):
         ctx = session.grounding_context()      # the grounded review (W2-9), as at admission
@@ -2672,16 +2702,22 @@ def _engine_view(session: Session) -> List[Dict[str, Any]]:
                                binary_sha256=sha, grounding=ctx)
 
 
-def _deterministic(session: Session, enrichment: Any = None) -> str:
+def _deterministic(session: Session, enrichment: Any = None,
+                   out: Optional[Dict[str, Any]] = None) -> str:
     """Build the full deterministic report body (no LLM), from the report view (`report_view`).
 
     Every count, band, table and section below is read from the one bucketing; the session's
     findings are swapped for the view only so the appendices' validation warnings read it too.
     `generate` passes a `_Snapshot`, so the swap never touches the live project. `enrichment` is
     the usage row of the call that drafted the AI-assisted sections, when there is one; the
-    scope section names it.
+    scope section names it. `out`, when given, receives the readiness list computed on the same
+    view (`out["readiness"]`), so the report and its preview banner cannot disagree.
     """
     rv = report_view(session)
+    if out is not None:
+        # Before the swap below: readiness names the STORED finding behind each entry.
+        from . import readiness as _readiness
+        out["readiness"] = _readiness.compute(session, rv)
     original = session.findings
     try:
         session.findings = rv["findings"]
@@ -2733,13 +2769,15 @@ class _Snapshot:
         return getattr(self._session, name)
 
 
-async def _render(session: Session, enrichment: Any = None) -> str:
+async def _render(session: Session, enrichment: Any = None,
+                  out: Optional[Dict[str, Any]] = None) -> str:
     import asyncio
     snapshot: Any = _Snapshot(session)          # duck-types the Session the report reads
-    return await asyncio.to_thread(_deterministic, snapshot, enrichment)
+    return await asyncio.to_thread(_deterministic, snapshot, enrichment, out)
 
 
-async def generate(session: Session, lang: str | None = None) -> str:
+async def generate(session: Session, lang: str | None = None,
+                   out: Optional[Dict[str, Any]] = None) -> str:
     """The single, complete report.
 
     The structure, numbers, tables and CVSS mapping are always deterministic, and built in a
@@ -2754,8 +2792,11 @@ async def generate(session: Session, lang: str | None = None) -> str:
     `lang` is accepted for call-site compatibility with the UI language setting. This module is
     currently single-language (English, ``T = _STR``); the parameter is reserved for a future
     multi-language table and is otherwise ignored.
+
+    `out`, when given, receives the readiness list (`out["readiness"]`) computed on the view of
+    the rendering returned, from the same snapshot (`_deterministic`).
     """
-    base = await _render(session)
+    base = await _render(session, out=out)
 
     try:
         from . import config
@@ -2806,9 +2847,9 @@ async def generate(session: Session, lang: str | None = None) -> str:
             # a size cap, and an "AI-assisted (model)" label under ReTrace's own headings.
             known = {str(r) for f in view for r in (f.get("evidence_refs") or [])}
             appendix = ai_appendix(extra, known, project_fp_key(session))
-            base = await _render(session, enrichment=entry)
+            base = await _render(session, enrichment=entry, out=out)
             return _with_note(base, "\n".join(appendix))
-        return await _render(session)
+        return await _render(session, out=out)
     except Exception:
         pass
     return base

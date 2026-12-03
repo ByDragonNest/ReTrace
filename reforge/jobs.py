@@ -36,14 +36,21 @@ def ensure_registered(store, host, registry) -> None:
         return {"chains": chains, "count": len(chains)}
 
     async def _report_generation(job, session_id: str = "", **_) -> Dict[str, Any]:
-        from . import report_pt, findings as fx
+        import asyncio
+        from . import report_pt, readiness
         s = store.get(session_id)
         if not s:
             raise ValueError("session not found")
-        md = await report_pt.generate(s)
+        # The readiness the Reports view shows, from the report view (W3-4, R1-22): not
+        # `findings.validate` over the stored statuses. The view this report was rendered from.
+        out: Dict[str, Any] = {}
+        md = await report_pt.generate(s, out=out)
         s.report_generated = True
         s.persist()
-        return {"length": len(md), "warnings": fx.validate(s)}
+        ready = out.get("readiness") or await asyncio.to_thread(readiness.compute,
+                                                                report_pt._Snapshot(s))
+        return {"length": len(md), "readiness": readiness.summary(ready),
+                "warnings": readiness.warnings(ready)}
 
     async def _finding_validation(job, session_id: str = "", **_) -> Dict[str, Any]:
         from . import finding_validator as fv
