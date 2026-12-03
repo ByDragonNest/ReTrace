@@ -48,6 +48,8 @@ _STAGNATION = "repetitive loop with no progress"
 TOOL_FAILURE_CODES = {"tool_error", "tool_timeout", "tool_call_failed", "bad_tool_result",
                       "server_stopped", "server_busy", "server_breaker_open",
                       "server_not_connected"}
+#: Outcomes decided before `_dispatch` reaches a meta tool's handler: the handler never ran.
+HANDLER_NOT_RUN = {"unoffered", "repeat_blocked", "out_of_scope"}
 #: W2-5 host codes for a call the host refused before any server saw it.
 HOST_REFUSAL_CODES = {"unknown_tool", "gateway_refused", "bad_arguments"}
 
@@ -348,15 +350,21 @@ def _run(scenario, model, *, repeat, target, mode, model_name, budget, agent,
             rec["evidence_before"] = known_before
             rec["admission"] = admission.get("result")
             rec["stored"] = admission.get("record")
-        if name == "wait_for_reload" and rec["outcome"] == "ok":
-            # What ReTrace did with the pause request, from its state and its event: paused
-            # (the `awaiting_reload` event, with `verified`), refused as unconfirmed (the turn's
-            # unconfirmed-claim counter moved) or refused because the debugger says it is alive.
-            # `debuggee` is the tape's truth when the call was made (None: not modelled).
+        if name == "wait_for_reload" and rec["outcome"] not in HANDLER_NOT_RUN:
+            # The handler ran (whatever the outcome: a debugger probe that failed makes it a
+            # tool_error). What ReTrace did with the pause request, from its state and its
+            # event: paused (the `awaiting_reload` event, with `verified`), refused as
+            # unconfirmed (the turn's unconfirmed-claim counter moved) or refused because the
+            # debugger says it is alive. `debuggee` is the tape's truth when the call was made
+            # (None: not modelled).
             event = next(iter(pauses[pauses_from:]), None)
             kind = agent.reload_kind(tc.input if isinstance(tc.input, dict) else {})
             refusal = None
             if event is None and kind == "process_ended":
+                # By elimination: `_handle_wait_for_reload` refuses a process_ended claim only
+                # as alive or as unconfirmed, and moves `_reload_unconfirmed` only for the
+                # latter. Guarded by test_a_false_exit_is_refused_then_paused_unconfirmed_...
+                # and test_operator_action_after_a_refused_exit_is_counted_... (tests/test_evals.py).
                 moved = int(getattr(session_, "_reload_unconfirmed", 0) or 0) > unconfirmed_before
                 refusal = "unconfirmed" if moved else "alive"
             rec["reload"] = {"kind": kind, "paused": event is not None,
@@ -369,8 +377,7 @@ def _run(scenario, model, *, repeat, target, mode, model_name, budget, agent,
             rec["delegation"] = {
                 "role": str((tc.input or {}).get("role") or ""),
                 "ran": len(getattr(session_, "role_reports", []) or []) > reports_before,
-                "findings_added": len(session_.findings) - findings_before,
-                "static_project": _static_project(session_)}
+                "findings_added": len(session_.findings) - findings_before}
         dispatched.append(rec)
         return res
 

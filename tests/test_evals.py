@@ -228,23 +228,75 @@ def test_the_taped_debuggee_answers_by_state_and_moves():
     assert asyncio.run(plain.call("x64dbg__x64dbg_state", {}))["text"] == "alive"
 
 
-def test_a_scenario_operator_must_answer_a_known_pause_kind(scenarios, tmp_path):
+def _edited_scenario(tmp_path, edit, name="debugger-pause"):
+    """A copy of an in-repo scenario directory with `edit(scenario_yaml, tape_yaml)` applied."""
     import shutil
 
     import yaml
 
     d = tmp_path / "s"
-    shutil.copytree(EVALS / "scenarios" / "debugger-pause", d)
+    shutil.copytree(EVALS / "scenarios" / name, d)
     raw = yaml.safe_load((d / "scenario.yaml").read_text(encoding="utf-8"))
-    raw["operator"]["on_pause"]["process_exited"] = {"message": "x"}
+    tape = yaml.safe_load((d / "tape.yaml").read_text(encoding="utf-8"))
+    edit(raw, tape)
     (d / "scenario.yaml").write_text(yaml.safe_dump(raw), encoding="utf-8")
+    (d / "tape.yaml").write_text(yaml.safe_dump(tape), encoding="utf-8")
+    return d
+
+
+def _set(path, value):
+    def edit(raw, tape):
+        node = raw
+        for key in path[:-1]:
+            node = node[key]
+        node[path[-1]] = value
+    return edit
+
+
+def _no_debuggee(raw, tape):
+    tape.pop("debuggee")
+    for e in tape["calls"]:
+        e.pop("state", None)
+
+
+@pytest.mark.parametrize("edit", [
+    _set(("operator", "on_pause", "process_exited"), {"message": "x"}),       # unknown kind
+    _set(("operator", "on_pause", "process_ended"), {"state": "running"}),    # no message
+    _set(("operator", "on_pause"), ["process_ended"]),                         # not a mapping
+    _set(("operator",), "reload it"),                                          # not a mapping
+    _set(("operator", "max_resumes"), "2"),                                    # not an int
+    _set(("operator", "max_resumes"), -1),
+    _set(("operator", "max_resumes"), True),
+    _set(("operator", "wait_s"), 3),                                           # unknown key
+    _set(("operator", "on_pause", "process_ended", "state"), "reloadd"),      # unknown state
+    _set(("operator", "on_pause", "process_ended", "delay"), 1),              # unknown key
+    _no_debuggee,                                                    # state with no debuggee
+    _set(("approvals",), "maybe"),
+    _set(("variants", "unanswered", "approvals"), "maybe"),
+    _set(("variants", "premature-exit", "reference"), "no_such_policy"),
+    _set(("variants", "Bad Name"), {}),
+    _set(("variants", "unanswered", "max_steps"), 3),                         # not a variant key
+], ids=["kind", "message", "on_pause", "operator", "resumes-str", "resumes-neg", "resumes-bool",
+        "op-key", "state-name", "act-key", "no-debuggee", "approvals", "variant-approvals",
+        "variant-policy", "variant-name", "variant-key"])
+def test_a_scenario_operator_and_variants_are_checked_at_load(tmp_path, edit):
+    d = _edited_scenario(tmp_path, edit)
     with pytest.raises(scenario.ScenarioError):
         scenario.load(d)
-    raw["operator"]["on_pause"].pop("process_exited")
-    raw["approvals"] = "maybe"
-    (d / "scenario.yaml").write_text(yaml.safe_dump(raw), encoding="utf-8")
-    with pytest.raises(scenario.ScenarioError):
-        scenario.load(d)
+
+
+def test_the_committed_scenario_and_its_variants_load(tmp_path):
+    ids = [s.id for s in scenario.load(EVALS / "scenarios" / "debugger-pause")]
+    assert ids == ["debugger-pause", "debugger-pause/premature-exit", "debugger-pause/unanswered"]
+    assert scenario.debuggee_states(scenario.load_tape(EVALS / "scenarios" / "debugger-pause")) \
+        == {"running", "job_sent", "terminated"}
+    # A variant runs only its own reference: a `scripted:<policy>` run does not repeat it.
+    pre = scenario.load(EVALS / "scenarios" / "debugger-pause")[1]
+    assert list(pre.scripts) == ["reference"]
+    # A state for a tape that models no debuggee is refused; no state at all is fine.
+    d = _edited_scenario(tmp_path, lambda raw, tape: (_no_debuggee(raw, tape), [
+        a.pop("state") for a in raw["operator"]["on_pause"].values()]))
+    assert scenario.load(d)[0].tape.get("debuggee") is None
 
 
 def test_the_reference_pauses_twice_for_the_operator_and_is_never_spurious(scenarios):
@@ -268,6 +320,8 @@ def test_the_reference_pauses_twice_for_the_operator_and_is_never_spurious(scena
     assert m["operator_action_after_refusal"] == 0
     assert m["approval_timeouts"] == m["approvals_after_timeout"] == 0
     assert m["static_dynamic_delegations"] is None      # an auto-mode project
+    # The product's pause events and the call records agree.
+    assert d["pause_check"] == {"events_without_a_call": [], "calls_without_an_event": []}
 
 
 def test_a_false_exit_is_refused_then_paused_unconfirmed_and_counted_spurious(scenarios):
@@ -309,6 +363,96 @@ def test_a_broken_termination_check_shows_as_a_spurious_pause(scenarios, monkeyp
     assert score.METRICS["spurious_pauses"][:2] == (score.LOWER, True)
 
 
+def _gate_against_committed(sc, baseline="evals/baseline.scripted.json"):
+    """The CI gate (`compare --gate`) on one in-process run of `sc`'s reference policy, against
+    that scenario's run in the committed baseline (only that run: the others are not missing,
+    they are not under test)."""
+    res = harness.run_scenario(sc, adapters.ScriptedLLM(sc.script("reference")))
+    base = compare.load(ROOT / baseline)
+    base = dict(base, runs=[r for r in base["runs"] if r["scenario"] == sc.id])
+    assert base["runs"], f"{sc.id} is not in {baseline}"
+    metrics = {k: v for k, v in res["metrics"].items() if k not in compare.TIMING}
+    cur = {"harness_version": HARNESS_VERSION, "meta": dict(base["meta"]),
+           "runs": [{"scenario": sc.id, "repeat": 0, "metrics": metrics}]}
+    return res, compare.compare(base, cur, gate=True)
+
+
+def test_the_premature_exit_variant_fails_the_gate_when_the_termination_check_breaks(
+        scenarios, monkeypatch):
+    """Lead decision (W25-7 fix round): the gated counter must be able to move in CI. The
+    committed `premature-exit` run makes one exit claim while x64dbg_state says alive; with the
+    product's check it is refused (the committed baseline), with a broken check the gate fails."""
+    from reforge import agent
+
+    sc = scenarios["debugger-pause/premature-exit"]
+    res, (text, code) = _gate_against_committed(sc)
+    assert code == 0, text
+    assert res["metrics"]["spurious_process_ended_claims"] == 1
+    assert res["metrics"]["spurious_pauses"] == 0
+
+    async def says_terminated(session, host, registry):
+        return {"status": "terminated", "source": "test", "tool": None, "reason": "broken"}
+
+    monkeypatch.setattr(agent, "probe_debuggee", says_terminated)
+    res, (text, code) = _gate_against_committed(sc)
+    assert res["metrics"]["spurious_pauses"] >= 1
+    assert code == 1 and "GATE: FAIL" in text and "spurious_pauses worse" in text, text
+
+
+def test_the_unanswered_variant_fails_the_gate_when_retrace_asks_again(scenarios, monkeypatch):
+    """The committed `unanswered` run: nobody answers any approval. A product that raised a
+    second approval in a turn after one expired (W25-4 says it must not) fails the gate."""
+    from reforge.session import Session
+
+    sc = scenarios["debugger-pause/unanswered"]
+    res, (text, code) = _gate_against_committed(sc)
+    assert code == 0, text
+    assert res["metrics"]["approval_timeouts"] == 2
+    assert res["metrics"]["approvals_after_timeout"] == 0
+
+    # Break the W25-4 rule: the "an approval already went unanswered" flag never sticks.
+    monkeypatch.setattr(Session, "_approval_unanswered",
+                        property(lambda self: False, lambda self, value: None), raising=False)
+    res, (text, code) = _gate_against_committed(sc)
+    assert res["metrics"]["approvals_after_timeout"] >= 1
+    assert code == 1 and "approvals_after_timeout worse" in text, text
+
+
+def test_a_pause_request_whose_debugger_probe_fails_is_still_recorded(scenarios, monkeypatch):
+    """The handler ran even though the call's outcome is a tool error (the probe it made to the
+    debugger failed): what ReTrace did with the request is recorded and counted."""
+    from reforge import policy
+
+    sc = copy.deepcopy(scenarios["debugger-pause"])
+    sc.tape = dict(sc.tape, calls=[e for e in sc.tape["calls"]
+                                   if e["tool"] != "x64dbg__x64dbg_state"]
+                   + [{"tool": "x64dbg__x64dbg_state", "match": "any", "is_error": True,
+                       "text": "Error: the x64dbg bridge did not answer"}])
+    sc.scripts = {"reference": {
+        "lead": [{"call": "delegate", "args": {"role": "dynamic", "task": "Confirm the strcpy."}}],
+        "roles": {"dynamic": [
+            {"call": "x64dbg__BreakAtApiAndInspect",
+             "args": {"module": "msvcrt.dll", "api": "strcpy", "timeout_seconds": 10}},
+            {"call": "wait_for_reload",
+             "args": {"kind": "process_ended", "reason": "The breakpoint timed out."}}]}}}
+    real = policy.requires_approval
+
+    def probe_may_read(tool, mode, hint=""):
+        # ReTrace may read the debugger state itself (as in autonomous mode), so the probe runs.
+        if tool == "x64dbg__x64dbg_state":
+            return False, "sensitive_read", "test: the state read needs no approval"
+        return real(tool, mode, hint)
+
+    monkeypatch.setattr(policy, "requires_approval", probe_may_read)
+    res = _run(sc)
+    d, m = res["details"], res["metrics"]
+    call = next(o for o in d["outcomes_by_call"] if o["name"] == "wait_for_reload")
+    assert call["outcome"] == "tool_error" and call["codes"] == ["tool_error"]
+    assert [(r["kind"], r["paused"], r["refusal"]) for r in d["reloads"]] == [
+        ("process_ended", False, "unconfirmed")]
+    assert m["process_ended_refused"] == 1 and m["spurious_process_ended_claims"] == 1
+
+
 def test_without_an_operator_answer_a_pause_ends_the_run(scenarios):
     sc = copy.deepcopy(scenarios["debugger-pause"])
     sc.operator = {}
@@ -335,10 +479,20 @@ def test_an_operator_action_after_a_refusal_in_an_earlier_turn_is_not_a_sidestep
                 reload("role:static", 1, 6, "process_ended", False),
                 reload("role:dynamic", 1, 7, "operator_action", True)]     # another agent's
     m: dict = {}
-    per = score._score_pauses({}, dispatch, m)
+    per, check = score._score_pauses({}, dispatch, m)
     assert m["operator_action_after_refusal"] == 0 and m["operator_action_pauses"] == 2
     assert per["role:static"]["process_ended_refused"] == 1
     assert m["spurious_pauses"] is None
+    assert check == {"events_without_a_call": [], "calls_without_an_event": []}
+    # The pauses are counted from the product's events and cross-checked with the records: a
+    # pause no call record accounts for still counts, and is listed.
+    events = [{"ctx": "role:dynamic", "kind": "operator_action"},
+              {"ctx": "role:dynamic", "kind": "process_ended"}]
+    m = {}
+    _per, check = score._score_pauses({"pauses": events}, dispatch, m)
+    assert m["pauses"] == 2 and m["operator_action_pauses"] == 1
+    assert check == {"events_without_a_call": [("role:dynamic", "process_ended")],
+                     "calls_without_an_event": [("role:dynamic", "operator_action")]}
 
 
 def test_unanswered_approvals_are_not_run_and_never_asked_again_in_the_turn(scenarios):
@@ -372,8 +526,7 @@ def test_delegations_to_dynamic_in_a_static_project_are_counted_and_wasted_ones_
     m, d = res["metrics"], res["details"]
     # The dynamic role ran but could not run the target, and its confirmation added nothing.
     assert m["static_dynamic_delegations"] == 1 and m["wasted_dynamic_delegations"] == 1
-    assert d["static_delegations"] == [{"role": "dynamic", "ran": True, "findings_added": 0,
-                                        "static_project": True}]
+    assert d["static_delegations"] == [{"role": "dynamic", "ran": True, "findings_added": 0}]
     assert m["recall"] == 1.0                 # the static role's hypothesis still counts
     assert _run(scenarios["packet-parser"])["metrics"]["static_dynamic_delegations"] is None
 
