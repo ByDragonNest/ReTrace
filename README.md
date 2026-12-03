@@ -498,8 +498,11 @@ truth):
   apply or dismiss the AI model's proposed change, or remove a wrongly cited evidence id, each with
   a reason that the report prints next to the decision ("Reviewed by <subject> on <date>:
   <reason>"). API: `POST /api/projects/{pid}/findings/{fid}/review` (`finding:review`, session
-  only). Pending leads are in the project payload (`leads`) and are promoted one by one
-  (`{"lead_ids": [...]}`) or all at once. UI: the case file's footer and the **Findings** view.
+  only; the body names the finding as read: `title`, `location`, `seen_updated_at`). The name
+  printed is the `analyst_name` setting (Settings → Your name) on a workstation, or the identity
+  provider's display name. Pending leads are in the project payload (`leads`) and are promoted
+  one by one (`{"lead_ids": [...]}`) or all at once (no body). UI: the case file's footer and
+  the **Findings** view.
 - **Playbooks** (`reforge/playbook.py` + `reforge/playbooks/*.yaml`) — repeatable procedures, each
   declaring steps, required safety mode, expected outputs, minimum validation criteria and a
   system prompt. API: `GET /api/playbooks`, `POST /api/playbooks/run`. UI: **Playbook** tab (a

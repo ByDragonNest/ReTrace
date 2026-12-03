@@ -210,6 +210,12 @@ class Settings(BaseModel):
 
     # ---- reporting -------------------------------------------------------------------------
     report_use_llm_enrichment: bool = False
+    analyst_name: str = Field(
+        "", max_length=120,
+        description="The analyst's name on the workstation profile, printed in the report next "
+                    "to each decision on a finding (\"Reviewed by <name> (`local-operator`)\"). "
+                    "The local operator has no name of its own; an identity provider's user is "
+                    "named by the provider. One line; empty until set.")
 
     # ---- safety ----------------------------------------------------------------------------
     safety_mode: SafetyMode = Field(
@@ -413,6 +419,21 @@ class Settings(BaseModel):
         if isinstance(v, str) and v.strip().lower() == "enterprise":
             log.warning("deployment_profile=enterprise is retired; it is read as team")
             return "team"
+        return v
+
+    @field_validator("analyst_name", mode="before")
+    @classmethod
+    def _one_line_name(cls, v: Any) -> Any:
+        """One line, no control or invisible format characters: the name is printed in the
+        report next to a decision and must not open a heading, a table row or a forged label."""
+        if v is None:
+            return ""
+        if isinstance(v, str):
+            import unicodedata
+            text = "".join(ch if ch.isprintable() else " " if ch.isspace() else ""
+                           for ch in v)
+            text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+            return " ".join(text.split())
         return v
 
     @field_validator("local_base_url")

@@ -134,7 +134,10 @@ def validate(session) -> List[Dict[str, str]]:
     F = session.findings or []
     warns: List[Dict[str, str]] = []
     confirmed = [f for f in F if category(f) == "confirmed"]
-    tentative = [f for f in F if category(f) == "tentative"]
+    # A hypothesis an analyst has decided (accepted as it stands, W3-2) is judged, not
+    # unvalidated: it is not counted as one to "confirm or reject".
+    from .engine import intake as _intake
+    tentative = [f for f in F if category(f) == "tentative" and not _intake.decided(f)]
 
     if not confirmed:
         warns.append({"level": "info", "msg": "No CONFIRMED finding: the report contains only "

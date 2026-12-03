@@ -2279,3 +2279,6 @@ main[tabindex="-1"]:focus{outline:none}
   background:var(--deny-soft);border:1px solid var(--deny-line);border-radius:var(--r-md)}
 .cf-uncite{font-size:var(--fs-label);color:var(--muted);width:max-content}
 .cf-uncite:hover{color:var(--deny)}
+.rv-noname{font-size:var(--fs-sm);color:var(--text);padding:var(--sp-2) var(--sp-3);margin:0;
+  background:var(--gate-soft);border:1px solid var(--gate-line);border-radius:var(--r-md)}
+.cf-uncited{margin-top:var(--sp-2)}

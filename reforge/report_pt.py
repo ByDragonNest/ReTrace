@@ -266,17 +266,49 @@ def _review(f: Dict[str, Any]) -> Dict[str, Any]:
         else {}
 
 
+def _reviewer(review: Dict[str, Any]) -> str:
+    """Who decided: "<name> (`<subject>`)", or the subject alone when no name was recorded
+    (W3-2 mission 1). The name comes from a setting or an identity provider: one line, its
+    label phrases quoted and `<`/`&` escaped (`_inert_line`); the subject is an identifier."""
+    subject = _code(_ident(review.get("by"), 80))
+    name = _inert_line(_clip(_one_line(_strip_controls(str(review.get("by_name") or ""))), 120))
+    if name and subject:
+        return f"{name} ({subject})"
+    return name or subject or "an unidentified analyst"
+
+
+def _decision_label(review: Dict[str, Any]) -> str:
+    """The decision in the report's words. "Accepted" says what was accepted: the verdict as it
+    stood, which on a rejected finding is the rejection (W3-2 mission 2)."""
+    from .engine import status as _st
+    decision = review.get("decision")
+    status = _st.normalize(review.get("status")) if review.get("status") else ""
+    if decision == "accept":
+        if status == _st.REJECTED:
+            return "agreed with the rejection"
+        return f"accepted the verdict as stated ({status})" if status else "accepted"
+    return _DECISION_LABEL[decision]
+
+
 def _decision_line(f: Dict[str, Any]) -> str:
-    """"Reviewed by <subject> on <date>: <reason>", labelled with the decision, or "". The
-    subject is an identifier in a code span; the reason is the analyst's own text."""
+    """"Reviewed by <name> (`<subject>`) on <date>: <reason>", labelled with the decision, or
+    "". The reason is the analyst's own text."""
     review = _review(f)
     if not review:
         return ""
-    by = _code(_ident(review.get("by"), 80)) or "an unidentified analyst"
     when = _when(review.get("at"))
     reason = _trusted_line(review.get("reason")) or "no reason recorded"
-    return (f"**Analyst decision ({_DECISION_LABEL[review['decision']]}).** Reviewed by {by}"
+    return (f"**Analyst decision ({_decision_label(review)}).** Reviewed by {_reviewer(review)}"
             f"{' on ' + when if when else ''}: {reason}")
+
+
+def _analyst_rejected(f: Dict[str, Any]) -> bool:
+    """Whether an analyst's decision is what keeps `f` rejected: a rejection, a model dispute
+    applied to REJECTED, or the analyst agreeing with a rejection."""
+    from .engine import status as _st
+    review = _review(f)
+    return (review.get("decision") in ("reject", "apply_dispute", "accept")
+            and _st.normalize(review.get("status")) == _st.REJECTED)
 
 
 def _owner_line(f: Dict[str, Any], value: Any, clip: int = 0) -> str:
@@ -1635,7 +1667,9 @@ def _title_of(entry: Dict[str, Any]) -> str:
     if str(entry.get("origin") or "") == "llm":
         t = _model_text(entry.get("title"), entry.get("evidence_refs"))
         return f"\"{_unquote(t)}\"" if t else "(title removed by the unsupported-claim filter)"
-    t = (_trusted_line(entry.get("title")) if _is_analyst(entry)
+    # A merged look-alike (`merged_verdicts`) carries no history: nothing says the analyst
+    # created it, so its title is not trusted as the analyst's (W3-2 review).
+    t = (_trusted_line(entry.get("title")) if _is_analyst(entry) and entry.get("origin_history")
          else _neutral(neutralise_labels(_one_line(_strip_controls(str(entry.get("title") or ""))),
                                          QUOTED_WORDS)))
     return f"\"{_unquote(t)}\"" if t else "(no title)"
@@ -1718,8 +1752,8 @@ def _rejection_line(f: Dict[str, Any]) -> str:
     rejection."""
     owner = {"llm": "the AI model's", "human": "the analyst's", "": "the analyst's"}.get(
         str(f.get("origin") or ""))
-    if _review(f).get("decision") in ("reject", "apply_dispute"):
-        owner = "the analyst's"           # the analyst decided the rejection (W3-2)
+    if _analyst_rejected(f):
+        owner = "the analyst's"           # the analyst decided or confirmed it (W3-2)
     line = "Engine review: no objection. A rejection is its owner's decision and the engine keeps it"
     if owner is None:
         return line + "."
@@ -1763,6 +1797,16 @@ def _engine_review_line(f: Dict[str, Any]) -> str:
             f"{status} does not exceed it ({reasons}).")
 
 
+def _apart_reason(f: Dict[str, Any], other: Dict[str, Any]) -> str:
+    """Why two look-alikes are separate entries (`dedup._keep_apart`)."""
+    from .engine import dedup as _dedup
+    if _dedup.decision_of(f) != _dedup.decision_of(other):
+        return "an analyst decided one of them and not the other in the same way"
+    if _dedup.decision_of(f):
+        return "the analyst's decisions left them with different verdicts"
+    return "a different owner gave a different verdict"
+
+
 def _dispute_line(f: Dict[str, Any]) -> str:
     from .engine import status as _st
     d = f.get("model_dispute") or {}
@@ -1794,6 +1838,14 @@ def _provenance(f: Dict[str, Any], rv: Dict[str, Any], index: Dict[str, Any]) ->
     if tool:
         by += f", via `{tool + ('@' + ver if ver else '')}`"
     L.append(f"- Claimed by: {by}.")
+    from . import leads as _leads
+    if str(f.get("produced_by_tool") or "") in (_leads.PROMOTED_LEAD_TOOL,
+                                                _leads.PROMOTED_CALLSITE_TOOL):
+        what = ("a call site the xref job located"
+                if f.get("produced_by_tool") == _leads.PROMOTED_CALLSITE_TOOL
+                else "an analyzer's pending lead")
+        L.append(f"- Recorded at the analyst's request, from {what}: the analyzer's result, "
+                 "not a judgement that it is a vulnerability.")
     history = [h for h in f.get("origin_history") or [] if isinstance(h, dict)]
     if len(history) > 1:
         steps = []
@@ -1846,8 +1898,7 @@ def _provenance(f: Dict[str, Any], rv: Dict[str, Any], index: Dict[str, Any]) ->
         L.append(f"- Related entry by {_origin_label(other.get('origin'))}, "
                  f"{_status_label(other)} / {_sev_label(other)}, "
                  f"{BUCKET_LABEL[bucket_of(other)]}{' (see ' + where + ')' if where else ''}, "
-                 "kept separate because a different owner gave a different verdict: "
-                 f"{_title_of(other)}.")
+                 f"kept separate because {_apart_reason(f, other)}: {_title_of(other)}.")
     enrichment = f.get("model_enrichment") if isinstance(f.get("model_enrichment"), dict) else {}
     if enrichment.get("evidence_refs"):
         L.append("- Evidence ids the AI model cited in its own earlier record of this finding: "
@@ -1998,10 +2049,20 @@ def _refutation(f: Dict[str, Any]) -> List[str]:
     creator = str(history[0].get("origin") or "") if history else owner
     applied = [h for h in history if h.get("action") == "dispute_applied" and h.get("reason")]
     review = _review(f)
-    if review.get("decision") == "reject":
+    if _analyst_rejected(f):
         # The analyst's own decision (W3-2): the reason is theirs, whoever wrote the finding.
-        by = _code(_ident(review.get("by"), 80)) or "an unidentified analyst"
-        L = [f"**{T['refuted_by']}:** analyst ({by}). **{T['reason_l']} (the analyst's):** "
+        # When the analyst agreed with someone else's rejection, both are named.
+        by = _reviewer(review)
+        label = f"{T['reason_l']} (the analyst's)"
+        if review.get("decision") == "accept" and owner != "human":
+            who = f"{_origin_label(owner)}; the analyst {by} agreed with the rejection"
+        elif review.get("decision") == "apply_dispute":
+            who = (f"{_origin_label(owner)}, the AI model's dispute applied by the analyst "
+                   f"{by}")
+            label = f"{T['reason_l']} (the analyst's, applying the AI model's dispute)"
+        else:
+            who = f"analyst ({by})"
+        L = [f"**{T['refuted_by']}:** {who}. **{label}:** "
              f"{_trusted_line(review.get('reason')) or 'not recorded.'}"]
         if creator != "human" or f.get("migrated_from_legacy"):
             text = _owner_line({**f, "origin": creator}, f.get("description"))

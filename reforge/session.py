@@ -502,7 +502,8 @@ class Session:
                        reviewer: str = "", reviewer_name: str = "",
                        evidence_ids: Optional[List[str]] = None) -> Dict[str, Any]:
         """An analyst's decision on a stored finding (W3-2), written through admission
-        (`intake.review_finding`, or `intake.uncite_evidence` for `uncite`). `record` is the
+        (`intake.review_finding`, or `intake.uncite_evidence` / `recite_evidence` for `uncite` /
+        `recite`). `record` is the
         stored dict; it is updated in place. Returns the outcome (requested and stored status,
         and the gate's note when they differ). Raises `intake.FindingRejected` when the decision
         does not apply; nothing is changed then."""
@@ -513,10 +514,10 @@ class Session:
         sha = (self.target_profile or {}).get("sha256", "") if self.target_profile else ""
         common = dict(known_evidence=self.evidence, binary_sha256=sha,
                       grounding=self.grounding_context())
-        if decision == "uncite":
-            admitted, outcome = _intake.uncite_evidence(record, evidence_ids=evidence_ids or [],
-                                                        reason=reason, reviewer=reviewer,
-                                                        **common)
+        if decision in ("uncite", "recite"):
+            act = _intake.uncite_evidence if decision == "uncite" else _intake.recite_evidence
+            admitted, outcome = act(record, evidence_ids=evidence_ids or [], reason=reason,
+                                    reviewer=reviewer, **common)
         else:
             admitted, outcome = _intake.review_finding(record, decision=decision, reason=reason,
                                                        reviewer=reviewer,
