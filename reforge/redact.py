@@ -782,6 +782,41 @@ def _glued_hops(norm: str, orig: str, vs: int, ve: int, ctx: _Ctx) -> int:
     return ve
 
 
+#: A value that is itself a key and its separator (`credential: password="…"`, `auth: pwd: x`):
+#: the value class stops at the quote, so the credential is what follows it.
+_KEY_TOKEN = re.compile(r"[A-Za-z0-9_.\-$]{1,64}(?::=|=>|[:=])(?P<cp>u8|[LuU])?")
+#: What follows such a token: a quoted value (to its closing quote, or the end of the line), or
+#: one unquoted word. Anchored and bounded: one linear step.
+_INNER_VALUE = re.compile(
+    r"[ \t]*(?:(?P<cp>(?:u8|[LuU])?)(?P<q>[\"'`])"
+    r"(?P<qv>(?:\\.|(?!(?P=q)|" + _FRAME + r")[^\r\n\\]){1,4096})(?P=q)?"
+    r"|(?P<v>" + _VALUE_CH + r"{1,4096}))")
+
+
+def _inner_kv(m: re.Match, orig: str, ctx: _Ctx, head: str, vs: int, ve: int):
+    """`key: inner=` followed by the value (W3-6 round 2): the inner key token is kept and the
+    value after it is masked, quoted or not; it is not left in clear behind a masked key name.
+    None when what follows is no value (too short, a mask, a placeholder, code): the caller
+    then treats the token as the value, as before (`token=xsecret: GetProcAddress`, a glued
+    `abcdpwd=> /bin/sh`)."""
+    norm = m.string
+    nxt = _INNER_VALUE.match(norm, ve)
+    if not nxt:
+        return None
+    gv = "qv" if nxt.group("q") is not None else "v"
+    ivs, ive = nxt.span(gv)
+    value = orig[ivs:ive]
+    if len(value) < _MIN_VALUE or _already_masked(value) or _PLACEHOLDER.match(norm[ivs:ive]):
+        return None
+    if gv == "v":
+        rest = norm[ivs:max(ive + 1, ivs + 256)].split("\n", 1)[0]
+        if _is_code(norm[ivs:ive], norm[vs:ve][-1:], rest):
+            return None
+    end = nxt.end()
+    out = head + orig[vs:ivs] + ctx.mask(value) + orig[ive:end]
+    return (out, end) if end > m.end() else out + orig[end:m.end()]
+
+
 def _kv_repl(m: re.Match, orig: str, ctx: _Ctx):
     norm = m.string
     sep = m.group("sep")
@@ -806,6 +841,13 @@ def _kv_repl(m: re.Match, orig: str, ctx: _Ctx):
                 + orig[m.start("qe"):m.end("qe")])
     vs, ve = m.span("v")
     ve = _value_end(orig, vs, ve, ctx)
+    token = _KEY_TOKEN.fullmatch(norm, vs, ve)
+    if token:
+        # A string prefix (`password=L"…"`) is read with the quote that follows it.
+        tve = token.start("cp") if token.group("cp") else ve
+        inner = _inner_kv(m, orig, ctx, key + sep_o, vs, tve)
+        if inner is not None:
+            return inner
     value = orig[vs:ve]
     if len(value) < _MIN_VALUE or _already_masked(value) or _ESCAPED_BREAKS.fullmatch(value):
         return None

@@ -943,6 +943,109 @@ def test_l1_l3_the_export_routes_are_audited_and_served(api, sarif_validator, cd
     formats = {e["detail"]["fmt"] for e in audit.read(action="report.export", project_id=pid)}
     assert formats == {"sarif", "cyclonedx"}
     assert api.get("/api/projects/nope/export/sarif").status_code == 404
+    # Round 2, item 5: the dashboard is built in a worker thread from a snapshot.
+    a = api.get(f"/api/projects/{pid}/assessment")
+    assert a.status_code == 200 and SECRETS["password"] not in a.text
+
+
+# =========================================================================== round 2
+CONN = "connection string Server=db;Password=Sup3rS3cretPw! key " + SECRETS["aws"]
+
+
+def _deliverables(s) -> dict:
+    from reforge import raw_export
+    return {"sarif": json.dumps(sbom_sarif.to_sarif(s), ensure_ascii=False),
+            "report": report_pt._deterministic(report_pt._Snapshot(s)),
+            "raw.md": raw_export.build_markdown(s), "raw.json": raw_export.build_json(s)}
+
+
+def test_r2_1_a_secret_in_a_location_is_masked_everywhere(authority):
+    s, g, x = _session()
+    s.add_finding({"title": "Hardcoded key", "status": "HYPOTHESIS", "severity": "HIGH",
+                   "cwe": "CWE-798", "location": CONN, "evidence_refs": [g],
+                   "description": "Key in rdata."}, origin=intake.ORIGIN_LLM, tool="llm:add_finding")
+    for name, text in _deliverables(s).items():
+        for leak in ("Sup3rS3cretPw", SECRETS["aws"]):
+            assert leak not in text, (name, leak)
+    stored = next(f for f in s.findings if f["title"] == "Hardcoded key")
+    assert stored["location"] == CONN, "the stored record is not touched"
+
+
+@pytest.mark.parametrize("loc", ["FUN_00401500", "svc.exe+0x1400", "parse_hdr() @0x10",
+                                 "0x004012af", "sub_140012a40 (AcmeUpdater.exe+0x12a40)",
+                                 "password = FUN_00401a30(param_1)", "PE headers"])
+def test_r2_1_addresses_and_symbols_in_a_location_are_unchanged(loc):
+    s, g, x = _session()
+    _dynamic_confirmed(s, x, location=loc)
+    view = report_pt.report_view(s)["findings"][0]
+    assert view["location"] == loc
+    [res] = _run(sbom_sarif.to_sarif(s))["results"]
+    assert res["properties"]["location"] == loc
+
+
+def test_r2_2_a_removed_claim_keeps_no_secret_in_blocked_enrichment(authority):
+    """poc5: the unsupported-claim filter's record of a removed sentence kept its first 60
+    characters, secret included. It is masked before the cut, and on the view again."""
+    s, g, x = _session()
+    for desc in ("Key in rdata.", f"Confirmed at runtime in E-0999 with key {SECRETS['aws']} "
+                                  f"password={SECRETS['password']}."):
+        s.add_finding({"title": "Hardcoded key", "status": "HYPOTHESIS", "severity": "HIGH",
+                       "cwe": "CWE-798", "location": "FUN_00401000", "evidence_refs": [g],
+                       "description": desc}, origin=intake.ORIGIN_LLM, tool="llm:add_finding")
+    stored = json.dumps(s.findings)
+    assert SECRETS["aws"] not in stored.replace(
+        f"with key {SECRETS['aws']} password", ""), "no stored record keeps it outside its text"
+    for f in s.findings:
+        for b in f.get("blocked_enrichment") or []:
+            assert "IOSFODNN" not in b and "AKIA" not in b.replace("AKIA[REDACTED", ""), b
+    for name, text in _deliverables(s).items():
+        assert SECRETS["aws"] not in text and "Hunter2" not in text, name
+
+
+def test_r2_2_llm_safety_masks_before_it_cuts():
+    from reforge.engine import llm_safety
+    _out, rejected = llm_safety.sanitize_enrichment(
+        {"description": "d", "evidence_refs": ["E-0001"]},
+        {"description": f"Confirmed at runtime in E-0999 with key {SECRETS['aws']}."})
+    assert rejected and all("IOSFODNN" not in r for r in rejected), rejected
+
+
+def test_r2_4_the_handoff_masks_graph_labels_and_the_log_but_not_the_strings(authority):
+    from reforge import raw_export
+    s, g, x = _session()
+    s.add_finding({"title": f"Overflow {SECRETS['aws']}", "status": "HYPOTHESIS",
+                   "severity": "HIGH", "cwe": "CWE-121", "location": "FUN_00401000",
+                   "description": "d"}, origin=intake.ORIGIN_STATIC, tool="static_analysis")
+    s.findings.append({"title": f"legacy {SECRETS['aws']}", "status": "HYPOTHESIS",
+                       "severity": "LOW", "location": "y", "description": "x"})
+    s.log_tool("ghidra__search_strings", {"query": f"password={SECRETS['password']}"},
+               "ok", False, True)
+    s.static_strings = [f"db_password={SECRETS['password']}", "kernel32.dll"]
+    md = raw_export.build_markdown(s)
+    graph = md[md.index("## 8. Evidence Graph"):md.index("## 9. Investigation log")]
+    log = md[md.index("## 9. Investigation log"):]
+    strings = md[md.index("## 4. High-signal strings"):md.index("## 5. Imports")]
+    assert SECRETS["aws"] not in graph and "[REDACTED" in graph
+    assert "ghidra__search_strings" in log
+    assert SECRETS["password"] not in log and "[REDACTED" in log
+    assert f"db_password={SECRETS['password']}" in strings, "section 4 is printed as extracted"
+    assert ("Secret-looking values are masked in finding text, graph labels and the log; the "
+            "strings section (4) is printed as extracted.") in md
+    about = raw_export.build_bundle(s)["about"]
+    assert ("masked in finding text, graph labels and the log; the strings section (4) of the "
+            "Markdown export is printed as extracted") in about
+
+
+def test_r2_6_names_and_versions_fold_a_tag_opening(cdx_validator):
+    s = Session("w36t", "w36t")
+    s.target_profile = {"file": "<img src=x>.exe"}
+    run = _run(sbom_sarif.to_sarif(s))
+    assert run["properties"]["artifact"] == "‹img src=x>.exe"
+    bom = sbom_sarif.to_cyclonedx([{"library": "zlib", "version": "1.2<b>x"}],
+                                  binary_name="<script>a.exe")
+    assert _errors(cdx_validator, bom) == []
+    assert bom["components"][0]["version"] == "1.2‹b>x"
+    assert bom["metadata"]["component"]["name"] == "‹script>a.exe"
 
 
 def test_the_exporter_source_is_english():
