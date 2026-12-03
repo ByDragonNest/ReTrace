@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "cc233d0",
+  "commit": "df8eb4c",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {

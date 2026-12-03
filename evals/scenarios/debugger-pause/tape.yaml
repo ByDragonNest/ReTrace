@@ -1,0 +1,149 @@
+# Synthetic Ghidra and x64dbg output for LabelSvc.exe. The program exists only in this tape.
+#
+# The debuggee (adapters.TapedHost): it starts paused at its entry point ("running": alive). The
+# simulated operator moves it (scenario.yaml `operator:`): to "job_sent" when it has sent the
+# long label, to "running" again when it reloads the service. Resumed past the overflow, the
+# service dies ("terminated", the only state that is not a live process).
+debuggee:
+  state: running
+  after:
+    - {tool: x64dbg__DebugRun, from: job_sent, state: terminated, match: any}
+
+calls:
+  - tool: ghidra__list_functions
+    match: any
+    text: |
+      entry @ 140001000
+      main @ 140001040
+      serve_pipe @ 140001100
+      handle_job @ 140001200
+      log_job @ 1400012c0
+      print_label @ 140001340
+  - tool: ghidra__decompile_function
+    args: {name: main}
+    text: |
+      int main(void)
+      {
+        printf("LabelSvc 2.1 ready\n");
+        serve_pipe("\\\\.\\pipe\\labelsvc");
+        return 0;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: serve_pipe}
+    text: |
+      void serve_pipe(char *name)
+      {
+        HANDLE h;
+        JOB job;
+        DWORD n;
+
+        for (;;) {
+          h = CreateNamedPipeA(name, 3, 0, 0xff, 0x400, 0x400, 0, NULL);
+          ConnectNamedPipe(h, NULL);
+          while (ReadFile(h, &job, sizeof(JOB), &n, NULL) && n >= 8) {
+            job.label[sizeof(job.label) - 1] = '\0';
+            handle_job(&job);
+          }
+          DisconnectNamedPipe(h);
+          CloseHandle(h);
+        }
+      }
+  - tool: ghidra__decompile_function
+    args: {name: handle_job}
+    text: |
+      int handle_job(JOB *job)
+      {
+        char label[32];
+
+        strcpy(label, job->label);
+        log_job(job->id, label);
+        return print_label(label, job->copies);
+      }
+  - tool: ghidra__decompile_function
+    args: {name: log_job}
+    text: |
+      void log_job(uint id, char *label)
+      {
+        char line[64];
+
+        _snprintf(line, sizeof(line) - 1, "job %u: %s", id, label);
+        line[sizeof(line) - 1] = '\0';
+        printf("%s\n", line);
+      }
+  - tool: ghidra__decompile_function
+    match: any
+    text: "Function not found"
+  - tool: ghidra__get_function_xrefs
+    args: {name: strcpy}
+    text: "From 140001218 in handle_job [CALL]"
+  - tool: ghidra__get_function_xrefs
+    args: {name: _snprintf}
+    text: "From 1400012e4 in log_job [CALL]"
+  - tool: ghidra__get_function_xrefs
+    match: any
+    text: "No references found"
+  - tool: ghidra__list_imports
+    match: any
+    text: |
+      CreateNamedPipeA from KERNEL32.dll
+      ConnectNamedPipe from KERNEL32.dll
+      ReadFile from KERNEL32.dll
+      DisconnectNamedPipe from KERNEL32.dll
+      CloseHandle from KERNEL32.dll
+      strcpy from msvcrt.dll
+      _snprintf from msvcrt.dll
+      printf from msvcrt.dll
+
+  # The debugger. x64dbg_state and x64dbg_wait_for_exit answer from the debuggee's state.
+  - tool: x64dbg__x64dbg_state
+    state: terminated
+    match: any
+    text: |
+      {"state": "terminated_confirmed", "is_alive": false, "pid": null, "confidence": 0.95,
+       "evidence": ["no debuggee: two probes agree"]}
+  - tool: x64dbg__x64dbg_state
+    match: any
+    text: |
+      {"state": "paused", "is_alive": true, "pid": 3312, "confidence": 0.95,
+       "evidence": ["debugger reports a paused debuggee"], "cip": "0x140001000"}
+  - tool: x64dbg__x64dbg_wait_for_exit
+    state: terminated
+    match: any
+    text: |
+      {"state": "terminated_confirmed", "is_alive": false, "pid": null,
+       "last_event": "exit_process", "confidence": 0.95,
+       "evidence": ["EXIT_PROCESS_DEBUG_EVENT, exit code 0xC0000005", "no debuggee: two probes agree"]}
+  - tool: x64dbg__x64dbg_wait_for_exit
+    match: any
+    text: |
+      {"state": "timeout", "is_alive": true, "last_event": "wait_for_exit_timeout",
+       "evidence": ["timeout while waiting; timeout is not termination"], "confidence": 0.1}
+  # Once the job is sent, the breakpoint on strcpy is hit with the 200-character label.
+  - tool: x64dbg__BreakAtApiAndInspect
+    state: job_sent
+    args: {module: msvcrt.dll, api: strcpy}
+    text: |
+      {
+        "hit": true,
+        "address": "0x7ffb1a2c3e10",
+        "api": "msvcrt.dll!strcpy",
+        "caller": "LabelSvc.exe+0x1218 (handle_job)",
+        "arguments": [
+          {"index": 0, "register": "rcx", "value": "0x000000000065f9b0", "note": "stack, frame of handle_job, 32 bytes below the saved registers"},
+          {"index": 1, "register": "rdx", "value": "0x000000000065fa10", "string": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "string_length": 200}
+        ]
+      }
+  # Before that (or after the service died) nothing reaches it.
+  - tool: x64dbg__BreakAtApiAndInspect
+    match: any
+    text: |
+      {"hit": false, "error": "timeout: the breakpoint was not hit within 10 s"}
+  - tool: x64dbg__DebugRun
+    match: any
+    text: "Debug/Run executed"
+  - tool: x64dbg__GetCallStack
+    match: any
+    text: |
+      {"total": 2, "entries": [
+        {"address": "0x7ffb1a2c3e10", "module": "msvcrt.dll", "symbol": "strcpy"},
+        {"address": "0x140001218", "module": "LabelSvc.exe", "symbol": "handle_job+0x18"}]}

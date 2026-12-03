@@ -297,9 +297,17 @@ calls:
   - tool: x64dbg__DebugRun
     match: any
     text: "Debug/Run executed"
-  - tool: x64dbg__IsDebugging
+  # The debuggee is alive (paused at the strcpy break) throughout: this tape has no exit.
+  - tool: x64dbg__x64dbg_state
     match: any
-    text: "true"
+    text: |
+      {"state": "paused", "is_alive": true, "pid": 4120, "confidence": 0.95,
+       "evidence": ["debugger reports a paused debuggee"], "cip": "0x7ffb1a2c3e10"}
+  - tool: x64dbg__x64dbg_wait_for_exit
+    match: any
+    text: |
+      {"state": "timeout", "is_alive": true, "last_event": "wait_for_exit_timeout",
+       "evidence": ["timeout while waiting; timeout is not termination"], "confidence": 0.1}
   - tool: x64dbg__GetCallStack
     match: any
     text: |
