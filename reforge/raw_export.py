@@ -18,8 +18,13 @@ report decides, not a second opinion of its own:
 `build_markdown` renders it for people and LLMs; `build_json` is the same content as data
 (`SCHEMA`), served by the same route with `?format=json`.
 
-The export is unredacted by design (`Permission.RAW_EXPORT`, "the unredacted dump"). It is plain
-text, deterministic and offline: no model is called to produce it.
+The export is otherwise unredacted by design (`Permission.RAW_EXPORT`, "the unredacted dump"):
+nothing is cut or summarised for the client. The one exception is secrets: finding text comes
+from the report view, whose copies have secret-looking values masked (`report_pt.redact_view`,
+the ingest profile with the project's fingerprint key), so `as_stored_unverified` is the stored
+text with any password, key or token replaced by its keyed fingerprint; evidence excerpts were
+masked the same way when they were stored. It is plain text, deterministic and offline: no
+model is called to produce it.
 
 Everything printed comes from the model, a bridge or the target, so the Markdown uses the
 report's helpers: `_cell` for table cells, `_neutral` / `_model_text` for prose, `_code` for
@@ -565,12 +570,13 @@ def build_markdown(session) -> str:
     parts.append(_kv("Generated", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")))
     parts.append(_kv("Project ID", rp._code(getattr(session, "id", "")) or "—"))
     parts.append(
-        "\n> The analyst's hand-off of this investigation (offline, deterministic, unredacted). "
+        "\n> The analyst's hand-off of this investigation (offline, deterministic, unredacted "
+        "except for secret-looking values, which are masked with a keyed fingerprint). "
         "Findings are bucketed as in the client report: confirmed vulnerabilities, unconfirmed "
         "leads, refuted hypotheses and observations are kept apart, each with its status, "
         "engine review and evidence. The same findings and evidence are available as JSON "
         f"(`?format=json`, schema `{SCHEMA}`), which carries the exact bytes of every excerpt "
-        "and the exact text of every finding.\n"
+        "and the exact text of every finding (secret-looking values masked).\n"
         "> Text written by the AI model is shown as the client report shows it: on one line, "
         "through the unsupported-claim filter, and marked "
         f"\"{FILTERED}\" where the filter removed a sentence, or "
@@ -935,7 +941,9 @@ def build_bundle(session) -> Dict[str, Any]:
                   "text no longer shows what was removed); "
                   "as_stored_unverified is the exact text as its writer stored it "
                   "(written_by; 'llm' is the AI model), checked by nothing (claim_filter: 'not "
-                  "applied'). Never present as_stored_unverified text as a verified fact. "
+                  "applied'), except that secret-looking values are masked with a keyed "
+                  "fingerprint here as everywhere. Never present as_stored_unverified text as a "
+                  "verified fact. "
                   "analysis_coverage lists, for a team run, the roles not run, the roles paused "
                   "and the servers not fully available to a role (offline, degraded, disabled, "
                   "not configured): scope limits of this assessment. "

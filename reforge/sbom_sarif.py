@@ -17,28 +17,39 @@ SARIF says what the client report says, and no more (W3-6):
   and neither carries a `security-severity`, so no consumer shows a lead as a High alert because
   of the severity its writer claimed (R1-23). The claimed severity of a lead is under
   `properties.potential_severity`, labelled as claimed and not demonstrated.
-- A rule is one CWE (or finding type) in one class: `CWE-78/confirmed-critical`,
-  `CWE-78/confirmed-contested-critical` (confirmed under LLM-first authority while the engine
-  review disagrees), `CWE-78/unconfirmed-lead`, `CWE-78/observation`. GitHub reads
-  `security-severity` from the rule, so a lead never shares a rule with a confirmed finding,
-  nor two confirmed severities one rule. Rule descriptions are ReTrace's own fixed words, never
-  one finding's prose. An engine disagreement is also stated in the result's message, in
-  ReTrace's words, before the writer's text.
+- A rule is one CWE (or, prefixed `type-`, the finding type) in one class:
+  `CWE-78/confirmed-critical`, `CWE-78/confirmed-contested-critical` (confirmed under LLM-first
+  authority while the engine review disagrees), `CWE-78/unconfirmed-lead`,
+  `type-hardening/observation`. GitHub reads `security-severity` from the rule, so a lead never
+  shares a rule with a confirmed finding, nor two confirmed severities one rule. Rule
+  descriptions are ReTrace's own fixed words, never one finding's prose. An engine disagreement
+  is also stated in the result's message, in ReTrace's words, before the writer's text.
 - `partialFingerprints["retraceFindingId/v1"]` is the finding's id (`engine/dedup.finding_id`,
   a hash of the binary, root cause, component, location and CWE), so a consumer tracks the same
-  finding across runs; `correlationGuid` is derived from it.
+  finding across runs; `correlationGuid` is derived from it. Both stay the same when the
+  finding's status changes. The rule id does not: it names the class, the confirmed band and an
+  engine disagreement, so a lead that is later confirmed, or a confirmed finding whose band or
+  engine review changes, is reported under another rule (a consumer that keys alerts on the
+  rule closes one alert and opens another).
 - Each result carries its provenance under `properties`: status as reported and as declared,
   status authority, origin, the engine review and how a disagreement was resolved, a pending
   model dispute, evidence ids with each record's kind, producer and module+RVA location, CVSS as
-  the report states it (a score only for a confirmed finding), and the report section.
-- Text the report did not write goes through the report's own filters, in their plain-text
-  form (SARIF `message.text` is plain text): the AI model's through the unsupported-claim
-  filter, ReTrace's label phrases quoted and attributed (`report_pt.neutralise_labels`), control
-  and invisible characters removed, and `](` split so no embedded link (§3.11.6) can form.
+  the report states it (a score only for a confirmed finding), the report section, and the
+  writer's assumptions, steps still to validate and coverage gaps, labelled as the writer's.
+- Text ReTrace did not write goes through the report's own filters, in their plain-text form
+  (SARIF `message.text` is plain text, and some consumers render it as Markdown): secret-looking
+  values masked (`report_pt.redact_view`, on the view), the AI model's text through the
+  unsupported-claim filter, ReTrace's label phrases quoted and attributed
+  (`report_pt.neutralise_labels`), control and invisible characters removed, a `<` that could
+  open HTML or an autolink printed as U+2039, emphasis disarmed (`disarm_emphasis`), `](` split
+  so no link or embedded link (§3.11.6) can form, and in messages `{` and `}` doubled
+  (§3.11.5).
 - No `region` is emitted: SARIF requires a line, a character offset or a byte offset, and an
   address in a binary is none of these until a section map turns the RVA into a file offset
   (the static profile records none). The address stays in `logicalLocations` and
-  `properties.location`. The artifact is named by its file name only, never a client path.
+  `properties.location`. How a consumer such as GitHub code scanning displays a result without
+  a region has not been tried. The artifact and the modules in evidence locations are named by
+  file name only; a finding's own location is printed as its writer gave it.
 """
 from __future__ import annotations
 
@@ -84,9 +95,11 @@ _RULE_TEXT = {
     "contested": ("{base}: confirmed by its writer, the deterministic engine disagrees ({sev})",
                   "A vulnerability of type {base} reported as confirmed, with confirmed "
                   "severity {sev}, under LLM-first status authority: the writer's status "
-                  "stands, but the deterministic engine would allow a lower status from the "
-                  "cited evidence (each result's deterministic_review says which and why). It "
-                  "needs an analyst's review. ReTrace report section 7A."),
+                  "stands, but the deterministic engine disagrees. It would allow a lower "
+                  "status from the cited evidence, or facts the finding states do not hold when "
+                  "checked against the binary, or both; each result's message and "
+                  "deterministic_review say which and why. It needs an analyst's review. "
+                  "ReTrace report section 7A."),
     "unconfirmed": ("{base}: unconfirmed lead (to validate)",
                     "A possible vulnerability of type {base} that has not been demonstrated. "
                     "It is a lead for review, not a reported vulnerability: it has no confirmed "
@@ -109,8 +122,14 @@ LOCATION_CHARS = 300
 _CWE_RX = re.compile(r"cwe[-_ ]?(\d{1,5})", re.I)
 _SLUG_DROP = re.compile(r"[^A-Za-z0-9_.-]+")
 _HEX = re.compile(r"^[0-9a-fA-F]+$")
-#: A function name inside a location: Ghidra/IDA auto names, or an identifier followed by "(".
-_FUNC_RX = re.compile(r"\b((?:FUN|sub|SUB)_[0-9A-Fa-f]+)\b|([A-Za-z_][A-Za-z0-9_:~]{0,120})\s*\(")
+#: A function name inside a location: a Ghidra/IDA auto name, or an identifier immediately
+#: followed by "(" ("parse_hdr()", not the "check" of "Missing check (bounds)").
+_FUNC_RX = re.compile(r"\b((?:FUN|sub|SUB)_[0-9A-Fa-f]+)\b|\b([A-Za-z_][A-Za-z0-9_:~]{0,120})\(")
+#: A `<` that could open an HTML tag, a comment, a declaration or an autolink in a Markdown
+#: renderer (security review M1).
+_HTML_OPEN = re.compile(r"<(?=[A-Za-z/!?])")
+#: A known vulnerability id, and where it is published. Anything else is not listed.
+_VULN_ID = re.compile(r"^(CVE-\d{4}-\d{4,}|GHSA-[\w-]+|OSV-[\w.-]+)$")
 
 
 def _version() -> str:
@@ -120,10 +139,21 @@ def _version() -> str:
 
 # ------------------------------------------------------------------ plain text (W25-6 filters)
 def _finish(text: str) -> str:
-    """Plain text made inert for a SARIF message: one line, and `](` split so no embedded link
-    (`[text](uri)`, SARIF §3.11.6) forms from text ReTrace did not write."""
+    """Text ReTrace did not write, made inert for SARIF (plain text that consumers such as
+    DefectDojo render as Markdown): one line; a `<` before a letter, `/`, `!` or `?` printed as
+    U+2039 (no raw HTML, comment or autolink); emphasis disarmed (`report_pt.disarm_emphasis`,
+    a `*` or `_` run that could pair prints as its look-alike; `__vsnprintf_wrapper` and
+    `char *buf` stay as they are); and `](` split, so no link, image or SARIF embedded link
+    (§3.11.6) forms."""
     from . import report_pt as rp
-    return rp._one_line(text).replace("](", "] (")
+    text = _HTML_OPEN.sub("‹", rp._one_line(text))
+    return rp.disarm_emphasis(text).replace("](", "] (")
+
+
+def _msg(text: str) -> str:
+    """A SARIF message string: `{` and `}` doubled, so no consumer reads a placeholder
+    (§3.11.5)."""
+    return text.replace("{", "{{").replace("}", "}}")
 
 
 def _model_plain(text: Any, known: Any = (), clip: int = 0, title: bool = False) -> str:
@@ -200,12 +230,13 @@ def _first_cwe(f: Dict[str, Any]) -> str:
 
 
 def _base(f: Dict[str, Any]) -> str:
-    """The rule's subject: the first CWE, else the finding type as an identifier."""
+    """The rule's subject: the first CWE, else `type-` and the finding type as an identifier,
+    so a writer's type ("CWE-abc") can never read as a CWE rule; "finding" when there is none."""
     cwe = _first_cwe(f)
     if cwe:
         return cwe
     vt = _SLUG_DROP.sub("-", str(f.get("vuln_type") or "").strip()).strip("-.")[:40]
-    return vt or "finding"
+    return f"type-{vt}" if vt else "finding"
 
 
 def _variant(f: Dict[str, Any], bucket: str) -> str:
@@ -247,7 +278,7 @@ def _rule(f: Dict[str, Any], bucket: str, rid: str) -> Dict[str, Any]:
                                  else "none"},
         "properties": props,
     }
-    if base.startswith("CWE-"):
+    if re.fullmatch(r"CWE-\d+", base):
         rule["helpUri"] = f"https://cwe.mitre.org/data/definitions/{base[4:]}.html"
     return rule
 
@@ -262,7 +293,6 @@ def _file_name(value: Any) -> str:
 def _artifact(session) -> Tuple[str, Dict[str, Any]]:
     """The artifact's display name and SARIF `artifact` object. The file name only, never the
     path a client's machine stored it under; percent-encoded, so it is a relative URI."""
-    from . import report_pt as rp
     prof = getattr(session, "target_profile", None) or {}
     name = _file_name(prof.get("file") or getattr(session, "target_path", None))
     art: Dict[str, Any] = {"location": {"uri": quote(name, safe="")}}
@@ -292,11 +322,24 @@ def _logical(loc: str) -> List[Dict[str, Any]]:
     return [out]
 
 
+def _evidence_location(loc: Any) -> str:
+    """An evidence record's location as `report_pt._location_text` prints it (module+RVA, else
+    its key=value pairs; identifier and address characters only), with every path cut to its
+    file name, so no directory of the analyst's or the client's machine is exported."""
+    from . import report_pt as rp
+    if not isinstance(loc, dict) or not loc:
+        return ""
+    short = {k: (_file_name(v) if isinstance(v, str) and ("/" in v or "\\" in v) else v)
+             for k, v in loc.items()}
+    return _finish(rp._location_text(short))
+
+
 def _evidence(f: Dict[str, Any], index: Dict[str, Dict[str, Any]]
               ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """The evidence trail of a finding: (per-id facts for `properties.evidence`, SARIF
     `relatedLocations`). Kind and producer are ReTrace's own labels (`report_pt`); tool names
-    and locations keep identifier and address characters only (`report_pt._ident`)."""
+    and locations keep identifier and address characters only (`report_pt._ident`), with a `<`
+    folded (`_finish`) and paths cut to file names (`_evidence_location`)."""
     from . import evidence as _ev
     from . import report_pt as rp
     facts: List[Dict[str, Any]] = []
@@ -307,7 +350,7 @@ def _evidence(f: Dict[str, Any], index: Dict[str, Dict[str, Any]]
         if rec is None:
             facts.append({"id": rid, "in_store": False})
             related.append({"id": n, "message": {
-                "text": f"Evidence {rid}: not in the evidence store."}})
+                "text": _msg(f"Evidence {rid}: not in the evidence store.")}})
             continue
         if _ev.is_runtime_record(rec):
             kind = "runtime observation"
@@ -317,21 +360,31 @@ def _evidence(f: Dict[str, Any], index: Dict[str, Dict[str, Any]]
             kind = "not tool output"
         producer = rp.PRODUCER_LABEL.get(str(rec.get("produced_by") or ""),
                                          "producer not recorded")
-        tool = rp._ident(rec.get("tool_name"), 60)
-        where = rp._location_text(rec.get("location"))
+        tool = _finish(rp._ident(rec.get("tool_name"), 60))
+        where = _evidence_location(rec.get("location"))
         facts.append({"id": rid, "in_store": True, "kind": kind, "producer": producer,
                       "tool": tool or None, "location": where or None})
         entry: Dict[str, Any] = {"id": n, "message": {
-            "text": f"Evidence {rid}" + (f" ({tool})" if tool else "")
-                    + (f" at {where}" if where else "") + f": {kind}, {producer}."}}
+            "text": _msg(f"Evidence {rid}" + (f" ({tool})" if tool else "")
+                         + (f" at {where}" if where else "") + f": {kind}, {producer}.")}}
         if where:
             entry["logicalLocations"] = [{"fullyQualifiedName": where}]
         related.append(entry)
     return facts, related
 
 
+def _reasons(dr: Dict[str, Any]) -> List[str]:
+    """The engine's reasons (a list, or one string on a legacy record), as data, at most ten."""
+    raw = dr.get("reasons")
+    items = raw if isinstance(raw, list) else [raw] if raw else []
+    return [t for t in (_data_text(r, 300) for r in items[:10]) if t]
+
+
 def _review(f: Dict[str, Any]) -> Dict[str, Any]:
-    """The engine review as data, and in words how a disagreement was resolved."""
+    """The engine review as data, and in words how a disagreement was resolved: the same
+    content as the report's line (`report_pt._engine_review_line`). Facts checked against the
+    binary that do not hold are stated; "at most" is said only when the engine's status is below
+    the reported one."""
     from . import report_pt as rp
     from .engine import adapter as _adapter
     from .engine import status as _st
@@ -343,9 +396,22 @@ def _review(f: Dict[str, Any]) -> Dict[str, Any]:
     disagrees = _adapter.disagrees(f)
     wrong = [c for c in dr.get("grounding") or [] if isinstance(c, dict) and c.get("ok") is False]
     if disagrees:
-        resolution = (f"The deterministic engine disagrees: it would allow at most {engine}. "
-                      f"The status {reported} is kept as declared by the AI model (LLM-first); "
-                      "it needs an analyst's review.")
+        lower = _st.rank(engine) < _st.rank(_st.normalize(reported))
+        if wrong:
+            facts = "; ".join(f"{_data_text(c.get('check'), 80)}: {_data_text(c.get('detail'), 300)}"
+                              for c in wrong[:10])
+            why = (f"The deterministic engine disagrees: checked against the binary, "
+                   f"{len(wrong)} stated fact(s) do not hold: {facts}."
+                   + (f" The engine would allow at most {engine}." if lower else ""))
+        else:
+            reasons = "; ".join(_reasons(dr)) or "no reason recorded"
+            why = ("The deterministic engine disagrees"
+                   + (f": it would allow at most {engine}" if lower else "")
+                   + f" ({reasons}).")
+        owner = rp._origin_label(f.get("origin"))
+        authority = " (LLM-first)" if f.get("status_authority") == "llm" else ""
+        resolution = (f"{why} The status {reported} is kept as declared by the {owner}"
+                      f"{authority}; it needs an analyst's review.")
     elif dr.get("applied"):
         resolution = f"The reported status {reported} is the deterministic engine's verdict."
     else:
@@ -356,7 +422,7 @@ def _review(f: Dict[str, Any]) -> Dict[str, Any]:
         "engine_status": engine,
         "agrees": not disagrees,
         "applied": bool(dr.get("applied")),
-        "reasons": [_data_text(r, 300) for r in dr.get("reasons") or []][:10],
+        "reasons": _reasons(dr),
         "facts_not_holding": [{"check": _data_text(c.get("check"), 80),
                                "detail": _data_text(c.get("detail"), 300)} for c in wrong][:10],
         "resolution": resolution,
@@ -441,7 +507,35 @@ def _message(f: Dict[str, Any], bucket: str, review: Dict[str, Any],
     desc = _owner_plain(f, f.get("description"), clip=TEXT_CHARS)
     if desc:
         parts.append(desc)
-    return " ".join(parts)
+    return _msg(" ".join(parts))
+
+
+def _limits(f: Dict[str, Any]) -> Dict[str, Any]:
+    """The writer's own limits on the finding: assumptions, steps still to validate and coverage
+    gaps, each item as the report prints the writer's text (`_owner_plain`), labelled as the
+    writer's. The report-level prefix of a coverage limit is dropped (`schema.
+    REPORT_COVERAGE_LIMIT`; the run's `scope_limits` lists those)."""
+    from . import report_pt as rp
+    from .engine import schema as _esc
+    out: Dict[str, Any] = {}
+    for key, name in (("assumptions", "assumptions"),
+                      ("missing_validation_steps", "still_to_validate"),
+                      ("coverage_gaps", "coverage_gaps")):
+        raw = f.get(key)
+        items = raw if isinstance(raw, list) else [raw] if raw else []
+        shown = []
+        for item in items[:20]:
+            text = str(item if item is not None else "")
+            if key == "coverage_gaps" and text.startswith(_esc.REPORT_COVERAGE_LIMIT):
+                text = text[len(_esc.REPORT_COVERAGE_LIMIT):]
+            text = _owner_plain(f, text, clip=300)
+            if text:
+                shown.append(text)
+        out[name] = shown
+    out["limits_written_by"] = rp._origin_label(f.get("origin"))
+    out["limits_note"] = ("assumptions, still_to_validate and coverage_gaps are the finding "
+                          "writer's statements, not checked by ReTrace")
+    return out
 
 
 def _result(f: Dict[str, Any], bucket: str, rid: str, rule_index: int, uri: str,
@@ -481,7 +575,8 @@ def _result(f: Dict[str, Any], bucket: str, rid: str, rule_index: int, uri: str,
         "evidence": evidence,
         "impact": _owner_plain(f, f.get("impact"), clip=TEXT_CHARS) or None,
         "recommendation": _owner_plain(f, f.get("recommendation"), clip=TEXT_CHARS) or None,
-        "remediation_priority": f.get("remediation_priority"),
+        **_limits(f),
+        "remediation_priority": _data_text(f.get("remediation_priority"), 10) or None,
         "merged_look_alikes": len(f.get("merged_from") or [])
         if isinstance(f.get("merged_from"), list) else 0,
         "related_finding_ids": [rp._id_text(r) for r in f.get("related") or []]
@@ -510,7 +605,7 @@ def _result(f: Dict[str, Any], bucket: str, rid: str, rule_index: int, uri: str,
     return result
 
 
-def to_sarif(session, tool_version: Optional[str] = None) -> Dict[str, Any]:
+def to_sarif(session) -> Dict[str, Any]:
     """A SARIF 2.1.0 document of the project's findings, built from the report view (see the
     module docstring for what each field means and what is left out)."""
     from . import report_pt as rp
@@ -534,9 +629,9 @@ def to_sarif(session, tool_version: Optional[str] = None) -> Dict[str, Any]:
                 "cwe": _cwes(f), "report_section": rv["sections"].get(str(f.get("id")))}
                for f in rv["refuted"]]
     try:
-        coverage: Optional[Dict[str, Any]] = rp.analysis_coverage(session)
-    except Exception:  # noqa: BLE001 - the document is still valid without it
-        coverage = None
+        coverage: Any = rp.analysis_coverage(session)
+    except Exception:  # noqa: BLE001 - the document is still valid without it, and says so
+        coverage = "unavailable: the analysis coverage could not be read for this export"
     run_props = {
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "artifact": name,
@@ -548,10 +643,16 @@ def to_sarif(session, tool_version: Optional[str] = None) -> Dict[str, Any]:
                   "kind 'review': an unconfirmed lead, not demonstrated, with no severity "
                   "rating; potential_severity is the severity its writer claimed. kind "
                   "'informational': an observation, not a vulnerability. Refuted hypotheses "
-                  "are not results; they are listed under refuted_hypotheses. Text the AI "
-                  "model wrote passed the unsupported-claim filter; ReTrace's own label "
-                  "phrases inside it are quoted and attributed. The finding id "
-                  f"({FINGERPRINT_KEY}) is stable across runs over the same binary."),
+                  "are not results; they are listed under refuted_hypotheses. The rating a "
+                  "consumer shows comes from the rule's security-severity (the confirmed band); "
+                  "a result's properties.security-severity (the CVSS base score when it falls "
+                  "in that band) is informational. Text the AI model wrote passed the "
+                  "unsupported-claim filter; ReTrace's own label phrases inside it are quoted "
+                  "and attributed; secret-looking values in any finding text are masked. The "
+                  f"finding id ({FINGERPRINT_KEY}) and correlationGuid are stable across runs "
+                  "over the same binary; the rule id is not: it changes when the finding's "
+                  "class, confirmed band or engine agreement changes, for example when a lead "
+                  "is confirmed."),
         "refuted_hypotheses": refuted,
         "engine_disagreements": [str(f.get("id") or "") for f in rv["disagreements"]],
         "pending_model_disputes": [str(f.get("id") or "") for f in rv["disputes"]],
@@ -564,7 +665,7 @@ def to_sarif(session, tool_version: Optional[str] = None) -> Dict[str, Any]:
         "runs": [{
             "tool": {"driver": {
                 "name": "ReTrace",
-                "version": tool_version or _version(),
+                "version": _version(),
                 "rules": [rules[r] for r in order],
             }},
             "artifacts": [artifact],
@@ -575,13 +676,22 @@ def to_sarif(session, tool_version: Optional[str] = None) -> Dict[str, Any]:
 
 
 # ------------------------------------------------------------------ CycloneDX
-_CVE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+def _vuln_source(vid: str) -> Dict[str, str]:
+    """Where a vulnerability id is published: NVD for a CVE, GitHub's advisory database for a
+    GHSA id, OSV for an OSV id (`_VULN_ID`)."""
+    if vid.startswith("CVE-"):
+        return {"name": "NVD", "url": f"https://nvd.nist.gov/vuln/detail/{quote(vid)}"}
+    if vid.startswith("GHSA-"):
+        return {"name": "GitHub Advisory Database",
+                "url": f"https://github.com/advisories/{quote(vid)}"}
+    return {"name": "OSV", "url": f"https://osv.dev/vulnerability/{quote(vid)}"}
 
 
 def _component_name(c: Dict[str, Any]) -> str:
     from . import report_pt as rp
     raw = c.get("library") or c.get("keyword") or "component"
-    return rp._one_line(rp._strip_controls(str(raw)))[:200] or "component"
+    name = _HTML_OPEN.sub("‹", rp._one_line(rp._strip_controls(str(raw))))
+    return name[:200] or "component"
 
 
 def _component_version(c: Dict[str, Any]) -> str:
@@ -605,7 +715,8 @@ def to_cyclonedx(components: List[Dict[str, Any]], *, binary_name: str = "binary
     Offline: nothing is looked up. Components are deduplicated by package URL (name and
     version), so every `bom-ref` is unique. A component that carries `cves` (a caller-supplied,
     version-matched list) has them listed as properties and in `vulnerabilities`, one entry per
-    CVE id with every affected component; each is a candidate (`analysis.state: in_triage`): a
+    id with every affected component (CVE, GHSA or OSV ids only, each with its own source; any
+    other id is not listed); each is a candidate (`analysis.state: in_triage`): a
     version match is not a demonstration that the binary is affected. There is no keyword CVE
     search: it returned CVEs for every version of a library.
     """
@@ -631,7 +742,7 @@ def to_cyclonedx(components: List[Dict[str, Any]], *, binary_name: str = "binary
             if not isinstance(cv, dict):
                 continue
             cid = str(cv.get("id") or "").strip()
-            if not _CVE_ID.match(cid):
+            if not _VULN_ID.match(cid):
                 continue
             ids.append(cid)
             v = vulns.get(cid)
@@ -639,16 +750,15 @@ def to_cyclonedx(components: List[Dict[str, Any]], *, binary_name: str = "binary
                 v = vulns[cid] = {
                     "bom-ref": f"vuln-{cid}",
                     "id": cid,
-                    "source": {"name": "NVD",
-                               "url": f"https://nvd.nist.gov/vuln/detail/{quote(cid)}"},
+                    "source": _vuln_source(cid),
                     "analysis": {"state": "in_triage",
                                  "detail": "Candidate: matched on the identified component "
                                            "version only. Not demonstrated in this binary."},
                     "affects": [],
                 }
                 if cv.get("severity"):
-                    v["ratings"] = [{"source": {"name": "NVD"},
-                                     "severity": _cdx_sev(str(cv["severity"]))}]
+                    # The caller's severity: its source is not recorded, so none is named.
+                    v["ratings"] = [{"severity": _cdx_sev(str(cv["severity"]))}]
             if all(a["ref"] != ref for a in v["affects"]):
                 v["affects"].append({"ref": ref})
         if ids:
@@ -711,10 +821,11 @@ def _cdx_sev(sev: str) -> str:
 def cyclonedx_from_session(session) -> Dict[str, Any]:
     """CycloneDX SBOM of the session's binary.
 
-    The components are fingerprinted from the file (`libs.scan_file`). When the file cannot be
-    read, they come from the component findings of the report view (`third_party_component`,
-    as `libs.audit` writes them): never from a refuted one, nor from one the AI model wrote (an
-    SBOM entry states that the component is in the binary)."""
+    The components are fingerprinted from the file (`libs.scan_file`); a scan that finds none
+    is the answer. Only when there is no file, or it cannot be read, do they come from the
+    component findings of the report view (`third_party_component`, as `libs.audit` writes
+    them): never from a refuted one, nor from one the AI model wrote (an SBOM entry states that
+    the component is in the binary), and a scan note says so."""
     from . import libs
     from . import report_pt as rp
     prof = getattr(session, "target_profile", None) or {}
@@ -722,14 +833,18 @@ def cyclonedx_from_session(session) -> Dict[str, Any]:
     binary_name = _file_name(prof.get("file") or path)
     components: List[Dict[str, Any]] = []
     notes: List[str] = []
+    scanned_file = False
     if path:
         try:
             scanned = libs.scan_file(path)
             components = scanned["components"]
             notes = list(scanned.get("notes") or [])
+            scanned_file = True
         except OSError:
             components = []
-    if not components:
+    if not scanned_file:
+        notes.append("the target file could not be read; components are taken from the "
+                     "project's component findings")
         rv = rp.report_view(session)
         for f in rv["findings"]:
             if (f.get("vuln_type") != "third_party_component" or rp.bucket_of(f) == "refuted"
