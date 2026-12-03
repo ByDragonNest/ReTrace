@@ -33,7 +33,7 @@ never interleave writes into one session.
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Literal, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from fastapi import Request
 from pydantic import BaseModel, Field, model_validator
@@ -219,17 +219,15 @@ async def post_finding(pid: str, body: FindingIn, request: Request):
     await asyncio.to_thread(_grounding.prewarm, session,
                             refs if isinstance(refs, (list, tuple)) else [])
     try:
-        added = session.add_finding(dict(body.finding), origin=intake.ORIGIN_LLM, tool=tool)
+        added, stored = session.admit_finding(dict(body.finding), origin=intake.ORIGIN_LLM,
+                                              tool=tool)
     except intake.FindingRejected as exc:
         raise APIError("finding_rejected", str(exc), status=422,
                        fields=[{"loc": [exc.field or "finding"], "msg": exc.reason}]) from exc
     _persist(session)
-    key = ((body.finding.get("title") or "").strip().lower(),
-           (body.finding.get("location") or "").strip().lower())
-    stored = next((f for f in session.findings
-                   if ((f.get("title") or "").strip().lower(),
-                       (f.get("location") or "").strip().lower()) == key), None)
-    await session.emit("finding", finding=body.finding, updated=not added)
+    # The admitted record, never the posted body: a harness's `id`, `updated_at`,
+    # `evidence_refs` or `analyst_review` must not reach the SPA's case file (W3-2 review H1).
+    await session.emit("finding", finding=dict(stored), updated=not added)
     return {"created": added, "finding": _finding_view(stored or {})}
 
 
@@ -238,7 +236,7 @@ def _finding_view(f: Dict[str, Any]) -> Dict[str, Any]:
             "potential_severity", "confirmed_severity", "confidence", "cvss_vector", "cvss_error",
             "evidence_refs", "unresolved_evidence_refs", "blocked_enrichment", "validation_gaps",
             "origin", "produced_by_tool", "status_capped_note", "deterministic_review",
-            "model_dispute", "model_enrichment")
+            "model_dispute", "model_enrichment", "analyst_review", "analyst_uncited")
     return {k: f[k] for k in keep if k in f}
 
 
@@ -406,13 +404,86 @@ async def harness_egress(body: HarnessEgressIn, request: Request):
             "profile": decision.profile.value, "data_class": decision.data_class.value}
 
 
-async def promote_leads_route(pid: str, request: Request):
-    """Deterministic fallback on demand: record every pending lead as a finding."""
-    from . import agent as _agent
-    _actor, session = _project(request, pid, Permission.FINDING_WRITE, write=True)
-    n = _agent.promote_leads(session, "requested by the operator")
-    _persist(session)
-    return {"promoted": n}
+#: Longest id a lead or call-site id can be (`leads.lead_id`, `leads.callsite_id`: 14).
+_LEAD_ID_MAX = 40
+
+
+class PromoteIn(BaseModel):
+    """Which leads to record as findings (W3-2). Without a body: every pending lead (the
+    deterministic fallback on demand). `lead_ids`: chosen pending leads (`L-...`, from the
+    project payload's `leads`). `callsite`: one located call site (`C-...`, the `lead_id` of a
+    row in `GET .../source-to-sink`'s `located`). A body naming neither is refused: an empty
+    selection must not mean "everything" (W3-2 review S4). The server re-derives each lead from
+    its id; the content of a promoted finding is never taken from the request."""
+    model_config = {"extra": "forbid"}
+
+    lead_ids: List[Annotated[str, Field(max_length=_LEAD_ID_MAX)]] = Field(
+        default_factory=list, max_length=500)
+    callsite: Optional[str] = Field(None, max_length=_LEAD_ID_MAX)
+
+
+async def promote_leads_route(pid: str, request: Request, body: Optional[PromoteIn] = None):
+    """Record pending leads (all, or the chosen ones) or one located call site as findings,
+    through admission with the analyzer's origin. Answers counts and ids only.
+
+    The records are read off the event loop (located call sites, the grounded review's
+    caches); the session is changed on the loop, and restored when it cannot be saved."""
+    import asyncio
+    import copy
+
+    from . import agent as _agent, audit, leads as _leads
+    from .engine import grounding as _grounding
+    from .server import APIError
+
+    actor, session = _project(request, pid, Permission.FINDING_WRITE, write=True)
+    if body is not None and not (body.lead_ids or body.callsite):
+        raise APIError("validation_error", "name lead_ids or a callsite; send no body to record "
+                       "every pending lead", status=422,
+                       fields=[{"loc": ["body"], "msg": "empty selection"}])
+    rows = None
+    refs: List[str] = []
+    if body is not None and body.callsite:
+        rows = await asyncio.to_thread(_leads.located_rows, session)
+        refs += [str(r) for row in rows if row.get("lead_id") == body.callsite
+                 for r in row.get("evidence_refs") or []]
+    for lead in getattr(session, "leads", None) or []:
+        if isinstance(lead, dict) and (body is None or _leads.lead_id(lead) in body.lead_ids):
+            refs += [str(r) for r in lead.get("evidence_refs") or []]
+    await asyncio.to_thread(_grounding.prewarm, session, refs)
+    if getattr(session, "busy", False) or (
+            getattr(session, "task", None) is not None and not session.task.done()):
+        # A turn started while the records were read: no write interleaves with it.
+        raise APIError("project_busy",
+                       "ReTrace's own agent is running a turn on this project; retry when it ends",
+                       status=409)
+    saved_leads = copy.deepcopy(getattr(session, "leads", None) or [])
+    saved_findings = copy.deepcopy(session.findings)
+
+    def _save() -> None:
+        try:
+            _persist(session)
+        except BaseException:
+            session.leads = saved_leads
+            session.findings[:] = saved_findings
+            raise
+
+    if body is None:
+        n = _agent.promote_leads(session, "requested by the operator")
+        _save()
+        audit.record("lead.promote", principal=actor, project_id=pid, scope="all", promoted=n)
+        return {"promoted": n}
+    records, missing = _leads.promote(session, lead_ids=body.lead_ids, callsite=body.callsite,
+                                      reason="requested by the operator", located=rows)
+    if records:
+        _save()
+        for rec in records:
+            await session.emit("finding", finding=dict(rec), updated=False)
+    audit.record("lead.promote", principal=actor, project_id=pid,
+                 scope="callsite" if body.callsite else "selected", promoted=len(records),
+                 not_promoted=len(missing))
+    return {"promoted": len(records),
+            "finding_ids": [str(r.get("id") or "") for r in records],
+            "not_promoted": missing}
 
 
 async def list_roles(request: Request):

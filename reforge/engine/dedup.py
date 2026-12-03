@@ -144,14 +144,36 @@ def _verdict(f: Dict[str, Any]) -> tuple:
     return (st.normalize(f.get("status")), str(f.get("severity") or "").strip().upper())
 
 
+#: The analyst decisions that settle a finding (`intake.DECISIVE`; not imported: intake imports
+#: this module).
+_DECISIVE = frozenset({"accept", "reject", "apply_dispute", "dismiss_dispute"})
+
+
+def decision_of(f: Dict[str, Any]) -> str:
+    """The analyst's settling decision on `f` (W3-2), or "" when none."""
+    review = f.get("analyst_review")
+    decision = review.get("decision") if isinstance(review, dict) else ""
+    return decision if decision in _DECISIVE else ""
+
+
 def _keep_apart(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
-    """True when the two have different owners (origins) and different verdicts.
+    """True when the two have different owners (origins) and different verdicts, or when an
+    analyst decided one and not the other, or decided them differently.
 
     Merging them would show only one owner's verdict: a model's REJECTED look-alike used to
     take an analyzer's finding out of the report (B4), and a model's CONFIRMED/HIGH merged into
     an analyzer's HYPOTHESIS/MEDIUM vanished from the report and from the confirmed-risk figure.
     Both stay, each with its own verdict, linked with `related`.
+
+    An analyst's decision does not change a finding's owner (ADR 0007, W3-2), so the owner test
+    alone let an analyst-rejected finding merge with the model's undecided look-alike: the
+    stronger status won (a CONFIRMED_STATIC shown with a "rejected" decision line), or the
+    rejection hid the look-alike (W3-2 review B1). Decided and undecided stay apart.
     """
+    if decision_of(a) != decision_of(b):
+        return True
+    if decision_of(a) and _verdict(a) != _verdict(b):
+        return True
     return (a.get("origin") or "") != (b.get("origin") or "") and _verdict(a) != _verdict(b)
 
 
@@ -185,13 +207,18 @@ def _merge_two(base: Dict[str, Any], other: Dict[str, Any]) -> Dict[str, Any]:
         if label and label not in children:
             children.append(label)
         return base
-    if st.rank(other.get("status")) > st.rank(base.get("status")):
+    if (not decision_of(base)
+            and st.rank(other.get("status")) > st.rank(base.get("status"))):
+        # A decided base keeps the verdict the analyst decided (its look-alike is kept apart
+        # unless decided the same way, `_keep_apart`).
         base["status"] = st.normalize(other.get("status"))
-    # union list-ish fields
+    # union list-ish fields; an id an analyst removed from either side is not cited again
+    removed = {str(r) for side in (base, other) for r in (side.get("analyst_uncited") or [])
+               if isinstance(side.get("analyst_uncited"), list)}
     for k in ("evidence_refs", "assumptions", "missing_validation_steps", "coverage_gaps"):
         merged = list(base.get(k) or [])
         for v in (other.get(k) or []):
-            if v not in merged:
+            if v not in merged and not (k == "evidence_refs" and str(v) in removed):
                 merged.append(v)
         base[k] = merged
     # keep the worst potential severity
@@ -223,9 +250,13 @@ def deduplicate(findings: List[Dict[str, Any]], binary_sha256: str = "") -> List
             # merge with each other, and linked both ways with `related`.
             first = by_id[fid]
             status, severity = _verdict(f)
-            fid = "F-" + hashlib.sha256(
-                f"{fid}|{f.get('origin') or ''}|{status}|{severity}".encode("utf-8")
-            ).hexdigest()[:12]
+            decided = decision_of(f)
+            key = f"{fid}|{f.get('origin') or ''}|{status}|{severity}"
+            if decided or decision_of(first):
+                # Keyed by the decision too, so a decided entry and an undecided look-alike of
+                # the same owner and verdict never meet under one id (W3-2 review B1).
+                key += f"|analyst:{decided or 'undecided'}"
+            fid = "F-" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
             related = _list_field(first, "related")
             if fid not in related:
                 related.append(fid)

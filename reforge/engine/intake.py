@@ -67,7 +67,7 @@ ANALYZER_ORIGINS = {ORIGIN_STATIC, ORIGIN_HEURISTIC, ORIGIN_DYNAMIC}
 _MODEL_TEXT = ("description", "impact", "recommendation", "plain", "narrative", "evidence")
 #: Bookkeeping an analyzer takeover keeps from the model's record.
 _TAKEOVER_KEEP = ("admitted_at", "origin_history", "blocked_enrichment", "model_enrichment",
-                  "model_enrichment_filtered")
+                  "model_enrichment_filtered", "analyst_review", "analyst_uncited")
 #: The model-text fields from which admission's unsupported-claim filter removed something
 #: (R1-33): keys of `model_enrichment`, and `description` of a model's own finding written on the
 #: prose-only path. The stored text is the filtered text, so a reader (the hand-off export) cannot
@@ -88,8 +88,10 @@ _PROOF_FIELDS = ("runtime_observed", "fingerprints")
 #: (`dedup.py`, `_foreign_write`). A candidate never supplies them: believed, a forged
 #: `merged_verdicts` entry rendered as an analyst's verdict, and a string `merged_from` crashed
 #: the report, the dashboard and the SARIF export (W1-4 review S1). Removed for every origin.
+#: `analyst_review` and `analyst_uncited` are written only by an analyst decision (W3-2,
+#: `review_finding`, `uncite_evidence`): a candidate carrying them would sign as the analyst.
 _BOOKKEEPING_FIELDS = ("merged_verdicts", "related", "merged_from", "model_enrichment",
-                       FILTERED_FIELD, "id")
+                       FILTERED_FIELD, "id", "analyst_review", "analyst_uncited")
 #: A CWE id and any slash-joined siblings ("CWE-120/121/122", "CWE-78/CWE-88").
 _CWE_RX = re.compile(r"CWE-(\d{1,5})(?!\d)((?:\s*/\s*(?:CWE-)?\d{1,5}(?!\d))*)", re.I)
 
@@ -610,7 +612,9 @@ def admit(candidate: Dict[str, Any], *, origin: str,
           tool: str = "", tool_version: str = "",
           known_evidence: Optional[_ev.EvidenceStore] = None,
           unbacked_confirmation: str = "refuse",
-          grounding: Optional[Any] = None) -> Tuple[Dict[str, Any], List[str]]:
+          grounding: Optional[Any] = None,
+          keep_owner: bool = False,
+          close_dispute: bool = True) -> Tuple[Dict[str, Any], List[str]]:
     """Validate, sanitise, gate and stamp a finding. Returns (admitted, rejected_changes).
 
     `prior` is the existing finding being updated, if any. `known_evidence` is the session's
@@ -624,7 +628,20 @@ def admit(candidate: Dict[str, Any], *, origin: str,
 
     `grounding` (an `engine.grounding.Context`) adds the grounded review of the finding's facts
     against the binary to `deterministic_review` (W2-9). It never refuses anything.
+
+    `keep_owner` (an analyst decision, W3-2: `review_finding`, `apply_model_dispute`,
+    `uncite_evidence`): the write is the analyst's (`origin` human, recorded in
+    `origin_history`) but the finding keeps its author, so its evidence is read under the
+    author's rules and its text and CVSS stay labelled as the author's. `close_dispute=False`
+    leaves a pending `model_dispute` open (a write that decides nothing about it).
+
+    A finding an analyst has decided (`decided`) changes verdict only by an analyst's write: a
+    model's write on it is a dispute even when the model created it, and an analyzer's
+    re-derivation leaves it as it is.
     """
+    if keep_owner and (origin != ORIGIN_HUMAN or prior is None):
+        raise FindingRejected("only an analyst's write on an existing finding keeps its owner",
+                              "origin")
     if origin not in ORIGINS:
         raise FindingRejected(f"unknown origin {origin!r}; expected one of {sorted(ORIGINS)}",
                               "origin")
@@ -688,9 +705,17 @@ def admit(candidate: Dict[str, Any], *, origin: str,
             merged["unresolved_evidence_refs"] = unresolved
 
     prior_origin = _origin_of(prior) if prior is not None else None
-    owner = _owner(origin, prior_origin)
-    foreign = origin == ORIGIN_LLM and prior is not None and prior_origin != ORIGIN_LLM
-    llm_authority = origin == ORIGIN_LLM and owner == ORIGIN_LLM and _llm_has_authority()
+    was_decided = prior is not None and decided(prior)
+    # An analyzer re-deriving a finding an analyst has decided leaves it as it is (W3-2).
+    held = was_decided and origin in ANALYZER_ORIGINS
+    owner = (prior_origin if (keep_owner or held) and prior_origin is not None
+             else _owner(origin, prior_origin))
+    foreign = origin == ORIGIN_LLM and prior is not None and (
+        prior_origin != ORIGIN_LLM or was_decided)
+    # The model's authority is its own, on its own finding; an analyst's decision on such a
+    # finding is read under the same authority, so accepting or reopening it keeps its status.
+    llm_authority = (owner == ORIGIN_LLM and _llm_has_authority()
+                     and (origin == ORIGIN_LLM or keep_owner))
     claimed = (st.normalize(clean_candidate.get("status"))
                if clean_candidate.get("status") not in (None, "") else None)
     dispute = (_model_dispute(prior, clean_candidate, tool, merged.get("evidence_refs") or [])
@@ -713,7 +738,11 @@ def admit(candidate: Dict[str, Any], *, origin: str,
     rewritten: List[str] = []
     filtered_now: List[str] = []
     if prior is not None:
-        if foreign:
+        if held:
+            merged = dict(prior)
+            rejected.append("an analyzer's re-derivation does not change a finding an analyst "
+                            "has decided")
+        elif foreign:
             # A model writing on a finding it does not own: nothing of the record changes. Its
             # prose is kept BESIDE the finding, never in the fields the gate, the anti-FP rules
             # and deduplication read; otherwise "SELECT" or "memcpy" in its description lowered
@@ -737,7 +766,7 @@ def admit(candidate: Dict[str, Any], *, origin: str,
                 # the rationale stated with the finding's first write stays as stated.
                 rejected.append("blocked change to 'cvss_rationale': under deterministic "
                                 "authority the model's CVSS is not the finding's")
-        elif origin in ANALYZER_ORIGINS and prior_origin == ORIGIN_LLM:
+        elif origin in ANALYZER_ORIGINS and prior_origin == ORIGIN_LLM and owner == origin:
             # An analyzer taking over a finding the model created (the fallback promoting a lead
             # the model had already recorded): start from the analyzer's own candidate. The
             # model's text, evidence and source->sink are not trusted analyzer input; its prose
@@ -769,8 +798,20 @@ def admit(candidate: Dict[str, Any], *, origin: str,
             if refs:
                 base["evidence_refs"] = list(dict.fromkeys(refs))
             merged = base
+    uncited = {str(r) for r in (prior or {}).get(UNCITED_FIELD) or []}
+    if origin != ORIGIN_HUMAN and uncited:
+        # An id an analyst removed as wrongly cited is cited again only by an analyst
+        # (`recite_evidence`): not by the model, and not by an analyzer taking the finding over
+        # or re-deriving it (W3-2 review M1).
+        cited = [str(r) for r in merged.get("evidence_refs") or []]
+        back = sorted(uncited & set(cited))
+        if back:
+            merged["evidence_refs"] = [r for r in cited if r not in uncited]
+            rejected.append("ignored evidence ids an analyst removed from this finding: "
+                            + ", ".join(back))
     merged.pop("cvss", None)      # nor carried forward from a record stored before this rule
-    if stated and owner == origin and not prose_only:
+    writes_verdict = owner == origin and not foreign and not held
+    if stated and writes_verdict and not prose_only:
         merged[STATED_VECTOR] = stated
         merged[STATED_SOURCE] = _stated_source(origin, tool)
         if stated_note:
@@ -823,12 +864,12 @@ def admit(candidate: Dict[str, Any], *, origin: str,
         admitted["status_capped_note"] = capped_note
     admitted.setdefault("admitted_at", now)
     admitted["updated_at"] = now
-    if tool and owner == origin:
+    if tool and writes_verdict:
         admitted["produced_by_tool"] = tool
-    if tool_version and owner == origin:
+    if tool_version and writes_verdict:
         admitted["produced_by_tool_version"] = tool_version
 
-    if prior is not None and owner != origin:
+    if prior is not None and not keep_owner and (owner != origin or foreign or held):
         # A writer that does not own the finding cannot change its verdict, not even indirectly
         # by re-running the gate. A model's prose already stays out of the record
         # (`_foreign_write`); this also covers an analyzer re-deriving an analyst's finding.
@@ -860,12 +901,13 @@ def admit(candidate: Dict[str, Any], *, origin: str,
                         "ts": prior.get("admitted_at"),
                         "tool": prior.get("produced_by_tool") or ""})
     action = "created" if prior is None else ("disputed" if dispute else
-                                              "enriched" if foreign else "updated")
+                                              "enriched" if foreign else
+                                              "held" if held else "updated")
     history.append({"origin": origin, "action": action, "ts": now, "tool": tool or ""})
 
     if dispute:
         admitted["model_dispute"] = dispute
-    elif origin == ORIGIN_HUMAN and admitted.get("model_dispute"):
+    elif origin == ORIGIN_HUMAN and close_dispute and admitted.get("model_dispute"):
         # An analyst's write decides the finding; a pending model dispute is closed by it.
         closed = admitted.pop("model_dispute")
         history.append({
@@ -932,32 +974,265 @@ def engine_view(findings: Iterable[Mapping[str, Any]], *,
     return dedup.deduplicate(work, binary_sha256)
 
 
+# --------------------------------------------------------------------------- analyst decisions (W3-2)
+#: What an analyst can decide about a finding (ADR 0007 §5). Each needs `finding:review` (checked
+#: at the route) and a reason, and is written through `admit()` with origin `human`.
+DECISIONS = ("accept", "reject", "reopen", "apply_dispute", "dismiss_dispute")
+#: The decisions that settle a finding's verdict: after one, only an analyst changes it (a model's
+#: write is a dispute, an analyzer's re-derivation is held). `reopen` hands it back.
+DECISIVE = frozenset({"accept", "reject", "apply_dispute", "dismiss_dispute"})
+REVIEW_FIELD = "analyst_review"
+UNCITED_FIELD = "analyst_uncited"
+_MAX_REASON = 2000
+_REVIEW_ACTION = {"accept": "accepted", "reject": "rejected", "reopen": "reopened",
+                  "apply_dispute": "dispute_applied", "dismiss_dispute": "dispute_dismissed"}
+
+
+def decided(f: Mapping[str, Any]) -> bool:
+    """Whether an analyst has settled this finding's verdict (`DECISIVE`)."""
+    review = f.get(REVIEW_FIELD)
+    return isinstance(review, Mapping) and review.get("decision") in DECISIVE
+
+
+def _reason(reason: Any, what: str) -> str:
+    text = _one_line(reason or "")
+    if not text:
+        raise FindingRejected(f"{what} needs a reason", "reason")
+    return text[:_MAX_REASON]
+
+
+def _reviewer(reviewer: str) -> str:
+    return _one_line(reviewer or "")[:120] or "unknown"
+
+
+def _decision_entry(decision: str, reason: str, by: str, ts: float,
+                    **extra: Any) -> Dict[str, Any]:
+    return {"origin": ORIGIN_HUMAN, "action": _REVIEW_ACTION.get(decision, decision), "ts": ts,
+            "tool": f"analyst:{by}", "reason": reason, **extra}
+
+
+def review_finding(finding: Dict[str, Any], *, decision: str, reason: str, reviewer: str = "",
+                   reviewer_name: str = "",
+                   known_evidence: Optional[_ev.EvidenceStore] = None,
+                   binary_sha256: str = "", grounding: Optional[Any] = None
+                   ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """An analyst's decision on a stored finding (ADR 0007 §5, W3-2). Returns (record, outcome).
+
+    - `accept`: the analyst agrees with the verdict as it stands (any status, a rejection
+      included). The status is re-derived under the finding's owner's rules, so it never rises.
+    - `reject`: REJECTED, kept with the status it had, so `reopen` can restore it.
+    - `reopen`: only a REJECTED finding: back to the status it had before an analyst rejected
+      it (HYPOTHESIS when that is not known), re-derived under the owner's rules, and handed
+      back (no longer decided).
+    - `apply_dispute` / `dismiss_dispute`: see `apply_model_dispute`; dismissing keeps the
+      verdict and closes the dispute.
+
+    The decision is the analyst's write (`origin_history`, `analyst_review`), not authorship:
+    the finding keeps its owner (`keep_owner`), so an analyzer's confirmed finding is not read
+    as an analyst's claim and capped, and the model's text and CVSS stay labelled as the
+    model's (R1-24, R1-32). `outcome` says what was asked and what the gate stored.
+    """
+    if decision not in DECISIONS:
+        raise FindingRejected(f"unknown decision {decision!r}; expected one of {list(DECISIONS)}",
+                              "decision")
+    if decision == "apply_dispute":
+        before = st.normalize(finding.get("status"))
+        requested = st.normalize((finding.get("model_dispute") or {}).get("status")
+                                 or finding.get("status"))
+        out = apply_model_dispute(finding, reason=reason, reviewer=reviewer,
+                                  reviewer_name=reviewer_name, known_evidence=known_evidence,
+                                  binary_sha256=binary_sha256, grounding=grounding)
+        return out, _outcome(decision, before, requested, out)
+    text = _reason(reason, "an analyst decision")
+    by = _reviewer(reviewer)
+    status = st.normalize(finding.get("status"))
+    if decision == "reopen":
+        if status != st.REJECTED:
+            raise FindingRejected("only a rejected finding can be reopened", "decision")
+        target = pre_rejection_status(finding) or st.HYPOTHESIS
+    elif decision == "reject":
+        target = st.REJECTED
+    elif decision == "dismiss_dispute":
+        if not finding.get("model_dispute"):
+            raise FindingRejected("this finding has no pending model dispute", "model_dispute")
+        target = status
+    else:
+        target = status
+    candidate = {"title": finding.get("title"), "location": finding.get("location"),
+                 "status": target}
+    admitted, _ = admit(candidate, origin=ORIGIN_HUMAN, prior=finding,
+                        binary_sha256=binary_sha256, tool=f"analyst:{by}",
+                        known_evidence=known_evidence, grounding=grounding, keep_owner=True)
+    now = time.time()
+    review = {"decision": decision, "reason": text, "by": by,
+              "by_name": _one_line(reviewer_name or "")[:120], "at": now,
+              "previous_status": status,
+              "status": st.normalize(admitted.get("status"))}
+    _carry_pre_rejection(review, finding)
+    admitted[REVIEW_FIELD] = review
+    admitted["origin_history"] = _trim_history(list(admitted.get("origin_history") or []) + [
+        _decision_entry(decision, text, by, now, status=review["status"])])
+    return admitted, _outcome(decision, status, target, admitted)
+
+
+def pre_rejection_status(f: Mapping[str, Any]) -> str:
+    """The status a REJECTED finding had before it was rejected, as the analyst's decisions
+    carried it (`pre_rejection_status`, or `previous_status` of a `reject`), or "" when not
+    known (a model's own rejection, or a record from before W3-2)."""
+    review = f.get(REVIEW_FIELD) if isinstance(f.get(REVIEW_FIELD), Mapping) else {}
+    for key in ("pre_rejection_status", "previous_status"):
+        if key == "previous_status" and review.get("decision") != "reject":
+            continue
+        value = review.get(key)
+        if value and st.normalize(value) != st.REJECTED:
+            return st.normalize(value)
+    return ""
+
+
+def _carry_pre_rejection(review: Dict[str, Any], before: Mapping[str, Any]) -> None:
+    """Record, on a decision that leaves the finding REJECTED, the status it had before it was
+    rejected: the status just replaced, or the one carried by the earlier decision when it was
+    already REJECTED (reject again, confirm a rejection, apply a dispute to REJECTED). Reopen
+    reads it (W3-2 review S1)."""
+    if review.get("status") != st.REJECTED:
+        return
+    was = st.normalize(before.get("status"))
+    carried = was if was != st.REJECTED else pre_rejection_status(before)
+    if carried:
+        review["pre_rejection_status"] = carried
+
+
+def _outcome(decision: str, before: str, requested: str,
+             record: Mapping[str, Any]) -> Dict[str, Any]:
+    stored = st.normalize(record.get("status"))
+    out = {"decision": decision, "previous_status": before, "requested_status": requested,
+           "status": stored, "capped": stored != requested}
+    if stored != requested:
+        dr = record.get("deterministic_review") if isinstance(
+            record.get("deterministic_review"), Mapping) else {}
+        out["capped_note"] = str(record.get("status_capped_note") or "")
+        out["reasons"] = [str(r) for r in (dr.get("reasons") or [])][:8]
+    return out
+
+
 def apply_model_dispute(finding: Dict[str, Any], *, reason: str, reviewer: str = "",
+                        reviewer_name: str = "",
                         known_evidence: Optional[_ev.EvidenceStore] = None,
-                        binary_sha256: str = "") -> Dict[str, Any]:
+                        binary_sha256: str = "", grounding: Optional[Any] = None
+                        ) -> Dict[str, Any]:
     """Apply a pending `model_dispute` as an analyst decision (ADR 0007 §4-5).
 
     The caller must hold `finding:review` (checked at the route). The change is admitted with
-    origin `human`, so it passes the same gate as any analyst write: it can lower or reject, and
-    it can never raise the status above what the cited evidence supports. A reason is mandatory.
+    origin `human` and the finding keeps its owner (`keep_owner`, W3-2): it passes the gate
+    under the owner's rules, so it can lower or reject, and it can never raise the status above
+    what the cited evidence supports. A reason is mandatory.
     """
     dispute = finding.get("model_dispute")
     if not dispute:
         raise FindingRejected("this finding has no pending model dispute", "model_dispute")
-    if not str(reason or "").strip():
-        raise FindingRejected("applying a model dispute needs a reason", "reason")
+    text = _reason(reason, "applying a model dispute")
+    by = _reviewer(reviewer)
+    before = st.normalize(finding.get("status"))
     candidate = {"title": finding.get("title"), "location": finding.get("location")}
     for key in ("status", "severity"):
         if dispute.get(key):
             candidate[key] = dispute[key]
     admitted, _ = admit(candidate, origin=ORIGIN_HUMAN, prior=finding,
-                        binary_sha256=binary_sha256, tool=f"analyst:{reviewer or 'unknown'}",
-                        known_evidence=known_evidence)
-    admitted["origin_history"] = _trim_history(list(admitted["origin_history"]) + [{
-        "origin": ORIGIN_HUMAN, "action": "dispute_applied", "ts": time.time(),
-        "tool": f"analyst:{reviewer or 'unknown'}", "reason": str(reason)[:1000],
-        "dispute": {k: dispute.get(k) for k in ("status", "severity", "tool", "ts")}}])
+                        binary_sha256=binary_sha256, tool=f"analyst:{by}",
+                        known_evidence=known_evidence, grounding=grounding, keep_owner=True)
+    now = time.time()
+    review = {
+        "decision": "apply_dispute", "reason": text, "by": by,
+        "by_name": _one_line(reviewer_name or "")[:120], "at": now,
+        "previous_status": before, "status": st.normalize(admitted.get("status")),
+        "dispute": {k: dispute.get(k) for k in ("status", "severity", "tool", "ts")}}
+    _carry_pre_rejection(review, finding)
+    admitted[REVIEW_FIELD] = review
+    admitted["origin_history"] = _trim_history(list(admitted["origin_history"]) + [
+        _decision_entry("apply_dispute", text, by, now,
+                        dispute={k: dispute.get(k) for k in ("status", "severity", "tool",
+                                                             "ts")})])
     return admitted
+
+
+def uncite_evidence(finding: Dict[str, Any], *, evidence_ids: Iterable[Any], reason: str,
+                    reviewer: str = "",
+                    known_evidence: Optional[_ev.EvidenceStore] = None,
+                    binary_sha256: str = "", grounding: Optional[Any] = None
+                    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Remove evidence ids an analyst finds wrongly cited (R1-11). Returns (record, outcome).
+
+    Evidence ids otherwise only accumulate (`admit`). The finding is re-derived without them
+    under its owner's rules, so the status can drop when a removed record was its proof; the
+    ids are kept in `analyst_uncited`, and no later write by the model or an analyzer cites
+    them again. It decides nothing about the verdict: a pending model dispute stays open and
+    `analyst_review` is unchanged.
+    """
+    ids = list(dict.fromkeys(str(i) for i in evidence_ids or [] if str(i).strip()))
+    if not ids:
+        raise FindingRejected("name at least one evidence id to remove", "evidence_ids")
+    cited = [str(r) for r in finding.get("evidence_refs") or []]
+    missing = [i for i in ids if i not in cited]
+    if missing:
+        raise FindingRejected("not cited by this finding: " + ", ".join(missing[:10]),
+                              "evidence_ids")
+    text = _reason(reason, "removing a cited evidence id")
+    by = _reviewer(reviewer)
+    before = st.normalize(finding.get("status"))
+    view = {**finding, "evidence_refs": [r for r in cited if r not in ids]}
+    candidate = {"title": finding.get("title"), "location": finding.get("location"),
+                 "status": before}
+    admitted, _ = admit(candidate, origin=ORIGIN_HUMAN, prior=view,
+                        binary_sha256=binary_sha256, tool=f"analyst:{by}",
+                        known_evidence=known_evidence, grounding=grounding, keep_owner=True,
+                        close_dispute=False)
+    admitted["evidence_refs"] = [r for r in admitted.get("evidence_refs") or [] if r not in ids]
+    admitted[UNCITED_FIELD] = list(dict.fromkeys(
+        [str(r) for r in finding.get(UNCITED_FIELD) or []] + ids))
+    now = time.time()
+    admitted["origin_history"] = _trim_history(list(admitted["origin_history"]) + [
+        {"origin": ORIGIN_HUMAN, "action": "evidence_uncited", "ts": now,
+         "tool": f"analyst:{by}", "reason": text, "evidence_ids": ids}])
+    return admitted, _outcome("uncite", before, before, admitted)
+
+
+def recite_evidence(finding: Dict[str, Any], *, evidence_ids: Iterable[Any], reason: str,
+                    reviewer: str = "",
+                    known_evidence: Optional[_ev.EvidenceStore] = None,
+                    binary_sha256: str = "", grounding: Optional[Any] = None
+                    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Undo `uncite_evidence`: cite again ids an analyst removed from this finding. Only ids in
+    `analyst_uncited` can be named; the finding is re-derived with them under its owner's
+    rules, and they leave `analyst_uncited`. Like `uncite`, it decides nothing about the
+    verdict."""
+    ids = list(dict.fromkeys(str(i) for i in evidence_ids or [] if str(i).strip()))
+    if not ids:
+        raise FindingRejected("name at least one evidence id to cite again", "evidence_ids")
+    removed = [str(r) for r in finding.get(UNCITED_FIELD) or []]
+    missing = [i for i in ids if i not in removed]
+    if missing:
+        raise FindingRejected("not removed from this finding by an analyst: "
+                              + ", ".join(missing[:10]), "evidence_ids")
+    text = _reason(reason, "citing an evidence id again")
+    by = _reviewer(reviewer)
+    before = st.normalize(finding.get("status"))
+    view = {**finding, UNCITED_FIELD: [r for r in removed if r not in ids]}
+    candidate = {"title": finding.get("title"), "location": finding.get("location"),
+                 "status": before, "evidence_refs": ids}
+    admitted, _ = admit(candidate, origin=ORIGIN_HUMAN, prior=view,
+                        binary_sha256=binary_sha256, tool=f"analyst:{by}",
+                        known_evidence=known_evidence, grounding=grounding, keep_owner=True,
+                        close_dispute=False)
+    left = [r for r in removed if r not in ids]
+    if left:
+        admitted[UNCITED_FIELD] = left
+    else:
+        admitted.pop(UNCITED_FIELD, None)
+    now = time.time()
+    admitted["origin_history"] = _trim_history(list(admitted["origin_history"]) + [
+        {"origin": ORIGIN_HUMAN, "action": "evidence_recited", "ts": now,
+         "tool": f"analyst:{by}", "reason": text, "evidence_ids": ids}])
+    return admitted, _outcome("recite", before, before, admitted)
 
 
 def _withhold_model_cvss(f: Dict[str, Any]) -> None:
@@ -1004,6 +1279,11 @@ def admit_legacy(finding: Dict[str, Any], *, binary_sha256: str = "",
         if isinstance(finding.get("model_enrichment"), dict) and finding["model_enrichment"]:
             admitted["model_enrichment"] = dict(finding["model_enrichment"])
             carried.append("model_enrichment")
+        for key in (REVIEW_FIELD, UNCITED_FIELD):
+            # Written only by an analyst's decision (W3-2); carried, not re-read as a claim.
+            if finding.get(key):
+                admitted[key] = finding[key]
+                carried.append(key)
         if isinstance(finding.get(FILTERED_FIELD), list) and finding[FILTERED_FIELD]:
             # Admission's own record of what it filtered, carried as the notes are.
             admitted[FILTERED_FIELD] = [k for k in finding[FILTERED_FIELD] if isinstance(k, str)]

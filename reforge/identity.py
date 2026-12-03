@@ -234,11 +234,18 @@ ANONYMOUS = Principal(subject="", display_name="anonymous", roles=frozenset(), a
 #: signed-in browser tab (session cookie plus the tab's check value) or the access token.
 #: Deliberately NOT here (owner decision): `server:manage`, `audit:read`, `project:share` and
 #: writing custom playbooks (`project:write`).
+#:
+#: `finding:review` (W3-2): an analyst's decision on a finding is recorded under the analyst's
+#: name ("Reviewed by <subject>" in the report) and settles its verdict; after it, the model can
+#: only propose. It is the "mark this as a false positive" act ADR 0007 defends against. Reached by
+#: loopback trust alone, any local process (an agent harness running without its token, a tool
+#: the target started) could sign one as the analyst, so it needs the session like an approval.
 SESSION_ONLY: FrozenSet[Permission] = frozenset({
     Permission.SETTINGS_WRITE,
     Permission.APPROVAL_GRANT,
     Permission.PROJECT_DELETE,
     Permission.RAW_EXPORT,
+    Permission.FINDING_REVIEW,
 })
 
 #: The local operator as loopback trust admits it: no credential was presented.

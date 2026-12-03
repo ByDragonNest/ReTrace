@@ -1435,7 +1435,9 @@ async def _handle_finding(session, args) -> Dict[str, Any]:
              args.get("status"), "new" if added else "updated")
     content_log.info("[%s] finding title: %s", session.id,
                      _short(_log_redact(str(args.get("title") or "")), 80))
-    await session.emit("finding", finding=args, updated=(not added))
+    # The admitted record, never the model's arguments: the SPA shows what is stored, and a
+    # model's `id`, `updated_at` or `analyst_review` must not reach a case file (W3-2 review H1).
+    await session.emit("finding", finding=dict(record), updated=(not added))
     from .engine import status as _st
     verb = "recorded" if added else "updated/validated"
     # The record admission stored, not a lookup by the raw title: intake normalises title and
@@ -1471,11 +1473,14 @@ async def _handle_finding(session, args) -> Dict[str, Any]:
                        and asked not in (None, "") and _st.normalize(asked) != status_now)
         if not_applied:
             text += f" Your status {_st.normalize(asked)} was not applied."
+        # An analyst's decision settles a finding even when the model created it (W3-2).
+        owner = ("an analyst's decision" if _intake.decided(stored)
+                 else f"origin '{stored.get('origin')}'")
         if last == "disputed":
-            text += (f" This finding belongs to origin '{stored.get('origin')}': your status/"
+            text += (f" This finding belongs to {owner}: your status/"
                      "severity change was stored as a dispute for the analyst, not applied.")
         elif last == "enriched":
-            text += (f" This finding belongs to origin '{stored.get('origin')}': only your "
+            text += (f" This finding belongs to {owner}: only your "
                      "descriptive text was kept, beside the finding as your enrichment; its "
                      "text, status and severity are unchanged.")
         feedback = _admission_feedback(session, args, stored, str(last or ""), noted=noted,
@@ -3427,8 +3432,9 @@ async def _ensure_static(session: Session) -> None:
                 added += 1
             continue
         try:
-            is_new = session.add_finding(f, origin=_intake.ORIGIN_STATIC,
-                                         tool="static_analysis", tool_version=_pkg_version)
+            is_new, stored = session.admit_finding(f, origin=_intake.ORIGIN_STATIC,
+                                                   tool="static_analysis",
+                                                   tool_version=_pkg_version)
         except _intake.FindingRejected as exc:
             log.warning("[%s] static finding rejected at admission (%s)", session.id,
                         type(exc).__name__)
@@ -3437,7 +3443,7 @@ async def _ensure_static(session: Session) -> None:
             continue
         if is_new:
             added += 1
-            await session.emit("finding", finding=f)
+            await session.emit("finding", finding=dict(stored))
     prof = dict(res.get("target") or {})
     prof["mitigations"] = (res.get("hardening") or {}).get("mitigations", [])
     prof["sections"] = res.get("sections", [])
