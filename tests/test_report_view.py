@@ -631,7 +631,8 @@ def test_sarif_is_built_from_the_report_view(authority):
     assert len(results) == len(rv["confirmed"]) + len(rv["unconfirmed"]) + len(rv["observations"])
     texts = " ".join(r["message"]["text"] for r in results)
     assert "Hardcoded password" not in texts
-    model = next(r for r in results if r["message"]["text"].startswith("Stack buffer overflow"))
+    # The message opens with ReTrace's class words (W3-6), then the title.
+    model = next(r for r in results if ": Stack buffer overflow" in r["message"]["text"])
     assert model["properties"]["status"] == ("confirmed_static" if authority == "llm"
                                              else "hypothesis"), "the view's status, not stored"
 
