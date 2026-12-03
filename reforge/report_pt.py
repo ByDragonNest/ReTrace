@@ -606,13 +606,81 @@ def _authority() -> str:
         return "llm"
 
 
+#: Finding fields whose text the report, the exports and the dashboard print: the owner's prose,
+#: its limits and ReTrace's notes. Redacted on the view's copies (`redact_view`).
+REDACTED_FIELDS = ("title", "location", "description", "impact", "evidence", "recommendation",
+                   "plain", "narrative", "next_step", "assumptions", "missing_validation_steps",
+                   "coverage_gaps", "status_capped_note", "merged_from", "blocked_enrichment",
+                   "evidence_source", "evidence_type")
+
+
+def project_fp_key(session) -> Any:
+    """The project's fingerprint key (`redact.project_key`), or None (plain masks) when the
+    project has no stored row or the key cannot be read."""
+    try:
+        from . import redact
+        return redact.project_key(getattr(session, "id", None))
+    except Exception:  # noqa: BLE001 - redaction then writes plain masks, never the value
+        return None
+
+
+def redact_text(value: Any, fp_key: Any = None) -> Any:
+    """`value` (a string, or a list of strings) with secret-looking values masked
+    (`redact.redact`, ingest profile, keyed with the project's fingerprint key). Anything else is
+    returned as it is."""
+    from . import redact
+    if isinstance(value, str):
+        return redact.redact(value, profile="ingest", fp_key=fp_key)
+    if isinstance(value, list):
+        return [redact_text(v, fp_key) for v in value]
+    return value
+
+
+def redact_view(findings: List[Dict[str, Any]], fp_key: Any = None) -> None:
+    """Mask secrets in the text of the view's COPIES, in place (security review M2): a password,
+    an access key or a token an analyst or the model wrote into a finding reaches no client
+    deliverable (the report, SARIF, the dashboard, the hand-off export's prose). Evidence was
+    redacted when it was stored (`redact`, ingest profile). Ids are computed before this
+    (deduplication), so they do not change; the stored records are not touched."""
+    for f in findings:
+        for key in REDACTED_FIELDS:
+            if f.get(key) not in (None, ""):
+                f[key] = redact_text(f[key], fp_key)
+        d = f.get("model_dispute")
+        if isinstance(d, dict) and isinstance(d.get("reason"), str):
+            f["model_dispute"] = {**d, "reason": redact_text(d["reason"], fp_key)}
+        e = f.get("model_enrichment")
+        if isinstance(e, dict):
+            f["model_enrichment"] = {k: redact_text(v, fp_key) for k, v in e.items()}
+        r = f.get("cvss_rationale")
+        if isinstance(r, dict):
+            f["cvss_rationale"] = {k: redact_text(v, fp_key) for k, v in r.items()}
+        m = f.get("merged_verdicts")
+        if isinstance(m, list):
+            f["merged_verdicts"] = [{**x, "title": redact_text(x.get("title"), fp_key)}
+                                    if isinstance(x, dict) else x for x in m]
+        dr = f.get("deterministic_review")
+        if isinstance(dr, dict):
+            # The engine's reasons and grounded facts quote the target (strings, symbols).
+            dr = dict(dr)
+            if "reasons" in dr:
+                dr["reasons"] = redact_text(dr["reasons"], fp_key)
+            if isinstance(dr.get("grounding"), list):
+                dr["grounding"] = [{**c, "detail": redact_text(c["detail"], fp_key)}
+                                   if isinstance(c, dict) and "detail" in c else c
+                                   for c in dr["grounding"]]
+            f["deterministic_review"] = dr
+
+
 def report_view(session) -> Dict[str, Any]:
     """The single bucketing of a project's findings. Everything that counts findings uses it.
 
     Built once on the engine view (`_engine_view`: each finding reviewed with the project's
     evidence under the current authority, then deduplicated), and split by `bucket_of`. The
     report body, the executive summary, the dashboard (`assessment.snapshot`) and the SARIF
-    export all read these buckets, so they cannot disagree about what is confirmed.
+    export all read these buckets, so they cannot disagree about what is confirmed. The text of
+    every view finding has secret-looking values masked (`redact_view`), so none of them prints
+    a credential someone wrote into a finding.
 
     Returns a dict:
       findings            every view finding (copies; the stored findings are not touched)
@@ -636,6 +704,7 @@ def report_view(session) -> Dict[str, Any]:
     # `status_capped_note` on its copy (`declared_at_admission`, `admission_capped_note`): the
     # review re-derives the first and, under LLM authority, drops the second.
     findings = _engine_view(session)
+    redact_view(findings, project_fp_key(session))
     buckets: Dict[str, List[Dict[str, Any]]] = {b: [] for b in BUCKETS}
     for f in findings:
         if f.get("admission_capped_note") and not f.get("status_capped_note"):
@@ -2623,7 +2692,7 @@ async def generate(session: Session, lang: str | None = None) -> str:
             # the unfiltered text, ReTrace's label phrases quoted, nothing that opens a block,
             # a size cap, and an "AI-assisted (model)" label under ReTrace's own headings.
             known = {str(r) for f in view for r in (f.get("evidence_refs") or [])}
-            appendix = ai_appendix(extra, known)
+            appendix = ai_appendix(extra, known, project_fp_key(session))
             base = await _render(session, enrichment=entry)
             return _with_note(base, "\n".join(appendix))
         return await _render(session)
@@ -2689,7 +2758,7 @@ def _filter_paragraph(lines: List[str], refs: set) -> tuple:
     return [_one_line(ln) for ln in kept.split("\n") if _one_line(ln)], removed
 
 
-def ai_appendix(text: Any, known: Any = ()) -> List[str]:
+def ai_appendix(text: Any, known: Any = (), fp_key: Any = None) -> List[str]:
     """The AI-assisted management summary and remediation plan, as report lines (R1-27).
 
     The model's text goes through the same path as every other model text, paragraph by
@@ -2706,8 +2775,11 @@ def ai_appendix(text: Any, known: Any = ()) -> List[str]:
     Only ReTrace writes the headings: the two section titles of `T` (`ai_h1`, `ai_h2`), each
     followed by the "AI-assisted (model)" label. A heading line of the model's that names one of
     them starts that section; text before any goes to the first. Returns [] for empty text.
+    Secret-looking values are masked first (`redact_text`, keyed with `fp_key`), as in every
+    finding's text (`redact_view`).
     """
     raw = str(text if text is not None else "").replace("\r\n", "\n").replace("\r", "\n")
+    raw = redact_text(raw, fp_key)
     if not raw.strip():
         return []
     refs = {str(r) for r in known or []}

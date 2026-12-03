@@ -2201,7 +2201,10 @@ async def project_assessment(pid: str):
     if not s:
         raise HTTPException(404, "project not found")
     from . import assessment as _assess
-    return _assess.snapshot(s)
+    from . import report_pt as _rp
+    # Built in a worker thread from a copy taken on the event loop, as the report and the
+    # exports are: the report view reviews and redacts every finding.
+    return await asyncio.to_thread(_assess.snapshot, _rp._Snapshot(s))
 
 
 @app.get("/api/projects/{pid}/usage")
@@ -2797,24 +2800,27 @@ async def graph_diff_endpoint(body: GraphDiffIn, request: Request):
 
 
 @app.get("/api/projects/{pid}/export/sarif")
-async def export_sarif(pid: str):
-    """Export the project's findings as SARIF 2.1.0."""
-    s = store.get(pid)
-    if not s:
-        raise HTTPException(404, "project not found")
+async def export_sarif(pid: str, request: Request):
+    """Export the project's findings as SARIF 2.1.0. Audited like every report export, and
+    built in a worker thread (the report view reviews every finding)."""
+    actor, s = require_project(request, pid, Permission.REPORT_EXPORT)
+    audit.record("report.export", principal=actor, project_id=pid, fmt="sarif")
+    from . import report_pt as _rp
     from . import sbom_sarif as _ss
-    return JSONResponse(_ss.to_sarif(s))
+    # A copy taken on the event loop, as the report does: the agent may write meanwhile.
+    return JSONResponse(await asyncio.to_thread(_ss.to_sarif, _rp._Snapshot(s)))
 
 
 @app.get("/api/projects/{pid}/export/cyclonedx")
-async def export_cyclonedx(pid: str):
+async def export_cyclonedx(pid: str, request: Request):
     """Export a CycloneDX 1.5 SBOM of the third-party components, built offline from the
-    version banners. No CVE lookup is made: match versions with the sbom server's tools."""
-    s = store.get(pid)
-    if not s:
-        raise HTTPException(404, "project not found")
+    version banners. No CVE lookup is made: match versions with the sbom server's tools.
+    Audited like every report export, and built in a worker thread (it reads the target)."""
+    actor, s = require_project(request, pid, Permission.REPORT_EXPORT)
+    audit.record("report.export", principal=actor, project_id=pid, fmt="cyclonedx")
+    from . import report_pt as _rp
     from . import sbom_sarif as _ss
-    return JSONResponse(_ss.cyclonedx_from_session(s))
+    return JSONResponse(await asyncio.to_thread(_ss.cyclonedx_from_session, _rp._Snapshot(s)))
 
 
 @app.get("/api/playbooks")
