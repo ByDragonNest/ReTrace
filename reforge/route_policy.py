@@ -68,6 +68,11 @@ ROUTE_PERMISSIONS: Dict[Tuple[str, str], Policy] = {
     ("GET", "/api/projects/{pid}/toollog"): Permission.PROJECT_READ.value,
     ("GET", "/api/projects/{pid}/usage"): Permission.PROJECT_READ.value,
     ("GET", "/api/projects/{pid}/validate-findings"): Permission.PROJECT_READ.value,
+    # What blocks delivery of the report (W3-4): a summary of the findings the two routes above
+    # already serve, computed from the report view. Reading it decides nothing and exports
+    # nothing, so it is `project:read`, not `report:export`: a reviewer who may read the project
+    # must see why it is not ready, and the Overview shows it to every reader.
+    ("GET", "/api/projects/{pid}/report/readiness"): Permission.PROJECT_READ.value,
     ("GET", "/api/projects/{pid}/workflow"): Permission.PROJECT_READ.value,
     ("GET", "/api/stream/{session_id}"): Permission.PROJECT_READ.value,
     ("GET", "/api/jobs"): Permission.PROJECT_READ.value,
