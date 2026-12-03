@@ -142,6 +142,10 @@ source tree, to a report or to a log.
   (`knowledge/vuln_research_methodology.md`); see `knowledge/READ_ME` for suggested titles to add
   (not bundled, for copyright reasons).
 - **Verbose terminal logs**: `REFORGE_VERBOSE=true`. **Host/port**: `REFORGE_HOST`, `REFORGE_PORT`.
+- **Interactive API pages** (`/docs`, `/redoc`, `/openapi.json`): off by default, because they are
+  unauthenticated and `/docs` runs Swagger UI from a CDN inside ReTrace's origin. For development
+  only, start with `REFORGE_API_DOCS=true` (setting `api_docs`). Every other page is served with a
+  strict Content-Security-Policy (`'self'` only, no inline script or style, no framing).
 
 ### Shipped posture
 

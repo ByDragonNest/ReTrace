@@ -195,6 +195,28 @@ def test_every_referenced_token_is_defined():
     assert not sorted(used - defined), f"undefined tokens: {sorted(used - defined)}"
 
 
+#: Literal colours outside the token blocks that are there on purpose, as (selector, colour).
+#: The graph node glyph is white on a coloured node in both themes; it moves to tokens with the
+#: theme-aware graph (design-system-integrity item 3). There are no print rules with colours.
+HEX_ALLOWED = {(".tm-node-icon", "#fff")}
+
+
+def test_no_literal_colour_outside_the_token_blocks():
+    """Every value is a token (the stylesheet's own rule 3). The skip link drew with #111827 and
+    #60a5fa, a palette from outside the system."""
+    css = CSS
+    for selector in (":root", ':root,:root[data-theme="dark"]', ':root[data-theme="light"]'):
+        start = css.index(selector + "{")
+        css = css[:start] + css[css.index("\n}", start) + 2:]
+    css = re.sub(r"/\*.*?\*/", lambda m: " " * len(m.group(0)), css, flags=re.S)
+    found = set()
+    for m in re.finditer(r"#[0-9a-fA-F]{3,8}\b", css):
+        opening = css.rfind("{", 0, m.start())
+        before = max(css.rfind("}", 0, opening), css.rfind("{", 0, opening))   # @media nesting
+        found.add((" ".join(css[before + 1:opening].split()), m.group(0).lower()))
+    assert found <= HEX_ALLOWED, f"literal colours outside the tokens: {sorted(found - HEX_ALLOWED)}"
+
+
 # --------------------------------------------------------------------------- local fonts
 def test_the_page_requests_nothing_from_another_host():
     """In a client lab the page must not depend on, or announce itself to, a third party."""

@@ -111,7 +111,9 @@ def test_the_error_codes_are_stable_identifiers_not_prose():
 
 # --------------------------------------------------------------------------- openapi
 def test_the_openapi_document_is_generated_and_describes_the_version(client):
-    spec = client.get("/openapi.json").json()
+    """Generated in-process: the `/openapi.json` route is off by default (W3-7, `api_docs`)."""
+    from reforge.server import app
+    spec = app.openapi()
     assert spec["info"]["title"] == "ReTrace API"
     assert spec["info"]["version"]
     assert API_PREFIX in spec["info"]["description"]

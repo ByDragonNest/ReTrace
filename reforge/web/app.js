@@ -401,11 +401,14 @@ const unesc = (s) => (s ?? "").toString().replace(/&(?:amp|lt|gt|quot|#39);/g, m
 /* The Content-Security-Policy (style-src 'self') refuses inline style attributes, including in markup
    assigned to innerHTML. A template that needs a computed colour or width carries it as
    data-bg / data-w instead, and this applies it through the CSSOM, which the policy allows.
-   One observer covers every template, so a renderer never has to remember to call it. */
-const DATA_STYLE = "[data-bg],[data-w]";
+   One observer covers every template, so a renderer never has to remember to call it. Only the
+   elements that use it, and only values of the expected shape: a hex colour, a 0-100 width. */
+const DATA_STYLE = ".tm-legend-dot[data-bg],.tm-rel-dot[data-bg],.tm-d-type-badge[data-bg],.sev-fill[data-w]";
+const DATA_BG_RE = /^#[0-9a-f]{3,8}$/i;
 function applyDataStyle(el){
-  if(el.dataset.bg) el.style.background = el.dataset.bg;
-  if(el.dataset.w) el.style.width = `${Number(el.dataset.w) || 0}%`;
+  const bg = el.dataset.bg, w = el.dataset.w;
+  if(bg && DATA_BG_RE.test(bg)) el.style.background = bg;
+  if(w !== undefined) el.style.width = `${Math.min(100, Math.max(0, Number(w) || 0))}%`;
 }
 new MutationObserver((records) => {
   for(const r of records) for(const n of r.addedNodes){
@@ -3261,7 +3264,7 @@ $("#dlTemplate").addEventListener("click",async()=>{
     const r=await fetch("/api/report/template?fmt=docx");
     if(!r.ok){ alert("Template unavailable (python-docx is required)"); return; }
     const blob=await r.blob(); const url=URL.createObjectURL(blob);
-    const a=document.createElement("a"); a.href=url; a.download="template_relazione.docx"; document.body.appendChild(a); a.click();
+    const a=document.createElement("a"); a.href=url; a.download="report_template.docx"; document.body.appendChild(a); a.click();
     a.remove(); URL.revokeObjectURL(url);
   } finally { b.disabled=false; b.textContent=prev; }
 });
@@ -3364,7 +3367,7 @@ const TM_CLUSTER_TYPES = new Set(["node_cluster"]);
 /* ---------- small shared utilities ---------- */
 function _shortLabel(label, n) { label = (label || "").toString(); return label.length > n ? label.slice(0, n - 1) + "…" : label; }
 function escSvg(s) { return esc(s); }  // alias: one escaping rule for the whole SPA (see esc)
-function _nodeColor(t) { return GV_COLORS[t] || "#99a0a5"; }
+function _nodeColor(t) { return Object.hasOwn(GV_COLORS, t) ? GV_COLORS[t] : "#99a0a5"; }  // own keys only: a node type named "constructor" is not a colour
 function tmTypeLabel(t) { return NODE_TYPE_LABEL[t] || t || "node"; }
 function tmEdgeSrc(e) { return e?.src ?? e?.source ?? e?.from; }
 function tmEdgeDst(e) { return e?.dst ?? e?.target ?? e?.to; }

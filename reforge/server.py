@@ -379,6 +379,12 @@ app = FastAPI(
         "removed in a future major version."
     ),
     lifespan=lifespan,
+    # The interactive API pages run Swagger UI / ReDoc from a CDN in ReTrace's origin and are not
+    # behind authentication, so they are off unless a developer turns on the `api_docs` setting
+    # (REFORGE_API_DOCS=true, read at start). The schema stays available in-process: app.openapi().
+    docs_url="/docs" if config.API_DOCS else None,
+    redoc_url="/redoc" if config.API_DOCS else None,
+    openapi_url="/openapi.json" if config.API_DOCS else None,
 )
 
 
@@ -1319,24 +1325,41 @@ CONTENT_SECURITY_POLICY = "; ".join((
     "base-uri 'none'",
     "form-action 'self'",
     "frame-ancestors 'none'",
+    "frame-src 'none'",
+    "worker-src 'none'",
+    "manifest-src 'none'",
 ))
 
-#: Sent with every response unless the handler set its own value. `same-origin`, not
-#: `no-referrer`: under `no-referrer` a browser sends `Origin: null` on the SPA's own POSTs, which
-#: the cross-origin check would then refuse.
+#: Sent with every response. `same-origin`, not `no-referrer`: under `no-referrer` a browser sends
+#: `Origin: null` on the SPA's own POSTs, which the cross-origin check would then refuse.
+#: X-Frame-Options repeats `frame-ancestors 'none'` for clients that predate CSP 2.
+#:
+#: The handler wins: a response that already carries one of these headers keeps its own value.
+#: No route sets any of them today (tests/test_security_headers.py checks the source); one that
+#: does must send a policy at least as strict as this one, because the middleware cannot tell.
 _SECURITY_HEADERS = (
     (b"content-security-policy", CONTENT_SECURITY_POLICY.encode("ascii")),
     (b"x-content-type-options", b"nosniff"),
     (b"referrer-policy", b"same-origin"),
+    (b"x-frame-options", b"DENY"),
 )
 
-#: FastAPI's interactive API pages load Swagger UI / ReDoc from a CDN with inline script; the
-#: strict policy would leave them blank. They are developer pages, not the SPA.
-_CSP_EXEMPT_PATHS = frozenset({"/docs", "/docs/oauth2-redirect", "/redoc"})
+#: FastAPI's interactive API pages (served only with the `api_docs` developer setting on) load
+#: Swagger UI / ReDoc from a CDN with inline script, so the strict policy would leave them blank.
+#: They still may not be framed or sniffed, and still send no referrer to another site.
+_DOCS_PATHS = frozenset({"/docs", "/docs/oauth2-redirect", "/redoc"})
+_DOCS_HEADERS = tuple(
+    (name, b"frame-ancestors 'none'") if name == b"content-security-policy" else (name, value)
+    for name, value in _SECURITY_HEADERS)
 
 
 class _SecurityHeaders:
-    """Plain ASGI, so streamed responses (the event stream) pass through untouched."""
+    """Plain ASGI, so streamed responses (the event stream) pass through untouched.
+
+    It also answers an unhandled exception itself. Starlette's own 500 comes from
+    ServerErrorMiddleware, which sits outside every user middleware, so it would leave without
+    these headers; here the error is logged and answered with the uniform JSON envelope instead.
+    """
 
     def __init__(self, app):
         self.app = app
@@ -1348,19 +1371,33 @@ class _SecurityHeaders:
         root = scope.get("root_path", "") or ""
         path = str(scope.get("path") or "")
         relative = path[len(root):] if root and path.startswith(root) else path
-        if relative in _CSP_EXEMPT_PATHS:
-            await self.app(scope, receive, send)
-            return
+        extra = _DOCS_HEADERS if relative in _DOCS_PATHS else _SECURITY_HEADERS
+        started = False
 
         async def with_headers(message):
+            nonlocal started
             if message.get("type") == "http.response.start":
+                started = True
                 headers = list(message.get("headers", []))
                 present = {k.lower() for k, _ in headers}
-                headers.extend(h for h in _SECURITY_HEADERS if h[0] not in present)
+                headers.extend(h for h in extra if h[0] not in present)
                 message = {**message, "headers": headers}
             await send(message)
 
-        await self.app(scope, receive, with_headers)
+        try:
+            await self.app(scope, receive, with_headers)
+        except Exception:
+            if started:
+                raise
+            logging.getLogger("reforge").exception(
+                "unhandled error on %s %s", scope.get("method", ""), relative)
+            body = json.dumps(_error_body(
+                "internal_error", "Internal server error. The details are in the server log.",
+                500)).encode("utf-8")
+            await with_headers({"type": "http.response.start", "status": 500, "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode("ascii"))]})
+            await send({"type": "http.response.body", "body": body})
 
 
 app.add_middleware(_SecurityHeaders)

@@ -350,6 +350,17 @@ def _literals(path: Path):
             yield n, next((x for x in lit if x), "")
 
 
+def _italian_in(text: str):
+    """`_` is a word character, so `\\b` never fires inside `template_relazione.docx`: a download
+    name shipped Italian under this guard until W3-7. Snake case is split before matching."""
+    return _IT_WORD.search(text) or _IT_WORD.search(text.replace("_", " "))
+
+
+def test_the_literal_guard_sees_inside_snake_case():
+    assert _italian_in("template_relazione.docx")
+    assert not _italian_in("report_template.docx")
+
+
 def test_nothing_shipped_contains_italian():
     """One language, checked over everything that ships: the package, the MCP servers, the SPA,
     the playbooks and the prompts. Docstrings and comments are out of scope; a string literal,
@@ -360,7 +371,7 @@ def test_nothing_shipped_contains_italian():
         src = path.read_text(encoding="utf-8", errors="ignore")
         tolerated = [name for (f, name) in _INPUT_TOLERANCE if f == rel and name in src]
         for n, text in _literals(path):
-            m = _IT_WORD.search(text)
+            m = _italian_in(text)
             if not m:
                 continue
             # an input-tolerance site is exempt only inside the named definition
@@ -443,7 +454,7 @@ def test_no_italian_in_comments_docstrings_or_any_backend_string():
         src = path.read_text(encoding="utf-8")
         tolerated = [name for (f, name) in _INPUT_TOLERANCE if f == rel and name in src]
         for n, text in extract(path):
-            m = _IT_WORD.search(text)
+            m = _italian_in(text)
             if not m:
                 continue
             if tolerated and _inside_named_block(src, n, tolerated):
