@@ -1154,6 +1154,80 @@ def test_an_inner_key_token_before_no_value_is_read_as_before(text):
     assert "%s" in out or "param_1" not in out or "GetProcAddress" in out
 
 
+_S3 = "Sup3rS3cretPw"
+
+
+@pytest.mark.parametrize("text", [
+    f'auth: user: password="{_S3}"', f'Auth: Basic: password="{_S3}"',
+    f'secret: key: pass="{_S3}"', f'token: type= password="{_S3}"',
+    f'password: password: password="{_S3}"', f'auth: credential: password="{_S3}"',
+    f'credential: user: admin password="{_S3}"',
+])
+def test_r3_n1_a_password_two_keys_deep_is_masked(text):
+    """W3-6 round 3 N1: an inner value that is itself a key is not masked in its place; the
+    next key gets its own match, so the password is masked (as before round 2)."""
+    for out in (ingest(text), outbound(text)):
+        assert _S3 not in out, out
+    assert ingest(text).endswith('="' + _fp(_S3) + '"')
+
+
+@pytest.mark.parametrize("text,visible", [
+    ('token: n="Authorization"', "Authorization"),
+    ('pwd: x= "GetCurrentDirectoryW"', "GetCurrentDirectoryW"),
+    ('token: hdr= "X-Auth-Token"', "X-Auth-Token"),
+    ('token: local_10= "Content-Type"', "Content-Type"),
+    ('auth: scheme="Negotiate"', "Negotiate"),
+    ('sig: alg="RS256"', "RS256"),
+    ('auth: url="https://login.example/token"', "https://login.example/token"),
+    ('pass: buf= "%s:%s"', "%s:%s"),
+    ('credentials: type="password"', '"password"'),
+    ('credential: password="%s:%s"', '"%s:%s"'),
+    ('apikey: header="X-Api-Key"', "X-Api-Key"),
+])
+def test_r3_n2_evidence_behind_a_non_credential_inner_key_stays_visible(text, visible):
+    """W3-6 round 3 N2: evidence is masked at ingest for good, so a header name, an API name, a
+    scheme or a format string behind an inner key that is no credential key stays readable."""
+    assert visible in ingest(text)
+
+
+@pytest.mark.parametrize("text,head,tail", [
+    (f'credential: password = "{_S3}"', 'credential: password = "', '"'),
+    (f'credential: password => "{_S3}"', 'credential: password => "', '"'),
+    (f'credential: password -> "{_S3}"', 'credential: password -> "', '"'),
+    (f"credential: 'password': '{_S3}'", "credential: 'password': '", "'"),
+    (f'credential: password = {_S3}', "credential: password = ", ""),
+    (f'{{auth:{{pass:"{_S3}"}}}}', '{auth:{pass:"', '"}}'),
+    (f'password=\\"{_S3}\\"', 'password=\\"', '\\"'),
+    (f'{{\\"password\\":\\"{_S3}\\"}}', '{\\"password\\":\\"', '\\"}'),
+    (f'{{\\"auth\\":{{\\"password\\":\\"{_S3}\\"}}}}', '{\\"auth\\":{\\"password\\":\\"', '\\"}}'),
+    (f'credential: password=\\"{_S3}\\"', 'credential: password=\\"', '\\"'),
+    (f'secret: key=\'{_S3}\'', "secret: key='", "'"),
+    (f'token: Bearer="{_S3}"', 'token: Bearer="', '"'),
+    (f'credential: pass.word="{_S3}"', 'credential: pass.word="', '"'),
+    (f'credential: dbPassword="{_S3}"', 'credential: dbPassword="', '"'),
+])
+def test_r3_spaced_quoted_escaped_and_minified_inner_keys_mask_the_value(text, head, tail):
+    """W3-6 round 3: spaced inner separators, a quoted inner key, JSON with escaped quotes and
+    minified JS. The keys stay; the value is masked with its keyed fingerprint."""
+    assert ingest(text) == head + _fp(_S3) + tail
+    assert _S3 not in outbound(text)
+
+
+def test_r3_an_escaped_quote_inside_a_c_literal_is_a_value_and_a_placeholder_stays():
+    src = 'printf("{\\"password\\":\\"%s\\"}"); s = "{\\"password\\":\\"' + _S3 + '\\"}";'
+    out = ingest(src)
+    assert '{\\"password\\":\\"%s\\"}' in out and _S3 not in out
+
+
+def test_r3_a_value_glued_to_a_key_is_not_read_as_an_inner_key():
+    """`02180e7b61e6api_key=>…`: the token's value is glued to the next key; the inner-key reading
+    would leave `02180e7b61e6` in clear. It keeps the glued reading, which masks it."""
+    out = ingest("token=02180e7b61e6api_key=>7b01a946f6f27034fedf")
+    assert "02180e7b61e6" not in out and "7b01a946f6f27034fedf" not in out
+    out = ingest("password=abcdpwd=>Sup3rS3cretValue9")
+    assert "abcd" not in out and "Sup3rS3cretValue9" not in out
+
+
 def test_a_glued_key_hop_stops_at_an_api_name():
     text = "token=xsecret: GetProcAddress password: LoadLibraryA"
     assert ingest(text) == ("token=" + _fp("xsecret:") + " GetProcAddress password: "
@@ -1259,6 +1333,12 @@ GENERATORS = {
     "inner keys unterminated": lambda n: 'credential: password="' + "a" * n,
     "inner keys chained": lambda n: _rep("cred: pwd=", n),
     "inner keys rejected": lambda n: _rep('auth: k="%s" token: x=param_1 ', n),
+    # W3-6 round 3: spaced, quoted, escaped and minified inner keys; two keys deep
+    "inner keys spaced": lambda n: _rep("credential: password = ", n),
+    "inner keys quoted key": lambda n: _rep("credential: 'password': '", n),
+    "inner keys escaped": lambda n: _rep('{\\"auth\\":{\\"password\\":\\"', n),
+    "inner keys minified": lambda n: _rep("{auth:{pass:", n),
+    "inner keys deep": lambda n: _rep("auth: user: password: ", n),
     "glued keys spaced": lambda n: _rep("token=asecret = b ", n),
     "key rows past the cap": lambda n: _rep("-----BEGIN RSA PRIVATE" " KEY-----\n"
                                             + ("A1" * 32 + "\n") * 300, n),
@@ -1347,6 +1427,12 @@ def _adversarial() -> dict:
         "kv inner rejected": ('auth: k="%s" token: x=param_1 ' * (mb // 31)),
         "kv inner chained": "cred: pwd=" * (mb // 10),
         "kv inner long words": ("auth: k=" + "b" * 5000 + " ") * (mb // 5009),
+        # W3-6 round 3
+        "kv inner spaced": "credential: password = " * (mb // 23),
+        "kv inner escaped unterminated": ('{\\"password\\":\\"' + "a" * 5000 + "\n") * (mb // 5017),
+        "kv inner escaped chain": '{\\"auth\\":' * (mb // 10),
+        "kv inner quoted key": "credential: 'password': '" * (mb // 25),
+        "kv inner deep": "auth: user: password: " * (mb // 22),
         "kv quote alternation": "=\"='" * (mb // 4),
         "kv many": "password=abcd1234 " * (mb // 18),
         "kv prompt literals": 'printf("password: ") ' * (mb // 21),
