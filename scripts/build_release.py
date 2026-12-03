@@ -43,6 +43,9 @@ REQUIRED_IN_WHEEL = (
     "reforge/server.py", "reforge/settings.py", "reforge/web/index.html",
     "reforge/web/app.js", "reforge/web/styles.css", "reforge/prompts/reforge_system.md",
     "reforge/mcp.servers.default.json",
+    # The UI's fonts are served by ReTrace itself (no CDN), and OFL 1.1 requires the licence to
+    # travel with them.
+    "reforge/web/fonts/OFL.txt", "reforge/web/fonts/IBMPlexSansVar-Roman-Latin1.woff2",
 )
 
 

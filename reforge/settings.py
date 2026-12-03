@@ -389,6 +389,13 @@ class Settings(BaseModel):
     verbose: bool = False
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
 
+    # ---- developer switches ----------------------------------------------------------------
+    api_docs: bool = Field(
+        False,
+        description="Serve FastAPI's interactive API pages (/docs, /redoc, /openapi.json). Off by "
+                    "default: they are unauthenticated and /docs runs Swagger UI from a CDN in "
+                    "ReTrace's origin. For development only; read at start.")
+
     # ---- optional Neo4j mirror -------------------------------------------------------------
     neo4j_enabled: bool = False
     neo4j_uri: str = "bolt://127.0.0.1:7687"
