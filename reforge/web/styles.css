@@ -47,7 +47,7 @@
 
   /* ── layering ─────────────────────────────────────────────────────── */
   --z-scrim:55; --z-rail:60; --z-topbar:40; --z-modal:90; --z-palette:120; --z-toast:140;
-  --z-system:10000;          /* sign-in banners: above every layer, graph fullscreen included */
+  --z-system:13000;          /* sign-in banners: above every layer (graph fullscreen 9999, module overlay 12000) */
 
   /* ── chrome metrics ───────────────────────────────────────────────── */
   --rail-w:244px; --topbar-h:58px; --card-pad:clamp(16px,2.2vw,22px);

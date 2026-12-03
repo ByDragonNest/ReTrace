@@ -643,13 +643,13 @@ async function loadReports() {
     ]);
     const warnings = warnRes && !warnRes.__error ? warnRes.warnings || [] : [];
     const validator = valRes && !valRes.__error ? valRes : null;
-    renderReports(snap, warnings, validator, warnRes && warnRes.__error);
+    renderReports(snap, warnings, validator, warnRes && warnRes.__error, valRes && valRes.__error);
   } catch (err) {
     box.innerHTML = emptyState("alert", "Could not load the report centre", apiErrorText(err), []);
   }
 }
 
-function renderReports(snap, warnings, validator, warningsError) {
+function renderReports(snap, warnings, validator, warningsError, validatorError) {
   const box = $("#reportsBody");
   if (!box) return;
   if (!snap.target.loaded) {
@@ -672,7 +672,9 @@ function renderReports(snap, warnings, validator, warningsError) {
        location consistent with its status.</p>`;
 
   const vs = validator && validator.summary ? validator.summary : null;
-  const validatorRow = vs ? `<div class="report-scope">
+  const validatorRow = validatorError
+    ? apiErrorHtml("The validator verdicts could not be loaded.", validatorError)
+    : vs ? `<div class="report-scope">
       ${covChip("Validated", String(vs.confirmed || 0), "Findings the deterministic validator rates CONFIRMED")}
       ${covChip("Suspicious", String(vs.suspicious || 0), "Supported by evidence but not confirmed")}
       ${covChip("Hypothesis", String(vs.hypothesis || 0), "Proposed, not yet supported")}

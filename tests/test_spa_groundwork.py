@@ -49,7 +49,8 @@ _CLIENT = "\n".join([
     _block(APP, "const ESC_MAP"), _block(APP, "const esc ="),
     _block(APP, "class ApiError"), _block(APP, "async function api("),
     _block(APP, "function apiAnnounces("), _block(APP, "let _apiProblems"),
-    _block(APP, "function apiProblem("), _block(APP, "function apiStatusLine("),
+    _block(APP, "function apiProblem("), _block(APP, "function apiNotice("),
+    _block(APP, "function apiStatusLine("),
     _block(APP, "function apiErrorText("), _block(APP, "function apiErrorHtml("),
 ])
 
@@ -84,7 +85,8 @@ def _run_client(cases: list) -> list:
     row.strip = els["#apiProblemText"].innerHTML;
     row.sent = seen.map(s => ({{path: s.path, method: s.init && s.init.method,
                                body: s.init && s.init.body,
-                               headers: s.init && s.init.headers}}));
+                               headers: s.init && s.init.headers instanceof Headers
+                                 ? Object.fromEntries(s.init.headers.entries()) : null}}));
     out.push(row);
   }}
   process.stdout.write(JSON.stringify(out));
@@ -112,7 +114,7 @@ def test_api_returns_the_body_of_a_success():
     assert posted["value"] == {"id": "p2"}
     sent = posted["sent"][0]
     assert sent["method"] == "POST" and json.loads(sent["body"]) == {"name": "A"}
-    assert sent["headers"]["Content-Type"] == "application/json"
+    assert sent["headers"]["content-type"] == "application/json"
 
 
 @needs_node
@@ -133,6 +135,16 @@ def test_a_refused_call_throws_and_is_announced():
     assert "&lt;evidence&gt;" in row["strip"] and "<evidence>" not in row["strip"]
     assert "&lt;evidence&gt;" in err["html"] and "<evidence>" not in err["html"]
     assert 'class="load-error"' in err["html"] and "Evidence could not be loaded." in err["html"]
+
+
+@needs_node
+def test_a_query_string_never_reaches_the_error_text():
+    (row,) = _run_client([{
+        "path": "/api/projects/p1/raw-export?download=1&token=s3cret",
+        "answer": {"status": 500, "body": _envelope(500, "internal_error", "boom")}}])
+    assert row["error"]["path"] == "/api/projects/p1/raw-export"
+    assert "s3cret" not in row["strip"] and "download=1" not in row["strip"]
+    assert "s3cret" not in row["error"]["html"]
 
 
 @needs_node
@@ -223,6 +235,7 @@ const out = {};
 evidenceLoadError = err; renderEvidence(""); out.refusedEmpty = box.innerHTML;
 evidenceData = [{id: "E-0001", source: "ghidra", summary: "strcpy call"}];
 renderEvidence(""); out.refusedStale = box.innerHTML;
+renderEvidence("no-such-record"); out.refusedStaleFiltered = box.innerHTML;
 evidenceLoadError = null; evidenceData = []; renderEvidence(""); out.empty = box.innerHTML;
 process.stdout.write(JSON.stringify(out));
 """
@@ -232,6 +245,8 @@ process.stdout.write(JSON.stringify(out));
     assert "No evidence." not in out["refusedEmpty"]
     assert "Evidence could not be loaded" in out["refusedEmpty"] and "HTTP 403" in out["refusedEmpty"]
     assert "could not be refreshed" in out["refusedStale"] and "E-0001" in out["refusedStale"]
+    assert "could not be refreshed" in out["refusedStaleFiltered"]
+    assert "This is not an empty evidence list" not in out["refusedStaleFiltered"]
     assert "No evidence." in out["empty"]
 
 
@@ -263,7 +278,7 @@ def test_an_unloaded_project_is_not_an_empty_project():
     assert body.index("if(projectLoadError)") < body.index("if(!findingsData.length)")
     assert "This is not an empty project." in body
     opened = _block(APP, "async function openProject(")
-    assert "showProjectLoadError(e); return;" in opened
+    assert "projectOpenFailed(id, e); return false;" in opened
     assert opened.index("api(") < opened.index("sessionId=id")
     aux = _block(APP, "async function ensureFindingAux(")
     assert "chainsError" in aux and "validatorError" in aux
@@ -325,6 +340,8 @@ _PRIMITIVES = {"sr-only", "btn-ghost", "tip", "inset", "badge-ok", "badge-deny",
 
 
 def test_no_stylesheet_rule_styles_markup_nothing_renders():
+    """Every class a rule styles is rendered by the SPA. A class kept on purpose without a user
+    belongs in `_PRIMITIVES` above, with the reason; adding it there is the visible decision."""
     css = re.sub(r"/\*.*?\*/", "", CSS, flags=re.S)
     classes = set()
     for sel in re.findall(r"([^{}]+)\{", css):
@@ -339,3 +356,129 @@ def test_no_stylesheet_rule_styles_markup_nothing_renders():
     assert not dead, f"CSS for markup nothing renders: {dead}"
     assert "ioc" not in CSS.lower(), "IOC dashboard styles are malware analysis, outside the mission"
     assert "#view-iocs" not in CSS and "lang-toggle" not in CSS
+
+
+# --------------------------------------------------------------------------- no mixed project state
+_PROJECT_HARNESS = r"""
+const mk = () => ({hidden: false, value: "", textContent: "", innerHTML: "",
+                   querySelector: () => null});
+const els = {};
+const $ = (s) => (els[s] = els[s] || mk());
+let routes = {}, seen = [], calls = [];
+async function fetch(path, init) {
+  const method = ((init && init.method) || "GET").toUpperCase();
+  seen.push(method + " " + path);
+  const a = routes[method + " " + path] || {status: 404, body: ""};
+  return {ok: a.status >= 200 && a.status < 300, status: a.status, statusText: "",
+          text: async () => a.body, json: async () => JSON.parse(a.body || "{}")};
+}
+const rec = (name) => (...args) => { calls.push(name); };
+const connect = rec("connect"), enable = (on) => calls.push("enable:" + on);
+const resetChat = rec("resetChat"), resetFindings = rec("resetFindings");
+const setEcount = rec("setEcount"), setTcount = rec("setTcount"), setCount = rec("setCount");
+const renderStrings = rec("renderStrings"), renderImports = rec("renderImports");
+const renderArtifacts = rec("renderArtifacts"), renderToollog = rec("renderToollog");
+const renderUsage = rec("renderUsage"), renderFindings = rec("renderFindings");
+const renderEvidence = rec("renderEvidence"), invalidatePaletteIndex = rec("invalidatePaletteIndex");
+const loadProjects = rec("loadProjects");
+const confirm = () => true, alert = rec("alert");
+let sessionId = null, evSource = null, projectLoadError = null, evidenceLoadError = null;
+let evidenceData = [], toollogData = [], stringsData = [], importsData = [], artifactsData = [];
+function selectA() {
+  sessionId = "A"; evSource = {closed: false, close() { this.closed = true; }};
+  evidenceData = [{id: "E-0001"}]; stringsData = ["a"]; importsData = ["CreateProcessA"];
+  $("#railProj").value = "A"; $("#activeProj").textContent = "Project A"; calls = []; seen = [];
+}
+function state() {
+  return {sessionId, streamOpen: !!(evSource && !evSource.closed), rail: $("#railProj").value,
+          active: $("#activeProj").textContent, evidence: evidenceData.length,
+          strings: stringsData.length, projectLoadError: !!projectLoadError, calls,
+          strip: $("#apiProblem").hidden === false ? $("#apiProblemText").innerHTML : ""};
+}
+"""
+
+
+def _run_projects(scenario: str) -> dict:
+    blocks = "\n".join([
+        _CLIENT, _block(APP, "async function fetchProjects("),
+        _block(APP, "function projectOpenFailed("), _block(APP, "function deselectProject("),
+        _block(APP, "async function openProject("), _block(APP, "async function deleteProject("),
+    ])
+    script = _PROJECT_HARNESS + blocks + f"""
+(async () => {{
+  const unavailable = {{status: 503, body: {json.dumps(_envelope(503, "unavailable", "store locked"))}}};
+  {scenario}
+  process.stdout.write(JSON.stringify(state()));
+}})();
+"""
+    res = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0, res.stderr
+    return json.loads(res.stdout)
+
+
+@needs_node
+def test_a_failed_switch_keeps_the_open_project_fully_selected():
+    """The rail said B while the session, the stream and the data were A's: the next upload or
+    chat landed in A."""
+    out = _run_projects('selectA(); $("#railProj").value = "B"; '
+                        'routes = {"GET /api/projects/B": unavailable}; await openProject("B");')
+    assert out["sessionId"] == "A" and out["rail"] == "A" and out["streamOpen"]
+    assert out["active"] == "Project A" and out["evidence"] == 1 and out["strings"] == 1
+    assert not out["projectLoadError"], "A's views must not say A could not be loaded"
+    assert "connect" not in out["calls"] and "enable:false" not in out["calls"]
+    assert "Project B could not be opened" in out["strip"] and "HTTP 503" in out["strip"]
+
+
+@needs_node
+def test_a_failed_first_open_leaves_no_project():
+    out = _run_projects('routes = {"GET /api/projects/B": unavailable}; await openProject("B");')
+    assert out["sessionId"] is None and not out["streamOpen"] and out["rail"] == ""
+    assert out["projectLoadError"] and "enable:false" in out["calls"]
+
+
+@needs_node
+def test_a_failed_reopen_after_deleting_the_open_project_leaves_no_project():
+    out = _run_projects(
+        'selectA(); routes = {"DELETE /api/projects/A": {status: 200, body: "{}"},'
+        ' "GET /api/projects": {status: 200, body: JSON.stringify({projects: [{id: "B"}]})},'
+        ' "GET /api/projects/B": unavailable}; await deleteProject("A");')
+    assert out["sessionId"] is None and not out["streamOpen"]
+    assert out["evidence"] == 0 and out["strings"] == 0 and out["active"] == "—"
+    assert out["projectLoadError"] and "enable:false" in out["calls"]
+
+
+@needs_node
+def test_failed_case_file_loads_are_not_cached():
+    script = _HARNESS + _CLIENT + "\n".join([
+        "let sessionId = \"p1\";",
+        _block(APP, "let _findingAux="), _block(APP, "async function ensureFindingAux("),
+    ]) + r"""
+(async () => {
+  answer = {status: 500, body: ""};
+  await ensureFindingAux(); await ensureFindingAux();
+  const failed = seen.length;
+  answer = {status: 200, body: '{"chains": [], "results": []}'};
+  await ensureFindingAux(); const recovered = seen.length;
+  await ensureFindingAux(); const cached = seen.length;
+  process.stdout.write(JSON.stringify({failed, recovered, cached}));
+})();
+"""
+    res = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    assert out["failed"] == 4, "a failed answer was kept: the second case file did not ask again"
+    assert out["recovered"] == 6 and out["cached"] == 6, "a good answer is reused per project"
+
+
+def test_the_report_centre_names_a_failed_validator_load():
+    body = _block(ASSESS, "function renderReports(")
+    assert 'apiErrorHtml("The validator verdicts could not be loaded.", validatorError)' in body
+    assert "valRes && valRes.__error" in _block(ASSESS, "async function loadReports(")
+
+
+def test_hardening_from_the_security_review():
+    assert 'value="${esc(p.id)}"' in _block(APP, "async function loadProjects(")
+    z = int(re.search(r"--z-system:(\d+)", CSS).group(1))
+    others = [int(v) for v in re.findall(r"z-index:(\d+)", CSS)]
+    assert z > max(others), "a layer covers the sign-in banners"
+    assert "split(/[?#]/)[0]" in _block(APP, "class ApiError")
