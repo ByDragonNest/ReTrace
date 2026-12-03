@@ -431,7 +431,7 @@ input[type=checkbox],input[type=radio]{accent-color:var(--accent);width:15px;hei
    Cards do not nest: inside a card, groups are separated by space and a
    heading, not by another border.                                          */
 .card,.assess-card,.how-panel,.pb-editor,.target-box,.tm-toolbar,.cf-fix,
-.cf-verdict,.tm-dossier-panel,.local-ai-out{
+.tm-dossier-panel,.local-ai-out{
   background:var(--surface);border:1px solid var(--line);
   border-radius:var(--r-lg);padding:var(--card-pad)}
 
@@ -479,7 +479,7 @@ input[type=checkbox],input[type=radio]{accent-color:var(--accent);width:15px;hei
    A badge is a word plus a tint. Severity, status and class never rely on
    colour alone — the label always carries the meaning on its own.          */
 .badge,.sev,.sev-pill,.f-class,.f-status,.job-st,.act-tag,.val-tag,.info-tag,
-.sink-pot,.cf-sev,.cf-status,.cf-cwe,.cf-cvss,.cf-pot,.pal-badge,.pin-badge,
+.sink-pot,.cf-sev,.cf-cwe,.cf-cvss,.cf-pot,.pal-badge,.pin-badge,
 .tool-badge,.art-type-badge,.pb-safe,.pb-dyn,.pb-custom,.ap-class,.ap-risk,
 .s2s-state,.cf-verdict-status,.tm-d-type-badge,.tm-node-badge,.imp-cls,
 .str-ai-badge,.ev-src,.ev-trunc,.tl-ok,.tl-err,.safety-badge,.cost-badge,
@@ -509,9 +509,9 @@ input[type=checkbox],input[type=radio]{accent-color:var(--accent);width:15px;hei
 
 .sev-glyph{display:none}   /* the word already carries the severity */
 
-.badge-ok,.tl-ok,.act-tag.ok,.cf-verdict-status.st-confirmed,.job-st.st-completed{
+.badge-ok,.tl-ok,.act-tag.ok,.job-st.st-completed{
   background:var(--ok-soft);color:var(--ok)}
-.badge-gate,.ev-trunc,.cf-pot,.cf-verdict-status.st-needs_dynamic_validation,
+.badge-gate,.ev-trunc,.cf-pot,
 .s2s-state{background:var(--gate-soft);color:var(--gate)}
 .badge-deny,.tl-err,.act-tag.deny,.job-st.st-failed{background:var(--deny-soft);color:var(--deny)}
 .badge-accent,.pin-badge,.ev-src,.pb-custom,.pb-dyn,.job-st.st-running,.tool-badge{
@@ -728,7 +728,9 @@ pre,.ev-ex,.tl-out,.tool-args,.tool-out,.ap-args pre,.art-result-pre,
 .nav-badge{flex:none;min-width:20px;justify-content:center;
   background:var(--surface-3);color:var(--muted);padding:3px 6px}
 .nav-item.active .nav-badge{background:var(--surface-4);color:var(--text)}
-#fcount:not([hidden]){background:var(--crit-soft);color:var(--sev-crit)}
+/* The Findings badge counts vulnerabilities and stays neutral: red marks a severity, and a
+   count of findings is not one (W3-3). `.nav-item span` would otherwise stretch it. */
+.nav-item .nav-badge{flex:none}
 #fcount[data-zero="1"]{background:var(--surface-3);color:var(--faint)}
 
 .rail-foot{flex:none;margin-top:auto;padding:var(--sp-3) var(--sp-4);
@@ -1145,7 +1147,7 @@ pre,.ev-ex,.tl-out,.tool-args,.tool-out,.ap-args pre,.art-result-pre,
 
 .finding{
   display:grid;
-  grid-template-columns:76px minmax(0,1fr) 116px 124px;
+  grid-template-columns:76px minmax(0,1fr) 116px 156px;
   align-items:center;gap:var(--sp-4);
   width:100%;text-align:left;font-family:inherit;
   padding:var(--sp-3) var(--sp-4);
@@ -1237,29 +1239,20 @@ pre,.ev-ex,.tl-out,.tool-args,.tool-out,.ap-args pre,.art-result-pre,
 .cf-plain p{font-size:var(--fs-body)}
 .cf-note{font-size:var(--fs-sm)!important;color:var(--muted)!important;
   line-height:var(--lh-relaxed)!important;margin-top:var(--sp-2)}
-.cf-ok{font-size:var(--fs-sm);color:var(--ok);margin-top:var(--sp-2);
-  display:flex;align-items:center;gap:var(--sp-2)}
 .cf-fix{margin-top:var(--sp-2);background:var(--surface-2);border:1px solid var(--line)}
+/* `.cf-sec` sets the vertical rhythm and came after `.cf-fix`, so the remediation text touched
+   its own border. One compound rule, padded on all sides. */
+.cf-sec.cf-fix{padding:var(--sp-4) var(--sp-5);margin:var(--sp-4) 0;border-radius:var(--r-md)}
 .cf-inline-ev{font-family:var(--mono);font-size:var(--fs-mono-sm);color:var(--muted)}
 
-.cf-ev{display:grid;grid-template-columns:auto 1fr;gap:var(--sp-3);align-items:start;
-  padding:var(--sp-3);background:var(--surface-2);border:1px solid var(--line);
-  border-radius:var(--r-md)}
-.cf-ev-id{font-family:var(--mono);font-size:var(--fs-mono-sm);font-weight:600;
+/* The located-call-site row in the leads panel keeps the id chip; the case file's evidence rows
+   are drawn in the W3-3 section at the end of this file. */
+button.cf-ev-id{font-family:var(--mono);font-size:var(--fs-mono-sm);font-weight:600;
   color:var(--accent);background:var(--accent-soft);border:1px solid var(--accent-line);
   border-radius:var(--r-xs);padding:3px 7px;white-space:nowrap;cursor:pointer;
   transition:background var(--dur-fast) var(--ease),color var(--dur-fast) var(--ease)}
-.cf-ev-id:hover{background:var(--accent);color:var(--on-accent);border-color:transparent}
-.cf-ev-body{display:flex;flex-direction:column;gap:3px;min-width:0}
-.cf-ev-body strong{font-size:var(--fs-sm);color:var(--text);font-weight:500;line-height:var(--lh-normal)}
-.cf-ev-meta{font-family:var(--mono);font-size:var(--fs-badge);color:var(--faint)}
+button.cf-ev-id:hover{background:var(--accent);color:var(--on-accent);border-color:transparent}
 
-.cf-verdict{background:var(--surface-2);border:1px solid var(--line);padding:var(--sp-4)}
-.cf-verdict-main{display:flex;flex-wrap:wrap;gap:var(--sp-3);align-items:center}
-.cf-verdict-conf{font-family:var(--mono);font-size:var(--fs-sm);color:var(--text);font-weight:600}
-.cf-verdict-exp{font-size:var(--fs-label);font-weight:600;margin-left:auto}
-.cf-verdict-exp.yes{color:var(--ok)} .cf-verdict-exp.no{color:var(--muted)}
-.cf-verdict-status.st-false_positive{background:var(--surface-3);color:var(--faint)}
 .cf-missing li{display:flex;gap:var(--sp-2);align-items:flex-start;
   font-size:var(--fs-sm);color:var(--text);padding:var(--sp-2) var(--sp-3);
   background:var(--gate-soft);border:1px solid var(--gate-line);border-radius:var(--r-sm)}
@@ -2327,3 +2320,161 @@ main[tabindex="-1"]:focus{outline:none}
 .rv-noname{font-size:var(--fs-sm);color:var(--text);padding:var(--sp-2) var(--sp-3);margin:0;
   background:var(--gate-soft);border:1px solid var(--gate-line);border-radius:var(--r-md)}
 .cf-uncited{margin-top:var(--sp-2)}
+
+/* --------------------------------------------------------------------------
+   Case file: one verdict, proof first (W3-3)
+   One status (the stored one) with the engine's review labelled beside it;
+   the proof readable in place. Tokens only. The rules of the system hold:
+   gate = needs a human look (a disagreement, a pending decision), deny = no
+   proof at all ("Ev 0", an id nothing was recorded under), ok = a record the
+   host produced says so (runtime, a located call site). Everything else is
+   neutral, and every coloured value also says what it means in words.
+   -------------------------------------------------------------------------- */
+.ic-flip{transform:rotate(180deg)}
+
+/* findings list: stored status, the engine's marker, the evidence count */
+.finding .f-foot{gap:4px}
+.finding .f-nums{display:flex;align-items:center;gap:var(--sp-3)}
+.finding .f-ev{font-family:var(--mono);font-size:var(--fs-badge);font-weight:600;color:var(--text)}
+.finding .f-ev.f-ev-zero{color:var(--deny)}
+.finding .f-conf{color:var(--muted)}
+.f-engine{display:inline-flex;align-items:center;font-family:var(--mono);font-size:var(--fs-badge);
+  font-weight:600;line-height:1;padding:3px 6px;border-radius:var(--r-xs);
+  background:var(--gate-soft);color:var(--gate);white-space:nowrap}
+.f-role{display:inline-flex;align-items:center;font-family:var(--mono);font-size:var(--fs-badge);
+  color:var(--muted);line-height:1;padding:3px 6px;border-radius:var(--r-xs);
+  border:1px solid var(--line);white-space:nowrap}
+.f-toggle[aria-pressed="true"]{background:var(--gate-soft);color:var(--gate);border-color:var(--gate-line)}
+.f-group{margin-top:var(--sp-4)}
+.f-group > summary{display:flex;align-items:center;gap:var(--sp-2);width:max-content;
+  font-size:var(--fs-sm);font-weight:600;color:var(--muted);padding:var(--sp-1) 0}
+.f-group > summary:hover{color:var(--text)}
+.f-group > summary .ic{transition:transform var(--dur-fast) var(--ease)}
+.f-group[open] > summary .ic{transform:rotate(90deg)}
+.f-group-n{font-family:var(--mono);font-size:var(--fs-badge);color:var(--muted);
+  background:var(--surface-3);border-radius:var(--r-xs);padding:2px 6px}
+.f-group > .findings-grid{margin-top:var(--sp-2)}
+
+/* the defensibility strip: one line under the title */
+.cf-strip{display:flex;flex-wrap:wrap;margin:var(--sp-4) 0 0;
+  background:var(--surface-2);border:1px solid var(--line);border-radius:var(--r-md)}
+.cf-strip > div{display:flex;flex-direction:column;gap:3px;min-width:0;
+  padding:var(--sp-2) var(--sp-4);border-right:1px solid var(--line-soft)}
+.cf-strip > div:last-child{border-right:0}
+.cf-strip dt{font-size:var(--fs-micro);font-weight:600;text-transform:uppercase;
+  letter-spacing:.1em;color:var(--muted)}
+.cf-strip dd{font-family:var(--mono);font-size:var(--fs-mono-sm);font-weight:600;color:var(--text);
+  overflow-wrap:anywhere}
+.cf-strip .cf-s-attn{color:var(--gate)}
+.cf-strip .cf-s-zero{color:var(--deny)}
+.cf-strip .cf-s-muted{color:var(--muted);font-weight:400}
+
+/* section heading counts */
+.cf-h-n{display:inline-flex;font-family:var(--mono);font-size:var(--fs-badge);font-weight:600;
+  color:var(--muted);background:var(--surface-3);border-radius:var(--r-xs);padding:2px 6px;
+  margin-left:var(--sp-2);vertical-align:1px}
+.cf-h-n.zero{background:var(--deny-soft);color:var(--deny)}
+
+/* evidence rows, in place */
+.cf-ev-list{display:flex;flex-direction:column;gap:var(--sp-2)}
+.cf-ev{padding:var(--sp-2) var(--sp-3);min-width:0}
+.cf-ev.open{border-color:var(--line-strong)}
+.cf-ev-head{display:flex;align-items:center;gap:var(--sp-2);min-width:0}
+.cf-ev-toggle{display:flex;align-items:center;gap:var(--sp-2);flex:1 1 auto;min-width:0;
+  padding:2px 0;color:var(--text)}
+.cf-ev-toggle .ic{flex:none;color:var(--muted);transition:transform var(--dur-fast) var(--ease)}
+.cf-ev-toggle[aria-expanded="true"] .ic{transform:rotate(90deg)}
+.cf-ev-toggle:hover .cf-ev-sum{color:var(--text)}
+.cf-ev-id{flex:none;font-family:var(--mono);font-size:var(--fs-mono-sm);font-weight:600;color:var(--accent)}
+.cf-ev-sum{flex:1 1 auto;min-width:0;font-size:var(--fs-sm);color:var(--muted);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cf-ev-tags{display:flex;gap:var(--sp-1);flex:none}
+.cf-ev-meta{font-family:var(--mono);font-size:var(--fs-badge);color:var(--muted);
+  margin:2px 0 0 22px;overflow-wrap:anywhere}
+.cf-ev-preview{font-family:var(--mono);font-size:var(--fs-mono-sm);color:var(--muted);
+  margin:var(--sp-1) 0 0 22px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cf-ev-detail{margin:var(--sp-2) 0 0 22px;min-width:0}
+.cf-ev-kv{margin-top:0;gap:var(--sp-1) var(--sp-4)}
+.cf-ev-actions{display:flex;flex-wrap:wrap;gap:var(--sp-1) var(--sp-4);margin:var(--sp-2) 0 0 22px;
+  font-size:var(--fs-label)}
+.cf-ev-actions .btn-link{font-size:var(--fs-label)}
+.cf-ev-missing,.cf-ev-unresolved{border-style:dashed}
+.cf-ev-unresolved{border-color:var(--deny-line)}
+.cf-ev-unresolved .cf-ev-id{color:var(--deny)}
+.cf-ev-unresolved .cf-ev-sum,.cf-ev-missing .cf-ev-sum{white-space:normal}
+.cf-ev-msg{font-size:var(--fs-label);color:var(--muted);margin-top:var(--sp-2)}
+.cf-ev-msg:empty{display:none}
+.cf-ev-none{color:var(--deny)!important}
+.cf-ev-link{font-family:var(--mono);font-size:var(--fs-badge);font-weight:600;color:var(--accent)}
+.cf-ev-link:hover{text-decoration:underline}
+
+/* the output block: the proof, monospace, clamped to 12 lines until asked */
+.cf-out-head{display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-2);margin:var(--sp-3) 0 var(--sp-2)}
+.cf-out-actions{display:flex;align-items:center;gap:var(--sp-3);margin-left:auto}
+.cf-out-actions .btn-link{font-size:var(--fs-label)}
+/* Code keeps its lines: a wrapped decompilation misreads. Long lines scroll sideways. */
+pre.cf-out{max-height:60vh;margin:0;font-size:var(--fs-mono-sm);line-height:1.6;tab-size:4;
+  white-space:pre;overflow-wrap:normal}
+pre.cf-out.clamped{max-height:calc(12 * 1.6em + 2 * var(--sp-3));overflow-y:hidden}
+.cf-out-more{display:block;margin-top:var(--sp-1);font-size:var(--fs-label)}
+.cf-out-state{font-size:var(--fs-sm);color:var(--muted);margin-top:var(--sp-2)}
+.cf-out-err{color:var(--deny)}
+.cf-claimed{margin-top:var(--sp-3)}
+.cf-claimed .cf-k{display:block;margin-bottom:var(--sp-1)}
+
+/* verdict: one status, the engine's review labelled */
+.cf-k{font-size:var(--fs-micro);font-weight:600;text-transform:uppercase;letter-spacing:.1em;color:var(--muted)}
+.cf-verdict-line{display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-2) var(--sp-3)}
+.cf-by{font-size:var(--fs-sm);color:var(--muted)}
+.cf-verdict-status.st-confirmed_static,.cf-verdict-status.st-confirmed_dynamic{background:var(--ok-soft);color:var(--ok)}
+.cf-verdict-status.st-rejected{background:var(--surface-3);color:var(--muted)}
+.cf-engine{margin-top:var(--sp-3);padding:var(--sp-2) var(--sp-3);border-radius:var(--r-md);
+  font-size:var(--fs-sm);line-height:var(--lh-relaxed);border:1px solid var(--line-soft)}
+.cf-engine.agree{color:var(--muted)}
+.cf-engine.attn{background:var(--gate-soft);border-color:var(--gate-line);color:var(--text)}
+.cf-engine-v{font-weight:600}
+.cf-engine.agree .cf-engine-v{font-weight:400}
+.cf-engine-note{display:block;color:var(--muted);margin-top:2px}
+.cf-reasons{list-style:disc;margin:var(--sp-1) 0 0 var(--sp-5);color:var(--text)}
+.cf-reasons li{margin-top:2px;overflow-wrap:anywhere}
+.cf-attn{font-size:var(--fs-sm);margin-top:var(--sp-3);padding:var(--sp-2) var(--sp-3);
+  background:var(--gate-soft);border:1px solid var(--gate-line);border-radius:var(--r-md)}
+.cf-ground,.cf-prov{margin-top:var(--sp-3)}
+.cf-ground > summary,.cf-prov > summary{display:flex;align-items:center;gap:var(--sp-2);width:max-content;
+  font-size:var(--fs-sm);color:var(--muted)}
+.cf-ground > summary:hover,.cf-prov > summary:hover{color:var(--text)}
+.cf-ground > summary .ic,.cf-prov > summary .ic{transition:transform var(--dur-fast) var(--ease)}
+.cf-ground[open] > summary .ic,.cf-prov[open] > summary .ic{transform:rotate(90deg)}
+.cf-ground ul{margin-top:var(--sp-2);display:flex;flex-direction:column;gap:var(--sp-1);
+  font-size:var(--fs-sm);color:var(--text)}
+.cf-ground li{overflow-wrap:anywhere}
+.cf-ground-k{font-family:var(--mono);font-size:var(--fs-badge);font-weight:600;color:var(--muted);
+  display:inline-block;min-width:11ch}
+.cf-ground .g-passed .cf-ground-k{color:var(--ok)}
+.cf-ground .g-failed .cf-ground-k{color:var(--deny)}
+.cf-prov .kv-grid{margin-top:var(--sp-2)}
+.cf-missing{display:flex;flex-direction:column;gap:var(--sp-1)}
+
+/* source -> sink: what a host record shows, and what the author only states */
+.s2s.located{border-left-color:var(--ok)}
+.s2s.located .s2s-state{background:var(--ok-soft);color:var(--ok)}
+.s2s.stated{border-left-color:var(--tone-unknown)}
+.s2s.stated .s2s-state{background:var(--surface-3);color:var(--muted)}
+.s2s + .s2s{margin-top:var(--sp-3)}
+
+/* the argument column: the report's placement, the model's text */
+.cf-place-list{display:flex;flex-direction:column;gap:var(--sp-1);margin-top:var(--sp-3);
+  font-size:var(--fs-sm);color:var(--text)}
+.cf-place-list li{overflow-wrap:anywhere}
+.cf-place .cf-note{display:block}
+.cf-model-text p{color:var(--muted)}
+
+/* evidence view: cited-by, the first line of the proof, the way back */
+.ev-cited{display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--sp-1) var(--sp-3);
+  margin-top:var(--sp-2);font-size:var(--fs-label)}
+.ev-cited-k{color:var(--muted);font-weight:600}
+.ev-cited.none .ev-cited-k{font-weight:400}
+.ev-cited .btn-link{font-size:var(--fs-label);overflow-wrap:anywhere}
+.ev-preview{font-family:var(--mono);font-size:var(--fs-mono-sm);color:var(--muted);margin-top:var(--sp-2);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ev-back{margin:0 0 var(--sp-3)}

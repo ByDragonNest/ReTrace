@@ -348,6 +348,9 @@ function findingStatusLabel(status){
   const s = String(status || "").toLowerCase();
   const labels = {
     confirmed:"confirmed", rejected:"rejected", false_positive:"false positive", hypothesis:"hypothesis",
+    // The engine's lattice (engine/status.py), as the report names it.
+    confirmed_static:"confirmed (static)", confirmed_dynamic:"confirmed (runtime)",
+    probable:"probable", indicator:"indicator", observation:"observation",
     suspicious:"suspicious", needs_validation:"needs validation",
     needs_dynamic_validation:"needs dynamic validation", open:"open", fixed:"fixed"
   };
@@ -559,7 +562,11 @@ function renderUsage(summary, last){
 
 /* ---------- tabs ---------- */
 /* ---------- navigation (rail) ---------- */
-document.querySelectorAll(".nav-item").forEach(b=>b.addEventListener("click",()=>switchTab(b.dataset.view)));
+document.querySelectorAll(".nav-item").forEach(b=>b.addEventListener("click",()=>{
+  // Reached from the rail, the Evidence view is not on the way back to a case file.
+  if(b.dataset.view==="evidence" && typeof renderEvidenceBack==="function"){ _evBack=null; renderEvidenceBack(); }
+  switchTab(b.dataset.view);
+}));
 function switchTab(name){
   document.querySelectorAll(".nav-item").forEach(t=>t.classList.toggle("active",t.dataset.view===name));
   document.querySelectorAll(".view").forEach(p=>p.classList.toggle("active",p.id==="view-"+name));
@@ -762,8 +769,14 @@ document.addEventListener("click",(e)=>{
 document.addEventListener("click",(e)=>{
   const b=e.target.closest("[data-ev-open]");
   if(!b) return;
+  // From a case file, the Evidence view offers the way back to the same finding and scroll.
+  const body=$("#findingBody");
+  const fromCase=body && body.contains(b) ? findingsData[Number(body.dataset.fidx)] : null;
+  _evBack=fromCase ? {pid:sessionId, key:findingKey(fromCase), title:localizeFindingText(fromCase.title||""),
+    scroll:body.scrollTop} : null;
   const modal=$("#findingModal"); if(modal) modal.hidden=true;
   switchTab("evidence");
+  renderEvidenceBack();
   const box=$("#evSearch");
   if(box){ box.value=b.dataset.evOpen; renderEvidence(b.dataset.evOpen); }
 });
@@ -2076,34 +2089,84 @@ function evidenceLocation(loc){
 let evidenceData = [];
 function setEcount(n){ setCount("#ecount", n); }
 function renderEvidence(filter){
-  const box=$("#evidenceList"); if(!box) return; const q=(filter||"").toLowerCase();
-  const rows=evidenceData.filter(e=>!q || JSON.stringify(e).toLowerCase().includes(q));
+  const box=$("#evidenceList"); if(!box) return; const raw=(filter||"").trim(); const q=raw.toLowerCase();
+  // An evidence id is matched exactly (W3-3): "E-0003" lists that record, not every record whose
+  // text mentions it. Any other text searches the record as the server sent it, without the
+  // cited-by links this tab derives (`_cited`).
+  const EVIDENCE_ID_RE=/^E-\d{1,8}$/;   // as the server writes and accepts them
+  const exact=EVIDENCE_ID_RE.test(raw);
+  const text=(e)=>JSON.stringify(e, (k, v)=>k.charAt(0)==="_" ? undefined : v).toLowerCase();
+  const rows=evidenceData.filter(e=>!q || (exact ? e && e.id===raw : text(e).includes(q)));
   // Keyed on what this tab holds, not on what the filter shows: a filter with no match over an old
   // copy is still an old copy.
   const err=evidenceLoadError ? apiErrorHtml(evidenceData.length
     ? "Evidence could not be refreshed. The records below are the last copy this tab loaded."
     : "Evidence could not be loaded. This is not an empty evidence list.", evidenceLoadError) : "";
   if(!rows.length){
-    box.innerHTML=err+(err && !evidenceData.length ? "" : `<div class="findings-empty">${esc("No evidence.")}</div>`);
+    box.innerHTML=err+(err && !evidenceData.length ? "" : `<div class="findings-empty">${esc(exact?`No evidence record ${raw} in this project.`:"No evidence.")}</div>`);
     return;
   }
   box.innerHTML=err+rows.map(e=>{
     const loc=evidenceLocation(e.location);
+    // Which findings cite it: the links this tab derived from its findings, else the server's ids.
+    const cited=Array.isArray(e._cited) ? e._cited
+      : (Array.isArray(e.cited_by) ? e.cited_by.map(id=>({id:String(id), title:"", key:""})) : []);
+    const first=String(e.raw_excerpt||"").split("\n").find(l=>l.trim())||"";
     return `<div class="ev-card"><div class="ev-top"><span class="ev-id">${esc(e.id||"")}</span>`+
       `<span class="ev-src">${esc(e.source||"")}</span>`+
+      (e.produced_by==="bridge"?`<span class="badge">${esc("bridge")}</span>`:"")+
       (loc?`<span class="ev-loc" title="${esc(loc)}">${esc(loc)}</span>`:"")+
       (e.truncated?`<span class="ev-trunc">${esc("truncated")}</span>`:'')+`</div>`+
       `<div class="ev-sum">${esc(e.summary||"")}</div>`+
-      // The raw output is the proof, not the headline: it opens when doubted.
+      `<div class="ev-cited${cited.length?"":" none"}"><span class="ev-cited-k">${esc(cited.length
+        ? `Cited by: ${cited.length} finding${cited.length===1?"":"s"}` : "Cited by: no finding")}</span>`+
+        cited.map(c=>c.key
+          ? `<button class="btn-link" type="button" data-open-key="${esc(c.key)}">${esc(c.title||c.id)}</button>`
+          : `<span class="mono">${esc(c.id)}</span>`).join("")+`</div>`+
+      // The first line of the proof is visible; the rest opens when doubted.
+      (first?`<div class="ev-preview">${esc(first.length>200?first.slice(0,200)+"…":first)}</div>`:"")+
       (e.raw_excerpt?`<details class="ev-more"><summary>${icon("chevron-right")}${esc("Show raw output")}</summary>`+
         `<pre class="ev-ex">${esc(e.raw_excerpt)}</pre></details>`:"")+`</div>`;
   }).join("");
+}
+/* Cited-by from the findings this tab holds (current between evidence reloads; the server's
+   `cited_by` ids are the fallback): each record gets `_cited` = [{id, title, key}]. */
+function syncCitedBy(){
+  const by=new Map();
+  findingsData.forEach(f=>{
+    (Array.isArray(f.evidence_refs)?f.evidence_refs:[]).forEach(r=>{
+      const id=String(r);
+      if(!by.has(id)) by.set(id, []);
+      by.get(id).push({id:String(f.id||""), title:localizeFindingText(f.title||""), key:findingKey(f)});
+    });
+  });
+  (evidenceData||[]).forEach(e=>{ if(e && e.id!=null) e._cited=by.get(String(e.id))||[]; });
+}
+/* "Back to <finding>": set when a record is opened in the Evidence view from a case file. */
+let _evBack=null;
+function renderEvidenceBack(){
+  const view=$("#view-evidence"); if(!view) return;
+  let el=$("#evBack");
+  if(!el){
+    el=document.createElement("div"); el.id="evBack"; el.className="ev-back";
+    const list=$("#evidenceList"); if(list && list.parentNode) list.parentNode.insertBefore(el, list); else return;
+  }
+  if(!_evBack || _evBack.pid!==sessionId || !findingKeyIdx.has(_evBack.key)){ el.hidden=true; el.innerHTML=""; return; }
+  el.hidden=false;
+  el.innerHTML=`<button class="btn-sm" type="button" id="evBackBtn">${icon("arrow-right","ic-sm ic-flip")}Back to “${esc(_evBack.title)}”</button>`;
+  $("#evBackBtn").onclick=async()=>{
+    const back=_evBack; _evBack=null; renderEvidenceBack();
+    const idx=findingKeyIdx.get(back.key); if(idx==null) return;
+    switchTab("findings");
+    await openFinding(idx);
+    const body=$("#findingBody"); if(body) body.scrollTop=back.scroll;
+  };
 }
 async function loadEvidence(){
   if(!sessionId) return;
   try{ const r=await api(`/api/projects/${sessionId}/evidence`);
     evidenceLoadError=null;
-    evidenceData=r.evidence||[]; setEcount(evidenceData.length); }
+    evidenceData=r.evidence||[]; setEcount(evidenceData.length); syncCitedBy(); }
   catch(e){ evidenceLoadError=e; }
   renderEvidence($("#evSearch")?$("#evSearch").value:"");
 }
@@ -2175,7 +2238,8 @@ function findingClass(f){
 }
 
 const SEV_ORDER={CRITICAL:0,HIGH:1,MEDIUM:2,LOW:3,INFO:4};
-let findingFilter={q:"",severity:"",cls:"",status:"",needsDecision:false};
+/* Vulnerabilities first (W3-3): the list opens on them; the rest is counted below it. */
+let findingFilter={q:"",severity:"",cls:"vulnerability",status:"",needsDecision:false,engine:false};
 /* Analyst review state (W3-2, below): pending leads from the project payload, located call sites
    from the source-to-sink route, and the case file's open decision form. */
 let leadsData = [];
@@ -2184,14 +2248,24 @@ const DECISIVE = new Set(["accept","reject","apply_dispute","dismiss_dispute"]);
 const REVIEW_MIN = 10;
 let _rv = {idx:-1, decision:null, evidenceId:"", text:"", busy:false, error:null, done:null};
 
-/* One finding = one row, in a fixed column order: severity, what it is,
-   how it is classified, how well it is backed. Reading down the list is the
-   whole job, so nothing may reflow between rows. */
+/* One finding = one row, in a fixed column order: severity, what it is, how it is classified,
+   where it stands and how well it is backed. Reading down the list is the whole job, so nothing
+   may reflow between rows. The status is the STORED one (W3-3): the engine's review is shown
+   beside it, labelled, only when it disagrees. The evidence count is data at full contrast, and
+   "Ev 0" is drawn in the deny colour: a finding nothing supports is the one to fix first. */
+function findingKey(f){ return (((f&&f.title)||"")+"|"+((f&&f.location)||"")).toLowerCase(); }
+/* Team mode names the role that proposed a finding (`produced_by_tool` = "llm:recon"). */
+function roleOf(f){
+  const m=String((f&&f.produced_by_tool)||"").match(/^llm:([a-z][a-z0-9_-]{0,23})$/i);
+  return m && m[1]!=="add_finding" && m[1]!=="test" ? m[1] : "";
+}
 function findingCardHTML(f){
   const cls=findingClass(f);
   const conf=f.confidence!=null?Math.round(findingConfidence(f)*100):null;
   const evCount=(f.evidence_refs||[]).length;
   const sev=esc((f.severity||"INFO").toUpperCase());
+  const rv=engineReviewOf(f, currentVerdict(f));
+  const role=roleOf(f);
   return `<div class="f-top">`+
       `<span class="sev sev-${sev}">${esc(f.severity||"INFO")}</span>`+
     `</div>`+
@@ -2202,12 +2276,16 @@ function findingCardHTML(f){
     `<div class="f-meta">`+
       `<span class="f-class f-class-${cls}">${esc(FINDING_CLASS_LABEL[cls])}</span>`+
       (f.cwe?`<span class="cwe">${esc(f.cwe)}</span>`:"")+
+      (role?`<span class="f-role" title="${esc("Proposed by the "+role+" role")}">${esc(role)}</span>`:"")+
       reviewChipsHtml(f)+
     `</div>`+
     `<div class="f-foot">`+
-      `<span class="f-status" title="${esc("Validation status")}">${esc(findingStatusLabel(f.status))}</span>`+
-      (conf!=null?`<span class="f-conf" title="${esc("Deterministic confidence from evidence signals")}">${conf}% ${esc("conf.")}</span>`:"")+
-      `<span class="f-ev" title="${esc("Linked evidence records")}">${icon("evidence")}${evCount}</span>`+
+      `<span class="f-status" title="${esc("Stored status")}">${esc(findingStatusLabel(f.status))}</span>`+
+      (engineDisagrees(f, rv)?`<span class="f-engine" title="${esc("The engine's review disagrees with the stored status")}">engine: ${esc(findingStatusLabel(rv.status))}</span>`:"")+
+      `<span class="f-nums">`+
+        (conf!=null?`<span class="f-conf" title="${esc("Deterministic confidence from evidence signals")}">${conf}%</span>`:"")+
+        `<span class="f-ev${evCount?"":" f-ev-zero"}" title="${esc(evCount?`${evCount} evidence record${evCount===1?"":"s"} cited`:"No evidence record cited")}">Ev ${evCount}</span>`+
+      `</span>`+
     `</div>`;
 }
 
@@ -2219,11 +2297,12 @@ function findingConfidence(f){
   return n>1 ? Math.min(1,n/100) : Math.max(0,n);
 }
 
-function findingMatchesFilter(f){
+function findingMatchesFilter(f, ignoreClass){
   const g=findingFilter;
   if(g.needsDecision && !needsDecision(f)) return false;
+  if(g.engine && !engineDisagrees(f, engineReviewOf(f, currentVerdict(f)))) return false;
   if(g.severity && (f.severity||"INFO").toUpperCase()!==g.severity) return false;
-  if(g.cls && findingClass(f)!==g.cls) return false;
+  if(!ignoreClass && g.cls && findingClass(f)!==g.cls) return false;
   if(g.status && findingStatusLabel(f.status)!==g.status) return false;
   if(g.q){
     const hay=`${f.title||""} ${f.cwe||""} ${f.location||""} ${f.description||""} ${f.vuln_type||""}`.toLowerCase();
@@ -2232,16 +2311,47 @@ function findingMatchesFilter(f){
   return true;
 }
 
+/* Vulnerabilities first: with "All classes" the list runs vulnerabilities, then hardening,
+   informational and rejected, each by severity. */
+const CLASS_ORDER={vulnerability:0, hardening:1, informational:2, rejected:3};
+function findingOrder(a, b){
+  const c=(CLASS_ORDER[findingClass(a.f)]??4)-(CLASS_ORDER[findingClass(b.f)]??4);
+  if(c) return c;
+  return (SEV_ORDER[(a.f.severity||"INFO").toUpperCase()]??4)-(SEV_ORDER[(b.f.severity||"INFO").toUpperCase()]??4);
+}
+function findingRowHtml(f, idx){
+  return `<button type="button" class="finding sev-${esc((f.severity||"INFO").toUpperCase())}" data-fidx="${idx}">${findingCardHTML(f)}</button>`;
+}
+const _fGroupOpen={other:false, rejected:false};
+/* Under the default "Vulnerabilities" filter, the rest stays one click away, counted. */
+function otherFindingsHtml(){
+  if(findingFilter.cls!=="vulnerability") return "";
+  const rest=findingsData.map((f,idx)=>({f,idx}))
+    .filter(x=>findingClass(x.f)!=="vulnerability" && findingMatchesFilter(x.f, true))
+    .sort(findingOrder);
+  const other=rest.filter(x=>findingClass(x.f)!=="rejected");
+  const rejected=rest.filter(x=>findingClass(x.f)==="rejected");
+  const group=(key, label, rows)=>rows.length
+    ? `<details class="f-group" data-fgroup="${key}"${_fGroupOpen[key]||findingFilter.needsDecision||findingFilter.engine?" open":""}><summary>${icon("chevron-right")}${esc(label)} <span class="f-group-n">${rows.length}</span></summary>`
+      +`<div class="findings-grid">${rows.map(x=>findingRowHtml(x.f, x.idx)).join("")}</div></details>`
+    : "";
+  return group("other", "Hardening and informational", other)+group("rejected", "Rejected", rejected);
+}
+
 function renderFindings(){
   const box=$("#findingsList"); if(!box) return;
-  setCount("#fcount", findingsData.length);
+  const counts=findingsData.reduce((acc,f)=>{ const c=findingClass(f); acc[c]=(acc[c]||0)+1; return acc; },{});
+  // The rail counts vulnerabilities, neutrally: red is a severity, and a count is not one.
+  setCount("#fcount", counts.vulnerability||0);
+  const badge=$("#fcount");
+  if(badge) badge.title=`${counts.vulnerability||0} vulnerabilities; ${findingsData.length} findings in all`;
+  syncCitedBy();
 
   const visible=findingsData
     .map((f,idx)=>({f,idx}))
     .filter(x=>findingMatchesFilter(x.f))
-    .sort((a,b)=>(SEV_ORDER[(a.f.severity||"INFO").toUpperCase()]??4)-(SEV_ORDER[(b.f.severity||"INFO").toUpperCase()]??4));
+    .sort(findingOrder);
 
-  const counts=findingsData.reduce((acc,f)=>{ const c=findingClass(f); acc[c]=(acc[c]||0)+1; return acc; },{});
   const sum=$("#findingsSummary");
   if(sum){
     sum.textContent=findingsData.length
@@ -2253,6 +2363,7 @@ function renderFindings(){
 
   renderLeadsPanel();
   renderReviewStrip();
+  syncFindingFilterUI();
   if(projectLoadError){
     box.innerHTML=apiErrorHtml("Findings could not be loaded. This is not an empty project.", projectLoadError);
     return;
@@ -2277,32 +2388,38 @@ function renderFindings(){
       `</div></div>`;
     return;
   }
-  if(!visible.length){
+  const rest=otherFindingsHtml();
+  if(!visible.length && !rest){
     box.innerHTML=`<div class="empty-state"><div class="empty-state-ic">${icon("search","ic ic-lg")}</div>`+
       `<h3>No finding matches these filters</h3>`+
       `<p>${findingsData.length} finding${findingsData.length===1?"":"s"} exist in this project.</p>`+
       `<div class="empty-state-actions"><button class="btn-sm" type="button" id="fClearFilters">Clear filters</button></div></div>`;
     const c=$("#fClearFilters");
-    if(c) c.onclick=()=>{ findingFilter={q:"",severity:"",cls:"",status:"",needsDecision:false}; syncFindingFilterUI(); renderFindings(); };
+    if(c) c.onclick=()=>{ findingFilter={q:"",severity:"",cls:"",status:"",needsDecision:false,engine:false}; syncFindingFilterUI(); renderFindings(); };
     return;
   }
-
-  box.innerHTML="";
-  visible.forEach(({f,idx})=>{
-    const el=document.createElement("button");
-    el.type="button";
-    el.className="finding sev-"+((f.severity||"INFO").toUpperCase());
-    el.dataset.fidx=idx;
-    el.innerHTML=findingCardHTML(f);
-    el.onclick=()=>openFinding(idx);
-    box.appendChild(el);
+  box.innerHTML=(visible.length
+      ? visible.map(x=>findingRowHtml(x.f, x.idx)).join("")
+      : `<p class="findings-empty">${esc(findingFilter.cls==="vulnerability"
+          ? "No vulnerability matches. Hardening and informational findings are listed below."
+          : "No finding matches.")}</p>`)
+    + rest;
+  box.querySelectorAll("details.f-group").forEach(d=>d.addEventListener("toggle",()=>{ _fGroupOpen[d.dataset.fgroup]=d.open; }));
+}
+/* One handler for every row, in the main list and in the collapsed groups. */
+{
+  const list=$("#findingsList");
+  if(list) list.addEventListener("click",(e)=>{
+    const row=e.target.closest("button.finding[data-fidx]");
+    if(row && list.contains(row)) openFinding(Number(row.dataset.fidx));
   });
 }
 
 function syncFindingFilterUI(){
-  const q=$("#fSearch"); if(q) q.value=findingFilter.q;
+  const q=$("#fSearch"); if(q && q.value!==findingFilter.q) q.value=findingFilter.q;
   const sv=$("#fSeverity"); if(sv) sv.value=findingFilter.severity;
   const cl=$("#fClass"); if(cl) cl.value=findingFilter.cls;
+  const en=$("#fEngine"); if(en) en.setAttribute("aria-pressed", findingFilter.engine?"true":"false");
 }
 
 /* A finding event carries the record the server stored (admission's stamp, `schema_version`).
@@ -2340,25 +2457,224 @@ function addFinding(f, replay){
 
 function resetFindings(){
   findingsData.length=0; findingKeyIdx.clear(); leadsData=[];
+  // Nothing of the previous project's case file survives a project switch: its expanded rows,
+  // its loaded full outputs, its cached verdicts (W3-3 review).
+  _cf={key:null, open:new Set(), lines:new Set(), full:new Map(), msg:""};
+  staleFindingAux();
+  _evReloadedFor=null;
   renderFindings();
 }
 
-/* ---------- case file ---------- */
+/* ---------- case file ----------
+   Proof first (W3-3). Under the title, one line says whether the finding can be defended: its
+   stored status and who set it, the engine's review, how many records back it, the analyst's
+   decision and where the report puts it. The primary column is the record: the evidence, each
+   record's output readable in place (and in full, from the raw route), the verdict, the
+   source-to-sink path and the location. The secondary column is the argument: analysis, impact,
+   remediation, references, the model's text kept beside the finding, and the plain summary. */
 
-let _findingAux={validator:null, chains:null, validatorError:null, chainsError:null, forSession:null};
+let _findingAux={validator:null, chains:null, validatorError:null, chainsError:null, forSession:null}, _findingAuxPending=null;
 
-/* Validator verdicts and candidate source→sink chains are fetched once per project and reused by
-   every case file. A failure in either narrows the case file and says so in the section it
-   empties (a refused source-to-sink call is not "no path"); it never blocks it. A failed answer
-   is not kept, so the next case file asks again. */
+/* Validator verdicts and candidate source→sink chains are fetched per project and reused by every
+   case file until a `finding` or `evidence` event (or a decision) makes them stale. A failure in
+   either narrows the case file and says so in the section it empties (a refused source-to-sink
+   call is not "no path"); it never blocks it. A failed answer is not kept, so the next case file
+   asks again. Callers that arrive while a fetch is in flight wait for that fetch: they never read
+   a half-filled answer as "validator unavailable" or "no source→sink path" (W3-3 review). The
+   answer is installed only if nothing made it stale meanwhile. */
 async function ensureFindingAux(){
-  if(_findingAux.forSession===sessionId && !_findingAux.validatorError && !_findingAux.chainsError) return _findingAux;
-  _findingAux={validator:null, chains:null, validatorError:null, chainsError:null, forSession:sessionId};
-  try{ _findingAux.validator=await api(`/api/projects/${sessionId}/validate-findings`); }
-  catch(e){ _findingAux.validatorError=e; }
-  try{ _findingAux.chains=((await api(`/api/projects/${sessionId}/source-to-sink`))||{}).chains||[]; }
-  catch(e){ _findingAux.chainsError=e; }
-  return _findingAux;
+  if(!_findingAuxPending && _findingAux.forSession===sessionId && !_findingAux.validatorError && !_findingAux.chainsError) return _findingAux;
+  if(_findingAuxPending && _findingAuxPending.pid===sessionId) return _findingAuxPending.p;
+  const pid=sessionId;
+  const aux={validator:null, chains:null, validatorError:null, chainsError:null, forSession:pid};
+  const pending={pid, p:null};
+  pending.p=(async()=>{
+    try{ aux.validator=await api(`/api/projects/${pid}/validate-findings`); }
+    catch(e){ aux.validatorError=e; }
+    try{ aux.chains=((await api(`/api/projects/${pid}/source-to-sink`))||{}).chains||[]; }
+    catch(e){ aux.chainsError=e; }
+    if(_findingAuxPending===pending){ _findingAuxPending=null; if(sessionId===pid) _findingAux=aux; }
+    return aux;
+  })();
+  _findingAuxPending=pending;
+  return pending.p;
+}
+function staleFindingAux(){ _findingAux.forSession=null; _findingAuxPending=null; _verdictsOnly=null; }
+
+/* The "Engine disagrees" filter needs the verdicts only, not the source-to-sink chains. */
+let _verdictsOnly=null;
+async function ensureVerdicts(){
+  if(_findingAux.forSession===sessionId && _findingAux.validator) return _findingAux.validator;
+  if(_verdictsOnly && _verdictsOnly.pid===sessionId) return _verdictsOnly.p;
+  const pid=sessionId;
+  const entry={pid, p:null, validator:null};
+  entry.p=api(`/api/projects/${pid}/validate-findings`)
+    .then(v=>{ entry.validator=v; return v; })
+    .catch(()=>{ if(_verdictsOnly===entry) _verdictsOnly=null; return null; });
+  _verdictsOnly=entry;
+  return entry.p;
+}
+
+/* The validator's verdict for THIS finding: by id when one stored finding has it, and only when
+   the title and location agree (two stored findings can share a content-derived id); otherwise
+   by title and location. Never by position: a finding that arrived by a live event shifted the
+   array and read its neighbour's verdict. The key map is built once per answer. */
+const _verdictKeys=new WeakMap();
+function verdictFor(f, v){
+  if(!f || !v || !Array.isArray(v.results)) return null;
+  const key=findingKey(f);
+  const byId=v.by_id && typeof v.by_id==="object" ? v.by_id : {};
+  if(f.id && Object.prototype.hasOwnProperty.call(byId, f.id)){
+    const r=v.results[byId[f.id]];
+    if(r && findingKey(r)===key) return r;
+  }
+  let keys=_verdictKeys.get(v);
+  if(!keys){
+    keys=new Map();
+    v.results.forEach(r=>{ if(r){ const k=findingKey(r); if(!keys.has(k)) keys.set(k, r); } });
+    _verdictKeys.set(v, keys);
+  }
+  return keys.get(key) || null;
+}
+function currentVerdict(f){
+  if(_findingAux.forSession===sessionId) return verdictFor(f, _findingAux.validator);
+  if(_verdictsOnly && _verdictsOnly.pid===sessionId) return verdictFor(f, _verdictsOnly.validator);
+  return null;
+}
+
+/* The engine's review: the validator's, computed now with the project's evidence, or the one
+   stored at the finding's last write while that is not loaded. */
+function engineReviewOf(f, verdict){
+  if(verdict && verdict.engine_status) return {status:verdict.engine_status, agrees:verdict.engine_agrees,
+    applied:verdict.engine_applied, reasons:verdict.engine_reasons||[], grounding:verdict.grounding||[], current:true};
+  const dr=f && f.deterministic_review;
+  if(dr && typeof dr==="object" && dr.status) return {status:dr.status, agrees:dr.agrees, applied:dr.applied,
+    reasons:Array.isArray(dr.reasons)?dr.reasons:[], grounding:Array.isArray(dr.grounding)?dr.grounding:[], current:false};
+  return null;
+}
+/* Mirrors engine/adapter.disagrees and is_rejection: a rejection never disagrees, whether the
+   stored status, the declared status or the review's status says so. */
+function engineDisagrees(f, rv){
+  if(!rv || rv.agrees!==false) return false;
+  const rejected=(v)=>["REJECTED","FALSE_POSITIVE","FP"].includes(String(v||"").trim().toUpperCase());
+  return !(rejected(f&&f.status) || rejected(f&&f.declared_status) || rejected(rv.status));
+}
+const ANALYZER_LABEL={static_analysis:"set by static analysis", heuristics:"set by the trace heuristics",
+  dynamic_analysis:"set by dynamic analysis"};
+function statusSetBy(f){
+  const o=String(f.origin||"");
+  if(o==="llm") return f.status_authority==="llm" ? "set by the AI model" : "capped by the evidence gate (the AI model proposed it)";
+  if(o==="human") return "set by an analyst";
+  return ANALYZER_LABEL[o] || "origin not recorded";
+}
+/* What the validator would add, minus what does not apply: a missing mitigation or an
+   informational signal has no source-to-sink path or runtime confirmation to wait for. */
+const NOT_FOR_OBSERVATIONS=new Set(["Missing source-to-sink evidence","No dynamic confirmation",
+  "Missing precise callsite for a HIGH/CRITICAL finding"]);
+function strengthenItems(f, verdict){
+  const items=(verdict && Array.isArray(verdict.warnings)) ? verdict.warnings.map(String) : [];
+  const cls=findingClass(f);
+  return cls==="vulnerability" ? items : items.filter(w=>!NOT_FOR_OBSERVATIONS.has(w));
+}
+function groundingHtml(rv){
+  const rows=(rv.grounding||[]).filter(c=>c && typeof c==="object");
+  if(!rows.length) return "";
+  const word=(ok)=>ok===true?"passed":ok===false?"failed":"unverifiable";
+  return `<details class="cf-ground"><summary>${icon("chevron-right")}Grounding checks (${rows.length})</summary>
+    <ul>${rows.map(c=>`<li class="g-${word(c.ok)}"><span class="cf-ground-k">${esc(word(c.ok))}</span>
+      <span class="mono">${esc(c.check||"")}</span> ${esc(c.detail||"")}</li>`).join("")}</ul></details>`;
+}
+function engineRowHtml(f, rv){
+  const label=findingStatusLabel(rv.status);
+  const when=rv.current?"":" (as recorded at the finding's last write)";
+  const reasons=(rv.reasons||[]).length
+    ? `<ul class="cf-reasons">${rv.reasons.map(r=>`<li>${esc(r)}</li>`).join("")}</ul>` : "";
+  const st=String(f.status||"").toUpperCase();
+  if(rv.applied===true && String(rv.status||"").toUpperCase()!==st){
+    return `<div class="cf-engine attn"><span class="cf-engine-v">Engine review: the evidence now supports ${esc(label)}${esc(when)}.</span>
+      <span class="cf-engine-note">The report uses the engine's status under deterministic authority; the stored status follows on the next update.</span>${reasons}</div>`;
+  }
+  if(engineDisagrees(f, rv)){
+    return `<div class="cf-engine attn"><span class="cf-engine-v">Engine review: would allow at most ${esc(label)}${esc(when)}.</span>${reasons}</div>`;
+  }
+  return `<div class="cf-engine agree"><span class="cf-engine-v">Engine review: agrees (${esc(label)})${esc(when)}.</span></div>`;
+}
+/* The engine's part of the verdict, and what would strengthen the finding. */
+function validationHtml(f, verdict, err, loading){
+  // Nothing to review without a verdict or a stored review: the helpers are not called then.
+  const rv=(verdict || (f && f.deterministic_review)) ? engineReviewOf(f, verdict) : null;
+  const parts=[];
+  if(err) parts.push(apiErrorHtml("The engine review could not be loaded.", err));
+  else if(loading) parts.push(`<p class="cf-note">Checking the engine review…</p>`);
+  else if(!verdict) parts.push(`<p class="cf-note">The deterministic validator is unavailable for this project, so the status shown is the one recorded on the finding itself.</p>`);
+  if(rv){
+    parts.push(engineRowHtml(f, rv));
+    parts.push(groundingHtml(rv));
+    parts.push(`<p class="cf-note">${rv.applied===false
+      ? "The model set this status. The engine reviews it but does not change it. Where they disagree, you decide."
+      : "Status is capped by the evidence gate. Adding the evidence listed below raises it on the next update."}</p>`);
+  }else if(!loading && !err){
+    parts.push(`<p class="cf-note">Status set by the evidence gate.</p>`);
+  }
+  const items=verdict ? strengthenItems(f, verdict) : [];
+  if(items.length){
+    parts.push(`<h4 class="cf-h4">What would strengthen it</h4>
+      <ul class="cf-missing">${items.map(w=>`<li>${icon("alert")}<span>${esc(w)}</span></li>`).join("")}</ul>`);
+  }
+  return parts.join("");
+}
+function provenanceHtml(f){
+  const rows=[];
+  const add=(k,v,mono)=>{ if(v!=null && v!=="" && !(Array.isArray(v)&&!v.length)) rows.push(
+    `<dt>${esc(k)}</dt><dd${mono?' class="mono"':""}>${esc(Array.isArray(v)?v.join("; "):String(v))}</dd>`); };
+  add("Origin", f.origin||"not recorded");
+  add("Proposed by", f.produced_by_tool, true);
+  add("Declared status", f.declared_status, true);
+  add("Authority", f.status_authority==="llm"?"the AI model (LLM-first)":"the evidence gate");
+  add("Status capped", f.status_capped_note);
+  add("Blocked changes", f.blocked_enrichment);
+  add("Unresolved evidence ids", f.unresolved_evidence_refs, true);
+  const hist=Array.isArray(f.origin_history)?f.origin_history:[];
+  if(hist.length) add("Writers", hist.map(h=>[h&&h.origin,h&&h.action].filter(Boolean).join(" ")).filter(Boolean));
+  return `<details class="cf-prov"><summary>${icon("chevron-right")}Provenance</summary><dl class="kv-grid">${rows.join("")}</dl></details>`;
+}
+function verdictHtml(f, verdict, err, loading){
+  const st=String(f.status||"");
+  return `<div class="cf-verdict-line"><span class="cf-k">Status</span>
+      <span class="cf-verdict-status st-${esc(st.toLowerCase())}">${esc(findingStatusLabel(st)||"not set")}</span>
+      <span class="cf-by">${esc(statusSetBy(f))}</span></div>`
+    + (f.admission_error?`<p class="cf-attn">This finding predates write-time admission and was not validated: ${esc(f.admission_error)}</p>`:"")
+    + validationHtml(f, verdict, err, loading)
+    + provenanceHtml(f);
+}
+
+const BUCKET_LABEL={confirmed:"Confirmed vulnerabilities", unconfirmed:"Unconfirmed leads",
+  refuted:"Refuted", observations:"Observations"};
+/* One line under the title: can this finding be defended, and where will the report put it. */
+function caseStripHtml(f, verdict, loading){
+  const rv=engineReviewOf(f, verdict);
+  const n=(f.evidence_refs||[]).length, un=(f.unresolved_evidence_refs||[]).length;
+  const r=decidedBy(f);
+  const place=verdict && verdict.report;
+  let engine;
+  if(rv) engine=engineDisagrees(f, rv) ? `<dd class="cf-s-attn">at most ${esc(findingStatusLabel(rv.status))}</dd>`
+    : rv.applied===true && String(rv.status||"").toUpperCase()!==String(f.status||"").toUpperCase()
+      ? `<dd class="cf-s-attn">now ${esc(findingStatusLabel(rv.status))}</dd>` : `<dd>agrees</dd>`;
+  else engine=`<dd class="cf-s-muted">${loading?"checking…":"no review"}</dd>`;
+  const decision=r ? `<dd>${esc(decisionWord(r).toLowerCase())} by ${esc(r.by_name||r.by||"an analyst")}</dd>`
+    : f.model_dispute ? `<dd class="cf-s-attn">model dispute pending</dd>`
+    : needsDecision(f) ? `<dd class="cf-s-attn">decision needed</dd>` : `<dd class="cf-s-muted">none needed</dd>`;
+  const report=place ? (place.merged_into
+      ? `<dd>merged into “${esc(localizeFindingText(place.merged_into.title||""))}”</dd>`
+      : `<dd>${esc(BUCKET_LABEL[place.bucket]||place.bucket||"")}</dd>`)
+    : `<dd class="cf-s-muted">${loading?"checking…":"unknown"}</dd>`;
+  return `<dl class="cf-strip" aria-label="Defensibility">
+    <div><dt>Status</dt><dd class="cf-s-status">${esc(findingStatusLabel(f.status)||"not set")}</dd></div>
+    <div><dt>Engine</dt>${engine}</div>
+    <div><dt>Evidence</dt><dd class="${n?"":"cf-s-zero"}">Ev ${n}${un?` <span class="cf-s-muted">+${un} unresolved</span>`:""}</dd></div>
+    <div><dt>Analyst</dt>${decision}</div>
+    <div><dt>Report</dt>${report}</div>
+  </dl>`;
 }
 
 function evidenceById(id){
@@ -2382,16 +2698,50 @@ function chainsForFinding(f, chains){
   const hay=`${f.title||""} ${f.description||""} ${f.location||""}`.toLowerCase();
   return chains.filter(c=>c.sink && hay.includes(String(c.sink).toLowerCase())).slice(0,6);
 }
+/* Call sites the xref job located (host Ghidra records, W3-2) whose sink this finding names, or
+   whose function its location names. */
+function locatedForFinding(f, located){
+  if(!located || !located.length) return [];
+  const hay=`${f.title||""} ${f.description||""} ${f.location||""}`.toLowerCase();
+  const canon=(s)=>String(s||"").toLowerCase().replace(/^_+/,"");
+  return located.filter(c=>c && ((c.sink && hay.includes(canon(c.sink)))
+    || (c.function && hay.includes(String(c.function).toLowerCase())))).slice(0,6);
+}
 
-function sourceSinkHtml(f, chains, err){
-  if(err) return apiErrorHtml("Source→sink candidates could not be loaded, so this section cannot say whether a path exists.", err);
+function sourceSinkHtml(f, chains, err, located){
+  const sites=located && located.length ? locatedForFinding(f, located) : [];
+  const stated=(f.source_to_sink && typeof f.source_to_sink==="object" && !Array.isArray(f.source_to_sink))
+    ? Object.entries(f.source_to_sink).filter(([,v])=>v!=null&&v!==""&&typeof v!=="object") : [];
+  let out="";
+  if(sites.length){
+    out+=sites.map(c=>{
+      const ev=(c.evidence_refs||[])[0];
+      return `<div class="s2s located">
+      <div class="s2s-head"><span class="s2s-state">Call site located</span>
+        ${ev?`<span class="s2s-conf">xref record <button class="cf-ev-link mono" type="button" data-ev-open="${esc(ev)}" title="Open in the Evidence view">${esc(ev)}</button></span>`:""}</div>
+      <ol class="s2s-path">${[
+        c.source?{k:"Input source", v:c.source, kind:"src"}:null,
+        c.function?{k:"Function", v:c.function, kind:"fn"}:null,
+        {k:"Call site", v:c.location||c.callsite||"", kind:"cs"},
+        {k:"Dangerous sink", v:c.sink, kind:"sink"},
+      ].filter(Boolean).map(st=>`<li class="s2s-step k-${st.kind}">
+        <span class="s2s-k">${esc(st.k)}</span><span class="s2s-v mono">${esc(String(st.v))}</span></li>`).join("")}</ol>
+      <p class="cf-note">Where the sink is called, read from the binary. The path from untrusted input to it is not shown by this.</p>
+    </div>`;}).join("");
+  }
+  if(stated.length){
+    out+=`<div class="s2s stated"><div class="s2s-head"><span class="s2s-state">As stated by the finding's author</span></div>
+      <dl class="kv-grid">${stated.map(([k,v])=>`<dt>${esc(k.replace(/_/g," "))}</dt><dd class="mono">${esc(String(v))}</dd>`).join("")}</dl>
+      <p class="cf-note">Written by the author, not derived from an evidence record.</p></div>`;
+  }
+  if(err) return out+apiErrorHtml("Source→sink candidates could not be loaded, so this section cannot say whether a path exists.", err);
   const rows=chainsForFinding(f, chains);
   if(!rows.length){
-    return `<p class="cf-note">No source→sink path has been established for this finding. A path is
+    return out || `<p class="cf-note">No source→sink path has been established for this finding. A path is
       what distinguishes a dangerous API that is reachable from untrusted input from one that is
       not — resolving it is the single most valuable next step.</p>`;
   }
-  return rows.map(c=>{
+  return out+rows.map(c=>{
     const demonstrated=!!(c.function||c.callsite);
     const steps=[
       {k:"Input source", v:c.source||"none imported", kind:"src"},
@@ -2413,32 +2763,66 @@ function sourceSinkHtml(f, chains, err){
   }).join("");
 }
 
-function validationHtml(f, verdict, err){
-  if(err) return apiErrorHtml("The validation verdict could not be loaded.", err);
-  if(!verdict){
-    return `<p class="cf-note">The deterministic validator is unavailable for this project, so the
-      status shown is the one recorded on the finding itself.</p>`;
+/* ---- evidence, in place ----
+   Each cited record is a row that opens where it is: tool, location, producer, and the output
+   (the excerpt, capped at 12 lines until asked; the full stored output from the raw route). The
+   case file never closes to show a record; "Open in Evidence view" is the secondary way. */
+const CF_EXCERPT_LINES = 12;
+const CF_RENDER_MAX = 200000;
+/* The open case file's view state, keyed by project AND finding: two projects can hold a finding
+   with the same title and location and the same evidence ids, and one project's full output
+   must never show (or be copied, or downloaded) in the other's case file (W3-3 review). Each
+   loaded output also carries the project it was read from, and is shown only in that one. */
+let _cf={key:null, open:new Set(), lines:new Set(), full:new Map(), msg:""};
+function cfStateFor(f){
+  const key=String(sessionId)+"\u0000"+findingKey(f);
+  if(_cf.key!==key){
+    _cf={key, open:new Set((f.evidence_refs||[]).slice(0,1).map(String)), lines:new Set(), full:new Map(), msg:""};
   }
-  const missing=(verdict.warnings||[]);
-  return `
-    <div class="cf-verdict">
-      <div class="cf-verdict-main">
-        <span class="cf-verdict-status st-${esc((verdict.status||"").toLowerCase())}">${esc(verdict.status||"")}</span>
-        <span class="cf-verdict-conf">${Math.round((verdict.confidence||0)*100)}% confidence</span>
-        <span class="cf-verdict-exp ${verdict.exportable_as_confirmed?"yes":"no"}">
-          ${verdict.exportable_as_confirmed?"Exportable as CONFIRMED":"Not exportable as CONFIRMED"}</span>
-      </div>
-      <p class="cf-note">Status is gated deterministically — the model cannot promote a finding by
-      asserting it. Each requirement below has to be satisfied by a real record.</p>
-    </div>
-    ${missing.length
-      ? `<h4 class="cf-h4">What is still missing</h4>
-         <ul class="cf-missing">${missing.map(w=>`<li>${esc(w)}</li>`).join("")}</ul>
-         <p class="cf-note">Satisfying these promotes the finding automatically on the next
-         validation pass; nothing has to be set by hand.</p>`
-      : `<p class="cf-ok">Every validation requirement is satisfied for this finding.</p>`}`;
+  return _cf;
 }
-
+function cfFullOf(id){
+  const x=_cf.full.get(String(id));
+  return x && x.pid===sessionId ? x : null;
+}
+function evDomId(id){ return "cfev-"+String(id).replace(/[^A-Za-z0-9_-]/g,"_"); }
+function firstLine(text){
+  const line=String(text||"").split("\n").find(l=>l.trim()) || "";
+  return line.length>160 ? line.slice(0,160)+"…" : line;
+}
+function outputBlockHtml(e){
+  const id=String(e.id);
+  const full=cfFullOf(id);
+  const ok=full && full.state==="ok";
+  const text=ok ? full.text : String(e.raw_excerpt||"");
+  const shown=text.length>CF_RENDER_MAX ? text.slice(0,CF_RENDER_MAX) : text;
+  const lines=shown.split("\n").length;
+  const clamp=lines>CF_EXCERPT_LINES && !_cf.lines.has(id);
+  const label=ok ? `Full output · ${full.chars.toLocaleString("en-US")} characters${full.complete?"":" (cut by the server)"}`
+    : e.truncated ? "Output (excerpt)" : "Output (complete)";
+  const canFull=e.truncated===true && !ok;
+  let state="";
+  if(full && full.state==="loading") state=`<p class="cf-out-state" role="status">Loading full output…</p>`;
+  else if(full && full.state==="missing") state=`<p class="cf-out-state">The rest of this output (beyond the first 1,500 characters) was not stored.</p>`;
+  else if(full && full.state==="error") state=`<p class="cf-out-state cf-out-err" role="alert">Could not load the full output (${esc(full.err||"")}). <button class="btn-link" type="button" data-ev-full="${esc(id)}">Retry</button></p>`;
+  if(ok && text.length>CF_RENDER_MAX) state+=`<p class="cf-out-state">Showing the first ${CF_RENDER_MAX.toLocaleString("en-US")} characters. Download for the rest.</p>`;
+  if(!text) return `<p class="cf-note">The record holds no output text.</p>`;
+  return `<div class="cf-out-head"><span class="cf-k">${esc(label)}</span>
+      ${e.truncated&&!ok?`<span class="ev-trunc">truncated</span>`:""}
+      <span class="cf-out-actions">
+        ${canFull&&!full?`<button class="btn-sm" type="button" data-ev-full="${esc(id)}">Show full output</button>`:""}
+        <button class="btn-link" type="button" data-ev-copy="${esc(id)}">Copy</button>
+        ${ok?`<button class="btn-link" type="button" data-ev-dl="${esc(id)}">Download</button>`:""}
+      </span></div>
+    <pre class="cf-out${clamp?" clamped":""}" tabindex="0" aria-label="${esc("Output of "+id)}">${esc(shown)}</pre>
+    ${lines>CF_EXCERPT_LINES?`<button class="btn-link cf-out-more" type="button" data-ev-lines="${esc(id)}" aria-expanded="${clamp?"false":"true"}">${clamp?`Show all ${lines.toLocaleString("en-US")} lines`:`Show the first ${CF_EXCERPT_LINES} lines`}</button>`:""}
+    ${state}`;
+}
+function producerText(e){
+  if(e.produced_by==="host") return "ReTrace (host)";
+  if(e.produced_by==="bridge") return "an external agent (bridge)";
+  return "not recorded";
+}
 function uncitedHtml(f){
   const ids=(f.analyst_uncited||[]).map(String);
   if(!ids.length) return "";
@@ -2446,36 +2830,115 @@ function uncitedHtml(f){
     `<span class="mono">${esc(id)}</span> <button class="btn-link cf-uncite" type="button" data-recite="${esc(id)}">Cite ${esc(id)} again</button>`).join(" · ")}</p>`;
 }
 function evidenceHtml(f){
-  return evidenceListHtml(f)+uncitedHtml(f);
+  return evidenceListHtml(f)+claimedEvidenceHtml(f)+uncitedHtml(f);
+}
+/* The finding's own `evidence` text is the author's description of its proof, not a record. */
+function claimedEvidenceHtml(f){
+  const refs=f.evidence_refs||[];
+  const text=Array.isArray(f.evidence)?f.evidence.join("\n"):String(f.evidence||"");
+  if(!text.trim() || !refs.length) return "";
+  return `<div class="cf-claimed"><span class="cf-k">As written by the finding's author (not a record)</span>
+    <pre class="cf-out">${esc(text)}</pre></div>`;
+}
+function evidenceRowHtml(f, id){
+  const e=evidenceById(id);
+  // Removing a wrongly cited id is an analyst decision (W3-2): the same form as the others.
+  const uncite=`<button class="btn-link cf-uncite" type="button" data-uncite="${esc(id)}"
+      title="Remove this id from the finding, with a reason; the finding is re-checked without it">Remove as wrongly cited</button>`;
+  if(!e){
+    const why=evidenceLoadError
+      ? "Record not loaded: the evidence fetch failed ("+apiStatusLine(evidenceLoadError)+")."
+      : _evLoading ? "Loading the record…" : "This tab has no copy of this record yet. Open the Evidence view to reload it.";
+    return `<li class="cf-ev cf-ev-missing"><div class="cf-ev-head"><span class="cf-ev-id mono">${esc(id)}</span>
+      <span class="cf-ev-sum">${esc(why)}</span></div><div class="cf-ev-actions">${uncite}</div></li>`;
+  }
+  const open=_cf.open.has(id);
+  const loc=evidenceLocationText(e.location);
+  const runtime=e.runtime_observation===true || e.runtime_observed===true;
+  return `<li class="cf-ev${open?" open":""}">
+    <div class="cf-ev-head">
+      <button class="cf-ev-toggle" type="button" data-ev-toggle="${esc(id)}" aria-expanded="${open?"true":"false"}" aria-controls="${esc(evDomId(id))}">
+        ${icon("chevron-right")}<span class="cf-ev-id mono">${esc(id)}</span><span class="cf-ev-sum">${esc(e.summary||"")}</span></button>
+      <span class="cf-ev-tags">
+        ${e.produced_by==="bridge"?`<span class="badge">bridge</span>`:""}
+        ${runtime?`<span class="badge badge-ok" title="A runtime observation the host computed">runtime</span>`:""}
+      </span>
+    </div>
+    <div class="cf-ev-meta">${esc([e.tool_name||e.source, loc].filter(Boolean).join(" · "))}</div>
+    ${open?`<div class="cf-ev-detail" id="${esc(evDomId(id))}">
+        <dl class="kv-grid cf-ev-kv">
+          <dt>Tool</dt><dd class="mono">${esc(e.tool_name||e.source||"not recorded")}</dd>
+          ${loc?`<dt>Location</dt><dd class="mono">${esc(loc)}</dd>`:""}
+          <dt>Produced by</dt><dd>${esc(producerText(e))}</dd>
+          ${e.hash?`<dt>Output hash</dt><dd class="mono">${esc(e.hash)}</dd>`:""}
+        </dl>
+        ${outputBlockHtml(e)}
+      </div>`
+      : (e.raw_excerpt?`<div class="cf-ev-preview mono" id="${esc(evDomId(id))}">${esc(firstLine(e.raw_excerpt))}</div>`:"")}
+    <div class="cf-ev-actions">
+      <button class="btn-link" type="button" data-ev-open="${esc(id)}">Open in Evidence view</button>${uncite}</div>
+  </li>`;
 }
 function evidenceListHtml(f){
-  const refs=f.evidence_refs||[];
+  const refs=(f.evidence_refs||[]).map(String);
+  const unresolved=(f.unresolved_evidence_refs||[]).map(String).filter(x=>!refs.includes(x));
+  // A model cited it and nothing was recorded under it: never drawn like a loaded record.
+  const unresolvedRows=unresolved.map(id=>`<li class="cf-ev cf-ev-unresolved"><div class="cf-ev-head">
+      <span class="cf-ev-id mono">${esc(id)}</span>
+      <span class="cf-ev-sum">no such evidence record. The model cited it, but nothing was recorded under this ID.</span></div></li>`).join("");
   if(!refs.length){
     const inline=f.evidence || [f.evidence_source,f.evidence_type].filter(Boolean).join(" — ");
-    return inline
+    const none=inline
       ? `<p class="cf-inline-ev">${esc(Array.isArray(inline)?inline.join("; "):String(inline))}</p>
          <p class="cf-note">This finding cites its source but has no stored evidence record. Linking
          one makes it traceable and quotable in the report.</p>`
-      : `<p class="cf-note">No evidence is linked to this finding. It cannot be defended in a
+      : `<p class="cf-note cf-ev-none">No evidence is linked to this finding. It cannot be defended in a
          report until something supports it.</p>`;
+    return none+(unresolvedRows?`<ul class="cf-ev-list">${unresolvedRows}</ul>`:"");
   }
-  // Removing a wrongly cited id is an analyst decision (W3-2): the same form as the others.
-  const uncite=(id)=>`<button class="btn-link cf-uncite" type="button" data-uncite="${esc(id)}"
-      title="Remove this id from the finding, with a reason; the finding is re-checked without it">Remove as wrongly cited</button>`;
-  return `<ul class="cf-ev-list">${refs.map(id=>{
-    const e=evidenceById(id);
-    return `<li class="cf-ev">
-      <button class="cf-ev-id mono" type="button" data-ev-open="${esc(id)}" title="Open in the Evidence view">${esc(id)}</button>
-      ${e?`<span class="cf-ev-body">
-             <strong>${esc(e.summary||"")}</strong>
-             <span class="cf-ev-meta">${esc([e.source,e.tool_name,evidenceLocationText(e.location)].filter(Boolean).join(" · "))}</span>
-             ${uncite(id)}
-           </span>`
-        :`<span class="cf-ev-body"><span class="cf-ev-meta">${evidenceLoadError
-            ? esc("Record not loaded: the evidence fetch failed ("+apiStatusLine(evidenceLoadError)+").")
-            : "Record not loaded in this view."}</span>${uncite(id)}</span>`}
-    </li>`;
-  }).join("")}</ul>`;
+  return `<ul class="cf-ev-list">${refs.map(id=>evidenceRowHtml(f, id)).join("")}${unresolvedRows}</ul>`
+    +`<p class="cf-ev-msg" role="status" aria-live="polite">${esc(_cf.msg||"")}</p>`;
+}
+
+/* The AI model's text on a finding it does not own: kept beside the finding, never in it. */
+const ENRICH_LABEL={description:"Technical analysis", impact:"Impact", recommendation:"Remediation",
+  remediation:"Remediation", plain:"Summary", narrative:"Narrative", evidence:"Evidence", title:"Title"};
+function modelTextHtml(f){
+  const e=f.model_enrichment;
+  const rows=(e && typeof e==="object" && !Array.isArray(e))
+    ? Object.entries(e).filter(([k,v])=>typeof v==="string" && v.trim() && k!=="evidence_refs") : [];
+  const filtered=Array.isArray(f.model_enrichment_filtered)?f.model_enrichment_filtered.map(String):[];
+  if(!rows.length && !filtered.length) return "";
+  return `<section class="cf-sec cf-model-text">
+    <h3 class="cf-h">The AI model's text (not applied)</h3>
+    <p class="cf-note">Written by the AI model on a finding it does not own. Kept beside the finding; the report labels it as the model's.</p>
+    ${rows.map(([k,v])=>`<h4 class="cf-h4">${esc(ENRICH_LABEL[k]||k.replace(/_/g," "))}</h4><p>${esc(v)}</p>`).join("")}
+    ${filtered.length?`<p class="cf-note">The claim filter removed wording from: ${esc(filtered.join(", "))}.</p>`:""}
+  </section>`;
+}
+/* Where report-time deduplication puts this finding (ADR 0007 §4): merged with a look-alike, or
+   kept apart from one whose verdict or decision differs. */
+function placementRefHtml(r){
+  const key=findingKey(r);
+  const has=findingKeyIdx.has(key);
+  const tag=`<span class="mono">${esc([r.origin||"origin not recorded", findingStatusLabel(r.status)].filter(Boolean).join(", "))}</span>`;
+  return has ? `<button class="btn-link" type="button" data-open-key="${esc(key)}">${esc(localizeFindingText(r.title||r.id||""))}</button> ${tag}`
+    : `${esc(localizeFindingText(r.title||r.id||""))} ${tag}`;
+}
+function reportPlacementHtml(f, verdict){
+  const p=verdict && verdict.report;
+  if(!p) return "";
+  const lines=[];
+  if(p.merged_into) lines.push(`<li>Merged into ${placementRefHtml(p.merged_into)}: the report prints that entry, not this one.</li>`);
+  (p.merged||[]).forEach(m=>lines.push(`<li>${placementRefHtml(m)} is merged into this entry${m.kept_verdict?"; its own verdict is listed beside this one":""}.</li>`));
+  (p.related||[]).forEach(m=>lines.push(`<li>Kept apart from ${placementRefHtml(m)}: a different verdict or decision, linked as related.</li>`));
+  const cv=p.cvss;
+  const cvss=cv && cv.label ? `<dt>CVSS</dt><dd>${esc(cv.label)}${cv.vector?` <span class="mono">${esc(cv.vector)}</span>`:""}${cv.note?`<span class="cf-note">${esc(cv.note)}</span>`:""}</dd>` : "";
+  return `<section class="cf-sec cf-place">
+    <h3 class="cf-h">In the report</h3>
+    <dl class="kv-grid"><dt>Section</dt><dd>${esc(BUCKET_LABEL[p.bucket]||p.bucket||"")}</dd>${cvss}</dl>
+    ${lines.length?`<ul class="cf-place-list">${lines.join("")}</ul>`:""}
+  </section>`;
 }
 
 function relatedHtml(f){
@@ -2500,39 +2963,82 @@ function relatedHtml(f){
       <div class="api-chips">${imports.map(n=>`<button class="api-chip" type="button" data-api="${esc(n)}">${esc(n)}</button>`).join("")}</div>`:""}`;
 }
 
+/* The evidence list is part of the case file's proof: fetched when a cited record is missing. */
+/* At most once per project load: a record still missing after that is shown as missing, not
+   fetched again by every case file. */
+let _evLoading=false, _evReloadedFor=null;
+async function ensureEvidenceFor(f){
+  const refs=(f.evidence_refs||[]).map(String);
+  if(!refs.length || refs.every(id=>evidenceById(id)) || _evLoading || !sessionId) return false;
+  if(_evReloadedFor===sessionId) return false;
+  _evReloadedFor=sessionId;
+  _evLoading=true;
+  try{ await loadEvidence(); }finally{ _evLoading=false; }
+  return true;
+}
+
 async function openFinding(idx){
   const f=findingsData[idx]; if(!f) return;
   const modal=$("#findingModal"), body=$("#findingBody");
   if(!modal||!body) return;
   if(_rv.idx!==idx) _rv=rvFresh(idx);
+  cfStateFor(f);
   const cls=findingClass(f);
   const sevUp=(f.severity||"INFO").toUpperCase();
+  const role=roleOf(f);
 
   // Render what we already have immediately; enrich once the auxiliary data arrives.
-  const shell=(extra)=>`
+  const shell=(x)=>{
+    const cv=x.verdict && x.verdict.report && x.verdict.report.cvss;
+    return `
     <article class="case-file">
       <header class="cf-head sev-${esc(sevUp)}">
         <div class="cf-badges">
           <span class="cf-sev sev-${esc(sevUp)}">${esc(sevUp)}</span>
           <span class="f-class f-class-${cls}">${esc(FINDING_CLASS_LABEL[cls])}</span>
-          <span class="cf-status">${esc(findingStatusLabel(f.status))}</span>
           ${f.cwe?`<span class="cf-cwe">${esc(f.cwe)}</span>`:""}
-          ${f.cvss?`<span class="cf-cvss" title="${esc(f.cvss_vector||"CVSS")}">CVSS ${esc(String(f.cvss))}</span>`:""}
-          ${f.potential_severity&&f.potential_severity!==sevUp
+          ${cv && cv.score!=null?`<span class="cf-cvss" title="${esc([cv.label, cv.vector].filter(Boolean).join(" · "))}">CVSS ${esc(Number(cv.score).toFixed(1))}</span>`:""}
+          ${f.potential_severity&&String(f.potential_severity).toUpperCase()!==sevUp
             ? `<span class="cf-pot" title="Worst case if this is reachable from untrusted input">worst case ${esc(f.potential_severity)}</span>`:""}
+          ${role?`<span class="f-role" title="${esc("Proposed by the "+role+" role")}">${esc(role)}</span>`:""}
         </div>
         <h2 class="cf-title">${esc(localizeFindingText(f.title||""))}</h2>
         ${f.location?`<div class="cf-loc mono">${esc(f.location)}</div>`:""}
       </header>
 
+      ${caseStripHtml(f, x.verdict, x.loading)}
+
       ${reviewBlockHtml(f, idx)}
 
       <div class="cf-cols">
-      <div class="cf-col">
-      ${f.plain?`<section class="cf-sec cf-plain">
-        <h3 class="cf-h">Summary</h3>
-        <p>${esc(localizeFindingText(f.plain))}</p></section>`:""}
+      <div class="cf-col cf-record">
+      <section class="cf-sec cf-ev-sec">
+        <h3 class="cf-h">Evidence <span class="cf-h-n${(f.evidence_refs||[]).length?"":" zero"}">${(f.evidence_refs||[]).length}</span></h3>
+        <div class="cf-ev-wrap">${evidenceHtml(f)}</div>
+      </section>
 
+      <section class="cf-sec">
+        <h3 class="cf-h">Verdict</h3>
+        ${verdictHtml(f, x.verdict, x.validatorError, x.loading)}
+      </section>
+
+      <section class="cf-sec">
+        <h3 class="cf-h">Source → sink</h3>
+        ${x.s2s}
+      </section>
+
+      <section class="cf-sec">
+        <h3 class="cf-h">Location</h3>
+        <dl class="kv-grid">
+          ${currentTargetName()?`<dt>Binary</dt><dd class="mono">${esc(currentTargetName())}</dd>`:""}
+          ${f.location?`<dt>Function / address</dt><dd class="mono wrap">${esc(f.location)}</dd>`:`<dt>Function / address</dt><dd class="cf-unknown">not resolved</dd>`}
+          ${f.vuln_type?`<dt>Class</dt><dd>${esc(f.vuln_type)}</dd>`:""}
+          ${f.evidence_source?`<dt>Discovered by</dt><dd>${esc(f.evidence_source)}</dd>`:""}
+        </dl>
+      </section>
+      </div>
+
+      <div class="cf-col cf-argument">
       ${f.description?`<section class="cf-sec">
         <h3 class="cf-h">Technical analysis</h3>
         <p>${esc(localizeFindingText(f.description))}</p></section>`:""}
@@ -2549,33 +3055,13 @@ async function openFinding(idx){
 
       ${f.references?`<section class="cf-sec">
         <h3 class="cf-h">References</h3><p class="wrap">${esc(Array.isArray(f.references)?f.references.join(", "):String(f.references))}</p></section>`:""}
-      </div>
 
-      <div class="cf-col">
-      <section class="cf-sec">
-        <h3 class="cf-h">Location</h3>
-        <dl class="kv-grid">
-          ${currentTargetName()?`<dt>Binary</dt><dd class="mono">${esc(currentTargetName())}</dd>`:""}
-          ${f.location?`<dt>Function / address</dt><dd class="mono wrap">${esc(f.location)}</dd>`:`<dt>Function / address</dt><dd class="cf-unknown">not resolved</dd>`}
-          ${f.vuln_type?`<dt>Class</dt><dd>${esc(f.vuln_type)}</dd>`:""}
-          ${f.evidence_source?`<dt>Discovered by</dt><dd>${esc(f.evidence_source)}</dd>`:""}
-        </dl>
-      </section>
+      ${reportPlacementHtml(f, x.verdict)}
+      ${modelTextHtml(f)}
 
-      <section class="cf-sec">
-        <h3 class="cf-h">Source → sink</h3>
-        ${extra.s2s}
-      </section>
-
-      <section class="cf-sec">
-        <h3 class="cf-h">Evidence</h3>
-        ${evidenceHtml(f)}
-      </section>
-
-      <section class="cf-sec">
-        <h3 class="cf-h">Validation</h3>
-        ${extra.validation}
-      </section>
+      ${f.plain?`<section class="cf-sec cf-plain">
+        <h3 class="cf-h">Summary</h3>
+        <p>${esc(localizeFindingText(f.plain))}</p></section>`:""}
 
       ${relatedHtml(f)?`<section class="cf-sec">${relatedHtml(f)}</section>`:""}
       </div>
@@ -2583,11 +3069,14 @@ async function openFinding(idx){
 
       ${reviewFooterHtml(f, idx)}
     </article>`;
+  };
 
-  body.innerHTML=shell({
-    s2s:`<p class="cf-note">Loading dataflow candidates…</p>`,
-    validation:`<p class="cf-note">Loading validation verdict…</p>`,
-  });
+  const loadingView={verdict:null, validatorError:null, loading:true,
+    s2s:`<p class="cf-note">Loading dataflow candidates…</p>`};
+  const keepScroll=body.dataset.fidx===String(idx) ? body.scrollTop : 0;
+  body.innerHTML=shell(loadingView);
+  body.dataset.fidx=String(idx);
+  body.scrollTop=keepScroll;
   modal.hidden=false;
   const card=modal.querySelector(".modal-card");
   if(card) card.classList.add("wide");
@@ -2599,18 +3088,91 @@ async function openFinding(idx){
       b.onclick=()=>openFinding(Number(b.dataset.openFinding));
     });
     bindReview(body, idx);
+    bindCaseEvidence(body, idx);
   };
   bind();
 
+  const fetched=ensureEvidenceFor(f);
   const aux=await ensureFindingAux();
-  if(modal.hidden) return;                      // the operator closed it while we were loading
-  const verdict=aux.validator && aux.validator.results
-    ? aux.validator.results[idx] || null : null;
+  await fetched;
+  if(modal.hidden) return;                       // the operator closed it while we were loading
+  if(body.dataset.fidx!==String(idx)) return;    // another case file was opened meanwhile
+  if(findingsData[idx]!==f){
+    // A `finding` event (or a refresh, which can reorder the list) replaced the record while
+    // we were loading: show the stored one, found by its key, not by its old position.
+    const now=findingKeyIdx.get(findingKey(f));
+    if(now!=null && findingsData[now]) openFinding(now);
+    return;
+  }
+  const top=body.scrollTop;
   body.innerHTML=shell({
-    s2s: sourceSinkHtml(f, aux.chains, aux.chainsError),
-    validation: validationHtml(f, verdict, aux.validatorError),
+    verdict: verdictFor(f, aux.validator), validatorError: aux.validatorError, loading:false,
+    s2s: sourceSinkHtml(f, aux.chains, aux.chainsError, locatedRows()),
   });
+  body.scrollTop=top;
   bind();
+  // The list's engine marker and "Engine disagrees" filter read the same verdicts.
+  renderFindings();
+}
+
+/* Re-render only the evidence section (an expanded row, a loaded output): the decision form and
+   the scroll position stay as they are. */
+function rerenderCaseEvidence(body, idx){
+  const f=findingsData[idx]; if(!f) return;
+  const wrap=body.querySelector(".cf-ev-wrap"); if(!wrap) return;
+  wrap.innerHTML=evidenceHtml(f);
+  bindUncite(wrap, body, idx);
+  bindCaseEvidence(body, idx);
+}
+async function loadFullOutput(body, idx, eid){
+  // The case file this was asked from: the answer is written there or nowhere.
+  const pid=sessionId, st=_cf, key=st.key;
+  st.full.set(eid, {state:"loading", pid});
+  rerenderCaseEvidence(body, idx);
+  let entry;
+  try{
+    const r=await api(`/api/projects/${pid}/evidence/${encodeURIComponent(eid)}/raw`);
+    entry={state:"ok", pid, text:String(r.text||""), chars:Number(r.chars)||String(r.text||"").length, complete:r.complete!==false};
+  }catch(e){
+    entry=e.code==="raw_not_kept" ? {state:"missing", pid} : {state:"error", pid, err:apiStatusLine(e)};
+  }
+  // A project switch (or another case file) meanwhile replaced the state: the answer is dropped,
+  // and nothing is left "loading" in the state now shown.
+  if(_cf!==st || st.key!==key || sessionId!==pid) return;
+  st.full.set(eid, entry);
+  const f=findingsData[idx];
+  if(f && String(sessionId)+"\u0000"+findingKey(f)===key && !$("#findingModal").hidden) rerenderCaseEvidence(body, idx);
+}
+function outputTextOf(eid){
+  const full=cfFullOf(eid);
+  if(full && full.state==="ok") return full.text;
+  const e=evidenceById(eid);
+  return e ? String(e.raw_excerpt||"") : "";
+}
+function bindCaseEvidence(body, idx){
+  const wrap=body.querySelector(".cf-ev-wrap"); if(!wrap) return;
+  const say=(text)=>{ _cf.msg=text; const m=wrap.querySelector(".cf-ev-msg"); if(m) m.textContent=text; };
+  wrap.querySelectorAll("[data-ev-toggle]").forEach(b=>{ b.onclick=()=>{
+    const id=b.dataset.evToggle;
+    if(_cf.open.has(id)) _cf.open.delete(id); else _cf.open.add(id);
+    rerenderCaseEvidence(body, idx);
+    const again=body.querySelector(`[data-ev-toggle="${CSS.escape(id)}"]`); if(again) again.focus();
+  }; });
+  wrap.querySelectorAll("[data-ev-lines]").forEach(b=>{ b.onclick=()=>{
+    const id=b.dataset.evLines;
+    if(_cf.lines.has(id)) _cf.lines.delete(id); else _cf.lines.add(id);
+    rerenderCaseEvidence(body, idx);
+  }; });
+  wrap.querySelectorAll("[data-ev-full]").forEach(b=>{ b.onclick=()=>loadFullOutput(body, idx, b.dataset.evFull); });
+  wrap.querySelectorAll("[data-ev-copy]").forEach(b=>{ b.onclick=async()=>{
+    const id=b.dataset.evCopy;
+    try{ await navigator.clipboard.writeText(outputTextOf(id)); say(`${id}: output copied.`); }
+    catch(e){ say(`${id}: the browser refused the copy. Select the text and copy it instead.`); }
+  }; });
+  wrap.querySelectorAll("[data-ev-dl]").forEach(b=>{ b.onclick=()=>{
+    const id=b.dataset.evDl;
+    downloadText(outputTextOf(id), `${id}.txt`, "text/plain");
+  }; });
 }
 
 /* findings filter wiring */
@@ -2621,7 +3183,23 @@ async function openFinding(idx){
   if(sv) sv.addEventListener("change",e=>{ findingFilter.severity=e.target.value; renderFindings(); });
   const cl=$("#fClass");
   if(cl) cl.addEventListener("change",e=>{ findingFilter.cls=e.target.value; renderFindings(); });
+  const en=$("#fEngine");
+  if(en) en.addEventListener("click",()=>{
+    findingFilter.engine=!findingFilter.engine;
+    // The marker and the filter read the current engine review: load it once if needed.
+    if(findingFilter.engine && sessionId && _findingAux.forSession!==sessionId) ensureVerdicts().then(()=>renderFindings());
+    renderFindings();
+  });
 }
+/* A finding named by title and location (report placement, cited-by): opened by its key. */
+document.addEventListener("click",(e)=>{
+  const b=e.target.closest("[data-open-key]");
+  if(!b) return;
+  const idx=findingKeyIdx.get(b.dataset.openKey);
+  if(idx==null) return;
+  if(!$("#view-findings").classList.contains("active") && b.closest("#view-evidence")) switchTab("findings");
+  openFinding(idx);
+});
 
 function currentTargetName(){
   const el=$("#targetPath");
@@ -2855,7 +3433,7 @@ async function refreshFindingsFromServer(){
   findingsData.length=0; findingKeyIdx.clear();
   (p.findings||[]).forEach(f=>addFinding(f,true));
   leadsData=p.leads||[];
-  _findingAux.forSession=null;
+  staleFindingAux();
   renderFindings();
   if(typeof invalidatePaletteIndex==="function") invalidatePaletteIndex();
   if(typeof loadAssessment==="function") loadAssessment();
@@ -2959,21 +3537,26 @@ function rerenderReview(body, idx){
   const block=body.querySelector(".cf-review");
   const fresh=reviewBlockHtml(f, idx);
   if(block) block.outerHTML=fresh;
-  else if(fresh){ const head=body.querySelector(".cf-head"); if(head) head.insertAdjacentHTML("afterend", fresh); }
+  else if(fresh){ const head=body.querySelector(".cf-strip")||body.querySelector(".cf-head"); if(head) head.insertAdjacentHTML("afterend", fresh); }
   bindReview(body, idx);
   const ask=$("#askFinding");
   if(ask) ask.onclick=()=>{ $("#findingModal").hidden=true; askFindingDetail(f); };
+}
+/* "Remove as wrongly cited" / "Cite again" in `scope` (the case file, or its evidence section
+   after it is redrawn on its own). */
+function bindUncite(scope, body, idx){
+  scope.querySelectorAll("[data-uncite]").forEach(b=>{
+    b.onclick=()=>{ _rv=Object.assign(rvFresh(idx), {decision:"uncite", evidenceId:b.dataset.uncite}); rerenderReview(body, idx); focusReason(body); };
+  });
+  scope.querySelectorAll("[data-recite]").forEach(b=>{
+    b.onclick=()=>{ _rv=Object.assign(rvFresh(idx), {decision:"recite", evidenceId:b.dataset.recite}); rerenderReview(body, idx); focusReason(body); };
+  });
 }
 function bindReview(body, idx){
   body.querySelectorAll("[data-rv]").forEach(b=>{
     b.onclick=()=>{ _rv=Object.assign(rvFresh(idx), {decision:b.dataset.rv}); rerenderReview(body, idx); focusReason(body); };
   });
-  body.querySelectorAll("[data-uncite]").forEach(b=>{
-    b.onclick=()=>{ _rv=Object.assign(rvFresh(idx), {decision:"uncite", evidenceId:b.dataset.uncite}); rerenderReview(body, idx); focusReason(body); };
-  });
-  body.querySelectorAll("[data-recite]").forEach(b=>{
-    b.onclick=()=>{ _rv=Object.assign(rvFresh(idx), {decision:"recite", evidenceId:b.dataset.recite}); rerenderReview(body, idx); focusReason(body); };
-  });
+  bindUncite(body, body, idx);
   if(_rv.idx===idx && _rv.decision && !_reviewerAsked){
     loadReviewerName().then(()=>{ if(_rv.idx===idx && _rv.decision && !_rv.busy && _reviewerName==="") rerenderReview(body, idx); });
   }
@@ -3031,7 +3614,7 @@ async function submitReview(body, idx){
     const r=await api(`/api/projects/${pid}/findings/${encodeURIComponent(f.id||"")}/review`, {json:payload});
     if(sessionId!==pid) return;
     findingsData[idx]=r.finding;
-    _findingAux.forSession=null;              // validator verdicts are per finding: read again
+    staleFindingAux();                        // validator verdicts are per finding: read again
     _rv=Object.assign(rvFresh(idx), {done:{text:outcomeText(r.outcome||{}, r.finding), capped:!!(r.outcome&&r.outcome.capped)}});
     renderFindings();
     if(typeof loadAssessment==="function") loadAssessment();
@@ -3062,8 +3645,10 @@ function handle(e){
     case "tools_loaded": addNote(`Loaded ${e.count} tools`+(e.tools&&e.tools.length?": "+e.tools.join(", "):"")); break;
     case "consult": addKnowledge(e); break;
     case "ctx_warning": addNote(`Context at ${Math.round(e.pct*100)}% of ${e.ctx} tokens — truncation is possible.`,"warn"); break;
-    case "finding": addFinding(e.finding||{}); break;
-    case "evidence": if(e.evidence){ evidenceData.push(e.evidence); setEcount(evidenceData.length); if($("#view-evidence").classList.contains("active")) renderEvidence($("#evSearch")?$("#evSearch").value:""); } break;
+    // A new or changed finding, or new evidence, changes the engine's review: the next case file
+    // asks the validator again instead of showing the verdict it read before.
+    case "finding": staleFindingAux(); addFinding(e.finding||{}); break;
+    case "evidence": if(e.evidence){ staleFindingAux(); evidenceData.push(e.evidence); setEcount(evidenceData.length); syncCitedBy(); if($("#view-evidence").classList.contains("active")) renderEvidence($("#evSearch")?$("#evSearch").value:""); } break;
     case "usage": renderUsage(e.summary, e.last); break;
     case "tool_call": if(e.meta){endAssistant();break;} addTool(e); break;
     case "tool_result": {
