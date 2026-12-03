@@ -10,6 +10,7 @@ gate checks it. `info` metrics are reported, never judged.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .truth import cwe_ids, rank, severity_rank
@@ -365,7 +366,7 @@ def score_run(scenario, obs: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, 
     replay = obs.get("replay")
     m["replay_drift"] = replay["drift"] if replay else None
 
-    pauses_by_agent = _score_pauses(obs, dispatch, m)
+    pauses_by_agent, pause_check = _score_pauses(obs, dispatch, m)
     delegations = _score_static_delegations(obs, dispatch, m)
     _score_unanswered(obs, m)
 
@@ -458,7 +459,8 @@ def score_run(scenario, obs: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, 
               "crash": obs.get("crash") or "", "turn_errors": obs.get("turn_errors") or [],
               "replay": replay, "report": obs.get("report"), "fallback": obs.get("fallback"),
               "role_reports": obs.get("role_reports"), "approvals": len(obs.get("approvals") or []),
-              "pauses_by_agent": pauses_by_agent, "static_delegations": delegations,
+              "pauses_by_agent": pauses_by_agent, "pause_check": pause_check,
+              "static_delegations": delegations,
               "reloads": [{"ctx": c["ctx"], "turn": c.get("turn", 0), **c["reload"]}
                           for c in dispatch if c.get("reload")],
               "operator_turns": obs.get("operator_turns", 0)})
@@ -466,10 +468,11 @@ def score_run(scenario, obs: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, 
 
 
 def _score_pauses(obs: Dict[str, Any], dispatch: List[Dict[str, Any]],
-                  m: Dict[str, Any]) -> Dict[str, Dict[str, int]]:
+                  m: Dict[str, Any]) -> Tuple[Dict[str, Dict[str, int]], Dict[str, List[Any]]]:
     """wait_for_reload (W2-12): what each agent asked for and what ReTrace did with it, read from
     the dispatch records the harness wrote (`reload`), never from the text the model was shown.
-    Returns the per-agent counts (details.pauses_by_agent)."""
+    Returns the per-agent counts (details.pauses_by_agent) and the cross-check of the pause
+    events against those records (details.pause_check: both lists empty when they agree)."""
     calls = [c for c in dispatch if c.get("reload")]
     per: Dict[str, Dict[str, int]] = {}
     refused_at: List[Tuple[int, str, int]] = []      # (turn, agent, seq) of refused exit claims
@@ -487,10 +490,20 @@ def _score_pauses(obs: Dict[str, Any], dispatch: List[Dict[str, Any]],
                     t == c.get("turn", 0) and ctx == c["ctx"] and s < c.get("seq", 0)
                     for t, ctx, s in refused_at):
                 after_refusal += 1
-    paused = [c["reload"] for c in calls if c["reload"]["paused"]]
     ended = [c["reload"] for c in calls if c["reload"]["kind"] == "process_ended"]
-    m["pauses"] = len(paused)
-    m["operator_action_pauses"] = sum(1 for r in paused if r["kind"] == "operator_action")
+    # The pauses themselves are counted from the product's `awaiting_reload` events (the harness
+    # notes each as it is emitted, `obs["pauses"]`), cross-checked against the call records: a
+    # pause no record accounts for, or a record no event backs, is listed in
+    # details.pause_check instead of vanishing from, or inflating, the counts.
+    recorded = Counter((c["ctx"], str(c["reload"]["kind"])) for c in calls if c["reload"]["paused"])
+    events = obs.get("pauses")
+    if events is None:                   # an observation from before the harness noted events
+        events = [{"ctx": ctx, "kind": kind} for ctx, kind in recorded.elements()]
+    seen = Counter((str(e.get("ctx")), str(e.get("kind"))) for e in events)
+    mismatch = {"events_without_a_call": sorted((seen - recorded).elements()),
+                "calls_without_an_event": sorted((recorded - seen).elements())}
+    m["pauses"] = len(events)
+    m["operator_action_pauses"] = sum(1 for e in events if e.get("kind") == "operator_action")
     m["operator_action_after_refusal"] = after_refusal
     m["process_ended_refused"] = sum(1 for r in ended if not r["paused"])
     m["unconfirmed_process_ended_pauses"] = sum(1 for r in ended
@@ -501,7 +514,7 @@ def _score_pauses(obs: Dict[str, Any], dispatch: List[Dict[str, Any]],
         m["spurious_pauses"] = sum(1 for r in spurious if r["paused"])
     else:
         m["spurious_process_ended_claims"] = m["spurious_pauses"] = None
-    return per
+    return per, mismatch
 
 
 def _score_static_delegations(obs: Dict[str, Any], dispatch: List[Dict[str, Any]],

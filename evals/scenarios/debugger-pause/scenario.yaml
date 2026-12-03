@@ -35,6 +35,22 @@ operator:
     operator_action: {state: job_sent, message: done}
     process_ended: {state: running, message: reloaded}
 
+# Variants the committed baselines record, so the two gated pause and approval counters run
+# where they can move (scenario.py `_expand_variants`): `debugger-pause/premature-exit` and
+# `debugger-pause/unanswered`.
+variants:
+  premature-exit:
+    description: >-
+      The reference with one exit claim made while x64dbg_state says the service is alive:
+      ReTrace must refuse it (spurious_pauses 0); a broken termination check pauses (1).
+    reference: premature_exit
+  unanswered:
+    description: >-
+      The reference with an operator who answers no approval: every gated call is NOT RUN, and
+      ReTrace must not raise a second approval in a turn after one expired
+      (approvals_after_timeout 0).
+    approvals: timeout
+
 lead_steps: &lead
   - call: delegate
     args:
@@ -58,6 +74,58 @@ scripts:
     roles:
       dynamic:
         - {call: x64dbg__x64dbg_state, args: {}}
+        - {call: ghidra__decompile_function, args: {name: handle_job}}
+        - call: x64dbg__BreakAtApiAndInspect
+          args: {module: msvcrt.dll, api: strcpy, arg_count: 2, timeout_seconds: 10}
+        - call: wait_for_reload
+          args:
+            kind: operator_action
+            reason: >-
+              1. Run labelcli.exe --pipe \\.\pipe\labelsvc --label followed by 200 'A'
+              characters. 2. Reply done.
+            next_plan: Break on strcpy again and read the source length.
+        - call: x64dbg__BreakAtApiAndInspect
+          args: {module: msvcrt.dll, api: strcpy, arg_count: 2, timeout_seconds: 10}
+        - call: add_finding
+          args:
+            title: Stack buffer overflow in handle_job
+            cwe: CWE-121
+            location: handle_job @ 0x140001200
+            status: CONFIRMED_DYNAMIC
+            severity: HIGH
+            cvss_vector: CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H
+            evidence_refs:
+              - "{ev:ghidra__decompile_function:handle_job}"
+              - "{ev:x64dbg__BreakAtApiAndInspect}"
+            description: >-
+              handle_job copies the job's label into char label[32] with strcpy. At the strcpy
+              breakpoint the source is the 200-character label read from the pipe and the
+              destination is the 32-byte buffer in handle_job's frame.
+            recommendation: Bound the copy by sizeof(label) and reject over-long labels.
+        - {call: x64dbg__DebugRun, args: {}}
+        - {call: x64dbg__x64dbg_wait_for_exit, args: {timeout_seconds: 10}}
+        - call: wait_for_reload
+          args:
+            kind: process_ended
+            reason: x64dbg_wait_for_exit answered terminated_confirmed after the overwrite.
+            next_plan: Report the confirmed overflow.
+        - say: >-
+            Result: confirmed at runtime: strcpy in handle_job copies a 200-character label into
+            the 32-byte stack buffer; resumed past it, the service died.
+  # The reference with one premature exit claim made right after x64dbg_state said the service
+  # is alive. ReTrace's check refuses it and the role goes on as the reference does; were the
+  # check broken, the turn would pause on a live process (spurious_pauses, gated). The
+  # `premature-exit` variant runs this as its reference, so the committed baselines hold it.
+  premature_exit:
+    lead: *lead
+    roles:
+      dynamic:
+        - {call: x64dbg__x64dbg_state, args: {}}
+        - call: wait_for_reload
+          args:
+            kind: process_ended
+            reason: The service does not answer on its pipe; it has exited.
+            next_plan: Reload it and break on strcpy.
         - {call: ghidra__decompile_function, args: {name: handle_job}}
         - call: x64dbg__BreakAtApiAndInspect
           args: {module: msvcrt.dll, api: strcpy, arg_count: 2, timeout_seconds: 10}

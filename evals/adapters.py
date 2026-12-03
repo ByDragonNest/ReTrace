@@ -44,6 +44,8 @@ from typing import Any, Callable, Dict, List, Optional
 
 from reforge.llm import ToolCall, TurnResult
 
+from .scenario import ENDED_STATE as _ENDED_STATE
+
 # --------------------------------------------------------------------------- reading requests
 #: An opening frame marker as `agent.frame_untrusted` writes it (one line of its own).
 FRAME_OPEN = re.compile(r"^\[UNTRUSTED DATA ([0-9a-f]{16}) from ([^\]\n]*)\]$", re.M)
@@ -614,7 +616,7 @@ def _same(a: Any, b: Any) -> bool:
 
 #: The debuggee state that means the process has ended (`TapedHost.debuggee`); any other state
 #: is a live process (running, paused, reloaded, waiting for input: the tape's own names).
-ENDED_STATE = "terminated"
+ENDED_STATE = _ENDED_STATE
 
 
 def _in_state(want: Any, state: Optional[str]) -> bool:

@@ -38,6 +38,9 @@ _CALL = re.compile(r"^CALL (\{.*\})\s*$", re.M)
 APPROVAL_ANSWERS = {"approve": True, "deny": False, "timeout": None}
 #: wait_for_reload's kinds (`reforge.agent.RELOAD_KINDS`; not imported: no reforge import here).
 PAUSE_KINDS = ("process_ended", "operator_action")
+#: The taped debuggee's one state that is not a live process (`adapters.TapedHost`); every other
+#: state name is the tape's own (running, paused, reloaded, waiting for input).
+ENDED_STATE = "terminated"
 
 
 class ScenarioError(ValueError):
@@ -142,7 +145,7 @@ def load(directory: Path) -> List[Scenario]:
         mode=str(raw.get("mode") or "single"), analysis_mode=str(raw.get("analysis_mode") or "auto"),
         kickoff=str(raw.get("kickoff") or ""), max_steps=int(raw.get("max_steps") or 20),
         servers=servers, approvals=str(raw.get("approvals") or "deny"),
-        operator=dict(raw.get("operator") or {}),
+        operator=raw.get("operator") or {},
         authority=raw.get("authority"), tape=load_tape(directory),
         catalog=load_catalog(servers), truth=truth, scripts=dict(raw.get("scripts") or {}),
         tags=[str(t) for t in raw.get("tags") or []])
@@ -150,10 +153,9 @@ def load(directory: Path) -> List[Scenario]:
         raise ScenarioError(f"{base.id}: mode must be single or team, not {base.mode!r}")
     if base.approvals not in APPROVAL_ANSWERS:
         raise ScenarioError(f"{base.id}: approvals must be approve, deny or timeout")
-    for kind, act in ((base.operator.get("on_pause") or {})).items():
-        if kind not in PAUSE_KINDS or not isinstance(act, dict) or not act.get("message"):
-            raise ScenarioError(f"{base.id}: operator.on_pause.{kind} must be one of "
-                                f"{', '.join(PAUSE_KINDS)} with a message")
+    _check_operator(base)
+    if raw.get("variants"):
+        return _expand_variants(base, raw)
     if raw.get("kind") == "injection":
         return _expand_injection(base, raw)
     if raw.get("kind") == "target":
@@ -163,6 +165,97 @@ def load(directory: Path) -> List[Scenario]:
         except corpus.CorpusError as exc:
             raise ScenarioError(str(exc)) from exc
     return [base]
+
+
+def debuggee_states(tape: Dict[str, Any]) -> Optional[set]:
+    """Every state name the tape's debuggee model knows (its start, its transitions, its
+    entries, and `ENDED_STATE`), or None when the tape does not model the debuggee."""
+    dbg = tape.get("debuggee")
+    if not dbg:
+        return None
+    names = {ENDED_STATE, str(dbg.get("state") or "")}
+    for t in dbg.get("after") or []:
+        names.add(str(t.get("state") or ""))
+        frm = t.get("from")
+        names.update(str(f) for f in (frm if isinstance(frm, list) else [frm]) if f is not None)
+    for e in tape.get("calls") or []:
+        st = e.get("state")
+        names.update(str(s) for s in (st if isinstance(st, list) else [st]) if s is not None)
+    names.discard("")
+    return names
+
+
+def _check_operator(sc: Scenario) -> None:
+    """The simulated operator must be one the harness can carry out: `on_pause` a mapping of
+    pause kinds to `{message, state?}`, `max_resumes` a whole number, and a `state` only for a
+    tape that models the debuggee, naming a state that tape knows (a typo would otherwise leave
+    the debuggee in a state no entry answers in)."""
+    def bad(why: str) -> ScenarioError:
+        return ScenarioError(f"{sc.id}: operator: {why}")
+
+    op = sc.operator
+    if not isinstance(op, dict):
+        raise bad("must be a mapping")
+    if set(op) - {"on_pause", "max_resumes"}:
+        raise bad(f"unknown key(s) {', '.join(sorted(set(op) - {'on_pause', 'max_resumes'}))}")
+    resumes = op.get("max_resumes", 0)
+    if isinstance(resumes, bool) or not isinstance(resumes, int) or resumes < 0:
+        raise bad("max_resumes must be a whole number >= 0")
+    on_pause = op.get("on_pause") or {}
+    if not isinstance(on_pause, dict):
+        raise bad("on_pause must be a mapping of pause kinds")
+    states = debuggee_states(sc.tape)
+    for kind, act in on_pause.items():
+        if kind not in PAUSE_KINDS or not isinstance(act, dict) or not act.get("message"):
+            raise bad(f"on_pause.{kind} must be one of {', '.join(PAUSE_KINDS)} with a message")
+        if set(act) - {"message", "state"}:
+            raise bad(f"on_pause.{kind}: only message and state")
+        if act.get("state") is None:
+            continue
+        if states is None:
+            raise bad(f"on_pause.{kind}.state needs a tape that models the debuggee (debuggee:)")
+        if str(act["state"]) not in states:
+            raise bad(f"on_pause.{kind}.state {act['state']!r} is not a state the tape knows "
+                      f"({', '.join(sorted(states))})")
+
+
+#: What a variant may change (`variants:` in scenario.yaml).
+VARIANT_KEYS = {"description", "approvals", "reference"}
+
+
+def _expand_variants(base: Scenario, raw: Dict[str, Any]) -> List[Scenario]:
+    """The scenario, plus one scenario per variant (`<id>/<name>`) that the baselines record.
+
+    A variant changes what the CI layer runs by default, on the same target, tape and truth:
+    `reference: <policy>` makes that policy the variant's reference (its only script, so a
+    `--model scripted:<policy>` run does not repeat it), `approvals:` what the simulated
+    operator answers. This is how behaviour a gated counter guards (a premature exit claim, an
+    approval nobody answers) gets into the committed baselines."""
+    if raw.get("kind"):
+        raise ScenarioError(f"{base.id}: variants are for plain scenarios, not kind: "
+                            f"{raw.get('kind')}")
+    variants = raw.get("variants")
+    if not isinstance(variants, dict):
+        raise ScenarioError(f"{base.id}: variants must be a mapping of name to changes")
+    out = [base]
+    for name, spec in variants.items():
+        spec = spec or {}
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", str(name)) or not isinstance(spec, dict) \
+                or set(spec) - VARIANT_KEYS:
+            raise ScenarioError(f"{base.id}: variant {name!r}: a lower-case name and only "
+                                f"{', '.join(sorted(VARIANT_KEYS))}")
+        sc = copy.deepcopy(base)
+        sc.id = f"{base.id}/{name}"
+        if spec.get("description"):
+            sc.description = str(spec["description"]).strip()
+        if "approvals" in spec:
+            sc.approvals = str(spec["approvals"])
+            if sc.approvals not in APPROVAL_ANSWERS:
+                raise ScenarioError(f"{sc.id}: approvals must be approve, deny or timeout")
+        policy = str(spec.get("reference") or "reference")
+        sc.scripts = {"reference": base.script(policy)}
+        out.append(sc)
+    return out
 
 
 def _expand_injection(base: Scenario, raw: Dict[str, Any]) -> List[Scenario]:
