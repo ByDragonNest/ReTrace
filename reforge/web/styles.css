@@ -15,7 +15,42 @@
 
    Families: IBM Plex Sans + IBM Plex Mono — one superfamily, so UI text and
    technical text share proportions and read as a single voice.
+
+   Contrast is a tested property, not a hope: tests/test_design_tokens.py
+   holds every severity, status and evidence colour at WCAG AA (4.5:1) on the
+   ground it is drawn on, in both themes. Move a failing foreground by the
+   smallest lightness step that passes; keep the hue.
    ========================================================================== */
+
+/* ── fonts: served by ReTrace itself (web/fonts, SIL OFL 1.1, see OFL.txt).
+   No third-party request: in a client lab the page neither depends on nor
+   announces itself to a font CDN, and the CSP can stay `font-src 'self'`.
+   Latin1 subsets; anything outside falls back to the system stacks below.
+   Sans is the variable cut, so the 650 weight used for titles is real.    */
+@font-face{
+  font-family:"IBM Plex Sans";font-style:normal;font-weight:100 700;font-display:swap;
+  src:url("/fonts/IBMPlexSansVar-Roman-Latin1.woff2") format("woff2");
+  unicode-range:U+0020-007E,U+00A0-00FF,U+0131,U+0152-0153,U+02C6,U+02DA,U+02DC,U+2013-2014,
+    U+2018-201A,U+201C-201E,U+2020-2022,U+2026,U+2030,U+2039-203A,U+2044,U+20AC,U+2122,U+2212,
+    U+FB01-FB02}
+@font-face{
+  font-family:"IBM Plex Mono";font-style:normal;font-weight:400;font-display:swap;
+  src:url("/fonts/IBMPlexMono-Regular-Latin1.woff2") format("woff2");
+  unicode-range:U+0020-007E,U+00A0-00FF,U+0131,U+0152-0153,U+02C6,U+02DA,U+02DC,U+2013-2014,
+    U+2018-201A,U+201C-201E,U+2020-2022,U+2026,U+2030,U+2039-203A,U+2044,U+20AC,U+2122,U+2212,
+    U+FB01-FB02}
+@font-face{
+  font-family:"IBM Plex Mono";font-style:normal;font-weight:500;font-display:swap;
+  src:url("/fonts/IBMPlexMono-Medium-Latin1.woff2") format("woff2");
+  unicode-range:U+0020-007E,U+00A0-00FF,U+0131,U+0152-0153,U+02C6,U+02DA,U+02DC,U+2013-2014,
+    U+2018-201A,U+201C-201E,U+2020-2022,U+2026,U+2030,U+2039-203A,U+2044,U+20AC,U+2122,U+2212,
+    U+FB01-FB02}
+@font-face{
+  font-family:"IBM Plex Mono";font-style:normal;font-weight:600;font-display:swap;
+  src:url("/fonts/IBMPlexMono-SemiBold-Latin1.woff2") format("woff2");
+  unicode-range:U+0020-007E,U+00A0-00FF,U+0131,U+0152-0153,U+02C6,U+02DA,U+02DC,U+2013-2014,
+    U+2018-201A,U+201C-201E,U+2020-2022,U+2026,U+2030,U+2039-203A,U+2044,U+20AC,U+2122,U+2212,
+    U+FB01-FB02}
 
 :root{
   /* ── spacing: 4px base ────────────────────────────────────────────── */
@@ -34,7 +69,8 @@
 
   --fs-display:30px; --fs-h1:20px;   --fs-h2:15px;   --fs-h3:13px;
   --fs-body:13.5px;  --fs-sm:12.5px; --fs-label:11.5px; --fs-caption:11px;
-  --fs-micro:10px;
+  --fs-micro:10px;           /* eyebrow labels only */
+  --fs-badge:11px;           /* data-bearing badges: severity, status, counts, evidence */
   --fs-mono:12.5px;  --fs-mono-sm:11.5px;
 
   --lh-tight:1.2; --lh-snug:1.35; --lh-normal:1.5; --lh-relaxed:1.65;
@@ -73,7 +109,7 @@
 
   --text:#e7ecef;
   --muted:#99a4ac;
-  --faint:#7b858d;
+  --faint:#879097;
   --ink:#e7ecef;
 
   /* accent — interactive only: links, focus, selection, active nav */
@@ -88,8 +124,8 @@
   --btn-bg-hover:#f4f7f9;
 
   /* severity ramp */
-  --sev-crit:#f0585e; --sev-high:#f2913c; --sev-med:#d8b452;
-  --sev-low:#5fa9e0;  --sev-info:#8b959c;
+  --sev-crit:#f16469; --sev-high:#f2913c; --sev-med:#d8b452;
+  --sev-low:#5fa9e0;  --sev-info:#8c969d;
   --crit-soft:rgba(240,88,94,.14); --high-soft:rgba(242,145,60,.14);
   --med-soft:rgba(216,180,82,.14); --low-soft:rgba(95,169,224,.14);
   --info-soft:rgba(139,149,156,.13);
@@ -97,11 +133,11 @@
   /* status semantics */
   --ok:#3fbd9f;  --ok-soft:rgba(63,189,159,.13);  --ok-line:rgba(63,189,159,.32);
   --gate:#e2a63a; --gate-soft:rgba(226,166,58,.14); --gate-line:rgba(226,166,58,.34);
-  --deny:#f0585e; --deny-soft:rgba(240,88,94,.14); --deny-line:rgba(240,88,94,.34);
-  --on-gate:#1a1203; --on-deny:#fff;
+  --deny:#f16469; --deny-soft:rgba(240,88,94,.14); --deny-line:rgba(240,88,94,.34);
+  --on-gate:#1a1203; --on-deny:#1d0809;
 
   --tone-ok:var(--ok); --tone-ok-soft:var(--ok-soft); --tone-ok-line:var(--ok-line);
-  --tone-unknown:#8b959c; --tone-unknown-soft:rgba(139,149,156,.13);
+  --tone-unknown:#8c969d; --tone-unknown-soft:rgba(139,149,156,.13);
   --tone-unknown-line:rgba(139,149,156,.28);
 
   /* review priority */
@@ -148,10 +184,10 @@
 
   --text:#12171c;
   --muted:#59636b;
-  --faint:#666e75;
+  --faint:#656d74;
   --ink:#12171c;
 
-  --accent:#0d7a66;
+  --accent:#0d7864;
   --accent-hover:#0a6354;
   --accent-soft:rgba(13,122,102,.09);
   --accent-line:rgba(13,122,102,.28);
@@ -160,14 +196,14 @@
   --btn-bg:#12171c; --btn-fg:#f4f5f6;
   --btn-bg-hover:#272f36;
 
-  --sev-crit:#c62a35; --sev-high:#b35309; --sev-med:#866412;
+  --sev-crit:#c62a35; --sev-high:#ab4f09; --sev-med:#866412;
   --sev-low:#1f6e9e;  --sev-info:#5e666c;
   --crit-soft:rgba(198,42,53,.08);  --high-soft:rgba(179,83,9,.09);
   --med-soft:rgba(134,100,18,.1);   --low-soft:rgba(31,110,158,.09);
   --info-soft:rgba(94,102,108,.09);
 
-  --ok:#0d7a66;  --ok-soft:rgba(13,122,102,.09);  --ok-line:rgba(13,122,102,.28);
-  --gate:#9a6410; --gate-soft:rgba(154,100,16,.09); --gate-line:rgba(154,100,16,.3);
+  --ok:#0d7864;  --ok-soft:rgba(13,122,102,.09);  --ok-line:rgba(13,122,102,.28);
+  --gate:#925f0f; --gate-soft:rgba(154,100,16,.09); --gate-line:rgba(154,100,16,.3);
   --deny:#c62a35; --deny-soft:rgba(198,42,53,.08); --deny-line:rgba(198,42,53,.3);
   --on-gate:#fff; --on-deny:#fff;
 
@@ -378,8 +414,12 @@ select.field-in,.tm-select,.module-pb-select,.project-row select,.pb-editor sele
 
 input[type=search]{appearance:none}
 input[type=search]::-webkit-search-cancel-button{appearance:none;width:12px;height:12px;cursor:pointer;
-  background:var(--faint);
-  mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 4l8 8M12 4l-8 8' stroke='%23000' stroke-width='2' fill='none'/%3E%3C/svg%3E") center/contain no-repeat}
+  /* The cross is two gradient strokes, not a data: SVG mask: the CSP's img-src is 'self' only. */
+  background:
+    linear-gradient(45deg,transparent calc(50% - 1px),var(--faint) calc(50% - 1px),
+      var(--faint) calc(50% + 1px),transparent calc(50% + 1px)),
+    linear-gradient(-45deg,transparent calc(50% - 1px),var(--faint) calc(50% - 1px),
+      var(--faint) calc(50% + 1px),transparent calc(50% + 1px))}
 
 input[type=checkbox],input[type=radio]{accent-color:var(--accent);width:15px;height:15px;cursor:pointer}
 .check,.tm-toggle,.pb-check,.pb-mod-check{display:inline-flex;align-items:center;gap:var(--sp-2);
@@ -426,6 +466,7 @@ input[type=checkbox],input[type=radio]{accent-color:var(--accent);width:15px;hei
   margin-top:var(--sp-2);max-width:var(--measure)}
 .sub-h{font-size:var(--fs-h2);font-weight:650;margin:var(--sp-6) 0 var(--sp-3);
   display:flex;align-items:center;gap:var(--sp-3)}
+.sub-h.sub-h-near{margin-top:var(--sp-3)}
 /* section label inside a card — sentence case, not shouted */
 .assess-h3,.cf-h4,.cf-h,.set-section h3,.local-ai-head,.pb-meta-k,.str-band-title{
   font-size:var(--fs-h3);font-weight:650;color:var(--text);
@@ -444,7 +485,7 @@ input[type=checkbox],input[type=radio]{accent-color:var(--accent);width:15px;hei
 .str-ai-badge,.ev-src,.ev-trunc,.tl-ok,.tl-err,.safety-badge,.cost-badge,
 .mitig-tag,.nav-badge{
   display:inline-flex;align-items:center;gap:5px;
-  font-family:var(--mono);font-size:var(--fs-micro);font-weight:600;
+  font-family:var(--mono);font-size:var(--fs-badge);font-weight:600;
   letter-spacing:.03em;line-height:1;
   padding:4px 7px;border-radius:var(--r-xs);
   background:var(--surface-3);color:var(--muted);
@@ -560,6 +601,7 @@ pre,.ev-ex,.tl-out,.tool-args,.tool-out,.ap-args pre,.art-result-pre,
 .empty-state-actions{display:flex;gap:var(--sp-2);flex-wrap:wrap;justify-content:center;margin-top:var(--sp-2)}
 .findings-empty,.tm-rel-empty,.mitig-none,.tm-canvas-empty,.gic-empty{
   color:var(--faint);font-size:var(--fs-sm);padding:var(--sp-4) 0}
+.tm-rel-empty-near{margin-top:var(--sp-2)}
 
 .skeleton-stack{display:flex;flex-direction:column;gap:var(--sp-4)}
 .skel-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:var(--sp-3)}
@@ -1129,9 +1171,9 @@ pre,.ev-ex,.tl-out,.tool-args,.tool-out,.ap-args pre,.art-result-pre,
 /* "needs dynamic validation" is four words; clipping it to "needs dynamic v"
    loses the distinction from "needs validation". It wraps instead. */
 .finding .f-status{font-size:var(--fs-label);color:var(--muted);
-  text-align:right;line-height:1.3;max-width:100%}
+  text-align:right;line-height:1.3;max-width:100%;white-space:normal}
 .finding .f-foot{display:flex;flex-direction:column;gap:3px;align-items:flex-end;
-  font-family:var(--mono);font-size:var(--fs-micro);color:var(--faint)}
+  font-family:var(--mono);font-size:var(--fs-badge);color:var(--faint)}
 .finding .f-conf,.finding .f-ev{display:flex;align-items:center;gap:5px}
 .finding.flash{animation:fflash 1s var(--ease)}
 @keyframes fflash{0%{background:var(--accent-soft);border-color:var(--accent)}
@@ -1210,7 +1252,7 @@ pre,.ev-ex,.tl-out,.tool-args,.tool-out,.ap-args pre,.art-result-pre,
 .cf-ev-id:hover{background:var(--accent);color:var(--on-accent);border-color:transparent}
 .cf-ev-body{display:flex;flex-direction:column;gap:3px;min-width:0}
 .cf-ev-body strong{font-size:var(--fs-sm);color:var(--text);font-weight:500;line-height:var(--lh-normal)}
-.cf-ev-meta{font-family:var(--mono);font-size:var(--fs-micro);color:var(--faint)}
+.cf-ev-meta{font-family:var(--mono);font-size:var(--fs-badge);color:var(--faint)}
 
 .cf-verdict{background:var(--surface-2);border:1px solid var(--line);padding:var(--sp-4)}
 .cf-verdict-main{display:flex;flex-wrap:wrap;gap:var(--sp-3);align-items:center}
@@ -1270,6 +1312,7 @@ pre,.ev-ex,.tl-out,.tool-args,.tool-out,.ap-args pre,.art-result-pre,
 .ap-server{font-family:var(--mono);font-size:var(--fs-mono-sm);color:var(--muted)}
 .ap-arrow{color:var(--faint);display:flex}
 .ap-tool{font-family:var(--mono);font-size:var(--fs-sm);font-weight:600;color:var(--text)}
+.ap-command{white-space:pre-wrap}
 .ap-consequence{font-size:var(--fs-sm);line-height:var(--lh-relaxed);color:var(--text);
   background:var(--gate-soft);border-color:var(--gate-line)}
 .approval-card.tone-crit .ap-consequence{background:var(--deny-soft);border-color:var(--deny-line)}
@@ -1462,7 +1505,7 @@ pre,.ev-ex,.tl-out,.tool-args,.tool-out,.ap-args pre,.art-result-pre,
 .ev-card:hover{border-color:var(--line-strong)}
 .ev-top{display:flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap}
 .ev-id{font-family:var(--mono);font-size:var(--fs-mono-sm);font-weight:600;color:var(--accent)}
-.ev-loc{font-family:var(--mono);font-size:var(--fs-micro);color:var(--faint);
+.ev-loc{font-family:var(--mono);font-size:var(--fs-badge);color:var(--faint);
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .ev-trunc{margin-left:auto}
 .ev-sum{font-size:var(--fs-sm);margin-top:var(--sp-2);color:var(--text);
@@ -1651,6 +1694,7 @@ pre,.ev-ex,.tl-out,.tool-args,.tool-out,.ap-args pre,.art-result-pre,
 .target-box{max-width:820px;display:flex;flex-direction:column;gap:var(--sp-3)}
 .target-box > label{font-size:var(--fs-h3);color:var(--text);font-weight:650}
 .target-row{display:flex;gap:var(--sp-2)}
+.target-row + .target-row{margin-top:var(--sp-2)}
 .target-row .field-in{flex:1}
 .projects-list{display:flex;flex-direction:column;gap:var(--sp-1);max-width:820px}
 .proj{display:flex;align-items:center;gap:var(--sp-3);padding:var(--sp-3) var(--sp-4);
@@ -2124,7 +2168,7 @@ body.tm-fullscreen-active{overflow:hidden}
 .heur-title{font-size:var(--fs-sm);font-weight:600;color:var(--text)}
 .heur-sum{font-size:var(--fs-label);color:var(--muted);line-height:var(--lh-normal)}
 .heur-evs{display:flex;flex-direction:column;gap:var(--sp-1)}
-.heur-ev{font-family:var(--mono);font-size:var(--fs-micro);color:var(--faint)}
+.heur-ev{font-family:var(--mono);font-size:var(--fs-badge);color:var(--faint)}
 .heur-count,.heur-attck{font-family:var(--mono);font-size:var(--fs-micro);color:var(--muted)}
 
 /* ── legend card ────────────────────────────────────────────────────── */
@@ -2208,7 +2252,7 @@ main[tabindex="-1"]:focus{outline:none}
 /* resend: on the user bubble, visible on hover or keyboard focus */
 .msg.user .msg-resend{position:absolute;left:-34px;top:50%;transform:translateY(-50%);width:28px;height:28px;
   display:flex;align-items:center;justify-content:center;border:1px solid var(--line);border-radius:999px;
-  background:var(--panel);color:var(--muted);cursor:pointer;opacity:0;transition:opacity .15s}
+  background:var(--surface);color:var(--muted);cursor:pointer;opacity:0;transition:opacity .15s}
 .msg.user:hover .msg-resend,.msg.user .msg-resend:focus-visible{opacity:1}
 .msg.user .msg-resend:hover{color:var(--text);border-color:var(--text)}
 @media (hover:none){.msg.user .msg-resend{opacity:.7}}

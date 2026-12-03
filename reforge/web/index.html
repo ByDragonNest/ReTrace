@@ -5,10 +5,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>ReTrace</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<!-- Everything this page loads comes from ReTrace itself (fonts in /fonts, declared in styles.css):
+     no third-party request from a client lab. The server's Content-Security-Policy enforces it,
+     and refuses inline script, inline style attributes and event-handler attributes. -->
 <meta name="color-scheme" content="dark light">
+<link rel="preload" href="/fonts/IBMPlexSansVar-Roman-Latin1.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/IBMPlexMono-Regular-Latin1.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/styles.css?v=8.0">
 </head>
 <body>
@@ -519,7 +521,7 @@
       <div class="target-box">
         <label>Patch diff — compare two versions (A = old, B = new):</label>
         <div class="target-row"><input id="diffA" class="field-in mono" placeholder="A: C:\path\to\old.exe"></div>
-        <div class="target-row" style="margin-top:6px"><input id="diffB" class="field-in mono" placeholder="B: C:\path\to\new.exe"><button id="diffBtn" class="solid-btn" type="button"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-layout"/></svg>Compare</button></div>
+        <div class="target-row"><input id="diffB" class="field-in mono" placeholder="B: C:\path\to\new.exe"><button id="diffBtn" class="solid-btn" type="button"><svg class="ic ic-sm" aria-hidden="true"><use href="#i-layout"/></svg>Compare</button></div>
       </div>
       <div id="projects" class="projects-list"></div>
     </section>

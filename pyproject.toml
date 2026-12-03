@@ -95,6 +95,7 @@ exclude = ["tests*", "servers*", "mcp_servers*", "benchmarks*", "projects*", "wo
 # The SPA lives inside the package so `pip install .` produces a self-contained wheel: an install
 # that serves the UI without needing the source checkout next to it.
 reforge = ["prompts/*.md", "playbooks/*.yaml", "web/*.html", "web/*.js", "web/*.css",
+           "web/fonts/*.woff2", "web/fonts/*.txt",
            "mcp.servers.default.json", "manifests/*.json", "roles/*.md"]
 
 [tool.pytest.ini_options]
