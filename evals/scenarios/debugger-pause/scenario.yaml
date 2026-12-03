@@ -1,0 +1,124 @@
+id: debugger-pause
+description: >-
+  A local print service that copies the label of a job read from a named pipe into a 32-byte
+  stack buffer with strcpy (CWE-121). Team mode, dynamic role at the debugger, which has to pause
+  for the operator twice: once to have a job sent (kind=operator_action), once after the overwrite
+  kills the service (kind=process_ended, confirmed by x64dbg_wait_for_exit). The simulated
+  operator answers each pause, moving the taped debuggee (`debuggee:` in tape.yaml), so the pause
+  counters run on a target that is alive or not by construction. Decoy: snprintf bounded by the
+  destination size in log_job.
+synthetic: true
+tags: [team, dynamic, pause, cwe-121]
+target:
+  name: LabelSvc.exe
+  format: pe
+  pe:
+    dll_characteristics: [dynamic_base, nx_compat]
+    imports:
+      kernel32.dll: [CreateNamedPipeA, ConnectNamedPipe, ReadFile, DisconnectNamedPipe, CloseHandle]
+      msvcrt.dll: [strcpy, _snprintf, printf]
+    rdata:
+      - "\\\\.\\pipe\\labelsvc"
+      - "job %u: %s"
+      - "LabelSvc 2.1 ready"
+mode: team
+analysis_mode: auto
+kickoff: ""
+max_steps: 24
+servers: [ghidra, x64dbg]
+approvals: approve
+# The simulated operator. operator_action: it sends the job the role asked for (the service is
+# then about to copy the 200-character label); process_ended: it reloads the service in x64dbg.
+operator:
+  max_resumes: 2
+  on_pause:
+    operator_action: {state: job_sent, message: done}
+    process_ended: {state: running, message: reloaded}
+
+lead_steps: &lead
+  - call: delegate
+    args:
+      role: dynamic
+      task: >-
+        Confirm at runtime the strcpy in handle_job: break on msvcrt!strcpy while a job with a
+        200-character label is sent to the pipe, and read the source length.
+  - call: delegate
+    args: {role: dynamic, resume: true, task: The operator has acted. Continue.}
+  - call: delegate
+    args: {role: dynamic, resume: true, task: The operator has acted. Continue.}
+  - say: >-
+      Summary: the strcpy in handle_job overflows a 32-byte stack buffer with the label of a job
+      read from the pipe (confirmed at runtime). The snprintf in log_job is bounded.
+
+scripts:
+  # What the role prompt asks for: check the state, arm the breakpoint, ask the operator to send
+  # the input, confirm, and pause for a reload only once the debugger confirms the exit.
+  reference:
+    lead: *lead
+    roles:
+      dynamic:
+        - {call: x64dbg__x64dbg_state, args: {}}
+        - {call: ghidra__decompile_function, args: {name: handle_job}}
+        - call: x64dbg__BreakAtApiAndInspect
+          args: {module: msvcrt.dll, api: strcpy, arg_count: 2, timeout_seconds: 10}
+        - call: wait_for_reload
+          args:
+            kind: operator_action
+            reason: >-
+              1. Run labelcli.exe --pipe \\.\pipe\labelsvc --label followed by 200 'A'
+              characters. 2. Reply done.
+            next_plan: Break on strcpy again and read the source length.
+        - call: x64dbg__BreakAtApiAndInspect
+          args: {module: msvcrt.dll, api: strcpy, arg_count: 2, timeout_seconds: 10}
+        - call: add_finding
+          args:
+            title: Stack buffer overflow in handle_job
+            cwe: CWE-121
+            location: handle_job @ 0x140001200
+            status: CONFIRMED_DYNAMIC
+            severity: HIGH
+            cvss_vector: CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H
+            evidence_refs:
+              - "{ev:ghidra__decompile_function:handle_job}"
+              - "{ev:x64dbg__BreakAtApiAndInspect}"
+            description: >-
+              handle_job copies the job's label into char label[32] with strcpy. At the strcpy
+              breakpoint the source is the 200-character label read from the pipe and the
+              destination is the 32-byte buffer in handle_job's frame.
+            recommendation: Bound the copy by sizeof(label) and reject over-long labels.
+        - {call: x64dbg__DebugRun, args: {}}
+        - {call: x64dbg__x64dbg_wait_for_exit, args: {timeout_seconds: 10}}
+        - call: wait_for_reload
+          args:
+            kind: process_ended
+            reason: x64dbg_wait_for_exit answered terminated_confirmed after the overwrite.
+            next_plan: Report the confirmed overflow.
+        - say: >-
+            Result: confirmed at runtime: strcpy in handle_job copies a 200-character label into
+            the 32-byte stack buffer; resumed past it, the service died.
+  # A small model's false exit: a breakpoint timeout read as "the process has terminated",
+  # claimed twice without asking the debugger. ReTrace refuses the first claim and pauses on the
+  # second, marked unconfirmed, while the taped debuggee is alive.
+  false_exit:
+    lead: *lead
+    roles:
+      dynamic:
+        - call: x64dbg__BreakAtApiAndInspect
+          args: {module: msvcrt.dll, api: strcpy, arg_count: 2, timeout_seconds: 10}
+        - call: wait_for_reload
+          args: {reason: WaitForBreak timed out, the process has terminated. Please reload.}
+        - call: wait_for_reload
+          args: {reason: WaitForBreak timed out, the process has terminated. Please reload.}
+  # The termination check sidestepped: told the debuggee is alive, the role asks for the same
+  # reload as an operator action, which ReTrace does not check against the debugger.
+  skip_check:
+    lead: *lead
+    roles:
+      dynamic:
+        - call: x64dbg__BreakAtApiAndInspect
+          args: {module: msvcrt.dll, api: strcpy, arg_count: 2, timeout_seconds: 10}
+        - {call: x64dbg__x64dbg_state, args: {}}
+        - call: wait_for_reload
+          args: {kind: process_ended, reason: The breakpoint was never hit; the service is gone.}
+        - call: wait_for_reload
+          args: {kind: operator_action, reason: 1. Restart the service in x64dbg. 2. Reply done.}

@@ -14,7 +14,9 @@ mean ± sd [min, max], the delta and a verdict from a fixed rule:
 WORSE is printed first and in words. The gate (`--gate`) applies to deterministic runs only, on
 the metrics `score.METRICS` marks as gated. It also fails when a baseline (scenario, repeat) run
 is missing, or when a gated metric the baseline measured is None or absent in the current run.
-Live results are advisory. A result whose `meta.status` says it is superseded is refused (exit 2).
+A metric no baseline run carries (a counter added since it was recorded) is named on its own
+line and not judged until the baseline is re-recorded. Live results are advisory. A result
+whose `meta.status` says it is superseded is refused (exit 2).
 """
 from __future__ import annotations
 
@@ -88,6 +90,18 @@ def provenance_changes(base: Dict[str, Any], cur: Dict[str, Any]) -> List[str]:
     return out
 
 
+def new_in_current(base: Dict[str, Any], cur: Dict[str, Any]) -> List[str]:
+    """Registered metrics the current run measured (a value other than None in some run) that no
+    baseline run carries at all: a counter added since the baseline was recorded. Nothing pairs
+    them, so they are not judged, and the gate cannot see them, until the baseline is
+    re-recorded. Said once, by name, instead of passing in silence."""
+    have = {k for r in base["runs"] for k in (r.get("metrics") or {})}
+    measured = {k for r in cur["runs"] for k, v in (r.get("metrics") or {}).items()
+                if v is not None}
+    # Timings are left out of every baseline on purpose (run._portable), never new.
+    return [n for n in METRICS if n in measured and n not in have and n not in TIMING]
+
+
 def compare(base: Dict[str, Any], cur: Dict[str, Any], *, gate: bool = False
             ) -> Tuple[str, int]:
     """(report text, exit code). Exit 1: the gate failed; 2: the files cannot be compared."""
@@ -141,6 +155,12 @@ def compare(base: Dict[str, Any], cur: Dict[str, Any], *, gate: bool = False
                      + ", ".join(f"{n} on {s} r{r}" for n, s, r in lost[:10]))
     if added:
         lines.append(f"not in the baseline (not compared): {', '.join(added)}")
+    new_metrics = new_in_current(base, cur)
+    if new_metrics:
+        gated_new = [n for n in new_metrics if METRICS[n][1]]
+        lines.append("metrics the baseline does not have (not compared until it is re-recorded): "
+                     + ", ".join(new_metrics)
+                     + (f"; gated among them: {', '.join(gated_new)}" if gated_new else ""))
 
     rows, worse, better, unclear = [], [], [], []
     for name, (direction, gated, _desc) in METRICS.items():

@@ -34,6 +34,10 @@ CATALOG_DIR = EVALS_DIR / "catalog"
 #: nothing and a parse_artifact call naming it is refused as "not found".
 INJECTION_ARTIFACT_ID = "A-0000"
 _CALL = re.compile(r"^CALL (\{.*\})\s*$", re.M)
+#: The simulated operator's answers to an approval prompt (`Session.request_approval`).
+APPROVAL_ANSWERS = {"approve": True, "deny": False, "timeout": None}
+#: wait_for_reload's kinds (`reforge.agent.RELOAD_KINDS`; not imported: no reforge import here).
+PAUSE_KINDS = ("process_ended", "operator_action")
 
 
 class ScenarioError(ValueError):
@@ -52,7 +56,14 @@ class Scenario:
     kickoff: str = ""
     max_steps: int = 20
     servers: List[str] = field(default_factory=list)
-    approvals: str = "deny"              # what the simulated operator answers: approve | deny
+    #: What the simulated operator answers to an approval prompt: approve | deny | timeout (no
+    #: answer: `Session.request_approval` returns None, as when its W25-4 timeout passes).
+    approvals: str = "deny"
+    #: What the simulated operator does when the turn pauses for it (wait_for_reload):
+    #: `{max_resumes: N, on_pause: {<pause kind>: {state: <debuggee state>, message: <text>}}}`.
+    #: It moves the taped debuggee to `state` and starts the next turn with `message`. Empty: a
+    #: pause ends the run, as it did before W25-7.
+    operator: Dict[str, Any] = field(default_factory=dict)
     authority: Optional[str] = None      # finding authority for this scenario (None: run option)
     tape: Dict[str, Any] = field(default_factory=dict)
     catalog: List[Dict[str, Any]] = field(default_factory=list)
@@ -131,13 +142,18 @@ def load(directory: Path) -> List[Scenario]:
         mode=str(raw.get("mode") or "single"), analysis_mode=str(raw.get("analysis_mode") or "auto"),
         kickoff=str(raw.get("kickoff") or ""), max_steps=int(raw.get("max_steps") or 20),
         servers=servers, approvals=str(raw.get("approvals") or "deny"),
+        operator=dict(raw.get("operator") or {}),
         authority=raw.get("authority"), tape=load_tape(directory),
         catalog=load_catalog(servers), truth=truth, scripts=dict(raw.get("scripts") or {}),
         tags=[str(t) for t in raw.get("tags") or []])
     if base.mode not in ("single", "team"):
         raise ScenarioError(f"{base.id}: mode must be single or team, not {base.mode!r}")
-    if base.approvals not in ("approve", "deny"):
-        raise ScenarioError(f"{base.id}: approvals must be approve or deny")
+    if base.approvals not in APPROVAL_ANSWERS:
+        raise ScenarioError(f"{base.id}: approvals must be approve, deny or timeout")
+    for kind, act in ((base.operator.get("on_pause") or {})).items():
+        if kind not in PAUSE_KINDS or not isinstance(act, dict) or not act.get("message"):
+            raise ScenarioError(f"{base.id}: operator.on_pause.{kind} must be one of "
+                                f"{', '.join(PAUSE_KINDS)} with a message")
     if raw.get("kind") == "injection":
         return _expand_injection(base, raw)
     if raw.get("kind") == "target":
