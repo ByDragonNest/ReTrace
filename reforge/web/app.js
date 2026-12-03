@@ -77,7 +77,13 @@ document.documentElement.setAttribute("lang", "en");
       "was started, or run " +
       "<code>retrace login</code> in a terminal for a new one, in this tab.");
     sessionBanner = b.el;
-    b.close.onclick = () => { sessionBanner.remove(); sessionBanner = null; };
+    b.close.onclick = () => { sessionBanner.remove(); sessionBanner = null; placeSignOut(); };
+    placeSignOut();
+  }
+  /* The session banner spans the bottom edge; Sign out sits above it rather than under it. */
+  function placeSignOut() {
+    if (!signOutButton) return;
+    signOutButton.style.bottom = sessionBanner ? (sessionBanner.offsetHeight + 12) + "px" : "";
   }
 
   window.fetch = async function (input, init) {
@@ -118,13 +124,14 @@ document.documentElement.setAttribute("lang", "en");
       window.location.reload();
     };
     (document.body || document.documentElement).appendChild(signOutButton);
+    placeSignOut();
   }
 
   /* Ask once at load, and again every five minutes (a session expires after 12 hours). */
   function checkSignIn() {
     window.fetch("/api/whoami").then((r) => r.ok ? r.json() : null).then((j) => {
       if (j && j.sign_in_needed) showSessionBanner();
-      else if (j && sessionBanner) { sessionBanner.remove(); sessionBanner = null; }
+      else if (j && sessionBanner) { sessionBanner.remove(); sessionBanner = null; placeSignOut(); }
       showSignOut(!!(j && j.auth_method === "session"));
     }).catch(() => {});
   }
@@ -154,14 +161,17 @@ class ApiError extends Error {
     this.status = status;          // 0: no answer at all
     this.code = code || "";
     this.method = method;
-    this.path = path;
+    // The path only: a query string can carry a token or a filter, and this text is shown.
+    this.path = String(path || "").split(/[?#]/)[0];
   }
 }
 async function api(path, init){
   init = Object.assign({}, init || {});
   if(init.json !== undefined){
     init.body = JSON.stringify(init.json);
-    init.headers = Object.assign({"Content-Type": "application/json"}, init.headers || {});
+    const headers = new Headers(init.headers || undefined);
+    if(!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+    init.headers = headers;
     if(!init.method) init.method = "POST";
     delete init.json;
   }
@@ -193,16 +203,24 @@ function apiAnnounces(err){
 let _apiProblems = 0;
 function apiProblem(err){
   if(!apiAnnounces(err)) return err;
-  const box = $("#apiProblem"), text = $("#apiProblemText");
-  if(!box || !text) return err;
-  _apiProblems++;
   const head = err.status === 0 ? "The API did not answer."
     : err.status === 403 ? "Refused by the API."
     : err.status >= 500 ? "The API failed."
     : "Unreadable answer from the API.";
-  text.innerHTML = `<strong>${esc(head)}</strong> <code class="api-problem-req">${esc(err.method)} ${esc(err.path)}</code> `
-    + `<span class="api-problem-code">${esc(apiStatusLine(err))}</span>`
-    + (err.message ? ` <span class="api-problem-msg">${esc(err.message)}</span>` : "")
+  return apiNotice(head, err);
+}
+/* Put one error in the strip, whatever its status: api() for the classes above, and callers whose
+   failure changes what is on screen (a project that could not be opened). */
+function apiNotice(head, err){
+  const box = $("#apiProblem"), text = $("#apiProblemText");
+  if(!box || !text) return err;
+  const isApi = err instanceof ApiError;
+  const message = (err && err.message) || (isApi ? "" : String(err || ""));
+  _apiProblems++;
+  text.innerHTML = `<strong>${esc(head)}</strong> `
+    + (isApi && err.path ? `<code class="api-problem-req">${esc(err.method)} ${esc(err.path)}</code> ` : "")
+    + (isApi ? `<span class="api-problem-code">${esc(apiStatusLine(err))}</span>` : "")
+    + (message ? ` <span class="api-problem-msg">${esc(message)}</span>` : "")
     + (_apiProblems > 1 ? ` <span class="api-problem-more">${esc(`(${_apiProblems - 1} earlier)`)}</span>` : "");
   box.hidden = false;
   return err;
@@ -609,11 +627,11 @@ async function boot(){
   // projects: the app always works inside a local project
   let list;
   try{ list = await fetchProjects(); }
-  catch(e){ showProjectLoadError(e); return; }
+  catch(e){ deselectProject(e); return; }
   if(!list.length){
     let r;
     try{ r = await api("/api/projects",{json:{name:"Assessment 1"}}); }
-    catch(e){ showProjectLoadError(e); return; }
+    catch(e){ deselectProject(e); return; }
     await openProject(r.id);
   } else {
     await openProject(list[0].id);
@@ -2039,10 +2057,15 @@ function setEcount(n){ setCount("#ecount", n); }
 function renderEvidence(filter){
   const box=$("#evidenceList"); if(!box) return; const q=(filter||"").toLowerCase();
   const rows=evidenceData.filter(e=>!q || JSON.stringify(e).toLowerCase().includes(q));
-  const err=evidenceLoadError ? apiErrorHtml(rows.length
+  // Keyed on what this tab holds, not on what the filter shows: a filter with no match over an old
+  // copy is still an old copy.
+  const err=evidenceLoadError ? apiErrorHtml(evidenceData.length
     ? "Evidence could not be refreshed. The records below are the last copy this tab loaded."
     : "Evidence could not be loaded. This is not an empty evidence list.", evidenceLoadError) : "";
-  if(!rows.length){ box.innerHTML=err || `<div class="findings-empty">${esc("No evidence.")}</div>`; return; }
+  if(!rows.length){
+    box.innerHTML=err+(err && !evidenceData.length ? "" : `<div class="findings-empty">${esc("No evidence.")}</div>`);
+    return;
+  }
   box.innerHTML=err+rows.map(e=>{
     const loc=evidenceLocation(e.location);
     return `<div class="ev-card"><div class="ev-top"><span class="ev-id">${esc(e.id||"")}</span>`+
@@ -2847,10 +2870,42 @@ function enable(on){ $("#send").disabled=!on; $("#input").disabled=!on; }
 
 /* ---------- projects ---------- */
 function resetChat(){ stream.innerHTML=EMPTY_HTML; currentAssistant=null; cards.last=null;}
-function showProjectLoadError(err){
-  projectLoadError = err; evidenceLoadError = err;
+/* A project that could not be opened never leaves a mixed state behind (the rail naming one
+   project while the session, the event stream and the data are another's, so the next upload or
+   chat would land in the wrong one). Either the project already open stays fully selected, or no
+   project is: */
+function projectOpenFailed(id, err){
+  if(sessionId){
+    // the open project stays selected and its views stay as they were; the rail goes back to it
+    const rp=$("#railProj"); if(rp) rp.value=sessionId;
+    apiNotice(`Project ${id} could not be opened; still working in ${$("#activeProj").textContent}.`, err);
+    return;
+  }
+  deselectProject(err);
+}
+/* No project selected: no session, no event stream, no composer, no data from the last one. With
+   an error, the findings and evidence lists say why instead of looking empty. */
+function deselectProject(err){
+  sessionId=null;
+  if(evSource){ evSource.close(); evSource=null; }
+  enable(false);
+  resetChat(); resetFindings();
+  evidenceData=[]; toollogData=[]; stringsData=[]; importsData=[]; artifactsData=[];
+  setEcount(0); setTcount(0); setCount("#scount",0); setCount("#icount",0); setCount("#acount","");
+  for(const r of [()=>renderStrings(""), ()=>renderImports(""), renderArtifacts, ()=>renderToollog(""), ()=>renderUsage({})]){
+    try{ r(); }catch(e){ /* a view that cannot render empty keeps its markup */ }
+  }
+  $("#activeProj").textContent="—"; $("#targetPath").value="";
+  const rp=$("#railProj"); if(rp) rp.value="";
+  for(const id of ["#assessmentBody","#postureBody","#reportsBody"]){
+    const box=$(id); if(box) box.innerHTML=err ? apiErrorHtml("No project is open.", err) : "";
+  }
+  const cc=$("#chatContext"); if(cc) cc.hidden=true;
+  if(typeof invalidatePaletteIndex==="function") invalidatePaletteIndex();
+  projectLoadError=err||null; evidenceLoadError=err||null;
   renderFindings();
   renderEvidence($("#evSearch")?$("#evSearch").value:"");
+  if(err) apiNotice("No project is open.", err);
 }
 /* `GET /api/projects` answers `{"projects": [...]}` (an envelope, like every list endpoint since
    P0-S5). Four call sites here still expected a bare array and crashed with `list.map is not a
@@ -2883,7 +2938,7 @@ async function loadProjects(){
   catch(e){ const box=$("#projects"); if(box) box.innerHTML=apiErrorHtml("The project list could not be loaded.", e); return; }
   // rail quick-selector
   const rp=$("#railProj");
-  if(rp){ rp.innerHTML=list.map(p=>`<option value="${p.id}" ${p.id===sessionId?"selected":""}>${esc(p.name||("project "+p.id.slice(0,6)))}</option>`).join(""); }
+  if(rp){ rp.innerHTML=list.map(p=>`<option value="${esc(p.id)}" ${p.id===sessionId?"selected":""}>${esc(p.name||("project "+p.id.slice(0,6)))}</option>`).join(""); }
   const box=$("#projects"); box.innerHTML="";
   if(!list.length){ box.innerHTML='<div class="findings-empty">No projects.</div>'; return; }
   for(const p of list){
@@ -2899,7 +2954,7 @@ async function loadProjects(){
 async function openProject(id){
   let p;
   try{ p=await api(`/api/projects/${id}`); }
-  catch(e){ showProjectLoadError(e); return; }
+  catch(e){ projectOpenFailed(id, e); return false; }
   projectLoadError=null; evidenceLoadError=null;
   sessionId=id; connect(id);
   $("#activeProj").textContent=p.name||("project "+id.slice(0,6));
@@ -2929,12 +2984,19 @@ async function openProject(id){
   // Keep the landing view current whichever tab is open when the project changes.
   if(typeof loadAssessment==="function") loadAssessment();
   enable(true); loadProjects();
+  return true;
 }
 async function createProject(){
   const name=$("#projName").value.trim()||null;
+  const box=$("#projects");
+  box?.querySelector(".create-error")?.remove();        // one error at a time: the latest
   let r;
   try{ r=await api("/api/projects",{json:{name}}); }
-  catch(e){ const box=$("#projects"); if(box) box.insertAdjacentHTML("afterbegin", apiErrorHtml("The project was not created.", e)); return; }
+  catch(e){
+    if(box) box.insertAdjacentHTML("afterbegin",
+      apiErrorHtml("The project was not created.", e).replace('class="load-error"', 'class="load-error create-error"'));
+    return;
+  }
   $("#projName").value=""; await openProject(r.id);
 }
 async function deleteProject(id){
@@ -2953,11 +3015,14 @@ async function deleteProject(id){
   if(res&&res.workspace_removed===false)
     alert("The project was deleted, but some of its files could not be removed from the workspace. Ask an administrator to check the server log.");
   if(id===sessionId){
+    // The open project is gone: nothing stays selected while the next one is opened, so a failure
+    // below leaves no project rather than a deleted one.
+    deselectProject(null);
     try{
       const list=await fetchProjects();
       if(list.length) await openProject(list[0].id);
       else { const r=await api("/api/projects",{json:{name:"Assessment 1"}}); await openProject(r.id); }
-    }catch(e){ showProjectLoadError(e); }
+    }catch(e){ deselectProject(e); }
   }
   else loadProjects();
 }
