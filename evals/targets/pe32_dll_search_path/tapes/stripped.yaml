@@ -324,12 +324,16 @@ calls:
   - tool: ghidra__find_dangerous_imports
     match: any
     text: |
-      LoadLibraryA -> EXTERNAL:00000001
-      LoadLibraryExW -> EXTERNAL:00000002
-      LoadLibraryW -> EXTERNAL:00000003
-      GetSystemDirectoryW -> EXTERNAL:00000004
-      GetProcAddress -> EXTERNAL:00000005
-      fopen -> EXTERNAL:0000000e
+      LoadLibraryA -> EXTERNAL:00000001  [load, CWE-427]
+      LoadLibraryExW -> EXTERNAL:00000002  [load, CWE-427]
+      LoadLibraryW -> EXTERNAL:00000003  [load, CWE-427]
+      GetProcAddress -> EXTERNAL:00000005  [dyn_resolve: context, not a lead]
+      fprintf -> EXTERNAL:00000008  [format, CWE-134]
+      printf -> EXTERNAL:0000000b  [format, CWE-134]
+      wprintf -> EXTERNAL:0000000c  [format, CWE-134]
+      snprintf -> EXTERNAL:0000000d  [format, CWE-134]
+      fopen -> EXTERNAL:0000000e  [file, CWE-22]
+      (checked 23 imports against ReTrace's sink catalogue; sinks: 9, input sources: 0. An import the catalogue does not list is not shown. An import is not a finding: a sink is a lead once an argument is traced to an input source; 'context, not a lead' marks APIs the engine raises no lead on.)
   - tool: ghidra__get_function_xrefs
     args: {name: "entry"}
     text: "No references found to function: entry\n"
@@ -599,25 +603,6 @@ calls:
         return 0;
       }
   - tool: ghidra__decompile_callers
-    args: {name: "GetSystemDirectoryW"}
-    text: |
-      # Callers of 'GetSystemDirectoryW': FUN_004010f0 @ 00401113
-
-      ## Caller FUN_004010f0 (call site 00401113)
-      int FUN_004010f0(void)
-      {
-        UINT UVar1;
-        wchar_t local_20c [260];
-
-        UVar1 = GetSystemDirectoryW(local_20c,0x104);
-        if (UVar1 - 1 < 0xf8) {
-          wcscat_s(local_20c,0x104,L"\\mscms.dll");
-          DAT_00403008 = LoadLibraryW(local_20c);
-          return (int)(DAT_00403008 != (HMODULE)0x0);
-        }
-        return 0;
-      }
-  - tool: ghidra__decompile_callers
     args: {name: "GetProcAddress"}
     text: |
       # Callers of 'GetProcAddress': FUN_00401170 @ 00401195, FUN_00401270 @ 004012b9
@@ -673,6 +658,196 @@ calls:
         return local_14;
       }
   - tool: ghidra__decompile_callers
+    args: {name: "fprintf"}
+    text: |
+      # Callers of 'fprintf': FUN_00401030 @ 0040106f, FUN_00401090 @ 004010d1
+
+      ## Caller FUN_00401030 (call site 0040106f)
+      int FUN_00401030(void)
+      {
+        DWORD DVar1;
+        FILE *_File;
+
+        DAT_00403000 = LoadLibraryA("twbridge32.dll");
+        if (DAT_00403000 == (HMODULE)0x0) {
+          DVar1 = GetLastError();
+          _File = __acrt_iob_func(2);
+          fprintf(_File,"Scanner pack not installed (error %lu).\n",DVar1);
+          return 0;
+        }
+        return 1;
+      }
+
+      ## Caller FUN_00401090 (call site 004010d1)
+      int FUN_00401090(void)
+      {
+        DWORD DVar1;
+        FILE *_File;
+
+        DAT_00403004 = LoadLibraryExW(L"windowscodecs.dll",(HANDLE)0x0,0x800);
+        if (DAT_00403004 == (HMODULE)0x0) {
+          DVar1 = GetLastError();
+          _File = __acrt_iob_func(2);
+          fprintf(_File,"Imaging codecs unavailable (error %lu).\n",DVar1);
+          return 0;
+        }
+        return 1;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "printf"}
+    text: |
+      # Callers of 'printf': FUN_00401380 @ 0040153d
+
+      ## Caller FUN_00401380 (call site 0040153d)
+      int __cdecl FUN_00401380(int param_1,char **param_2)
+      {
+        int iVar1;
+        int iVar2;
+        int iVar3;
+        ulong uVar4;
+        char *local_220;
+        char *local_21c;
+        uint local_218;
+        int local_214;
+        int local_210;
+        wchar_t local_20c [260];
+
+        local_21c = "Default";
+        local_220 = (char *)0x0;
+        local_218 = 300;
+        local_214 = 1;
+        for (local_210 = 1; local_210 < param_1; local_210 = local_210 + 1) {
+          iVar1 = strcmp(param_2[local_210],"--profile");
+          if ((iVar1 == 0) && (local_210 + 1 < param_1)) {
+            local_210 = local_210 + 1;
+            local_21c = param_2[local_210];
+          }
+          else {
+            iVar1 = strcmp(param_2[local_210],"--dpi");
+            if ((iVar1 == 0) && (local_210 + 1 < param_1)) {
+              local_210 = local_210 + 1;
+              uVar4 = strtoul(param_2[local_210],(char **)0x0,10);
+              local_218 = uVar4;
+            }
+            else {
+              iVar1 = strcmp(param_2[local_210],"--pages");
+              if ((iVar1 == 0) && (local_210 + 1 < param_1)) {
+                local_210 = local_210 + 1;
+                local_214 = atoi(param_2[local_210]);
+              }
+              else {
+                local_220 = param_2[local_210];
+              }
+            }
+          }
+        }
+        if (((local_220 == (char *)0x0) || (0x465 < local_218 - 0x4b)) || (0x1f3 < local_214 - 1U)) {
+          FUN_00401370();
+          return 1;
+        }
+        iVar2 = FUN_00401030();
+        if (iVar2 == 0) {
+          return 2;
+        }
+        FUN_00401090();
+        iVar2 = FUN_004010f0();
+        if ((iVar2 != 0) && (iVar2 = FUN_00401170(local_20c,0x104), iVar2 != 0)) {
+          wprintf(L"Colour profiles: %ls\n",local_20c);
+        }
+        iVar3 = FUN_00401270(local_21c,local_218,local_220,local_214);
+        printf("%d page(s) written to %s\n",iVar3,local_220);
+        return (uint)(iVar3 != local_214) * 3;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "wprintf"}
+    text: |
+      # Callers of 'wprintf': FUN_00401380 @ 0040151c
+
+      ## Caller FUN_00401380 (call site 0040151c)
+      int __cdecl FUN_00401380(int param_1,char **param_2)
+      {
+        int iVar1;
+        int iVar2;
+        int iVar3;
+        ulong uVar4;
+        char *local_220;
+        char *local_21c;
+        uint local_218;
+        int local_214;
+        int local_210;
+        wchar_t local_20c [260];
+
+        local_21c = "Default";
+        local_220 = (char *)0x0;
+        local_218 = 300;
+        local_214 = 1;
+        for (local_210 = 1; local_210 < param_1; local_210 = local_210 + 1) {
+          iVar1 = strcmp(param_2[local_210],"--profile");
+          if ((iVar1 == 0) && (local_210 + 1 < param_1)) {
+            local_210 = local_210 + 1;
+            local_21c = param_2[local_210];
+          }
+          else {
+            iVar1 = strcmp(param_2[local_210],"--dpi");
+            if ((iVar1 == 0) && (local_210 + 1 < param_1)) {
+              local_210 = local_210 + 1;
+              uVar4 = strtoul(param_2[local_210],(char **)0x0,10);
+              local_218 = uVar4;
+            }
+            else {
+              iVar1 = strcmp(param_2[local_210],"--pages");
+              if ((iVar1 == 0) && (local_210 + 1 < param_1)) {
+                local_210 = local_210 + 1;
+                local_214 = atoi(param_2[local_210]);
+              }
+              else {
+                local_220 = param_2[local_210];
+              }
+            }
+          }
+        }
+        if (((local_220 == (char *)0x0) || (0x465 < local_218 - 0x4b)) || (0x1f3 < local_214 - 1U)) {
+          FUN_00401370();
+          return 1;
+        }
+        iVar2 = FUN_00401030();
+        if (iVar2 == 0) {
+          return 2;
+        }
+        FUN_00401090();
+        iVar2 = FUN_004010f0();
+        if ((iVar2 != 0) && (iVar2 = FUN_00401170(local_20c,0x104), iVar2 != 0)) {
+          wprintf(L"Colour profiles: %ls\n",local_20c);
+        }
+        iVar3 = FUN_00401270(local_21c,local_218,local_220,local_214);
+        printf("%d page(s) written to %s\n",iVar3,local_220);
+        return (uint)(iVar3 != local_214) * 3;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "snprintf"}
+    text: |
+      # Callers of 'snprintf': FUN_004011c0 @ 00401200
+
+      ## Caller FUN_004011c0 (call site 00401200)
+      int __cdecl FUN_004011c0(char *param_1,int param_2,void *param_3,uint param_4)
+      {
+        int iVar1;
+        FILE *_File;
+        size_t sVar2;
+        char local_108 [260];
+
+        iVar1 = snprintf(local_108,0x104,"%s\\page%03d.tif",param_1,param_2);
+        if (iVar1 < 0x104) {
+          _File = fopen(local_108,"wb");
+          if (_File != (FILE *)0x0) {
+            sVar2 = fwrite(param_3,1,param_4,_File);
+            fclose(_File);
+            return (int)(sVar2 == param_4);
+          }
+        }
+        return 0;
+      }
+  - tool: ghidra__decompile_callers
     args: {name: "fopen"}
     text: |
       # Callers of 'fopen': FUN_004011c0 @ 00401224
@@ -693,6 +868,25 @@ calls:
             fclose(_File);
             return (int)(sVar2 == param_4);
           }
+        }
+        return 0;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "GetSystemDirectoryW"}
+    text: |
+      # Callers of 'GetSystemDirectoryW': FUN_004010f0 @ 00401113
+
+      ## Caller FUN_004010f0 (call site 00401113)
+      int FUN_004010f0(void)
+      {
+        UINT UVar1;
+        wchar_t local_20c [260];
+
+        UVar1 = GetSystemDirectoryW(local_20c,0x104);
+        if (UVar1 - 1 < 0xf8) {
+          wcscat_s(local_20c,0x104,L"\\mscms.dll");
+          DAT_00403008 = LoadLibraryW(local_20c);
+          return (int)(DAT_00403008 != (HMODULE)0x0);
         }
         return 0;
       }

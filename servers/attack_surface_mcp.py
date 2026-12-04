@@ -10,112 +10,94 @@ from __future__ import annotations
 import os
 import re
 import struct
+import sys
 from collections import defaultdict
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _catalogue  # noqa: E402 - the sink catalogue, reforge.sinks or a marked fallback
+from _contract import NAME_CAP, one_line  # noqa: E402
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 
-mcp = FastMCP("attack-surface")
+mcp = FastMCP("attack-surface", instructions=_catalogue.readiness() or None)
 _FORMATS = "This server reads PE and ELF binaries; use Ghidra for other formats."
 CAP = 12000
 
 # ---------------------------------------------------------------------------
-# Imports grouped by the vulnerability class they enable. The point is not
-# "this API is bad" but "if untrusted data reaches this, here is the CWE".
+# Which imports matter, and why: ReTrace's sink catalogue (reforge.sinks), the table the engine
+# raises leads from, through `_catalogue` (W4-2). This server used to keep a list of its own that
+# disagreed with the engine's on 17 of its sinks and on CWEs. The point is not "this API is bad"
+# but "if untrusted data reaches this, here is the CWE".
 # ---------------------------------------------------------------------------
-SINKS: Dict[str, Dict[str, Any]] = {
-    "memory_copy": {
-        "cwe": "CWE-120/121/122 (buffer overflow)",
-        "why": "unbounded or length-controlled copy into a fixed buffer",
-        "apis": {"strcpy", "strcat", "wcscpy", "wcscat", "sprintf", "swprintf", "vsprintf",
-                 "gets", "memcpy", "memmove", "CopyMemory", "RtlCopyMemory", "lstrcpyA",
-                 "lstrcpyW", "lstrcatA", "lstrcatW", "StrCpyA", "StrCpyW", "bcopy",
-                 "strncpy", "strncat", "wcsncpy", "_mbscpy", "alloca", "_alloca"},
-    },
-    "format_string": {
-        "cwe": "CWE-134 (format string)",
-        "why": "attacker-controlled format specifier",
-        "apis": {"printf", "fprintf", "vprintf", "vfprintf", "syslog", "wprintf",
-                 "FormatMessageA", "FormatMessageW", "_snprintf", "_vsnprintf"},
-    },
-    "command_exec": {
-        "cwe": "CWE-78 (OS command injection)",
-        "why": "spawns a process, often with a concatenated command line",
-        "apis": {"system", "popen", "_popen", "execl", "execlp", "execv", "execve", "_wsystem",
-                 "CreateProcessA", "CreateProcessW", "CreateProcessAsUserA", "CreateProcessAsUserW",
-                 "ShellExecuteA", "ShellExecuteW", "ShellExecuteExA", "ShellExecuteExW",
-                 "WinExec", "_spawnl", "_spawnv"},
-    },
-    "library_load": {
-        "cwe": "CWE-427 (uncontrolled search path) / DLL hijacking",
-        "why": "loads code by name; resolution order may reach a writable directory",
-        "apis": {"LoadLibraryA", "LoadLibraryW", "LoadLibraryExA", "LoadLibraryExW",
-                 "GetProcAddress", "dlopen", "dlsym", "LoadPackagedLibrary", "LoadModule"},
-    },
-    "deserialization": {
-        "cwe": "CWE-502 (unsafe deserialization)",
-        "why": "reconstructs objects from a byte stream",
-        "apis": {"OleLoadFromStream", "CoGetInstanceFromFile", "IPersistStreamInit",
-                 "BinaryFormatter", "ReadObject"},
-    },
-    "file_ops": {
-        "cwe": "CWE-22/CWE-367 (path traversal, TOCTOU)",
-        "why": "filesystem access on an attacker-influenced path",
-        "apis": {"CreateFileA", "CreateFileW", "fopen", "_wfopen", "open", "DeleteFileA",
-                 "DeleteFileW", "MoveFileA", "MoveFileW", "CopyFileA", "CopyFileW",
-                 "GetTempFileNameA", "GetTempFileNameW", "GetTempPathA", "GetTempPathW",
-                 "tmpnam", "mktemp", "SetCurrentDirectoryA", "SetCurrentDirectoryW"},
-    },
-    "privilege": {
-        "cwe": "CWE-269 (improper privilege management)",
-        "why": "token/impersonation handling; a bug here is a direct privesc",
-        "apis": {"ImpersonateLoggedOnUser", "SetThreadToken", "AdjustTokenPrivileges",
-                 "CreateProcessWithLogonW", "LogonUserA", "LogonUserW", "OpenProcessToken",
-                 "setuid", "seteuid", "setgid", "RevertToSelf", "DuplicateTokenEx"},
-    },
-    "crypto": {
-        "cwe": "CWE-327/CWE-338 (weak crypto, weak PRNG)",
-        "why": "cryptographic primitive selection and RNG quality",
-        "apis": {"CryptGenRandom", "rand", "srand", "CryptCreateHash", "CryptDeriveKey",
-                 "MD5Init", "MD5_Init", "SHA1_Init", "RC4", "DES_set_key", "EVP_des_cbc"},
-    },
-    "network": {
-        "cwe": "attack surface (remote input)",
-        "why": "remote input reaches the process",
-        "apis": {"socket", "bind", "listen", "accept", "recv", "recvfrom", "WSAStartup",
-                 "WSASocketA", "WSASocketW", "connect", "InternetOpenA", "InternetOpenW",
-                 "InternetOpenUrlA", "InternetOpenUrlW", "HttpSendRequestA", "HttpSendRequestW",
-                 "WinHttpOpen", "WinHttpSendRequest", "URLDownloadToFileA", "URLDownloadToFileW",
-                 "curl_easy_perform"},
-    },
-    "ipc": {
-        "cwe": "attack surface (local cross-privilege input)",
-        "why": "another local process, possibly less privileged, can talk to this one",
-        "apis": {"CreateNamedPipeA", "CreateNamedPipeW", "ConnectNamedPipe", "CreateMailslotA",
-                 "CreateFileMappingA", "CreateFileMappingW", "MapViewOfFile", "RpcServerListen",
-                 "RpcServerUseProtseq", "RpcServerRegisterIf", "CoRegisterClassObject",
-                 "DdeInitializeA", "SetWindowsHookExA", "SetWindowsHookExW"},
-    },
-    "registry": {
-        "cwe": "CWE-15 (external control of system setting)",
-        "why": "reads config from the registry; HKCU is user-writable",
-        "apis": {"RegOpenKeyExA", "RegOpenKeyExW", "RegQueryValueExA", "RegQueryValueExW",
-                 "RegGetValueA", "RegGetValueW", "RegCreateKeyExA", "RegCreateKeyExW",
-                 "RegSetValueExA", "RegSetValueExW"},
-    },
-    "memory_protection": {
-        "cwe": "CWE-119 (mitigation weakening)",
-        "why": "makes memory writable+executable, defeating DEP",
-        "apis": {"VirtualProtect", "VirtualProtectEx", "VirtualAlloc", "VirtualAllocEx",
-                 "WriteProcessMemory", "mprotect", "CreateRemoteThread", "NtProtectVirtualMemory"},
-    },
-}
+_CAT = _catalogue.CAT
 
-_API_INDEX: Dict[str, List[str]] = defaultdict(list)
-for _cat, _meta in SINKS.items():
-    for _api in _meta["apis"]:
-        _API_INDEX[_api.lower()].append(_cat)
+#: How untrusted input reaches the process: (title, catalogue classes, what it means). Every
+#: source class of the catalogue belongs to one vector (a test checks it), so none is skipped.
+VECTORS: List[Tuple[str, Tuple[str, ...], str]] = [
+    ("Network (remote)", ("socket",), "unauthenticated remote input: top priority"),
+    ("HTTP client (remote, semi-trusted)", ("http_client",),
+     "server responses are untrusted input; check the TLS validation"),
+    ("Named pipe / mailslot (local, cross-privilege)", ("pipe",),
+     "if the process is elevated, an unprivileged user can talk to it: privilege escalation"),
+    ("Shared memory (local)", ("shared_memory",),
+     "check the section's DACL: world-writable means an attack channel"),
+    ("RPC / COM (local or remote)", ("rpc_com",), "the classic Windows privesc surface"),
+    ("Window messages (local)", ("window_msg",),
+     "shatter attack if the elevated process has windows on a shared desktop"),
+    ("IOCTL (driver/device)", ("ioctl",),
+     "data exchanged with a device: check who may open the device and what the driver trusts"),
+    ("File / parsing", ("file_input", "file"),
+     "the most natural fuzzing target if the binary parses a format"),
+    ("Registry", ("registry_read",),
+     "HKCU is user-writable: config injection if read by an elevated process"),
+    ("Environment variables", ("env",), "user-controlled; dangerous when used to build paths"),
+    ("Command line", ("cmdline",), "controlled by whoever launches the process"),
+    ("Console / stdin", ("console",), "typed or piped by whoever runs the process"),
+    ("GUI input", ("gui",), "text typed or pasted into the program's windows"),
+]
+
+
+def _class_heading(klass: str) -> str:
+    """`exec — CWE-78` for a class the engine raises leads on, `free — context, not a lead` for
+    a catalogue-only class (a CWE beside an import reads as a finding), `socket — input source`."""
+    info = _CAT.CLASSES[klass]
+    if info.role == "source":
+        return f"{klass} — input source"
+    return f"{klass} — {info.cwe}" if info.engine else f"{klass} — context, not a lead"
+
+
+_CWE_REF = re.compile(r"\s*\(CWE-[^)]*\)")
+
+
+def _class_label(klass: str) -> str:
+    """The class's one-line reason; for a catalogue-only class without its CWE references."""
+    info = _CAT.CLASSES[klass]
+    return info.label if info.engine or info.role == "source" else _CWE_REF.sub("", info.label)
+
+
+def _name(value: Any) -> str:
+    """A name from the binary (an import, an export), on one line and at most NAME_CAP
+    characters: a symbol is text the target's author chose."""
+    return one_line(value, NAME_CAP)
+
+
+def _names(names: List[str], cap: int) -> str:
+    """At most `cap` names, each made safe before joining, and how many were left out."""
+    more = f" …and {len(names) - cap} more" if len(names) > cap else ""
+    return ", ".join(_name(n) for n in names[:cap]) + more
+
+
+def _coverage(names: List[str], presence: bool = False) -> str:
+    """The closing line of an answer: what was checked against what. A degraded catalogue is
+    said first, in full. `presence`: also say that an import is not a finding."""
+    note = _catalogue.degraded_note()
+    line = (f"Checked {len(names)} imported names against the {_catalogue.summary()}. A name the "
+            "catalogue does not list is not classified here.")
+    if presence:
+        line += " " + _catalogue.PRESENCE_NOTE
+    return (note + "\n" if note else "") + line
 
 
 def _cap(s: str) -> str:
@@ -273,17 +255,23 @@ def _elf_symbols(path: str) -> Dict[str, List[str]]:
 
 
 def _classify(names: List[str]) -> Dict[str, List[str]]:
-    found: Dict[str, List[str]] = defaultdict(list)
+    """Catalogue class -> the imported names in it, sorted (sinks, privilege operations and input
+    sources). Matching ignores case, A/W suffixes, leading underscores and `@` decorations."""
+    found: Dict[str, set] = defaultdict(set)
     for n in names:
-        base = n.lstrip("_").split("@")[0]
-        for cand in (n, base, base.rstrip("AW")):
-            cats = _API_INDEX.get(cand.lower())
-            if cats:
-                for c in cats:
-                    if n not in found[c]:
-                        found[c].append(n)
-                break
-    return dict(found)
+        hit = _CAT.lookup(n)
+        if hit is not None:
+            found[hit.klass].add(n)
+    return {k: sorted(v) for k, v in found.items()}
+
+
+def _split_tiers(names: List[str]) -> Tuple[List[str], List[str]]:
+    """(names the engine raises leads on, catalogue-only names) of one class's imports."""
+    lead, context = [], []
+    for n in names:
+        hit = _CAT.lookup(n)
+        (lead if hit is not None and hit.engine else context).append(n)
+    return lead, context
 
 
 # ---------------------------------------------------------------------------
@@ -298,7 +286,7 @@ def attack_surface_summary(path: str) -> str:
     if not os.path.isfile(path):
         raise ToolError(f"file not found: {path}. Pass the absolute path of the target binary.")
     kind = _fmt(path)
-    lines = [f"# Attack surface: {os.path.basename(path)}",
+    lines = [f"# Attack surface: {_name(os.path.basename(path))}",
              f"format: {kind}  |  size: {os.path.getsize(path) / 1024:.1f} KB"]
 
     if kind == "pe":
@@ -335,7 +323,7 @@ def attack_surface_summary(path: str) -> str:
             lines.append(f"- TLS callbacks: {', '.join(tls)}  ← run BEFORE main")
         if exports:
             lines.append(f"- exports: {len(exports)} functions "
-                         f"({', '.join(e['name'] for e in exports[:12])}"
+                         f"({', '.join(_name(e['name']) for e in exports[:12])}"
                          f"{'…' if len(exports) > 12 else ''})")
             if is_dll:
                 lines.append("  → every export is a surface reachable by whoever loads the DLL")
@@ -349,31 +337,53 @@ def attack_surface_summary(path: str) -> str:
         if not cats:
             lines.append("no API in a known category. Statically linked or packed? "
                          "Check the import count: below 10 it is probably packed.")
-        for cat, apis in sorted(cats.items(), key=lambda kv: -len(kv[1])):
-            meta = SINKS[cat]
-            lines.append(f"\n### {cat} — {meta['cwe']}")
-            lines.append(f"_{meta['why']}_")
-            lines.append("  " + ", ".join(sorted(set(apis))[:20]))
+        lines += _category_lines(cats)
         if delay:
             lines.append(f"\n### delay-import ({len(delay)})")
             lines.append("  resolved at runtime → prime candidates for DLL hijacking: "
-                         + ", ".join(sorted(set(delay))[:15]))
+                         + _names(sorted(set(delay)), 15))
 
     elif kind == "elf":
         syms = _elf_symbols(path)
-        cats = _classify(syms["imported"])
+        names = syms["imported"]
+        cats = _classify(names)
         lines.append(f"\n## Symbols\n- imported: {len(syms['imported'])}  |  "
                      f"exported: {len(syms['exported'])}")
-        for cat, apis in sorted(cats.items(), key=lambda kv: -len(kv[1])):
-            meta = SINKS[cat]
-            lines.append(f"\n### {cat} — {meta['cwe']}\n_{meta['why']}_\n  "
-                         + ", ".join(sorted(set(apis))[:20]))
+        lines += _category_lines(cats)
     else:
         raise ToolError(f"format not supported for static analysis: {kind}. {_FORMATS}")
 
     lines.append("\n---\nNext steps: `input_vectors` to see where input enters, "
                  "then the xrefs to these sinks in the decompiler.")
+    lines.append(_coverage(names, presence=True))
     return _cap("\n".join(lines))
+
+
+def _category_lines(cats: Dict[str, List[str]]) -> List[str]:
+    """Sinks and privilege operations first, most imports first; then the input sources."""
+    out: List[str] = []
+
+    def order(kv):
+        return (_CAT.CLASSES[kv[0]].role == "source", -len(kv[1]), kv[0])
+
+    for cat, apis in sorted(cats.items(), key=order):
+        out.append(f"\n### {_class_heading(cat)}")
+        out.append(f"_{_class_label(cat)}_")
+        out += _api_lines(cat, apis, 20)
+    return out
+
+
+def _api_lines(klass: str, apis: List[str], cap: int) -> List[str]:
+    """One class's imports: the engine's sinks, then (in a class the engine raises leads on) its
+    catalogue-only names on a line of their own, marked as context."""
+    names = sorted(set(apis))
+    if _CAT.CLASSES[klass].role == "source" or not _CAT.CLASSES[klass].engine:
+        return ["  " + _names(names, cap)]
+    lead, context = _split_tiers(names)
+    out = ["  " + _names(lead, cap)] if lead else []
+    if context:
+        out.append("  context, not a lead: " + _names(context, cap))
+    return out
 
 
 @mcp.tool()
@@ -395,75 +405,26 @@ def input_vectors(path: str) -> str:
     else:
         raise ToolError(f"unsupported format: {kind}. {_FORMATS}")
 
-    # Exact-name matching. Substring matching produces nonsense such as `bindtextdomain`
-    # being reported as a listening socket.
-    def has(*apis):
-        wanted = {a.lower() for a in apis}
-        hits = set()
-        for n in names:
-            base = n.lstrip("_").split("@")[0]
-            for cand in (n, base, base.rstrip("AW")):
-                if cand.lower() in wanted:
-                    hits.add(n)
-                    break
-        return sorted(hits)
-
-    vectors = [
-        ("Network (remote)",
-         has("socket", "bind", "listen", "accept", "accept4", "recv", "recvfrom", "recvmsg",
-             "WSAStartup", "WSASocket", "WSARecv", "WSAAccept", "socketpair"),
-         "unauthenticated remote input: top priority"),
-        ("HTTP client (remote, semi-trusted)",
-         has("InternetOpen", "InternetOpenUrl", "InternetReadFile", "WinHttpOpen",
-             "WinHttpSendRequest", "WinHttpReceiveResponse", "HttpSendRequest",
-             "URLDownloadToFile", "curl_easy_perform", "curl_easy_setopt"),
-         "server responses are untrusted input; check the TLS validation"),
-        ("Named pipe / mailslot (local, cross-privilege)",
-         has("CreateNamedPipe", "ConnectNamedPipe", "CreateMailslot", "CallNamedPipe",
-             "TransactNamedPipe", "mkfifo"),
-         "if the process is elevated, an unprivileged user can talk to it: privilege escalation"),
-        ("Shared memory (local)",
-         has("CreateFileMapping", "OpenFileMapping", "MapViewOfFile", "shmget", "shmat",
-             "shm_open", "mmap"),
-         "check the section's DACL: world-writable means an attack channel"),
-        ("RPC / COM (local or remote)",
-         has("RpcServerListen", "RpcServerUseProtseq", "RpcServerUseProtseqEp",
-             "RpcServerRegisterIf", "CoRegisterClassObject", "CoCreateInstance",
-             "CoInitializeSecurity"),
-         "the classic Windows privesc surface"),
-        ("Window messages (local)",
-         has("SetWindowsHookEx", "SendMessage", "PostMessage", "RegisterWindowMessage",
-             "DdeInitialize"),
-         "shatter attack if the elevated process has windows on a shared desktop"),
-        ("File / parsing",
-         has("CreateFile", "fopen", "_wfopen", "open", "open64", "ReadFile", "fread",
-             "MapViewOfFile", "_open", "freopen"),
-         "the most natural fuzzing target if the binary parses a format"),
-        ("Registry",
-         has("RegOpenKeyEx", "RegQueryValueEx", "RegGetValue", "RegEnumKeyEx", "RegEnumValue",
-             "SHGetValue", "RegOpenKey", "RegQueryValue"),
-         "HKCU is user-writable: config injection if read by an elevated process"),
-        ("Environment variables",
-         has("getenv", "secure_getenv", "GetEnvironmentVariable", "ExpandEnvironmentStrings",
-             "GetEnvironmentStrings", "_wgetenv"),
-         "user-controlled; dangerous when used to build paths"),
-        ("Command line",
-         has("GetCommandLine", "CommandLineToArgv", "__getmainargs", "__wgetmainargs",
-             "getopt", "getopt_long"),
-         "controlled by whoever launches the process"),
-    ]
-
-    lines = [f"# Input vectors: {os.path.basename(path)}"]
-    active = [(n, ev, note) for n, ev, note in vectors if ev]
+    # Exact-name matching through the catalogue. Substring matching produces nonsense such as
+    # `bindtextdomain` being reported as a listening socket.
+    cats = _classify(names)
+    lines = [f"# Input vectors: {_name(os.path.basename(path))}"]
+    active = []
+    for title, classes, note in VECTORS:
+        evidence = sorted({n for c in classes for n in cats.get(c, [])})
+        if evidence:
+            active.append((title, evidence, note))
     if not active:
         lines.append("\nNo vector detected from the imports. If the binary is packed or static, "
                      "this analysis is blind: check the import count with `attack_surface_summary` "
                      "of imports, and fall back to dynamic analysis.")
+        lines.append(_coverage(names))
         return "\n".join(lines)
     for name, ev, note in active:
-        lines.append(f"\n## {name}\n_{note}_\n  evidence: {', '.join(ev[:12])}")
+        lines.append(f"\n## {name}\n_{note}_\n  evidence: {_names(ev, 12)}")
     lines.append("\n---\nFor each active vector, trace in the decompiler the path "
                  "from the entry function to the sinks listed by `attack_surface_summary`.")
+    lines.append(_coverage(names))
     return _cap("\n".join(lines))
 
 
@@ -482,8 +443,9 @@ def list_exports(path: str, limit: int = 300) -> str:
         exports = _pe_exports(pe)
         if not exports:
             return "No exports (not a DLL, or it exports by ordinal only, without names)."
-        lines = [f"{len(exports)} export in {os.path.basename(path)}:"]
-        lines += [f"  {e['rva']:>12}  #{e['ordinal']:<5} {e['name']}" for e in exports[:limit]]
+        lines = [f"{len(exports)} export in {_name(os.path.basename(path))}:"]
+        lines += [f"  {e['rva']:>12}  #{e['ordinal']:<5} {_name(e['name'])}"
+                  for e in exports[:limit]]
         if len(exports) > limit:
             lines.append(f"  …{len(exports) - limit} more (raise `limit`)")
         return _cap("\n".join(lines))
@@ -491,15 +453,25 @@ def list_exports(path: str, limit: int = 300) -> str:
         syms = _elf_symbols(path)["exported"]
         if not syms:
             return "No exported symbols."
-        return _cap(f"{len(syms)} exported symbols:\n  " + "\n  ".join(syms[:limit]))
+        return _cap(f"{len(syms)} exported symbols:\n  "
+                    + "\n  ".join(_name(x) for x in syms[:limit]))
     raise ToolError(f"unsupported format: {kind}. {_FORMATS}")
 
 
 @mcp.tool()
 def find_sink_imports(path: str, category: str = "") -> str:
     """List the imported APIs that map to a specific vulnerability class, with the associated CWE.
-    Categories: memory_copy, format_string, command_exec, library_load, deserialization, file_ops,
-    privilege, crypto, network, ipc, registry, memory_protection. Empty = all.
+
+    category: empty for all; or one class of ReTrace's sink catalogue, the same names the engine's
+    leads carry as their sink class (mem_copy, format, unbounded, exec, load, alloc_int, file),
+    a catalogue-only class (file_manage, temp_file, search_path, registry_write, deserialization,
+    dyn_resolve, free, mem_protect, weak_crypto, crypto_api, weak_random, net_send, privilege,
+    drop_privilege, msg_filter), or an input-source class such as socket, pipe, rpc_com; or one
+    of the older group names memory_copy, format_string, command_exec, library_load, file_ops,
+    registry, network, ipc, crypto, memory_protection. Several, comma-separated, also work.
+    A class named but absent from the imports is listed as (none), never left out. The engine's
+    classes carry their CWE; a catalogue-only class is marked "context, not a lead": an import
+    is where to look, and becomes a lead once an argument is traced to an input source.
 
     Feed the resulting API names to the Ghidra MCP to get the cross-references to each call site."""
     if not os.path.isfile(path):
@@ -516,17 +488,19 @@ def find_sink_imports(path: str, category: str = "") -> str:
         raise ToolError(f"unsupported format: {kind}. {_FORMATS}")
 
     cats = _classify(names)
-    if category:
-        if category not in SINKS:
-            raise ToolError(f"unknown category: {category}. Valid: "
-                            f"{', '.join(sorted(SINKS))}, or leave it empty for all.")
-        cats = {category: cats.get(category, [])}
+    if category.strip():
+        wanted, unknown = _CAT.resolve_classes(category.split(","))
+        if unknown:
+            raise ToolError(f"unknown category: {', '.join(unknown)}. Valid classes: "
+                            f"{', '.join(sorted(_CAT.CLASSES))}; older group names: "
+                            f"{', '.join(sorted(_CAT.ALIASES))}. Or leave it empty for all.")
+        cats = {c: cats.get(c, []) for c in wanted}
     lines = []
     for cat, apis in sorted(cats.items()):
-        meta = SINKS[cat]
-        lines.append(f"## {cat} — {meta['cwe']}\n_{meta['why']}_")
-        lines.append("  " + (", ".join(sorted(set(apis))) if apis else "(none)"))
-    return _cap("\n".join(lines) or "No sink found.")
+        lines.append(f"## {_class_heading(cat)}\n_{_class_label(cat)}_")
+        lines += _api_lines(cat, apis, 60) if apis else ["  (none)"]
+    lines.append(_coverage(names, presence=True))
+    return _cap("\n".join(lines) if cats else "No sink found.\n" + _coverage(names))
 
 
 if __name__ == "__main__":

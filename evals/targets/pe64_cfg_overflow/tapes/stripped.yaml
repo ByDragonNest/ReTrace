@@ -354,10 +354,14 @@ calls:
   - tool: ghidra__find_dangerous_imports
     match: any
     text: |
-      memcpy -> EXTERNAL:00000008
-      strcpy -> EXTERNAL:00000009
-      fopen_s -> EXTERNAL:00000011
-      fgets -> EXTERNAL:00000012
+      memmove -> EXTERNAL:00000006  [mem_copy, CWE-120]
+      memcpy -> EXTERNAL:00000008  [mem_copy, CWE-120]
+      strcpy -> EXTERNAL:00000009  [mem_copy, CWE-120]
+      fopen_s -> EXTERNAL:00000011  [file: context, not a lead]
+      fprintf -> EXTERNAL:00000014  [format, CWE-134]
+      printf -> EXTERNAL:00000016  [format, CWE-134]
+      fgets -> EXTERNAL:00000012  [input source: file_input]
+      (checked 24 imports against ReTrace's sink catalogue; sinks: 6, input sources: 1. An import the catalogue does not list is not shown. An import is not a finding: a sink is a lead once an argument is traced to an input source; 'context, not a lead' marks APIs the engine raises no lead on.)
   - tool: ghidra__get_function_xrefs
     args: {name: "entry"}
     text: "No references found to function: entry\n"
@@ -559,6 +563,36 @@ calls:
     args: {address: "0x140002124"}
     text: "From 1400016b8 in FUN_140001620 [DATA]\n"
   - tool: ghidra__decompile_callers
+    args: {name: "memmove"}
+    text: |
+      # Callers of 'memmove': FUN_140001030 @ 14000107f
+
+      ## Caller FUN_140001030 (call site 14000107f)
+      void FUN_140001030(char *param_1)
+      {
+        char cVar1;
+        char *pcVar2;
+        char *pcVar3;
+        size_t sVar4;
+
+        pcVar2 = param_1;
+        for (cVar1 = *param_1; (cVar1 == ' ' || (cVar1 == '\t')); cVar1 = *pcVar2) {
+          pcVar2 = pcVar2 + 1;
+        }
+        if (pcVar2 != param_1) {
+          sVar4 = strlen(pcVar2);
+          memmove(param_1,pcVar2,sVar4 + 1);
+        }
+        sVar4 = strlen(param_1);
+        pcVar3 = param_1 + sVar4;
+        while ((param_1 < pcVar3 &&
+               (((cVar1 = pcVar3[-1], cVar1 == ' ' || (cVar1 == '\t')) || ((cVar1 == '\r' || (cVar1 == '\sVar4'))))))) {
+          pcVar3[-1] = '\0';
+          pcVar3 = pcVar3 + -1;
+        }
+        return;
+      }
+  - tool: ghidra__decompile_callers
     args: {name: "memcpy"}
     text: |
       # Callers of 'memcpy': FUN_1400011c0 @ 14000122e
@@ -697,6 +731,69 @@ calls:
         }
         fclose(local_218);
         return local_220;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "fprintf"}
+    text: |
+      # Callers of 'fprintf': FUN_140001430 @ 14000156e
+
+      ## Caller FUN_140001430 (call site 14000156e)
+      int FUN_140001430(char *param_1,char *param_2)
+      {
+        errno_t eVar1;
+        char *pcVar2;
+        char *pcVar3;
+        int iVar4;
+        FILE *_File;
+        int local_224;
+        int local_220;
+        FILE *local_218;
+        char local_208 [512];
+
+        local_224 = 0;
+        local_220 = 0;
+        eVar1 = fopen_s(&local_218,param_1,"r");
+        if (eVar1 != 0) {
+          return -1;
+        }
+        while (pcVar2 = fgets(local_208,0x200,local_218), pcVar2 != (char *)0x0) {
+          local_224 = local_224 + 1;
+          FUN_140001030(local_208);
+          if (((local_208[0] != '\0') && (local_208[0] != '#')) && (local_208[0] != ';')) {
+            pcVar3 = strchr(local_208,0x3d);
+            if (pcVar3 == (char *)0x0) {
+              local_220 = local_220 + 1;
+            }
+            else {
+              *pcVar3 = '\0';
+              FUN_140001030(local_208);
+              FUN_140001030(pcVar3 + 1);
+              iVar4 = FUN_140001320(param_2,local_208,pcVar3 + 1);
+              if (iVar4 == 0) {
+                _File = __acrt_iob_func(2);
+                fprintf(_File,"agent.conf:%d: setting ignored\n",local_224);
+                local_220 = local_220 + 1;
+              }
+            }
+          }
+        }
+        fclose(local_218);
+        return local_220;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "printf"}
+    text: |
+      # Callers of 'printf': FUN_1400015b0 @ 1400015c4
+
+      ## Caller FUN_1400015b0 (call site 1400015c4)
+      void FUN_1400015b0(char *param_1)
+      {
+        printf("%s: every %u s",param_1,(ulonglong)*(uint *)(param_1 + 0x74));
+        if (param_1[0x30] != '\0') {
+          printf(", proxy %s:%u",param_1 + 0x30,(ulonglong)*(ushort *)(param_1 + 0x70));
+        }
+        putchar(10);
+        return;
       }
   - tool: ghidra__decompile_callers
     args: {name: "strncpy_s"}

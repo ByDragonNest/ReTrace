@@ -483,17 +483,40 @@ def load_spec(directory: Path) -> Spec:
 
 
 # --------------------------------------------------------------------------- rendering a tape
-def _dangerous_apis() -> Tuple[str, ...]:
-    """The bridge's own filter for find_dangerous_imports, read from its source (not imported:
-    the bridge needs the MCP SDK)."""
+CATALOGUE_HELPER = REPO_ROOT / "servers" / "_catalogue.py"
+
+
+def _bridge_scan_limit() -> int:
+    """The bridge's IMPORT_SCAN_LIMIT, read from its source (not imported: the bridge needs the
+    MCP SDK)."""
     import ast
 
     tree = ast.parse(BRIDGE.read_text(encoding="utf-8"))
     for node in tree.body:
-        if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "_DANGEROUS_APIS"
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "IMPORT_SCAN_LIMIT"
                                                 for t in node.targets):
-            return tuple(ast.literal_eval(node.value))
-    raise CorpusError("servers/bridge_mcp_ghidra.py defines no _DANGEROUS_APIS")
+            return int(ast.literal_eval(node.value))
+    raise CorpusError("servers/bridge_mcp_ghidra.py defines no IMPORT_SCAN_LIMIT")
+
+
+def _catalogue_helper():
+    """servers/_catalogue.py, which renders the bridge's find_dangerous_imports answer from the
+    sink catalogue (W4-2): loaded by file, standard library only, so the tape is the bridge's own
+    answer and not a copy of its filter."""
+    import importlib.util
+
+    if _HELPER:
+        return _HELPER[0]
+    spec = importlib.util.spec_from_file_location("_retrace_eval_catalogue", CATALOGUE_HELPER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    if module.DEGRADED:
+        raise CorpusError(f"the sink catalogue did not load: {module.DEGRADED}")
+    _HELPER.append(module)
+    return module
+
+
+_HELPER: List[Any] = []
 
 
 def render(spec: Spec, variant: str) -> Dict[str, Any]:
@@ -539,10 +562,9 @@ def render(spec: Spec, variant: str) -> Dict[str, Any]:
     imports = [(dll, n) for dll, names in spec.imports.items() for n in names]
     lines = [f"{n} -> EXTERNAL:{i + 1:08x}" for i, (_dll, n) in enumerate(imports)]
     add("list_imports", "\n".join(lines), any_args=True)
-    risky = _dangerous_apis()
-    hits = [line for line in lines if any(api in line.lower() for api in risky)]
-    add("find_dangerous_imports", "\n".join(hits) or "(no known dangerous imports found)",
-        any_args=True)
+    helper = _catalogue_helper()
+    add("find_dangerous_imports",
+        "\n".join(helper.dangerous_import_lines(lines, _bridge_scan_limit())), any_args=True)
 
     # ---- references
     graph = spec.callees()
@@ -572,7 +594,7 @@ def render(spec: Spec, variant: str) -> Dict[str, Any]:
         add("get_xrefs_to", text or "No references found", {"address": f"0x{g.address:x}"})
     # decompile_callers repeats whole callers: taped for the sinks only (the bridge's dangerous
     # imports and the spec's `callers_of`); any other name is a tape miss.
-    sinks = [n for _d, n in imports if any(api in n.lower() for api in risky)]
+    sinks = [n for _d, n in imports if helper.CAT.lookup(n) is not None]
     for t in dict.fromkeys(sinks + spec.callers_of):
         sites = sorted(by_callee.get(t, []), key=lambda cs: cs[1])
         if not sites:

@@ -27,8 +27,13 @@ os.environ.setdefault("REFORGE_FINDING_AUTHORITY", "deterministic")
 # 49 s and started depending on what the machine had installed. The state file below disables
 # every catalogued server for the sandbox; tests that want a server start it themselves.
 import json as _json
+import sys as _sys
 from pathlib import Path as _Path
 _ROOT = _Path(__file__).resolve().parent.parent
+# This checkout's `reforge`, first: an editable install of another checkout (the main tree, when
+# the suite runs in a git worktree) would otherwise answer `import reforge` under plain `pytest`.
+if str(_ROOT) not in _sys.path:
+    _sys.path.insert(0, str(_ROOT))
 for _cat in (_ROOT / "mcp.servers.json", _ROOT / "reforge" / "mcp.servers.default.json"):
     if _cat.is_file():
         try:

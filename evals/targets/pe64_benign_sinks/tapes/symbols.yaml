@@ -331,11 +331,14 @@ calls:
   - tool: ghidra__find_dangerous_imports
     match: any
     text: |
-      GetSystemTime -> EXTERNAL:00000001
-      CreateProcessW -> EXTERNAL:00000002
-      LoadLibraryExW -> EXTERNAL:00000006
-      memcpy -> EXTERNAL:00000008
-      fopen_s -> EXTERNAL:00000013
+      CreateProcessW -> EXTERNAL:00000002  [exec, CWE-78]
+      LoadLibraryExW -> EXTERNAL:00000006  [load, CWE-427]
+      memcpy -> EXTERNAL:00000008  [mem_copy, CWE-120]
+      snprintf -> EXTERNAL:00000011  [format, CWE-134]
+      fopen_s -> EXTERNAL:00000013  [file: context, not a lead]
+      printf -> EXTERNAL:00000018  [format, CWE-134]
+      fread -> EXTERNAL:00000014  [input source: file_input]
+      (checked 27 imports against ReTrace's sink catalogue; sinks: 6, input sources: 1. An import the catalogue does not list is not shown. An import is not a finding: a sink is a lead once an argument is traced to an input source; 'context, not a lead' marks APIs the engine raises no lead on.)
   - tool: ghidra__get_function_xrefs
     args: {name: "mainCRTStartup"}
     text: "No references found to function: mainCRTStartup\n"
@@ -554,22 +557,6 @@ calls:
       From 1400013c7 in ship_export_channel [READ]
       From 1400013e4 in ship_export_channel [READ]
   - tool: ghidra__decompile_callers
-    args: {name: "GetSystemTime"}
-    text: |
-      # Callers of 'GetSystemTime': ship_format_line @ 1400010a7
-
-      ## Caller ship_format_line (call site 1400010a7)
-      void ship_format_line(char *out,size_t cap,char *level,char *msg)
-      {
-        _SYSTEMTIME st;
-
-        GetSystemTime(&st);
-        snprintf(out,cap,"%04u-%02u-%02uT%02u:%02u:%02uZ [%s] %s",(ulonglong)st.wYear,
-                 (ulonglong)st.wMonth,(ulonglong)st.wDay,(ulonglong)st.wHour,(ulonglong)st.wMinute,
-                 (ulonglong)st.wSecond,level,msg);
-        return;
-      }
-  - tool: ghidra__decompile_callers
     args: {name: "CreateProcessW"}
     text: |
       # Callers of 'CreateProcessW': ship_export_channel @ 1400013ff
@@ -638,6 +625,42 @@ calls:
         return (int)len;
       }
   - tool: ghidra__decompile_callers
+    args: {name: "snprintf"}
+    text: |
+      # Callers of 'snprintf': ship_format_line @ 1400010b0, ship_open_spool @ 1400011c5
+
+      ## Caller ship_format_line (call site 1400010b0)
+      void ship_format_line(char *out,size_t cap,char *level,char *msg)
+      {
+        _SYSTEMTIME st;
+
+        GetSystemTime(&st);
+        snprintf(out,cap,"%04u-%02u-%02uT%02u:%02u:%02uZ [%s] %s",(ulonglong)st.wYear,
+                 (ulonglong)st.wMonth,(ulonglong)st.wDay,(ulonglong)st.wHour,(ulonglong)st.wMinute,
+                 (ulonglong)st.wSecond,level,msg);
+        return;
+      }
+
+      ## Caller ship_open_spool (call site 1400011c5)
+      FILE * ship_open_spool(char *name)
+      {
+        int ok;
+        int n;
+        errno_t err;
+        FILE *f;
+        char path [264];
+
+        f = (FILE *)0x0;
+        ok = ship_name_ok(name);
+        if (ok != 0) {
+          n = snprintf(path,0x104,"%s\\%s","C:\\ProgramData\\Logship\\spool",name);
+          if ((n < 0x104) && (err = fopen_s(&f,path,"rb"), err == 0)) {
+            return f;
+          }
+        }
+        return (FILE *)0x0;
+      }
+  - tool: ghidra__decompile_callers
     args: {name: "fopen_s"}
     text: |
       # Callers of 'fopen_s': ship_open_spool @ 1400011eb
@@ -660,6 +683,86 @@ calls:
           }
         }
         return (FILE *)0x0;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "fread"}
+    text: |
+      # Callers of 'fread': ship_read_batch @ 140001285
+
+      ## Caller ship_read_batch (call site 140001285)
+      int ship_read_batch(char *name,char *body,size_t cap)
+      {
+        FILE *f;
+        size_t got;
+        int n;
+        batch_header hdr;
+        char chunk [4096];
+
+        f = ship_open_spool(name);
+        if (f == (FILE *)0x0) {
+          return -1;
+        }
+        n = -1;
+        got = fread(&hdr,8,1,f);
+        if ((((got == 1) && (hdr.magic == 0x3142534c)) && (hdr.length < 0x1001)) &&
+           (got = fread(chunk,1,(ulonglong)hdr.length,f), got == hdr.length)) {
+          n = ship_copy_record(body,cap,chunk,(ulonglong)hdr.length);
+        }
+        fclose(f);
+        return n;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "printf"}
+    text: |
+      # Callers of 'printf': main @ 140001689
+
+      ## Caller main (call site 140001689)
+      int main(int argc,char **argv)
+      {
+        int cmp;
+        int got;
+        HMODULE mod;
+        FILE *stream;
+        int n;
+        char *name;
+        char *value;
+        char tag [32];
+        wchar_t channel [32];
+        char line [600];
+        char body [8192];
+
+        value = "default";
+        if (2 < argc) {
+          value = argv[2];
+        }
+        ship_set_tag(tag,0x20,value);
+        if ((1 < argc) && (cmp = strncmp(argv[1],"--export=",9), cmp == 0)) {
+          got = MultiByteToWideChar(0xfde9,0,argv[1] + 9,-1,channel,0x20);
+          if (got == 0) {
+            return 1;
+          }
+          got = ship_export_channel(channel);
+          return (uint)(got == 0) * 2;
+        }
+        mod = ship_load_compressor();
+        if (mod == (HMODULE)0x0) {
+          stream = __acrt_iob_func(2);
+          fputs("cabinet.dll unavailable: shipping uncompressed.\n",stream);
+        }
+        name = "current.lsb";
+        if (1 < argc) {
+          name = argv[1];
+        }
+        n = ship_read_batch(name,body,0x2000);
+        if (n < 0) {
+          stream = __acrt_iob_func(2);
+          fputs("No batch to ship.\n",stream);
+          return 1;
+        }
+        ship_format_line(line,600,"info",tag);
+        puts(line);
+        printf("%d byte(s) ready\n",n);
+        return 0;
       }
   - tool: ghidra__decompile_callers
     args: {name: "strncpy_s"}

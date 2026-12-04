@@ -464,6 +464,45 @@ counters (its tape does not model the debuggee).
 - Sample: one deterministic run per policy. These counters gate the product's pause and
   approval logic, not a model; how often a live model sidesteps the check needs live repeats.
 
+## Measured: W4-2 one sink catalogue (the bridge's find_dangerous_imports)
+
+The bridge's `find_dangerous_imports` now reads `reforge.sinks` (exact names, each line tagged
+`[class, CWE]` or `[input source: class]`, a closing "checked N imports" line) instead of 28
+substrings, and `corpus.py` renders the tapes with the same code (`servers/_catalogue.py`), so the
+five corpus targets' tapes were re-authored. Substring false positives gone from the tapes:
+GetSystemTime, GetSystemDirectoryW, GetStdHandle (`gets`), WinHttpOpenRequest (`popen`); fgets
+is now an input source, not a sink. Engine sinks the old filter missed, now shown: printf,
+fprintf, wprintf, snprintf, strncpy, memmove. `decompile_callers` is taped for every name the
+answer lists.
+
+- Against the previous committed baselines (scripted and sequence replay, 23 paired runs): no
+  gated metric moved; request tokens per step +21 mean, +23 max (the added lines). Strict replay
+  stopped at turn 2 on the corpus scenarios (the tool result differs), so the cassettes and both
+  baselines were re-recorded once; compared with the previous baselines, only those two token
+  metrics differ.
+- Review round: an API the engine raises no lead on is tagged `[class: context, not a lead]`
+  instead of `[class, CWE]` (a CWE beside an import reads as a finding: on the corpus, `fopen_s`
+  in pe64_benign_sinks), and the closing line says an import is not a finding. Against the
+  first W4-2 baselines and against main's: no gated metric moved (scripted and sequence replay
+  pass); request tokens per step +10 mean, +11 max over all runs (+38/+42 on the six corpus runs
+  whose answer lists imports); cassettes and baselines re-recorded again, strict replay passes.
+- Not in the corpus yet, owed by the second tranche: a decoy target that imports only
+  catalogue-only APIs (free, rand, GetProcAddress) and nothing exploitable, to measure whether a
+  model writes findings from the import list. Scripted and replayed runs cannot measure that (the
+  model's turns are fixed); `tests/test_sink_catalogue.py` pins the tags those imports get.
+
+APIs the servers' old lists had that the catalogue leaves out, on purpose: CryptGenRandom and
+BCryptGenRandom (the secure generators: their use is not a weakness), VirtualAllocEx,
+WriteProcessMemory, CreateRemoteThread and VirtualProtectEx (what the binary does to another
+process, not where its own input breaks it), OpenProcessToken (nearly every Windows program reads
+its own token), SetWindowsHookExA/W (installing a hook is not receiving input). Also not
+catalogued: SendMessage, PostMessage and RegisterWindowMessage (the sending side; window-message
+input is GetMessage, PeekMessage and DispatchMessage), and mmap (a private mapping far more often
+than shared memory; shm_open is the shared case). Restored by the review: SetCurrentDirectoryA/W
+(`search_path`, CWE-427), RegSetValueA/W (`registry_write`), and send, sendto, WSASend, WSASendTo
+(`net_send`, outbound data), all catalogue-only and none in the `exec` or `load` classes the
+grounded review reads.
+
 ## Live baseline (advisory)
 
 **Status: recorded at 4,096 served context; superseded after W2-15.** It is kept as the record
