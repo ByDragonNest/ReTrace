@@ -87,22 +87,34 @@ _SINK_TABLE: Dict[str, Tuple[str, str]] = {
                   ""),
     "file": ("fopen _wfopen open _open OpenFile CreateFile[AW]",
              # fopen_s only adds error reporting: the path is as controllable as fopen's.
-             "fopen_s _wfopen_s _sopen_s _wsopen_s "
-             "open64 freopen DeleteFile[AW] MoveFile[AW] MoveFileEx[AW] CopyFile[AW]"),
+             "fopen_s _wfopen_s _sopen_s _wsopen_s open64 freopen"),
+    # Not an input vector (attack_surface's "File / parsing" reads `file`, not this): a privileged
+    # delete, move or copy through a path a user can redirect is its own bug class.
+    "file_manage": ("", "DeleteFile[AW] MoveFile[AW] MoveFileEx[AW] CopyFile[AW]"),
     "temp_file": ("", "GetTempFileName[AW] GetTempPath[AW] tmpnam mktemp"),
-    "registry_write": ("", "RegSetValueEx[AW] RegCreateKeyEx[AW]"),
+    # Not `load` or `exec` (engine/grounding.py reads both columns of those two classes).
+    "search_path": ("", "SetCurrentDirectory[AW]"),
+    "registry_write": ("", "RegSetValueEx[AW] RegSetValue[AW] RegCreateKeyEx[AW]"),
+    # Only OleLoadFromStream and CoGetInstanceFromFile are exports. IPersistStreamInit (an
+    # interface), BinaryFormatter (a .NET class) and ReadObject (a method) never match an import
+    # table: they match only a symbol name (debug symbols, a managed method list, a hook by name).
     "deserialization": ("", "OleLoadFromStream CoGetInstanceFromFile IPersistStreamInit "
                             "BinaryFormatter ReadObject"),
     "dyn_resolve": ("", "GetProcAddress LdrGetProcedureAddress dlsym dlvsym"),
     "free": ("", "free HeapFree"),
-    "mem_protect": ("", "VirtualProtect VirtualProtectEx VirtualAllocEx WriteProcessMemory mprotect "
-                        "CreateRemoteThread NtProtectVirtualMemory"),
+    # Page protection only. VirtualAllocEx, WriteProcessMemory and CreateRemoteThread were here:
+    # they are the injection triple, which says what the binary does to another process, not
+    # where its own input breaks it.
+    "mem_protect": ("", "VirtualProtect mprotect NtProtectVirtualMemory"),
     "weak_crypto": ("", "MD5Init MD5_Init SHA1_Init RC4 DES_set_key EVP_des_cbc"),
     "crypto_api": ("", "CryptCreateHash CryptDeriveKey CryptEncrypt BCryptOpenAlgorithmProvider"),
     "weak_random": ("", "rand srand"),
+    "net_send": ("", "send sendto WSASend WSASendTo"),
+    # OpenProcessToken is not here: nearly every Windows program reads its own token.
     "privilege": ("", "ImpersonateLoggedOnUser ImpersonateNamedPipeClient SetThreadToken "
-                      "AdjustTokenPrivileges LogonUser[AW] OpenProcessToken DuplicateTokenEx "
-                      "RevertToSelf setuid seteuid setgid"),
+                      "AdjustTokenPrivileges LogonUser[AW] DuplicateTokenEx"),
+    "drop_privilege": ("", "RevertToSelf setuid seteuid setgid"),
+    "msg_filter": ("", "ChangeWindowMessageFilter ChangeWindowMessageFilterEx"),
 }
 
 #: Role, CWE and a one-line reason for the classes beyond the engine's seven (which take theirs
@@ -118,8 +130,16 @@ _EXTRA_CLASS: Dict[str, Tuple[str, str, str]] = {
                     "input-influenced name selects the code that runs."),
     "free": ("sink", "CWE-415", "Releases memory → a second free or a use after free on an error "
              "path corrupts the heap (CWE-415/416)."),
-    "mem_protect": ("sink", "CWE-693", "Changes page protection or writes another process's memory "
-                    "→ writable and executable memory defeats DEP."),
+    "file_manage": ("sink", "CWE-59", "Deletes, moves or copies a file by path → in a privileged "
+                    "process, a path a user can redirect (link, junction, mount point) deletes or "
+                    "overwrites a file the user could not (CWE-59/22)."),
+    "search_path": ("sink", "CWE-427", "Changes the current directory, which is on the library and "
+                    "program search path → a later relative LoadLibrary or CreateProcess can pick "
+                    "a planted file."),
+    "mem_protect": ("sink", "CWE-693", "Changes page protection → memory that is writable and "
+                    "executable defeats DEP."),
+    "net_send": ("sink", "CWE-319", "Sends data over a socket → what leaves matters: a secret in "
+                 "cleartext (CWE-319), or memory past the intended length (CWE-200)."),
     "weak_crypto": ("sink", "CWE-327", "A broken or risky primitive (MD5, SHA-1, RC4, DES) → weak "
                     "if it protects integrity, secrecy or authentication."),
     "crypto_api": ("sink", "CWE-327", "Crypto API call → the algorithm, key and IV passed at the "
@@ -129,6 +149,12 @@ _EXTRA_CLASS: Dict[str, Tuple[str, str, str]] = {
                     "output protects a secret."),
     "privilege": ("privilege", "CWE-269", "Token, impersonation or identity change → a mistake here "
                   "is a direct privilege escalation."),
+    "drop_privilege": ("privilege", "CWE-273", "Drops an impersonation or an identity → check the "
+                       "return value is checked and that it runs on every path, error paths "
+                       "included (CWE-273/252)."),
+    "msg_filter": ("privilege", "CWE-284", "Lets lower-integrity processes send this window "
+                   "messages (UIPI) → every message let in is input from a less trusted process "
+                   "(CWE-284/269)."),
 }
 
 #: Input sources (taint origins): class -> (description, engine spellings, catalogue-only
@@ -157,17 +183,23 @@ _SOURCE_TABLE: Dict[str, Tuple[str, str, str]] = {
     "pipe": ("named pipe or mailslot", "",
              "CreateNamedPipe[AW] ConnectNamedPipe CallNamedPipe[AW] TransactNamedPipe "
              "CreateMailslot[AW] mkfifo"),
+    # Not mmap: it maps a private file or anonymous memory far more often than shared memory,
+    # and MAP_SHARED is an argument an import list cannot show; shm_open is the shared case.
     "shared_memory": ("shared memory", "",
                       "CreateFileMapping[AW] OpenFileMapping[AW] MapViewOfFile shmget shmat "
-                      "shm_open mmap"),
+                      "shm_open"),
     "rpc_com": ("RPC or COM", "",
                 "RpcServerListen RpcServerUseProtseq[AW] RpcServerUseProtseqEp[AW] "
                 "RpcServerRegisterIf RpcServerRegisterIf2 RpcServerRegisterIfEx "
                 "CoRegisterClassObject CoCreateInstance CoInitializeSecurity"),
+    # The receiving side: where another process's messages enter. Sending (SendMessage,
+    # PostMessage), registering a message id and installing a hook are not input.
     "window_msg": ("window messages", "",
-                   "SetWindowsHookEx[AW] SendMessage[AW] PostMessage[AW] "
-                   "RegisterWindowMessage[AW] DdeInitialize[AW]"),
+                   "GetMessage[AW] PeekMessage[AW] DispatchMessage[AW] DdeInitialize[AW]"),
 }
+
+#: Engine sources whose finding text predates the class description (the engine prints it).
+_ENGINE_SOURCE_TEXT: Dict[str, str] = {"internetreadfile": "network (WinINet)"}
 
 #: The category names attack_surface and frida took before the catalogue, still accepted: each
 #: stands for the catalogue classes listed.
@@ -176,7 +208,7 @@ ALIASES: Dict[str, Tuple[str, ...]] = {
     "format_string": ("format",),
     "command_exec": ("exec",),
     "library_load": ("load",),
-    "file_ops": ("file", "temp_file"),
+    "file_ops": ("file", "file_manage", "temp_file"),
     "registry": ("registry_read", "registry_write"),
     "network": ("socket", "http_client"),
     "ipc": ("pipe", "shared_memory", "rpc_com", "window_msg"),
@@ -257,8 +289,8 @@ CLASSES, CATALOGUE, _CONFLICTS = _build()
 _SINKS: Dict[str, str] = {e.key: e.klass for e in CATALOGUE.values()
                           if e.engine and e.role == "sink"}
 #: source key -> description: the taint origins the engine knows.
-_SOURCES: Dict[str, str] = {e.key: _SOURCE_TABLE[e.klass][0] for e in CATALOGUE.values()
-                            if e.engine and e.role == "source"}
+_SOURCES: Dict[str, str] = {e.key: _ENGINE_SOURCE_TEXT.get(e.key, _SOURCE_TABLE[e.klass][0])
+                            for e in CATALOGUE.values() if e.engine and e.role == "source"}
 
 
 def _version() -> str:
@@ -434,7 +466,11 @@ def resolve_classes(names: Iterable[str]) -> Tuple[List[str], List[str]]:
 
 
 def describe(entry: Entry) -> str:
-    """A short tag for one entry: `exec, CWE-78` for a sink, `input source: socket` for a source."""
+    """A short tag for one entry: `exec, CWE-78` for an engine sink, `input source: socket` for a
+    source. A catalogue-only sink or privilege operation gets no CWE (`free: context, not a lead`):
+    shown a CWE beside an import, a model writes the finding; the engine raises no lead on these."""
     if entry.role == "source":
         return f"input source: {entry.klass}"
+    if not entry.engine:
+        return f"{entry.klass}: context, not a lead"
     return f"{entry.klass}, {entry.cwe}"

@@ -35,7 +35,7 @@ from typing import Any, Dict, List, Set, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _catalogue
-from _contract import ToolError, offload
+from _contract import NAME_CAP, ToolError, offload, one_line
 
 from mcp.server.fastmcp import FastMCP
 
@@ -47,7 +47,7 @@ def _readiness() -> "str | None":
     import importlib.util
 
     if importlib.util.find_spec("angr") is not None:
-        return None
+        return _catalogue.readiness() or None
     return ("angr is not installed in this interpreter: "
             "every reach tool answers with the install hint until it is.\n"
             "retrace-readiness: missing angr")
@@ -188,9 +188,10 @@ def _cached(path: str) -> Dict[str, Any]:
 
 
 def _func_name(proj, addr) -> str:
+    """A function's name for printing: one line, at most NAME_CAP characters (`_name`)."""
     try:
         f = proj.kb.functions.get(addr)
-        return f.name if f else hex(addr)
+        return one_line(f.name, NAME_CAP) if f else hex(addr)
     except Exception:  # noqa: BLE001
         return hex(addr)
 
@@ -282,7 +283,7 @@ def build_cfg(path: str, force_rebuild: bool = False) -> str:
         nodes = cfg.graph.number_of_nodes()
     except Exception:  # noqa: BLE001
         nodes = sum(1 for _ in cfg.graph.nodes())
-    lines = [f"# CFG: {os.path.basename(path)}",
+    lines = [f"# CFG: {one_line(os.path.basename(path), NAME_CAP)}",
              f"arch: {proj.arch.name}  |  entry point: {hex(proj.entry)}",
              f"functions recovered: {len(funcs)} ({len(named)} of them named)",
              f"CFG nodes: {nodes}"]
@@ -302,11 +303,12 @@ def reachable_sinks(path: str, from_entry: bool = True, max_depth: int = 12) -> 
     proves nothing, because the call may sit in dead code or in a library path the program never
     takes. Only reachable sinks are worth spending decompiler time on.
 
-    It checks every sink and privilege API in ReTrace's sink catalogue (reforge.sinks, the list
-    the engine raises leads from), each with its class and CWE, and ends with which catalogue it
-    used and how many of its sinks are absent from this binary: absent means not called here at
-    all, which is not the same as present but unreachable. Also lists the input sources present,
-    for find_input_to_sink_flow.
+    It checks the sink and privilege APIs of ReTrace's sink catalogue (reforge.sinks). Under
+    "analyse these" only the engine's sinks, with their CWE; the catalogue's other APIs that are
+    reachable follow in a short list of their own (a lead only once an argument is traced to an
+    input source). It ends with which catalogue it used and how many of its sinks are absent from
+    this binary: absent means not called here at all, which is not the same as present but
+    unreachable. Also lists the input sources present, for find_input_to_sink_flow.
 
     from_entry=true starts from the entry point; false also treats every exported function as a
     root, which is what you want for a DLL."""
@@ -343,14 +345,28 @@ def reachable_sinks(path: str, from_entry: bool = True, max_depth: int = 12) -> 
         if hit.role == "source":
             sources.add(name)
             continue
+        if hit.klass in NOT_REACH_LEADS:
+            continue
         present.add(hit.key)
         callers = rev.get(addr, set())
         entry = {"name": name, "cwe": hit.cwe, "klass": hit.klass, "addr": addr,
-                 "callers": len(callers),
+                 "engine": hit.engine, "callers": len(callers),
                  "caller_names": sorted({_func_name(proj, c) for c in callers})[:8]}
         (found if addr in reachable else unreachable).append(entry)
     return _render_reachable(os.path.basename(path), from_entry, found, unreachable,
                              sorted(sources), present)
+
+
+#: Catalogue classes reachable_sinks never lists: a reachable free or GetProcAddress is in nearly
+#: every program and says nothing about input. GetProcAddress is the runtime-resolution caveat at
+#: the end of the answer instead.
+NOT_REACH_LEADS = ("free", "dyn_resolve")
+
+
+def _name(value: Any) -> str:
+    """A name from the binary (a symbol, a caller), on one line and at most NAME_CAP characters:
+    a symbol is text the target's author chose."""
+    return one_line(value, NAME_CAP)
 
 
 def _catalogued_functions(ctx) -> List[Tuple[int, str, Any]]:
@@ -371,15 +387,20 @@ def _catalogued_functions(ctx) -> List[Tuple[int, str, Any]]:
 
 def _listed(names: List[str]) -> str:
     more = len(names) - MAX_LISTED
-    return ", ".join(names[:MAX_LISTED]) + (f" …and {more} more" if more > 0 else "")
+    return (", ".join(_name(n) for n in names[:MAX_LISTED])
+            + (f" …and {more} more" if more > 0 else ""))
 
 
 def _render_reachable(binary: str, from_entry: bool, found: List[dict], unreachable: List[dict],
                       sources: List[str], present: Set[str]) -> str:
-    checked = _catalogue.checked_sinks()
+    checked = [e for e in _catalogue.checked_sinks() if e.klass not in NOT_REACH_LEADS]
     absent = [e for e in checked if e.key not in present]
     absent_engine = sum(1 for e in absent if e.engine)
-    lines = [f"# Reachable sinks: {binary}",
+    found = [f for f in found if f["klass"] not in NOT_REACH_LEADS]
+    unreachable = [u for u in unreachable if u["klass"] not in NOT_REACH_LEADS]
+    leads = [f for f in found if f["engine"]]
+    context = [f for f in found if not f["engine"]]
+    lines = [f"# Reachable sinks: {_name(binary)}",
              f"root: {'entry point' if from_entry else 'entry point + export'}"]
     note = _catalogue.degraded_note()
     if note:
@@ -389,17 +410,27 @@ def _render_reachable(binary: str, from_entry: bool, found: List[dict], unreacha
                      "If the binary is statically linked the names may be missing: try "
                      "`find_sink_imports` on the attack-surface server first, then look the "
                      "addresses up in Ghidra and use `paths_to_address`.")
-    if found:
+    if leads:
         by_cwe: Dict[Tuple[str, str], List[dict]] = defaultdict(list)
-        for f in found:
+        for f in leads:
             by_cwe[(f["cwe"], f["klass"])].append(f)
-        lines.append(f"\n## 🔴 Reachable ({len(found)}) — analyse these")
+        lines.append(f"\n## 🔴 Reachable ({len(leads)}) — analyse these")
         for (cwe, klass), items in sorted(by_cwe.items()):
             lines.append(f"\n### {cwe} ({klass})")
             for f in sorted(items, key=lambda x: (-x["callers"], x["name"])):
-                lines.append(f"  - **{f['name']}** @ {hex(f['addr'])} — {f['callers']} callers")
+                lines.append(f"  - **{_name(f['name'])}** @ {hex(f['addr'])} — "
+                             f"{f['callers']} callers")
                 if f["caller_names"]:
-                    lines.append(f"      from: {', '.join(f['caller_names'])}")
+                    lines.append("      from: " + ", ".join(_name(c) for c in f["caller_names"]))
+    if context:
+        by_klass: Dict[str, List[str]] = defaultdict(list)
+        for f in context:
+            by_klass[f["klass"]].append(f["name"])
+        lines.append(f"\n<details>Also reachable (catalogue only, {len(context)}): a lead only "
+                     "with an argument traced to an input source.")
+        for klass, names in sorted(by_klass.items()):
+            lines.append(f"  - {klass}: {_listed(sorted(set(names)))}")
+        lines.append("</details>")
     if unreachable:
         lines.append(f"\n## ⚪ Not reachable ({len(unreachable)}) — probably dead code")
         lines.append("  " + _listed(sorted({u['name'] for u in unreachable})))
@@ -447,7 +478,7 @@ def paths_to_sink(path: str, sink_name: str, max_paths: int = 6, max_depth: int 
     except Exception:  # noqa: BLE001
         pass
 
-    lines = [f"# Paths to {sink_name}"]
+    lines = [f"# Paths to {one_line(sink_name, NAME_CAP)}"]
     total = 0
     for t in targets:
         paths = _paths_to(rev, t, roots, max_depth, max_paths)
@@ -493,7 +524,7 @@ def paths_to_address(path: str, target_address: str, max_paths: int = 6,
             fn = None
         if fn:
             raise ToolError(f"{target_address} is not the start of a function. "
-                            f"It belongs to `{fn.name}` @ {hex(fn.addr)}. "
+                            f"It belongs to `{one_line(fn.name, NAME_CAP)}` @ {hex(fn.addr)}. "
                             f"Re-run with target_address={hex(fn.addr)}.")
         raise ToolError(f"{target_address} is not in the CFG. Check the address in Ghidra "
                         "(it must be the start of a function in this binary).")
@@ -565,7 +596,7 @@ def find_input_to_sink_flow(path: str, source_name: str, sink_name: str,
     sink_callers = {c for s in sinks for c in rev.get(s, set())}
     direct = src_callers & sink_callers
 
-    lines = [f"# Flow {source_name} → {sink_name}"]
+    lines = [f"# Flow {one_line(source_name, NAME_CAP)} → {one_line(sink_name, NAME_CAP)}"]
     if direct:
         lines.append(f"\n## 🔴 {len(direct)} functions call BOTH")
         lines.append("_Top priority: the same function reads input and passes it to a sink. "

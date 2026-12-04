@@ -16,11 +16,12 @@ from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _catalogue  # noqa: E402 - the sink catalogue, reforge.sinks or a marked fallback
+from _contract import NAME_CAP, one_line  # noqa: E402
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 
-mcp = FastMCP("attack-surface")
+mcp = FastMCP("attack-surface", instructions=_catalogue.readiness() or None)
 _FORMATS = "This server reads PE and ELF binaries; use Ghidra for other formats."
 CAP = 12000
 
@@ -59,17 +60,43 @@ VECTORS: List[Tuple[str, Tuple[str, ...], str]] = [
 
 
 def _class_heading(klass: str) -> str:
+    """`exec — CWE-78` for a class the engine raises leads on, `free — context, not a lead` for
+    a catalogue-only class (a CWE beside an import reads as a finding), `socket — input source`."""
     info = _CAT.CLASSES[klass]
-    what = info.cwe if info.role != "source" else "input source"
-    return f"{klass} — {what}"
+    if info.role == "source":
+        return f"{klass} — input source"
+    return f"{klass} — {info.cwe}" if info.engine else f"{klass} — context, not a lead"
 
 
-def _coverage(names: List[str]) -> str:
+_CWE_REF = re.compile(r"\s*\(CWE-[^)]*\)")
+
+
+def _class_label(klass: str) -> str:
+    """The class's one-line reason; for a catalogue-only class without its CWE references."""
+    info = _CAT.CLASSES[klass]
+    return info.label if info.engine or info.role == "source" else _CWE_REF.sub("", info.label)
+
+
+def _name(value: Any) -> str:
+    """A name from the binary (an import, an export), on one line and at most NAME_CAP
+    characters: a symbol is text the target's author chose."""
+    return one_line(value, NAME_CAP)
+
+
+def _names(names: List[str], cap: int) -> str:
+    """At most `cap` names, each made safe before joining, and how many were left out."""
+    more = f" …and {len(names) - cap} more" if len(names) > cap else ""
+    return ", ".join(_name(n) for n in names[:cap]) + more
+
+
+def _coverage(names: List[str], presence: bool = False) -> str:
     """The closing line of an answer: what was checked against what. A degraded catalogue is
-    said first, in full."""
+    said first, in full. `presence`: also say that an import is not a finding."""
     note = _catalogue.degraded_note()
     line = (f"Checked {len(names)} imported names against the {_catalogue.summary()}. A name the "
             "catalogue does not list is not classified here.")
+    if presence:
+        line += " " + _catalogue.PRESENCE_NOTE
     return (note + "\n" if note else "") + line
 
 
@@ -228,14 +255,23 @@ def _elf_symbols(path: str) -> Dict[str, List[str]]:
 
 
 def _classify(names: List[str]) -> Dict[str, List[str]]:
-    """Catalogue class -> the imported names in it (sinks, privilege operations and input
+    """Catalogue class -> the imported names in it, sorted (sinks, privilege operations and input
     sources). Matching ignores case, A/W suffixes, leading underscores and `@` decorations."""
-    found: Dict[str, List[str]] = defaultdict(list)
+    found: Dict[str, set] = defaultdict(set)
     for n in names:
         hit = _CAT.lookup(n)
-        if hit is not None and n not in found[hit.klass]:
-            found[hit.klass].append(n)
-    return dict(found)
+        if hit is not None:
+            found[hit.klass].add(n)
+    return {k: sorted(v) for k, v in found.items()}
+
+
+def _split_tiers(names: List[str]) -> Tuple[List[str], List[str]]:
+    """(names the engine raises leads on, catalogue-only names) of one class's imports."""
+    lead, context = [], []
+    for n in names:
+        hit = _CAT.lookup(n)
+        (lead if hit is not None and hit.engine else context).append(n)
+    return lead, context
 
 
 # ---------------------------------------------------------------------------
@@ -250,7 +286,7 @@ def attack_surface_summary(path: str) -> str:
     if not os.path.isfile(path):
         raise ToolError(f"file not found: {path}. Pass the absolute path of the target binary.")
     kind = _fmt(path)
-    lines = [f"# Attack surface: {os.path.basename(path)}",
+    lines = [f"# Attack surface: {_name(os.path.basename(path))}",
              f"format: {kind}  |  size: {os.path.getsize(path) / 1024:.1f} KB"]
 
     if kind == "pe":
@@ -287,7 +323,7 @@ def attack_surface_summary(path: str) -> str:
             lines.append(f"- TLS callbacks: {', '.join(tls)}  ← run BEFORE main")
         if exports:
             lines.append(f"- exports: {len(exports)} functions "
-                         f"({', '.join(e['name'] for e in exports[:12])}"
+                         f"({', '.join(_name(e['name']) for e in exports[:12])}"
                          f"{'…' if len(exports) > 12 else ''})")
             if is_dll:
                 lines.append("  → every export is a surface reachable by whoever loads the DLL")
@@ -305,7 +341,7 @@ def attack_surface_summary(path: str) -> str:
         if delay:
             lines.append(f"\n### delay-import ({len(delay)})")
             lines.append("  resolved at runtime → prime candidates for DLL hijacking: "
-                         + ", ".join(sorted(set(delay))[:15]))
+                         + _names(sorted(set(delay)), 15))
 
     elif kind == "elf":
         syms = _elf_symbols(path)
@@ -319,7 +355,7 @@ def attack_surface_summary(path: str) -> str:
 
     lines.append("\n---\nNext steps: `input_vectors` to see where input enters, "
                  "then the xrefs to these sinks in the decompiler.")
-    lines.append(_coverage(names))
+    lines.append(_coverage(names, presence=True))
     return _cap("\n".join(lines))
 
 
@@ -331,11 +367,22 @@ def _category_lines(cats: Dict[str, List[str]]) -> List[str]:
         return (_CAT.CLASSES[kv[0]].role == "source", -len(kv[1]), kv[0])
 
     for cat, apis in sorted(cats.items(), key=order):
-        names = sorted(set(apis))
-        more = f" …and {len(names) - 20} more" if len(names) > 20 else ""
         out.append(f"\n### {_class_heading(cat)}")
-        out.append(f"_{_CAT.CLASSES[cat].label}_")
-        out.append("  " + ", ".join(names[:20]) + more)
+        out.append(f"_{_class_label(cat)}_")
+        out += _api_lines(cat, apis, 20)
+    return out
+
+
+def _api_lines(klass: str, apis: List[str], cap: int) -> List[str]:
+    """One class's imports: the engine's sinks, then (in a class the engine raises leads on) its
+    catalogue-only names on a line of their own, marked as context."""
+    names = sorted(set(apis))
+    if _CAT.CLASSES[klass].role == "source" or not _CAT.CLASSES[klass].engine:
+        return ["  " + _names(names, cap)]
+    lead, context = _split_tiers(names)
+    out = ["  " + _names(lead, cap)] if lead else []
+    if context:
+        out.append("  context, not a lead: " + _names(context, cap))
     return out
 
 
@@ -361,7 +408,7 @@ def input_vectors(path: str) -> str:
     # Exact-name matching through the catalogue. Substring matching produces nonsense such as
     # `bindtextdomain` being reported as a listening socket.
     cats = _classify(names)
-    lines = [f"# Input vectors: {os.path.basename(path)}"]
+    lines = [f"# Input vectors: {_name(os.path.basename(path))}"]
     active = []
     for title, classes, note in VECTORS:
         evidence = sorted({n for c in classes for n in cats.get(c, [])})
@@ -374,8 +421,7 @@ def input_vectors(path: str) -> str:
         lines.append(_coverage(names))
         return "\n".join(lines)
     for name, ev, note in active:
-        more = f" …and {len(ev) - 12} more" if len(ev) > 12 else ""
-        lines.append(f"\n## {name}\n_{note}_\n  evidence: {', '.join(ev[:12])}{more}")
+        lines.append(f"\n## {name}\n_{note}_\n  evidence: {_names(ev, 12)}")
     lines.append("\n---\nFor each active vector, trace in the decompiler the path "
                  "from the entry function to the sinks listed by `attack_surface_summary`.")
     lines.append(_coverage(names))
@@ -397,8 +443,9 @@ def list_exports(path: str, limit: int = 300) -> str:
         exports = _pe_exports(pe)
         if not exports:
             return "No exports (not a DLL, or it exports by ordinal only, without names)."
-        lines = [f"{len(exports)} export in {os.path.basename(path)}:"]
-        lines += [f"  {e['rva']:>12}  #{e['ordinal']:<5} {e['name']}" for e in exports[:limit]]
+        lines = [f"{len(exports)} export in {_name(os.path.basename(path))}:"]
+        lines += [f"  {e['rva']:>12}  #{e['ordinal']:<5} {_name(e['name'])}"
+                  for e in exports[:limit]]
         if len(exports) > limit:
             lines.append(f"  …{len(exports) - limit} more (raise `limit`)")
         return _cap("\n".join(lines))
@@ -406,7 +453,8 @@ def list_exports(path: str, limit: int = 300) -> str:
         syms = _elf_symbols(path)["exported"]
         if not syms:
             return "No exported symbols."
-        return _cap(f"{len(syms)} exported symbols:\n  " + "\n  ".join(syms[:limit]))
+        return _cap(f"{len(syms)} exported symbols:\n  "
+                    + "\n  ".join(_name(x) for x in syms[:limit]))
     raise ToolError(f"unsupported format: {kind}. {_FORMATS}")
 
 
@@ -415,12 +463,15 @@ def find_sink_imports(path: str, category: str = "") -> str:
     """List the imported APIs that map to a specific vulnerability class, with the associated CWE.
 
     category: empty for all; or one class of ReTrace's sink catalogue, the same names the engine's
-    leads carry as their sink class (mem_copy, format, unbounded, exec, load, alloc_int, file,
-    temp_file, registry_write, deserialization, dyn_resolve, free, mem_protect, weak_crypto, crypto_api,
-    weak_random, privilege, or an input-source class such as socket, pipe, rpc_com); or one of
-    the older group names memory_copy, format_string, command_exec, library_load, file_ops,
+    leads carry as their sink class (mem_copy, format, unbounded, exec, load, alloc_int, file),
+    a catalogue-only class (file_manage, temp_file, search_path, registry_write, deserialization,
+    dyn_resolve, free, mem_protect, weak_crypto, crypto_api, weak_random, net_send, privilege,
+    drop_privilege, msg_filter), or an input-source class such as socket, pipe, rpc_com; or one
+    of the older group names memory_copy, format_string, command_exec, library_load, file_ops,
     registry, network, ipc, crypto, memory_protection. Several, comma-separated, also work.
-    A class named but absent from the imports is listed as (none), never left out.
+    A class named but absent from the imports is listed as (none), never left out. The engine's
+    classes carry their CWE; a catalogue-only class is marked "context, not a lead": an import
+    is where to look, and becomes a lead once an argument is traced to an input source.
 
     Feed the resulting API names to the Ghidra MCP to get the cross-references to each call site."""
     if not os.path.isfile(path):
@@ -446,9 +497,9 @@ def find_sink_imports(path: str, category: str = "") -> str:
         cats = {c: cats.get(c, []) for c in wanted}
     lines = []
     for cat, apis in sorted(cats.items()):
-        lines.append(f"## {_class_heading(cat)}\n_{_CAT.CLASSES[cat].label}_")
-        lines.append("  " + (", ".join(sorted(set(apis))) if apis else "(none)"))
-    lines.append(_coverage(names))
+        lines.append(f"## {_class_heading(cat)}\n_{_class_label(cat)}_")
+        lines += _api_lines(cat, apis, 60) if apis else ["  (none)"]
+    lines.append(_coverage(names, presence=True))
     return _cap("\n".join(lines) if cats else "No sink found.\n" + _coverage(names))
 
 

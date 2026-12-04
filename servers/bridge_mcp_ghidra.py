@@ -87,7 +87,10 @@ MAX_REPLY_BYTES = 16 * 1024 * 1024
 
 logger = logging.getLogger(__name__)
 
-mcp = FastMCP("ghidra-mcp")
+mcp = FastMCP("ghidra-mcp", instructions=(
+    (_catalogue.readiness() or None) if _catalogue is not None else
+    "servers/_catalogue.py is missing next to this bridge: find_dangerous_imports refuses.\n"
+    "retrace-readiness: missing sink-catalogue"))
 
 # Initialize ghidra_server_url with default value
 ghidra_server_url = DEFAULT_GHIDRA_SERVER
@@ -870,18 +873,24 @@ def parse_ref_line(line: str) -> Optional[Tuple[str, str, str]]:
 @mcp.tool()
 def find_dangerous_imports() -> list:
     """Vuln-audit helper: list the imported symbols ReTrace's sink catalogue (reforge.sinks, the
-    list the engine raises leads from) knows, one per line, each tagged with its class and CWE
-    (`CreateProcessW -> EXTERNAL:00000002  [exec, CWE-78]`): command execution, memory copy,
-    format strings, library load, file, registry, allocation, privilege. The input sources
-    follow (`recv -> ...  [input source: socket]`). Names match exactly (A/W variants included):
-    GetSystemTime is not `system`. The last line says how many imports were checked. Use the
-    names with decompile_callers or get_function_xrefs to reach the call sites."""
+    list the engine raises leads from) knows, one per line, each tagged with its class: the
+    engine's sinks with their CWE (`CreateProcessW -> EXTERNAL:00000002  [exec, CWE-78]`), the
+    catalogue's other APIs as `[free: context, not a lead]`. The input sources follow
+    (`recv -> ...  [input source: socket]`). Names match exactly (A/W variants included):
+    GetSystemTime is not `system`. The last line says how many imports were checked. An import
+    is not a finding: use the names with decompile_callers or get_function_xrefs to reach the
+    call sites and trace an argument back to an input source."""
     if _catalogue is None:
-        raise ToolError("find_dangerous_imports needs ReTrace's sink catalogue: keep "
-                        "servers/_catalogue.py next to this bridge (and reforge/ above it, or set "
-                        "REFORGE_PATH). list_imports still lists every import.")
+        raise ToolError("find_dangerous_imports is unavailable: this bridge was installed "
+                        "without ReTrace's sink catalogue (servers/_catalogue.py). Tell the "
+                        "analyst; meanwhile list_imports lists every import, unclassified.")
     imports = safe_get("imports", {"offset": 0, "limit": IMPORT_SCAN_LIMIT})
-    return _catalogue.dangerous_import_lines(imports, IMPORT_SCAN_LIMIT)
+    more = False
+    if len(imports) >= IMPORT_SCAN_LIMIT:
+        # A full page may be the whole listing: ask for one more line before saying "the rest".
+        more = any(str(x).strip() for x in safe_get("imports", {"offset": IMPORT_SCAN_LIMIT,
+                                                               "limit": 1}))
+    return _catalogue.dangerous_import_lines(imports, IMPORT_SCAN_LIMIT, more)
 
 
 @mcp.tool()

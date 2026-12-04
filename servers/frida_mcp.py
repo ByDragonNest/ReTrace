@@ -15,7 +15,6 @@ import os
 import signal
 import sys
 import threading
-import unicodedata
 from typing import Annotated, Any, Dict, List, Optional, Tuple
 
 from pydantic import Field
@@ -30,6 +29,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fuzz_mcp import (  # noqa: E402
     check_args_template, confine_binary, confine_binary_stat, file_key, macho_signature,
     unchanged)
+from _contract import one_line  # noqa: E402
 
 
 def _readiness() -> "str | None":
@@ -39,23 +39,51 @@ def _readiness() -> "str | None":
     import importlib.util
 
     if importlib.util.find_spec("frida") is not None:
-        return None
+        return _catalogue.readiness() or None
     return ("frida is not installed in this interpreter: "
             "the tracing tools answer with the install hint until it is.\n"
             "retrace-readiness: missing frida")
 
 
+import _catalogue  # noqa: E402 - the sink catalogue, reforge.sinks or a marked fallback
+
 mcp = FastMCP("frida", instructions=_readiness())
 CAP = 14000
 
-# What trace_sinks hooks: the exported spellings of each class of ReTrace's sink catalogue
-# (reforge.sinks, through `_catalogue`; W4-2), so a static lead's sink class - `exec`, `load`,
-# `mem_copy` ... - is a valid `categories` value. The older group names (command_exec,
-# library_load, file_ops, ...) still work: `_catalogue.CAT.ALIASES` maps them to classes.
-import _catalogue  # noqa: E402
+# What trace_sinks hooks: the exported spellings of the classes of ReTrace's sink catalogue
+# (reforge.sinks, through `_catalogue`; W4-2) whose call arguments decide a lead, so a static
+# lead's sink class - `exec`, `load`, `mem_copy` ... - is a valid `categories` value. The older
+# group names (command_exec, library_load, file_ops, ...) still work: `_catalogue.CAT.ALIASES`
+# maps them to classes, and the classes below are the ones hooked.
+#
+# An allow-list, not the whole catalogue: an allocation or a free is called thousands of times a
+# second and its arguments say nothing on their own; page-protection, window-message, shared-
+# memory, random and run-time resolution calls are context a hook adds nothing to. `file_manage`
+# is here because it was part of `file` (DeleteFile, MoveFile, CopyFile) before the split.
+PRESET_CLASSES = ("exec", "load", "file", "file_manage", "temp_file", "mem_copy", "unbounded",
+                  "format", "registry_write", "deserialization", "privilege", "crypto_api",
+                  "socket", "pipe", "http_client")
 
-SINK_PRESETS: Dict[str, List[str]] = {klass: _catalogue.CAT.exports(klass)
-                                      for klass in _catalogue.CAT.CLASSES}
+#: Hooked by no preset, though the catalogue lists them under a preset class. LdrLoadDll is the
+#: native call under every LoadLibrary*: hooked too, one load would be logged three times, and
+#: its UNICODE_STRING argument is not readable as a string anyway (trace_custom_apis can hook it).
+#: IPersistStreamInit, BinaryFormatter and ReadObject are an interface, a .NET class and a method,
+#: never an export (reforge/sinks.py says so): a hook on them could only report "not exported".
+#:
+#: The `file` preset keeps the C runtime's fopen family on every platform: Windows programs call
+#: fopen, _wfopen, _open and fopen_s too (ucrtbase exports them), and where the CRT's open reaches
+#: a hooked CreateFileW for the same path the agent folds it into the fopen event, so one open is
+#: one event. A spelling the platform lacks (open64 on Windows) is reported as not traced.
+_NOT_PRESET = frozenset({"LdrLoadDll", "IPersistStreamInit", "BinaryFormatter", "ReadObject"})
+
+SINK_PRESETS: Dict[str, List[str]] = {
+    klass: [api for api in _catalogue.CAT.exports(klass) if api not in _NOT_PRESET]
+    for klass in PRESET_CLASSES if klass in _catalogue.CAT.CLASSES}
+
+#: Events one API may record in a trace (at the default max_events, a quarter of it), so a hot
+#: API cannot use the whole budget before a rarer one is called. The answer says when it was hit.
+def _per_api_cap(max_events: int) -> int:
+    return max(100, max_events // 4)
 
 # String-typed argument indices per API, so the agent knows what to dereference.
 STR_ARGS: Dict[str, Dict[int, str]] = {
@@ -82,6 +110,19 @@ STR_ARGS: Dict[str, Dict[int, str]] = {
     "open": {0: "ansi"}, "_open": {0: "ansi"}, "DeleteFileA": {0: "ansi"},
     "printf": {0: "ansi"}, "fprintf": {1: "ansi"}, "syslog": {1: "ansi"},
     "CreateNamedPipeA": {0: "ansi"}, "CreateNamedPipeW": {0: "utf16"},
+    # The command, not the credentials: arguments 0-2 of CreateProcessWithLogonW are the user,
+    # domain and password, and a password is never read (a test keeps it so).
+    "CreateProcessWithLogonW": {4: "utf16", 5: "utf16"},
+    "CreateProcessWithTokenW": {2: "utf16", 3: "utf16"},
+    "RegSetValueExA": {1: "ansi"}, "MoveFileExA": {0: "ansi", 1: "ansi"},
+    "CopyFileA": {0: "ansi", 1: "ansi"}, "MoveFileW": {0: "utf16", 1: "utf16"},
+    "MoveFileA": {0: "ansi", 1: "ansi"},
+}
+
+#: Arguments that hold a secret (a password): never read as a string, whatever STR_ARGS says.
+SECRET_ARGS: Dict[str, frozenset] = {
+    "LogonUserA": frozenset({2}), "LogonUserW": frozenset({2}),
+    "CreateProcessWithLogonW": frozenset({2}),
 }
 
 AGENT_JS = r"""
@@ -98,6 +139,28 @@ function readArg(ptrVal, kind) {
     } catch (e) { return '<unreadable:' + ptrVal + '>'; }
 }
 
+var perApi = {};       // api -> events recorded
+var capped = {};       // api -> true once its cap was announced
+var totalCapped = false;
+var folded = {};       // 'inner<outer' -> true once announced
+var inside = {};       // thread id -> [{group, api, strs}] of the hooked calls it is inside
+
+// A call made inside another hooked call of the same class, on the same thread, whose strings
+// are all among the outer call's (LoadLibraryExW inside LoadLibraryW, CreateFileW inside fopen)
+// is the same operation seen twice: folded into the outer one, not recorded again.
+function outerOf(tid, group, strs) {
+    var st = inside[tid];
+    if (!st || strs.length === 0) return null;
+    for (var j = st.length - 1; j >= 0; j--) {
+        if (st[j].group !== group) continue;
+        var all = true;
+        for (var k = 0; k < strs.length; k++)
+            if (st[j].strs.indexOf(strs[k]) < 0) { all = false; break; }
+        if (all) return st[j].api;
+    }
+    return null;
+}
+
 CFG.hooks.forEach(function (h) {
     var addr = null;
     try {
@@ -106,25 +169,58 @@ CFG.hooks.forEach(function (h) {
     } catch (e) { addr = null; }
     if (addr === null) { send({ _meta: 'not_found', api: h.name }); return; }
 
-    try {
-        Interceptor.attach(addr, {
-            onEnter: function (args) {
-                if (count >= CFG.max_events) return;
-                count++;
-                var rec = { api: h.name, module: h.module || '?', args: [], tid: this.threadId };
-                for (var i = 0; i < CFG.arg_count; i++) {
-                    var kind = (h.strargs && h.strargs[String(i)]) || 'ptr';
-                    rec.args.push({ i: i, kind: kind, value: readArg(args[i], kind) });
-                }
-                if (CFG.backtrace) {
-                    rec.stack = Thread.backtrace(this.context, Backtracer.FUZZY)
-                                      .slice(0, 6)
-                                      .map(DebugSymbol.fromAddress)
-                                      .map(function (s) { return s.toString(); });
-                }
-                send(rec);
+    var callbacks = {
+        onEnter: function (args) {
+            var tid = this.threadId;
+            var rec = { api: h.name, module: h.module || '?', args: [], tid: tid };
+            var strs = [];
+            for (var i = 0; i < CFG.arg_count; i++) {
+                var kind = (h.strargs && h.strargs[String(i)]) || 'ptr';
+                var value = readArg(args[i], kind);
+                rec.args.push({ i: i, kind: kind, value: value });
+                if (kind !== 'ptr' && value) strs.push(value);
             }
-        });
+            if (h.group) {
+                var outer = outerOf(tid, h.group, strs);
+                var st = inside[tid] || (inside[tid] = []);
+                if (st.length > 32) st.length = 0;   // a call that never returned (longjmp, SEH)
+                st.push({ group: h.group, api: h.name, strs: strs });
+                this.pushed = true;
+                if (outer !== null) {
+                    if (!folded[h.name + '<' + outer]) {
+                        folded[h.name + '<' + outer] = true;
+                        send({ _meta: 'folded', api: h.name, into: outer });
+                    }
+                    return;
+                }
+            }
+            var n = perApi[h.name] || 0;
+            if (n >= CFG.per_api) {
+                if (!capped[h.name]) { capped[h.name] = true; send({ _meta: 'capped', scope: 'api', api: h.name }); }
+                return;
+            }
+            if (count >= CFG.max_events) {
+                if (!totalCapped) { totalCapped = true; send({ _meta: 'capped', scope: 'total', api: h.name }); }
+                return;
+            }
+            perApi[h.name] = n + 1;
+            count++;
+            if (CFG.backtrace) {
+                rec.stack = Thread.backtrace(this.context, Backtracer.FUZZY)
+                                  .slice(0, 6)
+                                  .map(DebugSymbol.fromAddress)
+                                  .map(function (s) { return s.toString(); });
+            }
+            send(rec);
+        }
+    };
+    if (h.group) {
+        callbacks.onLeave = function () {
+            if (this.pushed) { var st = inside[this.threadId]; if (st && st.length) st.pop(); }
+        };
+    }
+    try {
+        Interceptor.attach(addr, callbacks);
         send({ _meta: 'hooked', api: h.name });
     } catch (e) {
         send({ _meta: 'hook_failed', api: h.name, error: e.message });
@@ -134,30 +230,9 @@ send({ _meta: 'ready' });
 """
 
 
-_HIDDEN = ("Cc", "Cf", "Zl", "Zp")
-
-
-def _one_line(value: Any) -> str:
-    """A value from the target (an argument string, a symbol, a process name) on one line:
-    newlines, CR, tab, NEL, U+2028/U+2029, bidi and other control or format characters are
-    written as escapes. readCString keeps a "\\n", so a target string could otherwise start a
-    line of its own and forge a `## <api>` heading or a `called from:` line."""
-    text = str(value)
-    if text.isascii() and text.isprintable():
-        return text
-    out = []
-    for ch in text:
-        if ch == "\n":
-            out.append("\\n")
-        elif ch == "\r":
-            out.append("\\r")
-        elif ch == "\t":
-            out.append("\\t")
-        elif unicodedata.category(ch) in _HIDDEN:
-            out.append(f"\\u{ord(ch):04x}")
-        else:
-            out.append(ch)
-    return "".join(out)
+#: A value from the target on one line (servers/_contract.py): readCString keeps a "\\n", so a
+#: target string could otherwise forge a `## <api>` heading or a `called from:` line.
+_one_line = one_line
 
 
 def _subject(ident: Dict[str, Any]) -> str:
@@ -182,14 +257,15 @@ def _frida():
                       "elevated processes.")
 
 
-def _build_hooks(apis: List[str]) -> List[Dict[str, Any]]:
+def _build_hooks(apis: List[str], groups: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
+    """One hook per API (Frida searches every module for it). `groups`: api -> preset class, for
+    folding a nested call of the same class into the call it is part of (trace_sinks only)."""
     hooks = []
     for api in apis:
-        module = None
-        if api in ("system", "_wsystem", "strcpy", "strcat", "sprintf", "memcpy", "wcscpy"):
-            module = None  # CRT: let Frida search all modules
-        hooks.append({"name": api, "module": module,
-                      "strargs": {str(k): v for k, v in STR_ARGS.get(api, {}).items()}})
+        secret = SECRET_ARGS.get(api, frozenset())
+        strargs = {str(k): v for k, v in STR_ARGS.get(api, {}).items() if k not in secret}
+        hooks.append({"name": api, "module": None, "strargs": strargs,
+                      "group": (groups or {}).get(api)})
     return hooks
 
 
@@ -540,7 +616,32 @@ def _collect(session, script_src: str, duration: int, resume_fn=None) -> Dict[st
     return {"events": events, "meta": meta}
 
 
-def _format(result: Dict[str, Any], title: str, ident: Optional[Dict[str, Any]] = None) -> str:
+def _limits(meta: List[Dict[str, Any]], events: List[Dict[str, Any]],
+            notes: Optional[List[str]] = None) -> List[str]:
+    """What the trace did not record, said: the event budget, the per-API caps, the folded
+    nested calls, and the caller's notes (classes a group name stands for but no preset hooks)."""
+    out = list(notes or [])
+    used: Dict[str, int] = {}
+    for e in events:
+        used[str(e.get("api", "?"))] = used.get(str(e.get("api", "?")), 0) + 1
+    top = ", ".join(f"{_one_line(a)} {n}" for a, n in sorted(used.items(), key=lambda kv: -kv[1])[:5])
+    if any(m.get("_meta") == "capped" and m.get("scope") == "total" for m in meta):
+        out.append(f"⚠ max_events reached: calls after it were NOT recorded. Used by: {top}. "
+                   "Trace fewer categories, or the one API, with trace_custom_apis.")
+    per_api = sorted({_one_line(m.get("api", "?")) for m in meta
+                      if m.get("_meta") == "capped" and m.get("scope") == "api"})
+    if per_api:
+        out.append(f"⚠ per-API cap reached (later calls NOT recorded): {', '.join(per_api[:15])}.")
+    folds = sorted({f"{_one_line(m.get('api', '?'))} inside {_one_line(m.get('into', '?'))}"
+                    for m in meta if m.get("_meta") == "folded"})
+    if folds:
+        out.append("Folded, not counted twice (same strings, same thread, inside the outer "
+                   f"call): {', '.join(folds[:10])}.")
+    return out
+
+
+def _format(result: Dict[str, Any], title: str, ident: Optional[Dict[str, Any]] = None,
+            notes: Optional[List[str]] = None) -> str:
     """The trace as text. Line 1 is the title, line 2 `instrumented: {json}`: the image this
     server verified and ran (path, name, pid, sha256, device, inode, and the signing identity
     when known, marked unverified), for provenance by hash rather than by name. Every value from
@@ -557,6 +658,7 @@ def _format(result: Dict[str, Any], title: str, ident: Optional[Dict[str, Any]] 
         lines.append("instrumented: " + json.dumps(ident, ensure_ascii=True, sort_keys=True))
     lines.append(f"hooks installed: {len(hooked)}  |  events captured: {len(events)}"
                  + (f"  |  not exported at hook time: {len(absent)}" if absent else ""))
+    lines += _limits(meta, events, notes)
     if errors:
         lines.append(f"\n⚠ script errors: {_one_line(str(errors[0].get('error', ''))[:300])}")
     if not events:
@@ -651,10 +753,16 @@ def frida_list_processes(filter_name: str = "") -> str:
 Duration = Annotated[int, Field(ge=0, le=90, description="Seconds to observe (0-90).")]
 
 
+#: The most events one trace records; the per-API cap is a quarter of it (at least 100).
+MaxEvents = Annotated[int, Field(ge=1, le=20000,
+                                 description="Most events recorded (1-20000); each API may use "
+                                             "a quarter of it, at least 100.")]
+
+
 @mcp.tool()
 def trace_sinks(target: str, categories: str = "command_exec,library_load,file_ops",
                 duration: Duration = 20, spawn: bool = True, args: str = "",
-                backtrace: bool = False, max_events: int = 3000) -> str:
+                backtrace: bool = False, max_events: MaxEvents = 3000) -> str:
     """Confirm or refute a sink hypothesis: record the arguments that reach the sinks you name
     (command lines, DLL names, file paths, registry keys, copy sizes) while the target runs.
 
@@ -665,32 +773,42 @@ def trace_sinks(target: str, categories: str = "command_exec,library_load,file_o
             in the project's target roots are spawned or attached to (native executables, no
             interpreters); anything else is refused with the reason.
     categories: comma-separated sink classes of ReTrace's catalogue - the class a static lead
-                names (exec, load, file, mem_copy, unbounded, format, alloc_int, temp_file,
+                names (exec, load, file, file_manage, mem_copy, unbounded, format, temp_file,
                 registry_write, privilege, ... ; list_sink_presets shows them all) - or the older
                 group names command_exec, library_load, file_ops, registry, memory_copy,
-                network, crypto, privilege.
+                network, crypto.
     duration: seconds to observe. backtrace: also record the calling stack (slower).
-    The answer names the hooked APIs no loaded module exported: those were not traced."""
+    The answer names the hooked APIs no loaded module exported (not traced), and says when
+    max_events or an API's cap stopped the recording."""
     frida, err = _frida()
     if err:
         raise ToolError(err)
 
-    cats, unknown = _catalogue.CAT.resolve_classes(categories.split(","))
-    if unknown:
-        raise ToolError(f"unknown categories: {', '.join(unknown)}. "
-                        f"Valid classes: {', '.join(sorted(SINK_PRESETS))}; older group names: "
-                        f"{', '.join(sorted(_catalogue.CAT.ALIASES))}. list_sink_presets shows "
-                        "what each one hooks.")
+    names = [n.strip() for n in categories.split(",") if n.strip()]
+    direct = [n for n in names if n in _catalogue.CAT.CLASSES and n not in SINK_PRESETS]
+    resolved, unknown = _catalogue.CAT.resolve_classes(names)
+    if unknown or direct:
+        raise ToolError(f"not a trace preset: {', '.join(unknown + direct)}. Presets: "
+                        f"{', '.join(sorted(SINK_PRESETS))}; older group names: "
+                        f"{', '.join(sorted(_presets_of_aliases()))}. list_sink_presets shows "
+                        "what each one hooks; trace_custom_apis hooks one named API.")
+    cats = [c for c in resolved if c in SINK_PRESETS]
+    skipped = [c for c in resolved if c not in SINK_PRESETS]
     if not cats:
-        raise ToolError("No category given: name at least one sink class, e.g. "
+        raise ToolError("No trace preset in categories: name at least one, e.g. "
                         "categories='exec,load'. list_sink_presets shows them all.")
-    apis: List[str] = []
+    groups: Dict[str, str] = {}
     for c in cats:
-        apis.extend(SINK_PRESETS[c])
-    apis = sorted(set(apis))
+        for api in SINK_PRESETS[c]:
+            groups.setdefault(api, c)
+    apis = sorted(groups)
+    max_events = max(1, min(int(max_events), 20000))
+    notes = ([f"Not hooked (no trace preset): {', '.join(skipped)}, which the group names "
+              "given also stand for."] if skipped else [])
 
-    cfg = {"hooks": _build_hooks(apis), "arg_count": 4,
-           "backtrace": bool(backtrace), "max_events": int(max_events)}
+    cfg = {"hooks": _build_hooks(apis, groups), "arg_count": 6,
+           "backtrace": bool(backtrace), "max_events": max_events,
+           "per_api": _per_api_cap(max_events)}
     script_src = AGENT_JS.replace("%CONFIG%", json.dumps(cfg))
 
     duration = max(0, min(int(duration), 90))
@@ -704,7 +822,7 @@ def trace_sinks(target: str, categories: str = "command_exec,library_load,file_o
     if refused:
         raise ToolError(refused)
 
-    return _format(result, f"Trace sink: {_subject(ident)} ({', '.join(cats)})", ident)
+    return _format(result, f"Trace sink: {_subject(ident)} ({', '.join(cats)})", ident, notes)
 
 
 @mcp.tool()
@@ -725,7 +843,7 @@ def trace_custom_apis(target: str, apis: str, duration: Duration = 20, spawn: bo
                         "apis='CreateFileW,ReadFile'.")
     duration = max(0, min(int(duration), 90))
     cfg = {"hooks": _build_hooks(api_list), "arg_count": max(1, min(int(arg_count), 8)),
-           "backtrace": bool(backtrace), "max_events": 3000}
+           "backtrace": bool(backtrace), "max_events": 3000, "per_api": 3000}
     script_src = AGENT_JS.replace("%CONFIG%", json.dumps(cfg))
     try:
         result, ident, refused = _instrument(frida, target, spawn, args, script_src, duration)
@@ -743,7 +861,8 @@ def list_sink_presets() -> str:
     ReTrace's sink catalogue (the class names static leads carry), with their CWE, and the older
     group names that stand for several classes."""
     cat = _catalogue.CAT
-    lines = ["Categories available for trace_sinks (the sink catalogue's classes):\n"]
+    lines = ["Categories available for trace_sinks (sink catalogue classes whose call arguments "
+             "decide a lead):\n"]
     note = _catalogue.degraded_note()
     if note:
         lines.insert(0, note)
@@ -751,10 +870,23 @@ def list_sink_presets() -> str:
         info = cat.CLASSES[klass]
         what = info.cwe if info.role != "source" else "input source"
         lines.append(f"## {klass} — {what}\n  {', '.join(apis)}")
-    lines.append("\nOlder group names: "
-                 + "; ".join(f"{a} = {', '.join(c)}" for a, c in sorted(cat.ALIASES.items())))
+    lines.append("\nOlder group names: " + "; ".join(
+        f"{a} = {', '.join(c)}" for a, c in sorted(_presets_of_aliases().items())))
+    lines.append("The catalogue's other classes are not presets: their calls are too frequent to "
+                 "trace, or their arguments do not decide anything. trace_custom_apis hooks one "
+                 "named API.")
     lines.append(_catalogue.summary())
     return _cap("\n".join(lines))
+
+
+def _presets_of_aliases() -> Dict[str, List[str]]:
+    """The older group names with the preset classes each one hooks (those with none left out)."""
+    out: Dict[str, List[str]] = {}
+    for alias, classes in _catalogue.CAT.ALIASES.items():
+        hooked = [c for c in classes if c in SINK_PRESETS]
+        if hooked:
+            out[alias] = hooked
+    return out
 
 
 if __name__ == "__main__":

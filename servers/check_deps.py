@@ -109,7 +109,7 @@ def main() -> int:
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         import _catalogue
         if _catalogue.DEGRADED:
-            print(f"  {WARN} {_catalogue.degraded_note()}")
+            print(f"  {WARN} fallback in use ({_catalogue.DEGRADED}); fix: {_catalogue.REMEDY}")
         else:
             print(f"  {OK} {_catalogue.summary()}")
     except Exception as e:  # noqa: BLE001 - a diagnostic never crashes

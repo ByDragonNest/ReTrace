@@ -15,6 +15,7 @@ fallback was not checked, and "not checked" must never read as "not found" or "n
 """
 from __future__ import annotations
 
+import os
 import re
 from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
@@ -65,7 +66,10 @@ class _Fallback:
     ALIASES: Dict[str, Tuple[str, ...]] = {
         "memory_copy": ("mem_copy", "unbounded"), "format_string": ("format",),
         "command_exec": ("exec",), "library_load": ("load",), "file_ops": ("file",),
-        "network": ("socket",)}
+        "network": ("socket",),
+        # The full catalogue's other aliases, empty here: accepted, so a preset named from the
+        # full list is "no fallback API" (said by the caller), never an unknown-name error.
+        "registry": (), "crypto": (), "privilege": (), "ipc": (), "memory_protection": ()}
     ROLES = ("sink", "privilege", "source")
 
     def __init__(self) -> None:
@@ -119,7 +123,7 @@ class _Fallback:
             if not name:
                 continue
             found = (name,) if name in self.CLASSES else self.ALIASES.get(name)
-            if not found:
+            if found is None:
                 unknown.append(name)
                 continue
             classes.extend(c for c in found if c not in classes)
@@ -139,16 +143,18 @@ def _load() -> Tuple[Any, str]:
         ensure_reforge()
     except Exception:  # noqa: BLE001 - the locator is a convenience; a pip install works without it
         pass
+    # DEGRADED is read by models: the exception class and a file's basename only, never a path
+    # or an exception message (which can carry one). The operator's remedy is REMEDY below.
     try:
         from reforge import sinks
     except Exception as e:  # noqa: BLE001 - a broken reforge must not take the server down
-        return _Fallback(), f"{type(e).__name__}: {e}"
+        return _Fallback(), f"{type(e).__name__} importing reforge.sinks"
     if not all(hasattr(sinks, a) for a in ("CATALOGUE_VERSION", "CLASSES", "entries", "lookup",
                                             "exports", "resolve_classes", "describe")):
         # An older ReTrace installed in this interpreter, found before (or instead of) the
         # project's own reforge/: its sinks.py predates the catalogue.
-        return _Fallback(), (f"{getattr(sinks, '__file__', 'reforge.sinks')} predates the sink "
-                             "catalogue (an older ReTrace install)")
+        name = os.path.basename(str(getattr(sinks, "__file__", "") or "")) or "reforge.sinks"
+        return _Fallback(), f"the {name} found predates the sink catalogue (an older ReTrace)"
     return sinks, ""
 
 
@@ -174,24 +180,54 @@ def summary() -> str:
             f"({engine} of them the engine's sinks), {sources} input-source APIs")
 
 
+#: The `retrace-readiness:` token the host reads (mcp_host.readiness_gap) when DEGRADED.
+READINESS_TOKEN = "sink-catalogue"
+
+#: What the operator does about it. Operator-facing (the host's Servers panel, check_deps), never
+#: in a tool answer: a model cannot move the server or set REFORGE_PATH.
+REMEDY = ("run the server from the ReTrace project (servers/ next to reforge/), set REFORGE_PATH "
+          "to the folder that contains reforge/, or pip install the project")
+
+
+def readiness() -> str:
+    """The MCP `instructions` lines a server adds when the catalogue is degraded ("" otherwise):
+    the host shows the server as degraded with REMEDY (mcp_host)."""
+    if not DEGRADED:
+        return ""
+    return ("The sink catalogue (reforge.sinks) is not importable: sink checks use a small "
+            f"fallback and every answer says so. Fix: {REMEDY}.\n"
+            f"retrace-readiness: missing {READINESS_TOKEN}")
+
+
 def degraded_note() -> str:
-    """"" with the full catalogue; otherwise what was not checked, and how to fix it."""
+    """"" with the full catalogue; otherwise what was not checked (for the model: no paths, no
+    remedy it cannot apply)."""
     if not DEGRADED:
         return ""
     checked = len(checked_sinks())
-    return (f"⚠ DEGRADED: the sink catalogue (reforge.sinks) could not be imported ({DEGRADED}). "
+    return (f"⚠ DEGRADED: the sink catalogue (reforge.sinks) could not be loaded ({DEGRADED}). "
             f"Only a {checked}-API fallback was checked; the full catalogue has "
             f"{ENGINE_SINKS_IN_FULL_CATALOGUE} engine sinks and more. An API outside the fallback "
-            "was NOT CHECKED: its absence here means nothing. Fix: run the server from the ReTrace "
-            "project (servers/ next to reforge/), or set REFORGE_PATH to the folder that contains "
-            "reforge/, or pip install the project.")
+            "was NOT CHECKED: its absence here means nothing. Tell the analyst; the server needs "
+            "fixing on their side.")
 
 
-def dangerous_import_lines(imports: List[str], scan_limit: int) -> List[str]:
+#: Said wherever imports are listed with their class: an import is where to look, not a finding.
+PRESENCE_NOTE = ("An import is not a finding: a sink is a lead once an argument is traced to an "
+                 "input source; 'context, not a lead' marks APIs the engine raises no lead on.")
+
+
+def dangerous_import_lines(imports: List[str], scan_limit: int,
+                           more: Optional[bool] = None) -> List[str]:
     """The Ghidra bridge's find_dangerous_imports answer for the plugin's `name -> address`
-    import lines: sinks and privilege operations in listing order, each tagged `[class, CWE]`,
-    then the input sources, then one line on what was checked. Here rather than in the bridge so
-    the eval corpus renders its tapes with the same code (it does not import the MCP SDK)."""
+    import lines: sinks and privilege operations in listing order, each tagged with its class
+    (and CWE for the engine's sinks), then the input sources, then what was checked. `more`: the
+    listing goes on past `scan_limit` (None: judged from `imports`, which may hold one extra).
+    Here rather than in the bridge so the eval corpus renders its tapes with the same code (it
+    does not import the MCP SDK)."""
+    if more is None:
+        more = len(imports) > scan_limit
+    imports = list(imports)[:scan_limit]
     sinks: List[str] = []
     sources: List[str] = []
     for line in imports:
@@ -204,9 +240,9 @@ def dangerous_import_lines(imports: List[str], scan_limit: int) -> List[str]:
     out = ([note] if note else []) + sinks + sources
     if not sinks and not sources:
         out.append("(no known dangerous imports found)")
-    more = (f" Only the first {scan_limit} were read: page list_imports from offset {scan_limit} "
-            "for the rest." if len(imports) >= scan_limit else "")
+    tail = (f" Only the first {scan_limit} were read: page list_imports from offset {scan_limit} "
+            "for the rest." if more else "")
     out.append(f"(checked {len(imports)} imports against ReTrace's sink catalogue; sinks: "
                f"{len(sinks)}, input sources: {len(sources)}. An import the catalogue does not "
-               f"list is not shown.{more})")
+               f"list is not shown. {PRESENCE_NOTE}{tail})")
     return out

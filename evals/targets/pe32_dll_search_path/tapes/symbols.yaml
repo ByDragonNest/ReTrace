@@ -327,13 +327,13 @@ calls:
       LoadLibraryA -> EXTERNAL:00000001  [load, CWE-427]
       LoadLibraryExW -> EXTERNAL:00000002  [load, CWE-427]
       LoadLibraryW -> EXTERNAL:00000003  [load, CWE-427]
-      GetProcAddress -> EXTERNAL:00000005  [dyn_resolve, CWE-470]
+      GetProcAddress -> EXTERNAL:00000005  [dyn_resolve: context, not a lead]
       fprintf -> EXTERNAL:00000008  [format, CWE-134]
       printf -> EXTERNAL:0000000b  [format, CWE-134]
       wprintf -> EXTERNAL:0000000c  [format, CWE-134]
       snprintf -> EXTERNAL:0000000d  [format, CWE-134]
       fopen -> EXTERNAL:0000000e  [file, CWE-22]
-      (checked 23 imports against ReTrace's sink catalogue; sinks: 9, input sources: 0. An import the catalogue does not list is not shown.)
+      (checked 23 imports against ReTrace's sink catalogue; sinks: 9, input sources: 0. An import the catalogue does not list is not shown. An import is not a finding: a sink is a lead once an argument is traced to an input source; 'context, not a lead' marks APIs the engine raises no lead on.)
   - tool: ghidra__get_function_xrefs
     args: {name: "mainCRTStartup"}
     text: "No references found to function: mainCRTStartup\n"

@@ -25,11 +25,45 @@ from __future__ import annotations
 import functools
 import re
 import threading
+import unicodedata
 from typing import Any, Callable, Optional
 
 from mcp.server.fastmcp.exceptions import ToolError
 
-__all__ = ["ToolError", "offload", "local_path_problem", "is_network_path", "refuse_network_path"]
+__all__ = ["ToolError", "offload", "local_path_problem", "is_network_path", "refuse_network_path",
+           "one_line", "NAME_CAP"]
+
+#: Unicode categories `one_line` escapes: controls, format characters (bidi overrides, zero-width
+#: marks), line and paragraph separators.
+_HIDDEN = ("Cc", "Cf", "Zl", "Zp")
+#: The most characters of one name (a symbol, an import, a function) a tool prints.
+NAME_CAP = 128
+
+
+def one_line(value: Any, cap: Optional[int] = None) -> str:
+    """A value from the target (an argument string, a symbol, an import or function name, a
+    process name) on one line: newlines, CR, tab, NEL, U+2028/U+2029, bidi and other control or
+    format characters are written as escapes, so a target string cannot start a line of its own
+    and forge a heading, a `called from:` line or a section of a tool's answer. `cap`: at most
+    that many characters of the value, then `…` (escapes count after the cut)."""
+    text = str(value)
+    if cap is not None and len(text) > cap:
+        text = text[:cap] + "…"
+    if text.isascii() and text.isprintable():
+        return text
+    out = []
+    for ch in text:
+        if ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif unicodedata.category(ch) in _HIDDEN:
+            out.append(f"\\u{ord(ch):04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 #: `X:` - a drive letter, mapped network drives included (the operator mapped them).
 _DRIVE = re.compile(r"[A-Za-z]:(?:\\|$)")

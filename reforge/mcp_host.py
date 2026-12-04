@@ -145,6 +145,16 @@ def resolve_stdio_command(spec: Dict[str, Any]) -> Tuple[str, List[str]]:
 _READINESS = re.compile(r"^retrace-readiness: missing (?P<what>[a-z0-9_-]{1,32})$", re.MULTILINE)
 
 
+#: A readiness token whose fix is not an install, and what the operator does instead.
+_MISSING_REASON = {
+    # servers/_catalogue.py (W4-2): reach, attack_surface, frida and the Ghidra bridge.
+    "sink-catalogue": ("the sink catalogue (reforge.sinks) cannot be imported, so its sink checks "
+                       "use a small fallback and say so; run it from the ReTrace project "
+                       "(servers/ next to reforge/), set REFORGE_PATH to the folder that contains "
+                       "reforge/, or pip install the project"),
+}
+
+
 def readiness_gap(instructions: Any) -> str:
     """The dependency a server says it is missing ('' when none, or no readiness line)."""
     m = _READINESS.search(instructions) if isinstance(instructions, str) else None
@@ -601,7 +611,8 @@ class MCPHost:
         if conn.connected:
             missing = getattr(conn, "missing", "")
             if missing:
-                return "degraded", f"{missing} is not installed; its tools answer an install hint"
+                return "degraded", _MISSING_REASON.get(
+                    missing, f"{missing} is not installed; its tools answer an install hint")
             # The Ghidra bridge connects whether or not Ghidra runs, and the plugin may start
             # after it: ask the plugin's port each time (bounded, cached for a few seconds).
             spec = self._servers.get(name) or {}

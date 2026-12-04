@@ -331,7 +331,7 @@ calls:
     text: |
       fprintf -> EXTERNAL:0000000e  [format, CWE-134]
       fgets -> EXTERNAL:00000011  [input source: file_input]
-      (checked 26 imports against ReTrace's sink catalogue; sinks: 1, input sources: 1. An import the catalogue does not list is not shown.)
+      (checked 26 imports against ReTrace's sink catalogue; sinks: 1, input sources: 1. An import the catalogue does not list is not shown. An import is not a finding: a sink is a lead once an argument is traced to an input source; 'context, not a lead' marks APIs the engine raises no lead on.)
   - tool: ghidra__get_function_xrefs
     args: {name: "entry"}
     text: "No references found to function: entry\n"

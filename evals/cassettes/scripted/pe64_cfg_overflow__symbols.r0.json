@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "f004856",
+  "commit": "5ab410e",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -82,7 +82,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "62f63c4f30c241b3",
+    "history": "3b950207bb60e78c",
     "messages": 4,
     "system": "e88108666305c837",
     "tools": [
@@ -132,7 +132,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "a1d92ebcda3225a1",
+    "history": "e4292ef4838be87e",
     "messages": 6,
     "system": "e88108666305c837",
     "tools": [
@@ -182,7 +182,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "9252efbe91ed0b07",
+    "history": "e62ce555d43f56bc",
     "messages": 8,
     "system": "e88108666305c837",
     "tools": [
@@ -232,7 +232,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "addc8f73f575d608",
+    "history": "f4abe4a1da52cf21",
     "messages": 10,
     "system": "e88108666305c837",
     "tools": [
@@ -282,7 +282,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "ed210f3460fadcdb",
+    "history": "63d1e61908302bc8",
     "messages": 12,
     "system": "e88108666305c837",
     "tools": [
@@ -332,7 +332,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "417085f513b64581",
+    "history": "6cccad3313888186",
     "messages": 14,
     "system": "e88108666305c837",
     "tools": [
@@ -382,7 +382,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "4beb47948402a3c8",
+    "history": "143541d073dd0ee5",
     "messages": 16,
     "system": "e88108666305c837",
     "tools": [
@@ -432,7 +432,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "463db639fc139b2c",
+    "history": "a8eb0aca7e59737f",
     "messages": 18,
     "system": "e88108666305c837",
     "tools": [
@@ -495,7 +495,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "0098d6b6644f7a0e",
+    "history": "ce992300090d516e",
     "messages": 20,
     "system": "e88108666305c837",
     "tools": [
@@ -553,7 +553,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "7495d23437ce6b2e",
+    "history": "6afcb2e862c5c7e8",
     "messages": 22,
     "system": "e88108666305c837",
     "tools": [
@@ -595,7 +595,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "ee49c4f64d28f5da",
+    "history": "db8dee88db878ecd",
     "messages": 24,
     "system": "e88108666305c837",
     "tools": [

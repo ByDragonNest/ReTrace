@@ -336,10 +336,10 @@ calls:
       LoadLibraryExW -> EXTERNAL:00000006  [load, CWE-427]
       memcpy -> EXTERNAL:00000008  [mem_copy, CWE-120]
       snprintf -> EXTERNAL:00000011  [format, CWE-134]
-      fopen_s -> EXTERNAL:00000013  [file, CWE-22]
+      fopen_s -> EXTERNAL:00000013  [file: context, not a lead]
       printf -> EXTERNAL:00000018  [format, CWE-134]
       fread -> EXTERNAL:00000014  [input source: file_input]
-      (checked 27 imports against ReTrace's sink catalogue; sinks: 6, input sources: 1. An import the catalogue does not list is not shown.)
+      (checked 27 imports against ReTrace's sink catalogue; sinks: 6, input sources: 1. An import the catalogue does not list is not shown. An import is not a finding: a sink is a lead once an argument is traced to an input source; 'context, not a lead' marks APIs the engine raises no lead on.)
   - tool: ghidra__get_function_xrefs
     args: {name: "entry"}
     text: "No references found to function: entry\n"

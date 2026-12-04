@@ -39,7 +39,7 @@
     {
       "name": "find_dangerous_imports",
       "risk_class": "safe_read",
-      "capability": "Lists imported functions the sink catalogue knows, each tagged with its class and CWE, then the input sources.",
+      "capability": "Lists imported functions the sink catalogue knows, each tagged with its class (and CWE for the engine's sinks), then the input sources.",
       "cost": "fast"
     },
     {
