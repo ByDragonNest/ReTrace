@@ -312,12 +312,23 @@ def review(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = None,
     if llm_authority and g.get("llm_cvss_vector"):
         # The model's vector is scored by the one strict module; a vector it cannot parse is not
         # scored, and the reason is kept for the analyst (the finding itself stands).
+        from .. import knowledge as _kb
         try:
             parsed = cvss.parse(g["llm_cvss_vector"])
         except cvss.CvssError as exc:
             g["cvss_error"] = f"model CVSS vector not scored: {exc}"
             # The model's vector is the finding's under its authority; when it does not parse
             # there is no score, not one taken from its `cvss_metrics` instead.
+            g["cvss_score"] = None
+            g["cvss_vector"] = None
+            return g
+        starting_point = _kb.unscored_starting_point(g, g["llm_cvss_vector"])
+        if starting_point:
+            # The vector is the class guidance `exploitability` offered, copied without a
+            # rationale for every metric: ReTrace's suggestion, not the model's assessment of
+            # the evidence, so it is not the finding's score (ADR 0007 rule 7, W4-1).
+            g["cvss_error"] = (f"{_kb.STARTING_POINT_UNSCORED} ({starting_point}): give a "
+                               "cvss_rationale for each of the eight metrics")
             g["cvss_score"] = None
             g["cvss_vector"] = None
         else:

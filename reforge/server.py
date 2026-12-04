@@ -13,7 +13,7 @@ from fastapi import FastAPI, HTTPException, Query, Response, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from typing import Annotated, Literal
+from typing import Annotated, Any, Dict, Literal
 
 from pydantic import BaseModel, Field
 
@@ -28,7 +28,7 @@ from . import artifact_overview as overview_mod
 from . import heuristics
 from . import string_signal
 from .workspace import UnsafePathError
-from .knowledge import get_kb
+from .knowledge import get_kb, peek_kb
 from .mcp_host import MCPHost
 from .session import SessionStore
 from .tool_registry import ToolRegistry
@@ -258,7 +258,8 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         logging.getLogger("reforge").warning("Job persistence unavailable: %s", exc)
     try:
-        kb = get_kb()
+        # Off the event loop: the first build reads every document in the library.
+        kb = await asyncio.to_thread(get_kb)
         logging.getLogger("reforge").info(
             "Methodology KB: %d documents, %d chunks", len(kb.sources), len(kb.chunks))
     except Exception as exc:
@@ -1541,9 +1542,16 @@ async def status():
         "operating_profile": config.OPERATING_PROFILE,
         "lang": config.UI_LANG,
         "auth_required": config.AUTH_REQUIRED,
-        "knowledge": {"docs": len(get_kb().sources), "chunks": len(get_kb().chunks)},
+        # Never built here: a status probe must not wait for the library to be indexed.
+        "knowledge": _knowledge_status(),
         "servers": servers,
     }
+
+
+def _knowledge_status() -> Dict[str, Any]:
+    kb = peek_kb()
+    return {"docs": len(kb.sources) if kb else 0, "chunks": len(kb.chunks) if kb else 0,
+            "ready": kb is not None}
 
 
 @app.get("/api/servers")

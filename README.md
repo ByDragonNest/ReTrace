@@ -138,9 +138,10 @@ source tree, to a report or to a log.
   `local_base_url` / `local_model` at a local Ollama / LM Studio endpoint. No key and no local URL
   = offline static analysis only — ReTrace still works, it just won't have an agent to chat with.
 - **Reference books** for the `consult_methodology` tool: drop PDFs into `knowledge/` (or set
-  `knowledge_dir`). ReTrace ships its own built-in methodology
-  (`knowledge/vuln_research_methodology.md`); see `knowledge/READ_ME` for suggested titles to add
-  (not bundled, for copyright reasons).
+  `knowledge_dir`). ReTrace ships its own built-in methodology inside the package
+  (`reforge/knowledge/`: the methodology, reconstruction recipes and one checklist per
+  vulnerability class, also served by `vuln_checklist`); see `knowledge/READ_ME` for suggested
+  titles to add (not bundled, for copyright reasons).
 - **Verbose terminal logs**: `REFORGE_VERBOSE=true`. **Host/port**: `REFORGE_HOST`, `REFORGE_PORT`.
 - **Interactive API pages** (`/docs`, `/redoc`, `/openapi.json`): off by default, because they are
   unauthenticated and `/docs` runs Swagger UI from a CDN inside ReTrace's origin. For development

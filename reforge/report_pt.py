@@ -922,6 +922,7 @@ def cvss_assessment(f: Dict[str, Any]) -> Dict[str, Any]:
     Returns {score, vector, source, label, note, rationale: [(metric, value, text, evidence id)]}
     where `label` is the one-cell summary for tables.
     """
+    from . import knowledge as _kb
     from .engine import cvss as _cvss, schema as _esc
     out: Dict[str, Any] = {"score": None, "vector": None, "source": None, "label": "",
                            "note": "", "rationale": []}
@@ -975,6 +976,14 @@ def cvss_assessment(f: Dict[str, Any]) -> Dict[str, Any]:
                        label=f"Not scored: incomplete or invalid vector ({short})",
                        note=_neutral("The recorded vector is not a valid CVSS 3.1 base vector: "
                                      f"{exc}."))
+            return out
+        if _kb.unscored_starting_point(f, f["llm_cvss_vector"]):
+            # W4-1: the class guidance `exploitability` offered, copied without a rationale for
+            # every metric, is ReTrace's suggestion, not the model's assessment of the evidence.
+            out.update(source=source, label=_kb.STARTING_POINT_UNSCORED,
+                       note=_neutral("The vector equals the CVSS guidance ReTrace offers for this "
+                                     "class and has no rationale for all eight metrics, so it "
+                                     "is not the finding's score."))
             return out
     elif len(justified) == len(_CVSS_METRICS):
         parsed = _cvss.from_metrics(justified)

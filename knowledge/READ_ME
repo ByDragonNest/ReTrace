@@ -2,7 +2,10 @@ ReTrace methodology knowledge base
 ===================================
 This folder is indexed (PDF / TXT / MD) and queried by the `consult_methodology` tool.
 
-Shipped: vuln_research_methodology.md (ReTrace's built-in, original vuln-research methodology).
+This folder is for YOUR material: it is the default REFORGE_KNOWLEDGE_DIR and git ignores
+everything in it but this file. ReTrace's built-in methodology (the methodology text, the
+reconstruction recipes and one checklist per vulnerability class) ships inside the package, in
+reforge/knowledge/, and is always searched as well.
 
 To enrich it, drop your OWN reference books here as PDF (not bundled, for copyright):
   - The Art of Software Security Assessment

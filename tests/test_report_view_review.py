@@ -407,10 +407,12 @@ def test_mission_a_score_without_rationale_says_so(monkeypatch):
     s, e1 = _session()
     _add(s, {"title": "Stack overflow in parse_hdr", "location": "parse_hdr",
              "status": "CONFIRMED_STATIC", "severity": "CRITICAL", "cwe": "CWE-121",
-             "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+             # Not the class's CVSS guidance (9.8 is buffer_overflow's CRITICAL entry): that
+             # one is left unscored without a full rationale (W4-1, tests/test_vuln_classes.py).
+             "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N",
              "evidence_refs": [e1]})
     a = report_pt.cvss_assessment(report_pt.report_view(s)["confirmed"][0])
-    assert a["label"] == "9.8 (authored by the AI model; no rationale recorded)"
+    assert a["label"] == "9.1 (authored by the AI model; no rationale recorded)"
 
 
 def test_c5_the_enrichment_payload_has_only_labelled_confirmed_and_unconfirmed(monkeypatch):
@@ -508,10 +510,12 @@ def test_h3_the_vector_cell_is_canonical(monkeypatch):
     s, e1 = _session()
     _add(s, {"title": "Stack overflow in parse_hdr", "location": "parse_hdr",
              "status": "CONFIRMED_STATIC", "severity": "CRITICAL", "cwe": "CWE-121",
-             "cvss_vector": "cvss:3.1/a:h/i:h/c:h/s:u/ui:n/pr:n/ac:l/av:n",
+             # Not buffer_overflow's CVSS guidance (A:H, 9.8), which is left unscored without a
+             # rationale for every metric (W4-1): the canonical cell is what is tested here.
+             "cvss_vector": "cvss:3.1/a:n/i:h/c:h/s:u/ui:n/pr:n/ac:l/av:n",
              "evidence_refs": [e1]})
     entry = _entry(report_pt._deterministic(s), "Stack overflow in parse_hdr")
-    assert "| CVSS vector | CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H |" in entry
+    assert "| CVSS vector | CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N |" in entry
 
 
 def test_h3_a_vector_with_free_text_is_not_printed_or_scored(monkeypatch):

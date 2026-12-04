@@ -1,7 +1,9 @@
 # Binary vulnerability-research methodology (ReTrace built-in)
 
 Original, concise reference for auditing **benign** binaries for vulnerabilities and
-misconfigurations. Drop your own reference books (PDF/TXT/MD) in this folder to extend it.
+misconfigurations. Shipped inside ReTrace; add your own reference books (PDF/TXT/MD) to your
+knowledge directory (REFORGE_KNOWLEDGE_DIR) to extend the search. One checklist per
+vulnerability class sits next to this file (checklists/; the vuln_checklist tool).
 
 ## Overall workflow
 1. Recon: format/arch, imports/exports, strings, sections, entropy.
@@ -60,7 +62,39 @@ mere checksum.
 
 ## Hardcoded secrets — CWE-798 / CWE-321
 Look for: embedded private keys, API/cloud tokens, passwords, connection strings, hardcoded crypto
-keys/IVs. Presence is itself the issue; never expose the full secret in a report (redact).
+keys/IVs, and secrets obfuscated with a key that ships in the same binary (CWE-257). The string
+is a lead; the proof is its use (xref it to the logon, connect or decrypt call). Never expose the
+full secret in a report (redact) and say what it grants.
+
+## Thick clients (a client of a server or database) — CWE-603 / 89 / 798 / 319
+A client that talks to its server or straight to a database is trusted by nobody but itself. Ask
+four questions. What does the client decide that the server should (login, roles, licence,
+supervisor overrides: CWE-603/602)? Which secrets does it carry (database accounts, connection
+strings, keys: CWE-798/257)? What SQL does it build, and with which account (CWE-89/566)? How does
+it talk to the server (cleartext or TLS without validation: CWE-319/295)? The proof is the code:
+the compare and the branch it guards, the logon call the credential reaches, the statement builder
+and its execute call, the send call and its buffer. A string or an import alone is a lead.
+
+## Deployment and configuration — CWE-732 / 276 / 428 / 427 / 256
+The install is part of the attack surface: a directory, binary, DLL, config file, service or
+registry key that a standard user can change and that a more privileged process or another user
+then loads or trusts. Every permission claim names the exact right and principal (WD, AU, BU with
+W, M, F, GA). Cleartext credentials in configuration files are read completely, including
+secondary sections and commented lines.
+
+## Lifetime, races, IPC and drivers — CWE-416 / 367 / 306 / 502 / 781
+Use after free: a freed object whose pointer survives and is used on another path. Races: a check
+and a use of the same path name in a process more privileged than whoever can write the
+directory. IPC: pipes, sockets, COM and RPC endpoints a standard user can reach without the server
+checking who is calling. Deserialization: a stream that selects the types it creates. Drivers:
+IOCTL handlers that trust lengths and pointers from user buffers on a device any user can open.
+
+## Severity of logic and deployment flaws
+Memory mitigations do not change these. Severity follows what the flaw exposes (data, functions,
+code execution in a privileged process) and who can reach it (anyone on the network, a user with
+the client, a local standard user). The exploitability tool gives each class a severity and, once
+reachable, per-metric CVSS guidance; set each metric from what was demonstrated and justify all
+eight.
 
 ## Mitigation-aware severity
 - No DEP/NX: shellcode in stack/heap becomes viable.
@@ -73,4 +107,5 @@ all of them enabled may be only a denial-of-service.
 ## Recommended external references (user-provided, not bundled)
 The Art of Software Security Assessment; Practical Binary Analysis; A Bug Hunter's Diary;
 Hacking: The Art of Exploitation; The Shellcoder's Handbook; Windows internals references; and
-fuzzing literature. Place them as PDFs in this folder to enrich the methodology search.
+fuzzing literature. Place them as PDFs in your knowledge directory to enrich the methodology
+search.
