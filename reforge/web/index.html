@@ -98,7 +98,7 @@
     <div class="nav-group">
       <div class="nav-group-label" id="navgrp-investigation">Investigation</div>
       <div role="group" aria-labelledby="navgrp-investigation">
-        <button class="nav-item" data-view="chat"><svg class="ic" aria-hidden="true"><use href="#i-assistant"/></svg><span>Assistant</span></button>
+        <button class="nav-item" data-view="chat"><svg class="ic" aria-hidden="true"><use href="#i-assistant"/></svg><span>Assistant</span><span class="nav-badge nav-badge-attn" id="chatBadge" hidden>0</span></button>
         <button class="nav-item" data-view="graph"><svg class="ic" aria-hidden="true"><use href="#i-graph"/></svg><span>Evidence Graph</span></button>
         <button class="nav-item" data-view="evidence"><svg class="ic" aria-hidden="true"><use href="#i-evidence"/></svg><span>Evidence</span><span class="nav-badge" id="ecount">0</span></button>
         <button class="nav-item" data-view="toollog"><svg class="ic" aria-hidden="true"><use href="#i-toollog"/></svg><span>Tool log</span><span class="nav-badge" id="tcount">0</span></button>
@@ -155,6 +155,9 @@
       </div>
     </div>
     <div class="topbar-actions">
+      <!-- Decisions waiting for the analyst (W3-5): approvals and paused roles, visible from every
+           view. Filled by app.js; hidden while nothing is waiting. -->
+      <button id="decisionPill" class="decision-pill" type="button" hidden aria-haspopup="dialog" aria-controls="decisionDrawer" title="The agent is paused until you decide."><svg class="ic ic-sm" aria-hidden="true"><use href="#i-alert"/></svg><span id="decisionPillText">Waiting for you · 0</span></button>
       <button id="paletteBtn" class="omni-btn" type="button" title="Search findings, functions, imports, strings, evidence, artifacts and tool calls">
         <svg class="ic ic-sm" aria-hidden="true"><use href="#i-search"/></svg>
         <span>Search</span><kbd class="omni-kbd">⌘K</kbd>
@@ -530,6 +533,21 @@
 </main>
 
 <!-- modals -->
+<!-- Decisions waiting for you (W3-5): the same approval cards and pauses as the chat, reachable
+     from every view through the top-bar pill. Deciding here or in the chat resolves both. -->
+<div id="decisionDrawer" class="modal modal-drawer" hidden role="dialog" aria-modal="true" aria-labelledby="decisionDrawerTitle">
+  <div class="modal-card drawer-card">
+    <div class="modal-top"><span id="decisionDrawerTitle">Decisions waiting for you</span><button id="closeDecisions" class="x" type="button" aria-label="Close"><svg class="ic" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+    <div class="modal-body decision-body">
+      <p id="decisionEmpty" class="decision-empty">Nothing is waiting for you.</p>
+      <p id="decisionNotice" class="decision-notice" hidden></p>
+      <div id="decisionList" class="decision-list"></div>
+    </div>
+  </div>
+</div>
+<!-- Announces a new decision once ("Decision needed: ..."), whichever view is open. -->
+<div id="decisionLive" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+
 <div id="reportModal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="reportModalTitle">
   <div class="modal-card">
     <div class="modal-top"><span id="reportModalTitle">Report preview</span>

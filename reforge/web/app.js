@@ -700,7 +700,10 @@ async function resyncTurnState(id){
   try{
     const r=await fetch(`/api/projects/${id}`); if(!r.ok) return;
     const p=await r.json();
+    if(sessionId!==id) return;          // another project was opened while this was in flight
     if(p.busy) setBusy("Working\u2026"); else setIdle();
+    // The approvals and the pause waiting for the analyst, as the server holds them (W3-5).
+    reconcilePending(p.pending, !!p.busy);
   }catch(e){ /* the next event will tell */ }
 }
 function connect(id){
@@ -3697,48 +3700,62 @@ function handle(e){
     case "tool_call": if(e.meta){endAssistant();break;} addTool(e); break;
     case "tool_result": {
       if(e.meta) break;
+      // The result of a call the analyst approved: only now may its card say "executed".
+      decisionToolResult(e);
       setTcount((parseInt($("#tcount").textContent,10)||0)+1);
       if($("#view-toollog") && $("#view-toollog").classList.contains("active")) loadToollog();
       const card=cards.last; if(!card) break;
-      const out=card.querySelector(".tool-out"); out.textContent=e.text||"(no output)";
+      const out=card.querySelector(".tool-out"); if(!out) break;
+      out.textContent=e.text||"(no output)";
       if(e.is_error||e.denied) out.classList.add("err");
-      card.querySelector(".tool-status").textContent=e.denied?"denied":(e.is_error?"error":"ok");
+      const st=card.querySelector(".tool-status"); if(st) st.textContent=e.denied?"denied":(e.is_error?"error":"ok");
       break;
     }
-    case "awaiting_approval": renderApproval(e); break;
+    case "awaiting_approval": addPendingApproval(e, false); break;
+    case "approval_resolved": settleApproval(String(e.approval_id||""),
+      e.decision==="approve" ? "approved" : (e.decision==="deny" ? "denied" : "gone"), {server:true}); break;
     case "approval_expired": expireApproval(e); break;
     case "mode": if(["auto","static","dynamic"].includes(e.mode)) setMode(e.mode); break;
-    case "awaiting_reload": renderReloadWait(e); break;
+    case "awaiting_reload": setPendingReload(e, false); break;
     case "status": { const b=$("#status"); b.hidden=false; $("#statusText").textContent=e.text; b.classList.toggle("busy",!!e.busy); break; }
     case "error": addMsg("assistant",e.text); setIdle(); break;
-    case "stopped": addNote("Turn stopped.","warn"); setIdle(); break;
+    case "stopped": addNote("Turn stopped.","warn"); decisionsTurnOver(e.turn_cancelled!==false, eventTime(e)); setIdle(); break;
     case "user_message": {
+      // A new turn answers the pause the last one ended on, whoever sent it (W3-5).
+      clearPendingReload("resumed", eventTime(e));
       // The sending tab drew its bubble before the POST and expects exactly one echo of that
       // text; every other tab draws it. Comparing with the last visible bubble was wrong: a
       // resend of the same text looked like "already drawn" everywhere.
       if(pendingEcho===e.text){ pendingEcho=null; break; }
       addMsg("user",e.text);
       break; }
-    case "done": endAssistant(); setIdle(); break;
+    case "done": endAssistant(); decisionsTurnOver(false, eventTime(e)); setIdle(); break;
   }
 }
 /* A pause has two kinds (W2-12): the process ended and must be reloaded, or the operator must do
    something the model cannot (relaunch with new input, a GUI step, a step in Ghidra). The reason
    and plan are the model's words. `verified === false`: the debugger did not confirm the exit. */
 function renderReloadWait(e){
+  // The model's words with the invisible made visible, as everywhere else they are shown.
+  e=Object.assign({}, e, {reason:visibleText(e.reason||""), next_plan:visibleText(e.next_plan||"")});
   clearEmpty(); endAssistant();
   const action=e.pause_kind==="operator_action";
   const card=document.createElement("div");
   card.className="reload-wait";
   card.innerHTML=`<div class="rw-icon">${icon("alert","ic ic-lg")}</div><div class="rw-body">`+
     `<strong>${action?"Waiting for you to act":"Waiting for the binary to be reloaded"}</strong>`+
+    `<span class="rw-restored" hidden><span class="badge ap-restored">Restored after reload</span></span>`+
+    `<span>Requested by: ${esc(pauseWho(e))}</span>`+
     (!action&&e.verified===false?`<span><span class="badge badge-gate">Exit not confirmed by the debugger</span></span>`:"")+
     `<span>Written by the model: ${esc(e.reason||(action?"The operator must act.":"The process has terminated."))}</span>`+
     (e.next_plan?`<span class="rw-plan">The model's plan ${action?"afterwards":"on reload"}: ${esc(e.next_plan)}</span>`:"")+
-    `<span class="rw-hint">${action?"Do the steps above, then send a message (e.g. «done») to continue."
-      :(e.verified===false?"Check the process in x64dbg first. ":"")+"Reload the target in x64dbg and send a message (e.g. «reloaded») to continue."}</span>`+
+    `<span class="rw-hint">${esc(pauseHint(e))}</span>`+
+    `<span class="rw-status" hidden></span>`+
+    `<span class="rw-actions"><button class="btn-sm rw-resume" type="button">${esc(resumeLabel(e))}</button></span>`+
     `</div>`;
+  card.querySelector(".rw-resume").addEventListener("click", resumeFromPause);
   stream.appendChild(card); scrollDown();
+  return card;
 }
 /* ---------- approval gate ----------
    An approval is informed consent, not a confirmation dialog. The card has to answer, without the
@@ -3771,14 +3788,15 @@ function approvalTarget(args, declared){
 }
 
 /* A one-line description of the operation, derived from the tool name and its arguments.
-   Falls back to the bare tool name — it never invents an operation it cannot read. */
-function approvalOperation(tool, args){
+   Falls back to the bare tool name — it never invents an operation it cannot read. `declared`:
+   the argument the manifest names as the file that runs, read first, as on the Target row. */
+function approvalOperation(tool, args, declared){
   const base=(tool||"").split("__").pop();
   const a=args||{};
   const size=a.size ?? a.length ?? a.count ?? a.bytes ?? null;
   const data=a.data ?? a.value ?? a.bytes_data ?? null;
   const n = size!=null ? size : (typeof data==="string" ? Math.ceil(data.length/2) : null);
-  const t=approvalTarget(a);
+  const t=approvalTarget(a, declared);
   const where=t?` at ${t.value}`:"";
   const verb=base.toLowerCase();
   if(verb.includes("memorywrite")||verb.includes("writememory"))
@@ -3843,6 +3861,22 @@ function visibleText(s){
     c=>"⟨U+"+c.codePointAt(0).toString(16).toUpperCase().padStart(4,"0")+"⟩");
 }
 
+/* Raw text cut to `max` characters (code points, so a pair is never split), with "…" when cut.
+   Raw in, raw out: cut before escaping, never after. */
+const APPROVAL_OPERATION_MAX = 120;
+function capText(s, max){
+  const chars=Array.from(String(s??""));
+  return chars.length>max ? chars.slice(0, Math.max(0, max-1)).join("")+"…" : chars.join("");
+}
+/* How a pending approval is named outside its card (live region, drawer group, drawer notice):
+   the tool and the risk level only. The operation line is built from the model's arguments, so it
+   is read on the card, not announced. */
+function decisionLabel(e){
+  const tool=capText(visibleText(String((e && e.tool) || "").split("__").pop() || "a tool"), 60);
+  const level=String((e && e.risk_level) || "").toUpperCase();
+  return `Decision needed: ${tool}${/^[A-Z]{1,12}$/.test(level) ? ` (${level})` : ""}`;
+}
+
 /* The signing identity the host read from the file that will run (W25-4): Mach-O identifier and
    team id, or the PE Authenticode signer's subject and organisation. Never verified. */
 function approvalSigner(ident){
@@ -3857,15 +3891,7 @@ function approvalSigner(ident){
 
 /* An approval nobody answered in time: the call was not run (W25-4). The card stays, decided. */
 function expireApproval(e){
-  const card=[...document.querySelectorAll(".approval-card")].find(c=>c.dataset.approvalId===String(e.approval_id||""));
-  if(!card) return;
-  const bar=card.querySelector(".ap-actions");
-  if(!bar) return;
-  bar.remove();
-  const res=document.createElement("div");
-  res.className="ap-resolved no";
-  res.innerHTML=icon("x")+esc("Expired: nobody answered in time, so the action was not run");
-  card.appendChild(res);
+  settleApproval(String(e.approval_id||""), "expired", {server:true});
 }
 
 /* Who proposed the call. Always a model; in team mode a role whose task the lead MODEL wrote. */
@@ -3880,15 +3906,19 @@ function approvalProvenance(p){
   return {who, note};
 }
 
-function renderApproval(e){
-  clearEmpty(); endAssistant();
+/* One approval card. `opts.drawer`: the decision drawer's copy of it (returned, not placed in the
+   chat); `opts.restored`: shown again from the project's pending list after a reload. Both copies
+   answer through decideApproval, so deciding in one resolves the other (W3-5). */
+function renderApproval(e, opts){
+  opts=opts||{};
+  if(!opts.drawer){ clearEmpty(); endAssistant(); }
   const [server, toolName] = (e.tool||"").includes("__")
     ? e.tool.split("__") : ["", e.tool||""];
   const level=(e.risk_level||"").toUpperCase();
   const tone=RISK_TONE[level]||"high";
   const ident=(e.target_identity && typeof e.target_identity==="object") ? e.target_identity : null;
   const target=approvalTarget(e.args, ident && ident.run_file_arg);
-  const operation=approvalOperation(e.tool, e.args);
+  const operation=approvalOperation(e.tool, e.args, ident && ident.run_file_arg);
   const payloads=approvalPayloads(e.tool, e.args);
   const prov=approvalProvenance(e.provenance);
   const argsJson=JSON.stringify(e.args??{}, null, 2);
@@ -3898,12 +3928,15 @@ function renderApproval(e){
   const card=document.createElement("div");
   card.className=`approval-card tone-${tone}`;
   if(e.approval_id) card.dataset.approvalId=String(e.approval_id);
-  card.setAttribute("role","alertdialog");
-  card.setAttribute("aria-label","Action requires approval");
+  // In the chat the card interrupts (alertdialog); in the drawer, itself a dialog, it is a group.
+  card.setAttribute("role", opts.drawer ? "group" : "alertdialog");
+  // Fixed text: the model's argument values are read on the card, never spoken as its name.
+  card.setAttribute("aria-label", opts.drawer ? decisionLabel(e) : "Action requires approval");
   card.innerHTML=`
     <div class="ap-head">
       <span class="ap-flag">${icon("alert","ic ic-lg")}</span>
       <span class="ap-title">Action requires approval</span>
+      ${opts.restored?`<span class="badge ap-restored">Restored after reload</span>`:""}
       ${level?`<span class="ap-risk tone-${tone}">Risk: ${esc(level)}</span>`:""}
     </div>
     <div class="ap-route">
@@ -3912,68 +3945,398 @@ function renderApproval(e){
       ${e.risk_class?`<span class="ap-class">${esc(String(e.risk_class).replace(/_/g," "))}</span>`:""}
     </div>
     <dl class="ap-grid">
+      <dt>Requested by</dt><dd>${esc(pauseWho(e))}</dd>
+      ${e.role_task?`<dt>For</dt><dd>${esc(visibleText(e.role_task))}<br><span class="ap-prov-note">${esc(e.role?"The task the lead AI model gave this role.":"The message that started this run.")}</span></dd>`:""}
       ${e.target_name?`<dt>${ident&&ident.run_file&&ident.run_file!=="known"?"Project target":"Binary that will run"}</dt><dd><code class="mono">${esc(visibleText(e.target_name))}</code></dd>`:""}
       ${ident&&ident.sha256?`<dt>SHA-256</dt><dd><code class="mono">${esc(visibleText(ident.sha256))}</code></dd>`:""}
       ${ident&&ident.too_large?`<dt>SHA-256</dt><dd>Too large to hash (${esc(String(ident.size||""))} bytes)</dd>`:""}
       ${ident&&ident.note?`<dt>File</dt><dd>${esc(visibleText(ident.note))}</dd>`:""}
       ${signer?`<dt>Signed as</dt><dd>${esc(visibleText(signer))}<br><span class="ap-prov-note">Read from the file, not verified: anyone can sign with any name.</span></dd>`:""}
       ${target?`<dt>Target</dt><dd class="mono">${esc(visibleText(target.value))}</dd>`:""}
-      <dt>Operation</dt><dd>${esc(visibleText(operation))}</dd>
+      <dt>Operation</dt><dd>${esc(capText(visibleText(operation), APPROVAL_OPERATION_MAX))}</dd>
       ${payloads.map(p=>`<dt>${esc(p.label)}</dt><dd class="mono ap-command">${p.long?`<strong>Long ${esc(p.label.toLowerCase())} (${p.text.length} characters): read all of it before approving.</strong><br>`:""}${esc(visibleText(p.text))}</dd>`).join("")}
       ${prov?`<dt>Proposed by</dt><dd>${esc(prov.who)}<br><span class="ap-prov-note">${esc(prov.note)}</span></dd>`:""}
-      ${e.reason?`<dt>Reason</dt><dd>${esc(e.reason)}</dd>`:""}
+      ${e.reason?`<dt>Why approval is needed</dt><dd>${esc(e.reason)}</dd>`:""}
     </dl>
     ${e.consequence?`<p class="ap-consequence"><strong>What approving this permits:</strong> ${esc(e.consequence)}</p>`:""}
     ${expiresMin?`<p class="ap-prov-note">If nobody answers within ${expiresMin} minute${expiresMin===1?"":"s"}, the action is not run.</p>`:""}
     <details class="ap-args">
       <summary>Full arguments (${Object.keys(e.args||{}).length})</summary>
       <pre class="mono">${esc(argsJson)}</pre>
-    </details>`;
+    </details>
+    <p class="ap-status" hidden></p>`;
 
   const bar=document.createElement("div");
   bar.className="ap-actions";
   bar.innerHTML=`<button class="ap-btn ap-deny" type="button">Deny</button>`+
     `<button class="ap-btn ap-approve" type="button">Approve</button>`;
-
-  let resolved=false;
-  const decide=async(d)=>{
-    if(resolved) return; resolved=true;
-    bar.querySelectorAll("button").forEach(b=>b.disabled=true);
-    try{
-      const r=await fetch("/api/approve",{method:"POST",headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({session_id:sessionId,approval_id:e.approval_id,decision:d})});
-      const j=await r.json().catch(()=>({}));
-      if(r.status===403 && j.error && j.error.code==="session_required"){
-        // Loopback trust cannot grant approvals: sign the browser in, then decide again.
-        resolved=false; bar.querySelectorAll("button").forEach(b=>b.disabled=false);
-        addNote("Not sent: approving or denying needs this browser signed in. Open the one-time "+
-                "sign-in link printed where ReTrace was started, or run `retrace login`, then "+
-                "click again.","warn"); return;
-      }
-      if(!j.ok){   // approval expired / turn already ended: let the operator retry
-        resolved=false; bar.querySelectorAll("button").forEach(b=>b.disabled=false);
-        addNote("This approval is no longer valid — the turn ended or it expired.","warn"); return;
-      }
-    }catch(err){
-      resolved=false; bar.querySelectorAll("button").forEach(b=>b.disabled=false);
-      addNote("Network error sending the decision: "+err,"warn"); return;
-    }
-    bar.remove();
-    const res=document.createElement("div");
-    res.className="ap-resolved "+(d==="approve"?"yes":"no");
-    res.innerHTML=icon(d==="approve"?"check":"x")+esc(d==="approve"
-      ? "Approved — the action was executed"
-      : "Denied — the action was not executed");
-    card.appendChild(res);
-  };
-  bar.querySelector(".ap-approve").onclick=()=>decide("approve");
-  bar.querySelector(".ap-deny").onclick=()=>decide("deny");
+  const id=String(e.approval_id||"");
+  bar.querySelector(".ap-approve").addEventListener("click", ()=>decideApproval(id, "approve"));
+  bar.querySelector(".ap-deny").addEventListener("click", ()=>decideApproval(id, "deny"));
   card.appendChild(bar);
-  stream.appendChild(card); cards.last=card; scrollDown();
+  if(opts.drawer) return card;
+  // Not `cards.last`: that stays the call's tool card, which its result is written into.
+  stream.appendChild(card); scrollDown();
   // Deny holds focus: an accidental Enter must never authorize a state-changing action.
-  bar.querySelector(".ap-deny").focus({preventScroll:true});
+  if(!opts.restored) bar.querySelector(".ap-deny").focus({preventScroll:true});
+  return card;
 }
 function enable(on){ $("#send").disabled=!on; $("#input").disabled=!on; }
+
+/* ---------- decisions waiting for the analyst (W3-5) ----------
+   An approval or a pause used to exist only as a card in the chat: from Findings or Evidence the
+   analyst saw nothing, and a reload lost the card while the turn went on waiting. One record per
+   pending item of the open project drives every place that shows it: the chat card, the decision
+   drawer, the top-bar pill, the Assistant badge and the document title. It is filled from the
+   events and, on every (re)connect, from the project's `pending` list (server.load_project).
+   The card says "executed" only once the call's own result has arrived. */
+const DECISION_TITLE = (document.title || "ReTrace").replace(/^\(\d+\)\s+/, "");
+const DECISION_GONE = "This request is no longer pending (the turn ended or was stopped).";
+const DECISION_CLOSED = "No longer pending: answered from another tab, withdrawn or expired.";
+const DECISION_NET = "Could not send the decision. Check the connection and try again.";
+const DECISION_SIGN_IN = "Not sent: approving or denying needs this browser signed in. Open the "+
+  "one-time sign-in link printed where ReTrace was started, or run `retrace login`, then click again.";
+/* outcome -> [class, icon, text]. "approved" is a moment, not a result: the call has not run yet. */
+const APPROVAL_OUTCOMES = {
+  approved:   ["yes",  "check", "Approved: running…"],
+  executed:   ["yes",  "check", "Approved: executed"],
+  failed:     ["fail", "x",     "Approved: failed (see output)"],
+  unfinished: ["no",   "x",     "Approved: no result arrived before the turn ended"],
+  denied:     ["no",   "x",     "Denied: not executed"],
+  expired:    ["no",   "x",     "Expired: nobody answered in time, so the action was not run"],
+  gone:       ["no",   "x",     DECISION_GONE],
+  closed:     ["no",   "x",     DECISION_CLOSED],
+};
+function decisionsFresh(){
+  // approvals: id -> {e, restored, at, sending, note}; reload: the pause or null; settled: id ->
+  // last outcome (later news only moves "approved" forward); inferred: settled ids whose outcome
+  // this tab guessed (a refused answer, a list that no longer has them), which the server's own
+  // event for the id still overrides; seen: id -> the request, kept after it is settled;
+  // running: {id, tool} approved and waiting for its tool_result; reloadClosedAt: when the last
+  // pause shown was closed (an event for it, replayed, does not bring it back); announced: what
+  // the live region has already said.
+  return {approvals:new Map(), reload:null, settled:new Map(), inferred:new Set(), seen:new Map(),
+    running:null, reloadClosedAt:0, announced:new Set()};
+}
+let decisions = decisionsFresh();
+
+function pauseWho(e){ return e && e.role ? String(e.role) : "Assistant"; }
+/* The resume button says what the analyst is confirming, on the chat card and in the drawer. */
+function resumeLabel(e){
+  return e && e.pause_kind==="operator_action" ? "I've done these steps, resume" : "I've reloaded the target, resume";
+}
+/* What the analyst has to do before resuming, the same on both copies of a pause. */
+function pauseHint(e){
+  if(e && e.pause_kind==="operator_action") return "Do the steps above, then send a message (e.g. «done») to continue.";
+  return (e && e.verified===false ? "Check the process in x64dbg first. " : "")+
+    "Reload the target in x64dbg and send a message (e.g. «reloaded») to continue.";
+}
+/* An event's server time, or null (an event without one is never taken as later news). */
+function eventTime(e){ const t=Number(e && e.ts); return Number.isFinite(t) && t>0 ? t : null; }
+function resumeText(e){
+  const base = e && e.pause_kind==="operator_action" ? "Done. Continue" : "Reloaded. Continue";
+  return e && e.role ? `${base} with the ${e.role} role.` : `${base}.`;
+}
+function announceDecision(key, text){
+  if(decisions.announced.has(key)) return;
+  decisions.announced.add(key);
+  const live=$("#decisionLive"); if(live) live.textContent=text;
+}
+/* A project switch: nothing of the last project's decisions survives. */
+function decisionsReset(){
+  decisions = decisionsFresh();
+  const list=$("#decisionList"); if(list) list.innerHTML="";
+  const drawer=$("#decisionDrawer"); if(drawer && !drawer.hidden) closeModal(drawer);
+  renderDecisionSignals();
+}
+function approvalCards(id){
+  const find=root=>root ? [...root.querySelectorAll(".approval-card")].find(c=>c.dataset.approvalId===id) || null : null;
+  return {chat:find(stream), drawer:find($("#decisionList"))};
+}
+function addPendingApproval(e, restored){
+  const id=String((e && e.approval_id) || "");
+  if(!id || decisions.approvals.has(id) || decisions.settled.has(id)) return;
+  decisions.approvals.set(id, {e, restored:!!restored, at:Number(e.requested_at || e.ts || Date.now()/1000),
+    sending:false, note:""});
+  decisions.seen.set(id, e);
+  if(!approvalCards(id).chat) renderApproval(e, {restored:!!restored});
+  announceDecision("a:"+id, decisionLabel(e));
+  renderDecisionSignals();
+}
+/* Both copies of a card show the same state: buttons off while the decision is in flight. */
+function paintApproval(id){
+  const it=decisions.approvals.get(id); if(!it) return;
+  const {chat, drawer}=approvalCards(id);
+  const text=it.sending ? "Sending decision…" : it.note;
+  for(const card of [chat, drawer]){
+    if(!card) continue;
+    card.querySelectorAll(".ap-actions button").forEach(b=>{ b.disabled=it.sending; });
+    const st=card.querySelector(".ap-status");
+    if(st){ st.textContent=text; st.hidden=!text; }
+  }
+}
+function markApprovalCard(id, outcome){
+  const card=approvalCards(id).chat; if(!card) return;
+  const [cls, ic, text]=APPROVAL_OUTCOMES[outcome];
+  card.querySelector(".ap-actions")?.remove();
+  card.querySelector(".ap-status")?.remove();
+  let res=card.querySelector(".ap-resolved");
+  if(!res){ res=document.createElement("div"); card.appendChild(res); }
+  res.className="ap-resolved "+cls;
+  res.innerHTML=icon(ic)+esc(text);
+}
+/* opts.server: the server said so (approval_resolved, approval_expired), which overrides what
+   this tab only inferred. opts.inferred: this tab's guess (a refused answer, a stale list). */
+function settleApproval(id, outcome, opts){
+  opts=opts||{};
+  if(!id || !APPROVAL_OUTCOMES[outcome]) return;
+  const prev=decisions.settled.get(id);
+  const forward=prev==="approved" && ["executed","failed","unfinished"].includes(outcome);
+  const corrected=!!opts.server && decisions.inferred.has(id);
+  if(prev && !forward && !corrected) return;
+  if(prev===outcome && corrected){ decisions.inferred.delete(id); return; }
+  const it=decisions.approvals.get(id);
+  const req=(it && it.e) || decisions.seen.get(id) || null;
+  decisions.settled.set(id, outcome);
+  if(opts.inferred) decisions.inferred.add(id); else decisions.inferred.delete(id);
+  decisions.approvals.delete(id);
+  if(outcome==="approved") decisions.running={id, tool:String((req && req.tool) || "")};
+  else if(decisions.running && decisions.running.id===id) decisions.running=null;
+  markApprovalCard(id, outcome);
+  const drawer=$("#decisionDrawer"), notice=$("#decisionNotice");
+  if(drawer && !drawer.hidden && notice && req){
+    notice.textContent=`${decisionLabel(req).replace(/^Decision needed: /, "")}: ${APPROVAL_OUTCOMES[outcome][2]}`;
+    notice.hidden=false;
+  }
+  renderDecisionSignals();
+}
+/* The result of the call the analyst approved last. Calls run one at a time, so the next result
+   for that tool is its result. */
+function decisionToolResult(e){
+  const r=decisions.running;
+  if(!r || !e || String(e.tool||"")!==r.tool) return;
+  decisions.running=null;
+  settleApproval(r.id, e.is_error ? "failed" : "executed");
+}
+/* The one way to answer an approval, from the chat card or from the drawer: api(), the same
+   route and the same permission (approval:grant, a signed-in session). */
+async function decideApproval(id, d){
+  const it=decisions.approvals.get(id), pid=sessionId;
+  if(!it || it.sending || !pid) return;
+  it.sending=true; it.note=""; paintApproval(id);
+  let j;
+  try{
+    j=await api("/api/approve", {json:{session_id:pid, approval_id:id, decision:d}});
+  }catch(err){
+    if(sessionId!==pid) return;                     // another project was opened meanwhile
+    const cur=decisions.approvals.get(id); if(!cur) return;
+    cur.sending=false;
+    cur.note = err instanceof ApiError && err.code==="session_required" ? DECISION_SIGN_IN
+      : err instanceof ApiError && err.status>0 ? "The decision was not sent: "+apiErrorText(err)
+      : DECISION_NET;
+    paintApproval(id);
+    return;
+  }
+  if(sessionId!==pid) return;
+  if(j && j.ok){ settleApproval(id, d==="approve" ? "approved" : "denied"); return; }
+  // Refused: someone answered first, or it was withdrawn. Provisional: the server's own
+  // approval_resolved for this id, if it follows, says which.
+  settleApproval(id, "closed", {inferred:true});
+}
+
+/* The pause the last turn ended on (wait_for_reload): one at a time. */
+/* Identified by its `requested_at`: the event replayed after a reconnect, or the project's list,
+   naming the pause already shown changes nothing; a newer one replaces it; an older one, or one
+   already closed here, is not brought back. */
+function setPendingReload(e, restored){
+  if(!e || typeof e!=="object") return;
+  const at=Number(e.requested_at || e.ts || Date.now()/1000);
+  const cur=decisions.reload;
+  if(cur){
+    if(at<=cur.at) return;                          // the same pause, or an older one
+    clearPendingReload("replaced");
+  }
+  if(at<=decisions.reloadClosedAt) return;          // answered or closed here already
+  const r={e, restored:!!restored, at, key:"r:"+at, sending:false, note:""};
+  decisions.reload=r;
+  r.card=renderReloadWait(e);
+  const label=r.card.querySelector(".rw-restored"); if(label) label.hidden=!restored;
+  announceDecision(r.key, `Decision needed: ${pauseWho(e)} is paused`);
+  renderDecisionSignals();
+}
+/* `before`: the server time of the event that ends the pause (a new turn's message, a Stop). A
+   pause requested after it is not what that event ended: a replayed event leaves it alone. */
+function clearPendingReload(why, before){
+  const r=decisions.reload; if(!r) return;
+  if(before!=null && !(r.at<before)) return;
+  decisions.reload=null;
+  decisions.reloadClosedAt=Math.max(decisions.reloadClosedAt, r.at);
+  const card=r.card;
+  if(card){
+    card.dataset.settled="1";
+    card.querySelector(".rw-actions")?.remove();
+    const st=card.querySelector(".rw-status");
+    if(st){
+      st.hidden=false;
+      st.textContent = why==="resumed" ? "Resumed: a new turn started."
+        : why==="stopped" ? "No longer waiting: the turn was stopped."
+        : why==="replaced" ? "Replaced by a newer pause." : "No longer waiting.";
+    }
+  }
+  renderDecisionSignals();
+}
+/* The drawer's copy of a pause says what the chat card says: who, the model's reason and plan
+   (labelled as the model's), whether the exit is unconfirmed, and what to do before resuming. */
+function pauseDecisionItem(e){
+  const who=pauseWho(e);
+  const action=e.pause_kind==="operator_action";
+  const el=document.createElement("div");
+  el.className="pause-item";
+  el.setAttribute("role","group");
+  el.setAttribute("aria-label", `Action needed: ${who} is paused`);
+  const reason=e.reason || (action ? "The operator must act." : "The process has terminated.");
+  el.innerHTML=`<div class="ap-head"><span class="ap-flag">${icon("alert","ic ic-lg")}</span>`+
+    `<span class="ap-title">${esc(`Action needed: ${who} is paused`)}</span>`+
+    (!action&&e.verified===false ? `<span class="badge badge-gate">Exit not confirmed by the debugger</span>` : "")+
+    `</div>`+
+    `<p class="pause-reason">${esc(`Written by the model: ${visibleText(reason)}`)}</p>`+
+    (e.next_plan ? `<p class="pause-plan">${esc(`The model's plan on resume: ${visibleText(e.next_plan)}`)}</p>` : "")+
+    (e.role_task ? `<p class="ap-prov-note">${esc(`For: ${visibleText(e.role_task)}`)}<br>`+
+      `${esc(e.role ? "The task the lead AI model gave this role." : "The message that started this run.")}</p>` : "")+
+    `<p class="pause-hint">${esc(pauseHint(e))}</p>`+
+    `<p class="ap-status" hidden></p>`+
+    `<div class="ap-actions"><button class="ap-btn solid-btn rw-resume" type="button">${esc(resumeLabel(e))}</button></div>`;
+  el.querySelector(".rw-resume").addEventListener("click", resumeFromPause);
+  return el;
+}
+function paintReload(){
+  const r=decisions.reload; if(!r) return;
+  const list=$("#decisionList");
+  const item=list ? [...list.children].find(c=>c.dataset.decisionKey===r.key) : null;
+  const text=r.sending ? "Sending…" : r.note;
+  for(const el of [r.card, item]){
+    if(!el) continue;
+    el.querySelectorAll(".rw-resume").forEach(b=>{ b.disabled=r.sending; });
+    const st=el.querySelector(".rw-status, .ap-status");
+    if(st){ st.textContent=text; st.hidden=!text; }
+  }
+}
+/* The resume button (resumeLabel): exactly one message, from either copy of the pause. */
+async function resumeFromPause(){
+  const r=decisions.reload, pid=sessionId;
+  if(!r || r.sending || !pid) return;
+  if($("#send").disabled){
+    r.note="A turn is still running: wait for it or press Stop, then resume.";
+    paintReload(); return;
+  }
+  r.sending=true; r.note=""; paintReload();
+  const drawer=$("#decisionDrawer"); if(drawer && !drawer.hidden) closeModal(drawer);
+  const sent=await sendMessage(resumeText(r.e));
+  if(sessionId!==pid || decisions.reload!==r) return;
+  if(sent){ clearPendingReload("resumed"); return; }
+  r.sending=false; r.note="The message was not sent. Try again."; paintReload();
+}
+
+/* A turn ended (done) or was stopped: nothing it asked for can still be answered. `stopped`:
+   a running turn was cancelled, which also ends the pause (a Stop with no turn running only
+   withdraws approvals). `ts`: the event's server time; what was requested after it (a replayed
+   event, a request already restored from the list) is not what it ended. */
+function decisionsTurnOver(stopped, ts){
+  const before=Number.isFinite(ts) ? ts : null;
+  for(const [id, it] of [...decisions.approvals]) if(before==null || it.at<before) settleApproval(id, "gone");
+  if(decisions.running) settleApproval(decisions.running.id, "unfinished");
+  if(stopped) clearPendingReload("stopped", before);
+}
+/* The server's list wins on every (re)connect: what is missing here is shown again ("Restored
+   after reload"). What the server no longer lists is closed: all of it with no turn running;
+   with a turn running, what was requested before the list was read (`as_of`), so a request
+   this tab has seen but the list predates is kept. A project payload without `pending` (an
+   older server) changes nothing. */
+function reconcilePending(pending, busy){
+  if(!pending || typeof pending!=="object") return;
+  const open=new Set();
+  for(const a of (Array.isArray(pending.approvals) ? pending.approvals : [])){
+    if(!a || typeof a!=="object" || !a.approval_id) continue;
+    open.add(String(a.approval_id));
+    addPendingApproval(a, true);
+  }
+  const asOf=Number(pending.as_of);
+  for(const [id, it] of [...decisions.approvals]){
+    if(open.has(id)) continue;
+    if(!busy) settleApproval(id, "gone", {inferred:true});
+    else if(Number.isFinite(asOf) && it.at<asOf) settleApproval(id, "closed", {inferred:true});
+  }
+  const pause=pending.reload;
+  if(pause && typeof pause==="object") setPendingReload(pause, true);
+  else if(!busy && decisions.reload && !decisions.reload.sending) clearPendingReload("gone");
+}
+
+function renderDecisionSignals(){
+  const n=decisions.approvals.size + (decisions.reload ? 1 : 0);
+  const pill=$("#decisionPill"), text=$("#decisionPillText"), badge=$("#chatBadge");
+  if(text) text.textContent=`Waiting for you · ${n}`;
+  if(pill) pill.hidden=!n;
+  if(badge){ badge.textContent=String(n); badge.hidden=!n; }
+  const nav=document.querySelector('.nav-item[data-view="chat"]');
+  if(nav){
+    if(n) nav.setAttribute("title", `${n} decision${n===1?"":"s"} waiting for you`);
+    else nav.removeAttribute("title");
+  }
+  document.title=(n ? `(${n}) ` : "")+DECISION_TITLE;
+  syncDecisionDrawer();
+}
+/* The drawer's list, newest first, kept in place (not rebuilt) so focus and an open "Full
+   arguments" survive an update. */
+function syncDecisionDrawer(){
+  const list=$("#decisionList"), empty=$("#decisionEmpty");
+  if(!list) return;
+  const items=[];
+  for(const [id, it] of decisions.approvals)
+    items.push({key:"a:"+id, at:it.at, build:()=>renderApproval(it.e, {drawer:true, restored:it.restored})});
+  if(decisions.reload){
+    const r=decisions.reload;
+    items.push({key:r.key, at:r.at, build:()=>pauseDecisionItem(r.e)});
+  }
+  items.sort((a,b)=>b.at-a.at);
+  const keys=new Set(items.map(i=>i.key));
+  const active=document.activeElement;
+  let lostFocus=false;
+  [...list.children].forEach(el=>{
+    if(keys.has(el.dataset.decisionKey)) return;
+    if(active && el.contains(active)) lostFocus=true;
+    el.remove();
+  });
+  let prev=null;
+  for(const item of items){
+    let el=[...list.children].find(c=>c.dataset.decisionKey===item.key);
+    if(!el){ el=item.build(); el.dataset.decisionKey=item.key; el.classList.add("decision-item"); }
+    const want=prev ? prev.nextElementSibling : list.firstElementChild;
+    if(want!==el) list.insertBefore(el, want);
+    prev=el;
+  }
+  if(empty) empty.hidden=items.length>0;
+  for(const id of decisions.approvals.keys()) paintApproval(id);
+  paintReload();
+  const drawer=$("#decisionDrawer");
+  if(lostFocus && drawer && !drawer.hidden){
+    const next=list.querySelector(".ap-deny:not([disabled])") || $("#closeDecisions");
+    if(next) next.focus();
+  }
+}
+function openDecisionDrawer(){
+  const drawer=$("#decisionDrawer"); if(!drawer) return;
+  drawer.__opener=document.activeElement;
+  const notice=$("#decisionNotice"); if(notice){ notice.hidden=true; notice.textContent=""; }
+  drawer.hidden=false;
+  // The page behind does not scroll while the drawer is open; closeModal gives it back.
+  document.body.style.overflow="hidden";
+  syncDecisionDrawer();
+  // Deny holds initial focus, as on the chat card: an accidental Enter must never approve.
+  const first=$("#decisionList")?.querySelector(".ap-deny:not([disabled])") || $("#closeDecisions");
+  if(first) first.focus();
+}
+$("#decisionPill")?.addEventListener("click", openDecisionDrawer);
+$("#closeDecisions")?.addEventListener("click", ()=>closeModal($("#decisionDrawer")));
 
 /* ---------- projects ---------- */
 function resetChat(){ stream.innerHTML=EMPTY_HTML; currentAssistant=null; cards.last=null;}
@@ -3996,7 +4359,7 @@ function deselectProject(err){
   sessionId=null;
   if(evSource){ evSource.close(); evSource=null; }
   enable(false);
-  resetChat(); resetFindings();
+  resetChat(); resetFindings(); if(typeof decisionsReset==="function") decisionsReset();
   evidenceData=[]; toollogData=[]; stringsData=[]; importsData=[]; artifactsData=[];
   setEcount(0); setTcount(0); setCount("#scount",0); setCount("#icount",0); setCount("#acount","");
   for(const r of [()=>renderStrings(""), ()=>renderImports(""), renderArtifacts, ()=>renderToollog(""), ()=>renderUsage({})]){
@@ -4068,7 +4431,7 @@ async function openProject(id){
   $("#targetPath").value=p.target_path||"";
   targetName=p.target_name||"";
   setMode(p.mode||"auto");
-  resetChat(); resetFindings();
+  resetChat(); resetFindings(); if(typeof decisionsReset==="function") decisionsReset();
   const items=p.transcript||[]; if(items.length) clearEmpty();
   for(const it of items){
     if(it.t==="user"){ addMsg("user",it.text); lastUserText=it.text; }
@@ -4077,6 +4440,9 @@ async function openProject(id){
       if(it.result!=null){ const o=c.querySelector(".tool-out"); o.textContent=it.result; if(it.error)o.classList.add("err");
         c.querySelector(".tool-status").textContent=it.error?"error":"ok"; } }
   }
+  // What was waiting for the analyst when the page (or the project) was opened: shown again at
+  // the end of the chat, labelled "Restored after reload", and in the pill and the drawer.
+  if(typeof reconcilePending==="function") reconcilePending(p.pending, !!p.busy);
   leadsData = p.leads||[];
   (p.findings||[]).forEach(f=>addFinding(f,true)); renderFindings();
   if(typeof loadLocated==="function") loadLocated(true);
@@ -4257,21 +4623,24 @@ let currentAgentMode = "single";
 function setAgentMode(m){ currentAgentMode = m; document.querySelectorAll(".modepill[data-agent]").forEach(p=>p.classList.toggle("active",p.dataset.agent===m)); }
 let lastUserText = "";
 let pendingEcho = null;   // the user_message event this tab expects back for its own send
+/* Resolves to whether the server accepted the message (a turn started). */
 async function sendMessage(text){
-  if(!text||!sessionId) return;
+  if(!text||!sessionId) return false;
   switchTab("chat"); clearEmpty(); addMsg("user",text); lastUserText=text; pendingEcho=text;
   setBusy("Sending\u2026");
   let r;
   try{
     r=await fetch("/api/message",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({session_id:sessionId,text,agent_mode:currentAgentMode,llm_route:null})});
-  }catch(e){ pendingEcho=null; addNote("Could not reach the server: "+(e.message||e),"warn"); setIdle(); return; }
+  }catch(e){ pendingEcho=null; addNote("Could not reach the server: "+(e.message||e),"warn"); setIdle(); return false; }
   if(!r.ok){
     // The envelope carries a code and a message; 409 is "a turn is still running".
     let detail=""; try{ const j=await r.json(); detail=(j.error&&j.error.message)||j.detail||""; }catch(e){}
     addNote(r.status===409 ? "A turn is still running - wait for it or press Stop, then send again."
                            : `Message not accepted (HTTP ${r.status}${detail?": "+detail:""}).`,"warn");
     pendingEcho=null; setIdle();
+    return false;
   }
+  return true;
 }
 const CANNED = {
   static: "Start a complete static analysis of the configured target binary. Use existing static findings as a baseline, map the attack surface, trace source-to-sink paths by decompiling callers of dangerous sinks, locate hardcoded paths or commands, assess exploitability considering missing mitigations, and record findings with exact location and code evidence. Do not execute the target. Show your reasoning step by step.",
