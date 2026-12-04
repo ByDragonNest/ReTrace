@@ -1314,7 +1314,39 @@ button.cf-ev-id:hover{background:var(--accent);color:var(--on-accent);border-col
   gap:var(--sp-2);justify-content:flex-end}
 .ap-resolved.yes{background:var(--ok-soft);color:var(--ok)}
 .ap-resolved.no{background:var(--surface-2);color:var(--muted)}
+.ap-resolved.fail{background:var(--deny-soft);color:var(--deny)}
 @media (max-width:760px){.ap-actions{justify-content:stretch}.ap-btn{flex:1}}
+/* A card shown again from the project's pending list after a reload (W3-5). */
+.ap-restored{background:var(--surface-3);color:var(--muted)}
+/* "Sending decision…", or why the decision did not go through. */
+.ap-status{font-size:var(--fs-sm);color:var(--muted);text-align:right}
+
+/* ── decisions waiting for you (W3-5) ───────────────────────────────────
+   The pill is the one top-bar element in the attention tone: it is there only
+   while the agent waits on the analyst, so it never becomes background noise. */
+.decision-pill{display:inline-flex;align-items:center;gap:var(--sp-2);height:30px;
+  padding:0 var(--sp-3);border-radius:var(--r-md);font-size:var(--fs-label);font-weight:600;
+  background:var(--gate-soft);color:var(--gate);border:1px solid var(--gate-line);white-space:nowrap}
+.decision-pill:hover{background:var(--gate);color:var(--on-gate);border-color:transparent}
+.nav-item .nav-badge-attn{background:var(--gate);color:var(--on-gate)}
+.modal.modal-drawer{justify-content:flex-end;align-items:stretch;padding:0}
+.modal-card.drawer-card{max-width:560px;max-height:none;height:100dvh;
+  border-radius:0;border-width:0 0 0 1px}
+.decision-body{display:flex;flex-direction:column;gap:var(--sp-3)}
+.decision-empty{color:var(--muted);font-size:var(--fs-sm)}
+.decision-notice{font-size:var(--fs-sm);color:var(--text);padding:var(--sp-2) var(--sp-3);
+  background:var(--surface-2);border:1px solid var(--line);border-radius:var(--r-md)}
+.decision-list{display:flex;flex-direction:column;gap:var(--sp-4)}
+.decision-list .approval-card{margin:0;box-shadow:none}
+.pause-item{display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--card-pad);
+  background:var(--surface);border:1px solid var(--accent-line);
+  border-left:2px solid var(--accent);border-radius:var(--r-lg)}
+.pause-item .ap-flag{color:var(--accent)}
+.pause-reason,.pause-plan{font-size:var(--fs-sm);line-height:var(--lh-relaxed);color:var(--text)}
+.pause-reason{color:var(--muted)}
+.reload-wait .rw-actions{display:flex;margin-top:var(--sp-2)}
+.reload-wait .rw-status{color:var(--text)!important;font-size:var(--fs-sm)}
+@media (max-width:640px){.decision-pill{padding:0 var(--sp-2)}}
 
 /* ==========================================================================
    ASSISTANT — transcript, tool calls, composer

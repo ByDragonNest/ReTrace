@@ -3062,8 +3062,13 @@ async def _handle_wait_for_reload(session: Session, host, registry, tc: ToolCall
         msg += ("\n\nReload/restart the target in x64dbg, then send me a message "
                 "(e.g. «reloaded») to have me continue the dynamic analysis.")
     log.info("[%s] ⏸ wait_for_reload accepted (%s, check %s)", session.id, kind, check["status"])
-    await session.emit("awaiting_reload", reason=reason, next_plan=plan, pause_kind=kind,
-                       verified=verified)
+    # Who paused and on what (W3-5), on the event and on the project's record of the pause, so a
+    # tab that opens or reloads after the turn ended still shows what the analyst has to do.
+    requester = getattr(session, "requester", None)
+    pause = {"reason": reason, "next_plan": plan, "pause_kind": kind, "verified": verified,
+             **(requester() if callable(requester) else {"role": None, "role_task": None})}
+    session.pending_reload = {**pause, "requested_at": time.time()}
+    await session.emit("awaiting_reload", **pause)
     await session.emit("assistant_delta", text="\n\n" + msg)
     what = "act" if kind == "operator_action" else "reload the binary"
     return {"id": tc.id, "content": f"PAUSED: waiting for the operator to {what} and send a chat "
@@ -3819,6 +3824,10 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
     typed = bool(user_text)
     if not user_text:
         user_text = _KICKOFF.get(getattr(session, "mode", "auto"), _KICKOFF["auto"])
+    # A new turn is the answer to the pause the last one ended on, whatever its text (W3-5); and
+    # what this turn is for, for the "For" row of its approval cards.
+    session.pending_reload = None
+    session.turn_request = _cut(user_text, 300)
     await _ensure_static(session)        # always-on static baseline, before anything else
     try:
         from . import workflow
@@ -3840,6 +3849,7 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
                            text="No LLM configured. Set ANTHROPIC_API_KEY or "
                                 "REFORGE_LLM_BASE_URL, or use offline static analysis instead.")
         session.busy = False
+        session.turn_request = None
         await session.emit("done")
         return
 
@@ -3938,6 +3948,11 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
         _owner = getattr(session, "task", None)
         if _owner is None or _owner is asyncio.current_task():
             session.busy = False
+            session.turn_request = None
+            # No approval outlives its turn (each one also drops its own record when its wait
+            # ends). Only this turn's: after /api/stop a newer turn may be waiting on its own.
+            if isinstance(getattr(session, "pending_info", None), dict):
+                session.pending_info.clear()
         session._lead_mode = False
         session._turn_ctx = None
         session._sent_tools = None
