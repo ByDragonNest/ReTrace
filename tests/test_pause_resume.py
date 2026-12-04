@@ -764,7 +764,7 @@ def test_model_facing_text_names_no_unregistered_debugger_tool():
     registered, public = _x64dbg_functions()
     unregistered = public - registered
     texts = {str(p.relative_to(ROOT)): p.read_text(encoding="utf-8")
-             for d in ("prompts", "roles") for p in (ROOT / "reforge" / d).glob("*.md")}
+             for d in ("prompts", "roles", "knowledge") for p in (ROOT / "reforge" / d).rglob("*.md")}
     texts["agent._CHECKLISTS"] = json.dumps(agent._CHECKLISTS)
     texts["agent meta tools"] = json.dumps(agent._full_meta(Session(name="names")))
     texts["intent queries"] = json.dumps(intent._INTENT_QUERIES)

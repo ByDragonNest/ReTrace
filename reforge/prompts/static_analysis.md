@@ -54,8 +54,23 @@ IPC, parsed document/protocol fields).
   reaching an auth/connection/decrypt call, not a placeholder/UI/resource string.
 - **Untrusted deserialization / unsafe parsing (CWE-502/20)** — input parsed into structures/objects
   without validation; look at the parser reached from a network/file source.
+- **Use after free / double free (CWE-416/415)** — a freed object whose pointer survives (not
+  cleared) and is used, or freed again, on another path.
+- **Security decision on the client (CWE-603/602)** — a compare whose result grants a login, role,
+  override or licence that the server never checks again. Show the check, both compared values'
+  origin, the branch and what it unlocks: the server trusts what the client decided.
+- **SQL built on the client (CWE-89/566)** — statement text concatenated from input and executed
+  without bind calls, or a client holding a database account whose only row filter is its own SQL.
+- **Cleartext or unvalidated transport (CWE-319/295)** — credentials or session data sent without
+  TLS, or with certificate validation switched off.
+- **Unauthenticated IPC, weak object DACLs (CWE-306/732)** — pipes, sockets, COM/RPC endpoints or
+  objects created with a NULL or Everyone-writable DACL and served by a more privileged process.
+- **Driver IOCTL input (CWE-781/822)** — lengths and user pointers trusted in a device-control
+  handler of a device any user can open.
 - **Vulnerable third-party component (CWE-1395)** — for each seeded component+version, confirm the
   vulnerable code is reachable from untrusted input before treating a library CVE as an app vuln.
+
+`vuln_checklist(<key or CWE>)` gives each class's proof, runtime check and usual false positives.
 
 Missing mitigations from the hardening profile (DEP/ASLR/GS/CFG/SafeSEH) do not create bugs — they
 **raise the severity** of any memory-corruption bug you confirm. Fold them into exploitability.

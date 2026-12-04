@@ -20,6 +20,7 @@ from .llm import ToolCall, get_llm
 from . import llm as _llm_mod
 from . import llm_context
 from .knowledge import get_kb
+from . import knowledge as _kb
 from .mcp_host import MCPHost
 from . import policy
 from . import evidence
@@ -258,12 +259,22 @@ ATTACK_SURFACE = {
 }
 
 
+def _class_listing() -> str:
+    """The checklist keys by family, for the tool description and the overview."""
+    by_family: Dict[str, List[str]] = {}
+    for c in _kb.vuln_classes().values():
+        if c.family != "workflow":
+            by_family.setdefault(c.family, []).append(c.key)
+    return "; ".join(f"{_kb.FAMILIES[f].split(' (')[0]}: {', '.join(keys)}"
+                     for f, keys in by_family.items())
+
+
 VULN_CHECKLIST = {
     "name": "vuln_checklist",
-    "description": ("Get a concrete hunting checklist for a vulnerability class to plan the next "
-                    "steps. Pass `vuln_class` like: command_injection, buffer_overflow, format_string, "
-                    "integer_overflow, path_traversal, dll_hijack, weak_crypto, hardcoded_secret, "
-                    "exploitability_triage — or omit it for the overall audit workflow."),
+    "description": ("Hunting checklist for one vulnerability class: where to look, what proves it "
+                    "statically and at runtime, what is not a finding. vuln_class is a key or a "
+                    "CWE id (CWE-603). " + _class_listing() + ". Omit it for the audit workflow; "
+                    "exploitability_triage for scoring."),
     "input_schema": {"type": "object", "properties": {"vuln_class": {"type": "string"}},
                      "required": []},
 }
@@ -363,12 +374,13 @@ RECORD_DATAFLOW = {
 
 EXPLOITABILITY = {
     "name": "exploitability",
-    "description": ("Compute an exploitability verdict for a candidate vulnerability by combining the "
-                    "bug class, the binary's MISSING mitigations (read automatically from its "
-                    "headers: DEP/NX, ASLR, stack canary/GS, CFG, SafeSEH), whether it is reachable "
-                    "from untrusted input, and whether the relevant argument is attacker-controllable. "
-                    "Returns a suggested severity + rationale to use in add_finding. Call it after you "
-                    "have traced reachability (and ideally confirmed dynamically with the debugger)."),
+    "description": ("Severity verdict for a candidate vulnerability, once you traced reachability "
+                    "(ideally confirmed with the debugger). Memory classes weigh the binary's "
+                    "MISSING mitigations (from its headers: DEP/NX, ASLR, stack canary/GS, CFG, "
+                    "SafeSEH), reachability and an attacker-controllable argument; logic, "
+                    "thick-client and deployment classes have their own severity. Returns severity, "
+                    "rationale, CWE and a CVSS starting point to adjust and justify in add_finding. "
+                    "vuln_class: a vuln_checklist key or a CWE id."),
     "input_schema": {"type": "object", "properties": {
         "vuln_class": {"type": "string"},
         "reachable": {"type": "string", "description": "yes | no | unknown"},
@@ -399,69 +411,10 @@ _LOCAL_DEBUGGER_META = ("exploitability", "wait_for_reload")
 _LOCAL_ARTIFACT_META = ("list_artifacts", "parse_artifact", "read_artifact")
 _DEBUGGER_SERVERS = ("x64dbg",)
 
-_CHECKLISTS = {
-    "overview": [
-        "1. Recon (format/arch, imports, strings) + hardening_audit of the file on disk.",
-        "2. attack_surface on the imports: identify sink classes and input sources.",
-        "3. For each sink: xref to the call sites → decompile the caller → trace the arguments.",
-        "4. Check whether an argument traces back to an untrusted source (source→sink).",
-        "5. Dynamic confirmation with the debugger (BreakAtApiAndInspect / BreakAndInspect).",
-        "6. Severity = bug class × missing mitigations × reachability.",
-        "7. add_finding with CWE, real location, root cause, reachability, remediation.",
-    ],
-    "command_injection": [
-        "Sink: system/popen/exec*/WinExec/CreateProcess*/ShellExecute* (CWE-78).",
-        "decompile_callers of the sink; does the command/path argument derive from untrusted input?",
-        "Relative/unquoted path → untrusted search path (CWE-426/427).",
-        "Confirm: BreakAtApiAndInspect('kernel32.dll','CreateProcessA') and read lpApplicationName/lpCommandLine.",
-        "Finding: CWE-78 (or 426/427), with the real command string as evidence.",
-    ],
-    "buffer_overflow": [
-        "Sink: strcpy/strcat/sprintf/gets/scanf(%s)/memcpy(variable len) (CWE-120/121/787).",
-        "Decompile the caller: is the destination a fixed-size stack/global buffer?",
-        "Where does the length/source come from? Is there a bounds check?",
-        "Severity ↑↑ if /GS and DEP/ASLR are missing (see hardening_audit).",
-        "Confirm: BreakAndInspect before the copy; compare source length vs destination size.",
-    ],
-    "format_string": [
-        "Sink: printf/fprintf/syslog/sprintf with a NON-literal format (CWE-134).",
-        "Trace the format argument back to its origin: is it controllable?",
-        "Impact: read (%x/%s) and write (%n) of memory.",
-    ],
-    "integer_overflow": [
-        "Look for computed alloc sizes (malloc(n*size), HeapAlloc with a computed length) (CWE-190/680).",
-        "Subtractions on unsigned values, multiplications without overflow checks.",
-        "A size overflow → undersized buffer → downstream OOB write.",
-    ],
-    "path_traversal": [
-        "Sink: fopen/CreateFile/open with a path from untrusted input (CWE-22).",
-        "Missing canonicalization / '../' filtering? Trace the filename argument.",
-    ],
-    "dll_hijack": [
-        "LoadLibrary with a non-absolute name; CreateProcess with a relative application name (CWE-426/427).",
-        "SafeDllSearchMode/SetDllDirectory? An attacker plants a module earlier in the search order.",
-        "Confirm with the debugger which path actually gets resolved.",
-    ],
-    "weak_crypto": [
-        "MD5/SHA1 for security, DES/3DES/RC4/RC2/Blowfish, ECB, insecure RNG (CWE-327/328/338).",
-        "Confirm the algorithm serves a security purpose (not a checksum).",
-        "Use crypto_secrets_scan on the file for the inventory.",
-    ],
-    "hardcoded_secret": [
-        "Private keys, API/cloud tokens, passwords, connection strings, hardcoded keys/IVs (CWE-798/321).",
-        "Use crypto_secrets_scan; do NOT expose the full secret in the report (redacted).",
-    ],
-    "exploitability_triage": [
-        "1. Mitigation profile (/GS, DEP, ASLR, CFG, SafeSEH): the static analysis reads it "
-        "from the binary's headers and exploitability uses it.",
-        "2. Confirm reachability: is the sink called with an argument that traces back to a source?",
-        "3. Dynamic confirmation (x64dbg): BreakAtApiAndInspect('kernel32.dll','CreateProcessA') or "
-        "BreakAndInspect(addr) on the call site, then ReadCallArguments to see the real values.",
-        "4. Software breakpoint + run (NOT hardware: they stall at CRT init). Never single-step while the process runs.",
-        "5. Call exploitability(vuln_class, reachable, controllable) for the severity verdict.",
-        "6. add_finding with a justified severity, dynamic evidence (observed arguments) and remediation.",
-    ],
-}
+#: The checklists, one file per class in `reforge/knowledge/checklists/` (W4-1): the same files
+#: are the class taxonomy `vuln_checklist` and `exploitability` resolve against, and
+#: consult_methodology indexes them. {key: checklist lines}; the overview first.
+_CHECKLISTS = {k: list(c.lines) for k, c in _kb.vuln_classes().items()}
 
 
 def offered_tool_names(session: Session, registry: ToolRegistry, tools: List[Dict[str, Any]],
@@ -1871,30 +1824,52 @@ def _bump(sev, n):
     return _SEV_ORDER[i]
 
 
+def _cvss_suggestion(vc) -> str:
+    """The class's CVSS starting point as a verdict line, or "" when it has none.
+
+    A suggestion to the model, never a score: ReTrace stores no vector from it (ADR 0007 rule 7:
+    nothing is estimated). The model owns the vector it writes and justifies each metric; an
+    unconfirmed finding carries none."""
+    from .engine import cvss as _cvss
+    try:
+        v = _cvss.parse(vc.cvss)
+    except _cvss.CvssError:
+        return ""
+    basis = f" {vc.cvss_basis}" if vc.cvss_basis else ""
+    return (f"- CVSS starting point (a suggestion, not a score): {_cvss.vector(v)} "
+            f"({_cvss.score(v)}).{basis}\n"
+            "  Change each metric to what you demonstrated and say why in cvss_rationale, citing "
+            "the evidence id; a HYPOTHESIS gets no cvss_vector.\n")
+
+
 async def _handle_exploitability(session, args) -> str:
-    cls = (args.get("vuln_class") or "").strip().lower().replace("-", "_").replace(" ", "_")
+    raw = str(args.get("vuln_class") or "")
+    cls = raw.strip().lower().replace("-", "_").replace(" ", "_")
     reach = (args.get("reachable") or "unknown").strip().lower()
     ctrl = (args.get("controllable") or "unknown").strip().lower()
     miss, miss_src, other_miss = _mitigation_state(session)
-    mem = {"buffer_overflow", "integer_overflow", "format_string", "overflow", "bof"}
-    execc = {"command_injection", "dll_hijack", "command", "exec", "dll", "side_loading"}
+    key = _kb.resolve_class(raw)
+    vc = _kb.vuln_classes().get(key) if key else None
+    if vc is not None and vc.scoring == "workflow":
+        key, vc = None, None
     factors = []
 
     if reach == "no":
         sev = "LOW"
         factors.append("not reachable from untrusted input → theoretical risk")
-    elif cls in execc:
+    elif vc is not None and vc.scoring == "exec":
         sev = "HIGH"
         factors.append("command/process execution class (potential RCE)")
         if ctrl == "yes":
             sev = "CRITICAL"; factors.append("controllable attacker-facing argument → confirmable RCE")
         elif ctrl == "unknown":
             factors.append("controllability to be confirmed dynamically")
-    elif cls in mem:
+    elif vc is not None and vc.scoring == "memory":
         sev = "MEDIUM"
         factors.append("memory-corruption class")
-        nogs = "/GS" in miss
-        nodep = "DEP/NX" in miss
+        weighs_gs = "/GS" in vc.mitigations
+        nogs = "/GS" in miss and weighs_gs
+        nodep = "DEP/NX" in miss and "DEP/NX" in vc.mitigations
         noaslr = "ASLR" in miss
         if nogs:
             sev = _bump(sev, 1); factors.append("missing /GS: stack overflow not detected at runtime")
@@ -1904,22 +1879,27 @@ async def _handle_exploitability(session, args) -> str:
             factors.append("missing ASLR: predictable addresses (ROP made easier)")
         if ctrl == "yes" and reach != "no":
             sev = _bump(sev, 1); factors.append("controllable and reachable input")
+        if not weighs_gs:
+            factors.append("a stack canary (/GS) does not stop a heap or lifetime bug")
         if not miss_src:
             factors.append("mitigation profile unknown: read DEP/NX, ASLR and the stack canary "
                            "(/GS) from the hardening__hardening_audit output and set the "
                            "severity yourself (a missing canary or DEP raises it)")
-        elif not nogs:
+        elif weighs_gs and "/GS" not in miss:
             # Never "all present → MEDIUM" on the canary heuristic alone: a cookie field or a
             # symbol string says nothing about whether this function checks a cookie.
             factors.append("the stack canary looks present, but that is a heuristic: if the "
                            "decompiled function checks the cookie before returning, the overflow "
                            "is likely DoS only (MEDIUM)")
-    elif cls in ("path_traversal", "weak_crypto", "hardcoded_secret"):
-        base = {"path_traversal": "MEDIUM", "weak_crypto": "MEDIUM", "hardcoded_secret": "HIGH"}
-        sev = base[cls]
-        factors.append("intrinsic severity of the class; memory mitigations not relevant")
+    elif vc is not None and vc.scoring == "intrinsic":
+        sev = vc.severity or "MEDIUM"
+        factors.append(f"intrinsic severity of the class ({vc.title.lower()}): it follows what "
+                       "the flaw exposes and who can reach it; memory mitigations not relevant")
+        if reach == "unknown":
+            factors.append("reachability not shown yet: a HYPOTHESIS until it is")
     else:
-        sev = "MEDIUM"; factors.append("unrecognized class: generic verdict")
+        sev = "MEDIUM"
+        factors.append("unrecognized class: generic verdict (vuln_checklist lists the class keys)")
 
     if not miss_src:
         miss_txt = "unknown (no mitigation data for this target)"
@@ -1929,42 +1909,54 @@ async def _handle_exploitability(session, args) -> str:
         miss_txt += f" (from the {miss_src}; the stack canary state is a heuristic)"
         if other_miss:
             miss_txt += "; also missing: " + ", ".join(sorted(other_miss))
-    # `vuln_class` is the model's free text: only a class this function knows is logged as is.
-    known = cls in ("buffer_overflow", "format_string", "integer_overflow", "command_injection",
-                    "dll_hijack", "path_traversal", "weak_crypto", "hardcoded_secret",
-                    "use_after_free", "race_condition")
+    # `vuln_class` is the model's free text: only a class the taxonomy knows is logged as is.
     log.info("[%s] 🎯 exploitability %s reach=%s ctrl=%s miss=%s -> %s",
-             session.id, cls if known else "(other)", reach, ctrl, sorted(miss), sev)
-    if not known:
+             session.id, key or "(other)", reach, ctrl, sorted(miss), sev)
+    if not key:
         content_log.info("[%s] exploitability class=%r", session.id, _short(str(cls), 80))
-    await session.emit("consult", query=f"exploitability {cls}", count=1)
-    return (f"Exploitability verdict — class: {cls or '?'}\n"
+    await session.emit("consult", query=f"exploitability {key or cls}", count=1)
+    cwe = ""
+    if vc is not None and vc.cwe:
+        also = vc.cwe[1:]
+        cwe = (f"- CWE: {vc.cwe[0]}"
+               + (f" (the class also covers {', '.join(also)}: pick the one the evidence shows)"
+                  if also else "") + "\n")
+    cvss_line = _cvss_suggestion(vc) if vc is not None and reach != "no" else ""
+    return (f"Exploitability verdict — class: {key or cls or '?'}\n"
             f"- Reachable: {reach} · Controllable: {ctrl}\n"
             f"- Missing mitigations: {miss_txt}\n"
             f"- Proposed severity: **{sev}**\n"
             f"- Rationale: " + "; ".join(factors) + "\n"
-            f"Use this severity in add_finding, citing the evidence (static + dynamic).")
+            + cwe + cvss_line
+            + "Use this severity in add_finding, citing the evidence (static + dynamic).")
 
 
 async def _handle_vuln_checklist(session, args) -> str:
-    raw = (args.get("vuln_class") or "overview").strip().lower().replace("-", "_").replace(" ", "_")
-    aliases = {"cwe_78": "command_injection", "command": "command_injection", "exec": "command_injection",
-               "overflow": "buffer_overflow", "bof": "buffer_overflow", "stack_overflow": "buffer_overflow",
-               "cwe_121": "buffer_overflow", "cwe_120": "buffer_overflow",
-               "fmt": "format_string", "cwe_134": "format_string",
-               "intoverflow": "integer_overflow", "cwe_190": "integer_overflow",
-               "traversal": "path_traversal", "cwe_22": "path_traversal",
-               "dll": "dll_hijack", "side_loading": "dll_hijack", "cwe_427": "dll_hijack", "cwe_426": "dll_hijack",
-               "crypto": "weak_crypto", "cwe_327": "weak_crypto", "cwe_328": "weak_crypto",
-               "secret": "hardcoded_secret", "secrets": "hardcoded_secret", "cwe_798": "hardcoded_secret"}
-    key = raw if raw in _CHECKLISTS else aliases.get(raw, "overview")
-    log.info("[%s] ✓ vuln_checklist: %s", session.id, key)
-    await session.emit("consult", query=f"checklist {key}", count=len(_CHECKLISTS[key]))
-    header = f"Checklist — {key}:\n"
-    body = "\n".join(_CHECKLISTS[key])
-    if key == "overview":
-        body += "\n\nAvailable classes: " + ", ".join(k for k in _CHECKLISTS if k != "overview")
-    return header + body
+    asked = str(args.get("vuln_class") or "").strip()
+    key = _kb.resolve_class(asked) if asked else "overview"
+    unknown = key is None
+    vc = _kb.vuln_classes().get(key or "overview")
+    if vc is None:
+        # A damaged install: the package's knowledge/checklists directory is missing.
+        return "No checklists are installed with this copy of ReTrace; use consult_methodology."
+    log.info("[%s] ✓ vuln_checklist: %s%s", session.id, vc.key,
+             " (no class matched)" if unknown else "")
+    await session.emit("consult", query=f"checklist {vc.key}", count=len(vc.lines))
+    head = (f"Checklist — {vc.key}" + (f" ({', '.join(vc.cwe)})" if vc.cwe else "")
+            + f": {vc.title}\n")
+    if unknown:
+        head = ("No checklist matches that class: the audit overview follows. Pass a class key "
+                "from the list at the end, or a CWE id.\n") + head
+    body = "\n".join(vc.lines)
+    if vc.scoring == "memory":
+        body += (f"\nSeverity: exploitability(vuln_class='{vc.key}', reachable, controllable) "
+                 "weighs the target's missing mitigations.")
+    elif vc.scoring in ("exec", "intrinsic"):
+        body += (f"\nDefault severity {vc.severity}; exploitability(vuln_class='{vc.key}', "
+                 "reachable, controllable) adds a CVSS starting point.")
+    if vc.key == "overview":
+        body += "\n\nAvailable classes (vuln_class=<key>): " + _class_listing() + "."
+    return head + body
 
 
 async def _handle_attack_surface(session, args) -> str:

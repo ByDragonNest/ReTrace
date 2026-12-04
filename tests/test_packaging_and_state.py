@@ -378,7 +378,7 @@ _FORBIDDEN_TRACKED = re.compile(
     r"|.*\.(db|db-wal|db-shm|sqlite|sqlite3|pem|key|pyc|pyo|exe|dll|sys|so|dylib|bin|msi|pcap|pcapng|pml"
     r"|zip|7z|rar|tar|tgz|tar\.gz)|.*\.backup-.*)$"
     r"|^mcp\.servers\.json$|^(projects|sessions|jobs|workspace|uploads|audit|cache)/"
-    r"|(^|/)(__pycache__|.*\.egg-info)/|^knowledge/(?!READ_ME$|vuln_research_methodology\.md$)"
+    r"|(^|/)(__pycache__|.*\.egg-info)/|^knowledge/(?!READ_ME$)"
     r"|^\.claude/|(^|/)CLAUDE(\.local)?\.md$"
     r"|^docs/(?!installation\.md$|target-architecture\.md$|observability-and-slo\.md$|adr/)")
 
@@ -406,13 +406,16 @@ _MUST_BE_IGNORED = [
     "GhidraMCP-1-4.zip", "servers/sample.dll", "tests/fixtures/driver.sys", ".DS_Store",
     "servers/.DS_Store", "reforge/__pycache__/x.pyc", "retrace.egg-info/PKG-INFO",
     "reforge/settings.json", "knowledge/delphi_reconstruction.md",
+    "knowledge/vuln_research_methodology.md",
     ".claude/settings.json", ".claude/agents/x.md", ".claude/worktrees/agent-x/README.md",
     "CLAUDE.md", "CLAUDE.local.md", "docs/proposals/2026-11-26-backlog.md", "docs/ROADMAP.md",
     "docs/gap-analysis.md", "docs/requirements-review.md", "docs/threat-model.md",
     "docs/data-flow-and-trust-boundaries.md", "docs/current-architecture.md",
     "docs/secret-rotation.md", "docs/third-party-and-license-inventory.md",
 ]
-_MUST_BE_TRACKED = ["knowledge/READ_ME", "knowledge/vuln_research_methodology.md",
+_MUST_BE_TRACKED = ["knowledge/READ_ME", "reforge/knowledge/vuln_research_methodology.md",
+                    "reforge/knowledge/reconstruction.md",
+                    "reforge/knowledge/checklists/client_side_auth.md",
                     "reforge/mcp.servers.default.json", "reforge/web/app.js", "README.md",
                     "reforge/settings.py", "docs/installation.md", "docs/target-architecture.md",
                     "docs/observability-and-slo.md", "docs/adr/0001-config-and-secrets.md"]

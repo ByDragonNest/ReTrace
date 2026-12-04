@@ -74,8 +74,9 @@ with the owner's consent. If authorization is unclear, ask. Never assist unautho
   For a vulnerability audit of a benign binary, run the hardening audit early: missing DEP/NX,
   ASLR/PIE, stack canary (/GS), CFG or SafeSEH directly raises the exploitability of any
   memory-corruption finding (e.g. a stack overflow with no /GS and no DEP is high severity).
-- Use `vuln_checklist` (e.g. command_injection, buffer_overflow, dll_hijack) to get a concrete
-  step list for a class, and `consult_methodology` for deeper reference passages.
+- Use `vuln_checklist` with a class key or a CWE id (e.g. buffer_overflow, client_side_auth,
+  insecure_permissions, CWE-319) for what proves a class, its runtime check and its usual false
+  positives, and `consult_methodology` for deeper reference passages.
 - After listing the imports, call `attack_surface` with those symbol names to get the CWE-tagged
   map of dangerous sinks and input sources. Then, for each sink, use xrefs to find its call sites,
   decompile the caller, and trace whether its arguments come from one of the listed input sources;

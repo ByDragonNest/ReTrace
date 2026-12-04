@@ -323,6 +323,8 @@ def _shipped_sources():
     yield from (ROOT / "reforge" / "playbooks").glob("*.yaml")
     yield from (ROOT / "reforge" / "prompts").glob("*.md")
     yield from (ROOT / "reforge" / "roles").glob("*.md")
+    # The built-in methodology and checklists reach the model and ship in the wheel (W4-1).
+    yield from (ROOT / "reforge" / "knowledge").rglob("*.md")
     yield ROOT / "reforge" / "mcp.servers.default.json"
     yield from (ROOT / "reforge" / "manifests").glob("*.json")
 

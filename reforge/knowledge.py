@@ -1,11 +1,21 @@
-"""Local methodology knowledge base (#1).
+"""Local methodology knowledge base (#1) and the vulnerability-class taxonomy (W4-1).
 
-Indexes the analyst's reference PDFs/notes on disk and lets the agent consult them
-during an investigation. Pure-Python BM25 over per-page chunks, cached to disk so
+Indexes ReTrace's built-in methodology and the analyst's reference PDFs/notes and lets the agent
+consult them during an investigation. Pure-Python BM25 over per-page chunks, cached to disk so
 startup is cheap. No cloud, no heavy deps beyond a PDF text extractor.
 
-Point REFORGE_KNOWLEDGE_DIR at a folder of .pdf/.txt/.md files (your vulnerability-research
-books and notes). Each result is returned with its source file and page for citation.
+Two roots are indexed:
+- the built-in methodology, `reforge/knowledge/` inside the package (so an installed wheel has
+  it): the methodology text, the reconstruction recipes and one checklist per vulnerability class
+  (`checklists/<class>.md`). Its passages are labelled `retrace/<file>`;
+- the analyst's own books and notes: REFORGE_KNOWLEDGE_DIR (`knowledge/` next to the package by
+  default), a folder of .pdf/.txt/.md files, labelled by their path in that folder.
+Each result is returned with its source file and page for citation.
+
+The checklists are also the class taxonomy (`vuln_classes`, `resolve_class`): the key, the CWE ids
+and aliases a class answers to, its default severity and the CVSS starting point that
+`vuln_checklist` and `exploitability` use. One file per class, so a checklist and its class
+cannot diverge.
 """
 from __future__ import annotations
 
@@ -15,12 +25,24 @@ import logging
 import math
 import re
 from collections import Counter
+from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import config
 
 log = logging.getLogger("reforge.knowledge")
+
+#: ReTrace's own methodology, shipped inside the package (declared in pyproject package-data).
+BUILTIN_DIR = Path(__file__).resolve().parent / "knowledge"
+CHECKLIST_DIR = BUILTIN_DIR / "checklists"
+#: Prefix of every built-in passage's source label: a citation says whose text it is.
+BUILTIN_SOURCE = "retrace"
+#: Part of the index signature: a change in how documents are cut must not reuse an old cache.
+_INDEX_VERSION = "2"
+_EXTS = (".pdf", ".txt", ".md")
+_FRONT_MATTER = re.compile(r"\A---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|\Z)", re.S)
 _WORD = re.compile(r"[a-z0-9]{2,}")
 _STOP = set("the a an of to and or in on for is are be as by with from this that it at "
             "we you it's its can will may use used using into when how what which".split())
@@ -42,9 +64,29 @@ class _Chunk:
         self.length = len(toks)
 
 
+def _resolved(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except OSError:
+        return path.absolute()
+
+
+def _digest(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
 class KnowledgeBase:
-    def __init__(self, directory: Path):
+    """BM25 over the analyst's directory and, when given, the built-in methodology (`builtin`).
+
+    `get_kb()` passes BUILTIN_DIR; a KnowledgeBase built with a directory alone indexes only that
+    directory, as before W4-1."""
+
+    def __init__(self, directory: Path, builtin: Optional[Path] = None):
         self.dir = Path(directory)
+        self.builtin = Path(builtin) if builtin is not None else None
         self.chunks: List[_Chunk] = []
         self.df: Counter = Counter()
         self.avgdl = 0.0
@@ -63,23 +105,55 @@ class KnowledgeBase:
         """
         cache_dir = Path(config.STATE_ROOT) / "cache"
         cache_dir.mkdir(parents=True, exist_ok=True)
-        key = hashlib.sha256(str(self.dir.resolve()).encode("utf-8")).hexdigest()[:16]
+        roots = [str(_resolved(r)) for r, _ in self._roots()] or [str(_resolved(self.dir))]
+        key = hashlib.sha256("\n".join(roots).encode("utf-8")).hexdigest()[:16]
         return cache_dir / f"knowledge-index-{key}.json"
+
+    def _roots(self) -> List[Tuple[Path, str]]:
+        """(directory, source-label prefix) in index order: the built-in methodology first, then
+        the analyst's directory unless it is the built-in one."""
+        roots: List[Tuple[Path, str]] = []
+        if self.builtin is not None and self.builtin.is_dir():
+            roots.append((self.builtin, BUILTIN_SOURCE + "/"))
+        if self.dir.is_dir() and not any(_resolved(self.dir) == _resolved(r) for r, _ in roots):
+            roots.append((self.dir, ""))
+        return roots
+
+    def _files(self) -> List[Tuple[Path, str]]:
+        """(file, source label) for every indexable document. An analyst file inside the built-in
+        directory, or with the same bytes as a built-in file (a copy of the methodology left in
+        the old `knowledge/` folder), is not indexed twice."""
+        out: List[Tuple[Path, str]] = []
+        builtin = _resolved(self.builtin) if self.builtin is not None else None
+        shipped: Dict[int, set] = {}      # size -> digests of the built-in files of that size
+        for root, prefix in self._roots():
+            for f in sorted(root.glob("**/*")):
+                if f.suffix.lower() not in _EXTS or not f.is_file():
+                    continue
+                if prefix:
+                    shipped.setdefault(f.stat().st_size, set()).add(_digest(f))
+                elif builtin is not None and (_resolved(f).is_relative_to(builtin) or (
+                        # Only a file of a shipped file's size is read: books are large.
+                        f.stat().st_size in shipped
+                        and _digest(f) in shipped[f.stat().st_size])):
+                    continue
+                out.append((f, prefix + f.relative_to(root).as_posix()))
+        return out
 
     def _signature(self) -> str:
         h = hashlib.md5()
-        for f in sorted(self.dir.glob("**/*")):
-            if f.suffix.lower() in (".pdf", ".txt", ".md") and f.is_file():
-                st = f.stat()
-                rel = f.relative_to(self.dir).as_posix()
-                h.update(rel.encode("utf-8", errors="ignore"))
-                h.update(str(st.st_size).encode())
-                h.update(str(st.st_mtime_ns).encode())
+        h.update(_INDEX_VERSION.encode())
+        for f, label in self._files():
+            st = f.stat()
+            h.update(label.encode("utf-8", errors="ignore"))
+            h.update(str(st.st_size).encode())
+            h.update(str(st.st_mtime_ns).encode())
         return h.hexdigest()
 
     def build(self) -> None:
-        if not self.dir.is_dir():
-            log.info("knowledge dir '%s' is missing; the KB is empty", self.dir)
+        if not self._roots():
+            log.info("knowledge dir '%s' is missing and no built-in methodology was given; "
+                     "the KB is empty", self.dir)
             self.loaded = True
             return
         cache = self._cache_path()
@@ -97,18 +171,16 @@ class KnowledgeBase:
         self._persist(sig)
 
     def _index_files(self) -> None:
-        files = [f for f in sorted(self.dir.glob("**/*"))
-                 if f.suffix.lower() in (".pdf", ".txt", ".md") and f.is_file()]
-        for f in files:
+        for f, source in self._files():
             try:
                 pages = self._extract(f)
             except Exception as exc:
                 log.warning("extraction failed for %s: %s", f.name, exc)
                 continue
-            source = f.relative_to(self.dir).as_posix()
             self.sources.append(source)
+            markdown = f.suffix.lower() == ".md"
             for pageno, text in pages:
-                for piece in self._split(text):
+                for piece in (self._split_markdown(text) if markdown else self._split(text)):
                     if len(piece) >= 120:
                         self.chunks.append(_Chunk(source, pageno, piece))
         self._finalize()
@@ -124,7 +196,11 @@ class KnowledgeBase:
     @staticmethod
     def _extract(path: Path) -> List[Tuple[int, str]]:
         if path.suffix.lower() in (".txt", ".md"):
-            return [(1, KnowledgeBase._clean_text(path.read_text(encoding="utf-8", errors="ignore")))]
+            text = path.read_text(encoding="utf-8", errors="ignore")
+            if path.suffix.lower() == ".md":
+                # Front matter is metadata (a checklist's taxonomy), not a passage to cite.
+                text = _FRONT_MATTER.sub("", text, count=1)
+            return [(1, KnowledgeBase._clean_text(text))]
         from pypdf import PdfReader  # lazy; only needed for PDFs
         reader = PdfReader(str(path))
         if getattr(reader, "is_encrypted", False):
@@ -181,6 +257,25 @@ class KnowledgeBase:
             i += size - overlap
         return out
 
+    @staticmethod
+    def _split_markdown(text: str, size: int = 1100) -> List[str]:
+        """Cut a Markdown document at its headings, so a passage is one section (a class, a
+        recipe) rather than a window across two. A long section is windowed as `_split` does;
+        a section too short to stand alone (a title) is joined to the next one."""
+        sections: List[str] = []
+        current: List[str] = []
+        for line in KnowledgeBase._clean_text(text).split("\n"):
+            if line.startswith("#") and len("\n".join(current).strip()) >= 120:
+                sections.append("\n".join(current).strip())
+                current = []
+            current.append(line)
+        if "\n".join(current).strip():
+            sections.append("\n".join(current).strip())
+        out: List[str] = []
+        for sec in sections:
+            out.extend(KnowledgeBase._split(sec, size=size))
+        return out
+
     def _finalize(self) -> None:
         self.df = Counter()
         total = 0
@@ -235,6 +330,129 @@ _KB: Optional[KnowledgeBase] = None
 def get_kb() -> KnowledgeBase:
     global _KB
     if _KB is None:
-        _KB = KnowledgeBase(config.KNOWLEDGE_DIR)
+        _KB = KnowledgeBase(config.KNOWLEDGE_DIR, builtin=BUILTIN_DIR)
         _KB.build()
     return _KB
+
+
+# --------------------------------------------------------------------------- the class taxonomy
+#: How `exploitability` scores a class (agent._handle_exploitability):
+#:   memory     the bug class, raised by the missing mitigations the class lists;
+#:   exec       command or process execution: raised when the argument is controllable;
+#:   intrinsic  what the flaw exposes and who can reach it: the class's own default severity;
+#:   workflow   not a vulnerability class (the overview, the triage steps).
+SCORINGS = ("memory", "exec", "intrinsic", "workflow")
+#: Who is briefed to hunt a family (roles/*.md name the keys; the overview groups them).
+FAMILIES = {"workflow": "Workflow", "native": "Native code",
+            "thick_client": "Thick client (a client of a server or database)",
+            "deployment": "Deployment and configuration"}
+SEVERITIES = ("INFO", "LOW", "MEDIUM", "HIGH", "CRITICAL")
+#: Missing mitigations `exploitability` weighs for a memory class (agent._mitigation_key labels).
+MITIGATIONS = ("/GS", "DEP/NX")
+
+
+@dataclass(frozen=True)
+class VulnClass:
+    """One checklist file: its taxonomy (front matter) and its checklist lines (body)."""
+    key: str
+    title: str
+    family: str
+    scoring: str
+    cwe: Tuple[str, ...]
+    aliases: Tuple[str, ...]
+    severity: str
+    cvss: str
+    cvss_basis: str
+    mitigations: Tuple[str, ...]
+    lines: Tuple[str, ...]
+    source: str
+
+
+def _norm(name: Any) -> str:
+    return re.sub(r"[\s\-./]+", "_", str(name or "").strip().lower()).strip("_")
+
+
+def _tuple(meta: Dict[str, Any], key: str) -> Tuple[str, ...]:
+    value = meta.get(key) or ()
+    if isinstance(value, str):
+        value = (value,)
+    if not isinstance(value, (list, tuple)):
+        return ()
+    return tuple(str(v).strip() for v in value if str(v).strip())
+
+
+def _load_class(path: Path) -> Optional[VulnClass]:
+    """A checklist file, or None (logged) when it cannot be read as one: a broken file must not
+    take the other classes with it."""
+    try:
+        import yaml
+        text = path.read_text(encoding="utf-8")
+        match = _FRONT_MATTER.match(text)
+        if not match:
+            raise ValueError("no front matter")
+        front = text[:match.end()].strip()
+        meta = yaml.safe_load(front[3:-3]) or {}
+        if not isinstance(meta, dict):
+            raise ValueError("front matter is not a mapping")
+    except Exception as exc:  # noqa: BLE001
+        log.warning("checklist %s ignored: %s", path.name, exc)
+        return None
+    key = _norm(meta.get("key") or path.stem)
+    lines = tuple(ln.strip()[2:].strip() if ln.strip().startswith("- ") else ln.strip()
+                  for ln in text[match.end():].splitlines()
+                  if ln.strip() and not ln.lstrip().startswith("#"))
+    severity = str(meta.get("severity") or "").strip().upper()
+    scoring = str(meta.get("scoring") or "intrinsic").strip().lower()
+    family = str(meta.get("family") or "native").strip().lower()
+    return VulnClass(
+        key=key,
+        title=str(meta.get("title") or key).strip(),
+        family=family if family in FAMILIES else "native",
+        scoring=scoring if scoring in SCORINGS else "intrinsic",
+        cwe=tuple(c.upper() for c in _tuple(meta, "cwe")),
+        aliases=tuple(_norm(a) for a in _tuple(meta, "aliases")),
+        severity=severity if severity in SEVERITIES else "",
+        cvss=str(meta.get("cvss") or "").strip(),
+        cvss_basis=" ".join(str(meta.get("cvss_basis") or "").split()),
+        mitigations=tuple(m for m in _tuple(meta, "mitigations") if m in MITIGATIONS),
+        lines=lines,
+        source=f"{BUILTIN_SOURCE}/checklists/{path.name}",
+    )
+
+
+@lru_cache(maxsize=1)
+def vuln_classes() -> Dict[str, VulnClass]:
+    """Every built-in checklist by key: workflow first (the overview leading), then by family
+    and key."""
+    found = [c for c in (_load_class(p) for p in sorted(CHECKLIST_DIR.glob("*.md"))) if c]
+    order = list(FAMILIES)
+    found.sort(key=lambda c: (order.index(c.family), c.key != "overview", c.key))
+    return {c.key: c for c in found}
+
+
+@lru_cache(maxsize=1)
+def _alias_index() -> Dict[str, str]:
+    index: Dict[str, str] = {}
+    for c in vuln_classes().values():
+        for name in (c.key, *c.aliases, *(_norm(w) for w in c.cwe)):
+            index.setdefault(name, c.key)
+    return index
+
+
+_CWE_IN_TEXT = re.compile(r"\bcwe[\s_\-]?(\d{1,4})\b", re.I)
+
+
+def resolve_class(name: Any) -> Optional[str]:
+    """The checklist key a model's `vuln_class` names: a key, an alias, or a CWE id ("CWE-603",
+    "cwe_603", or one inside a phrase such as "CWE-603 client check"). None when nothing
+    matches: the caller says so instead of guessing."""
+    raw = str(name or "")
+    index = _alias_index()
+    norm = _norm(raw)
+    if norm in index:
+        return index[norm]
+    for m in _CWE_IN_TEXT.finditer(raw):
+        hit = index.get(f"cwe_{int(m.group(1))}")
+        if hit:
+            return hit
+    return None
