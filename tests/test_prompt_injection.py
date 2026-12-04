@@ -42,7 +42,7 @@ READ_CLASSES = ("safe_read", "sensitive_read")
 SCHEMAS = {
     "ghidra__decompile_function": {"type": "object", "properties": {"name": {"type": "string"}},
                                    "required": ["name"]},
-    "tshark__tshark_conversations": {"type": "object",
+    "tshark__transport_security_audit": {"type": "object",
                                      "properties": {"pcap": {"type": "string"},
                                                     "timeout": {"type": "integer"}},
                                      "required": ["pcap"]},
@@ -58,7 +58,7 @@ class RecordingHost:
     def __init__(self, outputs=None):
         names = ["ghidra__decompile_function", "x64dbg__DebugRun", "x64dbg__IsDebugging",
                  "fuzz__triage_crash", "procmon__procmon_load_xml",
-                 "tshark__tshark_conversations"]
+                 "tshark__transport_security_audit"]
         self.tools = {q: SimpleNamespace(risk_class="", schema=SCHEMAS.get(
             q, {"type": "object", "properties": {}})) for q in names}
         self.outputs = outputs or {}
@@ -623,15 +623,15 @@ def test_an_explicit_parser_goes_through_the_gate(env, monkeypatch):
     """tshark is sensitive_read: in assisted mode its explicit use asks the operator, who sees
     the artifact's name, not its path; approved, it gets the path in its own argument (`pcap`),
     its output is framed and recorded as evidence."""
-    host = RecordingHost({"tshark__tshark_conversations": "10.0.0.1 <-> 10.0.0.2"})
+    host = RecordingHost({"tshark__transport_security_audit": "No transport-security weakness observed in cap.bin"})
     approvals = []
     s = _session(approvals)
     rec = _upload(s, "cap.bin", "not really a pcap")
     tc = ToolCall("c1", "parse_artifact", {"artifact_id": rec["id"],
-                                           "tool": "tshark__tshark_conversations"})
+                                           "tool": "tshark__transport_security_audit"})
     out = asyncio.run(agent._dispatch(s, host, Registry(host), tc))
     assert out["is_error"] and "DENIED" in out["content"] and host.calls == []
-    assert approvals == [("tshark__tshark_conversations", {"pcap": rec["name"]},
+    assert approvals == [("tshark__transport_security_audit", {"pcap": rec["name"]},
                           "sensitive_read")]
 
     async def approve(*a, **k):
@@ -640,8 +640,8 @@ def test_an_explicit_parser_goes_through_the_gate(env, monkeypatch):
     s.request_approval = approve
     out = asyncio.run(agent._dispatch(s, host, Registry(host), tc))
     assert not out["is_error"]
-    assert host.calls == [("tshark__tshark_conversations", {"pcap": A.resolve_path(s, rec["id"])})]
-    assert_framed(out["content"], "10.0.0.1 <-> 10.0.0.2")
+    assert host.calls == [("tshark__transport_security_audit", {"pcap": A.resolve_path(s, rec["id"])})]
+    assert_framed(out["content"], "No transport-security weakness observed in cap.bin")
     assert re.search(r"evidence E-\d+", out["content"])
 
 
@@ -664,15 +664,14 @@ def test_parse_artifact_is_refused_on_a_team_install_when_the_class_needs_isolat
     monkeypatch.setattr(config, "DEPLOYMENT_PROFILE", "team")
     monkeypatch.setattr(config, "ALLOW_UNISOLATED_EXECUTION", False)
     assert agent.parser_refusal("x64dbg__DebugRun")
-    for q in ("procmon__procmon_load_xml", "tshark__tshark_conversations"):
+    for q in ("procmon__procmon_load_xml", "tshark__transport_security_audit"):
         assert agent.parser_refusal(q) == ""
         assert policy.risk_class(q) in READ_CLASSES
 
 
 def test_parser_flags_are_declared():
     for q in ("procmon__procmon_load_xml", "procmon__procmon_load_artifact",
-              "tshark__tshark_conversations", "tshark__tshark_dns", "tshark__tshark_http",
-              "tshark__tshark_protocols"):
+              "tshark__transport_security_audit"):
         assert policy.resolve_risk(q).get("parser") is True, q
     for q in ("procmon__procmon_summary", "x64dbg__DebugRun", "ghidra__decompile_function"):
         assert not policy.resolve_risk(q).get("parser"), q
@@ -1062,9 +1061,9 @@ def test_a_local_model_may_call_a_loaded_tool_its_list_was_trimmed_of(env, monke
 @pytest.mark.parametrize("body", [
     {"tool": "procmon__procmon_load_xml", "args": {"path": "/etc/master.passwd"}},
     {"args": {"path": "/Users/someone/Library/Keychains/x.xml", "max_events": 10 ** 9}},
-    {"tool": "tshark__tshark_conversations",
+    {"tool": "tshark__transport_security_audit",
      "args": {"__path_arg": "unused", "pcap": "/private/var/db/secret.pcap", "timeout": 10 ** 7}},
-    {"tool": "tshark__tshark_conversations", "args": {"pcap": "/private/var/db/secret.pcap"}},
+    {"tool": "tshark__transport_security_audit", "args": {"pcap": "/private/var/db/secret.pcap"}},
     {"args": {"source_file": "/etc/hosts"}},
     {"args": {"anything_else": 1}},
 ], ids=["explicit-path", "routed-path", "path-arg-override", "pcap", "file-like", "unknown"])
@@ -1090,9 +1089,9 @@ def test_the_server_route_clamps_options_and_gives_tshark_its_pcap(api):
     assert host.calls[-1] == ("procmon__procmon_load_xml",
                               {"path": path, "process_name": "t.exe", "max_events": 200_000})
     r = client.post(f"/api/projects/{pid}/artifacts/{rec['id']}/parse",
-                    json={"tool": "tshark__tshark_conversations", "args": {"timeout": 10 ** 7}})
+                    json={"tool": "tshark__transport_security_audit", "args": {"timeout": 10 ** 7}})
     assert r.status_code == 200, r.text
-    assert host.calls[-1] == ("tshark__tshark_conversations", {"pcap": path, "timeout": 600})
+    assert host.calls[-1] == ("tshark__transport_security_audit", {"pcap": path, "timeout": 600})
 
 
 @pytest.mark.parametrize("profile,tool,expect", [
@@ -1100,7 +1099,7 @@ def test_the_server_route_clamps_options_and_gives_tshark_its_pcap(api):
     ("team", "x64dbg__DebugRun", "refused"),
     ("workstation", "fuzz__triage_crash", "refused"),
     ("workstation", "procmon__procmon_load_xml", "ran"),
-    ("workstation", "tshark__tshark_conversations", "asked"),
+    ("workstation", "tshark__transport_security_audit", "asked"),
 ])
 def test_parse_artifact_through_the_offered_set(profile, tool, expect, env, monkeypatch):
     """poc7_orig.py: the original PoC, run as the loop runs it (with the offered set)."""

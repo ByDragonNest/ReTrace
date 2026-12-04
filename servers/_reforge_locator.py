@@ -2,7 +2,8 @@
 
 Why this exists
 ---------------
-The servers bindiff/crypto/hardening/sbom import `reforge.*`. If the package is not found,
+Several servers (bindiff, crypto, fuzz, hardening, retrace, sbom, tshark) import `reforge.*`.
+If the package is not found,
 the `import` at the top of the file raises ModuleNotFoundError, the process dies before it can
 even answer the MCP handshake, and the client shows nothing but:
 
@@ -97,8 +98,8 @@ def missing_reforge_message(module: str, tried: List[str], original_error: str =
         "no logic of its own to run.",
         "",
         "**Most likely cause:** the server files were copied into a folder outside the project and",
-        "`reforge/` stayed behind. The servers bindiff, crypto, hardening and sbom must stay",
-        "next to the package, or be told where it is.",
+        "`reforge/` stayed behind. Every server that imports `reforge` (this one included) must",
+        "stay next to the package, or be told where it is.",
         "",
         "**How to fix it — pick one of the three:**",
         "",

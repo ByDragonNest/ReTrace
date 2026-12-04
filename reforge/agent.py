@@ -355,7 +355,7 @@ PARSE_ARTIFACT = {
         "process_name": {"type": "string", "description": "Optional Procmon process-name filter, e.g. 'SampleApp.exe'."},
         "tool": {"type": "string", "description": ("Optional parser override when the artifact type was "
                                                    "not detected, e.g. 'procmon__procmon_load_xml' or "
-                                                   "'tshark__tshark_conversations'. Only declared "
+                                                   "'tshark__transport_security_audit'. Only declared "
                                                    "parsers are accepted.")},
     }, "required": ["artifact_id"]},
 }
@@ -2266,7 +2266,7 @@ def parser_refusal(qualified: str, catalogue_hint: str = "") -> str:
         return f"'{qualified}' is refused by the MCP gateway: {decision.get('reason', '')}"
     if not decision.get("parser"):
         return (f"'{qualified}' is not a declared artifact parser. parse_artifact only runs "
-                "parsers (e.g. procmon__procmon_load_xml, tshark__tshark_conversations); call "
+                "parsers (e.g. procmon__procmon_load_xml, tshark__transport_security_audit); call "
                 "other tools directly, where the approval gate applies.")
     if decision.get("risk_class") not in _PARSER_CLASSES:
         return (f"'{qualified}' resolves to {decision.get('risk_class')}, which no parser may "
@@ -3268,14 +3268,32 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
         leads = getattr(session, "leads", []) or []
         if not leads:
             return {"id": tc.id, "content": "No pending leads.", "is_error": False}
+        from . import leads as _leads_mod
+        shown = leads[:60]
+        static = [l for l in shown if _leads_mod.lead_origin(l) != _intake.ORIGIN_HEURISTIC]
+        trace = [l for l in shown if _leads_mod.lead_origin(l) == _intake.ORIGIN_HEURISTIC]
         rows = [f"- {l.get('title')} [{l.get('severity', '?')}, {l.get('cwe', 'no CWE')}] @ "
                 f"{l.get('location') or '?'} evidence={l.get('evidence_refs')}: "
                 f"{_redact_cut(l.get('description') or l.get('evidence') or '', 220, session)}"
-                for l in leads[:60]]
+                for l in static]
         # Lead titles and descriptions are built from the binary's strings and components.
-        return {"id": tc.id, "content": f"{len(leads)} lead(s):\n"
-                + frame_untrusted("static_analysis_leads", "\n".join(rows), session=session),
-                "is_error": False}
+        content = f"{len(leads)} lead(s):\n"
+        if rows:
+            content += frame_untrusted("static_analysis_leads", "\n".join(rows), session=session)
+        if trace:
+            # Built from an uploaded trace's events and frames (W4-3): what the target did, a
+            # HYPOTHESIS each, with what is still missing to make it a vulnerability.
+            trows = [f"- {l.get('title')} [{l.get('status', 'HYPOTHESIS')}, potential "
+                     f"{l.get('potential_severity') or l.get('severity', '?')}, "
+                     f"{l.get('cwe', 'no CWE')}, {l.get('trace_kind', 'trace')} trace] @ "
+                     f"{l.get('location') or '?'} evidence={l.get('evidence_refs')}: "
+                     f"{_redact_cut(l.get('description') or l.get('evidence') or '', 220, session)}"
+                     f" Missing: "
+                     f"{_redact_cut('; '.join(l.get('missing_validation_steps') or []), 300, session)}"
+                     for l in trace]
+            content += ("\n" if rows else "") + frame_untrusted(
+                "trace_heuristic_leads", "\n".join(trows), session=session)
+        return {"id": tc.id, "content": content, "is_error": False}
 
     if tc.name == "add_finding":
         res = await _handle_finding(session, args)
@@ -3502,19 +3520,31 @@ def llm_first_active() -> bool:
         return False
 
 
-def promote_leads(session: Session, reason: str) -> int:
-    """Deterministic fallback: admit pending leads as findings (origin static_analysis)."""
+def promote_leads(session: Session, reason: str, *, automatic: bool = True) -> int:
+    """Deterministic fallback: admit pending leads as findings, each with its analyzer's origin
+    (static_analysis, or heuristics for a trace lead, a HYPOTHESIS at most).
+
+    `automatic` (no model, a model failure, the spend ceiling): a capture's leads stay pending,
+    since a capture is not process-scoped and nothing ties its flows to the target; the analyst
+    promotes them explicitly (`automatic=False`, the operator's "Record all")."""
+    from . import leads as _leads
     promoted = 0
+    kept: List[Dict[str, Any]] = []
     for f in list(getattr(session, "leads", []) or []):
+        if automatic and not _leads.auto_promotable(f):
+            kept.append(f)
+            continue
         try:
-            if session.add_finding(dict(f, fallback_reason=reason), origin=_intake.ORIGIN_STATIC,
-                                   tool="static_analysis:fallback", tool_version=_pkg_version):
+            if session.add_finding(dict(_leads.candidate(f), fallback_reason=reason),
+                                   origin=_leads.lead_origin(f),
+                                   tool=_leads.promoted_tool(f, fallback=True),
+                                   tool_version=_pkg_version):
                 promoted += 1
         except _intake.FindingRejected as exc:
             log.warning("[%s] lead rejected at fallback admission (%s)", session.id,
                         type(exc).__name__)
             content_log.warning("[%s] lead rejected: %s", session.id, _log_redact(str(exc)))
-    session.leads = []
+    session.leads = kept
     log.info("[%s] ⤓ deterministic fallback (%s): %d lead(s) promoted", session.id, reason, promoted)
     return promoted
 

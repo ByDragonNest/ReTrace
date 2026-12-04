@@ -86,7 +86,9 @@ _DYNAMIC_RE = re.compile(r"(debugrun|debugstep|stepin|stepout|stepover|^run$|con
 _WRITE_RE = re.compile(r"(write|patch|(?<!dis)assemble|alloc|free|setprotect|setpagerights|"
                        r"regset|flagset|stackpush|stackpop|delete|remove|"
                        r"export(?!s$|ed))", re.IGNORECASE)
-# `http` except `tshark_http`, which filters a local pcap. `remote` stays: an unmanifested
+# `http` except `tshark_http`: the name of a pcap filter (the bundled tshark server's own tool
+# until W4-3, now `transport_security_audit`), still read as a local read when an unmanifested
+# server uses it (pinned by test_mcp_gateway). `remote` stays: an unmanifested
 # `remote_*` is more likely a host than a debuggee; x64dbg's MiscRemoteGetProcAddress is in
 # EXPLICIT_SAFE instead.
 _NETWORK_RE = re.compile(r"((?<!tshark_)http|fetch|download|upload|nvd|online|remote|url|"

@@ -32,6 +32,7 @@ import argparse
 import asyncio
 import json
 import platform
+import re
 import statistics
 import sys
 import tempfile
@@ -64,15 +65,48 @@ def _peak_rss_mb() -> float:
     return usage / (1024 * 1024) if sys.platform == "darwin" else usage / 1024
 
 
-def run_once(directory: Path) -> Dict[str, Any]:
-    from reforge import static_analysis
+#: The artifact type `heuristics.analyze` dispatches on, per trace fixture kind.
+_TRACE_TYPES = {"procmon": "procmon_xml", "pcap": "pcap"}
+#: A trace evidence line names its event or frame: `#<n> ...` (W4-3).
+_TRACE_REF = re.compile(r"^#\d+ ")
 
+
+def trace_finding(f: Dict[str, Any]) -> Dict[str, Any]:
+    """A heuristic result as the scorer reads a finding. Its key is the rule id
+    (`procmon.dll_hijack.writable` -> `procmon/dll-hijack-writable`), its CWE the primary one;
+    it counts as evidence-complete only when every evidence line cites an event or frame."""
+    fid = str(f.get("id") or "")
+    kind, _, rule = fid.partition(".")
+    cwe = f.get("cwe") or []
+    evidence = [str(e) for e in f.get("evidence") or []]
+    located = bool(evidence) and all(_TRACE_REF.match(e) for e in evidence)
+    return {"vuln_type": kind, "title": rule.replace(".", "-"),
+            "severity": str(f.get("severity") or "").upper(),
+            "cwe": (cwe[0] if isinstance(cwe, list) and cwe else cwe) or None,
+            "evidence_source": kind if located else "",
+            "evidence_type": "trace event" if located else "",
+            "evidence": evidence}
+
+
+def analyze_fixture(fixture, path: Path) -> Dict[str, Any]:
+    """The analyzer the product runs on this kind of input: `static_analysis.analyze` for a
+    binary, `heuristics.analyze` (scoped to the fixture's target process) for a trace."""
+    if fixture.kind == "binary":
+        from reforge import static_analysis
+        return static_analysis.analyze(str(path))
+    from reforge import heuristics
+    rec = {"path": str(path), "type": _TRACE_TYPES[fixture.kind], "name": fixture.name}
+    result = heuristics.analyze(rec, target_names=[fixture.scope] if fixture.scope else None)
+    return {**result, "findings": [trace_finding(f) for f in result.get("findings") or []]}
+
+
+def run_once(directory: Path) -> Dict[str, Any]:
     per_fixture: List[Dict[str, Any]] = []
     for fixture in corpus.fixtures():
         path = fixture.write(directory)
         started = time.perf_counter()
         try:
-            result = static_analysis.analyze(str(path))
+            result = analyze_fixture(fixture, path)
             crashed = False
             error = result.get("error") or ""
         except Exception as exc:               # a crash is a result, not an excuse to stop

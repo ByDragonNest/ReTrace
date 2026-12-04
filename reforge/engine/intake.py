@@ -827,6 +827,15 @@ def admit(candidate: Dict[str, Any], *, origin: str,
     prov = (provenance(merged.get("evidence_refs") or [], known)
             if owner in UNTRUSTED_ORIGINS else None)
     capped_note = ""
+    if origin == ORIGIN_HEURISTIC and st.rank(declared) > st.rank(st.HYPOTHESIS):
+        # A trace heuristic sees what the target did, never the ACL or the privilege boundary
+        # that would make it a vulnerability (W4-3 review): whatever a heuristics-origin write
+        # declares, in either authority mode and from any caller (the fallback, the analyst's
+        # promote, the harness principal), it is stored as a HYPOTHESIS at most.
+        merged["status"] = st.HYPOTHESIS
+        capped_note = (f"declared {declared}, capped to {st.HYPOTHESIS}: a trace heuristic "
+                       "shows behaviour, not the access control or the attacker position that "
+                       "makes it a vulnerability")
     if prov is not None and st.is_confirmed(declared):
         if not prov["tool_evidence"]:
             cited = [str(r) for r in merged.get("evidence_refs") or []]

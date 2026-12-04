@@ -46,7 +46,9 @@ This happened in both authority modes, and a string in the target could trigger 
      `unknown`, or an exit by signal or by a Windows exception code) whose `target:` is the
      project's target binary; a non-zero exit of another binary, an unclassified non-zero exit,
      a hang and "No crash" are not crashes;
-   - tshark `tshark_http`: field rows; `tshark_dns`: query names (not `tshark: …`, not `No …`).
+   - tshark `transport_security_audit`: its `# Transport-security audit: N item(s)` header with
+     N above zero (not `No transport-security weakness observed …`, not a tool error). It
+     replaced `tshark_http` / `tshark_dns` / `tshark_conversations` in W4-3.
 
    The check runs ONCE, on the full tool output, when the host creates the record
    (`evidence.make`, completed by `Session.add_evidence` with the project's target), and its
@@ -55,7 +57,8 @@ This happened in both authority modes, and a string in the target could trigger 
    record without the flag (stored before it existed, or built by hand) is not runtime proof.
 
    Excluded because they observe no behaviour of the target: x64dbg run/state, handle and TCP
-   connection listings; `tshark_conversations` (it prints a header for any capture); Procmon
+   connection listings; tshark listings (removed in W4-3: they printed a header for any
+   capture); Procmon
    summaries and loaders; fuzzing setup and corpus tools; Frida listings and presets. Without a
    qualifying record the finding is stored as CONFIRMED_STATIC with `status_capped_note`, and
    the note is returned to the model. The "confirmed" judgement stays the model's; only the
@@ -464,6 +467,34 @@ severity, and its CVSS vector.
   `cvss_score`/`cvss_vector` and the report labels it "Not scored: class starting point, not
   adjusted to evidence". A model that wrote the same vector from its own reading of the evidence
   scores it by saying why for each metric.
+
+## Implementation notes (W4-3: trace leads)
+- Scoped Procmon and pcap heuristic results become pending leads with origin `heuristics`
+  (`leads.add_heuristic_leads`), citing one evidence record (`heuristics__<kind>_trace`) whose
+  text and the leads' text went through the ingest redaction with the project key.
+- **Every trace lead is a HYPOTHESIS, never CONFIRMED_\***, and `potential_severity` keeps the
+  rule's severity. A trace event shows what the target did (a DLL loaded from ProgramData), not
+  the two facts that make it a vulnerability: a non-administrative account can write that
+  directory (an installer may have locked it; Defender's platform directory under ProgramData is
+  SYSTEM's), and the loading process is privileged or another user's. The lead lists both under
+  `missing_validation_steps`, with the User and Integrity columns the trace recorded.
+- Enforced server-side, whatever a lead or a caller declares: `engine.intake.admit` stores any
+  heuristics-origin write above HYPOTHESIS as HYPOTHESIS with `status_capped_note`, in both
+  authority modes, for the automatic fallback (`agent.promote_leads`), the analyst's promote and
+  the harness principal (`/leads/promote`). `leads.candidate` also drops a runtime tool name from
+  a trace lead's `evidence_source`. The exception to "analyzer origins keep their inference"
+  above is therefore: the heuristics origin keeps its inference only up to HYPOTHESIS.
+- A capture's leads are not process-scoped: the automatic fallback leaves them pending; the
+  analyst's "Record all" promotes them (as hypotheses).
+- **Future rule, not implemented:** a trace DLL lead may reach CONFIRMED only with a cited host ACL
+  record of the directory (winsec `install_dir_audit` showing a non-administrative write) AND an
+  elevated or other-user load in the trace (User / Integrity columns of the cited event). No rule
+  ties the two records to one directory and one event yet.
+- Known limit: tshark's runtime credit (rule 3) is not bound to the project's own artifacts.
+  `transport_security_audit` reads any local capture path it is given (network paths are
+  refused), and its header earns the runtime flag whichever capture it read; the audit output
+  names only the file's base name. Binding it needs the record's arguments checked against
+  `session.artifacts`, as `triage_crash` is checked against the target.
 
 ## Consequences
 - Some stored findings will be re-derived on their next update and may drop in status. No

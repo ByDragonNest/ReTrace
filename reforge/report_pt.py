@@ -1945,7 +1945,8 @@ def _provenance(f: Dict[str, Any], rv: Dict[str, Any], index: Dict[str, Any]) ->
     L.append(f"- Claimed by: {by}.")
     from . import leads as _leads
     if str(f.get("produced_by_tool") or "") in (_leads.PROMOTED_LEAD_TOOL,
-                                                _leads.PROMOTED_CALLSITE_TOOL):
+                                                _leads.PROMOTED_CALLSITE_TOOL,
+                                                _leads.PROMOTED_HEURISTIC_TOOL):
         what = ("a call site the xref job located"
                 if f.get("produced_by_tool") == _leads.PROMOTED_CALLSITE_TOOL
                 else "an analyzer's pending lead")
