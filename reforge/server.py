@@ -2293,10 +2293,27 @@ async def assign_project_owner(pid: str, body: OwnerIn, request: Request):
 
 @app.get("/api/projects/{pid}")
 async def load_project(pid: str, request: Request):
-    require_project(request, pid, Permission.PROJECT_READ)
+    actor, _s = require_project(request, pid, Permission.PROJECT_READ)
     s = store.get(pid)
     if not s:
         raise HTTPException(404, "project not found")
+    out = _project_payload(s)
+    if not _is_harness(actor):
+        # What is waiting for the analyst (W3-5): the open approval cards and the pause the last
+        # turn ended on, so a tab that opens or reloads mid-turn shows them again. Never to the
+        # external harness: it cannot read the event stream nor grant an approval, so it has
+        # never seen a pending card, and a card carries the call's arguments (paths, client
+        # data), the policy's reason and the lead model's brief.
+        out["pending"] = s.pending_view()
+    return out
+
+
+def _is_harness(actor) -> bool:
+    is_harness = getattr(actor, "is_harness", None)
+    return bool(callable(is_harness) and is_harness())
+
+
+def _project_payload(s) -> dict:
     return {"id": s.id, "name": s.name, "target_path": s.target_path, "mode": getattr(s, "mode", "auto"),
             # The application's name as uploaded (W3-4); None when the path's own name is it.
             "target_name": getattr(s, "target_name", None),
@@ -2719,6 +2736,8 @@ async def set_project_mode(pid: str, body: ModeIn, request: Request):
     if body.mode == execution.STATIC_MODE:
         denied = session.deny_pending(
             lambda meta: execution.runs_target(str(meta.get("risk_class") or "")))
+    for approval_id in denied:
+        await session.emit("approval_resolved", approval_id=approval_id, decision="deny")
     await session.emit("mode", mode=body.mode, previous=old)
     return {"ok": True, "mode": body.mode, "changed": True, "denied_approvals": len(denied)}
 
@@ -2735,7 +2754,12 @@ async def stop(body: StopIn, request: Request):
     cancelled = t is not None and not t.done()
     if t is not None and cancelled:
         t.cancel()
+    # The open approval cards and the pause go with the turn (W3-5), now rather than when the
+    # cancelled turn next runs: a late click finds nothing, a reload shows nothing waiting.
+    withdrawn = session.clear_pending()
     session.busy = False
+    for approval_id in withdrawn:
+        await session.emit("approval_resolved", approval_id=approval_id, decision="withdrawn")
     await session.emit("stopped")
     await session.emit("status", text="Ready", busy=False)
     await session.emit("done")
@@ -2757,6 +2781,10 @@ async def approve(body: ApproveIn, request: Request):
     audit.record(action, principal=actor, project_id=body.session_id,
                  approval_id=body.approval_id, decision=body.decision,
                  outcome="applied" if ok else "no open approval")
+    if ok:
+        # Every tab showing the card (in the chat or in the decision drawer) closes it (W3-5).
+        await session.emit("approval_resolved", approval_id=body.approval_id,
+                           decision=body.decision)
     return {"ok": ok}
 
 

@@ -123,6 +123,10 @@ def clean_name(value: Any) -> str:
     return " ".join("".join(kept).split())[:TARGET_NAME_MAX]
 
 
+#: How much of a role's brief or the operator's message an approval card or a pause carries (W3-5).
+REQUEST_TEXT_MAX = 300
+
+
 class Session:
     def __init__(self, sid: Optional[str] = None, name: Optional[str] = None):
         self.id = sid or uuid.uuid4().hex[:12]
@@ -188,6 +192,20 @@ class Session:
         #: What each pending approval is for (tool, risk class), so a switch to static can deny
         #: the open cards of calls that would run the target (W2-16 R2).
         self.pending_meta: Dict[str, Dict[str, str]] = {}
+        # --- decisions waiting for the analyst (W3-5); transient, never serialised -----------
+        #: Each open approval as its card shows it (the `awaiting_approval` event's fields plus
+        #: `requested_at`), keyed by id, so a tab that opens or reloads mid-turn can show the
+        #: card again (`pending_view`). Dropped when the approval is answered, expires, or the
+        #: turn is stopped; it cannot outlive the turn that waits on it.
+        self.pending_info: Dict[str, Dict[str, Any]] = {}
+        #: The pause for the operator (`wait_for_reload`) the last turn ended on, or None. Set when
+        #: the pause is accepted, it outlives that turn on purpose: it is what the analyst has to
+        #: act on. Cleared when the next turn starts (that turn is the resume) and on Stop.
+        self.pending_reload: Optional[Dict[str, Any]] = None
+        #: Transient, set while a role runs (`team.run_role`): the lead's brief, redacted and cut.
+        self.role_task: Optional[str] = None
+        #: Transient, set while a turn runs (`agent.run_turn`): the message that started it, cut.
+        self.turn_request: Optional[str] = None
         # --- ownership (slice P2-S1) -----------------------------------------------------
         # Who created the project, and who else may see it. Empty `owner` means a project from
         # before ownership existed: those stay visible to everyone who can read projects at all,
@@ -289,13 +307,19 @@ class Session:
         self.pending[approval_id] = fut
         self.pending_meta[approval_id] = {"tool": tool, "risk_class": risk_class}
         limit = float(timeout) if timeout and float(timeout) > 0 else None
-        await self.emit("awaiting_approval", approval_id=approval_id, tool=tool, args=args,
-                        reason=reason, risk_class=risk_class, consequence=consequence,
-                        risk_level=risk_level, provenance=dict(provenance or {}),
-                        **({"target_name": target_name} if target_name else {}),
-                        **({"target_identity": dict(target_identity)} if target_identity else {}),
-                        **({"expires_in_s": int(limit)} if limit else {}))
+        card = {"approval_id": approval_id, "tool": tool, "args": args, "reason": reason,
+                "risk_class": risk_class, "consequence": consequence, "risk_level": risk_level,
+                "provenance": dict(provenance or {}),
+                **({"target_name": target_name} if target_name else {}),
+                **({"target_identity": dict(target_identity)} if target_identity else {}),
+                **({"expires_in_s": int(limit)} if limit else {}),
+                **self.requester()}
+        requested_at = time.time()
+        self.pending_info[approval_id] = {
+            **card, "requested_at": requested_at,
+            **({"expires_at": requested_at + limit} if limit else {})}
         try:
+            await self.emit("awaiting_approval", **card)
             if limit is None:
                 return bool(await fut)
             try:
@@ -306,6 +330,48 @@ class Session:
         finally:
             self.pending.pop(approval_id, None)
             self.pending_meta.pop(approval_id, None)
+            self.pending_info.pop(approval_id, None)
+
+    def requester(self) -> Dict[str, Any]:
+        """Who is asking, for an approval card or a pause (W3-5): `role`, the running role's
+        name (None for the single agent), and `role_task`, what it is working on: the lead
+        model's brief for a role, the operator's own message for the single agent."""
+        role = self.active_role or {}
+        name = str(role.get("name") or "") or None
+        task = self.role_task if name else self.turn_request
+        return {"role": name, "role_task": (str(task)[:REQUEST_TEXT_MAX] if task else None)}
+
+    def pending_view(self) -> Dict[str, Any]:
+        """The decisions waiting for the analyst (W3-5), newest first: the open approvals as
+        their cards show them, with the time left recomputed now, and the pause the last turn
+        ended on (or None)."""
+        now = time.time()
+        approvals = []
+        for approval_id, info in list(self.pending_info.items()):
+            fut = self.pending.get(approval_id)
+            if fut is None or fut.done():
+                continue                     # answered or withdrawn; its waiter has not run yet
+            row = dict(info)
+            expires_at = row.pop("expires_at", None)
+            if expires_at is not None:
+                row["expires_in_s"] = max(0, int(expires_at - now))
+            approvals.append(row)
+        approvals.sort(key=lambda r: r.get("requested_at") or 0, reverse=True)
+        return {"approvals": approvals,
+                "reload": dict(self.pending_reload) if self.pending_reload else None}
+
+    def clear_pending(self) -> List[str]:
+        """Stop (W3-5): withdraw every open approval, so a late click finds nothing to answer,
+        and the pause. Returns the withdrawn approval ids."""
+        withdrawn = list(self.pending_info)
+        for approval_id, fut in list(self.pending.items()):
+            if not fut.done():
+                fut.cancel()
+            if approval_id not in withdrawn:
+                withdrawn.append(approval_id)
+        self.pending_info.clear()
+        self.pending_reload = None
+        return withdrawn
 
     def deny_pending(self, predicate) -> List[str]:
         """Deny every open approval whose metadata satisfies `predicate`; returns their ids."""
@@ -319,6 +385,9 @@ class Session:
         fut = self.pending.get(approval_id)
         if fut and not fut.done():
             fut.set_result(approved)
+            # Off the list now, not when the waiting turn next runs: a tab that reads the project
+            # right after deciding must not be shown the card again (W3-5).
+            self.pending_info.pop(approval_id, None)
             return True
         return False
 
