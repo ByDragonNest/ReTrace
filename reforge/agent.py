@@ -3000,6 +3000,28 @@ async def probe_debuggee(session: Session, host, registry) -> Dict[str, Any]:
             "reason": verdict.get("reason", "")}
 
 
+#: How much of the model's reason and plan a pause record and its event carry (W3-5).
+PAUSE_TEXT_MAX = 2000
+
+
+def _as_text(value: Any) -> str:
+    """A model-supplied argument as text, whatever JSON type it arrived as."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _pause_text(value: Any, session: Any = None) -> str:
+    """Redacted, then cut (never the other way round: a cut can leave a secret too short for its
+    pattern)."""
+    return _cut(_evidence_redact(_as_text(value).strip(), session), PAUSE_TEXT_MAX)
+
+
 async def _handle_wait_for_reload(session: Session, host, registry, tc: ToolCall,
                                   args: Dict[str, Any]) -> Dict[str, Any]:
     """Pause the turn for the operator, unless the debugger says there is nothing to reload.
@@ -3010,8 +3032,8 @@ async def _handle_wait_for_reload(session: Session, host, registry, tc: ToolCall
     no verdict, the first claim of the turn is refused and the next one pauses, marked
     unconfirmed for the operator. An unknown state is never treated as an exit. A pause for an
     operator action (relaunch with new input, a GUI step) does not depend on the debuggee."""
-    reason = (args.get("reason") or "the process has terminated").strip()
-    plan = (args.get("next_plan") or "").strip()
+    reason = _as_text(args.get("reason")).strip() or "the process has terminated"
+    plan = _as_text(args.get("next_plan")).strip()
     kind = reload_kind(args)
     check: Dict[str, Any] = {"status": "not_needed", "source": None, "reason": ""}
     if kind == "process_ended":
@@ -3062,8 +3084,16 @@ async def _handle_wait_for_reload(session: Session, host, registry, tc: ToolCall
         msg += ("\n\nReload/restart the target in x64dbg, then send me a message "
                 "(e.g. «reloaded») to have me continue the dynamic analysis.")
     log.info("[%s] ⏸ wait_for_reload accepted (%s, check %s)", session.id, kind, check["status"])
-    await session.emit("awaiting_reload", reason=reason, next_plan=plan, pause_kind=kind,
-                       verified=verified)
+    # Who paused and on what (W3-5), on the event and on the project's record of the pause, so a
+    # tab that opens or reloads after the turn ended still shows what the analyst has to do.
+    # The model's words: redacted and capped before they are kept or shown. `requested_at`
+    # identifies this pause, so a tab that restored it does not show the replayed event twice.
+    requester = getattr(session, "requester", None)
+    pause = {"reason": _pause_text(reason, session), "next_plan": _pause_text(plan, session),
+             "pause_kind": kind, "verified": verified, "requested_at": time.time(),
+             **(requester() if callable(requester) else {"role": None, "role_task": None})}
+    session.pending_reload = dict(pause)
+    await session.emit("awaiting_reload", **pause)
     await session.emit("assistant_delta", text="\n\n" + msg)
     what = "act" if kind == "operator_action" else "reload the binary"
     return {"id": tc.id, "content": f"PAUSED: waiting for the operator to {what} and send a chat "
@@ -3819,6 +3849,10 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
     typed = bool(user_text)
     if not user_text:
         user_text = _KICKOFF.get(getattr(session, "mode", "auto"), _KICKOFF["auto"])
+    # A new turn is the answer to the pause the last one ended on, whatever its text (W3-5); and
+    # what this turn is for, for the "For" row of its approval cards.
+    session.pending_reload = None
+    session.turn_request = _cut(_evidence_redact(user_text, session), 300)
     await _ensure_static(session)        # always-on static baseline, before anything else
     try:
         from . import workflow
@@ -3840,6 +3874,7 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
                            text="No LLM configured. Set ANTHROPIC_API_KEY or "
                                 "REFORGE_LLM_BASE_URL, or use offline static analysis instead.")
         session.busy = False
+        session.turn_request = None
         await session.emit("done")
         return
 
@@ -3938,11 +3973,13 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
         _owner = getattr(session, "task", None)
         if _owner is None or _owner is asyncio.current_task():
             session.busy = False
+            session.turn_request = None
         session._lead_mode = False
         session._turn_ctx = None
         session._sent_tools = None
         session.last_search = []
         session.active_role = None
+        session.role_task = None
         try:
             session.persist()
         except Exception:

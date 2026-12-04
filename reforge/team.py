@@ -379,11 +379,23 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
     session.mode_tools = pins
     session.last_search = []
     session.active_role = role
+    # What the role was asked to do, for its approval cards and its pause (W3-5): the lead
+    # model's words, redacted like the role_start event's copy.
+    session.role_task = agent._cut(agent._evidence_redact(task, session), 300)
     session._call_counts = {}
     agent.llm_context.reset_floor(session, role_name)     # a new thread: no earlier view cut
     findings_before = len(session.findings)
-    await session.emit("role_start", role=role_name,
-                       task=agent._cut(agent._evidence_redact(task, session), 500), resume=resume)
+    try:
+        await session.emit("role_start", role=role_name,
+                           task=agent._cut(agent._evidence_redact(task, session), 500),
+                           resume=resume)
+    except BaseException:
+        # Cancelled (Stop) before the role ran: nothing of it may stay set on the session.
+        (session.messages, session.loaded_tools, session._call_counts, session.loaded_order,
+         session.mode_tools, session.last_search) = saved
+        session.active_role = None
+        session.role_task = None
+        raise
     paused = False
     # The role's model calls are written to the run's own `llm_usage` (one budget for the lead
     # and every role); the ones made from here on are this role's, for its report.
@@ -402,6 +414,7 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
         (session.messages, session.loaded_tools, session._call_counts, session.loaded_order,
          session.mode_tools, session.last_search) = saved
         session.active_role = None
+        session.role_task = None
     full = (text or "").strip() or _last_text(role_messages) or "(the role returned no summary)"
     # Redacted, then cut (never the other way round: a cut can leave a secret too short for its
     # pattern). The stored copy is the host's; the lead's copy is framed below.
