@@ -3117,6 +3117,10 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
         # The name is the model's text (a local model can write anything there).
         log.warning("[%s] ✋ a tool that was not offered in this step was refused", session.id)
         content_log.warning("[%s] not offered: %r", session.id, _short(str(tc.name), 80))
+        if tc.name == "delegate":
+            # A delegation refused before it ran is drawn as a "not run" block (W3-8).
+            await session.emit("tool_call", tool="delegate",
+                               args=args if isinstance(args, dict) else {}, gated=False, meta=True)
         await session.emit("tool_result", tool=tc.name, text=refusal, is_error=True, meta=True)
         return _llm_mod.tool_result(tc.id, refusal, True)
     if not isinstance(args, dict):
@@ -3133,6 +3137,10 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
                "result. Do not repeat it: perform a DIFFERENT action or, if done, conclude.")
         log.info("[%s] ⟳ repeated call blocked (%dx)", session.id, counts[sig])
         content_log.info("[%s] repeated call: %s", session.id, _short(_log_redact(sig), 80))
+        if tc.name == "delegate":
+            # The SPA draws a refused delegation as a "not run" block, live as after a reload
+            # (W3-8): it needs the call the refusal answers.
+            await session.emit("tool_call", tool="delegate", args=args, gated=False, meta=True)
         await session.emit("tool_result", tool=tc.name, text=msg, is_error=True, meta=True)
         return {"id": tc.id, "content": msg, "is_error": True}
 
@@ -3146,11 +3154,14 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
     if tc.name == "delegate":
         from . import team as _team
         ctx = getattr(session, "_turn_ctx", None)
-        if not ctx:
-            return {"id": tc.id, "content": "delegate is only available in team mode.", "is_error": True}
         await session.emit("tool_call", tool="delegate", args=args, gated=False, meta=True)
+        if not ctx:
+            text = "delegate is only available in team mode."
+            await session.emit("tool_result", tool="delegate", text=text, is_error=True, meta=True)
+            return {"id": tc.id, "content": text, "is_error": True}
         text = await _team.run_role(session, ctx, str(args.get("role", "")),
-                                    str(args.get("task", "")), bool(args.get("resume")))
+                                    str(args.get("task", "")), bool(args.get("resume")),
+                                    call_id=tc.id)
         await session.emit("tool_result", tool="delegate", text=text[:4000], is_error=False, meta=True)
         return {"id": tc.id, "content": text, "is_error": False}
 

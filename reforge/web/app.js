@@ -702,6 +702,9 @@ async function resyncTurnState(id){
     const p=await r.json();
     if(sessionId!==id) return;          // another project was opened while this was in flight
     if(p.busy) setBusy("Working\u2026"); else setIdle();
+    // No turn runs (the server restarted, or the turn ended while this tab was away): a block
+    // still drawn as running ended without its report.
+    if(!p.busy && typeof runClose==="function") runClose("ended");
     // Another tab may have changed the project's agent mode; a choice made here still wins.
     if(typeof applyProjectAgentMode==="function") applyProjectAgentMode(p, true);
     // The approvals and the pause waiting for the analyst, as the server holds them (W3-5).
@@ -741,15 +744,24 @@ function appendDelta(text){
 }
 /* When the assistant cites an evidence ID, make it reachable. The pattern is deterministic
    (E-0001), so this never guesses: an ID the project does not hold is left as plain text.
-   Runs on already-escaped markdown output, and only touches text outside tags. */
+   Runs on already-escaped markdown output, and only touches text outside tags, and outside <a>,
+   <code> and <pre>: a link the model wrote never wraps a button, code stays as written. */
 function linkifyEvidence(html){
   if(!html) return html;
   const known=new Set((evidenceData||[]).map(e=>e && e.id).filter(Boolean));
   if(!known.size) return html;
-  return html.replace(/(>|^)([^<]+)/g,(m,lead,text)=>lead+text.replace(/\bE-\d{4}\b/g, id=>
-    known.has(id)
+  let depth=0;
+  return String(html).split(/(<[^>]*>)/).map(part=>{
+    if(part.startsWith("<")){
+      const m=/^<(\/?)(a|code|pre)\b/i.exec(part);
+      if(m) depth=Math.max(0, depth+(m[1] ? -1 : 1));
+      return part;
+    }
+    if(depth) return part;
+    return part.replace(/\bE-\d{4}\b/g, id=>known.has(id)
       ? `<button class="ev-ref" type="button" data-ev-open="${id}" title="Open evidence ${id}">${id}</button>`
-      : id));
+      : id);
+  }).join("");
 }
 
 function addMsg(role,text){
@@ -809,7 +821,8 @@ function addKnowledge(e){
   chatSink().appendChild(card); scrollDown(); return card;
 }
 /* A tool call. In team mode (`e.role`, W3-8) the card goes in the role's run block, labelled
-   with the role that ran it. */
+   with the role that ran it; a card that is no role's is remembered apart (`cards.lastPlain`),
+   so an untagged result is never written into a role's card. */
 function addTool(e){
   clearEmpty(); endAssistant();
   const run=e.role!=null && e.role!=="" ? runEnsure(e.role) : null;
@@ -819,7 +832,11 @@ function addTool(e){
     `<div class="tool-args">${esc(JSON.stringify(e.args,null,2))}</div><div class="tool-out"></div>`;
   card.querySelector(".tool-head").onclick=()=>card.classList.toggle("open");
   (run ? runBody(run) : stream).appendChild(card); scrollDown(); cards.last=card;
-  if(run){ run.lastCard=card; run.tools=(run.tools||0)+1; runPaint(run); }
+  if(run){
+    run.lastCard=card;
+    if(run.tools!=null) run.tools++;     // a count it never knew (a block opened late) stays unknown
+    runPaint(run);
+  } else cards.lastPlain=card;
   return card;
 }
 
@@ -831,34 +848,44 @@ function addTool(e){
    finding titles it names linked). After a reload the block is rebuilt from the transcript's role
    item, without the inner tool cards (the Tool log keeps those). Tool events carry `role` while a
    role runs (the server tags them); a single-mode turn never opens a block, so the stream renders
-   as it always did. Every string here that a model wrote (the brief, the result, the role name the
-   lead asked for) is shown with visibleText and escaped, and labelled as the model's. */
+   as it always did. Every string here that a model wrote (the brief, the result, a role name the
+   lead made up) is shown with visibleText and escaped, and labelled as the model's.
+
+   A block is identified by the lead's delegate call (`call_id`, on role_start, role_end and the
+   transcript item), so an event for a block already drawn updates it instead of drawing another.
+   After a reload the event stream replays what it held while no tab listened: role and role-tool
+   events no later than the project snapshot (`as_of`) are already in the restored blocks and are
+   ignored (runReplayed; the W3-5 `requested_at` precedent). */
 const RUN_STATUS = {running:"running", finished:"finished", paused:"paused",
   waiting:"paused, waiting for you", stopped:"stopped", not_run:"not run"};
-const RUN_END_TEXT = {
-  stopped:"The role ended without a result (turn stopped).",
-  failed:"The role ended without a result (the turn failed).",
-  ended:"The role ended without a result.",
-};
+/* Stopped and failed read the same live and after a reload: the transcript cannot tell them apart. */
+const RUN_ENDED = "The role ended without a result (the turn was stopped or failed).";
 /* Why ReTrace did not run a delegation, from the lead's result (server._NOT_RUN). */
 const RUN_NOT_RUN = {
   unknown_role:"Unknown role: no tools were run.",
   no_servers:"Not run: none of this role's servers is connected. Start one in Servers & tools, or the lead can delegate the task to another role.",
-  nested:"Not run: a role cannot delegate to another role.",
   no_team:"Not run: delegation is only available in team mode.",
   refused:"Not run: ReTrace refused this delegation. The lead's next message says what it does instead.",
 };
 const RUN_RESTORED_NOTE = "Tool calls are not shown after a reload: the Tool log keeps them.";
+/* A role name as the role files define them; anything else is shown as an unknown role. */
+const RUN_ROLE_NAME = /^[a-z0-9_-]{1,64}$/;
 let runLive = null;        // the run block of the role running now, or null
 let runDelegate = null;    // the lead's last delegate call, until its result: {role, started}
+let runAsOf = 0;           // the project snapshot's time (server `as_of`); 0: none
 function runName(role){
-  return capText(visibleText(String(role ?? "")), 64) || "unnamed role";
+  return runLabel(role).name;
+}
+/* {name, given}: a known-shape role name, or "unknown role" with what the lead wrote. */
+function runLabel(role){
+  const r=String(role ?? "");
+  if(RUN_ROLE_NAME.test(r)) return {name:r, given:""};
+  return {name:"unknown role", given:capText(visibleText(r), 40)};
 }
 function runNotRunReason(text, role){
   const t=String(text||"");
   if(t.startsWith("Unknown role ")) return "unknown_role";
   if(role && t.startsWith(`[${role} NOT RUN:`)) return "no_servers";
-  if(t.startsWith("A role cannot delegate to another role.")) return "nested";
   if(t.startsWith("delegate is only available in team mode.")) return "no_team";
   return "refused";
 }
@@ -872,15 +899,17 @@ function runDuration(ms){
 function runCreate(o){
   clearEmpty(); endAssistant();
   const n=runCreate.n=(runCreate.n||0)+1;
-  const name=runName(o.role);
+  const label=runLabel(o.role);
   const el=document.createElement("section");
   el.className="run-block";
   el.dataset.role=String(o.role ?? "");
-  el.setAttribute("aria-label", `${name} role run`);
+  if(o.call) el.dataset.call=String(o.call);
+  el.setAttribute("aria-label", `${label.name}${label.given ? ` “${label.given}”` : ""} role run`);
   el.innerHTML=`<button class="run-head" type="button" aria-expanded="true" aria-controls="runBody${n}">`+
       `<span class="run-chev">${icon("chevron-right")}</span>`+
-      `<span class="run-role">${esc(name)}</span><span class="run-meta"></span>`+
-      `<span class="run-found" hidden></span></button>`+
+      `<span class="run-role">${esc(label.name)}</span>`+
+      (label.given ? `<span class="run-given">“${esc(label.given)}”</span>` : "")+
+      `<span class="run-meta"></span><span class="run-found" hidden></span></button>`+
     `<div class="run-brief" hidden><div class="run-label">Task from the lead`+
       `<span class="run-who">Written by the lead AI model.</span></div>`+
       `<p class="run-brief-text run-clamp"></p>`+
@@ -889,9 +918,10 @@ function runCreate(o){
     `<p class="run-live" hidden></p>`+
     `<div class="run-result" hidden><div class="run-label">Result<span class="run-who"></span></div>`+
       `<div class="run-summary md"></div></div>`;
-  const run={el, role:String(o.role ?? ""), name, status:o.status||"running", resume:!!o.resume,
-    tools:o.restored ? null : 0, found:0, duration:null, budget:false, summary:null, endText:"",
-    waiting:false, lastCard:null, brief:""};
+  const run={el, role:String(o.role ?? ""), name:label.name, call:o.call ? String(o.call) : "",
+    status:o.status||"running", resume:!!o.resume, tools:o.restored ? null : 0, found:0,
+    foundOwn:true, duration:null, budget:false, summary:null, endText:"", waiting:false,
+    lastCard:null, brief:""};
   el.__run=run;
   el.querySelector(".run-head").addEventListener("click", ()=>runSetOpen(run, el.querySelector(".run-body").hidden));
   el.querySelector(".run-more").addEventListener("click", ()=>{
@@ -916,7 +946,9 @@ function runSetOpen(run, open){
   run.el.querySelector(".run-head").setAttribute("aria-expanded", String(!!open));
   run.el.querySelector(".run-body").hidden=!open;
 }
-function runBody(run){ return run.el.querySelector(".run-body"); }
+function runBody(run){
+  return run.el.querySelector(".run-body");
+}
 function runNote(run, text, toollog){
   const p=document.createElement("p"); p.className="run-note"; p.textContent=text;
   if(toollog){
@@ -925,6 +957,12 @@ function runNote(run, text, toollog){
     p.appendChild(document.createTextNode(" ")); p.appendChild(b);
   }
   runBody(run).appendChild(p);
+}
+/* The block drawn for a delegate call, if any. */
+function runByCall(call){
+  if(!call) return null;
+  for(const el of stream.querySelectorAll(".run-block")) if(el.__run && el.__run.call===String(call)) return el.__run;
+  return null;
 }
 /* Header, result and tone from the run's state. Repainted on every change; the summary is
    rendered again too, so evidence ids and finding titles link to what the project holds now. */
@@ -939,9 +977,12 @@ function runPaint(run){
   if(run.duration!=null) parts.push(runDuration(run.duration));
   if(run.budget) parts.push("spend ceiling reached");
   el.querySelector(".run-meta").textContent=" · "+parts.join(" · ");
+  // The role's own findings (its model's add_finding); a report without that count says what
+  // its number is: every finding added while the role ran.
   const found=el.querySelector(".run-found");
   found.hidden=!(run.found>0);
-  found.textContent=`+${run.found} finding${run.found===1?"":"s"}`;
+  found.textContent=`+${run.found} finding${run.found===1?"":"s"}`+(run.foundOwn ? "" : " while this role ran");
+  found.title=run.foundOwn ? "Findings this role recorded" : "Findings added to the project while this role ran";
   const live=el.querySelector(".run-live");
   if(run.status!=="running"){ live.hidden=true; live.textContent=""; }
   const res=el.querySelector(".run-result");
@@ -951,7 +992,7 @@ function runPaint(run){
     ? `Written by the ${run.name} AI model, not checked by ReTrace.` : "";
   const box=el.querySelector(".run-summary");
   if(run.summary) box.innerHTML=runSummaryHtml(run.summary);
-  else box.textContent=run.endText || RUN_END_TEXT.ended;
+  else box.textContent=run.endText || RUN_ENDED;
 }
 /* A role's result as Markdown (escaped by md), the invisible made visible first, then evidence
    ids and the titles of the project's findings made into links. */
@@ -959,32 +1000,68 @@ function runSummaryHtml(text){
   return runLinkRefs(md(visibleText(text), {chat:true}));
 }
 const RUN_TITLE_MIN = 8, RUN_TITLE_MAX = 200, RUN_TITLES = 200;
+/* Evidence ids and finding titles in md() output made into buttons, in one pass. Only text
+   outside tags, and outside <a>, <code> and <pre> (a link the model wrote never wraps a button,
+   code stays as written). A title is linked only when exactly one finding of the project has it,
+   and the button says the finding's status as ReTrace holds it. */
 function runLinkRefs(html){
   if(!html) return html;
   const known=new Set((evidenceData||[]).map(e=>e && e.id).filter(Boolean));
-  const titles=new Map();
+  const seen=new Map();
   for(const f of findingsData){
     const t=String((f && f.title) || "").trim();
     if(t.length<RUN_TITLE_MIN || t.length>RUN_TITLE_MAX) continue;
     const k=esc(t);
-    if(!titles.has(k)) titles.set(k, findingKey(f));
+    seen.set(k, seen.has(k) ? null : f);              // null: two findings share the title
   }
+  const titles=new Map([...seen].filter(([, f])=>f));
   const alts=[...titles.keys()].sort((a,b)=>b.length-a.length).slice(0, RUN_TITLES)
     .map(t=>t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
   if(!alts.length && !known.size) return html;
   const re=new RegExp(`(${alts.length ? alts.join("|") : "(?!)"})|\\b(E-\\d{4})\\b`, "g");
-  // Text outside tags only, as linkifyEvidence: the markup md() wrote is never touched.
-  return html.replace(/(>|^)([^<]+)/g, (m, lead, text)=>lead+text.replace(re, (hit, title, ev)=>{
-    if(title) return `<button class="fd-ref" type="button" data-run-open="${esc(titles.get(title))}" title="Open the case file">${title}</button>`;
+  const link=(text)=>text.replace(re, (hit, title, ev)=>{
+    if(title){
+      const f=titles.get(title);
+      const st=(/^[A-Z_]+/.exec(String(f.status || "").toUpperCase()) || [""])[0];
+      return `<button class="fd-ref" type="button" data-run-open="${esc(findingKey(f))}" title="${esc(st ? `Open the case file (${st})` : "Open the case file")}">${title}</button>`;
+    }
     return known.has(ev)
       ? `<button class="ev-ref" type="button" data-ev-open="${ev}" title="Open evidence ${ev}">${ev}</button>`
       : ev;
-  }));
+  });
+  let depth=0;
+  return String(html).split(/(<[^>]*>)/).map(part=>{
+    if(part.startsWith("<")){
+      const m=/^<(\/?)(a|code|pre)\b/i.exec(part);
+      if(m) depth=Math.max(0, depth+(m[1] ? -1 : 1));
+      return part;
+    }
+    return depth ? part : link(part);
+  }).join("");
 }
-/* role_start: a new block, open, at the end of the stream. */
+/* Events the restored blocks already show (no later than the snapshot): ignored on replay. */
+function runSetAsOf(t){
+  const n=Number(t);
+  runAsOf=Number.isFinite(n) && n>0 ? n : 0;
+}
+function runReplayed(e){
+  const ts=Number(e && e.ts);
+  if(!runAsOf || !Number.isFinite(ts) || ts>runAsOf) return false;
+  if(e.kind==="role_start" || e.kind==="role_end") return true;
+  return (e.kind==="tool_call" || e.kind==="tool_result" || e.kind==="finding")
+    && !!(e.role || (e.meta && e.tool==="delegate"));
+}
+/* role_start: a new block, open, at the end of the stream; or the block already drawn for this
+   delegate call. */
 function runStart(e){
+  const known=runByCall(e.call_id);
+  if(known){
+    if(known.status==="running") runLive=known;
+    if(runDelegate) runDelegate.started=true;
+    return known;
+  }
   if(runLive) runClose("ended");
-  const run=runCreate({role:e.role, task:e.task, resume:e.resume});
+  const run=runCreate({role:e.role, task:e.task, resume:e.resume, call:e.call_id});
   stream.appendChild(run.el);
   runLive=run;
   if(runDelegate) runDelegate.started=true;
@@ -992,7 +1069,7 @@ function runStart(e){
   return run;
 }
 /* The block a tagged event belongs to: the running one, or (an event that arrives with no block
-   open, after a reconnect) a new one for its role. */
+   open, after a reconnect) a new one for its role, with no count it cannot know. */
 function runEnsure(role){
   role=String(role ?? "");
   if(runLive && runLive.role===role) return runLive;
@@ -1008,51 +1085,62 @@ function runSinkFor(role){
   return runLive && role && runLive.role===String(role) ? runBody(runLive) : stream;
 }
 /* Where everything else a running role says goes (its text, its notes). */
-function chatSink(){ return runLive ? runBody(runLive) : stream; }
+function chatSink(){
+  return runLive ? runBody(runLive) : stream;
+}
 /* role_end: the result, collapsed when finished; a paused block stays open. */
 function runEnd(e){
   const role=String(e.role ?? "");
-  let run=runLive && runLive.role===role ? runLive : null;
+  let run=runByCall(e.call_id) || (runLive && runLive.role===role ? runLive : null);
   if(!run){
     if(runLive) runClose("ended");
-    run=runCreate({role, task:e.task, resume:e.resume, restored:true});
+    run=runCreate({role, task:e.task, resume:e.resume, restored:true, call:e.call_id});
     stream.appendChild(run.el);
   }
-  runLive=null; endAssistant();          // the lead's next words start a message of their own
+  if(runLive===run) runLive=null;
+  endAssistant();                          // the lead's next words start a message of their own
   run.status=e.paused ? "paused" : "finished";
   run.resume=!!e.resume;
-  const ms=Number(e.duration_ms);
-  if(e.duration_ms!=null && Number.isFinite(ms) && ms>=0) run.duration=ms;
-  const added=Number(e.findings_added);
-  if(Number.isFinite(added) && added>=0) run.found=added;
-  run.budget=!!e.budget_stopped;
-  run.summary=typeof e.summary==="string" && e.summary.trim() ? e.summary : null;
+  runFromReport(run, e);
   run.waiting=!!run.el.querySelector(".reload-wait:not([data-settled])");
   runSetBrief(run, e.task);
   runPaint(run); runSetOpen(run, run.status==="paused");
   scrollDown();
+}
+/* The numbers and the result a report (role_end) or a transcript item carries. */
+function runFromReport(run, r){
+  const num=(v)=>{ const n=Number(v); return v!=null && Number.isFinite(n) && n>=0 ? n : null; };
+  if(num(r.duration_ms)!=null) run.duration=num(r.duration_ms);
+  if(num(r.tool_calls)!=null) run.tools=num(r.tool_calls);
+  if(num(r.role_findings)!=null){ run.found=num(r.role_findings); run.foundOwn=true; }
+  else if(num(r.findings_added)!=null){ run.found=num(r.findings_added); run.foundOwn=false; }
+  run.budget=!!r.budget_stopped;
+  run.summary=typeof r.summary==="string" && r.summary.trim() ? r.summary : null;
 }
 /* The running role ended without its report: the turn was stopped, failed or ended. */
 function runClose(why){
   const run=runLive; if(!run) return;
   runLive=null; endAssistant();
   run.status="stopped";
-  run.endText=RUN_END_TEXT[why] || RUN_END_TEXT.ended;
+  run.endText=RUN_ENDED;
   runPaint(run);
 }
 /* The lead's delegate call and its result (meta events, not shown as tool cards). A delegation
-   that never reached role_start was not run: a block says why. */
+   that never reached role_start was not run: a block says why. Only the lead delegates: an event
+   tagged with a role is a role's own refused call, never a delegation. */
 function runDelegateCall(e){
-  const a=e && e.args && typeof e.args==="object" ? e.args : {};
+  if(!e || e.role) return;
+  const a=e.args && typeof e.args==="object" ? e.args : {};
   runDelegate={role:String(a.role ?? ""), resume:a.resume===true, started:false};
 }
 function runDelegateResult(e){
+  if(!e || e.role) return;
   const d=runDelegate; runDelegate=null;
   if(!d || d.started) return;
   const run=runCreate({role:d.role, resume:d.resume, restored:true});
   stream.appendChild(run.el);
   run.status="not_run";
-  run.endText=RUN_NOT_RUN[runNotRunReason(e && e.text, d.role)];
+  run.endText=RUN_NOT_RUN[runNotRunReason(e.text, d.role)];
   runNote(run, "No tools were run.");
   runPaint(run); runSetOpen(run, false); scrollDown();
 }
@@ -1060,22 +1148,16 @@ function runDelegateResult(e){
 const RUN_ITEM_STATUS = new Set(["finished","paused","stopped","running","not_run"]);
 function runRestore(it){
   const status=RUN_ITEM_STATUS.has(it.status) ? it.status : "stopped";
-  const run=runCreate({role:it.role, task:status==="not_run" ? "" : it.task, resume:it.resume, restored:true});
+  const run=runCreate({role:it.role, task:status==="not_run" ? "" : it.task, resume:it.resume,
+    restored:true, call:it.call_id});
   stream.appendChild(run.el);
   run.status=status;
-  const n=Number(it.tool_calls);
-  if(it.tool_calls!=null && Number.isFinite(n) && n>=0) run.tools=n;
-  const found=Number(it.findings_added);
-  if(Number.isFinite(found) && found>=0) run.found=found;
-  const ms=Number(it.duration_ms);
-  if(it.duration_ms!=null && Number.isFinite(ms) && ms>=0) run.duration=ms;
-  run.budget=!!it.budget_stopped;
-  run.summary=typeof it.summary==="string" && it.summary.trim() ? it.summary : null;
+  runFromReport(run, it);
   if(status==="not_run"){
     run.endText=RUN_NOT_RUN[it.reason] || RUN_NOT_RUN.refused;
     runNote(run, "No tools were run.");
   } else {
-    if(status==="stopped") run.endText=RUN_END_TEXT.stopped;
+    if(status==="stopped") run.endText=RUN_ENDED;
     runNote(run, status==="running"
       ? "Still running. What it does from now on appears below; earlier tool calls are in the Tool log."
       : RUN_RESTORED_NOTE, true);
@@ -1083,8 +1165,20 @@ function runRestore(it){
   runPaint(run); runSetOpen(run, status==="running" || status==="paused");
   return run;
 }
-/* After a reload mid-run: the restored running block receives the role's next events. */
-function runAdoptLive(run){ if(run && run.status==="running") runLive=run; }
+/* Whether the transcript's running item at `idx` is the turn running now: a turn is running, and
+   no role item and no operator message comes after it. */
+function runAdoptable(items, idx, busy){
+  if(!busy || !Array.isArray(items) || idx<0 || idx>=items.length) return false;
+  for(let k=idx+1; k<items.length; k++) if(items[k] && (items[k].t==="role" || items[k].t==="user")) return false;
+  return true;
+}
+/* After a reload mid-run: the restored running block receives the role's next events. One that
+   is not the running turn's (`ok` false) is shown as stopped. */
+function runAdoptLive(run, ok){
+  if(!run || run.status!=="running") return;
+  if(ok){ runLive=run; return; }
+  run.status="stopped"; run.endText=RUN_ENDED; runPaint(run); runSetOpen(run, false);
+}
 /* The project's findings and evidence arrived after the blocks were drawn: link again. */
 function runRepaintAll(){
   stream.querySelectorAll(".run-block").forEach(el=>{ if(el.__run && el.__run.summary) runPaint(el.__run); });
@@ -1111,9 +1205,19 @@ function runStatusLine(e){
   live.textContent=e.busy ? String(e.text||"") : "";
   live.hidden=!e.busy || !e.text;
 }
+/* A finding the running role recorded itself (its model's add_finding), not one it updated. */
 function runFinding(e){
-  if(!runLive || !e.role || e.updated || runLive.role!==String(e.role)) return;
+  if(runReplayed(e) || !runLive || !e.role || e.updated || runLive.role!==String(e.role)) return;
+  if(!runLive.foundOwn) return;
+  const f=e.finding || {};
+  if(String(f.produced_by_tool || "")!==`llm:${runLive.role}`) return;
   runLive.found++; runPaint(runLive);
+}
+/* Where a tool result goes: a role's result to that role's last card, any other to the last card
+   that is not a role's (a background job's, the single agent's). */
+function runResultCard(e){
+  if(e.role) return runLive && runLive.role===String(e.role) ? runLive.lastCard : null;
+  return cards.lastPlain || null;
 }
 document.addEventListener("click",(e)=>{
   const t=e.target && e.target.closest ? e.target : null; if(!t) return;
@@ -3988,6 +4092,9 @@ async function submitReview(body, idx){
 
 /* ---------- SSE ---------- */
 function handle(e){
+  // After a reload, the stream replays what it held: role events already in the restored run
+  // blocks (no later than the project snapshot) are not drawn twice (W3-8).
+  if(e.kind!=="finding" && typeof runReplayed==="function" && runReplayed(e)) return;
   switch(e.kind){
     case "assistant_delta": appendDelta(e.text); break;
     case "assistant_end": rgFinishAnswer(); endAssistant(); break;
@@ -4013,9 +4120,9 @@ function handle(e){
       decisionToolResult(e);
       setTcount((parseInt($("#tcount").textContent,10)||0)+1);
       if($("#view-toollog") && $("#view-toollog").classList.contains("active")) loadToollog();
-      // A role's result goes to that role's last card (a background job may have added one since).
-      const run=e.role && runLive && runLive.role===String(e.role) ? runLive : null;
-      const card=(run && run.lastCard) || cards.last; if(!card) break;
+      // A role's result goes to that role's last card (a background job may have added one
+      // since); any other result to the last card that is no role's.
+      const card=runResultCard(e); if(!card) break;
       const out=card.querySelector(".tool-out"); if(!out) break;
       out.textContent=e.text||"(no output)";
       if(e.is_error||e.denied) out.classList.add("err");
@@ -4029,7 +4136,7 @@ function handle(e){
     case "mode": if(["auto","static","dynamic"].includes(e.mode)) setMode(e.mode); break;
     case "awaiting_reload": setPendingReload(e, false); break;
     case "status": { const b=$("#status"); b.hidden=false; $("#statusText").textContent=e.text; b.classList.toggle("busy",!!e.busy); runStatusLine(e); break; }
-    case "error": runClose("failed"); addMsg("assistant",e.text); setIdle(); break;
+    case "error": runClose("failed"); runDelegate=null; addMsg("assistant",e.text); setIdle(); break;
     case "stopped": if(e.turn_cancelled!==false) runClose("stopped"); addNote("Turn stopped.","warn"); decisionsTurnOver(e.turn_cancelled!==false, eventTime(e)); setIdle(); break;
     case "user_message": {
       // A new turn answers the pause the last one ended on, whoever sent it (W3-5).
@@ -4656,7 +4763,7 @@ $("#decisionPill")?.addEventListener("click", openDecisionDrawer);
 $("#closeDecisions")?.addEventListener("click", ()=>closeModal($("#decisionDrawer")));
 
 /* ---------- projects ---------- */
-function resetChat(){ stream.innerHTML=EMPTY_HTML; currentAssistant=null; cards.last=null; runLive=null; runDelegate=null; }
+function resetChat(){ stream.innerHTML=EMPTY_HTML; currentAssistant=null; cards.last=null; cards.lastPlain=null; runLive=null; runDelegate=null; }
 /* A project that could not be opened never leaves a mixed state behind (the rail naming one
    project while the session, the event stream and the data are another's, so the next upload or
    chat would land in the wrong one). Either the project already open stays fully selected, or no
@@ -4755,16 +4862,22 @@ async function openProject(id){
   if(typeof applyProjectAgentMode==="function") applyProjectAgentMode(p, false);
   resetChat(); resetFindings(); if(typeof decisionsReset==="function") decisionsReset();
   const items=p.transcript||[]; if(items.length) clearEmpty();
-  let liveRun=null;
-  for(const it of items){
+  // Role events no later than this snapshot are in the blocks drawn below (W3-8).
+  if(typeof runSetAsOf==="function") runSetAsOf(p.as_of);
+  let liveRun=null, liveAt=-1;
+  for(const [idx, it] of items.entries()){
     if(it.t==="user"){ addMsg("user",it.text); lastUserText=it.text; }
     else if(it.t==="assistant") addMsg("assistant",it.text);
     else if(it.t==="tool"){ const c=addTool({tool:it.tool,args:it.args,gated:false});
       if(it.result!=null){ const o=c.querySelector(".tool-out"); o.textContent=it.result; if(it.error)o.classList.add("err");
         c.querySelector(".tool-status").textContent=it.error?"error":"ok"; } }
-    else if(it.t==="role" && typeof runRestore==="function"){ const r=runRestore(it); if(r.status==="running") liveRun=r; }
+    else if(it.t==="role" && typeof runRestore==="function"){
+      const r=runRestore(it);
+      if(r.status==="running"){ liveRun=r; liveAt=idx; }
+    }
   }
-  if(liveRun) runAdoptLive(liveRun);
+  // A running item is the running role's only while that turn runs and nothing came after it.
+  if(liveRun) runAdoptLive(liveRun, runAdoptable(items, liveAt, !!p.busy));
   // What was waiting for the analyst when the page (or the project) was opened: shown again at
   // the end of the chat, labelled "Restored after reload", and in the pill and the drawer.
   if(typeof reconcilePending==="function") reconcilePending(p.pending, !!p.busy);

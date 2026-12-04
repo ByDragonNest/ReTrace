@@ -1494,8 +1494,10 @@ button.cf-ev-id:hover{background:var(--accent);color:var(--on-accent);border-col
 .run-role{flex:none;font-family:var(--mono);font-size:var(--fs-mono);font-weight:600}
 .run-meta{flex:1;min-width:0;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .run-attn .run-meta{color:var(--gate)}
-.run-found{flex:none;font-size:var(--fs-label);font-weight:600;color:var(--ok);background:var(--ok-soft);
-  border:1px solid var(--ok-line);border-radius:var(--r-full);padding:1px var(--sp-2)}
+.run-given{flex:none;max-width:16em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  font-family:var(--mono);font-size:var(--fs-mono);color:var(--muted)}
+.run-found{flex:none;font-size:var(--fs-label);font-weight:600;color:var(--muted);background:var(--surface-2);
+  border:1px solid var(--line);border-radius:var(--r-full);padding:1px var(--sp-2)}
 .run-brief,.run-result{padding:var(--sp-2) var(--sp-4) var(--sp-3);border-top:1px solid var(--line-soft)}
 .run-label{display:flex;align-items:baseline;flex-wrap:wrap;gap:var(--sp-2);margin-bottom:var(--sp-1);
   font-size:var(--fs-label);font-weight:600;color:var(--muted)}

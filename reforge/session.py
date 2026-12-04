@@ -225,6 +225,8 @@ class Session:
         self.pending_reload: Optional[Dict[str, Any]] = None
         #: Transient, set while a role runs (`team.run_role`): the lead's brief, redacted and cut.
         self.role_task: Optional[str] = None
+        #: Transient (W3-8): the tool-log length when the running role started.
+        self._role_log_from: Optional[int] = None
         #: Transient, set while a turn runs (`agent.run_turn`): the message that started it, cut.
         self.turn_request: Optional[str] = None
         # --- ownership (slice P2-S1) -----------------------------------------------------
