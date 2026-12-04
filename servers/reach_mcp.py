@@ -34,6 +34,7 @@ from collections import OrderedDict, defaultdict, deque
 from typing import Any, Dict, List, Set, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _catalogue
 from _contract import ToolError, offload
 
 from mcp.server.fastmcp import FastMCP
@@ -71,20 +72,9 @@ BUILD_BUDGET = 840
 class _BudgetExceeded(Exception):
     """Raised from angr's progress callback to stop a build that ran past BUILD_BUDGET."""
 
-DANGEROUS = {
-    "strcpy": "CWE-120", "strcat": "CWE-120", "sprintf": "CWE-120", "vsprintf": "CWE-120",
-    "gets": "CWE-242", "memcpy": "CWE-120", "memmove": "CWE-120", "alloca": "CWE-770",
-    "wcscpy": "CWE-120", "wcscat": "CWE-120", "lstrcpyA": "CWE-120", "lstrcpyW": "CWE-120",
-    "lstrcatA": "CWE-120", "lstrcatW": "CWE-120", "swprintf": "CWE-120",
-    "system": "CWE-78", "popen": "CWE-78", "_popen": "CWE-78", "execve": "CWE-78",
-    "WinExec": "CWE-78", "CreateProcessA": "CWE-78", "CreateProcessW": "CWE-78",
-    "ShellExecuteA": "CWE-78", "ShellExecuteW": "CWE-78", "_wsystem": "CWE-78",
-    "LoadLibraryA": "CWE-427", "LoadLibraryW": "CWE-427", "LoadLibraryExA": "CWE-427",
-    "LoadLibraryExW": "CWE-427", "dlopen": "CWE-427",
-    "printf": "CWE-134", "fprintf": "CWE-134", "syslog": "CWE-134",
-    "malloc": "CWE-190", "calloc": "CWE-190", "realloc": "CWE-190", "HeapAlloc": "CWE-190",
-    "free": "CWE-415", "HeapFree": "CWE-415",
-}
+
+#: How many names a list in the reachable_sinks answer shows before it says how many it left out.
+MAX_LISTED = 40
 
 
 def _cap(s: str) -> str:
@@ -312,6 +302,12 @@ def reachable_sinks(path: str, from_entry: bool = True, max_depth: int = 12) -> 
     proves nothing, because the call may sit in dead code or in a library path the program never
     takes. Only reachable sinks are worth spending decompiler time on.
 
+    It checks every sink and privilege API in ReTrace's sink catalogue (reforge.sinks, the list
+    the engine raises leads from), each with its class and CWE, and ends with which catalogue it
+    used and how many of its sinks are absent from this binary: absent means not called here at
+    all, which is not the same as present but unreachable. Also lists the input sources present,
+    for find_input_to_sink_flow.
+
     from_entry=true starts from the entry point; false also treats every exported function as a
     root, which is what you want for a DLL."""
     ctx = _cached(path)
@@ -341,43 +337,87 @@ def reachable_sinks(path: str, from_entry: bool = True, max_depth: int = 12) -> 
         if depth < max_depth:
             queue.extend((n, depth + 1) for n in fwd.get(cur, ()))
 
-    found, unreachable = [], []
-    for name, cwe in DANGEROUS.items():
-        for addr in _resolve_targets(ctx, name):
-            callers = rev.get(addr, set())
-            entry = {"name": name, "cwe": cwe, "addr": addr,
-                     "callers": len(callers),
-                     "caller_names": sorted({_func_name(proj, c) for c in callers})[:8]}
-            (found if addr in reachable else unreachable).append(entry)
+    found, unreachable, sources = [], [], set()
+    present: Set[str] = set()
+    for addr, name, hit in _catalogued_functions(ctx):
+        if hit.role == "source":
+            sources.add(name)
+            continue
+        present.add(hit.key)
+        callers = rev.get(addr, set())
+        entry = {"name": name, "cwe": hit.cwe, "klass": hit.klass, "addr": addr,
+                 "callers": len(callers),
+                 "caller_names": sorted({_func_name(proj, c) for c in callers})[:8]}
+        (found if addr in reachable else unreachable).append(entry)
+    return _render_reachable(os.path.basename(path), from_entry, found, unreachable,
+                             sorted(sources), present)
 
-    if not found and not unreachable:
-        return ("No known sink found in the CFG.\n"
-                "If the binary is statically linked the names may be missing: try "
-                "`find_sink_imports` on the attack-surface server first, then look the addresses up "
-                "in Ghidra and use `paths_to_address`.")
 
-    lines = [f"# Reachable sinks: {os.path.basename(path)}",
+def _catalogued_functions(ctx) -> List[Tuple[int, str, Any]]:
+    """(address, name, catalogue entry) of every real function whose name the sink catalogue
+    knows - imports, PLT stubs and local functions alike - in address order. One pass over the
+    functions: each name is looked up once, A/W variants, decorations and `__imp_` included."""
+    proj, cfg = ctx["proj"], ctx["cfg"]
+    out = []
+    for addr, func in sorted(cfg.functions.items()):
+        name = func.name or ""
+        if not name or _is_synthetic(proj, addr):
+            continue
+        hit = _catalogue.CAT.lookup(name)
+        if hit is not None:
+            out.append((addr, name, hit))
+    return out
+
+
+def _listed(names: List[str]) -> str:
+    more = len(names) - MAX_LISTED
+    return ", ".join(names[:MAX_LISTED]) + (f" …and {more} more" if more > 0 else "")
+
+
+def _render_reachable(binary: str, from_entry: bool, found: List[dict], unreachable: List[dict],
+                      sources: List[str], present: Set[str]) -> str:
+    checked = _catalogue.checked_sinks()
+    absent = [e for e in checked if e.key not in present]
+    absent_engine = sum(1 for e in absent if e.engine)
+    lines = [f"# Reachable sinks: {binary}",
              f"root: {'entry point' if from_entry else 'entry point + export'}"]
+    note = _catalogue.degraded_note()
+    if note:
+        lines.append(note)
+    if not found and not unreachable:
+        lines.append("\nNo catalogue sink is called in this CFG.\n"
+                     "If the binary is statically linked the names may be missing: try "
+                     "`find_sink_imports` on the attack-surface server first, then look the "
+                     "addresses up in Ghidra and use `paths_to_address`.")
     if found:
-        by_cwe: Dict[str, List[dict]] = defaultdict(list)
+        by_cwe: Dict[Tuple[str, str], List[dict]] = defaultdict(list)
         for f in found:
-            by_cwe[f["cwe"]].append(f)
+            by_cwe[(f["cwe"], f["klass"])].append(f)
         lines.append(f"\n## 🔴 Reachable ({len(found)}) — analyse these")
-        for cwe, items in sorted(by_cwe.items()):
-            lines.append(f"\n### {cwe}")
-            for f in sorted(items, key=lambda x: -x["callers"]):
+        for (cwe, klass), items in sorted(by_cwe.items()):
+            lines.append(f"\n### {cwe} ({klass})")
+            for f in sorted(items, key=lambda x: (-x["callers"], x["name"])):
                 lines.append(f"  - **{f['name']}** @ {hex(f['addr'])} — {f['callers']} callers")
                 if f["caller_names"]:
                     lines.append(f"      from: {', '.join(f['caller_names'])}")
     if unreachable:
         lines.append(f"\n## ⚪ Not reachable ({len(unreachable)}) — probably dead code")
-        lines.append("  " + ", ".join(sorted({u['name'] for u in unreachable})))
+        lines.append("  " + _listed(sorted({u['name'] for u in unreachable})))
         lines.append("  _Present in the binary but not reachable from the chosen roots. "
                      "Do not report them without proof that they can be invoked: they may be, "
                      "through indirect calls the static CFG does not resolve._")
-    lines.append("\n⚠ The static CFG does not resolve indirect calls (function pointers, "
-                 "vtables, GetProcAddress). 'Not reachable' means 'not reachable by a "
-                 "direct route', not 'dead for certain'.")
+    if sources:
+        lines.append(f"\nInput sources in the CFG ({len(sources)}), for find_input_to_sink_flow: "
+                     + _listed(sources))
+    if found or unreachable:
+        lines.append("\n⚠ The static CFG does not resolve indirect calls (function pointers, "
+                     "vtables, GetProcAddress). 'Not reachable' means 'not reachable by a "
+                     "direct route', not 'dead for certain'.")
+    lines.append(f"\nChecked: {_catalogue.summary()}. Absent from this CFG: {len(absent)} of "
+                 f"{len(checked)} ({absent_engine} of them engine sinks): not called in this "
+                 "binary at all, which is not the same as 'not reachable'. A sink called only "
+                 "through GetProcAddress or a static copy has no name here: check it with "
+                 "paths_to_address.")
     return _cap("\n".join(lines))
 
 

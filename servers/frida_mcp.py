@@ -48,22 +48,14 @@ def _readiness() -> "str | None":
 mcp = FastMCP("frida", instructions=_readiness())
 CAP = 14000
 
-# Preset sink groups. Keyed by the vulnerability class each one evidences.
-SINK_PRESETS: Dict[str, List[str]] = {
-    "command_exec": ["CreateProcessA", "CreateProcessW", "WinExec", "ShellExecuteA",
-                     "ShellExecuteW", "ShellExecuteExW", "system", "_wsystem"],
-    "library_load": ["LoadLibraryA", "LoadLibraryW", "LoadLibraryExA", "LoadLibraryExW"],
-    "file_ops": ["CreateFileA", "CreateFileW", "DeleteFileW", "MoveFileExW", "CopyFileW",
-                 "GetTempFileNameW"],
-    "registry": ["RegOpenKeyExA", "RegOpenKeyExW", "RegQueryValueExA", "RegQueryValueExW",
-                 "RegSetValueExW"],
-    "memory_copy": ["strcpy", "strcat", "sprintf", "memcpy", "wcscpy", "lstrcpyW", "lstrcatW"],
-    "network": ["connect", "send", "recv", "WSAConnect", "InternetOpenUrlW",
-                "WinHttpSendRequest", "HttpSendRequestW"],
-    "crypto": ["CryptGenRandom", "BCryptGenRandom", "CryptCreateHash", "CryptEncrypt"],
-    "privilege": ["AdjustTokenPrivileges", "ImpersonateLoggedOnUser", "CreateProcessWithLogonW",
-                  "SetThreadToken"],
-}
+# What trace_sinks hooks: the exported spellings of each class of ReTrace's sink catalogue
+# (reforge.sinks, through `_catalogue`; W4-2), so a static lead's sink class - `exec`, `load`,
+# `mem_copy` ... - is a valid `categories` value. The older group names (command_exec,
+# library_load, file_ops, ...) still work: `_catalogue.CAT.ALIASES` maps them to classes.
+import _catalogue  # noqa: E402
+
+SINK_PRESETS: Dict[str, List[str]] = {klass: _catalogue.CAT.exports(klass)
+                                      for klass in _catalogue.CAT.CLASSES}
 
 # String-typed argument indices per API, so the agent knows what to dereference.
 STR_ARGS: Dict[str, Dict[int, str]] = {
@@ -82,6 +74,14 @@ STR_ARGS: Dict[str, Dict[int, str]] = {
     "sprintf": {0: "ptr", 1: "ansi"}, "wcscpy": {0: "ptr", 1: "utf16"},
     "lstrcpyW": {0: "ptr", 1: "utf16"}, "lstrcatW": {0: "ptr", 1: "utf16"},
     "InternetOpenUrlW": {1: "utf16"}, "HttpSendRequestW": {1: "utf16"},
+    # W4-2: the commonest sinks the catalogue added to the presets.
+    "CreateProcessAsUserA": {1: "ansi", 2: "ansi"}, "CreateProcessAsUserW": {1: "utf16", 2: "utf16"},
+    "popen": {0: "ansi", 1: "ansi"}, "_popen": {0: "ansi", 1: "ansi"}, "_wpopen": {0: "utf16"},
+    "execve": {0: "ansi"}, "execv": {0: "ansi"}, "execvp": {0: "ansi"}, "execl": {0: "ansi"},
+    "dlopen": {0: "ansi"}, "fopen": {0: "ansi", 1: "ansi"}, "_wfopen": {0: "utf16", 1: "utf16"},
+    "open": {0: "ansi"}, "_open": {0: "ansi"}, "DeleteFileA": {0: "ansi"},
+    "printf": {0: "ansi"}, "fprintf": {1: "ansi"}, "syslog": {1: "ansi"},
+    "CreateNamedPipeA": {0: "ansi"}, "CreateNamedPipeW": {0: "utf16"},
 }
 
 AGENT_JS = r"""
@@ -104,7 +104,7 @@ CFG.hooks.forEach(function (h) {
         addr = h.module ? Module.getExportByName(h.module, h.name)
                         : Module.findExportByName(null, h.name);
     } catch (e) { addr = null; }
-    if (addr === null) { return; }
+    if (addr === null) { send({ _meta: 'not_found', api: h.name }); return; }
 
     try {
         Interceptor.attach(addr, {
@@ -550,11 +550,13 @@ def _format(result: Dict[str, Any], title: str, ident: Optional[Dict[str, Any]] 
     hooked = [m["api"] for m in meta if m.get("_meta") == "hooked"]
     failed = [m for m in meta if m.get("_meta") == "hook_failed"]
     errors = [m for m in meta if m.get("_meta") == "script_error"]
+    absent = sorted({_one_line(m.get("api", "?")) for m in meta if m.get("_meta") == "not_found"})
 
     lines = [f"# {_one_line(title)}"]
     if ident:
         lines.append("instrumented: " + json.dumps(ident, ensure_ascii=True, sort_keys=True))
-    lines.append(f"hooks installed: {len(hooked)}  |  events captured: {len(events)}")
+    lines.append(f"hooks installed: {len(hooked)}  |  events captured: {len(events)}"
+                 + (f"  |  not exported at hook time: {len(absent)}" if absent else ""))
     if errors:
         lines.append(f"\n⚠ script errors: {_one_line(str(errors[0].get('error', ''))[:300])}")
     if not events:
@@ -564,6 +566,7 @@ def _format(result: Dict[str, Any], title: str, ident: Optional[Dict[str, Any]] 
         if failed:
             lines.append("failed hooks: "
                          + ", ".join(_one_line(m.get("api", "?")) for m in failed[:15]))
+        lines += _not_hooked(absent)
         return "\n".join(lines)
 
     by_api: Dict[str, List[dict]] = {}
@@ -599,7 +602,21 @@ def _format(result: Dict[str, Any], title: str, ident: Optional[Dict[str, Any]] 
         lines.append(f"\n<details>hooks not installed ({len(failed)}): "
                      + ", ".join(_one_line(m.get("api", "?")) for m in failed[:20])
                      + "</details>")
+    lines += _not_hooked(absent)
     return _cap("\n".join(lines))
+
+
+def _not_hooked(absent: List[str]) -> List[str]:
+    """The APIs no loaded module exported when the hooks went in: NOT traced, which is not the
+    same as not called. Usual for the other platform's spellings (`_popen` on Linux, `popen` on
+    Windows); for a DLL the target loads later, trace again once it is loaded."""
+    if not absent:
+        return []
+    more = f" …and {len(absent) - 25} more" if len(absent) > 25 else ""
+    return [f"\nNot traced, no loaded module exported them at hook time ({len(absent)}): "
+            + ", ".join(absent[:25]) + more
+            + ". A call to one of these was not observed, not ruled out: usual for the other "
+              "platform's spellings; for a library loaded later, attach again once it is loaded."]
 
 
 @mcp.tool()
@@ -647,18 +664,26 @@ def trace_sinks(target: str, categories: str = "command_exec,library_load,file_o
     target: an executable path (spawn=true) or a process name/PID (spawn=false). Only targets
             in the project's target roots are spawned or attached to (native executables, no
             interpreters); anything else is refused with the reason.
-    categories: comma-separated from command_exec, library_load, file_ops, registry, memory_copy,
+    categories: comma-separated sink classes of ReTrace's catalogue - the class a static lead
+                names (exec, load, file, mem_copy, unbounded, format, alloc_int, temp_file,
+                registry_write, privilege, ... ; list_sink_presets shows them all) - or the older
+                group names command_exec, library_load, file_ops, registry, memory_copy,
                 network, crypto, privilege.
-    duration: seconds to observe. backtrace: also record the calling stack (slower)."""
+    duration: seconds to observe. backtrace: also record the calling stack (slower).
+    The answer names the hooked APIs no loaded module exported: those were not traced."""
     frida, err = _frida()
     if err:
         raise ToolError(err)
 
-    cats = [c.strip() for c in categories.split(",") if c.strip()]
-    unknown = [c for c in cats if c not in SINK_PRESETS]
+    cats, unknown = _catalogue.CAT.resolve_classes(categories.split(","))
     if unknown:
         raise ToolError(f"unknown categories: {', '.join(unknown)}. "
-                        f"Valid: {', '.join(sorted(SINK_PRESETS))}")
+                        f"Valid classes: {', '.join(sorted(SINK_PRESETS))}; older group names: "
+                        f"{', '.join(sorted(_catalogue.CAT.ALIASES))}. list_sink_presets shows "
+                        "what each one hooks.")
+    if not cats:
+        raise ToolError("No category given: name at least one sink class, e.g. "
+                        "categories='exec,load'. list_sink_presets shows them all.")
     apis: List[str] = []
     for c in cats:
         apis.extend(SINK_PRESETS[c])
@@ -714,11 +739,22 @@ def trace_custom_apis(target: str, apis: str, duration: Duration = 20, spawn: bo
 
 @mcp.tool()
 def list_sink_presets() -> str:
-    """Show the available sink categories and which APIs each one hooks."""
-    lines = ["Categories available for trace_sinks:\n"]
-    for cat, apis in sorted(SINK_PRESETS.items()):
-        lines.append(f"## {cat}\n  {', '.join(apis)}")
-    return "\n".join(lines)
+    """Show the categories trace_sinks accepts and which APIs each one hooks: the classes of
+    ReTrace's sink catalogue (the class names static leads carry), with their CWE, and the older
+    group names that stand for several classes."""
+    cat = _catalogue.CAT
+    lines = ["Categories available for trace_sinks (the sink catalogue's classes):\n"]
+    note = _catalogue.degraded_note()
+    if note:
+        lines.insert(0, note)
+    for klass, apis in sorted(SINK_PRESETS.items()):
+        info = cat.CLASSES[klass]
+        what = info.cwe if info.role != "source" else "input source"
+        lines.append(f"## {klass} — {what}\n  {', '.join(apis)}")
+    lines.append("\nOlder group names: "
+                 + "; ".join(f"{a} = {', '.join(c)}" for a, c in sorted(cat.ALIASES.items())))
+    lines.append(_catalogue.summary())
+    return _cap("\n".join(lines))
 
 
 if __name__ == "__main__":

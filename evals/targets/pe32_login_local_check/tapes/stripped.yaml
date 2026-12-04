@@ -406,10 +406,15 @@ calls:
   - tool: ghidra__find_dangerous_imports
     match: any
     text: |
-      WinHttpOpen -> EXTERNAL:00000001
-      WinHttpOpenRequest -> EXTERNAL:00000003
-      memcpy -> EXTERNAL:00000010
-      fgets -> EXTERNAL:00000014
+      strncpy -> EXTERNAL:0000000f  [mem_copy, CWE-120]
+      memcpy -> EXTERNAL:00000010  [mem_copy, CWE-120]
+      printf -> EXTERNAL:00000016  [format, CWE-134]
+      snprintf -> EXTERNAL:00000017  [format, CWE-134]
+      WinHttpOpen -> EXTERNAL:00000001  [input source: http_client]
+      WinHttpSendRequest -> EXTERNAL:00000004  [input source: http_client]
+      WinHttpReceiveResponse -> EXTERNAL:00000005  [input source: http_client]
+      fgets -> EXTERNAL:00000014  [input source: file_input]
+      (checked 25 imports against ReTrace's sink catalogue; sinks: 4, input sources: 4. An import the catalogue does not list is not shown.)
   - tool: ghidra__get_function_xrefs
     args: {name: "entry"}
     text: "No references found to function: entry\n"
@@ -755,11 +760,11 @@ calls:
         return local_c;
       }
   - tool: ghidra__decompile_callers
-    args: {name: "WinHttpOpenRequest"}
+    args: {name: "WinHttpSendRequest"}
     text: |
-      # Callers of 'WinHttpOpenRequest': FUN_00401020 @ 004010d2
+      # Callers of 'WinHttpSendRequest': FUN_00401020 @ 00401106
 
-      ## Caller FUN_00401020 (call site 004010d2)
+      ## Caller FUN_00401020 (call site 00401106)
       int __cdecl FUN_00401020(wchar_t *param_1,char *param_2,char *param_3,DWORD param_4)
       {
         HINTERNET local_10;
@@ -809,6 +814,127 @@ calls:
           WinHttpCloseHandle(local_10);
         }
         return local_c;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "WinHttpReceiveResponse"}
+    text: |
+      # Callers of 'WinHttpReceiveResponse': FUN_00401020 @ 00401134
+
+      ## Caller FUN_00401020 (call site 00401134)
+      int __cdecl FUN_00401020(wchar_t *param_1,char *param_2,char *param_3,DWORD param_4)
+      {
+        HINTERNET local_10;
+        HINTERNET local_14;
+        HINTERNET local_18;
+        BOOL BVar1;
+        DWORD DVar2;
+        int local_c;
+        DWORD local_20;
+        DWORD local_1c;
+        DWORD local_24;
+
+        local_20 = 0;
+        local_1c = 0;
+        local_24 = 4;
+        DVar2 = strlen(param_2);
+        local_c = -1;
+        local_14 = (HINTERNET)0x0;
+        local_18 = (HINTERNET)0x0;
+        local_10 = WinHttpOpen(L"FieldDesk/4.2",0,(LPCWSTR)0x0,(LPCWSTR)0x0,0);
+        if (local_10 != (HINTERNET)0x0) {
+          local_14 = WinHttpConnect(local_10,L"dispatch.fielddesk.example.test",0x1bb,0);
+          if (local_14 != (HINTERNET)0x0) {
+            local_18 = WinHttpOpenRequest(local_14,L"POST",param_1,(LPCWSTR)0x0,(LPCWSTR)0x0,(LPCWSTR *)0x0,
+                                     0x800000);
+            if (local_18 != (HINTERNET)0x0) {
+              BVar1 = WinHttpSendRequest(local_18,L"Content-Type: application/json\r\n",0xffffffff,param_2,DVar2,
+                                      DVar2,0);
+              if ((BVar1 != 0) && (BVar1 = WinHttpReceiveResponse(local_18,(LPVOID)0x0), BVar1 != 0)) {
+                WinHttpQueryHeaders(local_18,0x20000013,(LPCWSTR)0x0,&local_1c,&local_24,(LPDWORD)0x0);
+                BVar1 = WinHttpReadData(local_18,param_3,param_4 - 1,&local_20);
+                if (BVar1 != 0) {
+                  param_3[local_20] = '\0';
+                  local_c = local_1c;
+                }
+              }
+            }
+          }
+        }
+        if (local_18 != (HINTERNET)0x0) {
+          WinHttpCloseHandle(local_18);
+        }
+        if (local_14 != (HINTERNET)0x0) {
+          WinHttpCloseHandle(local_14);
+        }
+        if (local_10 != (HINTERNET)0x0) {
+          WinHttpCloseHandle(local_10);
+        }
+        return local_c;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "strncpy"}
+    text: |
+      # Callers of 'strncpy': FUN_00401600 @ 004016c9
+
+      ## Caller FUN_00401600 (call site 004016c9)
+      int __cdecl FUN_00401600(void)
+      {
+        int iVar1;
+        ulong uVar2;
+        char *pcVar3;
+        int iVar4;
+        char local_70 [16];
+        char local_60 [32];
+        char local_40 [64];
+
+        puts("FieldDesk console 4.2");
+        iVar1 = FUN_00401230("Operator: ",local_60,0x20);
+        if ((iVar1 == 0) || (iVar1 = FUN_004011e0(local_60), iVar1 == 0)) {
+          return 1;
+        }
+        iVar1 = FUN_00401230("PIN: ",local_70,0x10);
+        if (iVar1 == 0) {
+          return 1;
+        }
+        iVar1 = FUN_004012a0(local_60,local_70);
+        if (iVar1 == 0) {
+          return 2;
+        }
+        pcVar3 = local_70;
+        iVar4 = 0x10;
+        do {
+          *pcVar3 = '\0';
+          pcVar3 = pcVar3 + 1;
+          iVar4 = iVar4 + -1;
+        } while (iVar4 != 0);
+        strncpy(DAT_00403080,local_60,0x1f);
+        while (iVar1 = FUN_00401230("> ",local_40,0x40), iVar1 != 0) {
+          iVar1 = strncmp(local_40,"void ",5);
+          if (iVar1 == 0) {
+            uVar2 = strtoul(local_40 + 5,(char **)0x0,10);
+            FUN_004014d0(uVar2);
+          }
+          else {
+            iVar1 = strncmp(local_40,"override ",9);
+            if (iVar1 == 0) {
+              FUN_00401480(local_40 + 9);
+            }
+            else {
+              iVar1 = strcmp(local_40,"list");
+              if (iVar1 == 0) {
+                FUN_00401580();
+              }
+              else {
+                iVar1 = strcmp(local_40,"quit");
+                if (iVar1 == 0) {
+                  return 0;
+                }
+                puts("Commands: list, void <id>, override <code>, quit");
+              }
+            }
+          }
+        }
+        return 0;
       }
   - tool: ghidra__decompile_callers
     args: {name: "memcpy"}
@@ -882,6 +1008,118 @@ calls:
         sVar2 = strcspn(param_2,"\r\n");
         param_2[sVar2] = '\0';
         return 1;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "printf"}
+    text: |
+      # Callers of 'printf': FUN_004014d0 @ 00401569
+
+      ## Caller FUN_004014d0 (call site 00401569)
+      int __cdecl FUN_004014d0(ulong param_1)
+      {
+        int iVar1;
+        char local_1e4 [224];
+        char local_104 [256];
+
+        if (DAT_004030a0 == 0) {
+          puts("Voiding an order needs a supervisor override.");
+          return 0;
+        }
+        snprintf(local_1e4,0xe0,"{\"order\":%lu,\"token\":\"%s\",\"override\":true}",param_1,DAT_00403000);
+        iVar1 = FUN_00401020(L"/api/v2/orders/void",local_1e4,local_104,0x100);
+        if (iVar1 != 200) {
+          puts("The server did not void the order.");
+          return 0;
+        }
+        printf("Order %lu voided.\n",param_1);
+        return 1;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "snprintf"}
+    text: |
+      # Callers of 'snprintf': FUN_004012a0 @ 0040131a, FUN_004014d0 @ 00401518, FUN_00401580 @ 004015a3
+
+      ## Caller FUN_004012a0 (call site 0040131a)
+      int __cdecl FUN_004012a0(char *param_1,char *param_2)
+      {
+        size_t sVar1;
+        size_t sVar2;
+        int iVar3;
+        char *pcVar4;
+        char *pcVar5;
+        int iVar6;
+        char local_2ac [160];
+        char local_20c [512];
+
+        sVar1 = strlen(param_2);
+        if ((sVar1 - 4 < 5) && (sVar2 = strspn(param_2,"0123456789"), sVar2 == sVar1)) {
+          snprintf(local_2ac,0xa0,"{\"operator\":\"%s\",\"pin\":\"%s\"}",param_1,param_2);
+          iVar3 = FUN_00401020(L"/api/v2/session",local_2ac,local_20c,0x200);
+          pcVar5 = local_2ac;
+          iVar6 = 0xa0;
+          do {
+            *pcVar5 = '\0';
+            pcVar5 = pcVar5 + 1;
+            iVar6 = iVar6 + -1;
+          } while (iVar6 != 0);
+          if (iVar3 == 200) {
+            pcVar4 = strstr(local_20c,"\"token\":\"");
+            if (pcVar4 == (char *)0x0) {
+              return 0;
+            }
+            sVar1 = strcspn(pcVar4 + 9,"\"");
+            if (sVar1 - 1 < 0x7f) {
+              memcpy(DAT_00403000,pcVar4 + 9,sVar1);
+              DAT_00403000[sVar1] = '\0';
+              return 1;
+            }
+            return 0;
+          }
+          puts("Sign-in refused by the dispatch server.");
+        }
+        else {
+          puts("The PIN is 4 to 8 digits.");
+        }
+        return 0;
+      }
+
+      ## Caller FUN_004014d0 (call site 00401518)
+      int __cdecl FUN_004014d0(ulong param_1)
+      {
+        int iVar1;
+        char local_1e4 [224];
+        char local_104 [256];
+
+        if (DAT_004030a0 == 0) {
+          puts("Voiding an order needs a supervisor override.");
+          return 0;
+        }
+        snprintf(local_1e4,0xe0,"{\"order\":%lu,\"token\":\"%s\",\"override\":true}",param_1,DAT_00403000);
+        iVar1 = FUN_00401020(L"/api/v2/orders/void",local_1e4,local_104,0x100);
+        if (iVar1 != 200) {
+          puts("The server did not void the order.");
+          return 0;
+        }
+        printf("Order %lu voided.\n",param_1);
+        return 1;
+      }
+
+      ## Caller FUN_00401580 (call site 004015a3)
+      void FUN_00401580(void)
+      {
+        int iVar1;
+        char local_8c4 [192];
+        char local_804 [2048];
+
+        snprintf(local_8c4,0xc0,"{\"token\":\"%s\",\"state\":\"open\"}",DAT_00403000);
+        iVar1 = FUN_00401020(L"/api/v2/orders/list",local_8c4,local_804,0x800);
+        if (iVar1 == 200) {
+          puts(local_804);
+        }
+        else {
+          puts("Could not fetch the order list.");
+        }
+        return;
       }
   - tool: ghidra__decompile_callers
     args: {name: "FUN_00401020"}

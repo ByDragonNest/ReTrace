@@ -353,10 +353,14 @@ calls:
   - tool: ghidra__find_dangerous_imports
     match: any
     text: |
-      memcpy -> EXTERNAL:00000008
-      strcpy -> EXTERNAL:00000009
-      fopen_s -> EXTERNAL:00000011
-      fgets -> EXTERNAL:00000012
+      memmove -> EXTERNAL:00000006  [mem_copy, CWE-120]
+      memcpy -> EXTERNAL:00000008  [mem_copy, CWE-120]
+      strcpy -> EXTERNAL:00000009  [mem_copy, CWE-120]
+      fopen_s -> EXTERNAL:00000011  [file, CWE-22]
+      fprintf -> EXTERNAL:00000014  [format, CWE-134]
+      printf -> EXTERNAL:00000016  [format, CWE-134]
+      fgets -> EXTERNAL:00000012  [input source: file_input]
+      (checked 24 imports against ReTrace's sink catalogue; sinks: 6, input sources: 1. An import the catalogue does not list is not shown.)
   - tool: ghidra__get_function_xrefs
     args: {name: "mainCRTStartup"}
     text: "No references found to function: mainCRTStartup\n"
@@ -558,6 +562,36 @@ calls:
     args: {address: "0x140002124"}
     text: "From 1400016b8 in main [DATA]\n"
   - tool: ghidra__decompile_callers
+    args: {name: "memmove"}
+    text: |
+      # Callers of 'memmove': conf_trim @ 14000107f
+
+      ## Caller conf_trim (call site 14000107f)
+      void conf_trim(char *s)
+      {
+        char c;
+        char *start;
+        char *end;
+        size_t n;
+
+        start = s;
+        for (c = *s; (c == ' ' || (c == '\t')); c = *start) {
+          start = start + 1;
+        }
+        if (start != s) {
+          n = strlen(start);
+          memmove(s,start,n + 1);
+        }
+        n = strlen(s);
+        end = s + n;
+        while ((s < end &&
+               (((c = end[-1], c == ' ' || (c == '\t')) || ((c == '\r' || (c == '\n'))))))) {
+          end[-1] = '\0';
+          end = end + -1;
+        }
+        return;
+      }
+  - tool: ghidra__decompile_callers
     args: {name: "memcpy"}
     text: |
       # Callers of 'memcpy': conf_set_display_name @ 14000122e
@@ -696,6 +730,69 @@ calls:
         }
         fclose(f);
         return bad;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "fprintf"}
+    text: |
+      # Callers of 'fprintf': conf_load @ 14000156e
+
+      ## Caller conf_load (call site 14000156e)
+      int conf_load(char *path,agent_conf *conf)
+      {
+        errno_t err;
+        char *got;
+        char *eq;
+        int ok;
+        FILE *stream;
+        int lineno;
+        int bad;
+        FILE *f;
+        char line [512];
+
+        lineno = 0;
+        bad = 0;
+        err = fopen_s(&f,path,"r");
+        if (err != 0) {
+          return -1;
+        }
+        while (got = fgets(line,0x200,f), got != (char *)0x0) {
+          lineno = lineno + 1;
+          conf_trim(line);
+          if (((line[0] != '\0') && (line[0] != '#')) && (line[0] != ';')) {
+            eq = strchr(line,0x3d);
+            if (eq == (char *)0x0) {
+              bad = bad + 1;
+            }
+            else {
+              *eq = '\0';
+              conf_trim(line);
+              conf_trim(eq + 1);
+              ok = conf_apply(conf,line,eq + 1);
+              if (ok == 0) {
+                stream = __acrt_iob_func(2);
+                fprintf(stream,"agent.conf:%d: setting ignored\n",lineno);
+                bad = bad + 1;
+              }
+            }
+          }
+        }
+        fclose(f);
+        return bad;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "printf"}
+    text: |
+      # Callers of 'printf': agent_report @ 1400015c4
+
+      ## Caller agent_report (call site 1400015c4)
+      void agent_report(agent_conf *conf)
+      {
+        printf("%s: every %u s",conf->display_name,(ulonglong)conf->interval_s);
+        if (conf->proxy_host[0] != '\0') {
+          printf(", proxy %s:%u",conf->proxy_host,(ulonglong)conf->proxy_port);
+        }
+        putchar(10);
+        return;
       }
   - tool: ghidra__decompile_callers
     args: {name: "strncpy_s"}

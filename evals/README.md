@@ -464,6 +464,23 @@ counters (its tape does not model the debuggee).
 - Sample: one deterministic run per policy. These counters gate the product's pause and
   approval logic, not a model; how often a live model sidesteps the check needs live repeats.
 
+## Measured: W4-2 one sink catalogue (the bridge's find_dangerous_imports)
+
+The bridge's `find_dangerous_imports` now reads `reforge.sinks` (exact names, each line tagged
+`[class, CWE]` or `[input source: class]`, a closing "checked N imports" line) instead of 28
+substrings, and `corpus.py` renders the tapes with the same code (`servers/_catalogue.py`), so the
+five corpus targets' tapes were re-authored. Substring false positives gone from the tapes:
+GetSystemTime, GetSystemDirectoryW, GetStdHandle (`gets`), WinHttpOpenRequest (`popen`); fgets
+is now an input source, not a sink. Engine sinks the old filter missed, now shown: printf,
+fprintf, wprintf, snprintf, strncpy, memmove. `decompile_callers` is taped for every name the
+answer lists.
+
+- Against the previous committed baselines (scripted and sequence replay, 23 paired runs): no
+  gated metric moved; request tokens per step +21 mean, +23 max (the added lines). Strict replay
+  stopped at turn 2 on the corpus scenarios (the tool result differs), so the cassettes and both
+  baselines were re-recorded once; compared with the previous baselines, only those two token
+  metrics differ.
+
 ## Live baseline (advisory)
 
 **Status: recorded at 4,096 served context; superseded after W2-15.** It is kept as the record

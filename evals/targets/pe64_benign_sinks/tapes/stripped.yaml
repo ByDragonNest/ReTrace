@@ -332,11 +332,14 @@ calls:
   - tool: ghidra__find_dangerous_imports
     match: any
     text: |
-      GetSystemTime -> EXTERNAL:00000001
-      CreateProcessW -> EXTERNAL:00000002
-      LoadLibraryExW -> EXTERNAL:00000006
-      memcpy -> EXTERNAL:00000008
-      fopen_s -> EXTERNAL:00000013
+      CreateProcessW -> EXTERNAL:00000002  [exec, CWE-78]
+      LoadLibraryExW -> EXTERNAL:00000006  [load, CWE-427]
+      memcpy -> EXTERNAL:00000008  [mem_copy, CWE-120]
+      snprintf -> EXTERNAL:00000011  [format, CWE-134]
+      fopen_s -> EXTERNAL:00000013  [file, CWE-22]
+      printf -> EXTERNAL:00000018  [format, CWE-134]
+      fread -> EXTERNAL:00000014  [input source: file_input]
+      (checked 27 imports against ReTrace's sink catalogue; sinks: 6, input sources: 1. An import the catalogue does not list is not shown.)
   - tool: ghidra__get_function_xrefs
     args: {name: "entry"}
     text: "No references found to function: entry\n"
@@ -555,22 +558,6 @@ calls:
       From 1400013c7 in FUN_140001310 [READ]
       From 1400013e4 in FUN_140001310 [READ]
   - tool: ghidra__decompile_callers
-    args: {name: "GetSystemTime"}
-    text: |
-      # Callers of 'GetSystemTime': FUN_140001080 @ 1400010a7
-
-      ## Caller FUN_140001080 (call site 1400010a7)
-      void FUN_140001080(char *param_1,size_t param_2,char *param_3,char *param_4)
-      {
-        _SYSTEMTIME local_18;
-
-        GetSystemTime(&local_18);
-        snprintf(param_1,param_2,"%04u-%02u-%02uT%02u:%02u:%02uZ [%s] %s",(ulonglong)local_18.wYear,
-                 (ulonglong)local_18.wMonth,(ulonglong)local_18.wDay,(ulonglong)local_18.wHour,(ulonglong)local_18.wMinute,
-                 (ulonglong)local_18.wSecond,param_3,param_4);
-        return;
-      }
-  - tool: ghidra__decompile_callers
     args: {name: "CreateProcessW"}
     text: |
       # Callers of 'CreateProcessW': FUN_140001310 @ 1400013ff
@@ -639,6 +626,42 @@ calls:
         return (int)param_4;
       }
   - tool: ghidra__decompile_callers
+    args: {name: "snprintf"}
+    text: |
+      # Callers of 'snprintf': FUN_140001080 @ 1400010b0, FUN_140001180 @ 1400011c5
+
+      ## Caller FUN_140001080 (call site 1400010b0)
+      void FUN_140001080(char *param_1,size_t param_2,char *param_3,char *param_4)
+      {
+        _SYSTEMTIME local_18;
+
+        GetSystemTime(&local_18);
+        snprintf(param_1,param_2,"%04u-%02u-%02uT%02u:%02u:%02uZ [%s] %s",(ulonglong)local_18.wYear,
+                 (ulonglong)local_18.wMonth,(ulonglong)local_18.wDay,(ulonglong)local_18.wHour,(ulonglong)local_18.wMinute,
+                 (ulonglong)local_18.wSecond,param_3,param_4);
+        return;
+      }
+
+      ## Caller FUN_140001180 (call site 1400011c5)
+      FILE * FUN_140001180(char *param_1)
+      {
+        int iVar1;
+        int iVar2;
+        errno_t eVar3;
+        FILE *local_118;
+        char local_110 [264];
+
+        local_118 = (FILE *)0x0;
+        iVar1 = FUN_140001110(param_1);
+        if (iVar1 != 0) {
+          iVar2 = snprintf(local_110,0x104,"%s\\%s","C:\\ProgramData\\Logship\\spool",param_1);
+          if ((iVar2 < 0x104) && (eVar3 = fopen_s(&local_118,local_110,"rb"), eVar3 == 0)) {
+            return local_118;
+          }
+        }
+        return (FILE *)0x0;
+      }
+  - tool: ghidra__decompile_callers
     args: {name: "fopen_s"}
     text: |
       # Callers of 'fopen_s': FUN_140001180 @ 1400011eb
@@ -661,6 +684,87 @@ calls:
           }
         }
         return (FILE *)0x0;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "fread"}
+    text: |
+      # Callers of 'fread': FUN_140001210 @ 140001285
+
+      ## Caller FUN_140001210 (call site 140001285)
+      int FUN_140001210(char *param_1,char *param_2,size_t param_3)
+      {
+        FILE *_File;
+        size_t sVar1;
+        int iVar2;
+        int local_1018;
+        uint local_1014;
+        char local_1010 [4096];
+
+        _File = FUN_140001180(param_1);
+        if (_File == (FILE *)0x0) {
+          return -1;
+        }
+        iVar2 = -1;
+        sVar1 = fread(&local_1018,8,1,_File);
+        if ((((sVar1 == 1) && (local_1018 == 0x3142534c)) && (local_1014 < 0x1001)) &&
+           (sVar1 = fread(local_1010,1,(ulonglong)local_1014,_File), sVar1 == local_1014)) {
+          iVar2 = FUN_140001040(param_2,param_3,local_1010,(ulonglong)local_1014);
+        }
+        fclose(_File);
+        return iVar2;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "printf"}
+    text: |
+      # Callers of 'printf': FUN_1400014f0 @ 140001689
+
+      ## Caller FUN_1400014f0 (call site 140001689)
+      int FUN_1400014f0(int param_1,char **param_2)
+      {
+        int iVar1;
+        int iVar2;
+        HMODULE pHVar3;
+        FILE *_File;
+        int iVar4;
+        char *pcVar5;
+        char *pcVar6;
+        char local_2a48 [32];
+        wchar_t local_2a28 [32];
+        char local_29e8 [600];
+        char local_2038 [8192];
+
+        pcVar6 = "default";
+        if (2 < param_1) {
+          pcVar6 = param_2[2];
+        }
+        FUN_1400014d0(local_2a48,0x20,pcVar6);
+        if ((1 < param_1) && (iVar1 = strncmp(param_2[1],"--export=",9), iVar1 == 0)) {
+          iVar2 = MultiByteToWideChar(0xfde9,0,param_2[1] + 9,-1,local_2a28,0x20);
+          if (iVar2 == 0) {
+            return 1;
+          }
+          iVar2 = FUN_140001310(local_2a28);
+          return (uint)(iVar2 == 0) * 2;
+        }
+        pHVar3 = FUN_1400014b0();
+        if (pHVar3 == (HMODULE)0x0) {
+          _File = __acrt_iob_func(2);
+          fputs("cabinet.dll unavailable: shipping uncompressed.\n",_File);
+        }
+        pcVar5 = "current.lsb";
+        if (1 < param_1) {
+          pcVar5 = param_2[1];
+        }
+        iVar4 = FUN_140001210(pcVar5,local_2038,0x2000);
+        if (iVar4 < 0) {
+          _File = __acrt_iob_func(2);
+          fputs("No batch to ship.\n",_File);
+          return 1;
+        }
+        FUN_140001080(local_29e8,600,"info",local_2a48);
+        puts(local_29e8);
+        printf("%d byte(s) ready\n",iVar4);
+        return 0;
       }
   - tool: ghidra__decompile_callers
     args: {name: "strncpy_s"}

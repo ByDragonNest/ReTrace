@@ -92,6 +92,7 @@ from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Opti
 
 from . import cvss
 from .. import evidence as _ev
+from .. import sinks as _catalogue
 
 ADDRESS_IN_IMAGE = "address_in_image"
 FUNCTION_KNOWN = "function_known"
@@ -1808,10 +1809,10 @@ _FORMAT = frozenset({
     "wvsprintf", "dprintf", "vdprintf", "asprintf", "vasprintf", "syslog", "vsyslog",
     "snwprintf", "vsnwprintf", "stringcchprintf", "stringcbprintf", "stringcchvprintf",
     "stringcbvprintf", "printk", "g_printf", "g_strdup_printf"})
-_EXEC_EXTRA = frozenset({"createprocesswithlogon", "createprocesswithtoken", "posix_spawn",
-                         "posix_spawnp", "execlp", "execle", "execvpe", "wpopen", "wexecv",
-                         "wspawnv", "shellexecuteexw"})
-_LOAD_EXTRA = frozenset({"ldrloaddll", "loadpackagedlibrary"})
+#: Process-execution and library-load APIs the engine raises no lead on but the review still
+#: recognises: the catalogue column of `reforge.sinks` (W4-2: one list, not a copy here).
+_EXEC_EXTRA = _catalogue.keys("exec", engine=False)
+_LOAD_EXTRA = _catalogue.keys("load", engine=False)
 _NETWORK = frozenset({
     "recv", "recvfrom", "recvmsg", "wsarecv", "wsarecvfrom", "wsarecvmsg", "accept", "wsaaccept",
     "acceptex", "listen", "bind", "connect", "wsaconnect", "socket", "wsasocket", "wsastartup",
@@ -1821,7 +1822,7 @@ _NETWORK = frozenset({
     "urlopenblockingstream", "rpcserverlisten", "rpcserveruseprotseq", "rpcserveruseprotseqep",
     "httpreceivehttprequest", "httpreceiverequestentitybody", "websocketreceive", "ssl_read",
     "ssl_accept", "bio_read", "curl_easy_perform", "createnamedpipe"})
-_DYNAMIC_RESOLUTION = frozenset({"getprocaddress", "ldrgetprocedureaddress", "dlsym", "dlvsym"})
+_DYNAMIC_RESOLUTION = _catalogue.keys("dyn_resolve")
 #: Imports that show the C runtime is linked dynamically: a printf-family call would show too.
 _DYNAMIC_CRT = frozenset({"malloc", "free", "memset", "memcpy", "strlen", "exit", "calloc",
                           "realloc", "fopen", "fclose", "fwrite", "initterm", "p___argv",
