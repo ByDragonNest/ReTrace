@@ -1344,6 +1344,7 @@ button.cf-ev-id:hover{background:var(--accent);color:var(--on-accent);border-col
 .pause-item .ap-flag{color:var(--accent)}
 .pause-reason,.pause-plan{font-size:var(--fs-sm);line-height:var(--lh-relaxed);color:var(--text)}
 .pause-reason{color:var(--muted)}
+.pause-hint{font-size:var(--fs-sm);line-height:var(--lh-relaxed);color:var(--text);font-weight:500}
 .reload-wait .rw-actions{display:flex;margin-top:var(--sp-2)}
 .reload-wait .rw-status{color:var(--text)!important;font-size:var(--fs-sm)}
 @media (max-width:640px){.decision-pill{padding:0 var(--sp-2)}}

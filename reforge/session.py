@@ -307,17 +307,19 @@ class Session:
         self.pending[approval_id] = fut
         self.pending_meta[approval_id] = {"tool": tool, "risk_class": risk_class}
         limit = float(timeout) if timeout and float(timeout) > 0 else None
+        requested_at = time.time()
+        # `requested_at` rides on the event too: a tab compares it with the project's pending
+        # list to tell the same request replayed from a newer one (W3-5).
         card = {"approval_id": approval_id, "tool": tool, "args": args, "reason": reason,
                 "risk_class": risk_class, "consequence": consequence, "risk_level": risk_level,
                 "provenance": dict(provenance or {}),
                 **({"target_name": target_name} if target_name else {}),
                 **({"target_identity": dict(target_identity)} if target_identity else {}),
                 **({"expires_in_s": int(limit)} if limit else {}),
+                "requested_at": requested_at,
                 **self.requester()}
-        requested_at = time.time()
         self.pending_info[approval_id] = {
-            **card, "requested_at": requested_at,
-            **({"expires_at": requested_at + limit} if limit else {})}
+            **card, **({"expires_at": requested_at + limit} if limit else {})}
         try:
             await self.emit("awaiting_approval", **card)
             if limit is None:
@@ -344,7 +346,8 @@ class Session:
     def pending_view(self) -> Dict[str, Any]:
         """The decisions waiting for the analyst (W3-5), newest first: the open approvals as
         their cards show them, with the time left recomputed now, and the pause the last turn
-        ended on (or None)."""
+        ended on (or None). `as_of` is the server's clock when the list was read: an approval a
+        tab holds that is older than that and not listed has been answered or withdrawn."""
         now = time.time()
         approvals = []
         for approval_id, info in list(self.pending_info.items()):
@@ -358,19 +361,23 @@ class Session:
             approvals.append(row)
         approvals.sort(key=lambda r: r.get("requested_at") or 0, reverse=True)
         return {"approvals": approvals,
-                "reload": dict(self.pending_reload) if self.pending_reload else None}
+                "reload": dict(self.pending_reload) if self.pending_reload else None,
+                "as_of": now}
 
-    def clear_pending(self) -> List[str]:
-        """Stop (W3-5): withdraw every open approval, so a late click finds nothing to answer,
-        and the pause. Returns the withdrawn approval ids."""
-        withdrawn = list(self.pending_info)
+    def clear_pending(self, *, pause: bool = False) -> List[str]:
+        """Stop (W3-5): withdraw every open approval, so a late click finds nothing to answer.
+        Returns the withdrawn approval ids: only those still open, never one already answered
+        whose waiter has not run yet. `pause`: also drop the pause the last turn ended on (only
+        when Stop actually cancelled a turn; a Stop with nothing running leaves it waiting)."""
+        withdrawn = []
         for approval_id, fut in list(self.pending.items()):
-            if not fut.done():
-                fut.cancel()
-            if approval_id not in withdrawn:
-                withdrawn.append(approval_id)
+            if fut.done():
+                continue
+            fut.cancel()
+            withdrawn.append(approval_id)
         self.pending_info.clear()
-        self.pending_reload = None
+        if pause:
+            self.pending_reload = None
         return withdrawn
 
     def deny_pending(self, predicate) -> List[str]:
