@@ -1476,6 +1476,48 @@ button.cf-ev-id:hover{background:var(--accent);color:var(--on-accent);border-col
   transition:background var(--dur-fast) var(--ease),color var(--dur-fast) var(--ease)}
 .ev-ref:hover{background:var(--accent);color:var(--on-accent);border-color:transparent}
 
+/* ── team mode: one block per role run (W3-8) ───────────────────────────
+   Header (role, status, tool calls, duration, findings) is the toggle; the brief
+   and the result stay visible, the body (tool cards, messages) folds.        */
+/* flex:none: an item of the stream's column that clips its overflow would otherwise shrink */
+.run-block{flex:none;display:flex;flex-direction:column;overflow:hidden;
+  background:var(--surface);border:1px solid var(--line);border-radius:var(--r-md)}
+.run-block.run-attn{border-color:var(--gate-line)}
+.run-head{display:flex;align-items:center;gap:var(--sp-2);width:100%;min-height:44px;
+  padding:var(--sp-3) var(--sp-4);background:transparent;border:0;color:var(--text);
+  font-size:var(--fs-sm);text-align:left;cursor:pointer;
+  transition:background var(--dur-fast) var(--ease)}
+.run-head:hover{background:var(--surface-2)}
+.run-attn .run-head{background:var(--gate-soft)}
+.run-chev{flex:none;display:flex;color:var(--muted);transition:transform var(--dur-fast) var(--ease)}
+.run-block.run-open .run-chev{transform:rotate(90deg)}
+.run-role{flex:none;font-family:var(--mono);font-size:var(--fs-mono);font-weight:600}
+.run-meta{flex:1;min-width:0;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.run-attn .run-meta{color:var(--gate)}
+.run-found{flex:none;font-size:var(--fs-label);font-weight:600;color:var(--ok);background:var(--ok-soft);
+  border:1px solid var(--ok-line);border-radius:var(--r-full);padding:1px var(--sp-2)}
+.run-brief,.run-result{padding:var(--sp-2) var(--sp-4) var(--sp-3);border-top:1px solid var(--line-soft)}
+.run-label{display:flex;align-items:baseline;flex-wrap:wrap;gap:var(--sp-2);margin-bottom:var(--sp-1);
+  font-size:var(--fs-label);font-weight:600;color:var(--muted)}
+.run-who{font-weight:400;color:var(--faint)}
+.run-brief-text{margin:0;font-size:var(--fs-sm);color:var(--text);white-space:pre-wrap;overflow-wrap:anywhere}
+.run-brief-text.run-clamp{display:-webkit-box;-webkit-line-clamp:3;line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.run-more{margin-top:var(--sp-1);padding:0;background:none;border:0;color:var(--accent);
+  font-size:var(--fs-label);font-weight:600;cursor:pointer}
+.run-body{display:flex;flex-direction:column;gap:var(--sp-3);padding:var(--sp-3) var(--sp-4);
+  border-top:1px solid var(--line-soft);background:var(--surface-2)}
+.run-body > *{max-width:none}
+.run-note{margin:0;font-size:var(--fs-sm);color:var(--muted)}
+.run-note .run-toollog{margin-left:var(--sp-1)}
+.run-live{margin:0;padding:var(--sp-2) var(--sp-4);border-top:1px solid var(--line-soft);
+  font-size:var(--fs-sm);color:var(--accent)}
+.run-summary{font-size:var(--fs-sm);color:var(--text);overflow-wrap:anywhere}
+.tool-role{flex:none;padding:1px var(--sp-2);border:1px solid var(--accent-line);border-radius:var(--r-xs);
+  background:var(--accent-soft);color:var(--accent);font-family:var(--mono);font-size:var(--fs-mono-sm);font-weight:600}
+/* a finding title named in a role's result opens its case file */
+.fd-ref{padding:0;background:none;border:0;color:var(--accent);font:inherit;font-weight:600;
+  text-decoration:underline;text-underline-offset:2px;cursor:pointer}
+
 /* ==========================================================================
    MARKDOWN — rendered agent output and report preview
    ========================================================================== */

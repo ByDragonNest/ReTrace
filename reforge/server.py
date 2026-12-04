@@ -2179,7 +2179,12 @@ class ProjectIn(BaseModel):
     name: str
 
 
-def _transcript(session) -> list:
+def _transcript(session, *, roles: bool = True) -> list:
+    """The chat as the SPA rebuilds it after a reload: the lead's (or the single agent's)
+    messages, and, with `roles`, one `{"t": "role"}` item per delegation in team mode (W3-8)
+    in place of the lead's `delegate` tool card, which live viewers never saw. A role's own
+    conversation is not here (it is swapped out while it runs); its report is. `roles=False`
+    is the transcript as it was before W3-8 (the external harness reads that one)."""
     items, pending = [], {}
     for m in session.messages:
         role = m.get("role")
@@ -2192,17 +2197,108 @@ def _transcript(session) -> list:
             if m.get("text"):
                 items.append({"t": "assistant", "text": m["text"]})
             for tc in m.get("tool_calls", []):
-                it = {"t": "tool", "tool": tc["name"], "args": tc.get("input", {}),
-                      "result": None, "error": False}
+                if roles and tc.get("name") == "delegate":
+                    it = {"t": "role", "_args": tc.get("input"), "_result": None}
+                else:
+                    it = {"t": "tool", "tool": tc["name"], "args": tc.get("input", {}),
+                          "result": None, "error": False}
                 items.append(it)
                 pending[tc["id"]] = it
         elif role == "tool":
             for res in m.get("results", []):
                 hit = pending.get(res["id"])
-                if hit:
+                if hit and hit["t"] == "role":
+                    hit["_result"] = str(res.get("content") or "")
+                elif hit:
                     hit["result"] = (res.get("content") or "")[:4000]
                     hit["error"] = bool(res.get("is_error"))
+    if roles:
+        _role_items(session, [it for it in items if it["t"] == "role"])
     return items
+
+
+#: How the lead's `delegate` result starts when ReTrace did not run the role (`team.run_role`,
+#: `agent._dispatch`): the reason the SPA names on a "not run" block.
+_NOT_RUN = (("Unknown role ", "unknown_role"),
+            ("A role cannot delegate to another role.", "nested"),
+            ("delegate is only available in team mode.", "no_team"))
+
+
+def _role_items(session, items: list) -> None:
+    """Fill the transcript's role items in place (W3-8), one per `delegate` call of the lead.
+
+    A delegation that ran has a report in `session.role_reports`. Reports are paired with the
+    lead's results that say the role finished or paused, from the end (the project keeps the
+    last 200 reports), by role name and in order, so the items come out in the reports' time
+    order where the delegations were. Text is redacted with the ingest profile and then cut
+    like the `role_start` event's task (500) and the report's summary (`team._SUMMARY_CAP`): a
+    report stored by an older version is served under today's rules. A delegation with no
+    result is running (the last one, while a turn runs) or was stopped; one ReTrace refused is
+    "not_run" with the reason."""
+    from . import team as _team
+
+    reports = list(getattr(session, "role_reports", None) or [])
+    log = [e for e in (getattr(session, "investigation_log", None) or [])
+           if isinstance(e, dict) and e.get("role")]
+    last_open = max((k for k, it in enumerate(items) if it["_result"] is None), default=None)
+    j = len(reports) - 1
+    for k in range(len(items) - 1, -1, -1):
+        it = items[k]
+        args = it.pop("_args", None)
+        args = args if isinstance(args, dict) else {}
+        result = it.pop("_result", None)
+        name = str(args.get("role") or "")[:64]
+        it.update({"role": name, "status": "stopped", "reason": None,
+                   "resume": args.get("resume") is True,
+                   "task": _role_text(args.get("task"), 500, session), "summary": None,
+                   "findings_added": 0, "ts": None, "duration_ms": None, "tool_calls": None,
+                   "budget_stopped": False})
+        if result is None:
+            if k == last_open and bool(getattr(session, "busy", False)):
+                it["status"] = "running"
+            continue
+        if name and result.startswith((f"[{name} finished;", f"[{name} PAUSED")):
+            it["status"] = "paused" if result.startswith(f"[{name} PAUSED") else "finished"
+            while j >= 0:
+                cand, j = reports[j], j - 1
+                if isinstance(cand, dict) and cand.get("role") == name:
+                    _fill_from_report(it, cand, log, session, _team)
+                    break
+            continue
+        it["status"] = "not_run"
+        if name and result.startswith(f"[{name} NOT RUN:"):
+            it["reason"] = "no_servers"
+        else:
+            it["reason"] = next((why for head, why in _NOT_RUN if result.startswith(head)),
+                                "refused")
+
+
+def _role_text(text, limit: int, session):
+    """Model-written text for a role item: redacted (ingest profile), then cut. None if empty."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    return agent._cut(agent._evidence_redact(text, session), limit)
+
+
+def _fill_from_report(it: dict, rep: dict, log: list, session, _team) -> None:
+    it["task"] = _role_text(rep.get("task"), 500, session) or it["task"]
+    it["summary"] = _role_text(rep.get("summary"), _team._SUMMARY_CAP, session)
+    it["status"] = "paused" if rep.get("paused") else "finished"
+    it["resume"] = rep.get("resume") is True
+    it["budget_stopped"] = bool(rep.get("budget_stopped"))
+    for key in ("findings_added", "duration_ms"):
+        value = rep.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+            it[key] = int(value)
+    ts = rep.get("ts")
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+        it["ts"] = float(ts)
+        if it["duration_ms"] is not None:
+            # The calls this role logged while it ran (`Session.log_tool` tags them).
+            start = it["ts"] - it["duration_ms"] / 1000.0 - 1.0
+            it["tool_calls"] = sum(
+                1 for e in log if e.get("role") == it["role"]
+                and isinstance(e.get("ts"), (int, float)) and start <= e["ts"] <= it["ts"])
 
 
 @app.get("/api/projects")
@@ -2298,7 +2394,7 @@ async def load_project(pid: str, request: Request):
     s = store.get(pid)
     if not s:
         raise HTTPException(404, "project not found")
-    out = _project_payload(s)
+    out = _project_payload(s, for_harness=_is_harness(actor))
     if not _is_harness(actor):
         # What is waiting for the analyst (W3-5): the open approval cards and the pause the last
         # turn ended on, so a tab that opens or reloads mid-turn shows them again. Never to the
@@ -2314,8 +2410,18 @@ def _is_harness(actor) -> bool:
     return bool(callable(is_harness) and is_harness())
 
 
-def _project_payload(s) -> dict:
+def _project_payload(s, *, for_harness: bool = False) -> dict:
+    """The project as the SPA opens it. `for_harness`: the external harness gets the transcript
+    as it was before W3-8, without the team's role items: it never renders them, and the lead's
+    `delegate` cards it already reads carry the same reports."""
+    from . import team as _team
+
+    stored = getattr(s, "agent_mode", None)
     return {"id": s.id, "name": s.name, "target_path": s.target_path, "mode": getattr(s, "mode", "auto"),
+            # The agent mode the next message runs in when the analyst does not pick one (W3-8):
+            # the project's own, else settings.agent_mode. `agent_mode_source` says which.
+            "agent_mode": _team.effective_mode(s),
+            "agent_mode_source": "project" if stored in ("single", "team") else "default",
             # The application's name as uploaded (W3-4); None when the path's own name is it.
             "target_name": getattr(s, "target_name", None),
             # Whether a turn is running right now. The SPA re-reads this whenever its event stream
@@ -2338,7 +2444,7 @@ def _project_payload(s) -> dict:
             # Pending leads (LLM-first: the analyzers' results wait for the model). Without
             # them a project with leads read "No findings yet" (W3-2).
             "leads": _leads.leads_view(s),
-            "transcript": _transcript(s)}
+            "transcript": _transcript(s, roles=not for_harness)}
 
 
 @app.get("/api/projects/{pid}/assessment")

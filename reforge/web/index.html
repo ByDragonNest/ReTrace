@@ -223,10 +223,10 @@
           <button class="modepill" data-mode="static" type="button">static</button>
           <button class="modepill" data-mode="dynamic" type="button">dynamic</button>
         </div>
-        <div class="mode-pills" title="Single = one agent with every tool. Team = a lead agent delegates focused tasks to role agents (recon, static, dynamic, validator), each with a fresh context and only its own tools; better on small local models.">
+        <div class="mode-pills" id="agentPills" title="Single = one agent with every tool. Team = a lead agent delegates focused tasks to role agents (recon, static, dynamic, validator), each with a fresh context and only its own tools; better on small local models.">
           <span class="mode-pills-label">agents:</span>
-          <button class="modepill active" data-agent="single" type="button">single</button>
-          <button class="modepill" data-agent="team" type="button">team</button>
+          <button class="modepill active" data-agent="single" type="button" aria-pressed="true">single</button>
+          <button class="modepill" data-agent="team" type="button" aria-pressed="false">team</button>
         </div>
       </div>
       <form id="composer" class="composer">

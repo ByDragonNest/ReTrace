@@ -3,6 +3,7 @@ findings, an event queue (drained by SSE), and pending approval futures.
 Projects are persisted in SQLite and mirrored to JSON files for compatibility/export.
 """
 import asyncio
+import contextvars
 import json
 import os
 import secrets
@@ -126,6 +127,26 @@ def clean_name(value: Any) -> str:
 #: How much of a role's brief or the operator's message an approval card or a pause carries (W3-5).
 REQUEST_TEXT_MAX = 300
 
+#: The role whose agent loop is running in this task, set by `team.run_role` around the role's
+#: loop and nowhere else (W3-8). A context variable, not `session.active_role` alone: an HTTP
+#: request (the analyst's review, the external harness posting a finding) or a background job
+#: that emits while a role runs is not that role's work, and runs in a context of its own.
+ROLE_CONTEXT: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar(
+    "reforge_role", default=None)
+#: The events a role's work produces, tagged with `role` while it runs (W3-8): the SPA files each
+#: tool card under the role that ran it. Every other event is as it was.
+ROLE_TAGGED_EVENTS = frozenset({"tool_call", "tool_result", "evidence", "finding"})
+
+
+def running_role(session: Any) -> Optional[str]:
+    """The name of the role whose loop is running in this task on `session`, or None (the
+    single agent, the lead, or code outside the agent loop)."""
+    name = ROLE_CONTEXT.get()
+    role = getattr(session, "active_role", None)
+    if not name or not isinstance(role, dict) or str(role.get("name") or "") != name:
+        return None
+    return name
+
 
 class Session:
     def __init__(self, sid: Optional[str] = None, name: Optional[str] = None):
@@ -243,6 +264,10 @@ class Session:
 
     async def emit(self, kind: str, **data: Any) -> None:
         event = {"kind": kind, "ts": time.time(), **data}
+        if kind in ROLE_TAGGED_EVENTS and "role" not in event:
+            name = running_role(self)
+            if name:
+                event["role"] = name
         if not self._subscribers:
             if self.events.qsize() >= self.EVENT_BACKLOG_MAX:
                 try:
@@ -424,6 +449,9 @@ class Session:
             entry["pasted"] = True
         if truncated:
             entry["truncated"] = True
+        role = running_role(self)
+        if role:
+            entry["role"] = role                  # which role ran it, in team mode (W3-8)
         if duration_ms is not None:
             try:
                 entry["duration_ms"] = max(0, int(round(float(duration_ms))))

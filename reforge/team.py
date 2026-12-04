@@ -379,6 +379,9 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
     session.mode_tools = pins
     session.last_search = []
     session.active_role = role
+    # This task's events and tool-log entries are the role's from here (W3-8): `role` on them.
+    from .session import ROLE_CONTEXT
+    role_token = ROLE_CONTEXT.set(role_name)
     # What the role was asked to do, for its approval cards and its pause (W3-5): the lead
     # model's words, redacted like the role_start event's copy.
     session.role_task = agent._cut(agent._evidence_redact(task, session), 300)
@@ -395,6 +398,7 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
          session.mode_tools, session.last_search) = saved
         session.active_role = None
         session.role_task = None
+        ROLE_CONTEXT.reset(role_token)
         raise
     paused = False
     # The role's model calls are written to the run's own `llm_usage` (one budget for the lead
@@ -415,6 +419,7 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
          session.mode_tools, session.last_search) = saved
         session.active_role = None
         session.role_task = None
+        ROLE_CONTEXT.reset(role_token)
     full = (text or "").strip() or _last_text(role_messages) or "(the role returned no summary)"
     # Redacted, then cut (never the other way round: a cut can leave a secret too short for its
     # pattern). The stored copy is the host's; the lead's copy is framed below.
