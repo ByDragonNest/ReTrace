@@ -1423,7 +1423,8 @@ class MessageIn(BaseModel):
 class ApproveIn(BaseModel):
     session_id: str
     approval_id: str
-    decision: str  # "approve" | "deny"
+    # Exactly the two answers a card offers; anything else is a 422, never read as a denial.
+    decision: Literal["approve", "deny"]
 
 
 class LocalAssistIn(BaseModel):
@@ -2754,13 +2755,15 @@ async def stop(body: StopIn, request: Request):
     cancelled = t is not None and not t.done()
     if t is not None and cancelled:
         t.cancel()
-    # The open approval cards and the pause go with the turn (W3-5), now rather than when the
-    # cancelled turn next runs: a late click finds nothing, a reload shows nothing waiting.
-    withdrawn = session.clear_pending()
+    # The open approval cards go with the turn (W3-5), now rather than when the cancelled turn
+    # next runs: a late click finds nothing, a reload shows nothing waiting. The pause the last
+    # turn ended on goes only when a turn was actually cancelled: a Stop with nothing running
+    # (another tab, a script) must not throw away what the analyst still has to do.
+    withdrawn = session.clear_pending(pause=cancelled)
     session.busy = False
     for approval_id in withdrawn:
         await session.emit("approval_resolved", approval_id=approval_id, decision="withdrawn")
-    await session.emit("stopped")
+    await session.emit("stopped", turn_cancelled=cancelled)
     await session.emit("status", text="Ready", busy=False)
     await session.emit("done")
     return {"stopped": cancelled}

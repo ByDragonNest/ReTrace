@@ -690,8 +690,10 @@ keyboard focus, so a stray Enter can never authorize a state-changing action.
 **Decisions waiting for you.** An open approval, or a role paused for you to reload or relaunch
 the target, lights a *Waiting for you · N* pill in the top bar (every view), a badge on Assistant
 and a `(N) ` prefix in the tab title. The pill opens a drawer with the same cards (who asked, for
-what, why approval is needed) and Approve / Deny, or *I've done it, resume* for a pause; deciding
-there or in the chat resolves both. The project payload (`GET /api/projects/{pid}`) carries the
+what, why approval is needed) and Approve / Deny, or for a pause the same instruction as the chat
+card and *I've reloaded the target, resume* / *I've done these steps, resume*; deciding there or
+in the chat resolves both. A Stop withdraws the open approvals; it ends a pause only when it
+actually cancelled a running turn. The project payload (`GET /api/projects/{pid}`) carries the
 open items as `pending`, so a reloaded tab shows them again; the external harness never gets it.
 A card says *executed* only once the call's own result has arrived.
 
