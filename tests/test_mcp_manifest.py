@@ -73,10 +73,7 @@ NOT_SCANNED: Dict[str, str] = {
 #: target. The program must be resolved by the server (`_toolpath`, `shutil.which`, a literal),
 #: not taken from an argument; the scan enforces that part.
 RUNS_A_FIXED_TOOL: Dict[Tuple[str, str], str] = {
-    ("tshark", "tshark_protocols"): "runs tshark on a capture file",
-    ("tshark", "tshark_http"): "runs tshark on a capture file",
-    ("tshark", "tshark_dns"): "runs tshark on a capture file",
-    ("tshark", "tshark_conversations"): "runs tshark on a capture file",
+    ("tshark", "transport_security_audit"): "runs tshark on a capture file",
     ("sbom", "generate_sbom"): "runs syft, which reads the target and never executes it",
     ("sbom", "scan_vulnerabilities"): "runs grype, which reads the target and never executes it",
     ("sbom", "check_sbom_setup"): "runs `syft version`, `grype version`, `grype db status`",

@@ -616,15 +616,19 @@ NOTHING_OBSERVED = [
                            "dynamically through GetProcAddress, or it has anti-hooking protection."),
     ("frida__list_sink_presets", "Categories available for trace_sinks:\n\n## command_exec\n  "
                                  "CreateProcessW, WinExec"),
-    # tshark
-    ("tshark__tshark_http", 'tshark: The file "C:\\cap.pcap" doesn\'t exist.'),
-    ("tshark__tshark_http", "tshark: timeout after 120s"),
-    ("tshark__tshark_http", "tshark: error: [WinError 2] The system cannot find the file specified"),
-    ("tshark__tshark_dns", "tshark is not installed (install Wireshark/tshark)."),
-    ("tshark__tshark_http", "No HTTP requests."),
-    ("tshark__tshark_dns", "No DNS queries."),
-    ("tshark__tshark_conversations", "================================================================"
-                                     "================\nTCP Conversations\nFilter:<No Filter>\n"),
+    # tshark (W4-3: one tool, transport_security_audit, replaced the four listing tools)
+    ("tshark__transport_security_audit", 'tshark: The file "C:\\cap.pcap" doesn\'t exist.'),
+    ("tshark__transport_security_audit", "tshark: timeout after 120s"),
+    ("tshark__transport_security_audit",
+     "tshark: error: [WinError 2] The system cannot find the file specified"),
+    ("tshark__transport_security_audit", "tshark is not installed (install Wireshark/tshark)."),
+    ("tshark__transport_security_audit",
+     "No transport-security weakness observed in cap.pcap (12 frame(s) with TCP payload read, "
+     "2 flow(s), 1 TLS ServerHello(s); excluded: 1 certificate-infrastructure flow(s) "
+     "(OCSP/CRL), 0 OS connectivity probe(s), 0 flow(s) upgraded to TLS, 0 loopback flow(s))."),
+    ("tshark__transport_security_audit", "# Transport-security audit: 0 item(s) in cap.pcap"),
+    ("tshark__transport_security_audit", "================================================================"
+                                         "================\nTCP Conversations\nFilter:<No Filter>\n"),
 ]
 
 
@@ -683,8 +687,15 @@ OBSERVED = [
     ("procmon__procmon_toctou_candidates", "# TOCTOU candidates — 1 paths (CWE-367)\n"
                                            "`C:\\Temp\\upd.exe`  (gap 4 events, 3 ops)"),
     ("fuzz__triage_crash", None),          # TRIAGE_OF_TARGET
-    ("tshark__tshark_http", "10.0.0.5|api.vendor.example|POST|/login|svc/1.0"),
-    ("tshark__tshark_dns", "update.vendor.example\nlicense.vendor.example"),
+    ("tshark__transport_security_audit",
+     "# Transport-security audit: 2 item(s) in cap.pcap\n4 frame(s) with TCP payload read\n\n"
+     "## pcap.cleartext.http_auth: Cleartext HTTP authentication (Basic credentials) (HIGH, "
+     "CWE-523, CWE-319, 1 occurrence(s))\n- #4 10.0.0.2 -> 10.0.0.5:80 (HTTP) POST "
+     "api.vendor.example/login: Authorization: Basic [REDACTED]"),
+    ("tshark__transport_security_audit",
+     "# Transport-security audit: 1 item(s) in cap.pcap\n\n## pcap.tls.weak_negotiation: Weak "
+     "TLS version or cipher suite negotiated (MEDIUM, CWE-757, CWE-326, 1 occurrence(s))\n"
+     "- #5 server 10.0.0.5:443 selected TLS 1.0"),
 ]
 FRIDA_TRACE = ("# Trace sink: svc.exe (command_exec)\nhooks installed: 9  |  events captured: 3\n"
                "\n\n## CreateProcessW — 3 calls\n  - cmd.exe /c calc\n      called from: "

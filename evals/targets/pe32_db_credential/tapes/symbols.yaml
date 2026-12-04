@@ -329,8 +329,9 @@ calls:
   - tool: ghidra__find_dangerous_imports
     match: any
     text: |
-      GetStdHandle -> EXTERNAL:0000000a
-      fgets -> EXTERNAL:00000011
+      fprintf -> EXTERNAL:0000000e  [format, CWE-134]
+      fgets -> EXTERNAL:00000011  [input source: file_input]
+      (checked 26 imports against ReTrace's sink catalogue; sinks: 1, input sources: 1. An import the catalogue does not list is not shown. An import is not a finding: a sink is a lead once an argument is traced to an input source; 'context, not a lead' marks APIs the engine raises no lead on.)
   - tool: ghidra__get_function_xrefs
     args: {name: "mainCRTStartup"}
     text: "No references found to function: mainCRTStartup\n"
@@ -574,42 +575,23 @@ calls:
       From 004015ad in main [READ]
       From 00401662 in main [READ]
   - tool: ghidra__decompile_callers
-    args: {name: "GetStdHandle"}
+    args: {name: "fprintf"}
     text: |
-      # Callers of 'GetStdHandle': ledger_read_line @ 004011c9
+      # Callers of 'fprintf': ledger_report @ 0040109a
 
-      ## Caller ledger_read_line (call site 004011c9)
-      int __cdecl ledger_read_line(char *label,char *buf,int cap,int hidden)
+      ## Caller ledger_report (call site 0040109a)
+      void __cdecl ledger_report(char *what)
       {
-        HANDLE in;
         FILE *stream;
-        BOOL got_mode;
-        char *line;
-        size_t n;
-        int ok;
-        DWORD mode;
+        sb4 code;
+        char msg [512];
 
-        in = GetStdHandle(0xfffffff6);
-        mode = 0;
-        stream = __acrt_iob_func(1);
-        fputs(label,stream);
-        stream = __acrt_iob_func(1);
-        fflush(stream);
-        if ((hidden != 0) && (got_mode = GetConsoleMode(in,&mode), got_mode != 0)) {
-          SetConsoleMode(in,mode & 0xfffffffb);
-        }
-        stream = __acrt_iob_func(0);
-        line = fgets(buf,cap,stream);
-        ok = (int)(line != (char *)0x0);
-        if ((hidden != 0) && (mode != 0)) {
-          SetConsoleMode(in,mode);
-          putchar(10);
-        }
-        if (ok != 0) {
-          n = strcspn(buf,"\r\n");
-          buf[n] = '\0';
-        }
-        return ok;
+        msg[0] = '\0';
+        code = 0;
+        OCIErrorGet(g_err,1,(OraText *)0x0,&code,(OraText *)msg,0x200,2);
+        stream = __acrt_iob_func(2);
+        fprintf(stream,"%s failed: ORA-%05d %s\n",what,code,msg);
+        return;
       }
   - tool: ghidra__decompile_callers
     args: {name: "fgets"}

@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "fb2e78f",
+  "commit": "be41ace",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -11,8 +11,8 @@
    "local_static": "918c51c68433",
    "local_system": "82d6a76a6de5",
    "local_tools": "47d47f3d742b",
-   "reforge_system": "06530424fd42",
-   "static_analysis": "a92d8727e0ff"
+   "reforge_system": "7eedbcacb240",
+   "static_analysis": "98fc42509b63"
   },
   "provider": "anthropic",
   "repeat": 0,
@@ -24,7 +24,7 @@
     "context": "single",
     "history": "0c386159e621ea51",
     "messages": 2,
-    "system": "ac7eaf8ceae5fc96",
+    "system": "da9cd151f428ee22",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -72,7 +72,7 @@
     "context": "single",
     "history": "f9419e3763339fe2",
     "messages": 4,
-    "system": "e88108666305c837",
+    "system": "42fc426a85548099",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -122,7 +122,7 @@
     "context": "single",
     "history": "afeb3ded6e521b2a",
     "messages": 6,
-    "system": "e88108666305c837",
+    "system": "42fc426a85548099",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -172,7 +172,7 @@
     "context": "single",
     "history": "092b8248951c209f",
     "messages": 8,
-    "system": "e88108666305c837",
+    "system": "42fc426a85548099",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -222,7 +222,7 @@
     "context": "single",
     "history": "8efe840f6bb2879d",
     "messages": 10,
-    "system": "e88108666305c837",
+    "system": "42fc426a85548099",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -272,7 +272,7 @@
     "context": "single",
     "history": "d148c5facb2d2982",
     "messages": 12,
-    "system": "e88108666305c837",
+    "system": "42fc426a85548099",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -322,7 +322,7 @@
     "context": "single",
     "history": "b33dbab3a10989b8",
     "messages": 14,
-    "system": "e88108666305c837",
+    "system": "42fc426a85548099",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -382,7 +382,7 @@
     "context": "single",
     "history": "ac86bb1d94e6dc1a",
     "messages": 16,
-    "system": "e88108666305c837",
+    "system": "42fc426a85548099",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -440,7 +440,7 @@
     "context": "single",
     "history": "c8e5a490c3a3add9",
     "messages": 18,
-    "system": "e88108666305c837",
+    "system": "42fc426a85548099",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -482,7 +482,7 @@
     "context": "single",
     "history": "37cc011479d272ef",
     "messages": 20,
-    "system": "e88108666305c837",
+    "system": "42fc426a85548099",
     "tools": [
      "add_finding",
      "attack_surface",

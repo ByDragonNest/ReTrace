@@ -19,17 +19,17 @@ OK, KO, WARN = "[ OK ]", "[ -- ]", "[ !! ]"
 
 # server -> (required python modules, required external executables, notes)
 SERVERS: Dict[str, Tuple[List[str], List[str], str]] = {
-    "attack_surface_mcp": (["mcp", "pefile"], [], ""),
+    "attack_surface_mcp": (["mcp", "pefile"], [], "sink catalogue from reforge.sinks"),
     "winsec_mcp":         (["mcp", "pefile"], [], "ACL/service checks on Windows only"),
     "driver_mcp":         (["mcp", "pefile"], [], "device_access_check on Windows only"),
-    "reach_mcp":          (["mcp", "angr"], [], "angr belongs in a separate venv"),
+    "reach_mcp":          (["mcp", "angr"], [], "angr belongs in a separate venv; finds reforge/ by path"),
     "fuzz_mcp":           (["mcp"], [], "gdb (Linux) or cdb (Windows) for triage"),
     "sbom_mcp":           (["mcp"], [], "needs the reforge package; syft/grype optional"),
     "frida_mcp":          (["mcp", "frida"], [], "on Windows: admin for elevated processes"),
     "procmon_mcp":        (["mcp"], [], ""),
     "x64dbg":             (["mcp", "requests"], [], "needs the HTTP plugin inside x64dbg"),
     "bridge_mcp_ghidra":  (["mcp", "requests"], [], "needs Ghidra with the GhidraMCP plugin"),
-    "tshark_mcp":         (["mcp"], ["tshark"], "only if the target talks on the network"),
+    "tshark_mcp":         (["mcp"], ["tshark"], "needs the reforge package; only if the target talks on the network"),
     "crypto_mcp":         (["mcp"], [], "needs the reforge package"),
     "hardening_mcp":      (["mcp"], [], "needs the reforge package"),
     "bindiff_mcp":        (["mcp"], [], "needs the reforge package"),
@@ -38,7 +38,7 @@ SERVERS: Dict[str, Tuple[List[str], List[str], str]] = {
 EXTERNAL = {
     "syft":    "SBOM (sbom_mcp)            — winget install Anchore.Syft",
     "grype":   "matching CVE (sbom_mcp)    — winget install Anchore.Grype",
-    "tshark":  "pcap analysis (tshark_mcp) — install Wireshark",
+    "tshark":  "transport-security audit of a pcap (tshark_mcp) — install Wireshark",
     "gdb":     "crash triage on Linux      — apt install gdb",
     "cdb":     "crash triage on Windows    — Debugging Tools for Windows",
     "afl-fuzz": "fuzzing (AFL++)           — https://github.com/AFLplusplus/AFLplusplus",
@@ -101,6 +101,19 @@ def main() -> int:
             print(f"  {OK} {mod:<12} {v}")
         else:
             print(f"  {KO} {mod:<12} not installed")
+
+    # reach, attack_surface, frida and the Ghidra bridge check imports against reforge.sinks.
+    print("\n--- sink catalogue (reforge.sinks) ---")
+    try:
+        import os
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import _catalogue
+        if _catalogue.DEGRADED:
+            print(f"  {WARN} fallback in use ({_catalogue.DEGRADED}); fix: {_catalogue.REMEDY}")
+        else:
+            print(f"  {OK} {_catalogue.summary()}")
+    except Exception as e:  # noqa: BLE001 - a diagnostic never crashes
+        print(f"  {KO} servers/_catalogue.py could not be loaded: {e}")
 
     print("\n--- external executables ---")
     for exe, desc in EXTERNAL.items():

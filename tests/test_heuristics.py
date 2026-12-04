@@ -5,6 +5,7 @@ vulnerability-relevant behaviours in a runtime/network trace, mapped to CWE, det
 offline. These tests build representative traces of a benign program and assert the right CWE
 findings fire.
 """
+import re
 import struct
 import sys
 from pathlib import Path
@@ -19,7 +20,7 @@ from reforge import raw_export as RAW      # noqa: E402
 
 # A benign program trace exhibiting vulnerability-relevant behaviours.
 VULN_PROCMON = """<?xml version="1.0"?><procmon><eventlist>
-<event><Process_Name>app.exe</Process_Name><Operation>Load Image</Operation><Path>C:\\Program Files\\App\\helper.dll</Path><Result>NAME NOT FOUND</Result></event>
+<event><Process_Name>app.exe</Process_Name><Operation>Load Image</Operation><Path>C:\\ProgramData\\App\\helper.dll</Path><Result>NAME NOT FOUND</Result></event>
 <event><Process_Name>app.exe</Process_Name><Operation>Load Image</Operation><Path>C:\\Users\\v\\AppData\\Local\\Temp\\helper.dll</Path><Result>SUCCESS</Result></event>
 <event><Process_Name>app.exe</Process_Name><Operation>WriteFile</Operation><Path>C:\\ProgramData\\App\\session_token.dat</Path><Result>SUCCESS</Result></event>
 <event><Process_Name>app.exe</Process_Name><Operation>ReadFile</Operation><Path>C:\\Users\\Public\\App\\settings.ini</Path><Result>SUCCESS</Result></event>
@@ -34,7 +35,7 @@ def _ids(res):
 def test_procmon_detects_vulnerability_surface(tmp_path):
     p = tmp_path / "v.xml"
     p.write_text(VULN_PROCMON, encoding="utf-8")
-    res = H.analyze({"path": str(p), "type": A.TYPE_PROCMON_XML})
+    res = H.analyze({"path": str(p), "type": A.TYPE_PROCMON_XML}, target_names=["app.exe"])
     ids = _ids(res)
     # DLL search-order hijack (both the NAME NOT FOUND probe and the writable-dir load)
     assert "procmon.dll_hijack.search" in ids
@@ -49,20 +50,29 @@ def test_procmon_detects_vulnerability_surface(tmp_path):
     for f in res["findings"]:
         assert f["cwe"] and all(c.startswith("CWE-") for c in f["cwe"])
         assert f["evidence"]
+        # every evidence line names its event (W4-3): `#<ordinal> <process>(<pid>) ...`
+        assert all(re.match(r"^#\d+ ", e) for e in f["evidence"]), f["evidence"]
     # no malware-framed ids leaked back in
     assert not any("c2" in i or "ransom" in i or "dropper" in i or "persistence" in i for i in ids)
 
 
 def test_procmon_clean_trace_no_findings(tmp_path):
+    # The loader's normal search: a NAME NOT FOUND probe in the admin-only install directory
+    # (until W4-3 asserted above as a HIGH dll_hijack.search finding), then the System32 load.
     clean = ('<?xml version="1.0"?><procmon><eventlist>'
              '<event><Process_Name>app.exe</Process_Name><Operation>ReadFile</Operation>'
              '<Path>C:\\Program Files\\App\\data.txt</Path><Result>SUCCESS</Result></event>'
+             '<event><Process_Name>app.exe</Process_Name><Operation>Load Image</Operation>'
+             '<Path>C:\\Program Files\\App\\helper.dll</Path><Result>NAME NOT FOUND</Result></event>'
+             '<event><Process_Name>app.exe</Process_Name><Operation>Load Image</Operation>'
+             '<Path>C:\\Windows\\System32\\helper.dll</Path><Result>SUCCESS</Result></event>'
              '</eventlist></procmon>')
     p = tmp_path / "c.xml"
     p.write_text(clean, encoding="utf-8")
-    res = H.analyze({"path": str(p), "type": A.TYPE_PROCMON_XML})
+    res = H.analyze({"path": str(p), "type": A.TYPE_PROCMON_XML}, target_names=["app.exe"])
     assert res["findings"] == []
     assert res["severity"] == "info"
+    assert res["stats"]["dll_probes"]["protected_dirs"] == 1
 
 
 def test_procmon_malformed_no_raise(tmp_path):
@@ -99,7 +109,7 @@ def test_pcap_detects_cleartext_and_credentials(tmp_path):
     _build_pcap(p, pkts)
     res = H.analyze({"path": str(p), "type": A.TYPE_PCAP})
     ids = _ids(res)
-    assert "pcap.cleartext.http_auth" in ids        # CWE-522 credential exposure
+    assert "pcap.cleartext.http_auth" in ids        # CWE-523 credentials in cleartext
     assert "pcap.cleartext.transport" in ids        # CWE-319 cleartext transport
     for f in res["findings"]:
         assert all(c.startswith("CWE-") for c in f["cwe"])

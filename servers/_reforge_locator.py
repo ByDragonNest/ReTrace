@@ -2,7 +2,9 @@
 
 Why this exists
 ---------------
-The servers bindiff/crypto/hardening/sbom import `reforge.*`. If the package is not found,
+Several servers (bindiff, crypto, fuzz, hardening, retrace, sbom, tshark) import `reforge.*`,
+and attack_surface, reach, frida and the Ghidra bridge read the sink catalogue through it
+(`_catalogue`, `reforge.sinks`, with a marked fallback). If the package is not found,
 the `import` at the top of the file raises ModuleNotFoundError, the process dies before it can
 even answer the MCP handshake, and the client shows nothing but:
 
@@ -13,7 +15,11 @@ which says nothing about what went wrong. The real cause ends up only in the log
 This module solves two problems:
 
 1. **Finds `reforge` even when the servers have been moved.** It looks, in order, at the
-   REFORGE_PATH environment variable, then walks up the directories from this file. Copying the
+   REFORGE_PATH environment variable, then at the parent of this file's directory (the project
+   root of the <project>/servers/ layout) and nowhere else: an ancestor further up is not
+   searched, so a `reforge/` planted in a parent of the project (a shared Downloads or temp
+   folder) is never imported. Only a regular package (`reforge/__init__.py`) counts; a bare
+   directory of .py files (a namespace package) is refused. Copying the
    servers into a folder outside the project is the most common way to break the import, because
    `reforge` stays behind: set REFORGE_PATH, or install the package (`pip install -e .`), which
    the normal import then finds without this module.
@@ -33,9 +39,6 @@ import os
 import sys
 from typing import List, Optional, Tuple
 
-_MAX_WALK = 6
-
-
 def _candidate_roots() -> List[str]:
     """Directories that may hold the `reforge` package, in priority order."""
     roots: List[str] = []
@@ -54,27 +57,19 @@ def _candidate_roots() -> List[str]:
         # If the user points at the package itself rather than its parent, accept that too.
         add(os.path.dirname(env))
 
-    # 2. Walk up from THIS file. Covers the <project>/servers/*.py layout with
-    #    <project>/reforge/, and deeper nestings as well.
-    here = os.path.dirname(os.path.abspath(__file__))
-    cur = here
-    for _ in range(_MAX_WALK):
-        add(cur)
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            break
-        cur = parent
+    # 2. The parent of THIS file's directory: <project>/servers/*.py with <project>/reforge/.
+    #    No further walk up: every ancestor of a project folder (Downloads, a temp or shared
+    #    directory) is a place where somebody else could have left a `reforge/`.
+    add(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
     return roots
 
 
 def _is_reforge_root(root: str) -> bool:
     pkg = os.path.join(root, "reforge")
-    if not os.path.isdir(pkg):
-        return False
-    # Accept regular packages and namespace packages alike.
-    return (os.path.isfile(os.path.join(pkg, "__init__.py"))
-            or any(f.endswith(".py") for f in os.listdir(pkg)))
+    # A regular package only. A `reforge/` holding .py files but no __init__.py is a namespace
+    # package, which Python would merge with any other `reforge/` on the path: refuse it.
+    return os.path.isdir(pkg) and os.path.isfile(os.path.join(pkg, "__init__.py"))
 
 
 def ensure_reforge() -> Tuple[Optional[str], List[str]]:
@@ -104,8 +99,8 @@ def missing_reforge_message(module: str, tried: List[str], original_error: str =
         "no logic of its own to run.",
         "",
         "**Most likely cause:** the server files were copied into a folder outside the project and",
-        "`reforge/` stayed behind. The servers bindiff, crypto, hardening and sbom must stay",
-        "next to the package, or be told where it is.",
+        "`reforge/` stayed behind. Every server that imports `reforge` (this one included) must",
+        "stay next to the package, or be told where it is.",
         "",
         "**How to fix it — pick one of the three:**",
         "",

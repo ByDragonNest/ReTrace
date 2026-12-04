@@ -121,12 +121,13 @@ def _first_line(text: str) -> str:
 
 _HEX_DUMP = re.compile(r"^[0-9a-fA-F]{2}(?:[0-9a-fA-F\s]*)$")
 _FRIDA_EVENTS = re.compile(r"events captured:\s*(\d+)")
-_HOSTNAME = re.compile(r"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+\.?$")
+#: The header `tshark_mcp.transport_security_audit` prints when it found something (W4-3); its
+#: "No transport-security weakness observed" answer and tshark's own errors do not match.
+_TSHARK_AUDIT = re.compile(r"^# Transport-security audit: ([1-9]\d*) item\(s\) in ")
 
 
 def _tshark_ok(text: str) -> bool:
-    first = _first_line(text)
-    return bool(first) and not first.lower().startswith(("tshark", "no "))
+    return bool(_TSHARK_AUDIT.match(_first_line(text)))
 
 
 _TRIAGE_TARGET = re.compile(r"^target:\s*`([^`]+)`\s*$", re.M)
@@ -166,8 +167,7 @@ def _triage_ok(text: str, target: Optional[str]) -> bool:
 
 #: (server, tool) -> predicate over the output text. ONLY tools listed here can be runtime proof.
 #: Deliberately absent: x64dbg DebugRun/state/EnumHandles/EnumTcpConnections (state of a process,
-#: not behaviour of the target), tshark_conversations (prints a header for any capture),
-#: procmon_summary/load/va_summary, fuzz setup and corpus tools, frida listings and presets.
+#: not behaviour of the target), procmon_summary/load/va_summary, fuzz setup and corpus tools, frida listings and presets.
 RUNTIME_SUCCESS = {
     # x64dbg: the breakpoint was really hit and the arguments read at it.
     ("x64dbg", "BreakAndInspect"):
@@ -205,11 +205,9 @@ RUNTIME_SUCCESS = {
         lambda t: _first_line(t).startswith("# TOCTOU candidates"),
     # Fuzzing: the target crashed (or hung) on the input under the debugger.
     ("fuzz", "triage_crash"): _triage_ok,     # needs the project's target: see _triage_ok
-    # tshark: requests / queries actually present in the capture (fields output, one per line).
-    ("tshark", "tshark_http"):
-        lambda t: _tshark_ok(t) and _first_line(t).count("|") >= 2,
-    ("tshark", "tshark_dns"):
-        lambda t: _tshark_ok(t) and bool(_HOSTNAME.match(_first_line(t).split("|")[0])),
+    # tshark: the transport-security audit found at least one weakness in the captured traffic,
+    # each item citing its frames (W4-3; it replaced the HTTP and DNS listing tools).
+    ("tshark", "transport_security_audit"): _tshark_ok,
 }
 
 #: Checks that take the project's target as a second argument.

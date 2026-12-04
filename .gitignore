@@ -89,12 +89,11 @@ servers_state.json
 # Runtime settings, anywhere.
 settings.json
 
-# -- knowledge: only the shipped methodology -----------------------------------------------------
-# Everything else in knowledge/ is the analyst's own material (books, engagement notes); it belongs
-# in REFORGE_KNOWLEDGE_DIR and may name clients.
+# -- knowledge: the analyst's own material --------------------------------------------------------
+# The built-in methodology ships inside the package (reforge/knowledge/). Everything in knowledge/
+# but its READ_ME is the analyst's own material (books, engagement notes); it may name clients.
 /knowledge/*
 !/knowledge/READ_ME
-!/knowledge/vuln_research_methodology.md
 
 # -- docs: only the product documentation is published -------------------------------------------
 # Everything else in docs/ is internal: roadmap and change history, gap analysis, requirements

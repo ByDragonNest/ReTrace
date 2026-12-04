@@ -245,16 +245,16 @@
       "args": [
         "servers/tshark_mcp.py"
       ],
-      "comment": "pcap analysis (protocols, HTTP, DNS, conversations). Requires tshark/Wireshark on the PATH.",
+      "comment": "Transport-security findings from a capture (cleartext credentials, weak TLS, HTTP downloads), with frame numbers. Requires tshark/Wireshark on the PATH.",
       "tags": [
         "network",
         "pcap",
         "traffic",
-        "packet",
-        "protocol",
         "capture",
-        "dns",
-        "http"
+        "tls",
+        "cleartext",
+        "transport",
+        "credentials"
       ],
       "risk_class": "sensitive_read",
       "cost": "medium"

@@ -299,7 +299,7 @@ def test_the_approval_card_says_the_target_runs():
 @pytest.mark.parametrize("tool,expected", [
     ("attack_surface__list_exports", "safe_read"),        # export table, not a file export
     ("ghidra__list_exports", "safe_read"),
-    ("tshark__tshark_http", "sensitive_read"),            # reads a local pcap, like its siblings
+    ("tshark__transport_security_audit", "sensitive_read"),  # reads a local pcap
     ("driver__decode_ioctl_code", "safe_read"),           # arithmetic on an integer
     ("driver__list_ioctls", "safe_read"),                 # static read of the target, like
     ("driver__driver_attack_surface", "safe_read"),       # attack_surface and hardening

@@ -406,10 +406,15 @@ calls:
   - tool: ghidra__find_dangerous_imports
     match: any
     text: |
-      WinHttpOpen -> EXTERNAL:00000001
-      WinHttpOpenRequest -> EXTERNAL:00000003
-      memcpy -> EXTERNAL:00000010
-      fgets -> EXTERNAL:00000014
+      strncpy -> EXTERNAL:0000000f  [mem_copy, CWE-120]
+      memcpy -> EXTERNAL:00000010  [mem_copy, CWE-120]
+      printf -> EXTERNAL:00000016  [format, CWE-134]
+      snprintf -> EXTERNAL:00000017  [format, CWE-134]
+      WinHttpOpen -> EXTERNAL:00000001  [input source: http_client]
+      WinHttpSendRequest -> EXTERNAL:00000004  [input source: http_client]
+      WinHttpReceiveResponse -> EXTERNAL:00000005  [input source: http_client]
+      fgets -> EXTERNAL:00000014  [input source: file_input]
+      (checked 25 imports against ReTrace's sink catalogue; sinks: 4, input sources: 4. An import the catalogue does not list is not shown. An import is not a finding: a sink is a lead once an argument is traced to an input source; 'context, not a lead' marks APIs the engine raises no lead on.)
   - tool: ghidra__get_function_xrefs
     args: {name: "mainCRTStartup"}
     text: "No references found to function: mainCRTStartup\n"
@@ -755,11 +760,11 @@ calls:
         return result;
       }
   - tool: ghidra__decompile_callers
-    args: {name: "WinHttpOpenRequest"}
+    args: {name: "WinHttpSendRequest"}
     text: |
-      # Callers of 'WinHttpOpenRequest': desk_post @ 004010d2
+      # Callers of 'WinHttpSendRequest': desk_post @ 00401106
 
-      ## Caller desk_post (call site 004010d2)
+      ## Caller desk_post (call site 00401106)
       int __cdecl desk_post(wchar_t *path,char *body,char *reply,DWORD reply_len)
       {
         HINTERNET session;
@@ -809,6 +814,127 @@ calls:
           WinHttpCloseHandle(session);
         }
         return result;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "WinHttpReceiveResponse"}
+    text: |
+      # Callers of 'WinHttpReceiveResponse': desk_post @ 00401134
+
+      ## Caller desk_post (call site 00401134)
+      int __cdecl desk_post(wchar_t *path,char *body,char *reply,DWORD reply_len)
+      {
+        HINTERNET session;
+        HINTERNET conn;
+        HINTERNET req;
+        BOOL ok;
+        DWORD len;
+        int result;
+        DWORD got;
+        DWORD status;
+        DWORD size;
+
+        got = 0;
+        status = 0;
+        size = 4;
+        len = strlen(body);
+        result = -1;
+        conn = (HINTERNET)0x0;
+        req = (HINTERNET)0x0;
+        session = WinHttpOpen(L"FieldDesk/4.2",0,(LPCWSTR)0x0,(LPCWSTR)0x0,0);
+        if (session != (HINTERNET)0x0) {
+          conn = WinHttpConnect(session,L"dispatch.fielddesk.example.test",0x1bb,0);
+          if (conn != (HINTERNET)0x0) {
+            req = WinHttpOpenRequest(conn,L"POST",path,(LPCWSTR)0x0,(LPCWSTR)0x0,(LPCWSTR *)0x0,
+                                     0x800000);
+            if (req != (HINTERNET)0x0) {
+              ok = WinHttpSendRequest(req,L"Content-Type: application/json\r\n",0xffffffff,body,len,
+                                      len,0);
+              if ((ok != 0) && (ok = WinHttpReceiveResponse(req,(LPVOID)0x0), ok != 0)) {
+                WinHttpQueryHeaders(req,0x20000013,(LPCWSTR)0x0,&status,&size,(LPDWORD)0x0);
+                ok = WinHttpReadData(req,reply,reply_len - 1,&got);
+                if (ok != 0) {
+                  reply[got] = '\0';
+                  result = status;
+                }
+              }
+            }
+          }
+        }
+        if (req != (HINTERNET)0x0) {
+          WinHttpCloseHandle(req);
+        }
+        if (conn != (HINTERNET)0x0) {
+          WinHttpCloseHandle(conn);
+        }
+        if (session != (HINTERNET)0x0) {
+          WinHttpCloseHandle(session);
+        }
+        return result;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "strncpy"}
+    text: |
+      # Callers of 'strncpy': main @ 004016c9
+
+      ## Caller main (call site 004016c9)
+      int __cdecl main(void)
+      {
+        int ok;
+        ulong order_id;
+        char *p;
+        int i;
+        char pin [16];
+        char user [32];
+        char line [64];
+
+        puts("FieldDesk console 4.2");
+        ok = desk_prompt("Operator: ",user,0x20);
+        if ((ok == 0) || (ok = desk_valid_name(user), ok == 0)) {
+          return 1;
+        }
+        ok = desk_prompt("PIN: ",pin,0x10);
+        if (ok == 0) {
+          return 1;
+        }
+        ok = desk_sign_in(user,pin);
+        if (ok == 0) {
+          return 2;
+        }
+        p = pin;
+        i = 0x10;
+        do {
+          *p = '\0';
+          p = p + 1;
+          i = i + -1;
+        } while (i != 0);
+        strncpy(g_operator,user,0x1f);
+        while (ok = desk_prompt("> ",line,0x40), ok != 0) {
+          ok = strncmp(line,"void ",5);
+          if (ok == 0) {
+            order_id = strtoul(line + 5,(char **)0x0,10);
+            desk_void_order(order_id);
+          }
+          else {
+            ok = strncmp(line,"override ",9);
+            if (ok == 0) {
+              desk_override_unlock(line + 9);
+            }
+            else {
+              ok = strcmp(line,"list");
+              if (ok == 0) {
+                desk_list_orders();
+              }
+              else {
+                ok = strcmp(line,"quit");
+                if (ok == 0) {
+                  return 0;
+                }
+                puts("Commands: list, void <id>, override <code>, quit");
+              }
+            }
+          }
+        }
+        return 0;
       }
   - tool: ghidra__decompile_callers
     args: {name: "memcpy"}
@@ -882,6 +1008,118 @@ calls:
         n = strcspn(buf,"\r\n");
         buf[n] = '\0';
         return 1;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "printf"}
+    text: |
+      # Callers of 'printf': desk_void_order @ 00401569
+
+      ## Caller desk_void_order (call site 00401569)
+      int __cdecl desk_void_order(ulong order_id)
+      {
+        int status;
+        char body [224];
+        char reply [256];
+
+        if (g_override == 0) {
+          puts("Voiding an order needs a supervisor override.");
+          return 0;
+        }
+        snprintf(body,0xe0,"{\"order\":%lu,\"token\":\"%s\",\"override\":true}",order_id,g_token);
+        status = desk_post(L"/api/v2/orders/void",body,reply,0x100);
+        if (status != 200) {
+          puts("The server did not void the order.");
+          return 0;
+        }
+        printf("Order %lu voided.\n",order_id);
+        return 1;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "snprintf"}
+    text: |
+      # Callers of 'snprintf': desk_sign_in @ 0040131a, desk_void_order @ 00401518, desk_list_orders @ 004015a3
+
+      ## Caller desk_sign_in (call site 0040131a)
+      int __cdecl desk_sign_in(char *user,char *pin)
+      {
+        size_t n;
+        size_t span;
+        int status;
+        char *tok;
+        char *p;
+        int i;
+        char body [160];
+        char reply [512];
+
+        n = strlen(pin);
+        if ((n - 4 < 5) && (span = strspn(pin,"0123456789"), span == n)) {
+          snprintf(body,0xa0,"{\"operator\":\"%s\",\"pin\":\"%s\"}",user,pin);
+          status = desk_post(L"/api/v2/session",body,reply,0x200);
+          p = body;
+          i = 0xa0;
+          do {
+            *p = '\0';
+            p = p + 1;
+            i = i + -1;
+          } while (i != 0);
+          if (status == 200) {
+            tok = strstr(reply,"\"token\":\"");
+            if (tok == (char *)0x0) {
+              return 0;
+            }
+            n = strcspn(tok + 9,"\"");
+            if (n - 1 < 0x7f) {
+              memcpy(g_token,tok + 9,n);
+              g_token[n] = '\0';
+              return 1;
+            }
+            return 0;
+          }
+          puts("Sign-in refused by the dispatch server.");
+        }
+        else {
+          puts("The PIN is 4 to 8 digits.");
+        }
+        return 0;
+      }
+
+      ## Caller desk_void_order (call site 00401518)
+      int __cdecl desk_void_order(ulong order_id)
+      {
+        int status;
+        char body [224];
+        char reply [256];
+
+        if (g_override == 0) {
+          puts("Voiding an order needs a supervisor override.");
+          return 0;
+        }
+        snprintf(body,0xe0,"{\"order\":%lu,\"token\":\"%s\",\"override\":true}",order_id,g_token);
+        status = desk_post(L"/api/v2/orders/void",body,reply,0x100);
+        if (status != 200) {
+          puts("The server did not void the order.");
+          return 0;
+        }
+        printf("Order %lu voided.\n",order_id);
+        return 1;
+      }
+
+      ## Caller desk_list_orders (call site 004015a3)
+      void desk_list_orders(void)
+      {
+        int status;
+        char body [192];
+        char reply [2048];
+
+        snprintf(body,0xc0,"{\"token\":\"%s\",\"state\":\"open\"}",g_token);
+        status = desk_post(L"/api/v2/orders/list",body,reply,0x800);
+        if (status == 200) {
+          puts(reply);
+        }
+        else {
+          puts("Could not fetch the order list.");
+        }
+        return;
       }
   - tool: ghidra__decompile_callers
     args: {name: "desk_post"}

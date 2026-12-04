@@ -138,9 +138,10 @@ source tree, to a report or to a log.
   `local_base_url` / `local_model` at a local Ollama / LM Studio endpoint. No key and no local URL
   = offline static analysis only — ReTrace still works, it just won't have an agent to chat with.
 - **Reference books** for the `consult_methodology` tool: drop PDFs into `knowledge/` (or set
-  `knowledge_dir`). ReTrace ships its own built-in methodology
-  (`knowledge/vuln_research_methodology.md`); see `knowledge/READ_ME` for suggested titles to add
-  (not bundled, for copyright reasons).
+  `knowledge_dir`). ReTrace ships its own built-in methodology inside the package
+  (`reforge/knowledge/`: the methodology, reconstruction recipes and one checklist per
+  vulnerability class, also served by `vuln_checklist`); see `knowledge/READ_ME` for suggested
+  titles to add (not bundled, for copyright reasons).
 - **Verbose terminal logs**: `REFORGE_VERBOSE=true`. **Host/port**: `REFORGE_HOST`, `REFORGE_PORT`.
 - **Interactive API pages** (`/docs`, `/redoc`, `/openapi.json`): off by default, because they are
   unauthenticated and `/docs` runs Swagger UI from a CDN inside ReTrace's origin. For development
@@ -557,7 +558,7 @@ isn't installed, calling it returns a clear "install X" message instead of faili
 | `fuzz` | `triage_crash`, `dedup_crashes` | Crash classification and exploitability for fuzzer output (runs the target: gated) | `gdb`/`cdb` optional |
 | `procmon` | `procmon_dll_hijack_candidates`, `procmon_insecure_file_usage` | Privileged file and DLL access from user-writable locations, from an uploaded Procmon export | none |
 | `bindiff` | `binary_diff(path_a, path_b)` | Security-oriented patch diff between two binary versions | none |
-| `tshark` | `tshark_protocols/http/dns/conversations(pcap)` | PCAP protocol analysis | `tshark` on `PATH` |
+| `tshark` | `transport_security_audit(pcap)` | Transport-security weaknesses in a capture, with frame numbers: cleartext credentials (CWE-523), secrets in cleartext (CWE-319), weak TLS negotiated (CWE-757), executables over HTTP (CWE-494); OCSP/CRL and OS probes excluded | `tshark` on `PATH`; the `reforge` package |
 
 Tools that run the target or open a live device (`frida`, `fuzz`, `driver__device_access_check`,
 x64dbg's run/step) are classed `dynamic_execution` in their manifests, and `frida`, `fuzz` and
