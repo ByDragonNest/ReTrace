@@ -2313,7 +2313,14 @@ function artHeuristicsHtml(a){
   if(he.error){ return `<div class="art-heur err"><strong>${esc("Heuristic analysis")}:</strong> ${esc(he.error)}</div>`; }
   const fs=he.findings||[];
   if(!fs.length){
-    if(he.note) return `<div class="art-heur"><span class="faint-note">${esc(he.note)}</span></div>`;
+    // A Procmon trace analysed for no process, or for a name with no event in it: the analyst
+    // names the target's process (a renamed binary) and the trace is analysed again (W4-3).
+    const unscoped=he.kind==="procmon" && (he.scoped===false || (he.stats && he.stats.in_scope===0));
+    const scope=unscoped?`<form class="art-scope" data-id="${esc(a.id)}">
+        <label>Process name <input class="art-scope-in" name="process" maxlength="260" placeholder="app.exe" autocomplete="off" spellcheck="false" value="${esc(a.scope_process||"")}"></label>
+        <button class="btn-sm" type="submit">Analyse for this process</button>
+        <span class="faint-note art-scope-msg" role="status" aria-live="polite"></span></form>`:"";
+    if(he.note) return `<div class="art-heur"><span class="faint-note">${esc(he.note)}</span>${scope}</div>`;
     return `<div class="art-heur"><span class="faint-note">${esc("No relevant weakness detected offline in the trace.")}</span></div>`;
   }
   const items=fs.map(f=>{
@@ -2359,6 +2366,27 @@ function renderArtifacts(){
   box.querySelectorAll(".art-parse").forEach(b=>b.addEventListener("click",()=>parseArtifact(b.dataset.id)));
   box.querySelectorAll(".art-ov").forEach(b=>b.addEventListener("click",()=>computeArtifactOverview(b.dataset.id)));
   box.querySelectorAll(".art-askai").forEach(b=>b.addEventListener("click",()=>askAgentAboutArtifact(b.dataset.id,b.dataset.name,b.dataset.type)));
+  box.querySelectorAll(".art-scope").forEach(f=>f.addEventListener("submit",ev=>{ ev.preventDefault(); scopeArtifact(f); }));
+}
+// Analyse a Procmon trace again for the process the analyst names (empty: the project target's).
+async function scopeArtifact(form){
+  const pid=sessionId, aid=form.dataset.id;
+  const input=form.querySelector(".art-scope-in"), msg=form.querySelector(".art-scope-msg");
+  const name=(input&&input.value||"").trim();
+  form.querySelectorAll("button,input").forEach(x=>x.disabled=true);
+  if(msg) msg.textContent="Analysing…";
+  try{
+    const r=await api(`/api/projects/${pid}/artifacts/${encodeURIComponent(aid)}/overview?process=${encodeURIComponent(name)}`,{method:"POST"});
+    if(sessionId!==pid) return;
+    const a=artifactsData.find(x=>x.id===aid);
+    if(a){ a.overview=r.overview; a.overview_status=r.overview_status; a.heuristics=r.heuristics; a.scope_process=name; }
+    renderArtifacts();
+    await refreshFindingsFromServer();
+  }catch(e){
+    if(sessionId!==pid) return;
+    form.querySelectorAll("button,input").forEach(x=>x.disabled=false);
+    if(msg) msg.textContent="Not analysed: "+apiErrorText(e);
+  }
 }
 // "Analyze in chat": hand the artifact to the agent (which has the LLM/MCP). No local LLM here.
 function askAgentAboutArtifact(aid,name,type){
@@ -3792,12 +3820,19 @@ async function loadLocated(force){
   }
   renderFindings();
 }
+const LEAD_ORIGIN_LABEL={static_analysis:"static analysis", heuristics:"trace heuristics"};
+function leadOriginText(l){
+  const base=LEAD_ORIGIN_LABEL[String(l.origin||"static_analysis")]||"static analysis";
+  return l.trace_kind ? `${base} (${l.trace_kind})` : base;
+}
 function leadRowHtml(l){
   const sev=String(l.potential_severity||l.severity||"INFO").toUpperCase();
+  const status=String(l.status||"HYPOTHESIS").toUpperCase();
   return `<li class="lead-row">
     <span class="sev sev-${esc(sev)}" title="Worst case if reachable">${esc(sev)}</span>
     <span class="lead-main"><span class="lead-title">${esc(localizeFindingText(l.title||""))}</span>
-      ${l.location?`<span class="lead-loc mono">${esc(l.location)}</span>`:""}</span>
+      ${l.location?`<span class="lead-loc mono">${esc(l.location)}</span>`:""}
+      <span class="lead-loc">${esc(status)} · from ${esc(leadOriginText(l))}</span></span>
     <button class="btn-sm" type="button" data-promote-lead="${esc(l.id)}">Record as finding</button>
   </li>`;
 }
@@ -3819,9 +3854,11 @@ function renderLeadsPanel(){
   el.hidden=false;
   const open=el.dataset.open==="1";
   let html="";
+  const nTrace=leadsData.filter(l=>l.origin==="heuristics").length;
+  const fromWhat=nTrace===0?"static analysis":nTrace===n?"the trace heuristics":"static analysis and the trace heuristics";
   if(n){
     html+=`<div class="leads-head"><div><h3 class="leads-h">Leads awaiting review (${n})</h3>
-        <p class="leads-sub">${n} result${n===1?"":"s"} from static analysis ${n===1?"is":"are"} waiting for the model to review ${n===1?"it":"them"}. ${n===1?"It is not a finding":"They are not findings"} yet.</p></div>
+        <p class="leads-sub">${n} result${n===1?"":"s"} from ${esc(fromWhat)} ${n===1?"is":"are"} waiting for the model to review ${n===1?"it":"them"}. ${n===1?"It is not a finding":"They are not findings"} yet.</p></div>
       <div class="leads-actions">
         <button class="ask-ai" type="button" id="leadsAsk">${icon("sparkle")}Ask the agent to review leads</button>
         <button class="btn-sm" type="button" id="leadsAll">Record all as findings</button>
@@ -3851,7 +3888,7 @@ function renderLeadsPanel(){
     + "with add_finding, citing the evidence ids. Say which leads you set aside and why.");
   const all=$("#leadsAll");
   if(all) all.onclick=()=>{
-    if(!confirm(`Record all ${n} leads as findings? They are recorded as coming from static analysis, as unvalidated hypotheses or below, and still need your decision.`)) return;
+    if(!confirm(`Record all ${n} leads as findings? Each is recorded as coming from the analyzer that produced it (${fromWhat}), as an unvalidated hypothesis or below, and still needs your decision.${nTrace?" Trace leads stay hypotheses until the missing checks they list are shown.":""}`)) return;
     promoteLeads(null, el);
   };
   el.querySelectorAll("[data-promote-lead]").forEach(b=>{ b.onclick=()=>promoteLeads({lead_ids:[b.dataset.promoteLead]}, el); });

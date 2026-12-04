@@ -37,7 +37,7 @@ _INTENT_QUERIES: Dict[str, List[str]] = {
     DYNAMIC_ANALYSIS:  ["breakpoint", "registers memory", "step run", "call arguments", "debuggee state"],
     REPORT_GENERATION: [],   # report is deterministic; no MCP tools needed
     STATIC_RE:         ["decompile function", "cross references xref", "list imports", "disassemble"],
-    NETWORK_ANALYSIS:  ["pcap traffic", "http dns", "tcp stream"],
+    NETWORK_ANALYSIS:  ["pcap traffic", "transport security audit", "cleartext tls"],
     STRINGS_TRIAGE:    ["strings", "string references xref"],
     GENERAL:           ["list functions", "list imports"],
 }

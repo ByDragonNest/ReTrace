@@ -24,7 +24,7 @@ ground truth. No LLM, no MCP server, no network.
 - anything LLM-orchestrated: token counts, cost and per-model latency are structurally zero in
   this report because nothing on this path calls a model. The fields are in the schema so that
   path can be added without changing the format;
-- real-world precision. The corpus is 43 synthetic fixtures (26 binaries, 17 traces). A score of
+- real-world precision. The corpus is 47 synthetic fixtures (26 binaries, 21 traces). A score of
   1.000 on it means "on
   these known inputs the analyzers report exactly the right things", **not** "ReTrace is precise".
   Treat it as a regression gate, not as evidence of product quality. Per-class numbers rest on
@@ -383,15 +383,16 @@ Each rule has a positive and a near-miss:
 |---|---|---|
 | target scope | `procmon_dll_from_temp.xml` (the target among 6 other processes) | `procmon_benign_unscoped.xml`, `procmon_dll_from_temp_other_process.xml` |
 | child processes by PID | `procmon_child_dll_from_temp.xml` | the unrelated namesake in the same trace |
+| `dll_hijack.writable` (protected directories first) | `procmon_dll_from_programdata.xml` (a SYSTEM process, a vendor ProgramData folder) | `procmon_dll_defender_platform.xml` (Defender's platform directory, a Temp folder in Program Files) |
 | `dll_hijack.search` (writable dir, CWD) | `procmon_dll_probe_writable.xml`, `procmon_dll_probe_cwd.xml` | the Program Files / System32 probes in the benign trace |
-| `cleartext.http_auth`, `.transport` | `pcap_http_basic.pcap` | `pcap_ocsp_only.pcap` (OCSP, CRL, connectivity probe, bare SYNs) |
+| `cleartext.http_auth`, `.transport` | `pcap_http_basic.pcap`, `pcap_ocsp_host_then_basic.pcap` (exclusion per request) | `pcap_ocsp_only.pcap` (OCSP, CRL, connectivity probe, bare SYNs) |
 | `cleartext.secret_payload` | `pcap_http_token_query_nsec.pcap` (nanosecond magic) | `pcap_http_token_word.pcap` ("token" in prose) |
-| `cleartext.credentials` | `pcap_ftp_login.pcap` | `pcap_ftp_auth_tls.pcap` (AUTH TLS) |
+| `cleartext.credentials` | `pcap_ftp_login.pcap`, `pcap_ftp_login_then_auth_tls.pcap` (login before the upgrade) | `pcap_ftp_auth_tls.pcap` (AUTH TLS first) |
 | `tls.weak_negotiation` | `pcap_tls10.pcap` | `pcap_tls13.pcap` (TLS 1.3 via supported_versions) |
 | `cleartext.download` | `pcap_http_update_exe.pcap` | `pcap_http_feed_json.pcap` |
 | link type | — | `pcap_linktype_raw.pcap` (declined with a note, not misparsed) |
 
-The pre-W4-3 heuristics on these 17 fixtures (target scope ignored, as it was):
+The pre-W4-3 heuristics on the first 17 trace fixtures (target scope ignored, as it was):
 
 | | before W4-3 | after |
 |---|---|---|
@@ -402,6 +403,12 @@ The pre-W4-3 heuristics on these 17 fixtures (target scope ignored, as it was):
 | evidence completeness | 0.235 | **1.000** |
 | procmon precision | 0.222 (4 TP, 14 FP) | **1.000** |
 | pcap precision / recall | 0.750 / 0.545 | **1.000 / 1.000** |
+
+The W4-3 fix round added four fixtures for the defects the reviews reproduced. The first W4-3
+commit on all 21 trace fixtures: precision 0.941, recall 0.842 (1 FP: Defender's MpOav.dll as a
+HIGH writable-directory load; 3 FN: Basic credentials and cleartext transport hidden by an
+OCSP-shaped first request on the same connection, and an FTP login hidden by a later AUTH TLS).
+After the fix round: 1.000 / 1.000, 19 true positives, 0 false positives.
 
 ## Adding a fixture
 

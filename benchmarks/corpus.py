@@ -649,6 +649,42 @@ def trace_fixtures() -> List[Fixture]:
             tags=["procmon", "trace"],
             kind="procmon", scope="app.exe",
         ),
+        # ---------------------------------------------------------------- Procmon: writable dirs
+        Fixture(
+            "procmon_dll_from_programdata.xml",
+            _procmon(t.target_start(),
+                     [t.Event("app.exe", 1234, "Load Image",
+                              "C:\\ProgramData\\Vendor\\Plugins\\export.dll",
+                              detail="Image Base: 0x10000000, Image Size: 0x8000",
+                              user="NT AUTHORITY\\SYSTEM", integrity="System")]),
+            expected={"procmon/dll-hijack-writable"},
+            rationale="The target, running as SYSTEM, loads a plug-in from a vendor folder under "
+                      "ProgramData, where standard users may create files by default: the "
+                      "classic local privilege-escalation plant. Reported for the analyst to "
+                      "confirm the folder's ACL (an installer may have locked it).",
+            pair="procmon_dll_defender_platform.xml",
+            tags=["procmon", "trace"],
+            kind="procmon", scope="app.exe",
+        ),
+        Fixture(
+            "procmon_dll_defender_platform.xml",
+            _procmon(t.target_start(),
+                     [t.Event("app.exe", 1234, "Load Image",
+                              "C:\\ProgramData\\Microsoft\\Windows Defender\\Platform\\"
+                              "4.18.24090.11-0\\MpOav.dll",
+                              detail="Image Base: 0x7ffb30000000, Image Size: 0x40000"),
+                      t.Event("app.exe", 1234, "Load Image",
+                              "C:\\Program Files\\App\\Temp\\codec.dll",
+                              detail="Image Base: 0x10000000, Image Size: 0x8000")]),
+            expected=set(),
+            rationale="The near miss: every process that uses AMSI loads Defender's MpOav.dll "
+                      "from its platform directory under ProgramData, which only SYSTEM and "
+                      "administrators can write; and a Temp folder inside Program Files is the "
+                      "vendor's, not the user's. Neither directory is user-writable. Before the "
+                      "W4-3 fix round the first was a HIGH (and a CONFIRMED_DYNAMIC lead).",
+            tags=["negative", "anti-fp", "procmon", "trace"],
+            kind="procmon", scope="app.exe",
+        ),
         # ---------------------------------------------------------------- Procmon: search order
         Fixture(
             "procmon_dll_probe_writable.xml",
@@ -721,6 +757,27 @@ def trace_fixtures() -> List[Fixture]:
             kind="pcap",
         ),
         Fixture(
+            "pcap_ocsp_host_then_basic.pcap",
+            _pcap(t.tcp_open(_WEB, 80) + [
+                seg(t.CLIENT, _WEB, 50100, 80, t.http_request(
+                    "POST", "/", "ocsp.api.vendor.example",
+                    [("Content-Type", "application/ocsp-request")], b"\x30\x45" + b"\x00" * 8)),
+                seg(_WEB, t.CLIENT, 80, 50100,
+                    t.http_response("application/ocsp-response", b"\x30\x82")),
+                seg(t.CLIENT, _WEB, 50100, 80, t.http_request(
+                    "GET", "/api/v1/admin", "api.vendor.example",
+                    [("Authorization", "Basic " "c3ZjOmh1bnRlcjI=")]))]),
+            expected={"pcap/cleartext-http-auth", "pcap/cleartext-transport"},
+            rationale="One keep-alive connection: an OCSP-shaped request first, then the API "
+                      "call with Basic credentials. The OCSP exclusion is per request, so the "
+                      "first request's Host and Content-Type (the sender's words) neither hide "
+                      "the credential nor the cleartext API exchange. Before the W4-3 fix round "
+                      "the whole connection was excluded.",
+            pair="pcap_ocsp_only.pcap",
+            tags=["pcap", "trace"],
+            kind="pcap",
+        ),
+        Fixture(
             "pcap_http_token_query_nsec.pcap",
             _pcap(t.tcp_open(_WEB, 80) + [
                 seg(t.CLIENT, _WEB, 50100, 80, t.http_request(
@@ -778,6 +835,26 @@ def trace_fixtures() -> List[Fixture]:
                       "before logging on, so USER and PASS travel inside TLS 1.2. Port 21 alone "
                       "is not a weakness.",
             tags=["negative", "anti-fp", "pcap", "trace"],
+            kind="pcap",
+        ),
+        Fixture(
+            "pcap_ftp_login_then_auth_tls.pcap",
+            _pcap(t.tcp_open(_FTP, 21) + [
+                seg(_FTP, t.CLIENT, 21, 50100, b"220 FTP ready\r\n"),
+                seg(t.CLIENT, _FTP, 50100, 21, b"USER backup\r\n"),
+                seg(t.CLIENT, _FTP, 50100, 21, b"PASS " b"Bkp-2024!\r\n"),
+                seg(t.CLIENT, _FTP, 50100, 21, b"AUTH TLS\r\n"),
+                seg(_FTP, t.CLIENT, 21, 50100, b"234 Proceed with negotiation\r\n"),
+                seg(t.CLIENT, _FTP, 50100, 21, t.tls_client_hello()),
+                seg(_FTP, t.CLIENT, 21, 50100, t.tls_server_hello(0x0303, 0xC02F))]),
+            expected={"pcap/cleartext-credentials"},
+            rationale="The client does switch to TLS, but only after USER and PASS: the "
+                      "password crossed the path in clear (CWE-523), and the evidence names the "
+                      "later AUTH TLS frame. The connection itself is not reported as cleartext "
+                      "transport (it upgraded). Before the W4-3 fix round the upgrade hid the "
+                      "login.",
+            pair="pcap_ftp_auth_tls.pcap",
+            tags=["pcap", "trace"],
             kind="pcap",
         ),
         # ---------------------------------------------------------------- pcap: TLS

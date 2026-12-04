@@ -89,7 +89,16 @@ _PM = {
     "detail": ("Detail", "Details"),
     "pid": ("PID", "Pid", "Process_ID", "Process ID"),
     "time": ("Time_of_Day", "Time of Day", "Time", "Timestamp"),
+    # Who the process ran as: the victim side of a planting (an elevated or another user's
+    # process loading what an unprivileged user can write).
+    "user": ("User", "User_Name", "User Name"),
+    "integrity": ("Integrity", "Integrity_Level", "Integrity Level"),
 }
+#: Characters of a field read before any pattern runs on it (a Process Start detail carries the
+#: whole command line and environment block; nothing needs more than this).
+_FIELD_CAP = 4096
+#: Characters of an event's detail shown in an evidence line.
+_DETAIL_SHOWN = 300
 
 
 def _norm_tag(tag: str) -> str:
@@ -106,7 +115,7 @@ def _pm_fields(elem: ET.Element) -> Dict[str, str]:
         tag = _norm_tag(child.tag)
         for key, wanted in _PM_WANTED.items():
             if key not in out and tag in wanted:
-                out[key] = (child.text or "").strip()
+                out[key] = (child.text or "")[:_FIELD_CAP].strip()
     return out
 
 
@@ -116,6 +125,39 @@ _USER_WRITABLE_RX = re.compile(
 #: Directories only administrators (or TrustedInstaller) can write by default. A DLL probe there
 #: is the loader's normal search, not a planting opportunity.
 _PROTECTED_DIR_RX = re.compile(r"^[a-z]:\\(program files( \(x86\))?|windows)(\\|$)", re.I)
+#: Directories under Windows that standard users can create files in by default.
+_WINDOWS_WRITABLE_RX = re.compile(
+    r"^[a-z]:\\windows\\(temp|tasks|tracing|system32\\spool\\drivers\\color)\\", re.I)
+#: ProgramData subtrees an installer or the OS locks to administrators / SYSTEM: the
+#: `programdata` rule does not apply there (Defender's platform directory is the common case).
+_PROTECTED_PROGRAMDATA_RX = re.compile(
+    r"^[a-z]:\\programdata\\(microsoft\\windows defender( advanced threat protection)?|"
+    r"microsoft\\windows security health|microsoft\\crypto|package cache)\\", re.I)
+
+
+def _user_writable(path: str) -> bool:
+    """Whether `path` lies in a directory unprivileged users can write by default. Protected
+    locations are checked first: a `\\Temp\\` under Program Files is the vendor's, not the
+    user's, and Defender's platform directory under ProgramData is SYSTEM's."""
+    p = str(path or "")[:_FIELD_CAP]
+    if _WINDOWS_WRITABLE_RX.search(p):
+        return True
+    if _PROTECTED_DIR_RX.search(p) or _PROTECTED_PROGRAMDATA_RX.search(p):
+        return False
+    return bool(_USER_WRITABLE_RX.search(p))
+
+
+def _protected(path: str) -> bool:
+    p = str(path or "")[:_FIELD_CAP]
+    if _WINDOWS_WRITABLE_RX.search(p):
+        return False
+    return bool(_PROTECTED_DIR_RX.search(p) or _PROTECTED_PROGRAMDATA_RX.search(p))
+
+
+#: A directory every local account can write by default (not only the user's own profile): a
+#: DLL loaded from there can be planted by another, unprivileged user.
+_CROSS_USER_DIR_RX = re.compile(
+    r"^[a-z]:\\(programdata|users\\public|windows\\temp|temp|tmp)\\", re.I)
 _DLL_RX = re.compile(r"\.(dll|ocx|cpl|drv)$", re.I)
 _EXEC_EXT_RX = re.compile(r"\.(exe|dll|scr|com|bat|cmd|ps1|vbs|js|hta|jar|lnk|msi)$", re.I)
 _NOTFOUND_RX = re.compile(r"name not found|no such file|path not found", re.I)
@@ -135,7 +177,30 @@ _PARENT_PID_RX = re.compile(r"Parent PID:\s*(\d+)", re.I)
 _WRITE_INTENT_RX = re.compile(r"generic write|write data|append data|"
                               r"disposition:\s*(create|overwrite|overwriteif|supersede)\b",
                               re.I)
-_CWD_RX = re.compile(r"Current directory:\s*([^,]+?)\s*(?:,\s*[A-Z][A-Za-z ]+:|$)")
+_CWD_MARK = ", Current directory: "
+_ENV_MARK = ", Environment:"
+
+
+def _without_environment(detail: str) -> str:
+    """A Process Start detail without its environment block (every variable of the process,
+    secrets included, and nothing a rule reads)."""
+    return detail.split(_ENV_MARK, 1)[0]
+
+
+def _cwd_from(detail: str) -> str:
+    """The `Current directory:` of a Process Start detail, lower-case, or "". Plain string
+    operations on a bounded detail, so no input can make it slow (a pattern did, W4-3 review).
+    The directory is the last marker before the environment block: the command line comes
+    first, so text in it cannot replace the real one. Whoever writes the command line and the
+    environment also chose the real directory, so neither is a trust boundary here."""
+    _, sep, cwd = _without_environment(detail[:_FIELD_CAP]).rpartition(_CWD_MARK)
+    return cwd.strip().replace("/", "\\").rstrip("\\").lower() if sep else ""
+
+
+def _shown_detail(detail: str) -> str:
+    """An event detail as an evidence line shows it: no environment block, bounded."""
+    d = _without_environment(str(detail or ""))
+    return d if len(d) <= _DETAIL_SHOWN else d[:_DETAIL_SHOWN] + "…"
 #: Sample of unverified probe directories kept in stats (their writability is unknown).
 _PROBE_DIR_SAMPLE = 8
 
@@ -180,11 +245,18 @@ def analyze_procmon(path: str, max_events: int = 1000000,
     assessed at all: the result is a `note` saying so, never findings about whatever else was
     running while Procmon captured (Defender, browsers, Teams).
 
-    Every evidence line names its event: `#<ordinal> <process>(<pid>) <time> <operation> <path>`.
+    A child's PID leaves the scope when that process exits (`Process Exit`): Windows reuses
+    PIDs, and a later, unrelated process with the same PID is not the target's.
+
+    Every evidence line names its event: `#<ordinal> <process>(<pid>) <time> <operation> <path>
+    [detail] (user <account>, integrity <level>)`, the last part when Procmon exported the User
+    and Integrity columns. A detail is shown without the environment block and bounded.
     """
     targets = {n.lower() for n in (target_names or []) if n}
     dll_search: List[str] = []
     dll_from_writable: List[str] = []
+    dll_cross_user = 0
+    dll_accounts: List[str] = []
     writable_exec_write: List[str] = []
     config_from_writable: List[str] = []
     secret_writes: List[str] = []
@@ -201,13 +273,17 @@ def analyze_procmon(path: str, max_events: int = 1000000,
     in_scope = 0
     procs: Counter = Counter()
     pids_seen = False
+    pids_exited = 0
 
-    def _ev(idx, pn, pid, tod, op, p, detail=""):
-        s = f"#{idx} {pn or '?'}({pid if pid is not None else '?'})"
+    def _ev(idx, pn, pid, tod, op, p, detail="", account=""):
+        s = f"#{idx} {pn[:260] or '?'}({pid if pid is not None else '?'})"
         if tod:
-            s += f" {tod}"
-        s += f" {op} {p}".rstrip()
-        return (s + f" [{detail}]") if detail else s
+            s += f" {tod[:40]}"
+        s += f" {op[:60]} {p[:1024]}".rstrip()
+        detail = _shown_detail(detail)
+        if detail:
+            s += f" [{detail}]"
+        return s + (f" ({account})" if account else "")
 
     try:
         # Entity-bomb guard; this parser also runs automatically on upload (T-2).
@@ -245,12 +321,21 @@ def analyze_procmon(path: str, max_events: int = 1000000,
                 if child:
                     scope_pids.add(int(child.group(1)))
             if opl == "process start":
-                cwd = _CWD_RX.search(detail)
+                cwd = _cwd_from(detail)
                 if cwd:
-                    cwd_of[pid] = cwd.group(1).replace("/", "\\").rstrip("\\").lower()
+                    cwd_of[pid] = cwd
+            if opl == "process exit" and pid is not None:
+                # The PID is free again: a later process given it is not this one.
+                scope_pids.discard(pid)
+                cwd_of.pop(pid, None)
+                pids_exited += 1
+                continue
+            user, integrity = f.get("user", "")[:100], f.get("integrity", "")[:20]
+            account = ", ".join(x for x in (f"user {user}" if user else "",
+                                            f"integrity {integrity}" if integrity else "") if x)
 
             def ev(d: str = "") -> str:
-                return _ev(total, pn, pid, tod, op, p, d)
+                return _ev(total, pn, pid, tod, op, p, d, account)
 
             # ---- DLL search order (CWE-427): writable directories only
             if _DLL_RX.search(p) and ("load image" in opl or "createfile" in opl
@@ -258,36 +343,44 @@ def analyze_procmon(path: str, max_events: int = 1000000,
                 if _NOTFOUND_RX.search(resl):
                     probe_dir = _dir_of(p)
                     cwd = cwd_of.get(pid, "")
-                    if _USER_WRITABLE_RX.search(p):
+                    if _user_writable(p):
                         dll_search.append(ev(res))
-                    elif cwd and probe_dir == cwd and not _PROTECTED_DIR_RX.search(cwd + "\\"):
+                    elif cwd and probe_dir == cwd and not _protected(cwd + "\\"):
                         dll_search.append(ev(f"{res}; the process's current directory"))
-                    elif _PROTECTED_DIR_RX.search(p):
+                    elif _protected(p):
                         probes_protected += 1
                     else:
                         probes_unverified += 1
                         if probe_dir and probe_dir not in probe_dirs \
                                 and len(probe_dirs) < _PROBE_DIR_SAMPLE:
-                            probe_dirs.append(probe_dir)
-                elif "load image" in opl and _USER_WRITABLE_RX.search(p):
-                    dll_from_writable.append(ev())
+                            probe_dirs.append(probe_dir[:260])
+                elif "load image" in opl and _user_writable(p):
+                    if _CROSS_USER_DIR_RX.search(p):
+                        # Loads from a directory other accounts can write lead the evidence.
+                        dll_from_writable.insert(dll_cross_user, ev())
+                        dll_cross_user += 1
+                    else:
+                        dll_from_writable.append(ev())
+                    if account and account not in dll_accounts and len(dll_accounts) < 4:
+                        dll_accounts.append(account)
 
             # A write: WriteFile, or a CreateFile that succeeded with write access or a creating
             # disposition. A failed CreateFile is an open attempt (the loader's NAME NOT FOUND
             # probe for a DLL is one), not a file the program wrote.
             writes = ("write" in opl and not _NOTFOUND_RX.search(resl)) or (
                 "createfile" in opl and resl == "success" and _WRITE_INTENT_RX.search(detail))
-            if writes and _USER_WRITABLE_RX.search(p):
+            writable = _user_writable(p)
+            if writes and writable:
                 if _EXEC_EXT_RX.search(p):
                     writable_exec_write.append(ev())
                 if _SECRET_PATH_RX.search(p):
                     secret_writes.append(ev())
 
             if ("read" in opl or "queryopen" in opl or "createfile" in opl) and \
-                    _CONFIG_EXT_RX.search(p) and _USER_WRITABLE_RX.search(p):
+                    _CONFIG_EXT_RX.search(p) and writable:
                 config_from_writable.append(ev())
 
-            if ("write" in opl) and _SECRET_PATH_RX.search(p) and not _USER_WRITABLE_RX.search(p):
+            if ("write" in opl) and _SECRET_PATH_RX.search(p) and not writable:
                 secret_writes.append(ev())
 
             if "process" in opl and ("start" in opl or "create" in opl) and \
@@ -314,6 +407,7 @@ def analyze_procmon(path: str, max_events: int = 1000000,
         "top_processes": procs.most_common(8), "truncated": total > max_events,
         "scope": sorted(targets), "in_scope": in_scope, "out_of_scope": total - in_scope,
         "scope_pids": len(scope_pids), "children_followed": pids_seen,
+        "scope_pids_exited": pids_exited,
         "dll_probes": {"protected_dirs": probes_protected, "unverified_dirs": probes_unverified,
                        "unverified_sample": probe_dirs},
         # A count only: the target's endpoints are not listed (an IOC-shaped listing proves no
@@ -323,19 +417,27 @@ def analyze_procmon(path: str, max_events: int = 1000000,
     if not targets:
         return {"kind": "procmon", "findings": [], "stats": stats, "scoped": False,
                 "note": (f"Trace not scoped: no target process is known, so none of its {total} "
-                         f"events from {stats['processes']} processes were assessed. Set the "
-                         "project target, or give the process name for this artifact, and "
-                         "analyse it again.")}
+                         f"events from {stats['processes']} processes were assessed. Name the "
+                         "target's process (such as app.exe) in 'Process name' on this "
+                         "artifact's card and analyse it again (POST /api/projects/<project>/"
+                         "artifacts/<artifact>/overview?process=<name>), or set the project "
+                         "target and analyse it again.")}
 
     findings: List[Dict[str, Any]] = []
     if dll_from_writable:
-        findings.append(_finding(
+        dll = _finding(
             "procmon.dll_hijack.writable", "DLL loaded from a user-writable directory",
             "high", 0.8, ["CWE-427", "CWE-426"],
-            "The target loaded a DLL from a directory unprivileged users can modify "
+            "The target loaded a DLL from a directory unprivileged users can modify by default "
             "(Temp/AppData/ProgramData/Public): a local attacker who can write there replaces it "
-            "and runs code in the target's context. Check the directory's ACL and whether the "
-            "target runs elevated or as another user.", dll_from_writable))
+            "and runs code in the target's context. Not yet shown: that this directory's ACL "
+            "lets a non-administrative account write (an installer may have locked it), and that "
+            "the loading process is privileged or another user's.", dll_from_writable)
+        # Facts the lead's validation steps name: how many loads came from a directory every
+        # local account can write, and the accounts Procmon recorded for the loading process.
+        dll["cross_user_loads"] = dll_cross_user
+        dll["accounts"] = list(dll_accounts)
+        findings.append(dll)
     if dll_search:
         findings.append(_finding(
             "procmon.dll_hijack.search", "DLL search order reaches a user-writable directory",
@@ -387,8 +489,9 @@ def analyze_procmon(path: str, max_events: int = 1000000,
     out = {"kind": "procmon", "findings": _rank(findings), "stats": stats, "scoped": True}
     if not in_scope:
         out["note"] = (f"No event of {', '.join(sorted(targets))} in this trace ({total} events "
-                       "from other processes). Check the process name, or set it for this "
-                       "artifact if the binary was renamed.")
+                       "from other processes). Check the process name; if the binary was "
+                       "renamed, name its process in 'Process name' on this artifact's card "
+                       "and analyse it again.")
     return out
 
 
@@ -400,9 +503,12 @@ _PCAP_MAGIC = {
 LINKTYPE_ETHERNET = 1
 
 
-def _decode_tcp(frame_no: int, data: bytes) -> Optional[TS.Packet]:
+def _decode_tcp(frame_no: int, data: bytes,
+                counters: Optional[Dict[str, int]] = None) -> Optional[TS.Packet]:
     """One Ethernet frame (802.1Q tags skipped) carrying IPv4 or IPv6 TCP, as a `Packet` with its
-    payload dissected; None for anything else. Silent on malformed input."""
+    payload dissected; None for anything else. A non-first IPv4 fragment is not TCP at all (its
+    bytes continue a datagram, they hold no TCP header): skipped and counted in `counters`.
+    Silent on malformed input."""
     try:
         off = 12
         etype = struct.unpack(">H", data[off:off + 2])[0]
@@ -416,6 +522,11 @@ def _decode_tcp(frame_no: int, data: bytes) -> Optional[TS.Packet]:
             ihl = (data[off] & 0x0F) * 4
             total_len = struct.unpack(">H", data[off + 2:off + 4])[0]
             if data[off + 9] != 6 or ihl < 20:
+                return None
+            if struct.unpack(">H", data[off + 6:off + 8])[0] & 0x1FFF:
+                if counters is not None:
+                    counters["ipv4_fragments_skipped"] = counters.get(
+                        "ipv4_fragments_skipped", 0) + 1
                 return None
             src = ".".join(str(b) for b in data[off + 12:off + 16])
             dst = ".".join(str(b) for b in data[off + 16:off + 20])
@@ -472,21 +583,29 @@ def analyze_pcap(path: str, max_packets: int = 500000) -> Dict[str, Any]:
 
     auditor = TS.Auditor()
     total = 0
+    counters: Dict[str, int] = {}
+    last_record = ""
     try:
         with open(path, "rb") as fh:
             fh.read(24)
             while total < max_packets:
                 rec = fh.read(16)
                 if len(rec) < 16:
+                    if rec:
+                        last_record = "truncated record header"
                     break
                 _s, _u, caplen, _o = struct.unpack(endian + "IIII", rec)
                 if caplen <= 0 or caplen > 0x4000000:
+                    last_record = f"invalid record length {caplen}"
                     break
                 data = fh.read(caplen)
                 if len(data) < caplen:
+                    # A capture cut while it was written: the frames before it are read, and
+                    # the stats say the file ends early rather than ending silently.
+                    last_record = f"truncated record ({len(data)} of {caplen} bytes)"
                     break
                 total += 1
-                pkt = _decode_tcp(total, data)
+                pkt = _decode_tcp(total, data, counters)
                 if pkt is not None:
                     auditor.add(pkt)
     except Exception as exc:  # noqa: BLE001
@@ -496,7 +615,9 @@ def analyze_pcap(path: str, max_packets: int = 500000) -> Dict[str, Any]:
     stats = auditor.stats()
     stats["tcp_segments"] = stats.pop("packets")
     stats.update({"packets": total, "linktype": linktype, "timestamps": resolution,
-                  "truncated": total >= max_packets})
+                  "truncated": total >= max_packets, **counters})
+    if last_record:
+        stats["last_record"] = f"{last_record} after frame {total}"
     return {"kind": "pcap", "findings": _rank(findings), "stats": stats}
 
 
@@ -580,20 +701,36 @@ def analyze(rec: Dict[str, Any], target_names: Optional[Iterable[str]] = None) -
 
 
 # ============================================================================ leads
-#: The rule whose evidence line can itself be the runtime observation of the vulnerability: a
-#: DLL the target loaded from a directory every local user can write by default (ProgramData,
-#: Users\Public, Windows\Temp, a root-level C:\Temp). That lead declares CONFIRMED_DYNAMIC with
-#: `evidence_source: procmon`, which the evidence gate accepts from an analyzer origin. A load
-#: from the user's own profile (AppData, Downloads) crosses no account boundary unless the target
-#: runs elevated or as another user, which the trace does not show: that lead, and every other
-#: rule's (a precondition or a sink, not the weakness), is a HYPOTHESIS.
-RUNTIME_OBSERVED = frozenset({"procmon.dll_hijack.writable"})
-_CROSS_USER_DIR_RX = re.compile(
-    r"Load Image [a-z]:\\(programdata|users\\public|windows\\temp|temp|tmp)\\", re.I)
+#: Every trace lead is a HYPOTHESIS (W4-3 review). A trace event shows the target DID something
+#: (loaded a DLL from ProgramData); the vulnerability needs two facts a trace does not hold: a
+#: non-administrative account can write that directory (its ACL, which an installer may have
+#: locked, as Defender's platform directory is), and the loading process is privileged or
+#: another user's. `missing_validation_steps` names both; `potential_severity` keeps the rule's
+#: severity. A confirmation would need a cited host ACL record (winsec `install_dir_audit`) and an
+#: elevated or other-user load, which no rule ties together yet (docs/adr/0007).
+#: `engine.intake.admit` enforces the same for any heuristics-origin write, whatever it declares.
+LEAD_STATUS = "HYPOTHESIS"
 #: Heuristic results that become leads: trace kinds only (a binary's results are the static
 #: analyzer's, which `agent._ensure_static` already hands over).
 _LEAD_KINDS = ("procmon", "pcap")
 _FIRST_REF = re.compile(r"^#(\d+)\b")
+#: The `evidence_source` of a trace lead: never a runtime tool's name (`procmon`, `x64dbg`), which
+#: the evidence gate would read as a runtime observation.
+LEAD_EVIDENCE_SOURCE = "{kind} trace heuristic"
+
+
+def _dll_steps(f: Dict[str, Any]) -> List[str]:
+    accounts = [str(a) for a in f.get("accounts") or []][:4]
+    seen = ("; the trace recorded " + " / ".join(accounts)) if accounts else (
+        "; the trace has no User/Integrity columns: export them from Procmon")
+    steps = ["Show a non-administrative account can write the directory: its ACL (for example "
+             "winsec install_dir_audit on it), not only its location.",
+             "Show the victim is privileged or another user: the loading process runs elevated, "
+             "as SYSTEM/a service, or as another account" + seen + "."]
+    if not f.get("cross_user_loads"):
+        steps.append("The directory is in the user's own profile: without an elevated or "
+                     "other-user load, the user can only attack themself.")
+    return steps
 
 
 def heuristic_leads(res: Dict[str, Any], rec: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -602,7 +739,8 @@ def heuristic_leads(res: Dict[str, Any], rec: Dict[str, Any]) -> List[Dict[str, 
     Only a scoped Procmon result (`scoped: True`) or a pcap result yields leads; an unscoped or
     failed analysis yields none, and neither does an INFO result. Each lead names the artifact
     and its first event or frame in `location`, keeps every evidence line, and states what
-    remains to be shown. The caller attaches the evidence record (`leads.add_heuristic_leads`).
+    remains to be shown. Every lead is a HYPOTHESIS (`LEAD_STATUS`). The caller attaches the
+    evidence record and redacts (`leads.add_heuristic_leads`).
     """
     kind = res.get("kind")
     if res.get("error") or kind not in _LEAD_KINDS:
@@ -618,17 +756,10 @@ def heuristic_leads(res: Dict[str, Any], rec: Dict[str, Any]) -> List[Dict[str, 
             continue
         fid = str(f.get("id") or "")
         evidence = [str(e) for e in f.get("evidence") or []]
-        if fid in RUNTIME_OBSERVED:
-            # The cross-user loads first, so the lead's location names one.
-            evidence.sort(key=lambda e: not _CROSS_USER_DIR_RX.search(e))
-        runtime = fid in RUNTIME_OBSERVED and any(_CROSS_USER_DIR_RX.search(e) for e in evidence)
         first = _FIRST_REF.match(evidence[0]) if evidence else None
         where = f"{unit} #{first.group(1)}" if first else unit
-        if fid in RUNTIME_OBSERVED:
-            steps = ["Check the directory's ACL: which non-administrative accounts can write it."]
-            if not runtime:
-                steps.append("The directory is in the user's own profile: show the target runs "
-                             "elevated or as another account when it loads the DLL.")
+        if fid == "procmon.dll_hijack.writable":
+            steps = _dll_steps(f)
         else:
             steps = ["Confirm the behaviour belongs to the target and is reachable by an attacker.",
                      "Show the weakness end to end (the input or position an attacker needs)."]
@@ -641,13 +772,13 @@ def heuristic_leads(res: Dict[str, Any], rec: Dict[str, Any]) -> List[Dict[str, 
             "location": f"{aid} {name} {where}".strip()[:300],
             "severity": sev,
             "potential_severity": sev,
-            "status": "CONFIRMED_DYNAMIC" if runtime else "HYPOTHESIS",
+            "status": LEAD_STATUS,
             "cwe": list(f.get("cwe") or []),
             "vuln_type": fid.split(".")[1] if "." in fid else kind,
             "description": (str(f.get("summary") or "") + " Observed in " + (name or aid)
                             + ": " + "; ".join(evidence[:6]))[:3000],
             "evidence": evidence,
-            "evidence_source": "procmon" if runtime else f"{kind} trace heuristic",
+            "evidence_source": LEAD_EVIDENCE_SOURCE.format(kind=kind),
             "evidence_type": f"trace {unit}",
             "confidence": f.get("confidence"),
             "missing_validation_steps": steps,

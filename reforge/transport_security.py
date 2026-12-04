@@ -24,21 +24,28 @@ pcap.cleartext.transport               MEDIUM    CWE-319: application data with 
 
 Precision rules (what is NOT a finding):
 
-* Certificate-infrastructure traffic: OCSP, CRL and AIA fetches over HTTP (`ocsp.*`, `crl*.*`,
+* Certificate-infrastructure requests: OCSP, CRL and AIA fetches over HTTP (`ocsp.*`, `crl*.*`,
   `application/ocsp-request`, `.crl`/`.crt` paths, the Windows CTL cabinets). Every TLS client
   makes them, the content is signed, and plain HTTP is how they are specified (RFC 6960, 5280).
 * OS connectivity probes (Windows NCSI, Android, Apple, Firefox captive-portal checks): the
   operating system's traffic, not the target's.
+  Both exclusions are decided per HTTP request (a response inherits its request's), never for a
+  whole connection, and they never hide a credential or a secret: a Host or Content-Type header
+  is the sender's to write, so `Host: ocsp.example` on a request carrying Basic credentials does
+  not suppress the credential item, and does not hide the other requests on the connection.
 * A connection with no application payload (a bare SYN, an ACK, a FIN): nothing travelled.
 * A flow that upgraded to TLS (STARTTLS, STLS, AUTH TLS) or carried TLS records on a "cleartext"
-  port: its application data was encrypted.
+  port is not reported as cleartext transport; a login sent in clear before (or despite) the
+  upgrade is still reported, with the upgrade's frame.
 * Loopback traffic: it never reaches a network an attacker can observe.
-* Anonymous FTP: the "password" is an e-mail address by convention, not a credential.
+* Anonymous FTP logins (`USER anonymous`, then PASS): the "password" is an e-mail address by
+  convention. Decided per login, so a later real login on the same connection is reported.
 * A TLS record version in a ClientHello (0x0301 in every modern client's first record): only the
   version the SERVER selected (ServerHello, or its supported_versions extension) is negotiated.
 
-Nothing here prints a credential: authorization values, passwords and tokens are redacted, and a
-secret marker is reported by its key name only.
+Nothing here prints a credential: authorization values, passwords and command arguments are
+never kept, a secret marker is reported by its key name only, and a request URI is shown through
+`_redact_uri` (no user-info, no query values, no `;params`, token-shaped path segments masked).
 
 Not IOC-shaped by construction: there is no listing of hosts, DNS names, conversations or
 user-agents; an endpoint is printed only as part of the evidence for a weakness.
@@ -172,14 +179,20 @@ class _Flow:
     cport: int
     server: str
     sport: int
-    frames: List[int] = field(default_factory=list)
+    frames: List[int] = field(default_factory=list)   # frames of application data (not excluded)
     payload_packets: int = 0
+    app_packets: int = 0                # payload segments outside an excluded HTTP message
     http: bool = False
     tls: bool = False
-    upgraded: bool = False
-    revocation: bool = False
-    connectivity: bool = False
-    anonymous: bool = False
+    upgrade_frame: Optional[int] = None  # the first STARTTLS / STLS / AUTH TLS command
+    #: The exclusion of the HTTP message in progress ("" / "revocation" / "connectivity"). It
+    #: is decided per request (a response and its continuation segments inherit it), never for
+    #: the whole flow, so one request's Host header cannot hide another request's data.
+    excluded: str = ""
+    revocation: int = 0                 # excluded requests, counted
+    connectivity: int = 0
+    anonymous: bool = False             # the pending FTP login is anonymous (USER anonymous)
+    anonymous_logins: int = 0
     creds: List[Tuple[int, str]] = field(default_factory=list)
     basic: List[Tuple[int, str]] = field(default_factory=list)
     secrets: List[Tuple[int, str]] = field(default_factory=list)
@@ -210,13 +223,43 @@ def _path_of(uri: str) -> str:
     return u
 
 
+#: A query parameter name printed as is; anything else is shown as `[param]`.
+_PARAM_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
+#: A path segment that looks like a token, a key or a signed id: long, from a token alphabet, and
+#: carrying digits (a word such as `installers` or `documentation` is kept).
+_TOKEN_SEGMENT = re.compile(r"^(?=.*\d)[A-Za-z0-9_\-+=.~%]{20,}$")
+#: Longest host and path shown in an evidence line.
+HOST_CAP = 255
+_HOST_SHOWN = 100
+_URI_SHOWN = 200
+
+
 def _redact_uri(uri: str) -> str:
-    """The URI with every query value replaced: the evidence names the parameter, not its value."""
-    if "?" not in uri:
-        return uri[:200]
-    path, query = uri.split("?", 1)
-    keys = [p.split("=", 1)[0] for p in query.split("&") if p]
-    return (path + "?" + "&".join(f"{k}=[REDACTED]" for k in keys))[:200]
+    """A request URI as evidence may show it: no user-info (`user:pass@`), no fragment, no
+    `;params`, every query value replaced by `[REDACTED]`, a query key shown only when it is a
+    plain name (`[param]` otherwise), and long token-shaped path segments masked as `[token]`.
+    The evidence names where a secret travelled, never the secret."""
+    uri = str(uri or "").split("#", 1)[0]
+    prefix = ""
+    m = re.match(r"^([a-z][a-z0-9+.-]*://)([^/?]*)(.*)$", uri, re.I)
+    if m:
+        authority = m.group(2).rsplit("@", 1)[-1][:_HOST_SHOWN]
+        prefix, uri = m.group(1) + authority, m.group(3)
+    path, _, query = uri.partition("?")
+    segments = []
+    for seg in path.split("/"):
+        seg = seg.split(";", 1)[0]
+        segments.append("[token]" if _TOKEN_SEGMENT.match(seg) else seg)
+    out = prefix + "/".join(segments)
+    if query:
+        keys = []
+        for part in query.split("&"):
+            if not part:
+                continue
+            key = part.split("=", 1)[0]
+            keys.append(f"{key if _PARAM_NAME.match(key) else '[param]'}=[REDACTED]")
+        out += "?" + "&".join(keys)
+    return out[:_URI_SHOWN]
 
 
 def _secret_name(text: str) -> str:
@@ -224,6 +267,28 @@ def _secret_name(text: str) -> str:
     if not m:
         return ""
     return re.sub(r"\s+", " ", m.group(1).strip()).rstrip(":= ").lower()
+
+
+#: Bytes of a payload searched for a secret marker (both front-ends).
+PAYLOAD_SCAN = 4096
+
+
+def payload_secret(pkt: "Packet", payload: bytes) -> str:
+    """The secret marker NAME in a cleartext TCP payload, by the same rule for both front-ends
+    (the raw decoder passes the segment's bytes, tshark its `tcp.payload` field): an HTTP message
+    is searched whole (request line, headers, body start) unless it carries Basic credentials,
+    which have their own item; a login command is the credential rule's; any other payload on a
+    cleartext service port is searched. A TLS record is never searched."""
+    if pkt.tls or not payload:
+        return ""
+    head = payload[:PAYLOAD_SCAN].decode("latin-1", "replace")
+    if pkt.http_request or pkt.http_response:
+        return "" if pkt.http_auth_scheme == "basic" else _secret_name(head)
+    if pkt.command or pkt.dport in _COMMAND_PORTS:
+        return ""
+    if pkt.sport in CLEARTEXT_PORTS or pkt.dport in CLEARTEXT_PORTS:
+        return _secret_name(head)
+    return ""
 
 
 # --------------------------------------------------------------------------- raw dissection
@@ -288,12 +353,12 @@ def dissect(pkt: Packet, payload: bytes) -> Packet:
             name, _, value = line.partition(":")
             name, value = name.strip().lower(), value.strip()
             if name == "host":
-                pkt.http_host = value
+                pkt.http_host = value[:HOST_CAP]
             elif name == "content-type":
-                pkt.http_content_type = value
+                pkt.http_content_type = value[:200]
             elif name in ("authorization", "proxy-authorization") and value:
                 pkt.http_auth_scheme = value.split(" ", 1)[0].lower()
-        pkt.secret = _secret_name(text) if pkt.http_auth_scheme != "basic" else ""
+        pkt.secret = payload_secret(pkt, payload)
         return pkt
     if pkt.dport in _COMMAND_PORTS:
         line = head.split(b"\r\n", 1)[0].decode("latin-1", "replace").strip()
@@ -307,8 +372,7 @@ def dissect(pkt: Packet, payload: bytes) -> Packet:
         if verb == "USER" and len(words) >= 2 and words[1].lower() in ("anonymous", "ftp"):
             pkt.user_anonymous = True
         return pkt
-    if pkt.sport in CLEARTEXT_PORTS or pkt.dport in CLEARTEXT_PORTS:
-        pkt.secret = _secret_name(head.decode("latin-1", "replace"))
+    pkt.secret = payload_secret(pkt, payload)
     return pkt
 
 
@@ -336,6 +400,16 @@ class Auditor:
             return d
         return p.dport <= p.sport
 
+    @staticmethod
+    def _exclusion(host: str, path: str, ctype: str) -> str:
+        """Why one HTTP message is not the target's application data, or ""."""
+        if (host and _REVOCATION_HOST.search(host)) or ctype in _REVOCATION_TYPES \
+                or (path and _REVOCATION_PATH.search(path)):
+            return "revocation"
+        if host and any(host == h or host.endswith("." + h) for h in _CONNECTIVITY_HOSTS):
+            return "connectivity"
+        return ""
+
     def add(self, p: Packet) -> None:
         self.packets += 1
         if p.payload_len <= 0:
@@ -351,8 +425,6 @@ class Auditor:
                 return
             fl = self.flows[key] = _Flow(*key)
         fl.payload_packets += 1
-        if len(fl.frames) < _FRAMES_PER_FLOW:
-            fl.frames.append(p.frame)
         if p.tls:
             fl.tls = True
         if p.tls_server_hello:
@@ -364,39 +436,54 @@ class Auditor:
                 if len(self.tls_hellos) < _ITEMS_CAP:
                     self.tls_hellos.append((p.frame, fl.server, fl.sport, p.tls_version or 0,
                                             p.tls_cipher))
+        where = ""
         if p.http_request or p.http_response:
             fl.http = True
-            host = p.http_host.lower().split(":", 1)[0]
-            path = _path_of(p.http_uri)
-            ctype = p.http_content_type.lower().split(";", 1)[0].strip()
-            if (host and _REVOCATION_HOST.search(host)) or ctype in _REVOCATION_TYPES \
-                    or (path and _REVOCATION_PATH.search(path)):
-                fl.revocation = True
-            if host and any(host == h or host.endswith("." + h) for h in _CONNECTIVITY_HOSTS):
-                fl.connectivity = True
+            # Capped before any pattern runs: a header is the sender's to make as long as it likes.
+            host = p.http_host[:HOST_CAP].lower().split(":", 1)[0]
+            path = _path_of(p.http_uri[:4096])
+            ctype = p.http_content_type[:200].lower().split(";", 1)[0].strip()
+            excluded = self._exclusion(host, path, ctype)
+            if p.http_request or excluded:
+                # A request decides its own message; a response can only add an exclusion
+                # (its certificate content type), never lift its request's.
+                if excluded and not (p.http_response and fl.excluded):
+                    setattr(fl, excluded, getattr(fl, excluded) + 1)
+                fl.excluded = excluded or ("" if p.http_request else fl.excluded)
             shown = _redact_uri(p.http_uri)
             where = (f"{p.http_method} {shown}" if re.match(r"^[a-z]+://", shown, re.I)
-                     else f"{p.http_method} {host or fl.server}{shown}")
+                     else f"{p.http_method} {(host or fl.server)[:_HOST_SHOWN]}{shown}")
+            # Credentials and secrets are reported whatever the message's exclusion: its Host
+            # and Content-Type are the sender's words, and they must not hide a credential.
             if p.http_auth_scheme == "basic" and len(fl.basic) < _ITEMS_CAP:
                 fl.basic.append((p.frame, f"{where}: Authorization: Basic [REDACTED]"))
-            if p.http_request and p.http_method in ("GET", "POST") and path and \
-                    _DOWNLOAD_PATH.search(path) and len(fl.downloads) < _ITEMS_CAP:
-                fl.downloads.append((p.frame, where))
-            elif p.http_response and ctype in _DOWNLOAD_TYPES and not fl.downloads:
-                # Only when no request on this flow already named the download (a URL without
-                # an executable extension, such as /download?id=3).
-                fl.downloads.append((p.frame, f"response with Content-Type {ctype}"))
+            if not fl.excluded:
+                if p.http_request and p.http_method in ("GET", "POST") and path and \
+                        _DOWNLOAD_PATH.search(path) and len(fl.downloads) < _ITEMS_CAP:
+                    fl.downloads.append((p.frame, where))
+                elif p.http_response and ctype in _DOWNLOAD_TYPES and not fl.downloads:
+                    # Only when no request on this flow already named the download (a URL
+                    # without an executable extension, such as /download?id=3).
+                    fl.downloads.append((p.frame, f"response with Content-Type {ctype}"))
             if p.http_auth_scheme == "bearer" and not p.secret:
                 p.secret = "authorization: bearer"
             if not p.secret and p.http_uri:
-                p.secret = _secret_name(p.http_uri)
+                p.secret = _secret_name(p.http_uri[:4096])
+        if not fl.excluded and not p.tls:
+            fl.app_packets += 1
+            if len(fl.frames) < _FRAMES_PER_FLOW:
+                fl.frames.append(p.frame)
         if p.command:
             if p.command in _UPGRADE_COMMANDS:
-                fl.upgraded = True
-            elif p.command in _CRED_COMMANDS and len(fl.creds) < _ITEMS_CAP:
-                fl.creds.append((p.frame, f"{p.command} [REDACTED]"))
-            if p.user_anonymous:
-                fl.anonymous = True
+                if fl.upgrade_frame is None:
+                    fl.upgrade_frame = p.frame
+            elif p.command == "USER":
+                fl.anonymous = p.user_anonymous
+            elif p.command in _CRED_COMMANDS:
+                if p.command == "PASS" and fl.anonymous:
+                    fl.anonymous_logins += 1
+                elif len(fl.creds) < _ITEMS_CAP:
+                    fl.creds.append((p.frame, f"{p.command} [REDACTED]"))
         if p.secret and len(fl.secrets) < _ITEMS_CAP:
             fl.secrets.append((p.frame, p.secret))
 
@@ -404,12 +491,16 @@ class Auditor:
     def _proto(self, fl: _Flow) -> str:
         return CLEARTEXT_PORTS.get(fl.sport) or ("HTTP" if fl.http else f"tcp/{fl.sport}")
 
+    @staticmethod
+    def _loopback_flow(fl: _Flow) -> bool:
+        return _loopback(fl.server) or _loopback(fl.client)
+
     def _cleartext(self, fl: _Flow) -> bool:
         """Application data travelled on this flow with no encryption, and it is the target's
-        kind of traffic (not certificate infrastructure, not an OS probe, not loopback)."""
-        return ((fl.sport in CLEARTEXT_PORTS or fl.http) and fl.payload_packets > 0
-                and not fl.tls and not fl.upgraded and not fl.revocation
-                and not fl.connectivity and not _loopback(fl.server) and not _loopback(fl.client))
+        kind of traffic: payload outside certificate-infrastructure requests and OS probes, on a
+        flow that never switched to TLS and does not stay on the host."""
+        return ((fl.sport in CLEARTEXT_PORTS or fl.http) and fl.app_packets > 0
+                and not fl.tls and fl.upgrade_frame is None and not self._loopback_flow(fl))
 
     def stats(self) -> Dict[str, Any]:
         flows = list(self.flows.values())
@@ -417,23 +508,26 @@ class Auditor:
             "packets": self.packets,
             "flows_with_payload": len(flows),
             "flows_untracked": self.untracked,
-            "excluded_certificate_infrastructure": sum(1 for f in flows if f.revocation),
-            "excluded_connectivity_probes": sum(1 for f in flows if f.connectivity
-                                                and not f.revocation),
-            "excluded_upgraded_to_tls": sum(1 for f in flows if (f.upgraded or f.tls)
+            "excluded_certificate_infrastructure": sum(f.revocation for f in flows),
+            "excluded_connectivity_probes": sum(f.connectivity for f in flows),
+            "excluded_upgraded_to_tls": sum(1 for f in flows
+                                            if (f.upgrade_frame is not None or f.tls)
                                             and (f.sport in CLEARTEXT_PORTS)),
-            "excluded_loopback": sum(1 for f in flows if _loopback(f.server)
-                                     or _loopback(f.client)),
+            "excluded_loopback": sum(1 for f in flows if self._loopback_flow(f)),
+            "anonymous_ftp_logins": sum(f.anonymous_logins for f in flows),
             "tls_server_hellos": self.tls_hello_total,
         }
 
     def findings(self) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
-        clear = [f for f in self.flows.values() if self._cleartext(f)]
-        clear.sort(key=lambda f: f.frames[0] if f.frames else 0)
+        # Items (credentials, secrets, downloads) come from every flow that leaves the host;
+        # the cleartext-transport item only from flows that carried application data in clear.
+        live = [f for f in self.flows.values() if not self._loopback_flow(f)]
+        live.sort(key=lambda f: f.frames[0] if f.frames else 0)
+        clear = [f for f in live if self._cleartext(f)]
 
         def items(attr: str) -> List[Tuple[int, _Flow, str]]:
-            rows = [(frame, fl, text) for fl in clear for frame, text in getattr(fl, attr)]
+            rows = [(frame, fl, text) for fl in live for frame, text in getattr(fl, attr)]
             return sorted(rows, key=lambda r: r[0])
 
         def line(frame: int, fl: _Flow, text: str) -> str:
@@ -449,14 +543,22 @@ class Auditor:
                 "and password are base64, not encrypted, and anyone on the path reads them. "
                 "Severity assumes an attacker positioned on the network path.",
                 [line(*r) for r in basic], len(basic)))
-        creds = [r for r in items("creds") if not r[1].anonymous]
+        def cred_line(frame: int, fl: _Flow, text: str) -> str:
+            up = fl.upgrade_frame
+            if up is None:
+                return line(frame, fl, text)
+            when = "before" if frame < up else "after"
+            return line(frame, fl, f"{text} ({when} the TLS upgrade command at #{up})")
+
+        creds = items("creds")
         if creds:
             out.append(_finding(
                 "pcap.cleartext.credentials", "Credentials sent over a cleartext protocol",
                 "high", 0.75, ["CWE-523", "CWE-319"],
                 "A login command (FTP/POP3 PASS, IMAP LOGIN, SMTP AUTH PLAIN/LOGIN, LDAP simple "
-                "bind) travelled before any TLS upgrade: the credential is readable on the path.",
-                [line(*r) for r in creds], len(creds)))
+                "bind) travelled in cleartext, before any TLS upgrade took effect: the credential "
+                "is readable on the path. Anonymous FTP logins are not reported.",
+                [cred_line(*r) for r in creds], len(creds)))
         secrets = items("secrets")
         if secrets:
             out.append(_finding(
@@ -499,7 +601,7 @@ class Auditor:
             total = 0
             for (server, port), flows in sorted(by_server.items(),
                                                 key=lambda kv: kv[1][0].frames[0]):
-                n = sum(f.payload_packets for f in flows)
+                n = sum(f.app_packets for f in flows)
                 total += n
                 frames = sorted(fr for f in flows for fr in f.frames)[:_FRAMES_PER_FLOW]
                 alt = TLS_ALTERNATIVE.get(port)

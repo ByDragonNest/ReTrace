@@ -23,6 +23,8 @@ class Event:
     path: str
     result: str = "SUCCESS"
     detail: str = ""
+    user: str = ""                  # Procmon's User and Integrity columns, when exported
+    integrity: str = ""
 
 
 def procmon_xml(events: Sequence[Event], start_second: int = 7) -> bytes:
@@ -41,7 +43,9 @@ def procmon_xml(events: Sequence[Event], start_second: int = 7) -> bytes:
             f"<Path>{escape(ev.path)}</Path>"
             f"<Result>{escape(ev.result)}</Result>"
             f"<Detail>{escape(ev.detail)}</Detail>"
-            "</event>")
+            + (f"<User>{escape(ev.user)}</User>" if ev.user else "")
+            + (f"<Integrity>{escape(ev.integrity)}</Integrity>" if ev.integrity else "")
+            + "</event>")
     body = ('<?xml version="1.0" encoding="UTF-8"?>\n<procmon><eventlist>\n'
             + "\n".join(rows) + "\n</eventlist></procmon>\n")
     return body.encode("utf-8")

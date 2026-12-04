@@ -468,7 +468,7 @@ async def promote_leads_route(pid: str, request: Request, body: Optional[Promote
             raise
 
     if body is None:
-        n = _agent.promote_leads(session, "requested by the operator")
+        n = _agent.promote_leads(session, "requested by the operator", automatic=False)
         _save()
         audit.record("lead.promote", principal=actor, project_id=pid, scope="all", promoted=n)
         return {"promoted": n}
