@@ -153,7 +153,7 @@ def detect_type(path: Path, declared_name: str = "") -> str:
 # Maps a detected type to a suggested MCP tool + the argument that should carry the path.
 _TOOL_ROUTING: Dict[str, Dict[str, Any]] = {
     TYPE_PROCMON_XML: {"server": "procmon", "tool": "procmon_load_xml", "path_arg": "path"},
-    TYPE_PCAP:        {"server": "tshark",  "tool": None,                "path_arg": "path"},
+    TYPE_PCAP:        {"server": "tshark",  "tool": "transport_security_audit", "path_arg": "pcap"},
     TYPE_PE:          {"server": None,      "tool": None,                "path_arg": "path"},
     TYPE_ELF:         {"server": None,      "tool": None,                "path_arg": "path"},
 }

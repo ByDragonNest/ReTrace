@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Set, Tuple
 
-from . import synth
+from . import synth, traces
 
 # A fully hardened PE still legitimately reports these two: the fixture carries no LoadConfig
 # security cookie and no Authenticode signature, so "absent" is a correct reading of the bytes.
@@ -89,6 +89,20 @@ TRUTH: Dict[str, Tuple[Any, ...]] = {
     "packing/high-entropy-resource-section-informational": (None, "INFO"),
     "hardcoded-secret/connection-string": ("CWE-798", "MEDIUM", "LOW"),
     "hardcoded-secret/plaintext-password": ("CWE-798", "MEDIUM", "LOW"),
+    # Trace heuristics (W4-3). A DLL the target actually loaded from a user-writable directory is
+    # code an unprivileged local user can replace: HIGH at most (local, needs write access), and
+    # not less than MEDIUM. A probe in such a directory is only a precondition: MEDIUM at most.
+    "procmon/dll-hijack-writable": ("CWE-427", "HIGH", "MEDIUM"),
+    "procmon/dll-hijack-search": ("CWE-427", "MEDIUM", "LOW"),
+    # Cleartext credentials need an attacker on the network path (CVSS AC:H or AV:A): HIGH at
+    # most. Cleartext application data with no credential seen, a legacy TLS version and an
+    # executable fetched over HTTP (its signature check unknown) are MEDIUM at most.
+    "pcap/cleartext-http-auth": ("CWE-523", "HIGH", "MEDIUM"),
+    "pcap/cleartext-credentials": ("CWE-523", "HIGH", "MEDIUM"),
+    "pcap/cleartext-secret-payload": ("CWE-319", "HIGH", "MEDIUM"),
+    "pcap/cleartext-transport": ("CWE-319", "MEDIUM", "LOW"),
+    "pcap/tls-weak-negotiation": ("CWE-757", "MEDIUM", "LOW"),
+    "pcap/cleartext-download": ("CWE-494", "MEDIUM", "LOW"),
 }
 
 
@@ -128,6 +142,11 @@ class Fixture:
     #: was built with. "" for an input that is not a parseable PE or ELF image: no label may be
     #: reported. Graded by `metrics.grade_arch`; a wrong label is an architecture mismatch.
     arch: str = ""
+    #: Which analyzer reads the fixture: "binary" (`static_analysis.analyze`), or a trace kind
+    #: ("procmon", "pcap") read by `heuristics.analyze` with the same exhaustive scoring (W4-3).
+    kind: str = "binary"
+    #: The target process a Procmon fixture is scoped to (the project target's file name).
+    scope: str = ""
 
     def truth(self) -> Dict[str, Tuple[Any, ...]]:
         """`TRUTH` for this fixture's expected keys, with its own severity ceilings applied
@@ -537,6 +556,302 @@ def fixtures() -> List[Fixture]:
             expected=set(),
             rationale="Zero bytes. The degenerate input every parser eventually meets.",
             tags=["negative", "robustness"],
+        ),
+    ] + trace_fixtures()
+
+
+# --------------------------------------------------------------------------- traces (W4-3)
+def _procmon(*groups: List["traces.Event"]) -> Callable[[], bytes]:
+    events = [ev for group in groups for ev in group]
+    return lambda: traces.procmon_xml(events)
+
+
+def _pcap(segments: List["traces.Segment"], **kw) -> Callable[[], bytes]:
+    return lambda: traces.pcap(segments, **kw)
+
+
+#: Documentation addresses (RFC 5737) for the servers in the pcap fixtures.
+_WEB = (198, 51, 100, 7)
+_OCSP = (198, 51, 100, 20)
+_CRL = (198, 51, 100, 21)
+_NCSI = (198, 51, 100, 22)
+_FTP = (203, 0, 113, 5)
+_TLS = (203, 0, 113, 9)
+_TEMP_DLL = "C:\\Users\\v\\AppData\\Local\\Temp\\AppUpdate\\helper.dll"
+
+
+def trace_fixtures() -> List[Fixture]:
+    """Procmon and pcap fixtures, each rule with a positive and a near-miss. Ground truth is the
+    vulnerability the trace shows for the TARGET, not every pattern a rule could match."""
+    t = traces
+    seg = t.Segment
+    return [
+        # ---------------------------------------------------------------- Procmon: scope
+        Fixture(
+            "procmon_benign_unscoped.xml",
+            _procmon(t.target_start(), t.loader_probes(),
+                     [t.Event("app.exe", 1234, "ReadFile", t.APP_DIR + "\\settings.json"),
+                      t.Event("app.exe", 1234, "TCP Connect",
+                              "192.0.2.10:50410 -> 198.51.100.7:https")],
+                     t.unrelated_processes()),
+            expected=set(),
+            rationale="A benign target in Program Files captured without a Procmon filter: the "
+                      "loader's normal NAME NOT FOUND probes in its own admin-only directory, "
+                      "then System32 loads; and five unrelated processes (Defender writing "
+                      "mpcache-token.bin, Teams reading its roaming settings, explorer starting "
+                      "cmd.exe, Chrome connecting, a service loading a ProgramData DLL). None of "
+                      "it is a weakness of the target. Before W4-3 this trace produced six "
+                      "findings, four HIGH.",
+            tags=["negative", "anti-fp", "procmon", "trace"],
+            kind="procmon", scope="app.exe",
+        ),
+        Fixture(
+            "procmon_dll_from_temp.xml",
+            _procmon(t.target_start(), t.loader_probes(),
+                     [t.Event("app.exe", 1234, "Load Image", _TEMP_DLL,
+                              detail="Image Base: 0x10000000, Image Size: 0x8000")],
+                     t.unrelated_processes()),
+            expected={"procmon/dll-hijack-writable"},
+            rationale="The same capture, plus the target loading helper.dll from its user's "
+                      "Temp directory: code a local user can replace runs in the target. One "
+                      "finding, citing that event; the unrelated processes stay silent.",
+            pair="procmon_dll_from_temp_other_process.xml",
+            tags=["procmon", "trace"],
+            kind="procmon", scope="app.exe",
+        ),
+        Fixture(
+            "procmon_dll_from_temp_other_process.xml",
+            _procmon(t.target_start(), t.loader_probes(),
+                     [t.Event("updater.exe", 2900, "Load Image", _TEMP_DLL,
+                              detail="Image Base: 0x10000000, Image Size: 0x8000")]),
+            expected=set(),
+            rationale="The near miss: the identical Temp DLL load, but by updater.exe, a process "
+                      "the target did not start (its parent is not in the trace). It is not "
+                      "the target's behaviour, so it is not the target's finding.",
+            tags=["negative", "anti-fp", "procmon", "trace"],
+            kind="procmon", scope="app.exe",
+        ),
+        Fixture(
+            "procmon_child_dll_from_temp.xml",
+            _procmon(t.target_start(),
+                     [t.Event("app.exe", 1234, "Process Create",
+                              t.APP_DIR + "\\helper.exe",
+                              detail='PID: 2222, Command line: "helper.exe" --sync'),
+                      t.Event("helper.exe", 2222, "Process Start", "",
+                              detail="Parent PID: 1234, Command line: helper.exe --sync, "
+                                     "Current directory: C:\\Program Files\\App\\, Environment: ;"),
+                      t.Event("helper.exe", 2222, "Load Image", _TEMP_DLL,
+                              detail="Image Base: 0x10000000, Image Size: 0x8000")]),
+            expected={"procmon/dll-hijack-writable"},
+            rationale="The target starts helper.exe (Process Create, PID 2222), which loads the "
+                      "Temp DLL. A child the target started is part of the target, followed by "
+                      "PID; the scope must not stop at the process name.",
+            tags=["procmon", "trace"],
+            kind="procmon", scope="app.exe",
+        ),
+        # ---------------------------------------------------------------- Procmon: search order
+        Fixture(
+            "procmon_dll_probe_writable.xml",
+            _procmon(t.target_start(name="setup.exe", image="C:\\Users\\v\\Downloads\\setup.exe",
+                                    cwd="C:\\Users\\v\\Downloads\\"),
+                     t.loader_probes(name="setup.exe", app_dir="C:\\Users\\v\\Downloads")),
+            expected={"procmon/dll-hijack-search"},
+            rationale="An installer run from the user's Downloads directory probes there for "
+                      "VERSION.dll, WINHTTP.dll and dwmapi.dll before System32: the classic "
+                      "installer DLL-planting surface. One finding listing the probes.",
+            pair="procmon_benign_unscoped.xml",
+            tags=["procmon", "trace"],
+            kind="procmon", scope="setup.exe",
+        ),
+        Fixture(
+            "procmon_dll_probe_cwd.xml",
+            _procmon(t.target_start(cwd="C:\\Users\\v\\Documents\\Projects\\"),
+                     [t.Event("app.exe", 1234, "CreateFile",
+                              "C:\\Users\\v\\Documents\\Projects\\dwmapi.dll", "NAME NOT FOUND",
+                              "Desired Access: Read Attributes"),
+                      t.Event("app.exe", 1234, "Load Image", "C:\\Windows\\System32\\dwmapi.dll")]),
+            expected={"procmon/dll-hijack-search"},
+            rationale="The target was started with a document folder as its current directory "
+                      "and probes it for dwmapi.dll: a DLL planted next to a document is loaded "
+                      "(binary planting). The probe is in the process's current directory, read "
+                      "from its Process Start event. The benign capture is the near miss: there "
+                      "the current directory is the admin-only install directory.",
+            tags=["procmon", "trace"],
+            kind="procmon", scope="app.exe",
+        ),
+        # ---------------------------------------------------------------- pcap: cleartext
+        Fixture(
+            "pcap_http_basic.pcap",
+            _pcap(t.tcp_open(_WEB, 80) + [
+                seg(t.CLIENT, _WEB, 50100, 80, t.http_request(
+                    "GET", "/api/v1/profile", "api.vendor.example",
+                    [("Authorization", "Basic " "c3ZjOmh1bnRlcjI=")])),
+                seg(_WEB, t.CLIENT, 80, 50100, t.http_response("application/json", b"{}"))]),
+            expected={"pcap/cleartext-http-auth", "pcap/cleartext-transport"},
+            rationale="The client calls its API over plain HTTP with an Authorization: Basic "
+                      "header: the credential is readable on the path (CWE-523), and so is the "
+                      "rest of the exchange (CWE-319). Two findings citing frames 4 and 5.",
+            pair="pcap_ocsp_only.pcap",
+            tags=["pcap", "trace"],
+            kind="pcap",
+        ),
+        Fixture(
+            "pcap_ocsp_only.pcap",
+            _pcap(t.tcp_open(_OCSP, 80, 50200) + [
+                seg(t.CLIENT, _OCSP, 50200, 80, t.http_request(
+                    "POST", "/", "ocsp.ca.example",
+                    [("Content-Type", "application/ocsp-request")], b"\x30\x45" + b"\x00" * 8)),
+                seg(_OCSP, t.CLIENT, 80, 50200,
+                    t.http_response("application/ocsp-response", b"\x30\x82")),
+                seg(t.CLIENT, _CRL, 50201, 80, t.http_request("GET", "/ca/root-g2.crl",
+                                                              "crl3.ca.example")),
+                seg(t.CLIENT, _NCSI, 50202, 80, t.http_request(
+                    "GET", "/connecttest.txt", "www.msftconnecttest.com")),
+                seg(t.CLIENT, _WEB, 50203, 80, flags=t.SYN)]
+                + t.tcp_open(_TLS, 443, 50204)
+                + [seg(t.CLIENT, _TLS, 50204, 443, t.tls_client_hello()),
+                   seg(_TLS, t.CLIENT, 443, 50204, t.tls_server_hello(0x0303, 0xC02F)),
+                   seg(t.CLIENT, _TLS, 50204, 443, t.tls_app_data())]),
+            expected=set(),
+            rationale="What every TLS client and the OS put on port 80: an OCSP request and "
+                      "response, a CRL fetch, the Windows connectivity probe, and a bare SYN "
+                      "with no payload; the application itself talks TLS 1.2. None is a "
+                      "weakness of the target. Before W4-3 this was a HIGH CWE-319 finding.",
+            tags=["negative", "anti-fp", "pcap", "trace"],
+            kind="pcap",
+        ),
+        Fixture(
+            "pcap_http_token_query_nsec.pcap",
+            _pcap(t.tcp_open(_WEB, 80) + [
+                seg(t.CLIENT, _WEB, 50100, 80, t.http_request(
+                    "GET", "/api/v1/sync?user=ana&access_token=" "a1b2c3d4e5f6",
+                    "api.vendor.example"))], nanoseconds=True),
+            expected={"pcap/cleartext-secret-payload", "pcap/cleartext-transport"},
+            rationale="A capture with nanosecond timestamps (magic a1b23c4d), which the decoder "
+                      "used to reject: the client sends its access token in the query string of "
+                      "a plain-HTTP request. The token marker is reported by name, never by "
+                      "value.",
+            pair="pcap_http_token_word.pcap",
+            tags=["pcap", "trace"],
+            kind="pcap",
+        ),
+        Fixture(
+            "pcap_http_token_word.pcap",
+            _pcap(t.tcp_open(_WEB, 80) + [
+                seg(t.CLIENT, _WEB, 50100, 80, t.http_request(
+                    "GET", "/docs/token-format.html", "help.vendor.example")),
+                seg(_WEB, t.CLIENT, 80, 50100, t.http_response(
+                    "text/html", b"<p>How password reset tokens work</p>"))]),
+            expected={"pcap/cleartext-transport"},
+            rationale="The near miss: plain HTTP (a real CWE-319 finding) whose path and page "
+                      "mention 'token' and 'password' as words. A word is not a secret: no "
+                      "key=value or header carries one.",
+            tags=["anti-fp", "pcap", "trace"],
+            kind="pcap",
+        ),
+        Fixture(
+            "pcap_ftp_login.pcap",
+            _pcap(t.tcp_open(_FTP, 21) + [
+                seg(_FTP, t.CLIENT, 21, 50100, b"220 FTP ready\r\n"),
+                seg(t.CLIENT, _FTP, 50100, 21, b"USER backup\r\n"),
+                seg(_FTP, t.CLIENT, 21, 50100, b"331 Password required\r\n"),
+                seg(t.CLIENT, _FTP, 50100, 21, b"PASS " b"Bkp-2024!\r\n")]),
+            expected={"pcap/cleartext-credentials", "pcap/cleartext-transport"},
+            rationale="The client logs on to its backup server over plain FTP: the PASS command "
+                      "carries the password before any TLS (CWE-523), on a cleartext control "
+                      "channel (CWE-319).",
+            pair="pcap_ftp_auth_tls.pcap",
+            tags=["pcap", "trace"],
+            kind="pcap",
+        ),
+        Fixture(
+            "pcap_ftp_auth_tls.pcap",
+            _pcap(t.tcp_open(_FTP, 21) + [
+                seg(_FTP, t.CLIENT, 21, 50100, b"220 FTP ready\r\n"),
+                seg(t.CLIENT, _FTP, 50100, 21, b"AUTH TLS\r\n"),
+                seg(_FTP, t.CLIENT, 21, 50100, b"234 Proceed with negotiation\r\n"),
+                seg(t.CLIENT, _FTP, 50100, 21, t.tls_client_hello()),
+                seg(_FTP, t.CLIENT, 21, 50100, t.tls_server_hello(0x0303, 0xC02F)),
+                seg(t.CLIENT, _FTP, 50100, 21, t.tls_app_data())]),
+            expected=set(),
+            rationale="The near miss: the same server, but the client upgrades with AUTH TLS "
+                      "before logging on, so USER and PASS travel inside TLS 1.2. Port 21 alone "
+                      "is not a weakness.",
+            tags=["negative", "anti-fp", "pcap", "trace"],
+            kind="pcap",
+        ),
+        # ---------------------------------------------------------------- pcap: TLS
+        Fixture(
+            "pcap_tls10.pcap",
+            _pcap(t.tcp_open(_TLS, 443) + [
+                seg(t.CLIENT, _TLS, 50100, 443, t.tls_client_hello()),
+                seg(_TLS, t.CLIENT, 443, 50100, t.tls_server_hello(0x0301, 0x002F)),
+                seg(t.CLIENT, _TLS, 50100, 443, t.tls_app_data())]),
+            expected={"pcap/tls-weak-negotiation"},
+            rationale="The server selects TLS 1.0 (RFC 8996 deprecates it) and the client "
+                      "accepts: the session runs on a deprecated protocol version (CWE-757).",
+            pair="pcap_tls13.pcap",
+            tags=["pcap", "trace"],
+            kind="pcap",
+        ),
+        Fixture(
+            "pcap_tls13.pcap",
+            _pcap(t.tcp_open(_TLS, 443) + [
+                seg(t.CLIENT, _TLS, 50100, 443, t.tls_client_hello()),
+                seg(_TLS, t.CLIENT, 443, 50100,
+                    t.tls_server_hello(0x0303, 0x1301, selected=0x0304)),
+                seg(t.CLIENT, _TLS, 50100, 443, t.tls_app_data())]),
+            expected=set(),
+            rationale="The near miss: TLS 1.3, selected through the supported_versions extension "
+                      "while the legacy fields still say 0x0303 and the ClientHello's record "
+                      "says 0x0301. Only the server's selection is negotiated.",
+            tags=["negative", "anti-fp", "pcap", "trace"],
+            kind="pcap",
+        ),
+        # ---------------------------------------------------------------- pcap: downloads
+        Fixture(
+            "pcap_http_update_exe.pcap",
+            _pcap(t.tcp_open(_WEB, 80) + [
+                seg(t.CLIENT, _WEB, 50100, 80, t.http_request(
+                    "GET", "/releases/app-2.1-setup.exe", "update.vendor.example")),
+                seg(_WEB, t.CLIENT, 80, 50100, t.http_response("application/x-msdownload",
+                                                               b"MZ\x90\x00"))]),
+            expected={"pcap/cleartext-download", "pcap/cleartext-transport"},
+            rationale="The updater fetches its installer over plain HTTP: anyone on the path can "
+                      "swap it (CWE-494 unless a signature is checked, which the capture cannot "
+                      "show), on a cleartext channel (CWE-319).",
+            pair="pcap_http_feed_json.pcap",
+            tags=["pcap", "trace"],
+            kind="pcap",
+        ),
+        Fixture(
+            "pcap_http_feed_json.pcap",
+            _pcap(t.tcp_open(_WEB, 80) + [
+                seg(t.CLIENT, _WEB, 50100, 80, t.http_request(
+                    "GET", "/releases/feed.json", "update.vendor.example")),
+                seg(_WEB, t.CLIENT, 80, 50100, t.http_response("application/json", b"{}")),
+                seg(t.CLIENT, _CRL, 50101, 80, t.http_request(
+                    "GET", "/msdownload/update/v3/static/trustedr/en/authrootstl.cab",
+                    "ctldl.windowsupdate.example"))]),
+            expected={"pcap/cleartext-transport"},
+            rationale="The near miss: the update feed itself over HTTP (a real CWE-319 finding) "
+                      "but no executable fetched, and the OS's certificate trust list cabinet "
+                      "(signed, certificate infrastructure) is not a download of code.",
+            tags=["anti-fp", "pcap", "trace"],
+            kind="pcap",
+        ),
+        # ---------------------------------------------------------------- pcap: robustness
+        Fixture(
+            "pcap_linktype_raw.pcap",
+            _pcap([seg(t.CLIENT, _WEB, 50100, 80, t.http_request(
+                "GET", "/", "api.vendor.example",
+                [("Authorization", "Basic " "c3ZjOmh1bnRlcjI=")]))], linktype=101),
+            expected=set(),
+            rationale="A raw-IP capture (link type 101). The offline decoder reads Ethernet only, "
+                      "so it must decline with a stated reason instead of reading IP headers as "
+                      "MAC addresses and inventing or missing findings. tshark's audit covers it.",
+            tags=["negative", "robustness", "pcap", "trace"],
+            kind="pcap",
         ),
     ]
 

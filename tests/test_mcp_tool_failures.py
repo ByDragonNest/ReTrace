@@ -739,10 +739,9 @@ _BUDGETS = {
     ("sbom", "check_sbom_setup"): ("sbom_mcp.py", lambda m: 30 + 30 + 60),
     ("fuzz", "triage_crash"): ("fuzz_mcp.py", lambda m: m.MAX_RUN_TIMEOUT),
     ("fuzz", "dedup_crashes"): ("fuzz_mcp.py", lambda m: m.DEDUP_BUDGET),
-    ("tshark", "tshark_protocols"): ("tshark_mcp.py", lambda m: m.MAX_TIMEOUT),
-    ("tshark", "tshark_http"): ("tshark_mcp.py", lambda m: m.MAX_TIMEOUT),
-    ("tshark", "tshark_dns"): ("tshark_mcp.py", lambda m: m.MAX_TIMEOUT),
-    ("tshark", "tshark_conversations"): ("tshark_mcp.py", lambda m: m.MAX_TIMEOUT),
+    # One tshark run, or two sharing one deadline (a second only when an older tshark refuses
+    # a field name at startup).
+    ("tshark", "transport_security_audit"): ("tshark_mcp.py", lambda m: m.MAX_TIMEOUT),
     ("winsec", "install_dir_audit"): ("winsec_mcp.py", lambda m: m.INSTALL_DIR_BUDGET),
     ("winsec", "service_audit"): ("winsec_mcp.py", lambda m: m.SERVICE_BUDGET),
     # signature (PowerShell, 90 s) + ACL of the binary (icacls, 60 s) + the two walks.

@@ -29,7 +29,7 @@ SERVERS: Dict[str, Tuple[List[str], List[str], str]] = {
     "procmon_mcp":        (["mcp"], [], ""),
     "x64dbg":             (["mcp", "requests"], [], "needs the HTTP plugin inside x64dbg"),
     "bridge_mcp_ghidra":  (["mcp", "requests"], [], "needs Ghidra with the GhidraMCP plugin"),
-    "tshark_mcp":         (["mcp"], ["tshark"], "only if the target talks on the network"),
+    "tshark_mcp":         (["mcp"], ["tshark"], "needs the reforge package; only if the target talks on the network"),
     "crypto_mcp":         (["mcp"], [], "needs the reforge package"),
     "hardening_mcp":      (["mcp"], [], "needs the reforge package"),
     "bindiff_mcp":        (["mcp"], [], "needs the reforge package"),
@@ -38,7 +38,7 @@ SERVERS: Dict[str, Tuple[List[str], List[str], str]] = {
 EXTERNAL = {
     "syft":    "SBOM (sbom_mcp)            — winget install Anchore.Syft",
     "grype":   "matching CVE (sbom_mcp)    — winget install Anchore.Grype",
-    "tshark":  "pcap analysis (tshark_mcp) — install Wireshark",
+    "tshark":  "transport-security audit of a pcap (tshark_mcp) — install Wireshark",
     "gdb":     "crash triage on Linux      — apt install gdb",
     "cdb":     "crash triage on Windows    — Debugging Tools for Windows",
     "afl-fuzz": "fuzzing (AFL++)           — https://github.com/AFLplusplus/AFLplusplus",

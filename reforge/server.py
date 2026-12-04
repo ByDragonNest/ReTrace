@@ -1680,9 +1680,12 @@ async def upload_artifact(pid: str, request: Request, file: UploadFile = File(..
     if overview_mod.should_auto_run(rec):
         rec["overview"] = await asyncio.to_thread(overview_mod.build_overview, rec)
         rec["overview_status"] = "done"
-        # Offline heuristic behavioral analysis (deterministic, no LLM) for trace/binary types.
-        rec["heuristics"] = await asyncio.to_thread(heuristics.analyze, rec)
+        # Offline heuristic behavioral analysis (deterministic, no LLM) for trace/binary types,
+        # scoped to the project target's process (W4-3); its results wait as pending leads.
+        rec["heuristics"] = await asyncio.to_thread(
+            heuristics.analyze, rec, _trace_scope(session, rec))
         rec["heuristics_status"] = "error" if rec["heuristics"].get("error") else "done"
+        _leads.add_heuristic_leads(session, rec)
     else:
         rec["overview_status"] = "deferred"   # too large for auto; user triggers it
         rec["heuristics_status"] = "deferred"
@@ -1717,12 +1720,25 @@ async def list_artifacts(pid: str):
     return {"artifacts": getattr(session, "artifacts", [])}
 
 
+def _trace_scope(session, rec) -> list:
+    """The process names a trace artifact's heuristics are scoped to (W4-3): the artifact's own
+    override (`scope_process`, for a renamed binary), else the project target's file name."""
+    return heuristics.scope_names(getattr(session, "target_path", "") or "",
+                                  rec.get("scope_process"))
+
+
+#: A process name an analyst may scope a trace to: a file name, no path, no control characters.
+_PROCESS_NAME = re.compile(r"^[^\\/:*?\"<>|\x00-\x1f]{1,260}$")
+
+
 @app.post("/api/projects/{pid}/artifacts/{aid}/overview")
-async def artifact_overview(pid: str, aid: str):
+async def artifact_overview(pid: str, aid: str, process: str = ""):
     """Compute (or recompute) the offline static overview for an artifact.
 
     Offline and bounded: no LLM, no live MCP server, the file is never executed. Used for large
-    artifacts whose overview was deferred at upload, or to refresh a stale one.
+    artifacts whose overview was deferred at upload, or to refresh a stale one. `process` scopes
+    a Procmon trace to that process name instead of the project target's (a renamed binary); it
+    is kept on the artifact for later analyses.
     """
     session = store.get(pid)
     if not session:
@@ -1730,13 +1746,19 @@ async def artifact_overview(pid: str, aid: str):
     rec = artifacts_mod.get(session, aid)
     if not rec:
         raise HTTPException(404, "artifact not found")
+    if process:
+        if not _PROCESS_NAME.match(process.strip()):
+            raise HTTPException(400, "process must be a process file name, such as app.exe")
+        rec["scope_process"] = process.strip()
     ov = await asyncio.to_thread(overview_mod.build_overview, rec)
     rec["overview"] = ov
     rec["overview_status"] = "error" if ov.get("error") else "done"
-    # Recompute the offline heuristic analysis as well (deferred large files land here).
-    he = await asyncio.to_thread(heuristics.analyze, rec)
+    # Recompute the offline heuristic analysis as well (deferred large files land here), and
+    # replace this artifact's pending trace leads with the new result's.
+    he = await asyncio.to_thread(heuristics.analyze, rec, _trace_scope(session, rec))
     rec["heuristics"] = he
     rec["heuristics_status"] = "error" if he.get("error") else "done"
+    _leads.add_heuristic_leads(session, rec)
     session.persist()
     return {"ok": not ov.get("error"), "artifact_id": aid, "overview": ov,
             "overview_status": rec["overview_status"],

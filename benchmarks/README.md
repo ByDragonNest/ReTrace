@@ -11,9 +11,10 @@ python -m benchmarks.run --write-baseline                     # re-record (a del
 **Measured:** the deterministic analysis path, `static_analysis.analyze()` and everything under it
 — PE32/PE32+/ELF mitigation audit (x86, x86-64, 32-bit ARM, a kernel driver), third-party
 component fingerprinting, weak-crypto detection, hardcoded-secret detection, the packing
-heuristic, and parser robustness on malformed input — in aggregate, **per class and per CWE**,
-with each true positive's severity and CWE graded against ground truth. No LLM, no MCP server, no
-network.
+heuristic, and parser robustness on malformed input — and, since W4-3, the trace path,
+`heuristics.analyze()` on Procmon XML and pcap captures (see "Trace fixtures" below) — in
+aggregate, **per class and per CWE**, with each true positive's severity and CWE graded against
+ground truth. No LLM, no MCP server, no network.
 
 **Not measured, and not implied by any number here:**
 
@@ -23,7 +24,8 @@ network.
 - anything LLM-orchestrated: token counts, cost and per-model latency are structurally zero in
   this report because nothing on this path calls a model. The fields are in the schema so that
   path can be added without changing the format;
-- real-world precision. The corpus is 22 synthetic fixtures. A score of 1.000 on it means "on
+- real-world precision. The corpus is 43 synthetic fixtures (26 binaries, 17 traces). A score of
+  1.000 on it means "on
   these known inputs the analyzers report exactly the right things", **not** "ReTrace is precise".
   Treat it as a regression gate, not as evidence of product quality. Per-class numbers rest on
   even fewer keys (weak crypto 2, secrets 1, packing 2): they make a regression in a small class
@@ -364,6 +366,42 @@ The one miss is declared as a blind spot: a wrong CreateProcessW call site check
 answer that also holds a DATA reference to the sink. Such a reference can hide indirect calls, so
 the engine does not know the list is complete and reports the check as unverifiable. The miss
 lowers recall on purpose, so it stays visible.
+
+## Trace fixtures (W4-3)
+
+`benchmarks/traces.py` builds Procmon XML exports and classic pcap captures in code, like
+`synth.py` builds binaries: documentation addresses (192.0.2.0/24, 198.51.100.0/24,
+203.0.113.0/24), `.example` hosts, no real capture and nothing sent. A trace fixture has a `kind`
+(`procmon` or `pcap`) and, for Procmon, the `scope` process the analyst would name; the harness
+runs `heuristics.analyze(rec, target_names=[scope])` on it and scores the rule ids as keys
+(`procmon.dll_hijack.writable` -> `procmon/dll-hijack-writable`). A trace finding is
+evidence-complete only when every evidence line cites its event or frame (`#<n> ...`).
+
+Each rule has a positive and a near-miss:
+
+| Rule | Positive | Near-miss (silence is correct) |
+|---|---|---|
+| target scope | `procmon_dll_from_temp.xml` (the target among 6 other processes) | `procmon_benign_unscoped.xml`, `procmon_dll_from_temp_other_process.xml` |
+| child processes by PID | `procmon_child_dll_from_temp.xml` | the unrelated namesake in the same trace |
+| `dll_hijack.search` (writable dir, CWD) | `procmon_dll_probe_writable.xml`, `procmon_dll_probe_cwd.xml` | the Program Files / System32 probes in the benign trace |
+| `cleartext.http_auth`, `.transport` | `pcap_http_basic.pcap` | `pcap_ocsp_only.pcap` (OCSP, CRL, connectivity probe, bare SYNs) |
+| `cleartext.secret_payload` | `pcap_http_token_query_nsec.pcap` (nanosecond magic) | `pcap_http_token_word.pcap` ("token" in prose) |
+| `cleartext.credentials` | `pcap_ftp_login.pcap` | `pcap_ftp_auth_tls.pcap` (AUTH TLS) |
+| `tls.weak_negotiation` | `pcap_tls10.pcap` | `pcap_tls13.pcap` (TLS 1.3 via supported_versions) |
+| `cleartext.download` | `pcap_http_update_exe.pcap` | `pcap_http_feed_json.pcap` |
+| link type | — | `pcap_linktype_raw.pcap` (declined with a note, not misparsed) |
+
+The pre-W4-3 heuristics on these 17 fixtures (target scope ignored, as it was):
+
+| | before W4-3 | after |
+|---|---|---|
+| precision / recall | 0.385 / 0.667 | **1.000 / 1.000** |
+| false positives | 16 (10 on near-miss fixtures) | **0** |
+| severity overclaims | 8 | **0** |
+| CWE mismatches | 1 | **0** |
+| evidence completeness | 0.235 | **1.000** |
+| procmon precision | 0.222 (4 TP, 14 FP) | **1.000** |
+| pcap precision / recall | 0.750 / 0.545 | **1.000 / 1.000** |
 
 ## Adding a fixture
 

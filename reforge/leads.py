@@ -15,7 +15,12 @@ Each lead has a stable id derived from what it is (`L-...` for a pending lead, `
 call site), so the analyst's choice names a lead the server re-derives; the client never sends
 the content of the finding it promotes. Promotion goes through `session.add_finding`, i.e.
 `engine.intake.admit()`, with the analyzer's origin: the analyst chose the lead, the analyzer
-produced it, and the resulting finding is an unjudged HYPOTHESIS or below.
+produced it, and the resulting finding is an unjudged HYPOTHESIS or below, except a trace lead
+whose event is itself the runtime observation (`heuristics.RUNTIME_OBSERVED`).
+
+Trace leads (W4-3): a scoped Procmon or pcap result on an uploaded artifact becomes pending leads
+with origin `heuristics` (`add_heuristic_leads`), citing one evidence record that holds the
+result's event and frame lines. They are promoted with that origin, never as static analysis.
 """
 from __future__ import annotations
 
@@ -26,6 +31,12 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 #: The tool names a promoted lead is recorded with (`produced_by_tool`).
 PROMOTED_LEAD_TOOL = "static_analysis:promoted"
 PROMOTED_CALLSITE_TOOL = "xref_enrich:promoted"
+PROMOTED_HEURISTIC_TOOL = "heuristics:promoted"
+#: A pending lead's bookkeeping, never part of the finding it becomes.
+LEAD_ORIGIN = "origin"
+LEAD_ARTIFACT = "artifact_id"
+#: Evidence lines kept in a trace lead's evidence record.
+_TRACE_RECORD_LINES = 200
 #: At most this many located rows are returned (the xref job caps its own output the same way).
 MAX_LOCATED = 200
 _VIEW_TEXT = 600
@@ -201,6 +212,82 @@ def callsite_candidate(row: Dict[str, Any]) -> Dict[str, Any]:
     return cand
 
 
+# --------------------------------------------------------------------------- trace leads (W4-3)
+def lead_origin(lead: Dict[str, Any]) -> str:
+    """The origin a pending lead is admitted with: `heuristics` for a trace lead, else
+    `static_analysis`. Only those two: a lead is never admitted as the model or the analyst."""
+    from .engine import intake as _intake
+    if lead.get(LEAD_ORIGIN) == _intake.ORIGIN_HEURISTIC:
+        return _intake.ORIGIN_HEURISTIC
+    return _intake.ORIGIN_STATIC
+
+
+def promoted_tool(lead: Dict[str, Any], fallback: bool = False) -> str:
+    """`produced_by_tool` of a promoted lead: at the analyst's request, or by the fallback."""
+    from .engine import intake as _intake
+    analyzer = "heuristics" if lead_origin(lead) == _intake.ORIGIN_HEURISTIC else "static_analysis"
+    if fallback:
+        return f"{analyzer}:fallback"
+    return PROMOTED_HEURISTIC_TOOL if analyzer == "heuristics" else PROMOTED_LEAD_TOOL
+
+
+def candidate(lead: Dict[str, Any]) -> Dict[str, Any]:
+    """The finding candidate a pending lead is: the lead without its bookkeeping keys."""
+    return {k: v for k, v in lead.items() if k not in (LEAD_ORIGIN, LEAD_ARTIFACT)}
+
+
+def _trace_record_text(res: Dict[str, Any], rec: Dict[str, Any]) -> str:
+    lines = [f"Trace heuristics ({res.get('kind')}) on artifact {rec.get('id')} "
+             f"({rec.get('name')}): {res.get('headline') or ''}"]
+    for f in res.get("findings") or []:
+        lines.append(f"{f.get('id')} [{f.get('severity')}, {', '.join(f.get('cwe') or [])}] "
+                     f"{f.get('title')} (x{f.get('count')})")
+        lines.extend(f"  {e}" for e in f.get("evidence") or [])
+    return "\n".join(lines[:_TRACE_RECORD_LINES])
+
+
+def add_heuristic_leads(session: Any, rec: Dict[str, Any]) -> int:
+    """Hand a trace artifact's heuristic result to the model as pending leads (W4-3 part 6).
+
+    Replaces the pending leads an earlier analysis of the same artifact left (a re-analysis
+    with a new scope must not keep the old ones), stores one evidence record holding the
+    result's event and frame lines, and cites it from every lead. An unscoped Procmon result,
+    a failed analysis or a result with nothing to report leaves no lead. Returns the number of
+    leads added. Never raises: a lead is advice, and an upload must not fail on it.
+    """
+    from . import evidence as _ev, heuristics as _heuristics
+    from .engine import intake as _intake
+
+    try:
+        res = rec.get("heuristics") or {}
+        aid = str(rec.get("id") or "")
+        current = [lead for lead in getattr(session, "leads", None) or []
+                   if not (isinstance(lead, dict)
+                           and lead.get(LEAD_ORIGIN) == _intake.ORIGIN_HEURISTIC
+                           and str(lead.get(LEAD_ARTIFACT) or "") == aid)]
+        cands = _heuristics.heuristic_leads(res, rec)
+        added: List[Dict[str, Any]] = []
+        if cands:
+            kind = str(res.get("kind") or "trace")
+            record = _ev.make(source="heuristics", tool_name=f"heuristics__{kind}_trace",
+                              summary=f"Trace heuristics on {rec.get('name') or aid}: "
+                                      f"{res.get('headline') or ''}",
+                              raw=_trace_record_text(res, rec))
+            eid = session.add_evidence(record)
+            known = {lead_id(lead) for lead in current if isinstance(lead, dict)}
+            for c in cands:
+                c["evidence_refs"] = [eid]
+                c[LEAD_ORIGIN] = _intake.ORIGIN_HEURISTIC
+                c[LEAD_ARTIFACT] = aid
+                if lead_id(c) not in known:
+                    known.add(lead_id(c))
+                    added.append(c)
+        session.leads = current + added
+        return len(added)
+    except Exception:  # noqa: BLE001 - advice; never a reason to fail the upload
+        return 0
+
+
 # --------------------------------------------------------------------------- promotion
 def promote(session: Any, *, lead_ids: Iterable[str] = (), callsite: Optional[str] = None,
             reason: str = PROMOTED_REASON,
@@ -229,9 +316,9 @@ def promote(session: Any, *, lead_ids: Iterable[str] = (), callsite: Optional[st
                 missing.append(lid)
                 continue
             try:
-                _added, rec = session.admit_finding(dict(lead, fallback_reason=reason),
-                                                    origin=_intake.ORIGIN_STATIC,
-                                                    tool=PROMOTED_LEAD_TOOL,
+                _added, rec = session.admit_finding(dict(candidate(lead), fallback_reason=reason),
+                                                    origin=lead_origin(lead),
+                                                    tool=promoted_tool(lead),
                                                     tool_version=_pkg_version)
             except _intake.FindingRejected:
                 missing.append(lid)
