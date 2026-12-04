@@ -110,9 +110,9 @@ PROCMON_SAMPLE = """<?xml version="1.0" encoding="UTF-8"?>
 
 
 def test_detect_procmon_xml(tmp_path):
-    p = tmp_path / "SampleApp.XML"
+    p = tmp_path / "trace.XML"
     p.write_text(PROCMON_SAMPLE, encoding="utf-8")
-    assert A.detect_type(p, "SampleApp.XML") == A.TYPE_PROCMON_XML
+    assert A.detect_type(p, "trace.XML") == A.TYPE_PROCMON_XML
 
 
 def test_detect_types(tmp_path):
@@ -129,7 +129,7 @@ def test_artifact_store_register_resolve(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "WORKSPACE_DIR", tmp_path)
     from reforge.session import Session
     s = Session(name="art")
-    rec = A.store_upload(s.id, "SampleApp.XML", PROCMON_SAMPLE.encode("utf-8"))
+    rec = A.store_upload(s.id, "trace.XML", PROCMON_SAMPLE.encode("utf-8"))
     assert rec["type"] == A.TYPE_PROCMON_XML
     assert rec["routing"]["server"] == "procmon"
     A.register(s, rec)
@@ -251,7 +251,7 @@ def test_read_artifact_handler(tmp_path, monkeypatch):
     from reforge.llm import ToolCall
 
     s = Session(name="rd")
-    rec = A.store_upload(s.id, "SampleApp.XML", PROCMON_SAMPLE.encode("utf-8"))
+    rec = A.store_upload(s.id, "trace.XML", PROCMON_SAMPLE.encode("utf-8"))
     A.register(s, rec)
 
     # list_artifacts
@@ -279,7 +279,7 @@ def test_store_stream_writes_full_file(tmp_path, monkeypatch):
     from reforge.session import Session
     s = Session(name="stream")
     payload = PROCMON_SAMPLE.encode("utf-8")
-    rec = A.store_stream(s.id, "SampleApp.XML", io.BytesIO(payload))
+    rec = A.store_stream(s.id, "trace.XML", io.BytesIO(payload))
     assert rec["size"] == len(payload)
     assert rec["type"] == A.TYPE_PROCMON_XML
     assert Path(rec["path"]).read_bytes() == payload
@@ -295,7 +295,7 @@ def test_parse_artifact_bridges_path_to_mcp(tmp_path, monkeypatch):
     from reforge.llm import ToolCall
 
     s = Session(name="pa")
-    rec = A.store_stream(s.id, "SampleApp.XML",
+    rec = A.store_stream(s.id, "trace.XML",
                          __import__("io").BytesIO(PROCMON_SAMPLE.encode("utf-8")))
     A.register(s, rec)
 
@@ -323,7 +323,7 @@ def test_parse_artifact_bridges_path_to_mcp(tmp_path, monkeypatch):
     # old name: a filename is attacker-controlled and must not reach the filesystem verbatim.
     assert captured["args"]["path"] == A.resolve_path(s, rec["id"])
     assert captured["args"]["path"].endswith(rec["name"])
-    assert "SampleApp" not in captured["args"]["path"]
+    assert "trace.XML" not in captured["args"]["path"]
     assert Path(captured["args"]["path"]).is_file()
     assert captured["args"]["process_name"] == "SampleApp.exe"
 
@@ -361,7 +361,7 @@ def test_graph_projects_artifacts(tmp_path, monkeypatch):
     from reforge.session import Session
     from reforge import evidence_graph as eg
     s = Session(name="g")
-    rec = A.store_stream(s.id, "SampleApp.XML", __import__("io").BytesIO(PROCMON_SAMPLE.encode("utf-8")))
+    rec = A.store_stream(s.id, "trace.XML", __import__("io").BytesIO(PROCMON_SAMPLE.encode("utf-8")))
     A.register(s, rec)
     g = eg.for_session(s)
     g.sync_from_session(s)
