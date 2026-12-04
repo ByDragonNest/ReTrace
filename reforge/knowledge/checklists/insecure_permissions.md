@@ -7,11 +7,16 @@ cwe: [CWE-732, CWE-276, CWE-279, CWE-281]
 aliases: [permissions, weak_permissions, weak_acl, acl, dacl, writable_install_dir,
           insecure_default_permissions, file_permissions]
 severity: HIGH
-cvss: "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H"
-cvss_basis: >-
-  A standard local user (AV:L/PR:L) replaces code or configuration that a privileged process or
-  another user then runs (C/I/A:H). UI:R when it runs only once someone starts the program;
-  lower C/I/A when the writable object is data that grants less.
+cvss:
+  MEDIUM:
+    vector: "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:L/I:L/A:L"
+    when: "the writable object is data that grants little"
+  HIGH:
+    vector: "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H"
+    when: "a standard user replaces code or configuration a privileged process runs"
+cvss_basis:
+  "UI": "R when it runs only once someone starts the program"
+  "C/I/A": "follow what the writable object grants"
 ---
 # insecure_permissions: objects a standard user can change (CWE-732, CWE-276)
 - Where: install directory, executables and DLLs, config files, service binaries, scheduled-task targets, HKLM keys a privileged process reads, named objects (pipes, sections) the code creates.

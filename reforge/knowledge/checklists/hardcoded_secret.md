@@ -7,11 +7,16 @@ cwe: [CWE-798, CWE-259, CWE-321, CWE-257, CWE-547]
 aliases: [secret, secrets, hardcoded_credentials, hardcoded_password, recoverable_credentials,
           embedded_credentials, hardcoded_key, credentials]
 severity: HIGH
-cvss: "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N"
-cvss_basis: >-
-  Anyone holding a copy of the client (PR:L: it ships to every user) logs on to the server or
-  decrypts the data the key protects (AV:N, C/I:H). PR:N when the binary is public; A:H when the
-  account can delete or lock data.
+cvss:
+  MEDIUM:
+    vector: "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N"
+    when: "the recovered credential or key grants read access only"
+  HIGH:
+    vector: "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N"
+    when: "you showed the recovered credential logs on or the key decrypts or signs"
+cvss_basis:
+  "PR": "L: the client ships to every user; N when the binary is public"
+  "A": "H when the account can delete or lock data"
 ---
 # hardcoded_secret: credentials or keys recoverable from the client (CWE-798, CWE-321, CWE-257)
 - Private keys, API/cloud tokens, passwords, connection strings (User Id=, Password=, PWD=, user/pass@host:port/service), hardcoded keys/IVs (CWE-798/321).

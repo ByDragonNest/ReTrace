@@ -446,6 +446,25 @@ severity, and its CVSS vector.
   keeps "Stored artefact" (`A-....bin`) for traceability. SARIF and CycloneDX keep the
   artefact's file name (it locates the file the results are about).
 
+## Implementation notes (W4-1: class CVSS guidance)
+- Each vulnerability class (`reforge/knowledge/checklists/<class>.md`) carries CVSS guidance per
+  verdict severity: `cvss: {SEVERITY: {vector, when}}` and per-metric notes (`cvss_basis`). The
+  loader drops an entry whose vector scores outside its own band, so the guidance offered for a
+  verdict can never contradict it (`grounding.check_cvss_consistent`).
+- `exploitability` offers guidance only when `reachable == "yes"` (rule 7: an unconfirmed finding
+  carries no vector), as metrics with their score, never as a vector string, plus the next lower
+  entry and its condition (for a memory class, a crash is A:H only). Without a class, or with no
+  entry for the verdict's severity, it says to set each metric from the evidence.
+- **Guidance is never a score (rule 7, "no vector is ever estimated").** Under LLM authority a
+  model vector equal to a guidance vector of the finding's class (named by its `vuln_type` or
+  any of its CWE ids) is scored only when `cvss_rationale` covers all eight metrics
+  (`knowledge.unscored_starting_point`). A finding that names no class is not compared: the
+  guidance includes common vectors (9.8 for unauthenticated network code execution), so the rule
+  holds a vector back only as the guidance of the class it was offered for. Otherwise `adapter.review` stores no
+  `cvss_score`/`cvss_vector` and the report labels it "Not scored: class starting point, not
+  adjusted to evidence". A model that wrote the same vector from its own reading of the evidence
+  scores it by saying why for each metric.
+
 ## Consequences
 - Some stored findings will be re-derived on their next update and may drop in status. No
   migration is run on load: findings already carrying the admission stamp are left as stored

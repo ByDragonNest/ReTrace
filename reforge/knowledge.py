@@ -13,9 +13,9 @@ Two roots are indexed:
 Each result is returned with its source file and page for citation.
 
 The checklists are also the class taxonomy (`vuln_classes`, `resolve_class`): the key, the CWE ids
-and aliases a class answers to, its default severity and the CVSS starting point that
-`vuln_checklist` and `exploitability` use. One file per class, so a checklist and its class
-cannot diverge.
+and aliases a class answers to, its default severity and the per-severity CVSS guidance
+`exploitability` offers once a flaw is reachable (never a score: `unscored_starting_point`).
+One file per class, so a checklist and its class cannot diverge.
 """
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ import json
 import logging
 import math
 import re
+import threading
 from collections import Counter
 from dataclasses import dataclass
 from functools import lru_cache
@@ -39,10 +40,16 @@ BUILTIN_DIR = Path(__file__).resolve().parent / "knowledge"
 CHECKLIST_DIR = BUILTIN_DIR / "checklists"
 #: Prefix of every built-in passage's source label: a citation says whose text it is.
 BUILTIN_SOURCE = "retrace"
+#: Where an analyst file whose first path component is BUILTIN_SOURCE is filed instead: a label
+#: never claims to be ReTrace's text (provenance is the chunk's `builtin` flag in any case).
+ANALYST_NAMESPACE = "library"
 #: Part of the index signature: a change in how documents are cut must not reuse an old cache.
-_INDEX_VERSION = "2"
+_INDEX_VERSION = "3"
 _EXTS = (".pdf", ".txt", ".md")
 _FRONT_MATTER = re.compile(r"\A---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|\Z)", re.S)
+#: A Markdown ATX heading: one to six '#', a space, then text (not "#include", not "#!/bin/sh").
+_HEADING = re.compile(r"#{1,6} \S")
+_FENCE = re.compile(r"\s{0,3}(```|~~~)")
 _WORD = re.compile(r"[a-z0-9]{2,}")
 _STOP = set("the a an of to and or in on for is are be as by with from this that it at "
             "we you it's its can will may use used using into when how what which".split())
@@ -53,12 +60,15 @@ def _tok(text: str) -> List[str]:
 
 
 class _Chunk:
-    __slots__ = ("source", "page", "text", "tf", "length")
+    __slots__ = ("source", "page", "text", "tf", "length", "builtin")
 
-    def __init__(self, source: str, page: int, text: str):
+    def __init__(self, source: str, page: int, text: str, builtin: bool = False):
         self.source = source
         self.page = page
         self.text = text
+        #: ReTrace's own text (the package's knowledge directory), not the analyst's library: the
+        #: label a passage is shown under follows this flag, never the source string.
+        self.builtin = bool(builtin)
         toks = _tok(text)
         self.tf = Counter(toks)
         self.length = len(toks)
@@ -69,6 +79,20 @@ def _resolved(path: Path) -> Path:
         return path.resolve()
     except OSError:
         return path.absolute()
+
+
+def _front_matter_end(text: str) -> int:
+    """Where a leading YAML front-matter block ends, or 0 when the text has none: a document
+    that merely opens with a '---' rule keeps its first section."""
+    match = _FRONT_MATTER.match(text)
+    if not match:
+        return 0
+    try:
+        import yaml
+        meta = yaml.safe_load(text[:match.end()].strip()[3:-3])
+    except Exception:  # noqa: BLE001
+        return 0
+    return match.end() if isinstance(meta, dict) else 0
 
 
 def _digest(path: Path) -> str:
@@ -122,22 +146,39 @@ class KnowledgeBase:
     def _files(self) -> List[Tuple[Path, str]]:
         """(file, source label) for every indexable document. An analyst file inside the built-in
         directory, or with the same bytes as a built-in file (a copy of the methodology left in
-        the old `knowledge/` folder), is not indexed twice."""
-        out: List[Tuple[Path, str]] = []
+        the old `knowledge/` folder), is not indexed twice.
+
+        A symbolic link, and a file whose resolved path leaves its root (through a linked
+        directory), is skipped: the analyst root indexes what is in it, nothing it points at. An
+        analyst path whose first component is "retrace" is filed under ANALYST_NAMESPACE."""
+        return [(f, label) for f, label, _builtin in self._documents()]
+
+    def _documents(self) -> List[Tuple[Path, str, bool]]:
+        """`_files` with each document's provenance: True for ReTrace's built-in text."""
+        out: List[Tuple[Path, str, bool]] = []
         builtin = _resolved(self.builtin) if self.builtin is not None else None
         shipped: Dict[int, set] = {}      # size -> digests of the built-in files of that size
         for root, prefix in self._roots():
+            real_root = _resolved(root)
             for f in sorted(root.glob("**/*")):
-                if f.suffix.lower() not in _EXTS or not f.is_file():
+                if f.suffix.lower() not in _EXTS or f.is_symlink() or not f.is_file():
                     continue
+                if not _resolved(f).is_relative_to(real_root):
+                    log.warning("knowledge file outside its folder skipped: %s", f.name)
+                    continue
+                rel = f.relative_to(root).as_posix()
                 if prefix:
                     shipped.setdefault(f.stat().st_size, set()).add(_digest(f))
-                elif builtin is not None and (_resolved(f).is_relative_to(builtin) or (
+                    out.append((f, prefix + rel, True))
+                    continue
+                if builtin is not None and (_resolved(f).is_relative_to(builtin) or (
                         # Only a file of a shipped file's size is read: books are large.
                         f.stat().st_size in shipped
                         and _digest(f) in shipped[f.stat().st_size])):
                     continue
-                out.append((f, prefix + f.relative_to(root).as_posix()))
+                if rel.split("/", 1)[0].lower() == BUILTIN_SOURCE:
+                    rel = f"{ANALYST_NAMESPACE}/{rel}"
+                out.append((f, rel, False))
         return out
 
     def _signature(self) -> str:
@@ -171,7 +212,7 @@ class KnowledgeBase:
         self._persist(sig)
 
     def _index_files(self) -> None:
-        for f, source in self._files():
+        for f, source, builtin in self._documents():
             try:
                 pages = self._extract(f)
             except Exception as exc:
@@ -182,7 +223,7 @@ class KnowledgeBase:
             for pageno, text in pages:
                 for piece in (self._split_markdown(text) if markdown else self._split(text)):
                     if len(piece) >= 120:
-                        self.chunks.append(_Chunk(source, pageno, piece))
+                        self.chunks.append(_Chunk(source, pageno, piece, builtin))
         self._finalize()
         log.info("KB indexed: %d chunks from %d documents", len(self.chunks), len(self.sources))
 
@@ -198,8 +239,9 @@ class KnowledgeBase:
         if path.suffix.lower() in (".txt", ".md"):
             text = path.read_text(encoding="utf-8", errors="ignore")
             if path.suffix.lower() == ".md":
-                # Front matter is metadata (a checklist's taxonomy), not a passage to cite.
-                text = _FRONT_MATTER.sub("", text, count=1)
+                # Front matter is metadata (a checklist's taxonomy), not a passage to cite; only
+                # a leading block that is YAML, so a document opening with a rule keeps it.
+                text = text[_front_matter_end(text):]
             return [(1, KnowledgeBase._clean_text(text))]
         from pypdf import PdfReader  # lazy; only needed for PDFs
         reader = PdfReader(str(path))
@@ -264,8 +306,12 @@ class KnowledgeBase:
         a section too short to stand alone (a title) is joined to the next one."""
         sections: List[str] = []
         current: List[str] = []
+        fenced = False
         for line in KnowledgeBase._clean_text(text).split("\n"):
-            if line.startswith("#") and len("\n".join(current).strip()) >= 120:
+            if _FENCE.match(line):
+                fenced = not fenced
+            elif (not fenced and _HEADING.match(line)
+                  and len("\n".join(current).strip()) >= 120):
                 sections.append("\n".join(current).strip())
                 current = []
             current.append(line)
@@ -289,15 +335,27 @@ class KnowledgeBase:
     # --- persistence ----------------------------------------------------
     def _persist(self, sig: str) -> None:
         try:
+            path = self._cache_path()
             payload = {"sig": sig, "sources": self.sources,
-                       "chunks": [{"s": c.source, "p": c.page, "t": c.text} for c in self.chunks]}
-            self._cache_path().write_text(json.dumps(payload), encoding="utf-8")
+                       "chunks": [{"s": c.source, "p": c.page, "t": c.text, "b": c.builtin}
+                                  for c in self.chunks]}
+            path.write_text(json.dumps(payload), encoding="utf-8")
         except Exception as exc:
             log.warning("KB cache not saved: %s", exc)
+            return
+        # One index is current: those of a folder no longer configured (or of an older
+        # signature scheme) are derived data nobody reads again.
+        for stale in path.parent.glob("knowledge-index-*.json"):
+            if stale.name != path.name:
+                try:
+                    stale.unlink()
+                except OSError:
+                    pass
 
     def _load_cached(self, data: dict) -> None:
         self.sources = data.get("sources", [])
-        self.chunks = [_Chunk(c["s"], c["p"], c["t"]) for c in data.get("chunks", [])]
+        self.chunks = [_Chunk(c["s"], c["p"], c["t"], bool(c.get("b")))
+                       for c in data.get("chunks", [])]
         self._finalize()
 
     # --- search (BM25) --------------------------------------------------
@@ -321,17 +379,30 @@ class KnowledgeBase:
             if score > 0:
                 scored.append((score, c))
         scored.sort(key=lambda s: -s[0])
-        return [{"source": c.source, "page": c.page, "text": c.text} for _, c in scored[:k]]
+        return [{"source": c.source, "page": c.page, "text": c.text, "builtin": c.builtin}
+                for _, c in scored[:k]]
 
 
 _KB: Optional[KnowledgeBase] = None
+_KB_LOCK = threading.Lock()
 
 
 def get_kb() -> KnowledgeBase:
+    """The process's knowledge base, built on first use. Building reads every document, so an
+    async caller runs this in a thread (`asyncio.to_thread`); the lock keeps two first callers
+    from building it twice."""
     global _KB
     if _KB is None:
-        _KB = KnowledgeBase(config.KNOWLEDGE_DIR, builtin=BUILTIN_DIR)
-        _KB.build()
+        with _KB_LOCK:
+            if _KB is None:
+                kb = KnowledgeBase(config.KNOWLEDGE_DIR, builtin=BUILTIN_DIR)
+                kb.build()
+                _KB = kb
+    return _KB
+
+
+def peek_kb() -> Optional[KnowledgeBase]:
+    """The knowledge base if it is built, without building it (a status probe must not block)."""
     return _KB
 
 
@@ -361,8 +432,10 @@ class VulnClass:
     cwe: Tuple[str, ...]
     aliases: Tuple[str, ...]
     severity: str
-    cvss: str
-    cvss_basis: str
+    #: CVSS guidance per verdict severity, lowest first: (severity, vector, when it fits).
+    cvss: Tuple[Tuple[str, str, str], ...]
+    #: What moves each metric: (metric label, text).
+    cvss_basis: Tuple[Tuple[str, str], ...]
     mitigations: Tuple[str, ...]
     lines: Tuple[str, ...]
     source: str
@@ -379,6 +452,32 @@ def _tuple(meta: Dict[str, Any], key: str) -> Tuple[str, ...]:
     if not isinstance(value, (list, tuple)):
         return ()
     return tuple(str(v).strip() for v in value if str(v).strip())
+
+
+def _cvss_entries(value: Any, name: str) -> Tuple[Tuple[str, str, str], ...]:
+    """`cvss:` as {SEVERITY: {vector, when}} -> ((severity, vector, when), ...) lowest first. An
+    entry whose vector does not parse, or whose score falls in another band than its key, is
+    dropped (logged): the guidance offered for a verdict must reach that verdict."""
+    from .engine import cvss as _cvss
+    if not isinstance(value, dict):
+        return ()
+    out = []
+    for sev, entry in value.items():
+        sev = str(sev).strip().upper()
+        if sev not in SEVERITIES or not isinstance(entry, dict):
+            continue
+        try:
+            parsed = _cvss.parse(str(entry.get("vector") or ""))
+        except _cvss.CvssError as exc:
+            log.warning("checklist %s: %s CVSS guidance ignored: %s", name, sev, exc)
+            continue
+        if _cvss.band(_cvss.score(parsed)) != sev:
+            log.warning("checklist %s: %s CVSS guidance ignored: it scores %s", name, sev,
+                        _cvss.score(parsed))
+            continue
+        out.append((sev, _cvss.vector(parsed), " ".join(str(entry.get("when") or "").split())))
+    out.sort(key=lambda e: SEVERITIES.index(e[0]))
+    return tuple(out)
 
 
 def _load_class(path: Path) -> Optional[VulnClass]:
@@ -412,8 +511,11 @@ def _load_class(path: Path) -> Optional[VulnClass]:
         cwe=tuple(c.upper() for c in _tuple(meta, "cwe")),
         aliases=tuple(_norm(a) for a in _tuple(meta, "aliases")),
         severity=severity if severity in SEVERITIES else "",
-        cvss=str(meta.get("cvss") or "").strip(),
-        cvss_basis=" ".join(str(meta.get("cvss_basis") or "").split()),
+        cvss=_cvss_entries(meta.get("cvss"), path.name),
+        cvss_basis=tuple((str(k).strip(), " ".join(str(v).split()))
+                         for k, v in (meta.get("cvss_basis") or {}).items()
+                         if str(k).strip() and str(v).strip())
+        if isinstance(meta.get("cvss_basis"), dict) else (),
         mitigations=tuple(m for m in _tuple(meta, "mitigations") if m in MITIGATIONS),
         lines=lines,
         source=f"{BUILTIN_SOURCE}/checklists/{path.name}",
@@ -456,3 +558,66 @@ def resolve_class(name: Any) -> Optional[str]:
         if hit:
             return hit
     return None
+
+
+# --------------------------------------------------------------------------- CVSS guidance guard
+#: The eight CVSS 3.1 base metrics a rationale must cover for a guidance vector to be scored.
+_BASE_METRICS = ("AV", "AC", "PR", "UI", "S", "C", "I", "A")
+
+
+def rationale_complete(rationale: Any) -> bool:
+    """True when `cvss_rationale` gives a non-empty line for each of the eight base metrics."""
+    if not isinstance(rationale, dict):
+        return False
+    have = {str(k).strip().upper(): str(v or "").strip() for k, v in rationale.items()
+            if isinstance(k, str) and k.isascii()}
+    return all(have.get(m) for m in _BASE_METRICS)
+
+
+def finding_classes(finding: Any) -> List[str]:
+    """The class keys a finding names through its `vuln_type` and each CWE id it carries."""
+    if not isinstance(finding, dict):
+        return []
+    keys: List[str] = []
+    names = [finding.get("vuln_type")]
+    names += [f"CWE-{int(m.group(1))}" for m in _CWE_IN_TEXT.finditer(str(finding.get("cwe")
+                                                                       or ""))]
+    for name in names:
+        key = resolve_class(name) if name else None
+        if key and key not in keys and vuln_classes()[key].scoring != "workflow":
+            keys.append(key)
+    return keys
+
+
+def class_starting_point(vector_text: Any, finding: Any) -> Optional[str]:
+    """The key of the finding's class whose CVSS guidance `vector_text` reproduces exactly, or
+    None.
+
+    The classes compared are the ones the finding names (vuln_type, CWE ids). A finding that names
+    none is not compared: the guidance vectors include the common ones (9.8 for unauthenticated
+    network code execution), and a vector is held back only as the guidance of the class it was
+    offered for. Under LLM authority such a vector is scored only with a rationale for all eight
+    metrics (`rationale_complete`): copied as offered, it is ReTrace's suggestion, not the
+    model's assessment of the evidence (ADR 0007 rule 7)."""
+    from .engine import cvss as _cvss
+    try:
+        wanted = _cvss.vector(_cvss.parse(vector_text))
+    except _cvss.CvssError:
+        return None
+    classes = vuln_classes()
+    for key in finding_classes(finding):
+        if any(vec == wanted for _sev, vec, _when in classes[key].cvss):
+            return key
+    return None
+
+
+#: The reason given wherever a guidance vector is left unscored.
+STARTING_POINT_UNSCORED = "Not scored: class starting point, not adjusted to evidence"
+
+
+def unscored_starting_point(finding: Any, vector_text: Any) -> Optional[str]:
+    """`class_starting_point` for a finding whose rationale does not cover all eight metrics:
+    the class key when its vector must not be scored, None otherwise."""
+    if isinstance(finding, dict) and rationale_complete(finding.get("cvss_rationale")):
+        return None
+    return class_starting_point(vector_text, finding)

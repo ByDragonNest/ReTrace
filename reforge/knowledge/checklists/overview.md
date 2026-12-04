@@ -12,5 +12,5 @@ aliases: [workflow, audit, all]
 4. Check whether an argument traces back to an untrusted source (source→sink).
 5. A client of a server or database: also check what the client decides, which secrets it holds, and how it talks to the server (thick-client classes below).
 6. Dynamic confirmation with the debugger (BreakAtApiAndInspect / BreakAndInspect).
-7. Severity: exploitability(vuln_class, reachable, controllable) gives a severity and a CVSS starting point.
+7. Severity: exploitability(vuln_class, reachable, controllable) gives a severity and, once reachable, per-metric CVSS guidance.
 8. add_finding with CWE, real location, root cause, reachability, remediation.

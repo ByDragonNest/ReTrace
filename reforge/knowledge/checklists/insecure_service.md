@@ -7,11 +7,16 @@ cwe: [CWE-428]
 aliases: [service, unquoted_service_path, unquoted_path, weak_service_permissions,
           service_permissions]
 severity: HIGH
-cvss: "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H"
-cvss_basis: >-
-  A standard local user (AV:L/PR:L) gets code run by the service account, usually LocalSystem
-  (C/I/A:H). UI:R when the payload runs only at the next reboot or service start that a user
-  cannot trigger.
+cvss:
+  MEDIUM:
+    vector: "CVSS:3.1/AV:L/AC:H/PR:L/UI:R/S:U/C:H/I:H/A:H"
+    when: "the payload runs only at a reboot or service start a user cannot trigger"
+  HIGH:
+    vector: "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H"
+    when: "a standard user gets code run by the service account"
+cvss_basis:
+  "UI": "R when the payload waits for a restart someone else does"
+  "C/I/A": "H for a LocalSystem service; lower for a restricted account"
 ---
 # insecure_service: service configuration a user can abuse (CWE-428)
 - Unquoted ImagePath with spaces (C:\Program Files\Vendor App\svc.exe) where a user can write one of the intermediate directories (CWE-428).

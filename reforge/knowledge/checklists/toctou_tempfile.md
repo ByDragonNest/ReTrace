@@ -7,10 +7,16 @@ cwe: [CWE-367, CWE-377, CWE-379, CWE-59, CWE-362]
 aliases: [toctou, race, race_condition, tempfile, temp_file, insecure_temp_file, symlink,
           link_following]
 severity: MEDIUM
-cvss: "CVSS:3.1/AV:L/AC:H/PR:L/UI:N/S:U/C:N/I:H/A:N"
-cvss_basis: >-
-  A local user wins a race (AV:L/AC:H/PR:L) and replaces what the program uses (I:H).
-  C:H/I:H/A:H (high) when the program runs privileged and executes or trusts the replaced file.
+cvss:
+  LOW:
+    vector: "CVSS:3.1/AV:L/AC:H/PR:L/UI:N/S:U/C:N/I:L/A:N"
+    when: "the replaced file changes little the program trusts"
+  MEDIUM:
+    vector: "CVSS:3.1/AV:L/AC:H/PR:L/UI:N/S:U/C:N/I:H/A:N"
+    when: "you showed a local user winning the race and replacing what the program uses"
+cvss_basis:
+  "AC": "H: the race must be won"
+  "C/I/A": "all H when the program runs privileged and executes or trusts the replaced file"
 ---
 # toctou_tempfile: race between check and use, predictable temporary files (CWE-367, CWE-377)
 - Look for: GetFileAttributes/access/stat or a signature check, then CreateFile/LoadLibrary/CreateProcess/MoveFile on the same path name.

@@ -6,10 +6,16 @@ scoring: intrinsic
 cwe: [CWE-781, CWE-782, CWE-822, CWE-823]
 aliases: [ioctl, driver, driver_ioctl, device_control, kernel]
 severity: HIGH
-cvss: "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H"
-cvss_basis: >-
-  A standard local user (AV:L/PR:L) opens the device and corrupts kernel memory or uses an
-  exposed primitive (C/I/A:H: privilege escalation). A:H only when it is a bug check.
+cvss:
+  MEDIUM:
+    vector: "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:N/I:N/A:H"
+    when: "a bug check (a crash) is all you showed"
+  HIGH:
+    vector: "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H"
+    when: "you showed kernel memory corrupted or an exposed primitive used"
+cvss_basis:
+  "PR": "L when a standard user can open the device; H when only an administrator can"
+  "C/I/A": "H for privilege escalation; A:H alone for a bug check"
 ---
 # ioctl_validation: driver IOCTL input trusted (CWE-781, CWE-782)
 - Where: the IRP_MJ_DEVICE_CONTROL dispatch routine (MajorFunction[14] set in DriverEntry) and the device from IoCreateDevice/IoCreateDeviceSecure with its symbolic link.

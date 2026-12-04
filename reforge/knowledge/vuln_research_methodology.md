@@ -92,8 +92,9 @@ IOCTL handlers that trust lengths and pointers from user buffers on a device any
 ## Severity of logic and deployment flaws
 Memory mitigations do not change these. Severity follows what the flaw exposes (data, functions,
 code execution in a privileged process) and who can reach it (anyone on the network, a user with
-the client, a local standard user). The exploitability tool gives each class a severity and a
-CVSS starting point; set each metric from what was demonstrated.
+the client, a local standard user). The exploitability tool gives each class a severity and, once
+reachable, per-metric CVSS guidance; set each metric from what was demonstrated and justify all
+eight.
 
 ## Mitigation-aware severity
 - No DEP/NX: shellcode in stack/heap becomes viable.

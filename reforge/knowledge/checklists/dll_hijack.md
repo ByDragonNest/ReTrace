@@ -7,11 +7,16 @@ cwe: [CWE-427, CWE-426]
 aliases: [dll, side_loading, dll_side_loading, dll_search_order, search_path,
           untrusted_search_path, dll_planting]
 severity: HIGH
-cvss: "CVSS:3.1/AV:L/AC:L/PR:L/UI:R/S:U/C:H/I:H/A:H"
-cvss_basis: >-
-  A standard local user (AV:L/PR:L) plants a library that runs when the program starts (UI:R)
-  with that process's rights (C/I/A:H). UI:N when a service loads it on its own; AV:N/UI:R when
-  the planted file can come from a share or a download folder.
+cvss:
+  MEDIUM:
+    vector: "CVSS:3.1/AV:L/AC:L/PR:L/UI:R/S:U/C:L/I:L/A:L"
+    when: "the loading process runs with the planting user's own rights"
+  HIGH:
+    vector: "CVSS:3.1/AV:L/AC:L/PR:L/UI:R/S:U/C:H/I:H/A:H"
+    when: "a standard user plants a library that runs in another user's or a privileged process"
+cvss_basis:
+  "UI": "N when a service loads it on its own"
+  "AV": "N when the planted file can come from a share or a download folder"
 ---
 # dll_hijack: library or program loaded through a search path (CWE-427, CWE-426)
 - LoadLibrary with a non-absolute name; CreateProcess with a relative application name (CWE-426/427).

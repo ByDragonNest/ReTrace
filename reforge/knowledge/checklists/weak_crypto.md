@@ -6,10 +6,16 @@ scoring: intrinsic
 cwe: [CWE-327, CWE-328, CWE-326, CWE-338, CWE-916, CWE-330]
 aliases: [crypto, weak_cryptography, broken_crypto, weak_hash, weak_random, insecure_random]
 severity: MEDIUM
-cvss: "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:N/A:N"
-cvss_basis: >-
-  An attacker who obtains the protected data (AV:N) recovers it with effort (AC:H, C:H). Follow
-  what the primitive protects: I:H for a signature or a token, AV:L for data stored locally.
+cvss:
+  LOW:
+    vector: "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:N/A:N"
+    when: "the primitive protects data of limited value"
+  MEDIUM:
+    vector: "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:N/A:N"
+    when: "you showed protected data recoverable with effort"
+cvss_basis:
+  "AV": "L for data stored locally"
+  "I": "H when the primitive is a signature or a token"
 ---
 # weak_crypto: broken or misused cryptography (CWE-327, CWE-328, CWE-338)
 - MD5/SHA1 for security, DES/3DES/RC4/RC2/Blowfish, ECB, insecure RNG (CWE-327/328/338).

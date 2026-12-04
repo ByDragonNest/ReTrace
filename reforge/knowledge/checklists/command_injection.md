@@ -6,10 +6,16 @@ scoring: exec
 cwe: [CWE-78, CWE-77, CWE-88]
 aliases: [command, exec, os_command_injection, cmd_injection, argument_injection]
 severity: HIGH
-cvss: "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H"
-cvss_basis: >-
-  A local user supplies the input (AV:L/PR:L) and runs commands in the program's context
-  (C/I/A:H). AV:N/PR:N (critical) when the input arrives over the network without an account.
+cvss:
+  HIGH:
+    vector: "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H"
+    when: "a local user supplies the input and you showed a command run"
+  CRITICAL:
+    vector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+    when: "the input arrives over the network without an account"
+cvss_basis:
+  "AV/PR": "L/L for a local user's input; N/N for network input without an account"
+  "C/I/A": "follow the rights of the process that runs the command"
 ---
 # command_injection: commands or programs built from input (CWE-78)
 - Sink: system/popen/exec*/WinExec/CreateProcess*/ShellExecute* (CWE-78).

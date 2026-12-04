@@ -6,11 +6,16 @@ scoring: intrinsic
 cwe: [CWE-89, CWE-566, CWE-943, CWE-564]
 aliases: [sql_injection, sqli, sql, client_side_sql, direct_database_access]
 severity: HIGH
-cvss: "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H"
-cvss_basis: >-
-  A user with the client (PR:L) sends their own SQL to the database over the network (AV:N)
-  with the client's database account (C/I/A:H). Lower C/I/A to what that account may do; PR:N
-  when the statement is reachable without logging on.
+cvss:
+  MEDIUM:
+    vector: "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N"
+    when: "the client's database account may only read"
+  HIGH:
+    vector: "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H"
+    when: "you showed a user sending their own SQL with an account that may write"
+cvss_basis:
+  "PR": "L for a user with the client; N when the statement runs before logon"
+  "C/I/A": "follow what the client's database account may do"
 ---
 # client_sql: SQL built or trusted on the client (CWE-89, CWE-566)
 - Where: two-tier clients that talk straight to the database (OCI, ODBC, ADO, BDE, dbExpress, FireDAC, JDBC, an embedded SQLite).

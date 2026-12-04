@@ -7,11 +7,16 @@ cwe: [CWE-256, CWE-260, CWE-312, CWE-313, CWE-522]
 aliases: [plaintext_password, cleartext_password, password_in_config, config_secret,
           stored_credentials, insufficiently_protected_credentials]
 severity: MEDIUM
-cvss: "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N"
-cvss_basis: >-
-  Any local user who can read the file or key (AV:L/PR:L) obtains the credential (C:H). I:H
-  (high) when the credential grants write access; AV:N/PR:N when the file sits on a share
-  everyone can read.
+cvss:
+  LOW:
+    vector: "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N"
+    when: "the stored credential grants little"
+  MEDIUM:
+    vector: "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N"
+    when: "you showed a local user reading the stored credential"
+cvss_basis:
+  "AV/PR": "N/N when the file sits on a share everyone can read"
+  "I": "H when the credential grants write access"
 ---
 # cleartext_storage: credentials stored in cleartext or weakly protected (CWE-256, CWE-312)
 - Where: INI/XML/JSON config next to the executable or in ProgramData, the registry (HKLM/HKCU\Software\<vendor>), "remember me" files, logs and crash dumps.
