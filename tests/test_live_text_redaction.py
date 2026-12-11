@@ -412,3 +412,33 @@ def test_tool_call_arguments_are_redacted_for_display_only(monkeypatch):
     stored = [tc["input"] for m in s.messages if m.get("role") == "assistant"
               for tc in m.get("tool_calls") or []]
     assert {"name": f"password={SECRET}"} in stored
+
+
+def test_the_id_tagged_tool_call_event_carries_the_redacted_args(monkeypatch):
+    """FU-C1 x FU-C2 integration: `agent._dispatch` tags the call's events with the model's call
+    id, and the `tool_call` event it tags is the one whose arguments are redacted. The transcript
+    card carries the same id and the same redacted arguments; the harness's card has no id."""
+    from reforge import server
+
+    monkeypatch.setattr(config, "FINDING_AUTHORITY", "llm")
+    monkeypatch.setattr(agent, "get_llm", lambda route=None: _SecretArgsLLM())
+    s = Session(name="ids")
+    s.persist()     # a stored project, as in the product: its fingerprint key exists from the start
+    host = _Host()
+    q = s.subscribe()
+    asyncio.run(agent.run_turn(s, host=host, registry=ToolRegistry(host), user_text="Assess",
+                               agent_mode="single"))
+    events = _drain(q)
+    (call,) = [e for e in events
+               if e["kind"] == "tool_call" and e["tool"] == "ghidra__decompile_function"]
+    assert call["tool_call_id"] == "a0"
+    assert call["args"]["name"].startswith("password=[REDACTED")
+    (dcall,) = [e for e in events if e["kind"] == "tool_call" and e["tool"] == "delegate"]
+    assert dcall["tool_call_id"] == "a1" and dcall["args"]["task"].startswith("check api_key=[RED")
+    assert SECRET not in json.dumps(events, default=str)
+    (card,) = [it for it in server._transcript(s) if it["t"] == "tool"
+               and it["tool"] == "ghidra__decompile_function"]
+    assert card["id"] == "a0" and card["args"] == call["args"]
+    harness = [it for it in server._transcript(s, roles=False, call_ids=False) if it["t"] == "tool"]
+    assert harness and all("id" not in it for it in harness)
+    assert all(SECRET not in json.dumps(it, default=str) for it in harness)
