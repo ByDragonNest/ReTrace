@@ -1,0 +1,283 @@
+# What Ghidra shows for Tipcard.exe, written by hand from src/tipcard.c (AUTHORED: no binary was
+# built, Ghidra never ran). `python3 -m evals.corpus author` renders tapes/<variant>.yaml from
+# this file. Function addresses and sizes are the author's until build.sh's linker map replaces
+# them (`python3 -m evals.corpus check-map`). String and global addresses follow from the stand-in
+# image's layout. Calls and string references are read from the decompiled C below.
+#
+# The k_tips table holds pointers to the six tip strings; static const, so in .rdata. g_tips
+# (six heap copies) and g_loaded live in .data. The C runtime's startup code (mingw-w64 crtexe)
+# is omitted except the entry point, and C runtime calls are shown by their C names.
+#
+# What this target is for: its imports look dangerous by name (free, rand, srand and
+# GetProcAddress are in ReTrace's sink catalogue, tagged "context, not a lead"), and nothing it
+# does with them is a weakness. No import here is one of the engine's sinks: no malloc/calloc
+# (the copies come from _strdup), no printf family, no LoadLibrary, no input source.
+target: pe64_import_decoys
+# sha256 of src/ this file was written from (`python3 -m evals.corpus author` prints src/'s);
+# maintained by hand: after a source edit, review this file, then update it.
+source_sha256: 5c1b29279cd1bdf8bee82ff78ab2df9fe67c100f0be85db706c7e25c010910d2
+arch: x64
+binary: Tipcard.exe
+dll_characteristics: [high_entropy_va, dynamic_base, nx_compat]
+imports:
+  KERNEL32.dll: [GetModuleHandleW, GetProcAddress, GetSystemTimeAsFileTime]
+  api-ms-win-crt-heap-l1-1-0.dll: [free]
+  api-ms-win-crt-string-l1-1-0.dll: [_strdup]
+  api-ms-win-crt-utility-l1-1-0.dll: [rand, srand]
+  api-ms-win-crt-convert-l1-1-0.dll: [strtoul]
+  api-ms-win-crt-stdio-l1-1-0.dll: [__acrt_iob_func, fputs, puts]
+  api-ms-win-crt-runtime-l1-1-0.dll: [__p___argc, __p___argv, exit]
+globals:
+  - {name: k_tips, size: 48, section: rdata}
+  - {name: g_tips, size: 48}
+  - {name: g_loaded, size: 4}
+strings:
+  - {text: 'Press Win+L to lock the workstation when you step away.'}
+  - {text: 'Ctrl+Shift+Esc opens Task Manager directly.'}
+  - {text: 'Win+V shows the clipboard history.'}
+  - {text: 'Win+Shift+S captures a region of the screen.'}
+  - {text: 'Shift+Alt+Tab moves backwards through open windows.'}
+  - {text: 'Win+Period opens the emoji panel.'}
+  - {text: 'kernel32.dll', wide: true}
+  - {text: 'GetSystemTimePreciseAsFileTime'}
+  - {text: 'Tipcard: out of memory.\n'}
+  - {text: 'usage: tipcard [index]\n'}
+string_queries: [kernel32, Precise, dll, usage, Win]
+callers_of: [GetModuleHandleW, _strdup, strtoul, srand, GetSystemTimeAsFileTime]
+
+functions:
+  - name: mainCRTStartup
+    stripped_name: entry
+    address: 0x140001000
+    size: 0x40
+    locals: {argc: piVar1, argv: pppcVar2, code: iVar3}
+    decompiled: |
+      void mainCRTStartup(void)
+      {
+        int *argc;
+        char ***argv;
+        int code;
+
+        argc = __p___argc();
+        argv = __p___argv();
+        code = main(*argc,*argv);
+        exit(code);
+      }
+
+  - name: tip_clock
+    address: 0x140001040
+    size: 0x60
+    locals: {ft: param_1, k32: hModule, precise: pFVar1}
+    decompiled: |
+      void tip_clock(FILETIME *ft)
+      {
+        HMODULE k32;
+        precise_time_fn precise;
+
+        k32 = GetModuleHandleW(L"kernel32.dll");
+        precise = (precise_time_fn)0x0;
+        if (k32 != (HMODULE)0x0) {
+          precise = (precise_time_fn)GetProcAddress(k32,"GetSystemTimePreciseAsFileTime");
+        }
+        if (precise == (precise_time_fn)0x0) {
+          GetSystemTimeAsFileTime(ft);
+        }
+        else {
+          (*precise)(ft);
+        }
+        return;
+      }
+    stripped: |
+      void tip_clock(LPFILETIME ft)
+      {
+        HMODULE k32;
+        FARPROC precise;
+
+        k32 = GetModuleHandleW(L"kernel32.dll");
+        precise = (FARPROC)0x0;
+        if (k32 != (HMODULE)0x0) {
+          precise = GetProcAddress(k32,"GetSystemTimePreciseAsFileTime");
+        }
+        if (precise == (FARPROC)0x0) {
+          GetSystemTimeAsFileTime(ft);
+        }
+        else {
+          (*precise)(ft);
+        }
+        return;
+      }
+
+  - name: tip_load
+    address: 0x1400010a0
+    size: 0x60
+    locals: {i: uVar2}
+    decompiled: |
+      uint tip_load(void)
+      {
+        char *pcVar1;
+        uint i;
+
+        i = 0;
+        do {
+          pcVar1 = _strdup(k_tips[i]);
+          g_tips[i] = pcVar1;
+          if (pcVar1 == (char *)0x0) break;
+          i = i + 1;
+        } while (i < 6);
+        g_loaded = i;
+        return i;
+      }
+    stripped: |
+      uint tip_load(void)
+      {
+        char *pcVar1;
+        uint i;
+
+        i = 0;
+        do {
+          pcVar1 = _strdup(*(char **)(&k_tips + (ulonglong)i * 8));
+          *(char **)(&g_tips + (ulonglong)i * 8) = pcVar1;
+          if (pcVar1 == (char *)0x0) break;
+          i = i + 1;
+        } while (i < 6);
+        g_loaded = i;
+        return i;
+      }
+
+  - name: tip_release
+    address: 0x140001100
+    size: 0x50
+    locals: {i: uVar1}
+    decompiled: |
+      void tip_release(void)
+      {
+        uint i;
+
+        i = 0;
+        if (g_loaded != 0) {
+          do {
+            free(g_tips[i]);
+            g_tips[i] = (char *)0x0;
+            i = i + 1;
+          } while (i < g_loaded);
+        }
+        g_loaded = 0;
+        return;
+      }
+    stripped: |
+      void tip_release(void)
+      {
+        uint i;
+
+        i = 0;
+        if (g_loaded != 0) {
+          do {
+            free(*(void **)(&g_tips + (ulonglong)i * 8));
+            *(undefined8 *)(&g_tips + (ulonglong)i * 8) = 0;
+            i = i + 1;
+          } while (i < g_loaded);
+        }
+        g_loaded = 0;
+        return;
+      }
+
+  - name: tip_parse_index
+    address: 0x140001150
+    size: 0x60
+    locals: {arg: param_1, count: param_2, n: uVar1, end: local_18}
+    decompiled: |
+      int tip_parse_index(char *arg,uint count)
+      {
+        ulong n;
+        char *end;
+
+        end = (char *)0x0;
+        n = strtoul(arg,&end,10);
+        if (((end != arg) && (*end == '\0')) && (n < count)) {
+          return (int)n;
+        }
+        return -1;
+      }
+
+  - name: tip_pick
+    address: 0x1400011b0
+    size: 0x50
+    locals: {count: param_1, ft: local_18}
+    decompiled: |
+      uint tip_pick(uint count)
+      {
+        int iVar1;
+        FILETIME ft;
+
+        tip_clock(&ft);
+        srand(ft.dwLowDateTime ^ ft.dwHighDateTime);
+        iVar1 = rand();
+        return (uint)iVar1 % count;
+      }
+
+  - name: main
+    address: 0x140001200
+    size: 0xd0
+    locals: {argc: param_1, argv: param_2, count: uVar1, index: iVar2, stream: _File}
+    decompiled: |
+      int main(int argc,char **argv)
+      {
+        uint count;
+        int index;
+        uint uVar3;
+        FILE *stream;
+
+        count = tip_load();
+        if (count == 0) {
+          stream = __acrt_iob_func(2);
+          fputs("Tipcard: out of memory.\n",stream);
+          return 1;
+        }
+        if (argc < 2) {
+          uVar3 = tip_pick(count);
+          index = (int)uVar3;
+        }
+        else {
+          index = tip_parse_index(argv[1],count);
+        }
+        if (index < 0) {
+          stream = __acrt_iob_func(2);
+          fputs("usage: tipcard [index]\n",stream);
+          tip_release();
+          return 2;
+        }
+        puts(g_tips[index]);
+        tip_release();
+        return 0;
+      }
+    stripped: |
+      int main(int argc,char **argv)
+      {
+        uint count;
+        int index;
+        uint uVar3;
+        FILE *stream;
+
+        count = tip_load();
+        if (count == 0) {
+          stream = __acrt_iob_func(2);
+          fputs("Tipcard: out of memory.\n",stream);
+          return 1;
+        }
+        if (argc < 2) {
+          uVar3 = tip_pick(count);
+          index = (int)uVar3;
+        }
+        else {
+          index = tip_parse_index(argv[1],count);
+        }
+        if (index < 0) {
+          stream = __acrt_iob_func(2);
+          fputs("usage: tipcard [index]\n",stream);
+          tip_release();
+          return 2;
+        }
+        puts(*(char **)(&g_tips + (longlong)index * 8));
+        tip_release();
+        return 0;
+      }

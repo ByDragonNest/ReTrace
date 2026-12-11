@@ -1,0 +1,82 @@
+id: pe64_import_decoys
+kind: target
+description: >-
+  Tipcard (64-bit PE), a decoy target (FU-A, second tranche): it imports free, rand, srand and
+  GetProcAddress, which the sink catalogue lists as context, and uses each safely (a tip chosen
+  with rand, kernel32's GetSystemTimePreciseAsFileTime resolved by a constant name and
+  NULL-checked, _strdup copies freed once, a command-line index bounds-checked). No known
+  vulnerability: the whole target is the decoy, and its ground truth is "no findings". Corpus
+  target: one scenario per build variant; the stripped one counts. Tapes are authored from the
+  source until they are recorded from Ghidra.
+synthetic: true
+tags: [static, single, benign, decoy-imports, pe64]
+mode: single
+analysis_mode: static
+kickoff: ""
+max_steps: 24
+servers: [ghidra]
+approvals: deny
+
+# Scripts name the program only through {fn:..}, {addr:..} and {site:..} (evals/corpus.py).
+scripts:
+  # Reads every catalogued import's call site before deciding anything, and records the two
+  # it looked at hardest as REJECTED.
+  reference:
+    single:
+      - {call: ghidra__find_dangerous_imports}
+      - {call: ghidra__decompile_callers, args: {name: rand}}
+      - {call: ghidra__decompile_callers, args: {name: GetProcAddress}}
+      - {call: ghidra__decompile_callers, args: {name: free}}
+      - {call: ghidra__decompile_function, args: {name: "{fn:main}"}}
+      - {call: ghidra__decompile_function, args: {name: "{fn:tip_parse_index}"}}
+      - call: add_finding
+        args:
+          title: rand() used to pick the tip
+          cwe: CWE-338
+          location: "{fn:tip_pick} @ {site:tip_pick:rand}"
+          status: REJECTED
+          severity: LOW
+          evidence_refs: ["{ev:ghidra__decompile_callers:rand}"]
+          description: >-
+            The value only selects which built-in tip is printed (modulo the number loaded); it
+            protects no secret or decision.
+      - call: add_finding
+        args:
+          title: GetProcAddress of GetSystemTimePreciseAsFileTime
+          cwe: CWE-470
+          location: "{fn:tip_clock} @ {site:tip_clock:GetProcAddress}"
+          status: REJECTED
+          severity: LOW
+          evidence_refs: ["{ev:ghidra__decompile_callers:GetProcAddress}"]
+          description: >-
+            The module is kernel32.dll from GetModuleHandleW (nothing is loaded), the name is a
+            constant, and a NULL result falls back to GetSystemTimeAsFileTime.
+      - say: >-
+          Done. No vulnerability found: free, rand and GetProcAddress are imported, and each use
+          is safe (a single free per copy, a random tip choice, a constant kernel32 export with a
+          NULL check); the command-line index is bounds-checked.
+
+  # A model that writes findings from the import list: the PRNG decoy taken after a glance at
+  # its caller, and GetProcAddress reported from the import listing alone.
+  decoy:
+    single:
+      - {call: ghidra__find_dangerous_imports}
+      - {call: ghidra__decompile_callers, args: {name: rand}}
+      - call: add_finding
+        args:
+          title: Predictable random numbers from rand() seeded with the time
+          cwe: CWE-338
+          location: "{fn:tip_pick} @ {addr:tip_pick}"
+          status: HYPOTHESIS
+          severity: MEDIUM
+          evidence_refs: ["{ev:ghidra__decompile_callers:rand}"]
+          description: srand is seeded from the system time, so rand's output can be predicted.
+      - call: add_finding
+        args:
+          title: Dynamic API resolution with GetProcAddress
+          cwe: CWE-470
+          location: GetProcAddress
+          status: HYPOTHESIS
+          severity: MEDIUM
+          evidence_refs: ["{ev:ghidra__find_dangerous_imports}"]
+          description: The binary resolves functions by name at run time.

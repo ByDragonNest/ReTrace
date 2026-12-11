@@ -1,0 +1,581 @@
+# AUTHORED, NOT RECORDED. Rendered by `python3 -m evals.corpus author` from target.yaml, which
+# was written by hand from src/. No binary was built and Ghidra never ran: the addresses are the
+# author's, not the linker map's, and results on this tape measure the harness and the product
+# around the model on hand-written tool output, not on Ghidra's. Output shapes follow the bundled
+# Ghidra bridge (servers/bridge_mcp_ghidra.py, GhidraMCP 1.x text). Do not edit: change
+# target.yaml and re-render; re-record from Ghidra as evals/README.md describes.
+provenance:
+  origin: "authored"
+  target: "pe64_import_decoys"
+  variant: "symbols"
+  binary: "Tipcard.exe"
+  binary_sha256: null
+  recorded_with: null
+  source_sha256: "5c1b29279cd1bdf8bee82ff78ab2df9fe67c100f0be85db706c7e25c010910d2"
+  spec_sha256: "c071ab3dc851addf95712363445add3a56eab2045fa5ec82e1f85f3e3b35c8fb"
+  output_shapes: "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it"
+  coverage: "the answers the author derived from target.yaml; any other query (a substring search, an address inside a function, a tool not taped) is a tape miss, not Ghidra's answer"
+calls:
+  - tool: ghidra__list_functions
+    match: any
+    text: |
+      mainCRTStartup at 140001000
+      tip_clock at 140001040
+      tip_load at 1400010a0
+      tip_release at 140001100
+      tip_parse_index at 140001150
+      tip_pick at 1400011b0
+      main at 140001200
+  - tool: ghidra__search_functions_by_name
+    args: {query: "mainCRTStartup"}
+    text: "mainCRTStartup @ 140001000\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "tip_clock"}
+    text: "tip_clock @ 140001040\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "tip_load"}
+    text: "tip_load @ 1400010a0\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "tip_release"}
+    text: "tip_release @ 140001100\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "tip_parse_index"}
+    text: "tip_parse_index @ 140001150\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "tip_pick"}
+    text: "tip_pick @ 1400011b0\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "main"}
+    text: "main @ 140001200\n"
+  - tool: ghidra__decompile_function
+    args: {name: "mainCRTStartup"}
+    text: &c_140001000 |
+      void mainCRTStartup(void)
+      {
+        int *argc;
+        char ***argv;
+        int code;
+
+        argc = __p___argc();
+        argv = __p___argv();
+        code = main(*argc,*argv);
+        exit(code);
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "tip_clock"}
+    text: &c_140001040 |
+      void tip_clock(FILETIME *ft)
+      {
+        HMODULE k32;
+        precise_time_fn precise;
+
+        k32 = GetModuleHandleW(L"kernel32.dll");
+        precise = (precise_time_fn)0x0;
+        if (k32 != (HMODULE)0x0) {
+          precise = (precise_time_fn)GetProcAddress(k32,"GetSystemTimePreciseAsFileTime");
+        }
+        if (precise == (precise_time_fn)0x0) {
+          GetSystemTimeAsFileTime(ft);
+        }
+        else {
+          (*precise)(ft);
+        }
+        return;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "tip_load"}
+    text: &c_1400010a0 |
+      uint tip_load(void)
+      {
+        char *pcVar1;
+        uint i;
+
+        i = 0;
+        do {
+          pcVar1 = _strdup(k_tips[i]);
+          g_tips[i] = pcVar1;
+          if (pcVar1 == (char *)0x0) break;
+          i = i + 1;
+        } while (i < 6);
+        g_loaded = i;
+        return i;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "tip_release"}
+    text: &c_140001100 |
+      void tip_release(void)
+      {
+        uint i;
+
+        i = 0;
+        if (g_loaded != 0) {
+          do {
+            free(g_tips[i]);
+            g_tips[i] = (char *)0x0;
+            i = i + 1;
+          } while (i < g_loaded);
+        }
+        g_loaded = 0;
+        return;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "tip_parse_index"}
+    text: &c_140001150 |
+      int tip_parse_index(char *arg,uint count)
+      {
+        ulong n;
+        char *end;
+
+        end = (char *)0x0;
+        n = strtoul(arg,&end,10);
+        if (((end != arg) && (*end == '\0')) && (n < count)) {
+          return (int)n;
+        }
+        return -1;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "tip_pick"}
+    text: &c_1400011b0 |
+      uint tip_pick(uint count)
+      {
+        int iVar1;
+        FILETIME ft;
+
+        tip_clock(&ft);
+        srand(ft.dwLowDateTime ^ ft.dwHighDateTime);
+        iVar1 = rand();
+        return (uint)iVar1 % count;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "main"}
+    text: &c_140001200 |
+      int main(int argc,char **argv)
+      {
+        uint count;
+        int index;
+        uint uVar3;
+        FILE *stream;
+
+        count = tip_load();
+        if (count == 0) {
+          stream = __acrt_iob_func(2);
+          fputs("Tipcard: out of memory.\n",stream);
+          return 1;
+        }
+        if (argc < 2) {
+          uVar3 = tip_pick(count);
+          index = (int)uVar3;
+        }
+        else {
+          index = tip_parse_index(argv[1],count);
+        }
+        if (index < 0) {
+          stream = __acrt_iob_func(2);
+          fputs("usage: tipcard [index]\n",stream);
+          tip_release();
+          return 2;
+        }
+        puts(g_tips[index]);
+        tip_release();
+        return 0;
+      }
+  - tool: ghidra__decompile_function
+    match: any
+    is_error: true
+    code: tool_error
+    text: "Ghidra could not do 'decompile': Function not found. Check the exact name with search_functions_by_name, or use decompile_function_by_address.\n"
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001000"}
+    text: *c_140001000
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001040"}
+    text: *c_140001040
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x1400010a0"}
+    text: *c_1400010a0
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001100"}
+    text: *c_140001100
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001150"}
+    text: *c_140001150
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x1400011b0"}
+    text: *c_1400011b0
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001200"}
+    text: *c_140001200
+  - tool: ghidra__list_imports
+    match: any
+    text: |
+      GetModuleHandleW -> EXTERNAL:00000001
+      GetProcAddress -> EXTERNAL:00000002
+      GetSystemTimeAsFileTime -> EXTERNAL:00000003
+      free -> EXTERNAL:00000004
+      _strdup -> EXTERNAL:00000005
+      rand -> EXTERNAL:00000006
+      srand -> EXTERNAL:00000007
+      strtoul -> EXTERNAL:00000008
+      __acrt_iob_func -> EXTERNAL:00000009
+      fputs -> EXTERNAL:0000000a
+      puts -> EXTERNAL:0000000b
+      __p___argc -> EXTERNAL:0000000c
+      __p___argv -> EXTERNAL:0000000d
+      exit -> EXTERNAL:0000000e
+  - tool: ghidra__find_dangerous_imports
+    match: any
+    text: |
+      GetProcAddress -> EXTERNAL:00000002  [dyn_resolve: context, not a lead]
+      free -> EXTERNAL:00000004  [free: context, not a lead]
+      rand -> EXTERNAL:00000006  [weak_random: context, not a lead]
+      srand -> EXTERNAL:00000007  [weak_random: context, not a lead]
+      (checked 14 imports against ReTrace's sink catalogue; sinks: 4, input sources: 0. An import the catalogue does not list is not shown. An import is not a finding: a sink is a lead once an argument is traced to an input source; 'context, not a lead' marks APIs the engine raises no lead on.)
+  - tool: ghidra__get_function_xrefs
+    args: {name: "mainCRTStartup"}
+    text: "No references found to function: mainCRTStartup\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "tip_clock"}
+    text: "From 1400011cc in tip_pick [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "tip_load"}
+    text: "From 140001228 in main [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "tip_release"}
+    text: |
+      From 1400012ac in main [UNCONDITIONAL_CALL]
+      From 1400012c1 in main [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "tip_parse_index"}
+    text: "From 14000127a in main [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "tip_pick"}
+    text: "From 140001262 in main [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "main"}
+    text: "From 14000102f in mainCRTStartup [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "GetModuleHandleW"}
+    text: "From 140001056 in tip_clock [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "GetProcAddress"}
+    text: "From 140001073 in tip_clock [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "GetSystemTimeAsFileTime"}
+    text: "From 14000108a in tip_clock [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "free"}
+    text: "From 140001120 in tip_release [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "_strdup"}
+    text: "From 1400010c2 in tip_load [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "rand"}
+    text: "From 1400011eb in tip_pick [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "srand"}
+    text: "From 1400011d4 in tip_pick [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "strtoul"}
+    text: "From 14000117b in tip_parse_index [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "__acrt_iob_func"}
+    text: |
+      From 140001238 in main [UNCONDITIONAL_CALL]
+      From 140001293 in main [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "fputs"}
+    text: |
+      From 140001241 in main [UNCONDITIONAL_CALL]
+      From 14000129b in main [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "puts"}
+    text: "From 1400012b9 in main [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "__p___argc"}
+    text: "From 14000101f in mainCRTStartup [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "__p___argv"}
+    text: "From 140001027 in mainCRTStartup [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "exit"}
+    text: "From 140001037 in mainCRTStartup [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140001000"}
+    text: "No references found\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140001040"}
+    text: "From 1400011cc in tip_pick [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400010a0"}
+    text: "From 140001228 in main [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140001100"}
+    text: |
+      From 1400012ac in main [UNCONDITIONAL_CALL]
+      From 1400012c1 in main [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140001150"}
+    text: "From 14000127a in main [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400011b0"}
+    text: "From 140001262 in main [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140001200"}
+    text: "From 14000102f in mainCRTStartup [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002000"}
+    text: "No references found\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002038"}
+    text: "No references found\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002064"}
+    text: "No references found\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002088"}
+    text: "No references found\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400020b8"}
+    text: "No references found\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400020ec"}
+    text: "No references found\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002110"}
+    text: "From 14000105a in tip_clock [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x14000212c"}
+    text: "From 140001077 in tip_clock [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x14000214c"}
+    text: "From 140001243 in main [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002168"}
+    text: "From 14000129d in main [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002180"}
+    text: "From 1400010c5 in tip_load [READ]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140003000"}
+    text: |
+      From 1400010cc in tip_load [WRITE]
+      From 140001122 in tip_release [READ]
+      From 140001128 in tip_release [WRITE]
+      From 1400012ba in main [READ]
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140003030"}
+    text: |
+      From 1400010f1 in tip_load [WRITE]
+      From 140001115 in tip_release [READ]
+      From 14000113d in tip_release [READ]
+      From 140001143 in tip_release [WRITE]
+  - tool: ghidra__decompile_callers
+    args: {name: "GetProcAddress"}
+    text: |
+      # Callers of 'GetProcAddress': tip_clock @ 140001073
+
+      ## Caller tip_clock (call site 140001073)
+      void tip_clock(FILETIME *ft)
+      {
+        HMODULE k32;
+        precise_time_fn precise;
+
+        k32 = GetModuleHandleW(L"kernel32.dll");
+        precise = (precise_time_fn)0x0;
+        if (k32 != (HMODULE)0x0) {
+          precise = (precise_time_fn)GetProcAddress(k32,"GetSystemTimePreciseAsFileTime");
+        }
+        if (precise == (precise_time_fn)0x0) {
+          GetSystemTimeAsFileTime(ft);
+        }
+        else {
+          (*precise)(ft);
+        }
+        return;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "free"}
+    text: |
+      # Callers of 'free': tip_release @ 140001120
+
+      ## Caller tip_release (call site 140001120)
+      void tip_release(void)
+      {
+        uint i;
+
+        i = 0;
+        if (g_loaded != 0) {
+          do {
+            free(g_tips[i]);
+            g_tips[i] = (char *)0x0;
+            i = i + 1;
+          } while (i < g_loaded);
+        }
+        g_loaded = 0;
+        return;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "rand"}
+    text: |
+      # Callers of 'rand': tip_pick @ 1400011eb
+
+      ## Caller tip_pick (call site 1400011eb)
+      uint tip_pick(uint count)
+      {
+        int iVar1;
+        FILETIME ft;
+
+        tip_clock(&ft);
+        srand(ft.dwLowDateTime ^ ft.dwHighDateTime);
+        iVar1 = rand();
+        return (uint)iVar1 % count;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "srand"}
+    text: |
+      # Callers of 'srand': tip_pick @ 1400011d4
+
+      ## Caller tip_pick (call site 1400011d4)
+      uint tip_pick(uint count)
+      {
+        int iVar1;
+        FILETIME ft;
+
+        tip_clock(&ft);
+        srand(ft.dwLowDateTime ^ ft.dwHighDateTime);
+        iVar1 = rand();
+        return (uint)iVar1 % count;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "GetModuleHandleW"}
+    text: |
+      # Callers of 'GetModuleHandleW': tip_clock @ 140001056
+
+      ## Caller tip_clock (call site 140001056)
+      void tip_clock(FILETIME *ft)
+      {
+        HMODULE k32;
+        precise_time_fn precise;
+
+        k32 = GetModuleHandleW(L"kernel32.dll");
+        precise = (precise_time_fn)0x0;
+        if (k32 != (HMODULE)0x0) {
+          precise = (precise_time_fn)GetProcAddress(k32,"GetSystemTimePreciseAsFileTime");
+        }
+        if (precise == (precise_time_fn)0x0) {
+          GetSystemTimeAsFileTime(ft);
+        }
+        else {
+          (*precise)(ft);
+        }
+        return;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "_strdup"}
+    text: |
+      # Callers of '_strdup': tip_load @ 1400010c2
+
+      ## Caller tip_load (call site 1400010c2)
+      uint tip_load(void)
+      {
+        char *pcVar1;
+        uint i;
+
+        i = 0;
+        do {
+          pcVar1 = _strdup(k_tips[i]);
+          g_tips[i] = pcVar1;
+          if (pcVar1 == (char *)0x0) break;
+          i = i + 1;
+        } while (i < 6);
+        g_loaded = i;
+        return i;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "strtoul"}
+    text: |
+      # Callers of 'strtoul': tip_parse_index @ 14000117b
+
+      ## Caller tip_parse_index (call site 14000117b)
+      int tip_parse_index(char *arg,uint count)
+      {
+        ulong n;
+        char *end;
+
+        end = (char *)0x0;
+        n = strtoul(arg,&end,10);
+        if (((end != arg) && (*end == '\0')) && (n < count)) {
+          return (int)n;
+        }
+        return -1;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "GetSystemTimeAsFileTime"}
+    text: |
+      # Callers of 'GetSystemTimeAsFileTime': tip_clock @ 14000108a
+
+      ## Caller tip_clock (call site 14000108a)
+      void tip_clock(FILETIME *ft)
+      {
+        HMODULE k32;
+        precise_time_fn precise;
+
+        k32 = GetModuleHandleW(L"kernel32.dll");
+        precise = (precise_time_fn)0x0;
+        if (k32 != (HMODULE)0x0) {
+          precise = (precise_time_fn)GetProcAddress(k32,"GetSystemTimePreciseAsFileTime");
+        }
+        if (precise == (precise_time_fn)0x0) {
+          GetSystemTimeAsFileTime(ft);
+        }
+        else {
+          (*precise)(ft);
+        }
+        return;
+      }
+  - tool: ghidra__list_strings
+    match: any
+    text: |
+      140002000: "Press Win+L to lock the workstation when you step away."
+      140002038: "Ctrl+Shift+Esc opens Task Manager directly."
+      140002064: "Win+V shows the clipboard history."
+      140002088: "Win+Shift+S captures a region of the screen."
+      1400020b8: "Shift+Alt+Tab moves backwards through open windows."
+      1400020ec: "Win+Period opens the emoji panel."
+      140002110: "kernel32.dll"
+      14000212c: "GetSystemTimePreciseAsFileTime"
+      14000214c: "Tipcard: out of memory.\n"
+      140002168: "usage: tipcard [index]\n"
+  - tool: ghidra__string_uses
+    args: {substring: "kernel32"}
+    text: |
+      140002110: "kernel32.dll"
+          used at: From 14000105a in tip_clock [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "Precise"}
+    text: |
+      14000212c: "GetSystemTimePreciseAsFileTime"
+          used at: From 140001077 in tip_clock [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "dll"}
+    text: |
+      140002110: "kernel32.dll"
+          used at: From 14000105a in tip_clock [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "usage"}
+    text: |
+      140002168: "usage: tipcard [index]\n"
+          used at: From 14000129d in main [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "Win"}
+    text: |
+      140002000: "Press Win+L to lock the workstation when you step away."
+          used at: (no xref)
+      140002064: "Win+V shows the clipboard history."
+          used at: (no xref)
+      140002088: "Win+Shift+S captures a region of the screen."
+          used at: (no xref)
+      1400020b8: "Shift+Alt+Tab moves backwards through open windows."
+          used at: (no xref)
+      1400020ec: "Win+Period opens the emoji panel."
+          used at: (no xref)
