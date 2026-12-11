@@ -24,7 +24,7 @@ ground truth. No LLM, no MCP server, no network.
 - anything LLM-orchestrated: token counts, cost and per-model latency are structurally zero in
   this report because nothing on this path calls a model. The fields are in the schema so that
   path can be added without changing the format;
-- real-world precision. The corpus is 54 synthetic fixtures (33 binaries, 21 traces). A score of
+- real-world precision. The corpus is 56 synthetic fixtures (35 binaries, 21 traces). A score of
   1.000 on it means "on
   these known inputs the analyzers report exactly the right things", **not** "ReTrace is precise".
   Treat it as a regression gate, not as evidence of product quality. Per-class numbers rest on
@@ -81,6 +81,7 @@ mitigations all map to CWE-693 — and the full title is too brittle.
 | `pe_dotnet_il_only.exe` / `pe32_dotnet_il_only_no_aslr.exe` | IL-only .NET: /GS, CFG and SafeSEH do not apply (no native code); DEP, ASLR and the signature still do |
 | `pe_dotnet_mixed_mode.exe` | C++/CLI mixed mode: a CLR header without ILONLY is audited as native code |
 | `pe_load_surface.exe` / `pe_load_surface_known_only.exe` | imported and delay-loaded DLLs looked up in the application directory first (one INFO lead, CWE-427); KnownDLLs and API sets are not |
+| `sys_ioctl_method_neither.sys` / `sys_ioctl_buffered.sys` | a METHOD_NEITHER code in a driver's IOCTL dispatch (one HYPOTHESIS, CWE-781); METHOD_BUFFERED codes and compare chains on NTSTATUS values and -1..-3 are not |
 | `sys_minimal_driver.sys` | native subsystem, `ntoskrnl.exe` imports only: no user-mode finding may appear |
 | `elf_hardened` / `elf_unhardened` | PIE, NX via GNU_STACK, RELRO |
 | `elf_arm_hardened` / `elf_arm_unhardened` | the same on 32-bit ARM; the hardened one links the canary and FORTIFY, so silence is correct |
@@ -424,6 +425,7 @@ analyzers before and after the slice.
 | 1. .NET silence | `pe_dotnet_il_only.exe`, `pe_dotnet_mixed_mode.exe`, `pe32_dotnet_il_only_no_aslr.exe` | 5 FP (/GS, CFG, SafeSEH on IL-only images), hardening precision 0.930 | 0 FP |
 | 2. evidence offsets | `pe_component_utf16_banner.exe`, `pe_component_utf16_prose.exe` | evidence located 0.235 (23 of 98 findings) | **0.898** (88 of 98) |
 | 3. `winsurface` | `pe_load_surface.exe`, `pe_load_surface_known_only.exe` (+ the two ODBC fixtures) | `dll-search-order` recall 0.000 (3 FN) | **1.000**, 0 FP |
+| 4. driver IOCTL | `sys_ioctl_method_neither.sys`, `sys_ioctl_buffered.sys` | `kernel-ioctl` recall 0.000 (1 FN) | **1.000**, 0 FP |
 
 **1. .NET silence.** `hardening.clr_header` reads the COM descriptor directory and believes it
 only when it is a whole COR20 header (`cb` = 72). With `COMIMAGE_FLAGS_ILONLY` set the image has
@@ -456,6 +458,19 @@ KnownDLL and API-set verdicts from this module (one implementation): API sets, w
 report as "NOT in System32" on Windows, are never searched, and an import name that contains a
 path is no longer joined to a directory and checked on disk. The two ODBC fixtures import
 `odbc32.dll`, a System32 DLL that is not a KnownDLL, so they gain the lead as an expected key.
+
+**4. Driver IOCTL dispatch (`reforge/winsurface.py`, `ioctl_surface`).** The compare-and-branch
+scan the `driver` server used is now in the engine, and the server calls it (one scan; its
+listing also gives each code's compare RVA). For a native-subsystem image that imports
+ntoskrnl.exe and creates a device object (IoCreateDevice[Secure], or KMDF), the engine raises one
+MEDIUM HYPOTHESIS (`kernel_ioctl`, CWE-781) per METHOD_NEITHER code of the dispatch, located at
+the RVA of its `cmp`. The engine is stricter than the server's strict listing, which holds
+thousands of codes on random bytes: a code counts only when it is compared and branched on, has a
+vendor function number (>= 0x800), a DeviceType other than 0xFFFF, and a sibling of the same
+shape within 0x40 function numbers. A driver that handles a single IOCTL, or dispatches through a
+jump table, is missed: recall given up for precision. What would make it a vulnerability (a
+non-administrator can open the device; the handler does not probe the pointers) is in
+`missing_validation_steps`.
 
 ## Adding a fixture
 

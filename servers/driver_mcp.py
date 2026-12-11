@@ -20,7 +20,6 @@ from __future__ import annotations
 import os
 import re
 import shutil
-import struct
 import subprocess
 import sys
 from collections import Counter, defaultdict
@@ -31,6 +30,15 @@ from mcp.server.fastmcp.exceptions import ToolError
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _contract import refuse_network_path  # noqa: E402
+from _reforge_locator import ensure_reforge, missing_reforge_message  # noqa: E402
+
+_REFORGE_ROOT, _TRIED = ensure_reforge()
+try:
+    from reforge import winsurface as _winsurface
+    _IMPORT_ERROR = ""
+except Exception as _e:  # noqa: BLE001
+    _winsurface = None
+    _IMPORT_ERROR = str(_e)
 
 mcp = FastMCP("driver")
 CAP = 14000
@@ -168,45 +176,19 @@ def _ps_quote(value: str) -> str:
 # ---------------------------------------------------------------------------
 # IOCTL decoding
 # ---------------------------------------------------------------------------
+# The decoding and the dispatch scan are the engine's (`reforge.winsurface`), so the codes this
+# server lists and the METHOD_NEITHER findings the offline path raises come from one scan.
 def decode_ioctl(code: int) -> Dict[str, Any]:
     """CTL_CODE(DeviceType, Function, Method, Access)
          = (DeviceType << 16) | (Access << 14) | (Function << 2) | Method
     """
-    device_type = (code >> 16) & 0xFFFF
-    access = (code >> 14) & 0x3
-    function = (code >> 2) & 0xFFF
-    method = code & 0x3
-    return {
-        "code": code,
-        "hex": f"0x{code:08X}",
-        "device_type": device_type,
-        "device_type_hex": f"0x{device_type:04X}",
-        "custom_device_type": device_type >= 0x8000,
-        "function": function,
-        "custom_function": function >= 0x800,
-        "method": method,
-        "method_name": METHODS[method][0],
-        "access": access,
-        "access_name": ACCESS[access][0],
-    }
+    return _ws().decode_ioctl(code)
 
 
-def _plausible(code: int) -> bool:
-    """A CTL_CODE has structural constraints. Filter on them before doing anything else."""
-    if code <= 0 or code > 0xFFFFFFFF:
-        return False
-    device_type = (code >> 16) & 0xFFFF
-    function = (code >> 2) & 0xFFF
-    if device_type == 0:
-        return False
-    # Microsoft reserves DeviceType < 0x8000; third-party drivers are supposed to use >= 0x8000.
-    # Values above 0xFFFF cannot occur by construction.
-    if device_type > 0xFFFF:
-        return False
-    # Function 0 with a custom device type is legal but very rare as the only code.
-    if function == 0 and device_type >= 0x8000:
-        return False
-    return True
+def _ws():
+    if _winsurface is None:
+        raise ToolError(missing_reforge_message("list_ioctls", _TRIED, _IMPORT_ERROR))
+    return _winsurface
 
 
 def _pe_text_sections(path: str) -> List[Tuple[str, bytes, int]]:
@@ -222,37 +204,7 @@ def _pe_text_sections(path: str) -> List[Tuple[str, bytes, int]]:
         pe = pefile.PE(path, fast_load=True)
     except Exception:  # noqa: BLE001
         return []
-    out = []
-    for s in pe.sections:
-        name = s.Name.rstrip(b"\x00").decode("utf-8", "ignore")
-        if s.Characteristics & 0x20000000 or name in (".text", "PAGE", "INIT", ".textbss"):
-            out.append((name, s.get_data(), s.VirtualAddress))
-    return out
-
-
-# x86/x64 compare-with-immediate opcodes, which is how an IOCTL dispatch switch is compiled.
-_CMP_PREFIXES = (
-    b"\x3d",              # cmp eax, imm32
-    b"\x81\xf8", b"\x81\xf9", b"\x81\xfa", b"\x81\xfb",
-    b"\x81\xfd", b"\x81\xfe", b"\x81\xff",   # cmp r32, imm32
-    b"\x81\x7d", b"\x81\x7c",                # cmp [ebp+x], imm32
-    b"\x2d",                                 # sub eax, imm32 (jump-table lowering)
-)
-
-# A dispatch comparison is always followed by a branch. Requiring this kills most of the
-# noise that a stray 0x3D byte in dense x86 would otherwise produce.
-_JMP_OPCODES = {0x74, 0x75, 0x72, 0x73, 0x76, 0x77, 0x7C, 0x7D, 0x7E, 0x7F, 0xEB, 0xE9}
-
-
-def _followed_by_branch(data: bytes, after: int) -> bool:
-    if after >= len(data):
-        return False
-    if data[after] in _JMP_OPCODES:
-        return True
-    # Near conditional jump: 0F 8x
-    if data[after] == 0x0F and after + 1 < len(data) and 0x80 <= data[after + 1] <= 0x8F:
-        return True
-    return False
+    return _ws().executable_sections(pe)
 
 
 def extract_ioctls(path: str, strict: bool = True) -> Dict[str, Any]:
@@ -262,78 +214,11 @@ def extract_ioctls(path: str, strict: bool = True) -> Dict[str, Any]:
       * the dword is preceded by a compare-with-immediate opcode (how a dispatch switch compiles);
       * several codes share the same DeviceType (real drivers group their IOCTLs under one type).
     """
+    ws = _ws()
     sections = _pe_text_sections(path)
     if not sections:
         return {"error": "no readable executable section (is pefile installed? is this a PE?)"}
-
-    cmp_hits: Dict[int, int] = Counter()
-    branch_hits: Dict[int, int] = Counter()
-    raw_hits: Dict[int, int] = Counter()
-    for _name, data, _va in sections:
-        for i in range(len(data) - 4):
-            code = struct.unpack_from("<I", data, i)[0]
-            if not _plausible(code):
-                continue
-            raw_hits[code] += 1
-            for pref in _CMP_PREFIXES:
-                start = i - len(pref)
-                if start >= 0 and data[start:i] == pref:
-                    cmp_hits[code] += 1
-                    if _followed_by_branch(data, i + 4):
-                        branch_hits[code] += 1
-                    break
-
-    # Cluster by DeviceType: a group of codes sharing a type is strong evidence they are real.
-    type_counts: Counter[int] = Counter()
-    for code in set(list(cmp_hits) + list(raw_hits)):
-        type_counts[(code >> 16) & 0xFFFF] += 1
-
-    results = []
-    for code in sorted(set(list(cmp_hits) + list(raw_hits))):
-        dt = (code >> 16) & 0xFFFF
-        cluster = type_counts[dt]
-        has_cmp = bool(cmp_hits.get(code))
-        has_branch = bool(branch_hits.get(code))
-        recurs = raw_hits.get(code, 0)
-
-        confidence = 0
-        reasons = []
-        if has_cmp:
-            confidence += 3
-            reasons.append("preceded by a compare-immediate")
-        if has_branch:
-            confidence += 3
-            reasons.append("followed by a conditional jump (dispatch pattern)")
-        if cluster >= 2:
-            # Real drivers group their IOCTLs under one DeviceType. Scale with the group size:
-            # this is the single strongest signal and it separates dispatch tables from noise.
-            confidence += min(cluster, 4)
-            reasons.append(f"DeviceType 0x{dt:04X} shared with {cluster - 1} other codes")
-        if dt >= 0x8000:
-            confidence += 1
-            reasons.append("DeviceType custom (>=0x8000)")
-        if recurs > 1:
-            confidence += 1
-            reasons.append(f"recurs {recurs} times")
-
-        if strict:
-            # A stray 0x3D byte in front of a plausible dword happens constantly in dense x86.
-            # Require the compare AND independent corroboration before reporting anything.
-            if not has_cmp:
-                continue
-            if not has_branch and cluster < 3:
-                continue
-            if cluster < 2 and recurs < 2 and not has_branch:
-                continue
-            if confidence < 7:
-                continue
-        d = decode_ioctl(code)
-        d["confidence"] = confidence
-        d["reasons"] = reasons
-        results.append(d)
-
-    results.sort(key=lambda d: (-d["confidence"], d["code"]))
-    return {"ioctls": results, "device_types": type_counts.most_common(10)}
+    return ws.extract_ioctls(sections, strict=strict)
 
 
 # ---------------------------------------------------------------------------
@@ -386,7 +271,9 @@ def list_ioctls(path: str, strict: bool = True, limit: int = 60) -> str:
         a_name, a_sev, a_desc = ACCESS[d["access"]]
         tag = "🔴" if (d["method"] == 3 and d["access"] == 0) else (
             "🟠" if d["method"] == 3 or d["access"] == 0 else "🟡")
-        lines.append(f"\n{tag} **{d['hex']}**  (confidence {d['confidence']})")
+        site = (f", compared at RVA 0x{d['rva']:X} in {d['section']}"
+                if d.get("rva") is not None else "")
+        lines.append(f"\n{tag} **{d['hex']}**  (confidence {d['confidence']}{site})")
         lines.append(f"   DeviceType {d['device_type_hex']}"
                      f"{' [custom]' if d['custom_device_type'] else ' [reserved by Microsoft]'}"
                      f"  Function 0x{d['function']:03X}")

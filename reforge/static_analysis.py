@@ -192,11 +192,16 @@ def analyze(path: str) -> Dict[str, Any]:
         findings = findings + crypto["findings"]
     # Windows load surface (W4-5): imports looked up in the application directory first. A lead
     # for the ACL check, an INFO indicator at most; only for an image that parsed.
-    surface = (winsurface.load_surface(data) if is_pe and pe.get("pefile") and not pe.get("error")
-               else None)
+    parsed_pe = is_pe and pe.get("pefile") and not pe.get("error")
+    surface = winsurface.load_surface(data) if parsed_pe else None
     if surface:
         findings = findings + winsurface.findings(surface)
-    report = _render_report(target, pe, findings, hard, attack, libsres, crypto, surface)
+    # Kernel-driver IOCTL surface (W4-5): one HYPOTHESIS per METHOD_NEITHER code of a dispatch.
+    # `ioctl_surface` assesses only a native-subsystem image that creates a device object.
+    ioctl = winsurface.ioctl_surface(data) if parsed_pe else None
+    if ioctl:
+        findings = findings + winsurface.ioctl_findings(ioctl)
+    report = _render_report(target, pe, findings, hard, attack, libsres, crypto, surface, ioctl)
     n_sinks = sum(len(v) for v in (attack.get("sinks") or {}).values())
     summary = (f"{target['format']} {target['arch']}, {len(findings)} findings, "
                f"{n_sinks} dangerous sinks, {len(attack.get('sources') or {})} input sources")
@@ -210,13 +215,14 @@ def analyze(path: str) -> Dict[str, Any]:
     }
     return {"target": target, "findings": findings, "hardening": hard,
             "attack_surface": attack_surface, "load_surface": surface or {},
+            "ioctl_surface": ioctl or {},
             "strings": raw_strings[:2000], "imports": pe.get("imports", []),
             "sections": pe.get("sections", []),
             "report_markdown": report, "summary": summary}
 
 
 def _render_report(target, pe, findings, hard=None, attack=None, libsres=None, crypto=None,
-                   surface=None) -> str:
+                   surface=None, ioctl=None) -> str:
     L = ["# Static Triage Report — " + target["file"], "",
          "*Offline analysis (no LLM).*", "",
          "## Target profile", "",
@@ -236,6 +242,8 @@ def _render_report(target, pe, findings, hard=None, attack=None, libsres=None, c
         L += [crypto["text"], ""]
     if surface:
         L += [winsurface.render(surface), ""]
+    if ioctl and ioctl.get("applicable"):
+        L += [winsurface.render_ioctls(ioctl), ""]
     if pe.get("sections"):
         L += ["## Sections", "", "| name | vsize | raw | entropy |", "|---|---|---|---|"]
         L += [f"| {s['name']} | {s['vsize']} | {s['rawsize']} | {s['entropy']} |" for s in pe["sections"]]

@@ -2,7 +2,7 @@
 
 Why this exists
 ---------------
-Several servers (bindiff, crypto, fuzz, hardening, retrace, sbom, tshark, winsec) import
+Several servers (bindiff, crypto, driver, fuzz, hardening, retrace, sbom, tshark, winsec) import
 `reforge.*`, and attack_surface, reach, frida and the Ghidra bridge read the sink catalogue
 through it (`_catalogue`, `reforge.sinks`, with a marked fallback). If the package is not found,
 the `import` at the top of the file raises ModuleNotFoundError, the process dies before it can

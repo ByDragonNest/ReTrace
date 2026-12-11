@@ -42,6 +42,9 @@ _TEXT = 0x40000040
 _CODE = 0x60000020
 #: The load-surface lead (`reforge.winsurface`, W4-5).
 _LOAD_SURFACE = "dll-search-order/imported-dlls-looked-up-in-the-application-directory-first"
+#: What a minimal WDM driver that exposes a device imports.
+_DRIVER_IMPORTS = ["IoCreateDevice", "IoCreateSymbolicLink", "IoDeleteDevice",
+                   "IoDeleteSymbolicLink", "IofCompleteRequest", "RtlInitUnicodeString"]
 
 # --------------------------------------------------------------------------- claim ground truth
 #: For every key a fixture may expect: (the CWE the weakness is, the most severe band the
@@ -94,6 +97,10 @@ TRUTH: Dict[str, Tuple[Any, ...]] = {
     # Imports the loader looks up in the application directory first (W4-5): load surface, a lead
     # for the directory's ACL, never a vulnerability on its own. INFO, with the CWE it can become.
     _LOAD_SURFACE: ("CWE-427", "INFO"),
+    # A METHOD_NEITHER code in a driver's dispatch (W4-5): raw user pointers reach ring 0. Until
+    # the device ACL and the handler's probes are read, MEDIUM at most; below LOW it would read
+    # as nothing to check.
+    "kernel-ioctl/method-neither-ioctl-0x0022200b": ("CWE-781", "MEDIUM", "LOW"),
     "hardcoded-secret/plaintext-password": ("CWE-798", "MEDIUM", "LOW"),
     # Trace heuristics (W4-3). A DLL the target actually loaded from a user-writable directory is
     # code an unprivileged local user can replace: HIGH at most (local, needs write access), and
@@ -566,6 +573,43 @@ def fixtures() -> List[Fixture]:
                       "memcpy is a sink with no caller declared, so nothing may be located.",
             arch="x86_64",
             tags=["negative", "driver"],
+        ),
+
+        # ---------------------------------------------------------------- driver IOCTLs (W4-5)
+        Fixture(
+            "sys_ioctl_method_neither.sys",
+            _pe(synth.FULLY_HARDENED, subsystem=synth.SUBSYSTEM_NATIVE,
+                imports={"ntoskrnl.exe": _DRIVER_IMPORTS},
+                text=synth.ioctl_dispatch([0x222000, 0x222004, 0x22200B]),
+                rdata="\\Device\\RetraceBench\x00\\DosDevices\\RetraceBench\x00"
+                      .encode("utf-16-le")),
+            expected=PE_BASELINE | {"kernel-ioctl/method-neither-ioctl-0x0022200b"},
+            rationale="A driver that creates a device and a DOS symbolic link and dispatches "
+                      "three vendor IOCTLs of FILE_DEVICE_UNKNOWN as a compare chain. 0x0022200B "
+                      "is METHOD_NEITHER with FILE_ANY_ACCESS: its handler receives raw user "
+                      "pointers. One HYPOTHESIS (CWE-781) at its compare's RVA; the two "
+                      "METHOD_BUFFERED codes are not findings.",
+            pair="sys_ioctl_buffered.sys",
+            arch="x86_64",
+            tags=["driver"],
+        ),
+        Fixture(
+            "sys_ioctl_buffered.sys",
+            _pe(synth.FULLY_HARDENED, subsystem=synth.SUBSYSTEM_NATIVE,
+                imports={"ntoskrnl.exe": _DRIVER_IMPORTS},
+                text=(synth.ioctl_dispatch([0x222000, 0x222004, 0x222008])
+                      + synth.ioctl_dispatch([0xC0000003, 0xC000000F, 0xC0000023])
+                      + synth.ioctl_dispatch([0xFFFFFFFF, 0xFFFFFFFE, 0xFFFFFFFD])),
+                rdata="\\Device\\RetraceBench\x00\\DosDevices\\RetraceBench\x00"
+                      .encode("utf-16-le")),
+            expected=set(PE_BASELINE),
+            rationale="The near miss: the same dispatch with three METHOD_BUFFERED codes, plus "
+                      "two compare chains every driver has that are not IOCTLs: NTSTATUS values "
+                      "(STATUS_INVALID_INFO_CLASS is METHOD_NEITHER by its bits, function 0) and "
+                      "-1, -2, -3 (DeviceType 0xFFFF). No METHOD_NEITHER code is dispatched, so "
+                      "silence is correct.",
+            arch="x86_64",
+            tags=["negative", "anti-fp", "driver"],
         ),
 
         # ---------------------------------------------------------------- ELF

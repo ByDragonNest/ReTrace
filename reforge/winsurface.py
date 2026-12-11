@@ -1,10 +1,13 @@
-"""Windows load surface, read statically from a PE's bytes (W4-5).
+"""Windows load surface and kernel-driver IOCTL surface, read statically from a PE (W4-5).
 
-Which DLLs a user-mode image asks the loader for, and which of them the loader looks up in the
-application's own directory before System32. Nothing here runs the target or asks Windows: the
-answer comes from the import and delay-import descriptors alone, so it works offline, on any
-platform. It is shared by the deterministic engine (`static_analysis`) and the `winsec` MCP server
-(`dll_hijack_candidates`), so the question has one implementation.
+Two questions about a Windows image, answered from its bytes alone: nothing here runs the target
+or asks Windows, so it works offline, on any platform. Each is shared by the deterministic engine
+(`static_analysis`) and an MCP server, so each has one implementation:
+
+* which DLLs a user-mode image asks the loader for, and which of them the loader looks up in the
+  application's own directory before System32 (`winsec` `dll_hijack_candidates`);
+* which IOCTL codes a kernel driver dispatches on, and how each transfers its buffers (`driver`
+  `list_ioctls` and `driver_attack_surface`).
 
 What the import table can and cannot say (CWE-427, uncontrolled search path element):
 
@@ -19,7 +22,9 @@ What the import table can and cannot say (CWE-427, uncontrolled search path elem
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+import struct
+from collections import Counter
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 #: DLLs resolved from the \KnownDLLs section objects: never looked up on the search path.
 KNOWN_DLLS = frozenset({
@@ -187,4 +192,319 @@ def render(surface: Dict[str, Any]) -> str:
             L.append(f"| {c['dll']} | {c['kind']} | {off} |")
         L += ["", "Load surface, not a finding: it matters only if a non-administrator can "
                   "write to the program's directory (check with winsec acl_audit)."]
+    return "\n".join(L)
+
+
+# --------------------------------------------------------------------------- kernel IOCTL surface
+# CTL_CODE(DeviceType, Function, Method, Access)
+#   = (DeviceType << 16) | (Access << 14) | (Function << 2) | Method
+METHOD_NAMES = ("METHOD_BUFFERED", "METHOD_IN_DIRECT", "METHOD_OUT_DIRECT", "METHOD_NEITHER")
+ACCESS_NAMES = ("FILE_ANY_ACCESS", "FILE_READ_ACCESS", "FILE_WRITE_ACCESS",
+                "FILE_READ_ACCESS|FILE_WRITE_ACCESS")
+METHOD_NEITHER = 3
+#: Function codes from 0x800 are the vendor range: what a third-party driver defines.
+CUSTOM_FUNCTION = 0x800
+#: Sections that hold a driver's code besides those flagged executable.
+_CODE_SECTIONS = (".text", "PAGE", "INIT", ".textbss")
+_SCN_MEM_EXECUTE = 0x20000000
+
+# x86/x64 compare-with-immediate opcodes, which is how an IOCTL dispatch switch is compiled.
+CMP_PREFIXES = (
+    b"\x3d",              # cmp eax, imm32
+    b"\x81\xf8", b"\x81\xf9", b"\x81\xfa", b"\x81\xfb",
+    b"\x81\xfd", b"\x81\xfe", b"\x81\xff",   # cmp r32, imm32
+    b"\x81\x7d", b"\x81\x7c",                # cmp [ebp+x], imm32
+    b"\x2d",                                 # sub eax, imm32 (jump-table lowering)
+)
+# A dispatch comparison is always followed by a branch. Requiring this kills most of the noise
+# that a stray 0x3D byte in dense x86 would otherwise produce.
+JMP_OPCODES = frozenset({0x74, 0x75, 0x72, 0x73, 0x76, 0x77, 0x7C, 0x7D, 0x7E, 0x7F, 0xEB, 0xE9})
+_ONE_BYTE_CMP = frozenset(p[0] for p in CMP_PREFIXES if len(p) == 1)
+_MODRM_CMP = frozenset(p[1] for p in CMP_PREFIXES if len(p) == 2 and p[0] == 0x81)
+assert all(len(p) == 1 or p[0] == 0x81 for p in CMP_PREFIXES)
+
+
+def decode_ioctl(code: int) -> Dict[str, Any]:
+    """The four fields of an IOCTL code, with their names."""
+    device_type = (code >> 16) & 0xFFFF
+    access = (code >> 14) & 0x3
+    function = (code >> 2) & 0xFFF
+    method = code & 0x3
+    return {
+        "code": code,
+        "hex": f"0x{code:08X}",
+        "device_type": device_type,
+        "device_type_hex": f"0x{device_type:04X}",
+        "custom_device_type": device_type >= 0x8000,
+        "function": function,
+        "custom_function": function >= CUSTOM_FUNCTION,
+        "method": method,
+        "method_name": METHOD_NAMES[method],
+        "access": access,
+        "access_name": ACCESS_NAMES[access],
+    }
+
+
+def plausible_ioctl(code: int) -> bool:
+    """A CTL_CODE has structural constraints. Filter on them before doing anything else."""
+    if code <= 0 or code > 0xFFFFFFFF:
+        return False
+    device_type = (code >> 16) & 0xFFFF
+    function = (code >> 2) & 0xFFF
+    if device_type == 0:
+        return False
+    # Function 0 with a custom device type is legal but very rare as the only code.
+    if function == 0 and device_type >= 0x8000:
+        return False
+    return True
+
+
+def followed_by_branch(data: bytes, after: int) -> bool:
+    if after >= len(data):
+        return False
+    if data[after] in JMP_OPCODES:
+        return True
+    # Near conditional jump: 0F 8x
+    return data[after] == 0x0F and after + 1 < len(data) and 0x80 <= data[after + 1] <= 0x8F
+
+
+def executable_sections(pe) -> List[Tuple[str, bytes, int]]:
+    """[(name, bytes, RVA)] of a parsed PE's code sections."""
+    out = []
+    for s in pe.sections:
+        name = s.Name.rstrip(b"\x00").decode("utf-8", "ignore")
+        if s.Characteristics & _SCN_MEM_EXECUTE or name in _CODE_SECTIONS:
+            out.append((name, s.get_data(), s.VirtualAddress))
+    return out
+
+
+def extract_ioctls(sections: Iterable[Tuple[str, bytes, int]], strict: bool = True
+                   ) -> Dict[str, Any]:
+    """Recover candidate IOCTL codes from a driver's code sections ([(name, bytes, RVA)]).
+
+    Two signals are combined, because raw dword scanning alone is far too noisy:
+      * the dword is preceded by a compare-with-immediate opcode (how a dispatch switch compiles);
+      * several codes share the same DeviceType (real drivers group their IOCTLs under one type).
+
+    Each result is `decode_ioctl` plus `confidence`, `reasons`, `dispatch` (a compare followed by
+    a conditional branch was seen) and `rva`/`section` of the first such compare (of the first
+    compare when none is followed by a branch; None for a code seen only as a raw dword).
+    """
+    cmp_hits: Counter = Counter()
+    branch_hits: Counter = Counter()
+    raw_hits: Counter = Counter()
+    first_cmp: Dict[int, Tuple[int, str]] = {}
+    first_branch: Dict[int, Tuple[int, str]] = {}
+    for name, data, va in sections:
+        unpack = struct.Struct("<I").unpack_from
+        for i in range(len(data) - 4):
+            code = unpack(data, i)[0]
+            # plausible_ioctl, inlined: this loop runs once per byte of code.
+            dt = code >> 16
+            if not dt or (dt >= 0x8000 and not code & 0x3FFC):
+                continue
+            raw_hits[code] += 1
+            # The CMP_PREFIXES, in one lookup: the one-byte forms and the 0x81 forms cannot
+            # both match at one position.
+            prev = data[i - 1] if i else -1
+            if prev in _ONE_BYTE_CMP:
+                start = i - 1
+            elif i >= 2 and data[i - 2] == 0x81 and prev in _MODRM_CMP:
+                start = i - 2
+            else:
+                continue
+            cmp_hits[code] += 1
+            first_cmp.setdefault(code, (va + start, name))
+            if followed_by_branch(data, i + 4):
+                branch_hits[code] += 1
+                first_branch.setdefault(code, (va + start, name))
+
+    # Cluster by DeviceType: a group of codes sharing a type is strong evidence they are real.
+    type_counts: Counter = Counter()
+    for code in set(list(cmp_hits) + list(raw_hits)):
+        type_counts[(code >> 16) & 0xFFFF] += 1
+
+    results = []
+    for code in sorted(set(list(cmp_hits) + list(raw_hits))):
+        dt = (code >> 16) & 0xFFFF
+        cluster = type_counts[dt]
+        has_cmp = bool(cmp_hits.get(code))
+        has_branch = bool(branch_hits.get(code))
+        recurs = raw_hits.get(code, 0)
+
+        confidence = 0
+        reasons = []
+        if has_cmp:
+            confidence += 3
+            reasons.append("preceded by a compare-immediate")
+        if has_branch:
+            confidence += 3
+            reasons.append("followed by a conditional jump (dispatch pattern)")
+        if cluster >= 2:
+            # Real drivers group their IOCTLs under one DeviceType. Scale with the group size:
+            # this is the single strongest signal and it separates dispatch tables from noise.
+            confidence += min(cluster, 4)
+            reasons.append(f"DeviceType 0x{dt:04X} shared with {cluster - 1} other codes")
+        if dt >= 0x8000:
+            confidence += 1
+            reasons.append("DeviceType custom (>=0x8000)")
+        if recurs > 1:
+            confidence += 1
+            reasons.append(f"recurs {recurs} times")
+
+        if strict:
+            # A stray 0x3D byte in front of a plausible dword happens constantly in dense x86.
+            # Require the compare AND independent corroboration before reporting anything.
+            if not has_cmp:
+                continue
+            if not has_branch and cluster < 3:
+                continue
+            if cluster < 2 and recurs < 2 and not has_branch:
+                continue
+            if confidence < 7:
+                continue
+        d = decode_ioctl(code)
+        d["confidence"] = confidence
+        d["reasons"] = reasons
+        d["dispatch"] = has_branch
+        site = first_branch.get(code) or first_cmp.get(code)
+        d["rva"], d["section"] = site if site else (None, None)
+        results.append(d)
+
+    results.sort(key=lambda d: (-d["confidence"], d["code"]))
+    return {"ioctls": results, "device_types": type_counts.most_common(10)}
+
+
+# What the engine reports is stricter than the strict listing the `driver` server offers the
+# model: a finding needs the dispatch shape itself. On 1 MB of random bytes the strict listing
+# holds thousands of codes; these rules keep none of them (tests/test_offline_detectors.py), and
+# they drop the compares a driver makes against NTSTATUS values (function < 0x800) and small
+# negative numbers (type 0xFFFF).
+#: A dispatch-shaped code needs a sibling: another one of its DeviceType whose function number is
+#: at most this far from its own (a vendor numbers its codes from 0x800 upwards, in a run).
+SIBLING_FUNCTION_SPAN = 0x40
+#: The kernel imports that create a device object a caller can open.
+_DEVICE_CREATORS = ("IoCreateDevice", "IoCreateDeviceSecure")
+_KMDF_LOADER = "wdfldr.sys"
+_PROBES = ("ProbeForRead", "ProbeForWrite")
+
+
+def dispatch_codes(ioctls: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The codes the engine believes a dispatch routine handles: compared and branched on, a
+    vendor function code (>= 0x800), a DeviceType other than 0xFFFF, and a sibling of the same
+    shape under that DeviceType within SIBLING_FUNCTION_SPAN function numbers. A driver that
+    handles a single IOCTL is missed: a lone compare is what noise looks like."""
+    shaped = [d for d in ioctls if d.get("dispatch") and d["custom_function"]
+              and d["device_type"] != 0xFFFF and d.get("rva") is not None]
+    return [d for d in shaped
+            if any(o is not d and o["device_type"] == d["device_type"]
+                   and abs(o["function"] - d["function"]) <= SIBLING_FUNCTION_SPAN
+                   for o in shaped)]
+
+
+def ioctl_surface(data: bytes) -> Dict[str, Any]:
+    """The IOCTL surface of a kernel driver: {applicable, skipped, ioctls, dispatch, imports}.
+
+    Assessed only for a native-subsystem image that imports ntoskrnl.exe and creates a device
+    object (IoCreateDevice[Secure], or KMDF through WDFLDR.SYS). `ioctls` is the strict listing,
+    `dispatch` the codes `dispatch_codes` keeps, `imports` the kernel imports read."""
+    empty = {"applicable": False, "ioctls": [], "dispatch": [], "imports": []}
+    try:
+        import pefile
+    except ImportError:
+        return {**empty, "skipped": "pefile is not installed"}
+    try:
+        pe = pefile.PE(data=data, fast_load=True)
+        pe.parse_data_directories(directories=[
+            pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
+    except Exception as exc:  # noqa: BLE001
+        return {**empty, "skipped": f"not a parseable PE image ({type(exc).__name__})"}
+    if getattr(pe.OPTIONAL_HEADER, "Subsystem", 0) != SUBSYSTEM_NATIVE:
+        return {**empty, "skipped": "not a kernel-mode image"}
+    dlls: Dict[str, List[str]] = {}
+    for entry in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []) or []:
+        dll = (entry.dll or b"").decode("utf-8", "ignore").lower()
+        dlls.setdefault(dll, []).extend(
+            i.name.decode("ascii", "ignore") for i in entry.imports if i.name)
+    kernel = dlls.get("ntoskrnl.exe")
+    if kernel is None:
+        return {**empty, "skipped": "the image does not import ntoskrnl.exe"}
+    if not (set(kernel) & set(_DEVICE_CREATORS) or _KMDF_LOADER in dlls):
+        return {**empty, "imports": kernel,
+                "skipped": "no device object is created (no IoCreateDevice, IoCreateDeviceSecure "
+                           "or KMDF): no IOCTL reaches the driver from user mode"}
+    listing = extract_ioctls(executable_sections(pe), strict=True)["ioctls"]
+    return {"applicable": True, "skipped": "", "ioctls": listing,
+            "dispatch": dispatch_codes(listing), "imports": kernel}
+
+
+def ioctl_findings(surface: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """One HYPOTHESIS (CWE-781) per METHOD_NEITHER code of the dispatch, with its RVA."""
+    out: List[Dict[str, Any]] = []
+    dispatch = surface.get("dispatch") or []
+    imports = set(surface.get("imports") or [])
+    probes = [p for p in _PROBES if p in imports]
+    secure = "IoCreateDeviceSecure" in imports
+    siblings = len(dispatch)
+    for d in dispatch:
+        if d["method"] != METHOD_NEITHER:
+            continue
+        any_access = d["access"] == 0
+        probe_note = (f"The driver imports {' and '.join(probes)}: whether this code's handler "
+                      "calls it on the user buffer is not known." if probes else
+                      "The driver imports neither ProbeForRead nor ProbeForWrite.")
+        out.append({
+            "title": f"METHOD_NEITHER IOCTL {d['hex']}",
+            "severity": "MEDIUM", "status": "HYPOTHESIS", "vuln_type": "kernel_ioctl",
+            "cwe": "CWE-781", "potential_severity": "MEDIUM",
+            "location": f"IOCTL dispatch compare at RVA 0x{d['rva']:X} ({d['section']})",
+            "evidence_source": "driver code bytes", "evidence_type": "dispatch compare",
+            "evidence": (f"IOCTL {d['hex']} (DeviceType {d['device_type_hex']}, Function "
+                         f"0x{d['function']:03X}, METHOD_NEITHER, {d['access_name']}) is compared "
+                         f"and branched on at RVA 0x{d['rva']:X} in {d['section']}, one of "
+                         f"{siblings} codes of the dispatch. {probe_note}"),
+            # Where the code is compared, not a traced path from the caller's buffer: the code
+            # location places the lead (HYPOTHESIS); the probes are not seen.
+            "evidence_bundle": {"call_site": True},
+            "description": (
+                f"The driver handles IOCTL {d['hex']} with METHOD_NEITHER: the I/O manager hands "
+                "the dispatch routine the caller's raw user-mode pointers "
+                "(Type3InputBuffer, UserBuffer) without copying or mapping them. Unless the "
+                "handler probes them (ProbeForRead/ProbeForWrite inside __try/__except) and "
+                "checks their lengths, a caller who can open the device reads or writes kernel "
+                "memory: local privilege escalation (CWE-781)."
+                + (" FILE_ANY_ACCESS: any handle to the device may send it." if any_access
+                   else "")
+                + ("" if secure else " The device is created without IoCreateDeviceSecure, so "
+                   "its ACL comes from the INF or the class defaults.")),
+            "missing_validation_steps": [
+                "device ACL lets a non-admin open it: driver device_access_check on the device "
+                "name, run as a standard user",
+                "dispatch routine probes the user buffer: read the IRP_MJ_DEVICE_CONTROL "
+                f"handler for {d['hex']} (ProbeForRead/ProbeForWrite inside __try/__except, "
+                "input and output lengths checked)",
+            ],
+            "recommendation": ("Use METHOD_BUFFERED (or the DIRECT methods) for this code, or "
+                               "probe every user pointer inside __try/__except and validate the "
+                               "lengths; create the device with IoCreateDeviceSecure and an SDDL "
+                               "that admits only the callers that need it."),
+        })
+    return out
+
+
+def render_ioctls(surface: Dict[str, Any]) -> str:
+    """The IOCTL-surface section of the static report (drivers only)."""
+    if not surface.get("applicable"):
+        return f"## Kernel IOCTL surface\n\nNot assessed: {surface.get('skipped')}."
+    dispatch = surface.get("dispatch") or []
+    L = ["## Kernel IOCTL surface", "",
+         f"{len(surface.get('ioctls') or [])} candidate IOCTL codes (strict); {len(dispatch)} in "
+         "a dispatch shape (compared and branched on, vendor function, grouped by DeviceType)."]
+    if dispatch:
+        L += ["", "| Code | Method | Access | RVA |", "|---|---|---|---|"]
+        for d in dispatch[:MAX_LISTED]:
+            L.append(f"| {d['hex']} | {d['method_name']} | {d['access_name']} | "
+                     f"0x{d['rva']:X} |")
+        L += ["", "Reachable from user mode only if a non-administrator can open the device "
+                  "(driver device_access_check)."]
     return "\n".join(L)

@@ -310,3 +310,133 @@ def test_winsec_says_what_is_missing_when_reforge_is_not_found(tmp_path, monkeyp
     monkeypatch.setattr(winsec, "_winsurface", None)
     with pytest.raises(ToolError, match="reforge"):
         winsec.dll_hijack_candidates(str(_write(tmp_path, _surface_pe())))
+
+
+# --------------------------------------------------------------------------- slice 4: driver IOCTLs
+_DRIVER_IMPORTS = ["IoCreateDevice", "IoCreateSymbolicLink", "IofCompleteRequest"]
+
+
+def _driver(text: bytes, imports=None) -> bytes:
+    return synth.build_pe(synth.PESpec(
+        dll_characteristics=synth.FULLY_HARDENED, subsystem=synth.SUBSYSTEM_NATIVE,
+        sections=[synth.Section(".text", text, _CODE)],
+        imports={"ntoskrnl.exe": imports or _DRIVER_IMPORTS}))
+
+
+def _server(name):
+    import importlib.util
+    from pathlib import Path
+    path = Path(__file__).resolve().parent.parent / "servers" / f"{name}_mcp.py"
+    spec = importlib.util.spec_from_file_location(f"w45_{name}", str(path))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_ioctl_decoding_follows_ctl_code():
+    from reforge import winsurface as ws
+    d = ws.decode_ioctl(0x0022200B)
+    assert (d["device_type"], d["function"], d["method_name"], d["access_name"]) == \
+        (0x22, 0x802, "METHOD_NEITHER", "FILE_ANY_ACCESS")
+    d = ws.decode_ioctl(0x9C40E004)       # CTL_CODE(0x9C40, 0x801, BUFFERED, READ|WRITE)
+    assert (d["device_type"], d["function"], d["method"], d["access"]) == (0x9C40, 0x801, 0, 3)
+    assert d["custom_device_type"] and d["custom_function"]
+
+
+def test_the_method_neither_code_is_a_hypothesis_at_its_compare():
+    from reforge import winsurface as ws
+    text = synth.ioctl_dispatch([0x222000, 0x222004, 0x22200B])
+    surface = ws.ioctl_surface(_driver(text))
+    assert surface["applicable"]
+    assert [d["hex"] for d in surface["dispatch"]] == ["0x00222000", "0x00222004", "0x0022200B"]
+    finding, = ws.ioctl_findings(surface)
+    assert finding["title"] == "METHOD_NEITHER IOCTL 0x0022200B"
+    assert finding["cwe"] == "CWE-781" and finding["severity"] == "MEDIUM"
+    # The RVA is the compare's: `cmp eax, 0x0022200B` starts there.
+    rva = next(d["rva"] for d in surface["dispatch"] if d["code"] == 0x22200B)
+    off = rva - 0x1000                    # .text is the first section, at RVA 0x1000
+    assert text[off] == 0x3D and struct.unpack_from("<I", text, off + 1)[0] == 0x22200B
+    assert f"RVA 0x{rva:X}" in finding["location"]
+    assert "FILE_ANY_ACCESS: any handle" in finding["description"]
+    assert any("device ACL lets a non-admin open it" in s
+               for s in finding["missing_validation_steps"])
+    assert metrics.is_located(finding)
+
+
+def test_compare_chains_that_are_not_an_ioctl_dispatch_are_silent():
+    from reforge import winsurface as ws
+    text = (synth.ioctl_dispatch([0xC0000003, 0xC000000F, 0xC0000023])   # NTSTATUS values
+            + synth.ioctl_dispatch([0xFFFFFFFF, 0xFFFFFFFE, 0xFFFFFFFD])  # -1, -2, -3
+            + synth.ioctl_dispatch([0x22200B]))                            # a lone compare
+    surface = ws.ioctl_surface(_driver(text))
+    assert surface["applicable"] and surface["dispatch"] == []
+    assert ws.ioctl_findings(surface) == []
+    # Codes of one DeviceType far apart in function number are not one dispatch.
+    apart = ws.ioctl_surface(_driver(synth.ioctl_dispatch([0x222003, 0x22F003])))
+    assert apart["dispatch"] == []
+
+
+def test_random_code_bytes_raise_no_ioctl_finding():
+    """The strict listing holds thousands of codes on random bytes; the engine keeps none."""
+    import random
+
+    from reforge import winsurface as ws
+    rng = random.Random(45)
+    for _ in range(3):
+        data = bytes(rng.getrandbits(8) for _ in range(1 << 17))
+        listing = ws.extract_ioctls([(".text", data, 0x1000)])["ioctls"]
+        assert listing and ws.dispatch_codes(listing) == []
+
+
+def test_only_a_driver_that_creates_a_device_is_assessed():
+    from reforge import winsurface as ws
+    text = synth.ioctl_dispatch([0x222003, 0x222007])
+    no_device = ws.ioctl_surface(_driver(text, imports=["IofCompleteRequest"]))
+    assert not no_device["applicable"] and "no device object" in no_device["skipped"]
+    kmdf = synth.build_pe(synth.PESpec(
+        dll_characteristics=synth.FULLY_HARDENED, subsystem=synth.SUBSYSTEM_NATIVE,
+        sections=[synth.Section(".text", text, _CODE)],
+        imports={"ntoskrnl.exe": ["IofCompleteRequest"], "WDFLDR.SYS": ["WdfVersionBind"]}))
+    assert len(ws.ioctl_findings(ws.ioctl_surface(kmdf))) == 2
+    user = synth.build_pe(synth.PESpec(
+        dll_characteristics=synth.FULLY_HARDENED,
+        sections=[synth.Section(".text", text, _CODE)],
+        imports={"kernel32.dll": ["DeviceIoControl"]}))
+    assert not ws.ioctl_surface(user)["applicable"]
+
+
+def test_the_ioctl_lead_stays_a_hypothesis_after_admission(tmp_path):
+    from reforge import report_pt, static_analysis
+    from reforge.engine import intake
+    data = _driver(synth.ioctl_dispatch([0x222000, 0x22200B]))
+    res = static_analysis.analyze(str(_write(tmp_path, data, "d.sys")))
+    lead, = [f for f in res["findings"] if f["vuln_type"] == "kernel_ioctl"]
+    admitted, _ = intake.admit(dict(lead), origin=intake.ORIGIN_STATIC, tool="static_analysis")
+    assert admitted["status"] == "HYPOTHESIS" and admitted["severity"] == "MEDIUM"
+    assert not admitted.get("antifp_fired")
+    assert report_pt.bucket_of(admitted) == "unconfirmed"
+    assert "## Kernel IOCTL surface" in res["report_markdown"]
+
+
+def test_the_driver_server_lists_the_engine_s_scan_with_the_compare_rva(tmp_path):
+    driver = _server("driver")
+    from reforge import winsurface
+    assert driver._winsurface is winsurface
+    data = _driver(synth.ioctl_dispatch([0x222000, 0x22200B]))
+    path = _write(tmp_path, data, "d.sys")
+    res = driver.extract_ioctls(str(path))
+    assert [d["hex"] for d in res["ioctls"]] == \
+        [d["hex"] for d in winsurface.extract_ioctls(
+            winsurface.executable_sections(__import__("pefile").PE(data=data)))["ioctls"]]
+    out = driver.list_ioctls(str(path))
+    assert "**0x0022200B**" in out and "compared at RVA 0x" in out
+    assert driver.decode_ioctl(0x22200B)["method_name"] == "METHOD_NEITHER"
+
+
+def test_the_driver_server_says_what_is_missing_when_reforge_is_not_found(tmp_path, monkeypatch):
+    from mcp.server.fastmcp.exceptions import ToolError
+    driver = _server("driver")
+    monkeypatch.setattr(driver, "_winsurface", None)
+    path = _write(tmp_path, _driver(synth.ioctl_dispatch([0x222000])), "d.sys")
+    with pytest.raises(ToolError, match="reforge"):
+        driver.list_ioctls(str(path))

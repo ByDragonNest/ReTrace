@@ -386,6 +386,26 @@ def _build_import_section(imports: Dict[str, Sequence[str]], thunk: int = 8) -> 
     return _ImportSection(imports, thunk)
 
 
+def ioctl_dispatch(codes: Sequence[int]) -> bytes:
+    """x64 code shaped like an IRP_MJ_DEVICE_CONTROL routine compiled as a compare chain: read
+    IoControlCode from the current stack location, then `cmp eax, imm32; je rel32` per code to
+    a handler stub, then return STATUS_INVALID_DEVICE_REQUEST. Never executed: these are the
+    bytes the IOCTL scan reads, laid out as a compiler lays them out."""
+    head = (b"\x48\x8b\x82\xb8\x00\x00\x00"     # mov rax, [rdx+0B8h]  CurrentStackLocation
+            b"\x8b\x40\x18")                     # mov eax, [rax+18h]   IoControlCode
+    chain_len = 11 * len(codes)                    # cmp eax, imm32 (5) + je rel32 (6)
+    default = b"\xb8\x10\x00\x00\xc0\xc3"         # mov eax, 0C0000010h; ret
+    stub = b"\x33\xc0\xc3"                          # xor eax, eax; ret
+    body = bytearray(head)
+    for n, code in enumerate(codes):
+        body += b"\x3d" + struct.pack("<I", code)
+        after_je = len(head) + 11 * (n + 1)
+        target = len(head) + chain_len + len(default) + len(stub) * n
+        body += b"\x0f\x84" + struct.pack("<i", target - after_je)
+    body += default + stub * len(codes)
+    return bytes(body) + b"\xcc" * (-len(body) % 16)
+
+
 # --------------------------------------------------------------------------- ELF
 _PT_GNU_STACK = 0x6474E551
 _PT_GNU_RELRO = 0x6474E552
