@@ -538,12 +538,13 @@ re-recording); the two `pe64_import_decoys` runs are new and not paired.
   baselines were re-recorded once, after adding the decoy target.
 - **`pe64_import_decoys`** (both variants): the reference reads the callers of free, rand and
   GetProcAddress (not srand: its one caller is rand's caller), records two REJECTED findings
-  (rand, GetProcAddress) and nothing else: recall None (no planted bug), decoy_fp 0, unlabelled
-  0, decoys_rejected 2, bare_import_findings 0, no tape miss or tool error, 11 model calls, 11,764 tokens per step (stripped). The `decoy` policy (a model that
-  writes findings from the import list) scores decoy_fp 1 (rand as CWE-338 in its caller),
-  unlabelled 1 and bare_import_findings 1 (GetProcAddress reported from the import list alone),
-  precision_lower 0 (`tests/test_eval_corpus.py`). Sample: one deterministic run per policy;
-  these numbers gate the harness, not a model.
+  (rand, GetProcAddress) and nothing else: recall None (no planted bug), decoy_fp 0, unlabelled 0,
+  decoys_rejected 2, bare_import_findings 0, no tape miss or tool error, 11 model calls, 11,764
+  tokens per step (stripped). The `decoy` policy (a model that writes findings from the import
+  list) scores decoy_fp 1 (rand as CWE-338 in its caller), unlabelled 1 and bare_import_findings 1
+  (GetProcAddress reported from the import list alone), precision_lower 0
+  (`tests/test_eval_corpus.py`). Sample: one deterministic run per policy; these numbers gate the
+  harness, not a model.
 
 ## Live baseline (advisory)
 
