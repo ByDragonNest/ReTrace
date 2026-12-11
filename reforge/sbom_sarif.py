@@ -722,6 +722,8 @@ def to_sarif(session) -> Dict[str, Any]:
     try:
         coverage: Any = rp.analysis_coverage(session)
         scope = rp.scope_summary(coverage) or None
+        # A client deliverable: no operator advice in the host's reasons, no disabled list.
+        coverage = rp.client_coverage(coverage)
     except Exception:  # noqa: BLE001 - the document is still valid without it, and says so
         coverage = "unavailable: the analysis coverage could not be read for this export"
         scope = coverage

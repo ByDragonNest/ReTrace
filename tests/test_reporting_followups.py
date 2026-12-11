@@ -134,13 +134,16 @@ def test_agreeing_with_a_writers_rejection_is_suppressed_too(authority, sarif_va
     assert res["suppressions"][0]["properties"]["decision_label"] == "agreed with the rejection"
 
 
-def test_a_writers_own_rejection_stays_out_of_the_results(authority):
-    """No analyst decided it: listed under refuted_hypotheses only (as before)."""
-    s, _eid = _session()
+@pytest.mark.parametrize("origin", [intake.ORIGIN_HUMAN, intake.ORIGIN_LLM])
+def test_a_rejection_no_analyst_decided_stays_out_of_the_results(authority, origin):
+    """Recorded as REJECTED by its own writer (an analyst's own refuted hypothesis, or the AI
+    model's), with no analyst decision on it: listed under refuted_hypotheses only."""
+    s, eid = _session()
     s.add_finding({"title": "Hardcoded password in strings", "status": "REJECTED",
-                   "severity": "HIGH", "location": "FUN_00409000",
+                   "severity": "HIGH", "location": "FUN_00409000", "evidence_refs": [eid],
                    "description": "Turned out to be a UI label."},
-                  origin=intake.ORIGIN_HUMAN, tool="analyst:ed")
+                  origin=origin, tool="writer")
+    assert s.findings[-1]["status"] == "REJECTED" and not s.findings[-1].get("analyst_review")
     run = _run(sbom_sarif.to_sarif(s))
     assert run["results"] == []
     [listed] = run["properties"]["refuted_hypotheses"]
@@ -183,9 +186,13 @@ def test_the_justification_is_inert_and_masked(authority, sarif_validator):
     assert secret not in json.dumps(doc) and "[REDACTED" in just
     assert "](" not in just and "<img" not in just and "**bold**" not in just
     assert "{{0}}" in res["message"]["text"]          # message braces doubled (§3.11.5)
-    # The report prints the same masked reason in 7C.
+    # The report and the hand-off export print the same masked reason.
     md = report_pt._deterministic(s)
     assert secret not in md
+    assert secret not in raw_export.build_markdown(s) + raw_export.build_json(s)
+    # Masked on the view's copies only: the stored decision keeps what the analyst wrote.
+    assert secret in s.findings[-1]["analyst_review"]["reason"]
+    assert any(secret in str(h.get("reason")) for h in s.findings[-1]["origin_history"])
 
 
 # =========================================================================== 2. titles
@@ -224,15 +231,23 @@ def _single_session(monkeypatch, sid="rfusingle"):
 
 
 def _gated(s):
-    """What `agent._gated_mcp_call` logs: two unanswered runtime checks and one denied, a
-    denied write, and a harness's posting that says `approved: false` (not counted)."""
-    s.log_tool("x64dbg__DebugRun", {}, "NOT RUN: no operator answered", True, None,
+    """What `agent._gated_mcp_call` logs: two distinct unanswered runtime checks (one asked
+    twice), one denied, one denied then run (not a limit), a denied write, a static-mode
+    refusal, and a harness's posting that says `approved: false` (not counted)."""
+    a, b, c, d = ({"address": f"0x40{n}000"} for n in "1234")
+    s.log_tool("x64dbg__DebugRun", a, "NOT RUN: no operator answered", True, None,
                refused="approval_timeout")
-    s.log_tool("x64dbg__DebugRun", {}, "NOT RUN: an earlier approval", True, None,
+    s.log_tool("x64dbg__DebugRun", b, "NOT RUN: an earlier approval", True, None,
                refused="approval_timeout")
-    s.log_tool("x64dbg__DebugRun", {}, "DENIED by operator. Action was not executed.", True,
+    s.log_tool("x64dbg__DebugRun", b, "NOT RUN: an earlier approval", True, None,
+               refused="approval_timeout")
+    s.log_tool("x64dbg__DebugRun", c, "DENIED by operator. Action was not executed.", True,
                False)
+    s.log_tool("x64dbg__DebugRun", d, "DENIED by operator.", True, False)
+    s.log_tool("x64dbg__DebugRun", d, "hit at 0x404000", False, True)        # ran later
     s.log_tool("frida__trace_sinks", {}, "DENIED by operator.", True, False)
+    s.log_tool("fuzz__triage_crash", {"crash_file": "c1"}, "refused: static", True, None,
+               refused="static_mode")
     s.log_tool("fuzz__triage_crash", {}, "posted", True, False, produced_by="bridge")
 
 
@@ -258,20 +273,22 @@ def test_unanswered_and_denied_runtime_checks_are_stated(monkeypatch, authority)
     _model_lead(s, eid)
     md = report_pt._deterministic(s)
     scope = _line(md, "**Scope limits.**")
-    assert ("4 runtime checks that needed the operator's approval did not run (denied, "
-            "unanswered or not allowed)") in scope
+    assert ("4 runtime checks that needed the operator's approval did not run; 1 runtime "
+            "check was not run because the project is in static mode (the target is never "
+            "run)") in scope
     app_c = md[md.index(f"### {report_pt.T['appC']}"):]
     debug = _line(app_c, "- Runtime check `x64dbg__DebugRun`")
     assert debug == (
         "- Runtime check `x64dbg__DebugRun` (debugger, x64dbg; it runs the target) did not "
-        "run: 1 call denied by the operator; 2 calls not run because an approval request in "
-        "the same analysis run got no answer in time. What these calls would have shown is "
+        "run: 1 check denied by the operator; 2 checks not run because an approval request in "
+        "the same analysis run got no answer in time. What these checks would have shown is "
         "not covered; section 7B lists, for each unconfirmed lead, what is still to "
         "validate.")
     frida = _line(app_c, "- Runtime check `frida__trace_sinks`")
-    assert "1 call denied by the operator. What it would have shown is not covered" in frida
-    assert "Runtime check `fuzz__triage_crash`" not in app_c, \
-        "a harness's posting is not the operator's denial"
+    assert "1 check denied by the operator. What it would have shown is not covered" in frida
+    fuzz = _line(app_c, "- Runtime check `fuzz__triage_crash`")
+    assert "did not run: 1 check not run because the project is in static mode" in fuzz
+    assert "denied" not in fuzz, "a harness's posting is not the operator's denial"
     # Client-facing: no refusal mechanics.
     assert "refused" not in app_c
 
@@ -294,6 +311,7 @@ def test_the_scope_limits_reach_the_handoff_sarif_and_the_dashboard(monkeypatch,
     assert x64["server"] == "x64dbg" and x64["runs"] == 2 and x64["states"] == {"offline": 1}
     debug = next(r for r in cov["approvals_not_run"] if r["tool"] == "x64dbg__DebugRun")
     assert debug["denied"] == 1 and debug["unanswered"] == 2 and debug["runs_target"] is True
+    assert debug["checks"] == 3, "distinct checks; one that ran later is not counted"
     assert "approvals_not_run" in bundle["about"]
     doc = sbom_sarif.to_sarif(s)
     assert _errors(sarif_validator, doc) == []
@@ -302,7 +320,7 @@ def test_the_scope_limits_reach_the_handoff_sarif_and_the_dashboard(monkeypatch,
     assert scope["analysis_coverage"]["single_servers_not_connected"][0]["server"] == "x64dbg"
     snap = assessment.snapshot(s)["scope_limits"]
     assert snap["limited"] is True and snap["servers_not_available"] == ["x64dbg"]
-    assert snap["runtime_checks_not_run"] == 4
+    assert snap["runtime_checks_not_run"] == 5          # 4 needed approval, 1 static mode
     assert snap["summary"] == scope["summary"]
 
 
@@ -320,8 +338,8 @@ def test_a_project_with_every_tool_and_no_gated_call_states_no_limit(monkeypatch
     s.note_agent_run([_row("ghidra"), _row("x64dbg")])
     md = report_pt._deterministic(s)
     assert "**Scope limits.**" not in md
-    assert ("- Every analysis tool was available to the single-agent analysis runs on "
-            "record.") in md
+    assert ("- Every enabled analysis tool was available to the single-agent analysis runs "
+            "on record.") in md
     assert "no lead remains open in this program" in md
     assert assessment.snapshot(s)["scope_limits"]["limited"] is False
 
@@ -332,8 +350,8 @@ def test_single_agent_runs_before_the_record_say_availability_is_unknown(monkeyp
     s.messages = [{"role": "user", "content": "Audit"},
                   {"role": "assistant", "text": "Looking at parse_hdr."}]
     md = report_pt._deterministic(s)
-    assert ("- Tool availability is not recorded for the single-agent analysis runs of this "
-            "project (made before ReTrace recorded it): which tools they had is not "
+    assert ("- Tool availability is not recorded for some single-agent analysis runs of "
+            "this project (made before ReTrace recorded it): which tools they had is not "
             "known.") in md
     assert "tool availability was not recorded for some analysis runs" in \
         _line(md, "**Scope limits.**")
@@ -342,14 +360,13 @@ def test_single_agent_runs_before_the_record_say_availability_is_unknown(monkeyp
 def test_the_run_record_is_persisted_and_bounded():
     s = Session("rfupersist", "p")
     for _ in range(AGENT_RUNS_KEPT + 5):
-        s.note_agent_run([_row("x64dbg", "disabled", "not enabled in the Servers panel"),
+        s.note_agent_run([_row("x64dbg", "offline", "its process exited"),
                           "junk", {"state": "offline"}])
     assert len(s.agent_runs) == AGENT_RUNS_KEPT
     back = Session.from_dict(json.loads(json.dumps(s.to_dict())))
     assert back.agent_runs == s.agent_runs
     assert back.agent_runs[-1]["servers"] == [
-        {"server": "x64dbg", "state": "disabled", "tools": 0,
-         "reason": "not enabled in the Servers panel"}]
+        {"server": "x64dbg", "state": "offline", "tools": 0, "reason": "its process exited"}]
     cov = report_pt.analysis_coverage(back)
     assert cov["single_runs_trimmed"] is True
     assert "(the last 200 on record)" in "\n".join(report_pt._coverage_lines(cov))
@@ -421,7 +438,7 @@ def test_a_scripted_single_agent_turn_records_its_tools_and_the_unanswered_check
             "single-agent analysis (offline in 1); reported reason: its command is not "
             "installed.") in app_c
     assert ("- Runtime check `fuzz__triage_crash` (fuzzing, fuzz; it runs the target) did not "
-            "run: 1 call not run because an approval request in the same analysis run got no "
+            "run: 1 check not run because an approval request in the same analysis run got no "
             "answer in time.") in app_c
 
 
@@ -459,6 +476,124 @@ def test_a_team_turn_records_no_single_agent_run(monkeypatch):
     asyncio.run(agent.run_turn(s, host=None, registry=_Reg(), user_text="Go",
                                agent_mode="single"))
     assert calls == [True, False] and len(s.agent_runs) == 1
+
+
+# =========================================================================== fix round
+def test_a_run_with_only_disabled_servers_states_no_scope_limit(monkeypatch, authority):
+    """H1: a server the operator or the platform disabled (x64dbg on macOS) is not a limit of
+    the assessment, and its Servers-panel reason never reaches the client report."""
+    monkeypatch.setattr(config, "AGENT_MODE", "single")
+    s, _eid = _session("rfudisabled")
+    s.note_agent_run([_row("ghidra"),
+                      _row("x64dbg", "disabled", "not started on this platform by default; "
+                                                 "enable it in the Servers panel to use it "
+                                                 "anyway"),
+                      _row("bindiff", "disabled", "not enabled in the Servers panel"),
+                      _row("driver", "not_configured", "not in the server catalogue")])
+    md = report_pt._deterministic(s)
+    assert "**Scope limits.**" not in md
+    assert "no lead remains open in this program" in _line(md, f"> **{report_pt.T['plain_h']}**")
+    app_c = md[md.index(f"### {report_pt.T['appC']}"):]
+    for advice in ("Servers panel", "platform"):
+        assert advice not in md, advice
+    for name in ("x64dbg", "bindiff", "driver"):
+        assert name not in app_c, name
+    cov = report_pt.analysis_coverage(s)
+    assert not report_pt.scope_limited(cov) and cov["single_servers_not_connected"] == []
+    assert [d["server"] for d in cov["single_servers_disabled"]] == ["bindiff", "driver",
+                                                                      "x64dbg"]
+    snap = assessment.snapshot(s)["scope_limits"]
+    assert snap["limited"] is False and snap["servers_disabled"] == ["bindiff", "driver",
+                                                                      "x64dbg"]
+    sarif = _run(sbom_sarif.to_sarif(s))["properties"]["scope_limits"]
+    assert sarif["summary"] is None and "single_servers_disabled" not in \
+        sarif["analysis_coverage"]
+    # The analyst's hand-off lists them, for information, without the advice.
+    handoff = raw_export.build_markdown(s)
+    line = _line(handoff, "- For information (not a limit stated to the client)")
+    assert "debugger (x64dbg)" in line and "Servers panel" not in line
+
+
+def test_operator_advice_in_a_reason_stays_out_of_client_deliverables(monkeypatch):
+    monkeypatch.setattr(config, "AGENT_MODE", "single")
+    s, _eid = _session("rfuadvice")
+    s.note_agent_run([_row("ghidra", "degraded", "the GhidraMCP plugin is not answering; open "
+                                                 "the target in Ghidra with the plugin "
+                                                 "enabled"),
+                      _row("reach", "offline", "failed to start (details in the Servers "
+                                               "panel)")])
+    md = report_pt._deterministic(s)
+    assert ("- Decompilation (ghidra) was not fully available during 1 of 1 run of the "
+            "single-agent analysis (degraded in 1); reported reason: the GhidraMCP plugin is "
+            "not answering. What it would have shown in that run is not covered.") in md
+    assert ("- Reachability analysis (reach) was not fully available during 1 of 1 run of the "
+            "single-agent analysis (offline in 1). What it would have shown in that run is "
+            "not covered.") in md
+    assert "Servers panel" not in md and "open the target" not in md
+    sarif = json.dumps(_run(sbom_sarif.to_sarif(s))["properties"]["scope_limits"])
+    assert "Servers panel" not in sarif and "open the target" not in sarif
+    assert "details in the Servers panel" in raw_export.build_markdown(s)
+
+
+def test_a_cut_reason_takes_no_full_stop_after_its_ellipsis(monkeypatch):
+    monkeypatch.setattr(config, "AGENT_MODE", "single")
+    s, _eid = _session("rfuellipsis")
+    s.note_agent_run([_row("reach", "offline", "x" * 200)])
+    line = _line(report_pt._deterministic(s), "- Reachability analysis (reach)")
+    assert "…." not in line and "… What it would have shown" in line
+
+
+@pytest.mark.parametrize("raw, shown", [
+    ("Integer underflow CONFIRMED_STATIC -1 length", "Integer underflow … -1 length"),
+    ("CONFIRMED_STATIC .NET deserialization", ".NET deserialization"),
+    ("Command injection CONFIRMED_DYNAMIC --config parsing",
+     "Command injection … --config parsing"),
+    ("Overflow… in parse… CONFIRMED_STATIC", "Overflow… in parse…"),
+    ("Overflow … CONFIRMED_STATIC … in parse", "Overflow … … … in parse"),
+    ("Overflow, confirmed HYPOTHESIS dynamic", "Overflow, confirmed … dynamic"),
+    ("Mark \ue000 kept CONFIRMED_STATIC", "Mark \ufffd kept"),
+])
+def test_stripping_touches_only_what_it_removed(raw, shown):
+    """M1: punctuation after a removed phrase goes only when a space or the end follows it;
+    only the separators the strip inserted are merged, never a "…" the writer typed."""
+    out = report_pt.neutralise_labels(raw, strip=True)
+    assert out == shown
+    assert not report_pt._label_spans(out)
+
+
+@pytest.mark.parametrize("raw", ["Wait…  what. -1 x", "Heap overflow.", "a … … b", "-- x --"])
+def test_a_title_with_no_label_is_left_exactly_as_it_is(raw):
+    assert report_pt.neutralise_labels(raw, strip=True) == raw
+
+
+def test_turns_before_the_first_run_record_are_marked_unrecorded(monkeypatch):
+    """L4: the agent's model calls older than the first run record."""
+    monkeypatch.setattr(config, "AGENT_MODE", "single")
+    s, _eid = _session("rfuolder")
+    s.note_agent_run([_row("ghidra")])
+    first = s.agent_runs[0]["ts"]
+    s.llm_usage = [{"ts": first + 5, "provider": "x", "model": "m"},
+                   {"ts": first - 100, "provider": "x", "model": "m",
+                    "purpose": "report enrichment"},
+                   {"ts": first - 50, "provider": "x", "model": "m", "role": "static"}]
+    assert report_pt.analysis_coverage(s)["single_runs_unrecorded"] is False
+    s.llm_usage.append({"ts": first - 60, "provider": "x", "model": "m"})
+    assert report_pt.analysis_coverage(s)["single_runs_unrecorded"] is True
+    assert "- Tool availability is not recorded for some single-agent analysis runs" in \
+        report_pt._deterministic(s)
+
+
+def test_the_dashboard_loads_when_the_coverage_cannot_be_read(monkeypatch):
+    """L6."""
+    s, eid = _session("rfuguard")
+    _model_lead(s, eid)
+
+    def boom(_s):
+        raise RuntimeError("unreadable")
+
+    monkeypatch.setattr(report_pt, "analysis_coverage", boom)
+    snap = assessment.snapshot(s)["scope_limits"]
+    assert snap["limited"] is None and snap["summary"].startswith("unavailable")
 
 
 # =========================================================================== 4. readiness key

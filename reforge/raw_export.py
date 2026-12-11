@@ -917,7 +917,8 @@ def _finding_json(f: Dict[str, Any], bucket: str, rv: Dict[str, Any]) -> Dict[st
         "evidence_refs": [str(r) for r in _list(f.get("evidence_refs"))],
         "unresolved_evidence_refs": [str(r) for r in _list(f.get("unresolved_evidence_refs"))],
         "model_dispute": _dispute_json(f),
-        # The analyst's decision (W3-2): who, when, what and why, as admission stored it.
+        # The analyst's decision (W3-2): who, when, what and why, as admission stored it, with
+        # secret-looking values in the reason masked on the view (`report_pt.redact_view`).
         "analyst_review": f.get("analyst_review") if isinstance(f.get("analyst_review"), dict)
         else None,
         "analyst_uncited": [str(r) for r in _list(f.get("analyst_uncited"))],

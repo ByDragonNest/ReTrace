@@ -259,11 +259,18 @@ def scope_limits(session, rv: Dict[str, Any]) -> Dict[str, Any]:
     analysis_coverage`: a team's roles not run or paused, tools a team role or a single-agent
     run did not have, calls that needed the operator's approval and did not run), with the
     executive summary's sentence (`report_pt.scope_summary`, plain text). `limited` is True when
-    either names a limit."""
+    either names a limit, None when the analysis coverage could not be read."""
     from . import report_pt as rp
-    cov = rp.analysis_coverage(session)
-    summary = rp.scope_summary(cov)
     static = list(rv.get("coverage_limits") or [])
+    try:
+        cov = rp.analysis_coverage(session)
+        summary = rp.scope_summary(cov)
+    except Exception:  # noqa: BLE001 - the dashboard still loads, and says the limits are unknown
+        return {"limited": None, "summary": "unavailable: the analysis coverage could not be "
+                                            "read", "static_coverage": static,
+                "servers_not_available": [], "servers_disabled": [],
+                "availability_unrecorded": None, "runtime_checks_not_run": None,
+                "approvals_not_run": [], "analysis_coverage": None}
     gated = cov.get("approvals_not_run") or []
     return {
         "limited": bool(summary or static),
@@ -274,6 +281,8 @@ def scope_limits(session, rv: Dict[str, Any]) -> Dict[str, Any]:
             | {s["server"] for s in cov.get("single_servers_not_connected") or []}),
         "availability_unrecorded": bool(cov.get("single_runs_unrecorded")
                                         or cov.get("delegations_without_server_record")),
+        # Informational: disabled for single-agent runs (an operator's or platform's choice).
+        "servers_disabled": [s["server"] for s in cov.get("single_servers_disabled") or []],
         "runtime_checks_not_run": sum(sum(r[k] for k, _w in rp.APPROVAL_OUTCOMES)
                                       for r in gated if r.get("runs_target")),
         "approvals_not_run": gated,
