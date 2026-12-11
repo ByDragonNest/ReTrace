@@ -100,7 +100,10 @@ TOOL_TIMEOUT_ENV = "RETRACE_TOOL_TIMEOUT"
 
 #: Told to every BUNDLED stdio server (W25-4 follow-up): the directories, separated by
 #: `os.pathsep`, a file the server runs or reads for a run may be in, as the host confines them:
-#: the project workspace and the `external_roots` of ReTrace's settings, resolved. Its presence
+#: the project workspace FIRST (the server reads it as the workspace), then the `external_roots`
+#: of ReTrace's settings, resolved; an external root that holds the workspace is left out (it
+#: would hold every project). A root added later needs a server restart; a root removed stops at
+#: once, since each call's record lists the current roots (`host_roots_list`). Its presence
 #: is what makes a server "host-launched": the fuzz and frida servers then take their roots from
 #: it alone (never from REFORGE_TARGET_ROOTS or their own import of reforge) and refuse to run a
 #: file whose identity the call does not carry (CALL_META_KEY). Empty when the host could not
@@ -109,22 +112,55 @@ TOOL_TIMEOUT_ENV = "RETRACE_TOOL_TIMEOUT"
 HOST_ROOTS_ENV = "RETRACE_ALLOWED_ROOTS"
 
 
-def host_roots() -> str:
-    """HOST_ROOTS_ENV's value: the resolved workspace, then each `external_roots` entry; "" when
-    the workspace cannot be found."""
+def _holds(root: Any, inner: Any) -> bool:
+    """`root` is `inner` or one of its parents, by spelling or by file identity (a case variant
+    on a case-insensitive file system)."""
+    from pathlib import Path
+
+    try:
+        inner_p = Path(inner)
+        if inner_p == Path(root) or Path(root) in inner_p.parents:
+            return True
+        rst = os.stat(root)
+        for candidate in (inner_p, *inner_p.parents):
+            try:
+                st = os.stat(candidate)
+            except OSError:
+                continue
+            if (st.st_dev, st.st_ino) == (rst.st_dev, rst.st_ino):
+                return True
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def host_roots_list() -> List[str]:
+    """The resolved workspace, then each `external_roots` entry that does not hold the
+    workspace; [] when the workspace cannot be found."""
     try:
         from . import workspace
 
-        roots = [workspace.workspace_dir().resolve()] + list(workspace.allowed_roots())
+        ws = workspace.workspace_dir().resolve()
+        external = list(workspace.allowed_roots())
     except Exception as exc:  # noqa: BLE001 - no roots: the server runs nothing
         logger.warning("could not compute the roots for %s: %s", HOST_ROOTS_ENV, exc)
-        return ""
-    out: List[str] = []
-    for root in roots:
+        return []
+    out: List[str] = [str(ws)]
+    for root in external:
         text = str(root)
+        if _holds(root, ws):
+            logger.warning("external root %s holds the workspace (every project); it is not "
+                           "given to the servers", text)
+            continue
         if text and os.pathsep not in text and text not in out:
             out.append(text)
-    return os.pathsep.join(out)
+    return out
+
+
+def host_roots() -> str:
+    """HOST_ROOTS_ENV's value (`host_roots_list` joined); "" when the workspace cannot be
+    found."""
+    return os.pathsep.join(host_roots_list())
 
 
 def server_env(spec: Dict[str, Any]) -> Dict[str, str]:
@@ -132,11 +168,13 @@ def server_env(spec: Dict[str, Any]) -> Dict[str, str]:
     default safe variables), plus TOOL_TIMEOUT_ENV, plus HOST_ROOTS_ENV for a bundled server."""
     env = {str(k): str(v) for k, v in (spec.get("env") or {}).items()}
     env[TOOL_TIMEOUT_ENV] = str(int(spec.get("timeout") or getattr(config, "TOOL_CALL_TIMEOUT", 120)))
+    # Windows reads environment names without regard to case: every spelling of the name goes,
+    # so a catalogue's `retrace_allowed_roots` cannot stand beside (or for) the host's value.
+    for key in [k for k in env if k.upper() == HOST_ROOTS_ENV]:
+        del env[key]
     args = [str(a) for a in (spec.get("args") or [])]
     if args and args[0].lower().endswith(".py") and _is_bundled(script_path(args[0])):
         env[HOST_ROOTS_ENV] = host_roots()
-    else:
-        env.pop(HOST_ROOTS_ENV, None)    # a third-party entry cannot claim the host's roots
     return env
 
 
@@ -152,17 +190,29 @@ CALL_META: "contextvars.ContextVar[Optional[Dict[str, Any]]]" = contextvars.Cont
     "retrace_call_meta", default=None)
 
 
+def _sdk_call_tool_takes_meta() -> bool:
+    import inspect
+
+    try:
+        return "meta" in inspect.signature(ClientSession.call_tool).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+#: Decided once, from the installed SDK: whether `ClientSession.call_tool` takes `meta=`
+#: (mcp >= 1.17). Older SDKs get the request built by hand (`_call_tool`).
+CALL_TOOL_TAKES_META = _sdk_call_tool_takes_meta()
+
+
 async def _call_tool(session: ClientSession, tool: str, args: Dict[str, Any],
                      meta: Optional[Dict[str, Any]]):
     """`session.call_tool`, with `meta` as the request's `_meta` when given. An SDK whose
-    `call_tool` has no `meta` keyword (mcp < 1.17) gets the same request built by hand."""
+    `call_tool` has no `meta` keyword (CALL_TOOL_TAKES_META) gets the same request built by
+    hand."""
     if not meta:
         return await session.call_tool(tool, args)
-    try:
+    if CALL_TOOL_TAKES_META:
         return await session.call_tool(tool, args, meta=meta)
-    except TypeError as exc:
-        if "meta" not in str(exc):
-            raise
     from mcp import types as _types
 
     params = _types.CallToolRequestParams.model_validate(

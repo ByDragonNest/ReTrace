@@ -71,9 +71,12 @@ def _run(cmd: List[str], timeout: int = 120, stdin_data: Optional[bytes] = None)
 #: runs STANDALONE (from Claude Code, say): set it in the server's `env` block (.mcp.json). Under
 #: ReTrace's host it is not read: HOST_ROOTS_ENV is.
 TARGET_ROOTS_ENV = "REFORGE_TARGET_ROOTS"
-#: Set by ReTrace's host when it starts this server (`mcp_host.server_env`): the workspace and
-#: `external_roots`, resolved, separated by os.pathsep. Its presence, even empty, makes the server
-#: host-launched: these are then its only roots, and a run needs the host's record of the file.
+#: Set by ReTrace's host when it starts this server (`mcp_host.server_env`): the workspace FIRST,
+#: then `external_roots`, resolved, separated by os.pathsep. Its presence, even empty, makes the
+#: server host-launched: these are then its only roots (narrowed per call to the roots the host's
+#: record lists, so a root removed from the settings stops at once), a run needs the host's
+#: record of the file, and without a record nothing inside the workspace (its first entry) is
+#: used.
 HOST_ROOTS_ENV = "RETRACE_ALLOWED_ROOTS"
 #: The key of the host's per-call record in the request's `_meta` (`mcp_host.CALL_META_KEY`).
 HOST_META_KEY = "retrace/call"
@@ -178,20 +181,80 @@ def _world_writable(root: str) -> bool:
         return True
 
 
+#: File systems that are case-insensitive by default: a spelling that differs only in case names
+#: the same directory, so a check that DENIES compares case-folded spellings too.
+_FOLD_CASE = sys.platform == "darwin" or IS_WIN
+
+
+def _norm(path: str) -> str:
+    path = os.path.normcase(path)
+    return path.casefold() if _FOLD_CASE else path
+
+
+def _same_dir(a: str, b: str) -> bool:
+    """`a` and `b` are the same existing file or directory (device and inode)."""
+    try:
+        sa, sb = os.stat(a), os.stat(b)
+    except (OSError, ValueError):
+        return False
+    return (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino)
+
+
+def _inside(path: str, root: str) -> bool:
+    """`path` is `root` or under it, by spelling or by file identity (an existing ancestor of
+    `path` is `root`: a case variant on a case-insensitive file system). For allow decisions."""
+    if _within(path, root):
+        return True
+    cur = path
+    while True:
+        if _same_dir(cur, root):
+            return True
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        cur = parent
+
+
+def _maybe_inside(path: str, root: str) -> bool:
+    """`_inside`, or inside by a case-folded spelling: for deny decisions, where a case variant
+    that may not exist yet (an output folder) must count as inside."""
+    return _inside(path, root) or _within(_norm(path), _norm(root))
+
+
+def _workspace() -> str:
+    """The workspace this server's roots were built around, resolved, or "": the host's record,
+    else the host's first root, else reforge's own workspace when it runs standalone."""
+    record = host_record()
+    if record and isinstance(record.get("workspace"), str) and record["workspace"]:
+        return _real(record["workspace"])
+    if host_launched():
+        first = os.environ.get(HOST_ROOTS_ENV, "").split(os.pathsep)[0].strip()
+        return _real(first) if first and os.path.isabs(first) else ""
+    roots = _retrace_roots()
+    return _real(roots[0]) if roots else ""
+
+
 def target_roots(include_rejected: bool = False):
     """Resolved, absolute directories a target and its inputs must be inside.
 
     Relative entries are ignored: an allow-list that means something different depending on the
     server's cwd is no allow-list. Entries that are too broad (`_too_broad`) are dropped; with
     include_rejected=True the dropped ones are returned as well, for the refusal message."""
+    current = None
     if host_launched():
         # The host's roots and nothing else: not the catalogue's REFORGE_TARGET_ROOTS, not this
-        # server's own reading of reforge's settings (W25-4 follow-up 1).
+        # server's own reading of reforge's settings (W25-4 follow-up 1). A record that lists the
+        # host's roots now narrows them: a root removed since this server started is gone.
         raw = [p.strip() for p in os.environ.get(HOST_ROOTS_ENV, "").split(os.pathsep)]
         sources = [p for p in raw if p]
+        record = host_record()
+        if record and "roots" in record:
+            listed = record["roots"] if isinstance(record["roots"], list) else []
+            current = {_norm(_real(r)) for r in listed if isinstance(r, str) and r}
     else:
         raw = [p.strip() for p in os.environ.get(TARGET_ROOTS_ENV, "").split(os.pathsep)]
         sources = [os.path.expanduser(p) for p in raw if p] + _retrace_roots()
+    ws = _workspace()
     out: List[str] = []
     rejected: List[str] = []
     for entry in sources:
@@ -200,14 +263,19 @@ def target_roots(include_rejected: bool = False):
         real = os.path.realpath(entry)
         if not os.path.isdir(real) or real in out or real in rejected:
             continue
-        (rejected if _too_broad(real) or _world_writable(real) else out).append(real)
+        if current is not None and _norm(real) not in current:
+            continue
+        # A root above the workspace would hold every project at once.
+        holds_ws = bool(ws) and not _same_dir(real, ws) and _maybe_inside(ws, real)
+        (rejected if holds_ws or _too_broad(real) or _world_writable(real) else out).append(real)
     return (out, rejected) if include_rejected else out
 
 
 def _outside(path: str, what: str, purpose: str = "triage") -> str:
     roots, rejected = target_roots(include_rejected=True)
     where = ", ".join(roots) if roots else "none configured"
-    ignored = (f" Ignored as too broad, shared or world-writable: {', '.join(rejected)}."
+    ignored = (f" Ignored as too broad, shared, world-writable or holding the workspace: "
+               f"{', '.join(rejected)}."
                if rejected else "")
     why = ("Triage runs the target on its inputs, so the target, the crash files and any output "
            "folder must sit with the assessed target." if purpose == "triage" else
@@ -225,27 +293,32 @@ def _outside(path: str, what: str, purpose: str = "triage") -> str:
 
 
 def _same_path(a: str, b: str) -> bool:
+    """The same location: equal resolved spellings, or the same file (a case variant)."""
     try:
-        return os.path.normcase(_real(a)) == os.path.normcase(_real(b))
+        ra, rb = _real(a), _real(b)
     except (TypeError, ValueError):
         return False
+    return os.path.normcase(ra) == os.path.normcase(rb) or (
+        os.path.dirname(ra) != ra and _same_dir(os.path.dirname(ra), os.path.dirname(rb))
+        and _norm(os.path.basename(ra)) == _norm(os.path.basename(rb)) and _same_dir(ra, rb))
 
 
 def _other_project(real: str, what: str) -> str:
-    """"" unless the host's record for this call scopes it to one project and `real` is inside
-    the workspace but outside that project's directory (and is not the target the operator
-    chose): another project's file, or the workspace itself. Fail closed: a record that names a
-    workspace but no project directory lets nothing in the workspace through."""
+    """"" unless `real` is inside the workspace and the call is not scoped to the project that
+    holds it: outside the project directory the host's record names, and not the target the
+    operator chose. Fail closed: host-launched, a call with no record, or a record with no
+    project directory, uses nothing inside the workspace (the host's first root). Compared by
+    file identity and, for the workspace, by case-folded spelling too (macOS, Windows)."""
     record = host_record()
-    if not record or not isinstance(record.get("workspace"), str) or not record["workspace"]:
+    if not record and not host_launched():
+        return ""                                # standalone, no record: the roots decide
+    ws = _workspace()
+    if not ws or not _maybe_inside(real, ws):
         return ""
-    ws = _real(record["workspace"])
-    if not _within(real, ws):
+    own = (record or {}).get("project_dir")
+    if isinstance(own, str) and own and _inside(real, _real(own)):
         return ""
-    own = record.get("project_dir")
-    if isinstance(own, str) and own and _within(real, _real(own)):
-        return ""
-    target = record.get("target")
+    target = (record or {}).get("target")
     if isinstance(target, str) and target and _same_path(real, target):
         return ""
     return (f"refused: {what} {real} is in another project's workspace directory, or is the "
@@ -259,21 +332,21 @@ def confine_path(path: str, what: str, purpose: str = "triage") -> Tuple[Optiona
     if not path:
         return None, f"{what} not given"
     real = _real(path)
-    if any(_within(real, root) for root in target_roots()):
+    if any(_inside(real, root) for root in target_roots()):
         foreign = _other_project(real, what)
         return (None, foreign) if foreign else (real, "")
     return None, _outside(path, what, purpose)
 
 
-def run_identity_refusal(real: str, key, purpose: str = "triage") -> str:
+def run_identity_refusal(real: str, digest: str, purpose: str = "triage") -> str:
     """"" when the file about to run is the one the host's record names, else why not.
 
     Host-launched, a call that runs a file must carry the host's record of it (`run_file`: the
-    path the host confined and the SHA-256 the operator approved). The file is hashed here, and
-    must be unchanged (`file_key`) after hashing, so the hash is of the checked file; any
-    difference in path or hash refuses the run: the file changed between the approval and the
-    run (TOCTOU), or the call did not come through the host's gate. Standalone, a record is
-    checked when a client sends one, and not required."""
+    path the host confined and the SHA-256 the operator approved). `digest` is the hash
+    `run_file_digest` read through one descriptor whose stat is the checked one; any difference
+    in path or hash refuses the run: the file changed between the approval and the run (TOCTOU),
+    or the call did not come through the host's gate. Standalone, a record is checked when a
+    client sends one, and not required."""
     record = host_record()
     expected = record.get("run_file") if record else None
     if not isinstance(expected, dict):
@@ -284,21 +357,16 @@ def run_identity_refusal(real: str, key, purpose: str = "triage") -> str:
                     "this project's roots: pass the project's target (or a file in this "
                     "project's workspace or external_roots) by its absolute path.")
         return ""
-    path, digest = expected.get("path"), str(expected.get("sha256") or "").lower()
-    if not isinstance(path, str) or not _SHA256_HEX.fullmatch(digest):
+    path, want = expected.get("path"), str(expected.get("sha256") or "").lower()
+    if not isinstance(path, str) or not _SHA256_HEX.fullmatch(want):
         return ("refused: the host's record of the run file is malformed (no path or no SHA-256); "
                 "nothing was run.")
     if not _same_path(real, path):
         return (f"refused: {real} is not the file the operator approved ({path}); nothing was "
                 "run. Call the tool again with the approved path.")
-    try:
-        mine = _sha(real)
-    except OSError as e:
-        return f"refused: cannot read {real} to check its SHA-256 ({e}); nothing was run."
-    if not unchanged(real, key):
-        return (f"refused: {real} changed while its SHA-256 was being checked; nothing was run. "
-                "Run the call again; if this repeats, something is replacing files in the "
-                "target folder.")
+    mine, digest = digest, want
+    if not mine:
+        return f"refused: the SHA-256 of {real} could not be read; nothing was run."
     if mine != digest:
         return (f"refused: {real} is not the file the operator approved: its SHA-256 is now "
                 f"{mine[:16]}…, the approved file's was {digest[:16]}…. It changed after the "
@@ -329,6 +397,23 @@ def confine_binary(binary: str, purpose: str = "triage") -> Tuple[Optional[str],
     See `confine_binary_stat`."""
     real, refused, _st = confine_binary_stat(binary, purpose)
     return real, refused
+
+
+def run_file_digest(real: str, key) -> Tuple[str, str]:
+    """(SHA-256, "") of the checked run file when the call needs it (host-launched, or a record
+    of the file was sent), ("", "") when it does not, ("", why) when it cannot be read as the
+    checked file. Read through one descriptor (`hash_regular_file`: no final link followed, no
+    FIFO blocking, a regular file whose stat equals `key`, the checked one, before and after the
+    hash), so the hash is of the file that was checked, not of whatever the path names now."""
+    record = host_record()
+    if not host_launched() and not (record and isinstance(record.get("run_file"), dict)):
+        return "", ""
+    digest, why = hash_regular_file(real, key)
+    if why:
+        return "", (f"refused: {real} changed after it was checked, or cannot be read as the "
+                    f"checked file ({why}); nothing was run. Run the call again; if this "
+                    "repeats, something is replacing files in the target folder.")
+    return digest, ""
 
 
 def confine_binary_stat(binary: str, purpose: str = "triage"
@@ -372,6 +457,35 @@ def confine_binary_stat(binary: str, purpose: str = "triage"
     with fh:
         why, st = _judge_open_binary(binary, real, fh, point)
     return (None, why, None) if why else (real, "", st)
+
+
+def _hash_open(fh) -> str:
+    """SHA-256 of an open file, from its start."""
+    fh.seek(0)
+    h = hashlib.sha256()
+    for chunk in iter(lambda: fh.read(1 << 20), b""):
+        h.update(chunk)
+    return h.hexdigest()
+
+
+def hash_regular_file(path: str, key=None) -> Tuple[str, str]:
+    """(sha256, "") of the regular file at `path`, read through one descriptor (no final link
+    followed, no FIFO blocking) whose stat equals `key` (when given) before the hash and is
+    unchanged after it; else ("", why)."""
+    try:
+        fh = _open_binary(path)
+    except OSError as e:
+        return "", f"cannot open {path}: {e}"
+    with fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            return "", f"{path} is not a regular file."
+        if key is not None and file_key(st) != tuple(key):
+            return "", f"{path} is not the file that was checked."
+        digest = _hash_open(fh)
+        if file_key(os.fstat(fh.fileno())) != file_key(st):
+            return "", f"{path} changed while it was being hashed."
+    return digest, ""
 
 
 def _open_binary(path: str):
@@ -988,7 +1102,8 @@ def triage_crash(binary: str = Field(
     if refused:
         raise ToolError(refused)
     key = file_key(checked)
-    refused = run_identity_refusal(binary, key)
+    digest, refused = run_file_digest(binary, key)
+    refused = refused or run_identity_refusal(binary, digest)
     if refused:
         raise ToolError(refused)
     if not os.path.isfile(crash_file):
@@ -1086,7 +1201,8 @@ def dedup_crashes(binary: str, crashes_dir: str, args_template: str = "@@",
     if refused:
         raise ToolError(refused)
     key = file_key(checked)
-    refused = run_identity_refusal(binary, key)
+    digest, refused = run_file_digest(binary, key)
+    refused = refused or run_identity_refusal(binary, digest)
     if refused:
         raise ToolError(refused)
     if not os.path.isdir(crashes_dir):

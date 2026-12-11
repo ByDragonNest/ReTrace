@@ -1144,24 +1144,43 @@ def test_a_remapped_alias_is_not_left_behind_as_an_undeclared_argument(env):
     assert host.calls == [(READ, {"name": "f", "address": "0x401000"})]
 
 
-@pytest.mark.parametrize("value", ["a / b", "x // y", "foo\\.dll", "[.]", "1.5", "...",
-                                   "s/./_/g", "a/b"])
-def test_a_separator_inside_a_text_argument_passes(env, value):
+#: Text that holds punctuation, operators or identifiers a path check must not take for a
+#: directory (W25-4 follow-up 3, review L1): with HOME and the cwd holding the workspace, each
+#: of these must still pass.
+_NOT_DIRECTORIES = ["a / b", "x // y", "foo\\.dll", "[.]", "1.5", "...", "s/./_/g", "a/b",
+                    "$1 ~ /error/", "$x =~ m/a/", "1 ~ 2", "x & ~ mask", "x & ~mask",
+                    "~CString", "CString::~CString", "~CString()", "~CString/Release",
+                    "cd ~", "cd ..", "a .. b"]
+
+
+@pytest.mark.parametrize("value", _NOT_DIRECTORIES)
+@pytest.mark.parametrize("arg", ["query", "expr", "name", "command"])
+def test_punctuation_operators_and_identifiers_pass(env, monkeypatch, value, arg):
     """Punctuation inside a longer text is not a directory: a division, a comment, a regex escape
-    (its backslash is also read as `/`), a sed expression."""
+    (its backslash is also read as `/`), a sed expression, awk's and Perl's match operators, a
+    bitwise not, a C++ destructor (`~CString` was UNCHECKABLE before: `~CString` was expanded as
+    a user's home and raised), and a `~` or `..` word with no separator."""
+    monkeypatch.chdir(env.parent)
+    monkeypatch.setenv("HOME", str(env.parent))
     host, approvals = Host(), []
     s = _session(env, approvals)
-    assert _gate(s, host, READ, {"query": value})["executed"], value
-    assert _gate(s, host, READ, {"expr": value})["executed"], value
+    out = _gate(s, host, READ, {arg: value})
+    assert out["executed"], (arg, value, out["content"])
 
 
-@pytest.mark.parametrize("value", [".", "..", "/", "~", "//", "./", "~/", "../..", " . ", "\\"])
-@pytest.mark.parametrize("arg", ["query", "expr", "name"])
-def test_a_bare_directory_value_in_any_argument_is_refused(env, monkeypatch, value, arg):
+#: Values that a server reads as a directory holding the workspace (HOME and cwd hold it).
+_BARE_DIRECTORIES = [".", "..", "/", "~", "//", "./", "~/", "../..", " . ", "\\",
+                     "run ~/..", "init ../..", "ls ~/", "x=../", "cat ~/ /etc"]
+
+
+@pytest.mark.parametrize("value", _BARE_DIRECTORIES)
+@pytest.mark.parametrize("arg", ["query", "expr", "name", "command", "directory"])
+def test_a_bare_directory_in_any_argument_is_refused_with_rewrite_advice(env, monkeypatch, value,
+                                                                         arg):
     """W25-4 follow-up 3: `.`, `..`, `~` and `/` used to pass in an argument whose name does not
-    say it takes a path. A server may read `query='.'` as its cwd, which holds the workspace; the
-    value is now checked as a directory whatever the argument is called, and the refusal says how
-    to write a pattern instead."""
+    say it takes a path, and a `~/` or `../` word inside a command line passed too. Each is now
+    checked as a directory whatever the argument is called, and the refusal (BARE_PATH_REFUSAL)
+    says how to write a pattern instead."""
     monkeypatch.chdir(env.parent)
     monkeypatch.setenv("HOME", str(env.parent))
     host, approvals = Host(), []
@@ -1172,15 +1191,51 @@ def test_a_bare_directory_value_in_any_argument_is_refused(env, monkeypatch, val
     assert "'[.]'" in out["content"] and "Nothing was run" in out["content"]
 
 
-@pytest.mark.parametrize("value", ["run ~/..", "init ../..", "cd ~", "x=../"])
-def test_a_home_or_parent_step_inside_a_text_is_a_directory(env, monkeypatch, value):
-    """A `~`-prefixed token or a `..` step names a directory wherever it stands in the text."""
-    monkeypatch.chdir(env)
-    monkeypatch.setenv("HOME", str(env))
+def test_every_example_the_bare_path_refusal_gives_passes_the_gate(env, monkeypatch):
+    """Review S1: the advice suggested `\\.`, which was itself refused. Every quoted example
+    after "for example" must pass, in every argument the refusal can name."""
+    import re as _re
+
+    monkeypatch.chdir(env.parent)
+    monkeypatch.setenv("HOME", str(env.parent))
+    advice = agent.BARE_PATH_REFUSAL.split("for example", 1)[1]
+    examples = _re.findall(r"'([^']+)'", advice)
+    assert examples, advice
     host, approvals = Host(), []
     s = _session(env, approvals)
-    out = _gate(s, host, READ, {"command": value})
-    assert out.get("foreign_project") and host.calls == [], value
+    for example in examples:
+        for arg in ("query", "expr", "name", "command"):
+            out = _gate(s, host, READ, {arg: example})
+            assert out["executed"], (arg, example, out["content"])
+
+
+def test_a_user_home_word_is_a_directory_only_in_a_path_argument(env, monkeypatch):
+    """`~someone` alone is that user's home in an argument that takes a path; elsewhere it is an
+    identifier (a destructor name). `~someone/x` is a home in any argument."""
+    real = os.path.expanduser
+
+    def expand(text):
+        return str(env.parent) + text[len("~someone"):] if text.startswith("~someone") \
+            else real(text)
+
+    monkeypatch.setattr(os.path, "expanduser", expand)
+    host, approvals = Host(), []
+    s = _session(env, approvals)
+    assert _gate(s, host, READ, {"name": "~someone"})["executed"]
+    assert _gate(s, host, READ, {"directory": "~someone"}).get("foreign_project")
+    assert _gate(s, host, READ, {"command": f"ls ~someone/ws/{OTHER}"}).get("foreign_project")
+    assert workspace.expand_home("~someone") == "~someone"
+    assert workspace.expand_home("~someone", user_word=True) == str(env.parent)
+    assert workspace.expand_home("~CString()") == "~CString()"
+
+
+def test_scope_output_keeps_lines_with_operators_and_destructors(env, monkeypatch):
+    monkeypatch.setenv("HOME", str(env.parent))
+    s = _session(env, [])
+    lines = ["1234 parser ~CString", "55 awk $1 ~ /error/", f"66 x {env / OTHER / 'client.exe'}"]
+    out = agent.scope_output(s, "\n".join(lines))
+    assert lines[0] in out and lines[1] in out and lines[2] not in out
+    assert "1 line(s)" in out
 
 
 def test_a_bare_home_value_that_holds_no_project_still_passes(env, monkeypatch, tmp_path):

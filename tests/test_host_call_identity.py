@@ -57,8 +57,19 @@ def _text(result) -> str:
     return result.content[0].text if result.content else ""
 
 
-def _record(binary=None, *, sha=None, workspace_dir=None, project_dir=None, target=None):
+#: The scope the host sends with every call (set by the `layout` fixture): the workspace and the
+#: calling project's directory. A test that wants a record without them passes `scoped=False`.
+_SCOPE: dict = {}
+
+
+def _record(binary=None, *, sha=None, workspace_dir=None, project_dir=None, target=None,
+            scoped=True, roots=None):
     rec = {"v": 1}
+    if scoped:
+        workspace_dir = workspace_dir or _SCOPE.get("workspace")
+        project_dir = project_dir or _SCOPE.get("project_dir")
+    if roots is not None:
+        rec["roots"] = [str(r) for r in roots]
     if workspace_dir:
         rec["workspace"] = str(workspace_dir)
     if project_dir:
@@ -76,13 +87,17 @@ def layout(tmp_path):
     """A workspace with this project's directory and another project's, each with a synthetic,
     never executed native binary and a crash input."""
     ws = tmp_path / "ws"
-    own, other = ws / "aaaa11112222", ws / "bbbb33334444"
-    for d in (own, other):
+    own, other, ext = ws / "aaaa11112222", ws / "bbbb33334444", tmp_path / "ext"
+    for d in (own, other, ext):
         d.mkdir(parents=True)
         (d / "parser").write_bytes(b"\x7fELF synthetic, never executed")
         (d / "crash.bin").write_bytes(b"A" * 8)
-    return SimpleNamespace(ws=ws, own=own, other=other, binary=own / "parser",
-                           crash=own / "crash.bin")
+    _SCOPE.clear()
+    _SCOPE.update(workspace=str(ws), project_dir=str(own))
+    yield SimpleNamespace(ws=ws, own=own, other=other, ext=ext, binary=own / "parser",
+                          crash=own / "crash.bin",
+                          roots=os.pathsep.join([str(ws), str(ext)]))
+    _SCOPE.clear()
 
 
 @pytest.fixture()
@@ -99,7 +114,7 @@ def fuzz(monkeypatch, layout):
     monkeypatch.setattr(module, "_tool", lambda name: None)
     monkeypatch.setattr(module, "_retrace_roots", lambda: [])
     monkeypatch.delenv(module.TARGET_ROOTS_ENV, raising=False)
-    monkeypatch.setenv(module.HOST_ROOTS_ENV, str(layout.ws))
+    monkeypatch.setenv(module.HOST_ROOTS_ENV, layout.roots)
     module.ran = ran
     return module
 
@@ -116,7 +131,7 @@ def test_host_launched_the_hosts_roots_are_the_only_roots(fuzz, layout, tmp_path
     monkeypatch.setenv(fuzz.TARGET_ROOTS_ENV, str(elsewhere))
     monkeypatch.setattr(fuzz, "_retrace_roots", lambda: [str(elsewhere)])
     assert fuzz.host_launched()
-    assert fuzz.target_roots() == [os.path.realpath(layout.ws)]
+    assert fuzz.target_roots() == [os.path.realpath(layout.ws), os.path.realpath(layout.ext)]
     stray = elsewhere / "parser"
     stray.write_bytes(b"\x7fELF synthetic, never executed")
     res = _triage(fuzz, layout, _record(stray), binary=stray)
@@ -168,7 +183,7 @@ def test_a_crash_directory_of_another_project_is_refused_by_dedup(fuzz, layout):
 
 
 def test_a_record_without_a_project_lets_nothing_in_the_workspace_through(fuzz, layout):
-    res = _triage(fuzz, layout, _record(layout.binary, workspace_dir=layout.ws))
+    res = _triage(fuzz, layout, _record(layout.binary, scoped=False, workspace_dir=layout.ws))
     assert res.isError and "another project's" in _text(res)
     assert fuzz.ran == []
 
@@ -186,18 +201,35 @@ def test_the_target_the_operator_chose_in_another_project_may_run(fuzz, layout):
 
 # --------------------------------------------------------------------------- follow-up 2: identity
 def test_host_launched_a_run_without_the_hosts_record_is_refused(fuzz, layout):
-    res = _triage(fuzz, layout, None)
+    """Outside the workspace (an external root) the missing identity refuses; inside it, the
+    missing scope already does (review L4)."""
+    ext_bin, ext_crash = layout.ext / "parser", layout.ext / "crash.bin"
+    res = _triage(fuzz, layout, None, binary=ext_bin, crash=ext_crash)
     assert res.isError and "did not send the identity" in _text(res)
     res = asyncio.run(_call(fuzz, "dedup_crashes",
-                            {"binary": str(layout.binary), "crashes_dir": str(layout.own)}, None))
+                            {"binary": str(ext_bin), "crashes_dir": str(layout.ext)}, None))
     assert res.isError and "did not send the identity" in _text(res)
+    res = _triage(fuzz, layout, None)
+    assert res.isError and "another project's workspace directory" in _text(res)
     assert fuzz.ran == []
+
+
+def test_host_launched_without_a_record_nothing_in_the_workspace_is_used(fuzz, layout):
+    """Review L4: no record, so no project to scope to: the workspace (the host's first root) is
+    closed, as for a record with no project directory; the external root is not."""
+    from mcp.server.lowlevel.server import request_ctx  # noqa: F401 - the record's channel
+
+    for path in (layout.own / "crash.bin", layout.other / "crash.bin", layout.ws):
+        real, why = fuzz.confine_path(str(path), "crash file")
+        assert real is None and "another project's" in why, path
+    assert fuzz.confine_path(str(layout.ext / "crash.bin"), "crash file")[0]
 
 
 def test_the_record_cannot_be_written_as_an_argument(fuzz, layout):
     """`_meta` is the request's, not the tool's: an argument named like it is ignored."""
-    args = {"binary": str(layout.binary), "crash_file": str(layout.crash),
-            KEY: _record(layout.binary)[KEY], "_meta": _record(layout.binary)}
+    ext_bin = layout.ext / "parser"
+    args = {"binary": str(ext_bin), "crash_file": str(layout.ext / "crash.bin"),
+            KEY: _record(ext_bin)[KEY], "_meta": _record(ext_bin)}
     res = asyncio.run(_call(fuzz, "triage_crash", args, None))
     assert res.isError and "did not send the identity" in _text(res)
     assert fuzz.ran == []
@@ -248,17 +280,18 @@ def test_standalone_a_record_that_is_sent_is_still_checked(fuzz, layout, monkeyp
 
 
 def test_the_hash_is_of_the_file_that_was_checked(fuzz, layout, monkeypatch):
-    """A file rewritten while it is hashed is refused, not compared."""
-    real_sha = fuzz._sha
+    """A file rewritten while it is hashed is refused, not compared (its descriptor's stat
+    differs after the hash)."""
+    real_hash = fuzz._hash_open
 
-    def rewriting(path):
-        digest = real_sha(path)
-        Path(path).write_bytes(b"\x7fELF rewritten during the hash")
+    def rewriting(fh):
+        digest = real_hash(fh)
+        layout.binary.write_bytes(b"\x7fELF rewritten during the hash")
         return digest
 
-    monkeypatch.setattr(fuzz, "_sha", rewriting)
+    monkeypatch.setattr(fuzz, "_hash_open", rewriting)
     res = _triage(fuzz, layout, _record(layout.binary))
-    assert res.isError and "changed while its SHA-256 was being checked" in _text(res)
+    assert res.isError and "changed while it was being hashed" in _text(res)
     assert fuzz.ran == []
 
 
@@ -300,7 +333,7 @@ def frida(monkeypatch, layout, tmp_path):
     fuzz_mod = sys.modules["fuzz_mcp"]
     monkeypatch.setattr(fuzz_mod, "_retrace_roots", lambda: [])
     monkeypatch.delenv(fuzz_mod.TARGET_ROOTS_ENV, raising=False)
-    monkeypatch.setenv(fuzz_mod.HOST_ROOTS_ENV, str(layout.ws))
+    monkeypatch.setenv(fuzz_mod.HOST_ROOTS_ENV, layout.roots)
     monkeypatch.setattr(module, "_PROC_EXE", str(tmp_path / "no-proc" / "{pid}"))
     fake = FakeFrida([SimpleNamespace(pid=100, name="parser",
                                       parameters={"path": str(layout.binary)}),
@@ -317,8 +350,10 @@ def _trace(frida, target, meta, spawn=True):
 
 
 def test_frida_host_launched_spawns_nothing_without_the_record(frida, layout):
-    res = _trace(frida, layout.binary, None)
+    res = _trace(frida, layout.ext / "parser", None)
     assert res.isError and "did not send the identity" in _text(res)
+    res = _trace(frida, layout.binary, None)
+    assert res.isError and "another project's" in _text(res)
     assert frida.fake.spawned == []
 
 
@@ -459,6 +494,8 @@ def test_an_sdk_without_the_meta_keyword_gets_the_same_request(monkeypatch):
     """mcp < 1.17 has no `meta=` on call_tool: the request is built by hand with `_meta`."""
     echo = _load_echo()
 
+    monkeypatch.setattr(mcp_host, "CALL_TOOL_TAKES_META", False)
+
     async def scenario():
         async with create_connected_server_and_client_session(echo.mcp._mcp_server) as client:
             real = client.call_tool
@@ -597,3 +634,150 @@ def test_a_run_file_outside_the_projects_roots_gets_no_identity(gate_env, tmp_pa
 def test_policy_still_declares_the_run_files_the_record_is_about():
     assert policy.resolve_risk("fuzz__triage_crash")["run_file_arg"] == "binary"
     assert policy.resolve_risk("frida__trace_sinks")["run_file_arg"] == "target"
+
+
+# --------------------------------------------------------------------------- review fix round
+def _case_insensitive(path: Path) -> bool:
+    flipped = path.parent / path.name.swapcase()
+    return flipped != path and flipped.exists()
+
+
+def test_a_case_variant_of_another_projects_path_is_refused(fuzz, layout):
+    """Review L3: macOS and Windows file systems ignore case, so `WS/bbbb.../x` is another
+    project's file; compared by file identity and by case-folded spelling, never by the exact
+    spelling alone."""
+    if not _case_insensitive(layout.ws):
+        pytest.skip("this file system distinguishes case")
+    variant = layout.ws.parent / layout.ws.name.swapcase()
+    meta = _record(layout.binary)
+    res = _triage(fuzz, layout, meta, crash=variant / layout.other.name / "crash.bin")
+    assert res.isError and "another project's" in _text(res)
+    res = asyncio.run(_call(fuzz, "corpus_minimize",
+                            {"corpus_dir": str(layout.own), "dry_run": False,
+                             "output_dir": str(variant / layout.other.name / "new")}, meta))
+    assert res.isError and "another project's" in _text(res), "a folder not created yet"
+    assert not _triage(fuzz, layout, meta, crash=variant / layout.own.name / "crash.bin").isError
+
+
+def test_a_root_that_holds_the_workspace_is_ignored_by_the_server(fuzz, layout, monkeypatch):
+    """Review L3: a root above the workspace holds every project."""
+    above = layout.ws.parent
+    monkeypatch.setenv(fuzz.HOST_ROOTS_ENV, os.pathsep.join([str(layout.ws), str(above)]))
+    roots, rejected = fuzz.target_roots(include_rejected=True)
+    assert roots == [os.path.realpath(layout.ws)]
+    assert rejected == [os.path.realpath(above)]
+    monkeypatch.delenv(fuzz.HOST_ROOTS_ENV)
+    monkeypatch.setattr(fuzz, "_retrace_roots", lambda: [str(layout.ws)])
+    monkeypatch.setenv(fuzz.TARGET_ROOTS_ENV, str(above))
+    assert fuzz.target_roots() == [os.path.realpath(layout.ws)], "standalone too"
+
+
+def test_the_host_never_gives_out_an_external_root_that_holds_the_workspace(monkeypatch,
+                                                                          tmp_path):
+    ws, ext = tmp_path / "inner" / "ws", tmp_path / "ext"
+    ws.mkdir(parents=True)
+    ext.mkdir()
+    roots = [str(tmp_path), str(tmp_path / "inner"), str(ext)]
+    if _case_insensitive(tmp_path / "inner"):
+        roots.append(str(tmp_path / "INNER"))
+    monkeypatch.setattr(config, "WORKSPACE_DIR", ws)
+    monkeypatch.setattr(config, "EXTERNAL_ROOTS", roots)
+    assert mcp_host.host_roots_list() == [str(ws.resolve()), str(ext.resolve())]
+
+
+def test_a_root_removed_since_the_server_started_is_not_used(fuzz, layout):
+    """Review L7: the record lists the host's roots now; the server keeps only those."""
+    ext_bin, ext_crash = layout.ext / "parser", layout.ext / "crash.bin"
+    assert not _triage(fuzz, layout, _record(ext_bin), binary=ext_bin, crash=ext_crash).isError
+    res = _triage(fuzz, layout, _record(ext_bin, roots=[layout.ws]), binary=ext_bin,
+                  crash=ext_crash)
+    assert res.isError and "outside the directories this server may use" in _text(res)
+    res = _triage(fuzz, layout, {KEY: dict(_record(ext_bin)[KEY], roots="not a list")},
+                  binary=ext_bin, crash=ext_crash)
+    assert res.isError, "a malformed list is no root at all"
+    assert len(fuzz.ran) == 1
+
+
+def test_the_gate_sends_the_hosts_current_roots(gate_env):
+    host, approvals = RecordingHost(["fuzz__triage_crash"]), []
+    s = _session(gate_env, approvals)
+    _gate(s, host, "fuzz__triage_crash", {"binary": s.target_path, "crash_file": "x"})
+    assert host.calls[0][2][KEY]["roots"] == mcp_host.host_roots_list()
+
+
+def _with_timeout(fn, seconds=5.0):
+    import threading
+
+    box = {}
+    worker = threading.Thread(target=lambda: box.setdefault("out", fn()), daemon=True)
+    worker.start()
+    worker.join(seconds)
+    assert not worker.is_alive(), "blocked: a FIFO was opened without O_NONBLOCK"
+    return box["out"]
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no FIFOs here")
+def test_a_fifo_is_never_hashed_and_never_blocks(fuzz, layout, tmp_path):
+    """Review L5: the run file is hashed through one descriptor, opened without following a
+    final link and without blocking, a regular file only, its stat checked before and after."""
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    assert _with_timeout(lambda: agent._sha256_file(str(fifo))) == ""
+    digest, why = _with_timeout(lambda: fuzz.hash_regular_file(str(fifo)))
+    assert digest == "" and "not a regular file" in why
+    link = tmp_path / "link"
+    link.symlink_to(layout.binary)
+    assert agent._sha256_file(str(link)) == ""
+    assert fuzz.hash_regular_file(str(link))[0] == ""
+    assert agent._sha256_file(str(layout.binary)) == _sha(layout.binary)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no FIFOs here")
+def test_a_fifo_swapped_in_after_the_check_is_refused_not_waited_on(fuzz, layout, monkeypatch):
+    real_confine = fuzz.confine_binary_stat
+
+    def confine_then_swap(binary, purpose="triage"):
+        out = real_confine(binary, purpose)
+        os.remove(layout.binary)
+        os.mkfifo(layout.binary)
+        return out
+
+    monkeypatch.setattr(fuzz, "confine_binary_stat", confine_then_swap)
+    res = _with_timeout(lambda: _triage(fuzz, layout, _record(layout.binary,
+                                                              sha="0" * 64)))
+    assert res.isError and "changed after it was checked" in _text(res)
+    assert fuzz.ran == []
+
+
+def test_a_file_whose_stat_changed_since_the_check_is_not_hashed(fuzz, layout):
+    st = os.stat(layout.binary)
+    key = fuzz.file_key(st)
+    layout.binary.write_bytes(b"\x7fELF rewritten after the check")
+    digest, why = fuzz.hash_regular_file(str(layout.binary), key)
+    assert digest == "" and "not the file that was checked" in why
+
+
+def test_the_host_roots_variable_is_set_whatever_case_the_catalogue_used(tmp_path):
+    """Review L8: Windows reads environment names without regard to case."""
+    spellings = {"retrace_allowed_roots": "/", "Retrace_Allowed_Roots": "/",
+                 mcp_host.HOST_ROOTS_ENV: "/"}
+    bundled = mcp_host.server_env({"command": "python", "args": ["servers/fuzz_mcp.py"],
+                                   "env": dict(spellings)})
+    assert [k for k in bundled if k.upper() == mcp_host.HOST_ROOTS_ENV] == \
+        [mcp_host.HOST_ROOTS_ENV]
+    assert bundled[mcp_host.HOST_ROOTS_ENV] == mcp_host.host_roots()
+    third = mcp_host.server_env({"command": "node", "args": [str(tmp_path / "x.js")],
+                                 "env": dict(spellings)})
+    assert not [k for k in third if k.upper() == mcp_host.HOST_ROOTS_ENV]
+
+
+def test_the_sdk_capability_is_decided_once_from_the_signature():
+    """Review L9: not by catching a TypeError a tool call could raise for another reason."""
+    import inspect
+
+    from mcp import ClientSession
+
+    assert mcp_host.CALL_TOOL_TAKES_META == (
+        "meta" in inspect.signature(ClientSession.call_tool).parameters)
+    import inspect as _i
+    assert "except TypeError" not in _i.getsource(mcp_host._call_tool)

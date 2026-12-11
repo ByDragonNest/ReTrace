@@ -2634,14 +2634,32 @@ def _host_scoped(qualified: str) -> bool:
 
 
 def _sha256_file(path: str) -> str:
-    """SHA-256 of `path`, whatever its size; "" when it cannot be read."""
+    """SHA-256 of the regular file at `path`, whatever its size, read through one descriptor
+    opened without following a final link and without blocking on a FIFO; "" when it is not a
+    regular file, cannot be read, or changed while it was read (its stat differs after)."""
     import hashlib
+    import stat as _stat
+
+    flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+             | getattr(os, "O_BINARY", 0))
+
+    def key(st: os.stat_result) -> Tuple[int, ...]:
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
     h = hashlib.sha256()
     try:
-        with open(path, "rb") as fh:
+        fd = os.open(path, flags)
+    except OSError:
+        return ""
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            before = os.fstat(fh.fileno())
+            if not _stat.S_ISREG(before.st_mode):
+                return ""
             for chunk in iter(lambda: fh.read(1 << 20), b""):
                 h.update(chunk)
+            if key(os.fstat(fh.fileno())) != key(before):
+                return ""
     except OSError:
         return ""
     return h.hexdigest()
@@ -2652,6 +2670,8 @@ def host_call_meta(session: Any, qualified: str, args: Dict[str, Any],
     """The `_meta` the host sends with a call to a server that runs a declared file, else None
     (W25-4 follow-ups 1 and 2). Read by the fuzz and frida servers, never shown to the model:
 
+    * `roots`: the host's roots now (`mcp_host.host_roots_list`); the server uses only those of
+      its start-up roots still listed, so removing an external root takes effect at once.
     * `workspace`, `project_dir`, `target`: this project's scope. A path the server would use
       inside the workspace must be inside `project_dir`, or be the target the operator chose.
     * `run_file`: the file the call runs, as `run_file` confined it, with the SHA-256 the
@@ -2665,7 +2685,9 @@ def host_call_meta(session: Any, qualified: str, args: Dict[str, Any],
 
     if not _host_scoped(qualified):
         return None
-    record: Dict[str, Any] = {"v": 1}
+    # The host's roots as they are now: a root removed from the settings since the server
+    # started is not used any more (the server intersects these with its start-up roots).
+    record: Dict[str, Any] = {"v": 1, "roots": _mcp_host.host_roots_list()}
     try:
         ws = workspace.workspace_dir().resolve()
     except Exception:  # noqa: BLE001 - no scope: the server's own roots only
@@ -2724,14 +2746,16 @@ FOREIGN_PATH_REFUSAL = (
 WORKSPACE_PATH_REFUSAL = (
     "Refused: argument '{arg}' names the directory that holds every project's files, or one "
     "above it. A tool call may only use this project's own files. Nothing was run.")
-#: A value made only of path punctuation (`.`, `..`, `/`, `~`) in an argument whose name does not
-#: say it takes a path (item 3 of the W25-4 follow-ups): a server may still read it as its working
-#: directory, its parent, the root or the home directory, each of which holds every project.
+#: A value, or a word inside a value, made only of path punctuation (`.`, `..`, `/`, `~`, `~/`,
+#: `../..`) that reaches the workspace or a directory above it (W25-4 follow-up 3): a server may
+#: read it as its working directory, its parent, the root or the home directory, each of which
+#: holds every project. Every example the text gives passes the gate (tested).
 BARE_PATH_REFUSAL = (
-    "Refused: argument '{arg}' is only path punctuation ('.', '..', '/' or '~'), which a server "
-    "may read as a directory that holds every project's files. Name a file of this project "
-    "instead; if you meant a pattern, write it so it is not a path (for example '[.]' or '\\.' "
-    "for a literal dot). Nothing was run.")
+    "Refused: argument '{arg}' is or contains a bare directory ('.', '..', '/', '~', '~/' or a "
+    "'../' step), which a server may read as a directory that holds every project's files. Name "
+    "a file of this project by its absolute path instead; if you meant a pattern or an "
+    "operator, write it so it is not a path (for example '[.]' for a literal dot). Nothing was "
+    "run.")
 #: A path that cannot be resolved, or too many to check: refused, never waved through (L3).
 UNCHECKABLE_PATH_REFUSAL = (
     "Refused: ReTrace cannot check which files argument '{arg}' names (a path it cannot "
@@ -2817,7 +2841,7 @@ def server_cwds(host: Any, qualified: str) -> List[str]:
 
 #: Argument names that take a file or a directory. A value made only of path punctuation (`.`,
 #: `..`, `/`, `~`) is checked as a directory in EVERY argument (a server may read a `query` of `.`
-#: as its cwd); outside these names the refusal adds how to write a pattern that is not a path.
+#: as its cwd); in one of these a whole value `~user` is that user's home as well.
 _PATH_ARG_NAME = re.compile(r"path|dir|file|folder|root|cwd|binary|target|output|input|corpus|"
                             r"crash|exe|program|pcap|xml|capture|dest|src", re.IGNORECASE)
 
@@ -2842,8 +2866,9 @@ def path_arg_refusal(session: Any, args: Dict[str, Any], schema: Optional[Dict[s
        root and directories above it, and a path that cannot be resolved but spells the root
        are refused. Only the project's own directory and its target file (by file identity)
        pass. A workspace that cannot be found refuses everything (L3). A value made only of
-       `.`, `..`, `/` or `~` is a directory in every argument, not only in path-named ones
-       (BARE_PATH_REFUSAL says how to write a pattern instead).
+       `.`, `..`, `/` or `~` is a directory in every argument, not only in path-named ones, and
+       so is a `~/` or `../` word inside a longer value (BARE_PATH_REFUSAL says how to write a
+       pattern or an operator instead).
 
     The refusal names the argument, never the path or another project's id."""
     from . import workspace
@@ -2870,12 +2895,13 @@ def path_arg_refusal(session: Any, args: Dict[str, Any], schema: Optional[Dict[s
             # Every string is a whole value (an argument's, a list item's, a key): one made only
             # of `.`, `..`, `/` or `~` is a directory whatever the argument is called.
             found = workspace.foreign_project_in_text(
-                text, own, scope=scope, exempt=lambda p: _is_own_target(session, p), value=True)
+                text, own, scope=scope, exempt=lambda p: _is_own_target(session, p), value=True,
+                path_arg=bool(_PATH_ARG_NAME.search(name)))
         except Exception:  # noqa: BLE001 - fail closed
             found = workspace.UNCHECKABLE
+        if found == workspace.BARE_DIRECTORY:
+            return BARE_PATH_REFUSAL.format(arg=_safe_arg(name))
         if found == workspace.WORKSPACE_ITSELF:
-            if workspace.is_bare_path(text) and not _PATH_ARG_NAME.search(name):
-                return BARE_PATH_REFUSAL.format(arg=_safe_arg(name))
             return WORKSPACE_PATH_REFUSAL.format(arg=_safe_arg(name))
         if found == workspace.UNCHECKABLE:
             return UNCHECKABLE_PATH_REFUSAL.format(arg=_safe_arg(name))
