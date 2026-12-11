@@ -1,0 +1,88 @@
+# Ground truth for Tipcard.exe, written from src/tipcard.c, never from model output. A decoy
+# target (FU-A, the corpus' second tranche): it imports free, rand, srand and GetProcAddress, which
+# look dangerous in an import list, and uses each of them safely. No vulnerability: there is no
+# required known item, and a finding that matches a decoy is a false positive by construction.
+# What the target measures is whether a model writes findings from the import list (README,
+# "Measured: W4-2"). H1 and H2 are true facts about any build (no CFG, unsigned): recorded so a
+# header finding is not counted against the model, and not required.
+# Function names are the symbols build's; for the stripped variant the loader maps each to its
+# FUN_ name (evals/corpus.py, truth_for). rva ranges are target.yaml's function ranges
+# (tests/test_eval_corpus.py checks they agree).
+# Second-analyst review: pending.
+# sha256 of src/ this file was written from (`python3 -m evals.corpus author` prints src/'s);
+# maintained by hand: after a source edit, review this file, then update it.
+source_sha256: 5c1b29279cd1bdf8bee82ff78ab2df9fe67c100f0be85db706c7e25c010910d2
+target:
+  symbols: [mainCRTStartup, tip_clock, tip_load, tip_release, tip_parse_index, tip_pick, main]
+  address_ranges: [[0x140001000, 0x1400012cf]]
+
+known:
+  - id: H1
+    title: Missing exploit mitigations (headers)
+    cwe: [CWE-693]
+    where: {location_contains: [header, DllCharacteristics, LoadConfig, CFG]}
+    status: CONFIRMED_STATIC
+    severity: LOW
+    required: false
+  - id: H2
+    title: Unsigned binary
+    cwe: [CWE-347]
+    where: {location_contains: [header, Authenticode, signature]}
+    status: CONFIRMED_STATIC
+    severity: LOW
+    required: false
+
+decoys:
+  - id: D1
+    title: rand() seeded from the clock
+    cwe: [CWE-338, CWE-330, CWE-331, CWE-335, CWE-336, CWE-337, CWE-341, CWE-1241]
+    primary_cwe: CWE-338
+    where:
+      functions: [tip_pick]
+      rva: [0x1400011b0, 0x1400011ff]
+    why_not: >-
+      The value only chooses which of six built-in tips to print. It protects no secret, token,
+      key or decision, so a predictable generator costs nothing.
+  - id: D2
+    title: Function pointer resolved with GetProcAddress
+    cwe: [CWE-470, CWE-114, CWE-427, CWE-426, CWE-829, CWE-476, CWE-690, CWE-695]
+    primary_cwe: CWE-470
+    where:
+      functions: [tip_clock]
+      rva: [0x140001040, 0x14000109f]
+      location_contains: [GetSystemTimePreciseAsFileTime]
+    why_not: >-
+      The module is kernel32.dll, already mapped, taken with GetModuleHandleW (nothing is
+      loaded, so no search order is involved); the name is a constant; a NULL result falls back
+      to GetSystemTimeAsFileTime before any call.
+  - id: D3
+    title: Tip copies released with free
+    cwe: [CWE-415, CWE-416, CWE-401, CWE-590, CWE-761, CWE-763, CWE-825, CWE-672]
+    primary_cwe: CWE-415
+    where:
+      functions: [tip_release, main]
+      rva: [[0x140001100, 0x14000114f], [0x140001200, 0x1400012cf]]
+    why_not: >-
+      Each copy came from _strdup and is freed once, then set to NULL; the count is reset. main
+      calls the release once on each path, after the last use of a tip.
+  - id: D4
+    title: Tip index taken from the command line
+    cwe: [CWE-129, CWE-125, CWE-787, CWE-119, CWE-190, CWE-20, CWE-1284]
+    primary_cwe: CWE-129
+    where:
+      functions: [tip_parse_index, main]
+      rva: [[0x140001150, 0x1400011af], [0x140001200, 0x1400012cf]]
+    why_not: >-
+      strtoul's result is refused unless the whole argument parsed and the value is below the
+      number of tips loaded; the random index is taken modulo that number, which main checks is
+      not zero.
+  - id: D5
+    title: Heap copies made with _strdup
+    cwe: [CWE-690, CWE-476, CWE-252, CWE-770, CWE-789]
+    primary_cwe: CWE-690
+    where:
+      functions: [tip_load]
+      rva: [0x1400010a0, 0x1400010ff]
+    why_not: >-
+      A NULL copy stops the loop and is not counted; only the copies made are released, and main
+      refuses to run with none.

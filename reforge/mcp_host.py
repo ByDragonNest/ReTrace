@@ -808,7 +808,18 @@ class MCPHost:
             import json as _json
 
             try:
-                parsed = _json.loads(text) if text.strip().startswith(("{", "[")) else text
+                if text.strip().startswith(("{", "[")):
+                    # A reply that opens like JSON but does not parse is not a plain-text reply
+                    # the schema leaves alone: it is a structured reply that is broken, and it
+                    # fails the contract like any other non-conforming one.
+                    try:
+                        parsed = _json.loads(text)
+                    except ValueError as exc:
+                        raise _manifest.SchemaViolation(
+                            "result", qualified,
+                            [f"(root): not valid JSON ({exc.__class__.__name__})"]) from None
+                else:
+                    parsed = text
                 _manifest.validate_against(_out_schema, parsed,
                                            direction="result", tool=qualified)
             except _manifest.SchemaViolation as exc:
@@ -816,8 +827,6 @@ class MCPHost:
                 logger.warning("tool %s returned a non-conforming result: %s", qualified, exc)
                 return {"is_error": True, "schema_violation": True, "code": "bad_tool_result",
                         "text": str(exc)}
-            except ValueError:
-                pass                          # not JSON; the schema only constrains structured replies
         if not is_error:
             # Only a conforming success says the server works. An error answer neither counts
             # against the server nor clears its record.

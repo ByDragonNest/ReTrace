@@ -332,6 +332,12 @@ def inventory(symbols: List[str]) -> Dict[str, Any]:
     for sym in symbols or []:
         if not isinstance(sym, str):
             continue
+        # The names may come from the model (`attack_surface`): what is echoed back (titles,
+        # evidence, the table) is the name it matched on, without the whitespace around it, so a
+        # name padded with newlines cannot reshape the rendered table or the finding's text.
+        sym = sym.strip()
+        if not sym:
+            continue
         klass = _match(sym, _SINKS)
         if klass:
             sink_hits.setdefault(klass, set()).add(sym)

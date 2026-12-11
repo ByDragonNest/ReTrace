@@ -1188,6 +1188,73 @@ def test_the_tool_catalogues_match_the_shipped_servers_and_manifests():
     assert ("x64dbg", "IsDebugging") not in seen
 
 
+def test_the_tool_catalogues_carry_the_manifests_contracts():
+    """FU-A: every catalogued tool the shipped manifest gives an `input_schema` (the W4-4
+    contracts) is offered with exactly that schema. Needs no MCP SDK, so it holds wherever the
+    eval suite runs; the advertised descriptions are checked below."""
+    import yaml
+
+    contracted = 0
+    for path in sorted((EVALS / "catalog").glob("*.yaml")):
+        cat = yaml.safe_load(path.read_text(encoding="utf-8"))
+        manifest = json.loads((ROOT / "reforge" / "manifests" / f"{cat['server']}.json")
+                              .read_text(encoding="utf-8"))
+        declared = {t["name"]: t for t in manifest["tools"]}
+        for tool in cat["tools"]:
+            schema = declared[tool["name"]].get("input_schema")
+            if schema is not None:
+                contracted += 1
+                assert tool["schema"] == schema, \
+                    f"{path.name} {tool['name']}: stale schema (python3 -m evals.catalog_sync)"
+    # Of the W4-4 contracted tools the catalogues offer ten: seven Ghidra, two x64dbg, one fuzz.
+    assert contracted == 10
+
+
+def test_the_tool_catalogues_are_what_the_servers_advertise():
+    """FU-A: the description and input schema of every catalogued tool are the bundled server's
+    own (`list_tools()`, what MCPHost hands the agent), and the files are exactly what
+    `python3 -m evals.catalog_sync` renders: a server change that is not synced fails here."""
+    pytest.importorskip("mcp.server.fastmcp")
+    import yaml
+
+    from evals import catalog_sync
+
+    for path in sorted((EVALS / "catalog").glob("*.yaml")):
+        cat = yaml.safe_load(path.read_text(encoding="utf-8"))
+        live = catalog_sync.advertised(cat["server"])
+        for tool in cat["tools"]:
+            description, schema = live[tool["name"]]
+            assert tool["description"] == description, (path.name, tool["name"])
+            assert tool["schema"] == schema, (path.name, tool["name"])
+    assert catalog_sync.stale() == []
+
+
+def test_the_catalogue_sync_reports_and_repairs_drift(tmp_path):
+    pytest.importorskip("mcp.server.fastmcp")
+    import shutil
+
+    import yaml
+
+    from evals import catalog_sync
+
+    for path in (EVALS / "catalog").glob("*.yaml"):
+        shutil.copy(path, tmp_path / path.name)
+    ghidra = tmp_path / "ghidra.yaml"
+    raw = yaml.safe_load(ghidra.read_text(encoding="utf-8"))
+    raw["tools"][0]["description"] = "List all functions in the database."     # the pre-W4-4 one
+    ghidra.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+    assert catalog_sync.stale(tmp_path) == ["ghidra.yaml"]
+    assert catalog_sync.stale(tmp_path, write=True) == ["ghidra.yaml"]
+    assert catalog_sync.stale(tmp_path) == []
+    assert yaml.safe_load(ghidra.read_text(encoding="utf-8"))["tools"] == yaml.safe_load(
+        (EVALS / "catalog" / "ghidra.yaml").read_text(encoding="utf-8"))["tools"]
+    # A catalogue entry the server does not advertise is refused, not rendered away.
+    raw["tools"].append({"name": "IsDebugging"})
+    ghidra.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+    with pytest.raises(ValueError, match="does not advertise 'IsDebugging'"):
+        catalog_sync.stale(tmp_path)
+
+
 def test_the_registration_scan_tells_a_tool_from_a_plain_function(tmp_path):
     src = tmp_path / "srv.py"
     src.write_text("@mcp.tool()\ndef a(x, y=1):\n    pass\n\n@mcp.tool\nasync def b(*, z):\n"

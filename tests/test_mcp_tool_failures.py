@@ -488,6 +488,42 @@ def test_non_conforming_replies_reach_the_breaker(tmp_path, monkeypatch):
     assert codes == ["bad_tool_result"] * 3 + ["server_breaker_open"], codes
 
 
+@pytest.mark.parametrize("reply", ['{"ok": 1', '[1, 2', '{not json}', '  [oops'])
+def test_a_reply_that_opens_like_json_but_does_not_parse_fails_the_schema(tmp_path, monkeypatch,
+                                                                          reply):
+    """Security review: a reply starting with `{` or `[` that did not parse skipped the output
+    schema check (`except ValueError: pass`) and flowed on as a success. It is a non-conforming
+    reply: refused with `bad_tool_result` and counted against the server."""
+    manifests = tmp_path / "m"
+    manifests.mkdir()
+    (manifests / "stub.json").write_text(json.dumps({
+        "server": "stub", "version": "1", "default_risk_class": "safe_read",
+        "tools": [{"name": "t", "risk_class": "safe_read",
+                   "output_schema": {"type": "object", "required": ["ok"]}}]}), encoding="utf-8")
+    monkeypatch.setattr(mcp_manifest, "_registry", mcp_manifest.ManifestRegistry(manifests))
+    monkeypatch.setattr(config, "TOOL_BREAKER_THRESHOLD", 3)
+    host = _host_returning(_result(reply))
+    out = asyncio.run(host.call("stub__t", {}))
+    assert out["is_error"] is True and out.get("schema_violation") is True, out
+    assert out["code"] == "bad_tool_result"
+    assert "not valid JSON" in out["text"]
+    codes = [asyncio.run(host.call("stub__t", {}))["code"] for _ in range(3)]
+    assert codes == ["bad_tool_result"] * 2 + ["server_breaker_open"], codes
+
+
+def test_a_well_formed_conforming_reply_still_passes(tmp_path, monkeypatch):
+    """The control for the test above: valid JSON that matches the schema is a success."""
+    manifests = tmp_path / "m"
+    manifests.mkdir()
+    (manifests / "stub.json").write_text(json.dumps({
+        "server": "stub", "version": "1", "default_risk_class": "safe_read",
+        "tools": [{"name": "t", "risk_class": "safe_read",
+                   "output_schema": {"type": "object", "required": ["ok"]}}]}), encoding="utf-8")
+    monkeypatch.setattr(mcp_manifest, "_registry", mcp_manifest.ManifestRegistry(manifests))
+    out = asyncio.run(_host_returning(_result('{"ok": true}')).call("stub__t", {}))
+    assert out["is_error"] is False and "code" not in out, out
+
+
 def test_a_call_left_without_time_after_waiting_for_a_slot_is_not_sent(monkeypatch):
     """Fix round 2: a call that waited for a slot and had ~0 s left timed out at once and was
     counted against the server. It now comes back as server_busy, uncounted, unsent."""

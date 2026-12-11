@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import secrets
+import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -2224,13 +2225,13 @@ class ProjectIn(BaseModel):
     name: str
 
 
-def _transcript(session, *, roles: bool = True) -> list:
+def _transcript(session, *, roles: bool = True, call_ids: bool = True) -> list:
     """The chat as the SPA rebuilds it after a reload: the lead's (or the single agent's)
     messages, and, with `roles`, one `{"t": "role"}` item per delegation in team mode (W3-8)
     in place of the lead's `delegate` tool card, which live viewers never saw. A role's own
     conversation is not here (it is swapped out while it runs); its report is. `roles=False`
     is the transcript as it was before W3-8 (the external harness reads that one)."""
-    return _build_transcript(_transcript_inputs(session), session, roles=roles)
+    return _build_transcript(_transcript_inputs(session), session, roles=roles, call_ids=call_ids)
 
 
 def _transcript_inputs(session) -> dict:
@@ -2256,8 +2257,10 @@ def _has_delegations(messages: list) -> bool:
                for tc in (m.get("tool_calls") or []))
 
 
-def _build_transcript(inp: dict, session, *, roles: bool = True) -> list:
+def _build_transcript(inp: dict, session, *, roles: bool = True, call_ids: bool = True) -> list:
     items, pending = [], {}
+    # How this project's text is redacted, read once for the whole transcript.
+    ver = _redaction_inputs(session)
     last_user = -1
     for m in inp["messages"]:
         role = m.get("role")
@@ -2269,14 +2272,20 @@ def _build_transcript(inp: dict, session, *, roles: bool = True) -> list:
             items.append({"t": "user", "text": c})
         elif role == "assistant":
             if m.get("text"):
-                items.append({"t": "assistant", "text": m["text"]})
+                items.append({"t": "assistant", "text": _assistant_text(m["text"], session, ver)})
             for tc in m.get("tool_calls", []):
                 if roles and tc.get("name") == "delegate":
                     it = {"t": "role", "_id": tc.get("id"), "_args": tc.get("input"),
                           "_result": None}
                 else:
-                    it = {"t": "tool", "tool": tc["name"], "args": tc.get("input", {}),
+                    it = {"t": "tool", "tool": tc["name"],
+                          "args": _tool_card_args(tc.get("input", {}), session, ver),
                           "result": None, "error": False}
+                    if call_ids:
+                        # The model's call id, which the call's live events carry as
+                        # `tool_call_id`: the SPA pairs a replayed event with this card by it.
+                        # Not for the external harness, whose transcript is as it was.
+                        it["id"] = tc.get("id")
                 items.append(it)
                 pending[tc["id"]] = it
         elif role == "tool":
@@ -2397,6 +2406,90 @@ def _role_text(text, limit: int, session, memo=None):
     if cache is not None:
         cache[key] = out
     return out
+
+
+#: What the transcript shows for a model message the redaction failed on: never the text.
+WITHHELD_MESSAGE = "(message withheld: it could not be redacted)"
+#: How many redacted messages and tool-card arguments a project keeps in memory (least recently
+#: served dropped first). Role items have their own memo (`_memo`).
+_REDACTED_MEMO_MAX = 2000
+_REDACTED_MEMO_LOCK = threading.Lock()
+
+
+def _redaction_inputs(session) -> tuple:
+    """What, besides the text, decides how it is redacted: the secrets ReTrace knows (its own
+    keys and token, from settings) and the project's fingerprint key. Part of the memo key, so a
+    key changed in settings, or a project that got its fingerprint key, is redacted afresh.
+    Hashes, in memory only (the memo is never serialised)."""
+    from .redact import _known_secrets
+
+    fp = agent._fp_key(session)
+    return (hash(tuple(_known_secrets())), hash(fp) if fp is not None else None)
+
+
+def _memo_redacted(session, key: tuple, make, inputs: Optional[tuple] = None):
+    """`make()` once per `key` and the redaction inputs (`inputs`, read now when not given),
+    from a bounded per-project LRU. Called from worker threads (`load_project`), hence the
+    lock; `make` runs outside it."""
+    from collections import OrderedDict
+
+    full = key + (inputs if inputs is not None else _redaction_inputs(session))
+    with _REDACTED_MEMO_LOCK:
+        memo = session.__dict__.setdefault("_redacted_memo", OrderedDict())
+        if full in memo:
+            memo.move_to_end(full)
+            return memo[full]
+    value = make()
+    with _REDACTED_MEMO_LOCK:
+        memo[full] = value
+        memo.move_to_end(full)
+        while len(memo) > _REDACTED_MEMO_MAX:
+            memo.popitem(last=False)
+    return value
+
+
+def _assistant_text(text, session, inputs: Optional[tuple] = None) -> str:
+    """A model's message as the transcript serves it: redacted whole with the seam its live copy
+    went through (`agent._LiveText`, FU-C1), so a reload shows what the stream showed. The stored
+    message stays as the model wrote it (the model's own history). Not cut. A message the
+    redaction fails on is withheld (`WITHHELD_MESSAGE`), never served raw."""
+    if not isinstance(text, str) or not text:
+        return text
+
+    def make():
+        try:
+            return agent._evidence_redact(text, session)
+        except Exception as exc:  # noqa: BLE001 - fail closed; the class only, never the text
+            logging.getLogger("reforge").warning(
+                "[%s] a transcript message was withheld: redaction failed (%s)",
+                getattr(session, "id", "?"), type(exc).__name__)
+            return WITHHELD_MESSAGE
+
+    return _memo_redacted(session, ("assistant", len(text), hash(text)), make, inputs)
+
+
+def _tool_card_args(args, session, inputs: Optional[tuple] = None):
+    """A tool card's arguments as the transcript serves them, redacted like the live
+    `tool_call` event (`agent.redacted_args`). A copy: the stored call stays as the model made
+    it. Withheld whole if the redaction fails."""
+    if not args:
+        return args
+    try:
+        sig = json.dumps(args, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        sig = repr(args)
+
+    def make():
+        try:
+            return json.dumps(agent.redacted_args(args, session), default=str)
+        except Exception as exc:  # noqa: BLE001 - fail closed; the class only
+            logging.getLogger("reforge").warning(
+                "[%s] tool card arguments withheld: redaction failed (%s)",
+                getattr(session, "id", "?"), type(exc).__name__)
+            return json.dumps({"withheld": WITHHELD_MESSAGE})
+
+    # Kept as JSON text, so every load gets its own copy of the structure.
+    return json.loads(_memo_redacted(session, ("args", len(sig), hash(sig)), make, inputs))
 
 
 def _report_texts(rep: dict, session):
@@ -2530,7 +2623,10 @@ async def load_project(pid: str, request: Request):
         # Role items redact model text (once per report): off the event loop.
         transcript = await asyncio.to_thread(_build_transcript, inputs, s, roles=True)
     else:
-        transcript = _build_transcript(inputs, s, roles=not for_harness)
+        # The model's messages are redacted too (once per text, FU-C1): off the event loop.
+        # The harness gets no call ids (FU-C2): its transcript is as it was.
+        transcript = await asyncio.to_thread(_build_transcript, inputs, s,
+                                             roles=not for_harness, call_ids=not for_harness)
     out = _project_payload(s, for_harness=for_harness, transcript=transcript)
     out["as_of"] = as_of
     if not _is_harness(actor):
@@ -2583,7 +2679,8 @@ def _project_payload(s, *, for_harness: bool = False, transcript: list | None = 
             # them a project with leads read "No findings yet" (W3-2).
             "leads": _leads.leads_view(s),
             "transcript": (transcript if transcript is not None
-                           else _transcript(s, roles=not for_harness))}
+                           else _transcript(s, roles=not for_harness,
+                                            call_ids=not for_harness))}
 
 
 @app.get("/api/projects/{pid}/assessment")

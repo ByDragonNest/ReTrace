@@ -34,6 +34,10 @@ from . import antifp, cvss, dedup, evidence_gate, grounding as _grounding, schem
 
 # `@` used to count as a precise location on its own, so "parse_packet @ main" was a call site.
 _PRECISE_LOC = re.compile(r"0x[0-9a-f]+|\bfun_[0-9a-f]+|\bsub_[0-9a-f]+", re.I)
+#: A precise location that is the pattern's own code, not a call: the IOCTL lead's dispatch
+#: compare (`winsurface.ioctl_findings`: evidence_type "dispatch compare", location "IOCTL
+#: dispatch compare at RVA ..."). It is labelled `code_site`, which has `call_site`'s ceiling.
+_CODE_SITE = re.compile(r"\bdispatch compare\b", re.I)
 _DYNAMIC = re.compile(r"runtime|x64dbg|breakpoint|procmon|observed at runtime|reproduc", re.I)
 _S2S_HINT = re.compile(r"source.?to.?sink|source->sink|dataflow|traces? back|reaches the sink|"
                        r"argument derives", re.I)
@@ -105,6 +109,11 @@ def infer_bundle(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = No
     # The call site comes from `location`. Prose is only searched for trusted origins: an
     # untrusted author can write "0xdeadbeef" anywhere in a description.
     call_site = bool(_PRECISE_LOC.search(loc)) or (trusted and bool(_PRECISE_LOC.search(text)))
+    # Re-derived after a merge, the IOCTL lead's compare keeps its own name. Only the label
+    # changes (same ceiling, same untrusted bounding in `bound`), so the fields it is read from
+    # need no trust: an author naming a call a "dispatch compare" gains nothing.
+    code_site = call_site and bool(_CODE_SITE.search(
+        f"{f.get('evidence_type') or ''} {loc}"))
     fingerprints = f.get("fingerprints") if trusted else None
     if isinstance(fingerprints, (list, tuple)) and len(fingerprints) >= 2:
         bundle["independent_fingerprints"] = len(fingerprints)
@@ -116,12 +125,15 @@ def infer_bundle(f: Dict[str, Any], *, provenance: Optional[Dict[str, Any]] = No
     isolated = bool(_ISOLATED.search(text)) and not call_site and not s2s_hint
 
     # A declared static confirmation is honoured only if the evidence actually supports a full
-    # source->sink with an absent control; otherwise it is capped downstream.
+    # source->sink with an absent control; otherwise it is capped downstream. (A trusted
+    # analyzer's declared chain is taken as reaching a call even from a code site: unchanged.)
     if declared == st.CONFIRMED_STATIC and call_site and s2s_hint and control_absent:
         return {"source": True, "sink": True, "call_site": True, "reachable": True,
                 "dataflow_complete": True, "control_absent": True}
 
-    if call_site:
+    if code_site:
+        bundle["code_site"] = True
+    elif call_site:
         bundle["call_site"] = True
     if s2s_hint:
         bundle["source"] = True
@@ -145,19 +157,21 @@ def bound(bundle: Dict[str, Any], provenance: Optional[Dict[str, Any]], location
 
     `provenance` is `{"tool_evidence": bool, "host_runtime": bool}` (see `intake.provenance`);
     None means a trusted origin and leaves the bundle alone. For an untrusted author the bundle is
-    an allow-list: the keys that can only lower the ceiling, `call_site` when `location` itself
-    names one, and `runtime_observed` when a cited host runtime record backs it. Everything else
-    (source/sink, reachability, dataflow, absent control, fingerprints, anti-FP corroboration
-    flags) is an assertion, whether it came from the candidate, a model-written `source_to_sink`
-    or a bundle stored before ADR 0007.
+    an allow-list: the keys that can only lower the ceiling, `call_site` and `code_site` when
+    `location` itself names an address, and `runtime_observed` when a cited host runtime record
+    backs it. Everything else (source/sink, reachability, dataflow, absent control,
+    fingerprints, anti-FP corroboration flags) is an assertion, whether it came from the
+    candidate, a model-written `source_to_sink` or a bundle stored before ADR 0007.
     """
     if provenance is None:
         return bundle, []
     src = dict(bundle or {})
     out = {k: v for k, v in src.items() if k in NON_PROMOTING_KEYS}
     why: List[str] = []
-    if src.get("call_site") and _PRECISE_LOC.search(location or ""):
-        out["call_site"] = src["call_site"]
+    if _PRECISE_LOC.search(location or ""):
+        for key in ("call_site", "code_site"):
+            if src.get(key):
+                out[key] = src[key]
     if src.get("runtime_observed"):
         if provenance.get("host_runtime"):
             out["runtime_observed"] = True
