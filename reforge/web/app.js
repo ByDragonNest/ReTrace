@@ -805,16 +805,37 @@ function addNote(text,cls,fromRun){
   (fromRun ? chatSink() : stream).appendChild(n); scrollDown(); return n;
 }
 const cards={};
+/* Where a knowledge passage comes from, from the index's `builtin` flag (W4-1), never from its
+   source name, which a file name controls: ReTrace's packaged methodology, or a document from
+   the analyst's library, which the model reads inside an untrusted-data frame. */
+const KNOW_PROV = {
+  builtin:{label:"built-in", title:"ReTrace's packaged methodology"},
+  library:{label:"analyst library", title:"A document in the analyst's knowledge directory. The model reads it as untrusted data, not as instructions."},
+};
+function knowProv(p){
+  const k=p && p.builtin===true ? "builtin" : "library", v=KNOW_PROV[k];
+  return `<span class="kprov kprov-${k}" title="${esc(v.title)}">${esc(v.label)}</span>`;
+}
+/* A knowledge lookup: the passages consult_methodology returned, or (no `passages`) a lookup in
+   ReTrace's built-in reference (a checklist, the exploitability rules, the sink catalogue). */
 function addKnowledge(e){
   clearEmpty(); endAssistant();
-  const ps=e.passages||[];
+  const ref=!Array.isArray(e.passages);
+  const ps=ref ? [] : e.passages.filter(p=>p && typeof p==="object");
+  const nb=ps.filter(p=>p.builtin===true).length, nl=ps.length-nb;
   const card=document.createElement("div"); card.className="tool know";
   const refs=ps.length?ps.map(p=>`${p.source} p.${p.page}`).join(" · "):"no excerpt";
+  const status=ref ? "built-in reference"
+    : [nb?`${nb} built-in`:"", nl?`${nl} analyst library`:""].filter(Boolean).join(" · ") || "no match";
   card.innerHTML=`<div class="tool-head"><span class="tool-name">Knowledge${e.query?(" — «"+esc(e.query)+"»"):""}</span>`+
-    `<span class="tool-badge">${ps.length} excerpts</span><span class="tool-status">sources</span></div>`+
+    (ref ? "" : `<span class="tool-badge">${ps.length} excerpt${ps.length===1?"":"s"}</span>`)+
+    `<span class="tool-status">${esc(status)}</span></div>`+
     `<div class="tool-out know-body">`+
-    (ps.length? ps.map(p=>`<div class="kpassage"><div class="ksrc">【${esc(p.source)} — p.${esc(String(p.page))}】</div><div class="ktext">${esc(p.text)}</div></div>`).join("")
-              : `<div class="muted">No passage found in the knowledge base.</div>`)+
+    (ref ? `<div class="muted">Read from ReTrace's built-in reference, not from the knowledge base.</div>`
+     : ps.length ? ps.map(p=>`<div class="kpassage${p.builtin===true?"":" kpassage-library"}"><div class="ksrc">${knowProv(p)}`+
+        `<span class="ksrc-name">${esc(String(p.source ?? ""))} · p.${esc(String(p.page ?? ""))}</span></div>`+
+        `<div class="ktext">${esc(String(p.text ?? ""))}</div></div>`).join("")
+     : `<div class="muted">No passage found in the knowledge base.</div>`)+
     `</div>`;
   card.querySelector(".tool-head").onclick=()=>card.classList.toggle("open");
   card.title=refs;
@@ -831,6 +852,7 @@ function addTool(e){
     `<span class="tool-badge">${e.gated?"gated":"read"}</span><span class="tool-status">…</span></div>`+
     `<div class="tool-args">${esc(JSON.stringify(e.args,null,2))}</div><div class="tool-out"></div>`;
   card.querySelector(".tool-head").onclick=()=>card.classList.toggle("open");
+  if(!run && e.tool_call_id) card.dataset.callId=String(e.tool_call_id);
   (run ? runBody(run) : stream).appendChild(card); scrollDown(); cards.last=card;
   if(run){
     run.lastCard=card;
@@ -991,6 +1013,8 @@ function runPaint(run){
   el.querySelector(".run-result .run-who").textContent=run.summary
     ? `Written by the ${run.name} AI model, not checked by ReTrace.` : "";
   const box=el.querySelector(".run-summary");
+  // The model's words sit behind the provenance edge; ReTrace's own line does not.
+  box.classList.toggle("run-model", !!run.summary);
   if(run.summary) box.innerHTML=runSummaryHtml(run.summary);
   else box.textContent=run.endText || RUN_ENDED;
 }
@@ -1213,11 +1237,87 @@ function runFinding(e){
   if(String(f.produced_by_tool || "")!==`llm:${runLive.role}`) return;
   runLive.found++; runPaint(runLive);
 }
-/* Where a tool result goes: a role's result to that role's last card, any other to the last card
-   that is not a role's (a background job's, the single agent's). */
+/* Where a tool result goes: to the card of its call (by `tool_call_id`, a plain card only);
+   else a role's result to that role's last card, any other to the last card that is not a
+   role's (a background job's, the single agent's). */
 function runResultCard(e){
+  const own=toolCardFor(e, false); if(own) return own;
   if(e.role) return runLive && runLive.role===String(e.role) ? runLive.lastCard : null;
   return cards.lastPlain || null;
+}
+
+/* ---------- reopening a project: the stream's replay ----------
+   A tab that opens a project draws the transcript, then the event stream hands it what the
+   project emitted while no tab listened (Session.subscribe: the backlog). What the snapshot
+   (`as_of`) already shows is not drawn a second time:
+   * a tool call, by its id (`tool_call_id` on its events, `id` on the transcript item). A call
+     the snapshot shows still running gets its result in the card already drawn, whenever the
+     result comes. With no id (an older server) an event no later than the snapshot is the
+     transcript's;
+   * the analyst's message no later than the snapshot (the turn stores it before it emits
+     anything else), when the transcript holds that text;
+   * the model's streamed text, when the step it belongs to ended no later than the snapshot and
+     the transcript holds the same text. A notice streamed after a step (a stall, the step
+     limit), which the transcript never holds, is kept.
+   Role events have their own rule (runReplayed). A background job's events (`job`) are never
+   in the transcript and are drawn as they come. */
+let replaySeen = {user:new Map(), assistant:new Map()};
+function replayBefore(e){
+  const ts=Number(e && e.ts);
+  return !!runAsOf && Number.isFinite(ts) && ts<=runAsOf;
+}
+const replayKey = (t)=>String(t ?? "").replace(/\s+/g, " ").trim();
+/* The user and assistant texts the transcript drew, counted (a text can be there twice). */
+function replayRemember(items){
+  replaySeen={user:new Map(), assistant:new Map()};
+  for(const it of (Array.isArray(items) ? items : [])){
+    const m=it && it.t==="user" ? replaySeen.user : (it && it.t==="assistant" ? replaySeen.assistant : null);
+    if(!m) continue;
+    const k=replayKey(it.text); m.set(k, (m.get(k)||0)+1);
+  }
+}
+/* Whether the transcript drew this text, counting it off when it did. */
+function replayTake(map, text){
+  const k=replayKey(text), n=map.get(k)||0;
+  if(!n) return false;
+  if(n===1) map.delete(k); else map.set(k, n-1);
+  return true;
+}
+/* A plain tool card (the single agent's, the lead's) that draws the event's call and has no
+   result yet. `restored`: only one the transcript drew. */
+function toolCardFor(e, restored){
+  const id=e && e.tool_call_id;
+  if(!id || e.role || e.job) return null;
+  const all=stream.querySelectorAll(".tool");
+  for(let k=all.length-1; k>=0; k--){
+    const c=all[k];
+    if(c.dataset.callId===String(id) && !c.dataset.done && (!restored || c.dataset.restored)) return c;
+  }
+  return null;
+}
+/* An untagged tool event no later than the snapshot, with no card of its own: the transcript's. */
+function toolReplayed(e){
+  return !!e && !e.role && !e.job && !e.meta && replayBefore(e);
+}
+function toolFill(card, e){
+  const out=card.querySelector(".tool-out"); if(!out) return;
+  out.textContent=e.text||"(no output)";
+  if(e.is_error||e.denied) out.classList.add("err");
+  const st=card.querySelector(".tool-status"); if(st) st.textContent=e.denied?"denied":(e.is_error?"error":"ok");
+  card.dataset.done="1";
+}
+/* A transcript tool item, drawn as a live call draws it. */
+function restoreTool(it){
+  const c=addTool({tool:it.tool, args:it.args, gated:false, tool_call_id:it.id});
+  c.dataset.restored="1";
+  if(it.result!=null) toolFill(c, {text:it.result, is_error:it.error});
+  return c;
+}
+/* The step's streamed text ended: a replayed message the transcript already shows goes. */
+function replayEnd(e){
+  const el=currentAssistant;
+  if(!el || !el.dataset.replayed || !replayBefore(e)) return;
+  if(replayTake(replaySeen.assistant, el.dataset.raw)) el.remove();
 }
 document.addEventListener("click",(e)=>{
   const t=e.target && e.target.closest ? e.target : null; if(!t) return;
@@ -4133,8 +4233,12 @@ function handle(e){
   // blocks (no later than the project snapshot) are not drawn twice (W3-8).
   if(e.kind!=="finding" && typeof runReplayed==="function" && runReplayed(e)) return;
   switch(e.kind){
-    case "assistant_delta": appendDelta(e.text); break;
-    case "assistant_end": rgFinishAnswer(); endAssistant(); break;
+    case "assistant_delta": {
+      const fresh=!currentAssistant;
+      appendDelta(e.text);
+      if(fresh && currentAssistant && replayBefore(e)) currentAssistant.dataset.replayed="1";
+      break; }
+    case "assistant_end": replayEnd(e); rgFinishAnswer(); endAssistant(); break;
     case "assistant": addMsg("assistant",e.text); rgCaptureAnswerFull(e.text); rgFinishAnswer(); break;
     case "note": addNote(e.text, undefined, true); break;
     case "role_start": runStart(e); break;
@@ -4150,20 +4254,27 @@ function handle(e){
       if(typeof refreshReadinessViews==="function") refreshReadinessViews(1500); break;
     case "evidence": if(e.evidence){ staleFindingAux(); evidenceData.push(e.evidence); setEcount(evidenceData.length); syncCitedBy(); if($("#view-evidence").classList.contains("active")) renderEvidence($("#evSearch")?$("#evSearch").value:""); } break;
     case "usage": renderUsage(e.summary, e.last); break;
-    case "tool_call": if(e.meta){endAssistant(); if(e.tool==="delegate") runDelegateCall(e); break;} addTool(e); break;
+    case "tool_call": {
+      if(e.meta){endAssistant(); if(e.tool==="delegate") runDelegateCall(e); break;}
+      // A call the transcript drew still running: its card, not a second one.
+      const known=toolCardFor(e, true);
+      if(known){ endAssistant(); cards.lastPlain=known; break; }
+      if(toolReplayed(e)) break;
+      addTool(e); break; }
     case "tool_result": {
-      if(e.meta){ if(e.tool==="delegate") runDelegateResult(e); break; }
+      const own=toolCardFor(e, false);
+      if(e.meta){ if(e.tool==="delegate") runDelegateResult(e); else if(own) toolFill(own, e); break; }
+      if(!own && toolReplayed(e)) break;
       // The result of a call the analyst approved: only now may its card say "executed".
       decisionToolResult(e);
-      setTcount((parseInt($("#tcount").textContent,10)||0)+1);
+      // A card the transcript drew is counted already.
+      if(!(own && own.dataset.restored)) setTcount((parseInt($("#tcount").textContent,10)||0)+1);
       if($("#view-toollog") && $("#view-toollog").classList.contains("active")) loadToollog();
-      // A role's result goes to that role's last card (a background job may have added one
-      // since); any other result to the last card that is no role's.
+      // A result goes to the card of its call; without an id, a role's result to that role's
+      // last card (a background job may have added one since), any other to the last card
+      // that is no role's.
       const card=runResultCard(e); if(!card) break;
-      const out=card.querySelector(".tool-out"); if(!out) break;
-      out.textContent=e.text||"(no output)";
-      if(e.is_error||e.denied) out.classList.add("err");
-      const st=card.querySelector(".tool-status"); if(st) st.textContent=e.denied?"denied":(e.is_error?"error":"ok");
+      toolFill(card, e);
       break;
     }
     case "awaiting_approval": addPendingApproval(e, false); break;
@@ -4182,6 +4293,8 @@ function handle(e){
       // text; every other tab draws it. Comparing with the last visible bubble was wrong: a
       // resend of the same text looked like "already drawn" everywhere.
       if(pendingEcho===e.text){ pendingEcho=null; break; }
+      // Replayed after a reopen: the transcript drew it.
+      if(replayBefore(e) && replayTake(replaySeen.user, e.text)) break;
       addMsg("user",e.text);
       break; }
     case "done": endAssistant(); runClose("ended"); decisionsTurnOver(false, eventTime(e)); setIdle(); break;
@@ -4901,13 +5014,13 @@ async function openProject(id){
   const items=p.transcript||[]; if(items.length) clearEmpty();
   // Role events no later than this snapshot are in the blocks drawn below (W3-8).
   if(typeof runSetAsOf==="function") runSetAsOf(p.as_of);
+  // So are the messages and tool calls, which the stream's replay pairs with what is drawn.
+  if(typeof replayRemember==="function") replayRemember(items);
   let liveRun=null, liveAt=-1;
   for(const [idx, it] of items.entries()){
     if(it.t==="user"){ addMsg("user",it.text); lastUserText=it.text; }
     else if(it.t==="assistant") addMsg("assistant",it.text);
-    else if(it.t==="tool"){ const c=addTool({tool:it.tool,args:it.args,gated:false});
-      if(it.result!=null){ const o=c.querySelector(".tool-out"); o.textContent=it.result; if(it.error)o.classList.add("err");
-        c.querySelector(".tool-status").textContent=it.error?"error":"ok"; } }
+    else if(it.t==="tool") restoreTool(it);
     else if(it.t==="role" && typeof runRestore==="function"){
       const r=runRestore(it);
       if(r.status==="running"){ liveRun=r; liveAt=idx; }

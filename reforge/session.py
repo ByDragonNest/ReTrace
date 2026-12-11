@@ -136,6 +136,14 @@ ROLE_CONTEXT: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar(
 #: The events a role's work produces, tagged with `role` while it runs (W3-8): the SPA files each
 #: tool card under the role that ran it. Every other event is as it was.
 ROLE_TAGGED_EVENTS = frozenset({"tool_call", "tool_result", "evidence", "finding"})
+#: The model's id for the tool call being dispatched in this task (`agent._dispatch`). A tool
+#: event carries it as `tool_call_id`, and the transcript's tool item as `id`, so a tab that
+#: reopens a project pairs the stream's replay with the card it already drew from the transcript
+#: instead of drawing that call a second time. A background job's events (`job`) are not tagged:
+#: the job is not the call it was started from.
+TOOL_CALL_CONTEXT: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar(
+    "reforge_tool_call", default=None)
+TOOL_CALL_EVENTS = frozenset({"tool_call", "tool_result"})
 
 
 def running_role(session: Any) -> Optional[str]:
@@ -270,6 +278,10 @@ class Session:
             name = running_role(self)
             if name:
                 event["role"] = name
+        if kind in TOOL_CALL_EVENTS and "tool_call_id" not in event and "job" not in event:
+            call = TOOL_CALL_CONTEXT.get()
+            if call:
+                event["tool_call_id"] = call
         if not self._subscribers:
             if self.events.qsize() >= self.EVENT_BACKLOG_MAX:
                 try:

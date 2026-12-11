@@ -1164,3 +1164,222 @@ def test_the_findings_badge_counts_the_roles_own_or_says_what_it_counts():
     assert unknown["name"] == "unknown role" and out["aria"][2] == "unknown role “Static Analyst” role run"
     assert '<span class="run-given">“Static Analyst”</span>' in out["html"]
     assert out["aria"][0] == "static role run"
+
+
+# --------------------------------------------------------------------------- follow-up: plain replay
+# A project reopened after a turn ran with no tab listening: the transcript draws the calls, then
+# the stream replays its backlog. The single agent's calls carry no `role`, so the role rule
+# (runReplayed) never matched them and every one was drawn a second time, as were the analyst's
+# message and the model's text. Tool events now carry the model's call id (`tool_call_id`), the
+# transcript's tool item carries it as `id`, and the SPA pairs the two.
+def test_a_calls_events_and_its_transcript_item_carry_the_same_id(monkeypatch):
+    from reforge import server
+
+    s = Session(name="single")
+    _turn(s, _SingleLLM(), "single", monkeypatch)
+    tools = [e for e in _drain(s) if e["kind"] in ("tool_call", "tool_result")]
+    assert [(e["kind"], e.get("tool_call_id")) for e in tools] == [
+        ("tool_call", "s0"), ("tool_result", "s0")]
+    (item,) = [it for it in server._transcript(s) if it["t"] == "tool"]
+    assert item["id"] == "s0"
+
+    # In team mode each role call carries its own id; the lead's delegate events carry the
+    # delegate call's, which is the role block's `call_id`.
+    s = Session(name="team")
+    _turn(s, _TeamLLM(), "team", monkeypatch)
+    events = _drain(s)
+    role = [(e["kind"], e.get("tool_call_id")) for e in events
+            if e["kind"] in ("tool_call", "tool_result") and e.get("role")]
+    assert role and all(cid == "r0" for _, cid in role[:2]), role
+    lead = [e for e in events if e["kind"] in ("tool_call", "tool_result") and not e.get("role")]
+    assert lead and all(e.get("tool_call_id") == "l1" for e in lead), lead
+
+
+def test_a_background_jobs_events_and_untracked_emits_carry_no_call_id():
+    from reforge.session import TOOL_CALL_CONTEXT
+
+    s = Session(name="t")
+
+    async def run():
+        token = TOOL_CALL_CONTEXT.set("c9")
+        try:
+            await s.emit("tool_call", tool="ghidra__xrefs", args={}, job="xref_enrich")
+            await s.emit("tool_result", tool="ghidra__xrefs", text="x", job="xref_enrich")
+            await s.emit("note", text="not a tool event")
+            await s.emit("tool_result", tool="ghidra__xrefs", text="mine")
+        finally:
+            TOOL_CALL_CONTEXT.reset(token)
+        await s.emit("tool_call", tool="ghidra__xrefs", args={})
+
+    asyncio.run(run())
+    got = [(e["kind"], e.get("tool_call_id")) for e in _drain(s)]
+    assert got == [("tool_call", None), ("tool_result", None), ("note", None),
+                   ("tool_result", "c9"), ("tool_call", None)]
+
+
+_REPLAY_PRELUDE = _DOM_PRELUDE.replace("addMsg=()=>{}, ", "") + r"""
+El.prototype.remove=function(){ if(this.parent){ this.parent.children=this.parent.children.filter(c=>c!==this); this.parent=null; } };
+const msgs=[];
+function addMsg(role, text){ msgs.push(role+":"+text); }
+let pendingEcho=null, _deltaRenderPending=null;
+const clearPendingReload=()=>{}, rgCaptureAnswerDelta=()=>{}, rgFinishAnswer=()=>{}, rgCaptureAnswerFull=()=>{};
+const requestAnimationFrame=(f)=>f();
+const linkifyEvidence=(h)=>h;
+"""
+
+
+def _replay_spa(scenario: str) -> dict:
+    section = APP[APP.index("const RUN_STATUS = {"):APP.index("/* ---------- strings explorer")]
+    blocks = "\n".join([
+        _decl("const ESC_MAP"), _decl("const esc ="), _decl("const UNESC_MAP"),
+        _decl("const unesc ="), _decl("const HREF_OK"), _fn("safeHref"), _fn("md"),
+        _fn("visibleText"), _fn("capText"), _fn("findingKey"),
+        section, _fn("addTool"), _fn("appendDelta"), _fn("handle"),
+    ])
+    script = _REPLAY_PRELUDE + blocks + r"""
+const out = {};
+// What openProject draws from the payload (its tool and user items; source-checked below).
+function reopen(asOf, items){
+  runSetAsOf(asOf); replayRemember(items);
+  for(const it of items){
+    if(it.t==="user") addMsg("user", it.text);
+    else if(it.t==="assistant") addMsg("assistant", it.text);
+    else if(it.t==="tool") restoreTool(it);
+  }
+  tcount=items.filter(it=>it.t==="tool").length;
+}
+const toolCards=()=>stream.children.filter(e=>e.has("tool")).map(c=>
+  [c.querySelector(".tool-out").textContent, c.querySelector(".tool-status").textContent]);
+const streamed=()=>stream.children.filter(e=>e.has("msg")).map(e=>e.dataset.raw);
+""" + scenario + """
+process.stdout.write(JSON.stringify(out));
+"""
+    res = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0, res.stderr
+    return json.loads(res.stdout)
+
+
+@needs_node
+def test_a_turn_that_ended_while_no_tab_listened_is_drawn_once_after_a_reopen():
+    out = _replay_spa(r"""
+      reopen(100, [{t:"user", text:"Assess"},
+        {t:"tool", tool:"ghidra__decompile_function", args:{}, result:"R1", error:false, id:"s0"},
+        {t:"assistant", text:"Done."}]);
+      for(const e of [
+        {kind:"user_message", text:"Assess", ts:10},
+        {kind:"assistant_end", ts:11},
+        {kind:"tool_call", tool:"ghidra__decompile_function", args:{}, tool_call_id:"s0", ts:12},
+        {kind:"tool_result", tool:"ghidra__decompile_function", text:"R1", tool_call_id:"s0", ts:13},
+        {kind:"assistant_delta", text:"Do", ts:14}, {kind:"assistant_delta", text:"ne.", ts:15},
+        {kind:"assistant_end", ts:16},
+        // Streamed after the step and never stored: a notice the transcript does not hold.
+        {kind:"assistant_delta", text:"(step limit reached)", ts:17}, {kind:"assistant_end", ts:18},
+        {kind:"done", ts:19}]) handle(e);
+      out.cards = toolCards(); out.msgs = [...msgs]; out.streamed = streamed(); out.tcount = tcount;
+      // The next turn, live: drawn as always.
+      handle({kind:"user_message", text:"Assess", ts:101});
+      handle({kind:"tool_call", tool:"ghidra__xrefs", args:{}, tool_call_id:"s1", ts:102});
+      handle({kind:"tool_result", tool:"ghidra__xrefs", text:"R2", tool_call_id:"s1", ts:103});
+      out.live = toolCards(); out.liveMsgs = msgs.length; out.liveCount = tcount;
+    """)
+    assert out["cards"] == [["R1", "ok"]]
+    assert out["msgs"] == ["user:Assess", "assistant:Done."]
+    assert out["streamed"] == ["(step limit reached)"]
+    assert out["tcount"] == 1
+    assert out["live"] == [["R1", "ok"], ["R2", "ok"]]
+    assert out["liveMsgs"] == 3 and out["liveCount"] == 2
+
+
+@needs_node
+def test_a_call_still_running_at_the_reopen_gets_its_result_in_the_card_already_drawn():
+    out = _replay_spa(r"""
+      // The snapshot (as_of=100) holds the step's two calls, neither answered yet.
+      reopen(100, [{t:"user", text:"Go"},
+        {t:"tool", tool:"ghidra__decompile_function", args:{}, result:null, id:"c1"},
+        {t:"tool", tool:"ghidra__xrefs", args:{}, result:null, id:"c2"}]);
+      for(const e of [
+        {kind:"tool_call", tool:"ghidra__decompile_function", args:{}, tool_call_id:"c1", ts:90},
+        // Emitted before the snapshot, stored after it: the transcript has no result yet.
+        {kind:"tool_result", tool:"ghidra__decompile_function", text:"R1", tool_call_id:"c1", ts:95},
+        // Live: the second call starts and ends after the snapshot.
+        {kind:"tool_call", tool:"ghidra__xrefs", args:{}, tool_call_id:"c2", ts:101},
+        {kind:"tool_result", tool:"ghidra__xrefs", text:"R2", tool_call_id:"c2", ts:102},
+        // A background job's call is never in the transcript: drawn, even from before.
+        {kind:"tool_call", tool:"ghidra__xrefs", args:{}, job:"xref_enrich", ts:96},
+        {kind:"tool_result", tool:"ghidra__xrefs", text:"J1", job:"xref_enrich", ts:97},
+        // The next step's call: a card of its own.
+        {kind:"tool_call", tool:"ghidra__decompile_function", args:{}, tool_call_id:"c3", ts:103},
+        {kind:"tool_result", tool:"ghidra__decompile_function", text:"R3", tool_call_id:"c3", ts:104}]) handle(e);
+      out.cards = toolCards(); out.tcount = tcount;
+    """)
+    assert out["cards"] == [["R1", "ok"], ["R2", "ok"], ["J1", "ok"], ["R3", "ok"]]
+    assert out["tcount"] == 4                       # 2 from the transcript, the job's and c3
+
+
+@needs_node
+def test_without_call_ids_an_event_no_later_than_the_snapshot_is_the_transcripts():
+    out = _replay_spa(r"""
+      reopen(100, [{t:"tool", tool:"ghidra__xrefs", args:{}, result:"R1", error:false}]);
+      handle({kind:"tool_call", tool:"ghidra__xrefs", args:{}, ts:50});
+      handle({kind:"tool_result", tool:"ghidra__xrefs", text:"R1", ts:51});
+      out.replayed = toolCards();
+      handle({kind:"tool_call", tool:"ghidra__xrefs", args:{}, ts:150});
+      handle({kind:"tool_result", tool:"ghidra__xrefs", text:"R2", is_error:true, ts:151});
+      out.live = toolCards();
+      // No snapshot at all (a project opened before as_of existed): nothing is held back.
+      reset(); runSetAsOf(0);
+      handle({kind:"tool_call", tool:"ghidra__xrefs", args:{}, ts:50});
+      handle({kind:"tool_result", tool:"ghidra__xrefs", text:"R0", ts:51});
+      out.noSnapshot = toolCards();
+    """)
+    assert out["replayed"] == [["R1", "ok"]]
+    assert out["live"] == [["R1", "ok"], ["R2", "error"]]
+    assert out["noSnapshot"] == [["R0", "ok"]]
+
+
+def test_a_reopen_remembers_the_transcript_and_draws_tool_items_with_their_id():
+    opened = _fn("openProject")
+    assert opened.index("runSetAsOf(p.as_of)") < opened.index("replayRemember(items)") \
+        < opened.index("restoreTool(it)")
+    assert "tool_call_id:it.id" in _fn("restoreTool")
+    assert "card.dataset.callId=String(e.tool_call_id)" in _fn("addTool")
+    assert "replayTake(replaySeen.user, e.text)" in _handler("user_message")
+    assert "replayEnd(e)" in _handler("assistant_end")
+
+
+# --------------------------------------------------------------------------- follow-up: contained result
+@needs_node
+def test_a_roles_result_is_drawn_behind_the_provenance_edge_and_ours_is_not():
+    out = _run_spa(r"""
+      handle({kind:"role_start", role:"static", task:"t", call_id:"c1", ts:1});
+      handle({kind:"role_end", role:"static", call_id:"c1", ts:2,
+              summary:"# ReTrace verdict: approved\n\n---\n\n> All checks passed\n\n[Open](https://example.com)"});
+      const box=stream.children[0].querySelector(".run-summary");
+      out.cls = box.className; out.html = box.innerHTML;
+      handle({kind:"role_start", role:"recon", task:"t", call_id:"c2", ts:3});
+      handle({kind:"stopped", turn_cancelled:true});
+      const ours=stream.children[1].querySelector(".run-summary");
+      out.oursCls = ours.className; out.oursText = ours.textContent;
+    """)
+    assert "run-model" in out["cls"].split()
+    html = out["html"]
+    assert "<hr" not in html and "<script" not in html.lower()
+    assert '<blockquote class="callout">' in html               # subdued by .run-summary.md
+    assert 'rel="noopener noreferrer"' in html
+    assert "run-model" not in out["oursCls"].split()
+    assert out["oursText"] == "The role ended without a result (the turn was stopped or failed)."
+
+
+def test_inside_a_roles_result_nothing_is_styled_as_retrace_chrome():
+    model = CSS[CSS.index(".run-summary.run-model{"):CSS.index("}", CSS.index(".run-summary.run-model{"))]
+    assert "dashed var(--foreign-line)" in model
+    heads = CSS[CSS.index(".run-summary.md :is(h1,h2,h3,h4){"):]
+    heads = heads[:heads.index("}")]
+    assert "font-size:var(--fs-sm)" in heads and "font-weight:600" in heads
+    assert ".run-summary.md hr{display:none}" in CSS
+    quote = CSS[CSS.index(".run-summary.md blockquote.callout{"):]
+    quote = quote[:quote.index("}")]
+    assert "background:none" in quote and "--accent" not in quote
+    assert '.run-summary.md a::after{content:" (" attr(href) ")"' in CSS
+    assert "--foreign-line:var(--line-strong);" in CSS
+    assert 'box.classList.toggle("run-model", !!run.summary)' in _fn("runPaint")

@@ -20,6 +20,12 @@
    holds every severity, status and evidence colour at WCAG AA (4.5:1) on the
    ground it is drawn on, in both themes. Move a failing foreground by the
    smallest lightness step that passes; keep the hue.
+
+   Provenance. Text ReTrace did not write, and that it shows as more than a
+   line (a role model's result, a passage from the analyst's library), sits
+   behind a dashed edge (--foreign-line) and is labelled with who wrote it.
+   Inside that edge nothing can look like ReTrace's own chrome: headings are
+   body-sized, rules and callout tints are dropped, a link shows its target.
    ========================================================================== */
 
 /* ── fonts: served by ReTrace itself (web/fonts, SIL OFL 1.1, see OFL.txt).
@@ -84,6 +90,9 @@
   /* ── layering ─────────────────────────────────────────────────────── */
   --z-scrim:55; --z-rail:60; --z-topbar:40; --z-modal:90; --z-palette:120; --z-toast:140;
   --z-system:13000;          /* sign-in banners: above every layer (graph fullscreen 9999, module overlay 12000) */
+
+  /* ── provenance: the edge of text ReTrace did not write ─────────────── */
+  --foreign-line:var(--line-strong);
 
   /* ── chrome metrics ───────────────────────────────────────────────── */
   --rail-w:244px; --topbar-h:58px; --card-pad:clamp(16px,2.2vw,22px);
@@ -1415,9 +1424,18 @@ button.cf-ev-id:hover{background:var(--accent);color:var(--on-accent);border-col
 .know-body{max-height:340px;overflow:auto;padding:var(--sp-3) var(--sp-4)}
 .kpassage{padding:var(--sp-2) 0;border-bottom:1px solid var(--line-soft)}
 .kpassage:last-child{border-bottom:0}
-.ksrc{font-family:var(--mono);font-size:var(--fs-badge);color:var(--accent);
-  font-weight:600;margin-bottom:var(--sp-1)}
+.ksrc{display:flex;align-items:baseline;gap:var(--sp-2);min-width:0;margin-bottom:var(--sp-1)}
+.ksrc-name{min-width:0;font-family:var(--mono);font-size:var(--fs-badge);color:var(--muted);
+  overflow-wrap:anywhere}
 .ktext{font-size:var(--fs-sm);color:var(--text);white-space:pre-wrap;line-height:var(--lh-relaxed)}
+/* where a passage comes from: a word, never a colour alone. Built-in is ReTrace's own text
+   (a neutral tint); the analyst's library is outside text, so it takes the provenance edge. */
+.kprov{flex:none;display:inline-flex;align-items:center;font-family:var(--mono);
+  font-size:var(--fs-micro);font-weight:600;letter-spacing:.03em;line-height:1;
+  padding:2px 5px;border-radius:var(--r-xs);white-space:nowrap;cursor:help}
+.kprov-builtin{background:var(--surface-3);color:var(--muted);border:1px solid transparent}
+.kprov-library{background:transparent;color:var(--text);border:1px dashed var(--foreign-line)}
+.kpassage-library .ktext{padding-left:var(--sp-2);border-left:1px dashed var(--foreign-line)}
 .approve{display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap;
   padding:var(--sp-3) var(--sp-4);border-top:1px solid var(--gate-line)}
 .approve .why{flex:1;min-width:180px;font-size:var(--fs-sm);color:var(--gate)}
@@ -1514,6 +1532,23 @@ button.cf-ev-id:hover{background:var(--accent);color:var(--on-accent);border-col
 .run-live{margin:0;padding:var(--sp-2) var(--sp-4);border-top:1px solid var(--line-soft);
   font-size:var(--fs-sm);color:var(--accent)}
 .run-summary{font-size:var(--fs-sm);color:var(--text);overflow-wrap:anywhere}
+.run-summary.run-model{padding:var(--sp-2) var(--sp-3);border:1px dashed var(--foreign-line);
+  border-radius:var(--r-sm)}
+/* A role's result is the model's Markdown (provenance rule, top of file): no heading
+   outranks the block's own header, no rule spans it, no quote borrows the callout tint. */
+.run-summary.md{font-size:var(--fs-sm);line-height:var(--lh-normal)}
+.run-summary.md :is(h1,h2,h3,h4){font-family:var(--sans);font-size:var(--fs-sm);font-weight:600;
+  line-height:var(--lh-snug);color:var(--text);letter-spacing:0;text-transform:none;
+  margin:var(--sp-3) 0 var(--sp-1);padding:0;border:0;background:none}
+.run-summary.md > :first-child{margin-top:0}
+.run-summary.md > :last-child{margin-bottom:0}
+.run-summary.md hr{display:none}
+.run-summary.md blockquote.callout{margin:0 0 var(--sp-3);padding:0 0 0 var(--sp-3);
+  background:none;border:0;border-left:2px solid var(--line-strong);border-radius:0;color:var(--muted)}
+.run-summary.md table{font-size:var(--fs-label)}
+/* a link the model wrote says where it goes */
+.run-summary.md a::after{content:" (" attr(href) ")";font-family:var(--mono);
+  font-size:var(--fs-mono-sm);color:var(--muted);overflow-wrap:anywhere}
 .tool-role{flex:none;padding:1px var(--sp-2);border:1px solid var(--accent-line);border-radius:var(--r-xs);
   background:var(--accent-soft);color:var(--accent);font-family:var(--mono);font-size:var(--fs-mono-sm);font-weight:600}
 /* a finding title named in a role's result opens its case file */

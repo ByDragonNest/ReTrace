@@ -2275,8 +2275,10 @@ def _build_transcript(inp: dict, session, *, roles: bool = True) -> list:
                     it = {"t": "role", "_id": tc.get("id"), "_args": tc.get("input"),
                           "_result": None}
                 else:
+                    # `id`: the model's call id, which the call's live events carry as
+                    # `tool_call_id` (the SPA pairs a replayed event with this card by it).
                     it = {"t": "tool", "tool": tc["name"], "args": tc.get("input", {}),
-                          "result": None, "error": False}
+                          "result": None, "error": False, "id": tc.get("id")}
                 items.append(it)
                 pending[tc["id"]] = it
         elif role == "tool":
