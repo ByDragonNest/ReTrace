@@ -1464,3 +1464,80 @@ def test_a_restored_card_takes_the_gated_flag_from_the_live_call():
       out.n = stream.children.filter(e=>e.has("tool")).length;
     """)
     assert "gated" in out["cls"].split() and out["badge"] == "gated" and out["n"] == 1
+
+
+# --------------------------------------------------------------------------- follow-up: role text
+# A role's streamed text after a reopen: the transcript holds the role's report, never its text,
+# and no live block is open for a finished role, so the replayed text was drawn in the main chat
+# as the lead's. Its events now carry the role (as its tool events do) and the replay leaves them
+# out, as it leaves out the role's earlier tool calls.
+class _TalkingTeamLLM(_TeamLLM):
+    """_TeamLLM, streaming its text the way a provider does (through `delta`)."""
+
+    async def run(self, system, messages, tools, delta):
+        res = await super().run(system, messages, tools, delta)
+        if res.text:
+            await delta(res.text)
+        return res
+
+
+def test_a_roles_streamed_text_carries_its_name_and_the_leads_does_not(monkeypatch):
+    s = Session(name="team")
+    _turn(s, _TalkingTeamLLM(), "team", monkeypatch)
+    events = _drain(s)
+    kinds = [e["kind"] for e in events]
+    start, end = kinds.index("role_start"), kinds.index("role_end")
+    text = [e for e in events if e["kind"] in ("assistant_delta", "assistant_end")]
+    inside = [e for e in events[start + 1:end] if e["kind"] in ("assistant_delta", "assistant_end")]
+    outside = [e for e in events[:start] + events[end + 1:]
+               if e["kind"] in ("assistant_delta", "assistant_end")]
+    assert any(e["kind"] == "assistant_delta" for e in inside)
+    assert all(e.get("role") == "static" for e in inside), inside
+    assert any(e["kind"] == "assistant_delta" for e in outside)
+    assert all("role" not in e for e in outside), outside
+    # Still redacted as before (FU-C1): the role's text quoted the tester's password.
+    assert all(SECRET not in str(e.get("text") or "") for e in text)
+
+
+def test_a_single_turns_streamed_text_carries_no_role(monkeypatch):
+    class Talking(_SingleLLM):
+        async def run(self, system, messages, tools, delta):
+            res = await super().run(system, messages, tools, delta)
+            if res.text:
+                await delta(res.text)
+            return res
+
+    s = Session(name="single")
+    _turn(s, Talking(), "single", monkeypatch)
+    text = [e for e in _drain(s) if e["kind"] in ("assistant_delta", "assistant_end")]
+    assert any(e["kind"] == "assistant_delta" for e in text)
+    assert all("role" not in e for e in text)
+
+
+@needs_node
+def test_a_roles_replayed_text_is_not_drawn_in_the_main_chat():
+    out = _replay_spa(r"""
+      // The snapshot: the analyst's message, the role's run (its report), the lead's summary.
+      reopen(100, [{t:"user", text:"Assess"}, {t:"assistant", text:"Summary: one hypothesis."}]);
+      for(const e of [
+        {kind:"user_message", text:"Assess", ts:10},
+        {kind:"role_start", role:"static", call_id:"l1", task:"Analyse", ts:11},
+        {kind:"assistant_delta", text:"Recorded the finding from E-0001.", role:"static", ts:12},
+        {kind:"assistant_end", role:"static", ts:13},
+        {kind:"role_end", role:"static", call_id:"l1", ts:14},
+        {kind:"assistant_delta", text:"Summary: one hypothesis.", ts:15},
+        {kind:"assistant_end", ts:16},
+        {kind:"done", ts:17}]) handle(e);
+      out.streamed = streamed(); out.msgs = [...msgs];
+      // The next run, live: the role's text goes to its own block, not the main chat.
+      handle({kind:"role_start", role:"static", call_id:"l2", task:"Again", ts:101});
+      handle({kind:"assistant_delta", text:"Live role text.", role:"static", ts:102});
+      out.liveParent = currentAssistant && currentAssistant.parent && currentAssistant.parent.className;
+      handle({kind:"assistant_end", role:"static", ts:103});
+      handle({kind:"role_end", role:"static", call_id:"l2", ts:104});
+      out.liveStreamed = streamed();
+    """)
+    assert out["streamed"] == []                       # neither the role's nor the lead's again
+    assert out["msgs"] == ["user:Assess", "assistant:Summary: one hypothesis."]
+    assert out["liveParent"] == "run-body"
+    assert out["liveStreamed"] == []
