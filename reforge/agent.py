@@ -2621,6 +2621,95 @@ def card_run_file(session: Any, qualified: str, args: Dict[str, Any]) -> Tuple[s
     return (policy.card_basename(name) if name else ""), block
 
 
+def _host_scoped(qualified: str) -> bool:
+    """Whether the tool's server reads the host's per-call record: its manifest declares a run
+    file for at least one tool (fuzz, frida)."""
+    from . import mcp_manifest
+
+    try:
+        manifest = mcp_manifest.registry().get(qualified.split("__", 1)[0])
+    except Exception:  # noqa: BLE001 - no manifest: no record
+        return False
+    return bool(manifest and manifest.runs_files())
+
+
+def _sha256_file(path: str) -> str:
+    """SHA-256 of the regular file at `path`, whatever its size, read through one descriptor
+    opened without following a final link and without blocking on a FIFO; "" when it is not a
+    regular file, cannot be read, or changed while it was read (its stat differs after)."""
+    import hashlib
+    import stat as _stat
+
+    flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+             | getattr(os, "O_BINARY", 0))
+
+    def key(st: os.stat_result) -> Tuple[int, ...]:
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+    h = hashlib.sha256()
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return ""
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            before = os.fstat(fh.fileno())
+            if not _stat.S_ISREG(before.st_mode):
+                return ""
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+            if key(os.fstat(fh.fileno())) != key(before):
+                return ""
+    except OSError:
+        return ""
+    return h.hexdigest()
+
+
+def host_call_meta(session: Any, qualified: str, args: Dict[str, Any],
+                   approved: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    """The `_meta` the host sends with a call to a server that runs a declared file, else None
+    (W25-4 follow-ups 1 and 2). Read by the fuzz and frida servers, never shown to the model:
+
+    * `roots`: the host's roots now (`mcp_host.host_roots_list`); the server uses only those of
+      its start-up roots still listed, so removing an external root takes effect at once.
+    * `workspace`, `project_dir`, `target`: this project's scope. A path the server would use
+      inside the workspace must be inside `project_dir`, or be the target the operator chose.
+    * `run_file`: the file the call runs, as `run_file` confined it, with the SHA-256 the
+      approval card showed (`approved`, the card's identity block) or, for a call that asked no
+      approval or a file too large for the card's hash, the one read now. The server hashes the
+      file again right before it runs it and refuses on any mismatch, so a file swapped between
+      the approval and the spawn does not run. Absent when the file is unknown (an attach, a
+      path outside the project's roots): a host-launched server then refuses to run anything.
+    """
+    from . import mcp_host as _mcp_host, workspace
+
+    if not _host_scoped(qualified):
+        return None
+    # The host's roots as they are now: a root removed from the settings since the server
+    # started is not used any more (the server intersects these with its start-up roots).
+    record: Dict[str, Any] = {"v": 1, "roots": _mcp_host.host_roots_list()}
+    try:
+        ws = workspace.workspace_dir().resolve()
+    except Exception:  # noqa: BLE001 - no scope: the server's own roots only
+        ws = None
+    if ws is not None:
+        record["workspace"] = str(ws)
+        own = str(getattr(session, "id", "") or "")
+        if workspace.is_project_id(own):
+            record["project_dir"] = str((ws / own).resolve())
+    target = str(getattr(session, "target_path", "") or "")
+    if target:
+        record["target"] = os.path.realpath(target)
+    path, _why = run_file(session, qualified, args)
+    if path:
+        approved = approved or {}
+        digest = (str(approved.get("sha256") or "") if approved.get("run_file") == "known"
+                  else "") or _sha256_file(path)
+        if digest:
+            record["run_file"] = {"path": path, "sha256": digest}
+    return {_mcp_host.CALL_META_KEY: record}
+
+
 #: Denials of any gated call in one turn after which nothing more is asked (L7). Higher than
 #: EXEC_DENIAL_LIMIT, which counts runs of the target alone (W2-16 F6).
 APPROVAL_DENIAL_LIMIT = 8
@@ -2657,6 +2746,16 @@ FOREIGN_PATH_REFUSAL = (
 WORKSPACE_PATH_REFUSAL = (
     "Refused: argument '{arg}' names the directory that holds every project's files, or one "
     "above it. A tool call may only use this project's own files. Nothing was run.")
+#: A value, or a word inside a value, made only of path punctuation (`.`, `..`, `/`, `~`, `~/`,
+#: `../..`) that reaches the workspace or a directory above it (W25-4 follow-up 3): a server may
+#: read it as its working directory, its parent, the root or the home directory, each of which
+#: holds every project. Every example the text gives passes the gate (tested).
+BARE_PATH_REFUSAL = (
+    "Refused: argument '{arg}' is or contains a bare directory ('.', '..', '/', '~', '~/' or a "
+    "'../' step), which a server may read as a directory that holds every project's files. Name "
+    "a file of this project by its absolute path instead; if you meant a pattern or an "
+    "operator, write it so it is not a path (for example '[.]' for a literal dot). Nothing was "
+    "run.")
 #: A path that cannot be resolved, or too many to check: refused, never waved through (L3).
 UNCHECKABLE_PATH_REFUSAL = (
     "Refused: ReTrace cannot check which files argument '{arg}' names (a path it cannot "
@@ -2740,9 +2839,9 @@ def server_cwds(host: Any, qualified: str) -> List[str]:
     return [str(cwd)] if cwd else []
 
 
-#: Argument names that take a file or a directory. In one of these a bare `.`, `..`, `/` or `~`
-#: names a directory (the server's cwd, the filesystem root, the home directory) and is refused
-#: when it holds the workspace; anywhere else (a regex, a separator) it is just text.
+#: Argument names that take a file or a directory. A value made only of path punctuation (`.`,
+#: `..`, `/`, `~`) is checked as a directory in EVERY argument (a server may read a `query` of `.`
+#: as its cwd); in one of these a whole value `~user` is that user's home as well.
 _PATH_ARG_NAME = re.compile(r"path|dir|file|folder|root|cwd|binary|target|output|input|corpus|"
                             r"crash|exe|program|pcap|xml|capture|dest|src", re.IGNORECASE)
 
@@ -2766,7 +2865,10 @@ def path_arg_refusal(session: Any, args: Dict[str, Any], schema: Optional[Dict[s
        server's working directory; another project's directory or anything in it, the workspace
        root and directories above it, and a path that cannot be resolved but spells the root
        are refused. Only the project's own directory and its target file (by file identity)
-       pass. A workspace that cannot be found refuses everything (L3).
+       pass. A workspace that cannot be found refuses everything (L3). A value made only of
+       `.`, `..`, `/` or `~` is a directory in every argument, not only in path-named ones, and
+       so is a `~/` or `../` word inside a longer value (BARE_PATH_REFUSAL says how to write a
+       pattern or an operator instead).
 
     The refusal names the argument, never the path or another project's id."""
     from . import workspace
@@ -2790,11 +2892,15 @@ def path_arg_refusal(session: Any, args: Dict[str, Any], schema: Optional[Dict[s
         if not text.strip():
             continue
         try:
+            # Every string is a whole value (an argument's, a list item's, a key): one made only
+            # of `.`, `..`, `/` or `~` is a directory whatever the argument is called.
             found = workspace.foreign_project_in_text(
-                text, own, scope=scope, exempt=lambda p: _is_own_target(session, p),
+                text, own, scope=scope, exempt=lambda p: _is_own_target(session, p), value=True,
                 path_arg=bool(_PATH_ARG_NAME.search(name)))
         except Exception:  # noqa: BLE001 - fail closed
             found = workspace.UNCHECKABLE
+        if found == workspace.BARE_DIRECTORY:
+            return BARE_PATH_REFUSAL.format(arg=_safe_arg(name))
         if found == workspace.WORKSPACE_ITSELF:
             return WORKSPACE_PATH_REFUSAL.format(arg=_safe_arg(name))
         if found == workspace.UNCHECKABLE:
@@ -2941,6 +3047,7 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
                            gated=requires, risk=rclass)
 
     approved = None
+    identity: Dict[str, Any] = {}           # the approval card's run-file block, when one was shown
     runs = execution.runs_target(rclass)
     if requires and int(getattr(session, "_approval_denials", 0) or 0) >= APPROVAL_DENIAL_LIMIT:
         # Denials of ANY class this turn (L7): a planted instruction must not be able to keep
@@ -3037,6 +3144,11 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
     # The tool's own time: from here (after any approval wait), minus the time the host spent
     # queueing for a server slot (`mcp_host.SLOT_WAIT_S`, W2-5).
     from . import mcp_host as _mcp_host
+    # The run file's approved identity and this project's scope go with the call as its `_meta`
+    # (never as an argument): the server re-hashes the file before it runs it (W25-4 follow-up).
+    call_meta = (await asyncio.to_thread(host_call_meta, session, qualified, args, identity)
+                 if _host_scoped(qualified) else None)
+    _meta_token = _mcp_host.CALL_META.set(call_meta)
     _slot_token = _mcp_host.SLOT_WAIT_S.set(0.0)
     t_tool = time.perf_counter()
     try:
@@ -3044,6 +3156,7 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
         slot_wait_s = _mcp_host.SLOT_WAIT_S.get()
     finally:
         _mcp_host.SLOT_WAIT_S.reset(_slot_token)
+        _mcp_host.CALL_META.reset(_meta_token)
     tool_ms = max(0.0, (time.perf_counter() - t_tool - slot_wait_s) * 1000)
     if not isinstance(res, dict):
         res = {"is_error": False, "text": str(res)}
