@@ -91,6 +91,21 @@ def check_not_retired(name: str, spec: Dict[str, Any]) -> None:
                 "from mcp.servers.json.")
 
 
+#: Told to every stdio server: how many seconds the host waits for one of its calls when the
+#: tool's manifest declares no timeout of its own (W4-4). A tool that waits on the target, such
+#: as x64dbg's BreakAndInspect, keeps its own wait below it, so its answer arrives before the
+#: host abandons the call.
+TOOL_TIMEOUT_ENV = "RETRACE_TOOL_TIMEOUT"
+
+
+def server_env(spec: Dict[str, Any]) -> Dict[str, str]:
+    """The environment a stdio server is started with: the catalogue's `env` (the SDK adds its
+    default safe variables), plus TOOL_TIMEOUT_ENV."""
+    env = {str(k): str(v) for k, v in (spec.get("env") or {}).items()}
+    env[TOOL_TIMEOUT_ENV] = str(int(spec.get("timeout") or getattr(config, "TOOL_CALL_TIMEOUT", 120)))
+    return env
+
+
 def resolve_stdio_command(spec: Dict[str, Any]) -> Tuple[str, List[str]]:
     """Turn a catalogue entry's `command`/`args` into something that will actually spawn.
 
@@ -350,7 +365,7 @@ class _Connection:
             command, args = resolve_stdio_command(self.spec)
             params = StdioServerParameters(
                 command=command, args=args,
-                env=self.spec.get("env"), cwd=self.spec.get("cwd"))
+                env=server_env(self.spec), cwd=self.spec.get("cwd"))
             async with stdio_client(params) as (read, write):
                 yield read, write
         elif transport in ("streamable-http", "http"):

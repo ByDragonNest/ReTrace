@@ -46,7 +46,8 @@
         ],
         "title": "driver_attack_surfaceArguments",
         "type": "object"
-      }
+      },
+      "path_is_target": true
     },
     {
       "name": "driver_imports_audit",
@@ -88,9 +89,9 @@
             "type": "boolean"
           },
           "limit": {
-            "default": 60,
-            "description": "IOCTLs per page (1-500).",
-            "maximum": 500,
+            "default": 30,
+            "description": "IOCTLs per page (1-100); a page also stops before the output cap, and says where.",
+            "maximum": 100,
             "minimum": 1,
             "title": "Limit",
             "type": "integer"
@@ -109,7 +110,8 @@
         ],
         "title": "list_ioctlsArguments",
         "type": "object"
-      }
+      },
+      "path_is_target": true
     }
   ]
 }

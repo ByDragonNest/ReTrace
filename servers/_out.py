@@ -25,15 +25,23 @@ __all__ = ["MARKER", "more", "page", "cap", "past_the_end", "names_pattern"]
 MARKER = "…(truncated: "
 
 
-def more(start: int, shown: int, total: Optional[int], unit: str = "items") -> str:
+def more(start: int, shown: int, total: Optional[int], unit: str = "items",
+         call: str = "call again") -> str:
     """The marker after `shown` items read from offset `start`. `total` None: the source did not
-    say how many there are (a 1.x Ghidra plugin page), so the marker says there may be more."""
+    say how many there are (a 1.x Ghidra plugin page), so the marker says there may be more.
+    `call`: what to call for the rest, when it is not this tool (a composite embedding a list)."""
     start, shown = max(0, int(start)), max(0, int(shown))
+    if not shown:
+        if total is not None and start >= int(total):
+            return past_the_end(start, int(total), unit)
+        # Nothing fitted (a time budget ran out first): the same offset, asked for less.
+        return (f"{MARKER}no {unit} shown from offset {start}; {call} with offset={start} "
+                "and a lower limit)")
     nxt = start + shown
-    span = f"{start + 1}-{nxt}" if shown else f"0 from offset {start}"
+    span = f"{start + 1}-{nxt}"
     if total is None:
-        return f"{MARKER}showing {span} {unit}; there may be more; call again with offset={nxt})"
-    return f"{MARKER}showing {span} of {int(total)} {unit}; call again with offset={nxt})"
+        return f"{MARKER}showing {span} {unit}; there may be more; {call} with offset={nxt})"
+    return f"{MARKER}showing {span} of {int(total)} {unit}; {call} with offset={nxt})"
 
 
 def past_the_end(offset: int, total: int, unit: str = "items") -> str:
@@ -42,14 +50,24 @@ def past_the_end(offset: int, total: int, unit: str = "items") -> str:
             "call again with a lower offset)")
 
 
-def page(items: Sequence[str], offset: int, limit: int, unit: str = "items") -> List[str]:
+def page(items: Sequence[str], offset: int, limit: int, unit: str = "items",
+         max_chars: int = 0) -> List[str]:
     """`items[offset:offset+limit]`, then the marker when items are left after them, or a note
-    when the offset is past the end. `items` is the whole list: the total is known."""
+    when the offset is past the end. `items` is the whole list: the total is known.
+    `max_chars`: the page also stops before its items reach that many characters (one item at
+    least), so a page never runs into the server's cap and loses its marker."""
     offset, limit = max(0, int(offset)), max(1, int(limit))
     total = len(items)
     chunk = list(items[offset:offset + limit])
     if not chunk and total and offset >= total:
         return [past_the_end(offset, total, unit)]
+    if max_chars:
+        size = 0
+        for i, item in enumerate(chunk):
+            size += len(item) + 1
+            if size > max_chars and i:
+                chunk = chunk[:i]
+                break
     if offset + len(chunk) < total:
         chunk.append(more(offset, len(chunk), total, unit))
     return chunk

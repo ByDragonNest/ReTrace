@@ -114,8 +114,9 @@ TargetPath = Annotated[str, Field(
 #: Every name `find_sink_imports(category=...)` accepts: the catalogue's classes and the older
 #: group names.
 CATEGORY_NAMES = tuple(sorted(set(_CAT.CLASSES) | set(_CAT.ALIASES)))
-#: The most exports list_exports returns per call.
-MAX_EXPORTS_PAGE = 2000
+#: The most exports list_exports returns per call. A page also stops before CAP, at a whole
+#: export, and its marker says where the next one starts.
+MAX_EXPORTS_PAGE = 500
 
 
 def _category_help() -> str:
@@ -499,7 +500,7 @@ def list_exports(path: TargetPath,
             return "No exports (not a DLL, or it exports by ordinal only, without names)."
         lines = [f"{len(exports)} export in {_name(os.path.basename(path))}:"]
         lines += _out.page([f"  {e['rva']:>12}  #{e['ordinal']:<5} {_name(e['name'])}"
-                            for e in exports], offset, limit, "exports")
+                            for e in exports], offset, limit, "exports", max_chars=CAP - 600)
         return _cap("\n".join(lines), "lower limit")
     if kind == "elf":
         syms = _elf_symbols(path)["exported"]
@@ -507,7 +508,7 @@ def list_exports(path: TargetPath,
             return "No exported symbols."
         return _cap(f"{len(syms)} exported symbols:\n"
                     + "\n".join(_out.page([f"  {_name(x)}" for x in syms], offset, limit,
-                                           "exports")), "lower limit")
+                                           "exports", max_chars=CAP - 600)), "lower limit")
     raise ToolError(f"unsupported format: {kind}. {_FORMATS}")
 
 

@@ -342,6 +342,8 @@ def extract_ioctls(path: str, strict: bool = True) -> Dict[str, Any]:
 # Tools
 # ---------------------------------------------------------------------------
 # The contracts of the vulnerability-path tools (W4-4): described, bounded arguments.
+#: The most IOCTLs list_ioctls returns per call (a page also stops before CAP).
+MAX_IOCTL_PAGE = 100
 DriverPath = Annotated[str, Field(
     min_length=1, max_length=4096,
     description="Absolute path of the driver's .sys file (local drive; a network path is "
@@ -354,8 +356,10 @@ Strict = Annotated[bool, Field(
 
 @mcp.tool()
 def list_ioctls(path: DriverPath, strict: Strict = True,
-                limit: Annotated[int, Field(ge=1, le=500,
-                                            description="IOCTLs per page (1-500).")] = 60,
+                limit: Annotated[int, Field(ge=1, le=MAX_IOCTL_PAGE,
+                                            description=f"IOCTLs per page (1-{MAX_IOCTL_PAGE}); "
+                                                        "a page also stops before the output "
+                                                        "cap, and says where.")] = 30,
                 offset: Annotated[int, Field(
                     ge=0, le=100_000,
                     description="IOCTLs to skip, in risk order: 0 first, then the offset a "
@@ -368,6 +372,13 @@ def list_ioctls(path: DriverPath, strict: Strict = True,
     more. Heuristic: a code is where to look, not a finding.
     Next: device_access_check on the driver's device name, then read the IRP_MJ_DEVICE_CONTROL
     routine in Ghidra for the high-risk codes."""
+    return _list_ioctls(path, strict, limit, offset)
+
+
+def _list_ioctls(path: str, strict: bool = True, limit: int = 30, offset: int = 0,
+                 call: str = "call again", max_chars: int = CAP) -> str:
+    """list_ioctls' answer; `call` names the tool a marker sends the model to (a composite that
+    embeds this list points at list_ioctls itself), `max_chars` the room the list has."""
     _require_readable(path)
     res = extract_ioctls(path, strict=strict)
     if "error" in res:
@@ -400,10 +411,13 @@ def list_ioctls(path: DriverPath, strict: Strict = True,
                      "combination: raw user-mode pointers accepted from a caller "
                      "with no access requirement.")
 
-    offset, limit = max(0, int(offset)), max(1, int(limit))
+    offset, limit = max(0, int(offset)), max(1, min(int(limit), MAX_IOCTL_PAGE))
     if offset >= len(ioctls):
         lines.append("\n" + _out.past_the_end(offset, len(ioctls), "IOCTLs"))
+    budget = max_chars - 1200 - sum(len(x) + 1 for x in lines)   # header, footer stay whole
+    shown = 0
     for d in ioctls[offset:offset + limit]:
+        before = len(lines)
         m_name, m_sev, m_desc = METHODS[d["method"]]
         a_name, a_sev, a_desc = ACCESS[d["access"]]
         tag = "🔴" if (d["method"] == 3 and d["access"] == 0) else (
@@ -416,14 +430,18 @@ def list_ioctls(path: DriverPath, strict: Strict = True,
         lines.append(f"   {a_name} — {a_desc}")
         if d["reasons"]:
             lines.append(f"   _evidence: {'; '.join(d['reasons'])}_")
-    shown = len(ioctls[offset:offset + limit])
+        budget -= sum(len(x) + 1 for x in lines[before:])
+        if budget < 0 and shown:          # this entry does not fit: the next page starts here
+            del lines[before:]
+            break
+        shown += 1
     if offset + shown < len(ioctls):
-        lines.append("\n" + _out.more(offset, shown, len(ioctls), "IOCTLs"))
+        lines.append("\n" + _out.more(offset, shown, len(ioctls), "IOCTLs", call=call))
 
     lines.append("\n---\n⚠ Heuristic extraction: confirm the codes by reading the dispatch "
                  "routine. A high-confidence candidate says where to look, it is not a "
                  "finding already demonstrated.")
-    return _out.cap("\n".join(lines), CAP, "lower limit")
+    return _out.cap("\n".join(lines), max_chars, "lower limit")
 
 
 @mcp.tool()
@@ -681,14 +699,16 @@ def find_installed_drivers(name_filter: str = "") -> str:
 def driver_attack_surface(path: DriverPath, strict: Strict = True) -> str:
     """START HERE when the target is or installs a kernel driver (.sys): the whole driver
     assessment in one call.
-    Returns: kernel imports by risk, the 30 riskiest IOCTL codes decoded, the device names, and
-    the reachability question spelled out (can a non-administrator open the device?).
-    Next: device_access_check on a device name as an unprivileged user; list_ioctls with an
-    offset for the codes past the first 30."""
+    Returns: kernel imports by risk, up to 30 of the riskiest IOCTL codes decoded, the device
+    names, and the reachability question spelled out (can a non-administrator open the device?).
+    Next: device_access_check on a device name as an unprivileged user; list_ioctls with the
+    offset the IOCTL marker names for the rest."""
     _require_readable(path)
     blocks = [f"# Driver attack surface: {one_line(os.path.basename(path), NAME_CAP)}\n",
               "## 1. Kernel imports\n" + _section(lambda: driver_imports_audit(path)),
-              "\n## 2. Exposed IOCTLs\n" + _section(lambda: list_ioctls(path, strict=strict, limit=30)),
+              "\n## 2. Exposed IOCTLs\n" + _section(lambda: _list_ioctls(
+                  path, strict=strict, limit=30, call="call list_ioctls",
+                  max_chars=CAP // 2)),          # room left for imports and devices
               "\n## 3. Device names\n" + _section(lambda: find_device_names(path, limit=15)),
               "\n## 4. Mandatory next step\n"
               "Run `device_access_check` on the device name, **as an unprivileged user**. "

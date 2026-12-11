@@ -619,6 +619,8 @@ def safe_post(endpoint: str, data: dict | str, _retry: bool = True) -> str:
 OUTPUT_CAP = 40000
 #: The largest page a listing tool returns.
 MAX_PAGE = 1000
+#: References decompile_callers reads to number a function's callers, the same on every page.
+CALLER_REFS_CAP = 2000
 #: An address as Ghidra and this bridge print it: hex, `0x` optional, an `ram:`-style space prefix
 #: optional (the same shape `_FROM_HEAD` reads in a reference line).
 ADDRESS_PATTERN = r"^[ \t]*(?:[A-Za-z_][A-Za-z0-9_]{0,31}:)?(?:0[xX])?[0-9a-fA-F]{1,16}[ \t]*$"
@@ -695,6 +697,8 @@ def _listing(endpoint: str, params: Dict[str, Any], offset: int, limit: int, uni
         size += len(line) + 1
         if size > OUTPUT_CAP - 300:
             more = True
+            if not kept:               # one line longer than the cap: shown cut, never skipped
+                kept.append(line[:OUTPUT_CAP - 600] + "…")
             break
         kept.append(line)
     if more:
@@ -1011,7 +1015,9 @@ def decompile_callers(name: FunctionName,
     Next: trace the sink's arguments back to an input source in that code; get_xrefs_to on a
     caller's address goes one level further up."""
     limit, offset = max(1, min(int(limit), 20)), max(0, int(offset))
-    fetch = min((offset + limit) * 4, 2000)
+    # Every page reads the same references (up to the cap), so the callers are numbered the same
+    # way on every call and an offset past the first page is never a dead end.
+    fetch = CALLER_REFS_CAP
     refs = safe_get("function_xrefs", {"name": name, "offset": 0, "limit": fetch})
     sites: List[Tuple[str, str]] = []
     seen_funcs = set()
@@ -1082,10 +1088,14 @@ def string_uses(substring: Annotated[str, Field(
         safe_get("strings", {"offset": 0, "limit": 2000, "filter": substring}))
     out = []
     deadline = time.monotonic() + COMPOSITE_BUDGET
-    for line in strings[offset:offset + limit]:
+    page = strings[offset:offset + limit]
+    done = 0                                  # strings of this page actually resolved
+    for line in page:
         if time.monotonic() + TIMEOUT > deadline:          # would overrun the budget
-            out.append(f"(stopped at the {COMPOSITE_BUDGET}s budget: lower `limit` or refine `substring`)")
+            out.append(f"(stopped at the {COMPOSITE_BUDGET}s budget after {done} strings: "
+                       "lower `limit` or refine `substring`)")
             break
+        done += 1
         m = _STRING_ADDR.match(line)
         if not m:
             out.append(line)
@@ -1098,9 +1108,8 @@ def string_uses(substring: Annotated[str, Field(
             refs = [f"(xrefs unavailable: {e})"]
         out.append(f"{line}\n    used at: {'; '.join(refs) if refs else '(no xref)'}")
     complete = not listed_more and len(strings) < 2000
-    if offset + limit < len(strings) or (not complete and strings[offset:offset + limit]):
-        out.append(_more(offset, len(strings[offset:offset + limit]),
-                         len(strings) if complete else None, "matching strings"))
+    if offset + done < len(strings) or (not complete and page):
+        out.append(_more(offset, done, len(strings) if complete else None, "matching strings"))
     if not out:
         return (f"No strings containing '{substring}'." if not strings else
                 f"No matching string at offset {offset}: there are {len(strings)}. Call again "

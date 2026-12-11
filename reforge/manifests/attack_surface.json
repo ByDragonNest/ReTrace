@@ -28,7 +28,8 @@
         ],
         "title": "attack_surface_summaryArguments",
         "type": "object"
-      }
+      },
+      "path_is_target": true
     },
     {
       "name": "find_sink_imports",
@@ -59,7 +60,8 @@
         ],
         "title": "find_sink_importsArguments",
         "type": "object"
-      }
+      },
+      "path_is_target": true
     },
     {
       "name": "input_vectors",
@@ -82,7 +84,8 @@
         ],
         "title": "input_vectorsArguments",
         "type": "object"
-      }
+      },
+      "path_is_target": true
     },
     {
       "name": "list_exports",
@@ -101,8 +104,8 @@
           },
           "limit": {
             "default": 100,
-            "description": "Exports per page (1-2000).",
-            "maximum": 2000,
+            "description": "Exports per page (1-500).",
+            "maximum": 500,
             "minimum": 1,
             "title": "Limit",
             "type": "integer"
@@ -121,7 +124,8 @@
         ],
         "title": "list_exportsArguments",
         "type": "object"
-      }
+      },
+      "path_is_target": true
     }
   ]
 }

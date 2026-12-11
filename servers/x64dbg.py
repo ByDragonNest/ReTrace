@@ -1758,6 +1758,11 @@ def WaitForBreak(timeout_seconds: int = 30, poll_interval_ms: int = 200) -> dict
                     "reached, or the process is waiting on input"}
 
 
+#: The most characters of one argument read as a string: 16 arguments stay well below the
+#: manifest's max_output_chars, so the JSON reply is never cut and stays parseable (W4-4).
+AS_STRING_CAP = 512
+
+
 @mcp.tool()
 def ReadCallArguments(count: Annotated[int, Field(
                           ge=1, le=16, description="Arguments to read (1-16).")] = 4,
@@ -1768,7 +1773,8 @@ def ReadCallArguments(count: Annotated[int, Field(
     call arguments by the platform calling convention, without stepping (x64: rcx, rdx, r8, r9,
     then [rsp+0x28]...; x86: [esp+4], [esp+8], ...).
     Returns: JSON with `arch`, `csp` and `arguments`: per argument its `index`, `value` and, when
-    it points to text, `as_string` (the path, command or buffer the sink received).
+    it points to text, `as_string` (the path, command or buffer the sink received; at most 512
+    characters, `as_string_truncated` when cut).
     Next: decide whether the attacker controls that value; x64dbg_state if the read fails."""
     dump = GetRegisterDump()
     if not isinstance(dump, dict):
@@ -1791,10 +1797,30 @@ def ReadCallArguments(count: Annotated[int, Field(
         entry = {"index": i + 1, "value": hex(v) if isinstance(v, int) else None}
         if as_strings and isinstance(v, int) and v:
             st = ReadStringSmart(hex(v))
-            if st.get("string"):
-                entry["as_string"] = st["string"]
+            text = st.get("string") if isinstance(st, dict) else None
+            if text:
+                text = str(text)
+                entry["as_string"] = text[:AS_STRING_CAP]
+                if len(text) > AS_STRING_CAP:
+                    entry["as_string_truncated"] = True
         out.append(entry)
     return {"arch": "x64" if x64 else "x86", "csp": hex(sp), "arguments": out}
+
+
+#: Seconds BreakAndInspect keeps for itself after its wait: setting and removing the breakpoint,
+#: reading the registers and the strings.
+BREAK_MARGIN = 20
+
+
+def break_wait_ceiling() -> int:
+    """The longest BreakAndInspect waits for its breakpoint: 90 s, and BREAK_MARGIN below the
+    host's timeout for this server's calls (RETRACE_TOOL_TIMEOUT, set by ReTrace's host; 120 s,
+    its default, when the server runs elsewhere), so its own answer beats the host's."""
+    try:
+        host = int(os.environ.get("RETRACE_TOOL_TIMEOUT", "") or 120)
+    except ValueError:
+        host = 120
+    return max(1, min(90, host - BREAK_MARGIN))
 
 
 @mcp.tool()
@@ -1809,7 +1835,8 @@ def BreakAndInspect(addr: Annotated[str, Field(
                                     "one.")] = True,
                     timeout_seconds: Annotated[int, Field(
                         ge=1, le=90,
-                        description="Seconds to wait for the breakpoint to be hit (1-90).")] = 30,
+                        description="Seconds to wait for the breakpoint to be hit (1-90; "
+                                    "lowered to stay under the host's timeout).")] = 30,
                     keep_breakpoint: Annotated[bool, Field(
                         description="Leave the breakpoint set afterwards (default: removed).")
                     ] = False) -> dict:
@@ -1820,7 +1847,7 @@ def BreakAndInspect(addr: Annotated[str, Field(
     when not hit, why (a timeout, the process ended, or a stop elsewhere) and no register values.
     Next: if an argument is attacker-controlled, record the observation; BreakAtApiAndInspect to
     break on an imported API by name instead of an address."""
-    timeout_seconds = max(1, min(int(timeout_seconds), 90))    # below the host's 120 s
+    timeout_seconds = max(1, min(int(timeout_seconds), break_wait_ceiling()))
     target = _vr_hexint(addr)
     if target is None:
         return {"error": f"invalid address: {addr}"}

@@ -14,8 +14,9 @@ confirmation path get this work (`CONTRACTS` below); nothing here asks it of any
 * Each manifest entry carries the server's advertised `input_schema` (equal, checked here) and a
   `max_output_chars` no lower than the server's own cap, so the host never cuts the marker off;
   the x64dbg composites carry an `output_schema` the host validates replies against.
-* The host fills a missing required `path` with the project's target (never for a parser) and
-  says so to the model.
+* The host fills a missing required `path` with the project's target only for a tool a shipped
+  manifest opts in (`path_is_target`) at a read class, and says so to the model without naming
+  the file.
 
 After changing a contracted tool's signature, refresh the manifests with
     python3 tests/test_tool_contracts.py --write
@@ -78,6 +79,9 @@ NO_PATH = {("reach", "clear_cache"), ("frida", "trace_sinks"), ("fuzz", "triage_
 MAX_DESCRIPTION = 1100
 #: The longest `max_output_chars` a contracted tool may declare.
 MAX_OUTPUT_CEILING = 40000
+#: Contracted tools with no per-tool ceiling: x64dbg_state has no cap of its own (its module list
+#: is the operator's choice), and a ceiling would cut its JSON mid-object.
+NO_CEILING = {("x64dbg", "x64dbg_state")}
 
 _MODULES: dict = {}
 
@@ -167,6 +171,9 @@ def test_max_output_chars_keeps_the_server_s_own_marker(server, tool):
     stores, so it must not cut the server's marker or what read_evidence pages through, W2-8),
     and at most MAX_OUTPUT_CEILING."""
     declared = _declared(server)[tool].get("max_output_chars")
+    if (server, tool) in NO_CEILING:
+        assert declared is None
+        return
     assert declared, (server, tool)
     assert _server_cap(server) <= declared <= MAX_OUTPUT_CEILING, (server, tool, declared)
 
@@ -409,37 +416,71 @@ def test_the_x64dbg_composites_replies_are_validated(tool, good, bad):
 
 
 # --------------------------------------------------------------------------- the host's path
-def test_remap_maps_path_aliases_and_fills_a_missing_path():
+def test_remap_maps_path_aliases_and_never_fills_a_path():
     from reforge import agent
 
     schema = {"properties": {"path": {}, "max_depth": {}}, "required": ["path"]}
     assert agent._remap_args({"binary": "/t"}, schema) == {"path": "/t"}
     assert agent._remap_args({"file_path": "/t", "max_depth": 3}, schema) == \
         {"max_depth": 3, "path": "/t"}
-    # An optional argument alone is not a guessed path.
+    # An optional argument alone is not a guessed path; nothing is filled here.
     assert agent._remap_args({"max_depth": 3}, schema) == {"max_depth": 3}
-    assert agent._remap_args({"max_depth": 3}, schema, "/proj/target.exe") == \
-        {"max_depth": 3, "path": "/proj/target.exe"}
-    assert agent._remap_args({}, schema, "/proj/target.exe") == {"path": "/proj/target.exe"}
-    # Given, it is kept; not required, nothing is filled; a declared alias stays the tool's.
-    assert agent._remap_args({"path": "/a"}, schema, "/t") == {"path": "/a"}
-    assert agent._remap_args({}, {"properties": {"path": {}}}, "/t") == {}
+    assert agent._remap_args({}, schema) == {}
     run = {"properties": {"target": {}, "spawn": {}}, "required": ["target"]}
-    assert agent._remap_args({"target": "/x"}, run, "/t") == {"target": "/x"}
-    # A tool with no `path` never gets one.
-    assert agent._remap_args({}, {"properties": {"name": {}}, "required": ["name"]}, "/t") == {}
+    assert agent._remap_args({"target": "/x"}, run) == {"target": "/x"}
 
 
-def test_a_parser_s_path_is_never_the_target(monkeypatch):
+def test_the_default_path_goes_in_only_for_a_required_missing_path():
+    from reforge import agent
+
+    schema = {"properties": {"path": {}, "max_depth": {}}, "required": ["path"]}
+    fill = agent._fill_default_path
+    assert fill({"max_depth": 3}, schema, "/proj/t.exe") == \
+        ({"max_depth": 3, "path": "/proj/t.exe"}, True)
+    assert fill({"path": "/a"}, schema, "/proj/t.exe") == ({"path": "/a"}, False)
+    assert fill({}, schema, "") == ({}, False)
+    assert fill({}, {"properties": {"path": {}}}, "/t") == ({}, False)
+    assert fill({}, {"properties": {"name": {}}, "required": ["name"]}, "/t") == ({}, False)
+
+
+@pytest.mark.parametrize("qualified,why", [
+    ("procmon__procmon_load_xml", "a parser: its path is an uploaded artifact"),
+    ("ghidra__rename_function", "write_or_patch"),
+    ("sbom__generate_sbom", "not opted in"),
+    ("sbom__cve_lookup", "network"),
+    ("fuzz__triage_crash", "dynamic_execution"),
+    ("thirdparty__scan_file", "unmanifested"),
+    ("reach__no_such_tool", "undeclared, refused"),
+])
+def test_no_default_path_outside_the_opted_in_read_tools(qualified, why):
     from reforge import agent
 
     s = SimpleNamespace(target_path="/proj/target.exe")
-    assert agent._default_path_for(s, "procmon__procmon_load_xml") == ""
+    assert agent._default_path_for(s, qualified) == "", why
+
+
+def test_the_opted_in_tools_get_the_target_and_are_reads_with_a_required_path():
+    from reforge import agent
+
+    s = SimpleNamespace(target_path="/proj/target.exe")
     assert agent._default_path_for(s, "reach__reachable_sinks") == "/proj/target.exe"
     assert agent._default_path_for(SimpleNamespace(target_path=""), "reach__build_cfg") == ""
+    opted = 0
+    for path in sorted(MANIFESTS.glob("*.json")):
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        for entry in manifest.get("tools", []):
+            if not entry.get("path_is_target"):
+                continue
+            opted += 1
+            server, tool = manifest["server"], entry["name"]
+            assert tool in CONTRACTS.get(server, ("", ()))[1], (server, tool)
+            assert entry["risk_class"] in ("safe_read", "sensitive_read"), (server, tool)
+            assert not entry.get("parser") and not entry.get("run_file_arg"), (server, tool)
+            assert "path" in _advertised(server)[tool].inputSchema["required"], (server, tool)
+    assert opted == 14
 
 
-def test_the_model_is_told_when_the_path_was_filled_in(monkeypatch, tmp_path):
+def test_the_model_is_told_when_the_path_was_filled_in(monkeypatch, tmp_path, caplog):
     from reforge import agent, config
     from reforge.llm import ToolCall
     from reforge.session import Session
@@ -477,13 +518,149 @@ def test_the_model_is_told_when_the_path_was_filled_in(monkeypatch, tmp_path):
     out = asyncio.run(agent._dispatch(s, Host(), Registry(), ToolCall("c1", tool, {}),
                                       offered={tool}))
     assert calls == [(tool, {"path": s.target_path})]
-    assert out["content"].startswith("(No `path` was given: ReTrace used the project's target, "
-                                     "target.exe.")
-    calls.clear()
-    out = asyncio.run(agent._dispatch(s, Host(), Registry(),
-                                      ToolCall("c2", tool, {"path": s.target_path}),
-                                      offered={tool}))
-    assert calls == [(tool, {"path": s.target_path})] and "No `path`" not in out["content"]
+    assert out["content"].startswith("(No `path` was given: ReTrace used the project's target "
+                                     "file.")
+    # The note sits outside the untrusted frame: it names no file.
+    assert "target.exe" not in out["content"].split("\n")[0]
+    for i, args in enumerate(({"path": s.target_path}, {"binary_file": s.target_path},
+                              {"pth": s.target_path})):
+        calls.clear()
+        caplog.clear()
+        with caplog.at_level("INFO"):
+            out = asyncio.run(agent._dispatch(s, Host(), Registry(),
+                                              ToolCall(f"c{i + 2}", tool, args), offered={tool}))
+        assert calls == [(tool, {"path": s.target_path})], args
+        assert "No `path`" not in out["content"], args
+        assert "path defaulted" not in caplog.text, args
+
+
+# --------------------------------------------------------------------------- fix round
+def test_a_zero_item_marker_never_loops():
+    out = _out()
+    assert out.more(5, 0, 5, "functions").startswith("(offset 5 is past the end")
+    marker = out.more(5, 0, None, "strings")
+    assert marker.startswith(out.MARKER) and "offset=5 and a lower limit" in marker
+    assert out.more(0, 3, 9, "IOCTLs", call="call list_ioctls").endswith(
+        "call list_ioctls with offset=3)")
+
+
+def test_a_page_stops_before_its_character_budget():
+    out = _out()
+    items = [f"  {'x' * 90} {i}" for i in range(500)]
+    lines = out.page(items, 0, 500, "exports", max_chars=2000)
+    assert sum(len(x) + 1 for x in lines[:-1]) <= 2000
+    nxt = len(lines) - 1
+    assert lines[-1].endswith(f"call again with offset={nxt})") and "of 500 exports" in lines[-1]
+    assert out.page(["y" * 5000], 0, 10, max_chars=100) == ["y" * 5000]   # one item at least
+
+
+@pytest.mark.parametrize("server,names", [
+    ("frida", lambda m: m.TRACE_CATEGORY_NAMES),
+    ("attack_surface", lambda m: m.CATEGORY_NAMES),
+])
+def test_catalogue_names_are_plain_identifiers(server, names):
+    """The pattern escapes them anyway; a name outside [a-z0-9_] would still be a surprise in a
+    schema a model reads."""
+    for name in names(_module(server)):
+        assert re.fullmatch(r"[a-z0-9_]+", name), name
+
+
+def test_a_long_1x_line_is_shown_cut_never_skipped(monkeypatch):
+    bridge = _ghidra(monkeypatch, _Plugin("v1", {("GET", "imports"): "x" * 50000 + " -> 0"}))
+    lines = bridge.list_imports(limit=1)
+    assert len(lines[0]) < bridge.OUTPUT_CAP and lines[0].startswith("xxx")
+
+
+def test_string_uses_counts_what_it_resolved_before_the_budget(monkeypatch):
+    strings = "\n".join(f'0040{i:04x}: "cmd {i}"' for i in range(5))
+    bridge = _ghidra(monkeypatch, _Plugin("v1", {("GET", "strings"): strings,
+                                                  ("GET", "xrefs_to"): "From 00401234 in f [DATA]"}))
+    ticks = iter([0, 0, 0, 10 ** 6, 10 ** 6, 10 ** 6])
+    monkeypatch.setattr(bridge, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    out = bridge.string_uses.fn(substring="cmd", limit=5)
+    assert "stopped at the" in out and "after 2 strings" in out
+    assert out.splitlines()[-1] == ("…(truncated: showing 1-2 of 5 matching strings; call again "
+                                    "with offset=2)")
+
+
+def test_decompile_callers_numbers_callers_the_same_on_every_page(monkeypatch):
+    refs = "\n".join(f"From {0x401000 + i:08x} in caller{i} [UNCONDITIONAL_CALL]"
+                     for i in range(30))
+    plugin = _Plugin("v1", {("GET", "function_xrefs"): refs,
+                            ("GET", "decompile_function"): "void f(){}"})
+    bridge = _ghidra(monkeypatch, plugin)
+    out = bridge.decompile_callers.fn(name="strcpy", limit=3, offset=24)
+    assert out.startswith("# Callers of 'strcpy': caller24 @")
+    assert "showing 25-27 of 30 calling functions; call again with offset=27" in out
+    fetched = [p["limit"] for m, path, p in plugin.calls if path == "function_xrefs"]
+    assert fetched == [bridge.CALLER_REFS_CAP]
+
+
+def test_the_driver_composite_points_its_marker_at_list_ioctls(monkeypatch, tmp_path):
+    driver = _module("driver")
+    sys_file = tmp_path / "d.sys"
+    sys_file.write_bytes(b"MZ")
+    codes = [{"hex": f"0x{0x222000 + 4 * i:08X}", "method": 3, "access": 0, "confidence": 0.9,
+              "custom_device_type": True, "device_type_hex": "0x0022", "function": 0x800 + i,
+              "reasons": ["compared in a dispatch switch"]} for i in range(200)]
+    monkeypatch.setattr(driver, "extract_ioctls", lambda path, strict=True: {
+        "ioctls": [dict(c) for c in codes], "device_types": [(0x22, 200)]})
+    monkeypatch.setattr(driver, "driver_imports_audit", lambda path: "imports")
+    monkeypatch.setattr(driver, "find_device_names", lambda path, limit=15: "devices")
+    report = driver.driver_attack_surface(str(sys_file))
+    marker = [x for x in report.splitlines() if x.startswith(driver._out.MARKER)]
+    assert len(marker) == 1 and "call again" not in report, marker
+    assert re.search(r"of 200 IOCTLs; call list_ioctls with offset=\d+\)$", marker[0])
+    assert "## 4. Mandatory next step" in report      # the IOCTL list left the rest room
+    page = driver.list_ioctls(str(sys_file), limit=100)
+    assert len(page) <= driver.CAP
+    marker = [x for x in page.splitlines() if x.startswith(driver._out.MARKER)]
+    assert marker and "of 200 IOCTLs; call again with offset=" in marker[0]
+
+
+def _x64(monkeypatch, text):
+    x64 = _module("x64dbg")
+    dump = {"rcx": "0x1000", "rdx": "0x2000", "r8": "0x3000", "r9": "0x4000", "rsp": "0x14fe00"}
+    monkeypatch.setattr(x64, "GetRegisterDump", lambda: dump)
+    monkeypatch.setattr(x64, "_vr_read_ptr", lambda addr, size: 0x5000)
+    monkeypatch.setattr(x64, "ReadStringSmart", lambda addr, max_len=256: {"string": text})
+    return x64
+
+
+def test_read_call_arguments_caps_each_string_and_stays_valid_json(monkeypatch):
+    from reforge import mcp_manifest
+
+    x64 = _x64(monkeypatch, "C:\\" + "A" * 5000)
+    reply = x64.ReadCallArguments(count=16)
+    text = json.dumps(reply, indent=2)
+    assert len(text) < _declared("x64dbg")["ReadCallArguments"]["max_output_chars"]
+    assert all(len(a["as_string"]) == x64.AS_STRING_CAP and a["as_string_truncated"]
+               for a in reply["arguments"])
+    mcp_manifest.validate_against(_declared("x64dbg")["ReadCallArguments"]["output_schema"],
+                                  json.loads(text), direction="result", tool="ReadCallArguments")
+    short = _x64(monkeypatch, "cmd.exe").ReadCallArguments(count=2)
+    assert short["arguments"][0]["as_string"] == "cmd.exe"
+    assert "as_string_truncated" not in short["arguments"][0]
+
+
+@pytest.mark.parametrize("env,ceiling", [(None, 90), ("120", 90), ("60", 40), ("15", 1),
+                                         ("junk", 90)])
+def test_break_and_inspect_waits_less_than_the_host(monkeypatch, env, ceiling):
+    x64 = _module("x64dbg")
+    if env is None:
+        monkeypatch.delenv("RETRACE_TOOL_TIMEOUT", raising=False)
+    else:
+        monkeypatch.setenv("RETRACE_TOOL_TIMEOUT", env)
+    assert x64.break_wait_ceiling() == ceiling
+
+
+def test_the_host_tells_each_server_its_call_timeout(monkeypatch):
+    from reforge import config, mcp_host
+
+    monkeypatch.setattr(config, "TOOL_CALL_TIMEOUT", 75)
+    assert mcp_host.server_env({}) == {"RETRACE_TOOL_TIMEOUT": "75"}
+    assert mcp_host.server_env({"env": {"A": 1}, "timeout": 300}) == \
+        {"A": "1", "RETRACE_TOOL_TIMEOUT": "300"}
 
 
 if __name__ == "__main__":

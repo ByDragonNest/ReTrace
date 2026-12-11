@@ -55,7 +55,11 @@
                   ]
                 },
                 "as_string": {
-                  "type": "string"
+                  "type": "string",
+                  "maxLength": 512
+                },
+                "as_string_truncated": {
+                  "type": "boolean"
                 }
               }
             }
@@ -86,7 +90,7 @@
           },
           "timeout_seconds": {
             "default": 30,
-            "description": "Seconds to wait for the breakpoint to be hit (1-90).",
+            "description": "Seconds to wait for the breakpoint to be hit (1-90; lowered to stay under the host's timeout).",
             "maximum": 90,
             "minimum": 1,
             "title": "Timeout Seconds",
@@ -322,7 +326,11 @@
                   ]
                 },
                 "as_string": {
-                  "type": "string"
+                  "type": "string",
+                  "maxLength": 512
+                },
+                "as_string_truncated": {
+                  "type": "boolean"
                 }
               }
             }
@@ -397,7 +405,6 @@
       "risk_class": "sensitive_read",
       "capability": "Reads whether the debuggee is alive, running or paused, with its registers and threads when paused. The debuggee does not run.",
       "cost": "medium",
-      "max_output_chars": 30000,
       "output_schema": {
         "type": "object",
         "required": [
