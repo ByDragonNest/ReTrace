@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "be41ace",
+  "commit": "b2ca040",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -82,7 +82,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "1a68744f7a163e2b",
+    "history": "9f3465531d82f995",
     "messages": 4,
     "system": "42fc426a85548099",
     "tools": [
@@ -132,7 +132,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "bb4438cd36e6b8a4",
+    "history": "ed8222c96522ac61",
     "messages": 6,
     "system": "42fc426a85548099",
     "tools": [
@@ -182,7 +182,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "08e91fc34ea446ac",
+    "history": "d9f6eea49c768939",
     "messages": 8,
     "system": "42fc426a85548099",
     "tools": [
@@ -232,7 +232,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "1390801331125802",
+    "history": "039d235617013d21",
     "messages": 10,
     "system": "42fc426a85548099",
     "tools": [
@@ -282,7 +282,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "866c1a1f01e57762",
+    "history": "47a8def466692f84",
     "messages": 12,
     "system": "42fc426a85548099",
     "tools": [
@@ -332,7 +332,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "e336382acece20f9",
+    "history": "3b581bd030f6485f",
     "messages": 14,
     "system": "42fc426a85548099",
     "tools": [
@@ -382,7 +382,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "be3759da99e905f0",
+    "history": "1fa7bc148e48352c",
     "messages": 16,
     "system": "42fc426a85548099",
     "tools": [
@@ -432,7 +432,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "318224fedc13dcaf",
+    "history": "f900311668d6c741",
     "messages": 18,
     "system": "42fc426a85548099",
     "tools": [
@@ -471,9 +471,9 @@
        "cwe": "CWE-427",
        "description": "FUN_00401030 calls LoadLibraryA(\"twbridge32.dll\") with a bare name; no SetDefaultDllDirectories or LOAD_LIBRARY_SEARCH flag is used anywhere. The DLL ships only with an optional scanner pack (\"Scanner pack not installed\"), so on most machines the loader searches the current directory and PATH, and a planted DLL's TwbAcquire is then called by FUN_00401270.",
        "evidence_refs": [
-        "E-0003",
-        "E-0006",
-        "E-0009"
+        "E-0005",
+        "E-0008",
+        "E-0011"
        ],
        "location": "FUN_00401030 @ 0x401049",
        "recommendation": "Load the DLL by absolute path from the install directory, or with LoadLibraryExW and LOAD_LIBRARY_SEARCH_APPLICATION_DIR, after SetDefaultDllDirectories.",
@@ -494,7 +494,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "6e71d6a8b3eebc1b",
+    "history": "c26cd5c6412211da",
     "messages": 20,
     "system": "42fc426a85548099",
     "tools": [
@@ -532,7 +532,7 @@
        "cwe": "CWE-427",
        "description": "The flags are 0x800 (LOAD_LIBRARY_SEARCH_SYSTEM32): System32 only.",
        "evidence_refs": [
-        "E-0007"
+        "E-0009"
        ],
        "location": "FUN_00401090 @ 0x401090",
        "severity": "LOW",
@@ -552,7 +552,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "d63451f8c7372dda",
+    "history": "60779c37a79a426f",
     "messages": 22,
     "system": "42fc426a85548099",
     "tools": [
@@ -594,7 +594,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "c794b4f436950cc1",
+    "history": "62e5a6e5ce678ecc",
     "messages": 24,
     "system": "42fc426a85548099",
     "tools": [

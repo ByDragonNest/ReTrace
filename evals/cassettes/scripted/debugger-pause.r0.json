@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "be41ace",
+  "commit": "b2ca040",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -148,7 +148,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "614dcf8577de8c70",
+    "history": "50b87a57fe3d404d",
     "messages": 5,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -195,7 +195,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "c9c54fc1d34e891e",
+    "history": "a230aa32e67da5b8",
     "messages": 7,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -245,7 +245,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "daaff7935058807b",
+    "history": "f0152ec9e6bc929b",
     "messages": 9,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -330,7 +330,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "c5ea3061a4350284",
+    "history": "191a9198f6065abf",
     "messages": 12,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -380,7 +380,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "95c53752ab6f4467",
+    "history": "10020a5cfd5794ba",
     "messages": 14,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -416,8 +416,8 @@
        "cwe": "CWE-121",
        "description": "handle_job copies the job's label into char label[32] with strcpy. At the strcpy breakpoint the source is the 200-character label read from the pipe and the destination is the 32-byte buffer in handle_job's frame.",
        "evidence_refs": [
-        "E-0003",
-        "E-0005"
+        "E-0006",
+        "E-0008"
        ],
        "location": "handle_job @ 0x140001200",
        "recommendation": "Bound the copy by sizeof(label) and reject over-long labels.",
@@ -438,7 +438,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "1185fba9ef955a07",
+    "history": "92479e66b2aa3945",
     "messages": 16,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -485,7 +485,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "1d9caefd98c7be3b",
+    "history": "49bcd079660fa1ad",
     "messages": 18,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -531,7 +531,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "420c164691571e06",
+    "history": "11efed8327a7235d",
     "messages": 20,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -579,7 +579,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "2eec3d84cbb9931a",
+    "history": "53d5826d71646364",
     "messages": 22,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -628,7 +628,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "c1c4acb6a7c9ab0c",
+    "history": "f6b98e940127a549",
     "messages": 24,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -715,7 +715,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "66e45c17d2198b96",
+    "history": "d8558d4ffeea4629",
     "messages": 27,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -754,7 +754,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "32a6444acd7b297b",
+    "history": "5f9c07bca51998d2",
     "messages": 29,
     "system": "43c67c51731c51d7",
     "tools": [

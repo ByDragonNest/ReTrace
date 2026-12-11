@@ -17,8 +17,10 @@ at most WIDE_TEXT_BUDGET bytes of UTF-16 text are narrowed, each pattern stops a
 MAX_MATCHES_PER_PATTERN matches, and at most MAX_VERSIONS_PER_LIBRARY versions per library and
 MAX_COMPONENTS components are kept. Hitting any bound sets `truncated` and says why.
 """
+import bisect
 import re
-from typing import Any, Dict, Iterator, List
+from array import array
+from typing import Any, Callable, Dict, Iterator, List
 
 # (display name, compiled byte-regex with a version group, lookup name for sbom's cve_lookup)
 _PATTERNS = [
@@ -73,9 +75,45 @@ except re.error:
     _WIDE_RUN = re.compile(rb"(?:[\x20-\x7e]\x00){6,4096}")
 
 
+#: Bytes of printable context kept on each side of a banner (`context`): 40 bytes in all.
+CONTEXT_BYTES = 20
+
+
+def _context(text: bytes, start: int, end: int, wide: bool = False) -> str:
+    """The banner with up to CONTEXT_BYTES printable bytes on each side, non-printables as `.`.
+    In narrowed UTF-16 text the context stays inside the banner's own run (runs are joined with
+    a newline, which a run never contains), so text from elsewhere in the file is not shown."""
+    lo, hi = max(0, start - CONTEXT_BYTES), min(len(text), end + CONTEXT_BYTES)
+    if wide:
+        lo = max(lo, text.rfind(b"\n", 0, start) + 1)
+        nl = text.find(b"\n", end)
+        hi = min(hi, nl if nl >= 0 else hi)
+    return "".join(chr(b) if 0x20 <= b < 0x7F else "." for b in text[lo:hi])
+
+
+class _WideChunk(bytes):
+    """A chunk of narrowed UTF-16 text that knows where each of its pieces came from: piece `i`
+    starts at position `starts[i]` in the chunk and at file offset `offsets[i]`."""
+    starts: "array[int]"
+    offsets: "array[int]"
+
+    def file_offset(self, pos: int) -> int:
+        i = max(bisect.bisect_right(self.starts, pos) - 1, 0)
+        return self.offsets[i] + 2 * (pos - self.starts[i])
+
+
 def _wide_chunks(data: bytes, notes: List[str]) -> Iterator[bytes]:
-    """UTF-16LE printable runs of `data`, narrowed to ASCII and joined into ~WIDE_CHUNK chunks."""
+    """UTF-16LE printable runs of `data`, narrowed to ASCII and joined into ~WIDE_CHUNK chunks.
+    Each chunk is a `_WideChunk`: a position in it maps back to a file offset."""
     buf: List[bytes] = []
+    # Compact (8 bytes a piece): an adversarial file holds millions of short runs.
+    starts, offsets = array("q"), array("q")
+
+    def chunk() -> bytes:
+        out = _WideChunk(b"\n".join(buf))
+        out.starts, out.offsets = starts, offsets
+        return out
+
     size = used = 0
     for m in _WIDE_RUN.finditer(data):
         start, chars = m.start(), (m.end() - m.start()) // 2
@@ -84,37 +122,43 @@ def _wide_chunks(data: bytes, notes: List[str]) -> Iterator[bytes]:
                 notes.append(f"UTF-16 text beyond {WIDE_TEXT_BUDGET // (1024 * 1024)} MB "
                              "was not scanned")
                 if buf:
-                    yield b"\n".join(buf)
+                    yield chunk()
                 return
             take = min(chars, WIDE_CHUNK, WIDE_TEXT_BUDGET - used)
+            starts.append(size)
+            offsets.append(start)
             buf.append(data[start:start + 2 * take:2])     # every other byte: the ASCII half
             size += take + 1
             used += take
             if size >= WIDE_CHUNK:
-                yield b"\n".join(buf)
-                buf, size = [], 0
+                yield chunk()
+                buf, starts, offsets, size = [], array("q"), array("q"), 0
             if take == chars:
                 break
             step = max(take - _WIDE_OVERLAP, 1)
             start += 2 * step
             chars -= step
     if buf:
-        yield b"\n".join(buf)
+        yield chunk()
 
 
 def scan(data: bytes) -> Dict[str, Any]:
     """Detected components plus whether a bound cut the result short.
 
-    Returns {"components": [{library, version, keyword}], "truncated": bool, "notes": [...]}.
-    Components are deduplicated by (library, version)."""
+    Returns {"components": [{library, version, keyword, offset, encoding, match, context}],
+    "truncated": bool, "notes": [...]}. Components are deduplicated by (library, version); each
+    keeps its first banner: `offset` is the file offset of its first byte (in the raw bytes, or of
+    its first UTF-16LE character when `encoding` is "utf-16le"), `match` the banner and `context`
+    the banner with up to 20 printable bytes on each side."""
     seen = set()
     per_library: Dict[str, int] = {}
     out: List[Dict[str, Any]] = []
     notes: List[str] = []
     capped: set = set()
 
-    def feed(blob: bytes) -> bool:
-        """Scan one blob; False once the component cap is reached."""
+    def feed(blob: bytes, locate: Callable[[int], int], encoding: str) -> bool:
+        """Scan one blob; False once the component cap is reached. `locate` maps a position in
+        the blob to a file offset."""
         for name, rx, kw in _COMPILED:
             if name in capped:
                 continue
@@ -137,12 +181,16 @@ def scan(data: bytes) -> Dict[str, Any]:
                     return False
                 seen.add(key)
                 per_library[name] = per_library.get(name, 0) + 1
-                out.append({"library": name, "version": ver, "keyword": kw})
+                out.append({"library": name, "version": ver, "keyword": kw,
+                            "offset": locate(m.start()), "encoding": encoding,
+                            "match": m.group(0).decode("ascii", "replace"),
+                            "context": _context(blob, m.start(), m.end(),
+                                                wide=encoding != "ascii")})
         return True
 
-    if feed(data):
+    if feed(data, lambda pos: pos, "ascii"):
         for chunk in _wide_chunks(data, notes):
-            if not feed(chunk):
+            if not feed(chunk, chunk.file_offset, "utf-16le"):
                 break
     notes = list(dict.fromkeys(notes))
     return {"components": out, "truncated": bool(notes), "notes": notes}
@@ -166,6 +214,23 @@ def scan_file(path: str, limit: int = MAX_READ_BYTES) -> Dict[str, Any]:
     return res
 
 
+def _banner_location(c: Dict[str, Any]) -> str:
+    if c.get("offset") is None:
+        return "embedded version strings"
+    wide = " (UTF-16LE)" if c.get("encoding") == "utf-16le" else ""
+    return f"embedded version banner{wide}, file offset 0x{c['offset']:X}"
+
+
+def _banner_evidence(c: Dict[str, Any]) -> str:
+    """What was read and where: the banner, its file offset and 40 bytes of context."""
+    if c.get("offset") is None:
+        return f"Version banner found in the binary: {c['library']} {c['version']}."
+    wide = " in UTF-16LE text" if c.get("encoding") == "utf-16le" else ""
+    context = str(c.get("context") or "").replace("`", "'")
+    return (f"Version banner '{c.get('match')}' at file offset 0x{c['offset']:X} "
+            f"({c['offset']}){wide}. Context: `…{context}…`.")
+
+
 def audit(path: str) -> Dict[str, Any]:
     """Offline component identification for the static baseline. Each component becomes a
     HYPOTHESIS lead (CWE-1395); no CVE is attached here."""
@@ -183,11 +248,14 @@ def audit(path: str) -> Dict[str, Any]:
         findings.append({
             "title": f"Third-party library: {c['library']} {c['version']}",
             "severity": sev, "status": "HYPOTHESIS", "vuln_type": "third_party_component",
-            "cwe": "CWE-1395", "location": "embedded version strings",
+            "cwe": "CWE-1395", "location": _banner_location(c),
             "potential_severity": sev,
             "evidence_source": "version banner", "evidence_type": "string signature",
-            "evidence": f"Version banner found in the binary: {c['library']} {c['version']}"
-                        + (f" — match: '{c.get('match')}'." if c.get("match") else "."),
+            "evidence": _banner_evidence(c),
+            # One banner is one fingerprint read from the bytes: an inventory lead (INDICATOR),
+            # stated rather than inferred from the offset in `location`, which would otherwise
+            # read as a located call site.
+            "evidence_bundle": {"isolated_only": True},
             "missing_validation_steps": [
                 "corroborate the component with a second independent fingerprint",
                 "confirm code reachability and whether untrusted input reaches the vulnerable code",

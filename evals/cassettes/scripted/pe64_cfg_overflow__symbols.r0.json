@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "be41ace",
+  "commit": "b2ca040",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -82,7 +82,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "3b950207bb60e78c",
+    "history": "2a72ea66d9d9033d",
     "messages": 4,
     "system": "42fc426a85548099",
     "tools": [
@@ -132,7 +132,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "e4292ef4838be87e",
+    "history": "05f640333b27f669",
     "messages": 6,
     "system": "42fc426a85548099",
     "tools": [
@@ -182,7 +182,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "e62ce555d43f56bc",
+    "history": "254eb126d1fe05b2",
     "messages": 8,
     "system": "42fc426a85548099",
     "tools": [
@@ -232,7 +232,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "f4abe4a1da52cf21",
+    "history": "516fdf9a504eb70e",
     "messages": 10,
     "system": "42fc426a85548099",
     "tools": [
@@ -282,7 +282,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "63d1e61908302bc8",
+    "history": "acd3ee87929723fc",
     "messages": 12,
     "system": "42fc426a85548099",
     "tools": [
@@ -332,7 +332,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "6cccad3313888186",
+    "history": "6dca87abae70aeee",
     "messages": 14,
     "system": "42fc426a85548099",
     "tools": [
@@ -382,7 +382,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "143541d073dd0ee5",
+    "history": "f302cb4bf955b19c",
     "messages": 16,
     "system": "42fc426a85548099",
     "tools": [
@@ -432,7 +432,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "a8eb0aca7e59737f",
+    "history": "d2b2af2c1a8bd8ff",
     "messages": 18,
     "system": "42fc426a85548099",
     "tools": [
@@ -471,10 +471,10 @@
        "cwe": "CWE-121",
        "description": "conf_load reads agent.conf lines of up to 511 bytes and conf_apply passes the value of \"proxy\" to conf_set_proxy, which copies it with strcpy into a 64-byte stack buffer before any length check. conf_prepare_dir creates the settings directory with an SDDL granting BUILTIN\\Users write access, so a local user controls the overflowing value.",
        "evidence_refs": [
-        "E-0003",
-        "E-0004",
-        "E-0007",
-        "E-0009"
+        "E-0005",
+        "E-0006",
+        "E-0009",
+        "E-0011"
        ],
        "location": "conf_set_proxy @ 0x14000128b",
        "recommendation": "Bound the copy by the destination size (strncpy_s with _TRUNCATE, or reject values longer than the buffer), and restrict the directory's DACL to administrators.",
@@ -495,7 +495,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "ce992300090d516e",
+    "history": "4942ed749396f370",
     "messages": 20,
     "system": "42fc426a85548099",
     "tools": [
@@ -533,7 +533,7 @@
        "cwe": "CWE-121",
        "description": "strncpy_s bounded by 0x30 with _TRUNCATE, then a 0x30-byte memcpy into a 0x30 field.",
        "evidence_refs": [
-        "E-0008"
+        "E-0010"
        ],
        "location": "conf_set_display_name @ 0x1400011c0",
        "severity": "LOW",
@@ -553,7 +553,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "6afcb2e862c5c7e8",
+    "history": "95e4f3ec0ea87243",
     "messages": 22,
     "system": "42fc426a85548099",
     "tools": [
@@ -595,7 +595,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "db8dee88db878ecd",
+    "history": "3387debfacd7d5ce",
     "messages": 24,
     "system": "42fc426a85548099",
     "tools": [

@@ -24,7 +24,7 @@ ground truth. No LLM, no MCP server, no network.
 - anything LLM-orchestrated: token counts, cost and per-model latency are structurally zero in
   this report because nothing on this path calls a model. The fields are in the schema so that
   path can be added without changing the format;
-- real-world precision. The corpus is 50 synthetic fixtures (29 binaries, 21 traces). A score of
+- real-world precision. The corpus is 52 synthetic fixtures (31 binaries, 21 traces). A score of
   1.000 on it means "on
   these known inputs the analyzers report exactly the right things", **not** "ReTrace is precise".
   Treat it as a regression gate, not as evidence of product quality. Per-class numbers rest on
@@ -69,6 +69,7 @@ mitigations all map to CWE-693 — and the full title is too brittle.
 | `pe_unhardened.exe` | every DllCharacteristics bit clear, relocations stripped |
 | `pe_vulnerable_components.exe` | EOL OpenSSL banner + MD5/RC4 **API symbols** |
 | `pe_patched_components.exe` | the patched half of the pair: current OpenSSL, modern primitives |
+| `pe_component_utf16_banner.exe` / `pe_component_utf16_prose.exe` | a version banner only in UTF-16LE text, cited at its file offset; the name without a version is not a component |
 | `pe_crypto_word_in_prose.exe` | anti-FP: "MD5" and "SHA-1" in user-facing prose, no crypto API |
 | `pe_compressed_resources.exe` | anti-FP: high-entropy `.rsrc` + normal imports is an installer |
 | `pe_packed.exe` | two corroborating signals: high-entropy code *and* a 2-import table |
@@ -420,12 +421,26 @@ analyzers before and after the slice.
 | slice | fixtures | before | after |
 |---|---|---|---|
 | 1. .NET silence | `pe_dotnet_il_only.exe`, `pe_dotnet_mixed_mode.exe`, `pe32_dotnet_il_only_no_aslr.exe` | 5 FP (/GS, CFG, SafeSEH on IL-only images), hardening precision 0.930 | 0 FP |
+| 2. evidence offsets | `pe_component_utf16_banner.exe`, `pe_component_utf16_prose.exe` | evidence located 0.235 (23 of 98 findings) | **0.898** (88 of 98) |
 
 **1. .NET silence.** `hardening.clr_header` reads the COM descriptor directory and believes it
 only when it is a whole COR20 header (`cb` = 72). With `COMIMAGE_FLAGS_ILONLY` set the image has
 no compiler-emitted native code, so /GS, CFG and SafeSEH are listed as not applicable (with the
 header's flags and file offset), never as absent; DEP, ASLR, high-entropy ASLR and the signature
 are audited as before. A mixed-mode (C++/CLI) assembly is audited as native code.
+
+**2. Evidence offsets.** A finding says where it was read. Every PE mitigation gap names the
+field, its value and its file offset (`DllCharacteristics=0x0000 at file offset 0xDE: NX_COMPAT
+(0x0100) is clear`; the LOAD_CONFIG or SECURITY data directory entry, or the LoadConfig field read);
+every ELF gap names the program header (`PT_GNU_STACK p_flags=0x7 (RWX) at phdr[1], file offset
+0x78`), the `e_type` or the table it searched; a component names the banner's file offset (of its
+first UTF-16 character for a UTF-16LE banner) and 40 bytes of context from the banner's own run.
+Locations say `file offset 0x..`, never `@ 0x..`, which reads as a call site. A component
+finding states its bundle (`isolated_only`), so the offset cannot lift it above the inventory
+INDICATOR it was before. The new summary metric **evidence located** (findings whose evidence
+names a file offset, RVA, program header or trace event, over all findings) is gated: it may not
+fall. What is not located is honest: the ELF canary and FORTIFY gaps are absences over the whole
+file, and packing is a property of the image.
 
 ## Adding a fixture
 

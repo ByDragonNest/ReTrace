@@ -84,3 +84,114 @@ def test_a_com_descriptor_that_is_not_a_cor20_header_silences_nothing(tmp_path):
     res = hardening.audit(str(_write(tmp_path, bytes(data))))
     assert {"hardening/stack-canary-gs", "hardening/control-flow-guard"} <= _keys(res)
     assert "managed" not in res["profile"]
+
+
+# --------------------------------------------------------------------------- slice 2: offsets
+def _hex_after(text: str, marker: str) -> int:
+    import re
+    m = re.search(re.escape(marker) + r"0x([0-9A-F]+)", text)
+    assert m, (marker, text)
+    return int(m.group(1), 16)
+
+
+def test_pe_mitigation_gaps_name_the_field_its_value_and_its_offset(tmp_path):
+    from reforge import hardening, leads
+    data = synth.build_pe(synth.PESpec(dll_characteristics=synth.UNHARDENED,
+                                       relocs_stripped=True, sections=list(_TEXT)))
+    res = hardening.audit(str(_write(tmp_path, data)))
+    by_key = {metrics.finding_key(f): f for f in res["findings"]}
+    dep = by_key["hardening/dep-nx"]
+    off = _hex_after(dep["evidence"], "DllCharacteristics=0x0000 at file offset ")
+    assert struct.unpack_from("<H", data, off)[0] == 0          # the field it names, at that offset
+    assert "NX_COMPAT (0x0100) is clear" in dep["evidence"]
+    gs = by_key["hardening/stack-canary-gs"]
+    assert "LOAD_CONFIG (index 10)" in gs["evidence"] and "no LoadConfig" in gs["evidence"]
+    sig = by_key["hardening/authenticode-signature"]
+    sec = _hex_after(sig["evidence"], "SECURITY (index 4) at file offset ")
+    assert struct.unpack_from("<II", data, sec) == (0, 0)       # RVA and size of the directory
+    for f in res["findings"]:
+        assert metrics.is_located(f), f["title"]
+        assert "@" not in f["location"] and leads.callsite_of(f["location"]) is None
+
+
+def test_pe_relocs_stripped_aslr_and_load_config_fields_are_cited(tmp_path):
+    from reforge import hardening
+    data = synth.build_pe(synth.PESpec(
+        machine=synth.MACHINE_I386, dll_characteristics=synth.DYNAMIC_BASE, relocs_stripped=True,
+        load_config=synth.LoadConfig(security_cookie=False, seh_handlers=0),
+        sections=list(_TEXT)))
+    res = hardening.audit(str(_write(tmp_path, data)))
+    by_key = {metrics.finding_key(f): f for f in res["findings"]}
+    aslr = by_key["hardening/aslr-dynamicbase"]["evidence"]
+    assert "DYNAMIC_BASE (0x0040) is set" in aslr and "RELOCS_STRIPPED (0x0001)" in aslr
+    gs = by_key["hardening/stack-canary-gs"]["evidence"]
+    cookie = _hex_after(gs, "SecurityCookie=0x0 at file offset ")
+    assert struct.unpack_from("<I", data, cookie)[0] == 0
+    assert "SEHandlerCount=0" in by_key["hardening/safeseh"]["evidence"]
+
+
+def test_elf_mitigation_gaps_name_the_program_header_and_the_e_type(tmp_path):
+    from reforge import hardening
+    data = synth.build_elf(synth.ELFSpec(pie=False, nx=False, relro=False, bind_now=False))
+    res = hardening.audit(str(_write(tmp_path, data, "elf")))
+    by_key = {metrics.finding_key(f): f for f in res["findings"]}
+    nx = by_key["hardening/nx-gnu-stack"]["evidence"]
+    assert "p_flags=0x7 (RWX) at phdr[1]" in nx
+    off = _hex_after(nx, "phdr[1], file offset ")
+    assert struct.unpack_from("<I", data, off)[0] == 0x6474E551  # p_type PT_GNU_STACK
+    assert "e_type=2 (ET_EXEC) at file offset 0x10" in by_key["hardening/pie"]["evidence"]
+    assert "No PT_GNU_RELRO among the program-header table at e_phoff 0x40 (2 entries" \
+        in by_key["hardening/relro"]["evidence"]
+    assert f"in the file's {len(data)} bytes" in by_key["hardening/stack-canary"]["evidence"]
+
+
+@pytest.mark.parametrize("wide", [False, True])
+def test_a_component_banner_carries_its_file_offset_and_context(wide):
+    from reforge import libs
+    text = "Settings\x00Built with zlib version 1.3.1 for compression\x00"
+    blob = b"\x01" * 33 + (text.encode("utf-16-le") if wide else text.encode())
+    comp, = libs.scan(blob)["components"]
+    off, match = comp["offset"], comp["match"]
+    assert match == "zlib version 1.3.1"
+    read = blob[off:off + 2 * len(match):2] if wide else blob[off:off + len(match)]
+    assert read == match.encode()
+    assert comp["encoding"] == ("utf-16le" if wide else "ascii")
+    assert "Built with zlib version 1.3.1 for compr" in comp["context"]
+    if wide:
+        assert "Settings" not in comp["context"]       # another run is not context
+
+
+def test_a_component_finding_cites_the_banner_and_stays_an_inventory_indicator(tmp_path):
+    from reforge import libs, leads
+    from reforge.engine import intake
+    path = _write(tmp_path, b"\x00" * 64 + b"OpenSSL 3.5.10\x00EVP_sha256\x00", "c.bin")
+    finding, = libs.audit(str(path))["findings"]
+    assert finding["location"] == "embedded version banner, file offset 0x40"
+    assert "'OpenSSL 3.5.10' at file offset 0x40 (64)" in finding["evidence"]
+    assert leads.callsite_of(finding["location"]) is None
+    admitted, _ = intake.admit(dict(finding), origin=intake.ORIGIN_STATIC, tool="static_analysis")
+    # The offset in `location` is not a call site: one banner stays an inventory indicator.
+    assert admitted["status"] == "INDICATOR"
+
+
+def test_located_evidence_is_measured():
+    assert metrics.is_located({"evidence": "SecurityCookie=0x0 at file offset 0xC3C: no cookie"})
+    assert metrics.is_located({"evidence": ["#12 Load Image C:\\x.dll"]})
+    assert metrics.is_located({"location": "ELF program header phdr[1] (PT_GNU_STACK)"})
+    assert not metrics.is_located({"evidence": "Security flag absent from the binary's headers.",
+                                   "location": "PE/ELF headers"})
+
+
+def test_a_fall_in_located_evidence_fails_the_benchmark_gate():
+    import copy
+    import json
+    from pathlib import Path
+
+    from benchmarks import run as runner
+    base = json.loads((Path(__file__).resolve().parent.parent / "benchmarks"
+                       / "baseline.json").read_text(encoding="utf-8"))
+    assert base["summary"]["evidence_located"] >= 0.85
+    current = copy.deepcopy(base)
+    assert not any("evidence located" in p for p in runner.compare(current, base))
+    current["summary"]["evidence_located"] = round(base["summary"]["evidence_located"] - 0.1, 4)
+    assert any(p.startswith("evidence located regressed") for p in runner.compare(current, base))

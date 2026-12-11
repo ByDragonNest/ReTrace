@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "be41ace",
+  "commit": "b2ca040",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -82,7 +82,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "f7c3d61028debf76",
+    "history": "a8c2860227a242aa",
     "messages": 4,
     "system": "42fc426a85548099",
     "tools": [
@@ -132,7 +132,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "0108e13f07a32c50",
+    "history": "5e4e8baa0420a6f5",
     "messages": 6,
     "system": "42fc426a85548099",
     "tools": [
@@ -182,7 +182,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "da00e23423b477d3",
+    "history": "23f889251b39e61a",
     "messages": 8,
     "system": "42fc426a85548099",
     "tools": [
@@ -232,7 +232,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "29a4107c674498fc",
+    "history": "dbd4dce4f6eb0cc3",
     "messages": 10,
     "system": "42fc426a85548099",
     "tools": [
@@ -282,7 +282,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "b33b223a3c7fa4d6",
+    "history": "330b8ac75721ddbe",
     "messages": 12,
     "system": "42fc426a85548099",
     "tools": [
@@ -332,7 +332,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "72ec0823f8b3b982",
+    "history": "800f6502d9a1c52f",
     "messages": 14,
     "system": "42fc426a85548099",
     "tools": [
@@ -382,7 +382,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "3233654182aa4164",
+    "history": "c3c5badad5bed951",
     "messages": 16,
     "system": "42fc426a85548099",
     "tools": [
@@ -432,7 +432,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "0b3bfa11a7cf22c0",
+    "history": "5ca24a03577bd640",
     "messages": 18,
     "system": "42fc426a85548099",
     "tools": [
@@ -470,8 +470,8 @@
        "cwe": "CWE-78",
        "description": "The channel must match one of three constants; the command line is built from the table entry and the application name is the absolute path of wevtutil.exe.",
        "evidence_refs": [
-        "E-0003",
-        "E-0004"
+        "E-0005",
+        "E-0006"
        ],
        "location": "FUN_140001310 @ 0x1400013ff",
        "severity": "LOW",
@@ -491,7 +491,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "cac0f254ca5959d5",
+    "history": "47073efcb8cd6623",
     "messages": 20,
     "system": "42fc426a85548099",
     "tools": [
@@ -529,8 +529,8 @@
        "cwe": "CWE-120",
        "description": "The file's length is checked against the 4096-byte chunk before fread, and the copy refuses a length above the destination's capacity.",
        "evidence_refs": [
-        "E-0006",
-        "E-0007"
+        "E-0008",
+        "E-0009"
        ],
        "location": "FUN_140001040 @ 0x14000106c",
        "severity": "LOW",
@@ -550,7 +550,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "254062887c6d58ad",
+    "history": "af61788fc8dc5248",
     "messages": 22,
     "system": "42fc426a85548099",
     "tools": [
@@ -592,7 +592,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "172d9005f1307f67",
+    "history": "d6ddea41c49b46a1",
     "messages": 24,
     "system": "42fc426a85548099",
     "tools": [

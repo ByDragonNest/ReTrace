@@ -126,6 +126,7 @@ def run_once(directory: Path) -> Dict[str, Any]:
             "elapsed_ms": round(elapsed_ms, 3),
             "findings": len(findings),
             "evidence_completeness": round(metrics.evidence_completeness(findings), 4),
+            "findings_located": metrics.located_count(findings),
             **sc.as_dict(),
             **metrics.grade_claims(findings, fixture.expected, fixture.truth()),
             **metrics.grade_arch(fixture.arch, result),
@@ -354,6 +355,10 @@ def aggregate(run: Dict[str, Any]) -> Dict[str, Any]:
                              for row in rows for v in row.get("chain_violations", [])],
         "evidence_completeness": round(
             statistics.fmean([row["evidence_completeness"] for row in rows]), 4) if rows else 1.0,
+        # Share of all findings whose evidence names a position (file offset, RVA, program
+        # header, trace event): the "where" of each finding (W4-5).
+        "evidence_located": _ratio(sum(row.get("findings_located", 0) for row in rows),
+                                   sum(row.get("findings", 0) for row in rows)),
         "latency_ms": {
             "total": round(sum(timings), 2),
             "mean": round(statistics.fmean(timings), 3) if timings else 0.0,
@@ -412,6 +417,11 @@ def compare(current: Dict[str, Any], baseline: Dict[str, Any]) -> List[str]:
         if cur.get("callsite_rows_total", 0) > base.get("callsite_rows_total", 10 ** 9):
             problems.append(f"located call-site rows rose: {base['callsite_rows_total']} -> "
                             f"{cur.get('callsite_rows_total', 0)}")
+    # Where each finding was seen (W4-5): the share that names a position may not fall.
+    if ("evidence_located" in base
+            and cur.get("evidence_located", 0.0) < base["evidence_located"] - 1e-9):
+        problems.append(f"evidence located regressed: {base['evidence_located']} -> "
+                        f"{cur.get('evidence_located', 0.0)}")
     # Per class and per CWE: a regression in a small class (weak crypto, secrets) fails on its
     # own instead of hiding inside an aggregate that is mostly hardening keys.
     problems.extend(metrics.compare_breakdown(cur, base))
@@ -499,7 +509,8 @@ def _print(result: Dict[str, Any]) -> None:
     print(f"precision {s['precision']:.3f}   recall {s['recall']:.3f}   F1 {s['f1']:.3f}   "
           f"FP/artifact {s['false_positives_per_artifact']:.3f}")
     print(f"crashes {s['crashes']}   FP on negative fixtures {s['false_positives_on_negative_fixtures']}"
-          f"   evidence completeness {s['evidence_completeness']:.3f}")
+          f"   evidence completeness {s['evidence_completeness']:.3f}"
+          f"   located {s.get('evidence_located', 0.0):.3f}")
     print(f"source->sink  {s.get('chain_rows_total', 0)} rows from "
           f"{s.get('chain_pairings_considered', 0)} pairings   "
           f"violations {len(s.get('chain_violations', []))}")

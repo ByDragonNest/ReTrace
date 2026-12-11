@@ -80,6 +80,7 @@ TRUTH: Dict[str, Tuple[Any, ...]] = {
     "hardening/fortify-source": ("CWE-693", "LOW"),
     "third-party-component/openssl-1-0-2k": ("CWE-1395", "LOW"),
     "third-party-component/openssl-3-0-13": ("CWE-1395", "LOW"),
+    "third-party-component/qt-5-15-2": ("CWE-1395", "LOW"),
     "weak-crypto/md5": ("CWE-328", "MEDIUM", "LOW"),
     "weak-crypto/rc4": ("CWE-327", "HIGH", "MEDIUM"),
     # Packing blocks analysis; it is not a weakness in the client's software, so neither packing
@@ -239,6 +240,36 @@ def fixtures() -> List[Fixture]:
             pair="pe_vulnerable_components.exe",
             arch="x86_64",
             tags=["components", "crypto", "negative"],
+        ),
+
+        # W4-5 slice 2: a banner only in UTF-16LE text (an About box resource) is found, and its
+        # evidence names the file offset of its first UTF-16 character.
+        Fixture(
+            "pe_component_utf16_banner.exe",
+            _pe(synth.FULLY_HARDENED,
+                imports={"kernel32.dll": ["CreateFileW"]},
+                rdata=("About this application\x00Built with Qt 5.15.2 (MSVC 2019, 64 bit)\x00"
+                       ).encode("utf-16-le")),
+            expected=PE_BASELINE | {"third-party-component/qt-5-15-2"},
+            rationale="The Qt version is stated only in a UTF-16LE About-box string, as Windows "
+                      "resources store text. It is one component (inventory, LOW) and its "
+                      "evidence must name the file offset of the banner's first UTF-16 "
+                      "character, with the banner's own run as context.",
+            pair="pe_component_utf16_prose.exe",
+            arch="x86_64",
+            tags=["components"],
+        ),
+        Fixture(
+            "pe_component_utf16_prose.exe",
+            _pe(synth.FULLY_HARDENED,
+                imports={"kernel32.dll": ["CreateFileW"]},
+                rdata=("About this application\x00Built with Qt. See the licence for Qt 5 and "
+                       "later.\x00").encode("utf-16-le")),
+            expected=set(PE_BASELINE),
+            rationale="The near miss: the same About box names Qt with no full version number. "
+                      "A library name is not a version banner, so no component may be reported.",
+            arch="x86_64",
+            tags=["negative", "anti-fp", "components"],
         ),
 
         # ---------------------------------------------------------------- anti-false-positive

@@ -19,11 +19,13 @@ _RELOCS_STRIPPED = 0x0001  # FILE_HEADER.Characteristics
 _FILE_DLL = 0x2000
 
 
-def _f(name, sev, status, cwe, desc, reco=None):
+def _f(name, sev, status, cwe, desc, reco=None, evidence="", location=""):
+    """A missing-mitigation finding. `evidence` says what was read and where (the field, its
+    value and its file offset, or the program header); `location` names the structure."""
     return {"title": name, "severity": sev, "status": status, "vuln_type": "hardening",
             "cwe": cwe, "evidence_source": "binary headers", "evidence_type": "mitigation flags",
-            "location": "PE/ELF headers (DllCharacteristics / LoadConfig)",
-            "evidence": "Security flag absent from the binary's headers (checksec).",
+            "location": location or "PE/ELF headers",
+            "evidence": evidence or "Security flag absent from the binary's headers (checksec).",
             "description": f"{name}: the mitigation does not appear to be active in the analyzed binary.",
             "plain": ("This is a standard security protection that this program has not enabled. By "
                       "itself it is not a hole, but it is like leaving a door without a deadbolt: if "
@@ -71,6 +73,26 @@ _COMIMAGE_FLAGS_ILONLY = 0x00000001
 #: Mitigations a compiler emits into NATIVE code. An IL-only assembly has none (the JIT, not the
 #: C/C++ compiler, produces its machine code), so their absence from its headers says nothing.
 _NATIVE_CODE_MITIGATIONS = ("Stack canary (/GS)", "Control Flow Guard", "SafeSEH")
+
+
+def _at(offset: Optional[int]) -> str:
+    """` at file offset 0x..`, or nothing when the offset is not known. Never `@ 0x..`: a
+    location ending in `@ <address>` reads as a call site (`leads.callsite_of`)."""
+    return f" at file offset 0x{offset:X}" if offset is not None else ""
+
+
+def _field_offset(structure, field: str) -> Optional[int]:
+    try:
+        return structure.get_field_absolute_offset(field)
+    except Exception:  # noqa: BLE001 - a structure pefile could not place
+        return None
+
+
+def _struct_offset(structure) -> Optional[int]:
+    try:
+        return structure.get_file_offset()
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def clr_header(pe) -> Optional[Dict[str, Any]]:
@@ -124,7 +146,7 @@ def _audit_pe(data: bytes) -> Dict[str, Any]:
             pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_SECURITY"]]
         signed = sec_dir.Size > 0
     except Exception:
-        signed = False
+        sec_dir, signed = None, False
 
     aslr = bool(dc & _DYNAMICBASE)
     aslr_effective = aslr and not relocs_stripped
@@ -143,10 +165,52 @@ def _audit_pe(data: bytes) -> Dict[str, Any]:
     il_only = bool(clr and clr["il_only"])
     not_applicable: List[Dict[str, str]] = []
 
+    # Where each verdict was read, for the evidence of a gap: the field, its value, its offset.
+    dc_off = _field_offset(pe.OPTIONAL_HEADER, "DllCharacteristics")
+    dc_loc = "PE optional header, DllCharacteristics" + _at(dc_off)
+    dc_ev = f"DllCharacteristics=0x{dc:04X}{_at(dc_off)}"
+
+    def bit_clear(name: str, bit: int) -> str:
+        return f"{dc_ev}: {name} (0x{bit:04X}) is clear."
+
+    lc_dir = pe.OPTIONAL_HEADER.DATA_DIRECTORY[pefile.DIRECTORY_ENTRY[
+        "IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG"]]
+    if lcs:
+        lc_loc = "PE LoadConfig directory" + _at(_struct_offset(lcs))
+        no_lc = ""
+    else:
+        lc_loc = "PE data directory LOAD_CONFIG (index 10)" + _at(_struct_offset(lc_dir))
+        no_lc = (f"Data directory LOAD_CONFIG (index 10){_at(_struct_offset(lc_dir))} holds "
+                 f"RVA 0x{lc_dir.VirtualAddress:X}, size {lc_dir.Size}: the image has no "
+                 "LoadConfig directory.")
+    if no_seh:
+        seh_ev = f"{dc_ev}: NO_SEH (0x0400) is set, the image declares no SEH handler."
+    elif lcs:
+        seh_ev = (f"LoadConfig SEHandlerTable=0x{seh_table:X}"
+                  f"{_at(_field_offset(lcs, 'SEHandlerTable'))}, SEHandlerCount={seh_count}: "
+                  "no SafeSEH handler table.")
+    else:
+        seh_ev = no_lc
+    cfg_ev = bit_clear("GUARD_CF", _GUARD_CF)[:-1] + (
+        f"; LoadConfig GuardFlags=0x{guard_flags:X}{_at(_field_offset(lcs, 'GuardFlags'))} "
+        "(CF_INSTRUMENTED 0x100 clear)." if lcs and hasattr(lcs, "GuardFlags")
+        else "; no LoadConfig GuardFlags field." if lcs else "; the image has no LoadConfig.")
+    if aslr and relocs_stripped:
+        fc_off = _field_offset(pe.FILE_HEADER, "Characteristics")
+        aslr_ev = (f"{dc_ev}: DYNAMIC_BASE (0x0040) is set, but FILE_HEADER "
+                   f"Characteristics=0x{file_chars:04X}{_at(fc_off)} has RELOCS_STRIPPED (0x0001): "
+                   "the loader cannot relocate the image.")
+    else:
+        aslr_ev = bit_clear("DYNAMIC_BASE", _DYNAMICBASE)
+    sec_off = _struct_offset(sec_dir) if sec_dir is not None else None
+    sig_ev = (f"Data directory SECURITY (index 4){_at(sec_off)} holds RVA "
+              f"0x{sec_dir.VirtualAddress:X}, size {sec_dir.Size}: no Authenticode signature is "
+              "embedded." if sec_dir is not None else "The SECURITY data directory is not present.")
+
     mit = []
     findings = []
 
-    def add(present, label, detail_on, detail_off, sev, cwe):
+    def add(present, label, detail_on, detail_off, sev, cwe, evidence="", location=""):
         if il_only and label in _NATIVE_CODE_MITIGATIONS:
             not_applicable.append({
                 "name": label,
@@ -158,31 +222,36 @@ def _audit_pe(data: bytes) -> Dict[str, Any]:
                     "detail": detail_on if present else detail_off})
         if not present:
             findings.append(_f(f"Missing mitigation: {label}", sev, "CONFIRMED", cwe,
-                               detail_off))
+                               detail_off, evidence=evidence, location=location))
 
     add(dep, "DEP / NX", "Stack/heap are non-executable.",
         "DEP/NX absent: executable shellcode in stack/heap; increases the exploitability of overflows.",
-        "MEDIUM", "CWE-693")
+        "MEDIUM", "CWE-693", bit_clear("NX_COMPAT", _NX_COMPAT), dc_loc)
     add(aslr_effective, "ASLR (DYNAMICBASE)", "Randomized loading.",
         ("ASLR absent: predictable addresses, ROP/ret2libc made easier."
          + (" (DYNAMICBASE is set but relocations are stripped → ASLR ineffective.)" if aslr and relocs_stripped else "")),
-        "MEDIUM", "CWE-693")
+        "MEDIUM", "CWE-693", aslr_ev, dc_loc)
     add(gs, "Stack canary (/GS)", "Stack cookie present.",
         "No /GS: stack buffer overflows (CWE-121) are not detected at runtime — high exploitability.",
-        "MEDIUM", "CWE-693")
+        "MEDIUM", "CWE-693",
+        (f"LoadConfig SecurityCookie=0x{security_cookie:X}"
+         f"{_at(_field_offset(lcs, 'SecurityCookie'))}: no /GS security cookie." if lcs
+         else no_lc), lc_loc)
     add(cfg, "Control Flow Guard", "CFG active.",
         "CFG absent: no protection on control-flow integrity (indirect calls).",
-        "LOW", "CWE-693")
+        "LOW", "CWE-693", cfg_ev, dc_loc)
     if not is64:
         add(safeseh, "SafeSEH", "SEH handlers validated.",
             ("SafeSEH absent"
              + (" (module declares NO_SEH: no SEH handler)." if no_seh else ": SEH overwrite possible on handled crashes.")),
-            "MEDIUM" if not no_seh else "LOW", "CWE-693")
+            "MEDIUM" if not no_seh else "LOW", "CWE-693", seh_ev, dc_loc if no_seh else lc_loc)
     if is64:
         add(high_entropy, "High-Entropy ASLR (64-bit)", "High-entropy ASLR.",
-            "High-Entropy VA absent: reduced randomization space on 64-bit.", "LOW", "CWE-693")
+            "High-Entropy VA absent: reduced randomization space on 64-bit.", "LOW", "CWE-693",
+            bit_clear("HIGH_ENTROPY_VA", _HIGH_ENTROPY_VA), dc_loc)
     add(signed, "Authenticode signature", "A signature is present (validity not verified).",
-        "Unsigned binary: no guarantee of integrity/origin.", "LOW", "CWE-347")
+        "Unsigned binary: no guarantee of integrity/origin.", "LOW", "CWE-347", sig_ev,
+        "PE data directory SECURITY (index 4)" + _at(sec_off))
 
     profile = {"format": "PE", "arch": pe_arch(machine),
                "kind": "DLL" if is_dll else "EXE", "relocs_stripped": relocs_stripped}
@@ -220,6 +289,7 @@ def _audit_elf(data: bytes) -> Dict[str, Any]:
         e_phentsize, e_phnum, e_shentsize, e_shnum = struct.unpack_from(en + "HHHH", data, 42)
 
     gnu_stack_x = None      # None = header absent
+    gnu_stack_at = (0, 0, 0)  # (index, file offset, p_flags) of the GNU_STACK header read
     relro = False
     # The program-header table is read only as far as the file holds it (R2-25d). A header past
     # the end of the data, an entry size too small for a header, or extended numbering (e_phnum
@@ -249,6 +319,7 @@ def _audit_elf(data: bytes) -> Dict[str, Any]:
             p_flags = struct.unpack_from(en + "I", data, off + 24)[0]
         if p_type == _PT_GNU_STACK:
             gnu_stack_x = bool(p_flags & 0x1)        # X bit
+            gnu_stack_at = (i, off, p_flags)
         elif p_type == _PT_GNU_RELRO:
             relro = True
         elif p_type == 1:                            # PT_LOAD: are its bytes in the file?
@@ -283,31 +354,60 @@ def _audit_elf(data: bytes) -> Dict[str, Any]:
 
     mit, findings = [], []
 
-    def add(present, label, detail_on, detail_off, sev, cwe, known=True):
+    def add(present, label, detail_on, detail_off, sev, cwe, known=True, evidence="",
+            location=""):
         if not known:
             return                    # not determined: a coverage gap, neither present nor absent
         mit.append({"name": label, "present": present,
                     "detail": detail_on if present else detail_off})
         if not present:
-            findings.append(_f(f"Missing mitigation: {label}", sev, "CONFIRMED", cwe, detail_off))
+            findings.append(_f(f"Missing mitigation: {label}", sev, "CONFIRMED", cwe, detail_off,
+                               evidence=evidence, location=location))
+
+    # Where each verdict was read, for the evidence of a gap.
+    table = (f"the program-header table at e_phoff 0x{e_phoff:X} ({e_phnum} entries of "
+             f"{e_phentsize} bytes)")
+    phdr_loc = f"ELF program headers (e_phoff 0x{e_phoff:X})"
+    if gnu_stack_x:
+        idx, off, flags = gnu_stack_at
+        rwx = "".join(c if flags & bit else "-" for c, bit in (("R", 4), ("W", 2), ("X", 1)))
+        nx_ev = (f"PT_GNU_STACK p_flags=0x{flags:X} ({rwx}) at phdr[{idx}], file offset "
+                 f"0x{off:X}: the stack is executable.")
+        nx_loc = f"ELF program header phdr[{idx}] (PT_GNU_STACK), file offset 0x{off:X}"
+    else:
+        nx_ev = (f"No PT_GNU_STACK among {table}: the loader maps the stack executable by "
+                 "default.")
+        nx_loc = phdr_loc
+    types = {1: "ET_REL", 2: "ET_EXEC", 3: "ET_DYN", 4: "ET_CORE"}
+    pie_ev = (f"e_type={e_type} ({types.get(e_type, 'unknown')}) at file offset 0x10"
+              + (": the executable is linked at a fixed address." if e_type == 2 else
+                 ": not a position-independent (ET_DYN) image."))
 
     # A GNU_STACK header that was read decides NX either way; its absence decides it only when
     # the whole table was read. The same for GNU_RELRO.
     add(nx, "NX (GNU_STACK)", "Stack is non-executable.",
         "Executable stack or GNU_STACK absent: shellcode in stack is possible.", "MEDIUM", "CWE-693",
-        known=table_whole or gnu_stack_x is not None)
+        known=table_whole or gnu_stack_x is not None, evidence=nx_ev, location=nx_loc)
     add(pie, "PIE", "Position-independent executable (full ASLR).",
-        "No-PIE: code base at a fixed address, ROP made easier.", "MEDIUM", "CWE-693")
+        "No-PIE: code base at a fixed address, ROP made easier.", "MEDIUM", "CWE-693",
+        evidence=pie_ev, location="ELF header e_type, file offset 0x10")
     add(relro, "RELRO", "GNU_RELRO segment present (at least partial).",
         "No RELRO: writable GOT, GOT overwrite possible.", "MEDIUM", "CWE-693",
-        known=table_whole or relro)
+        known=table_whole or relro,
+        evidence=f"No PT_GNU_RELRO among {table}: the GOT stays writable after relocation.",
+        location=phdr_loc)
     # In a cut file a symbol not found may be in the part that is missing.
     add(canary, "Stack canary", "__stack_chk_fail detected.",
         "No canary detected: stack overflows are not detected at runtime (CWE-121).", "MEDIUM", "CWE-693",
-        known=not cut or canary)
+        known=not cut or canary,
+        evidence=f"__stack_chk_fail does not occur in the file's {len(data)} bytes.",
+        location="ELF symbol names (whole file)")
     add(fortify, "FORTIFY_SOURCE", "*_chk functions detected.",
         "FORTIFY_SOURCE not detected: no bounds checks on libc str/mem functions.", "LOW", "CWE-693",
-        known=not cut or fortify)
+        known=not cut or fortify,
+        evidence=("None of __memcpy_chk, __printf_chk, __sprintf_chk, __strcpy_chk occurs in the "
+                  f"file's {len(data)} bytes."),
+        location="ELF symbol names (whole file)")
 
     profile = {"format": "ELF", "arch": elf_arch(data), "bits": 64 if is64 else 32,
                "kind": "PIE" if pie else "EXEC",
