@@ -357,6 +357,24 @@ def test_every_input_source_class_belongs_to_an_input_vector():
     assert sources <= in_vectors and in_vectors <= set(sinks.CLASSES)
 
 
+def test_inventory_echoes_names_without_the_whitespace_the_model_sent():
+    """Security review: `inventory` echoed a model-sent name with its surrounding whitespace, so
+    a name padded with newlines reshaped the markdown table and the finding's title. The name it
+    echoes is the stripped one, padded duplicates fold into one, and a blank name is dropped."""
+    inv = sinks.inventory(["  system\n\n| x | y |", "\n system \n", "system", "\trecv\r\n",
+                           "   ", "\n"])
+    exec_apis = next(v for v in inv["sinks"].values() if "system" in v)
+    assert exec_apis == ["system"], inv["sinks"]
+    assert set(inv["sources"]) == {"recv"}, inv["sources"]
+    for name in [n for v in inv["sinks"].values() for n in v] + list(inv["sources"]):
+        assert name == name.strip() and name
+    for f in inv["findings"]:
+        assert "\n" not in f["title"] and "( system" not in f["title"]
+    # A name with text after the newline is not a catalogue name: it is never echoed at all.
+    assert "| x | y |" not in inv["text"]
+    assert any(ln.endswith("| system |") for ln in inv["text"].splitlines()), inv["text"]
+
+
 # --------------------------------------------------------------------------- frida
 def test_frida_accepts_a_leads_class_and_names_what_it_could_not_hook(monkeypatch):
     pytest.importorskip("mcp.server.fastmcp")
