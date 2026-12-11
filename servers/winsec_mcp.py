@@ -16,12 +16,15 @@ import shutil
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List
+from typing import Annotated, Any, Dict, List
 
 from mcp.server.fastmcp import FastMCP
+from pydantic import AliasChoices, Field
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _contract import ToolError, offload, is_network_path, refuse_network_path  # noqa: E402
+import _out  # noqa: E402
+from _contract import (ToolError, offload, is_network_path, refuse_network_path,  # noqa: E402
+                       NAME_CAP, one_line)
 
 mcp = FastMCP("winsec")
 CAP = 12000
@@ -523,32 +526,53 @@ def signature_check(path: str) -> str:
     return _cap("\n".join(lines))
 
 
+# The contract of full_deployment_audit (W4-4). The analysed file is `path`, as on every other
+# vulnerability-path tool; `exe_path`, its earlier name, is still accepted from a direct MCP
+# caller for one release (pydantic validation alias), and is not advertised.
+_DeployPath = Annotated[str, Field(
+    min_length=1, max_length=4096, validation_alias=AliasChoices("path", "exe_path"),
+    description="Absolute local path of the installed executable (a network path is refused).")]
+_InstallDir = Annotated[str, Field(
+    max_length=4096,
+    description="Install directory to audit; empty for the directory that holds the "
+                "executable.")]
+_ServiceName = Annotated[str, Field(
+    max_length=256, pattern=r"^[^\\/\r\n\x00]*$",
+    description="Windows service name (as `sc query` shows it) whose configuration and DACL to "
+                "audit; empty to skip the service checks.")]
+
+
 @mcp.tool()
 @offload
-def full_deployment_audit(exe_path: str, install_dir: str = "", service_name: str = "") -> str:
-    """Run the whole deployment-side checklist in one call: signature, ACL of the binary, ACL of the
-    install directory, DLL hijack candidates and (if given) the service configuration. This is the
-    fastest way to get the local-privesc findings for a report. install_dir defaults to the
-    directory containing exe_path."""
-    refuse_network_path(exe_path, "exe_path")
+def full_deployment_audit(path: _DeployPath, install_dir: _InstallDir = "",
+                          service_name: _ServiceName = "") -> str:
+    """START HERE for the deployment side of an installed Windows application: the local
+    privilege-escalation checklist in one call (signature, DLL search-order hijacking, ACL of the
+    binary and of its install directory, and the service when named).
+    Returns: one numbered section per check; a check that could not run says why, the others
+    still run. ACL and service checks need Windows and are skipped elsewhere, said so.
+    Next: acl_audit, install_dir_audit or service_audit on what a section flags, to get the
+    detail for the finding."""
+    refuse_network_path(path, "path")
     if install_dir:
         refuse_network_path(install_dir, "install_dir")
-    if not os.path.isfile(exe_path):
-        raise ToolError(f"file not found: {exe_path}. Pass the absolute path of the installed "
+    if not os.path.isfile(path):
+        raise ToolError(f"file not found: {path}. Pass the absolute path of the installed "
                         "executable.")
-    install_dir = install_dir or os.path.dirname(os.path.abspath(exe_path))
-    blocks = [f"# Deployment audit: {os.path.basename(exe_path)}\n",
-              "## 1. Signature\n" + _section(lambda: signature_check(exe_path)),
-              "\n## 2. DLL hijacking (static)\n" + _section(lambda: dll_hijack_candidates(exe_path))]
+    install_dir = install_dir or os.path.dirname(os.path.abspath(path))
+    blocks = [f"# Deployment audit: {one_line(os.path.basename(path), NAME_CAP)}\n",
+              "## 1. Signature\n" + _section(lambda: signature_check(path)),
+              "\n## 2. DLL hijacking (static)\n" + _section(lambda: dll_hijack_candidates(path))]
     if IS_WIN:
-        blocks.append("\n## 3. ACL of the binary\n" + _section(lambda: acl_audit(exe_path)))
+        blocks.append("\n## 3. ACL of the binary\n" + _section(lambda: acl_audit(path)))
         blocks.append("\n## 4. ACL of the install directory\n"
                       + _section(lambda: _install_dir_audit(install_dir, max_items=250)))
         if service_name:
             blocks.append("\n## 5. Service\n" + _section(lambda: _service_audit(service_name)))
     else:
         blocks.append("\n⚠ ACL/service checks skipped: not on Windows.")
-    return _cap("\n".join(blocks))
+    return _out.cap("\n".join(blocks), CAP, "run the checks one at a time: signature_check, "
+                                             "dll_hijack_candidates, acl_audit, install_dir_audit")
 
 
 if __name__ == "__main__":

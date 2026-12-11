@@ -18,6 +18,7 @@ import threading
 from typing import Annotated, Any, Dict, List, Optional, Tuple
 
 from pydantic import Field
+from pydantic.fields import FieldInfo
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
@@ -30,6 +31,7 @@ from fuzz_mcp import (  # noqa: E402
     check_args_template, confine_binary, confine_binary_stat, file_key, macho_signature,
     unchanged)
 from _contract import one_line  # noqa: E402
+import _out  # noqa: E402
 
 
 def _readiness() -> "str | None":
@@ -641,11 +643,12 @@ def _limits(meta: List[Dict[str, Any]], events: List[Dict[str, Any]],
 
 
 def _format(result: Dict[str, Any], title: str, ident: Optional[Dict[str, Any]] = None,
-            notes: Optional[List[str]] = None) -> str:
+            notes: Optional[List[str]] = None, hint: str = "") -> str:
     """The trace as text. Line 1 is the title, line 2 `instrumented: {json}`: the image this
     server verified and ran (path, name, pid, sha256, device, inode, and the signing identity
     when known, marked unverified), for provenance by hash rather than by name. Every value from
-    the target is `_one_line`d."""
+    the target is `_one_line`d. `hint`: cut with the shared truncation marker saying how to ask
+    for less (servers/_out.py)."""
     events = result["events"]
     meta = result["meta"]
     hooked = [m["api"] for m in meta if m.get("_meta") == "hooked"]
@@ -705,7 +708,7 @@ def _format(result: Dict[str, Any], title: str, ident: Optional[Dict[str, Any]] 
                      + ", ".join(_one_line(m.get("api", "?")) for m in failed[:20])
                      + "</details>")
     lines += _not_hooked(absent)
-    return _cap("\n".join(lines))
+    return _out.cap("\n".join(lines), CAP, hint) if hint else _cap("\n".join(lines))
 
 
 def _not_hooked(absent: List[str]) -> List[str]:
@@ -759,27 +762,54 @@ MaxEvents = Annotated[int, Field(ge=1, le=20000,
                                              "a quarter of it, at least 100.")]
 
 
+#: Every name trace_sinks(categories=...) accepts: a preset class, or an older group name that
+#: stands for at least one preset class (W4-4: the closed set is in the schema).
+TRACE_CATEGORY_NAMES = tuple(sorted(
+    set(SINK_PRESETS) | {alias for alias, classes in _catalogue.CAT.ALIASES.items()
+                         if any(c in SINK_PRESETS for c in classes)}))
+
+
+# The run file and the spawn flag of trace_sinks keep their names and plain `str` / `bool`
+# annotations, the description given as a pydantic Field default: the manifest's `run_file_arg`
+# and `spawn_flag_arg` name them, and the approval card reads this one argument (M3), so the run
+# file gets no second, aliased name (W4-4).
 @mcp.tool()
-def trace_sinks(target: str, categories: str = "command_exec,library_load,file_ops",
-                duration: Duration = 20, spawn: bool = True, args: str = "",
-                backtrace: bool = False, max_events: MaxEvents = 3000) -> str:
+def trace_sinks(target: str = Field(
+                    min_length=1, max_length=4096,
+                    description="With spawn=true, the absolute path of the executable to start "
+                                "(inside the project's target roots; native code only). With "
+                                "spawn=false, the PID of a running process whose executable "
+                                "is the target."),
+                categories: Annotated[str, Field(
+                    max_length=400, pattern=_out.names_pattern(TRACE_CATEGORY_NAMES),
+                    description="Comma-separated sink classes to hook, as a static lead names "
+                                "them: " + ", ".join(sorted(SINK_PRESETS)) + "; or an older "
+                                "group name (command_exec, library_load, file_ops, registry, "
+                                "memory_copy, network, crypto).")
+                ] = "command_exec,library_load,file_ops",
+                duration: Duration = 20,
+                spawn: bool = Field(
+                    True, description="true: start the target suspended and hook from its "
+                                      "first instruction; false: attach to the running process "
+                                      "whose PID is `target`."),
+                args: Annotated[str, Field(
+                    max_length=2000,
+                    description="Command-line arguments for a spawned target, separated by "
+                                "spaces (no shell, no quoting); ignored with spawn=false.")] = "",
+                backtrace: Annotated[bool, Field(
+                    description="Also record the calling stack of each event (slower).")] = False,
+                max_events: MaxEvents = 3000) -> str:
     """Confirm or refute a sink hypothesis: record the arguments that reach the sinks you name
     (command lines, DLL names, file paths, registry keys, copy sizes) while the target runs.
-
-    Use it when static analysis has already given you a hypothesis about a sink and the runtime
-    arguments decide it; it is not for general API tracing or behaviour profiling.
-
-    target: an executable path (spawn=true) or a process name/PID (spawn=false). Only targets
-            in the project's target roots are spawned or attached to (native executables, no
-            interpreters); anything else is refused with the reason.
-    categories: comma-separated sink classes of ReTrace's catalogue - the class a static lead
-                names (exec, load, file, file_manage, mem_copy, unbounded, format, temp_file,
-                registry_write, privilege, ... ; list_sink_presets shows them all) - or the older
-                group names command_exec, library_load, file_ops, registry, memory_copy,
-                network, crypto.
-    duration: seconds to observe. backtrace: also record the calling stack (slower).
-    The answer names the hooked APIs no loaded module exported (not traced), and says when
-    max_events or an API's cap stopped the recording."""
+    Use it when static analysis already gave a hypothesis about a sink and the runtime arguments
+    decide it; not for general API tracing or behaviour profiling. The target RUNS.
+    Returns: the verified image (path, sha256), hooks installed and events captured, then per
+    API its distinct argument strings and callers; the hooked APIs no loaded module exported
+    (not traced, not ruled out); and when max_events or a per-API cap stopped the recording.
+    Next: decompile the caller of an event whose argument the attacker controls, and record the
+    flow; trace_custom_apis for one API no preset covers."""
+    if isinstance(spawn, FieldInfo):          # a direct Python call that left the default
+        spawn = True
     frida, err = _frida()
     if err:
         raise ToolError(err)
@@ -822,7 +852,8 @@ def trace_sinks(target: str, categories: str = "command_exec,library_load,file_o
     if refused:
         raise ToolError(refused)
 
-    return _format(result, f"Trace sink: {_subject(ident)} ({', '.join(cats)})", ident, notes)
+    return _format(result, f"Trace sink: {_subject(ident)} ({', '.join(cats)})", ident, notes,
+                   hint="trace fewer categories or a shorter duration")
 
 
 @mcp.tool()

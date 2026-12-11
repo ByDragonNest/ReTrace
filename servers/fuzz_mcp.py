@@ -26,7 +26,8 @@ from pydantic import Field
 # Resolve external tools without depending on the PATH the MCP client happened to inherit.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _toolpath import resolve as _tool
-from _contract import ToolError, offload
+from _contract import NAME_CAP, ToolError, offload, one_line
+import _out
 
 from mcp.server.fastmcp import FastMCP
 
@@ -838,19 +839,30 @@ def corpus_minimize(corpus_dir: str, output_dir: str = "", max_size_kb: int = 0,
     return _cap("\n".join(lines))
 
 
+# The run file of triage_crash keeps its name and plain `str` annotation, the description given
+# as a pydantic Field default: the manifest's `run_file_arg` names it and the approval card reads
+# this one argument (M3), so it gets no second, aliased name (W4-4).
 @mcp.tool()
 @offload
-def triage_crash(binary: str, crash_file: str, args_template: str = "@@",
+def triage_crash(binary: str = Field(
+                     min_length=1, max_length=4096,
+                     description="Absolute path of the target executable to run (inside the "
+                                 "project workspace, external_roots or REFORGE_TARGET_ROOTS)."),
+                 crash_file: str = Field(
+                     min_length=1, max_length=4096,
+                     description="Absolute path of one crash input (inside the same roots)."),
+                 args_template: Annotated[str, Field(
+                     max_length=1000,
+                     description="The target's arguments, space-separated, with @@ where the "
+                                 "crash file's path goes (AFL convention); '-' feeds the input "
+                                 "on stdin instead.")] = "@@",
                  timeout: RunTimeout = 30) -> str:
-    """Run one crash input against the target under a debugger and classify the resulting fault:
-    what kind of memory error, which CWE, and how severe it is for reporting purposes.
-
-    args_template uses @@ as the placeholder for the crash file path (AFL convention); use '-' to
-    feed the input on stdin instead. Uses gdb on Linux and cdb on Windows when available, and falls
-    back to sanitizer output on stderr.
-
-    The target RUNS. binary must be inside the ReTrace project workspace, a folder listed in
-    ReTrace's external_roots, or REFORGE_TARGET_ROOTS; anything else is refused with the fix."""
+    """Use on a crash a fuzzer found: run the input against the target under a debugger (gdb on
+    Linux, cdb on Windows; sanitizer output otherwise) and classify the fault. The target RUNS.
+    Returns: a verdict (crash type, estimated severity, CWE), the stack hash that deduplicates
+    it, and the tail of the debugger output; a hang or a clean exit is said so.
+    Next: dedup_crashes for a whole crash directory; read the faulting function in the
+    decompiler to tell an exploitable write from a null dereference."""
     binary, refused, checked = confine_binary_stat(binary)
     if refused:
         raise ToolError(refused)
@@ -896,7 +908,7 @@ def triage_crash(binary: str, crash_file: str, args_template: str = "@@",
         debugger_out = (r.get("out", "") + r.get("err", ""))
 
     if r.get("timeout"):
-        return (f"# Triage: {os.path.basename(crash_file)}\n\n"
+        return (f"# Triage: {one_line(os.path.basename(crash_file), NAME_CAP)}\n\n"
                 f"⏱ **Hang**, not a crash: no termination within {timeout}s.\n"
                 "A hang is still an availability finding (CWE-834 Excessive Iteration "
                 "or CWE-835 Infinite Loop), but it is classified separately from crashes.")
@@ -905,8 +917,8 @@ def triage_crash(binary: str, crash_file: str, args_template: str = "@@",
     shash = _stack_hash(debugger_out)
     rc = r.get("rc")
 
-    lines = [f"# Triage: {os.path.basename(crash_file)}",
-             f"target: `{binary}`",
+    lines = [f"# Triage: {one_line(os.path.basename(crash_file), NAME_CAP)}",
+             f"target: `{one_line(binary)}`",
              f"exit code: {rc}"]
     if cls["class"] == "unknown" and rc == 0:
         lines.append("\n✅ No crash: the target exited normally. "
@@ -930,7 +942,7 @@ def triage_crash(binary: str, crash_file: str, args_template: str = "@@",
     lines.append(f"\n<details>Debugger output\n{debugger_out[-3000:]}\n</details>")
     lines.append("\nIf you confirm the finding, record it with `add_finding` (in ReTrace) or "
                  "`retrace_add_finding` (from an external harness), citing this output's evidence id.")
-    return _cap("\n".join(lines))
+    return _out.cap("\n".join(lines), CAP, "the classification is at the top")
 
 
 @mcp.tool()

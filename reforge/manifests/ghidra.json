@@ -1,7 +1,7 @@
 {
   "manifest_version": 1,
   "server": "ghidra",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "author": "ReTrace (servers/bridge_mcp_ghidra.py, vendored from LaurieWired/GhidraMCP's 1.x bridge, Apache-2.0)",
   "description": "Static analysis through the bundled Ghidra bridge (servers/bridge_mcp_ghidra.py), which speaks the GhidraMCP plugin's 1.x and 2.x HTTP APIs and returns one text format. This manifest ALLOW-LISTS the bundled bridge's 30 tools: a tool it does not declare is refused. An operator who points the 'ghidra' entry at the upstream GhidraMCP server keeps every tool the two share; tools only upstream has are refused until they are reviewed here. Three upstream GhidraMCP 2.x tools are reviewed and listed under classify_only with their class (get_program_info, get_function_calls, read_memory: all read Ghidra's program database, never a live process); they stay refused, because the bundled bridge does not offer them. legacy_error_text stays on for the upstream 1.x bridge, which reports a failed HTTP call as ordinary text; the bundled bridge raises ToolError instead and never answers in those shapes.",
   "default_risk_class": "write_or_patch",
@@ -16,19 +16,86 @@
       "risk_class": "safe_read",
       "capability": "Decompiles the callers of a function.",
       "cost": "medium",
-      "timeout_seconds": 240
+      "timeout_seconds": 240,
+      "max_output_chars": 40000,
+      "input_schema": {
+        "properties": {
+          "name": {
+            "description": "Function or import name exactly as list_functions, list_imports or a reference line shows it, e.g. 'main', 'FUN_00401200', 'strcpy'.",
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "limit": {
+            "default": 3,
+            "description": "Calling functions to decompile (1-20).",
+            "maximum": 20,
+            "minimum": 1,
+            "title": "Limit",
+            "type": "integer"
+          },
+          "offset": {
+            "default": 0,
+            "description": "Items to skip: 0 for the first page, then the offset a truncation marker names.",
+            "maximum": 10000000,
+            "minimum": 0,
+            "title": "Offset",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "decompile_callersArguments",
+        "type": "object"
+      }
     },
     {
       "name": "decompile_function",
       "risk_class": "safe_read",
       "capability": "Decompiles a function by name.",
-      "cost": "fast"
+      "cost": "fast",
+      "max_output_chars": 40000,
+      "input_schema": {
+        "properties": {
+          "name": {
+            "description": "Function or import name exactly as list_functions, list_imports or a reference line shows it, e.g. 'main', 'FUN_00401200', 'strcpy'.",
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "decompile_functionArguments",
+        "type": "object"
+      }
     },
     {
       "name": "decompile_function_by_address",
       "risk_class": "safe_read",
       "capability": "Decompiles the function at an address.",
-      "cost": "fast"
+      "cost": "fast",
+      "max_output_chars": 40000,
+      "input_schema": {
+        "properties": {
+          "address": {
+            "description": "Address in hex, as Ghidra prints it: e.g. '0x401a20' or '00401a20'.",
+            "maxLength": 64,
+            "pattern": "^[ \\t]*(?:[A-Za-z_][A-Za-z0-9_]{0,31}:)?(?:0[xX])?[0-9a-fA-F]{1,16}[ \\t]*$",
+            "title": "Address",
+            "type": "string"
+          }
+        },
+        "required": [
+          "address"
+        ],
+        "title": "decompile_function_by_addressArguments",
+        "type": "object"
+      }
     },
     {
       "name": "disassemble_function",
@@ -70,13 +137,79 @@
       "name": "get_xrefs_from",
       "risk_class": "safe_read",
       "capability": "Lists the references from an address.",
-      "cost": "fast"
+      "cost": "fast",
+      "max_output_chars": 40000,
+      "input_schema": {
+        "properties": {
+          "address": {
+            "description": "Address in hex, as Ghidra prints it: e.g. '0x401a20' or '00401a20'.",
+            "maxLength": 64,
+            "pattern": "^[ \\t]*(?:[A-Za-z_][A-Za-z0-9_]{0,31}:)?(?:0[xX])?[0-9a-fA-F]{1,16}[ \\t]*$",
+            "title": "Address",
+            "type": "string"
+          },
+          "offset": {
+            "default": 0,
+            "description": "Items to skip: 0 for the first page, then the offset a truncation marker names.",
+            "maximum": 10000000,
+            "minimum": 0,
+            "title": "Offset",
+            "type": "integer"
+          },
+          "limit": {
+            "default": 100,
+            "description": "References per page (1-500).",
+            "maximum": 500,
+            "minimum": 1,
+            "title": "Limit",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "address"
+        ],
+        "title": "get_xrefs_fromArguments",
+        "type": "object"
+      }
     },
     {
       "name": "get_xrefs_to",
       "risk_class": "safe_read",
       "capability": "Lists the references to an address.",
-      "cost": "fast"
+      "cost": "fast",
+      "max_output_chars": 40000,
+      "input_schema": {
+        "properties": {
+          "address": {
+            "description": "Address in hex, as Ghidra prints it: e.g. '0x401a20' or '00401a20'.",
+            "maxLength": 64,
+            "pattern": "^[ \\t]*(?:[A-Za-z_][A-Za-z0-9_]{0,31}:)?(?:0[xX])?[0-9a-fA-F]{1,16}[ \\t]*$",
+            "title": "Address",
+            "type": "string"
+          },
+          "offset": {
+            "default": 0,
+            "description": "Items to skip: 0 for the first page, then the offset a truncation marker names.",
+            "maximum": 10000000,
+            "minimum": 0,
+            "title": "Offset",
+            "type": "integer"
+          },
+          "limit": {
+            "default": 100,
+            "description": "References per page (1-500).",
+            "maximum": 500,
+            "minimum": 1,
+            "title": "Limit",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "address"
+        ],
+        "title": "get_xrefs_toArguments",
+        "type": "object"
+      }
     },
     {
       "name": "list_classes",
@@ -100,13 +233,59 @@
       "name": "list_functions",
       "risk_class": "safe_read",
       "capability": "Lists the functions of the program.",
-      "cost": "fast"
+      "cost": "fast",
+      "max_output_chars": 40000,
+      "input_schema": {
+        "properties": {
+          "offset": {
+            "default": 0,
+            "description": "Items to skip: 0 for the first page, then the offset a truncation marker names.",
+            "maximum": 10000000,
+            "minimum": 0,
+            "title": "Offset",
+            "type": "integer"
+          },
+          "limit": {
+            "default": 100,
+            "description": "Functions per page (1-1000).",
+            "maximum": 1000,
+            "minimum": 1,
+            "title": "Limit",
+            "type": "integer"
+          }
+        },
+        "title": "list_functionsArguments",
+        "type": "object"
+      }
     },
     {
       "name": "list_imports",
       "risk_class": "safe_read",
       "capability": "Lists the imported symbols of the program.",
-      "cost": "fast"
+      "cost": "fast",
+      "max_output_chars": 40000,
+      "input_schema": {
+        "properties": {
+          "offset": {
+            "default": 0,
+            "description": "Items to skip: 0 for the first page, then the offset a truncation marker names.",
+            "maximum": 10000000,
+            "minimum": 0,
+            "title": "Offset",
+            "type": "integer"
+          },
+          "limit": {
+            "default": 100,
+            "description": "Imports per page (1-1000).",
+            "maximum": 1000,
+            "minimum": 1,
+            "title": "Limit",
+            "type": "integer"
+          }
+        },
+        "title": "list_importsArguments",
+        "type": "object"
+      }
     },
     {
       "name": "list_methods",
@@ -191,7 +370,40 @@
       "risk_class": "safe_read",
       "capability": "Lists the code that references a string.",
       "cost": "medium",
-      "timeout_seconds": 240
+      "timeout_seconds": 240,
+      "max_output_chars": 40000,
+      "input_schema": {
+        "properties": {
+          "substring": {
+            "description": "Text the string contains, e.g. 'cmd.exe', '%s', '.dll', 'password'. Case as in the binary.",
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Substring",
+            "type": "string"
+          },
+          "limit": {
+            "default": 20,
+            "description": "Matching strings to resolve (1-100).",
+            "maximum": 100,
+            "minimum": 1,
+            "title": "Limit",
+            "type": "integer"
+          },
+          "offset": {
+            "default": 0,
+            "description": "Items to skip: 0 for the first page, then the offset a truncation marker names.",
+            "maximum": 10000000,
+            "minimum": 0,
+            "title": "Offset",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "substring"
+        ],
+        "title": "string_usesArguments",
+        "type": "object"
+      }
     }
   ],
   "classify_only": [

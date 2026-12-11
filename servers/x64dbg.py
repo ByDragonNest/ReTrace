@@ -4,10 +4,11 @@ import functools
 import json
 import re
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Annotated, Any, Callable, Dict, List, Optional
 import requests
 
 from mcp.server.fastmcp import FastMCP
+from pydantic import Field
 # Private name: the CLI lists capitalised module globals as tools.
 from mcp.server.fastmcp.exceptions import ToolError as _ToolError
 
@@ -462,17 +463,19 @@ def x64dbg_wait_for_exit(timeout_seconds: int = 10, poll_interval_ms: int = 500)
             "confidence": 0.10, "last_state": last}
 
 @mcp.tool()
-def x64dbg_state(include_threads: bool = True, include_modules: bool = False) -> dict:
-    """THE single tool for "what is the debuggee doing right now": alive or not, running or paused,
-    where it stopped, registers, threads and optionally loaded modules.
-
-    Replaces the ten separate status probes this module used to expose (IsDebugActive, IsDebugging,
-    x64dbg_process_state, x64dbg_get_debug_status, x64dbg_is_debuggee_alive, ...), which all
-    answered variations of the same question and made tool selection unreliable. Those functions
-    still exist and are callable from the CLI; they are just no longer separate MCP tools.
-
-    Timeouts and empty output are never reported as termination: `state` is only
-    'terminated_confirmed' when two independent probes agree."""
+def x64dbg_state(include_threads: Annotated[bool, Field(
+                     description="Also list the debuggee's threads.")] = True,
+                 include_modules: Annotated[bool, Field(
+                     description="Also list the loaded modules (long; only when you need a "
+                                 "module's base address).")] = False) -> dict:
+    """THE single tool for "what is the debuggee doing right now": call it before reading
+    registers or memory, and before concluding the process has ended. (It replaces the separate
+    status probes IsDebugging, IsDebugActive and the like, still callable from the CLI only.)
+    Returns: JSON with `state` (running, paused, terminated_confirmed, ...), `is_alive`, `pid`,
+    `confidence` and `evidence`; when paused also `cip`, registers, the next instructions and
+    the call stack; threads and modules when asked. `state` is terminated_confirmed only when
+    two independent probes agree: a timeout or empty output is never termination.
+    Next: ReadCallArguments when paused at a call; BreakAndInspect to stop at a sink."""
     verdict = _classify_process_state(confirm_exit=True)
     out: Dict[str, Any] = {
         "state": verdict.get("state"),
@@ -1755,11 +1758,24 @@ def WaitForBreak(timeout_seconds: int = 30, poll_interval_ms: int = 200) -> dict
                     "reached, or the process is waiting on input"}
 
 
+#: The most characters of one argument read as a string: 16 arguments stay well below the
+#: manifest's max_output_chars, so the JSON reply is never cut and stays parseable (W4-4).
+AS_STRING_CAP = 512
+
+
 @mcp.tool()
-def ReadCallArguments(count: int = 4, as_strings: bool = True) -> dict:
-    """At the CURRENT break (e.g. right after entering a function), read the first `count` call
-    arguments per the platform calling convention, optionally dereferencing each as a string.
-    x64: rcx, rdx, r8, r9 then stack ([rsp+0x28]+); x86: [esp+4], [esp+8], ...  No stepping needed."""
+def ReadCallArguments(count: Annotated[int, Field(
+                          ge=1, le=16, description="Arguments to read (1-16).")] = 4,
+                      as_strings: Annotated[bool, Field(
+                          description="Also read each non-null argument as a string (UTF-16 or "
+                                      "ASCII) when it points to one.")] = True) -> dict:
+    """Use when the debuggee is paused at a function's entry (a breakpoint on a sink): read the
+    call arguments by the platform calling convention, without stepping (x64: rcx, rdx, r8, r9,
+    then [rsp+0x28]...; x86: [esp+4], [esp+8], ...).
+    Returns: JSON with `arch`, `csp` and `arguments`: per argument its `index`, `value` and, when
+    it points to text, `as_string` (the path, command or buffer the sink received; at most 512
+    characters, `as_string_truncated` when cut).
+    Next: decide whether the attacker controls that value; x64dbg_state if the read fails."""
     dump = GetRegisterDump()
     if not isinstance(dump, dict):
         return {"error": "cannot read registers (process running, or not debugging?)", "raw": dump}
@@ -1781,21 +1797,57 @@ def ReadCallArguments(count: int = 4, as_strings: bool = True) -> dict:
         entry = {"index": i + 1, "value": hex(v) if isinstance(v, int) else None}
         if as_strings and isinstance(v, int) and v:
             st = ReadStringSmart(hex(v))
-            if st.get("string"):
-                entry["as_string"] = st["string"]
+            text = st.get("string") if isinstance(st, dict) else None
+            if text:
+                text = str(text)
+                entry["as_string"] = text[:AS_STRING_CAP]
+                if len(text) > AS_STRING_CAP:
+                    entry["as_string_truncated"] = True
         out.append(entry)
     return {"arch": "x64" if x64 else "x86", "csp": hex(sp), "arguments": out}
 
 
-@mcp.tool()
-def BreakAndInspect(addr: str, arg_count: int = 4, as_strings: bool = True,
-                    timeout_seconds: int = 30, keep_breakpoint: bool = False) -> dict:
-    """Set a SOFTWARE breakpoint at `addr` (a sink or call site), run until it is ACTUALLY hit, then
-    dump the call arguments (see ReadCallArguments). Software BP + run avoids the hardware-breakpoint
-    stalls at CRT init. The breakpoint is removed automatically unless keep_breakpoint=true.
+#: Seconds BreakAndInspect keeps for itself after its wait: setting and removing the breakpoint,
+#: reading the registers and the strings.
+BREAK_MARGIN = 20
 
-    Arguments are only read once the debuggee is confirmed paused, and only if it stopped at `addr`:
-    a timeout or a stop somewhere else returns an error instead of garbage register values."""
+
+def break_wait_ceiling() -> int:
+    """The longest BreakAndInspect waits for its breakpoint: 90 s, and BREAK_MARGIN below the
+    host's timeout for this server's calls (RETRACE_TOOL_TIMEOUT, set by ReTrace's host; 120 s,
+    its default, when the server runs elsewhere), so its own answer beats the host's."""
+    try:
+        host = int(os.environ.get("RETRACE_TOOL_TIMEOUT", "") or 120)
+    except ValueError:
+        host = 120
+    return max(1, min(90, host - BREAK_MARGIN))
+
+
+@mcp.tool()
+def BreakAndInspect(addr: Annotated[str, Field(
+                        pattern=r"^[ \t]*(?:0[xX])?[0-9a-fA-F]{1,16}[ \t]*$",
+                        description="Address of the sink's entry or the call site, in hex: "
+                                    "e.g. '0x7ff6a1b21000'.")],
+                    arg_count: Annotated[int, Field(
+                        ge=1, le=16, description="Arguments to read once hit (1-16).")] = 4,
+                    as_strings: Annotated[bool, Field(
+                        description="Also read each argument as a string when it points to "
+                                    "one.")] = True,
+                    timeout_seconds: Annotated[int, Field(
+                        ge=1, le=90,
+                        description="Seconds to wait for the breakpoint to be hit (1-90; "
+                                    "lowered to stay under the host's timeout).")] = 30,
+                    keep_breakpoint: Annotated[bool, Field(
+                        description="Leave the breakpoint set afterwards (default: removed).")
+                    ] = False) -> dict:
+    """Confirm a sink at runtime: set a software breakpoint at an address, RESUME the debuggee
+    until it is actually hit, then read the call arguments (see ReadCallArguments). The target
+    runs. Arguments are read only once the debuggee is confirmed paused at that address.
+    Returns: JSON with `breakpoint`, `hit` and, when hit, `stopped_at`, `arch` and `arguments`;
+    when not hit, why (a timeout, the process ended, or a stop elsewhere) and no register values.
+    Next: if an argument is attacker-controlled, record the observation; BreakAtApiAndInspect to
+    break on an imported API by name instead of an address."""
+    timeout_seconds = max(1, min(int(timeout_seconds), break_wait_ceiling()))
     target = _vr_hexint(addr)
     if target is None:
         return {"error": f"invalid address: {addr}"}

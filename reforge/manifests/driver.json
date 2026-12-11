@@ -1,7 +1,7 @@
 {
   "manifest_version": 1,
   "server": "driver",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "ReTrace",
   "description": "Kernel driver inspection (IOCTL surface, dispatch routines).",
   "default_risk_class": "sensitive_read",
@@ -22,8 +22,32 @@
     {
       "name": "driver_attack_surface",
       "risk_class": "safe_read",
-      "capability": "Full driver assessment in one call: kernel imports by risk, IOCTL codes decoded and ranked,",
-      "cost": "medium"
+      "capability": "Reads a .sys file: kernel imports by risk, IOCTL codes decoded and ranked, device names. Nothing runs.",
+      "cost": "medium",
+      "max_output_chars": 14000,
+      "input_schema": {
+        "properties": {
+          "path": {
+            "description": "Absolute path of the driver's .sys file (local drive; a network path is refused).",
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          },
+          "strict": {
+            "default": true,
+            "description": "true: only codes compared or switched on like a dispatch routine does; false: every plausible constant, for a driver whose codes sit behind a jump table (many more false positives).",
+            "title": "Strict",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "driver_attack_surfaceArguments",
+        "type": "object"
+      },
+      "path_is_target": true
     },
     {
       "name": "driver_imports_audit",
@@ -46,8 +70,48 @@
     {
       "name": "list_ioctls",
       "risk_class": "safe_read",
-      "capability": "Recover the IOCTL codes a driver handles and decode each one into DeviceType, Function,",
-      "cost": "medium"
+      "capability": "Reads a .sys file and decodes the IOCTL codes it handles, ranked by risk. Nothing runs.",
+      "cost": "medium",
+      "max_output_chars": 14000,
+      "input_schema": {
+        "properties": {
+          "path": {
+            "description": "Absolute path of the driver's .sys file (local drive; a network path is refused).",
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          },
+          "strict": {
+            "default": true,
+            "description": "true: only codes compared or switched on like a dispatch routine does; false: every plausible constant, for a driver whose codes sit behind a jump table (many more false positives).",
+            "title": "Strict",
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 30,
+            "description": "IOCTLs per page (1-100); a page also stops before the output cap, and says where.",
+            "maximum": 100,
+            "minimum": 1,
+            "title": "Limit",
+            "type": "integer"
+          },
+          "offset": {
+            "default": 0,
+            "description": "IOCTLs to skip, in risk order: 0 first, then the offset a truncation marker names.",
+            "maximum": 100000,
+            "minimum": 0,
+            "title": "Offset",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "list_ioctlsArguments",
+        "type": "object"
+      },
+      "path_is_target": true
     }
   ]
 }
