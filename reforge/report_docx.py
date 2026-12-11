@@ -32,7 +32,7 @@ from .report_export import (
     split_row,
 )
 
-__all__ = ["to_docx", "fit_row", "fenced_block", "code_text"]
+__all__ = ["to_docx", "header_title", "fit_row", "fenced_block", "code_text"]
 
 # Palette matching the ReTrace "Neon Lab" brand (violet → magenta).
 BLUE = "6D28D9"          # headers, titles, table header fill (deep violet)
@@ -86,7 +86,31 @@ def _plain(s: str) -> str:
     return _sanitize_xml_text(plain_text(s or ""))
 
 
+#: The running header's longest title, in characters (a long upload name is cut, with "…").
+HEADER_TITLE_MAX = 120
+
+
+def header_title(title: str) -> str:
+    """The running header's text: one line (every whitespace run, newlines and tabs included,
+    is one space), the characters OOXML cannot hold removed (`_sanitize_xml_text`: python-docx
+    refuses a C0 control with an error, which failed the whole export), invisible format and
+    bidi characters removed so the header reads as what it is, and at most `HEADER_TITLE_MAX`
+    characters. The header is a plain run, not Markdown: `**`, `[x](y)` or `#` in an upload's
+    name print as those characters and format nothing. "ReTrace Report" when nothing is left.
+
+    The title reaches here from the export request (`ReTrace Report — <name>`), where the name
+    is the project's or the uploaded file's: attacker-influenced text (threat model T-9)."""
+    import unicodedata
+    text = _sanitize_xml_text(str(title if title is not None else ""))
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    text = " ".join(text.split())
+    if len(text) > HEADER_TITLE_MAX:
+        text = text[:HEADER_TITLE_MAX - 1].rstrip() + "…"
+    return text or "ReTrace Report"
+
+
 def to_docx(md: str, title: str = "ReTrace Report") -> Tuple[bytes, str]:
+    title = header_title(title)
     try:
         from docx import Document
         from docx.enum.style import WD_STYLE_TYPE

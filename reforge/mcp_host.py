@@ -608,6 +608,11 @@ class MCPHost:
         if conn:
             await conn.stop()
 
+    def server_names(self) -> List[str]:
+        """Every server of the catalogue, enabled or not, sorted (a single-agent run's
+        coverage record, `team.run_server_report`)."""
+        return sorted(str(n) for n in self._servers)
+
     def server_state(self, name: str) -> Tuple[str, str]:
         """(state, reason) of one server, in ReTrace's words: `connected`, `degraded` (up, but
         a dependency it reported missing, or the Ghidra plugin behind a Ghidra bridge not

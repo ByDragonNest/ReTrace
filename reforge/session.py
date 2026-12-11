@@ -126,6 +126,8 @@ def clean_name(value: Any) -> str:
 
 #: How much of a role's brief or the operator's message an approval card or a pause carries (W3-5).
 REQUEST_TEXT_MAX = 300
+#: Single-agent run records a project keeps (`Session.agent_runs`), as many as role reports.
+AGENT_RUNS_KEPT = 200
 
 #: The role whose agent loop is running in this task, set by `team.run_role` around the role's
 #: loop and nowhere else (W3-8). A context variable, not `session.active_role` alone: an HTTP
@@ -195,6 +197,11 @@ class Session:
         self.leads: List[Dict[str, Any]] = []
         self.agent_mode: Optional[str] = None               # None = settings default (single|team)
         self.role_reports: List[Dict[str, Any]] = []        # what each delegated role handed back
+        #: One record per single-agent turn: when it started and the state of every catalogued
+        #: MCP server then (`team.run_server_report`), so the report can state which tools a
+        #: single-agent run did not have (`report_pt.analysis_coverage`). Team runs record theirs
+        #: per role report.
+        self.agent_runs: List[Dict[str, Any]] = []
         self.role_threads: Dict[str, List[Dict[str, Any]]] = {}   # paused role conversations
         self.active_role: Optional[Dict[str, Any]] = None   # transient: role currently running
         self._ev_seq = 0
@@ -533,6 +540,16 @@ class Session:
         return eid
 
 
+    def note_agent_run(self, servers: List[Dict[str, Any]]) -> None:
+        """Record the start of a single-agent turn and the state of each MCP server then
+        (`team.run_server_report`: server, state, tools, a fixed reason). Kept to the last
+        `AGENT_RUNS_KEPT`."""
+        rows = [{"server": str(r.get("server") or ""), "state": str(r.get("state") or "unknown"),
+                 "tools": int(r.get("tools") or 0), "reason": str(r.get("reason") or "")}
+                for r in servers or [] if isinstance(r, dict) and r.get("server")]
+        self.agent_runs.append({"ts": time.time(), "mode": "single", "servers": rows})
+        del self.agent_runs[:-AGENT_RUNS_KEPT]
+
     def note_tools(self, qualifieds) -> None:
         """Load `qualifieds` (or mark them used): they become the most recent, in the given order."""
         names = [q for q in (qualifieds or []) if q]
@@ -846,6 +863,7 @@ class Session:
             "findings": self.findings, "evidence": self.evidence, "ev_seq": self._ev_seq,
             "leads": self.leads, "agent_mode": self.agent_mode,
             "role_reports": self.role_reports[-200:], "role_threads": self.role_threads,
+            "agent_runs": self.agent_runs[-AGENT_RUNS_KEPT:],
             "llm_usage": self.llm_usage,
             "artifacts": self.artifacts,
             "loaded_tools": sorted(self.loaded_tools),
@@ -951,6 +969,8 @@ class Session:
         s.leads = list(d.get("leads", []) or [])
         s.agent_mode = d.get("agent_mode")
         s.role_reports = list(d.get("role_reports", []) or [])
+        s.agent_runs = [r for r in (d.get("agent_runs") or []) if isinstance(r, dict)
+                        ][-AGENT_RUNS_KEPT:]
         s.role_threads = dict(d.get("role_threads", {}) or {})
         # Names only: build_tools sends a loaded name only if this agent may use it.
         meta = d.get("meta_loaded")

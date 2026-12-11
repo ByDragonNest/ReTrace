@@ -4205,6 +4205,14 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
         ctx = {"host": host, "registry": registry, "llm": llm, "provider_name": provider_name,
                "model_name": model_name, "delta": _delta, "max_steps": config.MAX_AGENT_STEPS}
         session._turn_ctx = ctx
+        if not session._lead_mode:
+            # Which tools this single-agent run has (team runs record theirs per role): the
+            # report states the ones it did not have as a coverage limit.
+            try:
+                # Off the event loop: a server's state can ask a loopback port (Ghidra plugin).
+                session.note_agent_run(await asyncio.to_thread(_team.run_server_report, ctx))
+            except Exception:  # noqa: BLE001 - a coverage record never stops a turn
+                log.debug("[%s] single-agent run record failed", session.id, exc_info=True)
         await session.emit("agent_mode", mode=mode)
         await _loop(session, ctx, max_steps=config.MAX_AGENT_STEPS,
                     system_prompt=(_team.lead_system_prompt if session._lead_mode else None))
