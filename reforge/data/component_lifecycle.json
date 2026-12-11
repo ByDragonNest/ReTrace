@@ -1,0 +1,112 @@
+{
+  "table_date": "2026-12-11",
+  "scope": "A small, dated, offline table of fixed-in versions and end-of-life dates for components the static baseline fingerprints (reforge.libs). It is not a CVE feed and is not complete: a version outside it is not known to be safe. Each entry is a published upstream fact; ranges are half-open (introduced <= version < fixed). A component absent from it gets the inventory lead only. Version-range matching against a full database stays with the sbom server (Grype / OSV).",
+  "components": {
+    "openssl": {
+      "name": "OpenSSL",
+      "sources": [
+        "https://openssl-library.org/policies/releasestrat/",
+        "https://openssl-library.org/news/vulnerabilities/"
+      ],
+      "branches": [
+        {"branch": "0.9.8", "eol": "2015-12-31"},
+        {"branch": "1.0.0", "eol": "2015-12-31"},
+        {"branch": "1.0.1", "eol": "2016-12-31"},
+        {"branch": "1.0.2", "eol": "2019-12-31"},
+        {"branch": "1.1.0", "eol": "2019-09-11"},
+        {"branch": "1.1.1", "eol": "2023-09-11"},
+        {"branch": "3.0", "eol": "2026-09-07"},
+        {"branch": "3.1", "eol": "2025-03-14"},
+        {"branch": "3.2", "eol": "2025-11-23"},
+        {"branch": "3.3", "eol": "2026-04-09"},
+        {"branch": "3.4", "eol": "2026-10-22"},
+        {"branch": "3.5", "eol": "2030-04-08"},
+        {"branch": "3.6", "eol": "2026-11-01"},
+        {"branch": "4.0", "eol": "2027-05-14"}
+      ],
+      "advisories": [
+        {"id": "CVE-2014-0160", "summary": "Heartbleed: TLS heartbeat over-read discloses process memory",
+         "affected": [{"introduced": "1.0.1", "fixed": "1.0.1g"}]},
+        {"id": "CVE-2022-0778", "summary": "infinite loop in BN_mod_sqrt() reachable by parsing certificates",
+         "affected": [{"introduced": "1.0.2", "fixed": "1.0.2zd"},
+                      {"introduced": "1.1.1", "fixed": "1.1.1n"},
+                      {"introduced": "3.0.0", "fixed": "3.0.2"}]},
+        {"id": "CVE-2023-0286", "summary": "X.400 address type confusion in X.509 GeneralName",
+         "affected": [{"introduced": "1.0.2", "fixed": "1.0.2zg"},
+                      {"introduced": "1.1.1", "fixed": "1.1.1t"},
+                      {"introduced": "3.0.0", "fixed": "3.0.8"}]},
+        {"id": "CVE-2025-15467", "summary": "stack buffer overflow parsing CMS AuthEnvelopedData",
+         "affected": [{"introduced": "3.0.0", "fixed": "3.0.19"},
+                      {"introduced": "3.3.0", "fixed": "3.3.6"},
+                      {"introduced": "3.4.0", "fixed": "3.4.4"},
+                      {"introduced": "3.5.0", "fixed": "3.5.5"},
+                      {"introduced": "3.6.0", "fixed": "3.6.1"}]}
+      ]
+    },
+    "zlib": {
+      "name": "zlib",
+      "sources": ["https://zlib.net/ChangeLog.txt"],
+      "advisories": [
+        {"id": "CVE-2018-25032", "summary": "memory corruption when deflating input with many distant matches",
+         "affected": [{"fixed": "1.2.12"}]},
+        {"id": "CVE-2022-37434", "summary": "heap buffer over-read or overflow in inflate() via a large gzip header extra field",
+         "affected": [{"fixed": "1.2.13"}]}
+      ]
+    },
+    "libpng": {
+      "name": "libpng",
+      "sources": ["http://www.libpng.org/pub/png/libpng.html"],
+      "advisories": [
+        {"id": "CVE-2019-7317", "summary": "use-after-free in png_image_free",
+         "affected": [{"introduced": "1.6.0", "fixed": "1.6.37"}]},
+        {"id": "CVE-2025-65018", "summary": "heap buffer overflow in the simplified API reading 16-bit images",
+         "affected": [{"introduced": "1.6.0", "fixed": "1.6.51"}]}
+      ]
+    },
+    "curl": {
+      "name": "curl / libcurl",
+      "sources": ["https://curl.se/docs/security.html"],
+      "advisories": [
+        {"id": "CVE-2023-38545", "summary": "heap buffer overflow in the SOCKS5 proxy handshake",
+         "affected": [{"introduced": "7.69.0", "fixed": "8.4.0"}]}
+      ]
+    },
+    "sqlite": {
+      "name": "SQLite",
+      "sources": ["https://www.sqlite.org/cves.html"],
+      "advisories": [
+        {"id": "CVE-2022-35737", "summary": "array-bounds overflow in the printf functions with huge string arguments",
+         "affected": [{"introduced": "1.0.12", "fixed": "3.39.2"}]},
+        {"id": "CVE-2025-6965", "summary": "memory corruption when aggregate terms exceed the number of available columns",
+         "affected": [{"fixed": "3.50.2"}]}
+      ]
+    },
+    "expat": {
+      "name": "libexpat",
+      "sources": ["https://github.com/libexpat/libexpat/blob/master/expat/Changes"],
+      "advisories": [
+        {"id": "CVE-2022-40674", "summary": "use-after-free in doContent",
+         "affected": [{"fixed": "2.4.9"}]},
+        {"id": "CVE-2024-45492", "summary": "integer overflow in nextScaffoldPart",
+         "affected": [{"fixed": "2.6.3"}]}
+      ]
+    },
+    "libxml2": {
+      "name": "libxml2",
+      "sources": ["https://gitlab.gnome.org/GNOME/libxml2/-/blob/master/NEWS"],
+      "advisories": [
+        {"id": "CVE-2024-25062", "summary": "use-after-free in xmlValidatePopElement with the XML Reader",
+         "affected": [{"fixed": "2.11.7"},
+                      {"introduced": "2.12.0", "fixed": "2.12.5"}]}
+      ]
+    },
+    "freetype": {
+      "name": "FreeType",
+      "sources": ["https://freetype.org/"],
+      "advisories": [
+        {"id": "CVE-2025-27363", "summary": "out-of-bounds write parsing font subglyph structures",
+         "affected": [{"fixed": "2.13.1"}]}
+      ]
+    }
+  }
+}

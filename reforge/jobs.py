@@ -19,11 +19,14 @@ def ensure_registered(store, host, registry) -> None:
     from .job_manager import manager
 
     async def _static_analysis(job, session_id: str = "", **_) -> Dict[str, Any]:
+        import asyncio
         from . import static_analysis
         s = store.get(session_id)
         if not s or not getattr(s, "target_path", None):
             raise ValueError("no target is set for this project")
-        res = static_analysis.analyze(s.target_path)
+        # CPU-bound and as slow as the target is large: in a worker thread, so the event loop
+        # (every other request, the SSE streams) is not held for the length of the analysis.
+        res = await asyncio.to_thread(static_analysis.analyze, s.target_path)
         return {"summary": {k: res.get(k) for k in ("file", "format", "arch", "size")},
                 "findings": len(res.get("findings", []))}
 

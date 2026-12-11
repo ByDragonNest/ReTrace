@@ -25,6 +25,17 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _out  # noqa: E402
 from _contract import (ToolError, offload, is_network_path, refuse_network_path,  # noqa: E402
                        NAME_CAP, one_line)
+from _reforge_locator import ensure_reforge, missing_reforge_message  # noqa: E402
+
+_REFORGE_ROOT, _TRIED = ensure_reforge()
+try:
+    # The static load-surface reading (which DLLs the loader looks up on the search path) is the
+    # engine's, `reforge.winsurface`: one implementation for this server and the offline path.
+    from reforge import winsurface as _winsurface
+    _IMPORT_ERROR = ""
+except Exception as _e:  # noqa: BLE001
+    _winsurface = None
+    _IMPORT_ERROR = str(_e)
 
 mcp = FastMCP("winsec")
 CAP = 12000
@@ -42,15 +53,8 @@ UNTRUSTED = [
 # icacls permission tokens that grant write or control.
 DANGEROUS_RIGHTS = ["(F)", "(M)", "(W)", "(WD)", "(AD)", "(WDAC)", "(WO)", "(DC)", "(DE)"]
 
-# DLLs resolved from KnownDLLs: never hijackable via search order.
-KNOWN_DLLS = {
-    "ntdll.dll", "kernel32.dll", "kernelbase.dll", "advapi32.dll", "user32.dll", "gdi32.dll",
-    "ole32.dll", "oleaut32.dll", "rpcrt4.dll", "shell32.dll", "shlwapi.dll", "msvcrt.dll",
-    "combase.dll", "sechost.dll", "ws2_32.dll", "imm32.dll", "setupapi.dll", "difxapi.dll",
-    "clbcatq.dll", "comdlg32.dll", "coml2.dll", "gdiplus.dll", "imagehlp.dll",
-    "normaliz.dll", "nsi.dll", "psapi.dll", "wldap32.dll", "wintrust.dll", "crypt32.dll",
-    "msasn1.dll", "bcrypt.dll", "ncrypt.dll", "profapi.dll", "powrprof.dll", "cfgmgr32.dll",
-}
+# DLLs resolved from KnownDLLs: never hijackable via search order (`reforge.winsurface`).
+KNOWN_DLLS = _winsurface.KNOWN_DLLS if _winsurface else frozenset()
 
 
 def _cap(s: str) -> str:
@@ -402,6 +406,8 @@ def dll_hijack_candidates(path: str) -> str:
     refuse_network_path(path)
     if not os.path.isfile(path):
         raise ToolError(f"file not found: {path}. Pass the absolute path of the PE binary.")
+    if _winsurface is None:
+        raise ToolError(missing_reforge_message("dll_hijack_candidates", _TRIED, _IMPORT_ERROR))
     try:
         import pefile
     except ImportError:
@@ -411,21 +417,26 @@ def dll_hijack_candidates(path: str) -> str:
     except Exception as e:  # noqa: BLE001
         raise ToolError(f"PE parsing error: {e}. Check that this is a valid PE file.") from None
 
-    imports: List[Dict[str, str]] = []
-    for attr, kind in (("DIRECTORY_ENTRY_IMPORT", "import"),
-                       ("DIRECTORY_ENTRY_DELAY_IMPORT", "delay-import")):
-        for entry in getattr(pe, attr, []) or []:
-            dll = (entry.dll or b"").decode("utf-8", "ignore")
-            if dll:
-                imports.append({"dll": dll, "kind": kind})
+    imports: List[Dict[str, Any]] = _winsurface.dll_imports(pe)
 
     app_dir = os.path.dirname(os.path.abspath(path))
     sys32 = os.environ.get("SystemRoot", r"C:\Windows") + r"\System32"
 
     rows = []
     for imp in imports:
-        low = imp["dll"].lower()
-        in_known = low in KNOWN_DLLS
+        if imp["class"] == _winsurface.API_SET:
+            # Mapped through the API set schema: no file of that name is ever looked for.
+            rows.append({"dll": imp["dll"], "kind": imp["kind"], "risk": 0,
+                         "verdict": "API set, resolved by the loader's schema (never searched)"})
+            continue
+        if imp["class"] == _winsurface.PATH_NAME:
+            # A name with a path in it is read from the target: joined to a directory it could
+            # name a share (an NTLM leak when checked), so it is never opened.
+            rows.append({"dll": imp["dll"], "kind": imp["kind"], "risk": 1,
+                         "verdict": "name contains a path (not looked up on the search path; "
+                                    "not checked on disk)"})
+            continue
+        in_known = imp["class"] == _winsurface.KNOWN_DLL
         in_sys32 = os.path.isfile(os.path.join(sys32, imp["dll"])) if IS_WIN else None
         in_appdir = os.path.isfile(os.path.join(app_dir, imp["dll"]))
         if in_known:

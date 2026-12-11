@@ -36,7 +36,7 @@
           },
           "strict": {
             "default": true,
-            "description": "true: only codes compared or switched on like a dispatch routine does; false: every plausible constant, for a driver whose codes sit behind a jump table (many more false positives).",
+            "description": "true: only compared codes a branch follows or that share a DeviceType with others, as in a dispatch routine; false: every compared code, for a driver whose codes sit behind a jump table (more false positives).",
             "title": "Strict",
             "type": "boolean"
           }
@@ -84,7 +84,7 @@
           },
           "strict": {
             "default": true,
-            "description": "true: only codes compared or switched on like a dispatch routine does; false: every plausible constant, for a driver whose codes sit behind a jump table (many more false positives).",
+            "description": "true: only compared codes a branch follows or that share a DeviceType with others, as in a dispatch routine; false: every compared code, for a driver whose codes sit behind a jump table (more false positives).",
             "title": "Strict",
             "type": "boolean"
           },

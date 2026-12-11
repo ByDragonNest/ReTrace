@@ -99,7 +99,9 @@ reforge = ["prompts/*.md", "playbooks/*.yaml", "web/*.html", "web/*.js", "web/*.
            "mcp.servers.default.json", "manifests/*.json", "roles/*.md",
            # The built-in methodology and the vulnerability-class checklists (W4-1): an installed
            # wheel answers consult_methodology and vuln_checklist without a source checkout.
-           "knowledge/*.md", "knowledge/checklists/*.md"]
+           "knowledge/*.md", "knowledge/checklists/*.md",
+           # The dated fixed-in / end-of-life table of fingerprinted components (W4-5, libs.py).
+           "data/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -618,6 +618,39 @@ def test_the_driver_composite_points_its_marker_at_list_ioctls(monkeypatch, tmp_
     assert marker and "of 200 IOCTLs; call again with offset=" in marker[0]
 
 
+def test_every_ioctl_page_keeps_the_compare_rva_and_the_coverage_gaps(monkeypatch, tmp_path):
+    """W4-4 paging over the engine's scan (W4-5): each page shows where a code is compared, and
+    what a scan bound left unread is said on every page, past the end and in the composite."""
+    driver = _module("driver")
+    sys_file = tmp_path / "d.sys"
+    sys_file.write_bytes(b"MZ")
+    gap = "IOCTL scan: 4096 bytes of code past the first 8388608 were not read."
+    codes = [{"hex": f"0x{0x222003 + 4 * i:08X}", "method": 3, "access": 0, "confidence": 10,
+              "custom_device_type": False, "device_type_hex": "0x0022", "function": 0x800 + i,
+              "reasons": ["followed by a conditional jump (dispatch pattern)"],
+              "dispatch": i % 2 == 0, "rva": 0x1000 + 0x10 * i, "section": ".text"}
+             for i in range(200)]
+    monkeypatch.setattr(driver, "extract_ioctls", lambda path, strict=True: {
+        "ioctls": [dict(c) for c in codes], "device_types": [(0x22, 200)],
+        "coverage_gaps": [gap]})
+    first = driver.list_ioctls(str(sys_file), limit=100)
+    assert len(first) <= driver.CAP
+    assert "dispatch compare (cmp + branch) at RVA 0x1000 in .text" in first
+    assert "compare (no branch) at RVA 0x1010 in .text" in first
+    marker = [x for x in first.splitlines() if x.startswith(driver._out.MARKER)]
+    assert len(marker) == 1 and "of 200 IOCTLs; call again with offset=" in marker[0]
+    assert first.count(f"Coverage gap: {gap}") == 1
+    nxt = int(re.search(r"offset=(\d+)\)$", marker[0]).group(1))
+    second = driver.list_ioctls(str(sys_file), limit=100, offset=nxt)
+    assert f"**{codes[nxt]['hex']}**" in second and f"Coverage gap: {gap}" in second
+    past = driver.list_ioctls(str(sys_file), offset=500)
+    assert "past the end" in past and f"Coverage gap: {gap}" in past
+    monkeypatch.setattr(driver, "driver_imports_audit", lambda path: "imports")
+    monkeypatch.setattr(driver, "find_device_names", lambda path, limit=15: "devices")
+    report = driver.driver_attack_surface(str(sys_file))
+    assert f"Coverage gap: {gap}" in report and "## 4. Mandatory next step" in report
+
+
 def _x64(monkeypatch, text):
     x64 = _module("x64dbg")
     dump = {"rcx": "0x1000", "rdx": "0x2000", "r8": "0x3000", "r9": "0x4000", "rsp": "0x14fe00"}

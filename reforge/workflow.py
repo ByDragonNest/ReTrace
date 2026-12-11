@@ -23,6 +23,10 @@ def s_components(ev_sources, tool_names) -> bool:
     return bool(ev_sources & {"floss"}) or any(t in tool_names for t in _INVENTORY_TOOLS)
 
 
+#: Finding types that are context, not vulnerability candidates, for `n_vuln`.
+_NOT_VULN_TYPES = (None, "hardening", "third_party_component", "dll_search_order")
+
+
 def snapshot(session, rv: Optional[Dict[str, Any]] = None,
              blocking: Optional[int] = None) -> Dict[str, Any]:
     """The facts the phases are judged on. The judgements about findings (candidates, confirmed,
@@ -62,7 +66,9 @@ def snapshot(session, rv: Optional[Dict[str, Any]] = None,
         return not (static and rec.get("produced_by") == "bridge")
 
     dyn_sources = {(e.get("source") or "").lower() for e in E if _observed(e)}
-    vuln = [f for f in F if f.get("vuln_type") not in (None, "hardening", "third_party_component")]
+    # Not vulnerability candidates: mitigation gaps, component inventory and the load-surface
+    # lead (`dll_search_order`, attack surface until the directory's ACL is checked).
+    vuln = [f for f in F if f.get("vuln_type") not in _NOT_VULN_TYPES]
     # Only calls that ran: a refused call (`refused`, e.g. a static project's) or one the
     # operator denied (`approved is False`) did no work, and a refused x64dbg__DebugRun must not
     # mark the dynamic phase done (W2-16).

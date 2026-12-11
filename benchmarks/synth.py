@@ -56,6 +56,12 @@ _IMAGE_FILE_LARGE_ADDRESS_AWARE = 0x0020
 _IMAGE_FILE_32BIT_MACHINE = 0x0100
 _IMAGE_DIRECTORY_ENTRY_IMPORT = 1
 _IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG = 10
+_IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT = 13
+_IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR = 14
+
+#: IMAGE_COR20_HEADER.Flags: the image holds IL only (no native code). A C++/CLI mixed-mode
+#: assembly leaves it clear.
+COMIMAGE_FLAGS_ILONLY = 0x00000001
 
 _SCN_CODE = 0x60000020       # CODE | EXECUTE | READ
 _SCN_DATA = 0xC0000040       # INITIALIZED_DATA | READ | WRITE
@@ -82,6 +88,13 @@ class LoadConfig:
 
 
 @dataclass
+class CLRHeader:
+    """The CLR (COM descriptor) header of a .NET image: what the hardening audit reads is the
+    directory's presence and its `Flags` (`COMIMAGE_FLAGS_ILONLY` for an IL-only assembly)."""
+    flags: int = COMIMAGE_FLAGS_ILONLY
+
+
+@dataclass
 class PESpec:
     """What the fixture should look like to an analyzer."""
     dll_characteristics: int = FULLY_HARDENED
@@ -91,6 +104,9 @@ class PESpec:
     machine: int = MACHINE_AMD64     # MACHINE_I386 builds a PE32 (32-bit) image
     subsystem: int = SUBSYSTEM_WINDOWS_CUI
     load_config: Optional[LoadConfig] = None
+    clr: Optional[CLRHeader] = None
+    #: Delay-loaded DLLs (IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT), as /DELAYLOAD writes them.
+    delay_imports: Dict[str, Sequence[str]] = field(default_factory=dict)
 
 
 def is_pe32(spec: PESpec) -> bool:
@@ -112,7 +128,10 @@ def build_pe(spec: PESpec) -> bytes:
     image_base = 0x400000 if pe32 else 0x140000000
 
     pe_off = 0x80
-    n_sections = len(sections) + (1 if idata else 0) + (1 if spec.load_config else 0)
+    didat = (_DelayImportSection(spec.delay_imports, thunk=4 if pe32 else 8)
+             if spec.delay_imports else None)
+    n_sections = (len(sections) + (1 if idata else 0) + (1 if spec.load_config else 0)
+                  + (1 if spec.clr else 0) + (1 if didat else 0))
     opt_size = 224 if pe32 else 240                          # 16 data directories either way
     headers_size = pe_off + 4 + 20 + opt_size + 40 * n_sections
     headers_size = _align(headers_size, _FILE_ALIGN)
@@ -134,11 +153,27 @@ def build_pe(spec: PESpec) -> bytes:
         rva = _align(rva + len(body), _SECT_ALIGN)
         raw += _align(len(body), _FILE_ALIGN)
 
+    delay_dir_rva = delay_dir_size = 0
+    if didat:
+        body = didat.render(rva)
+        placed.append((Section(".didat", body, _SCN_DATA), rva, raw))
+        delay_dir_rva, delay_dir_size = rva, didat.descriptor_bytes
+        rva = _align(rva + len(body), _SECT_ALIGN)
+        raw += _align(len(body), _FILE_ALIGN)
+
     load_config_rva = load_config_size = 0
     if spec.load_config:
         body, load_config_size = _render_load_config(spec.load_config, rva, image_base, pe32)
         placed.append((Section(".lcfg", body, _SCN_RDATA), rva, raw))
         load_config_rva = rva
+        rva = _align(rva + len(body), _SECT_ALIGN)
+        raw += _align(len(body), _FILE_ALIGN)
+
+    clr_rva = clr_size = 0
+    if spec.clr:
+        body = _render_clr_header(spec.clr, rva)
+        placed.append((Section(".clr", body, _SCN_RDATA), rva, raw))
+        clr_rva, clr_size = rva, 72
         rva = _align(rva + len(body), _SECT_ALIGN)
         raw += _align(len(body), _FILE_ALIGN)
 
@@ -196,6 +231,8 @@ def build_pe(spec: PESpec) -> bytes:
     directories = [(0, 0)] * 16
     directories[_IMAGE_DIRECTORY_ENTRY_IMPORT] = (import_dir_rva, import_dir_size)
     directories[_IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG] = (load_config_rva, load_config_size)
+    directories[_IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT] = (delay_dir_rva, delay_dir_size)
+    directories[_IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR] = (clr_rva, clr_size)
     for entry in directories:
         opt += struct.pack("<II", *entry)
     assert len(opt) == opt_size, f"optional header is {len(opt)} bytes, expected {opt_size}"
@@ -252,6 +289,17 @@ def _render_load_config(cfg: LoadConfig, base_rva: int, image_base: int,
     return body, size
 
 
+def _render_clr_header(clr: CLRHeader, base_rva: int) -> bytes:
+    """IMAGE_COR20_HEADER (72 bytes: cb, runtime 2.5, MetaData, Flags, EntryPointToken and six
+    empty directories), followed by a metadata root that is only its "BSJB" signature: enough for
+    a reader of the header, not a loadable assembly."""
+    metadata = b"BSJB" + b"\x00" * 28
+    head = struct.pack("<IHHIIII", 72, 2, 5, base_rva + 72, len(metadata), clr.flags,
+                       0x06000001) + b"\x00" * 48
+    assert len(head) == 72
+    return head + metadata
+
+
 class _ImportSection:
     """Builds the .idata blob. RVAs are patched in once the section's own RVA is known."""
 
@@ -289,8 +337,73 @@ class _ImportSection:
         return descriptors + bytes(tail)
 
 
+class _DelayImportSection:
+    """The .didat blob: RVA-based IMAGE_DELAYLOAD_DESCRIPTORs (32 bytes, Attributes = 1), each with
+    its module-handle slot, name table, address table and DLL name, then a null descriptor."""
+
+    def __init__(self, imports: Dict[str, Sequence[str]], thunk: int = 8):
+        self.imports = {dll: list(funcs) for dll, funcs in imports.items()}
+        self.descriptor_bytes = 32 * (len(self.imports) + 1)
+        self.thunk = "<I" if thunk == 4 else "<Q"
+        self.thunk_size = thunk
+
+    def render(self, base_rva: int) -> bytes:
+        descriptors = b""
+        tail = bytearray()
+        tail_off = self.descriptor_bytes
+
+        def here() -> int:
+            return base_rva + tail_off + len(tail)
+
+        for dll, funcs in self.imports.items():
+            name_rvas = []
+            for func in funcs:
+                name_rvas.append(here())
+                tail += struct.pack("<H", 0) + func.encode("ascii") + b"\x00"
+                if len(tail) % 2:
+                    tail += b"\x00"
+            while len(tail) % 8:
+                tail += b"\x00"
+            handle_rva = here()
+            tail += b"\x00" * 8
+            int_rva = here()
+            for rva in name_rvas:
+                tail += struct.pack(self.thunk, rva)
+            tail += struct.pack(self.thunk, 0)
+            iat_rva = here()
+            tail += b"\x00" * (self.thunk_size * (len(name_rvas) + 1))
+            dll_rva = here()
+            tail += dll.encode("ascii") + b"\x00"
+            if len(tail) % 2:
+                tail += b"\x00"
+            descriptors += struct.pack("<IIIIIIII", 1, dll_rva, handle_rva, iat_rva, int_rva,
+                                       0, 0, 0)
+        descriptors += b"\x00" * 32                       # terminator
+        return descriptors + bytes(tail)
+
+
 def _build_import_section(imports: Dict[str, Sequence[str]], thunk: int = 8) -> _ImportSection:
     return _ImportSection(imports, thunk)
+
+
+def ioctl_dispatch(codes: Sequence[int]) -> bytes:
+    """x64 code shaped like an IRP_MJ_DEVICE_CONTROL routine compiled as a compare chain: read
+    IoControlCode from the current stack location, then `cmp eax, imm32; je rel32` per code to
+    a handler stub, then return STATUS_INVALID_DEVICE_REQUEST. Never executed: these are the
+    bytes the IOCTL scan reads, laid out as a compiler lays them out."""
+    head = (b"\x48\x8b\x82\xb8\x00\x00\x00"     # mov rax, [rdx+0B8h]  CurrentStackLocation
+            b"\x8b\x40\x18")                     # mov eax, [rax+18h]   IoControlCode
+    chain_len = 11 * len(codes)                    # cmp eax, imm32 (5) + je rel32 (6)
+    default = b"\xb8\x10\x00\x00\xc0\xc3"         # mov eax, 0C0000010h; ret
+    stub = b"\x33\xc0\xc3"                          # xor eax, eax; ret
+    body = bytearray(head)
+    for n, code in enumerate(codes):
+        body += b"\x3d" + struct.pack("<I", code)
+        after_je = len(head) + 11 * (n + 1)
+        target = len(head) + chain_len + len(default) + len(stub) * n
+        body += b"\x0f\x84" + struct.pack("<i", target - after_je)
+    body += default + stub * len(codes)
+    return bytes(body) + b"\xcc" * (-len(body) % 16)
 
 
 # --------------------------------------------------------------------------- ELF
@@ -308,15 +421,67 @@ class ELFSpec:
     strings: bytes = b""
     machine: int = EM_X86_64         # EM_ARM builds a 32-bit little-endian ARM (EABI5) image
     bits: int = 64
+    # A PT_DYNAMIC segment with DT_NEEDED, DT_STRTAB, DT_STRSZ and these entries, appended after
+    # `strings` (and its program header after the others): None leaves the image as it was.
+    rpath: Optional[str] = None
+    runpath: Optional[str] = None
 
 
 _BIND_NOW = b"\x00" * 16 + b"BIND_NOW\x00"
 
 
+_PT_DYNAMIC = 2
+_DT_NEEDED, _DT_STRTAB, _DT_STRSZ, _DT_RPATH, _DT_RUNPATH = 1, 5, 10, 15, 29
+
+
+def _has_dynamic(spec: ELFSpec) -> bool:
+    return spec.rpath is not None or spec.runpath is not None
+
+
+def _dynamic(spec: ELFSpec, at: int, base: int, bits: int) -> "tuple[bytes, int]":
+    """(.dynstr then .dynamic (aligned), the offset of .dynamic in it), to be written at file
+    offset `at` of an image whose PT_LOAD maps offset 0 at `base`."""
+    strtab = bytearray(b"\x00")
+    entries = []
+
+    def add(text: str) -> int:
+        index = len(strtab)
+        strtab.extend(text.encode() + b"\x00")
+        return index
+
+    entries.append((_DT_NEEDED, add("libplugin.so.1")))
+    if spec.rpath is not None:
+        entries.append((_DT_RPATH, add(spec.rpath)))
+    if spec.runpath is not None:
+        entries.append((_DT_RUNPATH, add(spec.runpath)))
+    align = 8 if bits == 64 else 4
+    strtab.extend(b"\x00" * (-(at + len(strtab)) % align))
+    entries = [(_DT_STRTAB, base + at), (_DT_STRSZ, len(strtab))] + entries + [(0, 0)]
+    fmt = "<qQ" if bits == 64 else "<iI"
+    return bytes(strtab) + b"".join(struct.pack(fmt, t, v) for t, v in entries), len(strtab)
+
+
+def _dynamic_size(spec: ELFSpec, at: int, bits: int) -> int:
+    return len(_dynamic(spec, at, 0, bits)[0]) if _has_dynamic(spec) else 0
+
+
 def _file_size(ehsize: int, phentsize: int, n_phdrs: int, spec: ELFSpec) -> int:
     """The size of the file `build_elf` writes for `spec`."""
-    return (ehsize + phentsize * n_phdrs + (len(_BIND_NOW) if spec.bind_now else 0)
+    head = (ehsize + phentsize * n_phdrs + (len(_BIND_NOW) if spec.bind_now else 0)
             + len(spec.strings))
+    return head + _dynamic_size(spec, head, 64 if phentsize == 56 else 32)
+
+
+def _dynamic_tail(spec: ELFSpec, ehsize: int, phentsize: int, n_phdrs: int, base: int,
+                  phdr) -> "tuple[bytes, bytes]":
+    """(the PT_DYNAMIC program header, the bytes to append) for `spec`; empty without one."""
+    if not _has_dynamic(spec):
+        return b"", b""
+    bits = 64 if phentsize == 56 else 32
+    at = (ehsize + phentsize * n_phdrs + (len(_BIND_NOW) if spec.bind_now else 0)
+          + len(spec.strings))
+    blob, dyn_at = _dynamic(spec, at, base, bits)
+    return phdr(_PT_DYNAMIC, 6, at + dyn_at, base + at + dyn_at, len(blob) - dyn_at), blob
 
 
 def build_elf(spec: ELFSpec) -> bytes:
@@ -337,7 +502,7 @@ def build_elf(spec: ELFSpec) -> bytes:
     # The one PT_LOAD maps the whole file: its p_filesz is the file's size, as a linker writes it
     # (the hardening audit reads a segment that runs past the data as a cut file); p_memsz stays
     # one page, the image the grounded review maps.
-    n_phdrs = 2 + (1 if spec.relro else 0)
+    n_phdrs = 2 + (1 if spec.relro else 0) + (1 if _has_dynamic(spec) else 0)
     phdrs.append(phdr(_PT_LOAD, 5, 0, 0x400000, _file_size(64, 56, n_phdrs, spec), 0x1000))
     if spec.nx:
         phdrs.append(phdr(_PT_GNU_STACK, 6))              # RW, not X
@@ -345,6 +510,9 @@ def build_elf(spec: ELFSpec) -> bytes:
         phdrs.append(phdr(_PT_GNU_STACK, 7))              # RWX
     if spec.relro:
         phdrs.append(phdr(_PT_GNU_RELRO, 4, 0, 0x400000, 0x100))
+    dyn_phdr, dyn_blob = _dynamic_tail(spec, 64, 56, n_phdrs, 0x400000, phdr)
+    if dyn_phdr:
+        phdrs.append(dyn_phdr)
 
     e_type = 3 if spec.pie else 2                         # ET_DYN (PIE) vs ET_EXEC
     ehsize, phentsize = 64, 56
@@ -358,7 +526,7 @@ def build_elf(spec: ELFSpec) -> bytes:
     body = header + b"".join(phdrs)
     if spec.bind_now:
         body += _BIND_NOW
-    return body + spec.strings
+    return body + spec.strings + dyn_blob
 
 
 def _build_elf32(spec: ELFSpec) -> bytes:
@@ -371,11 +539,14 @@ def _build_elf32(spec: ELFSpec) -> bytes:
         # p_type, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags, p_align
         return struct.pack("<IIIIIIII", p_type, offset, vaddr, vaddr, filesz, memsz, flags, 4)
 
-    n_phdrs = 2 + (1 if spec.relro else 0)
+    n_phdrs = 2 + (1 if spec.relro else 0) + (1 if _has_dynamic(spec) else 0)
     phdrs.append(phdr(_PT_LOAD, 5, 0, 0x10000, _file_size(52, 32, n_phdrs, spec), 0x1000))
     phdrs.append(phdr(_PT_GNU_STACK, 6 if spec.nx else 7))
     if spec.relro:
         phdrs.append(phdr(_PT_GNU_RELRO, 4, 0, 0x10000, 0x100))
+    dyn_phdr, dyn_blob = _dynamic_tail(spec, 52, 32, n_phdrs, 0x10000, phdr)
+    if dyn_phdr:
+        phdrs.append(dyn_phdr)
 
     e_type = 3 if spec.pie else 2
     ehsize, phentsize = 52, 32
@@ -390,4 +561,4 @@ def _build_elf32(spec: ELFSpec) -> bytes:
     body = header + b"".join(phdrs)
     if spec.bind_now:
         body += _BIND_NOW
-    return body + spec.strings
+    return body + spec.strings + dyn_blob
