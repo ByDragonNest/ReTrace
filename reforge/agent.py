@@ -29,7 +29,7 @@ from . import redact as _redact_mod
 from . import __version__ as _pkg_version
 from . import execution
 from .engine import intake as _intake
-from .session import Session
+from .session import TOOL_CALL_CONTEXT, Session
 from .tool_registry import ToolRegistry
 
 log = logging.getLogger("reforge.agent")
@@ -3296,7 +3296,17 @@ def call_signature(name: str, args: Any) -> str:
 async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc: ToolCall,
                     offered=None) -> Dict[str, Any]:
     """Run one tool call. `offered` is the set of tool names sent to the model for this step
-    (`llm.offered_names`); a call outside it is refused before anything else happens."""
+    (`llm.offered_names`); a call outside it is refused before anything else happens. The
+    call's events carry its id (`tool_call_id`, `session.TOOL_CALL_CONTEXT`)."""
+    token = TOOL_CALL_CONTEXT.set(str(tc.id) if getattr(tc, "id", None) else None)
+    try:
+        return await _dispatch_call(session, host, registry, tc, offered)
+    finally:
+        TOOL_CALL_CONTEXT.reset(token)
+
+
+async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry, tc: ToolCall,
+                         offered=None) -> Dict[str, Any]:
     args = tc.input or {}
     refusal = _llm_mod.unoffered_refusal(tc.name, offered)
     if refusal:

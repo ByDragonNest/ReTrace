@@ -2225,13 +2225,13 @@ class ProjectIn(BaseModel):
     name: str
 
 
-def _transcript(session, *, roles: bool = True) -> list:
+def _transcript(session, *, roles: bool = True, call_ids: bool = True) -> list:
     """The chat as the SPA rebuilds it after a reload: the lead's (or the single agent's)
     messages, and, with `roles`, one `{"t": "role"}` item per delegation in team mode (W3-8)
     in place of the lead's `delegate` tool card, which live viewers never saw. A role's own
     conversation is not here (it is swapped out while it runs); its report is. `roles=False`
     is the transcript as it was before W3-8 (the external harness reads that one)."""
-    return _build_transcript(_transcript_inputs(session), session, roles=roles)
+    return _build_transcript(_transcript_inputs(session), session, roles=roles, call_ids=call_ids)
 
 
 def _transcript_inputs(session) -> dict:
@@ -2257,7 +2257,7 @@ def _has_delegations(messages: list) -> bool:
                for tc in (m.get("tool_calls") or []))
 
 
-def _build_transcript(inp: dict, session, *, roles: bool = True) -> list:
+def _build_transcript(inp: dict, session, *, roles: bool = True, call_ids: bool = True) -> list:
     items, pending = [], {}
     # How this project's text is redacted, read once for the whole transcript.
     ver = _redaction_inputs(session)
@@ -2281,6 +2281,11 @@ def _build_transcript(inp: dict, session, *, roles: bool = True) -> list:
                     it = {"t": "tool", "tool": tc["name"],
                           "args": _tool_card_args(tc.get("input", {}), session, ver),
                           "result": None, "error": False}
+                    if call_ids:
+                        # The model's call id, which the call's live events carry as
+                        # `tool_call_id`: the SPA pairs a replayed event with this card by it.
+                        # Not for the external harness, whose transcript is as it was.
+                        it["id"] = tc.get("id")
                 items.append(it)
                 pending[tc["id"]] = it
         elif role == "tool":
@@ -2619,8 +2624,9 @@ async def load_project(pid: str, request: Request):
         transcript = await asyncio.to_thread(_build_transcript, inputs, s, roles=True)
     else:
         # The model's messages are redacted too (once per text, FU-C1): off the event loop.
+        # The harness gets no call ids (FU-C2): its transcript is as it was.
         transcript = await asyncio.to_thread(_build_transcript, inputs, s,
-                                             roles=not for_harness)
+                                             roles=not for_harness, call_ids=not for_harness)
     out = _project_payload(s, for_harness=for_harness, transcript=transcript)
     out["as_of"] = as_of
     if not _is_harness(actor):
@@ -2673,7 +2679,8 @@ def _project_payload(s, *, for_harness: bool = False, transcript: list | None = 
             # them a project with leads read "No findings yet" (W3-2).
             "leads": _leads.leads_view(s),
             "transcript": (transcript if transcript is not None
-                           else _transcript(s, roles=not for_harness))}
+                           else _transcript(s, roles=not for_harness,
+                                            call_ids=not for_harness))}
 
 
 @app.get("/api/projects/{pid}/assessment")
