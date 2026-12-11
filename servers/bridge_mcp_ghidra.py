@@ -43,12 +43,13 @@ import sys
 import threading
 import time
 import unicodedata
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Annotated, Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 import requests
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from pydantic import Field
 
 try:
     # Run the multi-call helpers in a worker thread, so a slow decompilation does not hold the
@@ -65,9 +66,15 @@ try:
 except ImportError:  # pragma: no cover - the bridge copied without servers/_catalogue.py
     _catalogue = None
 
+try:
+    # The shared truncation marker and paging of the bundled servers (W4-4).
+    import _out
+except ImportError:  # pragma: no cover - the bridge copied without servers/_out.py
+    _out = None
+
 #: This bridge's version, recorded into evidence through manifests/ghidra.json (kept equal by a
 #: test). Bump it with any change to a tool's output.
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 DEFAULT_GHIDRA_SERVER = "http://127.0.0.1:8080/"
 
@@ -605,6 +612,96 @@ def safe_post(endpoint: str, data: dict | str, _retry: bool = True) -> str:
     return "\n".join(_v1_lines(text)).strip()
 
 
+# --------------------------------------------------------------------------- tool contracts (W4-4)
+#: The most characters a decompilation, a caller report or a listing page returns; past it the
+#: answer ends with the shared truncation marker. Equal to `max_output_chars` of these tools in
+#: manifests/ghidra.json, so the host never cuts the marker off.
+OUTPUT_CAP = 40000
+#: The largest page a listing tool returns.
+MAX_PAGE = 1000
+#: An address as Ghidra and this bridge print it: hex, `0x` optional, an `ram:`-style space prefix
+#: optional (the same shape `_FROM_HEAD` reads in a reference line).
+ADDRESS_PATTERN = r"^[ \t]*(?:[A-Za-z_][A-Za-z0-9_]{0,31}:)?(?:0[xX])?[0-9a-fA-F]{1,16}[ \t]*$"
+
+Address = Annotated[str, Field(
+    pattern=ADDRESS_PATTERN, max_length=64,
+    description="Address in hex, as Ghidra prints it: e.g. '0x401a20' or '00401a20'.")]
+FunctionName = Annotated[str, Field(
+    min_length=1, max_length=512,
+    description="Function or import name exactly as list_functions, list_imports or a "
+                "reference line shows it, e.g. 'main', 'FUN_00401200', 'strcpy'.")]
+Offset = Annotated[int, Field(
+    ge=0, le=10_000_000,
+    description="Items to skip: 0 for the first page, then the offset a truncation marker "
+                "names.")]
+
+
+def _page_size(description: str, maximum: int = MAX_PAGE):
+    return Annotated[int, Field(ge=1, le=maximum, description=description)]
+
+
+def _more(start: int, shown: int, total: Optional[int], unit: str) -> str:
+    if _out is not None:
+        return _out.more(start, shown, total, unit)
+    return (f"…(truncated: showing {shown} {unit} from offset {start}; "
+            f"call again with offset={start + shown})")
+
+
+def _capped(text: str, hint: str) -> str:
+    if _out is not None:
+        return _out.cap(text, OUTPUT_CAP, hint)
+    return text if len(text) <= OUTPUT_CAP else text[:OUTPUT_CAP - 200] + f"\n…(truncated: {hint})"
+
+
+#: The paging note a 2.x page ends with (`_items`).
+_MORE_NOTE = _re.compile(r"\(more results: ([0-9]{1,12}|[^;]{0,20}) in all; call again with "
+                         r"offset=[0-9]{1,12}\)")
+
+
+def _split_note(lines: List[str]) -> Tuple[List[str], Optional[int], bool]:
+    """(the lines of a 2.x page without its paging note, the total it names, whether there is
+    more)."""
+    if lines and _MORE_NOTE.fullmatch(lines[-1]):
+        m = _MORE_NOTE.fullmatch(lines[-1])
+        total = int(m.group(1)) if m.group(1).isdigit() else None
+        return lines[:-1], total, True
+    return lines, None, False
+
+
+def _listing(endpoint: str, params: Dict[str, Any], offset: int, limit: int, unit: str, *,
+             whole: bool = False) -> List[str]:
+    """One page of a listing, ending with the shared marker when there is more. `whole`: a 1.x
+    plugin returns the whole list at this endpoint (list_functions), so the page is cut here and
+    the total is known; elsewhere a 1.x page is the plugin's own and its total is not."""
+    offset, limit = max(0, int(offset)), max(1, min(int(limit), MAX_PAGE))
+    api = plugin_api()
+    lines = safe_get(endpoint, {**params, "offset": offset, "limit": limit})
+    total: Optional[int] = None
+    if api == "v2":
+        lines, total, more = _split_note(lines)
+    elif whole:
+        total = len(lines)
+        if total and offset >= total:
+            return [_out.past_the_end(offset, total, unit) if _out is not None
+                    else f"(offset {offset} is past the end: there are {total} {unit})"]
+        lines = lines[offset:offset + limit]
+        more = offset + len(lines) < total
+    else:
+        more = len(lines) >= limit
+        lines = lines[:limit]
+    kept: List[str] = []
+    size = 0
+    for line in lines:                 # whole lines, below the cap with room for the marker
+        size += len(line) + 1
+        if size > OUTPUT_CAP - 300:
+            more = True
+            break
+        kept.append(line)
+    if more:
+        kept.append(_more(offset, len(kept), total, unit))
+    return kept
+
+
 # --------------------------------------------------------------------------- tools
 @mcp.tool()
 def list_methods(offset: int = 0, limit: int = 100) -> list:
@@ -621,11 +718,16 @@ def list_classes(offset: int = 0, limit: int = 100) -> list:
     return safe_get("classes", {"offset": offset, "limit": limit})
 
 @mcp.tool()
-def decompile_function(name: str) -> str:
-    """
-    Decompile a specific function by name and return the decompiled C code.
-    """
-    return safe_post("decompile", name)
+def decompile_function(name: FunctionName) -> str:
+    """Decompile one function by name: use it to read how a sink's arguments are built and
+    whether a length or bounds check guards them.
+    Returns: the function's C pseudocode; a very large function is cut at 40000 characters with
+    a truncation marker.
+    Next: decompile_callers or get_xrefs_to to walk up to where the data comes from;
+    decompile_function_by_address when several functions share the name."""
+    return _capped(safe_post("decompile", name),
+                   "the function is larger than one answer: read the rest with "
+                   "disassemble_function on its address")
 
 @mcp.tool()
 def rename_function(old_name: str, new_name: str) -> str:
@@ -649,11 +751,14 @@ def list_segments(offset: int = 0, limit: int = 100) -> list:
     return safe_get("segments", {"offset": offset, "limit": limit})
 
 @mcp.tool()
-def list_imports(offset: int = 0, limit: int = 100) -> list:
-    """
-    List imported symbols in the program with pagination.
-    """
-    return safe_get("imports", {"offset": offset, "limit": limit})
+def list_imports(offset: Offset = 0,
+                 limit: _page_size("Imports per page (1-1000).") = 100) -> list:
+    """List the program's imported symbols, a page at a time: use it to see which APIs the
+    program can call when find_dangerous_imports' classified list is not enough.
+    Returns: one `<name> -> <address>` per line; a last line `…(truncated: ...; call again with
+    offset=N)` when there are more.
+    Next: decompile_callers or get_function_xrefs on an import to reach its call sites."""
+    return _listing("imports", {}, offset, limit, "imports")
 
 @mcp.tool()
 def list_exports(offset: int = 0, limit: int = 100) -> list:
@@ -718,20 +823,26 @@ def get_current_function() -> str:
     return "\n".join(safe_get("get_current_function"))
 
 @mcp.tool()
-def list_functions(offset: int = 0) -> list:
-    """
-    List all functions in the database, one `<name> at <address>` per line. A 2.x plugin
-    returns them in pages of 2000: a last line `(more results: ... offset=N)` says how to read
-    the next one (a 1.x plugin returns them all and ignores `offset`).
-    """
-    return safe_get("list_functions", {"offset": offset})
+def list_functions(offset: Offset = 0,
+                   limit: _page_size("Functions per page (1-1000).") = 100) -> list:
+    """List the program's functions, a page at a time: use it to orient in a binary or to find
+    a function's exact name and address.
+    Returns: one `<name> at <address>` per line; a last line `…(truncated: showing 1-100 of N
+    functions; call again with offset=100)` when there are more.
+    Next: decompile_function on a name, search_functions_by_name to find one by substring."""
+    return _listing("list_functions", {}, offset, limit, "functions", whole=True)
 
 @mcp.tool()
-def decompile_function_by_address(address: str) -> str:
-    """
-    Decompile a function at the given address.
-    """
-    return "\n".join(safe_get("decompile_function", {"address": address}))
+def decompile_function_by_address(address: Address) -> str:
+    """Decompile the function that contains an address: use it on a call site from a reference
+    line, or when a name is ambiguous.
+    Returns: the function's C pseudocode; a very large function is cut at 40000 characters with
+    a truncation marker.
+    Next: get_xrefs_to on the function's address to find its callers, or trace the sink's
+    arguments back inside this code."""
+    return _capped("\n".join(safe_get("decompile_function", {"address": address})),
+                   "the function is larger than one answer: read the rest with "
+                   "disassemble_function on this address")
 
 @mcp.tool()
 def disassemble_function(address: str, offset: int = 0) -> list:
@@ -778,32 +889,25 @@ def set_local_variable_type(function_address: str, variable_name: str, new_type:
     return safe_post("set_local_variable_type", {"function_address": function_address, "variable_name": variable_name, "new_type": new_type})
 
 @mcp.tool()
-def get_xrefs_to(address: str, offset: int = 0, limit: int = 100) -> list:
-    """
-    Get all references to the specified address (xref to). One line per reference:
-    `From <address> in <function> [<REFTYPE>]`, or `From <address> [<REFTYPE>]` when no
-    function contains it. Call types (UNCONDITIONAL_CALL, COMPUTED_CALL) are call sites;
-    DATA and READ are pointers taken or values read.
-
-    Args:
-        address: Target address in hex format (e.g. "0x1400010a0")
-        offset: Pagination offset (default: 0)
-        limit: Maximum number of references to return (default: 100)
-    """
-    return safe_get("xrefs_to", {"address": address, "offset": offset, "limit": limit})
+def get_xrefs_to(address: Address, offset: Offset = 0,
+                 limit: _page_size("References per page (1-500).", 500) = 100) -> list:
+    """Find who references an address (a function, a string, a global): use it to walk from a
+    sink or a buffer back to the code that reaches it.
+    Returns: one `From <address> in <function> [<REFTYPE>]` per line (`From <address>
+    [<REFTYPE>]` when no function contains it). CALL types are call sites; DATA and READ are
+    pointers taken or values read. A last `…(truncated: ...)` line says how to read more.
+    Next: decompile_function_by_address on a call site."""
+    return _listing("xrefs_to", {"address": address}, offset, limit, "references")
 
 @mcp.tool()
-def get_xrefs_from(address: str, offset: int = 0, limit: int = 100) -> list:
-    """
-    Get all references from the specified address (xref from). One line per reference:
-    `To <address>[ to function <name>| to data <label>] [<REFTYPE>]`.
-
-    Args:
-        address: Source address in hex format (e.g. "0x1400010a0")
-        offset: Pagination offset (default: 0)
-        limit: Maximum number of references to return (default: 100)
-    """
-    return safe_get("xrefs_from", {"address": address, "offset": offset, "limit": limit})
+def get_xrefs_from(address: Address, offset: Offset = 0,
+                   limit: _page_size("References per page (1-500).", 500) = 100) -> list:
+    """Find what an address references (the functions it calls, the data it reads): use it to
+    see which sinks or input APIs a function reaches.
+    Returns: one `To <address>[ to function <name>| to data <label>] [<REFTYPE>]` per line; a
+    last `…(truncated: ...)` line says how to read more.
+    Next: decompile_function on a called function, or get_xrefs_to on a sink it reaches."""
+    return _listing("xrefs_from", {"address": address}, offset, limit, "references")
 
 @mcp.tool()
 def get_function_xrefs(name: str, offset: int = 0, limit: int = 100) -> list:
@@ -895,13 +999,20 @@ def find_dangerous_imports() -> list:
 
 @mcp.tool()
 @offload
-def decompile_callers(name: str, limit: int = 5) -> str:
-    """Vuln-audit helper: find the call sites of a function or import `name` and decompile the
-    function containing each one (at most `limit` callers, one per calling function). This is the
-    sink->caller step: see how a dangerous sink is invoked and whether its arguments are
+def decompile_callers(name: FunctionName,
+                      limit: _page_size("Calling functions to decompile (1-20).", 20) = 3,
+                      offset: Offset = 0) -> str:
+    """The sink-to-caller step: find the call sites of a function or import and decompile each
+    calling function, to see how the sink is invoked and whether its arguments are
     attacker-controllable. Pointers taken (DATA references) and the function's own thunk are
-    skipped."""
-    refs = safe_get("function_xrefs", {"name": name, "offset": 0, "limit": max(1, limit) * 4})
+    skipped.
+    Returns: a header naming the callers, then each caller's C pseudocode; a `…(truncated: ...;
+    call again with offset=N)` line under the header when more callers exist.
+    Next: trace the sink's arguments back to an input source in that code; get_xrefs_to on a
+    caller's address goes one level further up."""
+    limit, offset = max(1, min(int(limit), 20)), max(0, int(offset))
+    fetch = min((offset + limit) * 4, 2000)
+    refs = safe_get("function_xrefs", {"name": name, "offset": 0, "limit": fetch})
     sites: List[Tuple[str, str]] = []
     seen_funcs = set()
     skipped = 0
@@ -923,12 +1034,18 @@ def decompile_callers(name: str, limit: int = 5) -> str:
         return (f"No call sites found for '{name}'"
                 + (f" ({skipped} non-call references skipped)." if skipped else ".")
                 + " Check the name with search_functions_by_name or list_imports.")
-    chosen = sites[:max(1, limit)]
+    chosen = sites[offset:offset + limit]
+    complete = (not any(_MORE_NOTE.fullmatch(r) for r in refs)
+                and sum(1 for r in refs if parse_ref_line(r) is not None) < fetch)
+    if not chosen:
+        return (f"No calling function at offset {offset}: '{name}' has "
+                f"{'' if complete else 'at least '}{len(sites)} calling functions. Call again "
+                "with a lower offset.")
     out = [f"# Callers of '{name}': "
            + ", ".join(f"{f or '?'} @ {a}" for a, f in chosen), ""]
-    if len(sites) > len(chosen):
-        out.append(f"({len(sites) - len(chosen)} more calling functions not decompiled; raise "
-                   "`limit` or use decompile_function_by_address on them)\n")
+    if offset + len(chosen) < len(sites) or not complete:
+        out.append(_more(offset, len(chosen), len(sites) if complete else None,
+                         "calling functions") + "\n")
     deadline = time.monotonic() + COMPOSITE_BUDGET
     for i, (addr, func) in enumerate(chosen):
         if time.monotonic() + SLOW_TIMEOUT > deadline:     # would overrun the budget
@@ -941,19 +1058,31 @@ def decompile_callers(name: str, limit: int = 5) -> str:
         except ToolError as e:
             code = f"(not decompiled: {e})"
         out.append(f"## Caller {func or '?'} (call site {addr})\n{code}\n")
-    return "\n".join(out)
+    return _capped("\n".join(out), "lower `limit`, or decompile one caller with "
+                                   "decompile_function_by_address")
 
 
 @mcp.tool()
 @offload
-def string_uses(substring: str, limit: int = 20) -> str:
-    """Vuln-audit helper: find defined strings containing `substring` and, for each, the code
-    locations that reference it (xrefs to the string address, as `From <address> in <function>
-    [<TYPE>]`). Useful to locate where a hardcoded path / command / format string is used."""
-    strings = safe_get("strings", {"offset": 0, "limit": 2000, "filter": substring})
+def string_uses(substring: Annotated[str, Field(
+                    min_length=1, max_length=200,
+                    description="Text the string contains, e.g. 'cmd.exe', '%s', '.dll', "
+                                "'password'. Case as in the binary.")],
+                limit: _page_size("Matching strings to resolve (1-100).", 100) = 20,
+                offset: Offset = 0) -> str:
+    """Find where a hardcoded path, command, format string or credential is used: the defined
+    strings containing `substring` and, for each, the code that references it.
+    Returns: one `<address>: "<string>"` line per match, then `used at: From <address> in
+    <function> [<TYPE>]` for each reference; a last `…(truncated: ...; call again with
+    offset=N)` line when more strings match.
+    Next: decompile_function_by_address on a `used at` address to see what the code does with
+    the string."""
+    limit, offset = max(1, min(int(limit), 100)), max(0, int(offset))
+    strings, _total, listed_more = _split_note(
+        safe_get("strings", {"offset": 0, "limit": 2000, "filter": substring}))
     out = []
     deadline = time.monotonic() + COMPOSITE_BUDGET
-    for line in strings[:max(1, limit)]:
+    for line in strings[offset:offset + limit]:
         if time.monotonic() + TIMEOUT > deadline:          # would overrun the budget
             out.append(f"(stopped at the {COMPOSITE_BUDGET}s budget: lower `limit` or refine `substring`)")
             break
@@ -968,10 +1097,15 @@ def string_uses(substring: str, limit: int = 20) -> str:
         except ToolError as e:
             refs = [f"(xrefs unavailable: {e})"]
         out.append(f"{line}\n    used at: {'; '.join(refs) if refs else '(no xref)'}")
-    if len(strings) > max(1, limit):
-        out.append(f"({len(strings) - max(1, limit)} more matching strings not shown; raise "
-                   "`limit` or refine `substring`)")
-    return "\n".join(out) if out else f"No strings containing '{substring}'."
+    complete = not listed_more and len(strings) < 2000
+    if offset + limit < len(strings) or (not complete and strings[offset:offset + limit]):
+        out.append(_more(offset, len(strings[offset:offset + limit]),
+                         len(strings) if complete else None, "matching strings"))
+    if not out:
+        return (f"No strings containing '{substring}'." if not strings else
+                f"No matching string at offset {offset}: there are {len(strings)}. Call again "
+                "with a lower offset.")
+    return _capped("\n".join(out), "lower `limit`, or refine `substring`")
 
 
 def main():

@@ -1,7 +1,7 @@
 {
   "manifest_version": 1,
   "server": "sbom",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "ReTrace",
   "description": "SBOM generation and component inventory.",
   "default_risk_class": "safe_read",
@@ -18,13 +18,79 @@
       "name": "cve_lookup",
       "risk_class": "network",
       "capability": "Sends a product name and version to api.osv.dev and returns the known vulnerabilities for that version. Data about the target leaves this machine.",
-      "cost": "medium"
+      "cost": "medium",
+      "max_output_chars": 14000,
+      "input_schema": {
+        "properties": {
+          "product": {
+            "description": "Package name as detect_components' lookup gives it, e.g. 'openssl', 'zlib', 'curl'.",
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Product",
+            "type": "string"
+          },
+          "version": {
+            "description": "Exact version, e.g. '1.1.1k'.",
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Version",
+            "type": "string"
+          },
+          "ecosystem": {
+            "default": "",
+            "description": "OSV ecosystem: empty for C/C++ libraries; else e.g. 'PyPI', 'npm', 'Go', 'Maven', 'NuGet', 'crates.io', 'Debian:12'.",
+            "maxLength": 60,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9.:_ -]*$|^$",
+            "title": "Ecosystem",
+            "type": "string"
+          },
+          "offset": {
+            "default": 0,
+            "description": "Vulnerabilities to skip: 0 first, then the offset a truncation marker names.",
+            "maximum": 100000,
+            "minimum": 0,
+            "title": "Offset",
+            "type": "integer"
+          },
+          "limit": {
+            "default": 15,
+            "description": "Vulnerabilities per page (1-100).",
+            "maximum": 100,
+            "minimum": 1,
+            "title": "Limit",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "product",
+          "version"
+        ],
+        "title": "cve_lookupArguments",
+        "type": "object"
+      }
     },
     {
       "name": "detect_components",
       "risk_class": "safe_read",
       "capability": "Fingerprints embedded third-party libraries and their versions from the version banners in the binary (reforge.libs), offline. Each component is a lead for cve_lookup, not a finding.",
-      "cost": "medium"
+      "cost": "medium",
+      "max_output_chars": 14000,
+      "input_schema": {
+        "properties": {
+          "path": {
+            "description": "Absolute path of the binary to fingerprint.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "detect_componentsArguments",
+        "type": "object"
+      }
     },
     {
       "name": "generate_sbom",

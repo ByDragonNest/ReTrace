@@ -101,17 +101,34 @@ def _looks_like_stall(text: str) -> bool:
     return any(sig in t for sig in _STALL_SIGNALS)
 
 
-def _remap_args(args: Dict[str, Any], schema: Dict[str, Any]) -> Dict[str, Any]:
+#: Names a model gives the analysed file when the tool calls it `path` (W4-4: the bundled
+#: vulnerability-path tools all name it `path`; earlier releases used several of these).
+PATH_ALIASES = ("file_path", "filepath", "binary_path", "target_path", "exe_path", "file",
+                "filename", "binary", "target", "executable")
+
+
+def _remap_args(args: Dict[str, Any], schema: Dict[str, Any],
+                default_path: str = "") -> Dict[str, Any]:
     """Weak models guess argument names (e.g. function_name vs name). If the schema has a
-    single required property and the model supplied a single mismatched value, remap it."""
+    single required property and the model supplied a single value under a name the tool does
+    not declare, remap it. `name`, `address` and `path` aliases are mapped when the tool declares
+    the real name and not the alias.
+
+    `default_path` (W4-4): when the tool requires `path` and the call names none, the caller's
+    choice of file for it - the project's target - fills it in. The caller passes it only for a
+    tool whose `path` is the analysed file (not a parser of an uploaded artifact), and tells the
+    model it did."""
     if not isinstance(schema, dict):
         return args
     required = schema.get("required") or []
     props = schema.get("properties") or {}
     if len(required) == 1 and len(args) == 1:
         key = required[0]
-        if key not in args:
-            return {key: next(iter(args.values()))}
+        only = next(iter(args))
+        # Only a name the tool does not declare is a guess: `{"force_rebuild": true}` for
+        # build_cfg(path, force_rebuild) is an optional argument, never the path.
+        if key not in args and only not in props:
+            return {key: args[only]}
     # also map obvious aliases when the key is absent but expected
     # The alias itself is dropped unless the tool declares it too: an argument the tool does not
     # declare is refused at the gate (W25-4 H1), so keeping it would refuse the call it fixes.
@@ -127,7 +144,33 @@ def _remap_args(args: Dict[str, Any], schema: Dict[str, Any]) -> Dict[str, Any]:
                 args = {**{k: v for k, v in args.items() if k != alias or alias in props},
                         "address": args[alias]}
                 break
+    if "path" in props and "path" not in args:
+        for alias in PATH_ALIASES:
+            if alias in args and alias not in props:
+                args = {**{k: v for k, v in args.items() if k != alias}, "path": args[alias]}
+                break
+    if default_path and "path" in required and "path" not in args:
+        args = {**args, "path": default_path}
     return args
+
+
+#: Said to the model, before the tool's answer, when ReTrace filled in `path` (W4-4).
+PATH_DEFAULT_NOTE = ("(No `path` was given: ReTrace used the project's target, {name}. Pass "
+                     "`path` to analyse another file.)\n")
+
+
+def _default_path_for(session: Any, qualified: str) -> str:
+    """The file a missing required `path` defaults to: the project's target, unless the tool's
+    manifest marks it a parser (its `path` is an uploaded artifact, never the target)."""
+    target = str(getattr(session, "target_path", "") or "")
+    if not target:
+        return ""
+    try:
+        if policy.resolve_risk(qualified).get("parser"):
+            return ""
+    except Exception:  # noqa: BLE001 - no decision, no default
+        return ""
+    return target
 
 
 SEARCH_TOOL = {
@@ -3492,19 +3535,27 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
         return {"id": tc.id, "content": text, "is_error": failed}
 
     qualified = registry.qualified_for(tc.name) if registry is not None else tc.name
+    defaulted = ""
     try:
         schema = registry.spec(qualified).get("input_schema", {})
-        fixed = _remap_args(args, schema)
+        fixed = _remap_args(args, schema, _default_path_for(session, qualified))
         if fixed != args:
             log.info("[%s] ↪ remapped %d argument name(s)", session.id,
                      len(set(args) ^ set(fixed)))
             content_log.info("[%s] remapped arguments %s -> %s", session.id,
                              list(args), list(fixed))
+            if "path" in fixed and "path" not in args and not (set(args) & set(PATH_ALIASES)):
+                defaulted = fixed["path"]
+                log.info("[%s] path defaulted to the project's target for %s", session.id,
+                         qualified)
             args = fixed
     except (KeyError, AttributeError):
         pass
     out = await _gated_mcp_call(session, host, registry, qualified, args)
-    return {"id": tc.id, "content": out["content"], "is_error": out["is_error"],
+    content = out["content"]
+    if defaulted and out.get("executed", True):
+        content = PATH_DEFAULT_NOTE.format(name=policy.card_basename(defaulted)) + content
+    return {"id": tc.id, "content": content, "is_error": out["is_error"],
             "cut": out.get("cut", False)}
 
 

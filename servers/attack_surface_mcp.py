@@ -12,14 +12,16 @@ import re
 import struct
 import sys
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Annotated, Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _catalogue  # noqa: E402 - the sink catalogue, reforge.sinks or a marked fallback
+import _out  # noqa: E402
 from _contract import NAME_CAP, one_line  # noqa: E402
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from pydantic import Field
 
 mcp = FastMCP("attack-surface", instructions=_catalogue.readiness() or None)
 _FORMATS = "This server reads PE and ELF binaries; use Ghidra for other formats."
@@ -100,8 +102,30 @@ def _coverage(names: List[str], presence: bool = False) -> str:
     return (note + "\n" if note else "") + line
 
 
-def _cap(s: str) -> str:
-    return s[:CAP] + "\n…(truncated)" if len(s) > CAP else s
+def _cap(s: str, hint: str = "ask for one category with find_sink_imports") -> str:
+    """At most CAP characters, ending with the shared truncation marker (servers/_out.py)."""
+    return _out.cap(s, CAP, hint)
+
+
+# The tool contracts (W4-4): every argument described and bounded, the analysed file `path`.
+TargetPath = Annotated[str, Field(
+    min_length=1, max_length=4096,
+    description="Absolute path of the PE or ELF binary to analyse.")]
+#: Every name `find_sink_imports(category=...)` accepts: the catalogue's classes and the older
+#: group names.
+CATEGORY_NAMES = tuple(sorted(set(_CAT.CLASSES) | set(_CAT.ALIASES)))
+#: The most exports list_exports returns per call.
+MAX_EXPORTS_PAGE = 2000
+
+
+def _category_help() -> str:
+    engine = sorted(k for k, v in _CAT.CLASSES.items() if v.engine and v.role != "source")
+    context = sorted(k for k, v in _CAT.CLASSES.items() if not v.engine and v.role != "source")
+    sources = sorted(k for k, v in _CAT.CLASSES.items() if v.role == "source")
+    return ("Empty for every class; else one or more comma-separated names. Sink classes with a "
+            f"CWE: {', '.join(engine)}. Context classes (not a lead on their own): "
+            f"{', '.join(context)}. Input sources: {', '.join(sources)}. Older group names: "
+            f"{', '.join(sorted(_CAT.ALIASES))}.")
 
 
 def _fmt(path: str) -> str:
@@ -278,11 +302,14 @@ def _split_tiers(names: List[str]) -> Tuple[List[str], List[str]]:
 # Tools
 # ---------------------------------------------------------------------------
 @mcp.tool()
-def attack_surface_summary(path: str) -> str:
-    """START HERE for any binary. One-shot triage of the attack surface: format, architecture,
-    required privilege level (UAC manifest), entry points, and which vulnerability-relevant API
-    categories the binary imports. Tells you WHO can reach this code and WHAT classes of bug to
-    look for, before you open a decompiler."""
+def attack_surface_summary(path: TargetPath) -> str:
+    """START HERE for any binary: one-shot triage of who can reach the code and which classes of
+    bug to look for, before you open a decompiler.
+    Returns: a verdict line, then format, architecture, required privilege (UAC manifest), entry
+    points (OEP, TLS callbacks, exports) and the imported APIs per catalogue class (sinks with
+    their CWE, context APIs, input sources), and delay-imports.
+    Next: input_vectors for where input enters, then find_sink_imports or the decompiler's xrefs
+    on the sinks listed."""
     if not os.path.isfile(path):
         raise ToolError(f"file not found: {path}. Pass the absolute path of the target binary.")
     kind = _fmt(path)
@@ -353,10 +380,23 @@ def attack_surface_summary(path: str) -> str:
     else:
         raise ToolError(f"format not supported for static analysis: {kind}. {_FORMATS}")
 
+    lines.insert(2, _summary_verdict(cats))
     lines.append("\n---\nNext steps: `input_vectors` to see where input enters, "
                  "then the xrefs to these sinks in the decompiler.")
     lines.append(_coverage(names, presence=True))
     return _cap("\n".join(lines))
+
+
+def _summary_verdict(cats: Dict[str, List[str]]) -> str:
+    """One line before the detail: how many sink classes with a CWE, context classes and input
+    sources the imports hit, so a cut answer still says what matters."""
+    sinks = sorted(c for c in cats if _CAT.CLASSES[c].role != "source" and _CAT.CLASSES[c].engine)
+    context = [c for c in cats if _CAT.CLASSES[c].role != "source" and not _CAT.CLASSES[c].engine]
+    sources = sorted(c for c in cats if _CAT.CLASSES[c].role == "source")
+    return (f"Verdict: imports hit {len(sinks)} sink class(es) with a CWE"
+            + (f" ({', '.join(sinks)})" if sinks else "")
+            + f", {len(context)} context class(es) and {len(sources)} input source class(es)"
+            + (f" ({', '.join(sources)})" if sources else "") + ".")
 
 
 def _category_lines(cats: Dict[str, List[str]]) -> List[str]:
@@ -387,10 +427,13 @@ def _api_lines(klass: str, apis: List[str], cap: int) -> List[str]:
 
 
 @mcp.tool()
-def input_vectors(path: str) -> str:
-    """Enumerate how untrusted data can reach the binary: network sockets, named pipes, RPC/COM,
-    shared memory, registry, files, command line, environment. Each vector is reported with the
-    evidence (which imported API implies it) and the privilege boundary it crosses."""
+def input_vectors(path: TargetPath) -> str:
+    """Where untrusted data enters: network sockets, HTTP responses, named pipes, RPC/COM, shared
+    memory, IOCTLs, files, registry, environment, command line, console, GUI.
+    Returns: one section per active vector with the imported APIs that imply it and the
+    privilege boundary it crosses; or that no vector shows in the imports (packed or static).
+    Next: trace in the decompiler from those input APIs to the sinks attack_surface_summary
+    lists; find_input_to_sink_flow on the reach server narrows the pairs."""
     if not os.path.isfile(path):
         raise ToolError(f"file not found: {path}. Pass the absolute path of the target binary.")
     kind = _fmt(path)
@@ -425,13 +468,24 @@ def input_vectors(path: str) -> str:
     lines.append("\n---\nFor each active vector, trace in the decompiler the path "
                  "from the entry function to the sinks listed by `attack_surface_summary`.")
     lines.append(_coverage(names))
-    return _cap("\n".join(lines))
+    return _cap("\n".join(lines), "find_sink_imports with one input-source class, e.g. "
+                                          "category='socket', lists its APIs")
 
 
 @mcp.tool()
-def list_exports(path: str, limit: int = 300) -> str:
-    """List the exported functions of a DLL/shared object with their RVA. On a DLL every export is
-    directly reachable attack surface. Use the names to drive decompilation."""
+def list_exports(path: TargetPath,
+                 limit: Annotated[int, Field(
+                     ge=1, le=MAX_EXPORTS_PAGE,
+                     description=f"Exports per page (1-{MAX_EXPORTS_PAGE}).")] = 100,
+                 offset: Annotated[int, Field(
+                     ge=0, le=10_000_000,
+                     description="Exports to skip: 0 first, then the offset a truncation "
+                                 "marker names.")] = 0) -> str:
+    """List what a DLL or shared object exports: on a DLL every export is attack surface that
+    whoever loads it can call directly.
+    Returns: a count, then `<rva> #<ordinal> <name>` per PE export (a name per ELF symbol); a
+    last `…(truncated: ...; call again with offset=N)` line when there are more.
+    Next: decompile the exports that take caller-supplied buffers or lengths."""
     if not os.path.isfile(path):
         raise ToolError(f"file not found: {path}. Pass the absolute path of the target binary.")
     kind = _fmt(path)
@@ -444,36 +498,32 @@ def list_exports(path: str, limit: int = 300) -> str:
         if not exports:
             return "No exports (not a DLL, or it exports by ordinal only, without names)."
         lines = [f"{len(exports)} export in {_name(os.path.basename(path))}:"]
-        lines += [f"  {e['rva']:>12}  #{e['ordinal']:<5} {_name(e['name'])}"
-                  for e in exports[:limit]]
-        if len(exports) > limit:
-            lines.append(f"  …{len(exports) - limit} more (raise `limit`)")
-        return _cap("\n".join(lines))
+        lines += _out.page([f"  {e['rva']:>12}  #{e['ordinal']:<5} {_name(e['name'])}"
+                            for e in exports], offset, limit, "exports")
+        return _cap("\n".join(lines), "lower limit")
     if kind == "elf":
         syms = _elf_symbols(path)["exported"]
         if not syms:
             return "No exported symbols."
-        return _cap(f"{len(syms)} exported symbols:\n  "
-                    + "\n  ".join(_name(x) for x in syms[:limit]))
+        return _cap(f"{len(syms)} exported symbols:\n"
+                    + "\n".join(_out.page([f"  {_name(x)}" for x in syms], offset, limit,
+                                           "exports")), "lower limit")
     raise ToolError(f"unsupported format: {kind}. {_FORMATS}")
 
 
 @mcp.tool()
-def find_sink_imports(path: str, category: str = "") -> str:
-    """List the imported APIs that map to a specific vulnerability class, with the associated CWE.
-
-    category: empty for all; or one class of ReTrace's sink catalogue, the same names the engine's
-    leads carry as their sink class (mem_copy, format, unbounded, exec, load, alloc_int, file),
-    a catalogue-only class (file_manage, temp_file, search_path, registry_write, deserialization,
-    dyn_resolve, free, mem_protect, weak_crypto, crypto_api, weak_random, net_send, privilege,
-    drop_privilege, msg_filter), or an input-source class such as socket, pipe, rpc_com; or one
-    of the older group names memory_copy, format_string, command_exec, library_load, file_ops,
-    registry, network, ipc, crypto, memory_protection. Several, comma-separated, also work.
-    A class named but absent from the imports is listed as (none), never left out. The engine's
-    classes carry their CWE; a catalogue-only class is marked "context, not a lead": an import
-    is where to look, and becomes a lead once an argument is traced to an input source.
-
-    Feed the resulting API names to the Ghidra MCP to get the cross-references to each call site."""
+def find_sink_imports(path: TargetPath,
+                      category: Annotated[str, Field(
+                          max_length=600, pattern=_out.names_pattern(CATEGORY_NAMES),
+                          description=_category_help())] = "") -> str:
+    """List the imported APIs of one vulnerability class (or all), each class with its CWE: use
+    it to get the sink names to look up in the decompiler, e.g. category='exec' or
+    'mem_copy,format'. The class names are those a static lead carries as its sink class.
+    Returns: per class its imported APIs, `(none)` when the binary imports none of them; a
+    context class is marked "context, not a lead" (it becomes one once an argument is traced
+    to an input source).
+    Next: decompile_callers or get_function_xrefs in Ghidra on each API name, to reach the call
+    sites."""
     if not os.path.isfile(path):
         raise ToolError(f"file not found: {path}. Pass the absolute path of the target binary.")
     kind = _fmt(path)
@@ -500,7 +550,8 @@ def find_sink_imports(path: str, category: str = "") -> str:
         lines.append(f"## {_class_heading(cat)}\n_{_class_label(cat)}_")
         lines += _api_lines(cat, apis, 60) if apis else ["  (none)"]
     lines.append(_coverage(names, presence=True))
-    return _cap("\n".join(lines) if cats else "No sink found.\n" + _coverage(names))
+    return _cap("\n".join(lines) if cats else "No sink found.\n" + _coverage(names),
+                "name fewer categories")
 
 
 if __name__ == "__main__":

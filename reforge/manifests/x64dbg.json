@@ -1,7 +1,7 @@
 {
   "manifest_version": 1,
   "server": "x64dbg",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "ReTrace",
   "description": "Live debugger control via the x64dbg HTTP plugin. Attached to a running process.",
   "default_risk_class": "write_or_patch",
@@ -15,7 +15,96 @@
       "name": "BreakAndInspect",
       "risk_class": "dynamic_execution",
       "capability": "Sets a breakpoint at an address, RESUMES the debuggee until it is hit, then reads the call arguments. The target runs.",
-      "cost": "medium"
+      "cost": "medium",
+      "max_output_chars": 12000,
+      "output_schema": {
+        "type": "object",
+        "required": [
+          "breakpoint",
+          "hit"
+        ],
+        "properties": {
+          "breakpoint": {
+            "type": "string"
+          },
+          "hit": {
+            "type": "boolean"
+          },
+          "arch": {
+            "enum": [
+              "x64",
+              "x86"
+            ]
+          },
+          "arguments": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "index",
+                "value"
+              ],
+              "properties": {
+                "index": {
+                  "type": "integer"
+                },
+                "value": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "as_string": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "input_schema": {
+        "properties": {
+          "addr": {
+            "description": "Address of the sink's entry or the call site, in hex: e.g. '0x7ff6a1b21000'.",
+            "pattern": "^[ \\t]*(?:0[xX])?[0-9a-fA-F]{1,16}[ \\t]*$",
+            "title": "Addr",
+            "type": "string"
+          },
+          "arg_count": {
+            "default": 4,
+            "description": "Arguments to read once hit (1-16).",
+            "maximum": 16,
+            "minimum": 1,
+            "title": "Arg Count",
+            "type": "integer"
+          },
+          "as_strings": {
+            "default": true,
+            "description": "Also read each argument as a string when it points to one.",
+            "title": "As Strings",
+            "type": "boolean"
+          },
+          "timeout_seconds": {
+            "default": 30,
+            "description": "Seconds to wait for the breakpoint to be hit (1-90).",
+            "maximum": 90,
+            "minimum": 1,
+            "title": "Timeout Seconds",
+            "type": "integer"
+          },
+          "keep_breakpoint": {
+            "default": false,
+            "description": "Leave the breakpoint set afterwards (default: removed).",
+            "title": "Keep Breakpoint",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "addr"
+        ],
+        "title": "BreakAndInspectArguments",
+        "type": "object"
+      }
     },
     {
       "name": "BreakAtApiAndInspect",
@@ -194,8 +283,72 @@
     {
       "name": "ReadCallArguments",
       "risk_class": "sensitive_read",
-      "capability": "At the CURRENT break (e.g. right after entering a function), read the first `count` call",
-      "cost": "medium"
+      "capability": "Reads the call arguments of the paused debuggee from its registers and stack. The debuggee does not run.",
+      "cost": "medium",
+      "max_output_chars": 12000,
+      "output_schema": {
+        "type": "object",
+        "required": [
+          "arch",
+          "csp",
+          "arguments"
+        ],
+        "properties": {
+          "arch": {
+            "enum": [
+              "x64",
+              "x86"
+            ]
+          },
+          "csp": {
+            "type": "string"
+          },
+          "arguments": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "index",
+                "value"
+              ],
+              "properties": {
+                "index": {
+                  "type": "integer"
+                },
+                "value": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "as_string": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "input_schema": {
+        "properties": {
+          "count": {
+            "default": 4,
+            "description": "Arguments to read (1-16).",
+            "maximum": 16,
+            "minimum": 1,
+            "title": "Count",
+            "type": "integer"
+          },
+          "as_strings": {
+            "default": true,
+            "description": "Also read each non-null argument as a string (UTF-16 or ASCII) when it points to one.",
+            "title": "As Strings",
+            "type": "boolean"
+          }
+        },
+        "title": "ReadCallArgumentsArguments",
+        "type": "object"
+      }
     },
     {
       "name": "ReadStringSmart",
@@ -242,8 +395,66 @@
     {
       "name": "x64dbg_state",
       "risk_class": "sensitive_read",
-      "capability": "THE single tool for \"what is the debuggee doing right now\": alive or not, running or paused,",
-      "cost": "medium"
+      "capability": "Reads whether the debuggee is alive, running or paused, with its registers and threads when paused. The debuggee does not run.",
+      "cost": "medium",
+      "max_output_chars": 30000,
+      "output_schema": {
+        "type": "object",
+        "required": [
+          "state",
+          "is_alive"
+        ],
+        "properties": {
+          "state": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "is_alive": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "confidence": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "evidence": {
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "note": {
+            "type": "string"
+          },
+          "threads": {},
+          "modules": {},
+          "registers": {}
+        }
+      },
+      "input_schema": {
+        "properties": {
+          "include_threads": {
+            "default": true,
+            "description": "Also list the debuggee's threads.",
+            "title": "Include Threads",
+            "type": "boolean"
+          },
+          "include_modules": {
+            "default": false,
+            "description": "Also list the loaded modules (long; only when you need a module's base address).",
+            "title": "Include Modules",
+            "type": "boolean"
+          }
+        },
+        "title": "x64dbg_stateArguments",
+        "type": "object"
+      }
     },
     {
       "name": "x64dbg_wait_for_exit",

@@ -24,13 +24,15 @@ import struct
 import subprocess
 import sys
 from collections import Counter, defaultdict
-from typing import Any, Dict, List, Tuple
+from typing import Annotated, Any, Dict, List, Tuple
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from pydantic import Field
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _contract import refuse_network_path  # noqa: E402
+import _out  # noqa: E402
+from _contract import NAME_CAP, one_line, refuse_network_path  # noqa: E402
 
 mcp = FastMCP("driver")
 CAP = 14000
@@ -339,16 +341,33 @@ def extract_ioctls(path: str, strict: bool = True) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Tools
 # ---------------------------------------------------------------------------
+# The contracts of the vulnerability-path tools (W4-4): described, bounded arguments.
+DriverPath = Annotated[str, Field(
+    min_length=1, max_length=4096,
+    description="Absolute path of the driver's .sys file (local drive; a network path is "
+                "refused).")]
+Strict = Annotated[bool, Field(
+    description="true: only codes compared or switched on like a dispatch routine does; false: "
+                "every plausible constant, for a driver whose codes sit behind a jump table "
+                "(many more false positives).")]
+
+
 @mcp.tool()
-def list_ioctls(path: str, strict: bool = True, limit: int = 60) -> str:
-    """Recover the IOCTL codes a driver handles and decode each one into DeviceType, Function,
-    transfer Method and required Access, with the security implication of each.
-
-    Sort order is by risk: METHOD_NEITHER plus FILE_ANY_ACCESS first, because that combination
-    means an unprivileged caller hands raw user-mode pointers to ring 0.
-
-    strict=false widens the search when a driver hides its codes behind a jump table, at the cost
-    of many more false positives."""
+def list_ioctls(path: DriverPath, strict: Strict = True,
+                limit: Annotated[int, Field(ge=1, le=500,
+                                            description="IOCTLs per page (1-500).")] = 60,
+                offset: Annotated[int, Field(
+                    ge=0, le=100_000,
+                    description="IOCTLs to skip, in risk order: 0 first, then the offset a "
+                                "truncation marker names.")] = 0) -> str:
+    """Recover the IOCTL codes a kernel driver handles, decoded (DeviceType, Function, transfer
+    Method, required Access) and ranked by risk: METHOD_NEITHER with FILE_ANY_ACCESS first, the
+    combination where an unprivileged caller hands raw user-mode pointers to ring 0.
+    Returns: a count and the riskiest combination's tally, then each code with its decoding,
+    confidence and evidence; a `…(truncated: ...; call again with offset=N)` line when there are
+    more. Heuristic: a code is where to look, not a finding.
+    Next: device_access_check on the driver's device name, then read the IRP_MJ_DEVICE_CONTROL
+    routine in Ghidra for the high-risk codes."""
     _require_readable(path)
     res = extract_ioctls(path, strict=strict)
     if "error" in res:
@@ -373,7 +392,7 @@ def list_ioctls(path: str, strict: bool = True, limit: int = 60) -> str:
     ioctls.sort(key=lambda d: (-risk(d), -d["confidence"]))
     high = [d for d in ioctls if d["method"] == 3 and d["access"] == 0]
 
-    lines = [f"# IOCTL in {os.path.basename(path)} — {len(ioctls)} candidates",
+    lines = [f"# IOCTL in {one_line(os.path.basename(path), NAME_CAP)} — {len(ioctls)} candidates",
              f"Recurring DeviceTypes: "
              + ", ".join(f"0x{t:04X}(×{n})" for t, n in res["device_types"][:5])]
     if high:
@@ -381,7 +400,10 @@ def list_ioctls(path: str, strict: bool = True, limit: int = 60) -> str:
                      "combination: raw user-mode pointers accepted from a caller "
                      "with no access requirement.")
 
-    for d in ioctls[:limit]:
+    offset, limit = max(0, int(offset)), max(1, int(limit))
+    if offset >= len(ioctls):
+        lines.append("\n" + _out.past_the_end(offset, len(ioctls), "IOCTLs"))
+    for d in ioctls[offset:offset + limit]:
         m_name, m_sev, m_desc = METHODS[d["method"]]
         a_name, a_sev, a_desc = ACCESS[d["access"]]
         tag = "🔴" if (d["method"] == 3 and d["access"] == 0) else (
@@ -394,13 +416,14 @@ def list_ioctls(path: str, strict: bool = True, limit: int = 60) -> str:
         lines.append(f"   {a_name} — {a_desc}")
         if d["reasons"]:
             lines.append(f"   _evidence: {'; '.join(d['reasons'])}_")
-    if len(ioctls) > limit:
-        lines.append(f"\n…{len(ioctls) - limit} more (raise `limit`)")
+    shown = len(ioctls[offset:offset + limit])
+    if offset + shown < len(ioctls):
+        lines.append("\n" + _out.more(offset, shown, len(ioctls), "IOCTLs"))
 
     lines.append("\n---\n⚠ Heuristic extraction: confirm the codes by reading the dispatch "
                  "routine. A high-confidence candidate says where to look, it is not a "
                  "finding already demonstrated.")
-    return _cap("\n".join(lines))
+    return _out.cap("\n".join(lines), CAP, "lower limit")
 
 
 @mcp.tool()
@@ -655,13 +678,15 @@ def find_installed_drivers(name_filter: str = "") -> str:
 
 
 @mcp.tool()
-def driver_attack_surface(path: str, strict: bool = True) -> str:
-    """Full driver assessment in one call: kernel imports by risk, IOCTL codes decoded and ranked,
-    device names, and the reachability question spelled out.
-
-    This is the right entry point when the target installs a .sys file."""
+def driver_attack_surface(path: DriverPath, strict: Strict = True) -> str:
+    """START HERE when the target is or installs a kernel driver (.sys): the whole driver
+    assessment in one call.
+    Returns: kernel imports by risk, the 30 riskiest IOCTL codes decoded, the device names, and
+    the reachability question spelled out (can a non-administrator open the device?).
+    Next: device_access_check on a device name as an unprivileged user; list_ioctls with an
+    offset for the codes past the first 30."""
     _require_readable(path)
-    blocks = [f"# Driver attack surface: {os.path.basename(path)}\n",
+    blocks = [f"# Driver attack surface: {one_line(os.path.basename(path), NAME_CAP)}\n",
               "## 1. Kernel imports\n" + _section(lambda: driver_imports_audit(path)),
               "\n## 2. Exposed IOCTLs\n" + _section(lambda: list_ioctls(path, strict=strict, limit=30)),
               "\n## 3. Device names\n" + _section(lambda: find_device_names(path, limit=15)),
@@ -674,7 +699,8 @@ def driver_attack_surface(path: str, strict: bool = True) -> str:
               "IOCTL, check: ProbeForRead/Write inside __try/__except, checks on "
               "InputBufferLength and OutputBufferLength, and no integer overflow in the size "
               "computation."]
-    return _cap("\n".join(blocks))
+    return _out.cap("\n".join(blocks), CAP, "call list_ioctls, driver_imports_audit and "
+                                             "find_device_names one at a time")
 
 
 if __name__ == "__main__":

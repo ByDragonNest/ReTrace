@@ -1,7 +1,7 @@
 {
   "manifest_version": 1,
   "server": "reach",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "ReTrace",
   "description": "Call-graph reachability via angr. CPU and memory intensive.",
   "default_risk_class": "safe_read",
@@ -10,45 +10,268 @@
     {
       "name": "build_cfg",
       "risk_class": "safe_read",
-      "capability": "Build and cache the control-flow graph of a binary. Every other tool in this server needs it,",
+      "capability": "Builds and caches the call graph of a binary with angr (minutes); every other reach tool answers from it.",
       "cost": "medium",
-      "timeout_seconds": 900
+      "timeout_seconds": 900,
+      "max_output_chars": 14000,
+      "input_schema": {
+        "properties": {
+          "path": {
+            "description": "Absolute path of the target binary: the same path for build_cfg and every other reach tool.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          },
+          "force_rebuild": {
+            "default": false,
+            "description": "Build again even if a CFG of this file is cached (after the file changed in place).",
+            "title": "Force Rebuild",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "build_cfgArguments",
+        "type": "object"
+      }
     },
     {
       "name": "clear_cache",
       "risk_class": "safe_read",
-      "capability": "Drop the cached CFGs. Use after recompiling or patching the target, otherwise the analysis",
-      "cost": "medium"
+      "capability": "Drops the cached call graphs, so the next build reads the file again.",
+      "cost": "medium",
+      "max_output_chars": 14000,
+      "input_schema": {
+        "properties": {},
+        "title": "clear_cacheArguments",
+        "type": "object"
+      }
     },
     {
       "name": "find_input_to_sink_flow",
       "risk_class": "safe_read",
-      "capability": "Check whether a data-flow path plausibly exists between an input source (recv, ReadFile,",
-      "cost": "medium"
+      "capability": "Lists functions that call both an input source and a sink, and call chains between their callers (a heuristic, not taint analysis).",
+      "cost": "medium",
+      "max_output_chars": 14000,
+      "input_schema": {
+        "properties": {
+          "path": {
+            "description": "Absolute path of the target binary: the same path for build_cfg and every other reach tool.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          },
+          "source_name": {
+            "description": "Input API the binary calls, e.g. 'recv', 'ReadFile', 'fgets', 'GetCommandLineW' (reachable_sinks lists them).",
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Source Name",
+            "type": "string"
+          },
+          "sink_name": {
+            "description": "Sink function name as reachable_sinks or the import table shows it, e.g. 'strcpy', 'CreateProcessW'. A/W suffix and leading underscores optional.",
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Sink Name",
+            "type": "string"
+          },
+          "max_depth": {
+            "default": 15,
+            "description": "Most calls between a root and the function (1-30).",
+            "maximum": 30,
+            "minimum": 1,
+            "title": "Max Depth",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "source_name",
+          "sink_name"
+        ],
+        "title": "find_input_to_sink_flowArguments",
+        "type": "object"
+      }
     },
     {
       "name": "function_callers",
       "risk_class": "safe_read",
-      "capability": "List the direct callers of a function, with their addresses. The quick lookup for",
-      "cost": "medium"
+      "capability": "Lists the direct callers of a function in the cached call graph.",
+      "cost": "medium",
+      "max_output_chars": 14000,
+      "input_schema": {
+        "properties": {
+          "path": {
+            "description": "Absolute path of the target binary: the same path for build_cfg and every other reach tool.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          },
+          "function_name": {
+            "description": "Function or import name, e.g. 'parse_request', 'memcpy'.",
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Function Name",
+            "type": "string"
+          },
+          "offset": {
+            "default": 0,
+            "description": "Callers to skip: 0 first, then the offset a truncation marker names.",
+            "maximum": 10000000,
+            "minimum": 0,
+            "title": "Offset",
+            "type": "integer"
+          },
+          "limit": {
+            "default": 100,
+            "description": "Callers per page (1-500).",
+            "maximum": 500,
+            "minimum": 1,
+            "title": "Limit",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "function_name"
+        ],
+        "title": "function_callersArguments",
+        "type": "object"
+      }
     },
     {
       "name": "paths_to_address",
       "risk_class": "safe_read",
-      "capability": "Same as paths_to_sink but for an arbitrary address \u2014 use it when Ghidra has pointed you at",
-      "cost": "medium"
+      "capability": "Lists the call chains from an entry point or export to the function at an address.",
+      "cost": "medium",
+      "max_output_chars": 14000,
+      "input_schema": {
+        "properties": {
+          "path": {
+            "description": "Absolute path of the target binary: the same path for build_cfg and every other reach tool.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          },
+          "target_address": {
+            "description": "Start address of the function, in hex: e.g. '0x401a20'.",
+            "pattern": "^[ \\t]*(?:0[xX])?[0-9a-fA-F]{1,16}[ \\t]*$",
+            "title": "Target Address",
+            "type": "string"
+          },
+          "max_paths": {
+            "default": 6,
+            "description": "Most call chains shown per matching address (1-20).",
+            "maximum": 20,
+            "minimum": 1,
+            "title": "Max Paths",
+            "type": "integer"
+          },
+          "max_depth": {
+            "default": 12,
+            "description": "Most calls between a root and the function (1-30).",
+            "maximum": 30,
+            "minimum": 1,
+            "title": "Max Depth",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "target_address"
+        ],
+        "title": "paths_to_addressArguments",
+        "type": "object"
+      }
     },
     {
       "name": "paths_to_sink",
       "risk_class": "safe_read",
-      "capability": "Show the call chains that lead from an entry point to a specific dangerous function.",
-      "cost": "medium"
+      "capability": "Lists the call chains from an entry point or export to a named sink.",
+      "cost": "medium",
+      "max_output_chars": 14000,
+      "input_schema": {
+        "properties": {
+          "path": {
+            "description": "Absolute path of the target binary: the same path for build_cfg and every other reach tool.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          },
+          "sink_name": {
+            "description": "Sink function name as reachable_sinks or the import table shows it, e.g. 'strcpy', 'CreateProcessW'. A/W suffix and leading underscores optional.",
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Sink Name",
+            "type": "string"
+          },
+          "max_paths": {
+            "default": 6,
+            "description": "Most call chains shown per matching address (1-20).",
+            "maximum": 20,
+            "minimum": 1,
+            "title": "Max Paths",
+            "type": "integer"
+          },
+          "max_depth": {
+            "default": 12,
+            "description": "Most calls between a root and the function (1-30).",
+            "maximum": 30,
+            "minimum": 1,
+            "title": "Max Depth",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "sink_name"
+        ],
+        "title": "paths_to_sinkArguments",
+        "type": "object"
+      }
     },
     {
       "name": "reachable_sinks",
       "risk_class": "safe_read",
-      "capability": "List which dangerous functions are actually REACHABLE in the call graph, and which are not.",
-      "cost": "medium"
+      "capability": "Lists which catalogued sinks the call graph reaches from the entry point or exports, and which it does not.",
+      "cost": "medium",
+      "max_output_chars": 14000,
+      "input_schema": {
+        "properties": {
+          "path": {
+            "description": "Absolute path of the target binary: the same path for build_cfg and every other reach tool.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          },
+          "from_entry": {
+            "default": true,
+            "description": "true: roots are the entry point only (an EXE); false: every export is a root too (a DLL).",
+            "title": "From Entry",
+            "type": "boolean"
+          },
+          "max_depth": {
+            "default": 12,
+            "description": "Most calls between a root and the function (1-30).",
+            "maximum": 30,
+            "minimum": 1,
+            "title": "Max Depth",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "reachable_sinksArguments",
+        "type": "object"
+      }
     }
   ]
 }

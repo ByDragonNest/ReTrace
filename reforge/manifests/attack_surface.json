@@ -1,7 +1,7 @@
 {
   "manifest_version": 1,
   "server": "attack_surface",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "ReTrace",
   "description": "Dangerous-sink and input-source inventory from PE imports.",
   "default_risk_class": "safe_read",
@@ -10,26 +10,118 @@
     {
       "name": "attack_surface_summary",
       "risk_class": "safe_read",
-      "capability": "START HERE for any binary. One-shot triage of the attack surface: format, architecture,",
-      "cost": "medium"
+      "capability": "Reads a PE or ELF file: format, required privilege, entry points and imported APIs per sink class. Nothing runs.",
+      "cost": "medium",
+      "max_output_chars": 12000,
+      "input_schema": {
+        "properties": {
+          "path": {
+            "description": "Absolute path of the PE or ELF binary to analyse.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "attack_surface_summaryArguments",
+        "type": "object"
+      }
     },
     {
       "name": "find_sink_imports",
       "risk_class": "safe_read",
-      "capability": "List the imported APIs that map to a specific vulnerability class, with the associated CWE.",
-      "cost": "medium"
+      "capability": "Lists the imported APIs of one or more sink classes, with their CWE. Nothing runs.",
+      "cost": "medium",
+      "max_output_chars": 12000,
+      "input_schema": {
+        "properties": {
+          "path": {
+            "description": "Absolute path of the PE or ELF binary to analyse.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          },
+          "category": {
+            "default": "",
+            "description": "Empty for every class; else one or more comma-separated names. Sink classes with a CWE: alloc_int, exec, file, format, load, mem_copy, unbounded. Context classes (not a lead on their own): crypto_api, deserialization, drop_privilege, dyn_resolve, file_manage, free, mem_protect, msg_filter, net_send, privilege, registry_write, search_path, temp_file, weak_crypto, weak_random. Input sources: cmdline, console, env, file_input, gui, http_client, ioctl, pipe, registry_read, rpc_com, shared_memory, socket, window_msg. Older group names: command_exec, crypto, file_ops, format_string, ipc, library_load, memory_copy, memory_protection, network, registry.",
+            "maxLength": 600,
+            "pattern": "^ *(?:(?:memory_protection|deserialization|drop_privilege|registry_write|format_string|registry_read|shared_memory|command_exec|library_load|dyn_resolve|file_manage|http_client|mem_protect|memory_copy|search_path|weak_crypto|weak_random|crypto_api|file_input|msg_filter|window_msg|alloc_int|privilege|temp_file|unbounded|file_ops|mem_copy|net_send|registry|cmdline|console|network|rpc_com|crypto|format|socket|ioctl|exec|file|free|load|pipe|env|gui|ipc) *(?:,|$) *)*$",
+            "title": "Category",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "find_sink_importsArguments",
+        "type": "object"
+      }
     },
     {
       "name": "input_vectors",
       "risk_class": "safe_read",
-      "capability": "Enumerate how untrusted data can reach the binary: network sockets, named pipes, RPC/COM,",
-      "cost": "medium"
+      "capability": "Lists how untrusted input reaches the binary, from its imports. Nothing runs.",
+      "cost": "medium",
+      "max_output_chars": 12000,
+      "input_schema": {
+        "properties": {
+          "path": {
+            "description": "Absolute path of the PE or ELF binary to analyse.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "input_vectorsArguments",
+        "type": "object"
+      }
     },
     {
       "name": "list_exports",
       "risk_class": "safe_read",
       "capability": "List the exported functions of a DLL/shared object with their RVA: the entry points other code can call.",
-      "cost": "medium"
+      "cost": "medium",
+      "max_output_chars": 12000,
+      "input_schema": {
+        "properties": {
+          "path": {
+            "description": "Absolute path of the PE or ELF binary to analyse.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "description": "Exports per page (1-2000).",
+            "maximum": 2000,
+            "minimum": 1,
+            "title": "Limit",
+            "type": "integer"
+          },
+          "offset": {
+            "default": 0,
+            "description": "Exports to skip: 0 first, then the offset a truncation marker names.",
+            "maximum": 10000000,
+            "minimum": 0,
+            "title": "Offset",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "list_exportsArguments",
+        "type": "object"
+      }
     }
   ]
 }

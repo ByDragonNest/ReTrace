@@ -26,7 +26,8 @@ from pydantic import Field
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _toolpath import resolve as _tool, missing_message as _tool_missing
 from _reforge_locator import ensure_reforge, missing_reforge_message
-from _contract import ToolError, offload
+from _contract import NAME_CAP, ToolError, offload, one_line
+import _out
 
 _REFORGE_ROOT, _TRIED = ensure_reforge()
 
@@ -74,16 +75,23 @@ def _run(cmd: List[str], timeout: int = 300) -> Dict[str, Any]:
         return {"ok": False, "err": str(e)}
 
 
-@mcp.tool()
-def detect_components(path: str) -> str:
-    """Fingerprint embedded third-party libraries and their versions from version banners in the
-    binary (OpenSSL, zlib, libpng, curl, SQLite, mbedTLS, libssh2, ...). Works offline with no
-    external tooling. Use this first: each line gives the `cve_lookup` call for that component.
+# The contracts of the vulnerability-path tools (W4-4): described, bounded arguments.
+TargetPath = Annotated[str, Field(
+    min_length=1, max_length=4096, description="Absolute path of the binary to fingerprint.")]
+#: The most vulnerabilities cve_lookup lists per call.
+MAX_CVE_PAGE = 100
 
-    Returns one line per component (library, version, lookup name). A detected version is a lead,
-    not a finding: confirm that the vulnerable code is reachable before reporting a CVE.
-    Statically linked libraries are the usual source of the highest-severity findings on a
-    closed-source executable, because nobody patches what they forgot they bundled."""
+
+@mcp.tool()
+def detect_components(path: TargetPath) -> str:
+    """Use first for third-party code: fingerprint the libraries a binary embeds (OpenSSL, zlib,
+    libpng, curl, SQLite, mbedTLS, libssh2, ...) and their versions from version banners,
+    offline. Statically linked libraries are a common source of the highest-severity findings:
+    nobody patches what they forgot they bundled.
+    Returns: one line per component (library, version) with the exact cve_lookup call for it.
+    A version is a lead, not a finding.
+    Next: cve_lookup on each component, then show the vulnerable code is reachable before
+    reporting a CVE."""
     if _scan_file is None:
         raise ToolError(missing_reforge_message("detect_components", _TRIED, _IMPORT_ERROR))
     if not os.path.isfile(path):
@@ -99,16 +107,19 @@ def detect_components(path: str) -> str:
                 "That does not mean there are no dependencies: many libraries leave no banner. "
                 "Try `generate_sbom` (Syft), which uses more techniques, or look for the symbols "
                 "in the decompiler." + cut)
-    lines = [f"# Components detected in {os.path.basename(path)} ({len(found)})\n"]
+    lines = [f"# Components detected in {one_line(os.path.basename(path), NAME_CAP)} "
+             f"({len(found)})\n"]
     for c in sorted(found, key=lambda c: (c["library"].lower(), c["version"])):
-        lines.append(f"- **{c['library']}** {c['version']}  "
-                     f"(`cve_lookup(product=\"{c['keyword']}\", version=\"{c['version']}\")`)")
+        lib, ver = one_line(c["library"], NAME_CAP), one_line(c["version"], 64)
+        lines.append(f"- **{lib}** {ver}  "
+                     f"(`cve_lookup(product=\"{one_line(c['keyword'], NAME_CAP)}\", "
+                     f"version=\"{ver}\")`)")
     lines.append("\nEach is identified by a version string only. `cve_lookup` matches by version "
                  "range; a CVE for the version is still a candidate until the vulnerable code is "
                  "shown to be reachable.")
     if cut:
         lines.append(cut)
-    return _cap("\n".join(lines))
+    return _out.cap("\n".join(lines), CAP, "the components above are in name order")
 
 
 @mcp.tool()
@@ -332,12 +343,32 @@ def check_sbom_setup() -> str:
 
 
 @mcp.tool()
-def cve_lookup(product: str, version: str, ecosystem: str = "") -> str:
-    """Query OSV.dev for the CVEs affecting a specific product version. Unlike an NVD keyword search
-    this filters by affected version range, so the results actually apply to the version you have.
-
-    Use it on the components returned by detect_components. ecosystem is optional
-    (e.g. 'PyPI', 'npm', 'Go'); leave empty for C/C++ libraries."""
+def cve_lookup(product: Annotated[str, Field(
+                   min_length=1, max_length=200,
+                   description="Package name as detect_components' lookup gives it, e.g. "
+                               "'openssl', 'zlib', 'curl'.")],
+               version: Annotated[str, Field(
+                   min_length=1, max_length=100,
+                   description="Exact version, e.g. '1.1.1k'.")],
+               ecosystem: Annotated[str, Field(
+                   max_length=60, pattern=r"^[A-Za-z0-9][A-Za-z0-9.:_ -]*$|^$",
+                   description="OSV ecosystem: empty for C/C++ libraries; else e.g. 'PyPI', "
+                               "'npm', 'Go', 'Maven', 'NuGet', 'crates.io', 'Debian:12'.")] = "",
+               offset: Annotated[int, Field(
+                   ge=0, le=100_000,
+                   description="Vulnerabilities to skip: 0 first, then the offset a "
+                               "truncation marker names.")] = 0,
+               limit: Annotated[int, Field(
+                   ge=1, le=MAX_CVE_PAGE,
+                   description=f"Vulnerabilities per page (1-{MAX_CVE_PAGE}).")] = 15) -> str:
+    """Which known vulnerabilities affect this exact version of a component: OSV.dev filters by
+    affected version range, unlike a keyword search. The product name and version leave this
+    machine (api.osv.dev).
+    Returns: a count, then per vulnerability its id, aliases (CVE ids), CVSS vector or score and
+    a one-line summary; a last `…(truncated: ...; call again with offset=N)` line when there are
+    more.
+    Next: for a relevant CVE, show that the vulnerable function is present and reachable in the
+    binary (decompiler, reach) before reporting it."""
     try:
         import urllib.request
         import urllib.error
@@ -364,20 +395,26 @@ def cve_lookup(product: str, version: str, ecosystem: str = "") -> str:
                 "⚠ OSV covers package-manager ecosystems well; for statically linked "
                 "C/C++ libraries the coverage is partial. Cross-check with Grype and with "
                 "the upstream changelog.")
-    lines = [f"# {product} {version} — {len(vulns)} vulnerabilities (OSV)\n"]
-    for v in vulns[:30]:
+    offset, limit = max(0, int(offset)), max(1, min(int(limit), MAX_CVE_PAGE))
+    lines = [f"# {one_line(product, NAME_CAP)} {one_line(version, 100)} — {len(vulns)} "
+             "vulnerabilities (OSV)\n"]
+    if offset >= len(vulns):
+        lines.append(_out.past_the_end(offset, len(vulns), "vulnerabilities"))
+    for v in vulns[offset:offset + limit]:
         sev = "n/a"
         for s in v.get("severity", []) or []:
-            if s.get("type", "").startswith("CVSS"):
-                sev = s.get("score", "n/d")
-        aliases = ", ".join(v.get("aliases", [])[:4])
-        lines.append(f"- **{v.get('id')}** {f'({aliases})' if aliases else ''} [{sev}]")
-        summary = (v.get("summary") or v.get("details") or "")[:220]
+            if str(s.get("type", "")).startswith("CVSS"):
+                sev = one_line(s.get("score", "n/d"), 120)
+        aliases = ", ".join(one_line(a, 40) for a in (v.get("aliases", []) or [])[:4])
+        lines.append(f"- **{one_line(v.get('id'), 60)}** {f'({aliases})' if aliases else ''} "
+                     f"[{sev}]")
+        summary = one_line(v.get("summary") or v.get("details") or "", 220)
         if summary:
             lines.append(f"    {summary}")
-    if len(vulns) > 30:
-        lines.append(f"\n…{len(vulns) - 30} more")
-    return _cap("\n".join(lines))
+    shown = len(vulns[offset:offset + limit])
+    if offset + shown < len(vulns):
+        lines.append("\n" + _out.more(offset, shown, len(vulns), "vulnerabilities"))
+    return _out.cap("\n".join(lines), CAP, "lower limit")
 
 
 if __name__ == "__main__":
