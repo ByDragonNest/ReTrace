@@ -74,6 +74,9 @@ def max_attainable(f: Dict[str, Any]) -> Tuple[str, List[str]]:
       isolated_only        : derives from a single import OR a single string, nothing else
       string_context       : string sits in a coherent context (but no observed use)
       call_site            : a real call site (addr+function) was located
+      code_site            : the pattern's own code address was located, and it is not a call
+                             (an IOCTL dispatch compare): places the lead exactly as call_site
+                             does, under a name that says what was seen
       source, sink         : source and sink identified
       reachable            : the containing function is reachable from an entry/source
       dataflow_complete    : source->sink dataflow is complete (no gap)
@@ -103,6 +106,9 @@ def max_attainable(f: Dict[str, Any]) -> Tuple[str, List[str]]:
     # HYPOTHESIS: call-site present but source->sink incomplete; or coherent-context string.
     if ev.get("call_site") and not s2s_complete:
         return HYPOTHESIS, ["call site found but source->sink incomplete"]
+    if ev.get("code_site"):
+        return HYPOTHESIS, ["code site located (address, not a call) but source->sink not "
+                            "traced"]
     if ev.get("string_context"):
         return HYPOTHESIS, ["string in coherent context, no observed use"]
 

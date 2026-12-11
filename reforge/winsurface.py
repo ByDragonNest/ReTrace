@@ -26,20 +26,53 @@ import re
 from collections import Counter, defaultdict
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-#: DLLs never looked up on the search path. Source: the KnownDLLs value under
-#: HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs on Windows 10 and 11
-#: (x64), as of 2026-12; plus ntdll.dll and kernelbase.dll, which are mapped into every process
-#: before any application DLL and so are found already loaded. The WOW64 and emulation entries
-#: (wow64*.dll, xtajit*.dll) are left out: an application does not import them. The list is
-#: deliberately the registry list only: \KnownDlls also holds those DLLs' own dependencies, but
-#: which ones varies by build, and naming a DLL here silences the lead for it.
+#: DLLs never looked up on the search path: the loader takes a DLL whose name has a section in
+#: the \KnownDlls object directory (\KnownDlls32 for a WOW64 process) from there, before the
+#: application directory. Sources, read 2026-12-11:
+#:
+#: * Registry part. The KnownDLLs value under
+#:   HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs on Windows 10 and 11 (x64):
+#:   advapi32 ... ws2_32 below. The WOW64 and emulation entries (wow64*.dll, xtajit*.dll) are
+#:   left out: an application does not import them.
+#: * Dependencies. Microsoft Learn, "Dynamic-link library search order" (updated 2025-04-15):
+#:   "the system uses its copy of the known DLL (and the known DLL's dependent DLLs, if any)".
+#:   Smss maps those dependencies into \KnownDlls too. Two published dumps of the object
+#:   directory on Windows 10-era builds both list, beyond the registry names, the seven
+#:   dependencies in the second block below (the 64-bit and 32-bit directories alike): the
+#:   lucasg/Dependencies issue #113 (2020-01, KnownDlls and KnownDlls32) and the
+#:   microsoft/ebpf-for-windows issue #2861 (2023-09, 64-bit). The SSTIC 2019 paper "DLL shell
+#:   game and other misdirections" makes the same observation (more names in \KnownDlls than
+#:   in the registry; wintrust.dll and msvcp_win.dll among them).
+#: * ntdll.dll and kernelbase.dll are mapped into every process before any application DLL.
+#:
+#: Left out on purpose, so they stay INFO search-order *candidates* (the lead says so):
+#: bcrypt, cfgmgr32, cryptsp, msasn1, powrprof, profapi, umpdc, kernel.appcore and
+#: windows.storage appear in the 2020 dump but not in the 2023 one (cryptbase and sspicli only
+#: in its 32-bit directory), so \KnownDlls membership varies by build; ncrypt is in neither.
+#: comctl32.dll is in both dumps but is left out too: side-by-side manifest redirection runs
+#: before the KnownDLLs step (same Microsoft page), so an image whose manifest asks for Common
+#: Controls 6 resolves comctl32.dll through assembly probing, not \KnownDlls, and the import
+#: table alone does not settle where from.
+#: Naming a DLL here silences the lead for it, so a name is added only on two independent dumps.
 KNOWN_DLLS = frozenset({
     "ntdll.dll", "kernelbase.dll",
+    # the registry KnownDLLs value
     "advapi32.dll", "clbcatq.dll", "combase.dll", "comdlg32.dll", "coml2.dll", "difxapi.dll",
     "gdi32.dll", "gdiplus.dll", "imagehlp.dll", "imm32.dll", "kernel32.dll", "msctf.dll",
     "msvcrt.dll", "normaliz.dll", "nsi.dll", "ole32.dll", "oleaut32.dll", "psapi.dll",
     "rpcrt4.dll", "sechost.dll", "setupapi.dll", "shcore.dll", "shell32.dll", "shlwapi.dll",
     "user32.dll", "wldap32.dll", "ws2_32.dll",
+    # dependencies smss maps into \KnownDlls, present in both object-directory dumps
+    "bcryptprimitives.dll", "crypt32.dll", "gdi32full.dll", "msvcp_win.dll", "ucrtbase.dll",
+    "win32u.dll", "wintrust.dll",
+})
+#: Candidates whose search is not settled by the import table (see the comment above): in
+#: \KnownDlls on some Windows builds only, or (comctl32) resolved through the manifest. They stay
+#: candidates; the lead names them in a validation step instead of asserting the search.
+UNSETTLED_DLLS = frozenset({
+    "bcrypt.dll", "cfgmgr32.dll", "cryptsp.dll", "msasn1.dll", "powrprof.dll", "profapi.dll",
+    "umpdc.dll", "kernel.appcore.dll", "windows.storage.dll", "cryptbase.dll", "sspicli.dll",
+    "comctl32.dll",
 })
 
 #: IMAGE_SUBSYSTEM_NATIVE: a kernel-mode image (a driver), whose imports the kernel resolves.
@@ -173,6 +206,19 @@ def findings(surface: Dict[str, Any]) -> List[Dict[str, Any]]:
     first = next((c["offset"] for c in cands if c.get("offset") is not None), None)
     delay = any(c["kind"] == "delay-import" for c in cands)
     names = ", ".join(c["dll"] for c in listed) + (f" and {more} more" if more else "")
+    steps = [
+        "check whether the installation directory (or the directory the program is run "
+        "from) is writable by a non-administrator: winsec acl_audit on that directory",
+        "observe the load at run time: Procmon (procmon_dll_hijack_candidates) shows "
+        "where each DLL was looked for and found",
+    ]
+    unsettled = sorted({c["dll"].lower() for c in cands if c["dll"].lower() in UNSETTLED_DLLS})
+    if unsettled:
+        steps.append(
+            f"{', '.join(unsettled)}: mapped in \\KnownDlls on some Windows builds (comctl32.dll: "
+            "resolved through the manifest when it asks for Common Controls 6), and then not "
+            "looked up in the application directory; Procmon on the target's Windows build "
+            "settles it")
     return [{
         "title": "DLL search order: imported DLLs looked up in the application directory first",
         "severity": "INFO", "status": "INDICATOR", "vuln_type": "dll_search_order",
@@ -192,12 +238,7 @@ def findings(surface: Dict[str, Any]) -> List[Dict[str, Any]]:
                         "non-administrator can write to the directory the program runs from "
                         "(a per-user install, a folder under ProgramData, a download folder), "
                         "because a DLL planted there runs inside the program."),
-        "missing_validation_steps": [
-            "check whether the installation directory (or the directory the program is run "
-            "from) is writable by a non-administrator: winsec acl_audit on that directory",
-            "observe the load at run time: Procmon (procmon_dll_hijack_candidates) shows "
-            "where each DLL was looked for and found",
-        ],
+        "missing_validation_steps": steps,
         "recommendation": ("Install the program where only administrators can write (Program "
                            "Files) and keep its directory that way. For DLLs that belong to "
                            "System32, consider linking with /DEPENDENTLOADFLAG:0x800 "
@@ -606,9 +647,10 @@ def ioctl_findings(surface: Dict[str, Any]) -> List[Dict[str, Any]]:
                          f"0x{d['function']:03X}, METHOD_NEITHER, {d['access_name']}) is compared "
                          f"and branched on at RVA 0x{d['rva']:X} in {d['section']}, one of "
                          f"{siblings} codes of the dispatch. {probe_note}"),
-            # Where the code is compared, not a traced path from the caller's buffer: the code
-            # location places the lead (HYPOTHESIS); the probes are not seen.
-            "evidence_bundle": {"call_site": True},
+            # The address of the compare that selects the code, not a call site and not a traced
+            # path from the caller's buffer: `code_site` places the lead (HYPOTHESIS, exactly as
+            # `call_site` would) under a name that says what was seen; the probes are not seen.
+            "evidence_bundle": {"code_site": True},
             "description": (
                 f"The driver handles IOCTL {d['hex']} with METHOD_NEITHER: the I/O manager hands "
                 "the dispatch routine the caller's raw user-mode pointers "

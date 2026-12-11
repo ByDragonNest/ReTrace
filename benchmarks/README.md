@@ -459,7 +459,11 @@ a vulnerability: the proof that a non-administrator can write to the directory s
 `winsec` `acl_audit` and Procmon. Kernel-mode images are not assessed, nor are IL-only .NET
 assemblies (their table is only the CLR shim; P/Invoke loads are not in it), and the CLR shim of
 a mixed-mode image is not a candidate. The KnownDLL list is the KnownDLLs registry value of
-Windows 10 and 11 (plus ntdll and kernelbase, always loaded first); API sets are only the
+Windows 10 and 11, plus ntdll and kernelbase (always loaded first) and the seven dependencies
+smss also maps into `\KnownDlls` on every published dump of the object directory checked
+(crypt32, wintrust, bcryptprimitives, gdi32full, msvcp_win, ucrtbase, win32u; sources in the
+module). Names in `\KnownDlls` on some builds only (bcrypt, cfgmgr32, msasn1, profapi, ...) stay
+candidates, and the lead names them in a validation step for Procmon to settle; API sets are only the
 `api-ms-win-` and `ext-ms-` contracts; a name that holds a path (`\`, `/`, `:`) is opened, not
 searched, and is not a candidate. `winsec`'s `dll_hijack_candidates` now reads its imports,
 KnownDLL and API-set verdicts from this module (one implementation): API sets, which it used to
