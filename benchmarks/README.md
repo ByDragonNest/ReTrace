@@ -24,7 +24,7 @@ ground truth. No LLM, no MCP server, no network.
 - anything LLM-orchestrated: token counts, cost and per-model latency are structurally zero in
   this report because nothing on this path calls a model. The fields are in the schema so that
   path can be added without changing the format;
-- real-world precision. The corpus is 58 synthetic fixtures (37 binaries, 21 traces). A score of
+- real-world precision. The corpus is 60 synthetic fixtures (39 binaries, 21 traces). A score of
   1.000 on it means "on
   these known inputs the analyzers report exactly the right things", **not** "ReTrace is precise".
   Treat it as a regression gate, not as evidence of product quality. Per-class numbers rest on
@@ -81,6 +81,7 @@ mitigations all map to CWE-693 — and the full title is too brittle.
 | `pe_dotnet_il_only.exe` / `pe32_dotnet_il_only_no_aslr.exe` | IL-only .NET: /GS, CFG and SafeSEH do not apply (no native code); DEP, ASLR and the signature still do |
 | `pe_dotnet_mixed_mode.exe` | C++/CLI mixed mode: a CLR header without ILONLY is audited as native code |
 | `pe_load_surface.exe` / `pe_load_surface_known_only.exe` | imported and delay-loaded DLLs looked up in the application directory first (one INFO lead, CWE-427); KnownDLLs and API sets are not |
+| `pe_components_below_fixed.exe` / `pe_components_fixed.exe` | zlib 1.2.11 and libxml2 2.12.3 below listed fixed-in versions (MEDIUM, CWE-1395); the same components at their fixed releases stay LOW inventory |
 | `elf_runpath_relative` / `elf_runpath_origin` | a relative and a /tmp element in DT_RUNPATH (one HYPOTHESIS, CWE-426); `$ORIGIN` and root-owned directories are not, nor is an unsafe DT_RPATH that DT_RUNPATH overrides |
 | `sys_ioctl_method_neither.sys` / `sys_ioctl_buffered.sys` | a METHOD_NEITHER code in a driver's IOCTL dispatch (one HYPOTHESIS, CWE-781); METHOD_BUFFERED codes and compare chains on NTSTATUS values and -1..-3 are not |
 | `sys_minimal_driver.sys` | native subsystem, `ntoskrnl.exe` imports only: no user-mode finding may appear |
@@ -428,6 +429,7 @@ analyzers before and after the slice.
 | 3. `winsurface` | `pe_load_surface.exe`, `pe_load_surface_known_only.exe` (+ the two ODBC fixtures) | `dll-search-order` recall 0.000 (3 FN) | **1.000**, 0 FP |
 | 4. driver IOCTL | `sys_ioctl_method_neither.sys`, `sys_ioctl_buffered.sys` | `kernel-ioctl` recall 0.000 (1 FN) | **1.000**, 0 FP |
 | 5. ELF RUNPATH | `elf_runpath_relative`, `elf_runpath_origin` | `untrusted-search-path` recall 0.000 (1 FN) | **1.000**, 0 FP |
+| 6. component lifecycle | `pe_components_below_fixed.exe`, `pe_components_fixed.exe` (+ `pe_vulnerable_components.exe`, `pe_patched_components.exe`) | 3 severity understatements (OpenSSL 1.0.2k, zlib 1.2.11, libxml2 2.12.3 at LOW) | **0**, no overclaim on the fixed twins |
 
 **1. .NET silence.** `hardening.clr_header` reads the COM descriptor directory and believes it
 only when it is a whole COR20 header (`cb` = 72). With `COMIMAGE_FLAGS_ILONLY` set the image has
@@ -483,6 +485,21 @@ included) or under /tmp, /var/tmp or /dev/shm gives one MEDIUM HYPOTHESIS
 not a mitigation, so it is kept out of the hardening audit's table and findings. Who runs the
 binary, and from which directory, is in `missing_validation_steps`. A dynamic section cut by the
 end of the file, or a string outside the string table, is a coverage gap, never a finding.
+
+**6. Component lifecycle table (`reforge/data/component_lifecycle.json`, `libs.lifecycle`).** A
+small dated offline table: end-of-life dates of OpenSSL branches and the fixed-in versions of a
+short list of advisories for components `libs` fingerprints (OpenSSL, zlib, libpng, curl, SQLite,
+libexpat, libxml2, FreeType), each with its upstream source. It is not a CVE feed and not
+complete. Ranges are half-open (introduced <= version < fixed); versions compare numerically with
+OpenSSL's letter suffixes ordered by length then letter (1.0.2k < 1.0.2zd); end of life is judged
+against the table's date, so a verdict does not drift with the clock, and a test fails once the
+table is more than 180 days old. A component on an end-of-life branch or below a listed fixed-in
+version becomes a MEDIUM HYPOTHESIS naming the advisories and the table's date; any other
+version stays the LOW inventory INDICATOR it was, saying that no listed advisory is not proof of
+safety. The OpenSSL banner pattern now reads two-letter suffixes (1.0.2zd was read as 1.0.2z).
+`pe_patched_components.exe` moved from OpenSSL 3.0.13 to 3.5.5 (its digest pin was updated
+deliberately): 3.0 reached end of life on 2026-09-07 and 3.0.13 is below the fix of
+CVE-2025-15467, so it no longer stood for a patched build.
 
 ## Adding a fixture
 

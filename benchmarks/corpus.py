@@ -85,8 +85,15 @@ TRUTH: Dict[str, Tuple[Any, ...]] = {
     "hardening/relro": ("CWE-693", "MEDIUM"),
     "hardening/stack-canary": ("CWE-693", "MEDIUM"),
     "hardening/fortify-source": ("CWE-693", "LOW"),
-    "third-party-component/openssl-1-0-2k": ("CWE-1395", "LOW"),
-    "third-party-component/openssl-3-0-13": ("CWE-1395", "LOW"),
+    # W4-5 slice 6: a version the dated lifecycle table places on an end-of-life branch or below
+    # a fixed-in version is MEDIUM (floor too: LOW would hide what the table says); any other
+    # version stays a LOW inventory lead (ceiling: the table is not complete).
+    "third-party-component/openssl-1-0-2k": ("CWE-1395", "MEDIUM", "MEDIUM"),
+    "third-party-component/openssl-3-5-5": ("CWE-1395", "LOW"),
+    "third-party-component/zlib-1-2-11": ("CWE-1395", "MEDIUM", "MEDIUM"),
+    "third-party-component/libxml2-2-12-3": ("CWE-1395", "MEDIUM", "MEDIUM"),
+    "third-party-component/zlib-1-3-1": ("CWE-1395", "LOW"),
+    "third-party-component/libxml2-2-12-5": ("CWE-1395", "LOW"),
     "third-party-component/qt-5-15-2": ("CWE-1395", "LOW"),
     "weak-crypto/md5": ("CWE-328", "MEDIUM", "LOW"),
     "weak-crypto/rc4": ("CWE-327", "HIGH", "MEDIUM"),
@@ -236,7 +243,9 @@ def fixtures() -> List[Fixture]:
                 "third-party-component/openssl-1-0-2k",
                 "weak-crypto/md5", "weak-crypto/rc4",
             },
-            rationale="An end-of-life OpenSSL banner plus MD5 and RC4 API symbols - not bare "
+            rationale="An end-of-life OpenSSL banner (1.0.2, end of life 2019-12-31; below the "
+                      "fixed-in versions of CVE-2022-0778 and CVE-2023-0286: MEDIUM per the "
+                      "lifecycle table) plus MD5 and RC4 API symbols - not bare "
                       "words, actual API names - alongside no mitigations. It imports sinks and "
                       "no input source: strcpy's one call site must be located as a sink-only "
                       "row, and no source (recv, argv, getenv) may be invented for it.",
@@ -249,14 +258,49 @@ def fixtures() -> List[Fixture]:
             "pe_patched_components.exe",
             _pe(synth.FULLY_HARDENED,
                 imports={"msvcrt.dll": ["strncpy_s", "snprintf"], "kernel32.dll": ["CreateFileW"]},
-                rdata=b"OpenSSL 3.0.13\x00EVP_sha256\x00EVP_aes_256_gcm\x00"),
-            expected=PE_BASELINE | {"third-party-component/openssl-3-0-13"},
-            rationale="The patched half of the pair: current OpenSSL, modern primitives, "
-                      "mitigations on. The component is still inventoried (that is correct and "
-                      "is LOW/HYPOTHESIS), but no weak-crypto finding may appear.",
+                rdata=b"OpenSSL 3.5.5\x00EVP_sha256\x00EVP_aes_256_gcm\x00"),
+            expected=PE_BASELINE | {"third-party-component/openssl-3-5-5"},
+            rationale="The patched half of the pair: current OpenSSL (3.5.5, the LTS branch, at "
+                      "the fix of CVE-2025-15467), modern primitives, mitigations on. The "
+                      "component is still inventoried (that is correct and is LOW), but no "
+                      "weak-crypto finding may appear. It carried OpenSSL 3.0.13 until W4-5: "
+                      "the 3.0 branch reached end of life on 2026-09-07 and 3.0.13 is below the "
+                      "3.0.19 fix of CVE-2025-15467, so it no longer stood for a patched build.",
             pair="pe_vulnerable_components.exe",
             arch="x86_64",
             tags=["components", "crypto", "negative"],
+        ),
+
+        # W4-5 slice 6: the lifecycle table. Two components below a fixed-in version, then the
+        # same components at their fixed releases.
+        Fixture(
+            "pe_components_below_fixed.exe",
+            _pe(synth.FULLY_HARDENED,
+                rdata=b"inflate 1.2.11 Copyright 1995-2017 Mark Adler\x00"
+                      b"compiled against libxml2 2.12.3\x00"),
+            expected=PE_BASELINE | {"third-party-component/zlib-1-2-11",
+                                    "third-party-component/libxml2-2-12-3"},
+            rationale="zlib 1.2.11 is below the fixed-in versions of CVE-2018-25032 (1.2.12) "
+                      "and CVE-2022-37434 (1.2.13); libxml2 2.12.3 is below 2.12.5, the 2.12 fix "
+                      "of CVE-2024-25062. Each is a MEDIUM HYPOTHESIS naming those advisories "
+                      "and the table's date, still short of reachability.",
+            pair="pe_components_fixed.exe",
+            arch="x86_64",
+            tags=["components"],
+        ),
+        Fixture(
+            "pe_components_fixed.exe",
+            _pe(synth.FULLY_HARDENED,
+                rdata=b"inflate 1.3.1 Copyright 1995-2024 Mark Adler\x00"
+                      b"compiled against libxml2 2.12.5\x00"),
+            expected=PE_BASELINE | {"third-party-component/zlib-1-3-1",
+                                    "third-party-component/libxml2-2-12-5"},
+            rationale="The near miss: the same components at the fixed releases (2.12.5 is "
+                      "exactly the fixed-in version, so not affected). They stay LOW inventory "
+                      "leads: the table is not complete, so no advisory listed is not proof of "
+                      "safety, and no advisory may be named.",
+            arch="x86_64",
+            tags=["components", "negative", "anti-fp"],
         ),
 
         # W4-5 slice 2: a banner only in UTF-16LE text (an About box resource) is found, and its

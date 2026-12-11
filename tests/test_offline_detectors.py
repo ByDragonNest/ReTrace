@@ -530,3 +530,144 @@ def test_the_search_path_finding_is_a_hypothesis_after_admission(tmp_path):
     assert "## Library search path (ELF)" in res["report_markdown"]
     # Not a mitigation: the hardening audit's findings and table are unchanged by it.
     assert all(f["vuln_type"] == "hardening" for f in res["hardening"]["findings"])
+
+
+# --------------------------------------------------------------------------- slice 6: lifecycle table
+def _table():
+    from reforge import libs
+    return libs.lifecycle_table()
+
+
+def test_the_lifecycle_table_is_recent():
+    """A dated offline table goes stale: past 180 days it must be re-checked and re-dated."""
+    from reforge import libs
+    assert 0 <= libs.table_age_days() <= 180, (
+        f"reforge/data/component_lifecycle.json is dated {_table()['table_date']}: re-check its "
+        "entries against the upstream sources it lists and update table_date")
+
+
+def test_the_lifecycle_table_stays_small_dated_and_well_formed():
+    """The mission condition: a small dated table of fixed-in versions, not a CVE feed."""
+    import datetime
+    import re
+
+    from reforge import libs
+    table = _table()
+    datetime.date.fromisoformat(table["table_date"])
+    assert set(table) == {"table_date", "scope", "components"}
+    assert "not a CVE feed" in table["scope"]
+    keywords = {kw for _, _, kw in libs._PATTERNS}
+    advisories = 0
+    for name, entry in table["components"].items():
+        assert name in keywords, name                 # only what the fingerprinter can see
+        assert set(entry) <= {"name", "sources", "branches", "advisories"}, name
+        assert entry["sources"] and all(u.startswith(("https://", "http://"))
+                                        for u in entry["sources"])
+        for b in entry.get("branches") or []:
+            datetime.date.fromisoformat(b["eol"])
+            assert re.fullmatch(r"\d+(\.\d+)+", b["branch"])
+        for adv in entry.get("advisories") or []:
+            advisories += 1
+            assert set(adv) == {"id", "summary", "affected"}
+            assert re.fullmatch(r"CVE-\d{4}-\d{4,}", adv["id"])
+            for rng in adv["affected"]:
+                assert set(rng) <= {"introduced", "fixed"} and "fixed" in rng
+                lo = libs.version_key(rng.get("introduced", "0"))
+                hi = libs.version_key(rng["fixed"])
+                assert lo is not None and hi is not None and lo < hi, (adv["id"], rng)
+    assert advisories <= 60, "the table is a short list of fixed-in versions, not a feed"
+
+
+@pytest.mark.parametrize("lower,higher", [
+    ("1.0.2k", "1.0.2zd"), ("1.0.2", "1.0.2a"), ("1.0.2z", "1.0.2za"), ("1.1.1w", "3.0.0"),
+    ("1.2.11", "1.2.12"), ("1.2.13", "1.3"), ("1.3", "1.3.1"), ("2.9.14", "2.11.7"),
+    ("3.0.9", "3.0.19"),
+])
+def test_versions_order_as_upstream_numbers_them(lower, higher):
+    from reforge import libs
+    assert libs.version_key(lower) < libs.version_key(higher)
+    assert libs.version_key("1.3") == libs.version_key("1.3.0")
+
+
+@pytest.mark.parametrize("keyword,version,eol,cves", [
+    ("openssl", "1.0.1f", True, ["CVE-2014-0160"]),
+    ("openssl", "1.0.1g", True, []),                       # fixed, but the branch is dead
+    ("openssl", "1.0.2k", True, ["CVE-2022-0778", "CVE-2023-0286"]),
+    ("openssl", "1.0.2zd", True, ["CVE-2023-0286"]),       # two-letter suffix: past 0778's fix
+    ("openssl", "3.0.13", True, ["CVE-2025-15467"]),
+    ("openssl", "3.5.4", False, ["CVE-2025-15467"]),
+    ("openssl", "3.5.5", False, []),                       # exactly the fixed-in version
+    ("openssl", "3.2.1", True, []),                        # no 3.2 fix is listed: EOL only
+    ("zlib", "1.2.11", False, ["CVE-2018-25032", "CVE-2022-37434"]),
+    ("zlib", "1.2.12", False, ["CVE-2022-37434"]),
+    ("zlib", "1.3.1", False, []),
+    ("libxml2", "2.11.6", False, ["CVE-2024-25062"]),
+    ("libxml2", "2.11.7", False, []),
+    ("libxml2", "2.12.4", False, ["CVE-2024-25062"]),
+    ("curl", "7.68.0", False, []),                          # before the SOCKS5 bug was introduced
+    ("curl", "8.3.0", False, ["CVE-2023-38545"]),
+    ("sqlite", "3.50.1", False, ["CVE-2025-6965"]),
+    ("expat", "2.6.2", False, ["CVE-2024-45492"]),
+    ("libpng", "1.6.50", False, ["CVE-2025-65018"]),
+    ("libpng", "1.5.30", False, []),
+    ("freetype", "2.13.0", False, ["CVE-2025-27363"]),
+])
+def test_the_table_is_matched_by_version_range(keyword, version, eol, cves):
+    from reforge import libs
+    life = libs.lifecycle(keyword, version)
+    assert life["known"]
+    assert life["end_of_life"] is eol
+    assert [a["id"] for a in life["advisories"]] == cves
+
+
+def test_end_of_life_is_judged_against_the_table_date_not_the_clock():
+    from reforge import libs
+    table = dict(_table(), table_date="2026-09-01")         # before 3.0's end of life
+    assert libs.lifecycle("openssl", "3.0.19", table)["end_of_life"] is False
+    table["table_date"] = "2026-09-08"
+    assert libs.lifecycle("openssl", "3.0.19", table)["end_of_life"] is True
+    unknown = libs.lifecycle("qt", "5.15.2")
+    assert unknown["known"] is False and unknown["advisories"] == []
+
+
+def _component_findings(tmp_path, rdata: bytes, name: str):
+    from reforge import libs
+    data = synth.build_pe(synth.PESpec(
+        dll_characteristics=synth.FULLY_HARDENED,
+        sections=list(_TEXT) + [synth.Section(".rdata", rdata, 0x40000040)]))
+    return {f["title"]: f for f in libs.audit(str(_write(tmp_path, data, name)))["findings"]}
+
+
+def test_the_pair_differs_in_severity_status_and_advisories(tmp_path):
+    from reforge.engine import intake
+    below = _component_findings(tmp_path, b"inflate 1.2.11 Copyright 1995-2017 Mark Adler\x00"
+                                          b"OpenSSL 1.0.2k\x00", "below.exe")
+    fixed = _component_findings(tmp_path, b"inflate 1.3.1 Copyright 1995-2024 Mark Adler\x00"
+                                          b"OpenSSL 3.5.5\x00", "fixed.exe")
+    zlib_old = below["Third-party library: zlib 1.2.11"]
+    ssl_old = below["Third-party library: OpenSSL 1.0.2k"]
+    assert zlib_old["severity"] == ssl_old["severity"] == "MEDIUM"
+    assert "CVE-2018-25032" in zlib_old["evidence"] and "CVE-2022-37434" in zlib_old["evidence"]
+    assert "end of life on 2019-12-31" in ssl_old["evidence"]
+    assert f"table of {_table()['table_date']}" in ssl_old["evidence"]
+    for f in fixed.values():
+        assert f["severity"] == "LOW" and "CVE-" not in f["evidence"] + f["description"]
+        assert "not evidence that the version is safe" in f["description"]
+    admitted = {t: intake.admit(dict(f), origin=intake.ORIGIN_STATIC, tool="static_analysis")[0]
+                for t, f in {**below, **fixed}.items()}
+    assert admitted["Third-party library: zlib 1.2.11"]["status"] == "HYPOTHESIS"
+    assert admitted["Third-party library: OpenSSL 1.0.2k"]["status"] == "HYPOTHESIS"
+    assert admitted["Third-party library: zlib 1.3.1"]["status"] == "INDICATOR"
+    assert admitted["Third-party library: OpenSSL 3.5.5"]["status"] == "INDICATOR"
+
+
+def test_the_sarif_export_still_reads_the_component_title(tmp_path):
+    """sbom_sarif parses "Third-party library: <lib> <version>": the title is unchanged."""
+    below = _component_findings(tmp_path, b"OpenSSL 1.0.2k\x00", "x.exe")
+    assert list(below) == ["Third-party library: OpenSSL 1.0.2k"]
+
+
+def test_a_two_letter_openssl_suffix_is_read_whole():
+    from reforge import libs
+    comps = libs.scan(b"OpenSSL 1.0.2zd  15 Mar 2022\x00OpenSSL 1.1.1wxyz\x00")["components"]
+    assert [(c["library"], c["version"]) for c in comps] == [("OpenSSL", "1.0.2zd")]

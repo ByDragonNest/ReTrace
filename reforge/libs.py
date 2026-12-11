@@ -2,10 +2,14 @@
 
 Detects embedded library version banners (OpenSSL, zlib, libpng, curl, SQLite, ...)
 from the raw bytes of a binary. Each detected component is a lead toward *known* CVEs
-(CWE-1395, dependency on a vulnerable third-party component). Identification is offline only:
-there is no CVE lookup here. A keyword search ("openssl 1.1.1") returns CVEs for every version of
-the library, which is noise, not evidence. Version-range matching lives in the `sbom` MCP server
-(Grype / OSV), which takes these components as input.
+(CWE-1395, dependency on a vulnerable third-party component). Identification is offline only.
+A keyword search ("openssl 1.1.1") returns CVEs for every version of the library, which is noise,
+not evidence, so there is no CVE search here. What there is: a small dated table of fixed-in
+versions and end-of-life branches (`data/component_lifecycle.json`, W4-5), matched by version
+range. A component on an end-of-life branch, or below a fixed-in version the table lists, is a
+MEDIUM HYPOTHESIS naming those advisories and the table's date; anything else stays a LOW
+inventory lead, because the table is not complete. Full version-range matching lives in the
+`sbom` MCP server (Grype / OSV), which takes these components as input.
 
 Detection is signature-based (version strings), so it's high-precision but not exhaustive:
 statically-linked code with stripped banners won't be seen. Banners are searched in the raw bytes
@@ -18,13 +22,19 @@ MAX_MATCHES_PER_PATTERN matches, and at most MAX_VERSIONS_PER_LIBRARY versions p
 MAX_COMPONENTS components are kept. Hitting any bound sets `truncated` and says why.
 """
 import bisect
+import datetime
+import functools
+import json
 import re
 from array import array
-from typing import Any, Callable, Dict, Iterator, List
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 # (display name, compiled byte-regex with a version group, lookup name for sbom's cve_lookup)
 _PATTERNS = [
-    ("OpenSSL",        rb"OpenSSL (\d+\.\d+\.\d+[a-z]?)", "openssl"),
+    # The letter suffix runs to two letters on 1.0.2 (1.0.2za .. 1.0.2zi): one letter would read
+    # 1.0.2zd as 1.0.2z, below the fixed-in version of an advisory it is not affected by.
+    ("OpenSSL",        rb"OpenSSL (\d+\.\d+\.\d+[a-z]{0,2})(?![a-z])", "openssl"),
     ("LibreSSL",       rb"LibreSSL (\d+\.\d+\.\d+)",      "libressl"),
     ("mbedTLS",        rb"[Mm]bed ?TLS (\d+\.\d+\.\d+)",  "mbedtls"),   # "mbed TLS 2.x", "Mbed TLS 3.x"
     ("wolfSSL",        rb"wolfSSL (\d+\.\d+\.\d+)",       "wolfssl"),
@@ -231,9 +241,91 @@ def _banner_evidence(c: Dict[str, Any]) -> str:
             f"({c['offset']}){wide}. Context: `…{context}…`.")
 
 
+# --------------------------------------------------------------------------- lifecycle table
+LIFECYCLE_PATH = Path(__file__).resolve().parent / "data" / "component_lifecycle.json"
+_VERSION = re.compile(r"(\d+(?:\.\d+)*)([a-z]*)(?:p(\d+))?$")
+
+
+def version_key(version: str) -> Optional[Tuple[Tuple[int, ...], Tuple[int, str]]]:
+    """An orderable key for the version strings the banners carry: numeric parts, then an
+    OpenSSL-style letter suffix ordered by length and then alphabetically (1.0.2k < 1.0.2zd).
+    None when the string is not of that shape (it is then never matched)."""
+    m = _VERSION.match(version.strip())
+    if not m:
+        return None
+    nums = tuple(int(p) for p in m.group(1).split("."))
+    while len(nums) > 1 and nums[-1] == 0:   # 1.3 == 1.3.0
+        nums = nums[:-1]
+    return nums, (len(m.group(2)), m.group(2))
+
+
+@functools.lru_cache(maxsize=1)
+def lifecycle_table() -> Dict[str, Any]:
+    """The dated fixed-in / end-of-life table shipped with the package."""
+    with open(LIFECYCLE_PATH, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _in_range(key, rng: Dict[str, str]) -> bool:
+    lo = version_key(rng["introduced"]) if rng.get("introduced") else None
+    hi = version_key(rng["fixed"])
+    return hi is not None and (lo is None or lo <= key) and key < hi
+
+
+def lifecycle(keyword: str, version: str, table: Optional[Dict[str, Any]] = None
+              ) -> Dict[str, Any]:
+    """What the table says about one component version: {known, table_date, branch, eol,
+    end_of_life, advisories: [{id, summary, fixed}]}. `end_of_life` is judged against the
+    table's date, not today's, so a verdict does not change between two runs of one table."""
+    table = table or lifecycle_table()
+    date = table["table_date"]
+    entry = (table.get("components") or {}).get(keyword)
+    key = version_key(version)
+    out: Dict[str, Any] = {"known": bool(entry) and key is not None, "table_date": date,
+                           "branch": "", "eol": "", "end_of_life": False, "advisories": []}
+    if not out["known"]:
+        return out
+    nums = key[0]
+    best = None
+    for b in entry.get("branches") or []:
+        bn = tuple(int(p) for p in b["branch"].split("."))
+        padded = nums + (0,) * max(0, len(bn) - len(nums))
+        if padded[:len(bn)] == bn and (best is None or len(bn) > len(best[0])):
+            best = (bn, b)
+    if best:
+        out["branch"], out["eol"] = best[1]["branch"], best[1]["eol"]
+        out["end_of_life"] = best[1]["eol"] < date
+    for adv in entry.get("advisories") or []:
+        for rng in adv["affected"]:
+            if _in_range(key, rng):
+                out["advisories"].append({"id": adv["id"], "summary": adv.get("summary", ""),
+                                          "fixed": rng["fixed"]})
+                break
+    return out
+
+
+def table_age_days(today: Optional[datetime.date] = None) -> int:
+    """Days since the table's date (a test keeps it under 180)."""
+    date = datetime.date.fromisoformat(lifecycle_table()["table_date"])
+    return ((today or datetime.date.today()) - date).days
+
+
+def _lifecycle_note(c: Dict[str, Any], life: Dict[str, Any]) -> str:
+    parts = []
+    if life["end_of_life"]:
+        parts.append(f"the {c['library']} {life['branch']} branch reached end of life on "
+                     f"{life['eol']}: no further security fixes are published for it")
+    if life["advisories"]:
+        parts.append("version " + c["version"] + " is below the fixed-in version of " + "; ".join(
+            f"{a['id']} ({a['summary']}, fixed in {a['fixed']})" for a in life["advisories"]))
+    return ("Per ReTrace's offline component table of " + life["table_date"] + ", "
+            + ", and ".join(parts) + ".")
+
+
 def audit(path: str) -> Dict[str, Any]:
-    """Offline component identification for the static baseline. Each component becomes a
-    HYPOTHESIS lead (CWE-1395); no CVE is attached here."""
+    """Offline component identification for the static baseline. Each component is an inventory
+    lead (LOW, CWE-1395); one the lifecycle table shows end-of-life or below a fixed-in version
+    is a MEDIUM HYPOTHESIS naming those advisories."""
     try:
         scanned = scan_file(path)
     except OSError as e:
@@ -241,21 +333,37 @@ def audit(path: str) -> Dict[str, Any]:
     components = scanned["components"]
     findings = []
     for c in components:
-        sev = "LOW"
+        life = lifecycle(c.get("keyword", ""), c["version"])
+        c["lifecycle"] = life
+        flagged = life["end_of_life"] or bool(life["advisories"])
+        sev = "MEDIUM" if flagged else "LOW"
         desc = (f"Third-party component detected: {c['library']} {c['version']}. "
                 "Check the CVEs that affect this exact version (a version-range match such as "
                 "OSV or the vendor's advisories, not a keyword search).")
-        findings.append({
+        evidence = _banner_evidence(c)
+        if flagged:
+            note = _lifecycle_note(c, life)
+            desc = f"{desc} {note}"
+            evidence = f"{evidence} {note}"
+        elif life["known"]:
+            supported = (f" Its {life['branch']} branch is supported until {life['eol']}."
+                         if life["branch"] else "")
+            desc = (f"{desc} No advisory in ReTrace's offline table of {life['table_date']} "
+                    f"covers this version.{supported} The table is small and not a CVE feed: "
+                    "this is not evidence that the version is safe.")
+        finding = {
             "title": f"Third-party library: {c['library']} {c['version']}",
             "severity": sev, "status": "HYPOTHESIS", "vuln_type": "third_party_component",
             "cwe": "CWE-1395", "location": _banner_location(c),
             "potential_severity": sev,
             "evidence_source": "version banner", "evidence_type": "string signature",
-            "evidence": _banner_evidence(c),
+            "evidence": evidence,
             # One banner is one fingerprint read from the bytes: an inventory lead (INDICATOR),
             # stated rather than inferred from the offset in `location`, which would otherwise
-            # read as a located call site.
-            "evidence_bundle": {"isolated_only": True},
+            # read as a located call site. A version the dated table places on an end-of-life
+            # branch or below a fixed-in version is a HYPOTHESIS: the banner in its context plus
+            # a published version range, still short of reachability.
+            "evidence_bundle": ({"string_context": True} if flagged else {"isolated_only": True}),
             "missing_validation_steps": [
                 "corroborate the component with a second independent fingerprint",
                 "confirm code reachability and whether untrusted input reaches the vulnerable code",
@@ -272,7 +380,16 @@ def audit(path: str) -> Dict[str, Any]:
             "recommendation": "Compare the version against the latest upstream and known CVEs (NVD); "
                               "update to the fixed release or apply the vendor's patches; "
                               "if the library is statically linked, recompile with the updated version.",
-        })
+        }
+        if flagged:
+            finding["missing_validation_steps"] = [
+                "confirm the banner is the linked code's and not a leftover string (a second "
+                "fingerprint: symbols, function bytes)",
+                "the vulnerable code path is reachable from untrusted input in this program",
+                "no vendor back-port of the fix (distribution or vendor builds keep the version "
+                "string)",
+            ]
+        findings.append(finding)
     res = {"components": components, "findings": findings,
            "truncated": scanned["truncated"], "notes": scanned["notes"]}
     res["text"] = render(res)
@@ -288,9 +405,17 @@ def render(res: Dict[str, Any]) -> str:
     if not comps:
         return ("## Third-party components\n\nNo known version banner detected "
                 "(possible static linking with banners stripped)." + cut)
-    L = ["## Third-party components", "", "| Library | Version |", "|---|---|"]
+    L = ["## Third-party components", "", "| Library | Version | Offline table |", "|---|---|---|"]
     for c in comps:
-        L.append(f"| {c['library']} | {c['version']} |")
+        life = c.get("lifecycle") or {}
+        verdict = []
+        if life.get("end_of_life"):
+            verdict.append(f"branch {life['branch']} end of life {life['eol']}")
+        if life.get("advisories"):
+            verdict.append(", ".join(a["id"] for a in life["advisories"]))
+        if not verdict:
+            verdict.append("no advisory listed" if life.get("known") else "not in the table")
+        L.append(f"| {c['library']} | {c['version']} | {'; '.join(verdict)} |")
     L += ["", f"{len(comps)} components detected from version banners (offline). Match each "
               "version against known CVEs by version range (the sbom server's cve_lookup, or the "
               "vendor's advisories).", ""]
