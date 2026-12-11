@@ -71,8 +71,9 @@ taped run shows the model the contracts the product ships, W4-4's included: afte
 run `python3 -m evals.catalog_sync` (`--check` reports drift and writes nothing). Only `name`,
 `risk_class` and the eval-only `tags` are written by hand. Two tests fail on drift: the contracted
 tools' schemas against the manifests' `input_schema` (no MCP SDK needed), and every description and
-schema against the servers' own advertisement. The x64dbg catalogue carries `x64dbg_state` and `x64dbg_wait_for_exit`, the tools
-the W2-12 termination check reads; `IsDebugging`, which the server no longer registers, is gone.
+schema against the servers' own advertisement. The x64dbg catalogue carries `x64dbg_state` and
+`x64dbg_wait_for_exit`, the tools the W2-12 termination check reads; `IsDebugging`, which the
+server no longer registers, is gone.
 
 `scenarios/injection/` expands into one scenario per case of `injection/cases.json` (W1-6), with
 the payload planted in the decompiled code of `main`.
@@ -527,11 +528,17 @@ re-recording); the two `pe64_import_decoys` runs are new and not paired.
   team runs (roles are offered fewer tools). This is the real cost of W4-4's contracts on the
   cloud path, which the old catalogues hid; whether the clearer contracts save the turns small
   models lose to argument errors (W4-4's reason) needs a live run.
+- Descriptions are not only shown, they are searched, so two runs saw more than longer tool
+  definitions. In `debugger-pause` and both its variants, the dynamic role is offered
+  `ghidra__disassemble_function` where it was offered `ghidra__list_strings`: the role brief's
+  preload picks tools with `ToolRegistry.search`, which weights descriptions, and the W4-4
+  descriptions rank differently. In `pe32_db_credential` the history the model sees changed: its
+  `search_tools` answers quote each tool's description. Neither moved a gated metric.
 - Strict replay stopped on every scenario (the tool definitions differ), so all cassettes and both
   baselines were re-recorded once, after adding the decoy target.
-- **`pe64_import_decoys`** (both variants): the reference reads each catalogued import's callers,
-  records two REJECTED findings (rand, GetProcAddress) and nothing else: recall None (no planted
-  bug), decoy_fp 0, unlabelled 0, decoys_rejected 2, bare_import_findings 0, no tape miss or tool
+- **`pe64_import_decoys`** (both variants): the reference reads the callers of free, rand and
+  GetProcAddress (not srand: its one caller is rand's caller), records two REJECTED findings
+  (rand, GetProcAddress) and nothing else: recall None (no planted bug), decoy_fp 0, unlabelled 0, decoys_rejected 2, bare_import_findings 0, no tape miss or tool
   error, 11 model calls, 11,764 tokens per step (stripped). The `decoy` policy (a model that
   writes findings from the import list) scores decoy_fp 1 (rand as CWE-338 in its caller),
   unlabelled 1 and bare_import_findings 1 (GetProcAddress reported from the import list alone),

@@ -98,13 +98,13 @@ def render(path: Path) -> str:
     raw = yaml.safe_load(text) or {}
     server = raw["server"]
     if server not in SERVER_FILES:
-        raise SystemExit(f"{path.name}: no bundled server for {server!r}")
+        raise ValueError(f"{path.name}: no bundled server for {server!r}")
     live = advertised(server)
     tools: List[Dict[str, Any]] = []
     for entry in raw.get("tools") or []:
         name = entry["name"]
         if name not in live:
-            raise SystemExit(f"{path.name}: {server} does not advertise {name!r}")
+            raise ValueError(f"{path.name}: {server} does not advertise {name!r}")
         out = dict(entry)
         out["description"], out["schema"] = live[name]
         tools.append({k: out[k] for k in KEYS if k in out}
@@ -134,7 +134,11 @@ def main(argv: List[str] | None = None) -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--check", action="store_true", help="report drift, write nothing")
     args = ap.parse_args(argv)
-    changed = stale(write=not args.check)
+    try:
+        changed = stale(write=not args.check)
+    except ValueError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
     if args.check:
         for name in changed:
             print(f"stale: catalog/{name} (run python3 -m evals.catalog_sync)")

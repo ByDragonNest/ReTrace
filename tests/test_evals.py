@@ -1251,7 +1251,7 @@ def test_the_catalogue_sync_reports_and_repairs_drift(tmp_path):
     # A catalogue entry the server does not advertise is refused, not rendered away.
     raw["tools"].append({"name": "IsDebugging"})
     ghidra.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
-    with pytest.raises(SystemExit, match="does not advertise 'IsDebugging'"):
+    with pytest.raises(ValueError, match="does not advertise 'IsDebugging'"):
         catalog_sync.stale(tmp_path)
 
 
