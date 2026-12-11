@@ -56,7 +56,8 @@
         ],
         "title": "full_deployment_auditArguments",
         "type": "object"
-      }
+      },
+      "path_is_target": true
     },
     {
       "name": "install_dir_audit",

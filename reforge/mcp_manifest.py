@@ -125,6 +125,12 @@ class ToolDeclaration(BaseModel):
                     "path. Only parsers may be named in parse_artifact's explicit `tool`: the "
                     "override exists to pick a parser when type detection failed, not to reach "
                     "any tool whose arguments a path happens to satisfy.")
+    path_is_target: bool = Field(
+        False,
+        description="The tool's required `path` is the file under analysis (W4-4). When a call "
+                    "names no `path`, the host fills in the project's target and tells the "
+                    "model, for a read class only. Never set on a parser (its path is an "
+                    "uploaded artifact) or on a tool that writes, runs or sends.")
     run_file_arg: Optional[str] = Field(
         None,
         description="The input property that names the program file this tool runs (fuzz's "
@@ -351,6 +357,7 @@ class ManifestRegistry:
             "input_schema": declared.input_schema,
             "output_schema": declared.output_schema,
             "parser": declared.parser,
+            "path_is_target": declared.path_is_target,
             "max_output_chars": declared.max_output_chars,
             "timeout_seconds": declared.timeout_seconds,
             "run_file_arg": declared.run_file_arg,

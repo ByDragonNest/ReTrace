@@ -35,7 +35,8 @@
         ],
         "title": "build_cfgArguments",
         "type": "object"
-      }
+      },
+      "path_is_target": true
     },
     {
       "name": "clear_cache",
@@ -94,7 +95,8 @@
         ],
         "title": "find_input_to_sink_flowArguments",
         "type": "object"
-      }
+      },
+      "path_is_target": true
     },
     {
       "name": "function_callers",
@@ -141,7 +143,8 @@
         ],
         "title": "function_callersArguments",
         "type": "object"
-      }
+      },
+      "path_is_target": true
     },
     {
       "name": "paths_to_address",
@@ -187,7 +190,8 @@
         ],
         "title": "paths_to_addressArguments",
         "type": "object"
-      }
+      },
+      "path_is_target": true
     },
     {
       "name": "paths_to_sink",
@@ -234,7 +238,8 @@
         ],
         "title": "paths_to_sinkArguments",
         "type": "object"
-      }
+      },
+      "path_is_target": true
     },
     {
       "name": "reachable_sinks",
@@ -271,7 +276,8 @@
         ],
         "title": "reachable_sinksArguments",
         "type": "object"
-      }
+      },
+      "path_is_target": true
     }
   ]
 }

@@ -90,7 +90,8 @@
         ],
         "title": "detect_componentsArguments",
         "type": "object"
-      }
+      },
+      "path_is_target": true
     },
     {
       "name": "generate_sbom",

@@ -107,17 +107,12 @@ PATH_ALIASES = ("file_path", "filepath", "binary_path", "target_path", "exe_path
                 "filename", "binary", "target", "executable")
 
 
-def _remap_args(args: Dict[str, Any], schema: Dict[str, Any],
-                default_path: str = "") -> Dict[str, Any]:
+def _remap_args(args: Dict[str, Any], schema: Dict[str, Any]) -> Dict[str, Any]:
     """Weak models guess argument names (e.g. function_name vs name). If the schema has a
     single required property and the model supplied a single value under a name the tool does
     not declare, remap it. `name`, `address` and `path` aliases are mapped when the tool declares
-    the real name and not the alias.
-
-    `default_path` (W4-4): when the tool requires `path` and the call names none, the caller's
-    choice of file for it - the project's target - fills it in. The caller passes it only for a
-    tool whose `path` is the analysed file (not a parser of an uploaded artifact), and tells the
-    model it did."""
+    the real name and not the alias. A missing `path` is filled elsewhere
+    (`_fill_default_path`), only for a tool whose manifest opts in."""
     if not isinstance(schema, dict):
         return args
     required = schema.get("required") or []
@@ -149,28 +144,48 @@ def _remap_args(args: Dict[str, Any], schema: Dict[str, Any],
             if alias in args and alias not in props:
                 args = {**{k: v for k, v in args.items() if k != alias}, "path": args[alias]}
                 break
-    if default_path and "path" in required and "path" not in args:
-        args = {**args, "path": default_path}
     return args
 
 
-#: Said to the model, before the tool's answer, when ReTrace filled in `path` (W4-4).
-PATH_DEFAULT_NOTE = ("(No `path` was given: ReTrace used the project's target, {name}. Pass "
-                     "`path` to analyse another file.)\n")
+#: Said to the model, before the tool's answer, when ReTrace filled in `path` (W4-4). It sits
+#: outside the untrusted-data frame, so it names no file: a file name is the supplier's text.
+PATH_DEFAULT_NOTE = ("(No `path` was given: ReTrace used the project's target file. Pass `path` "
+                     "to analyse another file.)\n")
+#: The classes a defaulted `path` may go to: reads only. A tool that writes, runs the target or
+#: sends data out gets the file the model names, or nothing.
+_PATH_DEFAULT_CLASSES = ("safe_read", "sensitive_read")
 
 
 def _default_path_for(session: Any, qualified: str) -> str:
-    """The file a missing required `path` defaults to: the project's target, unless the tool's
-    manifest marks it a parser (its `path` is an uploaded artifact, never the target)."""
+    """The file a missing required `path` defaults to: the project's target, and only for a tool
+    a shipped manifest declares with `path_is_target` (its `path` is the analysed file, not an
+    uploaded artifact) at a read class. Anything else - an unmanifested server, a parser, a
+    write, a network or an execution class - gets no default."""
     target = str(getattr(session, "target_path", "") or "")
     if not target:
         return ""
     try:
-        if policy.resolve_risk(qualified).get("parser"):
-            return ""
+        decision = policy.resolve_risk(qualified)
     except Exception:  # noqa: BLE001 - no decision, no default
         return ""
+    if (decision.get("source") not in ("manifest", "manifest+heuristic")
+            or not decision.get("allowed", False)
+            or not decision.get("path_is_target")
+            or decision.get("parser")
+            or decision.get("risk_class") not in _PATH_DEFAULT_CLASSES):
+        return ""
     return target
+
+
+def _fill_default_path(args: Dict[str, Any], schema: Dict[str, Any],
+                       default_path: str) -> Tuple[Dict[str, Any], bool]:
+    """(arguments, whether `path` was filled in): `default_path` goes in only when the tool's
+    schema requires `path` and the call, after `_remap_args`, names none."""
+    if not default_path or not isinstance(schema, dict):
+        return args, False
+    if "path" in (schema.get("required") or []) and "path" not in args:
+        return {**args, "path": default_path}, True
+    return args, False
 
 
 SEARCH_TOOL = {
@@ -3535,26 +3550,26 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
         return {"id": tc.id, "content": text, "is_error": failed}
 
     qualified = registry.qualified_for(tc.name) if registry is not None else tc.name
-    defaulted = ""
+    defaulted = False
     try:
         schema = registry.spec(qualified).get("input_schema", {})
-        fixed = _remap_args(args, schema, _default_path_for(session, qualified))
+        fixed = _remap_args(args, schema)
         if fixed != args:
             log.info("[%s] ↪ remapped %d argument name(s)", session.id,
                      len(set(args) ^ set(fixed)))
             content_log.info("[%s] remapped arguments %s -> %s", session.id,
                              list(args), list(fixed))
-            if "path" in fixed and "path" not in args and not (set(args) & set(PATH_ALIASES)):
-                defaulted = fixed["path"]
-                log.info("[%s] path defaulted to the project's target for %s", session.id,
-                         qualified)
             args = fixed
+        args, defaulted = _fill_default_path(args, schema, _default_path_for(session, qualified))
+        if defaulted:
+            log.info("[%s] path defaulted to the project's target for %s", session.id,
+                     qualified)
     except (KeyError, AttributeError):
         pass
     out = await _gated_mcp_call(session, host, registry, qualified, args)
     content = out["content"]
     if defaulted and out.get("executed", True):
-        content = PATH_DEFAULT_NOTE.format(name=policy.card_basename(defaulted)) + content
+        content = PATH_DEFAULT_NOTE + content
     return {"id": tc.id, "content": content, "is_error": out["is_error"],
             "cut": out.get("cut", False)}
 
