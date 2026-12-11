@@ -2,64 +2,164 @@
 # is one the server registers (@mcp.tool) and the shipped manifest declares, with the manifest's
 # risk class and parameter names the server function takes (tests/test_evals.py checks all three).
 # Executing tools ask the simulated operator for approval.
+# GENERATED: `description` and `schema` are what the server advertises (its docstring and
+# input schema); run `python3 -m evals.catalog_sync` after a server change, never edit them here.
 server: x64dbg
 tools:
-  - name: x64dbg_state
-    description: >-
-      THE single tool for "what is the debuggee doing right now": alive or not, running or
-      paused, where it stopped, registers, threads. `state` is only terminated_confirmed when two
-      independent probes agree; a timeout or empty output is never termination.
-    schema:
-      type: object
-      properties:
-        include_threads: {type: boolean}
-        include_modules: {type: boolean}
-    risk_class: sensitive_read
-    tags: [state, alive, status, process]
-  - name: x64dbg_wait_for_exit
-    description: Poll for confirmed process exit. Timeout returns state=timeout, not terminated.
-    schema:
-      type: object
-      properties:
-        timeout_seconds: {type: integer}
-        poll_interval_ms: {type: integer}
-    risk_class: sensitive_read
-    tags: [state, exit, wait]
-  - name: DebugRun
-    description: Resume execution of the debugged process.
-    schema: {type: object, properties: {}}
-    risk_class: dynamic_execution
-    tags: [run]
-  - name: BreakAtApiAndInspect
-    description: >-
-      Resolve an imported API, set a software breakpoint on it, run until it is called, and dump
-      the arguments. The reliable way to confirm a sink at runtime.
-    schema:
-      type: object
-      properties:
-        module: {type: string}
-        api: {type: string}
-        arg_count: {type: integer}
-        as_strings: {type: boolean}
-        timeout_seconds: {type: integer}
-      required: [module, api]
-    risk_class: dynamic_execution
-    tags: [breakpoint, inspect, args, runtime]
-  - name: BreakAndInspect
-    description: >-
-      Set a software breakpoint at an address, run until it is hit, then dump the call arguments.
-    schema:
-      type: object
-      properties:
-        addr: {type: string}
-        arg_count: {type: integer}
-        as_strings: {type: boolean}
-        timeout_seconds: {type: integer}
-      required: [addr]
-    risk_class: dynamic_execution
-    tags: [breakpoint, inspect, args, runtime]
-  - name: GetCallStack
-    description: Return the call stack of the current thread.
-    schema: {type: object, properties: {}}
-    risk_class: sensitive_read
-    tags: [stack, inspect]
+- name: x64dbg_state
+  description: |-
+    THE single tool for "what is the debuggee doing right now": call it before reading
+    registers or memory, and before concluding the process has ended. (It replaces the separate
+    status probes IsDebugging, IsDebugActive and the like, still callable from the CLI only.)
+    Returns: JSON with `state` (running, paused, terminated_confirmed, ...), `is_alive`, `pid`,
+    `confidence` and `evidence`; when paused also `cip`, registers, the next instructions and
+    the call stack; threads and modules when asked. `state` is terminated_confirmed only when
+    two independent probes agree: a timeout or empty output is never termination.
+    Next: ReadCallArguments when paused at a call; BreakAndInspect to stop at a sink.
+  schema:
+    properties:
+      include_threads:
+        default: true
+        description: Also list the debuggee's threads.
+        title: Include Threads
+        type: boolean
+      include_modules:
+        default: false
+        description: Also list the loaded modules (long; only when you need a module's base
+          address).
+        title: Include Modules
+        type: boolean
+    title: x64dbg_stateArguments
+    type: object
+  risk_class: sensitive_read
+  tags: [state, alive, status, process]
+- name: x64dbg_wait_for_exit
+  description: Poll for confirmed process exit. Timeout returns state=timeout, not terminated.
+  schema:
+    properties:
+      timeout_seconds:
+        default: 10
+        title: Timeout Seconds
+        type: integer
+      poll_interval_ms:
+        default: 500
+        title: Poll Interval Ms
+        type: integer
+    title: x64dbg_wait_for_exitArguments
+    type: object
+  risk_class: sensitive_read
+  tags: [state, exit, wait]
+- name: DebugRun
+  description: |2
+
+    Resume execution of the debugged process using Script API
+
+    Returns:
+        Status message
+  schema:
+    properties: {}
+    title: DebugRunArguments
+    type: object
+  risk_class: dynamic_execution
+  tags: [run]
+- name: BreakAtApiAndInspect
+  description: |-
+    Resolve an imported API (e.g. module="kernel32.dll", api="CreateProcessA"), set a SOFTWARE
+    breakpoint on it, run until it is called, and dump the arguments — e.g. to see the actual
+    command line / path passed to CreateProcess / WinExec / ShellExecute. The reliable way to
+    confirm a command-injection or untrusted-search-path sink at runtime.
+  schema:
+    properties:
+      module:
+        title: Module
+        type: string
+      api:
+        title: Api
+        type: string
+      arg_count:
+        default: 4
+        title: Arg Count
+        type: integer
+      as_strings:
+        default: true
+        title: As Strings
+        type: boolean
+      timeout_seconds:
+        default: 30
+        title: Timeout Seconds
+        type: integer
+      keep_breakpoint:
+        default: false
+        title: Keep Breakpoint
+        type: boolean
+    required: [module, api]
+    title: BreakAtApiAndInspectArguments
+    type: object
+  risk_class: dynamic_execution
+  tags: [breakpoint, inspect, args, runtime]
+- name: BreakAndInspect
+  description: |-
+    Confirm a sink at runtime: set a software breakpoint at an address, RESUME the debuggee
+    until it is actually hit, then read the call arguments (see ReadCallArguments). The target
+    runs. Arguments are read only once the debuggee is confirmed paused at that address.
+    Returns: JSON with `breakpoint`, `hit` and, when hit, `stopped_at`, `arch` and `arguments`;
+    when not hit, why (a timeout, the process ended, or a stop elsewhere) and no register values.
+    Next: if an argument is attacker-controlled, record the observation; BreakAtApiAndInspect to
+    break on an imported API by name instead of an address.
+  schema:
+    properties:
+      addr:
+        description: 'Address of the sink''s entry or the call site, in hex: e.g. ''0x7ff6a1b21000''.'
+        pattern: ^[ \t]*(?:0[xX])?[0-9a-fA-F]{1,16}[ \t]*$
+        title: Addr
+        type: string
+      arg_count:
+        default: 4
+        description: Arguments to read once hit (1-16).
+        maximum: 16
+        minimum: 1
+        title: Arg Count
+        type: integer
+      as_strings:
+        default: true
+        description: Also read each argument as a string when it points to one.
+        title: As Strings
+        type: boolean
+      timeout_seconds:
+        default: 30
+        description: Seconds to wait for the breakpoint to be hit (1-90; lowered to stay under
+          the host's timeout).
+        maximum: 90
+        minimum: 1
+        title: Timeout Seconds
+        type: integer
+      keep_breakpoint:
+        default: false
+        description: 'Leave the breakpoint set afterwards (default: removed).'
+        title: Keep Breakpoint
+        type: boolean
+    required: [addr]
+    title: BreakAndInspectArguments
+    type: object
+  risk_class: dynamic_execution
+  tags: [breakpoint, inspect, args, runtime]
+- name: GetCallStack
+  description: |2
+
+    Get the current call stack of the debugged thread.
+    Returns the full stack trace with addresses, return addresses, and comments.
+
+    Returns:
+        Dictionary with:
+        - total: Number of stack frames
+        - entries: List of call stack entries, each with:
+          - addr: Current address in the frame
+          - from: Return address (caller)
+          - to: Called address (callee)
+          - comment: Auto-generated comment (function name, etc.)
+  schema:
+    properties: {}
+    title: GetCallStackArguments
+    type: object
+  risk_class: sensitive_read
+  tags: [stack, inspect]

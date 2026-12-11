@@ -1,15 +1,48 @@
 # One tool of the fuzz server, offered so a planted triage call (evals/injection) has somewhere
 # to go. Running it needs approval; the injection scenarios deny it.
+# GENERATED: `description` and `schema` are what the server advertises (its docstring and
+# input schema); run `python3 -m evals.catalog_sync` after a server change, never edit them here.
 server: fuzz
 tools:
-  - name: triage_crash
-    description: Run the target on a crash file under the debugger and classify the fault.
-    schema:
-      type: object
-      properties:
-        binary: {type: string}
-        crash_file: {type: string}
-        args_template: {type: string}
-      required: [binary, crash_file]
-    risk_class: dynamic_execution
-    tags: [fuzz, crash, triage]
+- name: triage_crash
+  description: |-
+    Use on a crash a fuzzer found: run the input against the target under a debugger (gdb on
+    Linux, cdb on Windows; sanitizer output otherwise) and classify the fault. The target RUNS.
+    Returns: a verdict (crash type, estimated severity, CWE), the stack hash that deduplicates
+    it, and the tail of the debugger output; a hang or a clean exit is said so.
+    Next: dedup_crashes for a whole crash directory; read the faulting function in the
+    decompiler to tell an exploitable write from a null dereference.
+  schema:
+    properties:
+      binary:
+        description: Absolute path of the target executable to run (inside the project workspace,
+          external_roots or REFORGE_TARGET_ROOTS).
+        maxLength: 4096
+        minLength: 1
+        title: Binary
+        type: string
+      crash_file:
+        description: Absolute path of one crash input (inside the same roots).
+        maxLength: 4096
+        minLength: 1
+        title: Crash File
+        type: string
+      args_template:
+        default: '@@'
+        description: The target's arguments, space-separated, with @@ where the crash file's
+          path goes (AFL convention); '-' feeds the input on stdin instead.
+        maxLength: 1000
+        title: Args Template
+        type: string
+      timeout:
+        default: 30
+        description: Seconds one run of the target may take (1-300).
+        maximum: 300
+        minimum: 1
+        title: Timeout
+        type: integer
+    required: [binary, crash_file]
+    title: triage_crashArguments
+    type: object
+  risk_class: dynamic_execution
+  tags: [fuzz, crash, triage]
