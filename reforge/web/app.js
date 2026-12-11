@@ -1243,6 +1243,9 @@ function runFinding(e){
 function runResultCard(e){
   const own=toolCardFor(e, false); if(own) return own;
   if(e.role) return runLive && runLive.role===String(e.role) ? runLive.lastCard : null;
+  // A call with an id and no card of its own (refused before it ran, so no tool_call came):
+  // a card of its own, never the previous call's.
+  if(e.tool_call_id && !e.job) return addTool({tool:e.tool, args:{}, gated:false, tool_call_id:e.tool_call_id});
   return cards.lastPlain || null;
 }
 
@@ -1250,33 +1253,42 @@ function runResultCard(e){
    A tab that opens a project draws the transcript, then the event stream hands it what the
    project emitted while no tab listened (Session.subscribe: the backlog). What the snapshot
    (`as_of`) already shows is not drawn a second time:
-   * a tool call, by its id (`tool_call_id` on its events, `id` on the transcript item). A call
+   * a tool call, by its id (`tool_call_id` on its events, `id` on the transcript item): an
+     event is the transcript's only when the snapshot holds its id. The time alone does not
+     say: while a role runs the snapshot holds the role's thread, not the lead's (team.run_role
+     swaps `session.messages`), so the lead's earlier calls are drawn from their events. A call
      the snapshot shows still running gets its result in the card already drawn, whenever the
      result comes. With no id (an older server) an event no later than the snapshot is the
      transcript's;
-   * the analyst's message no later than the snapshot (the turn stores it before it emits
-     anything else), when the transcript holds that text;
+   * the analyst's message no later than the snapshot, while the transcript holds more copies of
+     that text than the replay has already matched. run_turn emits user_message and stores the
+     message with nothing in between that yields to the event loop (so no snapshot falls between
+     them), but a turn with no model configured emits it and stores nothing: that one is drawn
+     unless an earlier copy of the same text is still unmatched;
    * the model's streamed text, when the step it belongs to ended no later than the snapshot and
      the transcript holds the same text. A notice streamed after a step (a stall, the step
      limit), which the transcript never holds, is kept.
    Role events have their own rule (runReplayed). A background job's events (`job`) are never
    in the transcript and are drawn as they come. */
-let replaySeen = {user:new Map(), assistant:new Map()};
+let replaySeen = {user:new Map(), assistant:new Map(), tools:new Set()};
 function replayBefore(e){
   const ts=Number(e && e.ts);
   return !!runAsOf && Number.isFinite(ts) && ts<=runAsOf;
 }
 const replayKey = (t)=>String(t ?? "").replace(/\s+/g, " ").trim();
-/* The user and assistant texts the transcript drew, counted (a text can be there twice). */
+/* The user and assistant texts the transcript drew, counted (a text can be there twice), and
+   the ids of its tool calls. */
 function replayRemember(items){
-  replaySeen={user:new Map(), assistant:new Map()};
+  replaySeen={user:new Map(), assistant:new Map(), tools:new Set()};
   for(const it of (Array.isArray(items) ? items : [])){
+    if(it && it.t==="tool" && it.id) replaySeen.tools.add(String(it.id));
     const m=it && it.t==="user" ? replaySeen.user : (it && it.t==="assistant" ? replaySeen.assistant : null);
     if(!m) continue;
     const k=replayKey(it.text); m.set(k, (m.get(k)||0)+1);
   }
 }
-/* Whether the transcript drew this text, counting it off when it did. */
+/* Whether the transcript holds a copy of this text the replay has not matched yet; the copy
+   is counted off when it does. */
 function replayTake(map, text){
   const k=replayKey(text), n=map.get(k)||0;
   if(!n) return false;
@@ -1295,9 +1307,11 @@ function toolCardFor(e, restored){
   }
   return null;
 }
-/* An untagged tool event no later than the snapshot, with no card of its own: the transcript's. */
+/* An untagged tool event with no card of its own that the transcript already shows: one whose
+   id the snapshot holds, or, with no id, one no later than the snapshot. */
 function toolReplayed(e){
-  return !!e && !e.role && !e.job && !e.meta && replayBefore(e);
+  if(!e || e.role || e.job || e.meta || !replayBefore(e)) return false;
+  return e.tool_call_id ? replaySeen.tools.has(String(e.tool_call_id)) : true;
 }
 function toolFill(card, e){
   const out=card.querySelector(".tool-out"); if(!out) return;
@@ -4258,7 +4272,11 @@ function handle(e){
       if(e.meta){endAssistant(); if(e.tool==="delegate") runDelegateCall(e); break;}
       // A call the transcript drew still running: its card, not a second one.
       const known=toolCardFor(e, true);
-      if(known){ endAssistant(); cards.lastPlain=known; break; }
+      if(known){
+        endAssistant(); cards.lastPlain=known;
+        // The transcript does not say a call was gated; its live event does.
+        if(e.gated){ known.classList.add("gated"); const b=known.querySelector(".tool-badge"); if(b) b.textContent="gated"; }
+        break; }
       if(toolReplayed(e)) break;
       addTool(e); break; }
     case "tool_result": {

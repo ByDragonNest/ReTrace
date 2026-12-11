@@ -416,6 +416,19 @@ def test_the_harness_reads_the_transcript_as_before(tmp_path, monkeypatch):
             assert [it["t"] for it in body["transcript"]] == ["user", "tool"]
             assert body["transcript"][1]["tool"] == "delegate"
             assert body["agent_mode"] in ("single", "team")
+            # The call ids the SPA pairs replayed events with are the SPA's: the harness's tool
+            # items keep the keys they always had.
+            assert set(body["transcript"][1]) == {"t", "tool", "args", "result", "error"}
+        s.messages = [{"role": "user", "content": "Assess"},
+                      {"role": "assistant", "text": "", "tool_calls": [
+                          {"id": "x1", "name": "ghidra__xrefs", "input": {}}]},
+                      {"role": "tool", "results": [{"id": "x1", "content": "ok"}]}]
+        with client({"X-Reforge-Token": config.AUTH_TOKEN}) as analyst:
+            mine = analyst.get(f"/api/projects/{pid}").json()["transcript"]
+            assert mine[1]["id"] == "x1"
+        with client({"X-Reforge-Token": harness.current(), harness.CLIENT_HEADER: "t"}) as bot:
+            theirs = bot.get(f"/api/projects/{pid}").json()["transcript"]
+            assert theirs[1]["t"] == "tool" and "id" not in theirs[1]
     finally:
         harness._cache.update(key=None, token="")
         browser_session.clear()
@@ -1383,3 +1396,71 @@ def test_inside_a_roles_result_nothing_is_styled_as_retrace_chrome():
     assert '.run-summary.md a::after{content:" (" attr(href) ")"' in CSS
     assert "--foreign-line:var(--line-strong);" in CSS
     assert 'box.classList.toggle("run-model", !!run.summary)' in _fn("runPaint")
+
+
+# --------------------------------------------------------------------------- follow-up: fix round
+@needs_node
+def test_a_lead_call_the_snapshot_does_not_hold_is_drawn_from_its_replay():
+    """While a role runs the snapshot holds the role's thread (team.run_role swaps the session's
+    messages), not the lead's: the lead's calls before it are only in the stream's backlog."""
+    out = _replay_spa(r"""
+      reopen(100, [{t:"user", text:"brief"},
+        {t:"tool", tool:"ghidra__decompile_function", args:{}, result:"ROLE", error:false, id:"r0"}]);
+      for(const e of [
+        {kind:"tool_call", tool:"ghidra__xrefs", args:{}, tool_call_id:"l0", ts:40},
+        {kind:"tool_result", tool:"ghidra__xrefs", text:"LEAD", tool_call_id:"l0", ts:41},
+        // The transcript's own call, replayed: still drawn once.
+        {kind:"tool_call", tool:"ghidra__decompile_function", args:{}, tool_call_id:"r0", ts:60},
+        {kind:"tool_result", tool:"ghidra__decompile_function", text:"ROLE", tool_call_id:"r0", ts:61}]) handle(e);
+      out.cards = toolCards(); out.tcount = tcount;
+    """)
+    assert out["cards"] == [["ROLE", "ok"], ["LEAD", "ok"]]
+    assert out["tcount"] == 2
+
+
+@needs_node
+def test_a_message_the_transcript_never_stored_is_drawn_and_a_stored_one_once():
+    out = _replay_spa(r"""
+      // A turn with no model configured echoes the message and stores nothing.
+      reopen(100, [{t:"user", text:"Assess"}]);
+      handle({kind:"user_message", text:"Assess", ts:10});      // the stored turn's
+      handle({kind:"user_message", text:"Assess", ts:20});      // the no-model turn's
+      handle({kind:"user_message", text:"Go on", ts:30});       // stored nowhere either
+      out.msgs = [...msgs];
+    """)
+    assert out["msgs"] == ["user:Assess", "user:Assess", "user:Go on"]
+
+
+@needs_node
+def test_a_result_with_no_card_of_its_own_gets_one_instead_of_the_previous_calls():
+    """A call refused before it ran (a foreign path, a static project, an unknown tool) emits
+    only its tool_result: written into the previous call's card, it replaced that output."""
+    out = _replay_spa(r"""
+      handle({kind:"tool_call", tool:"ghidra__xrefs", args:{}, tool_call_id:"c1", ts:1});
+      handle({kind:"tool_result", tool:"ghidra__xrefs", text:"R1", tool_call_id:"c1", ts:2});
+      handle({kind:"tool_result", tool:"x64dbg__run", text:"refused: static project", is_error:true,
+              tool_call_id:"c2", ts:3});
+      out.cards = toolCards();
+      out.names = stream.children.filter(e=>e.has("tool")).map(c=>c.innerHTML.includes("x64dbg__run"));
+      out.tcount = tcount;
+      // A job's result with no id keeps its old route (the last plain card).
+      reset();
+      handle({kind:"tool_call", tool:"ghidra__xrefs", args:{}, job:"xref_enrich", ts:4});
+      handle({kind:"tool_result", tool:"ghidra__xrefs", text:"J", job:"xref_enrich", ts:5});
+      out.job = toolCards();
+    """)
+    assert out["cards"] == [["R1", "ok"], ["refused: static project", "error"]]
+    assert out["names"] == [False, True]
+    assert out["job"] == [["J", "ok"]]
+
+
+@needs_node
+def test_a_restored_card_takes_the_gated_flag_from_the_live_call():
+    out = _replay_spa(r"""
+      reopen(100, [{t:"tool", tool:"x64dbg__run", args:{}, result:null, id:"g1"}]);
+      const card=stream.children[0];
+      handle({kind:"tool_call", tool:"x64dbg__run", args:{}, gated:true, tool_call_id:"g1", ts:101});
+      out.cls = card.className; out.badge = card.querySelector(".tool-badge").textContent;
+      out.n = stream.children.filter(e=>e.has("tool")).length;
+    """)
+    assert "gated" in out["cls"].split() and out["badge"] == "gated" and out["n"] == 1
