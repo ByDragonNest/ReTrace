@@ -136,6 +136,11 @@ ROLE_CONTEXT: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar(
 #: The events a role's work produces, tagged with `role` while it runs (W3-8): the SPA files each
 #: tool card under the role that ran it. Every other event is as it was.
 ROLE_TAGGED_EVENTS = frozenset({"tool_call", "tool_result", "evidence", "finding"})
+#: A role's streamed text, tagged the same way. Live, the SPA files it under the role's block
+#: (the block is open); replayed after a reopen, the transcript holds only the role's report, so
+#: the tag is how the SPA tells the role's text from the lead's and leaves it out of the main
+#: chat (FU-C1 follow-up).
+ROLE_TEXT_EVENTS = frozenset({"assistant_delta", "assistant_end"})
 #: The model's id for the tool call being dispatched in this task (`agent._dispatch`). A tool
 #: event carries it as `tool_call_id`, and the transcript's tool item as `id`, so a tab that
 #: reopens a project pairs the stream's replay with the card it already drew from the transcript
@@ -154,6 +159,36 @@ def running_role(session: Any) -> Optional[str]:
     if not name or not isinstance(role, dict) or str(role.get("name") or "") != name:
         return None
     return name
+
+
+#: What a log entry or an approval card holds in place of an argument whose redaction failed.
+ARGS_WITHHELD = "<withheld: it could not be redacted>"
+
+
+def _withheld(args: Any) -> Any:
+    """Argument names only, for when redaction fails: never the raw values."""
+    if not isinstance(args, dict):
+        return ARGS_WITHHELD
+    return {str(k)[:60]: ARGS_WITHHELD for k in list(args)[:20]}
+
+
+def _logged_args(args: Any, session: Any) -> Any:
+    """A tool call's arguments as the investigation log keeps them (FU-C1 follow-up): every
+    string leaf redacted like the live `tool_call` event. Withheld if the redaction fails."""
+    try:
+        from .agent import redacted_args
+        return redacted_args(args if args is not None else {}, session)
+    except Exception:  # noqa: BLE001 - a log entry never holds what could not be redacted
+        return _withheld(args)
+
+
+def _card_args(args: Any, session: Any, target_identity: Optional[Dict[str, Any]]) -> Any:
+    """An approval card's arguments (`agent.approval_card_args`). Withheld if it fails."""
+    try:
+        from .agent import approval_card_args
+        return approval_card_args(args, session, target_identity)
+    except Exception:  # noqa: BLE001 - a card never shows what could not be redacted
+        return _withheld(args)
 
 
 class Session:
@@ -274,7 +309,7 @@ class Session:
 
     async def emit(self, kind: str, **data: Any) -> None:
         event = {"kind": kind, "ts": time.time(), **data}
-        if kind in ROLE_TAGGED_EVENTS and "role" not in event:
+        if (kind in ROLE_TAGGED_EVENTS or kind in ROLE_TEXT_EVENTS) and "role" not in event:
             name = running_role(self)
             if name:
                 event["role"] = name
@@ -349,7 +384,11 @@ class Session:
         requested_at = time.time()
         # `requested_at` rides on the event too: a tab compares it with the project's pending
         # list to tell the same request replayed from a newer one (W3-5).
-        card = {"approval_id": approval_id, "tool": tool, "args": args, "reason": reason,
+        # The card shows the arguments redacted (`agent.approval_card_args`), as the call's
+        # tool card does, with the file that will run named exactly; the caller runs the call
+        # with its own arguments, never with these.
+        card = {"approval_id": approval_id, "tool": tool,
+                "args": _card_args(args, self, target_identity), "reason": reason,
                 "risk_class": risk_class, "consequence": consequence, "risk_level": risk_level,
                 "provenance": dict(provenance or {}),
                 **({"target_name": target_name} if target_name else {}),
@@ -450,9 +489,13 @@ class Session:
         (`manual:<label>`); neither is ReTrace's own observation (ADR 0007), which the workflow
         reads (W2-16 R1/R5). `truncated`: the host cut the output at its ceiling and did not
         keep the rest (`mcp_host`, the result's `truncated`), the marker report readiness reads
-        (W3-4)."""
+        (W3-4).
+
+        `args` is stored redacted (`agent.redacted_args`, as the call's tool card shows it): the
+        log is read only to show and export the call (Tool log, palette, raw export). The tool
+        ran with the model's own arguments, and the model's history keeps them."""
         entry = {
-            "ts": time.time(), "tool": tool, "args": args,
+            "ts": time.time(), "tool": tool, "args": _logged_args(args, self),
             "result_preview": (result or "")[:500], "is_error": is_error, "approved": approved,
         }
         if refused:

@@ -2223,6 +2223,22 @@ def redacted_args(value: Any, session: Any = None, _depth: int = 0) -> Any:
     return _evidence_redact(str(value), session)
 
 
+def approval_card_args(args: Any, session: Any = None,
+                       target_identity: Optional[Dict[str, Any]] = None) -> Any:
+    """A gated call's arguments as its approval card shows them (the `awaiting_approval` event
+    and the project's pending list): redacted like its tool card (`redacted_args`), except the
+    argument the tool's manifest declares as the file that runs (`run_file_arg` in the card's
+    identity block), which stays exactly as written: the operator approves running that file,
+    and the card pairs its name with the SHA-256 ReTrace read from it. For display only: the call
+    runs with the model's own arguments."""
+    shown = redacted_args(args, session)
+    arg = (target_identity or {}).get("run_file_arg") if isinstance(target_identity, dict) else None
+    if (isinstance(arg, str) and isinstance(args, dict) and isinstance(shown, dict)
+            and isinstance(args.get(arg), str)):
+        shown[arg] = args[arg]
+    return shown
+
+
 class _LiveText:
     """What one model step writes, on its way to the event stream (FU-C1).
 
@@ -4107,6 +4123,11 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
 async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user_text: str,
                    llm_route: str | None = None, agent_mode: str | None = None) -> None:
     session.busy = True
+    # A mode named for this turn is the project's from now on, as POST /api/message stores it:
+    # a caller that runs the turn directly (the eval harness, a script) must not leave the
+    # project's agent pill saying "single" for a project that ran as a team.
+    if agent_mode in ("single", "team"):
+        session.agent_mode = agent_mode
     # A button-launched analysis arrives with no typed text. Sending an empty user turn makes the
     # API reject the whole request, so substitute a clear, mode-appropriate kickoff directive.
     user_text = (user_text or "").strip()

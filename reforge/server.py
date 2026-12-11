@@ -2957,7 +2957,17 @@ async def tool_log(pid: str):
     s = store.get(pid)
     if not s:
         raise HTTPException(404, "project not found")
-    return {"log": getattr(s, "investigation_log", [])}
+    log_ = list(getattr(s, "investigation_log", None) or [])
+    return {"log": await asyncio.to_thread(_tool_log_view, log_, s)}
+
+
+def _tool_log_view(entries: list, session) -> list:
+    """The tool log as the SPA shows it: each entry's arguments redacted (`Session.log_tool`
+    stores them so since FU-C1's follow-up; a project saved before it holds them as the model
+    wrote them, so they are redacted here too). A copy: the stored log is not touched."""
+    from .session import _logged_args
+    return [{**e, "args": _logged_args(e.get("args"), session)}
+            if isinstance(e, dict) and "args" in e else e for e in entries]
 
 
 @app.delete("/api/projects/{pid}")

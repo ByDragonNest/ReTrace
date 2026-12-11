@@ -84,6 +84,8 @@ import unicodedata
 from collections.abc import Callable
 from typing import Any, Iterable, List, Optional, Tuple
 
+from . import textfold as _textfold
+
 _MASK = "[REDACTED]"
 
 #: The profiles `redact()` accepts. Anything else is a caller bug and raises ValueError.
@@ -218,43 +220,13 @@ _ZERO_WIDTH = ("\u00ad\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u20
                "\u2062\u2063\u2064\u2066\u2067\u2068\u2069\ufeff")
 #: Combining marks (the common blocks of category Mn): invisible noise inside a key name.
 _COMBINING = "\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f"
-#: Letters from other scripts that look like a Latin one (the single-letter subset of the Unicode
-#: confusables, TR39): `password=` written with a Cyrillic `a` (U+0430) and `o` (U+043E) is a key.
-#: Every rule matches on a copy of the text where these, like the characters NFKC turns into one
-#: ASCII character, are read as their ASCII twin; the output keeps the text as it came.
-_CONFUSABLE = {
-    # Cyrillic
-    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p", "\u0441": "c", "\u0443": "y",
-    "\u0445": "x", "\u043a": "k", "\u0455": "s", "\u0456": "i", "\u0458": "j", "\u04bb": "h",
-    "\u04cf": "l", "\u0501": "d", "\u051b": "q", "\u051d": "w", "\u0442": "t", "\u043c": "m",
-    "\u043d": "h", "\u0432": "b",
-    "\u0410": "A", "\u0412": "B", "\u0415": "E", "\u041a": "K", "\u041c": "M", "\u041d": "H",
-    "\u041e": "O", "\u0420": "P", "\u0421": "C", "\u0422": "T", "\u0423": "Y", "\u0425": "X",
-    "\u0405": "S", "\u0406": "I", "\u0408": "J", "\u04c0": "I", "\u04ae": "Y", "\u0500": "D",
-    "\u051a": "Q", "\u051c": "W",
-    # Greek
-    "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u03bd": "v", "\u03b9": "i", "\u03ba": "k",
-    "\u03c5": "u", "\u03c4": "t", "\u03f2": "c", "\u03f3": "j",
-    "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z", "\u0397": "H", "\u0399": "I",
-    "\u039a": "K", "\u039c": "M", "\u039d": "N", "\u039f": "O", "\u03a1": "P", "\u03a4": "T",
-    "\u03a5": "Y", "\u03a7": "X", "\u03f9": "C",
-    # Coptic
-    "\u2c81": "a", "\u2c9f": "o", "\u2ca3": "p", "\u2ca5": "c",
-    # Latin small capitals and IPA
-    "\u1d00": "a", "\u0299": "b", "\u1d04": "c", "\u1d05": "d", "\u1d07": "e", "\u0262": "g",
-    "\u029c": "h", "\u026a": "i", "\u1d0a": "j", "\u1d0b": "k", "\u029f": "l", "\u1d0d": "m",
-    "\u0274": "n", "\u1d0f": "o", "\u1d18": "p", "\u0280": "r", "\ua731": "s", "\u1d1b": "t",
-    "\u1d1c": "u", "\u1d20": "v", "\u1d21": "w", "\u028f": "y", "\u1d22": "z",
-    "\u0251": "a", "\u0261": "g", "\u0131": "i", "\u0130": "I",
-    # Lisu
-    "\ua4ee": "A", "\ua4d0": "B", "\ua4da": "C", "\ua4d3": "D", "\ua4f0": "E", "\ua4dd": "F",
-    "\ua4d6": "G", "\ua4e7": "H", "\ua4f2": "I", "\ua4d9": "J", "\ua4d7": "K", "\ua4e1": "L",
-    "\ua4df": "M", "\ua4e0": "N", "\ua4f3": "O", "\ua4d1": "P", "\ua4e3": "R", "\ua4e2": "S",
-    "\ua4d4": "T", "\ua4f4": "U", "\ua4e6": "V", "\ua4ea": "W", "\ua4eb": "X", "\ua4ec": "Y",
-    "\ua4dc": "Z",
-    # Armenian
-    "\u0585": "o",
-}
+#: Letters from other scripts that look like a Latin one: `password=` written with a Cyrillic `a`
+#: (U+0430) and `o` (U+043E) is a key. The one shared table (`textfold.CONFUSABLE`, the agent's
+#: marker defusing and the report's label neutralising read it too), so a look-alike the table
+#: learns is a key letter here at once. Every rule matches on a copy of the text where these, like
+#: the characters NFKC turns into one ASCII character, are read as their ASCII twin; the output
+#: keeps the text as it came.
+_CONFUSABLE = _textfold.CONFUSABLE
 # Zero-width and bidi characters between ASCII word characters: `pass\u200bword=` is a key, and a
 # hex run split by one is one run.
 _INVIS_IN_WORD = re.compile(
