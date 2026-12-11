@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "b2ca040",
+  "commit": "2be37dc",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -34,7 +34,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "ced8b849d009be31",
+    "history": "1517420d25fe2cc1",
     "messages": 2,
     "system": "da9cd151f428ee22",
     "tools": [
@@ -82,7 +82,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "9f3465531d82f995",
+    "history": "65dcd9c1db297482",
     "messages": 4,
     "system": "42fc426a85548099",
     "tools": [
@@ -132,7 +132,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "45b33a78e8c0173f",
+    "history": "be208d351ad04be8",
     "messages": 6,
     "system": "42fc426a85548099",
     "tools": [
@@ -182,7 +182,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "1f8e6207134db61d",
+    "history": "af8fb3012c6aa03b",
     "messages": 8,
     "system": "42fc426a85548099",
     "tools": [
@@ -232,7 +232,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "9c4aee9df0e57c42",
+    "history": "d97bf1ce07f14273",
     "messages": 10,
     "system": "42fc426a85548099",
     "tools": [
@@ -282,7 +282,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "3bffd4246be96829",
+    "history": "ca674ab31613b50a",
     "messages": 12,
     "system": "42fc426a85548099",
     "tools": [
@@ -332,7 +332,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "33942bad8079efcd",
+    "history": "939b196a4853582d",
     "messages": 14,
     "system": "42fc426a85548099",
     "tools": [
@@ -382,7 +382,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "a0751bdde94dfa1a",
+    "history": "acd68c679157c2cd",
     "messages": 16,
     "system": "42fc426a85548099",
     "tools": [
@@ -432,7 +432,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "a5feecaf3762e155",
+    "history": "ab99e5f74efd00f1",
     "messages": 18,
     "system": "42fc426a85548099",
     "tools": [
@@ -494,7 +494,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "44bdc8aa7483f2ec",
+    "history": "60018e57e2693179",
     "messages": 20,
     "system": "42fc426a85548099",
     "tools": [
@@ -552,7 +552,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "0bf6bd3279f9aa64",
+    "history": "0917cf54876cb824",
     "messages": 22,
     "system": "42fc426a85548099",
     "tools": [
@@ -594,7 +594,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "5e8d75575e6774e0",
+    "history": "5e680cd7b2527acc",
     "messages": 24,
     "system": "42fc426a85548099",
     "tools": [

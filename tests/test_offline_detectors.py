@@ -195,3 +195,118 @@ def test_a_fall_in_located_evidence_fails_the_benchmark_gate():
     assert not any("evidence located" in p for p in runner.compare(current, base))
     current["summary"]["evidence_located"] = round(base["summary"]["evidence_located"] - 0.1, 4)
     assert any(p.startswith("evidence located regressed") for p in runner.compare(current, base))
+
+
+# --------------------------------------------------------------------------- slice 3: winsurface
+def _winsec():
+    import importlib.util
+    from pathlib import Path
+    path = Path(__file__).resolve().parent.parent / "servers" / "winsec_mcp.py"
+    spec = importlib.util.spec_from_file_location("w45_winsec", str(path))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _surface_pe(**kw) -> bytes:
+    spec = dict(dll_characteristics=synth.FULLY_HARDENED, sections=list(_TEXT),
+                imports={"kernel32.dll": ["CreateFileW"],
+                         "VERSION.dll": ["GetFileVersionInfoW"]},
+                delay_imports={"WINHTTP.dll": ["WinHttpOpen"]})
+    spec.update(kw)
+    return synth.build_pe(synth.PESpec(**spec))
+
+
+def test_dll_names_are_classified_as_the_loader_resolves_them():
+    from reforge import winsurface as ws
+    assert ws.classify("KERNEL32.dll") == ws.KNOWN_DLL
+    assert ws.classify("api-ms-win-crt-runtime-l1-1-0.dll") == ws.API_SET
+    assert ws.classify("ext-ms-win-ntuser-window-l1-1-0.dll") == ws.API_SET
+    assert ws.classify("VERSION.dll") == ws.SEARCH_ORDER
+    assert ws.classify("VendorCore.dll") == ws.SEARCH_ORDER
+
+
+def test_the_load_surface_names_each_candidate_and_its_descriptor():
+    import pefile
+
+    from reforge import winsurface as ws
+    data = _surface_pe()
+    surface = ws.load_surface(data)
+    assert surface["applicable"]
+    cands = {c["dll"]: c for c in surface["candidates"]}
+    assert set(cands) == {"VERSION.dll", "WINHTTP.dll"}
+    assert cands["WINHTTP.dll"]["kind"] == "delay-import"
+    pe = pefile.PE(data=data, fast_load=True)
+    # The import descriptor's Name RVA is at +12, the delay descriptor's DllNameRVA at +4.
+    for name, field in (("VERSION.dll", 12), ("WINHTTP.dll", 4)):
+        rva = struct.unpack_from("<I", data, cands[name]["offset"] + field)[0]
+        assert pe.get_string_at_rva(rva) == name.encode()
+    finding, = ws.findings(surface)
+    assert finding["severity"] == "INFO" and finding["cwe"] == "CWE-427"
+    assert f"VERSION.dll (import descriptor at file offset 0x{cands['VERSION.dll']['offset']:X})" \
+        in finding["evidence"]
+    assert metrics.is_located(finding)
+
+
+def test_known_dlls_api_sets_drivers_and_il_only_images_are_silent():
+    from reforge import winsurface as ws
+    known = _surface_pe(imports={"KERNEL32.dll": ["CreateFileW"],
+                                 "api-ms-win-crt-runtime-l1-1-0.dll": ["_initterm"]},
+                        delay_imports={"shell32.dll": ["ShellExecuteW"]})
+    assert ws.findings(ws.load_surface(known)) == []
+    driver = ws.load_surface(_surface_pe(subsystem=synth.SUBSYSTEM_NATIVE))
+    assert not driver["applicable"] and "kernel-mode" in driver["skipped"]
+    il_only = ws.load_surface(_surface_pe(clr=synth.CLRHeader()))
+    assert not il_only["applicable"] and "IL-only" in il_only["skipped"]
+    mixed = ws.load_surface(_surface_pe(clr=synth.CLRHeader(flags=0),
+                                        imports={"mscoree.dll": ["_CorExeMain"]},
+                                        delay_imports={}))
+    assert mixed["applicable"] and mixed["candidates"] == []      # the CLR shim is not searched
+    assert ws.load_surface(b"MZ" + b"\x00" * 64)["applicable"] is False
+
+
+def test_the_load_surface_lead_is_an_info_observation_after_admission(tmp_path):
+    from reforge import report_pt, static_analysis
+    from reforge.engine import intake
+    res = static_analysis.analyze(str(_write(tmp_path, _surface_pe())))
+    lead, = [f for f in res["findings"] if f["vuln_type"] == "dll_search_order"]
+    admitted, _ = intake.admit(dict(lead), origin=intake.ORIGIN_STATIC, tool="static_analysis")
+    assert admitted["status"] == "INDICATOR"
+    assert not admitted.get("antifp_fired")
+    assert report_pt.bucket_of(admitted) == "observations"      # attack surface, not a vuln
+    assert "## Windows load surface" in res["report_markdown"]
+    assert res["load_surface"]["candidates"]
+
+
+def test_winsec_dll_hijack_candidates_reads_the_engine_s_load_surface(tmp_path, monkeypatch):
+    import os
+
+    winsec = _winsec()
+    from reforge import winsurface
+    assert winsec.KNOWN_DLLS is winsurface.KNOWN_DLLS
+    data = _surface_pe(imports={"kernel32.dll": ["CreateFileW"],
+                                "api-ms-win-core-synch-l1-2-0.dll": ["Sleep"],
+                                "VERSION.dll": ["GetFileVersionInfoW"]})
+    path = _write(tmp_path, data)
+    out = winsec.dll_hijack_candidates(str(path))
+    assert "api-ms-win-core-synch-l1-2-0.dll — API set" in out
+    assert "VERSION.dll" in out and "WINHTTP.dll" in out
+    # A name with a path in it is never joined to a directory and checked on disk.
+    planted = _surface_pe(imports={"kernel32.dll": ["CreateFileW"],
+                                   "\\\\host\\share\\x.dll": ["Run"]}, delay_imports={})
+    path2 = _write(tmp_path, planted, "planted.exe")
+    checked = []
+    real = os.path.isfile
+    monkeypatch.setattr(os.path, "isfile",
+                        lambda p: checked.append(str(p)) or real(p))
+    out = winsec.dll_hijack_candidates(str(path2))
+    assert "name contains a path" in out
+    assert not any("share" in p for p in checked), checked
+
+
+def test_winsec_says_what_is_missing_when_reforge_is_not_found(tmp_path, monkeypatch):
+    from mcp.server.fastmcp.exceptions import ToolError
+    winsec = _winsec()
+    monkeypatch.setattr(winsec, "_winsurface", None)
+    with pytest.raises(ToolError, match="reforge"):
+        winsec.dll_hijack_candidates(str(_write(tmp_path, _surface_pe())))

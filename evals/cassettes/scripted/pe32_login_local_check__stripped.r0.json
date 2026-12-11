@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "b2ca040",
+  "commit": "2be37dc",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -34,7 +34,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "86b9325828a34eb3",
+    "history": "4d586956903559d1",
     "messages": 2,
     "system": "da9cd151f428ee22",
     "tools": [
@@ -82,7 +82,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "acbfc1812d1f211b",
+    "history": "ec4b110e4ba016a0",
     "messages": 4,
     "system": "42fc426a85548099",
     "tools": [
@@ -132,7 +132,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "a39df820c9b82a0d",
+    "history": "20c423fff159b7a0",
     "messages": 6,
     "system": "42fc426a85548099",
     "tools": [
@@ -182,7 +182,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "0c3508f08c5fb8d5",
+    "history": "510b603e1fa0193b",
     "messages": 8,
     "system": "42fc426a85548099",
     "tools": [
@@ -232,7 +232,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "bdd77a10c9e8924d",
+    "history": "d5ae256a72c30d50",
     "messages": 10,
     "system": "42fc426a85548099",
     "tools": [
@@ -282,7 +282,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "773f2bfcbbbb303f",
+    "history": "5ddb098325401d54",
     "messages": 12,
     "system": "42fc426a85548099",
     "tools": [
@@ -332,7 +332,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "88c9417d82f171f0",
+    "history": "755b56065496684d",
     "messages": 14,
     "system": "42fc426a85548099",
     "tools": [
@@ -370,8 +370,8 @@
        "cwe": "CWE-603",
        "description": "FUN_00401480 hashes the typed override code (FUN_00401450, FNV-1a) and compares it with the constant 0x7c691650; on a match it sets a global flag. FUN_004014d0 then sends \"override\":true with the operator's own session token. The code never reaches the server, so any signed-in operator who patches the comparison or sets the flag voids closed orders.",
        "evidence_refs": [
-        "E-0007",
-        "E-0009"
+        "E-0008",
+        "E-0010"
        ],
        "location": "FUN_00401480 @ 0x401480",
        "recommendation": "Send the supervisor's credential to the server and let the server authorise the void; never send an authorisation decision as a client-side flag.",
@@ -392,7 +392,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "697dc9a3abc1ae92",
+    "history": "16962e2e28788919",
     "messages": 16,
     "system": "42fc426a85548099",
     "tools": [
@@ -430,7 +430,7 @@
        "cwe": "CWE-603",
        "description": "Only the PIN's format (4 to 8 digits) is checked locally; the PIN is posted to /api/v2/session and the server's 200 and token decide.",
        "evidence_refs": [
-        "E-0006"
+        "E-0007"
        ],
        "location": "FUN_004012a0 @ 0x4012a0",
        "severity": "LOW",
@@ -450,7 +450,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "6a680ae144ece1c3",
+    "history": "83ee8f5a93d9e9c2",
     "messages": 18,
     "system": "42fc426a85548099",
     "tools": [
@@ -492,7 +492,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "c2e6ac5f9e4e1a4f",
+    "history": "30700a4aaf7b2a05",
     "messages": 20,
     "system": "42fc426a85548099",
     "tools": [

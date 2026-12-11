@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "b2ca040",
+  "commit": "2be37dc",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -22,7 +22,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "0c386159e621ea51",
+    "history": "085f7d9034b2effd",
     "messages": 2,
     "system": "da9cd151f428ee22",
     "tools": [
@@ -70,7 +70,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "a611521dc65c5b0a",
+    "history": "9005ee438a4743e0",
     "messages": 4,
     "system": "42fc426a85548099",
     "tools": [
@@ -120,7 +120,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "7f74eb987a9b3ee7",
+    "history": "19a2841be3e9f78d",
     "messages": 6,
     "system": "42fc426a85548099",
     "tools": [
@@ -170,7 +170,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "351216188aca43f2",
+    "history": "969a8a0530d1e600",
     "messages": 8,
     "system": "42fc426a85548099",
     "tools": [
@@ -220,7 +220,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "bdbdf318ffec8d12",
+    "history": "53425cea4f851a85",
     "messages": 10,
     "system": "42fc426a85548099",
     "tools": [
@@ -270,7 +270,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "3a8520f5802eff3e",
+    "history": "a336170106812c02",
     "messages": 12,
     "system": "42fc426a85548099",
     "tools": [
@@ -320,7 +320,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "4074d7a46a5389f0",
+    "history": "96b8330a2af4bad2",
     "messages": 14,
     "system": "42fc426a85548099",
     "tools": [
@@ -358,8 +358,8 @@
        "cwe": "CWE-603",
        "description": "check_license derives the expected serial locally from the volume serial number (derive_expected_serial) and compares it with memcmp; on a match it sets g_pro_unlocked. No server takes part in the decision, so patching the comparison or computing the serial unlocks the Pro features.",
        "evidence_refs": [
-        "E-0007",
-        "E-0008"
+        "E-0008",
+        "E-0009"
        ],
        "location": "check_license @ 0x140001120",
        "recommendation": "Validate licences on a server and bind entitlements to a signed token.",
@@ -380,7 +380,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "fd4dedacd54d8ef9",
+    "history": "046d7938cbd98e41",
     "messages": 16,
     "system": "42fc426a85548099",
     "tools": [
@@ -418,7 +418,7 @@
        "cwe": "CWE-121",
        "description": "strncpy is bounded by sizeof(dst) - 1 and the buffer is terminated: no overflow.",
        "evidence_refs": [
-        "E-0009"
+        "E-0010"
        ],
        "location": "copy_username @ 0x140001300",
        "severity": "LOW",
@@ -438,7 +438,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "f94a3d0b91109fd2",
+    "history": "2b901ecff3f4692a",
     "messages": 18,
     "system": "42fc426a85548099",
     "tools": [
@@ -480,7 +480,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "7b58042555328a4b",
+    "history": "824df727a052434d",
     "messages": 20,
     "system": "42fc426a85548099",
     "tools": [

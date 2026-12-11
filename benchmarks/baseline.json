@@ -1,6 +1,6 @@
 {
   "environment": {
-    "peak_rss_mb": 56.4,
+    "peak_rss_mb": 56.5,
     "platform": "Darwin",
     "python": "3.14.5"
   },
@@ -22,7 +22,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 36.539,
+      "elapsed_ms": 37.273,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -69,7 +69,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.148,
+      "elapsed_ms": 1.331,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -122,7 +122,7 @@
         "weak-crypto/rc4": "CWE-327"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 36.134,
+      "elapsed_ms": 35.809,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -173,7 +173,7 @@
         "third-party-component/openssl-3-0-13": "CWE-1395"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.01,
+      "elapsed_ms": 1.147,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -219,7 +219,7 @@
         "third-party-component/qt-5-15-2": "CWE-1395"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.897,
+      "elapsed_ms": 1.075,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -262,7 +262,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.93,
+      "elapsed_ms": 1.035,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -306,7 +306,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.071,
+      "elapsed_ms": 1.221,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -351,7 +351,7 @@
         "packing/high-entropy-resource-section-informational": "none"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 2.322,
+      "elapsed_ms": 2.644,
       "error": "",
       "evidence_completeness": 0.6667,
       "f1": 1.0,
@@ -401,7 +401,7 @@
         "packing/likely-packed-obfuscated": "none"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.797,
+      "elapsed_ms": 2.234,
       "error": "",
       "evidence_completeness": 0.8571,
       "f1": 1.0,
@@ -448,7 +448,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.029,
+      "elapsed_ms": 1.264,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -492,7 +492,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.925,
+      "elapsed_ms": 1.193,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -540,7 +540,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.857,
+      "elapsed_ms": 1.021,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -586,7 +586,7 @@
         "hardening/authenticode-signature": "CWE-347"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.152,
+      "elapsed_ms": 1.264,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -626,7 +626,7 @@
         "hardening/authenticode-signature": "CWE-347"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.113,
+      "elapsed_ms": 1.261,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -669,7 +669,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.108,
+      "elapsed_ms": 1.247,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -711,7 +711,7 @@
         "hardening/authenticode-signature": "CWE-347"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.12,
+      "elapsed_ms": 1.232,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -741,6 +741,94 @@
     },
     {
       "arch_mismatches": [],
+      "bytes": 3584,
+      "callsite_max_confidence": 0.0,
+      "callsite_rows": 0,
+      "callsites_declared": 0,
+      "callsites_located": 0,
+      "chain_max_confidence": 0.2,
+      "chain_pairings_considered": 1,
+      "chain_rows": 1,
+      "chain_violations": [],
+      "crashed": false,
+      "cwe": {
+        "dll-search-order/imported-dlls-looked-up-in-the-application-directory-first": "CWE-427",
+        "hardening/authenticode-signature": "CWE-347",
+        "hardening/stack-canary-gs": "CWE-693"
+      },
+      "cwe_mismatches": [],
+      "elapsed_ms": 1.372,
+      "error": "",
+      "evidence_completeness": 1.0,
+      "f1": 1.0,
+      "false_negatives": [],
+      "false_positives": [],
+      "findings": 3,
+      "findings_located": 3,
+      "fixture": "pe_load_surface.exe",
+      "fn": 0,
+      "fp": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "severity_overclaims": [],
+      "severity_understatements": [],
+      "tags": [
+        "load-surface"
+      ],
+      "tp": 3,
+      "tp_keys": [
+        "dll-search-order/imported-dlls-looked-up-in-the-application-directory-first",
+        "hardening/authenticode-signature",
+        "hardening/stack-canary-gs"
+      ],
+      "unparseable_severities": []
+    },
+    {
+      "arch_mismatches": [],
+      "bytes": 3584,
+      "callsite_max_confidence": 0.0,
+      "callsite_rows": 0,
+      "callsites_declared": 0,
+      "callsites_located": 0,
+      "chain_max_confidence": 0.2,
+      "chain_pairings_considered": 1,
+      "chain_rows": 1,
+      "chain_violations": [],
+      "crashed": false,
+      "cwe": {
+        "hardening/authenticode-signature": "CWE-347",
+        "hardening/stack-canary-gs": "CWE-693"
+      },
+      "cwe_mismatches": [],
+      "elapsed_ms": 1.367,
+      "error": "",
+      "evidence_completeness": 1.0,
+      "f1": 1.0,
+      "false_negatives": [],
+      "false_positives": [],
+      "findings": 2,
+      "findings_located": 2,
+      "fixture": "pe_load_surface_known_only.exe",
+      "fn": 0,
+      "fp": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "severity_overclaims": [],
+      "severity_understatements": [],
+      "tags": [
+        "negative",
+        "anti-fp",
+        "load-surface"
+      ],
+      "tp": 2,
+      "tp_keys": [
+        "hardening/authenticode-signature",
+        "hardening/stack-canary-gs"
+      ],
+      "unparseable_severities": []
+    },
+    {
+      "arch_mismatches": [],
       "bytes": 2560,
       "callsite_max_confidence": 0.0,
       "callsite_rows": 0,
@@ -752,19 +840,20 @@
       "chain_violations": [],
       "crashed": false,
       "cwe": {
+        "dll-search-order/imported-dlls-looked-up-in-the-application-directory-first": "CWE-427",
         "hardcoded-secret/connection-string": "CWE-798",
         "hardening/authenticode-signature": "CWE-347",
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.13,
+      "elapsed_ms": 1.208,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
       "false_negatives": [],
       "false_positives": [],
-      "findings": 3,
-      "findings_located": 3,
+      "findings": 4,
+      "findings_located": 4,
       "fixture": "pe_hardcoded_db_password.exe",
       "fn": 0,
       "fp": 0,
@@ -775,8 +864,9 @@
       "tags": [
         "secrets"
       ],
-      "tp": 3,
+      "tp": 4,
       "tp_keys": [
+        "dll-search-order/imported-dlls-looked-up-in-the-application-directory-first",
         "hardcoded-secret/connection-string",
         "hardening/authenticode-signature",
         "hardening/stack-canary-gs"
@@ -794,18 +884,19 @@
       "chain_violations": [],
       "crashed": false,
       "cwe": {
+        "dll-search-order/imported-dlls-looked-up-in-the-application-directory-first": "CWE-427",
         "hardening/authenticode-signature": "CWE-347",
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.991,
+      "elapsed_ms": 1.064,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
       "false_negatives": [],
       "false_positives": [],
-      "findings": 2,
-      "findings_located": 2,
+      "findings": 3,
+      "findings_located": 3,
       "fixture": "pe_password_ui_label.exe",
       "fn": 0,
       "fp": 0,
@@ -818,8 +909,9 @@
         "anti-fp",
         "secrets"
       ],
-      "tp": 2,
+      "tp": 3,
       "tp_keys": [
+        "dll-search-order/imported-dlls-looked-up-in-the-application-directory-first",
         "hardening/authenticode-signature",
         "hardening/stack-canary-gs"
       ],
@@ -841,7 +933,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.914,
+      "elapsed_ms": 1.0,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -882,7 +974,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.945,
+      "elapsed_ms": 1.118,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -926,7 +1018,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.938,
+      "elapsed_ms": 1.141,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -967,7 +1059,7 @@
         "hardening/stack-canary": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.157,
+      "elapsed_ms": 0.158,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1012,7 +1104,7 @@
         "hardening/stack-canary": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.132,
+      "elapsed_ms": 0.129,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1096,7 +1188,7 @@
         "hardening/stack-canary": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.109,
+      "elapsed_ms": 0.125,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1138,7 +1230,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 6.891,
+      "elapsed_ms": 5.663,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1175,7 +1267,7 @@
         "hardening/pie": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.131,
+      "elapsed_ms": 0.127,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1214,7 +1306,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.156,
+      "elapsed_ms": 0.154,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1251,7 +1343,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 4.842,
+      "elapsed_ms": 4.336,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1286,7 +1378,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.802,
+      "elapsed_ms": 0.839,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1321,7 +1413,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.065,
+      "elapsed_ms": 0.067,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1356,7 +1448,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 13.402,
+      "elapsed_ms": 13.96,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1395,7 +1487,7 @@
         "procmon/dll-hijack-writable": "CWE-427"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.344,
+      "elapsed_ms": 0.33,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1432,7 +1524,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.23,
+      "elapsed_ms": 0.215,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1471,7 +1563,7 @@
         "procmon/dll-hijack-writable": "CWE-427"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.156,
+      "elapsed_ms": 0.165,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1547,7 +1639,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.129,
+      "elapsed_ms": 0.127,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1586,7 +1678,7 @@
         "procmon/dll-hijack-search": "CWE-427"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.208,
+      "elapsed_ms": 0.209,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1625,7 +1717,7 @@
         "procmon/dll-hijack-search": "CWE-427"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.147,
+      "elapsed_ms": 0.141,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1665,7 +1757,7 @@
         "pcap/cleartext-transport": "CWE-319"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.439,
+      "elapsed_ms": 0.444,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1703,7 +1795,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.154,
+      "elapsed_ms": 0.176,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1743,7 +1835,7 @@
         "pcap/cleartext-transport": "CWE-319"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.112,
+      "elapsed_ms": 0.113,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1784,7 +1876,7 @@
         "pcap/cleartext-transport": "CWE-319"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.098,
+      "elapsed_ms": 0.096,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1824,7 +1916,7 @@
         "pcap/cleartext-transport": "CWE-319"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.096,
+      "elapsed_ms": 0.092,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1865,7 +1957,7 @@
         "pcap/cleartext-transport": "CWE-319"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.079,
+      "elapsed_ms": 0.085,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1903,7 +1995,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.076,
+      "elapsed_ms": 0.082,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1942,7 +2034,7 @@
         "pcap/cleartext-credentials": "CWE-523"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.08,
+      "elapsed_ms": 0.091,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1981,7 +2073,7 @@
         "pcap/tls-weak-negotiation": "CWE-757"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.066,
+      "elapsed_ms": 0.065,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -2018,7 +2110,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.058,
+      "elapsed_ms": 0.056,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -2058,7 +2150,7 @@
         "pcap/cleartext-transport": "CWE-319"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.09,
+      "elapsed_ms": 0.093,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -2098,7 +2190,7 @@
         "pcap/cleartext-transport": "CWE-319"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.104,
+      "elapsed_ms": 0.113,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -2136,7 +2228,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.023,
+      "elapsed_ms": 0.022,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -2181,6 +2273,14 @@
   "summary": {
     "arch_mismatches": 0,
     "by_class": {
+      "dll-search-order": {
+        "f1": 1.0,
+        "fn": 0,
+        "fp": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "tp": 3
+      },
       "hardcoded-secret": {
         "f1": 1.0,
         "fn": 0,
@@ -2195,7 +2295,7 @@
         "fp": 0,
         "precision": 1.0,
         "recall": 1.0,
-        "tp": 70
+        "tp": 74
       },
       "packing": {
         "f1": 1.0,
@@ -2277,7 +2377,7 @@
         "fp": 0,
         "precision": 1.0,
         "recall": 1.0,
-        "tp": 21
+        "tp": 23
       },
       "CWE-427": {
         "f1": 1.0,
@@ -2285,7 +2385,7 @@
         "fp": 0,
         "precision": 1.0,
         "recall": 1.0,
-        "tp": 5
+        "tp": 8
       },
       "CWE-494": {
         "f1": 1.0,
@@ -2309,7 +2409,7 @@
         "fp": 0,
         "precision": 1.0,
         "recall": 1.0,
-        "tp": 49
+        "tp": 51
       },
       "CWE-757": {
         "f1": 1.0,
@@ -2340,14 +2440,14 @@
     "callsite_rows_total": 5,
     "callsites_declared": 5,
     "callsites_located": 5,
-    "chain_pairings_considered": 43,
-    "chain_rows_total": 30,
+    "chain_pairings_considered": 45,
+    "chain_rows_total": 32,
     "chain_violations": [],
     "claim_defects": [],
     "crashes": 0,
     "cwe_mismatches": 0,
-    "evidence_completeness": 0.9908,
-    "evidence_located": 0.898,
+    "evidence_completeness": 0.9912,
+    "evidence_located": 0.9048,
     "f1": 1.0,
     "false_negatives": 0,
     "false_positive_ids": [],
@@ -2355,12 +2455,12 @@
     "false_positives_on_negative_fixtures": 0,
     "false_positives_per_artifact": 0.0,
     "latency_ms": {
-      "max": 36.539,
-      "mean": 2.379,
-      "p50": 0.344,
-      "p95": 13.402,
-      "p99": 36.539,
-      "total": 123.7
+      "max": 37.273,
+      "mean": 2.39,
+      "p50": 0.444,
+      "p95": 13.96,
+      "p99": 37.273,
+      "total": 129.05
     },
     "llm": {
       "calls": 0,
@@ -2372,7 +2472,7 @@
     "recall": 1.0,
     "severity_overclaims": 0,
     "severity_understatements": 0,
-    "true_positives": 98,
+    "true_positives": 105,
     "unparseable_severities": 0
   }
 }

@@ -20,6 +20,7 @@ from . import hardening
 from . import sinks
 from . import libs
 from . import cryptosec
+from . import winsurface
 from .engine import schema as _schema
 
 try:
@@ -189,7 +190,13 @@ def analyze(path: str) -> Dict[str, Any]:
     crypto = cryptosec.scan(data, imports)
     if crypto.get("findings"):
         findings = findings + crypto["findings"]
-    report = _render_report(target, pe, findings, hard, attack, libsres, crypto)
+    # Windows load surface (W4-5): imports looked up in the application directory first. A lead
+    # for the ACL check, an INFO indicator at most; only for an image that parsed.
+    surface = (winsurface.load_surface(data) if is_pe and pe.get("pefile") and not pe.get("error")
+               else None)
+    if surface:
+        findings = findings + winsurface.findings(surface)
+    report = _render_report(target, pe, findings, hard, attack, libsres, crypto, surface)
     n_sinks = sum(len(v) for v in (attack.get("sinks") or {}).values())
     summary = (f"{target['format']} {target['arch']}, {len(findings)} findings, "
                f"{n_sinks} dangerous sinks, {len(attack.get('sources') or {})} input sources")
@@ -202,13 +209,14 @@ def analyze(path: str) -> Dict[str, Any]:
                 "dynamic (x64dbg) analysis. A finding is recorded only once a path is demonstrated.",
     }
     return {"target": target, "findings": findings, "hardening": hard,
-            "attack_surface": attack_surface,
+            "attack_surface": attack_surface, "load_surface": surface or {},
             "strings": raw_strings[:2000], "imports": pe.get("imports", []),
             "sections": pe.get("sections", []),
             "report_markdown": report, "summary": summary}
 
 
-def _render_report(target, pe, findings, hard=None, attack=None, libsres=None, crypto=None) -> str:
+def _render_report(target, pe, findings, hard=None, attack=None, libsres=None, crypto=None,
+                   surface=None) -> str:
     L = ["# Static Triage Report — " + target["file"], "",
          "*Offline analysis (no LLM).*", "",
          "## Target profile", "",
@@ -226,6 +234,8 @@ def _render_report(target, pe, findings, hard=None, attack=None, libsres=None, c
         L += [libsres["text"], ""]
     if crypto and "text" in crypto:
         L += [crypto["text"], ""]
+    if surface:
+        L += [winsurface.render(surface), ""]
     if pe.get("sections"):
         L += ["## Sections", "", "| name | vsize | raw | entropy |", "|---|---|---|---|"]
         L += [f"| {s['name']} | {s['vsize']} | {s['rawsize']} | {s['entropy']} |" for s in pe["sections"]]

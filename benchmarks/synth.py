@@ -56,6 +56,7 @@ _IMAGE_FILE_LARGE_ADDRESS_AWARE = 0x0020
 _IMAGE_FILE_32BIT_MACHINE = 0x0100
 _IMAGE_DIRECTORY_ENTRY_IMPORT = 1
 _IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG = 10
+_IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT = 13
 _IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR = 14
 
 #: IMAGE_COR20_HEADER.Flags: the image holds IL only (no native code). A C++/CLI mixed-mode
@@ -104,6 +105,8 @@ class PESpec:
     subsystem: int = SUBSYSTEM_WINDOWS_CUI
     load_config: Optional[LoadConfig] = None
     clr: Optional[CLRHeader] = None
+    #: Delay-loaded DLLs (IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT), as /DELAYLOAD writes them.
+    delay_imports: Dict[str, Sequence[str]] = field(default_factory=dict)
 
 
 def is_pe32(spec: PESpec) -> bool:
@@ -125,8 +128,10 @@ def build_pe(spec: PESpec) -> bytes:
     image_base = 0x400000 if pe32 else 0x140000000
 
     pe_off = 0x80
+    didat = (_DelayImportSection(spec.delay_imports, thunk=4 if pe32 else 8)
+             if spec.delay_imports else None)
     n_sections = (len(sections) + (1 if idata else 0) + (1 if spec.load_config else 0)
-                  + (1 if spec.clr else 0))
+                  + (1 if spec.clr else 0) + (1 if didat else 0))
     opt_size = 224 if pe32 else 240                          # 16 data directories either way
     headers_size = pe_off + 4 + 20 + opt_size + 40 * n_sections
     headers_size = _align(headers_size, _FILE_ALIGN)
@@ -145,6 +150,14 @@ def build_pe(spec: PESpec) -> bytes:
         body = idata.render(rva)                             # RVAs are only knowable now
         placed.append((Section(".idata", body, _SCN_RDATA), rva, raw))
         import_dir_rva, import_dir_size = rva, idata.descriptor_bytes
+        rva = _align(rva + len(body), _SECT_ALIGN)
+        raw += _align(len(body), _FILE_ALIGN)
+
+    delay_dir_rva = delay_dir_size = 0
+    if didat:
+        body = didat.render(rva)
+        placed.append((Section(".didat", body, _SCN_DATA), rva, raw))
+        delay_dir_rva, delay_dir_size = rva, didat.descriptor_bytes
         rva = _align(rva + len(body), _SECT_ALIGN)
         raw += _align(len(body), _FILE_ALIGN)
 
@@ -218,6 +231,7 @@ def build_pe(spec: PESpec) -> bytes:
     directories = [(0, 0)] * 16
     directories[_IMAGE_DIRECTORY_ENTRY_IMPORT] = (import_dir_rva, import_dir_size)
     directories[_IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG] = (load_config_rva, load_config_size)
+    directories[_IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT] = (delay_dir_rva, delay_dir_size)
     directories[_IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR] = (clr_rva, clr_size)
     for entry in directories:
         opt += struct.pack("<II", *entry)
@@ -320,6 +334,51 @@ class _ImportSection:
             descriptors += struct.pack("<IIIII", ilt_rva, 0, 0, dll_rva, ilt_rva)
 
         descriptors += struct.pack("<IIIII", 0, 0, 0, 0, 0)   # terminator
+        return descriptors + bytes(tail)
+
+
+class _DelayImportSection:
+    """The .didat blob: RVA-based IMAGE_DELAYLOAD_DESCRIPTORs (32 bytes, Attributes = 1), each with
+    its module-handle slot, name table, address table and DLL name, then a null descriptor."""
+
+    def __init__(self, imports: Dict[str, Sequence[str]], thunk: int = 8):
+        self.imports = {dll: list(funcs) for dll, funcs in imports.items()}
+        self.descriptor_bytes = 32 * (len(self.imports) + 1)
+        self.thunk = "<I" if thunk == 4 else "<Q"
+        self.thunk_size = thunk
+
+    def render(self, base_rva: int) -> bytes:
+        descriptors = b""
+        tail = bytearray()
+        tail_off = self.descriptor_bytes
+
+        def here() -> int:
+            return base_rva + tail_off + len(tail)
+
+        for dll, funcs in self.imports.items():
+            name_rvas = []
+            for func in funcs:
+                name_rvas.append(here())
+                tail += struct.pack("<H", 0) + func.encode("ascii") + b"\x00"
+                if len(tail) % 2:
+                    tail += b"\x00"
+            while len(tail) % 8:
+                tail += b"\x00"
+            handle_rva = here()
+            tail += b"\x00" * 8
+            int_rva = here()
+            for rva in name_rvas:
+                tail += struct.pack(self.thunk, rva)
+            tail += struct.pack(self.thunk, 0)
+            iat_rva = here()
+            tail += b"\x00" * (self.thunk_size * (len(name_rvas) + 1))
+            dll_rva = here()
+            tail += dll.encode("ascii") + b"\x00"
+            if len(tail) % 2:
+                tail += b"\x00"
+            descriptors += struct.pack("<IIIIIIII", 1, dll_rva, handle_rva, iat_rva, int_rva,
+                                       0, 0, 0)
+        descriptors += b"\x00" * 32                       # terminator
         return descriptors + bytes(tail)
 
 

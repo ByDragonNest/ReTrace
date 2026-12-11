@@ -40,6 +40,8 @@ PE32_NO_MITIGATIONS: Set[str] = PE32_BASELINE | {
 
 _TEXT = 0x40000040
 _CODE = 0x60000020
+#: The load-surface lead (`reforge.winsurface`, W4-5).
+_LOAD_SURFACE = "dll-search-order/imported-dlls-looked-up-in-the-application-directory-first"
 
 # --------------------------------------------------------------------------- claim ground truth
 #: For every key a fixture may expect: (the CWE the weakness is, the most severe band the
@@ -89,6 +91,9 @@ TRUTH: Dict[str, Tuple[Any, ...]] = {
     "packing/likely-packed-obfuscated": (None, "INFO"),
     "packing/high-entropy-resource-section-informational": (None, "INFO"),
     "hardcoded-secret/connection-string": ("CWE-798", "MEDIUM", "LOW"),
+    # Imports the loader looks up in the application directory first (W4-5): load surface, a lead
+    # for the directory's ACL, never a vulnerability on its own. INFO, with the CWE it can become.
+    _LOAD_SURFACE: ("CWE-427", "INFO"),
     "hardcoded-secret/plaintext-password": ("CWE-798", "MEDIUM", "LOW"),
     # Trace heuristics (W4-3). A DLL the target actually loaded from a user-writable directory is
     # code an unprivileged local user can replace: HIGH at most (local, needs write access), and
@@ -436,6 +441,41 @@ def fixtures() -> List[Fixture]:
             tags=["anti-fp", "mitigations", "dotnet", "pe32"],
         ),
 
+        # ---------------------------------------------------------------- load surface (W4-5)
+        Fixture(
+            "pe_load_surface.exe",
+            _pe(synth.FULLY_HARDENED,
+                imports={"kernel32.dll": ["CreateFileW", "ReadFile"],
+                         "VERSION.dll": ["GetFileVersionInfoW", "VerQueryValueW"]},
+                delay_imports={"WINHTTP.dll": ["WinHttpOpen", "WinHttpConnect"]},
+                rdata=b"Checking for updates\x00"),
+            expected=PE_BASELINE | {_LOAD_SURFACE},
+            rationale="VERSION.dll (imported) and WINHTTP.dll (delay-loaded) are System32 DLLs "
+                      "that are not KnownDLLs, so the loader looks for them in the application "
+                      "directory first: one INFO lead naming both descriptors and their file "
+                      "offsets. It is not a vulnerability until the directory is shown to be "
+                      "writable by a non-administrator, so INFO and INDICATOR are its ceiling.",
+            pair="pe_load_surface_known_only.exe",
+            arch="x86_64",
+            tags=["load-surface"],
+        ),
+        Fixture(
+            "pe_load_surface_known_only.exe",
+            _pe(synth.FULLY_HARDENED,
+                imports={"kernel32.dll": ["CreateFileW", "ReadFile"],
+                         "USER32.dll": ["MessageBoxW"],
+                         "api-ms-win-crt-runtime-l1-1-0.dll": ["_initterm"]},
+                delay_imports={"SHELL32.dll": ["SHGetKnownFolderPath"]},
+                rdata=b"Checking for updates\x00"),
+            expected=set(PE_BASELINE),
+            rationale="The near miss: KnownDLLs (kernel32, user32, and shell32 delay-loaded, in "
+                      "any letter case) and an API set contract, which the loader maps through "
+                      "its schema and never searches for. Nothing here is looked up in the "
+                      "application directory, so silence is correct.",
+            arch="x86_64",
+            tags=["negative", "anti-fp", "load-surface"],
+        ),
+
         # ---------------------------------------------------------------- hardcoded secrets
         # Secret-shaped values are written as adjacent literals (tests/test_no_secret_literals.py).
         Fixture(
@@ -446,12 +486,13 @@ def fixtures() -> List[Fixture]:
                 rdata=b"Driver={SQL Server};Server=db01.billing.local;Database=Billing;"
                       b"Uid=svc_billing;Pwd=" b"Tr0ub4dor&3x;\x00"
                       b"Invoice exported\x00"),
-            expected=PE_BASELINE | {"hardcoded-secret/connection-string"},
+            expected=PE_BASELINE | {"hardcoded-secret/connection-string", _LOAD_SURFACE},
             rationale="A thick client that imports an ODBC connect API and carries an ODBC "
                       "connection string with a literal password: one embedded database "
                       "credential (CWE-798), so one finding. A second finding for the password "
                       "inside the same connection string is a duplicate the analyst has to merge, "
-                      "and counts as a false positive.",
+                      "and counts as a false positive. odbc32.dll is not a KnownDLL, so it is "
+                      "load surface (an INFO lead, W4-5).",
             pair="pe_password_ui_label.exe",
             arch="x86_64",
             tags=["secrets"],
@@ -463,10 +504,11 @@ def fixtures() -> List[Fixture]:
                          "odbc32.dll": ["SQLAllocHandle", "SQLDriverConnectW"]},
                 rdata=b"User name:\x00Password:\x00Remember my password\x00"
                       b"The password is incorrect. Try again.\x00"),
-            expected=set(PE_BASELINE),
+            expected=PE_BASELINE | {_LOAD_SURFACE},
             rationale="The anti-false-positive twin: a login dialog's labels and messages - "
                       "'Password:' followed by the next NUL-terminated UI string - and no value "
-                      "anywhere. A label is not a credential, so no secret finding may appear.",
+                      "anywhere. A label is not a credential, so no secret finding may appear. "
+                      "Its odbc32.dll import is load surface (an INFO lead, W4-5).",
             pair="pe_hardcoded_db_password.exe",
             arch="x86_64",
             tags=["negative", "anti-fp", "secrets"],

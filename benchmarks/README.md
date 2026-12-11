@@ -24,7 +24,7 @@ ground truth. No LLM, no MCP server, no network.
 - anything LLM-orchestrated: token counts, cost and per-model latency are structurally zero in
   this report because nothing on this path calls a model. The fields are in the schema so that
   path can be added without changing the format;
-- real-world precision. The corpus is 52 synthetic fixtures (31 binaries, 21 traces). A score of
+- real-world precision. The corpus is 54 synthetic fixtures (33 binaries, 21 traces). A score of
   1.000 on it means "on
   these known inputs the analyzers report exactly the right things", **not** "ReTrace is precise".
   Treat it as a regression gate, not as evidence of product quality. Per-class numbers rest on
@@ -80,6 +80,7 @@ mitigations all map to CWE-693 — and the full title is too brittle.
 | `pe_password_ui_label.exe` | anti-FP twin: "Password:" and other login-dialog strings, no value |
 | `pe_dotnet_il_only.exe` / `pe32_dotnet_il_only_no_aslr.exe` | IL-only .NET: /GS, CFG and SafeSEH do not apply (no native code); DEP, ASLR and the signature still do |
 | `pe_dotnet_mixed_mode.exe` | C++/CLI mixed mode: a CLR header without ILONLY is audited as native code |
+| `pe_load_surface.exe` / `pe_load_surface_known_only.exe` | imported and delay-loaded DLLs looked up in the application directory first (one INFO lead, CWE-427); KnownDLLs and API sets are not |
 | `sys_minimal_driver.sys` | native subsystem, `ntoskrnl.exe` imports only: no user-mode finding may appear |
 | `elf_hardened` / `elf_unhardened` | PIE, NX via GNU_STACK, RELRO |
 | `elf_arm_hardened` / `elf_arm_unhardened` | the same on 32-bit ARM; the hardened one links the canary and FORTIFY, so silence is correct |
@@ -422,6 +423,7 @@ analyzers before and after the slice.
 |---|---|---|---|
 | 1. .NET silence | `pe_dotnet_il_only.exe`, `pe_dotnet_mixed_mode.exe`, `pe32_dotnet_il_only_no_aslr.exe` | 5 FP (/GS, CFG, SafeSEH on IL-only images), hardening precision 0.930 | 0 FP |
 | 2. evidence offsets | `pe_component_utf16_banner.exe`, `pe_component_utf16_prose.exe` | evidence located 0.235 (23 of 98 findings) | **0.898** (88 of 98) |
+| 3. `winsurface` | `pe_load_surface.exe`, `pe_load_surface_known_only.exe` (+ the two ODBC fixtures) | `dll-search-order` recall 0.000 (3 FN) | **1.000**, 0 FP |
 
 **1. .NET silence.** `hardening.clr_header` reads the COM descriptor directory and believes it
 only when it is a whole COR20 header (`cb` = 72). With `COMIMAGE_FLAGS_ILONLY` set the image has
@@ -441,6 +443,19 @@ INDICATOR it was before. The new summary metric **evidence located** (findings w
 names a file offset, RVA, program header or trace event, over all findings) is gated: it may not
 fall. What is not located is honest: the ELF canary and FORTIFY gaps are absences over the whole
 file, and packing is a property of the image.
+
+**3. Windows load surface (`reforge/winsurface.py`).** An imported or delay-loaded DLL that is
+neither a KnownDLL nor an API set is looked up in the application directory before System32. One
+INFO INDICATOR (`dll_search_order`, CWE-427) lists them with each descriptor's file offset; its
+bundle is `isolated_only` (the import table alone), so it is attack surface in the report, never
+a vulnerability: the proof that a non-administrator can write to the directory stays with
+`winsec` `acl_audit` and Procmon. Kernel-mode images are not assessed, nor are IL-only .NET
+assemblies (their table is only the CLR shim; P/Invoke loads are not in it), and the CLR shim of
+a mixed-mode image is not a candidate. `winsec`'s `dll_hijack_candidates` now reads its imports,
+KnownDLL and API-set verdicts from this module (one implementation): API sets, which it used to
+report as "NOT in System32" on Windows, are never searched, and an import name that contains a
+path is no longer joined to a directory and checked on disk. The two ODBC fixtures import
+`odbc32.dll`, a System32 DLL that is not a KnownDLL, so they gain the lead as an expected key.
 
 ## Adding a fixture
 
