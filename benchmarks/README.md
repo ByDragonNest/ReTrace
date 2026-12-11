@@ -24,7 +24,7 @@ ground truth. No LLM, no MCP server, no network.
 - anything LLM-orchestrated: token counts, cost and per-model latency are structurally zero in
   this report because nothing on this path calls a model. The fields are in the schema so that
   path can be added without changing the format;
-- real-world precision. The corpus is 47 synthetic fixtures (26 binaries, 21 traces). A score of
+- real-world precision. The corpus is 50 synthetic fixtures (29 binaries, 21 traces). A score of
   1.000 on it means "on
   these known inputs the analyzers report exactly the right things", **not** "ReTrace is precise".
   Treat it as a regression gate, not as evidence of product quality. Per-class numbers rest on
@@ -77,6 +77,8 @@ mitigations all map to CWE-693 — and the full title is too brittle.
 | `pe32_unhardened.exe` / `pe32_hardened.exe` | 32-bit PE: DEP, ASLR, CFG, LoadConfig /GS cookie and SafeSEH table |
 | `pe_hardcoded_db_password.exe` | an ODBC connection string with a literal password, ODBC connect imported: one CWE-798 finding |
 | `pe_password_ui_label.exe` | anti-FP twin: "Password:" and other login-dialog strings, no value |
+| `pe_dotnet_il_only.exe` / `pe32_dotnet_il_only_no_aslr.exe` | IL-only .NET: /GS, CFG and SafeSEH do not apply (no native code); DEP, ASLR and the signature still do |
+| `pe_dotnet_mixed_mode.exe` | C++/CLI mixed mode: a CLR header without ILONLY is audited as native code |
 | `sys_minimal_driver.sys` | native subsystem, `ntoskrnl.exe` imports only: no user-mode finding may appear |
 | `elf_hardened` / `elf_unhardened` | PIE, NX via GNU_STACK, RELRO |
 | `elf_arm_hardened` / `elf_arm_unhardened` | the same on 32-bit ARM; the hardened one links the canary and FORTIFY, so silence is correct |
@@ -409,6 +411,21 @@ commit on all 21 trace fixtures: precision 0.941, recall 0.842 (1 FP: Defender's
 HIGH writable-directory load; 3 FN: Basic credentials and cleartext transport hidden by an
 OCSP-shaped first request on the same connection, and an FTP login hidden by a later AUTH TLS).
 After the fix round: 1.000 / 1.000, 19 true positives, 0 false positives.
+
+## Offline vulnerability detectors (W4-5)
+
+Six slices, each with a vulnerable/clean pair. Numbers are the new fixtures run against the
+analyzers before and after the slice.
+
+| slice | fixtures | before | after |
+|---|---|---|---|
+| 1. .NET silence | `pe_dotnet_il_only.exe`, `pe_dotnet_mixed_mode.exe`, `pe32_dotnet_il_only_no_aslr.exe` | 5 FP (/GS, CFG, SafeSEH on IL-only images), hardening precision 0.930 | 0 FP |
+
+**1. .NET silence.** `hardening.clr_header` reads the COM descriptor directory and believes it
+only when it is a whole COR20 header (`cb` = 72). With `COMIMAGE_FLAGS_ILONLY` set the image has
+no compiler-emitted native code, so /GS, CFG and SafeSEH are listed as not applicable (with the
+header's flags and file offset), never as absent; DEP, ASLR, high-entropy ASLR and the signature
+are audited as before. A mixed-mode (C++/CLI) assembly is audited as native code.
 
 ## Adding a fixture
 

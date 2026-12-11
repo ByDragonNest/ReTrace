@@ -356,6 +356,55 @@ def fixtures() -> List[Fixture]:
             tags=["negative", "mitigations", "pe32"],
         ),
 
+        # ---------------------------------------------------------------- .NET (W4-5 slice 1)
+        # csc writes HIGH_ENTROPY_VA | DYNAMICBASE | NX_COMPAT | NO_SEH and no LoadConfig. An
+        # IL-only assembly has no native code, so a missing /GS cookie, CFG or SafeSEH table is
+        # not a gap in it; a C++/CLI mixed-mode assembly has native code and is audited as such.
+        Fixture(
+            "pe_dotnet_il_only.exe",
+            _pe(synth.HIGH_ENTROPY_VA | synth.DYNAMIC_BASE | synth.NX_COMPAT | synth.NO_SEH,
+                imports={"mscoree.dll": ["_CorExeMain"]},
+                rdata=b"Invoice exported\x00",
+                clr=synth.CLRHeader(flags=synth.COMIMAGE_FLAGS_ILONLY)),
+            expected={"hardening/authenticode-signature"},
+            rationale="An IL-only .NET assembly (CLR header with COMIMAGE_FLAGS_ILONLY) with DEP, "
+                      "ASLR and high-entropy ASLR declared. Its machine code comes from the JIT, "
+                      "not from a C/C++ compiler, so the absent /GS cookie and CFG are not gaps: "
+                      "until W4-5 both were reported. Only the missing signature is a finding.",
+            arch="x86_64",
+            tags=["negative", "anti-fp", "mitigations", "dotnet"],
+        ),
+        Fixture(
+            "pe_dotnet_mixed_mode.exe",
+            _pe(synth.HIGH_ENTROPY_VA | synth.DYNAMIC_BASE | synth.NX_COMPAT | synth.NO_SEH,
+                imports={"mscoree.dll": ["_CorExeMain"]},
+                rdata=b"Invoice exported\x00",
+                clr=synth.CLRHeader(flags=0)),
+            expected={"hardening/stack-canary-gs", "hardening/control-flow-guard",
+                      "hardening/authenticode-signature"},
+            rationale="The same assembly built as C++/CLI mixed mode: the CLR header is there but "
+                      "COMIMAGE_FLAGS_ILONLY is clear, so the image carries native code and the "
+                      "absent /GS cookie and CFG are real gaps. A CLR header alone must not "
+                      "silence the native-code audit.",
+            pair="pe_dotnet_il_only.exe",
+            arch="x86_64",
+            tags=["mitigations", "dotnet"],
+        ),
+        Fixture(
+            "pe32_dotnet_il_only_no_aslr.exe",
+            _pe(synth.NX_COMPAT | synth.NO_SEH, machine=synth.MACHINE_I386,
+                imports={"mscoree.dll": ["_CorExeMain"]},
+                rdata=b"Invoice exported\x00",
+                clr=synth.CLRHeader(flags=synth.COMIMAGE_FLAGS_ILONLY)),
+            expected={"hardening/aslr-dynamicbase", "hardening/authenticode-signature"},
+            rationale="A 32-bit IL-only assembly (AnyCPU) without DYNAMICBASE: ASLR is a property "
+                      "of the image and its absence is still a finding, as is the signature. /GS, "
+                      "CFG and SafeSEH are native-code properties and stay silent; before W4-5 "
+                      "the three were reported.",
+            arch="x86",
+            tags=["anti-fp", "mitigations", "dotnet", "pe32"],
+        ),
+
         # ---------------------------------------------------------------- hardcoded secrets
         # Secret-shaped values are written as adjacent literals (tests/test_no_secret_literals.py).
         Fixture(

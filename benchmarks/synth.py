@@ -56,6 +56,11 @@ _IMAGE_FILE_LARGE_ADDRESS_AWARE = 0x0020
 _IMAGE_FILE_32BIT_MACHINE = 0x0100
 _IMAGE_DIRECTORY_ENTRY_IMPORT = 1
 _IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG = 10
+_IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR = 14
+
+#: IMAGE_COR20_HEADER.Flags: the image holds IL only (no native code). A C++/CLI mixed-mode
+#: assembly leaves it clear.
+COMIMAGE_FLAGS_ILONLY = 0x00000001
 
 _SCN_CODE = 0x60000020       # CODE | EXECUTE | READ
 _SCN_DATA = 0xC0000040       # INITIALIZED_DATA | READ | WRITE
@@ -82,6 +87,13 @@ class LoadConfig:
 
 
 @dataclass
+class CLRHeader:
+    """The CLR (COM descriptor) header of a .NET image: what the hardening audit reads is the
+    directory's presence and its `Flags` (`COMIMAGE_FLAGS_ILONLY` for an IL-only assembly)."""
+    flags: int = COMIMAGE_FLAGS_ILONLY
+
+
+@dataclass
 class PESpec:
     """What the fixture should look like to an analyzer."""
     dll_characteristics: int = FULLY_HARDENED
@@ -91,6 +103,7 @@ class PESpec:
     machine: int = MACHINE_AMD64     # MACHINE_I386 builds a PE32 (32-bit) image
     subsystem: int = SUBSYSTEM_WINDOWS_CUI
     load_config: Optional[LoadConfig] = None
+    clr: Optional[CLRHeader] = None
 
 
 def is_pe32(spec: PESpec) -> bool:
@@ -112,7 +125,8 @@ def build_pe(spec: PESpec) -> bytes:
     image_base = 0x400000 if pe32 else 0x140000000
 
     pe_off = 0x80
-    n_sections = len(sections) + (1 if idata else 0) + (1 if spec.load_config else 0)
+    n_sections = (len(sections) + (1 if idata else 0) + (1 if spec.load_config else 0)
+                  + (1 if spec.clr else 0))
     opt_size = 224 if pe32 else 240                          # 16 data directories either way
     headers_size = pe_off + 4 + 20 + opt_size + 40 * n_sections
     headers_size = _align(headers_size, _FILE_ALIGN)
@@ -139,6 +153,14 @@ def build_pe(spec: PESpec) -> bytes:
         body, load_config_size = _render_load_config(spec.load_config, rva, image_base, pe32)
         placed.append((Section(".lcfg", body, _SCN_RDATA), rva, raw))
         load_config_rva = rva
+        rva = _align(rva + len(body), _SECT_ALIGN)
+        raw += _align(len(body), _FILE_ALIGN)
+
+    clr_rva = clr_size = 0
+    if spec.clr:
+        body = _render_clr_header(spec.clr, rva)
+        placed.append((Section(".clr", body, _SCN_RDATA), rva, raw))
+        clr_rva, clr_size = rva, 72
         rva = _align(rva + len(body), _SECT_ALIGN)
         raw += _align(len(body), _FILE_ALIGN)
 
@@ -196,6 +218,7 @@ def build_pe(spec: PESpec) -> bytes:
     directories = [(0, 0)] * 16
     directories[_IMAGE_DIRECTORY_ENTRY_IMPORT] = (import_dir_rva, import_dir_size)
     directories[_IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG] = (load_config_rva, load_config_size)
+    directories[_IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR] = (clr_rva, clr_size)
     for entry in directories:
         opt += struct.pack("<II", *entry)
     assert len(opt) == opt_size, f"optional header is {len(opt)} bytes, expected {opt_size}"
@@ -250,6 +273,17 @@ def _render_load_config(cfg: LoadConfig, base_rva: int, image_base: int,
     # The handler table: RVAs inside .text, as /SAFESEH emits them.
     body += b"".join(struct.pack("<I", 0x1000 + 0x10 * i) for i in range(count))
     return body, size
+
+
+def _render_clr_header(clr: CLRHeader, base_rva: int) -> bytes:
+    """IMAGE_COR20_HEADER (72 bytes: cb, runtime 2.5, MetaData, Flags, EntryPointToken and six
+    empty directories), followed by a metadata root that is only its "BSJB" signature: enough for
+    a reader of the header, not a loadable assembly."""
+    metadata = b"BSJB" + b"\x00" * 28
+    head = struct.pack("<IHHIIII", 72, 2, 5, base_rva + 72, len(metadata), clr.flags,
+                       0x06000001) + b"\x00" * 48
+    assert len(head) == 72
+    return head + metadata
 
 
 class _ImportSection:

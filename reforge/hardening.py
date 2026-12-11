@@ -5,7 +5,7 @@ of any memory-corruption finding: a stack overflow is far more dangerous with no
 cookie and no DEP/ASLR. Produces a mitigations table + CWE findings for the gaps.
 """
 import struct
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 # PE DllCharacteristics bits
 _DYNAMICBASE = 0x0040      # ASLR
@@ -63,6 +63,40 @@ def elf_arch(data: bytes) -> str:
     return _ELF_ARCH.get(machine, UNKNOWN_ARCH)
 
 
+#: IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR (the CLR header of a .NET image) and the flag that says
+#: the image holds IL only. sizeof(IMAGE_COR20_HEADER) is 72; its `Flags` field is at offset 16.
+_COM_DESCRIPTOR = 14
+_COR20_SIZE = 72
+_COMIMAGE_FLAGS_ILONLY = 0x00000001
+#: Mitigations a compiler emits into NATIVE code. An IL-only assembly has none (the JIT, not the
+#: C/C++ compiler, produces its machine code), so their absence from its headers says nothing.
+_NATIVE_CODE_MITIGATIONS = ("Stack canary (/GS)", "Control Flow Guard", "SafeSEH")
+
+
+def clr_header(pe) -> Optional[Dict[str, Any]]:
+    """The CLR header of a .NET image, or None: {rva, offset, flags, il_only}.
+
+    Read by hand from the COM descriptor directory (not through pefile's .NET parser) and only
+    believed when it is whole and says it is a COR20 header (`cb` == 72): a stray directory entry
+    must not silence native-code findings."""
+    try:
+        entry = pe.OPTIONAL_HEADER.DATA_DIRECTORY[_COM_DESCRIPTOR]
+    except (AttributeError, IndexError):
+        return None
+    if not entry.VirtualAddress or entry.Size < _COR20_SIZE:
+        return None
+    try:
+        raw = pe.get_data(entry.VirtualAddress, _COR20_SIZE)
+        offset = pe.get_offset_from_rva(entry.VirtualAddress)
+    except Exception:  # noqa: BLE001 - an unmapped RVA is "no readable header"
+        return None
+    if len(raw) < _COR20_SIZE or struct.unpack_from("<I", raw, 0)[0] != _COR20_SIZE:
+        return None
+    flags = struct.unpack_from("<I", raw, 16)[0]
+    return {"rva": entry.VirtualAddress, "offset": offset, "flags": flags,
+            "il_only": bool(flags & _COMIMAGE_FLAGS_ILONLY)}
+
+
 # --------------------------------------------------------------------------
 def _audit_pe(data: bytes) -> Dict[str, Any]:
     import pefile
@@ -101,10 +135,25 @@ def _audit_pe(data: bytes) -> Dict[str, Any]:
     safeseh = (not is64) and (seh_count > 0 and seh_table != 0) and not (dc & _NO_SEH)
     no_seh = bool(dc & _NO_SEH)
 
+    # An IL-only .NET assembly has no native code: /GS, CFG and SafeSEH are properties of code a
+    # C/C++ compiler emitted, and their absence from its headers is not a gap. DEP, ASLR,
+    # high-entropy ASLR and the signature are properties of the image and are still audited.
+    # A mixed-mode (C++/CLI) assembly does not set the flag and is audited like any native image.
+    clr = clr_header(pe)
+    il_only = bool(clr and clr["il_only"])
+    not_applicable: List[Dict[str, str]] = []
+
     mit = []
     findings = []
 
     def add(present, label, detail_on, detail_off, sev, cwe):
+        if il_only and label in _NATIVE_CODE_MITIGATIONS:
+            not_applicable.append({
+                "name": label,
+                "reason": (f"IL-only .NET assembly (CLR header Flags=0x{clr['flags']:08X} at file "
+                           f"offset 0x{clr['offset']:X}): no native code was compiled into it, "
+                           "so this compiler mitigation does not apply.")})
+            return
         mit.append({"name": label, "present": present,
                     "detail": detail_on if present else detail_off})
         if not present:
@@ -137,7 +186,12 @@ def _audit_pe(data: bytes) -> Dict[str, Any]:
 
     profile = {"format": "PE", "arch": pe_arch(machine),
                "kind": "DLL" if is_dll else "EXE", "relocs_stripped": relocs_stripped}
-    return {"profile": profile, "mitigations": mit, "findings": findings}
+    if clr:
+        profile["managed"] = "IL-only .NET assembly" if il_only else "mixed-mode .NET assembly"
+    out = {"profile": profile, "mitigations": mit, "findings": findings}
+    if not_applicable:
+        out["not_applicable"] = not_applicable
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -292,6 +346,8 @@ def render(res: Dict[str, Any]) -> str:
          "| Mitigation | Status | Notes |", "|---|---|---|"]
     for m in res["mitigations"]:
         L.append(f"| {m['name']} | {'✅' if m['present'] else '❌'} | {m['detail']} |")
+    for m in res.get("not_applicable") or []:
+        L.append(f"| {m['name']} | n/a | {m['reason']} |")
     missing = [f for f in res["findings"]]
     gaps = res.get("coverage_gaps") or []
     L.append("")
