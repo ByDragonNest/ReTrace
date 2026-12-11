@@ -2958,16 +2958,39 @@ async def tool_log(pid: str):
     if not s:
         raise HTTPException(404, "project not found")
     log_ = list(getattr(s, "investigation_log", None) or [])
-    return {"log": await asyncio.to_thread(_tool_log_view, log_, s)}
+    return {"log": await asyncio.to_thread(_tool_log_view, log_, s, _redaction_inputs(s))}
 
 
-def _tool_log_view(entries: list, session) -> list:
+def _tool_log_view(entries: list, session, inputs: Optional[tuple] = None) -> list:
     """The tool log as the SPA shows it: each entry's arguments redacted (`Session.log_tool`
     stores them so since FU-C1's follow-up; a project saved before it holds them as the model
-    wrote them, so they are redacted here too). A copy: the stored log is not touched."""
+    wrote them, so they are redacted here too). A copy: the stored log is not touched.
+
+    The log only grows, so the entries already served are not redacted again (H1): the view is
+    kept per project in memory with the entries it was made from, and extended by the new ones.
+    It is made afresh when the redaction inputs change (`_redaction_inputs`) or when the log is
+    no longer the one the view was made from (cleared, replaced, reloaded)."""
     from .session import _logged_args
-    return [{**e, "args": _logged_args(e.get("args"), session)}
-            if isinstance(e, dict) and "args" in e else e for e in entries]
+
+    def view(e):
+        return ({**e, "args": _logged_args(e.get("args"), session)}
+                if isinstance(e, dict) and "args" in e else e)
+
+    if inputs is None:
+        inputs = _redaction_inputs(session)
+    memo = session.__dict__.get("_tool_log_memo")
+    src, out = [], []
+    if memo and memo[0] == inputs:
+        m_src, m_out = memo[1], memo[2]
+        n = len(m_src)
+        if n <= len(entries) and (n == 0 or (m_src[0] is entries[0]
+                                             and m_src[n - 1] is entries[n - 1])):
+            src, out = list(m_src), list(m_out)
+    for e in entries[len(src):]:
+        src.append(e)
+        out.append(view(e))
+    session.__dict__["_tool_log_memo"] = (inputs, src, out)
+    return list(out)
 
 
 @app.delete("/api/projects/{pid}")

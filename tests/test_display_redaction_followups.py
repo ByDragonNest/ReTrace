@@ -5,8 +5,10 @@
   export). The tool runs with the model's own arguments and the model's history keeps them. A
   project saved before this is served redacted by /toollog.
 * An approval card (`awaiting_approval`, the project's pending list) shows the arguments
-  redacted, except the declared run file, which stays exact beside the SHA-256 ReTrace read from
-  it. The approved call runs with the raw arguments.
+  redacted, except what the operator approves running: the executing payloads (a command line,
+  a script, code: `agent.APPROVAL_PAYLOAD_KEYS`, the SPA's payload rows) and the declared run
+  file, beside the SHA-256 ReTrace read from it. The approved call runs with the raw arguments.
+  A card that cannot be redacted is never shown: the call is refused without asking.
 * Redaction reads the one look-alike table (`textfold.CONFUSABLE`): a key spelled with Cyrillic,
   Cherokee or Armenian look-alikes is still a key.
 * A turn run directly with `agent_mode="team"` leaves the project in team mode (the agent pill).
@@ -27,7 +29,7 @@ from reforge.llm import ToolCall, TurnResult
 from reforge.session import Session
 
 SECRET = "Hunter2Secret!x"
-TOKEN = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcDEFghiJKLmnoPQRstuVWX"
+TOKEN = ("eyJhbGciOiJIUzI1NiJ9" ".eyJzdWIiOiIxMjM0NTY3ODkwIn0" ".abcDEFghiJKLmnoPQRstuVWX")
 
 
 @pytest.fixture()
@@ -130,6 +132,38 @@ def test_the_tool_log_route_serves_a_saved_projects_raw_arguments_redacted(tmp_p
     assert s.investigation_log[0]["args"]["token"] == TOKEN    # served as a copy, not rewritten
 
 
+def test_the_tool_log_view_redacts_each_entry_once(monkeypatch):
+    from reforge import server, session as session_mod
+
+    s = Session("dddd11112222", "memo")
+    for n in range(3):
+        s.log_tool("ghidra__xrefs", {"name": f"f{n}"}, "ok", False, None)
+    seen = []
+    real = session_mod._logged_args
+
+    def counting(args, sess):
+        seen.append(args)
+        return real(args, sess)
+
+    monkeypatch.setattr(session_mod, "_logged_args", counting)
+    first = server._tool_log_view(list(s.investigation_log), s)
+    assert len(seen) == 3 and [e["args"]["name"] for e in first] == ["f0", "f1", "f2"]
+    seen.clear()
+    assert server._tool_log_view(list(s.investigation_log), s) == first and seen == []
+    s.log_tool("ghidra__xrefs", {"name": "f3"}, "ok", False, None)
+    seen.clear()                              # the store-time redaction of the new entry
+    assert len(server._tool_log_view(list(s.investigation_log), s)) == 4 and len(seen) == 1
+    # Other redaction inputs (a secret ReTrace learned since): made afresh.
+    seen.clear()
+    server._tool_log_view(list(s.investigation_log), s, inputs=("changed",))
+    assert len(seen) == 4
+    # A log that is not the one the view was made from (reloaded): made afresh.
+    seen.clear()
+    s.investigation_log = [dict(e) for e in s.investigation_log]
+    server._tool_log_view(list(s.investigation_log), s, inputs=("changed",))
+    assert len(seen) == 4
+
+
 def test_the_raw_export_log_holds_no_argument_secret(env):
     from reforge import raw_export
 
@@ -165,7 +199,7 @@ def test_the_card_shows_redacted_arguments_the_exact_run_file_and_runs_the_raw_c
     (listed,) = view["approvals"]
     for shown in (card["args"], info["args"], listed["args"]):
         assert shown["binary"] == str(run_file)                # the file that runs, exact
-        assert shown["args"][0] == "--token" and TOKEN not in _flat(shown["args"])
+        assert shown["args"] == ["--token", TOKEN]              # what runs, in full (B2)
         assert shown["env"].startswith("API_KEY=") and SECRET not in shown["env"]
     ident = card["target_identity"]
     assert ident["run_file_arg"] == "binary"
@@ -177,14 +211,141 @@ def test_the_card_shows_redacted_arguments_the_exact_run_file_and_runs_the_raw_c
     assert SECRET not in _flat(s.investigation_log[-1]) and TOKEN not in _flat(s.investigation_log)
 
 
-def test_the_card_without_a_declared_run_file_redacts_every_leaf(env):
+def test_the_card_without_a_declared_run_file_redacts_every_other_leaf(env):
     s = Session("cccc11112222", "card")
     shown = agent.approval_card_args({"name": f"token={SECRET}", "n": 2}, s, None)
     assert shown == {"name": "token=[REDACTED]", "n": 2}
-    # A declared run file that is not text is redacted like any other value.
-    shown = agent.approval_card_args({"binary": [f"password={SECRET}"]}, s,
-                                     {"run_file_arg": "binary"})
-    assert SECRET not in _flat(shown)
+    # The declared run file is what the operator approves running: exact, whatever its type.
+    raw = {"binary": [f"password={SECRET}"], "name": f"token={SECRET}"}
+    shown = agent.approval_card_args(raw, s, {"run_file_arg": "binary"})
+    assert shown == {"binary": raw["binary"], "name": "token=[REDACTED]"}
+
+
+# --------------------------------------------------------------------------- 2b. executing payloads
+# Security review B2: redaction masks from a secret to the end of its value (the rest of the
+# line, a quoted string, a PEM block's following lines). On the card that hid what would run:
+# "--secret: [REDACTED]" was shown, "/install /quiet --wipe-db" ran. The executing payloads are
+# shown exactly as they run.
+PEM_HEAD = "-----BEGIN RSA PRIVATE" " KEY-----"
+PAYLOADS = {
+    "a secret's tail": ("args", "--config=prod.ini --secret: x /install /quiet --wipe-db"),
+    "a password then a command": ("command", "-p password;StartRun"),
+    "a quoted password": ("command", 'login password="x; StartRun" && del /q *'),
+    "a PEM block and the lines after it": ("script", PEM_HEAD + "\nMIIEowIBAAKCAQEAx7\n"
+                                           "StartRun()\nwipe()"),
+    "an argument list": ("args", ["tool.exe", "--secret: x", "/install", "--wipe-db"]),
+}
+
+
+def _ask(s, host, tool, raw):
+    """Run a gated call to its card with the session's own request_approval; deny it."""
+    async def scenario():
+        task = asyncio.ensure_future(agent._gated_mcp_call(s, host, ap.Registry(host), tool, raw))
+        for _ in range(2000):
+            if s.pending_info or task.done():
+                break
+            await asyncio.sleep(0.001)
+        if task.done():
+            return await task, None, None
+        (aid, info), = list(s.pending_info.items())
+        view = s.pending_view()
+        assert s.resolve_approval(aid, False)
+        return await task, dict(info), view
+
+    return asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("case", sorted(PAYLOADS))
+def test_the_card_shows_the_executing_payload_in_full(env, case):
+    key, payload = PAYLOADS[case]
+    s = _session(env)
+    host = ap.Host()
+    raw = {"target": s.target_path, key: payload, "env": f"API_KEY={SECRET}"}
+    out, info, view = _ask(s, host, "frida__trace_sinks", raw)
+    assert out.get("denied") and host.calls == []
+    card = next(e for e in _drain(s) if e["kind"] == "awaiting_approval")
+    for shown in (card["args"], info["args"], view["approvals"][0]["args"]):
+        assert shown[key] == payload                           # every character that would run
+        assert shown["target"] == s.target_path                # the declared run file
+        assert shown["env"].startswith("API_KEY=") and SECRET not in shown["env"]
+    # The SPA's "long command" warning counts the card's text, which is now the raw text.
+    text = payload if isinstance(payload, str) else json.dumps(payload)
+    shown_text = card["args"][key] if isinstance(payload, str) else json.dumps(card["args"][key])
+    assert len(shown_text) == len(text)
+
+
+def test_the_payload_keys_are_the_spas():
+    import re
+    from pathlib import Path
+
+    js = (Path(agent.__file__).parent / "web" / "app.js").read_text(encoding="utf-8")
+    block = js[js.index("const APPROVAL_PAYLOAD_KEYS"):]
+    block = block[:block.index("];") + 2]
+    spa = set(re.findall(r'\["([a-z_]+)",', block))
+    assert spa == set(agent.APPROVAL_PAYLOAD_KEYS)
+    # approvalCommand's own keys are among them.
+    assert {"command", "cmd"} <= spa
+
+
+# --------------------------------------------------------------------------- H3: fail closed
+@pytest.mark.parametrize("broken", ["approval_card_args", "redacted_args"])
+def test_a_card_that_cannot_be_redacted_is_never_shown_and_the_call_never_runs(env, monkeypatch,
+                                                                                broken):
+    s = _session(env)
+    host = ap.Host()
+    asked = []
+
+    async def ask(*a, **k):
+        asked.append(a)
+        return True
+
+    s.request_approval = ask
+
+    def boom(*a, **k):
+        raise RuntimeError("redaction failed")
+
+    monkeypatch.setattr(agent, broken, boom)
+    raw = {"target": s.target_path, "command": f"run --password {SECRET}"}
+    out = asyncio.run(agent._gated_mcp_call(s, host, ap.Registry(host), "frida__trace_sinks", raw))
+    assert out["is_error"] and not out["executed"] and out.get("card_redaction")
+    assert out["content"] == agent.CARD_REDACTION_REFUSAL
+    assert asked == [] and host.calls == []
+    events = _drain(s)
+    assert not any(e["kind"] == "awaiting_approval" for e in events)
+    result = next(e for e in events if e["kind"] == "tool_result")
+    assert result["is_error"] and result["text"] == agent.CARD_REDACTION_REFUSAL
+    assert SECRET not in _flat(events)
+    entry = s.investigation_log[-1]
+    assert entry["refused"] == "card_redaction" and entry["approved"] is None
+    assert SECRET not in _flat(entry)
+
+
+# --------------------------------------------------------------------------- H2: redacted once
+def test_a_gated_call_redacts_its_arguments_once(env, monkeypatch):
+    calls = []
+    real = agent.redacted_args
+
+    def counting(value, session=None, _depth=0):
+        if _depth == 0:
+            calls.append(1)
+        return real(value, session, _depth)
+
+    monkeypatch.setattr(agent, "redacted_args", counting)
+    s = _session(env)
+    host = ap.Host()
+    out, info, _view = _ask(s, host, "frida__trace_sinks",
+                            {"target": s.target_path, "env": f"API_KEY={SECRET}"})
+    assert out.get("denied") and info is not None
+    assert len(calls) == 1                     # the tool card, the card and the log share it
+    calls.clear()
+
+    async def yes(*a, **k):
+        return True
+
+    s.request_approval = yes
+    asyncio.run(agent._gated_mcp_call(s, host, ap.Registry(host), ap.READ, {"name": "main"}))
+    assert len(calls) == 1                     # the tool card and the log entry share it
+    assert s.investigation_log[-1]["args"] == {"name": "main"}
 
 
 # --------------------------------------------------------------------------- 3. one look-alike table

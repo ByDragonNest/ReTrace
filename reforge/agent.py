@@ -2223,20 +2223,47 @@ def redacted_args(value: Any, session: Any = None, _depth: int = 0) -> Any:
     return _evidence_redact(str(value), session)
 
 
+#: The arguments that are the text a gated call executes: a command line, a script, code, an
+#: expression, a payload. The approval card shows each in full, as the model wrote it (the SPA
+#: gives every one its own row, `APPROVAL_PAYLOAD_KEYS` in app.js, kept equal to this by a test).
+#: Redaction masks from a secret to the end of its value (the rest of the line, a quoted string,
+#: a PEM block's lines), so a redacted payload could hide what runs after it: `--secret: x
+#: /install --wipe-db` would read `--secret: [REDACTED]`. The analyst approves exactly this
+#: text, and the card never goes to a model.
+APPROVAL_PAYLOAD_KEYS = ("command", "cmd", "args", "argv", "script", "script_src", "source",
+                         "code", "expression", "expr", "apis", "payload", "input")
+
+
 def approval_card_args(args: Any, session: Any = None,
-                       target_identity: Optional[Dict[str, Any]] = None) -> Any:
+                       target_identity: Optional[Dict[str, Any]] = None,
+                       redacted: Any = None) -> Any:
     """A gated call's arguments as its approval card shows them (the `awaiting_approval` event
-    and the project's pending list): redacted like its tool card (`redacted_args`), except the
-    argument the tool's manifest declares as the file that runs (`run_file_arg` in the card's
-    identity block), which stays exactly as written: the operator approves running that file,
-    and the card pairs its name with the SHA-256 ReTrace read from it. For display only: the call
-    runs with the model's own arguments."""
-    shown = redacted_args(args, session)
+    and the project's pending list): redacted like its tool card (`redacted_args`; `redacted`, the
+    copy the caller already made), except what the operator approves running, which stays
+    exactly as written: the executing payloads (`APPROVAL_PAYLOAD_KEYS`) and the argument the
+    tool's manifest declares as the file that runs (`run_file_arg` in the card's identity block,
+    shown beside the SHA-256 ReTrace read from it). For display only: the call runs with the
+    model's own arguments."""
+    shown = redacted if redacted is not None else redacted_args(args, session)
+    if not isinstance(args, dict) or not isinstance(shown, dict):
+        return shown
+    shown = dict(shown)
+    exact = set(APPROVAL_PAYLOAD_KEYS)
     arg = (target_identity or {}).get("run_file_arg") if isinstance(target_identity, dict) else None
-    if (isinstance(arg, str) and isinstance(args, dict) and isinstance(shown, dict)
-            and isinstance(args.get(arg), str)):
-        shown[arg] = args[arg]
+    if isinstance(arg, str):
+        exact.add(arg)
+    for key in exact:
+        if key in args:
+            shown[key] = args[key]
     return shown
+
+
+#: What the model is told when the approval card could not be redacted: nothing is shown, so
+#: nothing is asked and nothing runs.
+CARD_REDACTION_REFUSAL = (
+    "Refused without asking: ReTrace could not prepare this call's approval card, so the "
+    "operator was not asked and nothing was run. Continue with what needs no approval, and "
+    "record what is still to check in missing_validation_steps.")
 
 
 class _LiveText:
@@ -2657,6 +2684,12 @@ def _withheld_args(args: Any) -> Dict[str, Any]:
     return {str(k)[:60]: "<withheld: refused at the path check>" for k in names[:20]}
 
 
+def _withheld_shown(args: Any) -> Any:
+    """Argument names only, for a display copy that could not be redacted."""
+    from .session import _withheld
+    return _withheld(args)
+
+
 def _refused(text: str, **extra: Any) -> Dict[str, Any]:
     return {"executed": False, "is_error": True, "content": text, "text": text,
             "evidence_id": None, "raw": None, **extra}
@@ -2896,6 +2929,7 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
     from . import team as _team
 
     shown = dict(display_args if display_args is not None else args)
+    shown_red: Any = None          # `shown` redacted, once, when the call is announced
     if not _team.tool_allowed(session, qualified):
         return _refused(f"{qualified} is outside your role's servers "
                         f"({', '.join((session.active_role or {}).get('servers', []))}). Report "
@@ -2953,7 +2987,15 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
                          _short(_log_redact(json.dumps(shown, default=str)), 200))
         content_log.debug("[%s] args(full)=%s", session.id,
                           _log_redact(json.dumps(args, default=str)))
-        await session.emit("tool_call", tool=qualified, args=redacted_args(shown, session),
+        # Redacted once: the tool card, the log entry and the approval card share this copy.
+        try:
+            shown_red = redacted_args(shown, session)
+        except Exception as exc:  # noqa: BLE001 - shown withheld, and never asked about
+            log.error("[%s] %s: arguments could not be redacted (%s)", session.id, qualified,
+                      type(exc).__name__)
+            shown_red = None
+        await session.emit("tool_call", tool=qualified,
+                           args=shown_red if shown_red is not None else _withheld_shown(shown),
                            gated=requires, risk=rclass)
 
     approved = None
@@ -2994,9 +3036,23 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
             # names it; never anything else the model wrote, never the project's target instead.
             card_name, identity = await asyncio.to_thread(card_run_file, session, qualified, args)
             run_version = await asyncio.to_thread(_run_file_version, session, qualified, args)
+        # Fail closed (H3): a card that cannot be redacted is never shown withheld for a
+        # decision; the call is refused without asking.
+        try:
+            if shown_red is None:
+                raise ValueError("the arguments could not be redacted")
+            card_args = approval_card_args(shown, session, identity or None, redacted=shown_red)
+        except Exception as exc:  # noqa: BLE001
+            log.error("[%s] ✋ %s refused: approval card not redactable (%s)", session.id,
+                      qualified, type(exc).__name__)
+            session.log_tool(qualified, _withheld_shown(args), CARD_REDACTION_REFUSAL, True, None,
+                             refused="card_redaction")
+            await session.emit("tool_result", tool=qualified, is_error=True,
+                               text=CARD_REDACTION_REFUSAL)
+            return _refused(CARD_REDACTION_REFUSAL, card_redaction=True)
         minutes = approval_timeout_minutes()
         approved = await session.request_approval(
-            qualified, shown, reason, risk_class=rclass,
+            qualified, shown, reason, risk_class=rclass, card_args=card_args,
             consequence=policy.consequence(rclass), risk_level=policy.risk_level(rclass),
             target_name=card_name,
             target_identity=identity or None,
@@ -3007,7 +3063,8 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
             text = APPROVAL_TIMEOUT_TEXT.format(minutes=_minutes_text(minutes))
             log.info("[%s] ⌛ no answer within %s: %s not run", session.id,
                      _minutes_text(minutes), qualified)
-            session.log_tool(qualified, args, text, True, None, refused="approval_timeout")
+            session.log_tool(qualified, args, text, True, None, refused="approval_timeout",
+                             redacted_args=shown_red if display_args is None else None)
             await session.emit("tool_result", tool=qualified, is_error=True, text=text)
             return _refused(text, approval_timeout=True)
         log.info("[%s] %s %s", session.id, "✓ approved" if approved else "✗ denied", qualified)
@@ -3024,7 +3081,8 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
                 session._exec_denials = int(getattr(session, "_exec_denials", 0) or 0) + 1
             session._approval_denials = int(getattr(session, "_approval_denials", 0) or 0) + 1
             text = "DENIED by operator. Action was not executed."
-            session.log_tool(qualified, args, text, True, False)
+            session.log_tool(qualified, args, text, True, False,
+                             redacted_args=shown_red if display_args is None else None)
             await session.emit("tool_result", tool=qualified, text=text, denied=True)
             return _refused(text, denied=True)
         # The wait may have been long. What was approved is checked again now (L1): the paths
@@ -3079,7 +3137,8 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
                 "evidence_id": None, "raw": res}
     _note_debugger_reading(session, host, qualified, res)
     session.log_tool(qualified, args, out_text, is_err, approved, duration_ms=tool_ms,
-                     truncated=bool(res.get("truncated")))
+                     truncated=bool(res.get("truncated")),
+                     redacted_args=shown_red if display_args is None else None)
     log.info("[%s] ← %s %s (%d char%s)", session.id, qualified, "ERR" if is_err else "ok",
              len(raw_text), ", truncated" if res.get("truncated") else "")
     content_log.debug("[%s] result(full)=%s", session.id, _log_redact(raw_text))

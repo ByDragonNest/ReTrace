@@ -358,9 +358,12 @@ class Session:
                                provenance: Optional[Dict[str, Any]] = None,
                                target_name: str = "",
                                target_identity: Optional[Dict[str, Any]] = None,
-                               timeout: Optional[float] = None) -> Optional[bool]:
+                               timeout: Optional[float] = None,
+                               card_args: Any = None) -> Optional[bool]:
         """Pause the turn until the operator decides: True approved, False denied, None when
-        nobody answered within `timeout` seconds (W25-4).
+        nobody answered within `timeout` seconds (W25-4). `card_args`: the arguments as the card
+        shows them, when the caller made that copy (`agent.approval_card_args`); otherwise it is
+        made here from `args`.
 
         The risk metadata travels with the event so the UI can present *informed* consent — which
         tool, which operation, on what target, why, and what approving it permits — instead of a
@@ -388,7 +391,8 @@ class Session:
         # tool card does, with the file that will run named exactly; the caller runs the call
         # with its own arguments, never with these.
         card = {"approval_id": approval_id, "tool": tool,
-                "args": _card_args(args, self, target_identity), "reason": reason,
+                "args": (card_args if card_args is not None
+                         else _card_args(args, self, target_identity)), "reason": reason,
                 "risk_class": risk_class, "consequence": consequence, "risk_level": risk_level,
                 "provenance": dict(provenance or {}),
                 **({"target_name": target_name} if target_name else {}),
@@ -480,7 +484,7 @@ class Session:
                  is_error: bool, approved: Optional[bool],
                  duration_ms: Optional[float] = None, refused: Optional[str] = None,
                  produced_by: Optional[str] = None, pasted: bool = False,
-                 truncated: bool = False) -> None:
+                 truncated: bool = False, redacted_args: Any = None) -> None:
         """Record one tool call. `duration_ms` is the time the tool itself took (not the wait for
         an operator's approval), when the caller measured it. `refused` names the rule that
         stopped the call before anyone was asked (`static_mode`, `denial_limit`): no operator
@@ -493,9 +497,11 @@ class Session:
 
         `args` is stored redacted (`agent.redacted_args`, as the call's tool card shows it): the
         log is read only to show and export the call (Tool log, palette, raw export). The tool
-        ran with the model's own arguments, and the model's history keeps them."""
+        ran with the model's own arguments, and the model's history keeps them.
+        `redacted_args`: that copy, when the caller already made it (the agent's gated call)."""
         entry = {
-            "ts": time.time(), "tool": tool, "args": _logged_args(args, self),
+            "ts": time.time(), "tool": tool,
+            "args": redacted_args if redacted_args is not None else _logged_args(args, self),
             "result_preview": (result or "")[:500], "is_error": is_error, "approved": approved,
         }
         if refused:
