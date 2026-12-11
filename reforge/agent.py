@@ -11,7 +11,7 @@ import secrets
 import time
 import traceback
 import unicodedata
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from . import config
 from . import sinks
@@ -2200,6 +2200,59 @@ def _log_redact(text: str) -> str:
     return redact(text)
 
 
+#: How deep `redacted_args` walks a tool call's arguments before it redacts the rest as one text.
+_DISPLAY_ARGS_DEPTH = 16
+
+
+def redacted_args(value: Any, session: Any = None, _depth: int = 0) -> Any:
+    """A tool call's arguments as the analyst is shown them (the `tool_call` event, the
+    transcript's tool card): every string leaf redacted with `_evidence_redact`. For display
+    only: the arguments the tool receives, the call signature and the model's history are the
+    model's own. Keys are kept (the tool's schema names them); a structure deeper than
+    `_DISPLAY_ARGS_DEPTH` is shown as its redacted JSON text."""
+    if isinstance(value, str):
+        return _evidence_redact(value, session)
+    if isinstance(value, (bool, int, float)) or value is None:
+        return value
+    if _depth >= _DISPLAY_ARGS_DEPTH:
+        return _evidence_redact(json.dumps(value, ensure_ascii=False, default=str), session)
+    if isinstance(value, dict):
+        return {k: redacted_args(v, session, _depth + 1) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redacted_args(v, session, _depth + 1) for v in value]
+    return _evidence_redact(str(value), session)
+
+
+class _LiveText:
+    """What one model step writes, on its way to the event stream (FU-C1).
+
+    A model's text can quote a secret it read in tool output, and the SPA draws every
+    `assistant_delta` as it arrives. A chunk cannot be redacted alone: a secret can span two
+    chunks, and the rule that masks it can need the text after it. So the step's chunks are kept
+    and released once, when the model call returns or raises, redacted whole with the same seam
+    as the role's report and the reloaded transcript (`_evidence_redact`). A call the analyst
+    stopped is dropped (`drop`): /api/stop has already closed the turn on the stream, and nothing
+    may follow its `done`. A local model already sends its text as one chunk; a streaming cloud
+    model's text appears per step, not per token."""
+
+    __slots__ = ("_session", "_emit", "_parts")
+
+    def __init__(self, session: Any, emit: Callable[[str], Awaitable[None]]):
+        self._session, self._emit, self._parts = session, emit, []
+
+    async def feed(self, text: str) -> None:
+        if text:
+            self._parts.append(str(text))
+
+    def drop(self) -> None:
+        self._parts = []
+
+    async def release(self) -> None:
+        raw, self._parts = "".join(self._parts), []
+        if raw:
+            await self._emit(_evidence_redact(raw, self._session))
+
+
 def _marker_survives(line: str) -> bool:
     """True when neither profile changes a frame marker line, whatever surrounds it."""
     probe = "password=\n" + line + "\npassword="
@@ -2884,7 +2937,8 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
                          _short(_log_redact(json.dumps(shown, default=str)), 200))
         content_log.debug("[%s] args(full)=%s", session.id,
                           _log_redact(json.dumps(args, default=str)))
-        await session.emit("tool_call", tool=qualified, args=shown, gated=requires, risk=rclass)
+        await session.emit("tool_call", tool=qualified, args=redacted_args(shown, session),
+                           gated=requires, risk=rclass)
 
     approved = None
     runs = execution.runs_target(rclass)
@@ -3026,11 +3080,13 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
     if not is_err and out_text.strip():
         server = qualified.split("__", 1)[0]
         first = out_text.strip().splitlines()[0][:200]
+        # The model's arguments, stored as evidence: redacted like the output (FU-C1).
         loc = {}
         if args.get("name"):
-            loc["function"] = str(args["name"])
+            loc["function"] = _evidence_redact(str(args["name"]), session)
         if args.get("address") or args.get("addr"):
-            loc["address"] = str(args.get("address") or args.get("addr"))
+            loc["address"] = _evidence_redact(str(args.get("address") or args.get("addr")),
+                                              session)
         ev = evidence.make(source=server, tool_name=qualified,
                            summary=f"{qualified}: {first}", raw=out_text,
                            location=loc, truncated=bool(res.get("truncated")))
@@ -3195,6 +3251,16 @@ async def _handle_wait_for_reload(session: Session, host, registry, tc: ToolCall
 
     session.awaiting_reload = True       # signals run_turn to end the turn cleanly
     verified = {"terminated": True, "not_needed": None}.get(check["status"], False)
+    # Who paused and on what (W3-5), on the event and on the project's record of the pause, so a
+    # tab that opens or reloads after the turn ended still shows what the analyst has to do.
+    # The model's words: redacted and capped before they are kept or shown, in the chat message
+    # too (FU-C1). `requested_at` identifies this pause, so a tab that restored it does not show
+    # the replayed event twice.
+    requester = getattr(session, "requester", None)
+    pause = {"reason": _pause_text(reason, session), "next_plan": _pause_text(plan, session),
+             "pause_kind": kind, "verified": verified, "requested_at": time.time(),
+             **(requester() if callable(requester) else {"role": None, "role_task": None})}
+    reason, plan = pause["reason"], pause["next_plan"]
     if kind == "operator_action":
         msg = f"⏸ **Waiting for you.** {reason}."
         if plan:
@@ -3212,14 +3278,6 @@ async def _handle_wait_for_reload(session: Session, host, registry, tc: ToolCall
         msg += ("\n\nReload/restart the target in x64dbg, then send me a message "
                 "(e.g. «reloaded») to have me continue the dynamic analysis.")
     log.info("[%s] ⏸ wait_for_reload accepted (%s, check %s)", session.id, kind, check["status"])
-    # Who paused and on what (W3-5), on the event and on the project's record of the pause, so a
-    # tab that opens or reloads after the turn ended still shows what the analyst has to do.
-    # The model's words: redacted and capped before they are kept or shown. `requested_at`
-    # identifies this pause, so a tab that restored it does not show the replayed event twice.
-    requester = getattr(session, "requester", None)
-    pause = {"reason": _pause_text(reason, session), "next_plan": _pause_text(plan, session),
-             "pause_kind": kind, "verified": verified, "requested_at": time.time(),
-             **(requester() if callable(requester) else {"role": None, "role_task": None})}
     session.pending_reload = dict(pause)
     await session.emit("awaiting_reload", **pause)
     await session.emit("assistant_delta", text="\n\n" + msg)
@@ -3248,7 +3306,8 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
         if tc.name == "delegate":
             # A delegation refused before it ran is drawn as a "not run" block (W3-8).
             await session.emit("tool_call", tool="delegate",
-                               args=args if isinstance(args, dict) else {}, gated=False, meta=True)
+                               args=redacted_args(args if isinstance(args, dict) else {}, session),
+                               gated=False, meta=True)
         await session.emit("tool_result", tool=tc.name, text=refusal, is_error=True, meta=True)
         return _llm_mod.tool_result(tc.id, refusal, True)
     if not isinstance(args, dict):
@@ -3268,13 +3327,15 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
         if tc.name == "delegate":
             # The SPA draws a refused delegation as a "not run" block, live as after a reload
             # (W3-8): it needs the call the refusal answers.
-            await session.emit("tool_call", tool="delegate", args=args, gated=False, meta=True)
+            await session.emit("tool_call", tool="delegate",
+                               args=redacted_args(args, session), gated=False, meta=True)
         await session.emit("tool_result", tool=tc.name, text=msg, is_error=True, meta=True)
         return {"id": tc.id, "content": msg, "is_error": True}
 
     if tc.name == "search_tools":
         await session.emit("status", text="Looking for the right tools\u2026", busy=True)
-        await session.emit("tool_call", tool="search_tools", args=args, gated=False, meta=True)
+        await session.emit("tool_call", tool="search_tools",
+                           args=redacted_args(args, session), gated=False, meta=True)
         text = await _handle_search(session, registry, args)
         await session.emit("tool_result", tool="search_tools", text=text, is_error=False, meta=True)
         return {"id": tc.id, "content": text, "is_error": False}
@@ -3282,7 +3343,8 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
     if tc.name == "delegate":
         from . import team as _team
         ctx = getattr(session, "_turn_ctx", None)
-        await session.emit("tool_call", tool="delegate", args=args, gated=False, meta=True)
+        await session.emit("tool_call", tool="delegate",
+                           args=redacted_args(args, session), gated=False, meta=True)
         if not ctx:
             text = "delegate is only available in team mode."
             await session.emit("tool_result", tool="delegate", text=text, is_error=True, meta=True)
@@ -3314,7 +3376,8 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
         return {"id": tc.id, "content": head + body, "is_error": False}
 
     if tc.name == "read_evidence":
-        await session.emit("tool_call", tool="read_evidence", args=args, gated=False, meta=True)
+        await session.emit("tool_call", tool="read_evidence",
+                           args=redacted_args(args, session), gated=False, meta=True)
         text, is_err = read_evidence(session, args)
         log.info("[%s] 📄 read_evidence -> %s (%d chars)", session.id, "ERR" if is_err else "ok",
                  len(text))
@@ -3364,7 +3427,8 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
 
     if tc.name == "attack_surface":
         await session.emit("status", text="Mapping the attack surface\u2026", busy=True)
-        await session.emit("tool_call", tool="attack_surface", args=args, gated=False, meta=True)
+        await session.emit("tool_call", tool="attack_surface",
+                           args=redacted_args(args, session), gated=False, meta=True)
         text = await _handle_attack_surface(session, args)
         await session.emit("tool_result", tool="attack_surface", text=text, is_error=False, meta=True)
         return {"id": tc.id, "content": text, "is_error": False}
@@ -3544,7 +3608,8 @@ async def _dispatch(session: Session, host: MCPHost, registry: ToolRegistry, tc:
             text, failed = await _handle_record_dataflow(session, args), False
         except DataflowIncomplete as exc:
             text, failed = str(exc), True
-        await session.emit("tool_call", tool="record_dataflow", args=args, gated=False, meta=True)
+        await session.emit("tool_call", tool="record_dataflow",
+                           args=redacted_args(args, session), gated=False, meta=True)
         await session.emit("tool_result", tool="record_dataflow", text=text, is_error=failed,
                            meta=True)
         return {"id": tc.id, "content": text, "is_error": failed}
@@ -3921,9 +3986,21 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
         # A call that raises or is cancelled keeps its provisional row (`MeteredCall.__exit__`):
         # the provider may have billed it. Every call that returns gets a row with its duration,
         # whether or not the provider reported tokens (a local server often does not).
-        with meter:
-            result = await llm.run(sys_prompt, view.messages, tools, _delta)
-            usage_row = meter.settle(getattr(result, "usage", None) or {})
+        # The step's text reaches the stream redacted, once the call returns or fails (_LiveText):
+        # the live copy is the copy a reload shows, and a role's is the copy its report keeps.
+        live = _LiveText(session, _delta)
+        try:
+            with meter:
+                result = await llm.run(sys_prompt, view.messages, tools, live.feed)
+                usage_row = meter.settle(getattr(result, "usage", None) or {})
+        except asyncio.CancelledError:
+            live.drop()                     # stopped: nothing after the stream's `done`
+            raise
+        finally:
+            try:
+                await live.release()
+            except Exception as exc:  # noqa: BLE001 - fail closed: the text is not shown
+                log.warning("[%s] step text not shown (%s)", session.id, type(exc).__name__)
         # The provider's own count of this request tightens the next steps' estimate (C1): the
         # view is fitted by characters, and decompiled C is denser than the default rate.
         llm_context.calibrate(session, provider_name,
