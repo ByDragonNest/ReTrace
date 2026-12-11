@@ -145,19 +145,21 @@ def bound(bundle: Dict[str, Any], provenance: Optional[Dict[str, Any]], location
 
     `provenance` is `{"tool_evidence": bool, "host_runtime": bool}` (see `intake.provenance`);
     None means a trusted origin and leaves the bundle alone. For an untrusted author the bundle is
-    an allow-list: the keys that can only lower the ceiling, `call_site` when `location` itself
-    names one, and `runtime_observed` when a cited host runtime record backs it. Everything else
-    (source/sink, reachability, dataflow, absent control, fingerprints, anti-FP corroboration
-    flags) is an assertion, whether it came from the candidate, a model-written `source_to_sink`
-    or a bundle stored before ADR 0007.
+    an allow-list: the keys that can only lower the ceiling, `call_site` and `code_site` when
+    `location` itself names an address, and `runtime_observed` when a cited host runtime record
+    backs it. Everything else (source/sink, reachability, dataflow, absent control,
+    fingerprints, anti-FP corroboration flags) is an assertion, whether it came from the
+    candidate, a model-written `source_to_sink` or a bundle stored before ADR 0007.
     """
     if provenance is None:
         return bundle, []
     src = dict(bundle or {})
     out = {k: v for k, v in src.items() if k in NON_PROMOTING_KEYS}
     why: List[str] = []
-    if src.get("call_site") and _PRECISE_LOC.search(location or ""):
-        out["call_site"] = src["call_site"]
+    if _PRECISE_LOC.search(location or ""):
+        for key in ("call_site", "code_site"):
+            if src.get(key):
+                out[key] = src[key]
     if src.get("runtime_observed"):
         if provenance.get("host_runtime"):
             out["runtime_observed"] = True

@@ -689,10 +689,22 @@ def search_path_findings(res: Dict[str, Any]) -> List[Dict[str, Any]]:
             "(service unit, cron entry, setuid bit, wrapper scripts)",
             "a planted library with the name of a DT_NEEDED entry is loaded from the unsafe "
             "directory: run `LD_DEBUG=libs` as that user and read the search order",
+            # glibc elf/dl-load.c (2.28 and later; read 2026-12-11 from the glibc master
+            # source). Secure mode filters only elements with a dynamic string token:
+            # `_dl_dst_substitute` empties an element whose $ORIGIN does not start it (alone or
+            # followed by '/'), and, for the executable's own RPATH/RUNPATH, one whose $ORIGIN
+            # expansion is not under a system library directory (`is_trusted_path_normalize`);
+            # `fillin_rpath` drops emptied elements. A token-free element, relative, empty or
+            # absolute, is kept as written (`fillin_rpath` and `decompose_rpath` do not test
+            # `__libc_enable_secure` on it; LD_LIBRARY_PATH is what secure mode ignores).
             "if the binary is set-user-ID, set-group-ID or has file capabilities (secure "
-            "execution, AT_SECURE): the loader restricts $ORIGIN there, and which of the "
-            "flagged elements it still honours depends on the C library and its version; an "
-            "absolute world-writable directory always applies",
+            "execution, AT_SECURE), the flagged elements still apply under glibc: its loader "
+            "keeps relative, empty and absolute RPATH/RUNPATH elements as written (it ignores "
+            "LD_LIBRARY_PATH, not these) and filters only $ORIGIN, which it drops unless it "
+            "starts the element and, in the executable's own path, unless it expands under a "
+            "system library directory (elf/dl-load.c, _dl_dst_substitute); a planted library "
+            "then runs with the program's elevated privileges. Other C libraries (musl) have their "
+            "own rules: check the one the target links",
         ],
         "recommendation": ("Link with -Wl,-rpath,'$ORIGIN/...' or absolute root-owned "
                            "directories only; drop relative, empty and /tmp-style elements "

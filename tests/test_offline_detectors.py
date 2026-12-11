@@ -416,6 +416,25 @@ def test_the_ioctl_lead_stays_a_hypothesis_after_admission(tmp_path):
     assert not admitted.get("antifp_fired")
     assert report_pt.bucket_of(admitted) == "unconfirmed"
     assert "## Kernel IOCTL surface" in res["report_markdown"]
+    # A dispatch compare is not a call site: the bundle and the reason say what was seen.
+    assert admitted["evidence_bundle"] == {"code_site": True}
+    assert any("code site located" in r for r in admitted["status_reasons"])
+    assert not any("call site" in r for r in admitted["status_reasons"])
+
+
+def test_code_site_places_a_lead_like_call_site_and_no_untrusted_author_can_assert_it():
+    from reforge.engine import adapter, intake
+    from reforge.engine import status as st
+    assert st.max_attainable({"evidence_bundle": {"code_site": True}})[0] == st.HYPOTHESIS
+    assert st.max_attainable({"evidence_bundle": {}})[0] == st.INDICATOR
+    # A candidate's own bundle is a claim: admission strips code_site as it strips call_site.
+    clean, notes = intake.strip_proof_fields({"evidence_bundle": {"code_site": True}})
+    assert "evidence_bundle" not in clean and any("code_site" in n for n in notes)
+    # Bounded for an untrusted author: kept only when the location itself names an address.
+    prov = {"tool_evidence": False, "host_runtime": False}
+    assert adapter.bound({"code_site": True}, prov, "cmp at RVA 0x1A2B")[0] == \
+        {"code_site": True}
+    assert adapter.bound({"code_site": True}, prov, "the dispatch routine")[0] == {}
 
 
 def test_the_driver_server_lists_the_engine_s_scan_with_the_compare_rva(tmp_path):
@@ -968,12 +987,45 @@ def test_api_set_prefixes_and_path_names_and_the_known_dll_list():
     assert ws.classify("C:\\tools\\x.dll") == ws.PATH_NAME
     assert ws.classify("..\\x.dll") == ws.PATH_NAME
     assert ws.classify("MSCTF.dll") == ws.classify("shcore.dll") == ws.KNOWN_DLL
-    for doubtful in ("crypt32.dll", "wintrust.dll", "bcrypt.dll", "cfgmgr32.dll"):
+    # In \KnownDlls on every published dump of the object directory (smss maps the registry
+    # DLLs' dependencies too): never searched, so never a candidate.
+    for mapped in ("CRYPT32.dll", "WINTRUST.dll", "bcryptPrimitives.dll", "ucrtbase.dll",
+                   "win32u.dll", "gdi32full.dll", "msvcp_win.dll"):
+        assert ws.classify(mapped) == ws.KNOWN_DLL, mapped
+    # In \KnownDlls on some builds only, or never: still candidates.
+    for doubtful in ("bcrypt.dll", "cfgmgr32.dll", "msasn1.dll", "profapi.dll", "powrprof.dll",
+                     "ncrypt.dll", "comctl32.dll"):
         assert ws.classify(doubtful) == ws.SEARCH_ORDER, doubtful
     surface = ws.load_surface(_surface_pe(imports={"kernel32.dll": ["CreateFileW"],
                                                    "C:\\tools\\x.dll": ["Run"]},
                                           delay_imports={}))
     assert surface["candidates"] == []
+
+
+def test_build_dependent_known_dlls_stay_candidates_with_a_validation_step():
+    from reforge import winsurface as ws
+    mixed = ws.load_surface(_surface_pe(imports={"kernel32.dll": ["CreateFileW"],
+                                                 "CRYPT32.dll": ["CertOpenStore"],
+                                                 "WINTRUST.dll": ["WinVerifyTrust"],
+                                                 "bcrypt.dll": ["BCryptGenRandom"],
+                                                 "VERSION.dll": ["GetFileVersionInfoW"]},
+                                        delay_imports={"PROFAPI.dll": ["X"]}))
+    assert {c["dll"] for c in mixed["candidates"]} == {"bcrypt.dll", "VERSION.dll",
+                                                        "PROFAPI.dll"}
+    finding, = ws.findings(mixed)
+    assert "CRYPT32" not in finding["evidence"] and "WINTRUST" not in finding["evidence"]
+    step = finding["missing_validation_steps"][-1]
+    assert step.startswith("bcrypt.dll, profapi.dll: mapped in \\KnownDlls on some Windows")
+    assert "VERSION" not in step and "Procmon" in step
+    # Without such a DLL the lead keeps its two steps: the note is not boilerplate.
+    plain, = ws.findings(ws.load_surface(_surface_pe()))
+    assert len(plain["missing_validation_steps"]) == 2
+    assert not any("KnownDlls" in s for s in plain["missing_validation_steps"])
+    # Only dependencies seen in \\KnownDlls on every dump are silent.
+    mapped = _surface_pe(imports={"kernel32.dll": ["CreateFileW"],
+                                  "CRYPT32.dll": ["CertOpenStore"],
+                                  "ucrtbase.dll": ["malloc"]}, delay_imports={})
+    assert ws.findings(ws.load_surface(mapped)) == []
 
 
 def test_dll_names_from_the_target_cannot_break_the_report_table():
@@ -999,7 +1051,11 @@ def test_runpath_text_is_one_line_and_origin_must_be_a_whole_component():
     assert "\n- unsafe" in hardening.render_search_paths(res)
     assert "`/tmp/a'b c`" in hardening.render_search_paths(res)
     assert "the binary" in finding["description"] and "executable" not in finding["description"]
-    assert any("AT_SECURE" in step for step in finding["missing_validation_steps"])
+    secure, = [step for step in finding["missing_validation_steps"] if "AT_SECURE" in step]
+    # glibc keeps token-free elements in secure mode and filters only $ORIGIN: the step must
+    # say the flagged (relative, /tmp) elements still apply, not leave it to the reader.
+    assert "still apply under glibc" in secure and "_dl_dst_substitute" in secure
+    assert "relative, empty and absolute" in secure and "LD_LIBRARY_PATH" in secure
 
 
 def test_a_clr_header_without_metadata_does_not_silence_native_mitigations(tmp_path):
