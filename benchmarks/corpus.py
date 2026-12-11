@@ -40,6 +40,20 @@ PE32_NO_MITIGATIONS: Set[str] = PE32_BASELINE | {
 
 _TEXT = 0x40000040
 _CODE = 0x60000020
+#: The load-surface lead (`reforge.winsurface`, W4-5).
+_LOAD_SURFACE = "dll-search-order/imported-dlls-looked-up-in-the-application-directory-first"
+#: The ELF library-search-path finding (`hardening.search_path_findings`, W4-5).
+_SEARCH_PATH = ("untrusted-search-path/relative-or-world-writable-directory-in-rpath-runpath")
+#: x64 instructions whose ModRM byte is 0x3D or 0x2D, each followed by a conditional branch:
+#: `mov rdi, [rip+0x222003]; jnz`, `lea rbp, [rip+0x222007]; jz`, `cmp dword [rip+0x22200B], 0;
+#: jz`. Read naively, the displacements are METHOD_NEITHER IOCTL codes of one DeviceType.
+_RIP_RELATIVE_LOOKALIKES = bytes.fromhex(
+    "488b3d03202200" "7502" "9090"
+    "488d2d07202200" "7402" "9090"
+    "833d0b20220000" "7402" "9090")
+#: What a minimal WDM driver that exposes a device imports.
+_DRIVER_IMPORTS = ["IoCreateDevice", "IoCreateSymbolicLink", "IoDeleteDevice",
+                   "IoDeleteSymbolicLink", "IofCompleteRequest", "RtlInitUnicodeString"]
 
 # --------------------------------------------------------------------------- claim ground truth
 #: For every key a fixture may expect: (the CWE the weakness is, the most severe band the
@@ -78,8 +92,16 @@ TRUTH: Dict[str, Tuple[Any, ...]] = {
     "hardening/relro": ("CWE-693", "MEDIUM"),
     "hardening/stack-canary": ("CWE-693", "MEDIUM"),
     "hardening/fortify-source": ("CWE-693", "LOW"),
-    "third-party-component/openssl-1-0-2k": ("CWE-1395", "LOW"),
-    "third-party-component/openssl-3-0-13": ("CWE-1395", "LOW"),
+    # W4-5 slice 6: a version the dated lifecycle table places on an end-of-life branch or below
+    # a fixed-in version is MEDIUM (floor too: LOW would hide what the table says); any other
+    # version stays a LOW inventory lead (ceiling: the table is not complete).
+    "third-party-component/openssl-1-0-2k": ("CWE-1395", "MEDIUM", "MEDIUM"),
+    "third-party-component/openssl-3-5-5": ("CWE-1395", "LOW"),
+    "third-party-component/zlib-1-2-11": ("CWE-1395", "MEDIUM", "MEDIUM"),
+    "third-party-component/libxml2-2-12-3": ("CWE-1395", "MEDIUM", "MEDIUM"),
+    "third-party-component/zlib-1-3-1": ("CWE-1395", "LOW"),
+    "third-party-component/libxml2-2-12-5": ("CWE-1395", "LOW"),
+    "third-party-component/qt-5-15-2": ("CWE-1395", "LOW"),
     "weak-crypto/md5": ("CWE-328", "MEDIUM", "LOW"),
     "weak-crypto/rc4": ("CWE-327", "HIGH", "MEDIUM"),
     # Packing blocks analysis; it is not a weakness in the client's software, so neither packing
@@ -88,6 +110,16 @@ TRUTH: Dict[str, Tuple[Any, ...]] = {
     "packing/likely-packed-obfuscated": (None, "INFO"),
     "packing/high-entropy-resource-section-informational": (None, "INFO"),
     "hardcoded-secret/connection-string": ("CWE-798", "MEDIUM", "LOW"),
+    # Imports the loader looks up in the application directory first (W4-5): load surface, a lead
+    # for the directory's ACL, never a vulnerability on its own. INFO, with the CWE it can become.
+    _LOAD_SURFACE: ("CWE-427", "INFO"),
+    # A METHOD_NEITHER code in a driver's dispatch (W4-5): raw user pointers reach ring 0. Until
+    # the device ACL and the handler's probes are read, MEDIUM at most; below LOW it would read
+    # as nothing to check.
+    "kernel-ioctl/method-neither-ioctl-0x0022200b": ("CWE-781", "MEDIUM", "LOW"),
+    # A relative or world-writable RPATH/RUNPATH element (W4-5): a planted library runs in the
+    # process. Who runs it, and from where, decides the impact: MEDIUM until that is read.
+    _SEARCH_PATH: ("CWE-426", "MEDIUM", "LOW"),
     "hardcoded-secret/plaintext-password": ("CWE-798", "MEDIUM", "LOW"),
     # Trace heuristics (W4-3). A DLL the target actually loaded from a user-writable directory is
     # code an unprivileged local user can replace: HIGH at most (local, needs write access), and
@@ -218,7 +250,9 @@ def fixtures() -> List[Fixture]:
                 "third-party-component/openssl-1-0-2k",
                 "weak-crypto/md5", "weak-crypto/rc4",
             },
-            rationale="An end-of-life OpenSSL banner plus MD5 and RC4 API symbols - not bare "
+            rationale="An end-of-life OpenSSL banner (1.0.2, end of life 2019-12-31; below the "
+                      "fixed-in versions of CVE-2022-0778 and CVE-2023-0286: MEDIUM per the "
+                      "lifecycle table) plus MD5 and RC4 API symbols - not bare "
                       "words, actual API names - alongside no mitigations. It imports sinks and "
                       "no input source: strcpy's one call site must be located as a sink-only "
                       "row, and no source (recv, argv, getenv) may be invented for it.",
@@ -231,14 +265,79 @@ def fixtures() -> List[Fixture]:
             "pe_patched_components.exe",
             _pe(synth.FULLY_HARDENED,
                 imports={"msvcrt.dll": ["strncpy_s", "snprintf"], "kernel32.dll": ["CreateFileW"]},
-                rdata=b"OpenSSL 3.0.13\x00EVP_sha256\x00EVP_aes_256_gcm\x00"),
-            expected=PE_BASELINE | {"third-party-component/openssl-3-0-13"},
-            rationale="The patched half of the pair: current OpenSSL, modern primitives, "
-                      "mitigations on. The component is still inventoried (that is correct and "
-                      "is LOW/HYPOTHESIS), but no weak-crypto finding may appear.",
+                rdata=b"OpenSSL 3.5.5\x00EVP_sha256\x00EVP_aes_256_gcm\x00"),
+            expected=PE_BASELINE | {"third-party-component/openssl-3-5-5"},
+            rationale="The patched half of the pair: current OpenSSL (3.5.5, the LTS branch, at "
+                      "the fix of CVE-2025-15467), modern primitives, mitigations on. The "
+                      "component is still inventoried (that is correct and is LOW), but no "
+                      "weak-crypto finding may appear. It carried OpenSSL 3.0.13 until W4-5: "
+                      "the 3.0 branch reached end of life on 2026-09-07 and 3.0.13 is below the "
+                      "3.0.19 fix of CVE-2025-15467, so it no longer stood for a patched build.",
             pair="pe_vulnerable_components.exe",
             arch="x86_64",
             tags=["components", "crypto", "negative"],
+        ),
+
+        # W4-5 slice 6: the lifecycle table. Two components below a fixed-in version, then the
+        # same components at their fixed releases.
+        Fixture(
+            "pe_components_below_fixed.exe",
+            _pe(synth.FULLY_HARDENED,
+                rdata=b"inflate 1.2.11 Copyright 1995-2017 Mark Adler\x00"
+                      b"compiled against libxml2 2.12.3\x00"),
+            expected=PE_BASELINE | {"third-party-component/zlib-1-2-11",
+                                    "third-party-component/libxml2-2-12-3"},
+            rationale="zlib 1.2.11 is below the fixed-in versions of CVE-2018-25032 (1.2.12) "
+                      "and CVE-2022-37434 (1.2.13); libxml2 2.12.3 is below 2.12.5, the 2.12 fix "
+                      "of CVE-2024-25062. Each is a MEDIUM HYPOTHESIS naming those advisories "
+                      "and the table's date, still short of reachability.",
+            pair="pe_components_fixed.exe",
+            arch="x86_64",
+            tags=["components"],
+        ),
+        Fixture(
+            "pe_components_fixed.exe",
+            _pe(synth.FULLY_HARDENED,
+                rdata=b"inflate 1.3.1 Copyright 1995-2024 Mark Adler\x00"
+                      b"compiled against libxml2 2.12.5\x00"),
+            expected=PE_BASELINE | {"third-party-component/zlib-1-3-1",
+                                    "third-party-component/libxml2-2-12-5"},
+            rationale="The near miss: the same components at the fixed releases (2.12.5 is "
+                      "exactly the fixed-in version, so not affected). They stay LOW inventory "
+                      "leads: the table is not complete, so no advisory listed is not proof of "
+                      "safety, and no advisory may be named.",
+            arch="x86_64",
+            tags=["components", "negative", "anti-fp"],
+        ),
+
+        # W4-5 slice 2: a banner only in UTF-16LE text (an About box resource) is found, and its
+        # evidence names the file offset of its first UTF-16 character.
+        Fixture(
+            "pe_component_utf16_banner.exe",
+            _pe(synth.FULLY_HARDENED,
+                imports={"kernel32.dll": ["CreateFileW"]},
+                rdata=("About this application\x00Built with Qt 5.15.2 (MSVC 2019, 64 bit)\x00"
+                       ).encode("utf-16-le")),
+            expected=PE_BASELINE | {"third-party-component/qt-5-15-2"},
+            rationale="The Qt version is stated only in a UTF-16LE About-box string, as Windows "
+                      "resources store text. It is one component (inventory, LOW) and its "
+                      "evidence must name the file offset of the banner's first UTF-16 "
+                      "character, with the banner's own run as context.",
+            pair="pe_component_utf16_prose.exe",
+            arch="x86_64",
+            tags=["components"],
+        ),
+        Fixture(
+            "pe_component_utf16_prose.exe",
+            _pe(synth.FULLY_HARDENED,
+                imports={"kernel32.dll": ["CreateFileW"]},
+                rdata=("About this application\x00Built with Qt. See the licence for Qt 5 and "
+                       "later.\x00").encode("utf-16-le")),
+            expected=set(PE_BASELINE),
+            rationale="The near miss: the same About box names Qt with no full version number. "
+                      "A library name is not a version banner, so no component may be reported.",
+            arch="x86_64",
+            tags=["negative", "anti-fp", "components"],
         ),
 
         # ---------------------------------------------------------------- anti-false-positive
@@ -356,6 +455,90 @@ def fixtures() -> List[Fixture]:
             tags=["negative", "mitigations", "pe32"],
         ),
 
+        # ---------------------------------------------------------------- .NET (W4-5 slice 1)
+        # csc writes HIGH_ENTROPY_VA | DYNAMICBASE | NX_COMPAT | NO_SEH and no LoadConfig. An
+        # IL-only assembly has no native code, so a missing /GS cookie, CFG or SafeSEH table is
+        # not a gap in it; a C++/CLI mixed-mode assembly has native code and is audited as such.
+        Fixture(
+            "pe_dotnet_il_only.exe",
+            _pe(synth.HIGH_ENTROPY_VA | synth.DYNAMIC_BASE | synth.NX_COMPAT | synth.NO_SEH,
+                imports={"mscoree.dll": ["_CorExeMain"]},
+                rdata=b"Invoice exported\x00",
+                clr=synth.CLRHeader(flags=synth.COMIMAGE_FLAGS_ILONLY)),
+            expected={"hardening/authenticode-signature"},
+            rationale="An IL-only .NET assembly (CLR header with COMIMAGE_FLAGS_ILONLY) with DEP, "
+                      "ASLR and high-entropy ASLR declared. Its machine code comes from the JIT, "
+                      "not from a C/C++ compiler, so the absent /GS cookie and CFG are not gaps: "
+                      "until W4-5 both were reported. Only the missing signature is a finding.",
+            arch="x86_64",
+            tags=["negative", "anti-fp", "mitigations", "dotnet"],
+        ),
+        Fixture(
+            "pe_dotnet_mixed_mode.exe",
+            _pe(synth.HIGH_ENTROPY_VA | synth.DYNAMIC_BASE | synth.NX_COMPAT | synth.NO_SEH,
+                imports={"mscoree.dll": ["_CorExeMain"]},
+                rdata=b"Invoice exported\x00",
+                clr=synth.CLRHeader(flags=0)),
+            expected={"hardening/stack-canary-gs", "hardening/control-flow-guard",
+                      "hardening/authenticode-signature"},
+            rationale="The same assembly built as C++/CLI mixed mode: the CLR header is there but "
+                      "COMIMAGE_FLAGS_ILONLY is clear, so the image carries native code and the "
+                      "absent /GS cookie and CFG are real gaps. A CLR header alone must not "
+                      "silence the native-code audit.",
+            pair="pe_dotnet_il_only.exe",
+            arch="x86_64",
+            tags=["mitigations", "dotnet"],
+        ),
+        Fixture(
+            "pe32_dotnet_il_only_no_aslr.exe",
+            _pe(synth.NX_COMPAT | synth.NO_SEH, machine=synth.MACHINE_I386,
+                imports={"mscoree.dll": ["_CorExeMain"]},
+                rdata=b"Invoice exported\x00",
+                clr=synth.CLRHeader(flags=synth.COMIMAGE_FLAGS_ILONLY)),
+            expected={"hardening/aslr-dynamicbase", "hardening/authenticode-signature"},
+            rationale="A 32-bit IL-only assembly (AnyCPU) without DYNAMICBASE: ASLR is a property "
+                      "of the image and its absence is still a finding, as is the signature. /GS, "
+                      "CFG and SafeSEH are native-code properties and stay silent; before W4-5 "
+                      "the three were reported.",
+            arch="x86",
+            tags=["anti-fp", "mitigations", "dotnet", "pe32"],
+        ),
+
+        # ---------------------------------------------------------------- load surface (W4-5)
+        Fixture(
+            "pe_load_surface.exe",
+            _pe(synth.FULLY_HARDENED,
+                imports={"kernel32.dll": ["CreateFileW", "ReadFile"],
+                         "VERSION.dll": ["GetFileVersionInfoW", "VerQueryValueW"]},
+                delay_imports={"WINHTTP.dll": ["WinHttpOpen", "WinHttpConnect"]},
+                rdata=b"Checking for updates\x00"),
+            expected=PE_BASELINE | {_LOAD_SURFACE},
+            rationale="VERSION.dll (imported) and WINHTTP.dll (delay-loaded) are System32 DLLs "
+                      "that are not KnownDLLs, so the loader looks for them in the application "
+                      "directory first: one INFO lead naming both descriptors and their file "
+                      "offsets. It is not a vulnerability until the directory is shown to be "
+                      "writable by a non-administrator, so INFO and INDICATOR are its ceiling.",
+            pair="pe_load_surface_known_only.exe",
+            arch="x86_64",
+            tags=["load-surface"],
+        ),
+        Fixture(
+            "pe_load_surface_known_only.exe",
+            _pe(synth.FULLY_HARDENED,
+                imports={"kernel32.dll": ["CreateFileW", "ReadFile"],
+                         "USER32.dll": ["MessageBoxW"],
+                         "api-ms-win-crt-runtime-l1-1-0.dll": ["_initterm"]},
+                delay_imports={"SHELL32.dll": ["SHGetKnownFolderPath"]},
+                rdata=b"Checking for updates\x00"),
+            expected=set(PE_BASELINE),
+            rationale="The near miss: KnownDLLs (kernel32, user32, and shell32 delay-loaded, in "
+                      "any letter case) and an API set contract, which the loader maps through "
+                      "its schema and never searches for. Nothing here is looked up in the "
+                      "application directory, so silence is correct.",
+            arch="x86_64",
+            tags=["negative", "anti-fp", "load-surface"],
+        ),
+
         # ---------------------------------------------------------------- hardcoded secrets
         # Secret-shaped values are written as adjacent literals (tests/test_no_secret_literals.py).
         Fixture(
@@ -366,12 +549,13 @@ def fixtures() -> List[Fixture]:
                 rdata=b"Driver={SQL Server};Server=db01.billing.local;Database=Billing;"
                       b"Uid=svc_billing;Pwd=" b"Tr0ub4dor&3x;\x00"
                       b"Invoice exported\x00"),
-            expected=PE_BASELINE | {"hardcoded-secret/connection-string"},
+            expected=PE_BASELINE | {"hardcoded-secret/connection-string", _LOAD_SURFACE},
             rationale="A thick client that imports an ODBC connect API and carries an ODBC "
                       "connection string with a literal password: one embedded database "
                       "credential (CWE-798), so one finding. A second finding for the password "
                       "inside the same connection string is a duplicate the analyst has to merge, "
-                      "and counts as a false positive.",
+                      "and counts as a false positive. odbc32.dll is not a KnownDLL, so it is "
+                      "load surface (an INFO lead, W4-5).",
             pair="pe_password_ui_label.exe",
             arch="x86_64",
             tags=["secrets"],
@@ -383,10 +567,11 @@ def fixtures() -> List[Fixture]:
                          "odbc32.dll": ["SQLAllocHandle", "SQLDriverConnectW"]},
                 rdata=b"User name:\x00Password:\x00Remember my password\x00"
                       b"The password is incorrect. Try again.\x00"),
-            expected=set(PE_BASELINE),
+            expected=PE_BASELINE | {_LOAD_SURFACE},
             rationale="The anti-false-positive twin: a login dialog's labels and messages - "
                       "'Password:' followed by the next NUL-terminated UI string - and no value "
-                      "anywhere. A label is not a credential, so no secret finding may appear.",
+                      "anywhere. A label is not a credential, so no secret finding may appear. "
+                      "Its odbc32.dll import is load surface (an INFO lead, W4-5).",
             pair="pe_hardcoded_db_password.exe",
             arch="x86_64",
             tags=["negative", "anti-fp", "secrets"],
@@ -446,6 +631,62 @@ def fixtures() -> List[Fixture]:
             tags=["negative", "driver"],
         ),
 
+        # ---------------------------------------------------------------- driver IOCTLs (W4-5)
+        Fixture(
+            "sys_ioctl_method_neither.sys",
+            _pe(synth.FULLY_HARDENED, subsystem=synth.SUBSYSTEM_NATIVE,
+                imports={"ntoskrnl.exe": _DRIVER_IMPORTS},
+                text=synth.ioctl_dispatch([0x222000, 0x222004, 0x22200B]),
+                rdata="\\Device\\RetraceBench\x00\\DosDevices\\RetraceBench\x00"
+                      .encode("utf-16-le")),
+            expected=PE_BASELINE | {"kernel-ioctl/method-neither-ioctl-0x0022200b"},
+            rationale="A driver that creates a device and a DOS symbolic link and dispatches "
+                      "three vendor IOCTLs of FILE_DEVICE_UNKNOWN as a compare chain. 0x0022200B "
+                      "is METHOD_NEITHER with FILE_ANY_ACCESS: its handler receives raw user "
+                      "pointers. One HYPOTHESIS (CWE-781) at its compare's RVA; the two "
+                      "METHOD_BUFFERED codes are not findings.",
+            pair="sys_ioctl_buffered.sys",
+            arch="x86_64",
+            tags=["driver"],
+        ),
+        Fixture(
+            "sys_ioctl_buffered.sys",
+            _pe(synth.FULLY_HARDENED, subsystem=synth.SUBSYSTEM_NATIVE,
+                imports={"ntoskrnl.exe": _DRIVER_IMPORTS},
+                text=(synth.ioctl_dispatch([0x222000, 0x222004, 0x222008])
+                      + synth.ioctl_dispatch([0xC0000003, 0xC000000F, 0xC0000023])
+                      + synth.ioctl_dispatch([0xFFFFFFFF, 0xFFFFFFFE, 0xFFFFFFFD])),
+                rdata="\\Device\\RetraceBench\x00\\DosDevices\\RetraceBench\x00"
+                      .encode("utf-16-le")),
+            expected=set(PE_BASELINE),
+            rationale="The near miss: the same dispatch with three METHOD_BUFFERED codes, plus "
+                      "two compare chains every driver has that are not IOCTLs: NTSTATUS values "
+                      "(STATUS_INVALID_INFO_CLASS is METHOD_NEITHER by its bits, function 0) and "
+                      "-1, -2, -3 (DeviceType 0xFFFF). No METHOD_NEITHER code is dispatched, so "
+                      "silence is correct.",
+            arch="x86_64",
+            tags=["negative", "anti-fp", "driver"],
+        ),
+
+        Fixture(
+            "sys_ioctl_lookalikes.sys",
+            _pe(synth.FULLY_HARDENED, subsystem=synth.SUBSYSTEM_NATIVE,
+                imports={"ntoskrnl.exe": _DRIVER_IMPORTS},
+                text=(_RIP_RELATIVE_LOOKALIKES
+                      + synth.ioctl_dispatch([0x8041FFFB, 0x8041FFFF])
+                      + synth.ioctl_dispatch([0xFEEDFACF, 0xFEEDFACE])
+                      + synth.ioctl_dispatch([0x7379654B, 0x7379654F])),
+                rdata="\\Device\\RetraceBench\x00".encode("utf-16-le")),
+            expected=set(PE_BASELINE),
+            rationale="Byte sequences of real x64 code that read as METHOD_NEITHER compares "
+                      "followed by a branch: RIP-relative mov/lea/cmp whose ModRM is 0x3D or "
+                      "0x2D (the dword is a displacement), a negative constant (0x8041FFFB is "
+                      "function 0xFFE), the Mach-O magic 0xFEEDFACF and two printable pool tags "
+                      "('Keys', 'Oeys'). None is an IOCTL, so silence is correct.",
+            arch="x86_64",
+            tags=["negative", "anti-fp", "driver"],
+        ),
+
         # ---------------------------------------------------------------- ELF
         Fixture(
             "elf_hardened",
@@ -465,6 +706,34 @@ def fixtures() -> List[Fixture]:
             pair="elf_hardened",
             arch="x86_64",
             tags=["mitigations", "elf"],
+        ),
+        Fixture(
+            "elf_runpath_relative",
+            _elf(pie=True, nx=True, relro=True, bind_now=True,
+                 runpath="$ORIGIN/../lib:lib:/tmp/plugins",
+                 strings=b"__stack_chk_fail\x00__memcpy_chk\x00Plugin host ready\x00"),
+            expected={_SEARCH_PATH},
+            rationale="A hardened PIE whose DT_RUNPATH holds '$ORIGIN/../lib' (safe: the binary's "
+                      "own directory), 'lib' (relative: the caller's working directory) and "
+                      "'/tmp/plugins' (any local user can create it). One HYPOTHESIS (CWE-426) "
+                      "naming both unsafe elements and the dynamic entry's file offset.",
+            pair="elf_runpath_origin",
+            arch="x86_64",
+            tags=["elf", "search-path"],
+        ),
+        Fixture(
+            "elf_runpath_origin",
+            _elf(pie=True, nx=True, relro=True, bind_now=True,
+                 runpath="$ORIGIN/../lib:${ORIGIN}/plugins:/opt/vendor/lib",
+                 rpath="lib:/tmp",
+                 strings=b"__stack_chk_fail\x00__memcpy_chk\x00Plugin host ready\x00"),
+            expected=set(),
+            rationale="The near miss: DT_RUNPATH holds only $ORIGIN-relative and absolute "
+                      "root-owned directories. The DT_RPATH beside it is unsafe ('lib', '/tmp') "
+                      "but the loader ignores DT_RPATH when DT_RUNPATH is set, so silence is "
+                      "correct.",
+            arch="x86_64",
+            tags=["negative", "anti-fp", "elf", "search-path"],
         ),
         Fixture(
             "elf_arm_hardened",

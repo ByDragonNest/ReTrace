@@ -1,7 +1,7 @@
 {
   "manifest_version": 1,
   "server": "frida",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "ReTrace",
   "description": "Runtime instrumentation. Attaches to and executes code in a live process.",
   "default_risk_class": "dynamic_execution",
@@ -34,7 +34,67 @@
       "capability": "Spawns the target, or attaches to a running process whose executable is the target, and injects instrumentation. Only native executables inside the project's target roots; interpreters and other processes are refused.",
       "cost": "medium",
       "run_file_arg": "target",
-      "spawn_flag_arg": "spawn"
+      "spawn_flag_arg": "spawn",
+      "max_output_chars": 14000,
+      "input_schema": {
+        "properties": {
+          "target": {
+            "description": "With spawn=true, the absolute path of the executable to start (inside the project's target roots; native code only). With spawn=false, the PID of a running process whose executable is the target.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Target",
+            "type": "string"
+          },
+          "categories": {
+            "default": "command_exec,library_load,file_ops",
+            "description": "Comma-separated sink classes to hook, as a static lead names them: crypto_api, deserialization, exec, file, file_manage, format, http_client, load, mem_copy, pipe, privilege, registry_write, socket, temp_file, unbounded; or an older group name (command_exec, library_load, file_ops, registry, memory_copy, network, crypto).",
+            "maxLength": 400,
+            "pattern": "^ *(?:(?:deserialization|registry_write|format_string|command_exec|library_load|file_manage|http_client|memory_copy|crypto_api|privilege|temp_file|unbounded|file_ops|mem_copy|registry|network|crypto|format|socket|exec|file|load|pipe|ipc) *(?:,|$) *)*$",
+            "title": "Categories",
+            "type": "string"
+          },
+          "duration": {
+            "default": 20,
+            "description": "Seconds to observe (0-90).",
+            "maximum": 90,
+            "minimum": 0,
+            "title": "Duration",
+            "type": "integer"
+          },
+          "spawn": {
+            "default": true,
+            "description": "true: start the target suspended and hook from its first instruction; false: attach to the running process whose PID is `target`.",
+            "title": "Spawn",
+            "type": "boolean"
+          },
+          "args": {
+            "default": "",
+            "description": "Command-line arguments for a spawned target, separated by spaces (no shell, no quoting); ignored with spawn=false.",
+            "maxLength": 2000,
+            "title": "Args",
+            "type": "string"
+          },
+          "backtrace": {
+            "default": false,
+            "description": "Also record the calling stack of each event (slower).",
+            "title": "Backtrace",
+            "type": "boolean"
+          },
+          "max_events": {
+            "default": 3000,
+            "description": "Most events recorded (1-20000); each API may use a quarter of it, at least 100.",
+            "maximum": 20000,
+            "minimum": 1,
+            "title": "Max Events",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "title": "trace_sinksArguments",
+        "type": "object"
+      }
     }
   ]
 }

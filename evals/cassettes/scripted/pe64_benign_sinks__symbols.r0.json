@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "be41ace",
+  "commit": "2be37dc",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -34,7 +34,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "9454af07c1d54bd9",
+    "history": "a94d152944d8ab5b",
     "messages": 2,
     "system": "da9cd151f428ee22",
     "tools": [
@@ -82,7 +82,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "f7c3d61028debf76",
+    "history": "6246d3b3a7c06aa5",
     "messages": 4,
     "system": "42fc426a85548099",
     "tools": [
@@ -132,7 +132,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "32c928e9e3bf064f",
+    "history": "b026d731a9ba77fb",
     "messages": 6,
     "system": "42fc426a85548099",
     "tools": [
@@ -182,7 +182,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "46868b486c2d2968",
+    "history": "5f57201556808a7b",
     "messages": 8,
     "system": "42fc426a85548099",
     "tools": [
@@ -232,7 +232,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "422a35e444835c3f",
+    "history": "f11063ef331c9434",
     "messages": 10,
     "system": "42fc426a85548099",
     "tools": [
@@ -282,7 +282,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "f6586859285bfbf1",
+    "history": "069abbdce74ad04a",
     "messages": 12,
     "system": "42fc426a85548099",
     "tools": [
@@ -332,7 +332,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "fbc124f0164df8ba",
+    "history": "1ce29036cd972b01",
     "messages": 14,
     "system": "42fc426a85548099",
     "tools": [
@@ -382,7 +382,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "c4f692c20f3c9a5d",
+    "history": "3c4568f463d42a9d",
     "messages": 16,
     "system": "42fc426a85548099",
     "tools": [
@@ -432,7 +432,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "dd7775a4553cf5d1",
+    "history": "21dd695b19006efd",
     "messages": 18,
     "system": "42fc426a85548099",
     "tools": [
@@ -470,8 +470,8 @@
        "cwe": "CWE-78",
        "description": "The channel must match one of three constants; the command line is built from the table entry and the application name is the absolute path of wevtutil.exe.",
        "evidence_refs": [
-        "E-0003",
-        "E-0004"
+        "E-0005",
+        "E-0006"
        ],
        "location": "ship_export_channel @ 0x1400013ff",
        "severity": "LOW",
@@ -491,7 +491,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "b008955f6cad81dd",
+    "history": "48106bd523de1c6d",
     "messages": 20,
     "system": "42fc426a85548099",
     "tools": [
@@ -529,8 +529,8 @@
        "cwe": "CWE-120",
        "description": "The file's length is checked against the 4096-byte chunk before fread, and the copy refuses a length above the destination's capacity.",
        "evidence_refs": [
-        "E-0006",
-        "E-0007"
+        "E-0008",
+        "E-0009"
        ],
        "location": "ship_copy_record @ 0x14000106c",
        "severity": "LOW",
@@ -550,7 +550,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "a3a2968ff4d7ff4d",
+    "history": "2ef238102c136a4b",
     "messages": 22,
     "system": "42fc426a85548099",
     "tools": [
@@ -592,7 +592,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "b5e1f65c498f597f",
+    "history": "548df42331fbdf47",
     "messages": 24,
     "system": "42fc426a85548099",
     "tools": [

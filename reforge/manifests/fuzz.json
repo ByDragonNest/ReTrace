@@ -1,7 +1,7 @@
 {
   "manifest_version": 1,
   "server": "fuzz",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "ReTrace",
   "description": "Crash triage (runs the target on crash inputs) and fuzzing-corpus hygiene.",
   "default_risk_class": "safe_read",
@@ -39,7 +39,47 @@
       "capability": "Runs the target binary on one crash input (under gdb/cdb when present) and classifies the fault. The binary must live in the project workspace or a configured target root.",
       "cost": "medium",
       "timeout_seconds": 330,
-      "run_file_arg": "binary"
+      "run_file_arg": "binary",
+      "max_output_chars": 14000,
+      "input_schema": {
+        "properties": {
+          "binary": {
+            "description": "Absolute path of the target executable to run (inside the project workspace, external_roots or REFORGE_TARGET_ROOTS).",
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Binary",
+            "type": "string"
+          },
+          "crash_file": {
+            "description": "Absolute path of one crash input (inside the same roots).",
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Crash File",
+            "type": "string"
+          },
+          "args_template": {
+            "default": "@@",
+            "description": "The target's arguments, space-separated, with @@ where the crash file's path goes (AFL convention); '-' feeds the input on stdin instead.",
+            "maxLength": 1000,
+            "title": "Args Template",
+            "type": "string"
+          },
+          "timeout": {
+            "default": 30,
+            "description": "Seconds one run of the target may take (1-300).",
+            "maximum": 300,
+            "minimum": 1,
+            "title": "Timeout",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "binary",
+          "crash_file"
+        ],
+        "title": "triage_crashArguments",
+        "type": "object"
+      }
     }
   ]
 }

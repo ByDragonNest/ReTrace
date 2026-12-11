@@ -5,7 +5,7 @@ of any memory-corruption finding: a stack overflow is far more dangerous with no
 cookie and no DEP/ASLR. Produces a mitigations table + CWE findings for the gaps.
 """
 import struct
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 # PE DllCharacteristics bits
 _DYNAMICBASE = 0x0040      # ASLR
@@ -19,11 +19,13 @@ _RELOCS_STRIPPED = 0x0001  # FILE_HEADER.Characteristics
 _FILE_DLL = 0x2000
 
 
-def _f(name, sev, status, cwe, desc, reco=None):
+def _f(name, sev, status, cwe, desc, reco=None, evidence="", location=""):
+    """A missing-mitigation finding. `evidence` says what was read and where (the field, its
+    value and its file offset, or the program header); `location` names the structure."""
     return {"title": name, "severity": sev, "status": status, "vuln_type": "hardening",
             "cwe": cwe, "evidence_source": "binary headers", "evidence_type": "mitigation flags",
-            "location": "PE/ELF headers (DllCharacteristics / LoadConfig)",
-            "evidence": "Security flag absent from the binary's headers (checksec).",
+            "location": location or "PE/ELF headers",
+            "evidence": evidence or "Security flag absent from the binary's headers (checksec).",
             "description": f"{name}: the mitigation does not appear to be active in the analyzed binary.",
             "plain": ("This is a standard security protection that this program has not enabled. By "
                       "itself it is not a hole, but it is like leaving a door without a deadbolt: if "
@@ -63,6 +65,70 @@ def elf_arch(data: bytes) -> str:
     return _ELF_ARCH.get(machine, UNKNOWN_ARCH)
 
 
+#: IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR (the CLR header of a .NET image) and the flag that says
+#: the image holds IL only. sizeof(IMAGE_COR20_HEADER) is 72; its `Flags` field is at offset 16.
+_COM_DESCRIPTOR = 14
+_COR20_SIZE = 72
+_COMIMAGE_FLAGS_ILONLY = 0x00000001
+_METADATA_SIGNATURE = b"BSJB"
+#: Mitigations a compiler emits into NATIVE code. An IL-only assembly has none (the JIT, not the
+#: C/C++ compiler, produces its machine code), so their absence from its headers says nothing.
+_NATIVE_CODE_MITIGATIONS = ("Stack canary (/GS)", "Control Flow Guard", "SafeSEH")
+
+
+def _at(offset: Optional[int]) -> str:
+    """` at file offset 0x..`, or nothing when the offset is not known. Never `@ 0x..`: a
+    location ending in `@ <address>` reads as a call site (`leads.callsite_of`)."""
+    return f" at file offset 0x{offset:X}" if offset is not None else ""
+
+
+def _field_offset(structure, field: str) -> Optional[int]:
+    try:
+        return structure.get_field_absolute_offset(field)
+    except Exception:  # noqa: BLE001 - a structure pefile could not place
+        return None
+
+
+def _struct_offset(structure) -> Optional[int]:
+    try:
+        return structure.get_file_offset()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def clr_header(pe) -> Optional[Dict[str, Any]]:
+    """The CLR header of a .NET image, or None: {rva, offset, flags, il_only}.
+
+    Read by hand from the COM descriptor directory (not through pefile's .NET parser) and only
+    believed when it is whole and says it is a COR20 header (`cb` == 72): a stray directory entry
+    must not silence native-code findings."""
+    try:
+        entry = pe.OPTIONAL_HEADER.DATA_DIRECTORY[_COM_DESCRIPTOR]
+    except (AttributeError, IndexError):
+        return None
+    if not entry.VirtualAddress or entry.Size < _COR20_SIZE:
+        return None
+    try:
+        raw = pe.get_data(entry.VirtualAddress, _COR20_SIZE)
+        offset = pe.get_offset_from_rva(entry.VirtualAddress)
+    except Exception:  # noqa: BLE001 - an unmapped RVA is "no readable header"
+        return None
+    if len(raw) < _COR20_SIZE or struct.unpack_from("<I", raw, 0)[0] != _COR20_SIZE:
+        return None
+    flags = struct.unpack_from("<I", raw, 16)[0]
+    # The ILONLY flag is believed only when the metadata root it describes is there: a header
+    # forged into a native image (cb 72, ILONLY set, no metadata) must not silence /GS, CFG and
+    # SafeSEH. The metadata root starts with the "BSJB" signature (ECMA-335 II.24.2.1).
+    md_rva, md_size = struct.unpack_from("<II", raw, 8)
+    try:
+        metadata = md_rva and md_size >= 4 and pe.get_data(md_rva, 4) == _METADATA_SIGNATURE
+    except Exception:  # noqa: BLE001
+        metadata = False
+    return {"rva": entry.VirtualAddress, "offset": offset, "flags": flags,
+            "metadata": bool(metadata),
+            "il_only": bool(flags & _COMIMAGE_FLAGS_ILONLY) and bool(metadata)}
+
+
 # --------------------------------------------------------------------------
 def _audit_pe(data: bytes) -> Dict[str, Any]:
     import pefile
@@ -90,7 +156,7 @@ def _audit_pe(data: bytes) -> Dict[str, Any]:
             pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_SECURITY"]]
         signed = sec_dir.Size > 0
     except Exception:
-        signed = False
+        sec_dir, signed = None, False
 
     aslr = bool(dc & _DYNAMICBASE)
     aslr_effective = aslr and not relocs_stripped
@@ -101,43 +167,121 @@ def _audit_pe(data: bytes) -> Dict[str, Any]:
     safeseh = (not is64) and (seh_count > 0 and seh_table != 0) and not (dc & _NO_SEH)
     no_seh = bool(dc & _NO_SEH)
 
+    # An IL-only .NET assembly has no native code: /GS, CFG and SafeSEH are properties of code a
+    # C/C++ compiler emitted, and their absence from its headers is not a gap. DEP, ASLR,
+    # high-entropy ASLR and the signature are properties of the image and are still audited.
+    # A mixed-mode (C++/CLI) assembly does not set the flag and is audited like any native image.
+    clr = clr_header(pe)
+    il_only = bool(clr and clr["il_only"])
+    not_applicable: List[Dict[str, str]] = []
+
+    # Where each verdict was read, for the evidence of a gap: the field, its value, its offset.
+    dc_off = _field_offset(pe.OPTIONAL_HEADER, "DllCharacteristics")
+    dc_loc = "PE optional header, DllCharacteristics" + _at(dc_off)
+    dc_ev = f"DllCharacteristics=0x{dc:04X}{_at(dc_off)}"
+
+    def bit_clear(name: str, bit: int) -> str:
+        return f"{dc_ev}: {name} (0x{bit:04X}) is clear."
+
+    # An optional header may declare fewer than 11 data directories (NumberOfRvaAndSizes): then
+    # there is no LOAD_CONFIG entry to cite, and the audit must not fail on the lookup.
+    try:
+        lc_dir = pe.OPTIONAL_HEADER.DATA_DIRECTORY[pefile.DIRECTORY_ENTRY[
+            "IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG"]]
+    except (AttributeError, IndexError):
+        lc_dir = None
+    if lcs:
+        lc_loc = "PE LoadConfig directory" + _at(_struct_offset(lcs))
+        no_lc = ""
+    elif lc_dir is None:
+        n_dirs = getattr(pe.OPTIONAL_HEADER, "NumberOfRvaAndSizes", 0)
+        nr_off = _field_offset(pe.OPTIONAL_HEADER, "NumberOfRvaAndSizes")
+        lc_loc = "PE optional header, NumberOfRvaAndSizes" + _at(nr_off)
+        no_lc = (f"NumberOfRvaAndSizes={n_dirs}{_at(nr_off)}: the optional header has no "
+                 "LOAD_CONFIG entry (index 10), so the image has no LoadConfig directory.")
+    else:
+        lc_loc = "PE data directory LOAD_CONFIG (index 10)" + _at(_struct_offset(lc_dir))
+        no_lc = (f"Data directory LOAD_CONFIG (index 10){_at(_struct_offset(lc_dir))} holds "
+                 f"RVA 0x{lc_dir.VirtualAddress:X}, size {lc_dir.Size}: the image has no "
+                 "LoadConfig directory.")
+    if no_seh:
+        seh_ev = f"{dc_ev}: NO_SEH (0x0400) is set, the image declares no SEH handler."
+    elif lcs:
+        seh_ev = (f"LoadConfig SEHandlerTable=0x{seh_table:X}"
+                  f"{_at(_field_offset(lcs, 'SEHandlerTable'))}, SEHandlerCount={seh_count}: "
+                  "no SafeSEH handler table.")
+    else:
+        seh_ev = no_lc
+    cfg_ev = bit_clear("GUARD_CF", _GUARD_CF)[:-1] + (
+        f"; LoadConfig GuardFlags=0x{guard_flags:X}{_at(_field_offset(lcs, 'GuardFlags'))} "
+        "(CF_INSTRUMENTED 0x100 clear)." if lcs and hasattr(lcs, "GuardFlags")
+        else "; no LoadConfig GuardFlags field." if lcs else "; the image has no LoadConfig.")
+    if aslr and relocs_stripped:
+        fc_off = _field_offset(pe.FILE_HEADER, "Characteristics")
+        aslr_ev = (f"{dc_ev}: DYNAMIC_BASE (0x0040) is set, but FILE_HEADER "
+                   f"Characteristics=0x{file_chars:04X}{_at(fc_off)} has RELOCS_STRIPPED (0x0001): "
+                   "the loader cannot relocate the image.")
+    else:
+        aslr_ev = bit_clear("DYNAMIC_BASE", _DYNAMICBASE)
+    sec_off = _struct_offset(sec_dir) if sec_dir is not None else None
+    sig_ev = (f"Data directory SECURITY (index 4){_at(sec_off)} holds RVA "
+              f"0x{sec_dir.VirtualAddress:X}, size {sec_dir.Size}: no Authenticode signature is "
+              "embedded." if sec_dir is not None else "The SECURITY data directory is not present.")
+
     mit = []
     findings = []
 
-    def add(present, label, detail_on, detail_off, sev, cwe):
+    def add(present, label, detail_on, detail_off, sev, cwe, evidence="", location=""):
+        if il_only and label in _NATIVE_CODE_MITIGATIONS:
+            not_applicable.append({
+                "name": label,
+                "reason": (f"IL-only .NET assembly (CLR header Flags=0x{clr['flags']:08X} at file "
+                           f"offset 0x{clr['offset']:X}): no native code was compiled into it, "
+                           "so this compiler mitigation does not apply.")})
+            return
         mit.append({"name": label, "present": present,
                     "detail": detail_on if present else detail_off})
         if not present:
             findings.append(_f(f"Missing mitigation: {label}", sev, "CONFIRMED", cwe,
-                               detail_off))
+                               detail_off, evidence=evidence, location=location))
 
     add(dep, "DEP / NX", "Stack/heap are non-executable.",
         "DEP/NX absent: executable shellcode in stack/heap; increases the exploitability of overflows.",
-        "MEDIUM", "CWE-693")
+        "MEDIUM", "CWE-693", bit_clear("NX_COMPAT", _NX_COMPAT), dc_loc)
     add(aslr_effective, "ASLR (DYNAMICBASE)", "Randomized loading.",
         ("ASLR absent: predictable addresses, ROP/ret2libc made easier."
          + (" (DYNAMICBASE is set but relocations are stripped → ASLR ineffective.)" if aslr and relocs_stripped else "")),
-        "MEDIUM", "CWE-693")
+        "MEDIUM", "CWE-693", aslr_ev, dc_loc)
     add(gs, "Stack canary (/GS)", "Stack cookie present.",
         "No /GS: stack buffer overflows (CWE-121) are not detected at runtime — high exploitability.",
-        "MEDIUM", "CWE-693")
+        "MEDIUM", "CWE-693",
+        (f"LoadConfig SecurityCookie=0x{security_cookie:X}"
+         f"{_at(_field_offset(lcs, 'SecurityCookie'))}: no /GS security cookie." if lcs
+         else no_lc), lc_loc)
     add(cfg, "Control Flow Guard", "CFG active.",
         "CFG absent: no protection on control-flow integrity (indirect calls).",
-        "LOW", "CWE-693")
+        "LOW", "CWE-693", cfg_ev, dc_loc)
     if not is64:
         add(safeseh, "SafeSEH", "SEH handlers validated.",
             ("SafeSEH absent"
              + (" (module declares NO_SEH: no SEH handler)." if no_seh else ": SEH overwrite possible on handled crashes.")),
-            "MEDIUM" if not no_seh else "LOW", "CWE-693")
+            "MEDIUM" if not no_seh else "LOW", "CWE-693", seh_ev, dc_loc if no_seh else lc_loc)
     if is64:
         add(high_entropy, "High-Entropy ASLR (64-bit)", "High-entropy ASLR.",
-            "High-Entropy VA absent: reduced randomization space on 64-bit.", "LOW", "CWE-693")
+            "High-Entropy VA absent: reduced randomization space on 64-bit.", "LOW", "CWE-693",
+            bit_clear("HIGH_ENTROPY_VA", _HIGH_ENTROPY_VA), dc_loc)
     add(signed, "Authenticode signature", "A signature is present (validity not verified).",
-        "Unsigned binary: no guarantee of integrity/origin.", "LOW", "CWE-347")
+        "Unsigned binary: no guarantee of integrity/origin.", "LOW", "CWE-347", sig_ev,
+        "PE data directory SECURITY (index 4)" + _at(sec_off))
 
     profile = {"format": "PE", "arch": pe_arch(machine),
                "kind": "DLL" if is_dll else "EXE", "relocs_stripped": relocs_stripped}
-    return {"profile": profile, "mitigations": mit, "findings": findings}
+    if clr:
+        profile["managed"] = "IL-only .NET assembly" if il_only else "mixed-mode .NET assembly"
+    out = {"profile": profile, "mitigations": mit, "findings": findings}
+    if not_applicable:
+        out["not_applicable"] = not_applicable
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -166,6 +310,7 @@ def _audit_elf(data: bytes) -> Dict[str, Any]:
         e_phentsize, e_phnum, e_shentsize, e_shnum = struct.unpack_from(en + "HHHH", data, 42)
 
     gnu_stack_x = None      # None = header absent
+    gnu_stack_at = (0, 0, 0)  # (index, file offset, p_flags) of the GNU_STACK header read
     relro = False
     # The program-header table is read only as far as the file holds it (R2-25d). A header past
     # the end of the data, an entry size too small for a header, or extended numbering (e_phnum
@@ -195,6 +340,7 @@ def _audit_elf(data: bytes) -> Dict[str, Any]:
             p_flags = struct.unpack_from(en + "I", data, off + 24)[0]
         if p_type == _PT_GNU_STACK:
             gnu_stack_x = bool(p_flags & 0x1)        # X bit
+            gnu_stack_at = (i, off, p_flags)
         elif p_type == _PT_GNU_RELRO:
             relro = True
         elif p_type == 1:                            # PT_LOAD: are its bytes in the file?
@@ -229,31 +375,60 @@ def _audit_elf(data: bytes) -> Dict[str, Any]:
 
     mit, findings = [], []
 
-    def add(present, label, detail_on, detail_off, sev, cwe, known=True):
+    def add(present, label, detail_on, detail_off, sev, cwe, known=True, evidence="",
+            location=""):
         if not known:
             return                    # not determined: a coverage gap, neither present nor absent
         mit.append({"name": label, "present": present,
                     "detail": detail_on if present else detail_off})
         if not present:
-            findings.append(_f(f"Missing mitigation: {label}", sev, "CONFIRMED", cwe, detail_off))
+            findings.append(_f(f"Missing mitigation: {label}", sev, "CONFIRMED", cwe, detail_off,
+                               evidence=evidence, location=location))
+
+    # Where each verdict was read, for the evidence of a gap.
+    table = (f"the program-header table at e_phoff 0x{e_phoff:X} ({e_phnum} entries of "
+             f"{e_phentsize} bytes)")
+    phdr_loc = f"ELF program headers (e_phoff 0x{e_phoff:X})"
+    if gnu_stack_x:
+        idx, off, flags = gnu_stack_at
+        rwx = "".join(c if flags & bit else "-" for c, bit in (("R", 4), ("W", 2), ("X", 1)))
+        nx_ev = (f"PT_GNU_STACK p_flags=0x{flags:X} ({rwx}) at phdr[{idx}], file offset "
+                 f"0x{off:X}: the stack is executable.")
+        nx_loc = f"ELF program header phdr[{idx}] (PT_GNU_STACK), file offset 0x{off:X}"
+    else:
+        nx_ev = (f"No PT_GNU_STACK among {table}: the loader maps the stack executable by "
+                 "default.")
+        nx_loc = phdr_loc
+    types = {1: "ET_REL", 2: "ET_EXEC", 3: "ET_DYN", 4: "ET_CORE"}
+    pie_ev = (f"e_type={e_type} ({types.get(e_type, 'unknown')}) at file offset 0x10"
+              + (": the executable is linked at a fixed address." if e_type == 2 else
+                 ": not a position-independent (ET_DYN) image."))
 
     # A GNU_STACK header that was read decides NX either way; its absence decides it only when
     # the whole table was read. The same for GNU_RELRO.
     add(nx, "NX (GNU_STACK)", "Stack is non-executable.",
         "Executable stack or GNU_STACK absent: shellcode in stack is possible.", "MEDIUM", "CWE-693",
-        known=table_whole or gnu_stack_x is not None)
+        known=table_whole or gnu_stack_x is not None, evidence=nx_ev, location=nx_loc)
     add(pie, "PIE", "Position-independent executable (full ASLR).",
-        "No-PIE: code base at a fixed address, ROP made easier.", "MEDIUM", "CWE-693")
+        "No-PIE: code base at a fixed address, ROP made easier.", "MEDIUM", "CWE-693",
+        evidence=pie_ev, location="ELF header e_type, file offset 0x10")
     add(relro, "RELRO", "GNU_RELRO segment present (at least partial).",
         "No RELRO: writable GOT, GOT overwrite possible.", "MEDIUM", "CWE-693",
-        known=table_whole or relro)
+        known=table_whole or relro,
+        evidence=f"No PT_GNU_RELRO among {table}: the GOT stays writable after relocation.",
+        location=phdr_loc)
     # In a cut file a symbol not found may be in the part that is missing.
     add(canary, "Stack canary", "__stack_chk_fail detected.",
         "No canary detected: stack overflows are not detected at runtime (CWE-121).", "MEDIUM", "CWE-693",
-        known=not cut or canary)
+        known=not cut or canary,
+        evidence=f"__stack_chk_fail does not occur in the file's {len(data)} bytes.",
+        location="ELF symbol names (whole file)")
     add(fortify, "FORTIFY_SOURCE", "*_chk functions detected.",
         "FORTIFY_SOURCE not detected: no bounds checks on libc str/mem functions.", "LOW", "CWE-693",
-        known=not cut or fortify)
+        known=not cut or fortify,
+        evidence=("None of __memcpy_chk, __printf_chk, __sprintf_chk, __strcpy_chk occurs in the "
+                  f"file's {len(data)} bytes."),
+        location="ELF symbol names (whole file)")
 
     profile = {"format": "ELF", "arch": elf_arch(data), "bits": 64 if is64 else 32,
                "kind": "PIE" if pie else "EXEC",
@@ -292,6 +467,8 @@ def render(res: Dict[str, Any]) -> str:
          "| Mitigation | Status | Notes |", "|---|---|---|"]
     for m in res["mitigations"]:
         L.append(f"| {m['name']} | {'✅' if m['present'] else '❌'} | {m['detail']} |")
+    for m in res.get("not_applicable") or []:
+        L.append(f"| {m['name']} | n/a | {m['reason']} |")
     missing = [f for f in res["findings"]]
     gaps = res.get("coverage_gaps") or []
     L.append("")
@@ -301,4 +478,238 @@ def render(res: Dict[str, Any]) -> str:
         L.append("All main mitigations are active.")
     for gap in gaps:
         L.append(f"Coverage gap: {gap}")
+    return "\n".join(L)
+
+
+# -------------------------------------------------------------------------- ELF library search path
+# Not a mitigation: a dynamic-section property that is a vulnerability in itself when it names a
+# directory someone other than the program's owner can write to (CWE-426). Kept out of `audit`
+# (the mitigations table and its findings) on purpose: it is not "hardening" and is not
+# observation-only.
+_PT_LOAD, _PT_DYNAMIC = 1, 2
+_DT_NULL, _DT_STRTAB, _DT_STRSZ, _DT_RPATH, _DT_RUNPATH = 0, 5, 10, 15, 29
+_DT_NAMES = {_DT_RPATH: "DT_RPATH", _DT_RUNPATH: "DT_RUNPATH"}
+#: Bounds on what is read from the target: dynamic entries, program headers, a path string.
+_MAX_DYN_ENTRIES = 4096
+_MAX_PHDRS = 4096
+_MAX_PATH_BYTES = 4096
+_MAX_SHOWN = 400          # characters of a search path quoted into a finding
+_MAX_ELEMENT_SHOWN = 120  # characters of one element
+#: Elements of one search path judged, and unsafe ones listed; the rest are counted.
+MAX_ELEMENTS = 64
+MAX_UNSAFE_LISTED = 16
+#: Directories every local user can write to (sticky, but a new file name is anyone's to create).
+WORLD_WRITABLE_DIRS = ("/tmp", "/var/tmp", "/dev/shm")
+
+
+def _text(value: Any) -> str:
+    """Target-derived text on one line, without backticks (it is quoted inside code spans)."""
+    from .engine.intake import _one_line
+    return _one_line(value).replace("`", "'")
+
+
+def _is_origin(element: str) -> bool:
+    """`$ORIGIN` or `${ORIGIN}` as a whole path component: alone or followed by `/`
+    (`$ORIGINAL/lib` is a relative directory named `$ORIGINAL`)."""
+    for token in ("$ORIGIN", "${ORIGIN}"):
+        if element == token or element.startswith(token + "/"):
+            return True
+    return False
+
+
+def _search_path_element(element: str) -> str:
+    """Why the dynamic loader's use of one search-path element is unsafe, or "" when it is not."""
+    if element == "":
+        return "an empty element, which the loader reads as the current working directory"
+    if _is_origin(element):
+        return ""                      # the directory of the binary itself
+    if not element.startswith("/"):
+        return "relative, so resolved against the current working directory"
+    import posixpath
+    norm = posixpath.normpath(element)
+    for root in WORLD_WRITABLE_DIRS:
+        if norm == root or norm.startswith(root + "/"):
+            return f"under {root}, which every local user can write to"
+    return ""
+
+
+def elf_search_paths(data: bytes) -> Dict[str, Any]:
+    """DT_RPATH and DT_RUNPATH of an ELF image, read through PT_DYNAMIC and DT_STRTAB.
+
+    Returns {entries: [{tag, value, offset, string_offset, unsafe, more_unsafe}], effective,
+    unsafe: [{element, reason}], more_unsafe, coverage_gap}; `offset` is the dynamic entry's file
+    offset. One entry per tag, the LAST of that tag in the dynamic section (the loader keeps the
+    last one it reads). `effective` is the tag the loader uses: DT_RUNPATH when present (glibc
+    then ignores DT_RPATH), else DT_RPATH. At most MAX_ELEMENTS elements are classified and
+    MAX_UNSAFE_LISTED unsafe ones listed (`more_unsafe` counts the rest). Every read is bounded
+    by the file; a table that cannot be read is a coverage gap, never a finding."""
+    out: Dict[str, Any] = {"entries": [], "effective": "", "unsafe": [], "coverage_gap": ""}
+    if len(data) < 52 or data[:4] != b"\x7fELF" or data[4] not in (1, 2) or data[5] not in (1, 2):
+        return out
+    is64, en = data[4] == 2, "<" if data[5] == 1 else ">"
+    if is64 and len(data) < 64:
+        return out
+    if is64:
+        e_phoff = struct.unpack_from(en + "Q", data, 32)[0]
+        e_phentsize, e_phnum = struct.unpack_from(en + "HH", data, 54)
+    else:
+        e_phoff = struct.unpack_from(en + "I", data, 28)[0]
+        e_phentsize, e_phnum = struct.unpack_from(en + "HH", data, 42)
+    entry = 56 if is64 else 32
+    if e_phentsize < entry or e_phnum >= 0xFFFF:
+        return out
+    loads: List[tuple] = []
+    dynamic = None
+    for i in range(min(e_phnum, _MAX_PHDRS)):
+        off = e_phoff + i * e_phentsize
+        if off + entry > len(data):
+            break
+        if is64:
+            p_type, _flags, p_offset, p_vaddr, _pa, p_filesz = struct.unpack_from(
+                en + "IIQQQQ", data, off)
+        else:
+            p_type, p_offset, p_vaddr, _pa, p_filesz = struct.unpack_from(en + "IIIII", data, off)
+        if p_type == _PT_LOAD:
+            loads.append((p_vaddr, p_offset, p_filesz))
+        elif p_type == _PT_DYNAMIC and dynamic is None:
+            dynamic = (p_offset, p_filesz)
+    if dynamic is None:
+        return out                                    # statically linked, or no dynamic section
+    dsize = 16 if is64 else 8
+    fmt = en + ("qQ" if is64 else "iI")
+    strtab = strsz = None
+    last: Dict[str, tuple] = {}                       # tag -> (string index, entry offset)
+    start, size = dynamic
+    for n in range(min(size // dsize, _MAX_DYN_ENTRIES)):
+        off = start + n * dsize
+        if off + dsize > len(data):
+            out["coverage_gap"] = ("The dynamic section runs past the end of the file: a "
+                                   "DT_RPATH or DT_RUNPATH entry in the part missing is not seen.")
+            break
+        d_tag, d_val = struct.unpack_from(fmt, data, off)
+        if d_tag == _DT_NULL:
+            break
+        if d_tag == _DT_STRTAB:
+            strtab = d_val
+        elif d_tag == _DT_STRSZ:
+            strsz = d_val
+        elif d_tag in _DT_NAMES:
+            last[_DT_NAMES[d_tag]] = (d_val, off)
+    if not last:
+        return out
+    # DT_STRTAB is an address: the file offset is found through the PT_LOAD that maps it.
+    str_off = None
+    if strtab is not None:
+        for vaddr, poff, fsz in loads:
+            if vaddr <= strtab < vaddr + fsz:
+                str_off = poff + (strtab - vaddr)
+                break
+    if str_off is None:
+        out["coverage_gap"] = ("DT_RPATH or DT_RUNPATH is present but DT_STRTAB is not mapped by "
+                               "a PT_LOAD segment in the file: the search path could not be read.")
+        return out
+    for tag in ("DT_RPATH", "DT_RUNPATH"):
+        if tag not in last:
+            continue
+        index, off = last[tag]
+        at = str_off + index
+        if strsz is not None and index >= strsz or at >= len(data):
+            out["coverage_gap"] = (f"The {tag} string lies outside the string table or the "
+                                   "file: it could not be read.")
+            continue
+        end = data.find(b"\x00", at, min(len(data), at + _MAX_PATH_BYTES))
+        if end < 0:
+            out["coverage_gap"] = f"The {tag} string is not terminated within {_MAX_PATH_BYTES} bytes."
+            continue
+        full = data[at:end].decode("utf-8", "replace")
+        elements = full.split(":")
+        unsafe = []
+        for el in elements[:MAX_ELEMENTS]:
+            why = _search_path_element(el)
+            if why:
+                unsafe.append({"element": _text(el)[:_MAX_ELEMENT_SHOWN], "reason": why})
+        unclassified = max(0, len(elements) - MAX_ELEMENTS)
+        value = _text(full)
+        if len(value) > _MAX_SHOWN:
+            value = value[:_MAX_SHOWN] + "…"
+        out["entries"].append({"tag": tag, "value": value, "offset": off, "string_offset": at,
+                               "unsafe": unsafe[:MAX_UNSAFE_LISTED],
+                               "more_unsafe": max(0, len(unsafe) - MAX_UNSAFE_LISTED),
+                               "unclassified": unclassified})
+    names = {e["tag"] for e in out["entries"]}
+    out["effective"] = "DT_RUNPATH" if "DT_RUNPATH" in names else (
+        "DT_RPATH" if "DT_RPATH" in names else "")
+    for e in out["entries"]:
+        if e["tag"] == out["effective"]:
+            out["unsafe"] = list(e["unsafe"])
+            out["more_unsafe"] = e["more_unsafe"]
+            if e["unclassified"]:
+                out["coverage_gap"] = (f"{e['tag']} has {e['unclassified']} elements past the "
+                                       f"first {MAX_ELEMENTS}; they were not judged.")
+    return out
+
+
+def search_path_findings(res: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """One HYPOTHESIS (CWE-426) when the effective RPATH/RUNPATH has an unsafe element."""
+    if not res.get("unsafe"):
+        return []
+    entry = next(e for e in res["entries"] if e["tag"] == res["effective"])
+    tag = entry["tag"]
+    reasons = "; ".join(f"'{u['element']}' is {u['reason']}" for u in res["unsafe"])
+    if res.get("more_unsafe"):
+        reasons += f"; and {res['more_unsafe']} more unsafe elements"
+    ignored = [e for e in res["entries"] if e["tag"] != tag]
+    note = (f" ({ignored[0]['tag']} '{ignored[0]['value']}' is present too and ignored by the "
+            "loader because DT_RUNPATH is set.)" if ignored else "")
+    scope = ("the libraries the binary itself needs (DT_NEEDED)" if tag == "DT_RUNPATH" else
+             "the libraries the binary needs and, transitively, the ones they need")
+    return [{
+        "title": "Untrusted library search path: relative or world-writable directory in "
+                 "RPATH/RUNPATH",
+        "severity": "MEDIUM", "status": "HYPOTHESIS", "vuln_type": "untrusted_search_path",
+        "cwe": "CWE-426", "potential_severity": "HIGH",
+        "location": f"ELF dynamic section, {tag} entry at file offset 0x{entry['offset']:X}",
+        "evidence_source": "ELF dynamic section", "evidence_type": "dynamic entry",
+        "evidence": (f"{tag} (entry at file offset 0x{entry['offset']:X}, string at file "
+                     f"offset 0x{entry['string_offset']:X}) is '{entry['value']}': {reasons}."
+                     + note),
+        # Read from the dynamic section alone: who runs the binary, and from where, is not known.
+        "evidence_bundle": {"string_context": True},
+        "description": (
+            f"The dynamic loader searches the {tag} directories for {scope} before the system "
+            "directories. A directory that is relative (or empty) is resolved against the "
+            "working directory of whoever runs the program, and one under a world-writable "
+            "directory can be created by any local user: either way a library planted there "
+            "is loaded and runs with the privileges of the process (CWE-426). It is a "
+            "vulnerability when a more privileged user, a service or a cron job runs the "
+            "program from a directory an attacker controls, or when the world-writable "
+            "directory exists on the target."),
+        "missing_validation_steps": [
+            "who runs the program, with which privileges and from which working directory "
+            "(service unit, cron entry, setuid bit, wrapper scripts)",
+            "a planted library with the name of a DT_NEEDED entry is loaded from the unsafe "
+            "directory: run `LD_DEBUG=libs` as that user and read the search order",
+            "if the binary is set-user-ID, set-group-ID or has file capabilities (secure "
+            "execution, AT_SECURE): the loader restricts $ORIGIN there, and which of the "
+            "flagged elements it still honours depends on the C library and its version; an "
+            "absolute world-writable directory always applies",
+        ],
+        "recommendation": ("Link with -Wl,-rpath,'$ORIGIN/...' or absolute root-owned "
+                           "directories only; drop relative, empty and /tmp-style elements "
+                           "(patchelf --set-rpath on an existing binary)."),
+    }]
+
+
+def render_search_paths(res: Dict[str, Any]) -> str:
+    """The library-search-path section of the static report (ELF with RPATH/RUNPATH only)."""
+    L = ["## Library search path (ELF)", ""]
+    for e in res.get("entries") or []:
+        used = "used" if e["tag"] == res.get("effective") else "ignored (DT_RUNPATH is set)"
+        L.append(f"- {e['tag']} = `{e['value']}` at file offset 0x{e['offset']:X} ({used})")
+    for u in res.get("unsafe") or []:
+        L.append(f"- unsafe: `{u['element'] or '(empty)'}` is {u['reason']}")
+    if res.get("more_unsafe"):
+        L.append(f"- and {res['more_unsafe']} more unsafe elements")
+    if res.get("coverage_gap"):
+        L.append(f"Coverage gap: {res['coverage_gap']}")
     return "\n".join(L)

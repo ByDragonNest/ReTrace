@@ -436,7 +436,10 @@ _FIXTURE_DIGESTS = {
     "pe_hardened_benign.exe": "bbfb80bf1c199767",
     "pe_unhardened.exe": "961eb4835be3a105",
     "pe_vulnerable_components.exe": "c9756129a64afe45",
-    "pe_patched_components.exe": "02b08aacc9c2df74",
+    # W4-5 slice 6, deliberately: OpenSSL 3.0.13 -> 3.5.5. The 3.0 branch reached end of life
+    # on 2026-09-07 and 3.0.13 is below the fix of CVE-2025-15467, so the fixture no longer stood
+    # for a patched build once the lifecycle table judged it. Was 02b08aacc9c2df74.
+    "pe_patched_components.exe": "d9d6f348f216cd9e",
     "pe_crypto_word_in_prose.exe": "7dac860b2269f9fb",
     "pe_compressed_resources.exe": "77c211b7ce7070bd",
     "pe_packed.exe": "5cdf23591428b3a5",

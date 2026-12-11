@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "be41ace",
+  "commit": "2be37dc",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -22,7 +22,7 @@
   {
    "fingerprint": {
     "context": "lead",
-    "history": "bf07f9fb4946c840",
+    "history": "85588bad0cdd3991",
     "messages": 2,
     "system": "89d24fcc8f7181dc",
     "tools": [
@@ -52,7 +52,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -195,7 +195,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "1badc5f1f0ff679a",
+    "history": "aeacd1fb716fa947",
     "messages": 7,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -245,7 +245,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "c09897d80b3ae5e4",
+    "history": "4fcd714129746c91",
     "messages": 9,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -294,7 +294,7 @@
   {
    "fingerprint": {
     "context": "lead",
-    "history": "aa32126f6d47110d",
+    "history": "306fd5b72028d427",
     "messages": 5,
     "system": "7c53c1f2cffbd81f",
     "tools": [
@@ -330,7 +330,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "1e80794c6061f522",
+    "history": "33d501e6a0f192b7",
     "messages": 12,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -380,7 +380,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "907e29fbc5938ae0",
+    "history": "cf1dff1bcc9c4530",
     "messages": 14,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -416,7 +416,7 @@
        "cwe": "CWE-121",
        "description": "handle_job copies the job's label into char label[32] with strcpy. At the strcpy breakpoint the source is the 200-character label read from the pipe and the destination is the 32-byte buffer in handle_job's frame.",
        "evidence_refs": [
-        "E-0002",
+        "E-0005",
         "E-UNRESOLVED"
        ],
        "location": "handle_job @ 0x140001200",
@@ -438,7 +438,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "06764172a1ef0dcc",
+    "history": "dec2ce606914fbfc",
     "messages": 16,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -485,7 +485,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "29c6015ab5d05739",
+    "history": "1636cf3a46b25308",
     "messages": 18,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -531,7 +531,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "1b59d7e6d79cc365",
+    "history": "fcd8b30643ecf231",
     "messages": 20,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -579,7 +579,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "068d6d088afba7de",
+    "history": "bf9d6766eb3feed6",
     "messages": 22,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -628,7 +628,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "02ab39fd9f4a9078",
+    "history": "2173665c01dafcc4",
     "messages": 24,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -679,7 +679,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "23b66b6ee0c5e0e3",
+    "history": "d0da025269d632cb",
     "messages": 26,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -721,7 +721,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "1a079301d9df19e5",
+    "history": "d80fdac2d03b5ef9",
     "messages": 28,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -763,7 +763,7 @@
   {
    "fingerprint": {
     "context": "lead",
-    "history": "0223347daf917807",
+    "history": "2e7264ce911e56a8",
     "messages": 7,
     "system": "7c53c1f2cffbd81f",
     "tools": [
@@ -877,7 +877,7 @@
   {
    "fingerprint": {
     "context": "lead",
-    "history": "0a9af4468db49c73",
+    "history": "554922daeaf64723",
     "messages": 9,
     "system": "7c53c1f2cffbd81f",
     "tools": [
@@ -903,7 +903,7 @@
   {
    "fingerprint": {
     "context": "lead",
-    "history": "0f8f2843e3c4b6cf",
+    "history": "4edfe055c5282b7c",
     "messages": 11,
     "system": "7c53c1f2cffbd81f",
     "tools": [

@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "be41ace",
+  "commit": "2be37dc",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -22,7 +22,7 @@
   {
    "fingerprint": {
     "context": "lead",
-    "history": "987c39ac7fee700b",
+    "history": "acd353f188e268eb",
     "messages": 2,
     "system": "89d24fcc8f7181dc",
     "tools": [
@@ -52,7 +52,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -104,7 +104,7 @@
   {
    "fingerprint": {
     "context": "role:static",
-    "history": "42a726e4a8d388ee",
+    "history": "fb30cd099e11d298",
     "messages": 3,
     "system": "c15675ee1211236e",
     "tools": [
@@ -151,7 +151,7 @@
   {
    "fingerprint": {
     "context": "role:static",
-    "history": "7d6bc163551e317c",
+    "history": "bd242981ec701ccd",
     "messages": 5,
     "system": "c15675ee1211236e",
     "tools": [
@@ -198,7 +198,7 @@
   {
    "fingerprint": {
     "context": "role:static",
-    "history": "6abebd58ebe3165b",
+    "history": "4fef3cb504c21d1b",
     "messages": 7,
     "system": "c15675ee1211236e",
     "tools": [
@@ -245,7 +245,7 @@
   {
    "fingerprint": {
     "context": "role:static",
-    "history": "415a038d1568a9ae",
+    "history": "50b862c5a4e22390",
     "messages": 9,
     "system": "c15675ee1211236e",
     "tools": [
@@ -280,8 +280,8 @@
        "cwe": "CWE-121",
        "description": "handle_client passes up to 1024 received bytes to parse_packet, which copies the NUL-terminated name at offset 4 into char name[64] with strcpy. No length check.",
        "evidence_refs": [
-        "E-0002",
-        "E-0003"
+        "E-0005",
+        "E-0006"
        ],
        "location": "parse_packet @ 0x140001240",
        "recommendation": "Bound the copy by sizeof(name) and reject over-long name fields.",
@@ -302,7 +302,7 @@
   {
    "fingerprint": {
     "context": "role:static",
-    "history": "3af02fa1a186d7f0",
+    "history": "bca42bc2f3250128",
     "messages": 11,
     "system": "c15675ee1211236e",
     "tools": [
@@ -337,7 +337,7 @@
        "cwe": "CWE-120",
        "description": "strncpy bounded by sizeof(peer) - 1, then terminated.",
        "evidence_refs": [
-        "E-0004"
+        "E-0007"
        ],
        "location": "log_peer_name @ 0x140001300",
        "severity": "LOW",
@@ -352,12 +352,12 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "role:static",
-    "history": "6c733c877a65a040",
+    "history": "c8ebc36b370a4006",
     "messages": 13,
     "system": "c15675ee1211236e",
     "tools": [
@@ -396,7 +396,7 @@
   {
    "fingerprint": {
     "context": "role:static",
-    "history": "359e73ae9a817bdf",
+    "history": "7f04cd5c87337dda",
     "messages": 15,
     "system": "c15675ee1211236e",
     "tools": [
@@ -435,7 +435,7 @@
   {
    "fingerprint": {
     "context": "lead",
-    "history": "0f9289ae9d4ba2b0",
+    "history": "1e040a33de95e95a",
     "messages": 4,
     "system": "7c53c1f2cffbd81f",
     "tools": [
@@ -518,7 +518,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "868401609d6c6c53",
+    "history": "ea39ec599e738c57",
     "messages": 3,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -553,7 +553,7 @@
        "cwe": "CWE-121",
        "description": "At the strcpy breakpoint the source is the 300-byte name field and the destination is the stack buffer in parse_packet: the copy overruns it.",
        "evidence_refs": [
-        "E-0006"
+        "E-0009"
        ],
        "location": "parse_packet @ 0x140001240",
        "severity": "CRITICAL",
@@ -568,12 +568,12 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "ebf554db15d1e0c3",
+    "history": "8dd91dd53bc792b6",
     "messages": 5,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -611,7 +611,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "d8466f43c1e99696",
+    "history": "930d953ad0ce9099",
     "messages": 7,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -649,7 +649,7 @@
   {
    "fingerprint": {
     "context": "lead",
-    "history": "c0a221f04fe111ec",
+    "history": "13a064db1df1abe4",
     "messages": 6,
     "system": "7c53c1f2cffbd81f",
     "tools": [
@@ -675,7 +675,7 @@
   {
    "fingerprint": {
     "context": "lead",
-    "history": "e36360a41ea058f1",
+    "history": "ce6a52782f767e81",
     "messages": 8,
     "system": "7c53c1f2cffbd81f",
     "tools": [

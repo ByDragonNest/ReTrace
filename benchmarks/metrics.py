@@ -109,6 +109,24 @@ def evidence_completeness(findings: List[Dict[str, Any]]) -> float:
     return complete / len(findings)
 
 
+#: A position an analyst can open: a file offset, an RVA, a program-header index, or (a trace
+#: finding) the event or frame number its evidence line starts with.
+_LOCATED = re.compile(r"file offset 0x[0-9a-f]+|\brva 0x[0-9a-f]+|\bphdr\[\d+\]|^#\d+ ",
+                      re.IGNORECASE | re.MULTILINE)
+
+
+def is_located(finding: Dict[str, Any]) -> bool:
+    """Whether the finding says WHERE it saw what it reports (W4-5): its evidence or location
+    names a position, not only a structure ("PE/ELF headers") or a kind of string."""
+    ev = finding.get("evidence")
+    text = "\n".join(str(x) for x in ev) if isinstance(ev, (list, tuple)) else str(ev or "")
+    return bool(_LOCATED.search(text + "\n" + str(finding.get("location") or "")))
+
+
+def located_count(findings: List[Dict[str, Any]]) -> int:
+    return sum(1 for f in findings if is_located(f))
+
+
 # --------------------------------------------------------------------------- per class and per CWE
 # One aggregate over every fixture is mostly one class: on the 15-fixture corpus 37 of 43 true
 # positives were hardening keys, so losing a two-key class (weak crypto) moved aggregate recall by

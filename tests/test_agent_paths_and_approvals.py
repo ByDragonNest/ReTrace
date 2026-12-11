@@ -878,7 +878,32 @@ def test_the_manifests_declare_run_files_the_servers_take():
     src = (ROOT / "servers" / "fuzz_mcp.py").read_text(encoding="utf-8")
     assert "def triage_crash(binary: str" in src and "def dedup_crashes(binary: str" in src
     src = (ROOT / "servers" / "frida_mcp.py").read_text(encoding="utf-8")
-    assert "def trace_sinks(target: str" in src and "spawn: bool = True" in src
+    assert "def trace_sinks(target: str" in src
+    # What the servers advertise, not a source substring another tool could satisfy (W4-4).
+    frida = _advertised_schemas("frida_mcp.py")
+    fuzz = _advertised_schemas("fuzz_mcp.py")
+    for schema, run_file in ((frida["trace_sinks"], "target"), (frida["trace_custom_apis"], "target"),
+                             (fuzz["triage_crash"], "binary"), (fuzz["dedup_crashes"], "binary")):
+        assert schema["properties"][run_file]["type"] == "string"
+        assert run_file in schema["required"]
+        assert "path" not in schema["properties"]       # one name for the file that runs
+    assert frida["trace_sinks"]["required"] == ["target"]
+    assert frida["trace_sinks"]["properties"]["spawn"]["type"] == "boolean"
+    assert frida["trace_sinks"]["properties"]["spawn"]["default"] is True
+    assert fuzz["triage_crash"]["required"] == ["binary", "crash_file"]
+
+
+def _advertised_schemas(filename):
+    """{tool: inputSchema} as the bundled server advertises them over MCP."""
+    import importlib.util
+    import sys
+
+    sys.path.insert(0, str(ROOT / "servers"))
+    spec = importlib.util.spec_from_file_location(f"w254_{filename[:-3]}",
+                                                  str(ROOT / "servers" / filename))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return {t.name: t.inputSchema for t in asyncio.run(module.mcp.list_tools())}
 
 
 # L1: re-checked after the approval wait.

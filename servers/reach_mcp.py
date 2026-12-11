@@ -31,13 +31,15 @@ import sys
 import threading
 import time
 from collections import OrderedDict, defaultdict, deque
-from typing import Any, Dict, List, Set, Tuple
+from typing import Annotated, Any, Dict, List, Set, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _catalogue
+import _out
 from _contract import NAME_CAP, ToolError, offload, one_line
 
 from mcp.server.fastmcp import FastMCP
+from pydantic import Field
 
 
 def _readiness() -> "str | None":
@@ -77,8 +79,26 @@ class _BudgetExceeded(Exception):
 MAX_LISTED = 40
 
 
-def _cap(s: str) -> str:
-    return s[:CAP] + "\n…(truncated)" if len(s) > CAP else s
+def _cap(s: str, hint: str = "ask for less: one sink, a lower max_depth or max_paths") -> str:
+    """At most CAP characters, ending with the shared truncation marker (servers/_out.py)."""
+    return _out.cap(s, CAP, hint)
+
+
+# The tool contracts (W4-4): every argument described and bounded, the analysed file `path`.
+TargetPath = Annotated[str, Field(
+    min_length=1, max_length=4096,
+    description="Absolute path of the target binary: the same path for build_cfg and every "
+                "other reach tool.")]
+MaxDepth = Annotated[int, Field(
+    ge=1, le=30, description="Most calls between a root and the function (1-30).")]
+MaxPaths = Annotated[int, Field(
+    ge=1, le=20, description="Most call chains shown per matching address (1-20).")]
+SinkName = Annotated[str, Field(
+    min_length=1, max_length=256,
+    description="Sink function name as reachable_sinks or the import table shows it, e.g. "
+                "'strcpy', 'CreateProcessW'. A/W suffix and leading underscores optional.")]
+#: The most callers function_callers lists per call.
+MAX_CALLERS_PAGE = 500
 
 
 def _angr():
@@ -270,10 +290,15 @@ def _paths_to(rev: Dict[int, Set[int]], target: int, roots: Set[int],
 # ---------------------------------------------------------------------------
 @mcp.tool()
 @offload
-def build_cfg(path: str, force_rebuild: bool = False) -> str:
-    """Build and cache the control-flow graph of a binary. Call it first: every other tool in this
-    server answers from this cache and refuses until it exists. On a mid-sized binary it takes
-    minutes. Reports function count and how much of the binary was recovered."""
+def build_cfg(path: TargetPath,
+              force_rebuild: Annotated[bool, Field(
+                  description="Build again even if a CFG of this file is cached (after the "
+                              "file changed in place).")] = False) -> str:
+    """Call it first, once per binary: build and cache the call graph every other reach tool
+    answers from (they refuse until it exists). Takes minutes on a mid-sized binary.
+    Returns: architecture, entry point, functions recovered and named, CFG nodes; a warning when
+    so few functions were recovered that the binary is probably packed.
+    Next: reachable_sinks on the same path."""
     ctx = _load(path, force=force_rebuild)
     proj, cfg = ctx["proj"], ctx["cfg"]
     funcs = list(cfg.functions.values())
@@ -292,26 +317,23 @@ def build_cfg(path: str, force_rebuild: bool = False) -> str:
                      "or obfuscated. Static analysis will be blind until you unpack it.")
     lines.append("\nCFG cached. Now `reachable_sinks` to see which sinks are "
                  "actually reachable.")
-    return _cap("\n".join(lines))
+    return _cap("\n".join(lines), "call reachable_sinks next")
 
 
 @mcp.tool()
-def reachable_sinks(path: str, from_entry: bool = True, max_depth: int = 12) -> str:
-    """List which dangerous functions are actually REACHABLE in the call graph, and which are not.
-
-    This is the triage step that removes most false positives: an import table entry for strcpy
-    proves nothing, because the call may sit in dead code or in a library path the program never
-    takes. Only reachable sinks are worth spending decompiler time on.
-
-    It checks the sink and privilege APIs of ReTrace's sink catalogue (reforge.sinks). Under
-    "analyse these" only the engine's sinks, with their CWE; the catalogue's other APIs that are
-    reachable follow in a short list of their own (a lead only once an argument is traced to an
-    input source). It ends with which catalogue it used and how many of its sinks are absent from
-    this binary: absent means not called here at all, which is not the same as present but
-    unreachable. Also lists the input sources present, for find_input_to_sink_flow.
-
-    from_entry=true starts from the entry point; false also treats every exported function as a
-    root, which is what you want for a DLL."""
+def reachable_sinks(path: TargetPath,
+                    from_entry: Annotated[bool, Field(
+                        description="true: roots are the entry point only (an EXE); false: "
+                                    "every export is a root too (a DLL).")] = True,
+                    max_depth: MaxDepth = 12) -> str:
+    """The triage step after build_cfg: which catalogued sinks (reforge.sinks) the program can
+    actually reach in its call graph, and which sit in code no root reaches. An import alone
+    proves nothing; only reachable sinks are worth decompiler time.
+    Returns: a verdict line first; then reachable engine sinks grouped by CWE with their callers
+    ("analyse these"), reachable catalogue-only APIs (context, a lead only with an argument
+    traced to an input source), the unreachable ones, the input sources present, and how many
+    catalogue sinks are absent from the binary (absent is not "unreachable").
+    Next: paths_to_sink on a reachable sink; find_input_to_sink_flow with a listed input source."""
     ctx = _cached(path)
     proj = ctx["proj"]
     fwd, rev = _build_callgraph(ctx)
@@ -401,6 +423,10 @@ def _render_reachable(binary: str, from_entry: bool, found: List[dict], unreacha
     leads = [f for f in found if f["engine"]]
     context = [f for f in found if not f["engine"]]
     lines = [f"# Reachable sinks: {_name(binary)}",
+             f"Verdict: {len(leads)} engine sink(s) reachable"
+             + (f" ({', '.join(sorted({f['cwe'] for f in leads}))})" if leads else "")
+             + f"; {len(context)} catalogue-only API(s) reachable; {len(unreachable)} present "
+               f"but not reachable; {len(sources)} input source(s).",
              f"root: {'entry point' if from_entry else 'entry point + export'}"]
     note = _catalogue.degraded_note()
     if note:
@@ -449,16 +475,18 @@ def _render_reachable(binary: str, from_entry: bool, found: List[dict], unreacha
                  "binary at all, which is not the same as 'not reachable'. A sink called only "
                  "through GetProcAddress or a static copy has no name here: check it with "
                  "paths_to_address.")
-    return _cap("\n".join(lines))
+    return _cap("\n".join(lines), "lower max_depth, or ask about one sink with paths_to_sink")
 
 
 @mcp.tool()
-def paths_to_sink(path: str, sink_name: str, max_paths: int = 6, max_depth: int = 12) -> str:
-    """Show the call chains that lead from an entry point to a specific dangerous function.
-
-    This is the answer to 'can untrusted input actually get here', expressed as a concrete list of
-    functions to read in the decompiler. Follow each chain forward looking for where the data comes
-    from and whether a length check exists."""
+def paths_to_sink(path: TargetPath, sink_name: SinkName, max_paths: MaxPaths = 6,
+                  max_depth: MaxDepth = 12) -> str:
+    """Answer "can execution get from an entry point or export to this sink": the shortest call
+    chains that reach one dangerous function, as a concrete list of functions to read.
+    Returns: a verdict line, then per address of the sink its chains (names, then addresses),
+    or why none was found.
+    Next: decompile the functions of a chain in order, looking for where the data comes from
+    and whether a length check exists; paths_to_address for a sink with no name."""
     ctx = _cached(path)
     proj = ctx["proj"]
     _fwd, rev = _build_callgraph(ctx)
@@ -495,18 +523,25 @@ def paths_to_sink(path: str, sink_name: str, max_paths: int = 6, max_depth: int 
             chain = " → ".join(f"{_func_name(proj, a)}" for a in p)
             lines.append(f"  {i}. {chain}")
             lines.append(f"     ({' → '.join(hex(a) for a in p)})")
+    lines.insert(1, f"Verdict: {total} call chain(s) from a root to {len(targets)} address(es) "
+                    f"of {one_line(sink_name, NAME_CAP)}.")
     if total:
         lines.append("\nOpen the intermediate functions of each chain in Ghidra and look for: where "
                      "the buffer comes from, which length is used, whether there is a check.")
-    return _cap("\n".join(lines))
+    return _cap("\n".join(lines), "lower max_paths or max_depth")
 
 
 @mcp.tool()
-def paths_to_address(path: str, target_address: str, max_paths: int = 6,
-                     max_depth: int = 12) -> str:
-    """Same as paths_to_sink but for an arbitrary address — use it when Ghidra has pointed you at
-    an interesting function that has no recognisable import name (an inlined copy loop, a custom
-    parser). target_address in hex, e.g. '0x401a20'."""
+def paths_to_address(path: TargetPath,
+                     target_address: Annotated[str, Field(
+                         pattern=r"^[ \t]*(?:0[xX])?[0-9a-fA-F]{1,16}[ \t]*$",
+                         description="Start address of the function, in hex: e.g. '0x401a20'.")],
+                     max_paths: MaxPaths = 6, max_depth: MaxDepth = 12) -> str:
+    """Like paths_to_sink, for a function with no recognisable name: use it when Ghidra pointed
+    you at an inlined copy loop, a custom parser or a sink reached through GetProcAddress.
+    Returns: the call chains from an entry point or export to the function at that address, or
+    the function that contains the address when it is not a function start.
+    Next: decompile the functions of a chain in order."""
     ctx = _cached(path)
     proj = ctx["proj"]
     try:
@@ -545,13 +580,27 @@ def paths_to_address(path: str, target_address: str, max_paths: int = 6,
     lines = [f"# Paths to {target_address} ({_func_name(proj, target)}) — {len(paths)}"]
     for i, p in enumerate(paths, 1):
         lines.append(f"  {i}. " + " → ".join(_func_name(proj, a) for a in p))
-    return _cap("\n".join(lines))
+    return _cap("\n".join(lines), "lower max_paths or max_depth")
 
 
 @mcp.tool()
-def function_callers(path: str, function_name: str) -> str:
-    """List the direct callers of a function, with their addresses. The quick lookup for
-    'who calls this' without computing full paths."""
+def function_callers(path: TargetPath,
+                     function_name: Annotated[str, Field(
+                         min_length=1, max_length=256,
+                         description="Function or import name, e.g. 'parse_request', "
+                                     "'memcpy'.")],
+                     offset: Annotated[int, Field(
+                         ge=0, le=10_000_000,
+                         description="Callers to skip: 0 first, then the offset a truncation "
+                                     "marker names.")] = 0,
+                     limit: Annotated[int, Field(
+                         ge=1, le=MAX_CALLERS_PAGE,
+                         description=f"Callers per page (1-{MAX_CALLERS_PAGE}).")] = 100) -> str:
+    """Who calls this function directly: the quick one-level lookup, without computing paths.
+    Returns: per address of the function, its direct callers with their addresses; a last
+    `…(truncated: ...; call again with offset=N)` line when there are more.
+    Next: decompile a caller, or paths_to_sink for whole chains from an entry point."""
+    offset, limit = max(0, int(offset)), max(1, min(int(limit), MAX_CALLERS_PAGE))
     ctx = _cached(path)
     proj = ctx["proj"]
     _fwd, rev = _build_callgraph(ctx)
@@ -559,25 +608,38 @@ def function_callers(path: str, function_name: str) -> str:
     if not targets:
         raise ToolError(f"'{function_name}' not found in the CFG. Check the exact name with "
                         "`reachable_sinks` or in Ghidra.")
+    pairs = [(t, c) for t in targets for c in sorted(rev.get(t, set()))]
+    page = pairs[offset:offset + limit]
+    if pairs and not page:
+        return _out.past_the_end(offset, len(pairs), "callers")
     lines = []
     for t in targets:
+        shown = [c for tt, c in page if tt == t]
+        if not shown and pairs:
+            continue
         callers = rev.get(t, set())
         lines.append(f"## {_func_name(proj, t)} @ {hex(t)} — {len(callers)} direct callers")
-        for c in sorted(callers):
+        for c in shown:
             lines.append(f"  - {_func_name(proj, c)} @ {hex(c)}")
-    return _cap("\n".join(lines))
+    if offset + len(page) < len(pairs):
+        lines.append(_out.more(offset, len(page), len(pairs), "callers"))
+    return _cap("\n".join(lines), "lower limit")
 
 
 @mcp.tool()
-def find_input_to_sink_flow(path: str, source_name: str, sink_name: str,
-                            max_depth: int = 15) -> str:
-    """Check whether a data-flow path plausibly exists between an input source (recv, ReadFile,
-    fgets, GetCommandLineW, ...) and a dangerous sink, by looking for functions that call both, or
-    call chains that pass through both.
-
-    This is a call-graph heuristic, NOT a real taint analysis: it tells you where to look, and a
-    hit still has to be confirmed by reading the decompiled code. It is deliberately conservative
-    about saying anything is confirmed."""
+def find_input_to_sink_flow(path: TargetPath,
+                            source_name: Annotated[str, Field(
+                                min_length=1, max_length=256,
+                                description="Input API the binary calls, e.g. 'recv', "
+                                            "'ReadFile', 'fgets', 'GetCommandLineW' "
+                                            "(reachable_sinks lists them).")],
+                            sink_name: SinkName, max_depth: MaxDepth = 15) -> str:
+    """Narrow where input may reach a sink: the functions that call both an input source and a
+    sink, and call chains from a source's caller to a sink's caller. A call-graph heuristic, not
+    taint analysis: it says where to look, and a hit is confirmed only by reading the code.
+    Returns: functions calling both (top priority), then indirect chains, or that no connection
+    was found (not proof of absence).
+    Next: decompile the functions listed and follow the buffer from the source to the sink."""
     ctx = _cached(path)
     proj = ctx["proj"]
     fwd, rev = _build_callgraph(ctx)
@@ -635,13 +697,15 @@ def find_input_to_sink_flow(path: str, source_name: str, sink_name: str,
         lines.append("\n⚠ Call-graph heuristic, not taint analysis. A result says "
                      "where to look, it is not a finding: confirm it by reading the "
                      "decompiled code before reporting it.")
-    return _cap("\n".join(lines))
+    return _cap("\n".join(lines), "lower max_depth")
 
 
 @mcp.tool()
 def clear_cache() -> str:
-    """Drop the cached CFGs. Use after recompiling or patching the target, otherwise the analysis
-    keeps using the stale graph."""
+    """Use after the target was rebuilt or patched under the same path: drop every cached CFG,
+    so the next build_cfg reads the new file instead of answering from the stale graph.
+    Returns: how many cached CFGs were dropped.
+    Next: build_cfg on the target."""
     with _GUARD:
         n = len(_CACHE)
         _CACHE.clear()
