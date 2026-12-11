@@ -126,6 +126,8 @@ def clean_name(value: Any) -> str:
 
 #: How much of a role's brief or the operator's message an approval card or a pause carries (W3-5).
 REQUEST_TEXT_MAX = 300
+#: Single-agent run records a project keeps (`Session.agent_runs`), as many as role reports.
+AGENT_RUNS_KEPT = 200
 
 #: The role whose agent loop is running in this task, set by `team.run_role` around the role's
 #: loop and nowhere else (W3-8). A context variable, not `session.active_role` alone: an HTTP
@@ -136,6 +138,11 @@ ROLE_CONTEXT: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar(
 #: The events a role's work produces, tagged with `role` while it runs (W3-8): the SPA files each
 #: tool card under the role that ran it. Every other event is as it was.
 ROLE_TAGGED_EVENTS = frozenset({"tool_call", "tool_result", "evidence", "finding"})
+#: A role's streamed text, tagged the same way. Live, the SPA files it under the role's block
+#: (the block is open); replayed after a reopen, the transcript holds only the role's report, so
+#: the tag is how the SPA tells the role's text from the lead's and leaves it out of the main
+#: chat (FU-C1 follow-up).
+ROLE_TEXT_EVENTS = frozenset({"assistant_delta", "assistant_end"})
 #: The model's id for the tool call being dispatched in this task (`agent._dispatch`). A tool
 #: event carries it as `tool_call_id`, and the transcript's tool item as `id`, so a tab that
 #: reopens a project pairs the stream's replay with the card it already drew from the transcript
@@ -154,6 +161,36 @@ def running_role(session: Any) -> Optional[str]:
     if not name or not isinstance(role, dict) or str(role.get("name") or "") != name:
         return None
     return name
+
+
+#: What a log entry or an approval card holds in place of an argument whose redaction failed.
+ARGS_WITHHELD = "<withheld: it could not be redacted>"
+
+
+def _withheld(args: Any) -> Any:
+    """Argument names only, for when redaction fails: never the raw values."""
+    if not isinstance(args, dict):
+        return ARGS_WITHHELD
+    return {str(k)[:60]: ARGS_WITHHELD for k in list(args)[:20]}
+
+
+def _logged_args(args: Any, session: Any) -> Any:
+    """A tool call's arguments as the investigation log keeps them (FU-C1 follow-up): every
+    string leaf redacted like the live `tool_call` event. Withheld if the redaction fails."""
+    try:
+        from .agent import redacted_args
+        return redacted_args(args if args is not None else {}, session)
+    except Exception:  # noqa: BLE001 - a log entry never holds what could not be redacted
+        return _withheld(args)
+
+
+def _card_args(args: Any, session: Any, target_identity: Optional[Dict[str, Any]]) -> Any:
+    """An approval card's arguments (`agent.approval_card_args`). Withheld if it fails."""
+    try:
+        from .agent import approval_card_args
+        return approval_card_args(args, session, target_identity)
+    except Exception:  # noqa: BLE001 - a card never shows what could not be redacted
+        return _withheld(args)
 
 
 class Session:
@@ -195,6 +232,11 @@ class Session:
         self.leads: List[Dict[str, Any]] = []
         self.agent_mode: Optional[str] = None               # None = settings default (single|team)
         self.role_reports: List[Dict[str, Any]] = []        # what each delegated role handed back
+        #: One record per single-agent turn: when it started and the state of every catalogued
+        #: MCP server then (`team.run_server_report`), so the report can state which tools a
+        #: single-agent run did not have (`report_pt.analysis_coverage`). Team runs record theirs
+        #: per role report.
+        self.agent_runs: List[Dict[str, Any]] = []
         self.role_threads: Dict[str, List[Dict[str, Any]]] = {}   # paused role conversations
         self.active_role: Optional[Dict[str, Any]] = None   # transient: role currently running
         self._ev_seq = 0
@@ -274,7 +316,7 @@ class Session:
 
     async def emit(self, kind: str, **data: Any) -> None:
         event = {"kind": kind, "ts": time.time(), **data}
-        if kind in ROLE_TAGGED_EVENTS and "role" not in event:
+        if (kind in ROLE_TAGGED_EVENTS or kind in ROLE_TEXT_EVENTS) and "role" not in event:
             name = running_role(self)
             if name:
                 event["role"] = name
@@ -323,9 +365,12 @@ class Session:
                                provenance: Optional[Dict[str, Any]] = None,
                                target_name: str = "",
                                target_identity: Optional[Dict[str, Any]] = None,
-                               timeout: Optional[float] = None) -> Optional[bool]:
+                               timeout: Optional[float] = None,
+                               card_args: Any = None) -> Optional[bool]:
         """Pause the turn until the operator decides: True approved, False denied, None when
-        nobody answered within `timeout` seconds (W25-4).
+        nobody answered within `timeout` seconds (W25-4). `card_args`: the arguments as the card
+        shows them, when the caller made that copy (`agent.approval_card_args`); otherwise it is
+        made here from `args`.
 
         The risk metadata travels with the event so the UI can present *informed* consent — which
         tool, which operation, on what target, why, and what approving it permits — instead of a
@@ -349,7 +394,12 @@ class Session:
         requested_at = time.time()
         # `requested_at` rides on the event too: a tab compares it with the project's pending
         # list to tell the same request replayed from a newer one (W3-5).
-        card = {"approval_id": approval_id, "tool": tool, "args": args, "reason": reason,
+        # The card shows the arguments redacted (`agent.approval_card_args`), as the call's
+        # tool card does, with the file that will run named exactly; the caller runs the call
+        # with its own arguments, never with these.
+        card = {"approval_id": approval_id, "tool": tool,
+                "args": (card_args if card_args is not None
+                         else _card_args(args, self, target_identity)), "reason": reason,
                 "risk_class": risk_class, "consequence": consequence, "risk_level": risk_level,
                 "provenance": dict(provenance or {}),
                 **({"target_name": target_name} if target_name else {}),
@@ -441,7 +491,7 @@ class Session:
                  is_error: bool, approved: Optional[bool],
                  duration_ms: Optional[float] = None, refused: Optional[str] = None,
                  produced_by: Optional[str] = None, pasted: bool = False,
-                 truncated: bool = False) -> None:
+                 truncated: bool = False, redacted_args: Any = None) -> None:
         """Record one tool call. `duration_ms` is the time the tool itself took (not the wait for
         an operator's approval), when the caller measured it. `refused` names the rule that
         stopped the call before anyone was asked (`static_mode`, `denial_limit`): no operator
@@ -450,9 +500,15 @@ class Session:
         (`manual:<label>`); neither is ReTrace's own observation (ADR 0007), which the workflow
         reads (W2-16 R1/R5). `truncated`: the host cut the output at its ceiling and did not
         keep the rest (`mcp_host`, the result's `truncated`), the marker report readiness reads
-        (W3-4)."""
+        (W3-4).
+
+        `args` is stored redacted (`agent.redacted_args`, as the call's tool card shows it): the
+        log is read only to show and export the call (Tool log, palette, raw export). The tool
+        ran with the model's own arguments, and the model's history keeps them.
+        `redacted_args`: that copy, when the caller already made it (the agent's gated call)."""
         entry = {
-            "ts": time.time(), "tool": tool, "args": args,
+            "ts": time.time(), "tool": tool,
+            "args": redacted_args if redacted_args is not None else _logged_args(args, self),
             "result_preview": (result or "")[:500], "is_error": is_error, "approved": approved,
         }
         if refused:
@@ -532,6 +588,16 @@ class Session:
         self.evidence.append(rec)
         return eid
 
+
+    def note_agent_run(self, servers: List[Dict[str, Any]]) -> None:
+        """Record the start of a single-agent turn and the state of each MCP server then
+        (`team.run_server_report`: server, state, tools, a fixed reason). Kept to the last
+        `AGENT_RUNS_KEPT`."""
+        rows = [{"server": str(r.get("server") or ""), "state": str(r.get("state") or "unknown"),
+                 "tools": int(r.get("tools") or 0), "reason": str(r.get("reason") or "")}
+                for r in servers or [] if isinstance(r, dict) and r.get("server")]
+        self.agent_runs.append({"ts": time.time(), "mode": "single", "servers": rows})
+        del self.agent_runs[:-AGENT_RUNS_KEPT]
 
     def note_tools(self, qualifieds) -> None:
         """Load `qualifieds` (or mark them used): they become the most recent, in the given order."""
@@ -846,6 +912,7 @@ class Session:
             "findings": self.findings, "evidence": self.evidence, "ev_seq": self._ev_seq,
             "leads": self.leads, "agent_mode": self.agent_mode,
             "role_reports": self.role_reports[-200:], "role_threads": self.role_threads,
+            "agent_runs": self.agent_runs[-AGENT_RUNS_KEPT:],
             "llm_usage": self.llm_usage,
             "artifacts": self.artifacts,
             "loaded_tools": sorted(self.loaded_tools),
@@ -951,6 +1018,8 @@ class Session:
         s.leads = list(d.get("leads", []) or [])
         s.agent_mode = d.get("agent_mode")
         s.role_reports = list(d.get("role_reports", []) or [])
+        s.agent_runs = [r for r in (d.get("agent_runs") or []) if isinstance(r, dict)
+                        ][-AGENT_RUNS_KEPT:]
         s.role_threads = dict(d.get("role_threads", {}) or {})
         # Names only: build_tools sends a loaded name only if this agent may use it.
         meta = d.get("meta_loaded")

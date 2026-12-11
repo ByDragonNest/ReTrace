@@ -1072,6 +1072,9 @@ function runReplayed(e){
   const ts=Number(e && e.ts);
   if(!runAsOf || !Number.isFinite(ts) || ts>runAsOf) return false;
   if(e.kind==="role_start" || e.kind==="role_end") return true;
+  /* A role's streamed text (the server tags it with `role`): the transcript holds the role's
+     report, not its text, and with no live block it would land in the main chat as the lead's. */
+  if((e.kind==="assistant_delta" || e.kind==="assistant_end") && e.role) return true;
   return (e.kind==="tool_call" || e.kind==="tool_result" || e.kind==="finding")
     && !!(e.role || (e.meta && e.tool==="delegate"));
 }

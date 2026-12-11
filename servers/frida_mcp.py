@@ -9,7 +9,6 @@ Requires frida + frida-tools (`pip install frida frida-tools`).
 from __future__ import annotations
 
 import atexit
-import hashlib
 import json
 import os
 import signal
@@ -28,8 +27,8 @@ from mcp.server.fastmcp.exceptions import ToolError
 # no interpreters or launchers), reused rather than copied so the two cannot drift apart.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fuzz_mcp import (  # noqa: E402
-    check_args_template, confine_binary, confine_binary_stat, file_key, macho_signature,
-    unchanged)
+    check_args_template, confine_binary, confine_binary_stat, expected_sha256, file_key,
+    hash_regular_file, macho_signature, run_file_digest, run_identity_refusal, unchanged)
 from _contract import one_line  # noqa: E402
 import _out  # noqa: E402
 
@@ -283,6 +282,15 @@ def spawn_argv(target: str, args: str = "") -> Tuple[Optional[List[str]], str, A
     real, refused, checked = confine_binary_stat(target, "frida")
     if refused:
         return None, refused, None
+    digest, refused = run_file_digest(real, file_key(checked))
+    if refused:
+        return None, refused, None
+    # Host-launched: the file must be the one the operator approved, by path and SHA-256, hashed
+    # now through one descriptor whose stat is the checked one, before anything is spawned
+    # (W25-4 follow-up 2). The hash is checked again on the suspended process's file before it is resumed.
+    refused = run_identity_refusal(real, digest, "frida")
+    if refused:
+        return None, refused, None
     bad = check_args_template(args or "")
     if bad:
         return None, bad.replace("args_template", "args"), None
@@ -327,12 +335,13 @@ def _proc_exe_is(pid: int, key) -> Optional[bool]:
     return key is not None and (st.st_dev, st.st_ino) == tuple(key[:2])
 
 
-def _sha256(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+def _sha256(path: str, key=None) -> str:
+    """SHA-256 of the regular file at `path` whose stat is `key`, through one descriptor (no
+    final link followed, no FIFO blocking); raises OSError when it cannot be read as such."""
+    digest, why = hash_regular_file(path, key)
+    if why:
+        raise OSError(why)
+    return digest
 
 
 def _identity(mode: str, path: str, key, pid: int, name: str = "") -> Tuple[Dict[str, Any], str]:
@@ -340,7 +349,7 @@ def _identity(mode: str, path: str, key, pid: int, name: str = "") -> Tuple[Dict
     sha256, device, inode, signing}, "") or ({}, why). The hash is taken after the checks and the
     file is re-checked after hashing, so the hash is of the verified file."""
     try:
-        digest = _sha256(path)
+        digest = _sha256(path, key)
     except OSError as e:
         return {}, f"cannot read {path} to hash it: {e}"
     if not unchanged(path, key):
@@ -554,6 +563,11 @@ def _instrument(frida, target: str, spawn: bool, args: str, script_src: str,
             if why:
                 refused = (f"refused: {why} The process was killed before it was resumed. "
                            f"{_CHANGED}")
+            expected = expected_sha256()
+            if not refused and expected and ident.get("sha256") != expected:
+                refused = (f"refused: {argv[0]} is not the file the operator approved (its "
+                           "SHA-256 changed between the check and the spawn); the process was "
+                           f"killed before it was resumed. {_CHANGED}")
             if refused:
                 return None, {}, refused
             session = frida.attach(pid)

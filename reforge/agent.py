@@ -2223,6 +2223,49 @@ def redacted_args(value: Any, session: Any = None, _depth: int = 0) -> Any:
     return _evidence_redact(str(value), session)
 
 
+#: The arguments that are the text a gated call executes: a command line, a script, code, an
+#: expression, a payload. The approval card shows each in full, as the model wrote it (the SPA
+#: gives every one its own row, `APPROVAL_PAYLOAD_KEYS` in app.js, kept equal to this by a test).
+#: Redaction masks from a secret to the end of its value (the rest of the line, a quoted string,
+#: a PEM block's lines), so a redacted payload could hide what runs after it: `--secret: x
+#: /install --wipe-db` would read `--secret: [REDACTED]`. The analyst approves exactly this
+#: text, and the card never goes to a model.
+APPROVAL_PAYLOAD_KEYS = ("command", "cmd", "args", "argv", "script", "script_src", "source",
+                         "code", "expression", "expr", "apis", "payload", "input")
+
+
+def approval_card_args(args: Any, session: Any = None,
+                       target_identity: Optional[Dict[str, Any]] = None,
+                       redacted: Any = None) -> Any:
+    """A gated call's arguments as its approval card shows them (the `awaiting_approval` event
+    and the project's pending list): redacted like its tool card (`redacted_args`; `redacted`, the
+    copy the caller already made), except what the operator approves running, which stays
+    exactly as written: the executing payloads (`APPROVAL_PAYLOAD_KEYS`) and the argument the
+    tool's manifest declares as the file that runs (`run_file_arg` in the card's identity block,
+    shown beside the SHA-256 ReTrace read from it). For display only: the call runs with the
+    model's own arguments."""
+    shown = redacted if redacted is not None else redacted_args(args, session)
+    if not isinstance(args, dict) or not isinstance(shown, dict):
+        return shown
+    shown = dict(shown)
+    exact = set(APPROVAL_PAYLOAD_KEYS)
+    arg = (target_identity or {}).get("run_file_arg") if isinstance(target_identity, dict) else None
+    if isinstance(arg, str):
+        exact.add(arg)
+    for key in exact:
+        if key in args:
+            shown[key] = args[key]
+    return shown
+
+
+#: What the model is told when the approval card could not be redacted: nothing is shown, so
+#: nothing is asked and nothing runs.
+CARD_REDACTION_REFUSAL = (
+    "Refused without asking: ReTrace could not prepare this call's approval card, so the "
+    "operator was not asked and nothing was run. Continue with what needs no approval, and "
+    "record what is still to check in missing_validation_steps.")
+
+
 class _LiveText:
     """What one model step writes, on its way to the event stream (FU-C1).
 
@@ -2621,6 +2664,95 @@ def card_run_file(session: Any, qualified: str, args: Dict[str, Any]) -> Tuple[s
     return (policy.card_basename(name) if name else ""), block
 
 
+def _host_scoped(qualified: str) -> bool:
+    """Whether the tool's server reads the host's per-call record: its manifest declares a run
+    file for at least one tool (fuzz, frida)."""
+    from . import mcp_manifest
+
+    try:
+        manifest = mcp_manifest.registry().get(qualified.split("__", 1)[0])
+    except Exception:  # noqa: BLE001 - no manifest: no record
+        return False
+    return bool(manifest and manifest.runs_files())
+
+
+def _sha256_file(path: str) -> str:
+    """SHA-256 of the regular file at `path`, whatever its size, read through one descriptor
+    opened without following a final link and without blocking on a FIFO; "" when it is not a
+    regular file, cannot be read, or changed while it was read (its stat differs after)."""
+    import hashlib
+    import stat as _stat
+
+    flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+             | getattr(os, "O_BINARY", 0))
+
+    def key(st: os.stat_result) -> Tuple[int, ...]:
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+    h = hashlib.sha256()
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return ""
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            before = os.fstat(fh.fileno())
+            if not _stat.S_ISREG(before.st_mode):
+                return ""
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+            if key(os.fstat(fh.fileno())) != key(before):
+                return ""
+    except OSError:
+        return ""
+    return h.hexdigest()
+
+
+def host_call_meta(session: Any, qualified: str, args: Dict[str, Any],
+                   approved: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    """The `_meta` the host sends with a call to a server that runs a declared file, else None
+    (W25-4 follow-ups 1 and 2). Read by the fuzz and frida servers, never shown to the model:
+
+    * `roots`: the host's roots now (`mcp_host.host_roots_list`); the server uses only those of
+      its start-up roots still listed, so removing an external root takes effect at once.
+    * `workspace`, `project_dir`, `target`: this project's scope. A path the server would use
+      inside the workspace must be inside `project_dir`, or be the target the operator chose.
+    * `run_file`: the file the call runs, as `run_file` confined it, with the SHA-256 the
+      approval card showed (`approved`, the card's identity block) or, for a call that asked no
+      approval or a file too large for the card's hash, the one read now. The server hashes the
+      file again right before it runs it and refuses on any mismatch, so a file swapped between
+      the approval and the spawn does not run. Absent when the file is unknown (an attach, a
+      path outside the project's roots): a host-launched server then refuses to run anything.
+    """
+    from . import mcp_host as _mcp_host, workspace
+
+    if not _host_scoped(qualified):
+        return None
+    # The host's roots as they are now: a root removed from the settings since the server
+    # started is not used any more (the server intersects these with its start-up roots).
+    record: Dict[str, Any] = {"v": 1, "roots": _mcp_host.host_roots_list()}
+    try:
+        ws = workspace.workspace_dir().resolve()
+    except Exception:  # noqa: BLE001 - no scope: the server's own roots only
+        ws = None
+    if ws is not None:
+        record["workspace"] = str(ws)
+        own = str(getattr(session, "id", "") or "")
+        if workspace.is_project_id(own):
+            record["project_dir"] = str((ws / own).resolve())
+    target = str(getattr(session, "target_path", "") or "")
+    if target:
+        record["target"] = os.path.realpath(target)
+    path, _why = run_file(session, qualified, args)
+    if path:
+        approved = approved or {}
+        digest = (str(approved.get("sha256") or "") if approved.get("run_file") == "known"
+                  else "") or _sha256_file(path)
+        if digest:
+            record["run_file"] = {"path": path, "sha256": digest}
+    return {_mcp_host.CALL_META_KEY: record}
+
+
 #: Denials of any gated call in one turn after which nothing more is asked (L7). Higher than
 #: EXEC_DENIAL_LIMIT, which counts runs of the target alone (W2-16 F6).
 APPROVAL_DENIAL_LIMIT = 8
@@ -2641,6 +2773,12 @@ def _withheld_args(args: Any) -> Dict[str, Any]:
     return {str(k)[:60]: "<withheld: refused at the path check>" for k in names[:20]}
 
 
+def _withheld_shown(args: Any) -> Any:
+    """Argument names only, for a display copy that could not be redacted."""
+    from .session import _withheld
+    return _withheld(args)
+
+
 def _refused(text: str, **extra: Any) -> Dict[str, Any]:
     return {"executed": False, "is_error": True, "content": text, "text": text,
             "evidence_id": None, "raw": None, **extra}
@@ -2657,6 +2795,16 @@ FOREIGN_PATH_REFUSAL = (
 WORKSPACE_PATH_REFUSAL = (
     "Refused: argument '{arg}' names the directory that holds every project's files, or one "
     "above it. A tool call may only use this project's own files. Nothing was run.")
+#: A value, or a word inside a value, made only of path punctuation (`.`, `..`, `/`, `~`, `~/`,
+#: `../..`) that reaches the workspace or a directory above it (W25-4 follow-up 3): a server may
+#: read it as its working directory, its parent, the root or the home directory, each of which
+#: holds every project. Every example the text gives passes the gate (tested).
+BARE_PATH_REFUSAL = (
+    "Refused: argument '{arg}' is or contains a bare directory ('.', '..', '/', '~', '~/' or a "
+    "'../' step), which a server may read as a directory that holds every project's files. Name "
+    "a file of this project by its absolute path instead; if you meant a pattern or an "
+    "operator, write it so it is not a path (for example '[.]' for a literal dot). Nothing was "
+    "run.")
 #: A path that cannot be resolved, or too many to check: refused, never waved through (L3).
 UNCHECKABLE_PATH_REFUSAL = (
     "Refused: ReTrace cannot check which files argument '{arg}' names (a path it cannot "
@@ -2740,9 +2888,9 @@ def server_cwds(host: Any, qualified: str) -> List[str]:
     return [str(cwd)] if cwd else []
 
 
-#: Argument names that take a file or a directory. In one of these a bare `.`, `..`, `/` or `~`
-#: names a directory (the server's cwd, the filesystem root, the home directory) and is refused
-#: when it holds the workspace; anywhere else (a regex, a separator) it is just text.
+#: Argument names that take a file or a directory. A value made only of path punctuation (`.`,
+#: `..`, `/`, `~`) is checked as a directory in EVERY argument (a server may read a `query` of `.`
+#: as its cwd); in one of these a whole value `~user` is that user's home as well.
 _PATH_ARG_NAME = re.compile(r"path|dir|file|folder|root|cwd|binary|target|output|input|corpus|"
                             r"crash|exe|program|pcap|xml|capture|dest|src", re.IGNORECASE)
 
@@ -2766,7 +2914,10 @@ def path_arg_refusal(session: Any, args: Dict[str, Any], schema: Optional[Dict[s
        server's working directory; another project's directory or anything in it, the workspace
        root and directories above it, and a path that cannot be resolved but spells the root
        are refused. Only the project's own directory and its target file (by file identity)
-       pass. A workspace that cannot be found refuses everything (L3).
+       pass. A workspace that cannot be found refuses everything (L3). A value made only of
+       `.`, `..`, `/` or `~` is a directory in every argument, not only in path-named ones, and
+       so is a `~/` or `../` word inside a longer value (BARE_PATH_REFUSAL says how to write a
+       pattern or an operator instead).
 
     The refusal names the argument, never the path or another project's id."""
     from . import workspace
@@ -2790,11 +2941,15 @@ def path_arg_refusal(session: Any, args: Dict[str, Any], schema: Optional[Dict[s
         if not text.strip():
             continue
         try:
+            # Every string is a whole value (an argument's, a list item's, a key): one made only
+            # of `.`, `..`, `/` or `~` is a directory whatever the argument is called.
             found = workspace.foreign_project_in_text(
-                text, own, scope=scope, exempt=lambda p: _is_own_target(session, p),
+                text, own, scope=scope, exempt=lambda p: _is_own_target(session, p), value=True,
                 path_arg=bool(_PATH_ARG_NAME.search(name)))
         except Exception:  # noqa: BLE001 - fail closed
             found = workspace.UNCHECKABLE
+        if found == workspace.BARE_DIRECTORY:
+            return BARE_PATH_REFUSAL.format(arg=_safe_arg(name))
         if found == workspace.WORKSPACE_ITSELF:
             return WORKSPACE_PATH_REFUSAL.format(arg=_safe_arg(name))
         if found == workspace.UNCHECKABLE:
@@ -2880,6 +3035,7 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
     from . import team as _team
 
     shown = dict(display_args if display_args is not None else args)
+    shown_red: Any = None          # `shown` redacted, once, when the call is announced
     if not _team.tool_allowed(session, qualified):
         return _refused(f"{qualified} is outside your role's servers "
                         f"({', '.join((session.active_role or {}).get('servers', []))}). Report "
@@ -2937,10 +3093,19 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
                          _short(_log_redact(json.dumps(shown, default=str)), 200))
         content_log.debug("[%s] args(full)=%s", session.id,
                           _log_redact(json.dumps(args, default=str)))
-        await session.emit("tool_call", tool=qualified, args=redacted_args(shown, session),
+        # Redacted once: the tool card, the log entry and the approval card share this copy.
+        try:
+            shown_red = redacted_args(shown, session)
+        except Exception as exc:  # noqa: BLE001 - shown withheld, and never asked about
+            log.error("[%s] %s: arguments could not be redacted (%s)", session.id, qualified,
+                      type(exc).__name__)
+            shown_red = None
+        await session.emit("tool_call", tool=qualified,
+                           args=shown_red if shown_red is not None else _withheld_shown(shown),
                            gated=requires, risk=rclass)
 
     approved = None
+    identity: Dict[str, Any] = {}           # the approval card's run-file block, when one was shown
     runs = execution.runs_target(rclass)
     if requires and int(getattr(session, "_approval_denials", 0) or 0) >= APPROVAL_DENIAL_LIMIT:
         # Denials of ANY class this turn (L7): a planted instruction must not be able to keep
@@ -2978,9 +3143,23 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
             # names it; never anything else the model wrote, never the project's target instead.
             card_name, identity = await asyncio.to_thread(card_run_file, session, qualified, args)
             run_version = await asyncio.to_thread(_run_file_version, session, qualified, args)
+        # Fail closed (H3): a card that cannot be redacted is never shown withheld for a
+        # decision; the call is refused without asking.
+        try:
+            if shown_red is None:
+                raise ValueError("the arguments could not be redacted")
+            card_args = approval_card_args(shown, session, identity or None, redacted=shown_red)
+        except Exception as exc:  # noqa: BLE001
+            log.error("[%s] ✋ %s refused: approval card not redactable (%s)", session.id,
+                      qualified, type(exc).__name__)
+            session.log_tool(qualified, _withheld_shown(args), CARD_REDACTION_REFUSAL, True, None,
+                             refused="card_redaction")
+            await session.emit("tool_result", tool=qualified, is_error=True,
+                               text=CARD_REDACTION_REFUSAL)
+            return _refused(CARD_REDACTION_REFUSAL, card_redaction=True)
         minutes = approval_timeout_minutes()
         approved = await session.request_approval(
-            qualified, shown, reason, risk_class=rclass,
+            qualified, shown, reason, risk_class=rclass, card_args=card_args,
             consequence=policy.consequence(rclass), risk_level=policy.risk_level(rclass),
             target_name=card_name,
             target_identity=identity or None,
@@ -2991,7 +3170,8 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
             text = APPROVAL_TIMEOUT_TEXT.format(minutes=_minutes_text(minutes))
             log.info("[%s] ⌛ no answer within %s: %s not run", session.id,
                      _minutes_text(minutes), qualified)
-            session.log_tool(qualified, args, text, True, None, refused="approval_timeout")
+            session.log_tool(qualified, args, text, True, None, refused="approval_timeout",
+                             redacted_args=shown_red if display_args is None else None)
             await session.emit("tool_result", tool=qualified, is_error=True, text=text)
             return _refused(text, approval_timeout=True)
         log.info("[%s] %s %s", session.id, "✓ approved" if approved else "✗ denied", qualified)
@@ -3008,7 +3188,8 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
                 session._exec_denials = int(getattr(session, "_exec_denials", 0) or 0) + 1
             session._approval_denials = int(getattr(session, "_approval_denials", 0) or 0) + 1
             text = "DENIED by operator. Action was not executed."
-            session.log_tool(qualified, args, text, True, False)
+            session.log_tool(qualified, args, text, True, False,
+                             redacted_args=shown_red if display_args is None else None)
             await session.emit("tool_result", tool=qualified, text=text, denied=True)
             return _refused(text, denied=True)
         # The wait may have been long. What was approved is checked again now (L1): the paths
@@ -3037,6 +3218,11 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
     # The tool's own time: from here (after any approval wait), minus the time the host spent
     # queueing for a server slot (`mcp_host.SLOT_WAIT_S`, W2-5).
     from . import mcp_host as _mcp_host
+    # The run file's approved identity and this project's scope go with the call as its `_meta`
+    # (never as an argument): the server re-hashes the file before it runs it (W25-4 follow-up).
+    call_meta = (await asyncio.to_thread(host_call_meta, session, qualified, args, identity)
+                 if _host_scoped(qualified) else None)
+    _meta_token = _mcp_host.CALL_META.set(call_meta)
     _slot_token = _mcp_host.SLOT_WAIT_S.set(0.0)
     t_tool = time.perf_counter()
     try:
@@ -3044,6 +3230,7 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
         slot_wait_s = _mcp_host.SLOT_WAIT_S.get()
     finally:
         _mcp_host.SLOT_WAIT_S.reset(_slot_token)
+        _mcp_host.CALL_META.reset(_meta_token)
     tool_ms = max(0.0, (time.perf_counter() - t_tool - slot_wait_s) * 1000)
     if not isinstance(res, dict):
         res = {"is_error": False, "text": str(res)}
@@ -3063,7 +3250,8 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
                 "evidence_id": None, "raw": res}
     _note_debugger_reading(session, host, qualified, res)
     session.log_tool(qualified, args, out_text, is_err, approved, duration_ms=tool_ms,
-                     truncated=bool(res.get("truncated")))
+                     truncated=bool(res.get("truncated")),
+                     redacted_args=shown_red if display_args is None else None)
     log.info("[%s] ← %s %s (%d char%s)", session.id, qualified, "ERR" if is_err else "ok",
              len(raw_text), ", truncated" if res.get("truncated") else "")
     content_log.debug("[%s] result(full)=%s", session.id, _log_redact(raw_text))
@@ -4107,6 +4295,11 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
 async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user_text: str,
                    llm_route: str | None = None, agent_mode: str | None = None) -> None:
     session.busy = True
+    # A mode named for this turn is the project's from now on, as POST /api/message stores it:
+    # a caller that runs the turn directly (the eval harness, a script) must not leave the
+    # project's agent pill saying "single" for a project that ran as a team.
+    if agent_mode in ("single", "team"):
+        session.agent_mode = agent_mode
     # A button-launched analysis arrives with no typed text. Sending an empty user turn makes the
     # API reject the whole request, so substitute a clear, mode-appropriate kickoff directive.
     user_text = (user_text or "").strip()
@@ -4205,6 +4398,14 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
         ctx = {"host": host, "registry": registry, "llm": llm, "provider_name": provider_name,
                "model_name": model_name, "delta": _delta, "max_steps": config.MAX_AGENT_STEPS}
         session._turn_ctx = ctx
+        if not session._lead_mode:
+            # Which tools this single-agent run has (team runs record theirs per role): the
+            # report states the ones it did not have as a coverage limit.
+            try:
+                # Off the event loop: a server's state can ask a loopback port (Ghidra plugin).
+                session.note_agent_run(await asyncio.to_thread(_team.run_server_report, ctx))
+            except Exception:  # noqa: BLE001 - a coverage record never stops a turn
+                log.debug("[%s] single-agent run record failed", session.id, exc_info=True)
         await session.emit("agent_mode", mode=mode)
         await _loop(session, ctx, max_steps=config.MAX_AGENT_STEPS,
                     system_prompt=(_team.lead_system_prompt if session._lead_mode else None))
