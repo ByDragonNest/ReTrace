@@ -422,6 +422,40 @@ def test_the_ioctl_lead_stays_a_hypothesis_after_admission(tmp_path):
     assert not any("call site" in r for r in admitted["status_reasons"])
 
 
+def test_a_merged_ioctl_lead_re_derives_code_site_not_call_site():
+    from reforge.engine import adapter, intake
+    from reforge.engine import status as st
+    lead, = ws_ioctl_leads(synth.ioctl_dispatch([0x222000, 0x22200B]))
+    admitted, _ = intake.admit(dict(lead), origin=intake.ORIGIN_STATIC, tool="static_analysis")
+    # An update without a bundle: the merge drops the stored bundle and infers it again.
+    update = {k: admitted[k] for k in ("title", "location", "vuln_type", "cwe", "severity",
+                                       "status")}
+    update["description"] = admitted["description"] + " Reviewed."
+    merged, _ = intake.admit(update, origin=intake.ORIGIN_STATIC, prior=dict(admitted))
+    assert merged["evidence_bundle"] == {"code_site": True}
+    assert merged["status"] == "HYPOTHESIS" and merged["severity"] == "MEDIUM"
+    # The inference itself, trusted and untrusted: the same ceiling as a call site, and for an
+    # untrusted author only from an address in `location`.
+    bare = {k: v for k, v in lead.items() if k != "evidence_bundle"}
+    prov = {"tool_evidence": False, "host_runtime": False}
+    assert adapter.infer_bundle(bare) == {"code_site": True}
+    untrusted = adapter.bound(adapter.infer_bundle(bare, provenance=prov), prov,
+                              bare["location"])[0]
+    assert untrusted == {"code_site": True}
+    assert st.max_attainable({"evidence_bundle": untrusted})[0] == st.HYPOTHESIS
+    unlocated = dict(bare, location="the IOCTL dispatch compare")
+    assert "code_site" not in adapter.infer_bundle(unlocated, provenance=prov)
+    # A located call elsewhere keeps its call_site label.
+    call = dict(bare, evidence_type="call", location="call to memcpy at 0x140001234")
+    assert adapter.infer_bundle(call)["call_site"] is True
+    assert "code_site" not in adapter.infer_bundle(call)
+
+
+def ws_ioctl_leads(text: bytes):
+    from reforge import winsurface as ws
+    return ws.ioctl_findings(ws.ioctl_surface(_driver(text)))
+
+
 def test_code_site_places_a_lead_like_call_site_and_no_untrusted_author_can_assert_it():
     from reforge.engine import adapter, intake
     from reforge.engine import status as st
@@ -1039,6 +1073,33 @@ def test_dll_names_from_the_target_cannot_break_the_report_table():
 def test_the_load_surface_lead_is_not_counted_as_a_vulnerability_candidate():
     from reforge import workflow
     assert "dll_search_order" in workflow._NOT_VULN_TYPES
+
+
+def test_secure_mode_step_names_the_elements_glibc_drops_there():
+    from reforge import hardening
+    # glibc (_dl_dst_substitute) drops, in secure execution, an element whose $ORIGIN is not
+    # its leading component; token-free elements and $ORIGINAL (not a token) are kept.
+    assert hardening._secure_mode_drops("lib/$ORIGIN")
+    assert hardening._secure_mode_drops("/tmp/x/${ORIGIN}")
+    assert hardening._secure_mode_drops("${ORIGIN}x")
+    assert hardening._secure_mode_drops("$ORIGIN/../$ORIGIN")
+    for kept in ("lib", "", "/tmp/plugins", "$ORIGINAL/lib", "$ORIGIN", "$ORIGIN/../lib",
+                 "${ORIGIN}/a", "/tmp/$ORIGIN_X"):
+        assert not hardening._secure_mode_drops(kept), kept
+    res = _search(runpath="lib/$ORIGIN:/tmp/x/$ORIGIN:lib:/tmp/plugins")
+    assert [u["element"] for u in res["unsafe"]] == ["lib/$ORIGIN", "/tmp/x/$ORIGIN", "lib",
+                                                     "/tmp/plugins"]
+    assert [bool(u.get("secure_mode_dropped")) for u in res["unsafe"]] == \
+        [True, True, False, False]
+    finding, = hardening.search_path_findings(res)
+    secure, = [s for s in finding["missing_validation_steps"] if "AT_SECURE" in s]
+    assert "the flagged elements without $ORIGIN still apply under glibc" in secure
+    assert "'lib/$ORIGIN', '/tmp/x/$ORIGIN' hold $ORIGIN other than as their leading" in secure
+    assert "glibc drops them in secure execution" in secure
+    # No such element: the step does not mention dropping any.
+    plain, = hardening.search_path_findings(_search(runpath="lib:/tmp/plugins"))
+    step, = [s for s in plain["missing_validation_steps"] if "AT_SECURE" in s]
+    assert "drops them" not in step
 
 
 def test_runpath_text_is_one_line_and_origin_must_be_a_whole_component():

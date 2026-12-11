@@ -4,6 +4,7 @@ Deterministic, offline. For a benign-binary vuln audit this frames the exploitab
 of any memory-corruption finding: a stack overflow is far more dangerous with no /GS
 cookie and no DEP/ASLR. Produces a mitigations table + CWE findings for the gaps.
 """
+import re
 import struct
 from typing import Any, Dict, List, Optional
 
@@ -517,6 +518,21 @@ def _is_origin(element: str) -> bool:
     return False
 
 
+#: glibc's ORIGIN dynamic string token (`is_dst` in elf/dl-load.c): `$ORIGIN` not followed by an
+#: identifier character, or `${ORIGIN}`. `$ORIGINAL` is not one.
+_ORIGIN_DST = re.compile(r"\$(?:ORIGIN(?![A-Za-z0-9_])|\{ORIGIN\})")
+
+
+def _secure_mode_drops(element: str) -> bool:
+    """True when glibc's loader drops `element` in secure execution (AT_SECURE): it holds an
+    ORIGIN token that does not start the element, or one that is followed by anything but '/'
+    or the end (`_dl_dst_substitute` empties it; `fillin_rpath` skips the emptied element)."""
+    for m in _ORIGIN_DST.finditer(element):
+        if m.start() != 0 or element[m.end():m.end() + 1] not in ("", "/"):
+            return True
+    return False
+
+
 def _search_path_element(element: str) -> str:
     """Why the dynamic loader's use of one search-path element is unsafe, or "" when it is not."""
     if element == "":
@@ -627,7 +643,10 @@ def elf_search_paths(data: bytes) -> Dict[str, Any]:
         for el in elements[:MAX_ELEMENTS]:
             why = _search_path_element(el)
             if why:
-                unsafe.append({"element": _text(el)[:_MAX_ELEMENT_SHOWN], "reason": why})
+                item = {"element": _text(el)[:_MAX_ELEMENT_SHOWN], "reason": why}
+                if _secure_mode_drops(el):
+                    item["secure_mode_dropped"] = True
+                unsafe.append(item)
         unclassified = max(0, len(elements) - MAX_ELEMENTS)
         value = _text(full)
         if len(value) > _MAX_SHOWN:
@@ -663,6 +682,21 @@ def search_path_findings(res: Dict[str, Any]) -> List[Dict[str, Any]]:
             "loader because DT_RUNPATH is set.)" if ignored else "")
     scope = ("the libraries the binary itself needs (DT_NEEDED)" if tag == "DT_RUNPATH" else
              "the libraries the binary needs and, transitively, the ones they need")
+    dropped = [u["element"] for u in res["unsafe"] if u.get("secure_mode_dropped")]
+    secure = (
+        "if the binary is set-user-ID, set-group-ID or has file capabilities (secure "
+        "execution, AT_SECURE), the flagged elements without $ORIGIN still apply under glibc: "
+        "its loader keeps relative, empty and absolute RPATH/RUNPATH elements as written (it "
+        "ignores LD_LIBRARY_PATH, not these) and filters only $ORIGIN, which it drops unless "
+        "it starts the element and, in the executable's own path, unless it expands under a "
+        "system library directory (elf/dl-load.c, _dl_dst_substitute); a planted library "
+        "then runs with the program's elevated privileges. Other C libraries (musl) have "
+        "their own rules: check the one the target links")
+    if dropped:
+        secure += ("; " + ", ".join(f"'{e}'" for e in dropped)
+                   + " hold $ORIGIN other than as their leading component, so glibc drops "
+                   "them in secure execution: they matter only when the program runs "
+                   "without it")
     return [{
         "title": "Untrusted library search path: relative or world-writable directory in "
                  "RPATH/RUNPATH",
@@ -697,14 +731,7 @@ def search_path_findings(res: Dict[str, Any]) -> List[Dict[str, Any]]:
             # `fillin_rpath` drops emptied elements. A token-free element, relative, empty or
             # absolute, is kept as written (`fillin_rpath` and `decompose_rpath` do not test
             # `__libc_enable_secure` on it; LD_LIBRARY_PATH is what secure mode ignores).
-            "if the binary is set-user-ID, set-group-ID or has file capabilities (secure "
-            "execution, AT_SECURE), the flagged elements still apply under glibc: its loader "
-            "keeps relative, empty and absolute RPATH/RUNPATH elements as written (it ignores "
-            "LD_LIBRARY_PATH, not these) and filters only $ORIGIN, which it drops unless it "
-            "starts the element and, in the executable's own path, unless it expands under a "
-            "system library directory (elf/dl-load.c, _dl_dst_substitute); a planted library "
-            "then runs with the program's elevated privileges. Other C libraries (musl) have their "
-            "own rules: check the one the target links",
+            secure,
         ],
         "recommendation": ("Link with -Wl,-rpath,'$ORIGIN/...' or absolute root-owned "
                            "directories only; drop relative, empty and /tmp-style elements "
