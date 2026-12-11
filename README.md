@@ -613,6 +613,19 @@ folder, a system folder, a shared temp folder or world-writable are ignored. The
 owned by you, have a single hard link and not be an interpreter (python, sh, cmd, ...): copy an
 installed target into the project workspace and triage the copy.
 
+Started by ReTrace, the fuzz and frida servers are confined by the host, not by their own
+configuration. The host gives every bundled server `RETRACE_ALLOWED_ROOTS` (the workspace and
+`external_roots`, resolved). With it set, even empty, those are the server's only roots:
+`REFORGE_TARGET_ROOTS` and the server's own reading of ReTrace's settings are ignored, and a
+folder added to `external_roots` needs a server restart from the Servers panel. With each call
+the host also sends, as the MCP request's `_meta` (`retrace/call`, never a tool argument), the
+calling project's directory and the file the operator approved, with its SHA-256. The server
+hashes the file again right before it runs it, and refuses on any difference in path or hash,
+or when the record is missing. It also refuses a crash file, folder or attach target that lies in
+another project's workspace directory. Run standalone (from Claude Code, without
+`RETRACE_ALLOWED_ROOTS`), the servers keep the rules above: `REFORGE_TARGET_ROOTS`, or the
+ReTrace workspace when `reforge` is importable, and no host record is required.
+
 ## Offline static fallback & local LLM
 
 - **Static triage (no LLM, no MCP)** — `reforge/static_analysis.py`: hashes, strings, PE

@@ -98,12 +98,77 @@ def check_not_retired(name: str, spec: Dict[str, Any]) -> None:
 TOOL_TIMEOUT_ENV = "RETRACE_TOOL_TIMEOUT"
 
 
+#: Told to every BUNDLED stdio server (W25-4 follow-up): the directories, separated by
+#: `os.pathsep`, a file the server runs or reads for a run may be in, as the host confines them:
+#: the project workspace and the `external_roots` of ReTrace's settings, resolved. Its presence
+#: is what makes a server "host-launched": the fuzz and frida servers then take their roots from
+#: it alone (never from REFORGE_TARGET_ROOTS or their own import of reforge) and refuse to run a
+#: file whose identity the call does not carry (CALL_META_KEY). Empty when the host could not
+#: compute them: the server then has no root and runs nothing (fail closed). Set last, so a
+#: catalogue `env` cannot widen it.
+HOST_ROOTS_ENV = "RETRACE_ALLOWED_ROOTS"
+
+
+def host_roots() -> str:
+    """HOST_ROOTS_ENV's value: the resolved workspace, then each `external_roots` entry; "" when
+    the workspace cannot be found."""
+    try:
+        from . import workspace
+
+        roots = [workspace.workspace_dir().resolve()] + list(workspace.allowed_roots())
+    except Exception as exc:  # noqa: BLE001 - no roots: the server runs nothing
+        logger.warning("could not compute the roots for %s: %s", HOST_ROOTS_ENV, exc)
+        return ""
+    out: List[str] = []
+    for root in roots:
+        text = str(root)
+        if text and os.pathsep not in text and text not in out:
+            out.append(text)
+    return os.pathsep.join(out)
+
+
 def server_env(spec: Dict[str, Any]) -> Dict[str, str]:
     """The environment a stdio server is started with: the catalogue's `env` (the SDK adds its
-    default safe variables), plus TOOL_TIMEOUT_ENV."""
+    default safe variables), plus TOOL_TIMEOUT_ENV, plus HOST_ROOTS_ENV for a bundled server."""
     env = {str(k): str(v) for k, v in (spec.get("env") or {}).items()}
     env[TOOL_TIMEOUT_ENV] = str(int(spec.get("timeout") or getattr(config, "TOOL_CALL_TIMEOUT", 120)))
+    args = [str(a) for a in (spec.get("args") or [])]
+    if args and args[0].lower().endswith(".py") and _is_bundled(script_path(args[0])):
+        env[HOST_ROOTS_ENV] = host_roots()
+    else:
+        env.pop(HOST_ROOTS_ENV, None)    # a third-party entry cannot claim the host's roots
     return env
+
+
+#: The key of ReTrace's own record in a tool call's MCP request `_meta` (W25-4 follow-up 2).
+#: Sent only by the host, set by the gate (`agent._gated_mcp_call`) for a server whose manifest
+#: declares a run file: {"v": 1, "workspace", "project_dir", "target", "run_file": {"path",
+#: "sha256"}}. `_meta` is not a tool argument: the model cannot write it, no input schema shows
+#: it, and the approval card, the log and the evidence never carry it. The fuzz and frida
+#: servers re-hash the run file right before running it and refuse on any mismatch.
+CALL_META_KEY = "retrace/call"
+#: The `_meta` of the next call made in this context (`_Connection.call` reads it), or None.
+CALL_META: "contextvars.ContextVar[Optional[Dict[str, Any]]]" = contextvars.ContextVar(
+    "retrace_call_meta", default=None)
+
+
+async def _call_tool(session: ClientSession, tool: str, args: Dict[str, Any],
+                     meta: Optional[Dict[str, Any]]):
+    """`session.call_tool`, with `meta` as the request's `_meta` when given. An SDK whose
+    `call_tool` has no `meta` keyword (mcp < 1.17) gets the same request built by hand."""
+    if not meta:
+        return await session.call_tool(tool, args)
+    try:
+        return await session.call_tool(tool, args, meta=meta)
+    except TypeError as exc:
+        if "meta" not in str(exc):
+            raise
+    from mcp import types as _types
+
+    params = _types.CallToolRequestParams.model_validate(
+        {"name": tool, "arguments": args, "_meta": meta})
+    request = _types.ClientRequest(_types.CallToolRequest(method="tools/call", params=params))
+    return await session.send_request(request, _types.CallToolResult)
 
 
 def resolve_stdio_command(spec: Dict[str, Any]) -> Tuple[str, List[str]]:
@@ -330,11 +395,13 @@ def _closed_transport(exc: BaseException) -> bool:
 class _Request:
     """One tool call on its way through a connection."""
 
-    __slots__ = ("tool", "args", "fut", "task", "request_id")
+    __slots__ = ("tool", "args", "fut", "task", "request_id", "meta")
 
-    def __init__(self, tool: str, args: Dict[str, Any], fut: asyncio.Future):
+    def __init__(self, tool: str, args: Dict[str, Any], fut: asyncio.Future,
+                 meta: Optional[Dict[str, Any]] = None):
         self.tool = tool
         self.args = args
+        self.meta = meta                          # the request's `_meta` (CALL_META), or None
         self.fut = fut
         self.task: Optional[asyncio.Task] = None
         self.request_id: Optional[Any] = None     # the JSON-RPC id, once the request is sent
@@ -433,7 +500,7 @@ class _Connection:
         # calls (tests/test_mcp_tool_failures.py) guards this against an SDK change.
         req.request_id = getattr(session, "_request_id", None)
         try:
-            res = await session.call_tool(req.tool, req.args or {})
+            res = await _call_tool(session, req.tool, req.args or {}, req.meta)
         except asyncio.CancelledError:
             if not req.fut.done():
                 req.fut.cancel()
@@ -511,7 +578,10 @@ class _Connection:
         cancels the request: see `_abandon`. A stop of the connection answers ServerStopped."""
         if not self.connected:
             raise ServerStopped(f"server '{self.name}' is not connected ({self.error or 'no tools'})")
-        req = _Request(tool_name, args, asyncio.get_running_loop().create_future())
+        # The caller's CALL_META is read here, in the caller's context: the request is served
+        # by a task of the connection, which does not see it.
+        req = _Request(tool_name, args, asyncio.get_running_loop().create_future(),
+                       meta=CALL_META.get())
         await self._requests.put(req)
         try:
             return await req.fut

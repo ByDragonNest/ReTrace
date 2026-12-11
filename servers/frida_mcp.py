@@ -28,8 +28,8 @@ from mcp.server.fastmcp.exceptions import ToolError
 # no interpreters or launchers), reused rather than copied so the two cannot drift apart.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fuzz_mcp import (  # noqa: E402
-    check_args_template, confine_binary, confine_binary_stat, file_key, macho_signature,
-    unchanged)
+    check_args_template, confine_binary, confine_binary_stat, expected_sha256, file_key,
+    macho_signature, run_identity_refusal, unchanged)
 from _contract import one_line  # noqa: E402
 import _out  # noqa: E402
 
@@ -281,6 +281,12 @@ def spawn_argv(target: str, args: str = "") -> Tuple[Optional[List[str]], str, A
     comes from the very stat the checks were made on.
     """
     real, refused, checked = confine_binary_stat(target, "frida")
+    if refused:
+        return None, refused, None
+    # Host-launched: the file must be the one the operator approved, by path and SHA-256, hashed
+    # now, before anything is spawned (W25-4 follow-up 2). The hash is checked again on the
+    # suspended process's file before it is resumed (`_instrument`).
+    refused = run_identity_refusal(real, file_key(checked), "frida")
     if refused:
         return None, refused, None
     bad = check_args_template(args or "")
@@ -554,6 +560,11 @@ def _instrument(frida, target: str, spawn: bool, args: str, script_src: str,
             if why:
                 refused = (f"refused: {why} The process was killed before it was resumed. "
                            f"{_CHANGED}")
+            expected = expected_sha256()
+            if not refused and expected and ident.get("sha256") != expected:
+                refused = (f"refused: {argv[0]} is not the file the operator approved (its "
+                           "SHA-256 changed between the check and the spawn); the process was "
+                           f"killed before it was resumed. {_CHANGED}")
             if refused:
                 return None, {}, refused
             session = frida.attach(pid)

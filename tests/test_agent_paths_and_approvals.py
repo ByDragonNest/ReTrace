@@ -1144,12 +1144,53 @@ def test_a_remapped_alias_is_not_left_behind_as_an_undeclared_argument(env):
     assert host.calls == [(READ, {"name": "f", "address": "0x401000"})]
 
 
-@pytest.mark.parametrize("value", [".", "..", "/", "~", "//"])
-def test_a_bare_separator_in_a_text_argument_passes(env, value):
+@pytest.mark.parametrize("value", ["a / b", "x // y", "foo\\.dll", "[.]", "1.5", "...",
+                                   "s/./_/g", "a/b"])
+def test_a_separator_inside_a_text_argument_passes(env, value):
+    """Punctuation inside a longer text is not a directory: a division, a comment, a regex escape
+    (its backslash is also read as `/`), a sed expression."""
     host, approvals = Host(), []
     s = _session(env, approvals)
     assert _gate(s, host, READ, {"query": value})["executed"], value
     assert _gate(s, host, READ, {"expr": value})["executed"], value
+
+
+@pytest.mark.parametrize("value", [".", "..", "/", "~", "//", "./", "~/", "../..", " . ", "\\"])
+@pytest.mark.parametrize("arg", ["query", "expr", "name"])
+def test_a_bare_directory_value_in_any_argument_is_refused(env, monkeypatch, value, arg):
+    """W25-4 follow-up 3: `.`, `..`, `~` and `/` used to pass in an argument whose name does not
+    say it takes a path. A server may read `query='.'` as its cwd, which holds the workspace; the
+    value is now checked as a directory whatever the argument is called, and the refusal says how
+    to write a pattern instead."""
+    monkeypatch.chdir(env.parent)
+    monkeypatch.setenv("HOME", str(env.parent))
+    host, approvals = Host(), []
+    s = _session(env, approvals)
+    out = _gate(s, host, READ, {arg: value})        # a lone backslash: as Windows reads it, `/`
+    assert out.get("foreign_project") and host.calls == [] and approvals == [], (arg, value)
+    assert out["content"] == agent.BARE_PATH_REFUSAL.format(arg=arg)
+    assert "'[.]'" in out["content"] and "Nothing was run" in out["content"]
+
+
+@pytest.mark.parametrize("value", ["run ~/..", "init ../..", "cd ~", "x=../"])
+def test_a_home_or_parent_step_inside_a_text_is_a_directory(env, monkeypatch, value):
+    """A `~`-prefixed token or a `..` step names a directory wherever it stands in the text."""
+    monkeypatch.chdir(env)
+    monkeypatch.setenv("HOME", str(env))
+    host, approvals = Host(), []
+    s = _session(env, approvals)
+    out = _gate(s, host, READ, {"command": value})
+    assert out.get("foreign_project") and host.calls == [], value
+
+
+def test_a_bare_home_value_that_holds_no_project_still_passes(env, monkeypatch, tmp_path):
+    """Resolved, not refused by spelling: a `~` whose directory holds no project is allowed."""
+    home = tmp_path / "elsewhere"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    host, approvals = Host(), []
+    s = _session(env, approvals)
+    assert _gate(s, host, READ, {"query": "~"})["executed"]
 
 
 @pytest.mark.parametrize("value", [".", "/", "~"])

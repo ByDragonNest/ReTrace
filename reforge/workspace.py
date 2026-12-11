@@ -278,6 +278,21 @@ def foreign_project(path, own_project: str = "", *, root_is_foreign: bool = Fals
     return scope.check(path, own_project, root_is_foreign=root_is_foreign)[0]
 
 
+#: A token made only of path punctuation that names a directory wherever it stands, inside a longer
+#: text too: the home directory (`~`, `~/`, `~/..`) or a step up (`../`, `/..`, `../..`). A lone
+#: `.`, `/` or `//` inside a longer text stays punctuation (a division, a comment, a regex escape
+#: whose backslash is also read as `/`); as a whole value it is a directory
+#: (`foreign_project_in_text`, `value`).
+_DIRECTORY_PUNCT = re.compile(r"~.*|.*(?:^|[/\\])\.\.(?:[/\\]|$).*", re.S)
+
+
+def is_bare_path(text: str) -> bool:
+    """`text` (stripped) is made only of path punctuation (`.`, `/`, a backslash, `~`): `.`, `..`,
+    `~`, `/`, `//`, `./`, `~/..` and the like, which a server reads as a directory."""
+    whole = str(text or "").strip()
+    return bool(whole) and not whole.strip("/\\.~")
+
+
 def _tokens(text: str) -> set:
     """Every piece of `text` that could be a path: the whole text, shell words (POSIX and
     Windows rules), and pieces split at whitespace, quotes, `=`, `,`, `;`, `|` and brackets.
@@ -315,7 +330,7 @@ def _tokens(text: str) -> set:
 
 
 def foreign_project_in_text(text: str, own_project: str = "", *, scope: "PathScope | None" = None,
-                            exempt=None, path_arg: bool = False) -> str:
+                            exempt=None, path_arg: bool = False, value: bool = False) -> str:
     """`foreign_project` for every path a string holds: the string itself, each word of a command
     line (``init <ws>/<other>/x.exe``, ``--in=<ws>/<other>``), each line of a script. Every
     path-like token is resolved against the workspace, this process's working directory and the
@@ -323,9 +338,12 @@ def foreign_project_in_text(text: str, own_project: str = "", *, scope: "PathSco
     above it count as foreign. Then a lexical pass over the text with its separators normalised
     looks for the root's spelling followed by another entry.
 
-    `path_arg`: the text is an argument that takes a path, so a bare `.`, `..`, `/` or `~` (the
-    server's cwd, the root, the home directory) is a directory and is checked like one; in any
-    other argument it is punctuation. `exempt(resolved)` lets one file through (the project's
+    `value` (or `path_arg`, its older name): the text is one argument's whole value, so a value
+    made only of path punctuation (`.`, `..`, `/`, `~`, `~/..`: the server's cwd, its parent, the
+    root, the home directory) is a directory and is checked like one, whatever the argument is
+    called (a `query` of `.` reaches a server that may take it as its cwd). A `~`-prefixed or
+    `..`-step token is a directory anywhere in the text (`_DIRECTORY_PUNCT`); a lone `.`, `/` or
+    `//` inside a longer text is punctuation. `exempt(resolved)` lets one file through (the project's
     target the operator chose). Answers
     the first foreign entry, WORKSPACE_ITSELF, UNCHECKABLE (a token that cannot be resolved but
     spells the root, or more than MAX_TEXT_PATHS path-like tokens), or "".
@@ -335,8 +353,10 @@ def foreign_project_in_text(text: str, own_project: str = "", *, scope: "PathSco
     scope = scope or PathScope()
     raw = str(text or "")
     tokens = _tokens(raw)
-    if path_arg and raw.strip() in (".", "..", "~"):
-        tokens.add(raw.strip())                  # a directory argument: a server's own cwd
+    whole = raw.strip()
+    value = value or path_arg
+    if value and is_bare_path(whole):
+        tokens.add(whole)                        # a directory as a whole value: a server's cwd
     if len(tokens) > MAX_TEXT_PATHS:
         return UNCHECKABLE
     bases = list(scope.bases)
@@ -347,10 +367,11 @@ def foreign_project_in_text(text: str, own_project: str = "", *, scope: "PathSco
     except (OSError, RuntimeError):
         pass
     for token in sorted(tokens):
-        # A bare separator, `.` or `..` inside a longer text is punctuation (a division in a
-        # script), not a directory argument; the argument's own value is checked whole.
+        # A lone separator or `.` inside a longer text is punctuation (a division in a script),
+        # not a directory; the argument's whole value, `~` and a `..` step are directories.
         bare = not token.strip("/\\.~")
-        root_is_foreign = not bare or (path_arg and token == raw.strip())
+        root_is_foreign = (not bare or (value and token in (whole, whole.replace("\\", "/")))
+                           or _DIRECTORY_PUNCT.fullmatch(token) is not None)
         absolute = Path(token).expanduser().is_absolute() if token else False
         for base in ([None] if absolute else bases):
             name, resolved = scope.check(token, own_project, root_is_foreign=root_is_foreign,

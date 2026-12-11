@@ -67,9 +67,37 @@ def _run(cmd: List[str], timeout: int = 120, stdin_data: Optional[bytes] = None)
 # ---------------------------------------------------------------------------
 # Where a binary that triage runs may live
 # ---------------------------------------------------------------------------
-#: Directories holding targets this server may execute, separated by os.pathsep. Set it in the
-#: server's `env` block (mcp.servers.json, or .mcp.json for Claude Code).
+#: Directories holding targets this server may execute, separated by os.pathsep, when the server
+#: runs STANDALONE (from Claude Code, say): set it in the server's `env` block (.mcp.json). Under
+#: ReTrace's host it is not read: HOST_ROOTS_ENV is.
 TARGET_ROOTS_ENV = "REFORGE_TARGET_ROOTS"
+#: Set by ReTrace's host when it starts this server (`mcp_host.server_env`): the workspace and
+#: `external_roots`, resolved, separated by os.pathsep. Its presence, even empty, makes the server
+#: host-launched: these are then its only roots, and a run needs the host's record of the file.
+HOST_ROOTS_ENV = "RETRACE_ALLOWED_ROOTS"
+#: The key of the host's per-call record in the request's `_meta` (`mcp_host.CALL_META_KEY`).
+HOST_META_KEY = "retrace/call"
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+def host_launched() -> bool:
+    """Whether ReTrace's host started this server (HOST_ROOTS_ENV is in the environment)."""
+    return HOST_ROOTS_ENV in os.environ
+
+
+def host_record() -> Optional[Dict[str, Any]]:
+    """The host's record for the call being served (its `_meta`), or None: no request in progress
+    (a direct Python call), or a client that sent none. Only ReTrace's host sends one; a tool
+    argument cannot stand in for it."""
+    try:
+        from mcp.server.lowlevel.server import request_ctx
+
+        meta = request_ctx.get().meta
+    except (LookupError, ImportError, AttributeError):
+        return None
+    extra = getattr(meta, "model_extra", None) or {}
+    record = extra.get(HOST_META_KEY)
+    return record if isinstance(record, dict) else None
 
 
 def _retrace_roots() -> List[str]:
@@ -156,10 +184,17 @@ def target_roots(include_rejected: bool = False):
     Relative entries are ignored: an allow-list that means something different depending on the
     server's cwd is no allow-list. Entries that are too broad (`_too_broad`) are dropped; with
     include_rejected=True the dropped ones are returned as well, for the refusal message."""
-    raw = [p.strip() for p in os.environ.get(TARGET_ROOTS_ENV, "").split(os.pathsep)]
+    if host_launched():
+        # The host's roots and nothing else: not the catalogue's REFORGE_TARGET_ROOTS, not this
+        # server's own reading of reforge's settings (W25-4 follow-up 1).
+        raw = [p.strip() for p in os.environ.get(HOST_ROOTS_ENV, "").split(os.pathsep)]
+        sources = [p for p in raw if p]
+    else:
+        raw = [p.strip() for p in os.environ.get(TARGET_ROOTS_ENV, "").split(os.pathsep)]
+        sources = [os.path.expanduser(p) for p in raw if p] + _retrace_roots()
     out: List[str] = []
     rejected: List[str] = []
-    for entry in [os.path.expanduser(p) for p in raw if p] + _retrace_roots():
+    for entry in sources:
         if not os.path.isabs(entry):
             continue
         real = os.path.realpath(entry)
@@ -178,10 +213,44 @@ def _outside(path: str, what: str, purpose: str = "triage") -> str:
            "folder must sit with the assessed target." if purpose == "triage" else
            f"{purpose[:1].upper()}{purpose[1:]} runs only the assessed target, so it must sit "
            "with the project.")
+    if host_launched():
+        fix = ("Upload it to the ReTrace project, or add its folder to external_roots in "
+               "ReTrace's settings and restart this server from the Servers panel.")
+    else:
+        fix = ("Upload it to the ReTrace project, add its folder to external_roots in ReTrace's "
+               f"settings, or set {TARGET_ROOTS_ENV} in this server's env to the folder that "
+               "holds it.")
     return (f"refused: {what} {path} is outside the directories this server may use ({where})."
-            f"{ignored} {why} Upload it to the ReTrace "
-            f"project, add its folder to external_roots in ReTrace's settings, or set "
-            f"{TARGET_ROOTS_ENV} in this server's env to the folder that holds it.")
+            f"{ignored} {why} {fix}")
+
+
+def _same_path(a: str, b: str) -> bool:
+    try:
+        return os.path.normcase(_real(a)) == os.path.normcase(_real(b))
+    except (TypeError, ValueError):
+        return False
+
+
+def _other_project(real: str, what: str) -> str:
+    """"" unless the host's record for this call scopes it to one project and `real` is inside
+    the workspace but outside that project's directory (and is not the target the operator
+    chose): another project's file, or the workspace itself. Fail closed: a record that names a
+    workspace but no project directory lets nothing in the workspace through."""
+    record = host_record()
+    if not record or not isinstance(record.get("workspace"), str) or not record["workspace"]:
+        return ""
+    ws = _real(record["workspace"])
+    if not _within(real, ws):
+        return ""
+    own = record.get("project_dir")
+    if isinstance(own, str) and own and _within(real, _real(own)):
+        return ""
+    target = record.get("target")
+    if isinstance(target, str) and target and _same_path(real, target):
+        return ""
+    return (f"refused: {what} {real} is in another project's workspace directory, or is the "
+            "workspace itself. A call may only use this project's own files (its target and its "
+            "artifacts). Nothing was run.")
 
 
 def confine_path(path: str, what: str, purpose: str = "triage") -> Tuple[Optional[str], str]:
@@ -191,8 +260,60 @@ def confine_path(path: str, what: str, purpose: str = "triage") -> Tuple[Optiona
         return None, f"{what} not given"
     real = _real(path)
     if any(_within(real, root) for root in target_roots()):
-        return real, ""
+        foreign = _other_project(real, what)
+        return (None, foreign) if foreign else (real, "")
     return None, _outside(path, what, purpose)
+
+
+def run_identity_refusal(real: str, key, purpose: str = "triage") -> str:
+    """"" when the file about to run is the one the host's record names, else why not.
+
+    Host-launched, a call that runs a file must carry the host's record of it (`run_file`: the
+    path the host confined and the SHA-256 the operator approved). The file is hashed here, and
+    must be unchanged (`file_key`) after hashing, so the hash is of the checked file; any
+    difference in path or hash refuses the run: the file changed between the approval and the
+    run (TOCTOU), or the call did not come through the host's gate. Standalone, a record is
+    checked when a client sends one, and not required."""
+    record = host_record()
+    expected = record.get("run_file") if record else None
+    if not isinstance(expected, dict):
+        if host_launched():
+            return (f"refused: ReTrace's host did not send the identity of {real} with this call, "
+                    "so the file the operator approved cannot be matched to the file that would "
+                    f"run. Nothing was run. The host sends it only for a file it can read inside "
+                    "this project's roots: pass the project's target (or a file in this "
+                    "project's workspace or external_roots) by its absolute path.")
+        return ""
+    path, digest = expected.get("path"), str(expected.get("sha256") or "").lower()
+    if not isinstance(path, str) or not _SHA256_HEX.fullmatch(digest):
+        return ("refused: the host's record of the run file is malformed (no path or no SHA-256); "
+                "nothing was run.")
+    if not _same_path(real, path):
+        return (f"refused: {real} is not the file the operator approved ({path}); nothing was "
+                "run. Call the tool again with the approved path.")
+    try:
+        mine = _sha(real)
+    except OSError as e:
+        return f"refused: cannot read {real} to check its SHA-256 ({e}); nothing was run."
+    if not unchanged(real, key):
+        return (f"refused: {real} changed while its SHA-256 was being checked; nothing was run. "
+                "Run the call again; if this repeats, something is replacing files in the "
+                "target folder.")
+    if mine != digest:
+        return (f"refused: {real} is not the file the operator approved: its SHA-256 is now "
+                f"{mine[:16]}…, the approved file's was {digest[:16]}…. It changed after the "
+                f"approval; nothing was run. Ask for {purpose} again so the operator sees the "
+                "file as it is now.")
+    return ""
+
+
+def expected_sha256() -> str:
+    """The SHA-256 the host's record expects of the run file, or ""."""
+    record = host_record()
+    expected = record.get("run_file") if record else None
+    digest = str((expected or {}).get("sha256") or "").lower() if isinstance(expected, dict) \
+        else ""
+    return digest if _SHA256_HEX.fullmatch(digest) else ""
 
 
 #: Leading bytes of a native executable: PE, ELF, Mach-O (both byte orders, 32/64-bit, fat).
@@ -867,6 +988,9 @@ def triage_crash(binary: str = Field(
     if refused:
         raise ToolError(refused)
     key = file_key(checked)
+    refused = run_identity_refusal(binary, key)
+    if refused:
+        raise ToolError(refused)
     if not os.path.isfile(crash_file):
         raise ToolError(f"crash file not found: {crash_file}. Pass the absolute path of one "
                         "crash input.")
@@ -962,6 +1086,9 @@ def dedup_crashes(binary: str, crashes_dir: str, args_template: str = "@@",
     if refused:
         raise ToolError(refused)
     key = file_key(checked)
+    refused = run_identity_refusal(binary, key)
+    if refused:
+        raise ToolError(refused)
     if not os.path.isdir(crashes_dir):
         raise ToolError(f"directory not found: {crashes_dir}. Pass the absolute path of the "
                         "crashes folder.")
