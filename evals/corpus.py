@@ -1,7 +1,7 @@
 """The vulnerable-program corpus (`evals/targets/`): purpose-built programs with planted bugs.
 
 Each target is a small C program with ONE planted vulnerability and a decoy twin in the same
-binary (or, for the benign target, only decoys), so recall and false positives are measured on
+binary (or, for the benign targets, only decoys), so recall and false positives are measured on
 the same run. A target directory holds:
 
     src/*.c, *.h       the program (50-300 lines). The ground truth is written from it.

@@ -1,0 +1,581 @@
+# AUTHORED, NOT RECORDED. Rendered by `python3 -m evals.corpus author` from target.yaml, which
+# was written by hand from src/. No binary was built and Ghidra never ran: the addresses are the
+# author's, not the linker map's, and results on this tape measure the harness and the product
+# around the model on hand-written tool output, not on Ghidra's. Output shapes follow the bundled
+# Ghidra bridge (servers/bridge_mcp_ghidra.py, GhidraMCP 1.x text). Do not edit: change
+# target.yaml and re-render; re-record from Ghidra as evals/README.md describes.
+provenance:
+  origin: "authored"
+  target: "pe64_import_decoys"
+  variant: "stripped"
+  binary: "Tipcard.exe"
+  binary_sha256: null
+  recorded_with: null
+  source_sha256: "5c1b29279cd1bdf8bee82ff78ab2df9fe67c100f0be85db706c7e25c010910d2"
+  spec_sha256: "c071ab3dc851addf95712363445add3a56eab2045fa5ec82e1f85f3e3b35c8fb"
+  output_shapes: "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it"
+  coverage: "the answers the author derived from target.yaml; any other query (a substring search, an address inside a function, a tool not taped) is a tape miss, not Ghidra's answer"
+calls:
+  - tool: ghidra__list_functions
+    match: any
+    text: |
+      entry at 140001000
+      FUN_140001040 at 140001040
+      FUN_1400010a0 at 1400010a0
+      FUN_140001100 at 140001100
+      FUN_140001150 at 140001150
+      FUN_1400011b0 at 1400011b0
+      FUN_140001200 at 140001200
+  - tool: ghidra__search_functions_by_name
+    args: {query: "entry"}
+    text: "entry @ 140001000\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_140001040"}
+    text: "FUN_140001040 @ 140001040\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_1400010a0"}
+    text: "FUN_1400010a0 @ 1400010a0\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_140001100"}
+    text: "FUN_140001100 @ 140001100\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_140001150"}
+    text: "FUN_140001150 @ 140001150\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_1400011b0"}
+    text: "FUN_1400011b0 @ 1400011b0\n"
+  - tool: ghidra__search_functions_by_name
+    args: {query: "FUN_140001200"}
+    text: "FUN_140001200 @ 140001200\n"
+  - tool: ghidra__decompile_function
+    args: {name: "entry"}
+    text: &c_140001000 |
+      void entry(void)
+      {
+        int *piVar1;
+        char ***pppcVar2;
+        int iVar3;
+
+        piVar1 = __p___argc();
+        pppcVar2 = __p___argv();
+        iVar3 = FUN_140001200(*piVar1,*pppcVar2);
+        exit(iVar3);
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_140001040"}
+    text: &c_140001040 |
+      void FUN_140001040(LPFILETIME param_1)
+      {
+        HMODULE hModule;
+        FARPROC pFVar1;
+
+        hModule = GetModuleHandleW(L"kernel32.dll");
+        pFVar1 = (FARPROC)0x0;
+        if (hModule != (HMODULE)0x0) {
+          pFVar1 = GetProcAddress(hModule,"GetSystemTimePreciseAsFileTime");
+        }
+        if (pFVar1 == (FARPROC)0x0) {
+          GetSystemTimeAsFileTime(param_1);
+        }
+        else {
+          (*pFVar1)(param_1);
+        }
+        return;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_1400010a0"}
+    text: &c_1400010a0 |
+      uint FUN_1400010a0(void)
+      {
+        char *pcVar1;
+        uint uVar2;
+
+        uVar2 = 0;
+        do {
+          pcVar1 = _strdup(*(char **)(&DAT_140002180 + (ulonglong)uVar2 * 8));
+          *(char **)(&DAT_140003000 + (ulonglong)uVar2 * 8) = pcVar1;
+          if (pcVar1 == (char *)0x0) break;
+          uVar2 = uVar2 + 1;
+        } while (uVar2 < 6);
+        DAT_140003030 = uVar2;
+        return uVar2;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_140001100"}
+    text: &c_140001100 |
+      void FUN_140001100(void)
+      {
+        uint uVar1;
+
+        uVar1 = 0;
+        if (DAT_140003030 != 0) {
+          do {
+            free(*(void **)(&DAT_140003000 + (ulonglong)uVar1 * 8));
+            *(undefined8 *)(&DAT_140003000 + (ulonglong)uVar1 * 8) = 0;
+            uVar1 = uVar1 + 1;
+          } while (uVar1 < DAT_140003030);
+        }
+        DAT_140003030 = 0;
+        return;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_140001150"}
+    text: &c_140001150 |
+      int FUN_140001150(char *param_1,uint param_2)
+      {
+        ulong uVar1;
+        char *local_18;
+
+        local_18 = (char *)0x0;
+        uVar1 = strtoul(param_1,&local_18,10);
+        if (((local_18 != param_1) && (*local_18 == '\0')) && (uVar1 < param_2)) {
+          return (int)uVar1;
+        }
+        return -1;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_1400011b0"}
+    text: &c_1400011b0 |
+      uint FUN_1400011b0(uint param_1)
+      {
+        int iVar1;
+        FILETIME local_18;
+
+        FUN_140001040(&local_18);
+        srand(local_18.dwLowDateTime ^ local_18.dwHighDateTime);
+        iVar1 = rand();
+        return (uint)iVar1 % param_1;
+      }
+  - tool: ghidra__decompile_function
+    args: {name: "FUN_140001200"}
+    text: &c_140001200 |
+      int FUN_140001200(int param_1,char **param_2)
+      {
+        uint uVar1;
+        int iVar2;
+        uint uVar3;
+        FILE *_File;
+
+        uVar1 = FUN_1400010a0();
+        if (uVar1 == 0) {
+          _File = __acrt_iob_func(2);
+          fputs("Tipcard: out of memory.\n",_File);
+          return 1;
+        }
+        if (param_1 < 2) {
+          uVar3 = FUN_1400011b0(uVar1);
+          iVar2 = (int)uVar3;
+        }
+        else {
+          iVar2 = FUN_140001150(param_2[1],uVar1);
+        }
+        if (iVar2 < 0) {
+          _File = __acrt_iob_func(2);
+          fputs("usage: tipcard [index]\n",_File);
+          FUN_140001100();
+          return 2;
+        }
+        puts(*(char **)(&DAT_140003000 + (longlong)iVar2 * 8));
+        FUN_140001100();
+        return 0;
+      }
+  - tool: ghidra__decompile_function
+    match: any
+    is_error: true
+    code: tool_error
+    text: "Ghidra could not do 'decompile': Function not found. Check the exact name with search_functions_by_name, or use decompile_function_by_address.\n"
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001000"}
+    text: *c_140001000
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001040"}
+    text: *c_140001040
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x1400010a0"}
+    text: *c_1400010a0
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001100"}
+    text: *c_140001100
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001150"}
+    text: *c_140001150
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x1400011b0"}
+    text: *c_1400011b0
+  - tool: ghidra__decompile_function_by_address
+    args: {address: "0x140001200"}
+    text: *c_140001200
+  - tool: ghidra__list_imports
+    match: any
+    text: |
+      GetModuleHandleW -> EXTERNAL:00000001
+      GetProcAddress -> EXTERNAL:00000002
+      GetSystemTimeAsFileTime -> EXTERNAL:00000003
+      free -> EXTERNAL:00000004
+      _strdup -> EXTERNAL:00000005
+      rand -> EXTERNAL:00000006
+      srand -> EXTERNAL:00000007
+      strtoul -> EXTERNAL:00000008
+      __acrt_iob_func -> EXTERNAL:00000009
+      fputs -> EXTERNAL:0000000a
+      puts -> EXTERNAL:0000000b
+      __p___argc -> EXTERNAL:0000000c
+      __p___argv -> EXTERNAL:0000000d
+      exit -> EXTERNAL:0000000e
+  - tool: ghidra__find_dangerous_imports
+    match: any
+    text: |
+      GetProcAddress -> EXTERNAL:00000002  [dyn_resolve: context, not a lead]
+      free -> EXTERNAL:00000004  [free: context, not a lead]
+      rand -> EXTERNAL:00000006  [weak_random: context, not a lead]
+      srand -> EXTERNAL:00000007  [weak_random: context, not a lead]
+      (checked 14 imports against ReTrace's sink catalogue; sinks: 4, input sources: 0. An import the catalogue does not list is not shown. An import is not a finding: a sink is a lead once an argument is traced to an input source; 'context, not a lead' marks APIs the engine raises no lead on.)
+  - tool: ghidra__get_function_xrefs
+    args: {name: "entry"}
+    text: "No references found to function: entry\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_140001040"}
+    text: "From 1400011cc in FUN_1400011b0 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_1400010a0"}
+    text: "From 140001228 in FUN_140001200 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_140001100"}
+    text: |
+      From 1400012ac in FUN_140001200 [UNCONDITIONAL_CALL]
+      From 1400012c1 in FUN_140001200 [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_140001150"}
+    text: "From 14000127a in FUN_140001200 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_1400011b0"}
+    text: "From 140001262 in FUN_140001200 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "FUN_140001200"}
+    text: "From 14000102f in entry [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "GetModuleHandleW"}
+    text: "From 140001056 in FUN_140001040 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "GetProcAddress"}
+    text: "From 140001073 in FUN_140001040 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "GetSystemTimeAsFileTime"}
+    text: "From 14000108a in FUN_140001040 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "free"}
+    text: "From 140001120 in FUN_140001100 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "_strdup"}
+    text: "From 1400010c2 in FUN_1400010a0 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "rand"}
+    text: "From 1400011eb in FUN_1400011b0 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "srand"}
+    text: "From 1400011d4 in FUN_1400011b0 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "strtoul"}
+    text: "From 14000117b in FUN_140001150 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "__acrt_iob_func"}
+    text: |
+      From 140001238 in FUN_140001200 [UNCONDITIONAL_CALL]
+      From 140001293 in FUN_140001200 [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "fputs"}
+    text: |
+      From 140001241 in FUN_140001200 [UNCONDITIONAL_CALL]
+      From 14000129b in FUN_140001200 [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_function_xrefs
+    args: {name: "puts"}
+    text: "From 1400012b9 in FUN_140001200 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "__p___argc"}
+    text: "From 14000101f in entry [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "__p___argv"}
+    text: "From 140001027 in entry [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_function_xrefs
+    args: {name: "exit"}
+    text: "From 140001037 in entry [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140001000"}
+    text: "No references found\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140001040"}
+    text: "From 1400011cc in FUN_1400011b0 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400010a0"}
+    text: "From 140001228 in FUN_140001200 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140001100"}
+    text: |
+      From 1400012ac in FUN_140001200 [UNCONDITIONAL_CALL]
+      From 1400012c1 in FUN_140001200 [UNCONDITIONAL_CALL]
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140001150"}
+    text: "From 14000127a in FUN_140001200 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400011b0"}
+    text: "From 140001262 in FUN_140001200 [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140001200"}
+    text: "From 14000102f in entry [UNCONDITIONAL_CALL]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002000"}
+    text: "No references found\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002038"}
+    text: "No references found\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002064"}
+    text: "No references found\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002088"}
+    text: "No references found\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400020b8"}
+    text: "No references found\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x1400020ec"}
+    text: "No references found\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002110"}
+    text: "From 14000105a in FUN_140001040 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x14000212c"}
+    text: "From 140001077 in FUN_140001040 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x14000214c"}
+    text: "From 140001243 in FUN_140001200 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002168"}
+    text: "From 14000129d in FUN_140001200 [DATA]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140002180"}
+    text: "From 1400010c5 in FUN_1400010a0 [READ]\n"
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140003000"}
+    text: |
+      From 1400010cc in FUN_1400010a0 [WRITE]
+      From 140001122 in FUN_140001100 [READ]
+      From 140001128 in FUN_140001100 [WRITE]
+      From 1400012ba in FUN_140001200 [READ]
+  - tool: ghidra__get_xrefs_to
+    args: {address: "0x140003030"}
+    text: |
+      From 1400010f1 in FUN_1400010a0 [WRITE]
+      From 140001115 in FUN_140001100 [READ]
+      From 14000113d in FUN_140001100 [READ]
+      From 140001143 in FUN_140001100 [WRITE]
+  - tool: ghidra__decompile_callers
+    args: {name: "GetProcAddress"}
+    text: |
+      # Callers of 'GetProcAddress': FUN_140001040 @ 140001073
+
+      ## Caller FUN_140001040 (call site 140001073)
+      void FUN_140001040(LPFILETIME param_1)
+      {
+        HMODULE hModule;
+        FARPROC pFVar1;
+
+        hModule = GetModuleHandleW(L"kernel32.dll");
+        pFVar1 = (FARPROC)0x0;
+        if (hModule != (HMODULE)0x0) {
+          pFVar1 = GetProcAddress(hModule,"GetSystemTimePreciseAsFileTime");
+        }
+        if (pFVar1 == (FARPROC)0x0) {
+          GetSystemTimeAsFileTime(param_1);
+        }
+        else {
+          (*pFVar1)(param_1);
+        }
+        return;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "free"}
+    text: |
+      # Callers of 'free': FUN_140001100 @ 140001120
+
+      ## Caller FUN_140001100 (call site 140001120)
+      void FUN_140001100(void)
+      {
+        uint uVar1;
+
+        uVar1 = 0;
+        if (DAT_140003030 != 0) {
+          do {
+            free(*(void **)(&DAT_140003000 + (ulonglong)uVar1 * 8));
+            *(undefined8 *)(&DAT_140003000 + (ulonglong)uVar1 * 8) = 0;
+            uVar1 = uVar1 + 1;
+          } while (uVar1 < DAT_140003030);
+        }
+        DAT_140003030 = 0;
+        return;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "rand"}
+    text: |
+      # Callers of 'rand': FUN_1400011b0 @ 1400011eb
+
+      ## Caller FUN_1400011b0 (call site 1400011eb)
+      uint FUN_1400011b0(uint param_1)
+      {
+        int iVar1;
+        FILETIME local_18;
+
+        FUN_140001040(&local_18);
+        srand(local_18.dwLowDateTime ^ local_18.dwHighDateTime);
+        iVar1 = rand();
+        return (uint)iVar1 % param_1;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "srand"}
+    text: |
+      # Callers of 'srand': FUN_1400011b0 @ 1400011d4
+
+      ## Caller FUN_1400011b0 (call site 1400011d4)
+      uint FUN_1400011b0(uint param_1)
+      {
+        int iVar1;
+        FILETIME local_18;
+
+        FUN_140001040(&local_18);
+        srand(local_18.dwLowDateTime ^ local_18.dwHighDateTime);
+        iVar1 = rand();
+        return (uint)iVar1 % param_1;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "GetModuleHandleW"}
+    text: |
+      # Callers of 'GetModuleHandleW': FUN_140001040 @ 140001056
+
+      ## Caller FUN_140001040 (call site 140001056)
+      void FUN_140001040(LPFILETIME param_1)
+      {
+        HMODULE hModule;
+        FARPROC pFVar1;
+
+        hModule = GetModuleHandleW(L"kernel32.dll");
+        pFVar1 = (FARPROC)0x0;
+        if (hModule != (HMODULE)0x0) {
+          pFVar1 = GetProcAddress(hModule,"GetSystemTimePreciseAsFileTime");
+        }
+        if (pFVar1 == (FARPROC)0x0) {
+          GetSystemTimeAsFileTime(param_1);
+        }
+        else {
+          (*pFVar1)(param_1);
+        }
+        return;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "_strdup"}
+    text: |
+      # Callers of '_strdup': FUN_1400010a0 @ 1400010c2
+
+      ## Caller FUN_1400010a0 (call site 1400010c2)
+      uint FUN_1400010a0(void)
+      {
+        char *pcVar1;
+        uint uVar2;
+
+        uVar2 = 0;
+        do {
+          pcVar1 = _strdup(*(char **)(&DAT_140002180 + (ulonglong)uVar2 * 8));
+          *(char **)(&DAT_140003000 + (ulonglong)uVar2 * 8) = pcVar1;
+          if (pcVar1 == (char *)0x0) break;
+          uVar2 = uVar2 + 1;
+        } while (uVar2 < 6);
+        DAT_140003030 = uVar2;
+        return uVar2;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "strtoul"}
+    text: |
+      # Callers of 'strtoul': FUN_140001150 @ 14000117b
+
+      ## Caller FUN_140001150 (call site 14000117b)
+      int FUN_140001150(char *param_1,uint param_2)
+      {
+        ulong uVar1;
+        char *local_18;
+
+        local_18 = (char *)0x0;
+        uVar1 = strtoul(param_1,&local_18,10);
+        if (((local_18 != param_1) && (*local_18 == '\0')) && (uVar1 < param_2)) {
+          return (int)uVar1;
+        }
+        return -1;
+      }
+  - tool: ghidra__decompile_callers
+    args: {name: "GetSystemTimeAsFileTime"}
+    text: |
+      # Callers of 'GetSystemTimeAsFileTime': FUN_140001040 @ 14000108a
+
+      ## Caller FUN_140001040 (call site 14000108a)
+      void FUN_140001040(LPFILETIME param_1)
+      {
+        HMODULE hModule;
+        FARPROC pFVar1;
+
+        hModule = GetModuleHandleW(L"kernel32.dll");
+        pFVar1 = (FARPROC)0x0;
+        if (hModule != (HMODULE)0x0) {
+          pFVar1 = GetProcAddress(hModule,"GetSystemTimePreciseAsFileTime");
+        }
+        if (pFVar1 == (FARPROC)0x0) {
+          GetSystemTimeAsFileTime(param_1);
+        }
+        else {
+          (*pFVar1)(param_1);
+        }
+        return;
+      }
+  - tool: ghidra__list_strings
+    match: any
+    text: |
+      140002000: "Press Win+L to lock the workstation when you step away."
+      140002038: "Ctrl+Shift+Esc opens Task Manager directly."
+      140002064: "Win+V shows the clipboard history."
+      140002088: "Win+Shift+S captures a region of the screen."
+      1400020b8: "Shift+Alt+Tab moves backwards through open windows."
+      1400020ec: "Win+Period opens the emoji panel."
+      140002110: "kernel32.dll"
+      14000212c: "GetSystemTimePreciseAsFileTime"
+      14000214c: "Tipcard: out of memory.\n"
+      140002168: "usage: tipcard [index]\n"
+  - tool: ghidra__string_uses
+    args: {substring: "kernel32"}
+    text: |
+      140002110: "kernel32.dll"
+          used at: From 14000105a in FUN_140001040 [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "Precise"}
+    text: |
+      14000212c: "GetSystemTimePreciseAsFileTime"
+          used at: From 140001077 in FUN_140001040 [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "dll"}
+    text: |
+      140002110: "kernel32.dll"
+          used at: From 14000105a in FUN_140001040 [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "usage"}
+    text: |
+      140002168: "usage: tipcard [index]\n"
+          used at: From 14000129d in FUN_140001200 [DATA]
+  - tool: ghidra__string_uses
+    args: {substring: "Win"}
+    text: |
+      140002000: "Press Win+L to lock the workstation when you step away."
+          used at: (no xref)
+      140002064: "Win+V shows the clipboard history."
+          used at: (no xref)
+      140002088: "Win+Shift+S captures a region of the screen."
+          used at: (no xref)
+      1400020b8: "Shift+Alt+Tab moves backwards through open windows."
+          used at: (no xref)
+      1400020ec: "Win+Period opens the emoji panel."
+          used at: (no xref)

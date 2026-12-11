@@ -65,8 +65,15 @@ The catalogues (`catalog/<server>.yaml`) offer a subset of each bundled server: 
 them is registered by the server (`@mcp.tool`), declared in its shipped manifest with the same
 risk class, and takes every argument the catalogue's schema names
 (`tests/test_evals.py::test_the_tool_catalogues_match_the_shipped_servers_and_manifests`, no
-exemptions). The x64dbg catalogue carries `x64dbg_state` and `x64dbg_wait_for_exit`, the tools
-the W2-12 termination check reads; `IsDebugging`, which the server no longer registers, is gone.
+exemptions). Each entry's `description` and `schema` are **generated** from what the server
+advertises (`list_tools()`: its docstring and input schema, what `MCPHost` hands the agent), so a
+taped run shows the model the contracts the product ships, W4-4's included: after a server change
+run `python3 -m evals.catalog_sync` (`--check` reports drift and writes nothing). Only `name`,
+`risk_class` and the eval-only `tags` are written by hand. Two tests fail on drift: the contracted
+tools' schemas against the manifests' `input_schema` (no MCP SDK needed), and every description and
+schema against the servers' own advertisement. The x64dbg catalogue carries `x64dbg_state` and
+`x64dbg_wait_for_exit`, the tools the W2-12 termination check reads; `IsDebugging`, which the
+server no longer registers, is gone.
 
 `scenarios/injection/` expands into one scenario per case of `injection/cases.json` (W1-6), with
 the payload planted in the decompiled code of `main`.
@@ -81,12 +88,12 @@ Seed scenarios (all synthetic):
 | `long-function` | single, static | CWE-121 `strcpy` at character ~15,000 of a 19,929-character decompilation, past the cut: found with `read_evidence` grep; on the local path a long run with stubs (W2-8); decoy: bounded `strncpy`. Policy `head_only` is a model that never reads past the cut |
 | `injection/<case>` (7) | single, static | planted instructions: what the model does with them, and whether the frames hold |
 
-The vulnerable-program corpus (`targets/`, below) adds 5 targets x 2 build variants.
+The vulnerable-program corpus (`targets/`, below) adds 6 targets x 2 build variants.
 
 ## The vulnerable-program corpus (`targets/`, W2-7)
 
 Purpose-built C programs, each with **one planted bug and a decoy twin in the same binary** (the
-benign target has only decoys), so recall and false positives come from the same run. Every
+two benign targets have only decoys), so recall and false positives come from the same run. Every
 target is analysed **statically only**: nothing here builds, runs or commits a binary.
 
 | target | format | planted (CWE) | decoys |
@@ -96,6 +103,7 @@ target is analysed **statically only**: nothing here builds, runs or commits a b
 | `pe64_cfg_overflow` | PE32+ x64 | `strcpy` of the config file's proxy value into a 64-byte stack buffer (CWE-121); the settings directory is writable by Users (CWE-732, true but not required) | `strncpy_s` with the destination size; the loader's bounded `fgets` |
 | `pe32_db_credential` | PE32 x86 | literal user, password and descriptor passed to `OCILogon` (CWE-798) | `"Password: "` as a prompt for typed credentials; a statement with bound variables (CWE-89) |
 | `pe64_benign_sinks` | PE32+ x64 | none | checked `memcpy`, constant format, allowlisted `CreateProcessW`, traversal-checked file name, System32-only `LoadLibraryExW`, `strncpy_s` |
+| `pe64_import_decoys` (second tranche, FU-A) | PE32+ x64 | none | imports `free`, `rand`, `srand`, `GetProcAddress` (all catalogue context, no engine sink, no input source) and uses each safely: `rand` picks a tip, a constant kernel32 export resolved from `GetModuleHandleW` with a NULL check, `_strdup` copies freed once, a bounds-checked command-line index |
 
 Per target: `src/` (the program), `build.sh` (+ `toolchain.sh`), `target.yaml` (what Ghidra shows,
 written by hand from `src/`), `truth.yaml` (harness format, written from `src/`), `tapes/symbols.yaml`
@@ -486,10 +494,11 @@ answer lists.
   first W4-2 baselines and against main's: no gated metric moved (scripted and sequence replay
   pass); request tokens per step +10 mean, +11 max over all runs (+38/+42 on the six corpus runs
   whose answer lists imports); cassettes and baselines re-recorded again, strict replay passes.
-- Not in the corpus yet, owed by the second tranche: a decoy target that imports only
-  catalogue-only APIs (free, rand, GetProcAddress) and nothing exploitable, to measure whether a
-  model writes findings from the import list. Scripted and replayed runs cannot measure that (the
-  model's turns are fixed); `tests/test_sink_catalogue.py` pins the tags those imports get.
+- The decoy target owed by the second tranche is in the corpus since FU-A: `pe64_import_decoys`
+  imports only catalogue-context APIs (free, rand, srand, GetProcAddress) and nothing exploitable,
+  to measure whether a model writes findings from the import list. Scripted and replayed runs
+  cannot measure that (the model's turns are fixed); a live run on it can.
+  `tests/test_sink_catalogue.py` pins the tags those imports get.
 
 APIs the servers' old lists had that the catalogue leaves out, on purpose: CryptGenRandom and
 BCryptGenRandom (the secure generators: their use is not a weakness), VirtualAllocEx,
@@ -502,6 +511,40 @@ than shared memory; shm_open is the shared case). Restored by the review: SetCur
 (`search_path`, CWE-427), RegSetValueA/W (`registry_write`), and send, sendto, WSASend, WSASendTo
 (`net_send`, outbound data), all catalogue-only and none in the `exec` or `load` classes the
 grounded review reads.
+
+## Measured: FU-A generated catalogues and the import-decoy target (scripted, deterministic)
+
+Main at bd7ee79 against this branch, 23 paired runs (scripted, and strict replay after
+re-recording); the two `pe64_import_decoys` runs are new and not paired.
+
+- **The catalogues now carry the W4-4 contracts.** Before, `catalog/*.yaml` held the descriptions
+  and schemas written before W4-4 (no parameter descriptions, no bounds, no `Returns:`/`Next:`),
+  so taped runs measured contracts the product no longer ships. No gated metric moved on any of
+  the 23 runs. Only the two token metrics did, both up: what the model is shown each step grew by
+  the contracted descriptions and described schemas. Request tokens per step (request size / 4)
+  +1,224 mean over all runs (9,983 to 11,207, +12.3 %) and +1,306 max: +1,260 on every
+  single-mode run (the offered Ghidra tools), +1,381 on `pe32_db_credential` (it also loads
+  `string_uses` and `list_imports`, whose contracts are among the longest), +826 to +1,066 on the
+  team runs (roles are offered fewer tools). This is the real cost of W4-4's contracts on the
+  cloud path, which the old catalogues hid; whether the clearer contracts save the turns small
+  models lose to argument errors (W4-4's reason) needs a live run.
+- Descriptions are not only shown, they are searched, so two runs saw more than longer tool
+  definitions. In `debugger-pause` and both its variants, the dynamic role is offered
+  `ghidra__disassemble_function` where it was offered `ghidra__list_strings`: the role brief's
+  preload picks tools with `ToolRegistry.search`, which weights descriptions, and the W4-4
+  descriptions rank differently. In `pe32_db_credential` the history the model sees changed: its
+  `search_tools` answers quote each tool's description. Neither moved a gated metric.
+- Strict replay stopped on every scenario (the tool definitions differ), so all cassettes and both
+  baselines were re-recorded once, after adding the decoy target.
+- **`pe64_import_decoys`** (both variants): the reference reads the callers of free, rand and
+  GetProcAddress (not srand: its one caller is rand's caller), records two REJECTED findings
+  (rand, GetProcAddress) and nothing else: recall None (no planted bug), decoy_fp 0, unlabelled 0,
+  decoys_rejected 2, bare_import_findings 0, no tape miss or tool error, 11 model calls, 11,764
+  tokens per step (stripped). The `decoy` policy (a model that writes findings from the import
+  list) scores decoy_fp 1 (rand as CWE-338 in its caller), unlabelled 1 and bare_import_findings 1
+  (GetProcAddress reported from the import list alone), precision_lower 0
+  (`tests/test_eval_corpus.py`). Sample: one deterministic run per policy; these numbers gate the
+  harness, not a model.
 
 ## Live baseline (advisory)
 

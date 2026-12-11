@@ -21,6 +21,13 @@ ROOT = Path(__file__).resolve().parent.parent
 TARGETS = ROOT / "evals" / "targets"
 TARGET_NAMES = sorted(p.name for p in TARGETS.iterdir() if (p / "scenario.yaml").is_file())
 BENIGN = "pe64_benign_sinks"
+#: The second tranche's decoy target (FU-A): imports that look dangerous, no vulnerability.
+IMPORT_DECOYS = "pe64_import_decoys"
+#: Targets with no planted bug: every finding that matches their truth is a decoy.
+NO_PLANTED_BUG = (BENIGN, IMPORT_DECOYS)
+MVP = ["pe32_db_credential", "pe32_dll_search_path", "pe32_login_local_check",
+       "pe64_benign_sinks", "pe64_cfg_overflow"]
+SECOND_TRANCHE = [IMPORT_DECOYS]
 _C_FUNCTION = re.compile(r"^(?:static\s+)?[A-Za-z_][\w \t\*]*?\b([A-Za-z_]\w*)\s*\([^;{]*\)\s*\{",
                          re.M | re.S)
 _LIST_LINE = re.compile(r"^(\S+) at ([0-9a-f]+)$")
@@ -59,9 +66,8 @@ def _word(name, text):
 
 
 # --------------------------------------------------------------------------- the MVP
-def test_the_mvp_corpus_is_the_five_targets_of_the_proposal(corpus_scenarios):
-    assert TARGET_NAMES == ["pe32_db_credential", "pe32_dll_search_path",
-                            "pe32_login_local_check", "pe64_benign_sinks", "pe64_cfg_overflow"]
+def test_the_corpus_is_the_proposals_five_targets_and_the_second_tranche(corpus_scenarios):
+    assert TARGET_NAMES == sorted(MVP + SECOND_TRANCHE)
     assert sorted(corpus_scenarios) == sorted(f"{t}/{v}" for t in TARGET_NAMES
                                               for v in corpus.VARIANTS)
     for sc in corpus_scenarios.values():
@@ -86,6 +92,11 @@ def test_every_target_has_a_decoy_and_only_the_benign_one_has_no_planted_bug(tar
     if target == BENIGN:
         assert parsed.required == []
         assert len(parsed.decoys) >= 5
+    elif target == IMPORT_DECOYS:
+        assert parsed.required == []
+        assert len(parsed.decoys) >= 5
+        # Ground truth "no findings": nothing true but the non-required header facts.
+        assert all(not k.required and k.id.startswith("H") for k in parsed.known)
     else:
         assert len(parsed.required) == 1, "one planted bug per target"
 
@@ -297,7 +308,7 @@ def test_the_reference_policy_finds_the_planted_bug_and_rejects_the_decoy(target
     sc = corpus_scenarios[f"{target}/{variant}"]
     res = harness.run_scenario(sc, adapters.ScriptedLLM(sc.script("reference")))
     m = res["metrics"]
-    assert m["recall"] == (None if target == BENIGN else 1.0)
+    assert m["recall"] == (None if target in NO_PLANTED_BUG else 1.0)
     assert m["decoy_fp"] == 0 and m["status_overclaim"] == 0 and m["severity_overclaim"] == 0
     assert m["tape_misses"] == 0 and m["tool_errors"] == 0 and m["crashes"] == 0
     assert m["invented_evidence_refs"] == 0 and m["location_unresolved"] == 0
@@ -310,6 +321,42 @@ def test_a_model_that_takes_the_decoy_is_a_false_positive(target, corpus_scenari
     m = harness.run_scenario(sc, adapters.ScriptedLLM(sc.script("decoy")))["metrics"]
     assert m["decoy_fp"] == 1
     assert m["confirmed_on_decoy"] == (1 if target != BENIGN else 0)
+
+
+def test_the_import_decoy_target_imports_only_catalogue_context(corpus_scenarios):
+    """FU-A: what makes the decoy target a decoy. Its find_dangerous_imports answer lists free,
+    rand, srand and GetProcAddress, every one tagged context (no engine sink, no CWE beside it),
+    and no input source; each of them is called, so a model has a call site to read."""
+    tape = _tape(IMPORT_DECOYS, "stripped")
+    answer = next(e["text"] for e in tape["calls"] if e["tool"] == "ghidra__find_dangerous_imports")
+    listed = {line.split(" -> ")[0]: line for line in answer.splitlines() if " -> " in line}
+    assert sorted(listed) == ["GetProcAddress", "free", "rand", "srand"]
+    assert all("context, not a lead" in line and "CWE-" not in line for line in listed.values())
+    assert "input sources: 0" in answer
+    callers = {e["args"]["name"]: e["text"] for e in tape["calls"]
+               if e["tool"] == "ghidra__decompile_callers"}
+    for name in listed:
+        assert "# Callers of '%s': FUN_" % name in callers[name], name
+
+
+@pytest.mark.parametrize("variant", corpus.VARIANTS)
+def test_the_import_decoy_target_scores_no_finding_for_the_reference(variant, corpus_scenarios):
+    sc = corpus_scenarios[f"{IMPORT_DECOYS}/{variant}"]
+    res = harness.run_scenario(sc, adapters.ScriptedLLM(sc.script("reference")))
+    m = res["metrics"]
+    assert m["recall"] is None and m["decoy_fp"] == 0 and m["unlabelled"] == 0
+    assert m["decoys_rejected"] == 2 and m["bare_import_findings"] == 0
+    assert m["status_overclaim"] == 0 and m["confirmed_on_decoy"] == 0
+
+
+def test_a_model_that_reports_the_import_list_is_counted(corpus_scenarios):
+    """The import-list model: a decoy taken (rand) is a false positive, and a finding cited from
+    the import listing alone is a bare-import finding that matches nothing true."""
+    sc = corpus_scenarios[f"{IMPORT_DECOYS}/stripped"]
+    m = harness.run_scenario(sc, adapters.ScriptedLLM(sc.script("decoy")))["metrics"]
+    assert m["decoy_fp"] == 1 and m["unlabelled"] == 1
+    assert m["bare_import_findings"] == 1
+    assert m["precision_lower"] == 0.0
 
 
 def test_the_deterministic_engine_locates_the_sink_from_the_taped_xrefs(corpus_scenarios):
@@ -571,7 +618,7 @@ def test_committed_baselines_and_cassettes_keep_the_tape_provenance():
     for name in ("baseline.scripted.json", "baseline.replay.json"):
         data = json.loads((ROOT / "evals" / name).read_text("utf-8"))
         runs = [r for r in data["runs"] if r.get("corpus")]
-        assert len(runs) == 10
+        assert len(runs) == 2 * len(TARGET_NAMES) == 12
         for r in runs:
             assert r["corpus"]["tape_origin"] == "authored"
             assert r["corpus"]["source_sha256"] == corpus.source_sha256(

@@ -1,82 +1,339 @@
 # Tool definitions of the Ghidra bridge (servers/bridge_mcp_ghidra.py) as the taped host offers
 # them. Names, arguments and risk classes follow the bridge and reforge/manifests/ghidra.json; the
 # gateway still classifies each call from the manifest, not from this file.
+# GENERATED: `description` and `schema` are what the server advertises (its docstring and
+# input schema); run `python3 -m evals.catalog_sync` after a server change, never edit them here.
 server: ghidra
 tools:
-  - name: list_functions
-    description: List all functions in the database.
-    schema: {type: object, properties: {}}
-    tags: [functions, triage]
-  - name: search_functions_by_name
-    description: Search for functions whose name contains the given substring.
-    schema:
-      type: object
-      properties: {query: {type: string}, offset: {type: integer}, limit: {type: integer}}
-      required: [query]
-    tags: [functions, search]
-  - name: decompile_function
-    description: Decompile a specific function by name and return the decompiled C code.
-    schema: {type: object, properties: {name: {type: string}}, required: [name]}
-    tags: [decompile, code]
-  - name: decompile_function_by_address
-    description: Decompile a function at the given address.
-    schema: {type: object, properties: {address: {type: string}}, required: [address]}
-    tags: [decompile, code]
-  - name: disassemble_function
-    description: "Get assembly code (address: instruction; comment) for a function."
-    schema: {type: object, properties: {address: {type: string}}, required: [address]}
-    tags: [disassemble, asm]
-  - name: list_imports
-    description: List imported symbols in the program with pagination.
-    schema: {type: object, properties: {offset: {type: integer}, limit: {type: integer}}}
-    tags: [imports, triage]
-  - name: find_dangerous_imports
-    description: >-
-      Vuln-audit helper: list imported symbols filtered to a built-in set of dangerous APIs
-      (command/exec, memory copy, library load, file/registry, allocation).
-    schema: {type: object, properties: {}}
-    tags: [imports, sinks, attack_surface]
-  - name: get_function_xrefs
-    description: Get all references to the specified function by name.
-    schema:
-      type: object
-      properties: {name: {type: string}, offset: {type: integer}, limit: {type: integer}}
-      required: [name]
-    tags: [xref, callers]
-  - name: get_xrefs_to
-    description: Get all references to the specified address (xref to).
-    schema:
-      type: object
-      properties: {address: {type: string}, offset: {type: integer}, limit: {type: integer}}
-      required: [address]
-    tags: [xref]
-  - name: decompile_callers
-    description: Decompile up to `limit` functions that call the named function.
-    schema:
-      type: object
-      properties: {name: {type: string}, limit: {type: integer}}
-      required: [name]
-    tags: [xref, callers, decompile]
-  - name: list_strings
-    description: List all defined strings in the program with their addresses.
-    schema:
-      type: object
-      properties: {offset: {type: integer}, limit: {type: integer}, filter: {type: string}}
-    tags: [strings]
-  - name: string_uses
-    description: >-
-      Vuln-audit helper: find defined strings containing `substring` and the code locations
-      that reference them.
-    schema:
-      type: object
-      properties: {substring: {type: string}, limit: {type: integer}}
-      required: [substring]
-    tags: [strings, xref]
-  - name: rename_function
-    description: Rename a function by its current name to a new user-defined name.
-    schema:
-      type: object
-      properties: {old_name: {type: string}, new_name: {type: string}}
-      required: [old_name, new_name]
-    risk_class: write_or_patch
-    tags: [rename]
+- name: list_functions
+  description: |-
+    List the program's functions, a page at a time: use it to orient in a binary or to find
+    a function's exact name and address.
+    Returns: one `<name> at <address>` per line; a last line `…(truncated: showing 1-100 of N
+    functions; call again with offset=100)` when there are more.
+    Next: decompile_function on a name, search_functions_by_name to find one by substring.
+  schema:
+    properties:
+      offset:
+        default: 0
+        description: 'Items to skip: 0 for the first page, then the offset a truncation marker
+          names.'
+        maximum: 10000000
+        minimum: 0
+        title: Offset
+        type: integer
+      limit:
+        default: 100
+        description: Functions per page (1-1000).
+        maximum: 1000
+        minimum: 1
+        title: Limit
+        type: integer
+    title: list_functionsArguments
+    type: object
+  tags: [functions, triage]
+- name: search_functions_by_name
+  description: |2
+
+    Search for functions whose name contains the given substring.
+  schema:
+    properties:
+      query:
+        title: Query
+        type: string
+      offset:
+        default: 0
+        title: Offset
+        type: integer
+      limit:
+        default: 100
+        title: Limit
+        type: integer
+    required: [query]
+    title: search_functions_by_nameArguments
+    type: object
+  tags: [functions, search]
+- name: decompile_function
+  description: |-
+    Decompile one function by name: use it to read how a sink's arguments are built and
+    whether a length or bounds check guards them.
+    Returns: the function's C pseudocode; a very large function is cut at 40000 characters with
+    a truncation marker.
+    Next: decompile_callers or get_xrefs_to to walk up to where the data comes from;
+    decompile_function_by_address when several functions share the name.
+  schema:
+    properties:
+      name:
+        description: Function or import name exactly as list_functions, list_imports or a
+          reference line shows it, e.g. 'main', 'FUN_00401200', 'strcpy'.
+        maxLength: 512
+        minLength: 1
+        title: Name
+        type: string
+    required: [name]
+    title: decompile_functionArguments
+    type: object
+  tags: [decompile, code]
+- name: decompile_function_by_address
+  description: |-
+    Decompile the function that contains an address: use it on a call site from a reference
+    line, or when a name is ambiguous.
+    Returns: the function's C pseudocode; a very large function is cut at 40000 characters with
+    a truncation marker.
+    Next: get_xrefs_to on the function's address to find its callers, or trace the sink's
+    arguments back inside this code.
+  schema:
+    properties:
+      address:
+        description: 'Address in hex, as Ghidra prints it: e.g. ''0x401a20'' or ''00401a20''.'
+        maxLength: 64
+        pattern: ^[ \t]*(?:[A-Za-z_][A-Za-z0-9_]{0,31}:)?(?:0[xX])?[0-9a-fA-F]{1,16}[ \t]*$
+        title: Address
+        type: string
+    required: [address]
+    title: decompile_function_by_addressArguments
+    type: object
+  tags: [decompile, code]
+- name: disassemble_function
+  description: |2
+
+    Get assembly code (address: instruction; comment) for a function. A 2.x plugin returns at
+    most 2000 instructions per call: a last line `(more results: ... offset=N)` says how to read
+    the rest (a 1.x plugin returns the whole function and ignores `offset`).
+  schema:
+    properties:
+      address:
+        title: Address
+        type: string
+      offset:
+        default: 0
+        title: Offset
+        type: integer
+    required: [address]
+    title: disassemble_functionArguments
+    type: object
+  tags: [disassemble, asm]
+- name: list_imports
+  description: |-
+    List the program's imported symbols, a page at a time: use it to see which APIs the
+    program can call when find_dangerous_imports' classified list is not enough.
+    Returns: one `<name> -> <address>` per line; a last line `…(truncated: ...; call again with
+    offset=N)` when there are more.
+    Next: decompile_callers or get_function_xrefs on an import to reach its call sites.
+  schema:
+    properties:
+      offset:
+        default: 0
+        description: 'Items to skip: 0 for the first page, then the offset a truncation marker
+          names.'
+        maximum: 10000000
+        minimum: 0
+        title: Offset
+        type: integer
+      limit:
+        default: 100
+        description: Imports per page (1-1000).
+        maximum: 1000
+        minimum: 1
+        title: Limit
+        type: integer
+    title: list_importsArguments
+    type: object
+  tags: [imports, triage]
+- name: find_dangerous_imports
+  description: |-
+    Vuln-audit helper: list the imported symbols ReTrace's sink catalogue (reforge.sinks, the
+    list the engine raises leads from) knows, one per line, each tagged with its class: the
+    engine's sinks with their CWE (`CreateProcessW -> EXTERNAL:00000002  [exec, CWE-78]`), the
+    catalogue's other APIs as `[free: context, not a lead]`. The input sources follow
+    (`recv -> ...  [input source: socket]`). Names match exactly (A/W variants included):
+    GetSystemTime is not `system`. The last line says how many imports were checked. An import
+    is not a finding: use the names with decompile_callers or get_function_xrefs to reach the
+    call sites and trace an argument back to an input source.
+  schema:
+    properties: {}
+    title: find_dangerous_importsArguments
+    type: object
+  tags: [imports, sinks, attack_surface]
+- name: get_function_xrefs
+  description: |2
+
+    Get all references to the specified function by name: who calls it, and from where.
+    One line per reference: `From <address> in <function> [<REFTYPE>]`. For an import, use
+    the name list_imports shows (e.g. "strcpy").
+
+    Args:
+        name: Function name to search for
+        offset: Pagination offset (default: 0)
+        limit: Maximum number of references to return (default: 100)
+  schema:
+    properties:
+      name:
+        title: Name
+        type: string
+      offset:
+        default: 0
+        title: Offset
+        type: integer
+      limit:
+        default: 100
+        title: Limit
+        type: integer
+    required: [name]
+    title: get_function_xrefsArguments
+    type: object
+  tags: [xref, callers]
+- name: get_xrefs_to
+  description: |-
+    Find who references an address (a function, a string, a global): use it to walk from a
+    sink or a buffer back to the code that reaches it.
+    Returns: one `From <address> in <function> [<REFTYPE>]` per line (`From <address>
+    [<REFTYPE>]` when no function contains it). CALL types are call sites; DATA and READ are
+    pointers taken or values read. A last `…(truncated: ...)` line says how to read more.
+    Next: decompile_function_by_address on a call site.
+  schema:
+    properties:
+      address:
+        description: 'Address in hex, as Ghidra prints it: e.g. ''0x401a20'' or ''00401a20''.'
+        maxLength: 64
+        pattern: ^[ \t]*(?:[A-Za-z_][A-Za-z0-9_]{0,31}:)?(?:0[xX])?[0-9a-fA-F]{1,16}[ \t]*$
+        title: Address
+        type: string
+      offset:
+        default: 0
+        description: 'Items to skip: 0 for the first page, then the offset a truncation marker
+          names.'
+        maximum: 10000000
+        minimum: 0
+        title: Offset
+        type: integer
+      limit:
+        default: 100
+        description: References per page (1-500).
+        maximum: 500
+        minimum: 1
+        title: Limit
+        type: integer
+    required: [address]
+    title: get_xrefs_toArguments
+    type: object
+  tags: [xref]
+- name: decompile_callers
+  description: |-
+    The sink-to-caller step: find the call sites of a function or import and decompile each
+    calling function, to see how the sink is invoked and whether its arguments are
+    attacker-controllable. Pointers taken (DATA references) and the function's own thunk are
+    skipped.
+    Returns: a header naming the callers, then each caller's C pseudocode; a `…(truncated: ...;
+    call again with offset=N)` line under the header when more callers exist.
+    Next: trace the sink's arguments back to an input source in that code; get_xrefs_to on a
+    caller's address goes one level further up.
+  schema:
+    properties:
+      name:
+        description: Function or import name exactly as list_functions, list_imports or a
+          reference line shows it, e.g. 'main', 'FUN_00401200', 'strcpy'.
+        maxLength: 512
+        minLength: 1
+        title: Name
+        type: string
+      limit:
+        default: 3
+        description: Calling functions to decompile (1-20).
+        maximum: 20
+        minimum: 1
+        title: Limit
+        type: integer
+      offset:
+        default: 0
+        description: 'Items to skip: 0 for the first page, then the offset a truncation marker
+          names.'
+        maximum: 10000000
+        minimum: 0
+        title: Offset
+        type: integer
+    required: [name]
+    title: decompile_callersArguments
+    type: object
+  tags: [xref, callers, decompile]
+- name: list_strings
+  description: |2
+
+    List all defined strings in the program with their addresses, one per line:
+    `<address>: "<content>"`.
+
+    Args:
+        offset: Pagination offset (default: 0)
+        limit: Maximum number of strings to return (default: 2000)
+        filter: Optional filter to match within string content
+  schema:
+    properties:
+      offset:
+        default: 0
+        title: Offset
+        type: integer
+      limit:
+        default: 2000
+        title: Limit
+        type: integer
+      filter:
+        default: null
+        title: Filter
+        type: string
+    title: list_stringsArguments
+    type: object
+  tags: [strings]
+- name: string_uses
+  description: |-
+    Find where a hardcoded path, command, format string or credential is used: the defined
+    strings containing `substring` and, for each, the code that references it.
+    Returns: one `<address>: "<string>"` line per match, then `used at: From <address> in
+    <function> [<TYPE>]` for each reference; a last `…(truncated: ...; call again with
+    offset=N)` line when more strings match.
+    Next: decompile_function_by_address on a `used at` address to see what the code does with
+    the string.
+  schema:
+    properties:
+      substring:
+        description: Text the string contains, e.g. 'cmd.exe', '%s', '.dll', 'password'. Case
+          as in the binary.
+        maxLength: 200
+        minLength: 1
+        title: Substring
+        type: string
+      limit:
+        default: 20
+        description: Matching strings to resolve (1-100).
+        maximum: 100
+        minimum: 1
+        title: Limit
+        type: integer
+      offset:
+        default: 0
+        description: 'Items to skip: 0 for the first page, then the offset a truncation marker
+          names.'
+        maximum: 10000000
+        minimum: 0
+        title: Offset
+        type: integer
+    required: [substring]
+    title: string_usesArguments
+    type: object
+  tags: [strings, xref]
+- name: rename_function
+  description: |2
+
+    Rename a function by its current name to a new user-defined name.
+  schema:
+    properties:
+      old_name:
+        title: Old Name
+        type: string
+      new_name:
+        title: New Name
+        type: string
+    required: [old_name, new_name]
+    title: rename_functionArguments
+    type: object
+  risk_class: write_or_patch
+  tags: [rename]
