@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "2be37dc",
+  "commit": "bd7ee79",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -52,7 +52,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
@@ -66,9 +66,9 @@
      "consult_methodology",
      "exploitability",
      "ghidra__decompile_function",
+     "ghidra__disassemble_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__list_strings",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -103,7 +103,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "af36a11a904d3d3b",
+    "history": "df02887241a74c4e",
     "messages": 3,
     "system": "62974a9ef9bbee30",
     "tools": [
@@ -112,9 +112,9 @@
      "consult_methodology",
      "exploitability",
      "ghidra__decompile_function",
+     "ghidra__disassemble_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__list_strings",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -148,7 +148,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "1bd4538ef4ab6f18",
+    "history": "b24c2ee953499a54",
     "messages": 5,
     "system": "62974a9ef9bbee30",
     "tools": [
@@ -157,9 +157,9 @@
      "consult_methodology",
      "exploitability",
      "ghidra__decompile_function",
+     "ghidra__disassemble_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__list_strings",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -195,7 +195,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "aeacd1fb716fa947",
+    "history": "00cf9c4cdd75c0e6",
     "messages": 7,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -204,9 +204,9 @@
      "consult_methodology",
      "exploitability",
      "ghidra__decompile_function",
+     "ghidra__disassemble_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__list_strings",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -245,7 +245,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "4fcd714129746c91",
+    "history": "56c917aad4162605",
     "messages": 9,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -254,9 +254,9 @@
      "consult_methodology",
      "exploitability",
      "ghidra__decompile_function",
+     "ghidra__disassemble_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__list_strings",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -330,7 +330,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "33d501e6a0f192b7",
+    "history": "d7d2e8b0ad290913",
     "messages": 12,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -352,7 +352,8 @@
      "wait_for_reload",
      "workflow_status",
      "x64dbg__BreakAndInspect",
-     "x64dbg__BreakAtApiAndInspect"
+     "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__x64dbg_state"
     ]
    },
    "result": {
@@ -380,7 +381,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "cf1dff1bcc9c4530",
+    "history": "dfa0bb8ceee78b08",
     "messages": 14,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -402,7 +403,8 @@
      "wait_for_reload",
      "workflow_status",
      "x64dbg__BreakAndInspect",
-     "x64dbg__BreakAtApiAndInspect"
+     "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__x64dbg_state"
     ]
    },
    "result": {
@@ -438,7 +440,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "dec2ce606914fbfc",
+    "history": "a7e57d4b8fa6c0fe",
     "messages": 16,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -460,7 +462,8 @@
      "wait_for_reload",
      "workflow_status",
      "x64dbg__BreakAndInspect",
-     "x64dbg__BreakAtApiAndInspect"
+     "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__x64dbg_state"
     ]
    },
    "result": {
@@ -485,7 +488,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "1636cf3a46b25308",
+    "history": "b9a0b42309acc510",
     "messages": 18,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -508,7 +511,8 @@
      "workflow_status",
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
-     "x64dbg__DebugRun"
+     "x64dbg__DebugRun",
+     "x64dbg__x64dbg_state"
     ]
    },
    "result": {
@@ -531,7 +535,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "fcd8b30643ecf231",
+    "history": "93b507c7cb18a6d3",
     "messages": 20,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -554,7 +558,8 @@
      "workflow_status",
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
-     "x64dbg__DebugRun"
+     "x64dbg__DebugRun",
+     "x64dbg__x64dbg_state"
     ]
    },
    "result": {
@@ -579,7 +584,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "bf9d6766eb3feed6",
+    "history": "50adb01399dfdd77",
     "messages": 22,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -603,6 +608,7 @@
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__DebugRun",
+     "x64dbg__x64dbg_state",
      "x64dbg__x64dbg_wait_for_exit"
     ]
    },
@@ -628,7 +634,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "2173665c01dafcc4",
+    "history": "3999386e64483b42",
     "messages": 24,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -652,6 +658,7 @@
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__DebugRun",
+     "x64dbg__x64dbg_state",
      "x64dbg__x64dbg_wait_for_exit"
     ]
    },
@@ -679,7 +686,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "d0da025269d632cb",
+    "history": "9bf7c9f4dc8eb881",
     "messages": 26,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -721,7 +728,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "d80fdac2d03b5ef9",
+    "history": "b0069448dc773f36",
     "messages": 28,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -821,7 +828,8 @@
      "wait_for_reload",
      "workflow_status",
      "x64dbg__BreakAndInspect",
-     "x64dbg__BreakAtApiAndInspect"
+     "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__x64dbg_state"
     ]
    },
    "result": {
@@ -860,7 +868,8 @@
      "wait_for_reload",
      "workflow_status",
      "x64dbg__BreakAndInspect",
-     "x64dbg__BreakAtApiAndInspect"
+     "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__x64dbg_state"
     ]
    },
    "result": {
