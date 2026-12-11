@@ -2269,7 +2269,7 @@ def _build_transcript(inp: dict, session, *, roles: bool = True) -> list:
             items.append({"t": "user", "text": c})
         elif role == "assistant":
             if m.get("text"):
-                items.append({"t": "assistant", "text": m["text"]})
+                items.append({"t": "assistant", "text": _assistant_text(m["text"], session)})
             for tc in m.get("tool_calls", []):
                 if roles and tc.get("name") == "delegate":
                     it = {"t": "role", "_id": tc.get("id"), "_args": tc.get("input"),
@@ -2375,7 +2375,8 @@ def _role_items(session, inp: dict, indexed: list, last_user: int) -> None:
 
 
 def _memo(session) -> dict:
-    """Per project, in memory only (never serialised): role text already redacted."""
+    """Per project, in memory only (never serialised): model text (role items, messages) already
+    redacted."""
     memo = session.__dict__.setdefault("_role_text_memo", {})
     if len(memo) > 4000:
         memo.clear()
@@ -2397,6 +2398,20 @@ def _role_text(text, limit: int, session, memo=None):
     if cache is not None:
         cache[key] = out
     return out
+
+
+def _assistant_text(text, session) -> str:
+    """A model's message as the transcript serves it: redacted whole with the seam its live copy
+    went through (`agent._LiveText`, FU-C1), so a reload shows what the stream showed. The stored
+    message stays as the model wrote it (the model's own history). Not cut. Memoised per project
+    by the whole text (length and hash), so a reload does not redact the chat again."""
+    if not isinstance(text, str) or not text:
+        return text
+    cache = _memo(session)
+    key = ("assistant", len(text), hash(text))
+    if key not in cache:
+        cache[key] = agent._evidence_redact(text, session)
+    return cache[key]
 
 
 def _report_texts(rep: dict, session):
@@ -2530,7 +2545,9 @@ async def load_project(pid: str, request: Request):
         # Role items redact model text (once per report): off the event loop.
         transcript = await asyncio.to_thread(_build_transcript, inputs, s, roles=True)
     else:
-        transcript = _build_transcript(inputs, s, roles=not for_harness)
+        # The model's messages are redacted too (once per text, FU-C1): off the event loop.
+        transcript = await asyncio.to_thread(_build_transcript, inputs, s,
+                                             roles=not for_harness)
     out = _project_payload(s, for_harness=for_harness, transcript=transcript)
     out["as_of"] = as_of
     if not _is_harness(actor):

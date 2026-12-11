@@ -11,7 +11,7 @@ import secrets
 import time
 import traceback
 import unicodedata
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from . import config
 from . import sinks
@@ -2200,6 +2200,31 @@ def _log_redact(text: str) -> str:
     return redact(text)
 
 
+class _LiveText:
+    """What one model step writes, on its way to the event stream (FU-C1).
+
+    A model's text can quote a secret it read in tool output, and the SPA draws every
+    `assistant_delta` as it arrives. A chunk cannot be redacted alone: a secret can span two
+    chunks, and the rule that masks it can need the text after it. So the step's chunks are kept
+    and released once, when the model call returns (or fails), redacted whole with the same
+    seam as the role's report and the reloaded transcript (`_evidence_redact`). A local model
+    already sends its text as one chunk; a streaming cloud model's text now appears per step."""
+
+    __slots__ = ("_session", "_emit", "_parts")
+
+    def __init__(self, session: Any, emit: Callable[[str], Awaitable[None]]):
+        self._session, self._emit, self._parts = session, emit, []
+
+    async def feed(self, text: str) -> None:
+        if text:
+            self._parts.append(str(text))
+
+    async def release(self) -> None:
+        raw, self._parts = "".join(self._parts), []
+        if raw:
+            await self._emit(_evidence_redact(raw, self._session))
+
+
 def _marker_survives(line: str) -> bool:
     """True when neither profile changes a frame marker line, whatever surrounds it."""
     probe = "password=\n" + line + "\npassword="
@@ -3921,9 +3946,18 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
         # A call that raises or is cancelled keeps its provisional row (`MeteredCall.__exit__`):
         # the provider may have billed it. Every call that returns gets a row with its duration,
         # whether or not the provider reported tokens (a local server often does not).
-        with meter:
-            result = await llm.run(sys_prompt, view.messages, tools, _delta)
-            usage_row = meter.settle(getattr(result, "usage", None) or {})
+        # The step's text reaches the stream redacted, once the call returns or fails (_LiveText):
+        # the live copy is the copy a reload shows, and a role's is the copy its report keeps.
+        live = _LiveText(session, _delta)
+        try:
+            with meter:
+                result = await llm.run(sys_prompt, view.messages, tools, live.feed)
+                usage_row = meter.settle(getattr(result, "usage", None) or {})
+        finally:
+            try:
+                await live.release()
+            except Exception as exc:  # noqa: BLE001 - fail closed: the text is not shown
+                log.warning("[%s] step text not shown (%s)", session.id, type(exc).__name__)
         # The provider's own count of this request tightens the next steps' estimate (C1): the
         # view is fitted by characters, and decompiled C is denser than the default rate.
         llm_context.calibrate(session, provider_name,
