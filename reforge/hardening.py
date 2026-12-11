@@ -458,3 +458,192 @@ def render(res: Dict[str, Any]) -> str:
     for gap in gaps:
         L.append(f"Coverage gap: {gap}")
     return "\n".join(L)
+
+
+# -------------------------------------------------------------------------- ELF library search path
+# Not a mitigation: a dynamic-section property that is a vulnerability in itself when it names a
+# directory someone other than the program's owner can write to (CWE-426). Kept out of `audit`
+# (the mitigations table and its findings) on purpose: it is not "hardening" and is not
+# observation-only.
+_PT_LOAD, _PT_DYNAMIC = 1, 2
+_DT_NULL, _DT_STRTAB, _DT_STRSZ, _DT_RPATH, _DT_RUNPATH = 0, 5, 10, 15, 29
+_DT_NAMES = {_DT_RPATH: "DT_RPATH", _DT_RUNPATH: "DT_RUNPATH"}
+#: Bounds on what is read from the target: dynamic entries, program headers, a path string.
+_MAX_DYN_ENTRIES = 4096
+_MAX_PHDRS = 4096
+_MAX_PATH_BYTES = 4096
+_MAX_SHOWN = 400          # characters of a search path quoted into a finding
+#: Directories every local user can write to (sticky, but a new file name is anyone's to create).
+WORLD_WRITABLE_DIRS = ("/tmp", "/var/tmp", "/dev/shm")
+
+
+def _search_path_element(element: str) -> str:
+    """Why the dynamic loader's use of one search-path element is unsafe, or "" when it is not."""
+    if element == "":
+        return "an empty element, which the loader reads as the current working directory"
+    if element.startswith(("$ORIGIN", "${ORIGIN}")):
+        return ""                      # the directory of the binary itself
+    if not element.startswith("/"):
+        return "relative, so resolved against the current working directory"
+    import posixpath
+    norm = posixpath.normpath(element)
+    for root in WORLD_WRITABLE_DIRS:
+        if norm == root or norm.startswith(root + "/"):
+            return f"under {root}, which every local user can write to"
+    return ""
+
+
+def elf_search_paths(data: bytes) -> Dict[str, Any]:
+    """DT_RPATH and DT_RUNPATH of an ELF image, read through PT_DYNAMIC and DT_STRTAB.
+
+    Returns {entries: [{tag, value, offset, string_offset, unsafe}], effective, unsafe:
+    [{element, reason}], coverage_gap}; `offset` is the dynamic entry's file offset. `effective` is the tag the loader uses: DT_RUNPATH when present
+    (glibc then ignores DT_RPATH), else DT_RPATH. Every read is bounded by the file; a table that
+    cannot be read is a coverage gap, never a finding."""
+    out: Dict[str, Any] = {"entries": [], "effective": "", "unsafe": [], "coverage_gap": ""}
+    if len(data) < 52 or data[:4] != b"\x7fELF" or data[4] not in (1, 2) or data[5] not in (1, 2):
+        return out
+    is64, en = data[4] == 2, "<" if data[5] == 1 else ">"
+    if is64 and len(data) < 64:
+        return out
+    if is64:
+        e_phoff = struct.unpack_from(en + "Q", data, 32)[0]
+        e_phentsize, e_phnum = struct.unpack_from(en + "HH", data, 54)
+    else:
+        e_phoff = struct.unpack_from(en + "I", data, 28)[0]
+        e_phentsize, e_phnum = struct.unpack_from(en + "HH", data, 42)
+    entry = 56 if is64 else 32
+    if e_phentsize < entry or e_phnum >= 0xFFFF:
+        return out
+    loads: List[tuple] = []
+    dynamic = None
+    for i in range(min(e_phnum, _MAX_PHDRS)):
+        off = e_phoff + i * e_phentsize
+        if off + entry > len(data):
+            break
+        if is64:
+            p_type, _flags, p_offset, p_vaddr, _pa, p_filesz = struct.unpack_from(
+                en + "IIQQQQ", data, off)
+        else:
+            p_type, p_offset, p_vaddr, _pa, p_filesz = struct.unpack_from(en + "IIIII", data, off)
+        if p_type == _PT_LOAD:
+            loads.append((p_vaddr, p_offset, p_filesz))
+        elif p_type == _PT_DYNAMIC and dynamic is None:
+            dynamic = (p_offset, p_filesz)
+    if dynamic is None:
+        return out                                    # statically linked, or no dynamic section
+    dsize = 16 if is64 else 8
+    fmt = en + ("qQ" if is64 else "iI")
+    strtab = strsz = None
+    tags: List[tuple] = []
+    start, size = dynamic
+    for n in range(min(size // dsize, _MAX_DYN_ENTRIES)):
+        off = start + n * dsize
+        if off + dsize > len(data):
+            out["coverage_gap"] = ("The dynamic section runs past the end of the file: a "
+                                   "DT_RPATH or DT_RUNPATH entry in the part missing is not seen.")
+            break
+        d_tag, d_val = struct.unpack_from(fmt, data, off)
+        if d_tag == _DT_NULL:
+            break
+        if d_tag == _DT_STRTAB:
+            strtab = d_val
+        elif d_tag == _DT_STRSZ:
+            strsz = d_val
+        elif d_tag in _DT_NAMES:
+            tags.append((_DT_NAMES[d_tag], d_val, off))
+    if not tags:
+        return out
+    # DT_STRTAB is an address: the file offset is found through the PT_LOAD that maps it.
+    str_off = None
+    if strtab is not None:
+        for vaddr, poff, fsz in loads:
+            if vaddr <= strtab < vaddr + fsz:
+                str_off = poff + (strtab - vaddr)
+                break
+    if str_off is None:
+        out["coverage_gap"] = ("DT_RPATH or DT_RUNPATH is present but DT_STRTAB is not mapped by "
+                               "a PT_LOAD segment in the file: the search path could not be read.")
+        return out
+    for tag, index, off in tags:
+        at = str_off + index
+        if strsz is not None and index >= strsz or at >= len(data):
+            out["coverage_gap"] = (f"The {tag} string lies outside the string table or the "
+                                   "file: it could not be read.")
+            continue
+        end = data.find(b"\x00", at, min(len(data), at + _MAX_PATH_BYTES))
+        if end < 0:
+            out["coverage_gap"] = f"The {tag} string is not terminated within {_MAX_PATH_BYTES} bytes."
+            continue
+        full = data[at:end].decode("utf-8", "replace")
+        unsafe = [{"element": el[:_MAX_SHOWN], "reason": why} for el in full.split(":")
+                  for why in [_search_path_element(el)] if why]
+        value = full if len(full) <= _MAX_SHOWN else full[:_MAX_SHOWN] + "…"
+        out["entries"].append({"tag": tag, "value": value, "offset": off, "string_offset": at,
+                               "unsafe": unsafe})
+    names = {e["tag"] for e in out["entries"]}
+    out["effective"] = "DT_RUNPATH" if "DT_RUNPATH" in names else (
+        "DT_RPATH" if "DT_RPATH" in names else "")
+    for e in out["entries"]:
+        if e["tag"] == out["effective"]:
+            out["unsafe"].extend(e["unsafe"])
+            break
+    return out
+
+
+def search_path_findings(res: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """One HYPOTHESIS (CWE-426) when the effective RPATH/RUNPATH has an unsafe element."""
+    if not res.get("unsafe"):
+        return []
+    entry = next(e for e in res["entries"] if e["tag"] == res["effective"])
+    tag = entry["tag"]
+    reasons = "; ".join(f"'{u['element']}' is {u['reason']}" for u in res["unsafe"])
+    ignored = [e for e in res["entries"] if e["tag"] != tag]
+    note = (f" ({ignored[0]['tag']} '{ignored[0]['value']}' is present too and ignored by the "
+            "loader because DT_RUNPATH is set.)" if ignored else "")
+    scope = ("the libraries the executable itself needs (DT_NEEDED)" if tag == "DT_RUNPATH" else
+             "the libraries the executable needs and, transitively, the ones they need")
+    return [{
+        "title": "Untrusted library search path: relative or world-writable directory in "
+                 "RPATH/RUNPATH",
+        "severity": "MEDIUM", "status": "HYPOTHESIS", "vuln_type": "untrusted_search_path",
+        "cwe": "CWE-426", "potential_severity": "HIGH",
+        "location": f"ELF dynamic section, {tag} entry at file offset 0x{entry['offset']:X}",
+        "evidence_source": "ELF dynamic section", "evidence_type": "dynamic entry",
+        "evidence": (f"{tag} (entry at file offset 0x{entry['offset']:X}, string at file "
+                     f"offset 0x{entry['string_offset']:X}) is '{entry['value']}': {reasons}."
+                     + note),
+        # Read from the dynamic section alone: who runs the binary, and from where, is not known.
+        "evidence_bundle": {"string_context": True},
+        "description": (
+            f"The dynamic loader searches the {tag} directories for {scope} before the system "
+            "directories. A directory that is relative (or empty) is resolved against the "
+            "working directory of whoever runs the program, and one under a world-writable "
+            "directory can be created by any local user: either way a library planted there "
+            "is loaded and runs with the privileges of the process (CWE-426). It is a "
+            "vulnerability when a more privileged user, a service or a cron job runs the "
+            "program from a directory an attacker controls, or when the world-writable "
+            "directory exists on the target."),
+        "missing_validation_steps": [
+            "who runs the program, with which privileges and from which working directory "
+            "(service unit, cron entry, setuid bit, wrapper scripts)",
+            "a planted library with the name of a DT_NEEDED entry is loaded from the unsafe "
+            "directory: run `LD_DEBUG=libs` as that user and read the search order",
+        ],
+        "recommendation": ("Link with -Wl,-rpath,'$ORIGIN/...' or absolute root-owned "
+                           "directories only; drop relative, empty and /tmp-style elements "
+                           "(patchelf --set-rpath on an existing binary)."),
+    }]
+
+
+def render_search_paths(res: Dict[str, Any]) -> str:
+    """The library-search-path section of the static report (ELF with RPATH/RUNPATH only)."""
+    L = ["## Library search path (ELF)", ""]
+    for e in res.get("entries") or []:
+        used = "used" if e["tag"] == res.get("effective") else "ignored (DT_RUNPATH is set)"
+        L.append(f"- {e['tag']} = `{e['value']}` at file offset 0x{e['offset']:X} ({used})")
+    for u in res.get("unsafe") or []:
+        L.append(f"- unsafe: `{u['element'] or '(empty)'}` is {u['reason']}")
+    if res.get("coverage_gap"):
+        L.append(f"Coverage gap: {res['coverage_gap']}")
+    return "\n".join(L)

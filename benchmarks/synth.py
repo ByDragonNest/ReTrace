@@ -421,15 +421,67 @@ class ELFSpec:
     strings: bytes = b""
     machine: int = EM_X86_64         # EM_ARM builds a 32-bit little-endian ARM (EABI5) image
     bits: int = 64
+    # A PT_DYNAMIC segment with DT_NEEDED, DT_STRTAB, DT_STRSZ and these entries, appended after
+    # `strings` (and its program header after the others): None leaves the image as it was.
+    rpath: Optional[str] = None
+    runpath: Optional[str] = None
 
 
 _BIND_NOW = b"\x00" * 16 + b"BIND_NOW\x00"
 
 
+_PT_DYNAMIC = 2
+_DT_NEEDED, _DT_STRTAB, _DT_STRSZ, _DT_RPATH, _DT_RUNPATH = 1, 5, 10, 15, 29
+
+
+def _has_dynamic(spec: ELFSpec) -> bool:
+    return spec.rpath is not None or spec.runpath is not None
+
+
+def _dynamic(spec: ELFSpec, at: int, base: int, bits: int) -> "tuple[bytes, int]":
+    """(.dynstr then .dynamic (aligned), the offset of .dynamic in it), to be written at file
+    offset `at` of an image whose PT_LOAD maps offset 0 at `base`."""
+    strtab = bytearray(b"\x00")
+    entries = []
+
+    def add(text: str) -> int:
+        index = len(strtab)
+        strtab.extend(text.encode() + b"\x00")
+        return index
+
+    entries.append((_DT_NEEDED, add("libplugin.so.1")))
+    if spec.rpath is not None:
+        entries.append((_DT_RPATH, add(spec.rpath)))
+    if spec.runpath is not None:
+        entries.append((_DT_RUNPATH, add(spec.runpath)))
+    align = 8 if bits == 64 else 4
+    strtab.extend(b"\x00" * (-(at + len(strtab)) % align))
+    entries = [(_DT_STRTAB, base + at), (_DT_STRSZ, len(strtab))] + entries + [(0, 0)]
+    fmt = "<qQ" if bits == 64 else "<iI"
+    return bytes(strtab) + b"".join(struct.pack(fmt, t, v) for t, v in entries), len(strtab)
+
+
+def _dynamic_size(spec: ELFSpec, at: int, bits: int) -> int:
+    return len(_dynamic(spec, at, 0, bits)[0]) if _has_dynamic(spec) else 0
+
+
 def _file_size(ehsize: int, phentsize: int, n_phdrs: int, spec: ELFSpec) -> int:
     """The size of the file `build_elf` writes for `spec`."""
-    return (ehsize + phentsize * n_phdrs + (len(_BIND_NOW) if spec.bind_now else 0)
+    head = (ehsize + phentsize * n_phdrs + (len(_BIND_NOW) if spec.bind_now else 0)
             + len(spec.strings))
+    return head + _dynamic_size(spec, head, 64 if phentsize == 56 else 32)
+
+
+def _dynamic_tail(spec: ELFSpec, ehsize: int, phentsize: int, n_phdrs: int, base: int,
+                  phdr) -> "tuple[bytes, bytes]":
+    """(the PT_DYNAMIC program header, the bytes to append) for `spec`; empty without one."""
+    if not _has_dynamic(spec):
+        return b"", b""
+    bits = 64 if phentsize == 56 else 32
+    at = (ehsize + phentsize * n_phdrs + (len(_BIND_NOW) if spec.bind_now else 0)
+          + len(spec.strings))
+    blob, dyn_at = _dynamic(spec, at, base, bits)
+    return phdr(_PT_DYNAMIC, 6, at + dyn_at, base + at + dyn_at, len(blob) - dyn_at), blob
 
 
 def build_elf(spec: ELFSpec) -> bytes:
@@ -450,7 +502,7 @@ def build_elf(spec: ELFSpec) -> bytes:
     # The one PT_LOAD maps the whole file: its p_filesz is the file's size, as a linker writes it
     # (the hardening audit reads a segment that runs past the data as a cut file); p_memsz stays
     # one page, the image the grounded review maps.
-    n_phdrs = 2 + (1 if spec.relro else 0)
+    n_phdrs = 2 + (1 if spec.relro else 0) + (1 if _has_dynamic(spec) else 0)
     phdrs.append(phdr(_PT_LOAD, 5, 0, 0x400000, _file_size(64, 56, n_phdrs, spec), 0x1000))
     if spec.nx:
         phdrs.append(phdr(_PT_GNU_STACK, 6))              # RW, not X
@@ -458,6 +510,9 @@ def build_elf(spec: ELFSpec) -> bytes:
         phdrs.append(phdr(_PT_GNU_STACK, 7))              # RWX
     if spec.relro:
         phdrs.append(phdr(_PT_GNU_RELRO, 4, 0, 0x400000, 0x100))
+    dyn_phdr, dyn_blob = _dynamic_tail(spec, 64, 56, n_phdrs, 0x400000, phdr)
+    if dyn_phdr:
+        phdrs.append(dyn_phdr)
 
     e_type = 3 if spec.pie else 2                         # ET_DYN (PIE) vs ET_EXEC
     ehsize, phentsize = 64, 56
@@ -471,7 +526,7 @@ def build_elf(spec: ELFSpec) -> bytes:
     body = header + b"".join(phdrs)
     if spec.bind_now:
         body += _BIND_NOW
-    return body + spec.strings
+    return body + spec.strings + dyn_blob
 
 
 def _build_elf32(spec: ELFSpec) -> bytes:
@@ -484,11 +539,14 @@ def _build_elf32(spec: ELFSpec) -> bytes:
         # p_type, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags, p_align
         return struct.pack("<IIIIIIII", p_type, offset, vaddr, vaddr, filesz, memsz, flags, 4)
 
-    n_phdrs = 2 + (1 if spec.relro else 0)
+    n_phdrs = 2 + (1 if spec.relro else 0) + (1 if _has_dynamic(spec) else 0)
     phdrs.append(phdr(_PT_LOAD, 5, 0, 0x10000, _file_size(52, 32, n_phdrs, spec), 0x1000))
     phdrs.append(phdr(_PT_GNU_STACK, 6 if spec.nx else 7))
     if spec.relro:
         phdrs.append(phdr(_PT_GNU_RELRO, 4, 0, 0x10000, 0x100))
+    dyn_phdr, dyn_blob = _dynamic_tail(spec, 52, 32, n_phdrs, 0x10000, phdr)
+    if dyn_phdr:
+        phdrs.append(dyn_phdr)
 
     e_type = 3 if spec.pie else 2
     ehsize, phentsize = 52, 32
@@ -503,4 +561,4 @@ def _build_elf32(spec: ELFSpec) -> bytes:
     body = header + b"".join(phdrs)
     if spec.bind_now:
         body += _BIND_NOW
-    return body + spec.strings
+    return body + spec.strings + dyn_blob

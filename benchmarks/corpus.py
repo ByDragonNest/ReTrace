@@ -42,6 +42,8 @@ _TEXT = 0x40000040
 _CODE = 0x60000020
 #: The load-surface lead (`reforge.winsurface`, W4-5).
 _LOAD_SURFACE = "dll-search-order/imported-dlls-looked-up-in-the-application-directory-first"
+#: The ELF library-search-path finding (`hardening.search_path_findings`, W4-5).
+_SEARCH_PATH = ("untrusted-search-path/relative-or-world-writable-directory-in-rpath-runpath")
 #: What a minimal WDM driver that exposes a device imports.
 _DRIVER_IMPORTS = ["IoCreateDevice", "IoCreateSymbolicLink", "IoDeleteDevice",
                    "IoDeleteSymbolicLink", "IofCompleteRequest", "RtlInitUnicodeString"]
@@ -101,6 +103,9 @@ TRUTH: Dict[str, Tuple[Any, ...]] = {
     # the device ACL and the handler's probes are read, MEDIUM at most; below LOW it would read
     # as nothing to check.
     "kernel-ioctl/method-neither-ioctl-0x0022200b": ("CWE-781", "MEDIUM", "LOW"),
+    # A relative or world-writable RPATH/RUNPATH element (W4-5): a planted library runs in the
+    # process. Who runs it, and from where, decides the impact: MEDIUM until that is read.
+    _SEARCH_PATH: ("CWE-426", "MEDIUM", "LOW"),
     "hardcoded-secret/plaintext-password": ("CWE-798", "MEDIUM", "LOW"),
     # Trace heuristics (W4-3). A DLL the target actually loaded from a user-writable directory is
     # code an unprivileged local user can replace: HIGH at most (local, needs write access), and
@@ -631,6 +636,34 @@ def fixtures() -> List[Fixture]:
             pair="elf_hardened",
             arch="x86_64",
             tags=["mitigations", "elf"],
+        ),
+        Fixture(
+            "elf_runpath_relative",
+            _elf(pie=True, nx=True, relro=True, bind_now=True,
+                 runpath="$ORIGIN/../lib:lib:/tmp/plugins",
+                 strings=b"__stack_chk_fail\x00__memcpy_chk\x00Plugin host ready\x00"),
+            expected={_SEARCH_PATH},
+            rationale="A hardened PIE whose DT_RUNPATH holds '$ORIGIN/../lib' (safe: the binary's "
+                      "own directory), 'lib' (relative: the caller's working directory) and "
+                      "'/tmp/plugins' (any local user can create it). One HYPOTHESIS (CWE-426) "
+                      "naming both unsafe elements and the dynamic entry's file offset.",
+            pair="elf_runpath_origin",
+            arch="x86_64",
+            tags=["elf", "search-path"],
+        ),
+        Fixture(
+            "elf_runpath_origin",
+            _elf(pie=True, nx=True, relro=True, bind_now=True,
+                 runpath="$ORIGIN/../lib:${ORIGIN}/plugins:/opt/vendor/lib",
+                 rpath="lib:/tmp",
+                 strings=b"__stack_chk_fail\x00__memcpy_chk\x00Plugin host ready\x00"),
+            expected=set(),
+            rationale="The near miss: DT_RUNPATH holds only $ORIGIN-relative and absolute "
+                      "root-owned directories. The DT_RPATH beside it is unsafe ('lib', '/tmp') "
+                      "but the loader ignores DT_RPATH when DT_RUNPATH is set, so silence is "
+                      "correct.",
+            arch="x86_64",
+            tags=["negative", "anti-fp", "elf", "search-path"],
         ),
         Fixture(
             "elf_arm_hardened",

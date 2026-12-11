@@ -24,7 +24,7 @@ ground truth. No LLM, no MCP server, no network.
 - anything LLM-orchestrated: token counts, cost and per-model latency are structurally zero in
   this report because nothing on this path calls a model. The fields are in the schema so that
   path can be added without changing the format;
-- real-world precision. The corpus is 56 synthetic fixtures (35 binaries, 21 traces). A score of
+- real-world precision. The corpus is 58 synthetic fixtures (37 binaries, 21 traces). A score of
   1.000 on it means "on
   these known inputs the analyzers report exactly the right things", **not** "ReTrace is precise".
   Treat it as a regression gate, not as evidence of product quality. Per-class numbers rest on
@@ -81,6 +81,7 @@ mitigations all map to CWE-693 — and the full title is too brittle.
 | `pe_dotnet_il_only.exe` / `pe32_dotnet_il_only_no_aslr.exe` | IL-only .NET: /GS, CFG and SafeSEH do not apply (no native code); DEP, ASLR and the signature still do |
 | `pe_dotnet_mixed_mode.exe` | C++/CLI mixed mode: a CLR header without ILONLY is audited as native code |
 | `pe_load_surface.exe` / `pe_load_surface_known_only.exe` | imported and delay-loaded DLLs looked up in the application directory first (one INFO lead, CWE-427); KnownDLLs and API sets are not |
+| `elf_runpath_relative` / `elf_runpath_origin` | a relative and a /tmp element in DT_RUNPATH (one HYPOTHESIS, CWE-426); `$ORIGIN` and root-owned directories are not, nor is an unsafe DT_RPATH that DT_RUNPATH overrides |
 | `sys_ioctl_method_neither.sys` / `sys_ioctl_buffered.sys` | a METHOD_NEITHER code in a driver's IOCTL dispatch (one HYPOTHESIS, CWE-781); METHOD_BUFFERED codes and compare chains on NTSTATUS values and -1..-3 are not |
 | `sys_minimal_driver.sys` | native subsystem, `ntoskrnl.exe` imports only: no user-mode finding may appear |
 | `elf_hardened` / `elf_unhardened` | PIE, NX via GNU_STACK, RELRO |
@@ -426,6 +427,7 @@ analyzers before and after the slice.
 | 2. evidence offsets | `pe_component_utf16_banner.exe`, `pe_component_utf16_prose.exe` | evidence located 0.235 (23 of 98 findings) | **0.898** (88 of 98) |
 | 3. `winsurface` | `pe_load_surface.exe`, `pe_load_surface_known_only.exe` (+ the two ODBC fixtures) | `dll-search-order` recall 0.000 (3 FN) | **1.000**, 0 FP |
 | 4. driver IOCTL | `sys_ioctl_method_neither.sys`, `sys_ioctl_buffered.sys` | `kernel-ioctl` recall 0.000 (1 FN) | **1.000**, 0 FP |
+| 5. ELF RUNPATH | `elf_runpath_relative`, `elf_runpath_origin` | `untrusted-search-path` recall 0.000 (1 FN) | **1.000**, 0 FP |
 
 **1. .NET silence.** `hardening.clr_header` reads the COM descriptor directory and believes it
 only when it is a whole COR20 header (`cb` = 72). With `COMIMAGE_FLAGS_ILONLY` set the image has
@@ -471,6 +473,16 @@ shape within 0x40 function numbers. A driver that handles a single IOCTL, or dis
 jump table, is missed: recall given up for precision. What would make it a vulnerability (a
 non-administrator can open the device; the handler does not probe the pointers) is in
 `missing_validation_steps`.
+
+**5. ELF library search path (`reforge/hardening.py`, `elf_search_paths`).** DT_RPATH and
+DT_RUNPATH are read through PT_DYNAMIC and DT_STRTAB (mapped to a file offset through the PT_LOAD
+that holds it). Only the path the loader uses is judged: DT_RUNPATH when present, since glibc then
+ignores DT_RPATH. An element that is empty, relative (not `$ORIGIN`-based; `.` and `$LIB/...`
+included) or under /tmp, /var/tmp or /dev/shm gives one MEDIUM HYPOTHESIS
+(`untrusted_search_path`, CWE-426) with the dynamic entry's and the string's file offsets. It is
+not a mitigation, so it is kept out of the hardening audit's table and findings. Who runs the
+binary, and from which directory, is in `missing_validation_steps`. A dynamic section cut by the
+end of the file, or a string outside the string table, is a coverage gap, never a finding.
 
 ## Adding a fixture
 

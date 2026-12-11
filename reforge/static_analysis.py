@@ -201,7 +201,12 @@ def analyze(path: str) -> Dict[str, Any]:
     ioctl = winsurface.ioctl_surface(data) if parsed_pe else None
     if ioctl:
         findings = findings + winsurface.ioctl_findings(ioctl)
-    report = _render_report(target, pe, findings, hard, attack, libsres, crypto, surface, ioctl)
+    # ELF library search path (W4-5): a relative, empty or world-writable RPATH/RUNPATH element.
+    search = hardening.elf_search_paths(data) if is_elf else None
+    if search:
+        findings = findings + hardening.search_path_findings(search)
+    report = _render_report(target, pe, findings, hard, attack, libsres, crypto, surface, ioctl,
+                            search)
     n_sinks = sum(len(v) for v in (attack.get("sinks") or {}).values())
     summary = (f"{target['format']} {target['arch']}, {len(findings)} findings, "
                f"{n_sinks} dangerous sinks, {len(attack.get('sources') or {})} input sources")
@@ -215,14 +220,14 @@ def analyze(path: str) -> Dict[str, Any]:
     }
     return {"target": target, "findings": findings, "hardening": hard,
             "attack_surface": attack_surface, "load_surface": surface or {},
-            "ioctl_surface": ioctl or {},
+            "ioctl_surface": ioctl or {}, "library_search_path": search or {},
             "strings": raw_strings[:2000], "imports": pe.get("imports", []),
             "sections": pe.get("sections", []),
             "report_markdown": report, "summary": summary}
 
 
 def _render_report(target, pe, findings, hard=None, attack=None, libsres=None, crypto=None,
-                   surface=None, ioctl=None) -> str:
+                   surface=None, ioctl=None, search=None) -> str:
     L = ["# Static Triage Report — " + target["file"], "",
          "*Offline analysis (no LLM).*", "",
          "## Target profile", "",
@@ -244,6 +249,8 @@ def _render_report(target, pe, findings, hard=None, attack=None, libsres=None, c
         L += [winsurface.render(surface), ""]
     if ioctl and ioctl.get("applicable"):
         L += [winsurface.render_ioctls(ioctl), ""]
+    if search and (search.get("entries") or search.get("coverage_gap")):
+        L += [hardening.render_search_paths(search), ""]
     if pe.get("sections"):
         L += ["## Sections", "", "| name | vsize | raw | entropy |", "|---|---|---|---|"]
         L += [f"| {s['name']} | {s['vsize']} | {s['rawsize']} | {s['entropy']} |" for s in pe["sections"]]

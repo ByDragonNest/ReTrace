@@ -440,3 +440,93 @@ def test_the_driver_server_says_what_is_missing_when_reforge_is_not_found(tmp_pa
     path = _write(tmp_path, _driver(synth.ioctl_dispatch([0x222000])), "d.sys")
     with pytest.raises(ToolError, match="reforge"):
         driver.list_ioctls(str(path))
+
+
+# --------------------------------------------------------------------------- slice 5: ELF RUNPATH
+_FULL_ELF = dict(pie=True, nx=True, relro=True, bind_now=True,
+                 strings=b"__stack_chk_fail\x00__memcpy_chk\x00")
+
+
+def _search(**kw):
+    from reforge import hardening
+    return hardening.elf_search_paths(synth.build_elf(synth.ELFSpec(**{**_FULL_ELF, **kw})))
+
+
+@pytest.mark.parametrize("bits,machine", [(64, synth.EM_X86_64), (32, synth.EM_ARM)])
+def test_runpath_is_read_through_pt_dynamic_and_dt_strtab(bits, machine):
+    data = synth.build_elf(synth.ELFSpec(**_FULL_ELF, bits=bits, machine=machine,
+                                         runpath="$ORIGIN/../lib:lib:/tmp/plugins"))
+    from reforge import hardening
+    res = hardening.elf_search_paths(data)
+    entry, = res["entries"]
+    assert (entry["tag"], entry["value"]) == ("DT_RUNPATH", "$ORIGIN/../lib:lib:/tmp/plugins")
+    # The offsets point at the dynamic entry (d_tag 29) and at the string itself.
+    fmt = "<qQ" if bits == 64 else "<iI"
+    d_tag, _ = struct.unpack_from(fmt, data, entry["offset"])
+    assert d_tag == 29
+    assert data[entry["string_offset"]:].startswith(b"$ORIGIN/../lib:lib:/tmp/plugins\x00")
+    assert [u["element"] for u in res["unsafe"]] == ["lib", "/tmp/plugins"]
+
+
+@pytest.mark.parametrize("path,unsafe", [
+    ("$ORIGIN/../lib:/opt/vendor/lib:/usr/lib/x86_64-linux-gnu", []),
+    ("${ORIGIN}:/usr/local/lib", []),
+    ("/opt/app/lib:", [""]),                       # a trailing ':' is the working directory
+    ("::/usr/lib", ["", ""]),
+    (".:/usr/lib", ["."]),
+    ("../lib", ["../lib"]),
+    ("$LIB/plugins", ["$LIB/plugins"]),            # expands to a relative path
+    ("/var/tmp/x:/dev/shm:/tmp", ["/var/tmp/x", "/dev/shm", "/tmp"]),
+    ("/tmpfoo/lib:/opt/tmp/lib", []),              # a name that only starts like /tmp
+    ("/opt/../tmp/lib", ["/opt/../tmp/lib"]),      # normalised before the check
+])
+def test_search_path_elements_are_judged_as_the_loader_reads_them(path, unsafe):
+    assert [u["element"] for u in _search(runpath=path)["unsafe"]] == unsafe
+
+
+def test_rpath_is_ignored_when_runpath_is_set_and_judged_when_alone():
+    from reforge import hardening
+    both = _search(rpath="lib:/tmp", runpath="$ORIGIN/../lib")
+    assert both["effective"] == "DT_RUNPATH" and both["unsafe"] == []
+    assert hardening.search_path_findings(both) == []
+    alone = _search(rpath="lib:/tmp")
+    assert alone["effective"] == "DT_RPATH"
+    finding, = hardening.search_path_findings(alone)
+    assert "DT_RPATH" in finding["location"] and "transitively" in finding["description"]
+    mixed = _search(rpath="/opt/x", runpath="lib")
+    finding, = hardening.search_path_findings(mixed)
+    assert "DT_RPATH '/opt/x' is present too and ignored" in finding["evidence"]
+
+
+def test_no_dynamic_section_and_damaged_tables_are_silent():
+    from reforge import hardening
+    plain = synth.build_elf(synth.ELFSpec(**_FULL_ELF))
+    assert hardening.elf_search_paths(plain) == {"entries": [], "effective": "", "unsafe": [],
+                                                 "coverage_gap": ""}
+    data = bytearray(synth.build_elf(synth.ELFSpec(**_FULL_ELF, runpath="lib")))
+    res = hardening.elf_search_paths(bytes(data))
+    cut = bytes(data[:res["entries"][0]["offset"] + 4])        # the dynamic entry cut in half
+    gap = hardening.elf_search_paths(cut)
+    assert gap["unsafe"] == [] and "past the end" in gap["coverage_gap"]
+    # A string index past DT_STRSZ is not read.
+    struct.pack_into("<Q", data, res["entries"][0]["offset"] + 8, 0x7FFFFFFF)
+    bad = hardening.elf_search_paths(bytes(data))
+    assert bad["unsafe"] == [] and "outside the string table" in bad["coverage_gap"]
+    for junk in (b"\x7fELF", b"\x7fELF\x02\x01" + b"\xff" * 80, b""):
+        assert hardening.elf_search_paths(junk)["unsafe"] == []
+
+
+def test_the_search_path_finding_is_a_hypothesis_after_admission(tmp_path):
+    from reforge import report_pt, static_analysis
+    from reforge.engine import intake
+    data = synth.build_elf(synth.ELFSpec(**_FULL_ELF, runpath="lib:/tmp/plugins"))
+    res = static_analysis.analyze(str(_write(tmp_path, data, "host")))
+    lead, = [f for f in res["findings"] if f["vuln_type"] == "untrusted_search_path"]
+    admitted, _ = intake.admit(dict(lead), origin=intake.ORIGIN_STATIC, tool="static_analysis")
+    assert admitted["status"] == "HYPOTHESIS" and admitted["cwe"] == "CWE-426"
+    assert not admitted.get("antifp_fired")
+    assert report_pt.bucket_of(admitted) == "unconfirmed"
+    assert metrics.is_located(lead)
+    assert "## Library search path (ELF)" in res["report_markdown"]
+    # Not a mitigation: the hardening audit's findings and table are unchanged by it.
+    assert all(f["vuln_type"] == "hardening" for f in res["hardening"]["findings"])
