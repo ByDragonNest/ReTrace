@@ -42,6 +42,11 @@ PACKING_COVERAGE_GAP = (_schema.REPORT_COVERAGE_LIMIT + "the binary appears pack
 _MIN_PACKING_EVIDENCE_BYTES = 4096
 
 
+#: Section bytes whose entropy is measured in full, per file; past it, a sample of each section.
+_ENTROPY_BUDGET = 64 * 1024 * 1024
+_ENTROPY_SAMPLE = 64 * 1024
+
+
 def _entropy(data: bytes) -> float:
     if not data:
         return 0.0
@@ -74,11 +79,29 @@ def _pe_profile(data: bytes) -> Dict[str, Any]:
     # and its mitigations heading cannot disagree.
     arch = hardening.pe_arch(machine)
     sections = []
+    # Section headers can all point at the same raw bytes (hundreds of them, a hostile file):
+    # each raw range is measured once, and past _ENTROPY_BUDGET bytes measured a section's
+    # entropy is read from its first _ENTROPY_SAMPLE bytes.
+    measured: Dict[Any, float] = {}
+    spent = 0
     for s in pe.sections:
-        raw = s.get_data()
+        try:
+            key = (s.get_PointerToRawData_adj(), s.SizeOfRawData)
+        except Exception:  # noqa: BLE001
+            key = None
+        if key is None or key not in measured:
+            raw = s.get_data()
+            if spent + len(raw) > _ENTROPY_BUDGET:
+                raw = raw[:_ENTROPY_SAMPLE]
+            spent += len(raw)
+            value = round(_entropy(raw), 2)
+            if key is not None:
+                measured[key] = value
+        else:
+            value = measured[key]
         sections.append({"name": s.Name.rstrip(b"\x00").decode("ascii", "ignore"),
                          "vsize": s.Misc_VirtualSize, "rawsize": s.SizeOfRawData,
-                         "entropy": round(_entropy(raw), 2)})
+                         "entropy": value})
     imports = []
     for entry in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []) or []:
         for imp in entry.imports:
@@ -86,7 +109,31 @@ def _pe_profile(data: bytes) -> Dict[str, Any]:
                 imports.append(imp.name.decode("ascii", "ignore"))
     ts = getattr(pe.FILE_HEADER, "TimeDateStamp", 0)
     return {"pefile": True, "arch": arch, "sections": sections, "imports": sorted(set(imports)),
-            "timestamp": ts, "import_count": len(set(imports))}
+            "timestamp": ts, "import_count": len(set(imports)), "_pe": pe}
+
+
+def _guarded(what: str, gaps: List[str], fn, *args):
+    """`fn(*args)`, or None with a coverage gap naming `what` when it raises."""
+    try:
+        return fn(*args)
+    except Exception as exc:  # noqa: BLE001 - a reader's failure must not cost the baseline
+        gaps.append(f"{what} failed on this file ({type(exc).__name__}); its results are not "
+                    "in this report.")
+        return None
+
+
+def _read(what: str, gaps: List[str], applies: Any, read, judge):
+    """(result, findings) of a reader and its finding builder when `applies`, else (None, []);
+    (None, []) with a coverage gap when either raises."""
+    if not applies:
+        return None, []
+    try:
+        result = read()
+        return result, judge(result)
+    except Exception as exc:  # noqa: BLE001 - a reader's failure must not cost the baseline
+        gaps.append(f"{what} failed on this file ({type(exc).__name__}); its results are not "
+                    "in this report.")
+        return None, []
 
 
 def analyze(path: str) -> Dict[str, Any]:
@@ -100,6 +147,8 @@ def analyze(path: str) -> Dict[str, Any]:
     overall_entropy = round(_entropy(data), 2)
 
     pe: Dict[str, Any] = _pe_profile(data) if is_pe else {"pefile": False}
+    # The parsed image, handed to the W4-5 readers so they do not parse it again; never returned.
+    pe_obj = pe.pop("_pe", None)
     imports: List[str] = list(pe.get("imports") or [])
     # A ReTrace finding is a *vulnerability lead*, not an inventory of which APIs a program imports.
     # "CreateFile / sprintf / LoadLibrary are present" is attack-surface mapping — it is not a
@@ -184,7 +233,11 @@ def analyze(path: str) -> Dict[str, Any]:
     # Sink/source inventory: kept ONLY as attack-surface context (where to point Ghidra/x64dbg),
     # never as findings. Presence of a dangerous sink is not a vulnerability.
     attack = sinks.inventory(imports)
-    libsres = libs.audit(path)
+    # Each reader below runs guarded: one that fails on a hostile input becomes a coverage gap in
+    # the report, and the rest of the baseline (mitigations, other readers) is kept.
+    gaps: List[str] = []
+    libsres = _guarded("Component fingerprinting and the lifecycle table", gaps,
+                       libs.audit, path) or {}
     if libsres.get("findings"):
         findings = findings + libsres["findings"]
     crypto = cryptosec.scan(data, imports)
@@ -193,20 +246,20 @@ def analyze(path: str) -> Dict[str, Any]:
     # Windows load surface (W4-5): imports looked up in the application directory first. A lead
     # for the ACL check, an INFO indicator at most; only for an image that parsed.
     parsed_pe = is_pe and pe.get("pefile") and not pe.get("error")
-    surface = winsurface.load_surface(data) if parsed_pe else None
-    if surface:
-        findings = findings + winsurface.findings(surface)
+    surface, extra = _read("The Windows load-surface reader", gaps, parsed_pe,
+                           lambda: winsurface.load_surface(data, pe_obj), winsurface.findings)
+    findings = findings + extra
     # Kernel-driver IOCTL surface (W4-5): one HYPOTHESIS per METHOD_NEITHER code of a dispatch.
     # `ioctl_surface` assesses only a native-subsystem image that creates a device object.
-    ioctl = winsurface.ioctl_surface(data) if parsed_pe else None
-    if ioctl:
-        findings = findings + winsurface.ioctl_findings(ioctl)
+    ioctl, extra = _read("The kernel IOCTL scan", gaps, parsed_pe,
+                         lambda: winsurface.ioctl_surface(data, pe_obj), winsurface.ioctl_findings)
+    findings = findings + extra
     # ELF library search path (W4-5): a relative, empty or world-writable RPATH/RUNPATH element.
-    search = hardening.elf_search_paths(data) if is_elf else None
-    if search:
-        findings = findings + hardening.search_path_findings(search)
+    search, extra = _read("The ELF library-search-path reader", gaps, is_elf,
+                          lambda: hardening.elf_search_paths(data), hardening.search_path_findings)
+    findings = findings + extra
     report = _render_report(target, pe, findings, hard, attack, libsres, crypto, surface, ioctl,
-                            search)
+                            search, gaps)
     n_sinks = sum(len(v) for v in (attack.get("sinks") or {}).values())
     summary = (f"{target['format']} {target['arch']}, {len(findings)} findings, "
                f"{n_sinks} dangerous sinks, {len(attack.get('sources') or {})} input sources")
@@ -221,13 +274,14 @@ def analyze(path: str) -> Dict[str, Any]:
     return {"target": target, "findings": findings, "hardening": hard,
             "attack_surface": attack_surface, "load_surface": surface or {},
             "ioctl_surface": ioctl or {}, "library_search_path": search or {},
+            "analysis_gaps": gaps,
             "strings": raw_strings[:2000], "imports": pe.get("imports", []),
             "sections": pe.get("sections", []),
             "report_markdown": report, "summary": summary}
 
 
 def _render_report(target, pe, findings, hard=None, attack=None, libsres=None, crypto=None,
-                   surface=None, ioctl=None, search=None) -> str:
+                   surface=None, ioctl=None, search=None, gaps=None) -> str:
     L = ["# Static Triage Report — " + target["file"], "",
          "*Offline analysis (no LLM).*", "",
          "## Target profile", "",
@@ -251,6 +305,8 @@ def _render_report(target, pe, findings, hard=None, attack=None, libsres=None, c
         L += [winsurface.render_ioctls(ioctl), ""]
     if search and (search.get("entries") or search.get("coverage_gap")):
         L += [hardening.render_search_paths(search), ""]
+    if gaps:
+        L += ["## Coverage gaps", ""] + [f"- {g}" for g in gaps] + [""]
     if pe.get("sections"):
         L += ["## Sections", "", "| name | vsize | raw | entropy |", "|---|---|---|---|"]
         L += [f"| {s['name']} | {s['vsize']} | {s['rawsize']} | {s['entropy']} |" for s in pe["sections"]]

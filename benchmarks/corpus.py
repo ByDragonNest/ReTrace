@@ -44,6 +44,13 @@ _CODE = 0x60000020
 _LOAD_SURFACE = "dll-search-order/imported-dlls-looked-up-in-the-application-directory-first"
 #: The ELF library-search-path finding (`hardening.search_path_findings`, W4-5).
 _SEARCH_PATH = ("untrusted-search-path/relative-or-world-writable-directory-in-rpath-runpath")
+#: x64 instructions whose ModRM byte is 0x3D or 0x2D, each followed by a conditional branch:
+#: `mov rdi, [rip+0x222003]; jnz`, `lea rbp, [rip+0x222007]; jz`, `cmp dword [rip+0x22200B], 0;
+#: jz`. Read naively, the displacements are METHOD_NEITHER IOCTL codes of one DeviceType.
+_RIP_RELATIVE_LOOKALIKES = bytes.fromhex(
+    "488b3d03202200" "7502" "9090"
+    "488d2d07202200" "7402" "9090"
+    "833d0b20220000" "7402" "9090")
 #: What a minimal WDM driver that exposes a device imports.
 _DRIVER_IMPORTS = ["IoCreateDevice", "IoCreateSymbolicLink", "IoDeleteDevice",
                    "IoDeleteSymbolicLink", "IofCompleteRequest", "RtlInitUnicodeString"]
@@ -657,6 +664,25 @@ def fixtures() -> List[Fixture]:
                       "(STATUS_INVALID_INFO_CLASS is METHOD_NEITHER by its bits, function 0) and "
                       "-1, -2, -3 (DeviceType 0xFFFF). No METHOD_NEITHER code is dispatched, so "
                       "silence is correct.",
+            arch="x86_64",
+            tags=["negative", "anti-fp", "driver"],
+        ),
+
+        Fixture(
+            "sys_ioctl_lookalikes.sys",
+            _pe(synth.FULLY_HARDENED, subsystem=synth.SUBSYSTEM_NATIVE,
+                imports={"ntoskrnl.exe": _DRIVER_IMPORTS},
+                text=(_RIP_RELATIVE_LOOKALIKES
+                      + synth.ioctl_dispatch([0x8041FFFB, 0x8041FFFF])
+                      + synth.ioctl_dispatch([0xFEEDFACF, 0xFEEDFACE])
+                      + synth.ioctl_dispatch([0x7379654B, 0x7379654F])),
+                rdata="\\Device\\RetraceBench\x00".encode("utf-16-le")),
+            expected=set(PE_BASELINE),
+            rationale="Byte sequences of real x64 code that read as METHOD_NEITHER compares "
+                      "followed by a branch: RIP-relative mov/lea/cmp whose ModRM is 0x3D or "
+                      "0x2D (the dword is a displacement), a negative constant (0x8041FFFB is "
+                      "function 0xFFE), the Mach-O magic 0xFEEDFACF and two printable pool tags "
+                      "('Keys', 'Oeys'). None is an IOCTL, so silence is correct.",
             arch="x86_64",
             tags=["negative", "anti-fp", "driver"],
         ),

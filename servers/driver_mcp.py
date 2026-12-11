@@ -192,19 +192,24 @@ def _ws():
 
 
 def _pe_text_sections(path: str) -> List[Tuple[str, bytes, int]]:
+    return _pe_code(path)[0]
+
+
+def _pe_code(path: str) -> Tuple[List[Tuple[str, bytes, int]], List[str]]:
+    """The code sections (each file byte once, bounded) and what the bound left unread."""
     try:
         import pefile
     except ImportError:
-        return []
+        return [], []
     try:
         _require_readable(path)
     except ToolError:
-        return []
+        return [], []
     try:
         pe = pefile.PE(path, fast_load=True)
     except Exception:  # noqa: BLE001
-        return []
-    return _ws().executable_sections(pe)
+        return [], []
+    return _ws().code_sections(pe)
 
 
 def extract_ioctls(path: str, strict: bool = True) -> Dict[str, Any]:
@@ -215,10 +220,12 @@ def extract_ioctls(path: str, strict: bool = True) -> Dict[str, Any]:
       * several codes share the same DeviceType (real drivers group their IOCTLs under one type).
     """
     ws = _ws()
-    sections = _pe_text_sections(path)
+    sections, gaps = _pe_code(path)
     if not sections:
         return {"error": "no readable executable section (is pefile installed? is this a PE?)"}
-    return ws.extract_ioctls(sections, strict=strict)
+    res = ws.extract_ioctls(sections, strict=strict)
+    res["coverage_gaps"] = gaps + res.get("coverage_gaps", [])
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -240,7 +247,8 @@ def list_ioctls(path: str, strict: bool = True, limit: int = 60) -> str:
         raise ToolError(res["error"])
     ioctls = res["ioctls"]
     if not ioctls:
-        return ("No plausible IOCTL identified.\n"
+        return ("".join(f"Coverage gap: {g}\n" for g in res.get("coverage_gaps") or [])
+                + "No plausible IOCTL identified.\n"
                 "Try strict=false. If still nothing, the dispatch may use a jump table "
                 "or computed codes: locate IRP_MJ_DEVICE_CONTROL in DriverEntry with "
                 "Ghidra and read the dispatch routine by hand.")
@@ -271,7 +279,8 @@ def list_ioctls(path: str, strict: bool = True, limit: int = 60) -> str:
         a_name, a_sev, a_desc = ACCESS[d["access"]]
         tag = "🔴" if (d["method"] == 3 and d["access"] == 0) else (
             "🟠" if d["method"] == 3 or d["access"] == 0 else "🟡")
-        site = (f", compared at RVA 0x{d['rva']:X} in {d['section']}"
+        label = "dispatch compare (cmp + branch)" if d.get("dispatch") else "compare (no branch)"
+        site = (f", {label} at RVA 0x{d['rva']:X} in {_ws().md_cell(d['section'])}"
                 if d.get("rva") is not None else "")
         lines.append(f"\n{tag} **{d['hex']}**  (confidence {d['confidence']}{site})")
         lines.append(f"   DeviceType {d['device_type_hex']}"
@@ -283,6 +292,8 @@ def list_ioctls(path: str, strict: bool = True, limit: int = 60) -> str:
             lines.append(f"   _evidence: {'; '.join(d['reasons'])}_")
     if len(ioctls) > limit:
         lines.append(f"\n…{len(ioctls) - limit} more (raise `limit`)")
+    for gap in res.get("coverage_gaps") or []:
+        lines.append(f"\nCoverage gap: {gap}")
 
     lines.append("\n---\n⚠ Heuristic extraction: confirm the codes by reading the dispatch "
                  "routine. A high-confidence candidate says where to look, it is not a "

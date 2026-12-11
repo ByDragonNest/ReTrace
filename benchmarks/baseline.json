@@ -1,6 +1,6 @@
 {
   "environment": {
-    "peak_rss_mb": 56.5,
+    "peak_rss_mb": 51.5,
     "platform": "Darwin",
     "python": "3.14.5"
   },
@@ -22,7 +22,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 42.697,
+      "elapsed_ms": 21.599,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -69,7 +69,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.52,
+      "elapsed_ms": 1.019,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -122,7 +122,7 @@
         "weak-crypto/rc4": "CWE-327"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 39.0,
+      "elapsed_ms": 29.654,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -173,7 +173,7 @@
         "third-party-component/openssl-3-5-5": "CWE-1395"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.388,
+      "elapsed_ms": 1.044,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -218,7 +218,7 @@
         "third-party-component/zlib-1-2-11": "CWE-1395"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.971,
+      "elapsed_ms": 0.732,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -262,7 +262,7 @@
         "third-party-component/zlib-1-3-1": "CWE-1395"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.111,
+      "elapsed_ms": 0.706,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -309,7 +309,7 @@
         "third-party-component/qt-5-15-2": "CWE-1395"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.223,
+      "elapsed_ms": 0.921,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -352,7 +352,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.192,
+      "elapsed_ms": 0.892,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -396,7 +396,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.399,
+      "elapsed_ms": 1.067,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -441,7 +441,7 @@
         "packing/high-entropy-resource-section-informational": "none"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 2.924,
+      "elapsed_ms": 2.364,
       "error": "",
       "evidence_completeness": 0.6667,
       "f1": 1.0,
@@ -491,7 +491,7 @@
         "packing/likely-packed-obfuscated": "none"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 2.251,
+      "elapsed_ms": 1.837,
       "error": "",
       "evidence_completeness": 0.8571,
       "f1": 1.0,
@@ -538,7 +538,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 2.873,
+      "elapsed_ms": 1.133,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -582,7 +582,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.343,
+      "elapsed_ms": 0.982,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -630,7 +630,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.228,
+      "elapsed_ms": 0.923,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -676,7 +676,7 @@
         "hardening/authenticode-signature": "CWE-347"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.524,
+      "elapsed_ms": 1.19,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -716,7 +716,7 @@
         "hardening/authenticode-signature": "CWE-347"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.474,
+      "elapsed_ms": 2.231,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -759,7 +759,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.478,
+      "elapsed_ms": 1.189,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -801,7 +801,7 @@
         "hardening/authenticode-signature": "CWE-347"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.766,
+      "elapsed_ms": 1.154,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -847,7 +847,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.654,
+      "elapsed_ms": 1.229,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -890,7 +890,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.639,
+      "elapsed_ms": 1.362,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -936,7 +936,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.425,
+      "elapsed_ms": 1.136,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -979,7 +979,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.281,
+      "elapsed_ms": 0.97,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1023,7 +1023,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.203,
+      "elapsed_ms": 0.905,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1064,7 +1064,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.634,
+      "elapsed_ms": 0.996,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1108,7 +1108,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.556,
+      "elapsed_ms": 1.173,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1150,7 +1150,7 @@
         "kernel-ioctl/method-neither-ioctl-0x0022200b": "CWE-781"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.303,
+      "elapsed_ms": 1.257,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1191,7 +1191,7 @@
         "hardening/stack-canary-gs": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 1.313,
+      "elapsed_ms": 0.957,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1200,6 +1200,48 @@
       "findings": 2,
       "findings_located": 2,
       "fixture": "sys_ioctl_buffered.sys",
+      "fn": 0,
+      "fp": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "severity_overclaims": [],
+      "severity_understatements": [],
+      "tags": [
+        "negative",
+        "anti-fp",
+        "driver"
+      ],
+      "tp": 2,
+      "tp_keys": [
+        "hardening/authenticode-signature",
+        "hardening/stack-canary-gs"
+      ],
+      "unparseable_severities": []
+    },
+    {
+      "arch_mismatches": [],
+      "bytes": 2048,
+      "callsite_max_confidence": 0.0,
+      "callsite_rows": 0,
+      "callsites_declared": 0,
+      "callsites_located": 0,
+      "chain_rows": 0,
+      "chain_violations": [],
+      "crashed": false,
+      "cwe": {
+        "hardening/authenticode-signature": "CWE-347",
+        "hardening/stack-canary-gs": "CWE-693"
+      },
+      "cwe_mismatches": [],
+      "elapsed_ms": 0.939,
+      "error": "",
+      "evidence_completeness": 1.0,
+      "f1": 1.0,
+      "false_negatives": [],
+      "false_positives": [],
+      "findings": 2,
+      "findings_located": 2,
+      "fixture": "sys_ioctl_lookalikes.sys",
       "fn": 0,
       "fp": 0,
       "precision": 1.0,
@@ -1233,7 +1275,7 @@
         "hardening/stack-canary": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.182,
+      "elapsed_ms": 0.169,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1278,7 +1320,7 @@
         "hardening/stack-canary": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.15,
+      "elapsed_ms": 0.137,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1321,7 +1363,7 @@
         "untrusted-search-path/relative-or-world-writable-directory-in-rpath-runpath": "CWE-426"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.23,
+      "elapsed_ms": 0.218,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1358,7 +1400,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.232,
+      "elapsed_ms": 0.223,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1395,7 +1437,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.149,
+      "elapsed_ms": 0.188,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1438,7 +1480,7 @@
         "hardening/stack-canary": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.127,
+      "elapsed_ms": 0.146,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1480,7 +1522,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 6.741,
+      "elapsed_ms": 5.39,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1517,7 +1559,7 @@
         "hardening/pie": "CWE-693"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.142,
+      "elapsed_ms": 0.136,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1556,7 +1598,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.172,
+      "elapsed_ms": 0.165,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1593,7 +1635,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 4.844,
+      "elapsed_ms": 4.21,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1628,7 +1670,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.903,
+      "elapsed_ms": 0.803,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1663,7 +1705,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.068,
+      "elapsed_ms": 0.067,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1698,7 +1740,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 14.622,
+      "elapsed_ms": 13.248,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1737,7 +1779,7 @@
         "procmon/dll-hijack-writable": "CWE-427"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.334,
+      "elapsed_ms": 0.296,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1774,7 +1816,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.23,
+      "elapsed_ms": 0.2,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1813,7 +1855,7 @@
         "procmon/dll-hijack-writable": "CWE-427"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.178,
+      "elapsed_ms": 0.154,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1852,7 +1894,7 @@
         "procmon/dll-hijack-writable": "CWE-427"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.14,
+      "elapsed_ms": 0.126,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1889,7 +1931,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.145,
+      "elapsed_ms": 0.126,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1928,7 +1970,7 @@
         "procmon/dll-hijack-search": "CWE-427"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.211,
+      "elapsed_ms": 0.186,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -1967,7 +2009,7 @@
         "procmon/dll-hijack-search": "CWE-427"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.15,
+      "elapsed_ms": 0.151,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -2007,7 +2049,7 @@
         "pcap/cleartext-transport": "CWE-319"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.482,
+      "elapsed_ms": 0.465,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -2045,7 +2087,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.177,
+      "elapsed_ms": 0.153,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -2085,7 +2127,7 @@
         "pcap/cleartext-transport": "CWE-319"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.122,
+      "elapsed_ms": 0.108,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -2126,7 +2168,7 @@
         "pcap/cleartext-transport": "CWE-319"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.109,
+      "elapsed_ms": 0.097,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -2166,7 +2208,7 @@
         "pcap/cleartext-transport": "CWE-319"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.104,
+      "elapsed_ms": 0.089,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -2207,7 +2249,7 @@
         "pcap/cleartext-transport": "CWE-319"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.088,
+      "elapsed_ms": 0.077,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -2245,7 +2287,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.085,
+      "elapsed_ms": 0.075,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -2284,7 +2326,7 @@
         "pcap/cleartext-credentials": "CWE-523"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.098,
+      "elapsed_ms": 0.081,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -2323,7 +2365,7 @@
         "pcap/tls-weak-negotiation": "CWE-757"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.071,
+      "elapsed_ms": 0.066,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -2360,7 +2402,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.063,
+      "elapsed_ms": 0.058,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -2400,7 +2442,7 @@
         "pcap/cleartext-transport": "CWE-319"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.102,
+      "elapsed_ms": 0.089,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -2440,7 +2482,7 @@
         "pcap/cleartext-transport": "CWE-319"
       },
       "cwe_mismatches": [],
-      "elapsed_ms": 0.115,
+      "elapsed_ms": 0.102,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -2478,7 +2520,7 @@
       "crashed": false,
       "cwe": {},
       "cwe_mismatches": [],
-      "elapsed_ms": 0.021,
+      "elapsed_ms": 0.022,
       "error": "",
       "evidence_completeness": 1.0,
       "f1": 1.0,
@@ -2545,7 +2587,7 @@
         "fp": 0,
         "precision": 1.0,
         "recall": 1.0,
-        "tp": 82
+        "tp": 84
       },
       "kernel-ioctl": {
         "f1": 1.0,
@@ -2643,7 +2685,7 @@
         "fp": 0,
         "precision": 1.0,
         "recall": 1.0,
-        "tp": 27
+        "tp": 28
       },
       "CWE-426": {
         "f1": 1.0,
@@ -2683,7 +2725,7 @@
         "fp": 0,
         "precision": 1.0,
         "recall": 1.0,
-        "tp": 55
+        "tp": 56
       },
       "CWE-757": {
         "f1": 1.0,
@@ -2728,8 +2770,8 @@
     "claim_defects": [],
     "crashes": 0,
     "cwe_mismatches": 0,
-    "evidence_completeness": 0.9921,
-    "evidence_located": 0.916,
+    "evidence_completeness": 0.9922,
+    "evidence_located": 0.9174,
     "f1": 1.0,
     "false_negatives": 0,
     "false_positive_ids": [],
@@ -2737,12 +2779,12 @@
     "false_positives_on_negative_fixtures": 0,
     "false_positives_per_artifact": 0.0,
     "latency_ms": {
-      "max": 42.697,
-      "mean": 2.533,
-      "p50": 0.903,
-      "p95": 6.741,
-      "p99": 42.697,
-      "total": 151.96
+      "max": 29.654,
+      "mean": 1.793,
+      "p50": 0.732,
+      "p95": 5.39,
+      "p99": 29.654,
+      "total": 109.38
     },
     "llm": {
       "calls": 0,
@@ -2754,7 +2796,7 @@
     "recall": 1.0,
     "severity_overclaims": 0,
     "severity_understatements": 0,
-    "true_positives": 119,
+    "true_positives": 121,
     "unparseable_severities": 0
   }
 }

@@ -24,7 +24,7 @@ ground truth. No LLM, no MCP server, no network.
 - anything LLM-orchestrated: token counts, cost and per-model latency are structurally zero in
   this report because nothing on this path calls a model. The fields are in the schema so that
   path can be added without changing the format;
-- real-world precision. The corpus is 60 synthetic fixtures (39 binaries, 21 traces). A score of
+- real-world precision. The corpus is 61 synthetic fixtures (40 binaries, 21 traces). A score of
   1.000 on it means "on
   these known inputs the analyzers report exactly the right things", **not** "ReTrace is precise".
   Treat it as a regression gate, not as evidence of product quality. Per-class numbers rest on
@@ -84,6 +84,7 @@ mitigations all map to CWE-693 — and the full title is too brittle.
 | `pe_components_below_fixed.exe` / `pe_components_fixed.exe` | zlib 1.2.11 and libxml2 2.12.3 below listed fixed-in versions (MEDIUM, CWE-1395); the same components at their fixed releases stay LOW inventory |
 | `elf_runpath_relative` / `elf_runpath_origin` | a relative and a /tmp element in DT_RUNPATH (one HYPOTHESIS, CWE-426); `$ORIGIN` and root-owned directories are not, nor is an unsafe DT_RPATH that DT_RUNPATH overrides |
 | `sys_ioctl_method_neither.sys` / `sys_ioctl_buffered.sys` | a METHOD_NEITHER code in a driver's IOCTL dispatch (one HYPOTHESIS, CWE-781); METHOD_BUFFERED codes and compare chains on NTSTATUS values and -1..-3 are not |
+| `sys_ioctl_lookalikes.sys` | real x64 byte sequences that read as METHOD_NEITHER compares (RIP-relative mov/lea/cmp with ModRM 0x3D/0x2D, 0x8041FFFB, 0xFEEDFACF, printable pool tags): silence |
 | `sys_minimal_driver.sys` | native subsystem, `ntoskrnl.exe` imports only: no user-mode finding may appear |
 | `elf_hardened` / `elf_unhardened` | PIE, NX via GNU_STACK, RELRO |
 | `elf_arm_hardened` / `elf_arm_unhardened` | the same on 32-bit ARM; the hardened one links the canary and FORTIFY, so silence is correct |
@@ -457,7 +458,10 @@ bundle is `isolated_only` (the import table alone), so it is attack surface in t
 a vulnerability: the proof that a non-administrator can write to the directory stays with
 `winsec` `acl_audit` and Procmon. Kernel-mode images are not assessed, nor are IL-only .NET
 assemblies (their table is only the CLR shim; P/Invoke loads are not in it), and the CLR shim of
-a mixed-mode image is not a candidate. `winsec`'s `dll_hijack_candidates` now reads its imports,
+a mixed-mode image is not a candidate. The KnownDLL list is the KnownDLLs registry value of
+Windows 10 and 11 (plus ntdll and kernelbase, always loaded first); API sets are only the
+`api-ms-win-` and `ext-ms-` contracts; a name that holds a path (`\`, `/`, `:`) is opened, not
+searched, and is not a candidate. `winsec`'s `dll_hijack_candidates` now reads its imports,
 KnownDLL and API-set verdicts from this module (one implementation): API sets, which it used to
 report as "NOT in System32" on Windows, are never searched, and an import name that contains a
 path is no longer joined to a directory and checked on disk. The two ODBC fixtures import
@@ -471,16 +475,24 @@ MEDIUM HYPOTHESIS (`kernel_ioctl`, CWE-781) per METHOD_NEITHER code of the dispa
 the RVA of its `cmp`. The engine is stricter than the server's strict listing, which holds
 thousands of codes on random bytes: a code counts only when it is compared and branched on, has a
 vendor function number (>= 0x800), a DeviceType other than 0xFFFF, and a sibling of the same
-shape within 0x40 function numbers. A driver that handles a single IOCTL, or dispatches through a
+shape within 0x40 function numbers. Lookalikes are dropped: a dword after an opcode that takes the
+0x3D/0x2D as its ModRM (a RIP-relative displacement, not an immediate), a function number from
+0xFC0 (negative constants), magics and printable four-character tags (`sys_ioctl_lookalikes.sys`
+had 7 such false positives before). The scan is bounded: overlapping code sections are read once,
+at most 16 MB of code, 262,144 compare sites and 65,536 distinct codes, and more than 512
+dispatch-shaped codes is reported as not a dispatch; each bound that is hit is a coverage gap.
+A driver that handles a single IOCTL, or dispatches through a
 jump table, is missed: recall given up for precision. What would make it a vulnerability (a
 non-administrator can open the device; the handler does not probe the pointers) is in
 `missing_validation_steps`.
 
 **5. ELF library search path (`reforge/hardening.py`, `elf_search_paths`).** DT_RPATH and
 DT_RUNPATH are read through PT_DYNAMIC and DT_STRTAB (mapped to a file offset through the PT_LOAD
-that holds it). Only the path the loader uses is judged: DT_RUNPATH when present, since glibc then
-ignores DT_RPATH. An element that is empty, relative (not `$ORIGIN`-based; `.` and `$LIB/...`
-included) or under /tmp, /var/tmp or /dev/shm gives one MEDIUM HYPOTHESIS
+that holds it). Of each tag the last entry counts, as for the loader. Only the path the loader uses
+is judged: DT_RUNPATH when present, since glibc then ignores DT_RPATH. At most 64 elements are
+judged and 16 unsafe ones listed (the rest are counted). An element that is empty, relative (not
+`$ORIGIN` or `${ORIGIN}` as a whole component; `.`, `$ORIGINAL/lib` and `$LIB/...` included) or
+under /tmp, /var/tmp or /dev/shm gives one MEDIUM HYPOTHESIS
 (`untrusted_search_path`, CWE-426) with the dynamic entry's and the string's file offsets. It is
 not a mitigation, so it is kept out of the hardening audit's table and findings. Who runs the
 binary, and from which directory, is in `missing_validation_steps`. A dynamic section cut by the
@@ -492,11 +504,15 @@ short list of advisories for components `libs` fingerprints (OpenSSL, zlib, libp
 libexpat, libxml2, FreeType), each with its upstream source. It is not a CVE feed and not
 complete. Ranges are half-open (introduced <= version < fixed); versions compare numerically with
 OpenSSL's letter suffixes ordered by length then letter (1.0.2k < 1.0.2zd); end of life is judged
-against the table's date, so a verdict does not drift with the clock, and a test fails once the
-table is more than 180 days old. A component on an end-of-life branch or below a listed fixed-in
+against the table's date, so a verdict does not drift with the clock. Past 180 days the verdicts
+stand but say the table is that old and must be re-checked (the audit adds a note; no test
+depends on the clock). A missing or unreadable table makes every component unknown, with a
+note. A component on an end-of-life branch or below a listed fixed-in
 version becomes a MEDIUM HYPOTHESIS naming the advisories and the table's date; any other
 version stays the LOW inventory INDICATOR it was, saying that no listed advisory is not proof of
-safety. The OpenSSL banner pattern now reads two-letter suffixes (1.0.2zd was read as 1.0.2z).
+safety. The OpenSSL banner pattern now reads two-letter suffixes (1.0.2zd was read as 1.0.2z);
+every digit group of a banner is at most six digits and must end there ("OpenSSL 3.0.13abc" was
+read as 3.0.1, and a banner with thousands of digits crashed the static pass).
 `pe_patched_components.exe` moved from OpenSSL 3.0.13 to 3.5.5 (its digest pin was updated
 deliberately): 3.0 reached end of life on 2026-09-07 and 3.0.13 is below the fix of
 CVE-2025-15467, so it no longer stood for a patched build.

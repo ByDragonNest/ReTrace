@@ -426,7 +426,7 @@ def dll_hijack_candidates(path: str) -> str:
             rows.append({"dll": imp["dll"], "kind": imp["kind"], "risk": 0,
                          "verdict": "API set, resolved by the loader's schema (never searched)"})
             continue
-        if any(c in imp["dll"] for c in "\\/:"):
+        if imp["class"] == _winsurface.PATH_NAME:
             # A name with a path in it is read from the target: joined to a directory it could
             # name a share (an NTLM leak when checked), so it is never opened.
             rows.append({"dll": imp["dll"], "kind": imp["kind"], "risk": 1,

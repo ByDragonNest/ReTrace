@@ -22,18 +22,24 @@ What the import table can and cannot say (CWE-427, uncontrolled search path elem
 """
 from __future__ import annotations
 
-import struct
-from collections import Counter
+import re
+from collections import Counter, defaultdict
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-#: DLLs resolved from the \KnownDLLs section objects: never looked up on the search path.
+#: DLLs never looked up on the search path. Source: the KnownDLLs value under
+#: HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs on Windows 10 and 11
+#: (x64), as of 2026-12; plus ntdll.dll and kernelbase.dll, which are mapped into every process
+#: before any application DLL and so are found already loaded. The WOW64 and emulation entries
+#: (wow64*.dll, xtajit*.dll) are left out: an application does not import them. The list is
+#: deliberately the registry list only: \KnownDlls also holds those DLLs' own dependencies, but
+#: which ones varies by build, and naming a DLL here silences the lead for it.
 KNOWN_DLLS = frozenset({
-    "ntdll.dll", "kernel32.dll", "kernelbase.dll", "advapi32.dll", "user32.dll", "gdi32.dll",
-    "ole32.dll", "oleaut32.dll", "rpcrt4.dll", "shell32.dll", "shlwapi.dll", "msvcrt.dll",
-    "combase.dll", "sechost.dll", "ws2_32.dll", "imm32.dll", "setupapi.dll", "difxapi.dll",
-    "clbcatq.dll", "comdlg32.dll", "coml2.dll", "gdiplus.dll", "imagehlp.dll",
-    "normaliz.dll", "nsi.dll", "psapi.dll", "wldap32.dll", "wintrust.dll", "crypt32.dll",
-    "msasn1.dll", "bcrypt.dll", "ncrypt.dll", "profapi.dll", "powrprof.dll", "cfgmgr32.dll",
+    "ntdll.dll", "kernelbase.dll",
+    "advapi32.dll", "clbcatq.dll", "combase.dll", "comdlg32.dll", "coml2.dll", "difxapi.dll",
+    "gdi32.dll", "gdiplus.dll", "imagehlp.dll", "imm32.dll", "kernel32.dll", "msctf.dll",
+    "msvcrt.dll", "normaliz.dll", "nsi.dll", "ole32.dll", "oleaut32.dll", "psapi.dll",
+    "rpcrt4.dll", "sechost.dll", "setupapi.dll", "shcore.dll", "shell32.dll", "shlwapi.dll",
+    "user32.dll", "wldap32.dll", "ws2_32.dll",
 })
 
 #: IMAGE_SUBSYSTEM_NATIVE: a kernel-mode image (a driver), whose imports the kernel resolves.
@@ -41,8 +47,10 @@ SUBSYSTEM_NATIVE = 1
 #: At most this many DLLs are named in a finding's evidence; the rest are counted.
 MAX_LISTED = 30
 
-#: Classes of an imported DLL name.
+#: Classes of an imported DLL name. PATH_NAME: the name holds a path separator or a drive colon,
+#: so the loader opens that path instead of searching; it is never a search-order candidate.
 KNOWN_DLL, API_SET, SEARCH_ORDER, CLR_SHIM = "known_dll", "api_set", "search_order", "clr_shim"
+PATH_NAME = "path_name"
 #: The CLR shim a managed image imports (_CorExeMain/_CorDllMain). For an image with a CLR header
 #: the OS loader starts the runtime itself from the system directory, so the import table's
 #: entry is not a search-order lookup.
@@ -53,17 +61,34 @@ def is_api_set(name: str) -> bool:
     """An API set contract (`api-ms-win-*`, `ext-ms-*`): the loader maps it through the API set
     schema to its host DLL and never searches for a file of that name."""
     low = str(name or "").strip().lower()
-    return low.startswith(("api-", "ext-"))
+    return low.startswith(("api-ms-win-", "ext-ms-"))
 
 
 def classify(name: str) -> str:
-    """`api_set`, `known_dll`, or `search_order` (looked up on the search path)."""
+    """`path_name`, `api_set`, `known_dll`, or `search_order` (looked up on the search path)."""
     low = str(name or "").strip().lower()
+    if any(c in low for c in "\\/:"):
+        return PATH_NAME
     if is_api_set(low):
         return API_SET
     if low in KNOWN_DLLS:
         return KNOWN_DLL
     return SEARCH_ORDER
+
+
+def one_line(text: Any) -> str:
+    """Target-derived text on one line, controls and invisible format characters removed."""
+    from .engine.intake import _one_line
+    return _one_line(text)
+
+
+def md_cell(text: Any) -> str:
+    """Target-derived text for a markdown table cell or link-free prose: one line, and the
+    characters that open a cell, a link or code (`|`, `[`, `]`, backtick) escaped."""
+    out = one_line(text)
+    for ch in "\\|[]`":
+        out = out.replace(ch, "\\" + ch)
+    return out
 
 
 def dll_imports(pe) -> List[Dict[str, Any]]:
@@ -74,7 +99,7 @@ def dll_imports(pe) -> List[Dict[str, Any]]:
     for attr, kind in (("DIRECTORY_ENTRY_IMPORT", "import"),
                        ("DIRECTORY_ENTRY_DELAY_IMPORT", "delay-import")):
         for entry in getattr(pe, attr, []) or []:
-            dll = (entry.dll or b"").decode("utf-8", "ignore")
+            dll = one_line((entry.dll or b"").decode("utf-8", "replace"))[:260]
             if not dll:
                 continue
             try:
@@ -85,7 +110,16 @@ def dll_imports(pe) -> List[Dict[str, Any]]:
     return out
 
 
-def load_surface(data: bytes) -> Dict[str, Any]:
+def _parsed(data: bytes, pe, directories: Sequence[str]):
+    """`pe` with `directories` parsed, or a fresh fast-loaded parse of `data`."""
+    import pefile
+    if pe is None:
+        pe = pefile.PE(data=data, fast_load=True)
+    pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY[d] for d in directories])
+    return pe
+
+
+def load_surface(data: bytes, pe=None) -> Dict[str, Any]:
     """The load surface of a PE image: {applicable, skipped, imports, candidates}.
 
     `candidates` are the imports looked up in the application directory first. `skipped` says
@@ -99,10 +133,8 @@ def load_surface(data: bytes) -> Dict[str, Any]:
                 "candidates": []}
     from . import hardening
     try:
-        pe = pefile.PE(data=data, fast_load=True)
-        pe.parse_data_directories(directories=[
-            pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"],
-            pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT"]])
+        pe = _parsed(data, pe, ("IMAGE_DIRECTORY_ENTRY_IMPORT",
+                                "IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT"))
     except Exception as exc:  # noqa: BLE001 - not a PE this reader can use
         return {"applicable": False, "skipped": f"not a parseable PE image ({type(exc).__name__})",
                 "imports": [], "candidates": []}
@@ -189,7 +221,7 @@ def render(surface: Dict[str, Any]) -> str:
         L += ["", "| DLL | Kind | Descriptor offset |", "|---|---|---|"]
         for c in cands[:MAX_LISTED]:
             off = f"0x{c['offset']:X}" if c.get("offset") is not None else "?"
-            L.append(f"| {c['dll']} | {c['kind']} | {off} |")
+            L.append(f"| {md_cell(c['dll'])} | {c['kind']} | {off} |")
         L += ["", "Load surface, not a finding: it matters only if a non-administrator can "
                   "write to the program's directory (check with winsec acl_audit)."]
     return "\n".join(L)
@@ -245,6 +277,22 @@ def decode_ioctl(code: int) -> Dict[str, Any]:
     }
 
 
+#: Dwords that are constants, not IOCTL codes: file and structure magics compared in code.
+_MAGIC_DWORDS = frozenset({
+    0xFEEDFACE, 0xFEEDFACF, 0xCEFAEDFE, 0xCFFAEDFE, 0xCAFEBABE, 0xBEBAFECA, 0xDEADBEEF,
+    0xBAADF00D, 0x8BADF00D, 0xDEADC0DE, 0xFEEEFEEE, 0xABABABAB, 0xCDCDCDCD, 0xCCCCCCCC,
+    0xFDFDFDFD, 0xDDDDDDDD, 0xC0DEC0DE, 0x0BADF00D, 0xE06D7363,  # MSVC C++ exception code
+    0x00905A4D, 0x464C457F, 0x424A5342, 0x00004550,
+})
+
+
+def lookalike(code: int) -> bool:
+    """A dword that is something else compared in code: a printable four-character tag (a pool
+    tag, a FourCC) or a well-known magic."""
+    raw = code.to_bytes(4, "little")
+    return code in _MAGIC_DWORDS or all(0x20 <= b <= 0x7E for b in raw)
+
+
 def plausible_ioctl(code: int) -> bool:
     """A CTL_CODE has structural constraints. Filter on them before doing anything else."""
     if code <= 0 or code > 0xFFFFFFFF:
@@ -256,7 +304,7 @@ def plausible_ioctl(code: int) -> bool:
     # Function 0 with a custom device type is legal but very rare as the only code.
     if function == 0 and device_type >= 0x8000:
         return False
-    return True
+    return not lookalike(code)
 
 
 def followed_by_branch(data: bytes, after: int) -> bool:
@@ -268,75 +316,146 @@ def followed_by_branch(data: bytes, after: int) -> bool:
     return data[after] == 0x0F and after + 1 < len(data) and 0x80 <= data[after + 1] <= 0x8F
 
 
+#: Bytes of code scanned, across all sections; past it the rest is a coverage gap.
+MAX_SCAN_BYTES = 16 * 1024 * 1024
+#: Compare sites read; a run of 0x3D bytes is one at every position, so past it, a gap.
+MAX_COMPARE_SITES = 1 << 18
+#: Distinct compared codes kept.
+MAX_CODES = 1 << 16
+#: Opcodes that take a ModRM byte. Before 0x3D or 0x2D they make it a ModRM (RIP-relative or
+#: absolute disp32: `8B 3D` mov edi,[rip+x], `48 8D 2D` lea rbp,[rip+x], `83 3D` cmp [rip+x],
+#: imm8), and the dword after it a displacement, not the immediate of `cmp/sub eax, imm32`.
+#: The same before `81 /7`. Second bytes of the common two-byte forms (movzx, movsx, imul) too.
+_MODRM_OPCODES = frozenset({
+    0x01, 0x03, 0x09, 0x0B, 0x11, 0x13, 0x19, 0x1B, 0x21, 0x23, 0x29, 0x2B, 0x31, 0x33,
+    0x39, 0x3B, 0x63, 0x69, 0x6B, 0x81, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A, 0x8B,
+    0x8C, 0x8D, 0x8E, 0x8F, 0xC6, 0xC7, 0xD1, 0xD3, 0xF6, 0xF7, 0xFE, 0xFF,
+    0xAF, 0xB6, 0xB7, 0xBE, 0xBF,
+})
+# One compare site: the opcode (and ModRM for 0x81) then the imm32, found by the regex engine;
+# the lookahead makes overlapping sites visible.
+_CMP_SITE = re.compile(rb"(?=([\x3d\x2d]|\x81[\xf8-\xfb\xfd-\xff\x7c\x7d])(.{4}))", re.DOTALL)
+
+
+def code_sections(pe, budget: int = MAX_SCAN_BYTES
+                  ) -> Tuple[List[Tuple[str, bytes, int]], List[str]]:
+    """([(name, bytes, RVA)], coverage gaps) of a parsed PE's code sections, each file byte at
+    most once (sections whose raw data overlaps are cut to the part not yet taken) and at most
+    `budget` bytes in all."""
+    data = pe.__data__
+    size = len(data)
+    taken: List[Tuple[int, int]] = []          # disjoint [start, end) ranges already read
+    out: List[Tuple[str, bytes, int]] = []
+    total, cut, overlapped = 0, 0, 0
+    for sec in pe.sections:
+        name = one_line(sec.Name.rstrip(b"\x00").decode("utf-8", "replace"))[:16]
+        if not (sec.Characteristics & _SCN_MEM_EXECUTE or name in _CODE_SECTIONS):
+            continue
+        try:
+            start = sec.get_PointerToRawData_adj()
+        except Exception:  # noqa: BLE001
+            continue
+        end = min(size, start + sec.SizeOfRawData)
+        if start >= end:
+            continue
+        pieces = [(start, end)]
+        for a, b in taken:
+            nxt = []
+            for x, y in pieces:
+                if b <= x or a >= y:
+                    nxt.append((x, y))
+                    continue
+                if x < a:
+                    nxt.append((x, a))
+                if b < y:
+                    nxt.append((b, y))
+            pieces = nxt
+        overlapped += (end - start) - sum(y - x for x, y in pieces)
+        for x, y in pieces:
+            room = budget - total
+            if room <= 0:
+                cut += y - x
+                continue
+            if y - x > room:
+                cut += (y - x) - room
+                y = x + room
+            out.append((name, bytes(data[x:y]), sec.VirtualAddress + (x - start)))
+            taken.append((x, y))
+            total += y - x
+    gaps = []
+    if cut:
+        gaps.append(f"IOCTL scan: {cut} bytes of code past the first {budget} were not read, "
+                    "so codes compared there are not listed.")
+    if overlapped:
+        gaps.append(f"IOCTL scan: {overlapped} bytes of code sections overlap others in the file "
+                    "and were read once.")
+    return out, gaps
+
+
 def executable_sections(pe) -> List[Tuple[str, bytes, int]]:
-    """[(name, bytes, RVA)] of a parsed PE's code sections."""
-    out = []
-    for s in pe.sections:
-        name = s.Name.rstrip(b"\x00").decode("utf-8", "ignore")
-        if s.Characteristics & _SCN_MEM_EXECUTE or name in _CODE_SECTIONS:
-            out.append((name, s.get_data(), s.VirtualAddress))
-    return out
+    """[(name, bytes, RVA)] of a parsed PE's code sections (`code_sections`, bounded)."""
+    return code_sections(pe)[0]
 
 
 def extract_ioctls(sections: Iterable[Tuple[str, bytes, int]], strict: bool = True
                    ) -> Dict[str, Any]:
     """Recover candidate IOCTL codes from a driver's code sections ([(name, bytes, RVA)]).
 
-    Two signals are combined, because raw dword scanning alone is far too noisy:
-      * the dword is preceded by a compare-with-immediate opcode (how a dispatch switch compiles);
-      * several codes share the same DeviceType (real drivers group their IOCTLs under one type).
+    Signals combined, because a lone dword is noise:
+      * the dword is the immediate of a compare (or `sub eax`) with an imm32, which is how a
+        dispatch switch compiles, and not a displacement read through a ModRM byte;
+      * a conditional branch follows it (the dispatch pattern);
+      * several compared codes share the same DeviceType (real drivers group their IOCTLs).
 
-    Each result is `decode_ioctl` plus `confidence`, `reasons`, `dispatch` (a compare followed by
-    a conditional branch was seen) and `rva`/`section` of the first such compare (of the first
-    compare when none is followed by a branch; None for a code seen only as a raw dword).
+    Only compared dwords are counted: a raw dword never compared says nothing. Each result is
+    `decode_ioctl` plus `confidence`, `reasons`, `dispatch` (a compare followed by a branch was
+    seen) and `rva`/`section` of the first such compare (of the first compare when none is
+    followed by a branch). `coverage_gaps` says what a bound left unread.
     """
     cmp_hits: Counter = Counter()
     branch_hits: Counter = Counter()
-    raw_hits: Counter = Counter()
     first_cmp: Dict[int, Tuple[int, str]] = {}
     first_branch: Dict[int, Tuple[int, str]] = {}
+    gaps: List[str] = []
+    sites = 0
     for name, data, va in sections:
-        unpack = struct.Struct("<I").unpack_from
-        for i in range(len(data) - 4):
-            code = unpack(data, i)[0]
-            # plausible_ioctl, inlined: this loop runs once per byte of code.
-            dt = code >> 16
-            if not dt or (dt >= 0x8000 and not code & 0x3FFC):
+        for m in _CMP_SITE.finditer(data):
+            sites += 1
+            if sites > MAX_COMPARE_SITES:
+                gaps.append(f"IOCTL scan: more than {MAX_COMPARE_SITES} compare-shaped byte "
+                            "sequences; the rest of the code was not read.")
+                break
+            start = m.start()
+            if start and data[start - 1] in _MODRM_OPCODES:
                 continue
-            raw_hits[code] += 1
-            # The CMP_PREFIXES, in one lookup: the one-byte forms and the 0x81 forms cannot
-            # both match at one position.
-            prev = data[i - 1] if i else -1
-            if prev in _ONE_BYTE_CMP:
-                start = i - 1
-            elif i >= 2 and data[i - 2] == 0x81 and prev in _MODRM_CMP:
-                start = i - 2
-            else:
+            code = int.from_bytes(m.group(2), "little")
+            if not plausible_ioctl(code):
+                continue
+            if code not in cmp_hits and len(cmp_hits) >= MAX_CODES:
+                if not gaps or "distinct" not in gaps[-1]:
+                    gaps.append(f"IOCTL scan: more than {MAX_CODES} distinct compared codes; "
+                                "the rest were not kept.")
                 continue
             cmp_hits[code] += 1
             first_cmp.setdefault(code, (va + start, name))
-            if followed_by_branch(data, i + 4):
+            if followed_by_branch(data, start + len(m.group(1)) + 4):
                 branch_hits[code] += 1
                 first_branch.setdefault(code, (va + start, name))
+        if sites > MAX_COMPARE_SITES:
+            break
 
     # Cluster by DeviceType: a group of codes sharing a type is strong evidence they are real.
-    type_counts: Counter = Counter()
-    for code in set(list(cmp_hits) + list(raw_hits)):
-        type_counts[(code >> 16) & 0xFFFF] += 1
+    type_counts: Counter = Counter((code >> 16) & 0xFFFF for code in cmp_hits)
 
     results = []
-    for code in sorted(set(list(cmp_hits) + list(raw_hits))):
+    for code in sorted(cmp_hits):
         dt = (code >> 16) & 0xFFFF
         cluster = type_counts[dt]
-        has_cmp = bool(cmp_hits.get(code))
         has_branch = bool(branch_hits.get(code))
-        recurs = raw_hits.get(code, 0)
+        recurs = cmp_hits[code]
 
-        confidence = 0
-        reasons = []
-        if has_cmp:
-            confidence += 3
-            reasons.append("preceded by a compare-immediate")
+        confidence = 3
+        reasons = ["preceded by a compare-immediate"]
         if has_branch:
             confidence += 3
             reasons.append("followed by a conditional jump (dispatch pattern)")
@@ -350,16 +469,12 @@ def extract_ioctls(sections: Iterable[Tuple[str, bytes, int]], strict: bool = Tr
             reasons.append("DeviceType custom (>=0x8000)")
         if recurs > 1:
             confidence += 1
-            reasons.append(f"recurs {recurs} times")
+            reasons.append(f"compared {recurs} times")
 
         if strict:
             # A stray 0x3D byte in front of a plausible dword happens constantly in dense x86.
-            # Require the compare AND independent corroboration before reporting anything.
-            if not has_cmp:
-                continue
+            # Require independent corroboration before reporting anything.
             if not has_branch and cluster < 3:
-                continue
-            if cluster < 2 and recurs < 2 and not has_branch:
                 continue
             if confidence < 7:
                 continue
@@ -372,7 +487,8 @@ def extract_ioctls(sections: Iterable[Tuple[str, bytes, int]], strict: bool = Tr
         results.append(d)
 
     results.sort(key=lambda d: (-d["confidence"], d["code"]))
-    return {"ioctls": results, "device_types": type_counts.most_common(10)}
+    return {"ioctls": results, "device_types": type_counts.most_common(10),
+            "coverage_gaps": gaps}
 
 
 # What the engine reports is stricter than the strict listing the `driver` server offers the
@@ -383,6 +499,11 @@ def extract_ioctls(sections: Iterable[Tuple[str, bytes, int]], strict: bool = Tr
 #: A dispatch-shaped code needs a sibling: another one of its DeviceType whose function number is
 #: at most this far from its own (a vendor numbers its codes from 0x800 upwards, in a run).
 SIBLING_FUNCTION_SPAN = 0x40
+#: Function numbers from here to 0xFFF are what a negative or high-bit constant decodes to
+#: (0x8041FFFB is function 0xFFE), not a vendor's run that starts at 0x800.
+MAX_DISPATCH_FUNCTION = 0xFC0
+#: More dispatch-shaped codes than this is not one driver's dispatch: noise, reported as such.
+MAX_DISPATCH_CODES = 512
 #: The kernel imports that create a device object a caller can open.
 _DEVICE_CREATORS = ("IoCreateDevice", "IoCreateDeviceSecure")
 _KMDF_LOADER = "wdfldr.sys"
@@ -391,32 +512,47 @@ _PROBES = ("ProbeForRead", "ProbeForWrite")
 
 def dispatch_codes(ioctls: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """The codes the engine believes a dispatch routine handles: compared and branched on, a
-    vendor function code (>= 0x800), a DeviceType other than 0xFFFF, and a sibling of the same
-    shape under that DeviceType within SIBLING_FUNCTION_SPAN function numbers. A driver that
-    handles a single IOCTL is missed: a lone compare is what noise looks like."""
+    vendor function code (0x800 to 0xFBF), a DeviceType other than 0xFFFF, not a lookalike
+    (printable tag, magic), and a sibling of the same shape under that DeviceType within
+    SIBLING_FUNCTION_SPAN function numbers. A driver that handles a single IOCTL is missed: a
+    lone compare is what noise looks like. More than MAX_DISPATCH_CODES such codes is not a
+    dispatch: nothing is returned (`ioctl_surface` says why)."""
     shaped = [d for d in ioctls if d.get("dispatch") and d["custom_function"]
-              and d["device_type"] != 0xFFFF and d.get("rva") is not None]
-    return [d for d in shaped
-            if any(o is not d and o["device_type"] == d["device_type"]
-                   and abs(o["function"] - d["function"]) <= SIBLING_FUNCTION_SPAN
-                   for o in shaped)]
+              and d["function"] < MAX_DISPATCH_FUNCTION and d["device_type"] != 0xFFFF
+              and d.get("rva") is not None and not lookalike(d["code"])]
+    if len(shaped) > MAX_DISPATCH_CODES:
+        return []
+    by_type: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    for d in shaped:
+        by_type[d["device_type"]].append(d)
+    keep = set()
+    for group in by_type.values():
+        group.sort(key=lambda d: d["function"])
+        for a, b in zip(group, group[1:]):      # the nearest sibling is a sorted neighbour
+            if b["function"] - a["function"] <= SIBLING_FUNCTION_SPAN:
+                keep.add(id(a))
+                keep.add(id(b))
+    return [d for d in shaped if id(d) in keep]
 
 
-def ioctl_surface(data: bytes) -> Dict[str, Any]:
-    """The IOCTL surface of a kernel driver: {applicable, skipped, ioctls, dispatch, imports}.
+def ioctl_surface(data: bytes, pe=None) -> Dict[str, Any]:
+    """The IOCTL surface of a kernel driver: {applicable, skipped, ioctls, dispatch, imports,
+    coverage_gaps}.
 
     Assessed only for a native-subsystem image that imports ntoskrnl.exe and creates a device
     object (IoCreateDevice[Secure], or KMDF through WDFLDR.SYS). `ioctls` is the strict listing,
-    `dispatch` the codes `dispatch_codes` keeps, `imports` the kernel imports read."""
-    empty = {"applicable": False, "ioctls": [], "dispatch": [], "imports": []}
+    `dispatch` the codes `dispatch_codes` keeps, `imports` the kernel imports read. `pe`, when
+    given, is the caller's parsed image (not parsed again)."""
+    empty = {"applicable": False, "ioctls": [], "dispatch": [], "imports": [],
+             "coverage_gaps": []}
     try:
         import pefile
     except ImportError:
         return {**empty, "skipped": "pefile is not installed"}
+    if pe is not None and getattr(pe.OPTIONAL_HEADER, "Subsystem", 0) != SUBSYSTEM_NATIVE:
+        return {**empty, "skipped": "not a kernel-mode image"}
     try:
-        pe = pefile.PE(data=data, fast_load=True)
-        pe.parse_data_directories(directories=[
-            pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
+        pe = _parsed(data, pe, ("IMAGE_DIRECTORY_ENTRY_IMPORT",))
     except Exception as exc:  # noqa: BLE001
         return {**empty, "skipped": f"not a parseable PE image ({type(exc).__name__})"}
     if getattr(pe.OPTIONAL_HEADER, "Subsystem", 0) != SUBSYSTEM_NATIVE:
@@ -433,9 +569,16 @@ def ioctl_surface(data: bytes) -> Dict[str, Any]:
         return {**empty, "imports": kernel,
                 "skipped": "no device object is created (no IoCreateDevice, IoCreateDeviceSecure "
                            "or KMDF): no IOCTL reaches the driver from user mode"}
-    listing = extract_ioctls(executable_sections(pe), strict=True)["ioctls"]
-    return {"applicable": True, "skipped": "", "ioctls": listing,
-            "dispatch": dispatch_codes(listing), "imports": kernel}
+    sections, gaps = code_sections(pe)
+    scan = extract_ioctls(sections, strict=True)
+    gaps += scan["coverage_gaps"]
+    listing = scan["ioctls"]
+    dispatch = dispatch_codes(listing)
+    if not dispatch and sum(1 for d in listing if d.get("dispatch")) > MAX_DISPATCH_CODES:
+        gaps.append(f"IOCTL scan: more than {MAX_DISPATCH_CODES} dispatch-shaped codes, which "
+                    "is not one driver's dispatch; none is reported.")
+    return {"applicable": True, "skipped": "", "ioctls": listing, "dispatch": dispatch,
+            "imports": kernel, "coverage_gaps": gaps}
 
 
 def ioctl_findings(surface: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -456,7 +599,7 @@ def ioctl_findings(surface: Dict[str, Any]) -> List[Dict[str, Any]]:
         out.append({
             "title": f"METHOD_NEITHER IOCTL {d['hex']}",
             "severity": "MEDIUM", "status": "HYPOTHESIS", "vuln_type": "kernel_ioctl",
-            "cwe": "CWE-781", "potential_severity": "MEDIUM",
+            "cwe": "CWE-781", "potential_severity": "HIGH",
             "location": f"IOCTL dispatch compare at RVA 0x{d['rva']:X} ({d['section']})",
             "evidence_source": "driver code bytes", "evidence_type": "dispatch compare",
             "evidence": (f"IOCTL {d['hex']} (DeviceType {d['device_type_hex']}, Function "
@@ -507,4 +650,6 @@ def render_ioctls(surface: Dict[str, Any]) -> str:
                      f"0x{d['rva']:X} |")
         L += ["", "Reachable from user mode only if a non-administrator can open the device "
                   "(driver device_access_check)."]
+    for gap in surface.get("coverage_gaps") or []:
+        L.append(f"Coverage gap: {gap}")
     return "\n".join(L)

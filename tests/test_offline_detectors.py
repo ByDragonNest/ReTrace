@@ -429,7 +429,7 @@ def test_the_driver_server_lists_the_engine_s_scan_with_the_compare_rva(tmp_path
         [d["hex"] for d in winsurface.extract_ioctls(
             winsurface.executable_sections(__import__("pefile").PE(data=data)))["ioctls"]]
     out = driver.list_ioctls(str(path))
-    assert "**0x0022200B**" in out and "compared at RVA 0x" in out
+    assert "**0x0022200B**" in out and "dispatch compare (cmp + branch) at RVA 0x" in out
     assert driver.decode_ioctl(0x22200B)["method_name"] == "METHOD_NEITHER"
 
 
@@ -538,12 +538,30 @@ def _table():
     return libs.lifecycle_table()
 
 
-def test_the_lifecycle_table_is_recent():
-    """A dated offline table goes stale: past 180 days it must be re-checked and re-dated."""
+def test_a_stale_table_is_flagged_at_run_time_not_by_the_clock(tmp_path, monkeypatch):
+    """Past STALE_AFTER_DAYS the verdicts still stand but say the table must be re-checked; the
+    test suite never fails on the date (the age is measured to `today=` or `libs._today`)."""
+    import datetime
+
     from reforge import libs
-    assert 0 <= libs.table_age_days() <= 180, (
-        f"reforge/data/component_lifecycle.json is dated {_table()['table_date']}: re-check its "
-        "entries against the upstream sources it lists and update table_date")
+    dated = datetime.date.fromisoformat(_table()["table_date"])
+    fresh = libs.lifecycle("openssl", "1.0.2k", today=dated + datetime.timedelta(days=30))
+    old = libs.lifecycle("openssl", "1.0.2k", today=dated + datetime.timedelta(days=400))
+    assert fresh["stale"] is False and fresh["age_days"] == 30
+    assert old["stale"] is True and old["age_days"] == 400
+    assert old["end_of_life"] and old["advisories"]          # the verdict is kept
+    data = synth.build_pe(synth.PESpec(
+        dll_characteristics=synth.FULLY_HARDENED,
+        sections=list(_TEXT) + [synth.Section(".rdata", b"OpenSSL 1.0.2k\x00", 0x40000040)]))
+    path = str(_write(tmp_path, data))
+    monkeypatch.setattr(libs, "_today", lambda: dated + datetime.timedelta(days=400))
+    later = libs.audit(path)
+    finding, = later["findings"]
+    assert "is 400 days old: re-check" in finding["evidence"]
+    assert "400 days old" in later["lifecycle_note"] and later["lifecycle_note"] in later["text"]
+    monkeypatch.setattr(libs, "_today", lambda: dated + datetime.timedelta(days=10))
+    now = libs.audit(path)
+    assert "lifecycle_note" not in now and "days old" not in now["findings"][0]["evidence"]
 
 
 def test_the_lifecycle_table_stays_small_dated_and_well_formed():
@@ -671,3 +689,333 @@ def test_a_two_letter_openssl_suffix_is_read_whole():
     from reforge import libs
     comps = libs.scan(b"OpenSSL 1.0.2zd  15 Mar 2022\x00OpenSSL 1.1.1wxyz\x00")["components"]
     assert [(c["library"], c["version"]) for c in comps] == [("OpenSSL", "1.0.2zd")]
+
+
+
+# =========================================================================== W4-5 fix round
+import time  # noqa: E402
+
+
+def _section_table(data: bytes):
+    """(offset of the section table, number of sections) of a PE built by synth."""
+    e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+    n = struct.unpack_from("<H", data, e_lfanew + 6)[0]
+    opt = struct.unpack_from("<H", data, e_lfanew + 20)[0]
+    return e_lfanew + 24 + opt, n
+
+
+def test_s1_overlapping_code_sections_are_read_once_and_the_scan_is_bounded(tmp_path):
+    """PoC: 300 section headers all pointing at the same 2 MB of code."""
+    import random
+
+    from reforge import static_analysis
+
+    import pefile
+
+    from reforge import winsurface as ws
+    rng = random.Random(1)
+    code = bytes(rng.getrandbits(8) for _ in range(2 << 20))
+    secs = [synth.Section(".text", code, _CODE)] + [
+        synth.Section(f".t{i}", b"\x90" * 16, _CODE) for i in range(299)]
+    data = bytearray(synth.build_pe(synth.PESpec(
+        dll_characteristics=synth.FULLY_HARDENED, subsystem=synth.SUBSYSTEM_NATIVE,
+        sections=secs, imports={"ntoskrnl.exe": _DRIVER_IMPORTS})))
+    table, n = _section_table(bytes(data))
+    raw, size = struct.unpack_from("<II", data, table + 20)[1], struct.unpack_from(
+        "<I", data, table + 16)[0]
+    for i in range(1, n):
+        if data[table + 40 * i:table + 40 * i + 2] == b".t":
+            struct.pack_into("<I", data, table + 40 * i + 16, size)
+            struct.pack_into("<I", data, table + 40 * i + 20, raw)
+    pe = pefile.PE(data=bytes(data), fast_load=True)
+    sections, gaps = ws.code_sections(pe)
+    assert sum(len(b) for _, b, _ in sections) <= len(data)       # each file byte once
+    assert any("overlap" in g for g in gaps)
+    began = time.monotonic()
+    surface = ws.ioctl_surface(bytes(data))
+    assert time.monotonic() - began < 20
+    assert surface["applicable"] and ws.ioctl_findings(surface) == []
+    # The whole static pass too: each section's entropy used to be measured over the same bytes.
+    began = time.monotonic()
+    res = static_analysis.analyze(str(_write(tmp_path, bytes(data), "ov.sys")))
+    assert time.monotonic() - began < 20 and res["analysis_gaps"] == []
+    assert len(res["sections"]) == n
+    # The byte budget cuts the scan and says so.
+    cut, gaps = ws.code_sections(pe, budget=1000)
+    assert sum(len(b) for _, b, _ in cut) == 1000
+    assert any("past the first 1000" in g for g in gaps)
+
+
+def test_s1_sixteen_thousand_sibling_less_codes_are_bounded():
+    """PoC: 16k dispatch-shaped codes, each alone in its DeviceType (the sibling lookup was
+    quadratic)."""
+    from reforge import winsurface as ws
+    # Custom DeviceTypes, so each code alone still passes the strict listing (confidence 7).
+    codes = [(dt << 16) | (0x800 << 2) | 3 for dt in range(0x8000, 0x8000 + 16384)]
+    began = time.monotonic()
+    surface = ws.ioctl_surface(_driver(synth.ioctl_dispatch(codes)))
+    assert time.monotonic() - began < 20
+    assert surface["dispatch"] == [] and ws.ioctl_findings(surface) == []
+    assert any("not one driver's dispatch" in g for g in surface["coverage_gaps"])
+    # Below the cap, the grouped lookup still rejects codes with no sibling, fast.
+    listing = [dict(ws.decode_ioctl(c), dispatch=True, rva=0x1000, section=".text")
+               for c in codes[:ws.MAX_DISPATCH_CODES]]
+    began = time.monotonic()
+    assert ws.dispatch_codes(listing) == []
+    assert time.monotonic() - began < 1
+
+
+def test_s1_a_run_of_compare_bytes_is_cut_at_the_site_bound():
+    from reforge import winsurface as ws
+    data = b"\x3d" * (ws.MAX_COMPARE_SITES + 4096)
+    began = time.monotonic()
+    res = ws.extract_ioctls([(".text", data, 0x1000)])
+    assert time.monotonic() - began < 10
+    assert any("compare-shaped" in g for g in res["coverage_gaps"])
+
+
+def _elf_dyn(dyn, strtab: bytes) -> bytes:
+    """A little-endian ELF64 with a PT_LOAD over the file and a PT_DYNAMIC holding `dyn`
+    ([(d_tag, d_val)], DT_STRTAB and DT_STRSZ added in front) after `strtab`."""
+    ehsize, phsize = 64, 56
+    str_at = ehsize + 2 * phsize
+    dyn_at = str_at + len(strtab) + (-(str_at + len(strtab)) % 8)
+    entries = [(5, 0x400000 + str_at), (10, len(strtab))] + list(dyn) + [(0, 0)]
+    blob = b"".join(struct.pack("<qQ", t, v) for t, v in entries)
+    size = dyn_at + len(blob)
+    header = struct.pack("<4sBBBBB7sHHIQQQIHHHHHH", b"\x7fELF", 2, 1, 1, 0, 0, b"\x00" * 7,
+                         3, 62, 1, 0x401000, ehsize, 0, 0, ehsize, phsize, 2, 64, 0, 0)
+    load = struct.pack("<IIQQQQQQ", 1, 5, 0, 0x400000, 0x400000, size, size, 0x1000)
+    dynamic = struct.pack("<IIQQQQQQ", 2, 6, dyn_at, 0x400000 + dyn_at, 0x400000 + dyn_at,
+                          len(blob), len(blob), 8)
+    body = header + load + dynamic + strtab
+    return body + b"\x00" * (dyn_at - len(body)) + blob
+
+
+def test_s2_four_thousand_runpath_entries_of_a_colon_string_are_bounded():
+    """PoC: 4096 DT_RUNPATH entries, each pointing at a string of 4095 colons."""
+    from reforge import hardening
+    data = _elf_dyn([(29, 1)] * 4096, b"\x00" + b":" * 4095 + b"\x00")
+    began = time.monotonic()
+    res = hardening.elf_search_paths(data)
+    assert time.monotonic() - began < 2
+    assert len(res["entries"]) == 1                              # one per tag
+    assert len(res["unsafe"]) == hardening.MAX_UNSAFE_LISTED
+    assert res["more_unsafe"] == hardening.MAX_ELEMENTS - hardening.MAX_UNSAFE_LISTED
+    assert "4032 elements past the first 64" in res["coverage_gap"]
+    finding, = hardening.search_path_findings(res)
+    assert f"and {res['more_unsafe']} more unsafe elements" in finding["evidence"]
+    assert len(finding["evidence"]) < 4000
+
+
+def test_s2_the_last_runpath_entry_is_the_one_the_loader_uses():
+    from reforge import hardening
+    strtab = b"\x00$ORIGIN/lib\x00lib\x00"
+    origin, rel = 1, 1 + len(b"$ORIGIN/lib\x00")
+    last_unsafe = hardening.elf_search_paths(_elf_dyn([(29, origin), (29, rel)], strtab))
+    assert [u["element"] for u in last_unsafe["unsafe"]] == ["lib"]   # was missed (first kept)
+    last_safe = hardening.elf_search_paths(_elf_dyn([(29, rel), (29, origin)], strtab))
+    assert last_safe["unsafe"] == [] and last_safe["entries"][0]["value"] == "$ORIGIN/lib"
+
+
+def test_s3_a_long_version_banner_does_not_crash_the_baseline(tmp_path):
+    from reforge import libs, static_analysis
+    banner = b"OpenSSL " + b"9" * 5000 + b".1.1\x00zlib version 1.2." + b"1" * 6000 + b"\x00"
+    data = synth.build_pe(synth.PESpec(
+        dll_characteristics=synth.FULLY_HARDENED,
+        sections=list(_TEXT) + [synth.Section(".rdata", banner, 0x40000040)]))
+    res = static_analysis.analyze(str(_write(tmp_path, data)))
+    assert "error" not in res and res["analysis_gaps"] == []
+    assert not [f for f in res["findings"] if f["vuln_type"] == "third_party_component"]
+    assert libs.version_key("1." + "9" * 5000) is None
+    assert libs.version_key("1.2.3.4.5.6.7.8.9") is None
+
+
+def test_s3_a_suffix_that_runs_on_does_not_backtrack_to_a_shorter_version():
+    from reforge import libs
+    for text in (b"OpenSSL 3.0.13abc", b"OpenSSL 3.0.1234567", b"libxml2 2.12.3456789"):
+        assert libs.scan(text)["components"] == [], text
+    assert [c["version"] for c in libs.scan(b"OpenSSL 3.0.13 30 Jan 2024")["components"]] == \
+        ["3.0.13"]
+
+
+def test_s4_an_optional_header_with_two_data_directories_is_still_audited(tmp_path):
+    """PoC: NumberOfRvaAndSizes = 2, so there is no LOAD_CONFIG entry to read."""
+    from reforge import hardening
+    data = bytearray(synth.build_pe(synth.PESpec(dll_characteristics=0,
+                                                 sections=list(_TEXT))))
+    e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+    struct.pack_into("<I", data, e_lfanew + 24 + 108, 2)     # PE32+ NumberOfRvaAndSizes
+    res = hardening.audit(str(_write(tmp_path, bytes(data))))
+    assert "error" not in res, res.get("error")
+    titles = {f["title"] for f in res["findings"]}
+    assert "Missing mitigation: Control Flow Guard" in titles
+    assert any("NumberOfRvaAndSizes=2" in f["evidence"] for f in res["findings"])
+
+
+@pytest.mark.parametrize("text,why", [
+    (bytes.fromhex("488b3d03202200" "7502" "488b3d07202200" "7502"), "ModRM mov"),
+    (bytes.fromhex("488d2d03202200" "7402" "488d2d07202200" "7402"), "ModRM lea"),
+    (bytes.fromhex("813d03202200" "0b202200" "7402"), "cmp [rip], imm32"),
+    (synth.ioctl_dispatch([0x8041FFFB, 0x8041FFFF]), "function >= 0xFC0"),
+    (synth.ioctl_dispatch([0xFEEDFACF, 0xFEEDFACE]), "magic"),
+    (synth.ioctl_dispatch([0x7379654B, 0x7379654F]), "printable tag"),
+])
+def test_s5_real_code_lookalikes_are_not_method_neither_codes(text, why):
+    from reforge import winsurface as ws
+    surface = ws.ioctl_surface(_driver(text))
+    assert surface["applicable"]
+    assert ws.ioctl_findings(surface) == [], why
+
+
+def test_s5_a_dispatch_after_an_instruction_ending_in_a_modrm_free_byte_is_still_found():
+    from reforge import winsurface as ws
+    # `mov eax, [rax+18h]` ends in 0x18, the rel32 of each `je` ends in 0x00: neither is an
+    # opcode that takes the next byte as ModRM, so the compares are read.
+    surface = ws.ioctl_surface(_driver(synth.ioctl_dispatch([0x222003, 0x222007])))
+    assert len(ws.ioctl_findings(surface)) == 2
+
+
+@pytest.mark.parametrize("reader,module,name", [
+    ("load-surface", "winsurface", "load_surface"),
+    ("IOCTL", "winsurface", "ioctl_surface"),
+    ("library-search-path", "hardening", "elf_search_paths"),
+    ("Component fingerprinting", "libs", "audit"),
+])
+def test_s7_a_failing_reader_is_a_coverage_gap_not_a_lost_baseline(tmp_path, monkeypatch,
+                                                                    reader, module, name):
+    import importlib
+
+    from reforge import static_analysis
+    mod = importlib.import_module(f"reforge.{module}")
+
+    def boom(*a, **k):
+        raise RecursionError("hostile input")
+    monkeypatch.setattr(mod, name, boom)
+    if module == "hardening":
+        data = synth.build_elf(synth.ELFSpec(pie=False, runpath="lib"))
+    else:
+        data = _driver(synth.ioctl_dispatch([0x222003, 0x222007])) if reader == "IOCTL" \
+            else _surface_pe(dll_characteristics=0)
+    res = static_analysis.analyze(str(_write(tmp_path, data)))
+    gap, = res["analysis_gaps"]
+    assert reader in gap and "RecursionError" in gap
+    assert "## Coverage gaps" in res["report_markdown"]
+    assert any(f["vuln_type"] == "hardening" for f in res["findings"])   # the rest is kept
+
+
+def test_s7_a_missing_or_corrupt_lifecycle_table_falls_back(tmp_path, monkeypatch):
+    from reforge import libs
+    for content in (None, "{not json", '{"table_date": "soon", "components": {}}'):
+        target = tmp_path / "table.json"
+        if content is not None:
+            target.write_text(content)
+        elif target.exists():
+            target.unlink()
+        monkeypatch.setattr(libs, "LIFECYCLE_PATH", target)
+        libs.lifecycle_table.cache_clear()
+        try:
+            life = libs.lifecycle("openssl", "1.0.2k")
+            assert life["known"] is False and life["advisories"] == []
+            data = synth.build_pe(synth.PESpec(
+                dll_characteristics=synth.FULLY_HARDENED,
+                sections=list(_TEXT) + [synth.Section(".rdata", b"OpenSSL 1.0.2k\x00",
+                                                      0x40000040)]))
+            res = libs.audit(str(_write(tmp_path, data)))
+            finding, = res["findings"]
+            assert finding["severity"] == "LOW"
+            assert "could not be read" in res["lifecycle_note"]
+        finally:
+            libs.lifecycle_table.cache_clear()
+
+
+def test_s8_the_static_job_runs_the_analysis_off_the_event_loop(tmp_path, monkeypatch):
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+
+    from reforge import jobs, static_analysis
+    from reforge.job_manager import manager
+    seen = {}
+
+    def analyze(path):
+        seen["thread"] = threading.get_ident()
+        return {"findings": []}
+
+    class Store:
+        def get(self, sid):
+            return SimpleNamespace(target_path=str(tmp_path / "t.exe"))
+
+    monkeypatch.setattr(static_analysis, "analyze", analyze)
+    monkeypatch.setattr(jobs, "_registered", False)
+    monkeypatch.setattr(manager, "_handlers", dict(manager._handlers))
+    jobs.ensure_registered(Store(), None, None)
+
+    async def run():
+        seen["loop"] = threading.get_ident()
+        return await manager._handlers["static_analysis"](None, session_id="p")
+    assert asyncio.run(run())["findings"] == 0
+    assert seen["thread"] != seen["loop"]
+
+
+# --------------------------------------------------------------------------- fix round: SHOULD
+def test_api_set_prefixes_and_path_names_and_the_known_dll_list():
+    from reforge import winsurface as ws
+    assert ws.classify("api-ms-win-core-file-l1-1-0.dll") == ws.API_SET
+    assert ws.classify("ext-ms-win-ntuser-window-l1-1-0.dll") == ws.API_SET
+    assert ws.classify("api-vendor.dll") == ws.SEARCH_ORDER       # only the contract prefixes
+    assert ws.classify("ext-tools.dll") == ws.SEARCH_ORDER
+    assert ws.classify("C:\\tools\\x.dll") == ws.PATH_NAME
+    assert ws.classify("..\\x.dll") == ws.PATH_NAME
+    assert ws.classify("MSCTF.dll") == ws.classify("shcore.dll") == ws.KNOWN_DLL
+    for doubtful in ("crypt32.dll", "wintrust.dll", "bcrypt.dll", "cfgmgr32.dll"):
+        assert ws.classify(doubtful) == ws.SEARCH_ORDER, doubtful
+    surface = ws.load_surface(_surface_pe(imports={"kernel32.dll": ["CreateFileW"],
+                                                   "C:\\tools\\x.dll": ["Run"]},
+                                          delay_imports={}))
+    assert surface["candidates"] == []
+
+
+def test_dll_names_from_the_target_cannot_break_the_report_table():
+    from reforge import winsurface as ws
+    surface = {"applicable": True, "imports": [], "candidates": [
+        {"dll": "a|b](x)`.dll", "kind": "import", "offset": 16, "class": ws.SEARCH_ORDER}]}
+    row = [line for line in ws.render(surface).splitlines() if line.startswith("| a")][0]
+    assert row == "| a\\|b\\](x)\\`.dll | import | 0x10 |"
+
+
+def test_the_load_surface_lead_is_not_counted_as_a_vulnerability_candidate():
+    from reforge import workflow
+    assert "dll_search_order" in workflow._NOT_VULN_TYPES
+
+
+def test_runpath_text_is_one_line_and_origin_must_be_a_whole_component():
+    from reforge import hardening
+    res = _search(runpath="$ORIGINAL/lib:${ORIGIN}x:$ORIGIN:${ORIGIN}/a:/tmp/a`b\nc")
+    assert [u["element"] for u in res["unsafe"]] == ["$ORIGINAL/lib", "${ORIGIN}x",
+                                                     "/tmp/a'b c"]
+    finding, = hardening.search_path_findings(res)
+    assert "\n" not in finding["evidence"] and "`" not in finding["evidence"]
+    assert "\n- unsafe" in hardening.render_search_paths(res)
+    assert "`/tmp/a'b c`" in hardening.render_search_paths(res)
+    assert "the binary" in finding["description"] and "executable" not in finding["description"]
+    assert any("AT_SECURE" in step for step in finding["missing_validation_steps"])
+
+
+def test_a_clr_header_without_metadata_does_not_silence_native_mitigations(tmp_path):
+    from reforge import hardening
+    data = bytearray(synth.build_pe(synth.PESpec(dll_characteristics=0, sections=list(_TEXT),
+                                                 clr=synth.CLRHeader())))
+    real = hardening.audit(str(_write(tmp_path, bytes(data), "real.exe")))
+    assert "Missing mitigation: Control Flow Guard" not in {f["title"] for f in real["findings"]}
+    at = bytes(data).find(b"BSJB")
+    data[at:at + 4] = b"XXXX"
+    forged = hardening.audit(str(_write(tmp_path, bytes(data), "forged.exe")))
+    assert "Missing mitigation: Control Flow Guard" in {f["title"] for f in forged["findings"]}
+    assert not forged.get("not_applicable")
+
+
+def test_the_ioctl_lead_s_potential_severity_is_high():
+    from reforge import winsurface as ws
+    surface = ws.ioctl_surface(_driver(synth.ioctl_dispatch([0x222003, 0x222007])))
+    assert {f["potential_severity"] for f in ws.ioctl_findings(surface)} == {"HIGH"}

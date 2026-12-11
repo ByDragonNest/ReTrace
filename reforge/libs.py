@@ -60,7 +60,11 @@ _PATTERNS = [
     ("libtiff",        rb"LIBTIFF, Version (\d+\.\d+\.\d+)", "libtiff"),
     ("c-ares",         rb"c-ares (\d+\.\d+\.\d+)",        "c-ares"),
 ]
-_COMPILED = [(name, re.compile(rx), kw) for name, rx, kw in _PATTERNS]
+#: Every `\d+` of the table is compiled as at most six digits that must end there: an unbounded
+#: run used to be read whole (int() of thousands of digits raises, and the static baseline was
+#: lost), and "OpenSSL 3.0.13abc" backtracked to "3.0.1".
+_DIGITS = rb"\d{1,6}(?![0-9])"
+_COMPILED = [(name, re.compile(rx.replace(rb"\d+", _DIGITS)), kw) for name, rx, kw in _PATTERNS]
 
 
 #: Bytes of the target read for fingerprinting; the rest of a larger file is not scanned.
@@ -243,14 +247,20 @@ def _banner_evidence(c: Dict[str, Any]) -> str:
 
 # --------------------------------------------------------------------------- lifecycle table
 LIFECYCLE_PATH = Path(__file__).resolve().parent / "data" / "component_lifecycle.json"
-_VERSION = re.compile(r"(\d+(?:\.\d+)*)([a-z]*)(?:p(\d+))?$")
+_VERSION = re.compile(r"(\d{1,9}(?:\.\d{1,9}){0,7})([a-z]{0,3})(?:p(\d{1,6}))?$")
+#: Past this age the table's verdicts are flagged for re-checking (they are not withheld).
+STALE_AFTER_DAYS = 180
 
 
 def version_key(version: str) -> Optional[Tuple[Tuple[int, ...], Tuple[int, str]]]:
     """An orderable key for the version strings the banners carry: numeric parts, then an
     OpenSSL-style letter suffix ordered by length and then alphabetically (1.0.2k < 1.0.2zd).
-    None when the string is not of that shape (it is then never matched)."""
-    m = _VERSION.match(version.strip())
+    None when the string is not of that shape (it is then never matched): at most eight
+    dot-separated groups of at most nine digits, and a suffix of at most three letters."""
+    text = str(version or "").strip()
+    if len(text) > 80:
+        return None
+    m = _VERSION.match(text)
     if not m:
         return None
     nums = tuple(int(p) for p in m.group(1).split("."))
@@ -261,9 +271,20 @@ def version_key(version: str) -> Optional[Tuple[Tuple[int, ...], Tuple[int, str]
 
 @functools.lru_cache(maxsize=1)
 def lifecycle_table() -> Dict[str, Any]:
-    """The dated fixed-in / end-of-life table shipped with the package."""
-    with open(LIFECYCLE_PATH, encoding="utf-8") as fh:
-        return json.load(fh)
+    """The dated fixed-in / end-of-life table shipped with the package. A missing or unreadable
+    table is an empty one with an `error`: every component is then `known: False` and the
+    audit says why, instead of the static baseline failing."""
+    try:
+        with open(LIFECYCLE_PATH, encoding="utf-8") as fh:
+            table = json.load(fh)
+        datetime.date.fromisoformat(table["table_date"])
+        if not isinstance(table.get("components"), dict):
+            raise ValueError("no components object")
+        return table
+    except Exception as exc:  # noqa: BLE001 - a broken table must not cost the baseline
+        return {"table_date": "", "components": {},
+                "error": f"the component lifecycle table could not be read "
+                         f"({type(exc).__name__}): no end-of-life or fixed-in verdict was made"}
 
 
 def _in_range(key, rng: Dict[str, str]) -> bool:
@@ -272,16 +293,19 @@ def _in_range(key, rng: Dict[str, str]) -> bool:
     return hi is not None and (lo is None or lo <= key) and key < hi
 
 
-def lifecycle(keyword: str, version: str, table: Optional[Dict[str, Any]] = None
-              ) -> Dict[str, Any]:
-    """What the table says about one component version: {known, table_date, branch, eol,
-    end_of_life, advisories: [{id, summary, fixed}]}. `end_of_life` is judged against the
-    table's date, not today's, so a verdict does not change between two runs of one table."""
+def lifecycle(keyword: str, version: str, table: Optional[Dict[str, Any]] = None,
+              today: Optional[datetime.date] = None) -> Dict[str, Any]:
+    """What the table says about one component version: {known, table_date, age_days, stale,
+    branch, eol, end_of_life, advisories: [{id, summary, fixed}]}. `end_of_life` is judged
+    against the table's date, not today's, so a verdict does not change between two runs of one
+    table; `stale` says the table is older than STALE_AFTER_DAYS (re-check the verdict)."""
     table = table or lifecycle_table()
-    date = table["table_date"]
+    date = table.get("table_date") or ""
     entry = (table.get("components") or {}).get(keyword)
     key = version_key(version)
+    age = table_age_days(today, table) if date else None
     out: Dict[str, Any] = {"known": bool(entry) and key is not None, "table_date": date,
+                           "age_days": age, "stale": age is not None and age > STALE_AFTER_DAYS,
                            "branch": "", "eol": "", "end_of_life": False, "advisories": []}
     if not out["known"]:
         return out
@@ -304,10 +328,25 @@ def lifecycle(keyword: str, version: str, table: Optional[Dict[str, Any]] = None
     return out
 
 
-def table_age_days(today: Optional[datetime.date] = None) -> int:
-    """Days since the table's date (a test keeps it under 180)."""
-    date = datetime.date.fromisoformat(lifecycle_table()["table_date"])
-    return ((today or datetime.date.today()) - date).days
+def table_age_days(today: Optional[datetime.date] = None,
+                   table: Optional[Dict[str, Any]] = None) -> Optional[int]:
+    """Days from the table's date to `today` (the clock when not given); None without a date."""
+    try:
+        date = datetime.date.fromisoformat((table or lifecycle_table())["table_date"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return ((today or _today()) - date).days
+
+
+def _today() -> datetime.date:
+    """The date the table's age is measured to (a seam for tests; the verdicts never use it)."""
+    return datetime.date.today()
+
+
+def stale_note(table_date: str, age_days: Optional[int]) -> str:
+    return (f"ReTrace's offline component table is dated {table_date}, {age_days} days old: "
+            "re-check its end-of-life and fixed-in verdicts against the upstream sources it "
+            "lists, and update the table.")
 
 
 def _lifecycle_note(c: Dict[str, Any], life: Dict[str, Any]) -> str:
@@ -318,8 +357,12 @@ def _lifecycle_note(c: Dict[str, Any], life: Dict[str, Any]) -> str:
     if life["advisories"]:
         parts.append("version " + c["version"] + " is below the fixed-in version of " + "; ".join(
             f"{a['id']} ({a['summary']}, fixed in {a['fixed']})" for a in life["advisories"]))
-    return ("Per ReTrace's offline component table of " + life["table_date"] + ", "
+    text = ("Per ReTrace's offline component table of " + life["table_date"] + ", "
             + ", and ".join(parts) + ".")
+    if life.get("stale"):
+        text += (f" The offline table dated {life['table_date']} is {life['age_days']} days "
+                 "old: re-check.")
+    return text
 
 
 def audit(path: str) -> Dict[str, Any]:
@@ -392,6 +435,12 @@ def audit(path: str) -> Dict[str, Any]:
         findings.append(finding)
     res = {"components": components, "findings": findings,
            "truncated": scanned["truncated"], "notes": scanned["notes"]}
+    table = lifecycle_table()
+    age = table_age_days(None, table)
+    if table.get("error"):
+        res["lifecycle_note"] = table["error"] + "."
+    elif age is not None and age > STALE_AFTER_DAYS:
+        res["lifecycle_note"] = stale_note(table["table_date"], age)
     res["text"] = render(res)
     return res
 
@@ -421,4 +470,6 @@ def render(res: Dict[str, Any]) -> str:
               "vendor's advisories).", ""]
     if cut:
         L += [cut.strip(), ""]
+    if res.get("lifecycle_note"):
+        L += [res["lifecycle_note"], ""]
     return "\n".join(L)
