@@ -628,10 +628,13 @@ def build_markdown(session) -> str:
     if not prof and not getattr(session, "target_path", None):
         parts.append("_(no target binary set)_\n")
     parts.append("\n")
-    # What the team's roles and their servers covered (R2-19b): the client report's Appendix C.
-    coverage = rp._coverage_lines(rp.analysis_coverage(session), handoff=True)
+    # What the team's roles, the single-agent runs and their servers covered, and the gated
+    # calls that did not run (R2-19b): the client report's Appendix C.
+    cov = rp.analysis_coverage(session)
+    coverage = rp._coverage_lines(cov, handoff=True)
     if coverage:
-        parts.append(_h(3, "Analysis coverage (team roles and their servers)"))
+        parts.append(_h(3, "Analysis coverage (team roles and their servers)" if cov["team_mode"]
+                        else "Analysis coverage (analysis runs, tools and approvals)"))
         parts.append("\n" + "\n".join(coverage) + "\n")
 
     # ---- Findings and evidence ---------------------------------------------
@@ -988,7 +991,12 @@ def build_bundle(session) -> Dict[str, Any]:
                   "in evidence and in ReTrace's own findings. "
                   "analysis_coverage lists, for a team run, the roles not run, the roles paused "
                   "and the servers not fully available to a role (offline, degraded, disabled, "
-                  "not configured): scope limits of this assessment. "
+                  "not configured); for single-agent runs, the servers not fully available when "
+                  "a run started (single_servers_not_connected, or single_runs_unrecorded for "
+                  "runs made before ReTrace recorded them); and, per tool, the calls that needed "
+                  "the operator's approval and did not run (approvals_not_run: denied, "
+                  "unanswered, after_denials, changed_after_approval, static_mode; runs_target "
+                  "marks a runtime check): scope limits of this assessment. "
                   f"Evidence excerpts hold at most {_ev.EXCERPT_CAP} characters of the tool "
                   "output, given exactly."),
         "target": {"path": getattr(session, "target_path", None),

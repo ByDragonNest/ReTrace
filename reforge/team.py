@@ -645,6 +645,28 @@ def server_report(ctx: Dict[str, Any], role: Dict[str, Any]) -> List[Dict[str, A
     return rows
 
 
+def run_server_report(ctx: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """`server_report` over every server a single-agent run could use: the host's catalogue
+    (`MCPHost.server_names`), else the servers the registry holds tools of. Recorded at the
+    start of each single-agent turn (`Session.note_agent_run`), so the report can say which
+    tools it did not have."""
+    host, registry = ctx.get("host"), ctx.get("registry")
+    names: List[str] = []
+    lister = getattr(host, "server_names", None)
+    if callable(lister):
+        try:
+            names = [str(n) for n in lister()]
+        except Exception:  # noqa: BLE001 - fall back to the registry's view
+            names = []
+    if not names:
+        try:
+            qualified = list(getattr(registry, "all_qualified", lambda: [])())
+        except Exception:  # noqa: BLE001
+            qualified = []
+        names = sorted({q.split("__", 1)[0] for q in qualified if "__" in q})
+    return server_report(ctx, {"servers": names})
+
+
 def format_server_report(rows: List[Dict[str, Any]]) -> str:
     """`ghidra connected (30 tools), reach offline (its script is missing)`."""
     parts = []

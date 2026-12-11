@@ -9,8 +9,18 @@ the official schemas (`tests/fixtures/schemas/`, checked by
 SARIF says what the client report says, and no more (W3-6):
 
 - Findings come from the report view (`report_pt.report_view`): the same engine review,
-  deduplication and buckets as the report, the dashboard and the hand-off export. Refuted
-  hypotheses are not results; they are listed, with their ids, under the run's properties.
+  deduplication and buckets as the report, the dashboard and the hand-off export. Every refuted
+  hypothesis is listed, with its id, under the run's properties. One an analyst rejected
+  (`report_pt._analyst_rejected`: a rejection, a model dispute applied to REJECTED, or agreeing
+  with a rejection) is also a result, so a consumer tracking it by fingerprint sees it
+  dismissed rather than vanished (ADR 0007, W3-2 notes): `kind: "review"`, `level: "none"`, no
+  severity, no CVSS, the rule class `ruled-out-by-analyst`, the analyst's reason in the message
+  instead of the rejected claim's description, and a `suppressions` entry (`kind: "external"`:
+  decided in ReTrace, not by a comment in the code; `status: "accepted"`; the analyst's reason
+  as the `justification`; who and when under its properties). A refuted hypothesis no analyst
+  decided (a writer's own REJECTED) stays out of the results. Every result carries an analyst's
+  decision on it under `properties.analyst_decision` (an accepted finding is a normal result
+  with its decision there).
 - A confirmed vulnerability is a `kind: "fail"` result whose `level` and `security-severity`
   come from its confirmed severity. An unconfirmed lead is a `kind: "review"` result and an
   observation a `kind: "informational"` one; SARIF requires `level: "none"` for both (§3.27.10),
@@ -83,10 +93,15 @@ _SARIF_SCORE = {"CRITICAL": "9.5", "HIGH": "8.0", "MEDIUM": "5.0", "LOW": "3.0"}
 #: "contested": a confirmed finding whose engine review disagrees (LLM-first authority keeps the
 #: writer's status; the report prints the disagreement beside it, and so does the rule here).
 _CLASS = {"confirmed": "confirmed", "contested": "confirmed-contested",
-          "unconfirmed": "unconfirmed-lead", "observations": "observation"}
-_KIND = {"confirmed": "fail", "unconfirmed": "review", "observations": "informational"}
+          "unconfirmed": "unconfirmed-lead", "observations": "observation",
+          "refuted": "ruled-out-by-analyst"}
+#: A finding an analyst rejected is a `review` result with `level: "none"` and a suppression:
+#: never `fail`, so a consumer that ignores suppressions still shows no alert for it.
+_KIND = {"confirmed": "fail", "unconfirmed": "review", "observations": "informational",
+         "refuted": "review"}
 _TAG = {"confirmed": "retrace/confirmed", "contested": "retrace/engine-disagrees",
-        "unconfirmed": "retrace/unconfirmed-lead", "observations": "retrace/observation"}
+        "unconfirmed": "retrace/unconfirmed-lead", "observations": "retrace/observation",
+        "refuted": "retrace/ruled-out-by-analyst"}
 _RULE_TEXT = {
     "confirmed": ("{base}: confirmed vulnerability ({sev})",
                   "A vulnerability of type {base} that ReTrace reports as confirmed, with "
@@ -109,11 +124,17 @@ _RULE_TEXT = {
                      "A fact about the binary of type {base}, for example a missing exploit "
                      "mitigation. It is not a vulnerability by itself. ReTrace report section "
                      "7D."),
+    "refuted": ("{base}: ruled out by an analyst (false positive)",
+                "A possible vulnerability of type {base} that an analyst investigated and "
+                "rejected as a false positive. It is not a vulnerability and carries no "
+                "severity. Each result is suppressed (kind 'external', status 'accepted') with "
+                "the analyst's reason as the justification. ReTrace report section 7C."),
 }
 _HEAD = {"confirmed": "Confirmed vulnerability ({sev})",
          "unconfirmed": "Unconfirmed lead, not demonstrated (potential severity as claimed: "
                         "{pot})",
-         "observations": "Observation, not a vulnerability"}
+         "observations": "Observation, not a vulnerability",
+         "refuted": "Ruled out by an analyst as a false positive, not a vulnerability"}
 
 TITLE_CHARS = 200
 TEXT_CHARS = 1000
@@ -461,6 +482,9 @@ def _severity(f: Dict[str, Any], bucket: str) -> Dict[str, Any]:
     if bucket == "unconfirmed":
         return {"confirmed_severity": None, "potential_severity": pot,
                 "severity_basis": "claimed by the finding's writer; not demonstrated"}
+    if bucket == "refuted":
+        return {"confirmed_severity": None, "potential_severity": None,
+                "severity_basis": "ruled out by an analyst: not a vulnerability, no severity"}
     return {"confirmed_severity": None, "potential_severity": None,
             "recorded_severity": rp._band(f.get("severity")),
             "severity_basis": "observation: not a vulnerability by itself"}
@@ -472,6 +496,9 @@ def _cvss(f: Dict[str, Any], bucket: str) -> Tuple[Dict[str, Any], Optional[str]
     finding is confirmed and the score falls in its confirmed band, else the band's value."""
     from . import report_pt as rp
     from .engine import cvss as _c
+    if bucket == "refuted":
+        return {"score": None, "vector": None, "source": None,
+                "in_report": "not scored: ruled out"}, None
     a = rp.cvss_assessment(f)
     out = {"score": a.get("score"), "vector": a.get("vector"), "source": a.get("source"),
            "in_report": rp._one_line(a.get("label"))}
@@ -505,10 +532,63 @@ def _message(f: Dict[str, Any], bucket: str, review: Dict[str, Any],
         parts.append(review["resolution"])
     if dispute:
         parts.append("A change proposed by the AI model is pending an analyst's review.")
+    if bucket == "refuted":
+        # The analyst's reason, not the rejected claim's description: a consumer that prints
+        # the message alone must not read the claim as the finding.
+        decision = _analyst_decision(f) or {}
+        parts.append(f"Analyst's reason: {decision.get('reason') or 'not recorded'}.")
+        return _msg(" ".join(parts))
     desc = _owner_plain(f, f.get("description"), clip=TEXT_CHARS)
     if desc:
         parts.append(desc)
     return _msg(" ".join(parts))
+
+
+def _analyst_decision(f: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """An analyst's decision on the finding (`analyst_review`, W3-2) as data, or None: the
+    decision in the report's words (`report_pt._decision_label`), who decided (subject and
+    recorded name), when, the status before and after, and the reason, which is the analyst's
+    own text (one line, inert, bounded; secret-looking values masked on the view)."""
+    from . import report_pt as rp
+    from .engine import status as _st
+    review = rp._review(f)
+    if not review:
+        return None
+    at = review.get("at")
+    try:
+        when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(at))) if at else None
+    except (TypeError, ValueError, OverflowError, OSError):
+        when = None
+    reason = _finish(rp._clip(rp._one_line(rp._strip_controls(str(review.get("reason") or ""))),
+                              TEXT_CHARS))
+    return {
+        "decision": str(review.get("decision")),
+        "label": rp._decision_label(review),
+        "by": _data_text(review.get("by"), 80) or None,
+        "by_name": _data_text(review.get("by_name"), 120) or None,
+        "at": when,
+        "previous_status": _st.normalize(review["previous_status"])
+        if review.get("previous_status") else None,
+        "status": _st.normalize(review["status"]) if review.get("status") else None,
+        "reason": reason or None,
+        "reason_written_by": "analyst",
+        "rejected_by_analyst": rp._analyst_rejected(f),
+    }
+
+
+def _suppression(f: Dict[str, Any], decision: Dict[str, Any]) -> Dict[str, Any]:
+    """The SARIF suppression of an analyst-rejected finding (ADR 0007, W3-2 notes): `external`
+    (decided in ReTrace, not by a comment in the code, which `inSource` would mean), `accepted`
+    (the analyst's decision stands until they reopen it), the analyst's reason as the
+    justification."""
+    out: Dict[str, Any] = {"kind": "external", "status": "accepted",
+                           "justification": decision.get("reason") or "no reason recorded",
+                           "properties": {"decision": decision["decision"],
+                                          "decision_label": decision["label"],
+                                          "decided_by": decision["by"],
+                                          "decided_by_name": decision["by_name"],
+                                          "decided_at": decision["at"]}}
+    return out
 
 
 def _limits(f: Dict[str, Any]) -> Dict[str, Any]:
@@ -550,6 +630,7 @@ def _result(f: Dict[str, Any], bucket: str, rid: str, rule_index: int, uri: str,
     cvss, sec = _cvss(f, bucket)
     declared = f.get("declared_at_admission")
     review, dispute = _review(f), _dispute(f)
+    decision = _analyst_decision(f)
     props: Dict[str, Any] = {
         "finding_id": fid,
         "bucket": bucket,
@@ -564,6 +645,7 @@ def _result(f: Dict[str, Any], bucket: str, rid: str, rule_index: int, uri: str,
         "origin_label": rp._origin_label(f.get("origin")),
         "deterministic_review": review,
         "model_dispute": dispute,
+        "analyst_decision": decision,
         **_severity(f, bucket),
         "confidence": fx.confidence(f),
         "cvss": cvss,
@@ -574,8 +656,11 @@ def _result(f: Dict[str, Any], bucket: str, rid: str, rule_index: int, uri: str,
         "unresolved_evidence_refs": [rp._id_text(r) for r in
                                      f.get("unresolved_evidence_refs") or []][:50],
         "evidence": evidence,
-        "impact": _owner_plain(f, f.get("impact"), clip=TEXT_CHARS) or None,
-        "recommendation": _owner_plain(f, f.get("recommendation"), clip=TEXT_CHARS) or None,
+        # A rejected claim's impact and recommendation are not the finding's: not exported.
+        "impact": None if bucket == "refuted"
+        else _owner_plain(f, f.get("impact"), clip=TEXT_CHARS) or None,
+        "recommendation": None if bucket == "refuted"
+        else _owner_plain(f, f.get("recommendation"), clip=TEXT_CHARS) or None,
         **_limits(f),
         "remediation_priority": _data_text(f.get("remediation_priority"), 10) or None,
         "merged_look_alikes": len(f.get("merged_from") or [])
@@ -603,6 +688,8 @@ def _result(f: Dict[str, Any], bucket: str, rid: str, rule_index: int, uri: str,
     }
     if related:
         result["relatedLocations"] = related
+    if bucket == "refuted" and decision:
+        result["suppressions"] = [_suppression(f, decision)]
     return result
 
 
@@ -617,8 +704,10 @@ def to_sarif(session) -> Dict[str, Any]:
     rules: Dict[str, Dict[str, Any]] = {}
     order: List[str] = []
     results: List[Dict[str, Any]] = []
-    for bucket in ("confirmed", "unconfirmed", "observations"):
+    for bucket in ("confirmed", "unconfirmed", "observations", "refuted"):
         for f in rv[bucket]:
+            if bucket == "refuted" and not rp._analyst_rejected(f):
+                continue      # listed under refuted_hypotheses only: no analyst decided it
             rid = _rule_id(f, bucket)
             if rid not in rules:
                 rules[rid] = _rule(f, bucket, rid)
@@ -627,12 +716,15 @@ def to_sarif(session) -> Dict[str, Any]:
                                    artifact["location"]["uri"], rv, index))
 
     refuted = [{"finding_id": str(f.get("id") or ""), "title": _title_plain(f),
-                "cwe": _cwes(f), "report_section": rv["sections"].get(str(f.get("id")))}
+                "cwe": _cwes(f), "report_section": rv["sections"].get(str(f.get("id"))),
+                "suppressed_result": rp._analyst_rejected(f)}
                for f in rv["refuted"]]
     try:
         coverage: Any = rp.analysis_coverage(session)
+        scope = rp.scope_summary(coverage) or None
     except Exception:  # noqa: BLE001 - the document is still valid without it, and says so
         coverage = "unavailable: the analysis coverage could not be read for this export"
+        scope = coverage
     run_props = {
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "artifact": name,
@@ -643,8 +735,13 @@ def to_sarif(session) -> Dict[str, Any]:
                   "vulnerability, its level and security-severity from its confirmed severity. "
                   "kind 'review': an unconfirmed lead, not demonstrated, with no severity "
                   "rating; potential_severity is the severity its writer claimed. kind "
-                  "'informational': an observation, not a vulnerability. Refuted hypotheses "
-                  "are not results; they are listed under refuted_hypotheses. The rating a "
+                  "'informational': an observation, not a vulnerability. A finding an analyst "
+                  "rejected as a false positive is a kind 'review' result with level 'none', "
+                  "no severity, and a suppression (kind 'external', status 'accepted', the "
+                  "analyst's reason as the justification); every refuted hypothesis is listed "
+                  "under refuted_hypotheses, and one no analyst decided is not a result. "
+                  "properties.analyst_decision carries an analyst's decision on any result. "
+                  "The rating a "
                   "consumer shows comes from the rule's security-severity (the confirmed band); "
                   "a result's properties.security-severity (the CVSS base score when it falls "
                   "in that band) is informational. Text the AI model wrote passed the "
@@ -658,6 +755,7 @@ def to_sarif(session) -> Dict[str, Any]:
         "engine_disagreements": [str(f.get("id") or "") for f in rv["disagreements"]],
         "pending_model_disputes": [str(f.get("id") or "") for f in rv["disputes"]],
         "scope_limits": {"coverage_limits": [_data_text(x) for x in rv["coverage_limits"]],
+                         "summary": scope,
                          "analysis_coverage": coverage},
     }
     return {

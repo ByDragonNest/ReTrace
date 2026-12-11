@@ -72,8 +72,9 @@ reason.
 The report view is the expensive part (every finding reviewed, deduplicated and redacted). The
 readers that ask often (the workflow, on every agent step and every tool search) read it through
 `view`, memoised per project on `view_key`: a key built from what the view depends on, so it
-changes on a new or updated finding, a decision, a dispute, new evidence, an authority switch and
-a new target.
+changes on a new or updated finding, a decision, a dispute, new evidence, an authority switch,
+a new target, and a change of the settings the redaction reads (an API key or access token, the
+analyst name).
 """
 from __future__ import annotations
 
@@ -305,6 +306,28 @@ _MEMO: "OrderedDict[str, Tuple[tuple, Dict[str, Any], Dict[str, Any]]]" = Ordere
 _MEMO_LOCK = threading.Lock()
 
 
+def _redaction_inputs() -> Tuple[str, str]:
+    """The settings the view's text depends on beyond the project: a digest of the secrets
+    `redact.redact` masks by value wherever they appear (`redact._known_secrets`: the API keys
+    and the access token set in Settings), so a key set or changed after the view was built is
+    masked at once, never served from a stale view; and the analyst name (`analyst_name`),
+    printed next to a decision. The view reads the name a decision stored, not the setting, so
+    today a change of name only rebuilds the view; it is in the key so a view that ever reads it
+    cannot go stale. Neither value is kept in the key: the secrets as a SHA-256 digest, the name
+    as one too."""
+    import hashlib
+    from . import config, redact
+    try:
+        secrets = sorted(str(v) for v in redact._known_secrets())
+    except Exception:  # noqa: BLE001 - then every call rebuilds: a fresh key each time
+        import uuid
+        secrets = [uuid.uuid4().hex]
+    h = hashlib.sha256("\x00".join(secrets).encode("utf-8", "replace")).hexdigest()
+    name = hashlib.sha256(str(getattr(config, "ANALYST_NAME", "") or "")
+                          .encode("utf-8", "replace")).hexdigest()
+    return h, name
+
+
 def view_key(session) -> tuple:
     """What the report view of `session` depends on, cheaply: equal keys mean an equal view.
 
@@ -312,9 +335,10 @@ def view_key(session) -> tuple:
     status, the dispute, the title and location, its number of fields), so a new or updated
     finding, an analyst's decision and a model's dispute all change it; the evidence store
     contributes its size and newest id, the target its path, hash and the inputs of the grounded
-    review (imports, attack surface, the uploaded name), and the finding authority is part of
-    it. Built from values, not object identities, so a project and its `_Snapshot` (deep copies)
-    share a key. About a millisecond for a thousand findings."""
+    review (imports, attack surface, the uploaded name), and the finding authority and the
+    settings the redaction reads (`_redaction_inputs`: the secrets masked by value, the analyst
+    name) are part of it. Built from values, not object identities, so a project and its
+    `_Snapshot` (deep copies) share a key. About a millisecond for a thousand findings."""
     from .report_pt import _authority
     prof = getattr(session, "target_profile", None) or {}
     evidence = getattr(session, "evidence", None) or []
@@ -326,7 +350,7 @@ def view_key(session) -> tuple:
         (f.get("updated_at"), f.get("status"), bool(f.get("model_dispute")), f.get("title"),
          f.get("location"), len(f))
         for f in (getattr(session, "findings", None) or []) if isinstance(f, dict))
-    return (_authority(), str(getattr(session, "id", "") or ""),
+    return (_authority(), _redaction_inputs(), str(getattr(session, "id", "") or ""),
             getattr(session, "target_path", None), prof.get("sha256") or prof.get("sha-256"),
             getattr(session, "target_name", None), bool(getattr(session, "static_done", False)),
             len(getattr(session, "static_imports", None) or ()), surface_n,

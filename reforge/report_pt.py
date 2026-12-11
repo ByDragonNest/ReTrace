@@ -22,8 +22,10 @@ configured AND report enrichment is explicitly enabled (`REPORT_USE_LLM_ENRICHME
 executive narrative and prioritized remediation plan are appended through the model-text path
 (`ai_appendix`: claim filter with no fallback, no block of the model's own, a size cap, an
 "AI-assisted (model)" label); this never changes the deterministic numbers, tables or structure
-above. Appendix C states a team run's coverage limits: roles not run, roles paused, servers not
-fully available (`analysis_coverage`).
+above. Appendix C states the scope limits (`analysis_coverage`): a team run's roles not run,
+roles paused and servers not fully available, the tools a single-agent run did not have, and the
+calls that needed the operator's approval and did not run; the executive summary states them in
+one sentence (`scope_summary`).
 
 Output is Markdown, consumed by report_export.py (HTML/PDF) and report_docx.py (Word). A blank
 fill-in template (same structure, placeholder values) is produced by `template()`.
@@ -457,14 +459,11 @@ def neutralise_labels(text: str, marker: str = MODEL_WORDS, strip: bool = False)
             spans = _label_spans(text)
             if not spans:
                 break
-            text = _replace_spans(text, spans, lambda _t: STRIP_SEP)
+            text = _tidy_stripped(_replace_spans(text, spans, lambda _t: STRIP_SEP))
         else:
             if _label_spans(text):
                 return ""
-        for _ in range(2):          # a bracket left empty goes, then the separators merge
-            text = _re.sub(r"(?:\s*…\s*)+", " … ", " ".join(text.split()))
-            text = _re.sub(r"[(\[]\s*(?:…\s*)?[)\]]", " ", text)
-        text = " ".join(text.split()).strip(" …")
+        text = _tidy_stripped(text)
         return text if any(ch.isalnum() for ch in text) else ""
     spans = _label_spans(text)
     if not spans:
@@ -475,6 +474,22 @@ def neutralise_labels(text: str, marker: str = MODEL_WORDS, strip: bool = False)
 #: What a label phrase removed from a title is replaced with: it cannot join two words.
 STRIP_SEP = " … "
 _STRIP_PASSES = 8
+#: Punctuation a removed label phrase leaves orphaned beside its separator: the ". " of
+#: "Engine review: agrees. Heap overflow", the ": " of "CONFIRMED_DYNAMIC: overflow".
+_ORPHAN_PUNCT = r"[\s.,;:!?\-–—]*"
+_SEP_RUN = _re.compile(_ORPHAN_PUNCT + r"…(?:" + _ORPHAN_PUNCT + r"…)*" + _ORPHAN_PUNCT)
+
+
+def _tidy_stripped(text: str) -> str:
+    """A title after label phrases were replaced by `STRIP_SEP`: a bracket left empty goes, a
+    run of separators and the punctuation around it becomes one separator, and a separator at
+    either end goes, so "Engine review: agrees. Heap overflow" prints "Heap overflow", not
+    ". Heap overflow". The separator stays between two words, so no word is joined to another
+    (the caller checks the result for label phrases again)."""
+    for _ in range(2):          # a bracket left empty goes, then the separators merge
+        text = _SEP_RUN.sub(" … ", " ".join(text.split()))
+        text = _re.sub(r"[(\[]\s*(?:…\s*)?[)\]]", " ", text)
+    return " ".join(text.split()).strip(" …")
 
 
 def _replace_spans(text: str, spans: List[List[int]], make) -> str:
@@ -720,6 +735,16 @@ def redact_view(findings: List[Dict[str, Any]], fp_key: Any = None) -> None:
         d = f.get("model_dispute")
         if isinstance(d, dict) and isinstance(d.get("reason"), str):
             f["model_dispute"] = {**d, "reason": redact_text(d["reason"], fp_key)}
+        a = f.get("analyst_review")
+        if isinstance(a, dict) and isinstance(a.get("reason"), str):
+            # The analyst's reason is printed in 7C, the provenance and SARIF's justification.
+            f["analyst_review"] = {**a, "reason": redact_text(a["reason"], fp_key)}
+        h = f.get("origin_history")
+        if isinstance(h, list):
+            # A decision's reason is also kept in the history (7C prints an applied dispute's).
+            f["origin_history"] = [{**x, "reason": redact_text(x["reason"], fp_key)}
+                                   if isinstance(x, dict) and isinstance(x.get("reason"), str)
+                                   else x for x in h]
         e = f.get("model_enrichment")
         if isinstance(e, dict):
             f["model_enrichment"] = {k: redact_text(v, fp_key) for k, v in e.items()}
@@ -1170,11 +1195,14 @@ def _plural(n: int, one: str, many: str) -> str:
     return f"{n} {one if n == 1 else many}"
 
 
-def _plain_exec_summary(rv: Dict[str, Any], miss: List[str]) -> List[str]:
+def _plain_exec_summary(rv: Dict[str, Any], miss: List[str],
+                        scope_limited: bool = False) -> List[str]:
     """High-level, non-technical executive digest. Works fully offline, no LLM needed.
 
     Built from CONFIRMED findings only: an unconfirmed lead is mentioned as something still to
-    check, never described as a problem the program has. Its severity counts are the
+    check, never described as a problem the program has. With a static coverage limit or a scope
+    limit (`scope_limited`: a tool not available, a runtime check not run) an empty result is
+    never called clean. Its severity counts are the
     "Confirmed" column of the table above it. A plain-language line the AI model wrote passes
     the unsupported-claim filter and is marked as the model's.
     """
@@ -1188,6 +1216,12 @@ def _plain_exec_summary(rv: Dict[str, Any], miss: List[str]) -> List[str]:
             return ["> **" + T["plain_h"] + "** — No vulnerability was confirmed and no lead is "
                     "open, but this is not a clean result: static coverage of this program was "
                     "limited. " + _limit_sentence(limits[0])]
+        if scope_limited:
+            # Nor while a tool was missing or a runtime check did not run (Scope limits).
+            return ["> **" + T["plain_h"] + "** — No vulnerability was confirmed and no lead "
+                    "remains open in what this assessment examined, but some analysis tools or "
+                    "runtime checks were not available (see the scope limits above), so this "
+                    "does not cover what they would have shown."]
         return ["> **" + T["plain_h"] + "** — No vulnerability was confirmed and no lead remains "
                 "open in this program. It is still good practice to keep it up to date."]
     risk = risk_word[rv["risk"]["confirmed"]]
@@ -1305,6 +1339,11 @@ def _executive_summary(session: Session, app_name: str, rv: Dict[str, Any]) -> L
         L += ["**Coverage limits.** Static coverage of this assessment is limited; the findings "
               "below cover only what the tools could see:", ""]
         L += [f"- {_limit_sentence(gap)}" for gap in rv["coverage_limits"]] + [""]
+    # Tools a run did not have and runtime checks that did not run (`analysis_coverage`):
+    # stated here, where a reader decides how far the result goes, and listed in Appendix C.
+    scope = scope_summary(analysis_coverage(session))
+    if scope:
+        L += [f"**Scope limits.** {scope} Appendix C lists each limit.", ""]
     L += _authority_sentences(rv)
     L += [f"The table counts confirmed vulnerabilities and unconfirmed leads by severity; a lead "
           f"is listed at the severity claimed for it, which is not demonstrated.", "",
@@ -1316,7 +1355,7 @@ def _executive_summary(session: Session, app_name: str, rv: Dict[str, Any]) -> L
                  f"| {sev['unconfirmed'][band]} |")
     L += [f"| **{T['total']}** | **{c['confirmed'] + c['unconfirmed']}** | **{c['confirmed']}** "
           f"| **{c['unconfirmed']}** |", ""]
-    L += _plain_exec_summary(rv, _missing_mitigations(rv)) + [""]
+    L += _plain_exec_summary(rv, _missing_mitigations(rv), bool(scope)) + [""]
     return L
 
 
@@ -2509,11 +2548,81 @@ def _server_label(server: Any) -> str:
     return f"{purpose} ({name})" if purpose else f"the `{name}` tool"
 
 
-def analysis_coverage(session) -> Dict[str, Any]:
-    """What the team's roles and their servers covered, from the role reports (R2-19b).
+#: Why a call that needed the operator's approval did not run, read from the investigation log
+#: (`Session.log_tool`, written by `agent._gated_mcp_call`): the key of each count in
+#: `approvals_not_run`, and the words the report prints for it.
+APPROVAL_OUTCOMES = (
+    ("denied", "denied by the operator"),
+    ("unanswered", "not run because an approval request in the same analysis run got no "
+                   "answer in time"),
+    ("after_denials", "not asked again after repeated denials in the same analysis run"),
+    ("changed_after_approval", "approved, then not run because what was approved had changed "
+                               "when it was about to run"),
+    ("static_mode", "not run because the project is in static mode (the target is never run)"),
+)
+_REFUSED_OUTCOME = {"approval_timeout": "unanswered", "denial_limit": "after_denials",
+                    "changed_after_approval": "changed_after_approval",
+                    "static_mode": "static_mode"}
 
-    Only for a project run in team mode (a role report is on record, or the project runs in
-    team mode, `team.effective_mode`); otherwise `team_mode: False` and nothing else is listed.
+
+def _approval_outcome(entry: Dict[str, Any]) -> str:
+    """The `APPROVAL_OUTCOMES` key of one log entry, or "" when the call ran or was stopped for
+    another reason. A harness's posting (`produced_by`) and pasted output are not ReTrace's
+    approval flow: a writer's `approved: false` there says nothing about the operator."""
+    if entry.get("produced_by") or entry.get("pasted"):
+        return ""
+    refused = str(entry.get("refused") or "")
+    if refused:
+        return _REFUSED_OUTCOME.get(refused, "")
+    return "denied" if entry.get("approved") is False else ""
+
+
+def _runs_target(tool: str) -> bool:
+    """Whether `tool` runs the target (a runtime check), by its resolved risk class; a tool
+    whose class cannot be read counts as one (`execution.runs_target`: unknown is execution)."""
+    try:
+        from . import execution, policy
+        return execution.runs_target(str(policy.resolve_risk(tool).get("risk_class") or ""))
+    except Exception:  # noqa: BLE001 - the conservative reading
+        return True
+
+
+def _server_rows(records: List[Dict[str, Any]], owner: Dict[str, Any], count_key: str,
+                 out: Dict[str, Dict[str, Any]]) -> int:
+    """Fold the `servers` rows of `records` (role reports or single-agent run records) into
+    `out`, per server: runs, runs not connected, states, the host's fixed reasons. Returns the
+    number of records with no server rows."""
+    missing = 0
+    for rec in records:
+        rows = rec.get("servers")
+        if not isinstance(rows, list):
+            missing += 1
+            continue
+        for row in rows:
+            if not isinstance(row, dict) or not row.get("server"):
+                continue
+            server = str(row["server"])
+            e = out.setdefault(server, {**owner, "server": server, count_key: 0,
+                                        "not_connected": 0, "states": {}, "reasons": []})
+            e[count_key] += 1
+            state = str(row.get("state") or "unknown")
+            if state == "connected":
+                continue
+            e["not_connected"] += 1
+            e["states"][state] = e["states"].get(state, 0) + 1
+            reason = str(row.get("reason") or "")
+            if reason and reason not in e["reasons"]:
+                e["reasons"].append(reason)
+    return missing
+
+
+def analysis_coverage(session) -> Dict[str, Any]:
+    """What the analysis runs and their tools covered, and which approval-gated calls did not
+    run: the scope limits of this assessment (R2-19b; single-agent runs and approvals since the
+    reporting follow-ups of 2026-12).
+
+    Team mode (a role report is on record, or the project runs in team mode,
+    `team.effective_mode`), else `team_mode: False` and the team keys stay empty:
     - `roles_run`: each role with a report, its delegations, and whether its last one paused
       (waiting for the operator, not finished);
     - `roles_not_run`: the roles of the current roster with no report, and the servers each
@@ -2526,6 +2635,18 @@ def analysis_coverage(session) -> Dict[str, Any]:
       reasons the host gave (`team.server_report`), and the delegations recorded;
     - `delegations_without_server_record`: reports stored before role reports carried their
       server rows, for which no server state is known.
+
+    Single-agent runs, in any mode (`Session.agent_runs`, one record per single-agent turn
+    with the state of every catalogued server when it started):
+    - `single_runs`: the runs on record; `single_runs_trimmed`: as many as a project keeps;
+    - `single_servers_not_connected`: per server, the runs in which it was not connected, with
+      the states and the host's fixed reasons, and the runs recorded;
+    - `single_runs_unrecorded`: the model worked on this single-agent project but no run record
+      exists (runs made before ReTrace recorded them): which tools it had is not known.
+
+    Approvals (`approvals_not_run`), from ReTrace's own investigation log: per tool, the calls
+    that needed the operator's approval and did not run, counted by `APPROVAL_OUTCOMES` key,
+    and whether the tool runs the target (`runs_target`: a runtime check).
     """
     reports = [r for r in getattr(session, "role_reports", None) or [] if isinstance(r, dict)]
     try:
@@ -2534,9 +2655,41 @@ def analysis_coverage(session) -> Dict[str, Any]:
     except Exception:  # noqa: BLE001 - the stored mode is the fallback
         _team = None
         team_mode = bool(reports) or getattr(session, "agent_mode", None) == "team"
+    from .session import AGENT_RUNS_KEPT
+    runs = [r for r in getattr(session, "agent_runs", None) or [] if isinstance(r, dict)]
     out: Dict[str, Any] = {"team_mode": team_mode, "roles_run": [], "roles_not_run": [],
                            "reports_trimmed": len(reports) >= ROLE_REPORTS_KEPT,
-                           "servers_not_connected": [], "delegations_without_server_record": 0}
+                           "servers_not_connected": [], "delegations_without_server_record": 0,
+                           "single_runs": len(runs),
+                           "single_runs_trimmed": len(runs) >= AGENT_RUNS_KEPT,
+                           "single_servers_not_connected": [],
+                           "single_runs_unrecorded": False,
+                           "approvals_not_run": []}
+    single: Dict[str, Dict[str, Any]] = {}
+    _server_rows(runs, {}, "runs", single)
+    out["single_servers_not_connected"] = [single[s] for s in sorted(single)
+                                           if single[s]["not_connected"]]
+    out["single_runs_unrecorded"] = bool(
+        not runs and not team_mode
+        and any(isinstance(m, dict) and m.get("role") == "assistant"
+                for m in getattr(session, "messages", None) or []))
+    gated: Dict[str, Dict[str, Any]] = {}
+    for entry in getattr(session, "investigation_log", None) or []:
+        if not isinstance(entry, dict):
+            continue
+        outcome = _approval_outcome(entry)
+        if not outcome:
+            continue
+        tool = str(entry.get("tool") or "")
+        row = gated.get(tool)
+        if row is None:
+            row = gated[tool] = {"tool": tool, "server": tool.split("__", 1)[0]
+                                 if "__" in tool else "", "runs_target": _runs_target(tool),
+                                 **{k: 0 for k, _w in APPROVAL_OUTCOMES}}
+        row[outcome] += 1
+    # Runtime checks first, then by tool name.
+    out["approvals_not_run"] = [gated[t] for t in sorted(
+        gated, key=lambda t: (not gated[t]["runs_target"], t))]
     if not team_mode:
         return out
     try:
@@ -2555,87 +2708,172 @@ def analysis_coverage(session) -> Dict[str, Any]:
         out["roles_run"].append({"role": name, "delegations": len(reps),
                                  "paused": bool(reps[-1].get("paused"))})
         seen: Dict[str, Dict[str, Any]] = {}
-        for rep in reps:
-            rows = rep.get("servers")
-            if not isinstance(rows, list):
-                out["delegations_without_server_record"] += 1
-                continue
-            for row in rows:
-                if not isinstance(row, dict) or not row.get("server"):
-                    continue
-                server = str(row["server"])
-                e = seen.setdefault(server, {"role": name, "server": server, "delegations": 0,
-                                             "not_connected": 0, "states": {}, "reasons": []})
-                e["delegations"] += 1
-                state = str(row.get("state") or "unknown")
-                if state == "connected":
-                    continue
-                e["not_connected"] += 1
-                e["states"][state] = e["states"].get(state, 0) + 1
-                reason = str(row.get("reason") or "")
-                if reason and reason not in e["reasons"]:
-                    e["reasons"].append(reason)
+        out["delegations_without_server_record"] += _server_rows(
+            reps, {"role": name}, "delegations", seen)
         out["servers_not_connected"] += [seen[s] for s in sorted(seen)
                                          if seen[s]["not_connected"]]
     return out
 
 
+def _team_limited(cov: Dict[str, Any]) -> bool:
+    return bool(cov.get("team_mode") and (
+        cov["roles_not_run"] or any(r["paused"] for r in cov["roles_run"])
+        or cov["servers_not_connected"] or cov["delegations_without_server_record"]))
+
+
+def scope_limited(cov: Dict[str, Any]) -> bool:
+    """Whether `analysis_coverage` names any limit: a team role not run or paused, a tool not
+    fully available to a role or to a single-agent run, availability not recorded, or an
+    approval-gated call that did not run."""
+    return bool(_team_limited(cov) or cov.get("single_servers_not_connected")
+                or cov.get("single_runs_unrecorded") or cov.get("approvals_not_run"))
+
+
+def scope_summary(cov: Dict[str, Any]) -> str:
+    """The limits of `analysis_coverage` in one plain sentence (no Markdown), for the executive
+    summary, the dashboard and SARIF; "" when there is none. Appendix C lists each one."""
+    if not scope_limited(cov):
+        return ""
+    parts: List[str] = []
+    if cov.get("team_mode"):
+        n = len(cov["roles_not_run"])
+        if n:
+            parts.append(_plural(n, "planned analysis activity was",
+                                 "planned analysis activities were") + " not performed")
+        n = sum(1 for r in cov["roles_run"] if r["paused"])
+        if n:
+            parts.append(f"{_plural(n, 'analysis activity', 'analysis activities')} did not "
+                         "finish (waiting for an operator action)")
+    servers = {s["server"] for s in cov.get("servers_not_connected") or []} | {
+        s["server"] for s in cov.get("single_servers_not_connected") or []}
+    if servers:
+        parts.append(f"{_plural(len(servers), 'analysis tool was', 'analysis tools were')} not "
+                     "fully available during some or all analysis runs")
+    if (cov.get("team_mode") and cov["delegations_without_server_record"]) \
+            or cov.get("single_runs_unrecorded"):
+        parts.append("tool availability was not recorded for some analysis runs")
+    gated = cov.get("approvals_not_run") or []
+    runtime = sum(sum(r[k] for k, _w in APPROVAL_OUTCOMES) for r in gated if r["runs_target"])
+    other = sum(sum(r[k] for k, _w in APPROVAL_OUTCOMES) for r in gated if not r["runs_target"])
+    if runtime:
+        parts.append(f"{_plural(runtime, 'runtime check', 'runtime checks')} that needed the "
+                     "operator's approval did not run (denied, unanswered or not allowed)")
+    if other:
+        parts.append(f"{_plural(other, 'other action', 'other actions')} that needed the "
+                     "operator's approval did not run")
+    text = "; ".join(parts)
+    return (f"In this assessment {text}. What these would have examined is not covered by this "
+            "report.")
+
+
+def _not_connected_line(s: Dict[str, Any], count_key: str, of_what: str) -> str:
+    """"<Tool> was not fully available during k of n <runs of ...> (<states>); reported
+    reason: ... What it would have shown ... is not covered." The host's reasons are fixed
+    phrases, printed neutralised."""
+    states = ", ".join(f"{_STATE_WORDS.get(st, _id_text(st, 30) or '?')} in {n}"
+                       for st, n in sorted(s["states"].items()))
+    reasons = "; ".join(_neutral(_clip(_one_line(x), 80)) for x in s["reasons"][:3])
+    tool = _server_label(s["server"])
+    total = s[count_key]
+    return (f"- {tool[:1].upper() + tool[1:]} was not fully available during "
+            f"{s['not_connected']} of {total} {'run' if total == 1 else 'runs'} of {of_what} "
+            f"({states})" + (f"; reported reason: {reasons}" if reasons else "")
+            + (". What it would have shown in that run is not covered."
+               if s["not_connected"] == 1 else
+               ". What it would have shown in those runs is not covered."))
+
+
+def _approval_line(r: Dict[str, Any], handoff: bool) -> str:
+    """One tool's approval-gated calls that did not run, counted by outcome."""
+    tool = _code(_ident(r["tool"], 80)) or "an unnamed tool"
+    server = _ident(r.get("server"), 40)
+    purpose = SERVER_PURPOSE.get(server)
+    where = f"{purpose}, {server}" if purpose and server else (server or "")
+    kind = "Runtime check" if r["runs_target"] else "Action"
+    counts = "; ".join(f"{_plural(r[k], 'call', 'calls')} {words}"
+                       for k, words in APPROVAL_OUTCOMES if r.get(k))
+    total = sum(r.get(k, 0) for k, _w in APPROVAL_OUTCOMES)
+    shown = ("What it would have shown is not covered" if total == 1 else
+             "What these calls would have shown is not covered")
+    paren = [p for p in (where, "it runs the target" if r["runs_target"] else "") if p]
+    return (f"- {kind} {tool}" + (f" ({'; '.join(paren)})" if paren else "")
+            + f" did not run: {counts}. {shown}"
+            + ("; section 7B lists, for each unconfirmed lead, what is still to validate."
+               if r["runs_target"] else ".")
+            + (" Counted from the investigation log (ReTrace's own calls; a harness's postings "
+               "are not counted)." if handoff else ""))
+
+
 def _coverage_lines(cov: Dict[str, Any], handoff: bool = False) -> List[str]:
-    """The coverage limits of a team run (`analysis_coverage`), for Appendix C: each limit as
-    the capability first (`ROLE_CAPABILITY`, `SERVER_PURPOSE`), then the tools, then what it
-    means for coverage. `handoff` (the analyst's export) adds the role ids and how a refused
-    delegation is counted. Names are identifiers (`_ident`); the host's reasons are fixed
-    phrases, printed neutralised. [] for a single-agent project."""
-    if not cov.get("team_mode"):
+    """The scope limits of `analysis_coverage`, for Appendix C: a team run's roles and servers,
+    the tools a single-agent run did not have, and the approval-gated calls that did not run.
+    Each limit is the capability first (`ROLE_CAPABILITY`, `SERVER_PURPOSE`), then the tools,
+    then what it means for coverage. `handoff` (the analyst's export) adds the role ids and how
+    each limit is counted. Names are identifiers (`_ident`); the host's reasons are fixed
+    phrases, printed neutralised. [] when nothing is on record (a single-agent project with no
+    run and no gated call)."""
+    team_mode = bool(cov.get("team_mode"))
+    single = cov.get("single_servers_not_connected") or []
+    gated = cov.get("approvals_not_run") or []
+    unrecorded = bool(cov.get("single_runs_unrecorded"))
+    if not (team_mode or single or gated or unrecorded or cov.get("single_runs")):
         return []
     L = ["**Analysis coverage.** What this assessment examined depends on which analysis "
          "activities ran and on the tools each had available. What an activity that did not "
          "run, or a tool that was not available, would have examined is not covered by this "
          "report.", ""]
-    for r in cov["roles_not_run"]:
-        servers = [x for x in r["servers"] if _ident(x, 40)]
-        needs = ", ".join(_server_label(x) for x in servers)
-        what = ROLE_CAPABILITY.get(r["role"], ("", ""))[1]
-        where = ("not on record among the last "
-                 f"{ROLE_REPORTS_KEPT} analysis runs (it may have run earlier)"
-                 if cov.get("reports_trimmed") else "not performed in this assessment")
-        L.append(f"- {_role_label(r['role'])} was {where}"
-                 + (f" (it uses: {needs})" if needs else "") + "."
-                 + (f" {what}" if what else "")
-                 + (f" Role `{_ident(r['role'], 40) or '?'}`." if handoff else ""))
-    for r in cov["roles_run"]:
-        if r["paused"]:
-            L.append(f"- {_role_label(r['role'])} was started but did not finish: it was "
-                     "waiting for an operator action."
+    if team_mode:
+        for r in cov["roles_not_run"]:
+            servers = [x for x in r["servers"] if _ident(x, 40)]
+            needs = ", ".join(_server_label(x) for x in servers)
+            what = ROLE_CAPABILITY.get(r["role"], ("", ""))[1]
+            where = ("not on record among the last "
+                     f"{ROLE_REPORTS_KEPT} analysis runs (it may have run earlier)"
+                     if cov.get("reports_trimmed") else "not performed in this assessment")
+            L.append(f"- {_role_label(r['role'])} was {where}"
+                     + (f" (it uses: {needs})" if needs else "") + "."
+                     + (f" {what}" if what else "")
                      + (f" Role `{_ident(r['role'], 40) or '?'}`." if handoff else ""))
-    for s in cov["servers_not_connected"]:
-        states = ", ".join(f"{_STATE_WORDS.get(st, _id_text(st, 30) or '?')} in {n}"
-                           for st, n in sorted(s["states"].items()))
-        reasons = "; ".join(_neutral(_clip(_one_line(x), 80)) for x in s["reasons"][:3])
-        tool = _server_label(s["server"])
-        L.append(f"- {tool[:1].upper() + tool[1:]} was not fully available during "
-                 f"{s['not_connected']} of {s['delegations']} "
-                 f"{'run' if s['delegations'] == 1 else 'runs'} of "
-                 f"{_role_label(s['role'])[:1].lower() + _role_label(s['role'])[1:]} "
-                 f"({states})" + (f"; reported reason: {reasons}" if reasons else "")
-                 + (". What it would have shown in that run is not covered."
-                    if s["not_connected"] == 1 else
-                    ". What it would have shown in those runs is not covered.")
-                 + (f" Role `{_ident(s['role'], 40) or '?'}`, server "
-                    f"`{_ident(s['server'], 40) or '?'}`." if handoff else ""))
-    if cov["delegations_without_server_record"]:
-        n = cov["delegations_without_server_record"]
-        L.append("- Tool availability is not recorded for "
-                 f"{_plural(n, 'analysis run', 'analysis runs')} (made before ReTrace recorded "
-                 "it).")
-    if not (cov["roles_not_run"] or any(r["paused"] for r in cov["roles_run"])
-            or cov["servers_not_connected"] or cov["delegations_without_server_record"]):
-        L.append("- All planned analysis activities ran with their tools available.")
+        for r in cov["roles_run"]:
+            if r["paused"]:
+                L.append(f"- {_role_label(r['role'])} was started but did not finish: it was "
+                         "waiting for an operator action."
+                         + (f" Role `{_ident(r['role'], 40) or '?'}`." if handoff else ""))
+        for s in cov["servers_not_connected"]:
+            role = _role_label(s["role"])
+            L.append(_not_connected_line(s, "delegations", role[:1].lower() + role[1:])
+                     + (f" Role `{_ident(s['role'], 40) or '?'}`, server "
+                        f"`{_ident(s['server'], 40) or '?'}`." if handoff else ""))
+        if cov["delegations_without_server_record"]:
+            n = cov["delegations_without_server_record"]
+            L.append("- Tool availability is not recorded for "
+                     f"{_plural(n, 'analysis run', 'analysis runs')} (made before ReTrace "
+                     "recorded it).")
+    of_single = ("the single-agent analysis"
+                 + (f" (the last {cov['single_runs']} on record)"
+                    if cov.get("single_runs_trimmed") else ""))
+    for s in single:
+        L.append(_not_connected_line(s, "runs", of_single)
+                 + (f" Server `{_ident(s['server'], 40) or '?'}`." if handoff else ""))
+    if unrecorded:
+        L.append("- Tool availability is not recorded for the single-agent analysis runs of "
+                 "this project (made before ReTrace recorded it): which tools they had is not "
+                 "known.")
+    for r in gated:
+        L.append(_approval_line(r, handoff))
+    if not (_team_limited(cov) or single or unrecorded or gated):
+        L.append("- All planned analysis activities ran with their tools available."
+                 if team_mode else
+                 "- Every analysis tool was available to the single-agent analysis runs on "
+                 "record.")
     if handoff:
         L.append("- How this is counted: a delegation to a role is refused, and leaves no role "
                  "report, when none of the role's servers is connected; such a role is listed "
-                 "as not performed. Single-agent runs record no role reports, so no limit is "
-                 "stated for them.")
+                 "as not performed. A single-agent run records the state of every catalogued "
+                 "server when it starts. A call that needed the operator's approval and did "
+                 "not run (denied, unanswered, not asked again after denials, changed after "
+                 "approval, or refused in a static project) is counted from ReTrace's own "
+                 "investigation log.")
     return L + [""]
 
 
@@ -2774,6 +3012,7 @@ class _Snapshot:
         self.investigation_log = list(getattr(session, "investigation_log", None) or [])
         self.llm_usage = list(getattr(session, "llm_usage", None) or [])
         self.messages = list(getattr(session, "messages", None) or [])
+        self.agent_runs = list(getattr(session, "agent_runs", None) or [])
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._session, name)

@@ -336,6 +336,11 @@ severity, and its CVSS vector.
   - SARIF (W3-6): an analyst-rejected finding should be emitted with a `suppressions` entry
     (`kind: "external"`, `status: "accepted"`, `justification`: the analyst's reason), not
     dropped; an accepted one as a normal result carrying the decision in `properties`.
+    Done (reporting follow-ups, 2026-12): `report_pt._analyst_rejected` findings are
+    `kind: "review"`, `level: "none"` results under the rule class `ruled-out-by-analyst`, with
+    no severity or CVSS and the analyst's reason (masked on the view, inert) as the message and
+    the justification; every result carries `properties.analyst_decision`. A REJECTED finding
+    no analyst decided (a writer's own) is still listed under `refuted_hypotheses` only.
 - Not done, on purpose: an analyst-evidence record type. The cap on an analyst's own CONFIRMED
   comes from the bound on author-written source->sink (Consequences), not from a missing record
   type; pasted output can already be recorded through the bridge (`manual:<label>`, never
