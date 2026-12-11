@@ -223,3 +223,192 @@ def test_retrace_s_own_notes_still_reach_the_stream(monkeypatch):
     s = Session(name="steps")
     events = _drain(_turn(s, _Chatty(), "single", monkeypatch, live=True))
     assert any("step limit reached" in t for t in _shown(events))
+
+
+# --------------------------------------------------------------------------- fix round
+def test_a_pause_never_shows_the_models_secret_in_the_chat(monkeypatch):
+    """M1: the chat message a pause writes is built from the redacted, capped reason and plan
+    the pause record keeps, for both kinds of pause."""
+    monkeypatch.setattr(config, "SAFETY_MODE", "autonomous")
+    for kind in ("operator_action", "process_ended"):
+        s = Session(name="pause")
+        s.mode = "dynamic"
+        events = []
+
+        async def emit(k, **data):
+            events.append({"kind": k, **data})
+
+        s.emit = emit
+        host = _Host()
+        args = {"reason": f"log in with password={SECRET} first", "kind": kind,
+                "next_plan": f"retry with api_key={SECRET} and read the compare"}
+        for n in range(2):                  # an unconfirmed exit pauses on the second claim
+            asyncio.run(agent._dispatch(s, host, ToolRegistry(host),
+                                        ToolCall(f"w{n}", "wait_for_reload", dict(args))))
+            if s.awaiting_reload:
+                break
+        assert s.awaiting_reload, kind
+        (shown,) = _shown(events)
+        assert "password=[REDACTED" in shown and "api_key=[REDACTED" in shown, shown
+        assert SECRET not in json.dumps(events, default=str), kind
+        (pause,) = [e for e in events if e["kind"] == "awaiting_reload"]
+        assert pause["reason"] in shown and pause["next_plan"] in shown
+
+
+def test_a_stopped_step_shows_nothing_after_the_stream_is_closed(monkeypatch):
+    """L2: /api/stop closes the turn on the stream (stopped, done) before the cancelled task
+    unwinds; the text the stopped call had streamed is dropped, so nothing follows `done`."""
+    class _Slow:
+        available = True
+
+        def __init__(self):
+            self.streaming = None
+
+        async def run(self, system, messages, tools, delta):
+            await _stream(delta, SINGLE_CHUNKS)
+            self.streaming.set()
+            await asyncio.sleep(3600)
+
+    monkeypatch.setattr(config, "FINDING_AUTHORITY", "llm")
+    llm = _Slow()
+    monkeypatch.setattr(agent, "get_llm", lambda route=None: llm)
+    s = Session(name="stop")
+    host = _Host()
+
+    async def scenario():
+        llm.streaming = asyncio.Event()
+        q = s.subscribe()
+        task = asyncio.create_task(agent.run_turn(s, host=host, registry=ToolRegistry(host),
+                                                  user_text="Assess", agent_mode="single"))
+        s.task = task
+        await llm.streaming.wait()
+        # What /api/stop does: cancel, then close the turn on the stream at once.
+        task.cancel()
+        await s.emit("stopped", turn_cancelled=True)
+        await s.emit("done")
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return _drain(q)
+
+    events = asyncio.run(scenario())
+    kinds = [e["kind"] for e in events]
+    # No model text after the stream was closed (nor before: the stopped call's text is dropped).
+    assert "assistant_delta" not in kinds, kinds
+    assert "assistant_end" not in kinds[kinds.index("stopped"):], kinds
+    assert SECRET not in json.dumps(events, default=str)
+
+
+def test_a_message_the_redaction_fails_on_is_withheld(monkeypatch, caplog):
+    """L1: the transcript never serves a message raw because its redaction raised; it serves
+    and keeps a fixed placeholder, and the log names the exception class only."""
+    from reforge import server
+
+    s = Session(name="withheld")
+    s.messages = [{"role": "user", "content": "Assess"},
+                  {"role": "assistant", "text": f"Found password={SECRET} in the dialog."}]
+    calls = []
+
+    def boom(text, session=None):
+        calls.append(1)
+        raise ValueError(f"cannot handle {text}")
+
+    monkeypatch.setattr(agent, "_evidence_redact", boom)
+    with caplog.at_level("WARNING", logger="reforge"):
+        items = server._transcript(s)
+    (msg,) = [it for it in items if it["t"] == "assistant"]
+    assert msg["text"] == server.WITHHELD_MESSAGE
+    assert SECRET not in caplog.text and "ValueError" in caplog.text
+    assert server._transcript(s) == items and len(calls) == 1      # the placeholder is kept
+
+
+def test_a_secret_added_in_settings_is_masked_in_a_transcript_already_served(monkeypatch):
+    """L3: the memo is keyed by the redaction's inputs too, so a key the analyst adds in
+    settings is masked in messages served before it was added."""
+    from reforge import server
+
+    value = "Zq9rTv7Lm2Kx"
+    monkeypatch.setattr(config, "LOCAL_API_KEY", "")
+    s = Session(name="settings")
+    s.messages = [{"role": "assistant", "text": f"The server answered {value} to the probe."}]
+    (before,) = server._transcript(s)
+    assert value in before["text"]
+    monkeypatch.setattr(config, "LOCAL_API_KEY", value)
+    (after,) = server._transcript(s)
+    assert value not in after["text"] and "[REDACTED]" in after["text"]
+
+
+def test_the_redacted_text_memo_is_a_bounded_lru(monkeypatch):
+    """L4: at most `_REDACTED_MEMO_MAX` entries per project; the least recently served goes."""
+    from reforge import server
+
+    monkeypatch.setattr(server, "_REDACTED_MEMO_MAX", 2)
+    real, calls = agent._evidence_redact, []
+
+    def counting(text, session=None):
+        calls.append(text)
+        return real(text, session)
+
+    monkeypatch.setattr(agent, "_evidence_redact", counting)
+    s = Session(name="lru")
+    for text in ("first", "second", "first", "third"):
+        server._assistant_text(text, s)
+    assert calls == ["first", "second", "third"]            # "first" was served from the memo
+    assert len(s.__dict__["_redacted_memo"]) == 2
+    server._assistant_text("first", s)                      # used recently: still kept
+    server._assistant_text("second", s)                     # least recently used: dropped
+    assert calls == ["first", "second", "third", "second"]
+
+
+class _SecretArgsLLM:
+    """Decompiles a function named after a credential, then tries to delegate (refused in
+    single mode), then finishes."""
+    available = True
+
+    async def run(self, system, messages, tools, delta):
+        done = sum(1 for m in messages if m.get("role") == "tool")
+        if done == 0:
+            return TurnResult(tool_calls=[ToolCall("a0", "ghidra__decompile_function",
+                                                   {"name": f"password={SECRET}"})])
+        if done == 1:
+            return TurnResult(tool_calls=[ToolCall("a1", "delegate", {
+                "role": "static", "task": f"check api_key={SECRET}"})])
+        return TurnResult(text="Done.")
+
+
+def test_tool_call_arguments_are_redacted_for_display_only(monkeypatch):
+    """R1: the `tool_call` event and the transcript's tool card show the arguments redacted;
+    the tool receives them, and the model's history keeps them, as the model wrote them."""
+    from reforge import server
+
+    received = []
+
+    class _Recording(_Host):
+        async def call(self, qualified, args):
+            received.append(dict(args))
+            return await super().call(qualified, args)
+
+    monkeypatch.setattr(config, "FINDING_AUTHORITY", "llm")
+    monkeypatch.setattr(agent, "get_llm", lambda route=None: _SecretArgsLLM())
+    s = Session(name="args")
+    host = _Recording()
+    q = s.subscribe()
+    asyncio.run(agent.run_turn(s, host=host, registry=ToolRegistry(host), user_text="Assess",
+                               agent_mode="single"))
+    events = _drain(q)
+    calls = {e["tool"]: e["args"] for e in events if e["kind"] == "tool_call"}
+    assert calls["ghidra__decompile_function"]["name"].startswith("password=[REDACTED")
+    assert calls["delegate"]["task"].startswith("check api_key=[REDACTED")
+    assert SECRET not in json.dumps(events, default=str)
+    assert received == [{"name": f"password={SECRET}"}]
+    # The SPA's transcript draws the delegation as a role item, the harness's as a tool card.
+    for roles in (True, False):
+        items = server._transcript(s, roles=roles)
+        cards = {it["tool"]: it["args"] for it in items if it["t"] == "tool"}
+        assert cards["ghidra__decompile_function"]["name"].startswith("password=[REDACTED")
+        delegated = (cards["delegate"] if not roles else
+                     next(it for it in items if it["t"] == "role"))
+        assert delegated["task"].startswith("check api_key=[REDACTED")
+        assert SECRET not in json.dumps(items, default=str)
+    stored = [tc["input"] for m in s.messages if m.get("role") == "assistant"
+              for tc in m.get("tool_calls") or []]
+    assert {"name": f"password={SECRET}"} in stored
