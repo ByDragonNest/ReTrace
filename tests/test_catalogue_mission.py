@@ -135,12 +135,15 @@ def test_tools_that_execute_are_dynamic_execution_and_gated_outside_autonomous()
 def test_the_shipped_catalogue_resolves_from_any_working_directory(monkeypatch, tmp_path):
     """Measured before W2-10: 0 of 9 resolved from another directory."""
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(mcp_host.shutil, "which", lambda c: None)
+    monkeypatch.setattr(mcp_host.shutil, "which", lambda c, *a, **k: None)
     for name, spec in CATALOGUE.items():
         command, args = mcp_host.resolve_stdio_command(spec)
         assert command == sys.executable, name
-        assert Path(args[0]).is_absolute() and Path(args[0]).is_file(), (name, args[0])
-        assert Path(args[0]).parent == ROOT / "servers"
+        # The host's command line for a bundled server: `-s`, then the resolved script.
+        assert args[0] == "-s", (name, args)
+        script = Path(args[1])
+        assert script.is_absolute() and script.is_file(), (name, args[1])
+        assert script.parent == ROOT / "servers"
 
 
 # --------------------------------------------------------------------------- reach and build_cfg
