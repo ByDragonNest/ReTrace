@@ -3274,7 +3274,8 @@ async def evidence_raw(pid: str, eid: str, request: Request):
 
 @app.get("/api/tools")
 async def list_tools(q: str = "", phase: str = "", server: str = "", risk_class: str = ""):
-    """Search the tool catalog with hybrid retrieval. Returns tool metadata + risk/cost/tags."""
+    """Search the tool catalog with hybrid retrieval. Returns tool metadata + risk/cost/tags.
+    A `q` made of function words only ("the", "to", "what is") matches nothing and returns no tool."""
     from .tool_registry import ToolRegistry as _TR
     reg = _TR(_require_host())
     if q:

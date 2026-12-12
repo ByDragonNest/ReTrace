@@ -27,7 +27,7 @@ from pydantic import ValidationError
 
 from reforge import config, intent, mcp_host, mcp_manifest
 from reforge.mcp_host import ToolInfo, tool_meta
-from reforge.tool_registry import ALWAYS_ON_RE, ToolRegistry
+from reforge.tool_registry import _FUNCTION_WORDS, _PHASE_HINTS, ALWAYS_ON_RE, ToolRegistry
 
 ROOT = Path(__file__).resolve().parent.parent
 SHIPPED = json.loads((ROOT / "reforge" / "mcp.servers.default.json")
@@ -287,6 +287,69 @@ def test_list_imports_preloads_the_sink_classified_import_list(live_registry):
                   if ALWAYS_ON_RE.match(q.partition("__")[2]) and q.partition("__")[2]
                   not in query.replace(" ", "_")]
         assert wasted == [], (query, wasted)
+
+
+@pytest.mark.parametrize("phase", sorted(_PHASE_HINTS))
+def test_no_preload_query_returns_a_tool_on_the_phase_boost_alone(live_registry, phase):
+    """Every tool a preload query returns, in any phase, matches one of the query's words in its
+    name, tags or description (tests/test_tool_search_admission.py): the phase boost reorders,
+    it does not fill a small model's capped list with the phase's tools. A function word ("to")
+    admits nothing, so it does not count here either."""
+    by_name = {i.qualified: i for i in live_registry.host.catalog()}
+    for query in sorted(set(FIRST) | {"step run"}):
+        words = [w for w in query.split() if w not in _FUNCTION_WORDS]
+        assert words, query
+        for q in live_registry.search(query, 20, phase=phase):
+            i = by_name[q]
+            text = " ".join([i.name, " ".join(i.tags), i.description]).lower()
+            assert any(w in text for w in words), (phase, query, q)
+
+
+@pytest.mark.parametrize("phase", ["", "triage", "exploitability"])
+@pytest.mark.parametrize("query, first", [
+    ("xrefs to", "ghidra__get_xrefs_to"),
+    ("xrefs from", "ghidra__get_xrefs_from"),
+    ("step over", "x64dbg__DebugStepOver"),
+    ("step out", "x64dbg__DebugStepOut"),
+    ("step in", "x64dbg__DebugStepIn"),
+    ("paths to sink", "reach__paths_to_sink"),
+])
+def test_a_function_word_that_is_a_name_segment_still_tells_siblings_apart(live_registry, query,
+                                                                            first, phase):
+    """A function word admits no tool, but as a whole segment of a tool's name ("to" in
+    `get_xrefs_to`, "over" in `DebugStepOver`) it adds the name weight: the sibling it names
+    ranks first. Never as a substring: "in" is inside "BreakAndInspect" and adds nothing there."""
+    hits = live_registry.search(query, 2, phase=phase)
+    assert hits[0] == first, hits
+    if query == "paths to sink" and phase != "exploitability":
+        # In exploitability the phase boost puts frida's trace_sinks (a "sink" match) second,
+        # as it does on main: a boost may reorder matching tools.
+        assert hits == ["reach__paths_to_sink", "reach__paths_to_address"]
+    if query == "xrefs to":
+        assert hits == ["ghidra__get_xrefs_to", "ghidra__get_xrefs_from"]
+
+
+@pytest.mark.parametrize("server, expect", [
+    ("tshark", ["tshark__transport_security_audit"]),
+    ("winsec", ["winsec__acl_audit", "winsec__install_dir_audit", "winsec__service_audit",
+                "winsec__dll_hijack_candidates", "winsec__signature_check",
+                "winsec__full_deployment_audit"]),
+])
+def test_the_parse_artifact_follow_up_loads_the_servers_own_tools(live_registry, server, expect):
+    """After parse_artifact hands a server a file, its tools are loaded. Searched by the server's
+    name alone, "winsec" matched a procmon tool and "tshark" nothing; now the search stays inside
+    the server and, with no keyword hit, falls back to the server's own tools, bounded."""
+    from reforge import agent
+    assert live_registry.search(server, 6, server=server, phase="") == []
+    assert agent.follow_up_tools(live_registry, server) == expect
+    assert agent.follow_up_tools(live_registry, server, limit=1) == expect[:1]
+
+
+def test_the_procmon_follow_up_still_comes_from_its_name_match(live_registry):
+    from reforge import agent
+    hits = agent.follow_up_tools(live_registry, "procmon")
+    assert len(hits) == 6 and all(q.startswith("procmon__") for q in hits)
+    assert "procmon__procmon_load_xml" in hits
 
 
 @pytest.mark.parametrize("query, first", [
