@@ -258,7 +258,10 @@
       "name": "MemoryWrite",
       "risk_class": "write_or_patch",
       "capability": "Write memory using enhanced Script API",
-      "cost": "medium"
+      "cost": "medium",
+      "payload_args": [
+        "data"
+      ]
     },
     {
       "name": "MiscParseExpression",
@@ -374,7 +377,10 @@
       "name": "RegisterSet",
       "risk_class": "write_or_patch",
       "capability": "Sets a register of the debuggee to a new value.",
-      "cost": "medium"
+      "cost": "medium",
+      "payload_args": [
+        "value"
+      ]
     },
     {
       "name": "SetHardwareBreakpoint",

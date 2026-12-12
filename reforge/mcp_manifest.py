@@ -138,6 +138,15 @@ class ToolDeclaration(BaseModel):
                     "its signing identity, and nothing else: no other argument, and never the "
                     "project's target as a stand-in. Undeclared: the card says ReTrace cannot "
                     "tell which file runs, and shows no hash.")
+    payload_args: List[str] = Field(
+        default_factory=list,
+        description="Input properties that are text the call executes or writes into the "
+                    "target: an argument template (fuzz's `args_template`), bytes to write "
+                    "(x64dbg's `MemoryWrite.data`), a register value (`RegisterSet.value`). The "
+                    "approval card shows each exactly as written, on its own row, never "
+                    "redacted: redaction masks from a secret to the end of a value, so a masked "
+                    "argument line would hide what runs after the secret. Names that are always "
+                    "payloads (`agent.APPROVAL_PAYLOAD_KEYS`) need no declaration.")
     spawn_flag_arg: Optional[str] = Field(
         None,
         description="A boolean input property that, when false, makes `run_file_arg` a running "
@@ -367,6 +376,7 @@ class ManifestRegistry:
             "timeout_seconds": declared.timeout_seconds,
             "run_file_arg": declared.run_file_arg,
             "spawn_flag_arg": declared.spawn_flag_arg,
+            "payload_args": list(declared.payload_args),
             "scoped_output": declared.scoped_output,
         }
 

@@ -287,6 +287,118 @@ def test_the_payload_keys_are_the_spas():
     assert {"command", "cmd"} <= spa
 
 
+# Security review follow-up: arguments that execute or write, under names the list did not have.
+# fuzz's `args_template` ("--password=x --wipe @@") was shown as "--password=[REDACTED]", hiding
+# the trailing arguments; x64dbg's MemoryWrite `data` and RegisterSet `value` the same. The
+# manifests declare them (`payload_args`); `args_template` is on the name list too.
+DECLARED_PAYLOADS = {
+    "fuzz__triage_crash": ("args_template", f"--password={SECRET} --wipe-db @@"),
+    "fuzz__dedup_crashes": ("args_template", f"-k token={SECRET} --exec /bin/sh @@"),
+    "x64dbg__MemoryWrite": ("data", f"password={SECRET} 90909090CC"),
+    "x64dbg__RegisterSet": ("value", f"secret: {SECRET} 0x41414141"),
+}
+
+
+def test_the_manifests_declare_the_executing_arguments():
+    assert policy.resolve_risk("fuzz__triage_crash")["payload_args"] == ["args_template"]
+    assert policy.resolve_risk("fuzz__dedup_crashes")["payload_args"] == ["args_template"]
+    assert policy.resolve_risk("x64dbg__MemoryWrite")["payload_args"] == ["data"]
+    assert policy.resolve_risk("x64dbg__RegisterSet")["payload_args"] == ["value"]
+    assert agent.declared_payload_args("x64dbg__MemoryWrite") == ["data"]
+    # Already a payload by name: not repeated as a declaration.
+    assert agent.declared_payload_args("fuzz__triage_crash") == []
+    assert agent.declared_payload_args("ghidra__decompile_function") == []
+
+
+@pytest.mark.parametrize("tool", sorted(DECLARED_PAYLOADS))
+def test_the_card_shows_a_declared_executing_argument_in_full(env, tool):
+    key, payload = DECLARED_PAYLOADS[tool]
+    s = _session(env)
+    host = ap.Host(names=(tool,))
+    props = {k: {} for k in (key, "binary", "crash_file", "crashes_dir", "addr", "register",
+                             "name")}
+    host.tools[tool].schema = {"type": "object", "properties": props}
+    raw = {key: payload, "name": f"token={SECRET}"}
+    if tool.startswith("fuzz__"):
+        raw["binary"] = s.target_path
+    out, info, view = _ask(s, host, tool, raw)
+    assert out.get("denied") and host.calls == [], out
+    card = next(e for e in _drain(s) if e["kind"] == "awaiting_approval")
+    for shown in (card["args"], info["args"], view["approvals"][0]["args"]):
+        assert shown[key] == payload                           # every character that would run
+        assert shown["name"].startswith("token=[REDACTED") and SECRET not in shown["name"]
+    declared = agent.declared_payload_args(tool)
+    assert card.get("payload_keys", []) == declared
+    assert view["approvals"][0].get("payload_keys", []) == declared
+
+
+def test_a_generic_name_is_a_payload_only_for_the_tool_that_declares_it(env):
+    s = Session("dddd11112222", "card")
+    raw = {"value": f"password={SECRET} tail", "args_template": f"--password={SECRET} --wipe @@"}
+    shown = agent.approval_card_args(raw, s, None)
+    assert shown["value"].startswith("password=[REDACTED")    # no declaration: redacted
+    assert SECRET not in shown["value"]
+    assert shown["args_template"] == raw["args_template"]     # on the name list
+    shown = agent.approval_card_args(raw, s, None, payload_keys=["value"])
+    assert shown == raw
+
+
+def test_every_declared_payload_names_a_parameter_of_its_server_tool():
+    import ast as _ast
+    from pathlib import Path
+
+    root = Path(agent.__file__).resolve().parent.parent
+    checked = 0
+    for mpath in sorted((root / "reforge" / "manifests").glob("*.json")):
+        manifest = json.loads(mpath.read_text(encoding="utf-8"))
+        tools = [t for t in manifest.get("tools", []) if t.get("payload_args")]
+        if not tools:
+            continue
+        server = manifest["server"]
+        source = next(c for c in (root / "servers" / f"{server}_mcp.py",
+                                  root / "servers" / f"{server}.py") if c.is_file())
+        funcs = {f.name: f for f in _ast.walk(_ast.parse(source.read_text(encoding="utf-8")))
+                 if isinstance(f, (_ast.FunctionDef, _ast.AsyncFunctionDef))}
+        for tool in tools:
+            params = {a.arg for a in funcs[tool["name"]].args.args
+                      + funcs[tool["name"]].args.kwonlyargs}
+            for key in tool["payload_args"]:
+                assert key in params, (server, tool["name"], key)
+                checked += 1
+    assert checked >= 4
+
+
+def test_the_spa_gives_a_declared_payload_its_own_row():
+    import shutil
+    import subprocess
+
+    import test_content_logs_scope_and_approvals as H
+
+    if shutil.which("node") is None:
+        pytest.skip("node is not installed")
+    prelude = "\n".join([H._js_const("const APPROVAL_COMMAND_LONG"),
+                         H._js_function("approvalCommand"),
+                         H._js_const("const APPROVAL_PAYLOAD_KEYS"),
+                         H._js_function("approvalPayloads")])
+    script = prelude + """
+const out = {
+  mem: approvalPayloads("x64dbg__MemoryWrite", {addr: "0x1000", data: "9090CC"}, ["data"]),
+  reg: approvalPayloads("x64dbg__RegisterSet", {register: "rip", value: "0x41"}, ["value"]),
+  undeclared: approvalPayloads("x64dbg__RegisterSet", {register: "rip", value: "0x41"}),
+  fuzz: approvalPayloads("fuzz__triage_crash", {binary: "a", args_template: "-x @@"}),
+};
+process.stdout.write(JSON.stringify(out));
+"""
+    res = subprocess.run([shutil.which("node"), "-e", script], capture_output=True, text=True,
+                         timeout=30)
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    assert out["mem"] == [{"label": "Data", "text": "9090CC", "long": False}]
+    assert out["reg"] == [{"label": "Value", "text": "0x41", "long": False}]
+    assert out["undeclared"] == []
+    assert out["fuzz"] == [{"label": "Arguments", "text": "-x @@", "long": False}]
+
+
 # --------------------------------------------------------------------------- H3: fail closed
 @pytest.mark.parametrize("broken", ["approval_card_args", "redacted_args"])
 def test_a_card_that_cannot_be_redacted_is_never_shown_and_the_call_never_runs(env, monkeypatch,
