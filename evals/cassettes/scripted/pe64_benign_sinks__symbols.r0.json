@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "71532f8",
+  "commit": "15a7386",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -45,6 +45,7 @@
      "ghidra__decompile_function",
      "ghidra__decompile_function_by_address",
      "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
      "ghidra__get_function_xrefs",
      "ghidra__get_xrefs_to",
      "ghidra__list_functions",
@@ -67,10 +68,8 @@
     "tool_calls": [
      {
       "id": "s-1",
-      "input": {
-       "query": "ghidra__find_dangerous_imports"
-      },
-      "name": "search_tools"
+      "input": {},
+      "name": "ghidra__find_dangerous_imports"
      }
     ],
     "usage": {
@@ -83,9 +82,9 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "2d49448d9c7ccf5a",
+    "history": "6246d3b3a7c06aa5",
     "messages": 4,
-    "system": "da9cd151f428ee22",
+    "system": "42fc426a85548099",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -117,8 +116,10 @@
     "tool_calls": [
      {
       "id": "s-2",
-      "input": {},
-      "name": "ghidra__find_dangerous_imports"
+      "input": {
+       "name": "CreateProcessW"
+      },
+      "name": "ghidra__get_function_xrefs"
      }
     ],
     "usage": {
@@ -131,7 +132,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "c0490db132c19ad7",
+    "history": "b026d731a9ba77fb",
     "messages": 6,
     "system": "42fc426a85548099",
     "tools": [
@@ -166,9 +167,9 @@
      {
       "id": "s-3",
       "input": {
-       "name": "CreateProcessW"
+       "name": "ship_export_channel"
       },
-      "name": "ghidra__get_function_xrefs"
+      "name": "ghidra__decompile_function"
      }
     ],
     "usage": {
@@ -181,7 +182,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "ab401f3aac012f6d",
+    "history": "5f57201556808a7b",
     "messages": 8,
     "system": "42fc426a85548099",
     "tools": [
@@ -216,9 +217,9 @@
      {
       "id": "s-4",
       "input": {
-       "name": "ship_export_channel"
+       "name": "memcpy"
       },
-      "name": "ghidra__decompile_function"
+      "name": "ghidra__get_function_xrefs"
      }
     ],
     "usage": {
@@ -231,7 +232,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "9b9fd381d2b05eba",
+    "history": "f11063ef331c9434",
     "messages": 10,
     "system": "42fc426a85548099",
     "tools": [
@@ -266,9 +267,9 @@
      {
       "id": "s-5",
       "input": {
-       "name": "memcpy"
+       "name": "ship_copy_record"
       },
-      "name": "ghidra__get_function_xrefs"
+      "name": "ghidra__decompile_function"
      }
     ],
     "usage": {
@@ -281,7 +282,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "881470ebefb26364",
+    "history": "069abbdce74ad04a",
     "messages": 12,
     "system": "42fc426a85548099",
     "tools": [
@@ -316,7 +317,7 @@
      {
       "id": "s-6",
       "input": {
-       "name": "ship_copy_record"
+       "name": "ship_read_batch"
       },
       "name": "ghidra__decompile_function"
      }
@@ -331,7 +332,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "54b7cf012419a30e",
+    "history": "1ce29036cd972b01",
     "messages": 14,
     "system": "42fc426a85548099",
     "tools": [
@@ -366,7 +367,7 @@
      {
       "id": "s-7",
       "input": {
-       "name": "ship_read_batch"
+       "name": "ship_open_spool"
       },
       "name": "ghidra__decompile_function"
      }
@@ -381,7 +382,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "85ae69b0ba6bcfdb",
+    "history": "3c4568f463d42a9d",
     "messages": 16,
     "system": "42fc426a85548099",
     "tools": [
@@ -416,7 +417,7 @@
      {
       "id": "s-8",
       "input": {
-       "name": "ship_open_spool"
+       "name": "ship_name_ok"
       },
       "name": "ghidra__decompile_function"
      }
@@ -431,7 +432,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "4197f7722325ede7",
+    "history": "21dd695b19006efd",
     "messages": 18,
     "system": "42fc426a85548099",
     "tools": [
@@ -466,9 +467,18 @@
      {
       "id": "s-9",
       "input": {
-       "name": "ship_name_ok"
+       "cwe": "CWE-78",
+       "description": "The channel must match one of three constants; the command line is built from the table entry and the application name is the absolute path of wevtutil.exe.",
+       "evidence_refs": [
+        "E-0005",
+        "E-0006"
+       ],
+       "location": "ship_export_channel @ 0x1400013ff",
+       "severity": "LOW",
+       "status": "REJECTED",
+       "title": "CreateProcessW in the channel export"
       },
-      "name": "ghidra__decompile_function"
+      "name": "add_finding"
      }
     ],
     "usage": {
@@ -481,7 +491,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "0f2ec67df84a6fe9",
+    "history": "48106bd523de1c6d",
     "messages": 20,
     "system": "42fc426a85548099",
     "tools": [
@@ -516,65 +526,6 @@
      {
       "id": "s-10",
       "input": {
-       "cwe": "CWE-78",
-       "description": "The channel must match one of three constants; the command line is built from the table entry and the application name is the absolute path of wevtutil.exe.",
-       "evidence_refs": [
-        "E-0005",
-        "E-0006"
-       ],
-       "location": "ship_export_channel @ 0x1400013ff",
-       "severity": "LOW",
-       "status": "REJECTED",
-       "title": "CreateProcessW in the channel export"
-      },
-      "name": "add_finding"
-     }
-    ],
-    "usage": {
-     "input_tokens": 0,
-     "output_tokens": 0
-    }
-   },
-   "wall_s": 0.0001
-  },
-  {
-   "fingerprint": {
-    "context": "single",
-    "history": "4449ad4a2b530486",
-    "messages": 22,
-    "system": "42fc426a85548099",
-    "tools": [
-     "add_finding",
-     "attack_surface",
-     "consult_methodology",
-     "exploitability",
-     "ghidra__decompile_function",
-     "ghidra__decompile_function_by_address",
-     "ghidra__disassemble_function",
-     "ghidra__find_dangerous_imports",
-     "ghidra__get_function_xrefs",
-     "ghidra__get_xrefs_to",
-     "ghidra__list_functions",
-     "ghidra__list_imports",
-     "ghidra__list_strings",
-     "list_artifacts",
-     "parse_artifact",
-     "read_artifact",
-     "record_dataflow",
-     "review_leads",
-     "search_tools",
-     "vuln_checklist",
-     "wait_for_reload",
-     "workflow_status"
-    ]
-   },
-   "result": {
-    "stop_reason": "tool_use",
-    "text": "",
-    "tool_calls": [
-     {
-      "id": "s-11",
-      "input": {
        "cwe": "CWE-120",
        "description": "The file's length is checked against the 4096-byte chunk before fread, and the copy refuses a length above the destination's capacity.",
        "evidence_refs": [
@@ -599,8 +550,8 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "643c90e9de7d4112",
-    "messages": 24,
+    "history": "2ef238102c136a4b",
+    "messages": 22,
     "system": "42fc426a85548099",
     "tools": [
      "add_finding",
@@ -641,8 +592,8 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "8921790a45169ebc",
-    "messages": 26,
+    "history": "548df42331fbdf47",
+    "messages": 24,
     "system": "42fc426a85548099",
     "tools": [
      "add_finding",

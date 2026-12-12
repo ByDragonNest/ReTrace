@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "71532f8",
+  "commit": "15a7386",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -352,7 +352,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
@@ -482,6 +482,7 @@
      "ghidra__disassemble_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
+     "ghidra__list_strings",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -491,8 +492,7 @@
      "wait_for_reload",
      "workflow_status",
      "x64dbg__BreakAndInspect",
-     "x64dbg__BreakAtApiAndInspect",
-     "x64dbg__GetCallStack"
+     "x64dbg__BreakAtApiAndInspect"
     ]
    },
    "result": {
@@ -531,6 +531,7 @@
      "ghidra__disassemble_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
+     "ghidra__list_strings",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -540,8 +541,7 @@
      "wait_for_reload",
      "workflow_status",
      "x64dbg__BreakAndInspect",
-     "x64dbg__BreakAtApiAndInspect",
-     "x64dbg__GetCallStack"
+     "x64dbg__BreakAtApiAndInspect"
     ]
    },
    "result": {
@@ -570,7 +570,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
@@ -587,6 +587,7 @@
      "ghidra__disassemble_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
+     "ghidra__list_strings",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -596,8 +597,7 @@
      "wait_for_reload",
      "workflow_status",
      "x64dbg__BreakAndInspect",
-     "x64dbg__BreakAtApiAndInspect",
-     "x64dbg__GetCallStack"
+     "x64dbg__BreakAtApiAndInspect"
     ]
    },
    "result": {
@@ -626,6 +626,7 @@
      "ghidra__disassemble_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
+     "ghidra__list_strings",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -635,8 +636,7 @@
      "wait_for_reload",
      "workflow_status",
      "x64dbg__BreakAndInspect",
-     "x64dbg__BreakAtApiAndInspect",
-     "x64dbg__GetCallStack"
+     "x64dbg__BreakAtApiAndInspect"
     ]
    },
    "result": {
