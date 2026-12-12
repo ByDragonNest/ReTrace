@@ -1082,7 +1082,13 @@ class _Folder:
     """A confined folder held open by descriptor for a whole call (scan and apply), so every file
     is opened, created or removed relative to the folder that was checked, not by a path that
     could be swapped for a link in between. Where the platform has no folder descriptors
-    (Windows) the resolved path is used."""
+    (Windows) the resolved path is used.
+
+    Residual (rename race): the descriptor follows the FOLDER, not its path. Someone who can
+    write both inside the roots and somewhere outside them on the same file system can rename
+    the open folder (or one above it) out of the roots after `_open_confined_dir` opened it;
+    the rest of that call then lists, copies or removes files in the moved folder. No link is
+    followed and nothing outside it is touched; the next call confines the path afresh."""
 
     def __init__(self, real: str, shown: str, what: str, create: bool = False):
         self.real, self.shown, self.what, self.create = real, shown, what, create
@@ -1106,10 +1112,10 @@ class _Folder:
             self.fd = _open_confined_dir(self.real, create=self.create)
         except _LinkOnPath as e:
             raise ToolError(f"refused: the {self.what} {self.shown} cannot be reached without "
-                            "following a link: a folder on its path is a link, or was replaced "
-                            "by one after the path was checked. Nothing was read or changed. "
-                            "Pass the folder's real path; if this repeats, something is "
-                            "replacing folders in the target directory.") from e
+                            "following a link: a name on its path is a link or a file, not a "
+                            "folder, or was replaced by one after the path was checked. Nothing "
+                            "was read or changed. Pass the folder's real path; if this repeats, "
+                            "something is replacing folders in the target directory.") from e
         except OSError as e:
             doing = "create or open" if self.create else "open"
             raise ToolError(f"cannot {doing} the {self.what} {self.shown}: {e.strerror or e}. "
