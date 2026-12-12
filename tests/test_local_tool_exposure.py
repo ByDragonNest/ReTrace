@@ -21,7 +21,7 @@ import pytest
 
 from reforge import agent, config, intent, team
 from reforge.llm import ToolCall, TurnResult
-from reforge.mcp_host import ToolInfo
+from reforge.mcp_host import ToolInfo, tool_meta
 from reforge.session import Session
 from reforge.tool_registry import ToolRegistry
 
@@ -35,9 +35,9 @@ def _catalog():
     for srv in _SERVERS:
         manifest = json.loads((_PKG / "manifests" / f"{srv}.json").read_text(encoding="utf-8"))
         for t in manifest["tools"]:
-            meta = dict(tags.get(srv, {}))
-            meta["risk_class"] = t.get("risk_class") or meta.get("risk_class")
-            meta["cost"] = t.get("cost") or meta.get("cost")
+            # What MCPHost gives the tool: its manifest tags and cost where declared, the
+            # server's catalogue entry otherwise, and the server's risk-class hint.
+            meta = tool_meta(srv, t["name"], tags.get(srv, {}))
             # No argument list: the manifests do not carry the servers' schemas, so the
             # gateway walks every argument rather than refusing undeclared ones (W25-4 H1).
             infos.append(ToolInfo(srv, t["name"], t.get("capability", ""),
@@ -403,14 +403,16 @@ def test_the_static_breakpoint_search_reply_is_exact(local, monkeypatch):
     s, model = _run(monkeypatch, host, reg, mode="static",
                     script=[ToolCall("c1", "search_tools", {"query": "breakpoint"})])
     reply = _results(s)[0]["content"]
-    assert _callable_section(reply) == ["x64dbg__DebugDeleteBreakpoint", "x64dbg__DebugSetBreakpoint",
-                                        "x64dbg__DeleteHardwareBreakpoint"]
+    # Ranked with the manifests' per-tool tags (mcp_host.tool_meta): the tools that SET a
+    # breakpoint carry the `breakpoint` topic and come first; deleting one is `cleanup`.
+    assert _callable_section(reply) == ["x64dbg__DebugSetBreakpoint", "x64dbg__SetHardwareBreakpoint",
+                                        "x64dbg__DebugDeleteBreakpoint"]
     assert ("\nRemoved from your tool list to make room: ghidra__list_strings, "
             "ghidra__decompile_function_by_address, ghidra__get_function_xrefs. "
             "Search their exact names to get them back.") in reply
     # W2-16: a static project does not load the two tools that run the target; the reply says so.
     assert ("\nAlso matched, but NOT in your tool list (it holds 6 tools): "
-            "x64dbg__GetBreakpointList, x64dbg__SetHardwareBreakpoint, "
+            "x64dbg__DeleteHardwareBreakpoint, x64dbg__GetBreakpointList, "
             "x64dbg__WaitForBreak. To use one, call search_tools "
             "with its exact name as the query.") in reply
     assert reply.endswith("\nNot loaded in this static project: x64dbg__BreakAndInspect, "

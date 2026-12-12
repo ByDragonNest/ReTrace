@@ -11,7 +11,6 @@
       "name": "transport_security_audit",
       "risk_class": "sensitive_read",
       "capability": "Transport-security weaknesses in a local capture file, each with frame numbers and a CWE: cleartext credentials (CWE-523), secrets in cleartext (CWE-319), TLS below 1.2 or a broken suite negotiated (CWE-757), executables fetched over HTTP (CWE-494), cleartext application data (CWE-319). OCSP/CRL and OS connectivity probes excluded. Reads the pcap only; contacts nothing.",
-      "cost": "medium",
       "parser": true,
       "timeout_seconds": 330
     }

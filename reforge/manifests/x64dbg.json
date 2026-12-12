@@ -15,7 +15,12 @@
       "name": "BreakAndInspect",
       "risk_class": "dynamic_execution",
       "capability": "Sets a breakpoint at an address, RESUMES the debuggee until it is hit, then reads the call arguments. The target runs.",
-      "cost": "medium",
+      "tags": [
+        "breakpoint",
+        "sink",
+        "arguments",
+        "confirm"
+      ],
       "max_output_chars": 12000,
       "output_schema": {
         "type": "object",
@@ -114,151 +119,233 @@
       "name": "BreakAtApiAndInspect",
       "risk_class": "dynamic_execution",
       "capability": "Sets a breakpoint on an imported API, RESUMES the debuggee until it is called, then reads the arguments. The target runs.",
-      "cost": "medium"
+      "tags": [
+        "breakpoint",
+        "sink",
+        "api",
+        "arguments",
+        "confirm"
+      ]
     },
     {
       "name": "DebugDeleteBreakpoint",
       "risk_class": "write_or_patch",
       "capability": "Delete breakpoint at address using Script API",
-      "cost": "medium"
+      "tags": [
+        "cleanup"
+      ]
     },
     {
       "name": "DebugPause",
       "risk_class": "sensitive_read",
       "capability": "Pause execution of the debugged process using Script API",
-      "cost": "medium"
+      "tags": [
+        "pause",
+        "execution"
+      ]
     },
     {
       "name": "DebugRun",
       "risk_class": "dynamic_execution",
       "capability": "Resume execution of the debugged process using Script API",
-      "cost": "medium"
+      "tags": [
+        "run",
+        "resume",
+        "execution"
+      ]
     },
     {
       "name": "DebugSetBreakpoint",
       "risk_class": "write_or_patch",
       "capability": "Set breakpoint at address using Script API",
-      "cost": "medium"
+      "tags": [
+        "breakpoint",
+        "stop_at"
+      ]
     },
     {
       "name": "DebugStepIn",
       "risk_class": "dynamic_execution",
       "capability": "Step into the next instruction using Script API",
-      "cost": "medium"
+      "tags": [
+        "step",
+        "execution"
+      ]
     },
     {
       "name": "DebugStepOut",
       "risk_class": "dynamic_execution",
       "capability": "Step out of the current function using Script API",
-      "cost": "medium"
+      "tags": [
+        "step",
+        "execution"
+      ]
     },
     {
       "name": "DebugStepOver",
       "risk_class": "dynamic_execution",
       "capability": "Step over the next instruction using Script API",
-      "cost": "medium"
+      "tags": [
+        "step",
+        "execution"
+      ]
     },
     {
       "name": "DebugStop",
       "risk_class": "sensitive_read",
       "capability": "Stop debugging using Script API",
-      "cost": "medium"
+      "tags": [
+        "stop",
+        "execution"
+      ]
     },
     {
       "name": "DeleteHardwareBreakpoint",
       "risk_class": "write_or_patch",
       "capability": "Delete a hardware breakpoint at the specified address.",
-      "cost": "medium"
+      "tags": [
+        "cleanup",
+        "hardware"
+      ]
     },
     {
       "name": "DisasmGetInstructionRange",
       "risk_class": "sensitive_read",
       "capability": "Get disassembly of multiple instructions starting at the specified address",
-      "cost": "medium"
+      "tags": [
+        "instructions",
+        "runtime"
+      ]
     },
     {
       "name": "EnumHandles",
       "risk_class": "sensitive_read",
       "capability": "Enumerate all open handles in the debugged process.",
-      "cost": "medium"
+      "tags": [
+        "handles",
+        "files",
+        "registry"
+      ]
     },
     {
       "name": "EnumTcpConnections",
       "risk_class": "sensitive_read",
       "capability": "Enumerate all TCP connections of the debugged process.",
-      "cost": "medium"
+      "tags": [
+        "network",
+        "input_source",
+        "sockets"
+      ]
     },
     {
       "name": "ExecCommand",
       "risk_class": "dynamic_execution",
       "capability": "Execute a command in x64dbg and return its output",
-      "cost": "medium"
+      "tags": [
+        "command",
+        "script"
+      ]
     },
     {
       "name": "GetBranchDestination",
       "risk_class": "sensitive_read",
       "capability": "Get the destination address of a branch instruction (jmp, call, jcc, etc.).",
-      "cost": "medium"
+      "tags": [
+        "branch",
+        "control_flow"
+      ]
     },
     {
       "name": "GetBreakpointList",
       "risk_class": "sensitive_read",
       "capability": "Get list of all breakpoints currently set in the debugger.",
-      "cost": "medium"
+      "tags": [
+        "inventory"
+      ]
     },
     {
       "name": "GetCallStack",
       "risk_class": "sensitive_read",
       "capability": "Get the current call stack of the debugged thread.",
-      "cost": "medium"
+      "tags": [
+        "stack",
+        "call_stack",
+        "callers"
+      ]
     },
     {
       "name": "GetMemoryMap",
       "risk_class": "sensitive_read",
       "capability": "Get the full virtual memory map of the debugged process.",
-      "cost": "medium"
+      "tags": [
+        "layout",
+        "protection",
+        "aslr"
+      ]
     },
     {
       "name": "GetModuleList",
       "risk_class": "sensitive_read",
       "capability": "Get list of loaded modules.",
-      "cost": "medium"
+      "tags": [
+        "modules",
+        "aslr",
+        "base_address"
+      ]
     },
     {
       "name": "GetRegisterDump",
       "risk_class": "sensitive_read",
       "capability": "Get a complete dump of all CPU registers in one call.",
-      "cost": "medium"
+      "tags": [
+        "registers",
+        "crash_state",
+        "inspect"
+      ]
     },
     {
       "name": "GetThreadList",
       "risk_class": "sensitive_read",
       "capability": "Get list of all threads in the debugged process with detailed information.",
-      "cost": "medium"
+      "tags": [
+        "threads"
+      ]
     },
     {
       "name": "MemoryBase",
       "risk_class": "sensitive_read",
       "capability": "Find the base address and size of a module containing the given address",
-      "cost": "medium"
+      "tags": [
+        "modules",
+        "base_address"
+      ]
     },
     {
       "name": "MemoryGetProtect",
       "risk_class": "sensitive_read",
       "capability": "Get memory protection flags",
-      "cost": "medium"
+      "tags": [
+        "protection",
+        "nx"
+      ]
     },
     {
       "name": "MemoryRead",
       "risk_class": "sensitive_read",
       "capability": "Read memory using enhanced Script API",
-      "cost": "medium"
+      "tags": [
+        "memory",
+        "buffer",
+        "inspect"
+      ]
     },
     {
       "name": "MemoryWrite",
       "risk_class": "write_or_patch",
       "capability": "Write memory using enhanced Script API",
-      "cost": "medium",
+      "tags": [
+        "patch"
+      ],
       "payload_args": [
         "data"
       ]
@@ -267,31 +354,50 @@
       "name": "MiscParseExpression",
       "risk_class": "write_or_patch",
       "capability": "Evaluates an x64dbg expression. Expressions can assign registers and memory and call plugin functions, so it can change the debuggee.",
-      "cost": "medium"
+      "tags": [
+        "expression",
+        "address"
+      ]
     },
     {
       "name": "MiscRemoteGetProcAddress",
       "risk_class": "sensitive_read",
       "capability": "Get remote procedure address using Script API",
-      "cost": "medium"
+      "tags": [
+        "api",
+        "address",
+        "resolve"
+      ]
     },
     {
       "name": "PatternFindMem",
       "risk_class": "sensitive_read",
       "capability": "Find pattern in memory using Script API",
-      "cost": "medium"
+      "tags": [
+        "memory",
+        "search",
+        "pattern"
+      ]
     },
     {
       "name": "QuerySymbols",
       "risk_class": "sensitive_read",
       "capability": "Enumerate symbols for a specific module. Use GetModuleList first to discover module names.",
-      "cost": "medium"
+      "tags": [
+        "symbols",
+        "modules"
+      ]
     },
     {
       "name": "ReadCallArguments",
       "risk_class": "sensitive_read",
       "capability": "Reads the call arguments of the paused debuggee from its registers and stack. The debuggee does not run.",
-      "cost": "medium",
+      "tags": [
+        "arguments",
+        "sink",
+        "registers",
+        "stack"
+      ],
       "max_output_chars": 12000,
       "output_schema": {
         "type": "object",
@@ -365,19 +471,29 @@
       "name": "ReadStringSmart",
       "risk_class": "sensitive_read",
       "capability": "Read a string at an address: try x64dbg's own detection first, then decode raw memory as",
-      "cost": "medium"
+      "tags": [
+        "arguments",
+        "memory",
+        "utf16"
+      ]
     },
     {
       "name": "RegisterGet",
       "risk_class": "sensitive_read",
       "capability": "Get register value using Script API",
-      "cost": "medium"
+      "tags": [
+        "registers",
+        "inspect"
+      ]
     },
     {
       "name": "RegisterSet",
       "risk_class": "write_or_patch",
       "capability": "Sets a register of the debuggee to a new value.",
-      "cost": "medium",
+      "tags": [
+        "patch",
+        "cpu_state"
+      ],
       "payload_args": [
         "value"
       ]
@@ -386,31 +502,49 @@
       "name": "SetHardwareBreakpoint",
       "risk_class": "write_or_patch",
       "capability": "Set a hardware breakpoint at the specified address.",
-      "cost": "medium"
+      "tags": [
+        "breakpoint",
+        "hardware",
+        "watchpoint"
+      ]
     },
     {
       "name": "StringGetAt",
       "risk_class": "sensitive_read",
       "capability": "Retrieve the string at a given address in the debugged process.",
-      "cost": "medium"
+      "tags": [
+        "runtime",
+        "memory"
+      ]
     },
     {
       "name": "WaitForBreak",
       "risk_class": "sensitive_read",
       "capability": "Block until the debuggee is actually PAUSED (breakpoint hit), or the timeout expires.",
-      "cost": "medium"
+      "tags": [
+        "breakpoint",
+        "wait",
+        "paused"
+      ]
     },
     {
       "name": "XrefGet",
       "risk_class": "sensitive_read",
       "capability": "Get all cross-references (xrefs) TO the specified address.",
-      "cost": "medium"
+      "tags": [
+        "runtime",
+        "debuggee"
+      ]
     },
     {
       "name": "x64dbg_state",
       "risk_class": "sensitive_read",
       "capability": "Reads whether the debuggee is alive, running or paused, with its registers and threads when paused. The debuggee does not run.",
-      "cost": "medium",
+      "tags": [
+        "process-state",
+        "debuggee-liveness",
+        "paused"
+      ],
       "output_schema": {
         "type": "object",
         "required": [
@@ -473,7 +607,11 @@
       "name": "x64dbg_wait_for_exit",
       "risk_class": "sensitive_read",
       "capability": "Poll for confirmed process exit. Timeout returns state=timeout, not terminated.",
-      "cost": "medium"
+      "tags": [
+        "process-state",
+        "debuggee-liveness",
+        "exit"
+      ]
     }
   ]
 }

@@ -25,7 +25,7 @@ import pytest
 
 from reforge import agent, config, evidence, llm, prompts, team
 from reforge.llm import ToolCall, TurnResult
-from reforge.mcp_host import ToolInfo
+from reforge.mcp_host import ToolInfo, tool_meta
 from reforge.session import Session
 from reforge.tool_registry import ToolRegistry
 
@@ -41,9 +41,9 @@ def _catalog():
     for srv in _SERVERS:
         manifest = json.loads((_PKG / "manifests" / f"{srv}.json").read_text(encoding="utf-8"))
         for t in manifest["tools"]:
-            meta = dict(tags.get(srv, {}))
-            meta["risk_class"] = t.get("risk_class") or meta.get("risk_class")
-            meta["cost"] = t.get("cost") or meta.get("cost")
+            # What MCPHost gives the tool: its manifest tags and cost where declared, the
+            # server's catalogue entry otherwise, and the server's risk-class hint.
+            meta = tool_meta(srv, t["name"], tags.get(srv, {}))
             infos.append(ToolInfo(srv, t["name"], t.get("capability", ""),
                                   {"type": "object", "properties": {}}, meta))
     return infos

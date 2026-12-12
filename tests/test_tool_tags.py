@@ -1,0 +1,370 @@
+"""Per-tool search tags and cost from the manifests (`mcp_host.tool_meta`).
+
+The host used to give every tool of a server its server's catalogue `tags` and `cost`
+(reforge/mcp.servers.default.json). Search ranks a tag hit x2, so with ghidra's whole topic list
+(`imports`, `decompile`, `xref`, ...) on every ghidra tool, the triage preload query "list imports"
+ranked `list_functions` (an always-on tool, 9) above `find_dangerous_imports` (8), and a small
+local model with a two-tool budget per query lost the sink-classified import list. A manifest
+may now declare `tags` and `cost` per tool; the host uses them where declared and the server's
+values otherwise, and the eval catalogues are rendered through the same merge.
+
+The ranking tests below build the catalogue the live host builds: every bundled server's own
+advertised tools (FastMCP `list_tools()`, nothing started, nothing run), the shipped catalogue
+entry as `server_meta`, through `tool_meta`, and ask the queries the agent itself preloads with
+(`intent._INTENT_QUERIES`, the mode entries' fallback queries) under the phase a run starts in.
+"""
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import inspect
+import json
+import sys
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from reforge import config, intent, mcp_host, mcp_manifest
+from reforge.mcp_host import ToolInfo, tool_meta
+from reforge.tool_registry import ALWAYS_ON_RE, ToolRegistry
+
+ROOT = Path(__file__).resolve().parent.parent
+SHIPPED = json.loads((ROOT / "reforge" / "mcp.servers.default.json")
+                     .read_text(encoding="utf-8"))["mcpServers"]
+MANIFESTS = ROOT / "reforge" / "manifests"
+#: The servers whose vulnerability-path tools carry their own tags (every tool of each, so no
+#: tool of theirs falls back to the server's whole topic list and outranks a tagged one).
+TAGGED = ("ghidra", "x64dbg", "fuzz", "winsec", "driver")
+
+
+# --------------------------------------------------------------------------- the manifest field
+def _decl(**kw):
+    return mcp_manifest.ToolDeclaration(name="t", risk_class="safe_read", **kw)
+
+
+def test_per_tool_cost_is_optional_and_a_known_value():
+    assert _decl().cost is None                         # omitted: the server's cost stands
+    assert _decl(cost="slow").cost == "slow"
+    with pytest.raises(ValidationError, match="cost must be one of"):
+        _decl(cost="cheap")
+
+
+@pytest.mark.parametrize("tags, why", [
+    (["Sink"], "short lowercase"),
+    (["a sentence with spaces"], "short lowercase"),
+    (["x" * 33], "short lowercase"),
+    ([f"t{i}" for i in range(mcp_manifest.MAX_TOOL_TAGS + 1)], "at most"),
+    (["sink", "sink"], "duplicate"),
+])
+def test_per_tool_tags_are_short_topics(tags, why):
+    with pytest.raises(ValidationError, match=why):
+        _decl(tags=tags)
+    assert _decl(tags=["sink", "dll_hijack", "process-state"]).tags == [
+        "sink", "dll_hijack", "process-state"]
+
+
+def test_every_shipped_manifest_still_loads():
+    """An invalid manifest leaves its server unmanifested (the stricter path), silently for the
+    model: the new fields must not cost any shipped server its manifest."""
+    registry = mcp_manifest.ManifestRegistry(MANIFESTS)
+    assert registry.errors == {}
+    assert set(registry.servers()) == {p.stem for p in MANIFESTS.glob("*.json")}
+
+
+def test_the_tagged_servers_tag_every_tool():
+    registry = mcp_manifest.ManifestRegistry(MANIFESTS)
+    for server in TAGGED:
+        untagged = [t.name for t in registry.get(server).tools if not t.tags]
+        assert untagged == [], f"{server}: {untagged} would inherit the server's whole tag list"
+
+
+def test_no_per_tool_cost_contradicts_its_server_unreviewed():
+    """Only reviewed per-tool costs are declared (ghidra's: fast reads, 240 s walkers medium; the
+    in-process builtin and retrace). Every other server's per-tool "medium" was a default nobody
+    chose, and honoured it would have taken `slow` off reach's 900 s CFG build."""
+    for path in sorted(MANIFESTS.glob("*.json")):
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        if manifest["server"] in ("ghidra", "builtin", "retrace"):
+            continue
+        declared = [t["name"] for t in manifest["tools"] if "cost" in t]
+        assert declared == [], f"{path.name}: {declared}"
+
+
+# --------------------------------------------------------------------------- the host merge
+def test_declared_tags_and_cost_replace_the_servers_and_the_hint_stays_the_servers():
+    meta = tool_meta("ghidra", "find_dangerous_imports", SHIPPED["ghidra"])
+    info = ToolInfo("ghidra", "find_dangerous_imports", "", {}, server_meta=meta)
+    assert info.tags[:2] == ["imports", "sink"]
+    assert info.cost == "fast"                                   # ghidra's reviewed value
+    assert info.server_tags == SHIPPED["ghidra"]["tags"]         # what kind of server it is
+    assert info.risk_class == SHIPPED["ghidra"]["risk_class"]    # the catalogue hint, unchanged
+    # list_functions no longer carries "imports" just because its server does.
+    lf = ToolInfo("ghidra", "list_functions", "", {},
+                  server_meta=tool_meta("ghidra", "list_functions", SHIPPED["ghidra"]))
+    assert "imports" not in lf.tags
+
+
+def test_an_undeclared_tag_or_cost_falls_back_to_the_server():
+    # reach declares no per-tool tags or cost: its tools keep the server's (`slow` included).
+    info = ToolInfo("reach", "build_cfg", "", {},
+                    server_meta=tool_meta("reach", "build_cfg", SHIPPED["reach"]))
+    assert (info.tags, info.cost) == (SHIPPED["reach"]["tags"], "slow")
+    # x64dbg tags every tool but declares no cost: the server's `high`.
+    x = ToolInfo("x64dbg", "MemoryRead", "", {},
+                 server_meta=tool_meta("x64dbg", "MemoryRead", SHIPPED["x64dbg"]))
+    assert x.cost == SHIPPED["x64dbg"]["cost"] and x.tags[0] == "memory"
+    # A tool the manifest does not declare, and a server with no manifest: the server's values.
+    for server, tool in (("ghidra", "not_a_tool"), ("operator_server", "anything")):
+        spec = {"tags": ["mine"], "cost": "fast", "risk_class": "network"}
+        info = ToolInfo(server, tool, "", {}, server_meta=tool_meta(server, tool, spec))
+        assert (info.tags, info.cost, info.risk_class) == (["mine"], "fast", "network")
+
+
+def test_an_unreadable_manifest_registry_declares_nothing(monkeypatch):
+    def boom():
+        raise RuntimeError("unreadable")
+    monkeypatch.setattr(mcp_manifest, "registry", boom)
+    meta = tool_meta("ghidra", "list_functions", SHIPPED["ghidra"])
+    assert meta["tags"] == SHIPPED["ghidra"]["tags"] and meta["cost"] == SHIPPED["ghidra"]["cost"]
+
+
+def test_operator_added_tags_are_kept_after_the_tools_own():
+    """An operator's catalogue that adds a topic to a shipped server (`huge_binary`, a client's
+    product name) still finds every tool by it; the shipped topics stay replaced."""
+    spec = dict(SHIPPED["ghidra"], tags=list(SHIPPED["ghidra"]["tags"]) + ["clientx", "sink"])
+    meta = tool_meta("ghidra", "find_dangerous_imports", spec)
+    declared = mcp_manifest.registry().get("ghidra").tool("find_dangerous_imports").tags
+    assert meta["tags"] == list(declared) + ["clientx"]          # `sink` is declared already
+    assert meta["server_tags"] == spec["tags"]
+    # The shipped entry adds nothing.
+    assert tool_meta("ghidra", "find_dangerous_imports", SHIPPED["ghidra"])["tags"] == list(declared)
+
+
+@pytest.mark.parametrize("operator_cost, want", [
+    (None, "fast"),          # the shipped cost: the manifest's reviewed value
+    ("slow", "slow"),        # a huge binary: the operator's slower cost wins on every tool
+    ("high", "high"),
+    ("fast", "fast"),        # an override faster than the manifest never makes a tool faster
+])
+def test_an_operators_slower_server_cost_wins_over_the_manifests(operator_cost, want):
+    spec = dict(SHIPPED["ghidra"])
+    if operator_cost:
+        spec["cost"] = operator_cost
+    info = ToolInfo("ghidra", "decompile_function", "", {},
+                    server_meta=tool_meta("ghidra", "decompile_function", spec))
+    assert info.cost == want
+    # decompile_callers declares `medium`: an operator's `fast` leaves it medium.
+    if operator_cost == "fast":
+        assert tool_meta("ghidra", "decompile_callers", spec)["cost"] == "medium"
+
+
+def test_the_live_host_builds_every_tool_through_the_merge():
+    """The connection that lists a server's tools is the one place a live ToolInfo is made."""
+    source = inspect.getsource(mcp_host._Connection._run)
+    assert "server_meta=tool_meta(self.name, t.name, self.spec)" in source
+
+
+def test_the_metadata_reports_the_server_tags_the_mode_preload_matches():
+    """`agent.resolve_mode_tools` lands a fallback only on a server carrying the entry's tag (a
+    decompiler entry on a decompiler server): that is the server's tag, not the tool's topic."""
+    from reforge import agent
+
+    infos = [ToolInfo("ghidra", n, "", {}, server_meta=tool_meta("ghidra", n, SHIPPED["ghidra"]))
+             for n in ("list_imports", "list_strings")]
+
+    class Host:
+        tools = {i.qualified: i for i in infos}
+
+        def catalog(self):
+            return infos
+
+    rows = {r["qualified"]: r for r in ToolRegistry(Host()).metadata_summary()}
+    row = rows["ghidra__list_strings"]
+    assert row["server_tags"] == SHIPPED["ghidra"]["tags"] and row["tags"] != row["server_tags"]
+    assert agent._server_tags(row) == SHIPPED["ghidra"]["tags"]
+    assert agent._server_tags({"tags": ["x"]}) == ["x"]          # a registry without the split
+
+
+# --------------------------------------------------------------------------- the ranking
+def _advertised(server: str):
+    path = ROOT / SHIPPED[server]["args"][0]
+    if str(path.parent) not in sys.path:
+        sys.path.insert(0, str(path.parent))                     # the servers import siblings
+    spec = importlib.util.spec_from_file_location(f"_retrace_tags_{server}", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return asyncio.run(module.mcp.list_tools())
+
+
+@pytest.fixture(scope="module")
+def live_registry():
+    pytest.importorskip("mcp.server.fastmcp")
+    infos, skipped = [], []
+    for server, entry in SHIPPED.items():
+        try:
+            tools = _advertised(server)
+        except ImportError:                       # an optional dependency (angr, frida)
+            skipped.append(server)
+            continue
+        for t in tools:
+            infos.append(ToolInfo(server, t.name, t.description or "", dict(t.inputSchema or {}),
+                                  server_meta=tool_meta(server, t.name, entry)))
+    assert not {"ghidra", "x64dbg", "procmon", "tshark", "winsec", "driver"} & set(skipped)
+
+    class Host:
+        tools = {i.qualified: i for i in infos}
+
+        def catalog(self):
+            return infos
+
+    return ToolRegistry(Host())
+
+
+#: The preload queries the agent asks (`intent._INTENT_QUERIES`, and each mode entry's fallback
+#: query in `intent._MODE_TOOLS`), with the tool each must rank first.
+FIRST = {
+    "list imports": "ghidra__list_imports",
+    "list functions": "ghidra__list_functions",
+    "decompile function": "ghidra__decompile_function",
+    "cross references xref": "ghidra__get_xrefs_to",
+    "disassemble": "ghidra__disassemble_function",
+    "strings": "ghidra__list_strings",
+    "string references xref": "ghidra__string_uses",
+    "references to address xref": "ghidra__get_xrefs_to",
+    "list strings": "ghidra__list_strings",
+    "breakpoint": "x64dbg__DebugSetBreakpoint",
+    "registers memory": "x64dbg__MemoryRead",
+    "call arguments": "x64dbg__ReadCallArguments",
+    "read call arguments": "x64dbg__ReadCallArguments",
+    "debuggee state": "x64dbg__x64dbg_state",
+    "breakpoint api inspect": "x64dbg__BreakAtApiAndInspect",
+    "breakpoint address inspect": "x64dbg__BreakAndInspect",
+    "procmon load xml": "procmon__procmon_load_xml",
+    "procmon events": "procmon__procmon_query_events",
+    "procmon behavior": "procmon__procmon_behavior_summary",
+    "pcap traffic": "tshark__transport_security_audit",
+    "transport security audit": "tshark__transport_security_audit",
+    "cleartext tls": "tshark__transport_security_audit",
+}
+
+
+def test_every_preload_query_is_covered():
+    asked = {q for qs in intent._INTENT_QUERIES.values() for q in qs}
+    asked |= {query for entries in intent._MODE_TOOLS.values() for _exact, query, _tag in entries}
+    asked.discard("step run")             # three step tools tie by design; any of them is right
+    assert asked <= set(FIRST), sorted(asked - set(FIRST))
+
+
+@pytest.mark.parametrize("phase", ["", "triage"])
+@pytest.mark.parametrize("query, first", sorted(FIRST.items()))
+def test_each_preload_query_ranks_the_intended_tool_first(live_registry, query, first, phase):
+    assert live_registry.search(query, 4, phase=phase)[0] == first
+
+
+def test_step_run_ranks_a_step_tool_first(live_registry):
+    assert live_registry.search("step run", 4, phase="triage")[0].startswith("x64dbg__DebugStep")
+
+
+def test_list_imports_preloads_the_sink_classified_import_list(live_registry):
+    """The measured regression: a run starts in triage, the intent preload takes the top
+    INTENT_TOOL_BUDGET (2) per query, and `list_functions` is always on anyway. The second slot
+    of "list imports" must be `find_dangerous_imports`, not `list_functions` again."""
+    budget = config.INTENT_TOOL_BUDGET
+    assert budget == 2
+    top = live_registry.search("list imports", budget, phase="triage")
+    assert top == ["ghidra__list_imports", "ghidra__find_dangerous_imports"]
+    # Intent queries whose second slot used to go to an always-on tool on the server's tags
+    # alone, searched as the agent searches them (a static intent limited to reads of the file).
+    # ("disassemble" has no second static tool to offer: its slot on an always-on tool adds
+    # nothing and costs nothing. "list strings" is only a mode entry's fallback.)
+    for query, key in (("list imports", intent.STATIC_RE), ("strings", intent.STRINGS_TRIAGE),
+                       ("debuggee state", intent.DYNAMIC_ANALYSIS)):
+        assert query in intent._INTENT_QUERIES[key]
+        hits = live_registry.search(query, budget, phase="triage",
+                                    risk_classes=intent.risk_classes_for(key))
+        wasted = [q for q in hits
+                  if ALWAYS_ON_RE.match(q.partition("__")[2]) and q.partition("__")[2]
+                  not in query.replace(" ", "_")]
+        assert wasted == [], (query, wasted)
+
+
+@pytest.mark.parametrize("query, first", [
+    ("deployment audit", "winsec__full_deployment_audit"),
+    ("service privesc", "winsec__service_audit"),
+    ("ioctl", "driver__list_ioctls"),
+    ("driver attack surface", "driver__driver_attack_surface"),
+    ("crash triage", "fuzz__triage_crash"),
+    ("decompile callers sink", "ghidra__decompile_callers"),
+])
+def test_vulnerability_path_queries_rank_the_vulnerability_tool_first(live_registry, query, first):
+    assert live_registry.search(query, 4, phase="")[0] == first
+
+
+def test_describe_shows_the_tools_own_topics(live_registry):
+    line = live_registry.describe(["ghidra__find_dangerous_imports"])
+    assert "[safe_read/fast] [imports, sink, dangerous_api, cwe]" in line
+
+
+# --------------------------------------------------------------------------- static intents
+STATIC_INTENTS = (intent.STATIC_RE, intent.STRINGS_TRIAGE)
+
+
+@pytest.mark.parametrize("phase", ["", "triage"])
+def test_a_static_intent_never_preloads_a_debugger_tool(live_registry, phase):
+    """The intent preload's top INTENT_TOOL_BUDGET per query, limited as the agent limits it
+    (`intent.risk_classes_for`): no x64dbg tool in a static intent, whatever its name matches
+    ("strings" is inside `ReadStringSmart`), and the strings preload keeps `string_uses`."""
+    budget = config.INTENT_TOOL_BUDGET
+    loaded = {}
+    for key in STATIC_INTENTS:
+        risks = intent.risk_classes_for(key)
+        assert risks == ("safe_read",)
+        loaded[key] = [q for query in intent._INTENT_QUERIES[key]
+                       for q in live_registry.search(query, budget, risk_classes=risks,
+                                                     phase=phase)]
+        debugger = [q for q in loaded[key] if q.startswith("x64dbg__")]
+        assert debugger == [], (key, debugger)
+    assert "ghidra__string_uses" in loaded[intent.STRINGS_TRIAGE]
+    assert "ghidra__find_dangerous_imports" in loaded[intent.STATIC_RE]
+    # Without the limit, the name match is what would have taken the slot.
+    assert "x64dbg__ReadStringSmart" in live_registry.search("strings", budget, phase=phase)
+    # A dynamic intent is not limited.
+    assert intent.risk_classes_for(intent.DYNAMIC_ANALYSIS) is None
+
+
+@pytest.mark.parametrize("text, expect", [
+    ("show me the hardcoded strings", "ghidra__string_uses"),
+    ("disassemble the parser and decompile its callers", "ghidra__find_dangerous_imports"),
+])
+def test_the_agent_preload_of_a_static_intent_holds_no_debugger_tool(live_registry, monkeypatch,
+                                                                     text, expect):
+    """End to end through `agent.run_turn`: typed text with a static intent, an auto run (the
+    static mode set), a cloud model (no cap): the only x64dbg tools loaded are the always-on
+    ones, and the intended static tool is loaded."""
+    from reforge import agent
+    from reforge.llm import TurnResult
+    from reforge.session import Session
+
+    class Model:
+        available = True
+
+        async def run(self, system, history, tools, on_delta):
+            return TurnResult("Done.", [], "end", {})
+
+    async def no_static(session):
+        return None
+
+    monkeypatch.setattr(config, "LLM_PROVIDER", "anthropic")
+    monkeypatch.setattr(config, "SAFETY_MODE", "autonomous")
+    monkeypatch.setattr(config, "MAX_AGENT_STEPS", 2)
+    monkeypatch.setattr(agent, "_ensure_static", no_static)
+    monkeypatch.setattr(agent, "get_llm", lambda route=None: Model())
+    s = Session(name="t")
+    s.mode = "auto"
+    asyncio.run(agent.run_turn(s, host=live_registry.host, registry=live_registry,
+                               user_text=text))
+    always_on = set(live_registry.always_on())
+    debugger = sorted(q for q in s.loaded_tools if q.startswith("x64dbg__") and q not in always_on)
+    assert debugger == []
+    assert expect in s.loaded_tools

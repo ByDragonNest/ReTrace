@@ -99,6 +99,24 @@ _MODE_RISKS = {"static": ("safe_read",), "auto": ("safe_read",),
                "dynamic": ("safe_read", "sensitive_read", "dynamic_execution")}
 
 
+# The risk classes (as the MCP gate resolves them) an intent's retrieval queries may preload. A
+# static intent (reading code, strings, cross-references of the FILE) preloads what the static
+# mode would pin: reads of the file only. The class comes from the manifests through the gate
+# (`ToolRegistry.search(risk_classes=...)`), not from a server's self-chosen tags, so a debugger
+# read whose name happens to match ("strings" inside `ReadStringSmart`, a live-process
+# disassembly) never takes one of a static preload's two slots, whatever the server is called.
+# Intents not listed preload any class the search offers.
+_INTENT_RISKS: Dict[str, tuple] = {
+    STATIC_RE: _MODE_RISKS["static"],
+    STRINGS_TRIAGE: _MODE_RISKS["static"],
+}
+
+
+def risk_classes_for(intent: str) -> Optional[tuple]:
+    """The risk classes `intent`'s preload queries are limited to, or None for no limit."""
+    return _INTENT_RISKS.get(intent)
+
+
 def for_mode(mode: Optional[str]) -> Dict[str, Any]:
     """The preload an analysis mode needs.
 

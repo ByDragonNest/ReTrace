@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "71532f8",
+  "commit": "3626be1",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -52,7 +52,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
@@ -104,7 +104,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "537c6920cbca7bb0",
+    "history": "54ab00e69cc03771",
     "messages": 3,
     "system": "62974a9ef9bbee30",
     "tools": [
@@ -150,7 +150,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "37a7e531076c29d1",
+    "history": "4b4a1af70b8ecfae",
     "messages": 5,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -200,7 +200,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "5f4ee3b38f64381e",
+    "history": "ecb9159a86d4d50d",
     "messages": 7,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -248,7 +248,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "9bf12011ed966bb5",
+    "history": "f4e14887f7ac2462",
     "messages": 9,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -299,7 +299,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "b2db5ead4133a192",
+    "history": "736b2ad6b4fb323f",
     "messages": 11,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -385,7 +385,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "4992051f02d0dafb",
+    "history": "1218c3e1f99525fe",
     "messages": 14,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -393,10 +393,11 @@
      "attack_surface",
      "consult_methodology",
      "exploitability",
-     "ghidra__decompile_callers",
      "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
+     "ghidra__list_strings",
+     "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -436,7 +437,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "37f73feaad50853f",
+    "history": "e591400f3c34f4dd",
     "messages": 16,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -444,10 +445,11 @@
      "attack_surface",
      "consult_methodology",
      "exploitability",
-     "ghidra__decompile_callers",
      "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
+     "ghidra__list_strings",
+     "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -495,7 +497,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "a731ac729cd9bc4d",
+    "history": "1e09d5d1679ceb37",
     "messages": 18,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -503,10 +505,11 @@
      "attack_surface",
      "consult_methodology",
      "exploitability",
-     "ghidra__decompile_callers",
      "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
+     "ghidra__list_strings",
+     "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -543,7 +546,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "83ecce491a7aec13",
+    "history": "91834c49209f2ade",
     "messages": 20,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -551,10 +554,11 @@
      "attack_surface",
      "consult_methodology",
      "exploitability",
-     "ghidra__decompile_callers",
      "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
+     "ghidra__list_strings",
+     "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -590,7 +594,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "dd325d0510a5fa36",
+    "history": "7613d774a1280ee4",
     "messages": 22,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -598,10 +602,11 @@
      "attack_surface",
      "consult_methodology",
      "exploitability",
-     "ghidra__decompile_callers",
      "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
+     "ghidra__list_strings",
+     "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -639,7 +644,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "50226d7f9332516b",
+    "history": "14f115af53b5b0f7",
     "messages": 24,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -647,10 +652,11 @@
      "attack_surface",
      "consult_methodology",
      "exploitability",
-     "ghidra__decompile_callers",
      "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
+     "ghidra__list_strings",
+     "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -689,7 +695,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "0528bcdd1d64fca9",
+    "history": "2011562757f16cdf",
     "messages": 26,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -697,10 +703,11 @@
      "attack_surface",
      "consult_methodology",
      "exploitability",
-     "ghidra__decompile_callers",
      "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
+     "ghidra__list_strings",
+     "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -777,7 +784,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "513b9cb578775006",
+    "history": "e5d5c83aa86ac691",
     "messages": 29,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -785,10 +792,11 @@
      "attack_surface",
      "consult_methodology",
      "exploitability",
-     "ghidra__decompile_callers",
      "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
+     "ghidra__list_strings",
+     "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -817,7 +825,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "4462df262dd3b2bc",
+    "history": "09e8b89b8f6af72a",
     "messages": 31,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -825,10 +833,11 @@
      "attack_surface",
      "consult_methodology",
      "exploitability",
-     "ghidra__decompile_callers",
      "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
+     "ghidra__list_strings",
+     "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",

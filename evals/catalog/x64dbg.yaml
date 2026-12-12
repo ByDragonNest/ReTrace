@@ -3,10 +3,14 @@
 # risk class and parameter names the server function takes (tests/test_evals.py checks all three).
 # Executing tools ask the simulated operator for approval.
 # GENERATED: `description` and `schema` are what the server advertises (its docstring and
-# input schema); `tags` and `cost` are the server's entry in reforge/mcp.servers.default.json,
-# what the host gives each of its tools. Run `python3 -m evals.catalog_sync` after a change;
+# input schema); `tags`, `cost`, `catalogue_hint` and `server_tags` are what the host
+# gives each tool (`mcp_host.tool_meta`: the tool's manifest entry, else the server's
+# entry in reforge/mcp.servers.default.json). Run `python3 -m evals.catalog_sync` after a change;
 # never edit them here.
 server: x64dbg
+catalogue_hint: dynamic_execution
+server_tags: [debug, dynamic, breakpoint, memory, registers, stack, runtime, step, trace,
+  process-state, debuggee-liveness]
 tools:
 - name: x64dbg_state
   description: |-
@@ -34,8 +38,7 @@ tools:
     title: x64dbg_stateArguments
     type: object
   risk_class: sensitive_read
-  tags: [debug, dynamic, breakpoint, memory, registers, stack, runtime, step, trace, process-state,
-    debuggee-liveness]
+  tags: [process-state, debuggee-liveness, paused]
   cost: high
 - name: x64dbg_wait_for_exit
   description: Poll for confirmed process exit. Timeout returns state=timeout, not terminated.
@@ -52,8 +55,7 @@ tools:
     title: x64dbg_wait_for_exitArguments
     type: object
   risk_class: sensitive_read
-  tags: [debug, dynamic, breakpoint, memory, registers, stack, runtime, step, trace, process-state,
-    debuggee-liveness]
+  tags: [process-state, debuggee-liveness, exit]
   cost: high
 - name: DebugRun
   description: |2
@@ -67,8 +69,7 @@ tools:
     title: DebugRunArguments
     type: object
   risk_class: dynamic_execution
-  tags: [debug, dynamic, breakpoint, memory, registers, stack, runtime, step, trace, process-state,
-    debuggee-liveness]
+  tags: [run, resume, execution]
   cost: high
 - name: BreakAtApiAndInspect
   description: |-
@@ -104,8 +105,7 @@ tools:
     title: BreakAtApiAndInspectArguments
     type: object
   risk_class: dynamic_execution
-  tags: [debug, dynamic, breakpoint, memory, registers, stack, runtime, step, trace, process-state,
-    debuggee-liveness]
+  tags: [breakpoint, sink, api, arguments, confirm]
   cost: high
 - name: BreakAndInspect
   description: |-
@@ -152,8 +152,7 @@ tools:
     title: BreakAndInspectArguments
     type: object
   risk_class: dynamic_execution
-  tags: [debug, dynamic, breakpoint, memory, registers, stack, runtime, step, trace, process-state,
-    debuggee-liveness]
+  tags: [breakpoint, sink, arguments, confirm]
   cost: high
 - name: GetCallStack
   description: |2
@@ -174,6 +173,5 @@ tools:
     title: GetCallStackArguments
     type: object
   risk_class: sensitive_read
-  tags: [debug, dynamic, breakpoint, memory, registers, stack, runtime, step, trace, process-state,
-    debuggee-liveness]
+  tags: [stack, call_stack, callers]
   cost: high

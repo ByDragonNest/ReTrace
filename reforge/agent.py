@@ -734,12 +734,19 @@ def resolve_mode_tools(registry: ToolRegistry, mode: str | None, *, session: Ses
         pick = next((q for q in hits(exact)
                      if q.partition("__")[2] == exact and eligible(q)), None)
         if pick is None and meta:
+            # The SERVER's tags (what kind of server it is), not the tool's own search topics.
             pick = next((q for q in hits(query)
-                         if tag in [str(t).lower() for t in (meta.get(q) or {}).get("tags") or []]
+                         if tag in [str(t).lower() for t in _server_tags(meta.get(q) or {})]
                          and eligible(q)), None)
         if pick:
             out.append(pick)
     return out
+
+
+def _server_tags(row: Dict[str, Any]) -> List[Any]:
+    """The catalogue tags of a tool's server from a `ToolRegistry.metadata_summary` row; a
+    registry that reports no `server_tags` has only the server's, under `tags`."""
+    return list(row.get("server_tags", row.get("tags")) or [])
 
 
 def _full_meta(session: Session, registry: "ToolRegistry | None" = None) -> List[Dict[str, Any]]:
@@ -4393,8 +4400,11 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
     else:
         # Cost-aware: load only tools relevant to the detected intent (few queries, few tools).
         budget = getattr(config, "INTENT_TOOL_BUDGET", 2)
+        # A static intent preloads reads of the file only (`intent.risk_classes_for`): a
+        # debugger tool matching the words does not take a static preload's slot.
+        risks = _intent.risk_classes_for(det["intent"])
         for q in det["queries"]:
-            ordered.extend(registry.search(q, budget, session=session))
+            ordered.extend(registry.search(q, budget, risk_classes=risks, session=session))
     ordered.extend(session.mode_tools)
     ordered = list(dict.fromkeys(ordered))
     newly = set(ordered) - session.loaded_tools
