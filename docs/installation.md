@@ -642,6 +642,23 @@ recognised by the identity (device and inode) of the file opened, not by its nam
 mode bits and owners are checked: macOS ACLs (`chmod +a`) and Windows ACLs are not, and on
 Windows the check does not run.
 
+**How bundled servers are started.** For an entry that runs a bundled script (`servers/...`)
+ReTrace builds the command line itself: `<interpreter> -s [-u] [-B] <script> <your arguments>`.
+`<interpreter>` is the absolute path your `command` names, looked up on the entry's own
+`env.PATH` when it sets one, and it must be a real Python interpreter: `sys.executable`, or a
+native executable (not a pyenv/asdf shell shim, not a mise link) really named `python*`, outside
+the project roots and with no folder above it that other users can write. Interpreter options
+other than `-u` and `-B` are dropped. The entry's `env` loses the variables that load code or
+choose the program (`PYTHON*`, `LD_*`, `DYLD_*`, `HOME` and the Windows profile variables,
+`DEVELOPER_DIR`, `BASH_ENV`, `PYENV*`, `PY_PYTHON*`, `CONDA_*`, OpenSSL config paths and a few
+more; the host's own `HOME` is passed instead) and gets `PYTHONNOUSERSITE=1`; the names dropped
+are logged as a warning. If a tool such as tshark or AFL needs `LD_LIBRARY_PATH`, set it in the
+tool's own wrapper (`TSHARK_PATH=/path/to/wrapper`), not in the server's `env`. An interpreter
+that fails the check still starts, but without the project roots and the per-call record, and
+the Servers panel says why: put the absolute path of a real interpreter in `command`
+(`python3 -c "import sys; print(sys.executable)"` prints one). Third-party servers are started
+as written, with their whole `env`.
+
 **Which programs Frida and fuzz triage may run.** Both run only a native executable inside the
 project's target roots, owned by you, with one link, re-checked right before it runs (and, for a
 Frida spawn, again before the suspended process is resumed). They refuse interpreters and

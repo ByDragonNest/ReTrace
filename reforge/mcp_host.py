@@ -167,49 +167,81 @@ def host_roots() -> str:
     return os.pathsep.join(host_roots_list())
 
 
-#: Catalogue variables a bundled server is started WITHOUT because they load code into the
-#: process (the one that is told the roots and sent the per-call record), named explicitly:
-#: the dynamic loaders' preload, audit and search-path variables (glibc/musl `ld.so`, macOS
-#: `dyld`), glibc's iconv module path, and OpenSSL's config, engine and provider paths (a
-#: config can load an engine; the bundled servers import `ssl` through the MCP SDK).
-LOADER_INJECTION_ENV = frozenset({
+#: THE BUNDLED-SERVER ENVIRONMENT POLICY (hardening batch 7). A bundled server is told the roots
+#: and sent the per-call record, so the catalogue must not be able to load other code into it.
+#: The policy is a DENY-LIST of the families that load code or choose the program that runs,
+#: not an allow-list: the servers and the tools they start read operator variables nobody can
+#: list in advance (`<TOOL>_PATH`, `VA_TOOLS_DIR`, `X64DBG_URL`, API keys, proxies, CA
+#: bundles), and an allow-list that dropped them would fail opaquely. What loads code into a
+#: Python process at start is a bounded set, covered here together with the launch itself
+#: (`bundled_launch`: the vetted interpreter by absolute path, `-s`, no catalogue interpreter
+#: options but `-u`/`-B`). Each dropped name is logged (warning, names only, never values).
+#: Exact names (compared upper-case):
+BUNDLED_ENV_DENY = frozenset({
+    # Dynamic loaders: preload, audit and search paths (glibc/musl ld.so, macOS dyld). The
+    # LD_/DYLD_ families below drop the rest.
     "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "LD_ORIGIN_PATH",
     "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH",
     "DYLD_FALLBACK_LIBRARY_PATH", "DYLD_FALLBACK_FRAMEWORK_PATH",
     "DYLD_VERSIONED_LIBRARY_PATH", "DYLD_VERSIONED_FRAMEWORK_PATH", "DYLD_IMAGE_SUFFIX",
     "DYLD_ROOT_PATH", "DYLD_SHARED_CACHE_DIR", "DYLD_SHARED_REGION",
+    # glibc iconv modules; OpenSSL config, engines and providers (a config loads an engine; the
+    # servers import `ssl` through the MCP SDK).
     "GCONV_PATH", "OPENSSL_CONF", "OPENSSL_ENGINES", "OPENSSL_MODULES",
+    # The home folder moves the user site (a `.pth` there runs at start, if `-s` were lost) and
+    # `~` (the fuzz server refuses a root above the home folder): the host's own value is
+    # passed instead (the MCP SDK's default environment), never the catalogue's.
+    "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOMEDRIVE", "HOMEPATH",
+    # macOS framework builds take sys.executable, and so the venv `site` reads, from it.
+    "__PYVENV_LAUNCHER__",
+    # xcrun shims (/usr/bin/python3) pick the developer folder, and so the interpreter, by these.
+    "DEVELOPER_DIR", "TOOLCHAINS", "SDKROOT",
+    # Startup files and options of a shell a server or a tool shim may start.
+    "BASH_ENV", "ENV", "ZDOTDIR", "SHELLOPTS", "BASHOPTS", "PS4",
 })
-#: Whole families stripped too, so a loader variable missing from the list above still goes:
-#: every `LD_*` and `DYLD_*` name is the dynamic loader's (or the linker's, harmless to drop).
-#: Windows has no loader variable of this kind (DLLs come from the application directory,
-#: the system directories and PATH); PATH is kept: operators set it so a server finds its
-#: tools.
+#: Whole families (compared upper-case): Python's own (PYTHONPATH, PYTHONSTARTUP, PYTHONHOME,
+#: PYTHONUSERBASE, ...), the loaders', pyenv's version selection, the Windows `py` launcher's
+#: (PY_PYTHON, PY_PYTHON3, PYLAUNCHER_*), conda's activation (CONDA_DLL_SEARCH_MODIFICATION_*
+#: adds DLL folders), and bash's exported functions (BASH_FUNC_name%%).
+BUNDLED_ENV_DENY_PREFIXES = ("PYTHON", "LD_", "DYLD_", "PYENV", "PY_PYTHON", "PYLAUNCHER",
+                             "CONDA_", "BASH_FUNC_")
+#: Set for every bundled server after the policy: no user site, whatever else is set.
+BUNDLED_ENV_SET = {"PYTHONNOUSERSITE": "1"}
+#: Kept on purpose: PATH (operators point a server at its tools with it; the interpreter itself
+#: is started by absolute path, so PATH no longer chooses it) and every other variable.
+#: Windows has no loader-injection variable of the LD_PRELOAD kind (DLLs come from the
+#: application folder, the system folders and PATH).
+
+# Back-compatible names for the loader part of the policy (hardening batch 7, first round).
+LOADER_INJECTION_ENV = frozenset(n for n in BUNDLED_ENV_DENY
+                                 if n.startswith(("LD_", "DYLD_", "GCONV", "OPENSSL")))
 LOADER_INJECTION_PREFIXES = ("LD_", "DYLD_")
 
 
 def _code_loading_env(name: str) -> bool:
-    """Whether a catalogue variable is one a bundled server loses: PYTHON*, or a loader or
-    library-path variable (`LOADER_INJECTION_ENV`, `LOADER_INJECTION_PREFIXES`). Matched without
-    regard to case: Windows reads names that way, and dropping a lower-case spelling a POSIX
-    loader ignores costs nothing."""
+    """Whether a catalogue variable is one a bundled server is started without
+    (`BUNDLED_ENV_DENY`, `BUNDLED_ENV_DENY_PREFIXES`). Matched without regard to case: Windows
+    reads names that way, and dropping a lower-case spelling a POSIX program ignores costs
+    nothing."""
     upper = name.upper()
-    return (upper.startswith("PYTHON") or upper in LOADER_INJECTION_ENV
-            or upper.startswith(LOADER_INJECTION_PREFIXES))
+    return upper in BUNDLED_ENV_DENY or upper.startswith(BUNDLED_ENV_DENY_PREFIXES)
 
 
-def server_env(spec: Dict[str, Any]) -> Dict[str, str]:
+def server_env(spec: Dict[str, Any], name: str = "") -> Dict[str, str]:
     """The environment a stdio server is started with: the catalogue's `env` (the SDK adds its
-    default safe variables), plus TOOL_TIMEOUT_ENV, plus HOST_ROOTS_ENV.
+    default safe variables: HOME, PATH, USER, ... from the host), plus TOOL_TIMEOUT_ENV, plus
+    HOST_ROOTS_ENV.
 
     HOST_ROOTS_ENV is the host's roots for a bundled server script (`bundled_script`) and EMPTY
     for every other stdio server (fail closed, L1): a bundled fuzz or frida server started
     through something ReTrace does not recognise (`uv run ...`, `env python3 ...`) is then
     host-launched with no root and runs nothing, instead of falling back to its standalone
-    rules. A third-party server ignores the variable. A bundled server also loses the
-    catalogue's PYTHON* variables (PYTHONPATH, PYTHONSTARTUP, PYTHONHOME, ...) and its loader
-    variables (LD_PRELOAD, DYLD_INSERT_LIBRARIES, ...: `_code_loading_env`): they would let the
-    entry run other code inside the process that is told the roots. A third-party server keeps
+    rules. A third-party server ignores the variable. A bundled server is also started under
+    the bundled-server environment policy (`BUNDLED_ENV_DENY`, `BUNDLED_ENV_DENY_PREFIXES`,
+    then `BUNDLED_ENV_SET`): no catalogue PYTHON*, loader, home-folder, interpreter-selection
+    or shell-startup variable, and PYTHONNOUSERSITE=1. The names dropped are logged at warning
+    level, so an operator who set LD_LIBRARY_PATH for tshark or AFL learns why the tool now
+    fails (set it system-wide or wrap the TOOL, not the server). A third-party server keeps
     its whole `env` (it is told no root and sent no record)."""
     env = {str(k): str(v) for k, v in (spec.get("env") or {}).items()}
     env[TOOL_TIMEOUT_ENV] = str(int(spec.get("timeout") or getattr(config, "TOOL_CALL_TIMEOUT", 120)))
@@ -218,8 +250,14 @@ def server_env(spec: Dict[str, Any]) -> Dict[str, str]:
     for key in [k for k in env if k.upper() == HOST_ROOTS_ENV]:
         del env[key]
     if bundled_script(spec):
-        for key in [k for k in env if _code_loading_env(k)]:
+        dropped = sorted(k for k in env if _code_loading_env(k))
+        for key in dropped:
             del env[key]
+        if dropped:
+            logger.warning("bundled server %s is started without these catalogue variables "
+                           "(they could load other code into it): %s", name or "(unnamed)",
+                           ", ".join(dropped))
+        env.update(BUNDLED_ENV_SET)
         env[HOST_ROOTS_ENV] = host_roots()
     else:
         env[HOST_ROOTS_ENV] = ""
@@ -233,9 +271,26 @@ WRAPPER_WARNING = ("started through a wrapper: ReTrace cannot send it the approv
                    "identity; give the bundled script to a Python interpreter directly")
 
 
+def untrusted_interpreter_warning(spec: Dict[str, Any]) -> str:
+    """Why an entry that runs a bundled script is still not treated as bundled: its interpreter
+    fails `interpreter_problem` (a shim, a planted `python3`, a shared folder). "" when the
+    entry runs no bundled script or its interpreter is trusted. Distinct from WRAPPER_WARNING:
+    the fix is the interpreter's path, not the shape of the command."""
+    if not _bundled_script_path(spec or {}):
+        return ""
+    located, problem = interpreter_problem(spec)
+    if not problem:
+        return ""
+    return (f"its interpreter is not trusted: {problem}. It is started without the project "
+            "roots and the per-call record, so its file-running tools run nothing. Put the "
+            "absolute path of a real Python interpreter in `command` (`python3 -c \"import "
+            "sys; print(sys.executable)\"` prints one)")
+
+
 def wrapper_warning(name: str, spec: Dict[str, Any]) -> str:
-    """WRAPPER_WARNING when the manifest of `name` declares a run file (`runs_files`) and `spec`
-    is not a bundled server script (`bundled_script`); "" otherwise."""
+    """When the manifest of `name` declares a run file (`runs_files`) and `spec` is not a
+    bundled server script (`bundled_script`): `untrusted_interpreter_warning` when the script is
+    bundled but its interpreter is not trusted, else WRAPPER_WARNING; "" otherwise."""
     try:
         from . import mcp_manifest
 
@@ -244,7 +299,9 @@ def wrapper_warning(name: str, spec: Dict[str, Any]) -> str:
         return ""
     if not (manifest and manifest.runs_files()):
         return ""
-    return "" if bundled_script(spec or {}) else WRAPPER_WARNING
+    if bundled_script(spec or {}):
+        return ""
+    return untrusted_interpreter_warning(spec or {}) or WRAPPER_WARNING
 
 
 #: The key of ReTrace's own record in a tool call's MCP request `_meta` (W25-4 follow-up 2).
@@ -311,7 +368,14 @@ def resolve_stdio_command(spec: Dict[str, Any]) -> Tuple[str, List[str]]:
     * A RELATIVE script path is resolved against the code root (`config.ROOT`), never the
       working directory (W2-10). The shipped catalogue says `servers/reach_mcp.py`; started from
       any other directory, every bundled server used to be refused as "script not found".
+
+    A BUNDLED server (`bundled_script`) is started with the command line the host builds
+    (`bundled_launch`): the vetted interpreter by absolute path, `-s`, `-u`/`-B` if asked, the
+    resolved script and the arguments after it.
     """
+    launch = bundled_launch(spec)
+    if launch is not None:
+        return launch
     command = str(spec.get("command") or "").strip()
     args = [str(a) for a in (spec.get("args") or [])]
     at = _script_index(command, args)
@@ -504,8 +568,11 @@ def script_arg_index(args: List[str]) -> Optional[int]:
 
 
 #: A Python interpreter or launcher, by basename (case and `.exe` ignored): python, python3,
-#: python3.12, pythonw, py, pyw. Only these have their arguments read as Python's.
-_PYTHON_LAUNCHER = re.compile(r"(?:python(?:\d+(?:\.\d+)*)?w?|pyw?)")
+#: python3.12, the free-threaded and debug builds (python3.13t, python3.13d, python_d,
+#: pythonw3.13t), pythonw, py, pyw. Only these have their arguments read as Python's. A Windows
+#: `python.bat`/`python.cmd` is NOT one: cmd.exe would run it, reading its arguments as its own,
+#: and it is no interpreter (point `command` at the python.exe it starts).
+_PYTHON_LAUNCHER = re.compile(r"(?:pythonw?(?:\d+(?:\.\d+)*)?t?d?w?(?:_d)?|pyw?)")
 
 
 def is_python_launcher(command: Any) -> bool:
@@ -518,16 +585,28 @@ def is_python_launcher(command: Any) -> bool:
     return bool(_PYTHON_LAUNCHER.fullmatch(name))
 
 
-def _resolve_command(spec: Dict[str, Any]) -> str:
-    """The real path of the program a stdio entry's `command` starts, as `resolve_stdio_command`
-    and the process launch find it, or "": a bare name through the PATH (a Python name that is
-    not on it becomes `sys.executable`), a relative path against the entry's `cwd` (else the
-    host's working directory), links resolved."""
+def _effective_path(spec: Dict[str, Any]) -> Optional[str]:
+    """The PATH the server's process gets: the catalogue's `env.PATH` when it sets one (any
+    case on Windows), else the host's (the MCP SDK passes it on). A bare `command` is looked up
+    on THIS, as the process launch would; the host's own PATH could name another file."""
+    for key, value in (spec.get("env") or {}).items():
+        if (str(key).upper() == "PATH") if os.name == "nt" else (str(key) == "PATH"):
+            return str(value)
+    return os.environ.get("PATH")
+
+
+def locate_command(spec: Dict[str, Any]) -> str:
+    """The absolute path of the program a stdio entry's `command` names, links NOT resolved
+    (a venv's `bin/python` must start as itself, or it loses its venv), or "": a bare name
+    through the effective PATH (`_effective_path`; a Python name found nowhere becomes
+    `sys.executable`, as `resolve_stdio_command` does), a relative path against the entry's
+    `cwd` (else the host's working directory). For a bundled server this exact path is what
+    is checked (`trusted_interpreter`) and what is started (`bundled_launch`)."""
     command = str(spec.get("command") or "").strip()
     if not command:
         return ""
     if os.path.basename(command) == command:
-        found = shutil.which(command)
+        found = shutil.which(command, path=_effective_path(spec))
         if found is None:
             if command.lower() not in _PYTHON_NAMES:
                 return ""
@@ -536,54 +615,152 @@ def _resolve_command(spec: Dict[str, Any]) -> str:
     elif not os.path.isabs(command):
         command = os.path.join(str(spec.get("cwd") or os.getcwd()), command)
     try:
-        return os.path.realpath(command)
+        return os.path.abspath(command)
     except (OSError, ValueError):
         return ""
 
 
-def _running_interpreters() -> List[str]:
-    """The real paths of the interpreter running ReTrace (and its base, for a venv)."""
-    out = []
-    for exe in (sys.executable, getattr(sys, "_base_executable", "")):
-        if exe:
-            try:
-                out.append(os.path.normcase(os.path.realpath(exe)))
-            except (OSError, ValueError):
-                continue
-    return out
+#: Leading bytes of a native executable: ELF, Mach-O (both byte orders, 32/64-bit), universal
+#: (fat, 32/64-bit, both byte orders), PE.
+_NATIVE_MAGIC = (b"\x7fELF", b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe",
+                 b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca",
+                 b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca")
+
+
+def _native_executable(path: str) -> bool:
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(4)
+    except OSError:
+        return False
+    return head.startswith(b"MZ") or head in _NATIVE_MAGIC
+
+
+def _shared_folder(path: str) -> str:
+    """The first folder above `path` that another user could write to, or "" (POSIX mode bits).
+    The parent and grandparent must not be world-writable at all (a venv's `pyvenv.cfg` is read
+    from either, so even a sticky shared folder could be given one); every folder above them
+    must not be world-writable without the sticky bit (`/tmp` itself may hold a private
+    folder)."""
+    cur = os.path.dirname(path)
+    depth = 0
+    while True:
+        try:
+            mode = os.stat(cur).st_mode
+        except OSError:
+            return cur
+        if mode & 0o002 and (depth < 2 or not mode & 0o1000):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return ""
+        cur, depth = parent, depth + 1
+
+
+def interpreter_problem(spec: Dict[str, Any]) -> Tuple[str, str]:
+    """(the located command, "" when it is a trusted interpreter, else why not).
+
+    A name is not enough (any program can be called `python3`). The command is located the way
+    it will be started (`locate_command`: the effective PATH, the entry's `cwd`) and trusted
+    when it is
+    * the interpreter running ReTrace (`sys.executable`, by the path it runs under); or
+    * a path, and the file its links lead to, that are outside every root the servers are
+      given (`host_roots_list`: an uploaded target or a server's output called `python3` does
+      not qualify, nor a venv planted there), with no folder above either that another user
+      may write (`_shared_folder`, POSIX), whose file is executable, is REALLY named like an
+      interpreter (`is_python_launcher` on the resolved name: a Homebrew `python3` leads to the
+      framework's `python3.12`, a venv's `bin/python` to its base interpreter) and is a native
+      executable (ELF, Mach-O, PE). A shell-script shim (pyenv, asdf) or a symlink shim to a
+      manager's own binary (mise) is not: point `command` at the interpreter it would start.
+    Cheap: one PATH lookup, one realpath, a few stats, a four-byte read."""
+    located = locate_command(spec)
+    if not located:
+        return "", f"command {spec.get('command')!r} was not found on the server's PATH"
+    if os.path.normcase(located) == os.path.normcase(os.path.abspath(sys.executable)):
+        return located, ""
+    try:
+        real = os.path.realpath(located)
+    except (OSError, ValueError):
+        return located, f"{located} cannot be resolved"
+    shown = located if real == located else f"{located} (resolves to {real})"
+    if not is_python_launcher(real):
+        return located, f"{shown} is not named like a Python interpreter"
+    if not os.path.isfile(real):
+        return located, f"{shown} is not a file"
+    if os.name != "nt" and not os.access(real, os.X_OK):
+        return located, f"{shown} is not executable"
+    if not _native_executable(real):
+        return located, (f"{shown} is not a native executable (a shell-script shim, such as "
+                         "pyenv's or asdf's?)")
+    if os.name != "nt":
+        for path in dict.fromkeys((located, real)):
+            shared = _shared_folder(path)
+            if shared:
+                return located, f"{shown} sits under {shared}, which other users can write to"
+    for root in host_roots_list(quiet=True):
+        if _holds(root, located) or _holds(root, real):
+            return located, f"{shown} is inside {root}, one of the project roots"
+    return located, ""
 
 
 def trusted_interpreter(spec: Dict[str, Any]) -> bool:
     """Whether a stdio entry's `command` is a Python interpreter the host may hand a bundled
-    script to, told the roots and sent the per-call record (`bundled_script`).
+    script to, tell the roots and send the per-call record (`interpreter_problem` finds no
+    problem). Anything else is simply not bundled: the server is told no root and sent no
+    record (fail closed), and `wrapper_warning` says why."""
+    return not interpreter_problem(spec)[1]
 
-    A name is not enough (any program can be called `python3`). The command is resolved the way
-    it will be started (`_resolve_command`) and is trusted when its real path is
-    * the interpreter running ReTrace (`sys.executable`, or its venv's base interpreter); or
-    * an existing executable file whose REAL name is a Python interpreter's or launcher's
-      (python, python3.12, pythonw, py: `is_python_launcher`; a venv's `bin/python` link
-      resolves to its base interpreter, a Homebrew `python3` to the framework's `python3.12`),
-      outside every root the servers are given (`host_roots_list`: an uploaded target, or a file
-      a server wrote, called `python3` does not qualify), and, on POSIX, not in a folder anyone
-      may write to (`/tmp`).
-    Cheap: one PATH lookup, one realpath, two stats. Anything else is simply not bundled: the
-    server is told no root and sent no record (fail closed)."""
-    real = _resolve_command(spec)
-    if not real:
-        return False
-    if os.path.normcase(real) in _running_interpreters():
-        return True
-    if not is_python_launcher(real) or not os.path.isfile(real):
-        return False
-    if os.name != "nt":
-        try:
-            if not os.access(real, os.X_OK):
-                return False
-            if os.stat(os.path.dirname(real)).st_mode & 0o002:
-                return False
-        except OSError:
-            return False
-    return not any(_holds(root, real) for root in host_roots_list(quiet=True))
+
+#: Interpreter options of a catalogue entry a bundled server keeps: unbuffered output and no
+#: bytecode files. Every other one is dropped: `-X pycache_prefix=<dir>`, `-W ...::module` and
+#: the like can load code from where the catalogue says.
+_KEPT_INTERPRETER_FLAGS = ("u", "B")
+
+
+def _kept_interpreter_options(options: List[str]) -> List[str]:
+    """The `_KEPT_INTERPRETER_FLAGS` among the interpreter options before the script, each once,
+    in that order; the values of `-X`/`-W` and of the long options that take one are skipped."""
+    seen = set()
+    i = 0
+    while i < len(options):
+        a = str(options[i])
+        i += 1
+        if a == "--" or not a.startswith("-"):
+            continue
+        if a.startswith("--"):
+            if a in _PY_LONG_VALUE_OPTS:
+                i += 1
+            continue
+        for j, ch in enumerate(a[1:], start=1):
+            if ch in _PY_VALUE_OPTS:
+                if j == len(a) - 1:
+                    i += 1                       # `-X utf8`: the value is the next argument
+                break                            # `-Xutf8`: the rest is the value
+            if ch in _KEPT_INTERPRETER_FLAGS:
+                seen.add(ch)
+    return [f"-{ch}" for ch in _KEPT_INTERPRETER_FLAGS if ch in seen]
+
+
+def bundled_launch(spec: Dict[str, Any]) -> Optional[Tuple[str, List[str]]]:
+    """The exact command line a bundled server is started with, or None (not bundled).
+
+    The host builds it, from what it checked, never from the catalogue's text:
+    `<interpreter> -s [-u] [-B] <script> <arguments after the script>`, where `<interpreter>`
+    is the absolute path `interpreter_problem` vetted (located on the effective PATH, so the
+    process cannot find another file under the same name), `-s` keeps the user site out, and
+    `<script>` is the resolved bundled script (`bundled_script`). The catalogue's other
+    interpreter options are dropped (`_KEPT_INTERPRETER_FLAGS`). Any trusted interpreter is
+    used as given, not replaced by `sys.executable`: the frida server may be pointed at a
+    Python that has the `frida` module."""
+    script = bundled_script(spec)
+    if not script:
+        return None
+    located = locate_command(spec)
+    args = [str(a) for a in (spec.get("args") or [])]
+    at = script_arg_index(args)
+    if not located or at is None:
+        return None
+    return located, ["-s", *_kept_interpreter_options(args[:at]), script, *args[at + 1:]]
 
 
 def _script_index(command: str, args: List[str]) -> Optional[int]:
@@ -617,6 +794,13 @@ def bundled_script(spec: Dict[str, Any]) -> str:
     as Python's) and resolve to a real interpreter outside the roots (`trusted_interpreter`: a
     program merely CALLED `python3` is not one); the folder is compared by file identity
     (`os.path.samefile`), so a case variant of the code root is still it."""
+    script = _bundled_script_path(spec)
+    return script if script and trusted_interpreter(spec) else ""
+
+
+def _bundled_script_path(spec: Dict[str, Any]) -> str:
+    """`bundled_script` without the interpreter check: the resolved bundled script the entry
+    names, or ""."""
     if not isinstance(spec, dict) or str(spec.get("transport") or "stdio") != "stdio":
         return ""
     if not is_python_launcher(spec.get("command")):
@@ -631,8 +815,6 @@ def bundled_script(spec: Dict[str, Any]) -> str:
     except (TypeError, ValueError, OSError):
         return ""
     if not os.path.isfile(real) or not _same_dir(os.path.dirname(real), servers_dir):
-        return ""
-    if not trusted_interpreter(spec):
         return ""
     return real
 
@@ -813,7 +995,7 @@ class _Connection:
             command, args = resolve_stdio_command(self.spec)
             params = StdioServerParameters(
                 command=command, args=args,
-                env=server_env(self.spec), cwd=self.spec.get("cwd"))
+                env=server_env(self.spec, self.name), cwd=self.spec.get("cwd"))
             async with stdio_client(params) as (read, write):
                 yield read, write
         elif transport in ("streamable-http", "http"):
@@ -943,7 +1125,8 @@ class _Connection:
             logger.debug("could not send a cancellation to '%s': %s", self.name, exc)
 
     async def start(self) -> None:
-        warning = wrapper_warning(self.name, self.spec)
+        warning = (wrapper_warning(self.name, self.spec)
+                   or untrusted_interpreter_warning(self.spec))
         if warning:
             logger.warning("server '%s' %s", self.name, warning)
         self._task = asyncio.create_task(self._run())
