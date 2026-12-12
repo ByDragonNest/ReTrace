@@ -776,8 +776,11 @@ def _client_bucket(host: str) -> str:
 def _verified_credential(request: Request) -> str:
     """The kind of VERIFIED credential the request carries, or "" (absent or invalid).
 
-    * `token`: the X-Reforge-Token header holds the access token or the harness token
-      (constant-time compare, as `auth.admitted_by` does);
+    * `token`: the X-Reforge-Token header holds the access token (constant-time compare, as
+      `auth.admitted_by` does);
+    * `harness`: it holds the harness token (servers/retrace_mcp.py; constant-time compare too).
+      Its own kind, so a busy harness spends its own bucket and never rate-limits the analyst's
+      CLI on the same address, nor the CLI the harness;
     * `session:<hash>`: the cookie names a live browser session (the same lookup `_auth_guard`
       does), keyed by a short hash of its id, never the id;
     * `bearer`: an `Authorization: Bearer` header under the OIDC identity provider. Presence only:
@@ -789,8 +792,10 @@ def _verified_credential(request: Request) -> str:
     import hashlib
 
     tok = request.headers.get("X-Reforge-Token") or ""
-    if tok and (_auth._same(tok, config.AUTH_TOKEN) or _auth._same(tok, _harness.current())):
+    if tok and _auth._same(tok, config.AUTH_TOKEN):
         return "token"
+    if tok and _auth._same(tok, _harness.current()):
+        return "harness"
     sid = request.cookies.get(_browser_session.COOKIE) or ""
     if sid and _browser_session.lookup(sid) is not None:
         return f"session:{hashlib.sha256(sid.encode('utf-8', 'replace')).hexdigest()[:16]}"
@@ -803,17 +808,29 @@ def _verified_credential(request: Request) -> str:
 
 def _rate_key(request: Request) -> str:
     """The rate-limit bucket: the client address (`_client_bucket`) and the VERIFIED credential
-    (`_verified_credential`): `token`, `session:<hash>` (one bucket per session), `bearer`
-    (presence only, so on a shared address a forged bearer shares this bucket with real ones),
-    or `anon` for everything else, absent or INVALID. A bogus token or a junk cookie is counted
-    in `anon`, so guessing is limited, and it cannot spend the bucket of a caller who holds a
-    real one.
+    (`_verified_credential`):
+
+    ===================  ==========================================  ==========================
+    kind                 credential                                  verified by
+    ===================  ==========================================  ==========================
+    `token`              the access token (the analyst's CLI)        constant-time compare
+    `harness`            the harness token (servers/retrace_mcp.py)  constant-time compare
+    `session:<hash>`     a live browser session, one bucket each     session store lookup
+    `bearer`             an OIDC `Authorization: Bearer` header      presence only (see below)
+    `anon`               nothing, or anything INVALID                -
+    ===================  ==========================================  ==========================
+
+    A bearer is presence only, so on a shared address a forged bearer shares this bucket with
+    real ones. A bogus token or a junk cookie is counted in `anon`, so guessing is limited, and
+    it cannot spend the bucket of a caller who holds a real one. The harness has its own bucket:
+    an agent run through the external harness can be busy, and it must not lock the analyst's
+    own CLI out (nor the CLI the harness).
 
     This keeps one caller from locking out another that shares its address, which on a
     workstation is everyone (127.0.0.1), and behind NAT or a proxy is many people: a hostile web
     page driving the browser, a script sending junk credentials or a flood with none all land in
-    `anon`, never in the signed-in SPA's session bucket or the CLI's token bucket. Only a caller
-    that holds the real credential can spend those buckets.
+    `anon`, never in the signed-in SPA's session bucket, the CLI's token bucket or the harness's
+    bucket. Only a caller that holds the real credential can spend those buckets.
     """
     client = _client_bucket(request.client.host if request.client else "")
     return f"{client}|{_verified_credential(request) or 'anon'}"
@@ -829,8 +846,12 @@ class _CrossOriginAudit:
 
     * a refusal that carries a VERIFIED credential is recorded at once: a real user's browser was
       driven by a hostile page, which is the case worth seeing. Verified means checked here: the
-      access or harness token (constant-time compare) or a live browser session (`AUDITED_AT_ONCE`
-      over `_verified_credential`). An OIDC bearer is NOT: its presence is all that is known before
+      access token or the harness token (constant-time compare; each its own kind, so the event
+      says which) or a live browser session (`AUDITED_AT_ONCE` over `_verified_credential`). The
+      harness counts as verified for the same reason the access token does: nobody can forge it,
+      so it cannot fill the cap with misleading entries, and a cross-site request that carries it
+      means the harness credential left the harness, which is worth seeing at once.
+      An OIDC bearer is NOT: its presence is all that is known before
       `_auth_guard` verifies the JWT, so a forged `Bearer junk` would fill the cap with misleading
       entries; it takes the counted path below. At most `max_verified` immediate events are
       written per minute, globally; the rest are counted;
@@ -858,7 +879,7 @@ class _CrossOriginAudit:
 
     TOP = 5
     #: Credential kinds `_verified_credential` actually verified; only these are audited at once.
-    AUDITED_AT_ONCE = ("token", "session")
+    AUDITED_AT_ONCE = ("token", "harness", "session")
 
     def __init__(self, max_origins: int = 256, max_verified: int = 60):
         self.max_origins = max_origins
