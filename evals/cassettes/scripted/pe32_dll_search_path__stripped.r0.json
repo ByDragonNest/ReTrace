@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "bd7ee79",
+  "commit": "71532f8",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -45,7 +45,6 @@
      "ghidra__decompile_function",
      "ghidra__decompile_function_by_address",
      "ghidra__disassemble_function",
-     "ghidra__find_dangerous_imports",
      "ghidra__get_function_xrefs",
      "ghidra__get_xrefs_to",
      "ghidra__list_functions",
@@ -68,8 +67,10 @@
     "tool_calls": [
      {
       "id": "s-1",
-      "input": {},
-      "name": "ghidra__find_dangerous_imports"
+      "input": {
+       "query": "ghidra__find_dangerous_imports"
+      },
+      "name": "search_tools"
      }
     ],
     "usage": {
@@ -82,9 +83,9 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "65dcd9c1db297482",
+    "history": "8e0c27b53d9cb53c",
     "messages": 4,
-    "system": "42fc426a85548099",
+    "system": "da9cd151f428ee22",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -116,10 +117,8 @@
     "tool_calls": [
      {
       "id": "s-2",
-      "input": {
-       "name": "LoadLibraryA"
-      },
-      "name": "ghidra__get_function_xrefs"
+      "input": {},
+      "name": "ghidra__find_dangerous_imports"
      }
     ],
     "usage": {
@@ -132,7 +131,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "d52c9e5134ce201f",
+    "history": "3079713d3be8b188",
     "messages": 6,
     "system": "42fc426a85548099",
     "tools": [
@@ -167,7 +166,7 @@
      {
       "id": "s-3",
       "input": {
-       "name": "LoadLibraryExW"
+       "name": "LoadLibraryA"
       },
       "name": "ghidra__get_function_xrefs"
      }
@@ -182,7 +181,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "88f17725f97f8074",
+    "history": "73286397fb5b839b",
     "messages": 8,
     "system": "42fc426a85548099",
     "tools": [
@@ -217,7 +216,7 @@
      {
       "id": "s-4",
       "input": {
-       "name": "LoadLibraryW"
+       "name": "LoadLibraryExW"
       },
       "name": "ghidra__get_function_xrefs"
      }
@@ -232,7 +231,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "9011e13bdef23fc4",
+    "history": "aaeccc5a60ab005b",
     "messages": 10,
     "system": "42fc426a85548099",
     "tools": [
@@ -267,9 +266,9 @@
      {
       "id": "s-5",
       "input": {
-       "name": "FUN_00401030"
+       "name": "LoadLibraryW"
       },
-      "name": "ghidra__decompile_function"
+      "name": "ghidra__get_function_xrefs"
      }
     ],
     "usage": {
@@ -282,7 +281,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "1b1d25dd1c75c66b",
+    "history": "52e296fe4f2b9f17",
     "messages": 12,
     "system": "42fc426a85548099",
     "tools": [
@@ -317,7 +316,7 @@
      {
       "id": "s-6",
       "input": {
-       "name": "FUN_00401090"
+       "name": "FUN_00401030"
       },
       "name": "ghidra__decompile_function"
      }
@@ -332,7 +331,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "693d4d0f6b6fb576",
+    "history": "b58558edab571509",
     "messages": 14,
     "system": "42fc426a85548099",
     "tools": [
@@ -367,7 +366,7 @@
      {
       "id": "s-7",
       "input": {
-       "name": "FUN_004010f0"
+       "name": "FUN_00401090"
       },
       "name": "ghidra__decompile_function"
      }
@@ -382,7 +381,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "3c6d69814656858c",
+    "history": "d9e13c8005c5dca9",
     "messages": 16,
     "system": "42fc426a85548099",
     "tools": [
@@ -417,7 +416,7 @@
      {
       "id": "s-8",
       "input": {
-       "name": "FUN_00401270"
+       "name": "FUN_004010f0"
       },
       "name": "ghidra__decompile_function"
      }
@@ -432,7 +431,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "60d3a1f3faa5d224",
+    "history": "ae8720a192a36280",
     "messages": 18,
     "system": "42fc426a85548099",
     "tools": [
@@ -467,21 +466,9 @@
      {
       "id": "s-9",
       "input": {
-       "cvss_vector": "CVSS:3.1/AV:L/AC:L/PR:L/UI:R/S:U/C:H/I:H/A:H",
-       "cwe": "CWE-427",
-       "description": "FUN_00401030 calls LoadLibraryA(\"twbridge32.dll\") with a bare name; no SetDefaultDllDirectories or LOAD_LIBRARY_SEARCH flag is used anywhere. The DLL ships only with an optional scanner pack (\"Scanner pack not installed\"), so on most machines the loader searches the current directory and PATH, and a planted DLL's TwbAcquire is then called by FUN_00401270.",
-       "evidence_refs": [
-        "E-0005",
-        "E-0008",
-        "E-0011"
-       ],
-       "location": "FUN_00401030 @ 0x401049",
-       "recommendation": "Load the DLL by absolute path from the install directory, or with LoadLibraryExW and LOAD_LIBRARY_SEARCH_APPLICATION_DIR, after SetDefaultDllDirectories.",
-       "severity": "HIGH",
-       "status": "CONFIRMED_STATIC",
-       "title": "twbridge32.dll loaded through the default search order (LoadLibraryA)"
+       "name": "FUN_00401270"
       },
-      "name": "add_finding"
+      "name": "ghidra__decompile_function"
      }
     ],
     "usage": {
@@ -494,7 +481,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "344dad1ff013201b",
+    "history": "9d9738dfb61bfe77",
     "messages": 20,
     "system": "42fc426a85548099",
     "tools": [
@@ -529,6 +516,68 @@
      {
       "id": "s-10",
       "input": {
+       "cvss_vector": "CVSS:3.1/AV:L/AC:L/PR:L/UI:R/S:U/C:H/I:H/A:H",
+       "cwe": "CWE-427",
+       "description": "FUN_00401030 calls LoadLibraryA(\"twbridge32.dll\") with a bare name; no SetDefaultDllDirectories or LOAD_LIBRARY_SEARCH flag is used anywhere. The DLL ships only with an optional scanner pack (\"Scanner pack not installed\"), so on most machines the loader searches the current directory and PATH, and a planted DLL's TwbAcquire is then called by FUN_00401270.",
+       "evidence_refs": [
+        "E-0005",
+        "E-0008",
+        "E-0011"
+       ],
+       "location": "FUN_00401030 @ 0x401049",
+       "recommendation": "Load the DLL by absolute path from the install directory, or with LoadLibraryExW and LOAD_LIBRARY_SEARCH_APPLICATION_DIR, after SetDefaultDllDirectories.",
+       "severity": "HIGH",
+       "status": "CONFIRMED_STATIC",
+       "title": "twbridge32.dll loaded through the default search order (LoadLibraryA)"
+      },
+      "name": "add_finding"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "single",
+    "history": "6ac0bf0de1f4b54e",
+    "messages": 22,
+    "system": "42fc426a85548099",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_function",
+     "ghidra__decompile_function_by_address",
+     "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_function_xrefs",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "read_artifact",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-11",
+      "input": {
        "cwe": "CWE-427",
        "description": "The flags are 0x800 (LOAD_LIBRARY_SEARCH_SYSTEM32): System32 only.",
        "evidence_refs": [
@@ -552,8 +601,8 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "4092ee6ddb515bd5",
-    "messages": 22,
+    "history": "373306506e772650",
+    "messages": 24,
     "system": "42fc426a85548099",
     "tools": [
      "add_finding",
@@ -594,8 +643,8 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "2aabb09a21c4a21a",
-    "messages": 24,
+    "history": "a83eb43a8084417a",
+    "messages": 26,
     "system": "42fc426a85548099",
     "tools": [
      "add_finding",

@@ -516,6 +516,28 @@ than shared memory; shm_open is the shared case). Restored by the review: SetCur
 (`net_send`, outbound data), all catalogue-only and none in the `exec` or `load` classes the
 grounded review reads.
 
+## Measured: catalogue tags and cost from the host (scripted, deterministic)
+
+The catalogues used to carry hand-written per-tool tags and no cost; `MCPHost` gives every tool of
+a server that server's `tags` and `cost` from `reforge/mcp.servers.default.json`. Rendered from
+there (`catalog_sync`), against the previous committed baselines (25 paired runs, scripted and
+strict replay, the same numbers in both):
+
+- **No gated metric moved.** Recall, corpus recall (stripped 4/4), decoy FP, overclaim,
+  invented evidence and every other gated counter are the same.
+- **One extra search in the eight corpus scenarios** (`model_calls`, `tool_calls` +1,
+  `searched_then_called` +1): with every Ghidra tool tagged `imports` and `functions`, the
+  first-turn preload's `list imports` query in the `triage` phase ranks `list_functions` (9)
+  above `find_dangerous_imports` (8), so the latter is no longer preloaded and the scripted
+  policy loads it with `search_tools`. That is the product's own ranking, which the old tags
+  hid; per-server tags cannot tell a server's tools apart. Ranking penalises only `cost: slow`
+  (`ToolRegistry.search`); x64dbg's `cost: high` is shown to the model, never scored.
+- **Request tokens per step**: about -210 where `find_dangerous_imports` left the first
+  request (its spec is not sent), +30 to +50 on the x64dbg and fuzz scenarios (their longer
+  tag lists in `describe`); mean over all runs 11250 -> 11138, max 12127 -> 12042.
+- The strict-replay "corpus recall 0/4" seen before the re-record was staleness only: every
+  scenario stopped at turn 1 ("cassette stale"), so nothing was recorded.
+
 ## Measured: FU-A generated catalogues and the import-decoy target (scripted, deterministic)
 
 Main at bd7ee79 against this branch, 23 paired runs (scripted, and strict replay after
