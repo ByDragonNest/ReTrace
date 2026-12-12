@@ -801,9 +801,9 @@ def test_decided_hypotheses_are_not_unvalidated():
     from reforge import findings as fx
     s = Session("rv", "rv")
     f, _ = _model_finding(s)
-    assert any("unvalidated hypotheses" in w["msg"] for w in fx.validate(s))
+    assert any(w["msg"].startswith("1 unvalidated hypothesis: ") for w in fx.validate(s))
     s.review_finding(f, decision="accept", reviewer="a", reason="Checked it in the lab, real.")
-    assert not any("unvalidated hypotheses" in w["msg"] for w in fx.validate(s))
+    assert not any("unvalidated hypothes" in w["msg"] for w in fx.validate(s))
 
 
 def test_a_legacy_reload_keeps_the_analysts_decision():

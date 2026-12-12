@@ -129,10 +129,12 @@ def enrich(f: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # --------------------------- report validation (2.5) ---------------------------
-def validate(session) -> List[Dict[str, str]]:
-    """Return pre-export warnings. Each: {level: 'warn'|'info', msg}."""
+def validate(session) -> List[Dict[str, Any]]:
+    """Return pre-export warnings. Each: {level: 'warn'|'info', msg, kind}, plus `count` on the
+    ``unvalidated`` one. `msg` is the analyst's wording (it may say what to do); a client
+    deliverable prints its own wording by `kind` (`report_pt._client_warning`)."""
     F = session.findings or []
-    warns: List[Dict[str, str]] = []
+    warns: List[Dict[str, Any]] = []
     confirmed = [f for f in F if category(f) == "confirmed"]
     # A hypothesis an analyst has decided (accepted as it stands, W3-2) is judged, not
     # unvalidated: it is not counted as one to "confirm or reject".
@@ -140,32 +142,39 @@ def validate(session) -> List[Dict[str, str]]:
     tentative = [f for f in F if category(f) == "tentative" and not _intake.decided(f)]
 
     if not confirmed:
-        warns.append({"level": "info", "msg": "No CONFIRMED finding: the report contains only "
-                                               "hypotheses/observations to validate."})
+        warns.append({"level": "info", "kind": "no_confirmed",
+                      "msg": "No CONFIRMED finding: the report contains only "
+                             "hypotheses/observations to validate."})
     if tentative:
-        warns.append({"level": "warn", "msg": f"{len(tentative)} unvalidated hypotheses: "
-                                              "confirm or reject them before delivering."})
+        n = len(tentative)
+        warns.append({"level": "warn", "kind": "unvalidated", "count": n, "msg": (
+            "1 unvalidated hypothesis: confirm or reject it before delivering." if n == 1 else
+            f"{n} unvalidated hypotheses: confirm or reject them before delivering.")})
     for f in F:
         if category(f) == "observation":
             continue
         title = f.get("title", "(untitled)")
         if not (f.get("evidence") or f.get("evidence_source") or f.get("evidence_refs")):
-            warns.append({"level": "warn", "msg": f"'{title}': no linked evidence."})
+            warns.append({"level": "warn", "kind": "no_evidence",
+                          "msg": f"'{title}': no linked evidence."})
         sev = (f.get("severity") or "INFO").upper()
         if sev in ("CRITICAL", "HIGH") and not _has_precise_location(f):
-            warns.append({"level": "warn", "msg": f"'{title}' ({sev}) has no precise location "
-                                                  "(function/offset)."})
+            warns.append({"level": "warn", "kind": "no_location",
+                          "msg": f"'{title}' ({sev}) has no precise location "
+                                 "(function/offset)."})
         if category(f) == "confirmed" and len(sources(f)) < 2:
-            warns.append({"level": "info", "msg": f"'{title}' confirmed from a single source: "
-                                                  "consider independent corroboration."})
+            warns.append({"level": "info", "kind": "single_source", "title": title,
+                          "msg": f"'{title}' confirmed from a single source: "
+                                 "consider independent corroboration."})
         if normalize_status(f.get("status")) == "confirmed_dynamic":
             ev = _ev_text(f).lower()
             if not any(k in ev for k in ("runtime", "x64dbg", "debug", "observ", "breakpoint")):
-                warns.append({"level": "warn", "msg": f"'{title}' marked confirmed_dynamic but "
-                                                      "the evidence does not cite a runtime confirmation."})
+                warns.append({"level": "warn", "kind": "dynamic_unsupported",
+                              "msg": f"'{title}' marked confirmed_dynamic but the evidence "
+                                     "does not cite a runtime confirmation."})
     # Truncated tool outputs anywhere in the investigation.
     log = getattr(session, "investigation_log", []) or []
     if any("truncat" in str(e).lower() for e in log):
-        warns.append({"level": "info", "msg": "Some tool outputs were truncated: "
-                                              "a manual review may be needed."})
+        warns.append({"level": "info", "kind": "truncated",
+                      "msg": "Some tool outputs were truncated: a manual review may be needed."})
     return warns

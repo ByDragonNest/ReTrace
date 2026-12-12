@@ -691,9 +691,10 @@ def test_the_host_tells_each_server_its_call_timeout(monkeypatch):
     from reforge import config, mcp_host
 
     monkeypatch.setattr(config, "TOOL_CALL_TIMEOUT", 75)
-    assert mcp_host.server_env({}) == {"RETRACE_TOOL_TIMEOUT": "75"}
+    # A spec that is not a bundled script is also told "no root" (fail closed, L1).
+    assert mcp_host.server_env({}) == {"RETRACE_TOOL_TIMEOUT": "75", "RETRACE_ALLOWED_ROOTS": ""}
     assert mcp_host.server_env({"env": {"A": 1}, "timeout": 300}) == \
-        {"A": "1", "RETRACE_TOOL_TIMEOUT": "300"}
+        {"A": "1", "RETRACE_TOOL_TIMEOUT": "300", "RETRACE_ALLOWED_ROOTS": ""}
 
 
 if __name__ == "__main__":

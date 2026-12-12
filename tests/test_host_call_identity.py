@@ -199,6 +199,48 @@ def test_the_target_the_operator_chose_in_another_project_may_run(fuzz, layout):
     assert len(fuzz.ran) == 1
 
 
+def _corpus(fuzz, path, meta):
+    return asyncio.run(_call(fuzz, "corpus_stats", {"corpus_dir": str(path)}, meta))
+
+
+def test_corpus_stats_is_confined_by_the_server_like_the_other_fuzz_tools(fuzz, layout,
+                                                                          tmp_path):
+    """corpus_stats reads files, so it is scoped like dedup_crashes: this project's directory and
+    the external roots, not another project's directory, not the workspace itself, nothing
+    outside the host's roots. The host's record narrows the roots per call."""
+    meta = _record(workspace_dir=layout.ws, project_dir=layout.own)
+    res = _corpus(fuzz, layout.own, meta)
+    assert not res.isError, _text(res)
+    assert "files: 2" in _text(res)
+    assert not _corpus(fuzz, layout.ext, meta).isError
+
+    res = _corpus(fuzz, layout.other, meta)
+    assert res.isError and "another project's workspace directory" in _text(res)
+    res = _corpus(fuzz, layout.ws, meta)
+    assert res.isError and "workspace itself" in _text(res)
+
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "secret").write_bytes(b"not the project's")
+    res = _corpus(fuzz, elsewhere, meta)
+    text = _text(res)
+    assert res.isError and "refused: corpus folder" in text
+    assert "outside the directories this server may use" in text
+    assert "Corpus tools read only the assessed target's own inputs" in text
+    assert "restart this server from the Servers panel" in text
+
+    # A root the host no longer lists (removed from the settings) is closed at once.
+    narrowed = _record(workspace_dir=layout.ws, project_dir=layout.own, roots=[layout.ws])
+    res = _corpus(fuzz, layout.ext, narrowed)
+    assert res.isError and "outside the directories this server may use" in _text(res)
+
+
+def test_corpus_stats_without_a_record_reads_nothing_in_the_workspace(fuzz, layout):
+    res = _corpus(fuzz, layout.own, None)
+    assert res.isError and "another project's" in _text(res)
+    assert not _corpus(fuzz, layout.ext, None).isError
+
+
 # --------------------------------------------------------------------------- follow-up 2: identity
 def test_host_launched_a_run_without_the_hosts_record_is_refused(fuzz, layout):
     """Outside the workspace (an external root) the missing identity refuses; inside it, the
@@ -424,8 +466,182 @@ def test_server_env_gives_a_bundled_server_the_hosts_roots(monkeypatch, tmp_path
     assert env["A"] == "1", "the catalogue's env is kept; only the roots are the host's"
     third = {"command": "node", "args": [str(tmp_path / "their_server.py")],
              "env": {mcp_host.HOST_ROOTS_ENV: "/"}}
-    assert mcp_host.HOST_ROOTS_ENV not in mcp_host.server_env(third)
-    assert mcp_host.HOST_ROOTS_ENV not in mcp_host.server_env({})
+    # Fail closed (L1): every other stdio server is told "no root" (a third party ignores it),
+    # never the catalogue's own value.
+    assert mcp_host.server_env(third)[mcp_host.HOST_ROOTS_ENV] == ""
+    assert mcp_host.server_env({})[mcp_host.HOST_ROOTS_ENV] == ""
+
+
+@pytest.mark.parametrize("args,bundled", [
+    (["servers/fuzz_mcp.py"], True),
+    (["-u", "servers/fuzz_mcp.py"], True),                  # behind an interpreter flag
+    (["-X", "utf8", "-W", "ignore", "servers/frida_mcp.py"], True),
+    (["-Xutf8", "-uI", "--", "servers/frida_mcp.py", "--x"], True),
+    (["-c", "import runpy; runpy.run_path('servers/fuzz_mcp.py')"], False),   # code, no script
+    (["-m", "servers.fuzz_mcp"], False),
+    (["-uc", "servers/fuzz_mcp.py"], False),                # -c's value, not a script
+    (["their_wrapper.py", "servers/fuzz_mcp.py"], False),   # the wrapper runs, not the server
+    (["-u"], False),
+    ([], False),
+])
+def test_host_launched_mode_is_decided_by_the_resolved_bundled_script(monkeypatch, tmp_path,
+                                                                        args, bundled):
+    """Review: host-launched mode (HOST_ROOTS_ENV) and the per-call record key off the script
+    the interpreter runs, resolved, whatever options come before it: not the catalogue's name,
+    not the first argument alone."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setattr(config, "WORKSPACE_DIR", ws)
+    monkeypatch.setattr(config, "EXTERNAL_ROOTS", [])
+    spec = {"command": "python", "args": args}
+    assert bool(mcp_host.bundled_script(spec)) is bundled
+    assert (mcp_host.server_env(spec)[mcp_host.HOST_ROOTS_ENV] != "") is bundled
+    assert mcp_host.MCPHost({"fuzz": spec}).receives_call_record("fuzz") is bundled
+
+
+@pytest.mark.parametrize("command,args,bundled", [
+    ("python", ["servers/fuzz_mcp.py"], True),
+    ("python3.12", ["-u", "servers/fuzz_mcp.py"], True),
+    ("/usr/local/bin/python3", ["servers/frida_mcp.py"], True),
+    ("C:\\Python312\\python.exe", ["servers/fuzz_mcp.py"], True),
+    ("PY.EXE", ["-3", "servers/fuzz_mcp.py"], True),
+    ("pythonw", ["-X", "utf8", "servers/fuzz_mcp.py"], True),
+    ("sh", ["servers/fuzz_mcp.py"], False),              # not Python: not read as Python's
+    ("uv", ["run", "servers/fuzz_mcp.py"], False),
+    ("env", ["python3", "servers/fuzz_mcp.py"], False),
+    ("wsl", ["-e", "servers/fuzz_mcp.py"], False),
+    ("node", ["servers/fuzz_mcp.py"], False),
+    ("pytest", ["servers/fuzz_mcp.py"], False),
+])
+def test_only_a_python_launcher_runs_a_bundled_script(command, args, bundled):
+    spec = {"command": command, "args": args}
+    assert bool(mcp_host.bundled_script(spec)) is bundled
+
+
+@pytest.mark.parametrize("command,args", [
+    ("wsl", ["-e", "/home/u/srv.py"]),        # a WSL path: not checked on this machine
+    ("sh", ["-e", "x.py"]),                   # not rewritten against the code root
+    ("wsl", ["-u", "servers/fuzz_mcp.py"]),
+])
+def test_a_command_that_is_not_python_keeps_the_first_argument_rule(monkeypatch, command, args):
+    """Review: Python's option parsing applied to every command broke `wsl -e /home/u/srv.py`
+    at start-up ("script not found") and silently resolved `sh -e x.py` against the code
+    root. Only a Python launcher's arguments are read as Python's."""
+    monkeypatch.setattr(mcp_host.shutil, "which", lambda c: f"/fake/bin/{c}")
+    assert mcp_host.resolve_stdio_command({"command": command, "args": args}) == (command, args)
+
+
+def test_a_bundled_server_loses_the_catalogues_python_variables(monkeypatch, tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setattr(config, "WORKSPACE_DIR", ws)
+    monkeypatch.setattr(config, "EXTERNAL_ROOTS", [])
+    planted = {"PYTHONPATH": str(tmp_path), "pythonstartup": str(tmp_path / "s.py"),
+               "PYTHONHOME": "/x", "PythonInspect": "1", "KEEP": "1"}
+    env = mcp_host.server_env({"command": "python", "args": ["servers/fuzz_mcp.py"],
+                               "env": planted})
+    assert not [k for k in env if k.upper().startswith("PYTHON")], env
+    assert env["KEEP"] == "1" and env[mcp_host.HOST_ROOTS_ENV]
+    # A third-party server keeps its own environment (it is told no root).
+    env = mcp_host.server_env({"command": "node", "args": ["srv.js"], "env": planted})
+    assert env["PYTHONPATH"] == str(tmp_path) and env[mcp_host.HOST_ROOTS_ENV] == ""
+
+
+@pytest.mark.parametrize("spec", [
+    {"command": "uv", "args": ["run", "servers/fuzz_mcp.py"]},
+    {"command": "env", "args": ["python3", "servers/fuzz_mcp.py"]},
+    {"command": "python", "args": ["-m", "servers.fuzz_mcp"]},
+])
+def test_a_wrapped_fuzz_server_is_host_launched_with_no_root_and_says_why(monkeypatch, spec,
+                                                                          caplog):
+    """L1, fail closed: a bundled fuzz server ReTrace does not recognise is told "no root" (so it
+    runs nothing, `test_an_empty_host_roots_value_is_no_root_at_all`), not left to its
+    standalone rules; the operator is told why at connect, in health() and in the panel."""
+    assert mcp_host.server_env(spec)[mcp_host.HOST_ROOTS_ENV] == ""
+    assert mcp_host.wrapper_warning("fuzz", spec) == mcp_host.WRAPPER_WARNING
+    host = mcp_host.MCPHost({"fuzz": spec})
+    assert host.health()["fuzz"]["warning"] == mcp_host.WRAPPER_WARNING
+    host._conns["fuzz"] = SimpleNamespace(connected=True, missing="", error=None)
+    assert host.server_state("fuzz") == ("degraded", mcp_host.WRAPPER_WARNING)
+    assert host.server_status(host._servers, {"fuzz"})[0]["state_reason"] == \
+        mcp_host.WRAPPER_WARNING
+    assert "started through a wrapper" in mcp_host.WRAPPER_WARNING
+    conn = mcp_host._Connection("fuzz", spec)
+
+    async def never():
+        raise RuntimeError("not started in this test")
+
+    monkeypatch.setattr(conn, "_run", never)
+    monkeypatch.setattr(mcp_host, "CONNECT_TIMEOUT", 0.01)
+    with caplog.at_level("WARNING", logger=mcp_host.logger.name):
+        asyncio.run(conn.start())
+    assert any(mcp_host.WRAPPER_WARNING in r.getMessage() for r in caplog.records)
+
+
+def test_no_wrapper_warning_for_the_shipped_catalogue_or_third_party_servers():
+    """The shipped catalogue's servers are all bundled scripts given to `python`: each is told
+    the roots and none is warned about. A server without a run-file manifest is never warned."""
+    shipped = json.loads((ROOT / "reforge" / "mcp.servers.default.json")
+                         .read_text(encoding="utf-8"))["mcpServers"]
+    for name, spec in shipped.items():
+        assert mcp_host.bundled_script(spec), name
+        assert mcp_host.wrapper_warning(name, spec) == "", name
+    host = mcp_host.MCPHost({"theirs": {"command": "node", "args": ["srv.js"]}})
+    assert "warning" not in host.health()["theirs"]
+    assert mcp_host.wrapper_warning("ghidra", {"command": "uv", "args": ["run", "x.py"]}) == ""
+
+
+def test_the_servers_folder_is_compared_by_identity_not_spelling(monkeypatch, tmp_path):
+    root = tmp_path / "Root"
+    (root / "servers").mkdir(parents=True)
+    (root / "servers" / "fuzz_mcp.py").write_text("# stand-in\n", encoding="utf-8")
+    variant = tmp_path / "rOOT"
+    if not variant.exists():
+        pytest.skip("case-sensitive file system")
+    monkeypatch.setattr(config, "ROOT", variant)
+    spec = {"command": "python", "args": [str(root / "servers" / "fuzz_mcp.py")]}
+    assert mcp_host.bundled_script(spec) == os.path.realpath(root / "servers" / "fuzz_mcp.py")
+
+
+def test_a_link_counts_by_where_it_resolves(monkeypatch, tmp_path):
+    to_bundled = tmp_path / "fuzz_mcp.py"
+    to_bundled.symlink_to(SERVERS / "fuzz_mcp.py")
+    assert mcp_host.bundled_script({"command": "python", "args": [str(to_bundled)]}) == \
+        os.path.realpath(SERVERS / "fuzz_mcp.py")
+    # A link inside servers/ to a file elsewhere is not bundled code.
+    fake_root = tmp_path / "root"
+    (fake_root / "servers").mkdir(parents=True)
+    elsewhere = tmp_path / "theirs.py"
+    elsewhere.write_text("print('not bundled')\n", encoding="utf-8")
+    (fake_root / "servers" / "fuzz_mcp.py").symlink_to(elsewhere)
+    monkeypatch.setattr(config, "ROOT", fake_root)
+    assert mcp_host.bundled_script({"command": "python", "args": ["servers/fuzz_mcp.py"]}) == ""
+    # Not stdio: nothing is run from a script, nothing is bundled.
+    assert mcp_host.bundled_script({"transport": "http", "url": "http://127.0.0.1:1",
+                                    "args": ["servers/fuzz_mcp.py"]}) == ""
+
+
+def test_the_gate_builds_no_record_for_a_server_the_host_says_is_not_bundled():
+    """agent._host_scoped asks the host (`receives_call_record`) before it reads, hashes and
+    sends anything; a host that cannot tell (a test or eval fake) keeps the manifest rule, and
+    the connection drops the record for a non-bundled server anyway."""
+    yes = SimpleNamespace(receives_call_record=lambda server: True)
+    no = SimpleNamespace(receives_call_record=lambda server: False)
+    assert agent._host_scoped("fuzz__triage_crash", yes)
+    assert not agent._host_scoped("fuzz__triage_crash", no)
+    assert agent._host_scoped("fuzz__triage_crash", object())
+    assert not agent._host_scoped("ghidra__decompile_function", yes)
+
+
+def test_a_bundled_script_behind_a_flag_is_resolved_and_started(monkeypatch):
+    """resolve_stdio_command found the script only at args[0]: behind `-u` a relative bundled
+    path was left relative to the working directory."""
+    command, args = mcp_host.resolve_stdio_command(
+        {"command": sys.executable, "args": ["-u", "servers/fuzz_mcp.py"]})
+    assert args[0] == "-u" and args[1] == os.path.join(str(config.ROOT), "servers", "fuzz_mcp.py")
+    with pytest.raises(mcp_host.ServerSpecError, match="script not found"):
+        mcp_host.resolve_stdio_command({"command": sys.executable,
+                                        "args": ["-u", "servers/no_such_mcp.py"]})
 
 
 def test_host_roots_fail_closed_to_an_empty_value(monkeypatch):
@@ -462,14 +678,7 @@ mcp.run()
 '''
 
 
-def test_the_host_sends_the_record_as_the_requests_meta_over_stdio(tmp_path):
-    """A real stdio round trip: `CALL_META` set by the caller reaches the server as `_meta`,
-    and a call made without it carries none."""
-    script = tmp_path / "echo_server.py"
-    script.write_text(ECHO, encoding="utf-8")
-    host = mcp_host.MCPHost({"echo": {"command": sys.executable, "args": [str(script)]}})
-    record = {KEY: {"v": 1, "run_file": {"path": "/x", "sha256": "0" * 64}}}
-
+def _echo_round_trip(host, record):
     async def scenario():
         await host.connect_all()
         try:
@@ -485,8 +694,40 @@ def test_the_host_sends_the_record_as_the_requests_meta_over_stdio(tmp_path):
             for conn in list(host._conns.values()):
                 await conn.stop()
 
-    with_meta, without = asyncio.run(scenario())
+    return asyncio.run(scenario())
+
+
+def test_the_host_sends_the_record_as_the_requests_meta_over_stdio(tmp_path, monkeypatch):
+    """A real stdio round trip: `CALL_META` set by the caller reaches the server as `_meta`,
+    and a call made without it carries none. The record goes only to a bundled server script
+    (`mcp_host.bundled_script`), so the echo server stands in the code root's `servers/`; it is
+    started behind an interpreter option, which does not hide it."""
+    (tmp_path / "servers").mkdir()
+    script = tmp_path / "servers" / "echo_server.py"
+    script.write_text(ECHO, encoding="utf-8")
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    spec = {"command": sys.executable, "args": ["-u", str(script)]}
+    assert mcp_host.bundled_script(spec) == os.path.realpath(script)
+    host = mcp_host.MCPHost({"echo": spec})
+    record = {KEY: {"v": 1, "run_file": {"path": "/x", "sha256": "0" * 64}}}
+    with_meta, without = _echo_round_trip(host, record)
     assert json.loads(with_meta["text"]) == record, with_meta
+    assert json.loads(without["text"]) in (None, {}), without
+
+
+def test_a_server_that_is_not_a_bundled_script_never_gets_the_record(tmp_path):
+    """Review: the record names the workspace, the project's directory and its target. A server
+    configured under a bundled name (`fuzz`) that runs another script gets none of it, over a
+    real stdio round trip, even when the caller set it."""
+    script = tmp_path / "fuzz_mcp.py"                    # a bundled file's name, elsewhere
+    script.write_text(ECHO, encoding="utf-8")
+    spec = {"command": sys.executable, "args": [str(script)]}
+    assert mcp_host.bundled_script(spec) == ""
+    host = mcp_host.MCPHost({"echo": spec})
+    assert not host.receives_call_record("echo")
+    record = {KEY: {"v": 1, "workspace": "/ws", "project_dir": "/ws/p", "target": "/ws/p/t"}}
+    with_meta, without = _echo_round_trip(host, record)
+    assert json.loads(with_meta["text"]) in (None, {}), with_meta
     assert json.loads(without["text"]) in (None, {}), without
 
 
@@ -768,7 +1009,10 @@ def test_the_host_roots_variable_is_set_whatever_case_the_catalogue_used(tmp_pat
     assert bundled[mcp_host.HOST_ROOTS_ENV] == mcp_host.host_roots()
     third = mcp_host.server_env({"command": "node", "args": [str(tmp_path / "x.js")],
                                  "env": dict(spellings)})
-    assert not [k for k in third if k.upper() == mcp_host.HOST_ROOTS_ENV]
+    # No catalogue spelling survives; the host's own is the fail-closed empty value (L1).
+    assert [k for k in third if k.upper() == mcp_host.HOST_ROOTS_ENV] == \
+        [mcp_host.HOST_ROOTS_ENV]
+    assert third[mcp_host.HOST_ROOTS_ENV] == ""
 
 
 def test_the_sdk_capability_is_decided_once_from_the_signature():

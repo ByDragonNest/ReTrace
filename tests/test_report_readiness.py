@@ -311,7 +311,7 @@ def test_one_count_on_every_surface(api, authority):
     assert {w["finding_id"] for w in rep["warnings"] if w["level"] == "block"} == blocked
     # No stored-status count is left beside it: hardening is not a hypothesis anywhere.
     for w in rep["warnings"] + val["warnings"]:
-        assert "unvalidated hypotheses" not in w["msg"]
+        assert "unvalidated hypothes" not in w["msg"]
     assert all(w["kind"] != "unjudged" or w["title"] != "Missing mitigation: ASLR"
                for w in val["warnings"])
     # The report job reads the same list.

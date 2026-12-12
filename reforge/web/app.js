@@ -4430,12 +4430,16 @@ function approvalCommand(tool, args){
 const APPROVAL_PAYLOAD_KEYS = [["command","Command"],["cmd","Command"],["args","Arguments"],
   ["argv","Arguments"],["script","Script"],["script_src","Script"],["source","Script"],
   ["code","Code"],["expression","Expression"],["expr","Expression"],["apis","Hooked APIs"],
-  ["payload","Payload"],["input","Input"]];
-function approvalPayloads(tool, args){
+  ["payload","Payload"],["input","Input"],["args_template","Arguments"]];
+/* `declared`: the tool's own executing arguments, from its manifest (`payload_keys` on the
+   card: x64dbg's MemoryWrite `data`, RegisterSet `value`), labelled by their name. */
+function approvalPayloads(tool, args, declared){
   const a=args||{}; const out=[]; const seen=new Set();
   const cmd=approvalCommand(tool, a);
   if(cmd){ out.push({label:"Command", ...cmd}); seen.add("command"); seen.add("cmd"); }
-  for(const [k,label] of APPROVAL_PAYLOAD_KEYS){
+  const extra=(Array.isArray(declared)?declared:[]).filter(k=>typeof k==="string" && k)
+    .map(k=>[k, (k.charAt(0).toUpperCase()+k.slice(1)).replace(/_/g," ")]);
+  for(const [k,label] of APPROVAL_PAYLOAD_KEYS.concat(extra)){
     if(seen.has(k) || a[k]==null || a[k]==="") continue;
     const text=(typeof a[k]==="object")?JSON.stringify(a[k]):String(a[k]);
     out.push({label, text, long:text.length>APPROVAL_COMMAND_LONG}); seen.add(k);
@@ -4512,7 +4516,7 @@ function renderApproval(e, opts){
   const ident=(e.target_identity && typeof e.target_identity==="object") ? e.target_identity : null;
   const target=approvalTarget(e.args, ident && ident.run_file_arg);
   const operation=approvalOperation(e.tool, e.args, ident && ident.run_file_arg);
-  const payloads=approvalPayloads(e.tool, e.args);
+  const payloads=approvalPayloads(e.tool, e.args, e.payload_keys);
   const prov=approvalProvenance(e.provenance);
   const argsJson=JSON.stringify(e.args??{}, null, 2);
   const signer=approvalSigner(ident);

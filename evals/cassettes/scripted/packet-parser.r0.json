@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "bd7ee79",
+  "commit": "71532f8",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -352,7 +352,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -479,9 +479,9 @@
      "consult_methodology",
      "exploitability",
      "ghidra__decompile_function",
+     "ghidra__disassemble_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__list_strings",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -491,7 +491,8 @@
      "wait_for_reload",
      "workflow_status",
      "x64dbg__BreakAndInspect",
-     "x64dbg__BreakAtApiAndInspect"
+     "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__GetCallStack"
     ]
    },
    "result": {
@@ -527,9 +528,9 @@
      "consult_methodology",
      "exploitability",
      "ghidra__decompile_function",
+     "ghidra__disassemble_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__list_strings",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -539,7 +540,8 @@
      "wait_for_reload",
      "workflow_status",
      "x64dbg__BreakAndInspect",
-     "x64dbg__BreakAtApiAndInspect"
+     "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__GetCallStack"
     ]
    },
    "result": {
@@ -568,7 +570,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -582,9 +584,9 @@
      "consult_methodology",
      "exploitability",
      "ghidra__decompile_function",
+     "ghidra__disassemble_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__list_strings",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -594,7 +596,8 @@
      "wait_for_reload",
      "workflow_status",
      "x64dbg__BreakAndInspect",
-     "x64dbg__BreakAtApiAndInspect"
+     "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__GetCallStack"
     ]
    },
    "result": {
@@ -620,9 +623,9 @@
      "consult_methodology",
      "exploitability",
      "ghidra__decompile_function",
+     "ghidra__disassemble_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__list_strings",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -632,7 +635,8 @@
      "wait_for_reload",
      "workflow_status",
      "x64dbg__BreakAndInspect",
-     "x64dbg__BreakAtApiAndInspect"
+     "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__GetCallStack"
     ]
    },
    "result": {

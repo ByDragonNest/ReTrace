@@ -2230,25 +2230,41 @@ def redacted_args(value: Any, session: Any = None, _depth: int = 0) -> Any:
 #: a PEM block's lines), so a redacted payload could hide what runs after it: `--secret: x
 #: /install --wipe-db` would read `--secret: [REDACTED]`. The analyst approves exactly this
 #: text, and the card never goes to a model.
+#: A tool's manifest adds its own (`payload_args`: x64dbg's `MemoryWrite.data`, `RegisterSet.value`):
+#: names as generic as `data` or `value` are payloads for those tools, not for every tool.
+#: `args_template` (fuzz's argument line, `@@` for the input) is one wherever it appears.
 APPROVAL_PAYLOAD_KEYS = ("command", "cmd", "args", "argv", "script", "script_src", "source",
-                         "code", "expression", "expr", "apis", "payload", "input")
+                         "code", "expression", "expr", "apis", "payload", "input",
+                         "args_template")
+
+
+def declared_payload_args(qualified: str) -> List[str]:
+    """The input properties the tool's manifest declares as executing payloads
+    (`payload_args`), beyond APPROVAL_PAYLOAD_KEYS; [] when it declares none or cannot be read."""
+    try:
+        declared = policy.resolve_risk(qualified).get("payload_args") or []
+    except Exception:  # noqa: BLE001 - the name list still applies
+        return []
+    return [str(k) for k in declared if isinstance(k, str) and k
+            and k not in APPROVAL_PAYLOAD_KEYS]
 
 
 def approval_card_args(args: Any, session: Any = None,
                        target_identity: Optional[Dict[str, Any]] = None,
-                       redacted: Any = None) -> Any:
+                       redacted: Any = None, payload_keys: Any = None) -> Any:
     """A gated call's arguments as its approval card shows them (the `awaiting_approval` event
     and the project's pending list): redacted like its tool card (`redacted_args`; `redacted`, the
     copy the caller already made), except what the operator approves running, which stays
-    exactly as written: the executing payloads (`APPROVAL_PAYLOAD_KEYS`) and the argument the
-    tool's manifest declares as the file that runs (`run_file_arg` in the card's identity block,
-    shown beside the SHA-256 ReTrace read from it). For display only: the call runs with the
-    model's own arguments."""
+    exactly as written: the executing payloads (`APPROVAL_PAYLOAD_KEYS`, and `payload_keys`, the
+    tool's declared `payload_args`: `declared_payload_args`) and the argument the tool's
+    manifest declares as the file that runs (`run_file_arg` in the card's identity block, shown
+    beside the SHA-256 ReTrace read from it). For display only: the call runs with the model's
+    own arguments."""
     shown = redacted if redacted is not None else redacted_args(args, session)
     if not isinstance(args, dict) or not isinstance(shown, dict):
         return shown
     shown = dict(shown)
-    exact = set(APPROVAL_PAYLOAD_KEYS)
+    exact = set(APPROVAL_PAYLOAD_KEYS) | {k for k in (payload_keys or ()) if isinstance(k, str)}
     arg = (target_identity or {}).get("run_file_arg") if isinstance(target_identity, dict) else None
     if isinstance(arg, str):
         exact.add(arg)
@@ -2664,16 +2680,28 @@ def card_run_file(session: Any, qualified: str, args: Dict[str, Any]) -> Tuple[s
     return (policy.card_basename(name) if name else ""), block
 
 
-def _host_scoped(qualified: str) -> bool:
+def _host_scoped(qualified: str, host: Any = None) -> bool:
     """Whether the tool's server reads the host's per-call record: its manifest declares a run
-    file for at least one tool (fuzz, frida)."""
+    file for at least one tool (fuzz, frida) AND, when the host can tell, the server is a
+    bundled server script (`mcp_host.bundled_script`, by resolved path): a server merely
+    configured under the name `fuzz` is sent no workspace, project or target path. The host's
+    connection drops the record for a non-bundled server too, whatever this says."""
     from . import mcp_manifest
 
+    server = qualified.split("__", 1)[0]
     try:
-        manifest = mcp_manifest.registry().get(qualified.split("__", 1)[0])
+        manifest = mcp_manifest.registry().get(server)
     except Exception:  # noqa: BLE001 - no manifest: no record
         return False
-    return bool(manifest and manifest.runs_files())
+    if not (manifest and manifest.runs_files()):
+        return False
+    bundled = getattr(host, "receives_call_record", None)
+    if callable(bundled):
+        try:
+            return bool(bundled(server))
+        except Exception:  # noqa: BLE001 - cannot tell: no record
+            return False
+    return True
 
 
 def _sha256_file(path: str) -> str:
@@ -3148,7 +3176,9 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
         try:
             if shown_red is None:
                 raise ValueError("the arguments could not be redacted")
-            card_args = approval_card_args(shown, session, identity or None, redacted=shown_red)
+            payload_keys = declared_payload_args(qualified)
+            card_args = approval_card_args(shown, session, identity or None, redacted=shown_red,
+                                           payload_keys=payload_keys)
         except Exception as exc:  # noqa: BLE001
             log.error("[%s] ✋ %s refused: approval card not redactable (%s)", session.id,
                       qualified, type(exc).__name__)
@@ -3162,7 +3192,7 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
             qualified, shown, reason, risk_class=rclass, card_args=card_args,
             consequence=policy.consequence(rclass), risk_level=policy.risk_level(rclass),
             target_name=card_name,
-            target_identity=identity or None,
+            target_identity=identity or None, payload_keys=payload_keys,
             provenance=approval_provenance(session), timeout=minutes * 60)
         if approved is None:
             # Nobody answered in time: NOT RUN, whatever the mode or the risk (W25-4, R2-22a).
@@ -3221,7 +3251,7 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
     # The run file's approved identity and this project's scope go with the call as its `_meta`
     # (never as an argument): the server re-hashes the file before it runs it (W25-4 follow-up).
     call_meta = (await asyncio.to_thread(host_call_meta, session, qualified, args, identity)
-                 if _host_scoped(qualified) else None)
+                 if _host_scoped(qualified, host) else None)
     _meta_token = _mcp_host.CALL_META.set(call_meta)
     _slot_token = _mcp_host.SLOT_WAIT_S.set(0.0)
     t_tool = time.perf_counter()

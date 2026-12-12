@@ -68,10 +68,14 @@ risk class, and takes every argument the catalogue's schema names
 exemptions). Each entry's `description` and `schema` are **generated** from what the server
 advertises (`list_tools()`: its docstring and input schema, what `MCPHost` hands the agent), so a
 taped run shows the model the contracts the product ships, W4-4's included: after a server change
-run `python3 -m evals.catalog_sync` (`--check` reports drift and writes nothing). Only `name`,
-`risk_class` and the eval-only `tags` are written by hand. Two tests fail on drift: the contracted
-tools' schemas against the manifests' `input_schema` (no MCP SDK needed), and every description and
-schema against the servers' own advertisement. The x64dbg catalogue carries `x64dbg_state` and
+run `python3 -m evals.catalog_sync` (`--check` reports drift and writes nothing). Each entry's
+`tags` and `cost` are generated too, from the server's entry in `reforge/mcp.servers.default.json`:
+`MCPHost` gives every tool of a server those values, `search_tools` ranks by them and lists them to
+the model, so a taped run ranks and describes tools as the product does (the hand-written per-tool
+tags it had before did not). Only `name` and `risk_class` are written by hand. Three tests fail on
+drift: the contracted tools' schemas against the manifests' `input_schema` and every tool's tags
+and cost against the shipped catalogue (no MCP SDK needed), and every description and schema
+against the servers' own advertisement. The x64dbg catalogue carries `x64dbg_state` and
 `x64dbg_wait_for_exit`, the tools the W2-12 termination check reads; `IsDebugging`, which the
 server no longer registers, is gone.
 
@@ -511,6 +515,28 @@ than shared memory; shm_open is the shared case). Restored by the review: SetCur
 (`search_path`, CWE-427), RegSetValueA/W (`registry_write`), and send, sendto, WSASend, WSASendTo
 (`net_send`, outbound data), all catalogue-only and none in the `exec` or `load` classes the
 grounded review reads.
+
+## Measured: catalogue tags and cost from the host (scripted, deterministic)
+
+The catalogues used to carry hand-written per-tool tags and no cost; `MCPHost` gives every tool of
+a server that server's `tags` and `cost` from `reforge/mcp.servers.default.json`. Rendered from
+there (`catalog_sync`), against the previous committed baselines (25 paired runs, scripted and
+strict replay, the same numbers in both):
+
+- **No gated metric moved.** Recall, corpus recall (stripped 4/4), decoy FP, overclaim,
+  invented evidence and every other gated counter are the same.
+- **One extra search in the eight corpus scenarios** (`model_calls`, `tool_calls` +1,
+  `searched_then_called` +1): with every Ghidra tool tagged `imports` and `functions`, the
+  first-turn preload's `list imports` query in the `triage` phase ranks `list_functions` (9)
+  above `find_dangerous_imports` (8), so the latter is no longer preloaded and the scripted
+  policy loads it with `search_tools`. That is the product's own ranking, which the old tags
+  hid; per-server tags cannot tell a server's tools apart. Ranking penalises only `cost: slow`
+  (`ToolRegistry.search`); x64dbg's `cost: high` is shown to the model, never scored.
+- **Request tokens per step**: about -210 where `find_dangerous_imports` left the first
+  request (its spec is not sent), +30 to +50 on the x64dbg and fuzz scenarios (their longer
+  tag lists in `describe`); mean over all runs 11250 -> 11138, max 12127 -> 12042.
+- The strict-replay "corpus recall 0/4" seen before the re-record was staleness only: every
+  scenario stopped at turn 1 ("cassette stale"), so nothing was recorded.
 
 ## Measured: FU-A generated catalogues and the import-decoy target (scripted, deterministic)
 
