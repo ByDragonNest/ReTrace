@@ -9,8 +9,9 @@ Now a sign-in creates a session on the server:
 
 * the cookie carries a random session id, never the access token. The session expires on the
   server (`SESSION_TTL_S`), is forgotten at restart, and `POST /api/session/logout` revokes it;
-* the two acts loopback trust may not perform (`identity.SESSION_ONLY`: changing settings,
-  granting approvals) also need the session's **check value**, sent by the SPA in the
+* the acts loopback trust may not perform (`identity.SESSION_ONLY`: changing settings,
+  granting approvals, reviewing findings, deleting projects, the raw export) also need the
+  session's **check value**, sent by the SPA in the
   `X-Retrace-Session` header. The browser learns it once, from the sign-in redirect's URL
   fragment (never sent to a server, removed from the address bar at once), and keeps it in
   `sessionStorage`, which is per origin and therefore per port. A cookie replayed from another

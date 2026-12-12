@@ -263,6 +263,10 @@ METRICS = Metrics()
 
 
 # --------------------------------------------------------------------------- SLI
+#: Statuses that are refusals, not service: left out of `api_availability`.
+_REFUSALS = ("401", "403", "429")
+
+
 def service_level_indicators() -> Dict[str, Any]:
     """The four SLIs defined in docs/observability-and-slo.md, computed from live counters.
 
@@ -275,7 +279,11 @@ def service_level_indicators() -> Dict[str, Any]:
     def total(prefix: str) -> float:
         return sum(v for k, v in counters.items() if k.startswith(prefix))
 
-    requests = total("retrace_http_requests_total")
+    # Refusals (401/403/429) are left out of availability: they are the API working, and counting
+    # them would let a refusal flood, which now reaches the metrics, make availability look better.
+    requests = sum(v for k, v in counters.items()
+                   if k.startswith("retrace_http_requests_total")
+                   and not any(f'status="{c}"' in k for c in _REFUSALS))
     errors = sum(v for k, v in counters.items()
                  if k.startswith("retrace_http_requests_total") and 'status="5' in k)
     jobs_done = total("retrace_jobs_total{")

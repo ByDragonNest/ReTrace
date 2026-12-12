@@ -213,12 +213,14 @@ def wrapper_warning(name: str, spec: Dict[str, Any]) -> str:
 
 
 #: The key of ReTrace's own record in a tool call's MCP request `_meta` (W25-4 follow-up 2).
-#: Sent only by the host, set by the gate (`agent._gated_mcp_call`) for a server whose manifest
-#: declares a run file and that is a bundled server script (`bundled_script`, by resolved
-#: path; the connection drops it for any other server): {"v": 1, "roots", "workspace",
-#: "project_dir", "target", "run_file": {"path", "sha256"}}. `_meta` is not a tool argument: the model cannot write it, no input schema shows
-#: it, and the approval card, the log and the evidence never carry it. The fuzz and frida
-#: servers re-hash the run file right before running it and refuse on any mismatch.
+#: Sent only by the host: built by `agent.host_call_meta` and set in `CALL_META` by the gate
+#: (`agent._gated_mcp_call`) for a server whose manifest declares a run file and that is a
+#: bundled server script (`bundled_script`, by resolved path; the connection drops it for any
+#: other server, `receives_call_record`): {"v": 1, "roots", "workspace", "project_dir",
+#: "target", "run_file": {"path", "sha256"}}, each key but "v" and "roots" absent when unknown.
+#: `_meta` is not a tool argument: the model cannot write it, no input schema shows it, and the
+#: approval card, the log and the evidence never carry it. The fuzz and frida servers re-hash
+#: the run file right before running it and refuse on any mismatch.
 CALL_META_KEY = "retrace/call"
 #: The `_meta` of the next call made in this context (`_Connection.call` reads it), or None.
 CALL_META: "contextvars.ContextVar[Optional[Dict[str, Any]]]" = contextvars.ContextVar(
