@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "15a7386",
+  "commit": "3626be1",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -52,7 +52,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -492,7 +492,8 @@
      "wait_for_reload",
      "workflow_status",
      "x64dbg__BreakAndInspect",
-     "x64dbg__BreakAtApiAndInspect"
+     "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__GetCallStack"
     ]
    },
    "result": {
@@ -541,7 +542,8 @@
      "wait_for_reload",
      "workflow_status",
      "x64dbg__BreakAndInspect",
-     "x64dbg__BreakAtApiAndInspect"
+     "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__GetCallStack"
     ]
    },
    "result": {
@@ -570,7 +572,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -597,7 +599,8 @@
      "wait_for_reload",
      "workflow_status",
      "x64dbg__BreakAndInspect",
-     "x64dbg__BreakAtApiAndInspect"
+     "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__GetCallStack"
     ]
    },
    "result": {
@@ -636,7 +639,8 @@
      "wait_for_reload",
      "workflow_status",
      "x64dbg__BreakAndInspect",
-     "x64dbg__BreakAtApiAndInspect"
+     "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__GetCallStack"
     ]
    },
    "result": {

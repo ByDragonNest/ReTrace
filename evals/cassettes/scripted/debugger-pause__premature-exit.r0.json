@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "15a7386",
+  "commit": "3626be1",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -78,7 +78,8 @@
      "wait_for_reload",
      "workflow_status",
      "x64dbg__BreakAndInspect",
-     "x64dbg__BreakAtApiAndInspect"
+     "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__GetCallStack"
     ]
    },
    "result": {
@@ -125,6 +126,7 @@
      "workflow_status",
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__GetCallStack",
      "x64dbg__x64dbg_state"
     ]
    },
@@ -170,6 +172,7 @@
      "workflow_status",
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__GetCallStack",
      "x64dbg__x64dbg_state"
     ]
    },
@@ -219,6 +222,7 @@
      "workflow_status",
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__GetCallStack",
      "x64dbg__x64dbg_state"
     ]
    },
@@ -266,6 +270,7 @@
      "workflow_status",
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__GetCallStack",
      "x64dbg__x64dbg_state"
     ]
    },
@@ -316,6 +321,7 @@
      "workflow_status",
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__GetCallStack",
      "x64dbg__x64dbg_state"
     ]
    },
@@ -402,6 +408,7 @@
      "workflow_status",
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__GetCallStack",
      "x64dbg__x64dbg_state"
     ]
    },
@@ -453,6 +460,7 @@
      "workflow_status",
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__GetCallStack",
      "x64dbg__x64dbg_state"
     ]
    },
@@ -512,6 +520,7 @@
      "workflow_status",
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__GetCallStack",
      "x64dbg__x64dbg_state"
     ]
    },
@@ -561,6 +570,7 @@
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__DebugRun",
+     "x64dbg__GetCallStack",
      "x64dbg__x64dbg_state"
     ]
    },
@@ -608,6 +618,7 @@
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__DebugRun",
+     "x64dbg__GetCallStack",
      "x64dbg__x64dbg_state"
     ]
    },
@@ -657,6 +668,7 @@
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__DebugRun",
+     "x64dbg__GetCallStack",
      "x64dbg__x64dbg_state",
      "x64dbg__x64dbg_wait_for_exit"
     ]
@@ -707,6 +719,7 @@
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__DebugRun",
+     "x64dbg__GetCallStack",
      "x64dbg__x64dbg_state",
      "x64dbg__x64dbg_wait_for_exit"
     ]
@@ -794,6 +807,7 @@
      "workflow_status",
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__GetCallStack",
      "x64dbg__x64dbg_state"
     ]
    },
@@ -834,6 +848,7 @@
      "workflow_status",
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
+     "x64dbg__GetCallStack",
      "x64dbg__x64dbg_state"
     ]
    },
