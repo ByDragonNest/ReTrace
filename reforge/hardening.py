@@ -542,6 +542,63 @@ _ANY_DST = re.compile(r"\$(?:(?:ORIGIN|PLATFORM|LIB)(?![A-Za-z0-9_])|\{(?:ORIGIN
 _EXAMPLE_ORIGIN = "/opt/app/bin"
 
 
+#: What an ORIGIN token after an absolute prefix is evaluated as: one absolute component, the
+#: shallowest directory a binary can sit in below '/' (see `_world_writable_root`).
+_ORIGIN_PLACEHOLDER = "/ORIGIN"
+
+
+def _walk(path: str, stack: List[str]) -> int:
+    """Push the components of `path` onto `stack`, resolved lexically: '' and '.' skipped, '..'
+    pops but never above '/', and a leading '//' is '/' as Linux reads it (posixpath.normpath
+    keeps `//tmp`). Symbolic links are not known. Returns the shortest the stack became."""
+    low = len(stack)
+    for comp in path.split("/"):
+        if comp in ("", "."):
+            continue
+        if comp == "..":
+            if stack:
+                stack.pop()
+            low = min(low, len(stack))
+        else:
+            stack.append(comp)
+    return low
+
+
+def _world_writable_root(element: str) -> str:
+    """The world-writable directory an absolute `element` resolves under wherever the binary is
+    installed, or "".
+
+    Outside secure execution glibc substitutes every dynamic string token wherever it appears
+    (`_dl_dst_substitute`). ORIGIN becomes the binary's directory, which is absolute, so
+    `/tmp$ORIGIN` names `/tmp/opt/app/bin` for a binary in /opt/app/bin. $LIB and $PLATFORM
+    become relative names (`lib64`, `lib/x86_64-linux-gnu`, `x86_64`), never empty and never
+    absolute (glibc drops the element when the value is unknown): glued after a directory they
+    complete its name (`/tmp$LIB` is `/tmplib64`, at the root, which only root can create),
+    after '/' they name a child of it (`/tmp/$LIB`). Their literal text therefore resolves to the
+    same directory and is walked as it is, as is a token-free element.
+
+    With an ORIGIN token, the text before the first one does not depend on the binary and must
+    itself resolve under the directory; the rest is walked with each ORIGIN token as one
+    component (`_ORIGIN_PLACEHOLDER`, a binary one level below '/') and must never climb above
+    the directory. A deeper binary directory only leaves the path longer at every step, so the
+    answer holds for every binary not in '/' itself: `/dev$ORIGIN/../shm` is /dev/shm only for
+    a binary one level deep, and is not claimed."""
+    first = _ORIGIN_DST.search(element)
+    fixed = element if first is None else element[:first.start()]
+    stack: List[str] = []
+    _walk(fixed, stack)
+    root = ""
+    for candidate in WORLD_WRITABLE_DIRS:
+        parts = candidate.strip("/").split("/")
+        if stack[:len(parts)] == parts:
+            root = candidate
+            break
+    if not root or first is None:
+        return root
+    rest = _ORIGIN_DST.sub(_ORIGIN_PLACEHOLDER, element[len(fixed):])
+    return root if _walk(rest, stack) >= len(root.strip("/").split("/")) else ""
+
+
 def _search_path_element(element: str) -> str:
     """Why the dynamic loader's use of one search-path element is unsafe, or "" when it is not.
 
@@ -578,14 +635,20 @@ def _search_path_element(element: str) -> str:
                     "$PLATFORM and $LIB, bare and not followed by a letter, digit or '_', or "
                     "in braces; any other '$' text is kept literally, in secure execution too)")
     else:
-        import posixpath
-        norm = posixpath.normpath(element)
-        why = next((f"under {root}, which every local user can write to"
-                    for root in WORLD_WRITABLE_DIRS
-                    if norm == root or norm.startswith(root + "/")), "")
+        root = _world_writable_root(element)
+        why = f"under {root}, which every local user can write to" if root else ""
+        first = _ORIGIN_DST.search(element)
+        if root and first and element[first.start() - 1] != "/":
+            # `/tmp$ORIGIN`, `/var/tmp${ORIGIN}/lib`: the text does not show the directory the
+            # loader opens, so the reason does.
+            glued = _text(element[:first.start()])[:_MAX_ELEMENT_SHOWN]
+            shown = _text(_ORIGIN_DST.sub(_EXAMPLE_ORIGIN, element))[:_MAX_ELEMENT_SHOWN]
+            why += (": glibc substitutes the binary's directory for the $ORIGIN glued to "
+                    f"'{glued}', so for a binary in {_EXAMPLE_ORIGIN} the loader searches "
+                    f"'{shown}'")
     if why and _secure_mode_drops(element):
-        # `lib/$ORIGIN`, `/tmp/x/$ORIGIN`: substitution keeps the element relative or under
-        # the world-writable directory, but secure execution drops it.
+        # `lib/$ORIGIN`, `/tmp/x/$ORIGIN`, `/tmp$ORIGIN`: substitution keeps the element
+        # relative or under the world-writable directory, but secure execution drops it.
         why += (" when the program runs without secure execution; in secure execution "
                 "(AT_SECURE) glibc drops the element, because its $ORIGIN does not start it "
                 "alone or followed by '/'")

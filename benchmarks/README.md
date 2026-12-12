@@ -24,7 +24,7 @@ ground truth. No LLM, no MCP server, no network.
 - anything LLM-orchestrated: token counts, cost and per-model latency are structurally zero in
   this report because nothing on this path calls a model. The fields are in the schema so that
   path can be added without changing the format;
-- real-world precision. The corpus is 61 synthetic fixtures (40 binaries, 21 traces). A score of
+- real-world precision. The corpus is 63 synthetic fixtures (42 binaries, 21 traces). A score of
   1.000 on it means "on
   these known inputs the analyzers report exactly the right things", **not** "ReTrace is precise".
   Treat it as a regression gate, not as evidence of product quality. Per-class numbers rest on
@@ -83,6 +83,7 @@ mitigations all map to CWE-693 — and the full title is too brittle.
 | `pe_load_surface.exe` / `pe_load_surface_known_only.exe` | imported and delay-loaded DLLs looked up in the application directory first (one INFO lead, CWE-427); KnownDLLs and API sets are not |
 | `pe_components_below_fixed.exe` / `pe_components_fixed.exe` | zlib 1.2.11 and libxml2 2.12.3 below listed fixed-in versions (MEDIUM, CWE-1395); the same components at their fixed releases stay LOW inventory |
 | `elf_runpath_relative` / `elf_runpath_origin` | a relative and a /tmp element in DT_RUNPATH (one HYPOTHESIS, CWE-426); `$ORIGIN` and root-owned directories are not, nor is an unsafe DT_RPATH that DT_RUNPATH overrides |
+| `elf_runpath_glued_origin` / `elf_runpath_glued_dst` | `$ORIGIN` glued after /tmp and /var/tmp (`/tmp$ORIGIN`, `/var/tmp${ORIGIN}/lib`: under them once glibc substitutes the binary's directory; one HYPOTHESIS, CWE-426); `$LIB` and `$PLATFORM` glued to /tmp (relative names: a root-level sibling), `/opt/app$ORIGIN` and the non-token `/tmp$ORIGINAL` are not |
 | `sys_ioctl_method_neither.sys` / `sys_ioctl_buffered.sys` | a METHOD_NEITHER code in a driver's IOCTL dispatch (one HYPOTHESIS, CWE-781); METHOD_BUFFERED codes and compare chains on NTSTATUS values and -1..-3 are not |
 | `sys_ioctl_lookalikes.sys` | real x64 byte sequences that read as METHOD_NEITHER compares (RIP-relative mov/lea/cmp with ModRM 0x3D/0x2D, 0x8041FFFB, 0xFEEDFACF, printable pool tags): silence |
 | `sys_minimal_driver.sys` | native subsystem, `ntoskrnl.exe` imports only: no user-mode finding may appear |
@@ -496,7 +497,10 @@ that holds it). Of each tag the last entry counts, as for the loader. Only the p
 is judged: DT_RUNPATH when present, since glibc then ignores DT_RPATH. At most 64 elements are
 judged and 16 unsafe ones listed (the rest are counted). An element that is empty, relative (not
 `$ORIGIN` or `${ORIGIN}` as a whole component; `.`, `$ORIGINAL/lib` and `$LIB/...` included) or
-under /tmp, /var/tmp or /dev/shm gives one MEDIUM HYPOTHESIS
+under /tmp, /var/tmp or /dev/shm (also once an `$ORIGIN` glued after it is substituted:
+`/tmp$ORIGIN` is `/tmp/opt/app/bin` for a binary in /opt/app/bin, and glibc drops it only in
+secure execution; `$LIB` and `$PLATFORM` expand to relative names, so `/tmp$LIB` is a
+root-level `/tmplib64`) gives one MEDIUM HYPOTHESIS
 (`untrusted_search_path`, CWE-426) with the dynamic entry's and the string's file offsets. It is
 not a mitigation, so it is kept out of the hardening audit's table and findings. Who runs the
 binary, and from which directory, is in `missing_validation_steps`. A dynamic section cut by the
