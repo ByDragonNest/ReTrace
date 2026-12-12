@@ -10,6 +10,7 @@ exploitable) — the goal is prioritising the report, not weaponising anything.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import re
@@ -991,13 +992,85 @@ _CORPUS_OPEN = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONB
 _OUTPUT_OPEN = (os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
                 | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
 _DIR_OPEN = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+#: Opens a folder on the way to a confined one (`_open_confined_dir`): never through a link,
+#: and only to search it where the platform allows (Linux O_PATH: a folder the analyst may
+#: cross but not list is still crossed).
+_WALK_OPEN = (getattr(os, "O_PATH", os.O_RDONLY) | getattr(os, "O_DIRECTORY", 0)
+              | getattr(os, "O_NOFOLLOW", 0))
 
 
 def _fd_dirs_supported() -> bool:
     """Whether a folder can be listed, and files opened, created and removed, through a folder
     descriptor (POSIX; not Windows)."""
     return (os.scandir in os.supports_fd and os.open in os.supports_dir_fd
-            and os.unlink in os.supports_dir_fd)
+            and os.unlink in os.supports_dir_fd and os.mkdir in os.supports_dir_fd)
+
+
+class _LinkOnPath(OSError):
+    """A folder on the way to a confined folder is a link (or became one after the check)."""
+
+
+def _walk_start(real: str) -> Tuple[str, List[str]]:
+    """Where `_open_confined_dir` starts and the names it then descends through: the deepest
+    target root that holds `real` by spelling (its own ancestors are the operator's, and
+    `confine_path` resolved it), else the file-system root."""
+    best = ""
+    for root in target_roots():
+        if _within(real, root) and len(root) > len(best):
+            best = root
+    start = best or os.path.abspath(os.sep)
+    rel = os.path.relpath(real, start)
+    parts = [] if rel == os.curdir else [p for p in rel.split(os.sep) if p]
+    if os.pardir in parts:                       # never: `real` is under `start`
+        raise _LinkOnPath(f"{real} is not under {start}")
+    return start, parts
+
+
+def _open_confined_dir(real: str, create: bool = False) -> int:
+    """A descriptor of the confined folder `real` (a resolved path `confine_path` accepted),
+    opened one folder at a time from `_walk_start`, each relative to the last and never through
+    a link (O_NOFOLLOW | O_DIRECTORY on every name). O_NOFOLLOW on the full path covers only its
+    LAST name: a parent folder swapped for a link between the check and the open was followed
+    and the descriptor pointed outside the roots. Here such a swap fails the open
+    (`_LinkOnPath`), and a swap after a name was opened changes nothing (the walk holds that
+    folder). `create`: missing folders are made on the way (`mkdir` relative to the parent's
+    descriptor), so an output folder is never created through a link either. POSIX only."""
+    start, parts = _walk_start(real)
+    fd = os.open(start, _DIR_OPEN if not parts else _WALK_OPEN)
+    try:
+        for i, part in enumerate(parts):
+            nxt = _open_step(fd, part, _DIR_OPEN if i == len(parts) - 1 else _WALK_OPEN, create)
+            os.close(fd)
+            fd = nxt
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+#: What opening a link with O_NOFOLLOW | O_DIRECTORY fails with: ELOOP (Linux, macOS), ENOTDIR
+#: (O_DIRECTORY judged first), EMLINK (FreeBSD).
+_LINK_ERRNOS = frozenset({errno.ELOOP, errno.ENOTDIR, getattr(errno, "EMLINK", errno.ELOOP)})
+
+
+def _open_step(fd: int, part: str, flags: int, create: bool) -> int:
+    """One name of `_open_confined_dir`'s walk, opened relative to `fd`; made first when
+    missing and `create`. A link (or a file) where a folder should be is `_LinkOnPath`."""
+    try:
+        try:
+            return os.open(part, flags, dir_fd=fd)
+        except FileNotFoundError:
+            if not create:
+                raise
+            try:
+                os.mkdir(part, 0o777, dir_fd=fd)
+            except FileExistsError:
+                pass                                 # made meanwhile: opened as any other
+            return os.open(part, flags, dir_fd=fd)
+    except OSError as e:
+        if e.errno in _LINK_ERRNOS and not isinstance(e, _LinkOnPath):
+            raise _LinkOnPath(e.errno, e.strerror, part) from e
+        raise
 
 
 class _LinkedFile(OSError):
@@ -1011,18 +1084,37 @@ class _Folder:
     could be swapped for a link in between. Where the platform has no folder descriptors
     (Windows) the resolved path is used."""
 
-    def __init__(self, real: str, shown: str, what: str):
-        self.real, self.shown, self.what = real, shown, what
+    def __init__(self, real: str, shown: str, what: str, create: bool = False):
+        self.real, self.shown, self.what, self.create = real, shown, what, create
         self.fd: Optional[int] = None
 
     def __enter__(self) -> "_Folder":
-        if _fd_dirs_supported():
-            try:
-                self.fd = os.open(self.real, _DIR_OPEN)
-            except OSError as e:
-                raise ToolError(f"cannot open the {self.what} {self.shown}: {e.strerror or e}. "
-                                "Check that it is a folder (not a link to one) the analyst can "
-                                "read.") from e
+        """Opens the folder by descriptor through `_open_confined_dir` (POSIX): one folder at a
+        time from its root, never through a link, so the descriptor is the confined folder even
+        when a parent folder is swapped for a link after `confine_path`. `create` makes the
+        missing folders on the way (an output folder). Where the platform has no folder
+        descriptors (Windows) the resolved path is used, after `os.makedirs` when `create`."""
+        if not _fd_dirs_supported():
+            if self.create:
+                try:
+                    os.makedirs(self.real, exist_ok=True)
+                except OSError as e:
+                    raise ToolError(f"cannot create the {self.what} {self.shown}: "
+                                    f"{e.strerror or e}. Nothing was copied.") from e
+            return self
+        try:
+            self.fd = _open_confined_dir(self.real, create=self.create)
+        except _LinkOnPath as e:
+            raise ToolError(f"refused: the {self.what} {self.shown} cannot be reached without "
+                            "following a link: a folder on its path is a link, or was replaced "
+                            "by one after the path was checked. Nothing was read or changed. "
+                            "Pass the folder's real path; if this repeats, something is "
+                            "replacing folders in the target directory.") from e
+        except OSError as e:
+            doing = "create or open" if self.create else "open"
+            raise ToolError(f"cannot {doing} the {self.what} {self.shown}: {e.strerror or e}. "
+                            "Check that it is a folder (not a link to one) the analyst can "
+                            "read." + (" Nothing was copied." if self.create else "")) from e
         return self
 
     def __exit__(self, *exc) -> None:
@@ -1317,12 +1409,10 @@ def corpus_minimize(corpus_dir: str, output_dir: str = "", max_size_kb: int = 0,
 
         failed: List[Tuple[str, str]] = []
         if output_dir:
-            try:
-                os.makedirs(output_dir, exist_ok=True)
-            except OSError as e:
-                raise ToolError(f"cannot create the output folder {output_dir}: "
-                                f"{e.strerror or e}. Nothing was copied.") from e
-            with _Folder(output_dir, output_dir, "output folder") as out:
+            # Made (when missing) and opened one folder at a time, never through a link
+            # (`_open_confined_dir`): a parent swapped for a link since `confine_path` is
+            # refused, not followed out of the roots.
+            with _Folder(output_dir, output_dir, "output folder", create=True) as out:
                 # By file identity, after makedirs: a case variant, a link or another
                 # spelling of the corpus folder is the corpus folder.
                 if out.identity() == folder.identity():
