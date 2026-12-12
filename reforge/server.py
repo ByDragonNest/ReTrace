@@ -611,7 +611,6 @@ class _RequestBodyLimit:
         await response(scope, receive, send)
 
 
-
 def canonical_api_path(path: str) -> str:
     """`/api/v1/...` as the unversioned `/api/...` the routes are registered under; any other
     path unchanged."""
@@ -719,14 +718,19 @@ def _origin_allowed(request: Request) -> bool:
 class _RateLimiter:
     """Fixed-window counter per key (`_rate_key`). Deliberately simple and in-process.
 
-In-process is the whole deployment, so there is nothing to share it with: what this closes is
+    In-process is the whole deployment, so there is nothing to share it with: what this closes is
     a runaway script or a hostile page hammering the API on one machine. Bucketing by minute keeps
-    the state to one integer per client and cannot leak memory across a long run.
+    the state to one integer per key and cannot leak memory across a long run, and at most
+    `max_keys` keys are tracked in a window: past that every new key shares one overflow bucket,
+    so a caller minting keys (fresh IPv6 addresses, junk sessions) cannot grow the table.
     """
 
-    def __init__(self):
+    OVERFLOW = "overflow"
+
+    def __init__(self, max_keys: int = 10_000):
         self._window = 0
         self._hits: dict = {}
+        self.max_keys = max_keys
 
     def allow(self, client: str, limit: int) -> bool:
         if limit <= 0:
@@ -735,6 +739,8 @@ In-process is the whole deployment, so there is nothing to share it with: what t
         if now_window != self._window:
             self._window = now_window
             self._hits.clear()
+        if client not in self._hits and len(self._hits) >= self.max_keys:
+            client = self.OVERFLOW
         count = self._hits.get(client, 0) + 1
         self._hits[client] = count
         return count <= limit
@@ -743,27 +749,113 @@ In-process is the whole deployment, so there is nothing to share it with: what t
 _rate_limiter = _RateLimiter()
 
 
-def _rate_key(request: Request) -> str:
-    """The rate-limit bucket: the client address AND the kind of credential the request presents
-    (`token` for the X-Reforge-Token header, `session` for the browser-session cookie, `none`).
+def _client_bucket(host: str) -> str:
+    """The address part of a rate key: an IPv4 address as is, an IPv6 address by its /64 (one
+    host is usually given a whole /64, so per-address buckets would be free to multiply), an
+    IPv4-mapped IPv6 address as the IPv4 address, and anything that is not an IP address (a
+    test client, a Unix socket) as one shared bucket."""
+    import ipaddress
 
-    The limit runs before authentication, so the kind is what the request *presents*, unchecked:
-    a bogus token is counted in the `token` bucket, which is the point (guessing is rate-limited).
-    Splitting by kind keeps one caller from trivially locking out another that shares its
-    address, which on a workstation is everyone (127.0.0.1): a hostile web page can drive the
-    browser at the API, but its requests carry neither the header (a custom header needs a CORS
-    preflight, which fails) nor the SameSite=Strict cookie, so it can only exhaust the `none`
-    bucket, not the signed-in SPA's `session` one or the CLI's `token` one. A local process can
-    still fill any bucket, as it could before; it is inside the loopback trust boundary anyway.
+    try:
+        addr = ipaddress.ip_address((host or "").split("%", 1)[0])
+    except ValueError:
+        return "non-ip"
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return str(addr.ipv4_mapped)
+        return str(ipaddress.ip_network(f"{addr}/64", strict=False))
+    return str(addr)
+
+
+def _rate_key(request: Request) -> str:
+    """The rate-limit bucket: the client address (`_client_bucket`) and the VERIFIED credential.
+
+    * `token`: the X-Reforge-Token header holds the access token or the harness token
+      (constant-time compare, as `auth.admitted_by` does);
+    * `session:<hash>`: the cookie names a live browser session (the same lookup `_auth_guard`
+      does), one bucket per session, keyed by a short hash of its id, never the id;
+    * `bearer`: an `Authorization: Bearer` header under the OIDC identity provider. Presence only:
+      the JWT is verified by `_auth_guard`, not here, so on a shared address a forged bearer
+      shares this bucket with real ones;
+    * `anon`: everything else, absent or INVALID. A bogus token or a junk cookie is counted here,
+      so guessing is limited, and it cannot spend the bucket of a caller who holds a real one.
+
+    This keeps one caller from locking out another that shares its address, which on a
+    workstation is everyone (127.0.0.1), and behind NAT or a proxy is many people: a hostile web
+    page driving the browser, a script sending junk credentials or a flood with none all land in
+    `anon`, never in the signed-in SPA's session bucket or the CLI's token bucket. Only a caller
+    that holds the real credential can spend those buckets.
     """
-    client = (request.client.host if request.client else "") or "unknown"
-    if request.headers.get("X-Reforge-Token"):
-        kind = "token"
-    elif request.cookies.get(_browser_session.COOKIE):
-        kind = "session"
-    else:
-        kind = "none"
-    return f"{client}|{kind}"
+    import hashlib
+
+    client = _client_bucket(request.client.host if request.client else "")
+    tok = request.headers.get("X-Reforge-Token") or ""
+    if tok and (_auth._same(tok, config.AUTH_TOKEN) or _auth._same(tok, _harness.current())):
+        return f"{client}|token"
+    sid = request.cookies.get(_browser_session.COOKIE) or ""
+    if sid and _browser_session.lookup(sid) is not None:
+        return f"{client}|session:{hashlib.sha256(sid.encode('utf-8', 'replace')).hexdigest()[:16]}"
+    if config.IDENTITY_PROVIDER == "oidc_bearer":
+        scheme, _, value = (request.headers.get("authorization") or "").partition(" ")
+        if scheme.lower() == "bearer" and value.strip():
+            return f"{client}|bearer"
+    return f"{client}|anon"
+
+
+class _CrossOriginAudit:
+    """One `cross_origin.denied` audit event per origin per minute, never one per request.
+
+    A refusal per request at flood rate would flood the trail; recording none hid a drive-by at a
+    privileged route, which reached the route policy's audited refusal before the cross-origin
+    check moved in front of authentication. The first refusal from an origin in a minute is
+    recorded (origin truncated, method, route template, whether the route needs a session-only
+    permission); repeats in that minute are counted and the count goes with the next minute's
+    first event (`repeats_previous_minute`). At most `max_origins` origins are tracked in a
+    minute; past that they share one entry, `(other)`."""
+
+    def __init__(self, max_origins: int = 256):
+        self._window = 0
+        self._seen: Dict[str, int] = {}
+        self._previous: Dict[str, int] = {}
+        self.max_origins = max_origins
+        self._lock = threading.Lock()
+
+    def note(self, origin: str) -> Optional[Dict[str, Any]]:
+        """None when this origin was already recorded this minute; else the event's extras."""
+        origin = (origin or "(none)")[:120]
+        now_window = int(time.time() // 60)
+        with self._lock:
+            if now_window != self._window:
+                self._previous = ({k: v - 1 for k, v in self._seen.items() if v > 1}
+                                  if now_window == self._window + 1 else {})
+                self._window = now_window
+                self._seen = {}
+            if origin not in self._seen and len(self._seen) >= self.max_origins:
+                origin = "(other)"
+            count = self._seen.get(origin, 0) + 1
+            self._seen[origin] = count
+            if count > 1:
+                return None
+            return {"origin": origin, "repeats_previous_minute": self._previous.pop(origin, 0)}
+
+
+_cross_origin_audit = _CrossOriginAudit()
+
+
+def _audit_cross_origin(request: Request) -> None:
+    extras = _cross_origin_audit.note(request.headers.get("origin")
+                                      or f"sec-fetch-site:{request.headers.get('sec-fetch-site', '')}")
+    if extras is None:
+        return
+    route, _params = _match(request)
+    template = getattr(route, "path", "") if route else ""
+    _declared, policy = route_policy.lookup(request.method, template)
+    try:
+        session_only = Permission(policy) in _SESSION_ONLY
+    except ValueError:
+        session_only = False
+    audit.record("cross_origin.denied", outcome="denied", method=request.method,
+                 path=template or "(unmatched)", session_only=session_only, **extras)
 
 
 async def _request_policy(request: Request, call_next):
@@ -771,10 +863,12 @@ async def _request_policy(request: Request, call_next):
     block): every API request is judged here, credential or not, so an unauthenticated flood and
     token guessing are refused with 429 instead of being answered 401 without limit. A
     cross-site write is refused (403) before it is counted, so a hostile page cannot spend a
-    bucket with writes. Nothing here is audited: a refusal per request at flood rate would flood
-    the trail, and what is refused here never reached a permission decision."""
+    bucket with writes. Rate-limit refusals are not audited (one entry per request at flood rate
+    would flood the trail); cross-site refusals are, aggregated per origin per minute
+    (`_CrossOriginAudit`)."""
     if request.url.path.startswith("/api"):
         if not _origin_allowed(request):
+            await asyncio.to_thread(_audit_cross_origin, request)
             return JSONResponse(
                 _error_body("cross_origin_denied",
                             "This request was initiated by another site. State-changing API calls "
@@ -1120,6 +1214,18 @@ def _project_id_of(path_params: dict) -> str:
     return ""
 
 
+#: An X-Correlation-Id the caller may choose; anything else is replaced by a fresh id.
+_CORRELATION_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
+_METRIC_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
+
+
+def _metric_method(method: str) -> str:
+    """The `method` label, from a fixed set: an arbitrary method string from an unauthenticated
+    caller would otherwise mint a new time series per request."""
+    method = (method or "").upper()
+    return method if method in _METRIC_METHODS else "OTHER"
+
+
 async def _observe(request: Request, call_next):
     """Correlation id, timing and counters for every request.
 
@@ -1129,7 +1235,11 @@ async def _observe(request: Request, call_next):
     deployment refusing half its traffic is exactly what the metrics should show, and a filter
     that only counts what got through would hide it.
     """
-    correlation_id = request.headers.get("X-Correlation-Id") or observability.new_correlation_id()
+    # The caller's id only when it looks like one: it is echoed in a header and written to every
+    # log line of this request, and this runs before authentication.
+    offered = request.headers.get("X-Correlation-Id") or ""
+    correlation_id = (offered if _CORRELATION_ID.fullmatch(offered)
+                      else observability.new_correlation_id())
     observability.set_context(correlation_id=correlation_id)
     started = time.perf_counter()
     status = 500
@@ -1142,7 +1252,7 @@ async def _observe(request: Request, call_next):
         route = getattr(_matched_route(request), "path", request.url.path)
         observability.METRICS.increment(
             "retrace_http_requests_total", help="HTTP requests by route, method and status.",
-            route=route, method=request.method, status=str(status))
+            route=route, method=_metric_method(request.method), status=str(status))
         observability.METRICS.observe(
             "retrace_http_request_seconds", elapsed,
             help="HTTP request duration in seconds.", route=route)
@@ -1446,7 +1556,9 @@ class _SecurityHeaders:
 #   _SecurityHeaders  CSP and friends on every answer, the uniform 500 for an unhandled error
 #   _observe          correlation id, timing, counters: sees every refusal below (401/403/413/429)
 #   _request_policy   cross-origin writes (403) and the rate limit (429), BEFORE authentication,
-#                     so unauthenticated floods and token guessing are counted and refused
+#                     so unauthenticated floods and token guessing are counted and refused;
+#                     buckets by address and VERIFIED credential (`_rate_key`), cross-site
+#                     refusals audited once per origin per minute (`_CrossOriginAudit`)
 #   _auth_guard       who the caller is (401/503)
 #   _route_policy     default-deny route permissions and project membership (403/404)
 #   _harness_gate     the harness principal's egress gate, on authorised requests only

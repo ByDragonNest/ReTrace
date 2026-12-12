@@ -129,21 +129,39 @@ def test_token_guessing_is_rate_limited(door, monkeypatch):
     assert codes == [401, 401, 429, 429]
 
 
-def test_a_credential_less_flood_does_not_lock_out_the_signed_in_or_token_caller(
-        door, monkeypatch):
-    """Same address (loopback is everyone on a workstation), different buckets: a hostile page
-    driving the browser sends neither the token header nor the SameSite=Strict cookie, so it can
-    only exhaust the credential-less bucket."""
-    flood = door()
+def _session_client(door):
+    from reforge import browser_session
+
+    sid, _check = browser_session.create()
+    c = door()
+    c.cookies.set(browser_session.COOKIE, sid)
+    return c
+
+
+def test_a_flood_with_no_or_junk_credentials_does_not_lock_out_real_callers(door, monkeypatch):
+    """Same address (loopback is everyone on a workstation; NAT and proxies share one too).
+    Junk tokens, junk cookies and no credential at all land in `anon`; the access-token caller
+    and the signed-in session keep their own buckets. On the first cut (bucketing by the
+    presented, unchecked kind) a junk token put the token caller on 429."""
+    from reforge import browser_session
+
+    junk_token = door(token="not-the-token")
+    junk_cookie = door()
+    junk_cookie.cookies.set(browser_session.COOKIE, "not-a-session")
+    bare = door()
     owner = door(token=config.AUTH_TOKEN)
+    signed_in = _session_client(door)
     _limit(monkeypatch, 3)
-    for _ in range(6):
-        flood.get("/api/projects")
-    assert flood.get("/api/projects").status_code == 429
+    for flood in (junk_token, junk_cookie, bare):
+        for _ in range(4):
+            flood.get("/api/projects")
+    for flood in (junk_token, junk_cookie, bare):
+        assert flood.get("/api/projects").status_code == 429
     assert owner.get("/api/projects").status_code == 200
+    assert signed_in.get("/api/projects").status_code == 200
 
 
-def test_the_rate_key_names_the_presented_credential_kind():
+def test_the_rate_key_buckets_on_the_verified_credential(door, monkeypatch):
     from types import SimpleNamespace
 
     from reforge import browser_session, server
@@ -152,10 +170,47 @@ def test_the_rate_key_names_the_presented_credential_kind():
         return SimpleNamespace(client=SimpleNamespace(host=host), headers=headers or {},
                                cookies=cookies or {})
 
-    assert server._rate_key(req()) == "127.0.0.1|none"
-    assert server._rate_key(req(headers={"X-Reforge-Token": "x"})) == "127.0.0.1|token"
-    assert server._rate_key(req(cookies={browser_session.COOKIE: "s"})) == "127.0.0.1|session"
-    assert server._rate_key(req(host="203.0.113.9")) == "203.0.113.9|none"
+    sid, _ = browser_session.create()
+    _harness_mod.ensure()
+    assert server._rate_key(req()) == "127.0.0.1|anon"
+    assert server._rate_key(req(headers={"X-Reforge-Token": "junk"})) == "127.0.0.1|anon"
+    assert server._rate_key(req(headers={"X-Reforge-Token": config.AUTH_TOKEN})) == "127.0.0.1|token"
+    assert server._rate_key(req(headers={"X-Reforge-Token": _harness_mod.current()})) \
+        == "127.0.0.1|token"
+    assert server._rate_key(req(cookies={browser_session.COOKIE: "junk"})) == "127.0.0.1|anon"
+    key = server._rate_key(req(cookies={browser_session.COOKIE: sid}))
+    assert key.startswith("127.0.0.1|session:") and sid not in key
+    # A bearer is its own kind under OIDC only (presence: the JWT is checked by `_auth_guard`).
+    bearer = {"authorization": "Bearer abc.def.ghi"}
+    assert server._rate_key(req(headers=bearer)) == "127.0.0.1|anon"
+    monkeypatch.setattr(config, "IDENTITY_PROVIDER", "oidc_bearer")
+    assert server._rate_key(req(headers=bearer)) == "127.0.0.1|bearer"
+    assert server._rate_key(req(headers={"authorization": "Basic x"})) == "127.0.0.1|anon"
+
+
+def test_the_client_address_is_validated_and_ipv6_is_bucketed_by_its_64():
+    from reforge.server import _client_bucket
+
+    assert _client_bucket("203.0.113.9") == "203.0.113.9"
+    assert _client_bucket("2001:db8:1:2:aaaa::1") == _client_bucket("2001:db8:1:2:bbbb::9") \
+        == "2001:db8:1:2::/64"
+    assert _client_bucket("2001:db8:1:3::1") != _client_bucket("2001:db8:1:2::1")
+    assert _client_bucket("::ffff:192.0.2.1") == "192.0.2.1"
+    assert _client_bucket("fe80::1%en0") == "fe80::/64"
+    for junk in ("testclient", "", "unknown", "127.0.0.1|token", "../../x"):
+        assert _client_bucket(junk) == "non-ip"
+
+
+def test_the_limiter_tracks_at_most_its_cap_then_shares_an_overflow_bucket():
+    from reforge.server import _RateLimiter
+
+    limiter = _RateLimiter(max_keys=3)
+    for i in range(3):
+        assert limiter.allow(f"k{i}", 2)
+    assert limiter.allow("new-1", 2) and limiter.allow("new-2", 2)
+    assert not limiter.allow("new-3", 2)          # the overflow bucket is spent
+    assert len(limiter._hits) == 4 and limiter._hits[_RateLimiter.OVERFLOW] == 3
+    assert limiter.allow("k0", 2)                  # a tracked key keeps its own bucket
 
 
 def test_a_cross_site_write_is_refused_before_authentication_and_not_counted(door, monkeypatch):
@@ -168,6 +223,45 @@ def test_a_cross_site_write_is_refused_before_authentication_and_not_counted(doo
         assert r.status_code == 403
         assert r.json()["error"]["code"] == "cross_origin_denied"
     assert c.get("/api/projects").status_code == 401          # the bucket is untouched
+
+
+def test_cross_site_refusals_are_audited_once_per_origin_per_minute(door, monkeypatch):
+    from reforge import server
+
+    events = []
+    monkeypatch.setattr(server.audit, "record", lambda action, **kw: events.append((action, kw)))
+    monkeypatch.setattr(server, "_cross_origin_audit", server._CrossOriginAudit(max_origins=2))
+    c = door()
+    for _ in range(5):
+        assert c.post("/api/settings", json={},
+                      headers={"Origin": "https://evil.example"}).status_code == 403
+    c.post("/api/projects", json={"name": "x"}, headers={"Origin": "https://other.example"})
+    c.post("/api/projects", json={"name": "x"}, headers={"Origin": "https://third.example"})
+    c.post("/api/projects", json={"name": "x"}, headers={"Origin": "https://fourth.example"})
+    c.post("/api/projects", json={"name": "x"},
+           headers={"Origin": "https://" + "a" * 300 + ".example"})
+    denied = [kw for action, kw in events if action == "cross_origin.denied"]
+    assert len(denied) == 3          # evil, other, then every further origin as one "(other)"
+    first = denied[0]
+    assert first["origin"] == "https://evil.example" and first["method"] == "POST"
+    assert first["path"] == "/api/settings" and first["session_only"] is True
+    assert first["outcome"] == "denied"
+    assert denied[1]["path"] == "/api/projects" and denied[1]["session_only"] is False
+    assert denied[2]["origin"] == "(other)"
+    assert all(len(kw["origin"]) <= 120 for kw in denied)
+
+
+def test_repeats_are_carried_to_the_next_minutes_first_event(monkeypatch):
+    from reforge import server
+
+    agg = server._CrossOriginAudit()
+    clock = [600.0]
+    monkeypatch.setattr(server.time, "time", lambda: clock[0])
+    assert agg.note("https://e") == {"origin": "https://e", "repeats_previous_minute": 0}
+    assert agg.note("https://e") is None and agg.note("https://e") is None
+    clock[0] += 60
+    assert agg.note("https://e") == {"origin": "https://e", "repeats_previous_minute": 2}
+    assert agg.note("x" * 500)["origin"] == "x" * 120
 
 
 # --------------------------------------------------------------------------- metrics
@@ -208,6 +302,50 @@ def test_refusals_carry_the_correlation_id(door):
     r = door().get("/api/projects", headers={"X-Correlation-Id": "cid-123"})
     assert r.status_code == 401
     assert r.headers.get("X-Correlation-Id") == "cid-123"
+
+
+@pytest.mark.parametrize("offered", ["a" * 65, "has space", "x<script>", "line\\nbreak", ""])
+def test_an_invalid_correlation_id_is_replaced(door, offered):
+    r = door().get("/api/projects", headers={"X-Correlation-Id": offered} if offered else {})
+    got = r.headers.get("X-Correlation-Id")
+    assert got and got != offered
+    assert server_correlation_ok(got)
+
+
+def server_correlation_ok(value: str) -> bool:
+    from reforge import server
+    return bool(server._CORRELATION_ID.fullmatch(value))
+
+
+def test_the_metrics_method_label_is_from_a_fixed_set(door):
+    from reforge.server import _metric_method
+
+    assert _metric_method("get") == "GET" and _metric_method("PATCH") == "PATCH"
+    assert _metric_method("BREW") == "OTHER" and _metric_method("") == "OTHER"
+    door().request("BREW", "/api/projects")
+    counters = observability.METRICS.snapshot()["counters"]
+    assert not any('method="BREW"' in k for k in counters)
+    assert any(k.startswith("retrace_http_requests_total{") and 'method="OTHER"' in k
+               for k in counters)
+
+
+def test_availability_leaves_refusals_out():
+    """A refusal flood reaches the metrics now; it must not make availability look better."""
+    from reforge.observability import METRICS, service_level_indicators
+
+    METRICS.reset()
+    for _ in range(9):
+        METRICS.increment("retrace_http_requests_total", route="/a", method="GET", status="200")
+    METRICS.increment("retrace_http_requests_total", route="/a", method="GET", status="500")
+    assert service_level_indicators()["api_availability"] == 0.9
+    for status in ("401", "403", "429"):
+        for _ in range(300):
+            METRICS.increment("retrace_http_requests_total", route="/a", method="GET",
+                              status=status)
+    sli = service_level_indicators()
+    assert sli["api_availability"] == 0.9
+    assert sli["sample_sizes"]["http_requests"] == 10
+    METRICS.reset()
 
 
 # --------------------------------------------------------------------------- body limit
