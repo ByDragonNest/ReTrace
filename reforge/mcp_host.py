@@ -172,15 +172,15 @@ def server_env(spec: Dict[str, Any]) -> Dict[str, str]:
     # so a catalogue's `retrace_allowed_roots` cannot stand beside (or for) the host's value.
     for key in [k for k in env if k.upper() == HOST_ROOTS_ENV]:
         del env[key]
-    args = [str(a) for a in (spec.get("args") or [])]
-    if args and args[0].lower().endswith(".py") and _is_bundled(script_path(args[0])):
+    if bundled_script(spec):
         env[HOST_ROOTS_ENV] = host_roots()
     return env
 
 
 #: The key of ReTrace's own record in a tool call's MCP request `_meta` (W25-4 follow-up 2).
 #: Sent only by the host, set by the gate (`agent._gated_mcp_call`) for a server whose manifest
-#: declares a run file: {"v": 1, "workspace", "project_dir", "target", "run_file": {"path",
+#: declares a run file and that is a bundled server script (`bundled_script`, by resolved path;
+#: the connection drops it for any other server): {"v": 1, "workspace", "project_dir", "target", "run_file": {"path",
 #: "sha256"}}. `_meta` is not a tool argument: the model cannot write it, no input schema shows
 #: it, and the approval card, the log and the evidence never carry it. The fuzz and frida
 #: servers re-hash the run file right before running it and refuse on any mismatch.
@@ -242,8 +242,9 @@ def resolve_stdio_command(spec: Dict[str, Any]) -> Tuple[str, List[str]]:
     """
     command = str(spec.get("command") or "").strip()
     args = [str(a) for a in (spec.get("args") or [])]
-    if args and args[0].lower().endswith(".py"):
-        args[0] = script_path(args[0])
+    at = script_arg_index(args)
+    if at is not None:
+        args[at] = script_path(args[at])
     if not command:
         raise ServerSpecError("no `command` in the catalogue entry")
     bare = os.path.basename(command) == command
@@ -255,16 +256,16 @@ def resolve_stdio_command(spec: Dict[str, Any]) -> Tuple[str, List[str]]:
         else:
             raise ServerSpecError(
                 f"command {command!r} is not on the PATH. Give its absolute path in mcp.servers.json.")
-    if args and args[0].lower().endswith(".py") and not os.path.isfile(args[0]):
-        if "PATH/TO" in args[0]:
+    if at is not None and not os.path.isfile(args[at]):
+        if "PATH/TO" in args[at]:
             why = " (it is still the placeholder)."
-        elif _is_bundled(args[0]):
+        elif _is_bundled(args[at]):
             why = (". The bundled servers ship with a ReTrace source checkout, not with the "
                    "installed package: run ReTrace from the checkout, or give this entry the "
                    "absolute path of the server script.")
         else:
             why = "."
-        raise ServerSpecError(f"script not found: {args[0]}. Edit the path in mcp.servers.json"
+        raise ServerSpecError(f"script not found: {args[at]}. Edit the path in mcp.servers.json"
                               + why)
     return command, args
 
@@ -392,6 +393,70 @@ def _is_bundled(path: str) -> bool:
         return False
 
 
+#: Interpreter options (Python's) whose value is the next argument when not attached.
+_PY_VALUE_OPTS = frozenset("XW")
+#: Options after which no script follows: the code (-c) or a module (-m) is run instead.
+_PY_NO_SCRIPT_OPTS = frozenset("cm")
+#: Long interpreter options that take the next argument as their value.
+_PY_LONG_VALUE_OPTS = frozenset({"--check-hash-based-pycs"})
+
+
+def script_arg_index(args: List[str]) -> Optional[int]:
+    """The index in a stdio entry's `args` of the script the interpreter runs: the first
+    argument after the interpreter's own options (`-u`, `-I`, `-X utf8`, `-W ignore`, `--`), when
+    it is a `.py` path. None when there is none: only options, or `-c`/`-m` (code or a module,
+    not a script file), or a first operand that is not a `.py` path."""
+    i = 0
+    while i < len(args):
+        a = str(args[i])
+        if a == "--":
+            i += 1
+            break
+        if a == "-" or not a.startswith("-"):
+            break
+        if a.startswith("--"):
+            i += 2 if a in _PY_LONG_VALUE_OPTS else 1
+            continue
+        skip = 1
+        for j, ch in enumerate(a[1:], start=1):
+            if ch in _PY_NO_SCRIPT_OPTS:
+                return None
+            if ch in _PY_VALUE_OPTS:
+                if j == len(a) - 1:
+                    skip = 2                     # `-X utf8`: the value is the next argument
+                break                            # `-Xutf8`: the rest of the token is the value
+        i += skip
+    if i < len(args) and str(args[i]).lower().endswith(".py"):
+        return i
+    return None
+
+
+def bundled_script(spec: Dict[str, Any]) -> str:
+    """The resolved path of the bundled server script a stdio catalogue entry runs, or "".
+
+    Identified by the RESOLVED path of the script the interpreter runs (`script_arg_index`:
+    whatever interpreter options come before it), never by the entry's name or by the first
+    argument alone: a server configured under the name `fuzz` that runs some other script is
+    not ReTrace's fuzz server, and a bundled script behind `-u` still is. A link to a bundled
+    script counts (the bundled code runs); a link in `servers/` to a file elsewhere does not.
+    Only such a server is told the host's roots (HOST_ROOTS_ENV) and sent the per-call record
+    (CALL_META_KEY), which names the workspace, the project's directory and its target."""
+    if not isinstance(spec, dict) or str(spec.get("transport") or "stdio") != "stdio":
+        return ""
+    args = [str(a) for a in (spec.get("args") or [])]
+    at = script_arg_index(args)
+    if at is None:
+        return ""
+    try:
+        real = os.path.realpath(script_path(args[at]))
+        servers_dir = os.path.realpath(os.path.join(str(config.ROOT), "servers"))
+    except (TypeError, ValueError, OSError):
+        return ""
+    if os.path.dirname(real) != servers_dir or not os.path.isfile(real):
+        return ""
+    return real
+
+
 class ToolInfo:
     def __init__(self, server: str, name: str, description: str, schema: Dict[str, Any],
                  server_meta: Optional[Dict[str, Any]] = None):
@@ -463,6 +528,9 @@ class _Connection:
     def __init__(self, name: str, spec: Dict[str, Any]):
         self.name = name
         self.spec = spec
+        #: Whether this connection runs a bundled server script (`bundled_script`): only then
+        #: is the per-call record (CALL_META) sent with its requests.
+        self.receives_call_record = bool(bundled_script(spec))
         self.tools: Dict[str, ToolInfo] = {}
         self.error: Optional[str] = None
         self.missing: str = ""          # a dependency the server said at start it lacks
@@ -629,9 +697,11 @@ class _Connection:
         if not self.connected:
             raise ServerStopped(f"server '{self.name}' is not connected ({self.error or 'no tools'})")
         # The caller's CALL_META is read here, in the caller's context: the request is served
-        # by a task of the connection, which does not see it.
+        # by a task of the connection, which does not see it. Never to a server that is not a
+        # bundled script, whatever its name: the record names the workspace, the project's
+        # directory and its target.
         req = _Request(tool_name, args, asyncio.get_running_loop().create_future(),
-                       meta=CALL_META.get())
+                       meta=CALL_META.get() if self.receives_call_record else None)
         await self._requests.put(req)
         try:
             return await req.fut
@@ -681,6 +751,11 @@ class MCPHost:
             logger.warning("circuit breaker OPEN for server '%s' after %d of its last %d calls "
                            "failed", server, sum(window), len(window))
             window.clear()                       # after the cooldown it starts from a clean slate
+
+    def receives_call_record(self, server: str) -> bool:
+        """Whether `server` is a bundled server script (`bundled_script`), the only kind the
+        per-call record (CALL_META) is sent to."""
+        return bool(bundled_script(self._servers.get(server) or {}))
 
     def health(self) -> Dict[str, Dict[str, Any]]:
         """Per-server reliability view for the status endpoint."""

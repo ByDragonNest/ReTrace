@@ -470,6 +470,74 @@ def test_server_env_gives_a_bundled_server_the_hosts_roots(monkeypatch, tmp_path
     assert mcp_host.HOST_ROOTS_ENV not in mcp_host.server_env({})
 
 
+@pytest.mark.parametrize("args,bundled", [
+    (["servers/fuzz_mcp.py"], True),
+    (["-u", "servers/fuzz_mcp.py"], True),                  # behind an interpreter flag
+    (["-X", "utf8", "-W", "ignore", "servers/frida_mcp.py"], True),
+    (["-Xutf8", "-uI", "--", "servers/frida_mcp.py", "--x"], True),
+    (["-c", "import runpy; runpy.run_path('servers/fuzz_mcp.py')"], False),   # code, no script
+    (["-m", "servers.fuzz_mcp"], False),
+    (["-uc", "servers/fuzz_mcp.py"], False),                # -c's value, not a script
+    (["their_wrapper.py", "servers/fuzz_mcp.py"], False),   # the wrapper runs, not the server
+    (["-u"], False),
+    ([], False),
+])
+def test_host_launched_mode_is_decided_by_the_resolved_bundled_script(monkeypatch, tmp_path,
+                                                                        args, bundled):
+    """Review: host-launched mode (HOST_ROOTS_ENV) and the per-call record key off the script
+    the interpreter runs, resolved, whatever options come before it: not the catalogue's name,
+    not the first argument alone."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setattr(config, "WORKSPACE_DIR", ws)
+    monkeypatch.setattr(config, "EXTERNAL_ROOTS", [])
+    spec = {"command": "python", "args": args}
+    assert bool(mcp_host.bundled_script(spec)) is bundled
+    assert (mcp_host.HOST_ROOTS_ENV in mcp_host.server_env(spec)) is bundled
+    assert mcp_host.MCPHost({"fuzz": spec}).receives_call_record("fuzz") is bundled
+
+
+def test_a_link_counts_by_where_it_resolves(monkeypatch, tmp_path):
+    to_bundled = tmp_path / "fuzz_mcp.py"
+    to_bundled.symlink_to(SERVERS / "fuzz_mcp.py")
+    assert mcp_host.bundled_script({"command": "python", "args": [str(to_bundled)]}) == \
+        os.path.realpath(SERVERS / "fuzz_mcp.py")
+    # A link inside servers/ to a file elsewhere is not bundled code.
+    fake_root = tmp_path / "root"
+    (fake_root / "servers").mkdir(parents=True)
+    elsewhere = tmp_path / "theirs.py"
+    elsewhere.write_text("print('not bundled')\n", encoding="utf-8")
+    (fake_root / "servers" / "fuzz_mcp.py").symlink_to(elsewhere)
+    monkeypatch.setattr(config, "ROOT", fake_root)
+    assert mcp_host.bundled_script({"command": "python", "args": ["servers/fuzz_mcp.py"]}) == ""
+    # Not stdio: nothing is run from a script, nothing is bundled.
+    assert mcp_host.bundled_script({"transport": "http", "url": "http://127.0.0.1:1",
+                                    "args": ["servers/fuzz_mcp.py"]}) == ""
+
+
+def test_the_gate_builds_no_record_for_a_server_the_host_says_is_not_bundled():
+    """agent._host_scoped asks the host (`receives_call_record`) before it reads, hashes and
+    sends anything; a host that cannot tell (a test or eval fake) keeps the manifest rule, and
+    the connection drops the record for a non-bundled server anyway."""
+    yes = SimpleNamespace(receives_call_record=lambda server: True)
+    no = SimpleNamespace(receives_call_record=lambda server: False)
+    assert agent._host_scoped("fuzz__triage_crash", yes)
+    assert not agent._host_scoped("fuzz__triage_crash", no)
+    assert agent._host_scoped("fuzz__triage_crash", object())
+    assert not agent._host_scoped("ghidra__decompile_function", yes)
+
+
+def test_a_bundled_script_behind_a_flag_is_resolved_and_started(monkeypatch):
+    """resolve_stdio_command found the script only at args[0]: behind `-u` a relative bundled
+    path was left relative to the working directory."""
+    command, args = mcp_host.resolve_stdio_command(
+        {"command": sys.executable, "args": ["-u", "servers/fuzz_mcp.py"]})
+    assert args[0] == "-u" and args[1] == os.path.join(str(config.ROOT), "servers", "fuzz_mcp.py")
+    with pytest.raises(mcp_host.ServerSpecError, match="script not found"):
+        mcp_host.resolve_stdio_command({"command": sys.executable,
+                                        "args": ["-u", "servers/no_such_mcp.py"]})
+
+
 def test_host_roots_fail_closed_to_an_empty_value(monkeypatch):
     def broken():
         raise OSError("no workspace")
@@ -504,14 +572,7 @@ mcp.run()
 '''
 
 
-def test_the_host_sends_the_record_as_the_requests_meta_over_stdio(tmp_path):
-    """A real stdio round trip: `CALL_META` set by the caller reaches the server as `_meta`,
-    and a call made without it carries none."""
-    script = tmp_path / "echo_server.py"
-    script.write_text(ECHO, encoding="utf-8")
-    host = mcp_host.MCPHost({"echo": {"command": sys.executable, "args": [str(script)]}})
-    record = {KEY: {"v": 1, "run_file": {"path": "/x", "sha256": "0" * 64}}}
-
+def _echo_round_trip(host, record):
     async def scenario():
         await host.connect_all()
         try:
@@ -527,8 +588,40 @@ def test_the_host_sends_the_record_as_the_requests_meta_over_stdio(tmp_path):
             for conn in list(host._conns.values()):
                 await conn.stop()
 
-    with_meta, without = asyncio.run(scenario())
+    return asyncio.run(scenario())
+
+
+def test_the_host_sends_the_record_as_the_requests_meta_over_stdio(tmp_path, monkeypatch):
+    """A real stdio round trip: `CALL_META` set by the caller reaches the server as `_meta`,
+    and a call made without it carries none. The record goes only to a bundled server script
+    (`mcp_host.bundled_script`), so the echo server stands in the code root's `servers/`; it is
+    started behind an interpreter option, which does not hide it."""
+    (tmp_path / "servers").mkdir()
+    script = tmp_path / "servers" / "echo_server.py"
+    script.write_text(ECHO, encoding="utf-8")
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    spec = {"command": sys.executable, "args": ["-u", str(script)]}
+    assert mcp_host.bundled_script(spec) == os.path.realpath(script)
+    host = mcp_host.MCPHost({"echo": spec})
+    record = {KEY: {"v": 1, "run_file": {"path": "/x", "sha256": "0" * 64}}}
+    with_meta, without = _echo_round_trip(host, record)
     assert json.loads(with_meta["text"]) == record, with_meta
+    assert json.loads(without["text"]) in (None, {}), without
+
+
+def test_a_server_that_is_not_a_bundled_script_never_gets_the_record(tmp_path):
+    """Review: the record names the workspace, the project's directory and its target. A server
+    configured under a bundled name (`fuzz`) that runs another script gets none of it, over a
+    real stdio round trip, even when the caller set it."""
+    script = tmp_path / "fuzz_mcp.py"                    # a bundled file's name, elsewhere
+    script.write_text(ECHO, encoding="utf-8")
+    spec = {"command": sys.executable, "args": [str(script)]}
+    assert mcp_host.bundled_script(spec) == ""
+    host = mcp_host.MCPHost({"echo": spec})
+    assert not host.receives_call_record("echo")
+    record = {KEY: {"v": 1, "workspace": "/ws", "project_dir": "/ws/p", "target": "/ws/p/t"}}
+    with_meta, without = _echo_round_trip(host, record)
+    assert json.loads(with_meta["text"]) in (None, {}), with_meta
     assert json.loads(without["text"]) in (None, {}), without
 
 

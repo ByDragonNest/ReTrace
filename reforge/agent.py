@@ -2680,16 +2680,28 @@ def card_run_file(session: Any, qualified: str, args: Dict[str, Any]) -> Tuple[s
     return (policy.card_basename(name) if name else ""), block
 
 
-def _host_scoped(qualified: str) -> bool:
+def _host_scoped(qualified: str, host: Any = None) -> bool:
     """Whether the tool's server reads the host's per-call record: its manifest declares a run
-    file for at least one tool (fuzz, frida)."""
+    file for at least one tool (fuzz, frida) AND, when the host can tell, the server is a
+    bundled server script (`mcp_host.bundled_script`, by resolved path): a server merely
+    configured under the name `fuzz` is sent no workspace, project or target path. The host's
+    connection drops the record for a non-bundled server too, whatever this says."""
     from . import mcp_manifest
 
+    server = qualified.split("__", 1)[0]
     try:
-        manifest = mcp_manifest.registry().get(qualified.split("__", 1)[0])
+        manifest = mcp_manifest.registry().get(server)
     except Exception:  # noqa: BLE001 - no manifest: no record
         return False
-    return bool(manifest and manifest.runs_files())
+    if not (manifest and manifest.runs_files()):
+        return False
+    bundled = getattr(host, "receives_call_record", None)
+    if callable(bundled):
+        try:
+            return bool(bundled(server))
+        except Exception:  # noqa: BLE001 - cannot tell: no record
+            return False
+    return True
 
 
 def _sha256_file(path: str) -> str:
@@ -3239,7 +3251,7 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
     # The run file's approved identity and this project's scope go with the call as its `_meta`
     # (never as an argument): the server re-hashes the file before it runs it (W25-4 follow-up).
     call_meta = (await asyncio.to_thread(host_call_meta, session, qualified, args, identity)
-                 if _host_scoped(qualified) else None)
+                 if _host_scoped(qualified, host) else None)
     _meta_token = _mcp_host.CALL_META.set(call_meta)
     _slot_token = _mcp_host.SLOT_WAIT_S.set(0.0)
     t_tool = time.perf_counter()
