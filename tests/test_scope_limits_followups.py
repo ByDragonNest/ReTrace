@@ -134,16 +134,46 @@ def test_a_team_role_without_a_plural_server_agrees_too():
 
 
 @pytest.mark.parametrize("n, text", [
-    (1, "1 unvalidated hypothesis: confirm or reject it before delivering."),
-    (2, "2 unvalidated hypotheses: confirm or reject them before delivering."),
+    (1, "1 hypothesis remains unvalidated."),
+    (2, "2 hypotheses remain unvalidated."),
 ])
-def test_appendix_c_counts_unvalidated_hypotheses_in_number(n, text):
+def test_appendix_c_counts_unvalidated_hypotheses_in_number_in_client_words(n, text):
     s, eid = _session(f"slfhyp{n}")
     for i in range(n):
         _lead(s, eid, title=f"Stack overflow {i}", loc=f"svc.exe+0x14{i}0")
-    app_c = _app_c(report_pt._deterministic(s))
-    assert text in app_c
-    assert ("1 unvalidated hypotheses" not in app_c and "2 unvalidated hypothesis:" not in app_c)
+    md = report_pt._deterministic(s)
+    app_c = _app_c(md)
+    assert f"⚠️ {text}" in app_c
+    assert "1 hypotheses remain" not in app_c and "2 hypothesis remains" not in app_c
+    # The analyst's advice stays out of the client deliverable.
+    assert "before delivering" not in md and "confirm or reject" not in app_c
+
+
+@pytest.mark.parametrize("n, analyst", [
+    (1, "1 unvalidated hypothesis: confirm or reject it before delivering."),
+    (2, "2 unvalidated hypotheses: confirm or reject them before delivering."),
+])
+def test_the_analysts_validation_warning_keeps_its_advice_in_number(n, analyst):
+    from reforge import findings as fx
+    s, eid = _session(f"slfhypa{n}")
+    for i in range(n):
+        _lead(s, eid, title=f"Stack overflow {i}", loc=f"svc.exe+0x14{i}0")
+    [w] = [w for w in fx.validate(s) if w["kind"] == "unvalidated"]
+    assert w["msg"] == analyst and w["count"] == n
+
+
+def test_appendix_c_states_single_source_and_truncation_without_advice():
+    s, eid = _session("slfsrc")
+    s.add_finding({"title": "Hard-coded key in svc.exe", "status": "CONFIRMED_STATIC",
+                   "severity": "MEDIUM", "cwe": "CWE-798", "location": "svc.exe+0x2000",
+                   "evidence": "the key is in .rdata"}, origin=intake.ORIGIN_HUMAN)
+    s.log_tool("ghidra__decompile_function", {"a": 1}, "…(output truncated)", False, None)
+    md = report_pt._deterministic(s)
+    app_c = _app_c(md)
+    assert "consider independent corroboration" not in md
+    assert "a manual review may be needed" not in md
+    assert ("Some tool outputs were truncated: the part that was cut may not have been "
+            "examined.") in app_c
 
 
 @pytest.mark.parametrize("calls, counts, shown", [
@@ -191,11 +221,11 @@ def test_scope_limits_raise_an_advisory_never_a_blocker(authority):
     [item] = _scope_items(r)
     assert item["label"] == "Scope limit"
     assert item["message"] == (
-        "Coverage was limited: 1 analysis server was not fully available during some or all "
+        "Coverage was limited: 1 analysis tool was not fully available during some or all "
         "analysis runs; 1 runtime check that needed approval did not run (denied, unanswered, "
         "or changed after approval). The report states these limits to the client in the "
         "executive summary and Appendix C. To widen the coverage before delivery: start or "
-        "repair the servers in the Servers panel, then rerun the analysis; rerun the checks "
+        "repair their servers in the Servers panel, then rerun the analysis; rerun the checks "
         "and approve them, if the rules of engagement allow.")
     assert all(x["kind"] != "scope_limit" for i in r["blocking"] for x in i["reasons"])
     assert r["counts"]["by_kind"]["scope_limit"] == 1
@@ -211,8 +241,8 @@ def test_scope_limits_raise_an_advisory_never_a_blocker(authority):
 
 
 @pytest.mark.parametrize("n, words", [
-    (1, "1 analysis server was not fully available"),
-    (2, "2 analysis servers were not fully available"),
+    (1, "1 analysis tool was not fully available"),
+    (2, "2 analysis tools were not fully available"),
 ])
 def test_the_scope_advisory_agrees_in_number(n, words):
     s, eid = _session(f"slfadv{n}")
@@ -324,7 +354,7 @@ _JS = "\n".join([
     "function icon(n){ return ''; }",
     _block(ASSESS, "const SCOPE_OUTCOMES"), _block(ASSESS, "function scopeCount("),
     _block(ASSESS, "function scopeStates("), _block(ASSESS, "function scopeServerRows("),
-    _block(ASSESS, "function scopeLimitsHtml("),
+    _block(ASSESS, "function scopeAdvice("), _block(ASSESS, "function scopeLimitsHtml("),
 ])
 
 HOSTILE = '<img src=x onerror="alert(1)">'
@@ -425,12 +455,154 @@ def test_an_empty_project_with_scope_limits_is_not_called_clean_in_the_reports_v
     res = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
     assert res.returncode == 0, res.stderr
     html = res.stdout
-    assert "no vulnerabilities were identified" not in html
-    assert "in what this assessment examined" in html
+    assert ("The report will state that no vulnerability was confirmed and no lead remains open "
+            "in what this assessment examined, and the limits of what it examined.") in html
+    assert "identified" not in html
     assert "Scope limit" in html and "Coverage was limited" in html
+
+
+@needs_node
+def test_an_empty_project_without_limits_mirrors_the_reports_clean_sentence():
+    s = Session("slfclean", "slfclean")
+    s.note_agent_run([_row("ghidra")])
+    r = readiness.compute(s)
+    assert r["state"] == "empty" and not _scope_items(r)
+    script = _READY_JS + f"\nprocess.stdout.write(readinessHtml({json.dumps(r)}, 'page'));"
+    res = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0, res.stderr
+    assert ("No findings recorded. The report will state that no vulnerability was confirmed "
+            "and no lead remains open.") in res.stdout
+    assert "identified" not in res.stdout and "in what this assessment examined" not in res.stdout
+    # The report's own sentence for the same project.
+    assert "No vulnerability was confirmed and no lead remains open" in \
+        report_pt._deterministic(s)
 
 
 def test_the_scope_styles_use_tokens_only():
     import re
     block = CSS[CSS.index("/* ── scope limits (Overview)"):]
     assert not re.search(r"#[0-9a-fA-F]{3,8}\b|rgba?\(", block)
+
+
+@needs_node
+@pytest.mark.parametrize("value, present, absent", [
+    # A static coverage limit of the analyzers: nothing to start or approve.
+    ({"limited": True, "summary": "", "static_coverage": ["The binary is packed."],
+      "approvals_not_run": [], "analysis_coverage": {}},
+     [], ["To widen", "servers", "approve", "static mode"]),
+    ({"limited": True, "summary": "x", "static_coverage": [], "approvals_not_run": [],
+      "analysis_coverage": {"single_servers_not_connected": [
+          {"server": "winsec", "runs": 1, "not_connected": 1, "states": {"offline": 1},
+           "reasons": []}]}},
+     ["To widen the coverage before delivery: start or repair the servers listed below, then "
+      "rerun the analysis."], ["approve", "static mode"]),
+    ({"limited": True, "summary": "x", "static_coverage": [], "analysis_coverage": {},
+      "approvals_not_run": [{"tool": "fuzz__triage_crash", "runs_target": True, "checks": 1,
+                             "static_mode": 1}]},
+     ["leave static mode only if the rules of engagement allow running the target"],
+     ["servers listed", "approve them"]),
+    ({"limited": True, "summary": "x", "static_coverage": [], "analysis_coverage": {
+        "team_mode": True, "roles_not_run": [{"role": "recon", "servers": []}],
+        "roles_run": [{"role": "dynamic", "delegations": 1, "paused": True}]},
+      "approvals_not_run": [{"tool": "x64dbg__DebugRun", "runs_target": True, "checks": 1,
+                             "unanswered": 1}]},
+     ["delegate the roles that did not run", "answer the pending requests",
+      "rerun the checks and approve them"], ["servers listed", "static mode"]),
+])
+def test_the_panels_advice_follows_the_limits_on_record(value, present, absent):
+    html = _render(value)
+    sub = html[html.index('class="assess-sub"'):html.index("</p>", html.index('class="assess-sub"'))]
+    for text in present:
+        assert text in sub, text
+    for text in absent:
+        assert text not in sub, text
+
+
+# =========================================================================== 4. coverage cost
+def _hashes(monkeypatch):
+    calls = []
+    real = report_pt._args_key
+    monkeypatch.setattr(report_pt, "_args_key", lambda a: calls.append(1) or real(a))
+    return calls
+
+
+def test_each_logged_call_is_hashed_once_and_the_coverage_is_never_stale(monkeypatch):
+    """The expensive part (the digest of each call's arguments) is kept per entry object; the
+    rest is read from the project on every call, so every change is seen at once."""
+    hashes = _hashes(monkeypatch)
+    s, eid = _session("slfcov")
+    readiness.forget(s.id)
+    args = {"address": "0x401000"}
+    for i in range(50):
+        s.log_tool("ghidra__decompile_function", {"n": i}, "ok", False, None)
+    assert report_pt.analysis_coverage(s)["approvals_not_run"] == []
+    assert len(hashes) == 50
+    report_pt.analysis_coverage(s)
+    report_pt.analysis_coverage(report_pt._Snapshot(s))             # the routes' copy hits too
+    assert len(hashes) == 50
+    s.log_tool("x64dbg__DebugRun", args, "DENIED", True, False)
+    assert report_pt.analysis_coverage(s)["approvals_not_run"][0]["denied"] == 1
+    assert len(hashes) == 51                                       # only the new entry
+    s.log_tool("x64dbg__DebugRun", args, "ran", False, True)
+    assert report_pt.analysis_coverage(s)["approvals_not_run"] == []   # it ran later
+    # A log replaced on a reload is hashed afresh, and read as it now is.
+    s.investigation_log = [dict(e) for e in s.investigation_log[:-1]]
+    assert report_pt.analysis_coverage(s)["approvals_not_run"][0]["denied"] == 1
+    assert len(hashes) == 52 + 51
+    # An entry's arguments replaced (never done by ReTrace) are not served from the memo.
+    s.investigation_log[-1]["args"] = {"address": "0x402000"}
+    s.log_tool("x64dbg__DebugRun", args, "ran", False, True)
+    assert report_pt.analysis_coverage(s)["approvals_not_run"][0]["denied"] == 1
+    # Everything else is read live: runs, usage settled in place, mode, role reports in place.
+    s.note_agent_run([_row("winsec", "offline")])
+    assert report_pt.analysis_coverage(s)["single_servers_not_connected"][0]["server"] == \
+        "winsec"
+    first = s.agent_runs[0]["ts"]
+    s.llm_usage = [{"ts": first + 1, "provider": "x", "model": "m"}]
+    assert report_pt.analysis_coverage(s)["single_runs_unrecorded"] is False
+    s.llm_usage[0].update({"ts": first - 1})
+    assert report_pt.analysis_coverage(s)["single_runs_unrecorded"] is True
+    s.agent_mode = "team"
+    s.role_reports.append({"role": "dynamic", "summary": "y", "paused": True, "servers": []})
+    assert report_pt.analysis_coverage(s)["roles_run"][0]["paused"] is True
+    s.role_reports[-1]["paused"] = False
+    assert report_pt.analysis_coverage(s)["roles_run"][0]["paused"] is False
+    readiness.forget(s.id)
+    before = len(hashes)
+    report_pt.analysis_coverage(s)
+    assert len(hashes) - before == len(s.investigation_log), "a deleted project is forgotten"
+
+
+def test_two_projects_with_one_id_never_share_digests(monkeypatch):
+    """Hand-built logs without timestamps, same id, same length, same newest entry."""
+    a, b = Session("slfsame", "slfsame"), Session("slfsame", "slfsame")
+    a.investigation_log = [{"tool": "x64dbg__DebugRun", "args": {"n": 1}, "approved": False},
+                           {"tool": "ghidra__x", "args": {}}]
+    b.investigation_log = [{"tool": "x64dbg__DebugRun", "args": {"n": 2}, "approved": True},
+                           {"tool": "ghidra__x", "args": {}}]
+    assert report_pt.analysis_coverage(a)["approvals_not_run"][0]["denied"] == 1
+    assert report_pt.analysis_coverage(b)["approvals_not_run"] == []
+    assert report_pt.analysis_coverage(a)["approvals_not_run"][0]["denied"] == 1
+
+
+def test_the_runtime_class_is_read_live(monkeypatch):
+    s, eid = _session("slfrisk")
+    s.log_tool("acme__probe", {"a": 1}, "DENIED", True, False)
+    monkeypatch.setattr(report_pt, "_runs_target", lambda tool: True)
+    assert report_pt.analysis_coverage(s)["approvals_not_run"][0]["runs_target"] is True
+    monkeypatch.setattr(report_pt, "_runs_target", lambda tool: False)
+    assert report_pt.analysis_coverage(s)["approvals_not_run"][0]["runs_target"] is False
+
+
+def test_the_report_reads_the_coverage_once(monkeypatch):
+    s, eid = _session("slfrep")
+    s.note_agent_run([_row("winsec", "offline")])
+    _lead(s, eid)
+    calls = []
+    real = report_pt.analysis_coverage
+    monkeypatch.setattr(report_pt, "analysis_coverage", lambda x: calls.append(1) or real(x))
+    out: dict = {}
+    md = report_pt._deterministic(s, out=out)
+    assert len(calls) == 1
+    assert "**Scope limits.**" in md and "- Windows permission checks (winsec) were" in md
+    assert _scope_items(out["readiness"])

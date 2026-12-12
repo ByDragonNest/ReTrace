@@ -643,8 +643,8 @@ def test_appendix_c_does_not_warn_about_refuted_findings(authority):
     _lead(s)
     appc = _section(_body(s), "### Appendix C", "*End of report")
     assert "Hardcoded password" not in appc
-    assert "1 unvalidated hypothesis: confirm or reject it before delivering." in appc
-    assert "unvalidated hypotheses" not in appc
+    assert "1 hypothesis remains unvalidated." in appc
+    assert "hypotheses remain" not in appc and "before delivering" not in appc
 
 
 def test_the_toc_links_the_four_detail_subsections():

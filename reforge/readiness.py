@@ -347,9 +347,9 @@ def scope_message(session, cov: Any = _READ) -> str:
     servers = {s.get("server") for s in cov.get("servers_not_connected") or []} | {
         s.get("server") for s in cov.get("single_servers_not_connected") or []}
     if servers:
-        parts.append(f"{_plural(len(servers), 'analysis server was', 'analysis servers were')} "
+        parts.append(f"{_plural(len(servers), 'analysis tool was', 'analysis tools were')} "
                      "not fully available during some or all analysis runs")
-        advice.append("start or repair the servers in the Servers panel, then rerun the "
+        advice.append("start or repair their servers in the Servers panel, then rerun the "
                       "analysis")
     if (cov.get("team_mode") and cov.get("delegations_without_server_record")) \
             or cov.get("single_runs_unrecorded"):
@@ -484,9 +484,11 @@ def fresh(session) -> bool:
 
 
 def forget(pid: str) -> None:
-    """Drop a project's memoised view (the project was deleted)."""
+    """Drop a project's memoised view and analysis coverage (the project was deleted)."""
     with _MEMO_LOCK:
         _MEMO.pop(str(pid or ""), None)
+    from . import report_pt
+    report_pt.forget_coverage(pid)
 
 
 def blocking_count(session, rv: Optional[Dict[str, Any]] = None) -> int:

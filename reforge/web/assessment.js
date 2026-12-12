@@ -333,6 +333,25 @@ function scopeServerRows(cov) {
   return rows;
 }
 
+/* What the analyst can do about the limits on record, one clause per kind of limit; "" when
+   nothing can be done from ReTrace (a static coverage limit of the analyzers, run records that
+   predate the record). Never in the report: the report states the limit only. */
+function scopeAdvice(sl, cov) {
+  const out = [];
+  if ((cov.roles_not_run || []).length) out.push("delegate the roles that did not run");
+  if ((cov.roles_run || []).some(r => r.paused)) out.push("answer the pending requests so the paused roles finish");
+  if (scopeServerRows(cov).length) out.push("start or repair the servers listed below, then rerun the analysis");
+  const gated = sl.approvals_not_run || [];
+  const asked = ["denied", "unanswered", "after_denials", "changed_after_approval"];
+  if (gated.some(r => asked.some(k => Number(r[k])))) {
+    out.push("rerun the checks and approve them where the rules of engagement allow");
+  }
+  if (gated.some(r => Number(r.static_mode))) {
+    out.push("leave static mode only if the rules of engagement allow running the target");
+  }
+  return out.length ? ` To widen the coverage before delivery: ${out.join("; ")}.` : "";
+}
+
 function scopeLimitsHtml(sl) {
   if (!sl) return "";
   const disabled = (sl.servers_disabled || []).map(String);
@@ -354,6 +373,7 @@ function scopeLimitsHtml(sl) {
     </section>`;
   }
   const cov = sl.analysis_coverage || {};
+  const advice = scopeAdvice(sl, cov);
   const parts = [];
   const statics = sl.static_coverage || [];
   if (statics.length) {
@@ -423,9 +443,7 @@ function scopeLimitsHtml(sl) {
       <div>
         <h2 class="assess-h" id="scopeH">Scope limits</h2>
         <p class="assess-sub">What the report states this assessment did not cover, in the
-        executive summary and Appendix C. To widen the coverage before delivery, start or repair
-        the servers and rerun the analysis, or rerun the checks and approve them where the rules
-        of engagement allow.</p>
+        executive summary and Appendix C.${advice}</p>
       </div>
       <button class="btn-sm" type="button" data-action-view="reports">Reports${icon("arrow-right")}</button>
     </div>
@@ -894,8 +912,8 @@ function readinessHtml(rd, where) {
     const limited = (rd.advisory || []).some(i => (i.advice || []).some(r =>
       r.kind === "scope_limit" || r.kind === "coverage_limit"));
     const line = limited
-      ? " The report will state that no vulnerability was identified in what this assessment examined, and the limits of what it examined."
-      : " The report will state that no vulnerabilities were identified.";
+      ? " The report will state that no vulnerability was confirmed and no lead remains open in what this assessment examined, and the limits of what it examined."
+      : " The report will state that no vulnerability was confirmed and no lead remains open.";
     const list = a ? `<ul class="ready-list">${rd.advisory.map(i => readinessRowHtml(i, false)).join("")}</ul>` : "";
     return `<p class="ready-head ready-ok" role="status">${esc(head + line)}</p>${list}`;
   }
