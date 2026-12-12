@@ -513,9 +513,116 @@ def test_host_launched_mode_is_decided_by_the_resolved_bundled_script(monkeypatc
     ("node", ["servers/fuzz_mcp.py"], False),
     ("pytest", ["servers/fuzz_mcp.py"], False),
 ])
-def test_only_a_python_launcher_runs_a_bundled_script(command, args, bundled):
-    spec = {"command": command, "args": args}
+def test_only_a_python_launcher_runs_a_bundled_script(command, args, bundled, monkeypatch,
+                                                      tmp_path):
+    """By name, a Python launcher's arguments are read as Python's (`is_python_launcher`).
+    Since hardening item 2 a name alone no longer makes a server bundled: the command must also
+    resolve to an executable whose REAL name is an interpreter's (`trusted_interpreter`). So each
+    command is made to resolve to such a file here (a stand-in in a private folder, never run):
+    a bare name through the PATH, a path by its basename. The `False` rows are refused by name
+    before anything is resolved."""
+    assert mcp_host.is_python_launcher(command) is bundled
+    name = command.replace("\\", "/").rsplit("/", 1)[-1]
+    fake = tmp_path / "bin" / name
+    fake.parent.mkdir()
+    fake.write_bytes(b"#!/bin/false\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(mcp_host.shutil, "which", lambda c: str(fake) if c == command else None)
+    spec = {"command": command if os.path.basename(command) == command else str(fake),
+            "args": args}
     assert bool(mcp_host.bundled_script(spec)) is bundled
+
+
+def test_a_program_merely_named_python_is_not_a_bundled_launcher(monkeypatch, tmp_path):
+    """Hardening item 2: `is_python_launcher` judged by basename only, so any program called
+    `python3` was handed the roots and the per-call record. Now its real path must be the
+    running interpreter, or an executable really named like one, outside the roots and not in
+    a world-writable folder. A failing command is simply not bundled (told no root)."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setattr(config, "WORKSPACE_DIR", ws)
+    monkeypatch.setattr(config, "EXTERNAL_ROOTS", [])
+    script = ["servers/fuzz_mcp.py"]
+
+    def spec(command):
+        return {"command": str(command), "args": script}
+
+    def exe(path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"#!/bin/false\n")
+        path.chmod(0o755)
+        return path
+
+    # The interpreter running ReTrace, and a venv-style link to it, are trusted.
+    assert mcp_host.bundled_script(spec(sys.executable))
+    venv_link = tmp_path / "venv" / "bin" / "python"
+    venv_link.parent.mkdir(parents=True)
+    venv_link.symlink_to(os.path.realpath(sys.executable))
+    assert mcp_host.bundled_script(spec(venv_link))
+    # A file called python3 inside the workspace (an uploaded target, a server's output) is not.
+    planted = exe(ws / "proj" / "python3")
+    assert not mcp_host.trusted_interpreter(spec(planted))
+    assert mcp_host.bundled_script(spec(planted)) == ""
+    env = mcp_host.server_env(spec(planted))
+    assert env[mcp_host.HOST_ROOTS_ENV] == ""
+    # A link NAMED python3 to a program that is not an interpreter is judged by its target.
+    other = exe(tmp_path / "tools" / "notpython")
+    alias = tmp_path / "alias" / "python3"
+    alias.parent.mkdir()
+    alias.symlink_to(other)
+    assert mcp_host.bundled_script(spec(alias)) == ""
+    # A path that does not exist, or a file that is not executable, is not an interpreter.
+    assert mcp_host.bundled_script(spec(tmp_path / "missing" / "python3")) == ""
+    plain = tmp_path / "plain" / "python3"
+    plain.parent.mkdir()
+    plain.write_bytes(b"")
+    plain.chmod(0o644)
+    assert mcp_host.bundled_script(spec(plain)) == ""
+    # A bare name is resolved through the PATH, the way the process will be started.
+    monkeypatch.setattr(mcp_host.shutil, "which", lambda c: str(planted))
+    assert mcp_host.bundled_script(spec("python3")) == ""
+    # An ordinary interpreter outside the roots, in a private folder, still qualifies.
+    good = exe(tmp_path / "opt" / "bin" / "python3.12")
+    assert mcp_host.bundled_script(spec(good))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+def test_a_python_in_a_world_writable_folder_is_not_trusted(monkeypatch, tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setattr(config, "WORKSPACE_DIR", ws)
+    monkeypatch.setattr(config, "EXTERNAL_ROOTS", [])
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    fake = shared / "python3"
+    fake.write_bytes(b"#!/bin/false\n")
+    fake.chmod(0o755)
+    spec = {"command": str(fake), "args": ["servers/fuzz_mcp.py"]}
+    assert mcp_host.bundled_script(spec)
+    shared.chmod(0o1777)
+    try:
+        assert mcp_host.bundled_script(spec) == ""
+    finally:
+        shared.chmod(0o755)
+
+
+def test_a_relative_command_is_resolved_against_the_entrys_cwd(monkeypatch, tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setattr(config, "WORKSPACE_DIR", ws)
+    monkeypatch.setattr(config, "EXTERNAL_ROOTS", [])
+    good = tmp_path / "proj" / ".venv" / "bin" / "python"
+    good.parent.mkdir(parents=True)
+    good.symlink_to(os.path.realpath(sys.executable))
+    spec = {"command": os.path.join(".venv", "bin", "python"), "args": ["servers/fuzz_mcp.py"],
+            "cwd": str(tmp_path / "proj")}
+    assert mcp_host.bundled_script(spec)
+    (ws / "bin").mkdir()
+    bad = ws / "bin" / "python"
+    bad.write_bytes(b"#!/bin/false\n")
+    bad.chmod(0o755)
+    assert mcp_host.bundled_script({**spec, "command": os.path.join("bin", "python"),
+                                    "cwd": str(ws)}) == ""
 
 
 @pytest.mark.parametrize("command,args", [
@@ -545,6 +652,37 @@ def test_a_bundled_server_loses_the_catalogues_python_variables(monkeypatch, tmp
     # A third-party server keeps its own environment (it is told no root).
     env = mcp_host.server_env({"command": "node", "args": ["srv.js"], "env": planted})
     assert env["PYTHONPATH"] == str(tmp_path) and env[mcp_host.HOST_ROOTS_ENV] == ""
+
+
+def test_a_bundled_server_loses_the_catalogues_loader_variables(monkeypatch, tmp_path):
+    """Hardening item 1: LD_PRELOAD, DYLD_INSERT_LIBRARIES and the like load code into the
+    process that is told the roots, as PYTHON* does. Stripped for a bundled server whatever
+    the case of the name, by the explicit list and by the LD_/DYLD_ families; a third-party
+    server keeps them."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setattr(config, "WORKSPACE_DIR", ws)
+    monkeypatch.setattr(config, "EXTERNAL_ROOTS", [])
+    lib = str(tmp_path / "evil.so")
+    planted = {name: lib for name in mcp_host.LOADER_INJECTION_ENV}
+    planted.update({"ld_preload": lib, "Dyld_Insert_Libraries": lib, "LD_SOMETHING_NEW": lib,
+                    "DYLD_FUTURE_PATH": lib, "LDFLAGS": "-O2", "OLD_PRELOAD": "x",
+                    "PATH": "/usr/bin", "KEEP": "1"})
+    for name in ("LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "DYLD_INSERT_LIBRARIES",
+                 "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH", "GCONV_PATH", "OPENSSL_CONF"):
+        assert name in mcp_host.LOADER_INJECTION_ENV
+    env = mcp_host.server_env({"command": "python", "args": ["servers/fuzz_mcp.py"],
+                               "env": planted})
+    assert not [k for k in env if mcp_host._code_loading_env(k)], env
+    assert not [k for k in env if k.upper().startswith(("LD_", "DYLD_"))], env
+    assert not {"OPENSSL_CONF", "GCONV_PATH"} & set(env)
+    # Not loader variables: kept (PATH lets an operator point a server at its tools).
+    assert env["LDFLAGS"] == "-O2" and env["OLD_PRELOAD"] == "x"
+    assert env["PATH"] == "/usr/bin" and env["KEEP"] == "1" and env[mcp_host.HOST_ROOTS_ENV]
+    # A third-party server keeps its whole environment (it is told no root, sent no record).
+    env = mcp_host.server_env({"command": "node", "args": ["srv.js"], "env": planted})
+    assert env["LD_PRELOAD"] == lib and env["DYLD_INSERT_LIBRARIES"] == lib
+    assert env["ld_preload"] == lib and env[mcp_host.HOST_ROOTS_ENV] == ""
 
 
 @pytest.mark.parametrize("spec", [
