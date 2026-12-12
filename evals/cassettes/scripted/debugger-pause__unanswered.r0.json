@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "3626be1",
+  "commit": "746abf6",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -346,8 +346,6 @@
      "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__list_strings",
-     "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -398,8 +396,6 @@
      "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__list_strings",
-     "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -458,8 +454,6 @@
      "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__list_strings",
-     "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -507,8 +501,6 @@
      "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__list_strings",
-     "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -555,8 +547,6 @@
      "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__list_strings",
-     "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -605,8 +595,6 @@
      "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__list_strings",
-     "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -656,8 +644,6 @@
      "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__list_strings",
-     "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -709,8 +695,6 @@
      "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__list_strings",
-     "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -752,8 +736,6 @@
      "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__list_strings",
-     "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -831,8 +813,6 @@
      "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__list_strings",
-     "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -843,8 +823,7 @@
      "workflow_status",
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
-     "x64dbg__GetCallStack",
-     "x64dbg__x64dbg_state"
+     "x64dbg__GetCallStack"
     ]
    },
    "result": {
@@ -872,8 +851,6 @@
      "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__list_strings",
-     "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -884,8 +861,7 @@
      "workflow_status",
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
-     "x64dbg__GetCallStack",
-     "x64dbg__x64dbg_state"
+     "x64dbg__GetCallStack"
     ]
    },
    "result": {

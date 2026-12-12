@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "3626be1",
+  "commit": "746abf6",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -52,7 +52,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -396,8 +396,6 @@
      "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__list_strings",
-     "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -448,8 +446,6 @@
      "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__list_strings",
-     "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -508,8 +504,6 @@
      "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__list_strings",
-     "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -557,8 +551,6 @@
      "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__list_strings",
-     "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -605,8 +597,6 @@
      "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__list_strings",
-     "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -655,8 +645,6 @@
      "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__list_strings",
-     "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -706,8 +694,6 @@
      "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__list_strings",
-     "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -795,8 +781,6 @@
      "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__list_strings",
-     "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -836,8 +820,6 @@
      "ghidra__decompile_function",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__list_strings",
-     "ghidra__string_uses",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
