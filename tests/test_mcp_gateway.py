@@ -894,6 +894,67 @@ def test_corpus_stats_is_bounded_and_says_what_it_left_out(fuzz_server, target_r
     assert "Duplicates among them are not counted" in out
 
 
+def test_corpus_minimize_confines_before_any_read_dry_run_included(fuzz_server, target_root,
+                                                                   tmp_path, monkeypatch):
+    """The default dry_run=true used to list and hash the folder before confining it (confined
+    only before writing): a disclosure of any folder's contents. Now nothing is read first."""
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (outside / "a").write_bytes(b"secret")
+    read = []
+    monkeypatch.setattr(fuzz_server, "_scan_corpus", lambda *a, **k: read.append(a) or {})
+    out = _refused(fuzz_server.corpus_minimize, str(outside))           # dry_run default
+    assert out.startswith("refused: corpus folder")
+    out = _refused(fuzz_server.corpus_minimize, str(tmp_path / "missing"))
+    assert out.startswith("refused: corpus folder"), "existence told before the refusal"
+    assert read == [], "the corpus was read before it was confined"
+
+
+def test_corpus_minimize_copies_no_link_target_into_a_root(fuzz_server, target_root, tmp_path):
+    """A link in the corpus to a file outside the roots is neither hashed nor copied: copyfile
+    followed it, staging outside content inside a root."""
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (outside / "secret").write_bytes(b"\x7fELF outside the roots")
+    corpus = target_root / "corpus"
+    corpus.mkdir()
+    (corpus / "a").write_bytes(b"same")
+    (corpus / "b").write_bytes(b"same")
+    (corpus / "c").write_bytes(b"other")
+    (corpus / "link").symlink_to(outside / "secret")
+    out = _call(fuzz_server.corpus_minimize, str(corpus))
+    assert "original: 3  |  to keep: 2  |  to discard: 1" in out, out
+    assert "1 symbolic link(s), not followed" in out and "dry_run=true" in out
+    stage = target_root / "stage"
+    _call(fuzz_server.corpus_minimize, str(corpus), str(stage), 0, False)
+    assert sorted(p.name for p in stage.iterdir()) == ["a", "c"]
+    assert (corpus / "link").is_symlink() and (corpus / "b").exists(), "originals touched"
+    _call(fuzz_server.corpus_minimize, str(corpus), "", 0, False)
+    assert sorted(p.name for p in corpus.iterdir()) == ["a", "c", "link"]
+    assert (outside / "secret").exists()
+
+
+def test_corpus_minimize_keeps_files_past_the_hashing_budget(fuzz_server, target_root,
+                                                            monkeypatch):
+    corpus = target_root / "corpus"
+    corpus.mkdir()
+    for name in ("a", "b", "c"):
+        (corpus / name).write_bytes(b"x" * 100)
+    monkeypatch.setattr(fuzz_server, "CORPUS_MAX_HASH_BYTES", 150)
+    out = _call(fuzz_server.corpus_minimize, str(corpus))
+    assert "to keep: 3  |  to discard: 0" in out and "were not hashed" in out, out
+
+
+def test_the_corpus_tools_run_off_the_event_loop(fuzz_server):
+    """Hashing a corpus takes seconds; a plain `def` tool holds the server's event loop for all
+    of it (`offload`, like triage_crash and dedup_crashes)."""
+    import asyncio
+
+    tools = fuzz_server.mcp._tool_manager
+    for name in ("corpus_stats", "corpus_minimize", "triage_crash", "dedup_crashes"):
+        assert asyncio.iscoroutinefunction(tools.get_tool(name).fn), name
+
+
 def test_corpus_stats_on_an_empty_folder(fuzz_server, target_root):
     corpus = target_root / "empty"
     corpus.mkdir()
