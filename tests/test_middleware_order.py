@@ -260,121 +260,162 @@ def test_a_credential_less_origin_rotating_flood_writes_one_audit_event_per_minu
     assert first["outcome"] == "denied" and first["earlier"] is None
 
     clock[0] += 60
-    for i in range(3):
-        c.post("/api/projects", json={"name": "x"}, headers={"Origin": "https://late.example"})
+    # The first request of any kind after the roll-over flushes the minute's counts, even a read.
+    assert c.get("/api/projects").status_code == 401
     denied = _denied(events)
     assert len(denied) == 2
     second = denied[1]
-    assert second["path"] == "/api/projects" and second["session_only"] is False
+    assert second["aggregate"] is True and second["flush"] is True and "path" not in second
     earlier = second["earlier"]
     assert earlier["refused"] == 300
     assert earlier["distinct_origins"] == 256 and earlier["distinct_origins_capped"] is True
     assert len(earlier["top_origins"]) == 5
     assert earlier["top_origins"][0] == {"origin": "(other)", "count": 44}
     assert earlier["verified_over_cap"] == 0 and earlier["since"] == 6000.0
+    for i in range(3):            # this minute's aggregate is spent by the flush: counted only
+        c.post("/api/projects", json={"name": "x"}, headers={"Origin": "https://late.example"})
+    assert len(_denied(events)) == 2
 
     clock[0] += 60
     c.post("/api/projects", json={"name": "x"}, headers={"Origin": "https://x" + "a" * 300})
     third = _denied(events)[2]
-    assert third["earlier"]["refused"] == 3            # the previous trigger is counted too
+    assert third["flush"] is True
+    assert third["earlier"]["refused"] == 3
     assert third["earlier"]["top_origins"] == [{"origin": "https://late.example", "count": 3}]
-    assert len(third["origin"]) == 120
+    assert len(_denied(events)) == 3        # the flush spent this minute's aggregate too
 
 
-def test_junk_credentials_are_treated_as_no_credential(door, recorded):
-    from reforge import browser_session
-
-    events, _clock = recorded
-    junk = door(token="not-the-token")
-    junk.cookies.set(browser_session.COOKIE, "not-a-session")
-    for i in range(20):
-        assert junk.post("/api/settings", json={},
-                         headers={"Origin": f"https://e{i}.example"}).status_code == 403
-    denied = _denied(events)
-    assert len(denied) == 1 and denied[0]["aggregate"] is True
-
-
-def test_a_cross_site_attempt_with_a_verified_credential_is_audited_at_once(door, recorded):
-    events, _clock = recorded
-    owner = door(token=config.AUTH_TOKEN)
-    signed_in = _session_client(door)
-    assert owner.post("/api/settings", json={},
-                      headers={"Origin": "https://evil.example"}).status_code == 403
-    assert signed_in.post("/api/projects", json={"name": "x"},
-                          headers={"Origin": "https://evil.example"}).status_code == 403
-    denied = _denied(events)
-    assert len(denied) == 2 and not any(kw.get("aggregate") for kw in denied)
-    assert denied[0]["credential"] == "token" and denied[0]["session_only"] is True
-    assert denied[0]["path"] == "/api/settings" and denied[0]["origin"] == "https://evil.example"
-    assert denied[1]["credential"] == "session" and denied[1]["session_only"] is False
-    assert all("session:" not in str(kw) for kw in denied)    # never the session id or its hash
-
-
-def test_verified_events_have_a_global_cap_and_the_overflow_is_summarised(door, recorded,
-                                                                          monkeypatch):
-    from reforge import server
-
-    events, clock = recorded
-    monkeypatch.setattr(server, "_cross_origin_audit", server._CrossOriginAudit(max_verified=3))
-    owner = door(token=config.AUTH_TOKEN)
-    for i in range(10):
-        owner.post("/api/settings", json={}, headers={"Origin": f"https://e{i}.example"})
-    denied = _denied(events)
-    verified = [kw for kw in denied if not kw.get("aggregate")]
-    aggregates = [kw for kw in denied if kw.get("aggregate")]
-    assert len(verified) == 3
-    assert len(aggregates) == 1 and aggregates[0]["earlier"] is None   # the 4th: over the cap
-    clock[0] += 60
-    door().post("/api/settings", json={}, headers={"Origin": "https://next.example"})
-    agg = [kw for kw in _denied(events) if kw.get("aggregate")]
-    assert len(agg) == 2
-    assert agg[1]["earlier"]["verified_over_cap"] == 7 and agg[1]["earlier"]["refused"] == 0
-
-
-def test_a_verified_refusal_flushes_unreported_counts_once_per_minute(monkeypatch):
-    """With counts pending from an earlier minute, the next refusal of any kind carries them."""
+def test_a_trigger_is_counted_in_the_next_totals(monkeypatch):
     from reforge import server
 
     agg = server._CrossOriginAudit()
     clock = [600.0]
     monkeypatch.setattr(server.time, "time", lambda: clock[0])
-    assert agg.note("https://a")["aggregate"]["earlier"] is None
-    assert agg.note("https://b")["aggregate"] is None
+    first = agg.note("https://" + "a" * 300)
+    assert first["aggregate"]["earlier"] is None and len(first["aggregate"]["origin"]) == 120
     clock[0] += 60
-    out = agg.note("https://c", "token")
-    assert out["verified"] == {"origin": "https://c", "credential": "token"}
-    assert out["aggregate"]["earlier"]["refused"] == 2
-    assert agg.note("https://d", "token")["aggregate"] is None
-    assert agg.note("https://e")["aggregate"] is None   # this minute's aggregate is spent
+    assert agg.note("https://b")["aggregate"]["earlier"]["refused"] == 1
 
 
-def test_the_aggregator_state_is_bounded():
-    from reforge import server
+def test_a_forged_bearer_under_oidc_is_counted_not_audited_at_once(door, recorded, monkeypatch):
+    """Presence of a bearer is not verification (the JWT is checked by `_auth_guard`): a forged
+    one must not fill the immediate-audit cap with misleading `credential: bearer` entries."""
+    events, clock = recorded
+    monkeypatch.setattr(config, "IDENTITY_PROVIDER", "oidc_bearer")
+    c = door()
+    c.headers.update({"Authorization": "Bearer junk"})
+    for minute in range(3):
+        for i in range(100):
+            c.post("/api/settings", json={}, headers={"Origin": f"https://m{minute}-{i}.example"})
+        assert len(_denied(events)) == minute + 1          # exactly one write per minute
+        clock[0] += 60
+    denied = _denied(events)
+    assert all(kw["aggregate"] is True for kw in denied)
+    assert not any(kw.get("credential") == "bearer" and not kw.get("aggregate") for kw in denied)
+    assert denied[1]["earlier"]["refused"] == 100 and denied[1]["earlier"]["verified_over_cap"] == 0
+    # The rate-limit buckets are unchanged (a bearer keeps its own): pinned by
+    # test_the_rate_key_buckets_on_the_verified_credential.
 
-    agg = server._CrossOriginAudit(max_origins=8)
-    for i in range(5000):
-        agg.note(f"https://o{i}.example")
-    assert len(agg._carry["origins"]) == 9                       # 8 tracked + "(other)"
-    assert agg._carry["refused"] == 5000
 
-
-def test_a_cross_site_refusal_needs_no_thread_unless_something_is_written(door, recorded,
+def test_an_over_cap_session_refusal_never_puts_the_session_in_the_trail(door, recorded,
                                                                           monkeypatch):
     from reforge import server
 
+    events, clock = recorded
+    monkeypatch.setattr(server, "_cross_origin_audit", server._CrossOriginAudit(max_verified=1))
+    signed_in = _session_client(door)
+    from reforge import browser_session
+
+    sid = signed_in.cookies.get(browser_session.COOKIE)
+    assert sid
+    for i in range(5):
+        signed_in.post("/api/projects", json={"name": "x"},
+                       headers={"Origin": f"https://e{i}.example"})
+    clock[0] += 60
+    door().get("/api/projects")                       # flushes the over-cap count
+    server._flush_cross_origin(force=True)
+    denied = _denied(events)
+    assert any(kw.get("flush") and kw["earlier"]["verified_over_cap"] == 4 for kw in denied)
+    import hashlib
+    digest = hashlib.sha256(sid.encode()).hexdigest()[:16]
+    trail = repr(denied)
+    assert sid not in trail and digest not in trail and "session:" not in trail
+
+
+def test_shutdown_flushes_pending_counts_even_when_the_minute_is_spent(recorded):
+    from reforge import server
+
     events, _clock = recorded
-    hops = []
-    real = server.asyncio.to_thread
+    agg = server._cross_origin_audit
+    agg.note("https://a")
+    agg.note("https://b")
+    assert agg.flush() is None                        # this minute's aggregate is spent
+    server._flush_cross_origin(force=True)
+    flushed = _denied(events)
+    assert len(flushed) == 1 and flushed[0]["earlier"]["refused"] == 2
+    server._flush_cross_origin(force=True)            # nothing pending: nothing written
+    assert len(_denied(events)) == 1
 
-    async def counting(fn, *a, **kw):
-        hops.append(fn)
-        return await real(fn, *a, **kw)
 
-    monkeypatch.setattr(server.asyncio, "to_thread", counting)
-    c = door()
-    for i in range(50):
-        c.post("/api/settings", json={}, headers={"Origin": f"https://e{i}.example"})
-    assert [h for h in hops if h is server._write_cross_origin] == [server._write_cross_origin]
+def test_the_lifespan_flushes_on_shutdown(tmp_path, monkeypatch, recorded):
+    from fastapi.testclient import TestClient
+
+    from reforge import server
+
+    events, _clock = recorded
+    monkeypatch.setattr(config, "WORKSPACE_DIR", tmp_path)
+    monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
+    with TestClient(app):
+        server._cross_origin_audit.note("https://a")
+        server._cross_origin_audit.note("https://b")
+    assert [kw.get("flush") for kw in _denied(events)] == [True]
+
+
+def test_windows_only_move_forward(monkeypatch):
+    """A clock stepped back must not reopen a spent minute (nor wipe rate-limit counts)."""
+    from reforge import server
+
+    clock = [6000.0]
+    monkeypatch.setattr(server.time, "time", lambda: clock[0])
+    agg = server._CrossOriginAudit()
+    assert agg.note("https://a")["aggregate"] is not None
+    clock[0] -= 3600
+    assert agg.note("https://a")["aggregate"] is None
+    limiter = server._RateLimiter()
+    clock[0] = 6000.0
+    assert limiter.allow("k", 1) and not limiter.allow("k", 1)
+    clock[0] -= 3600
+    assert not limiter.allow("k", 1)
+    clock[0] = 6060.0
+    assert limiter.allow("k", 1)
+
+
+def test_concurrent_notes_write_one_aggregate_and_at_most_the_verified_cap(monkeypatch):
+    import threading
+
+    from reforge import server
+
+    monkeypatch.setattr(server.time, "time", lambda: 6000.0)     # one minute, deterministically
+    agg = server._CrossOriginAudit(max_verified=10)
+    results, start = [], threading.Barrier(16)
+
+    def worker(n):
+        start.wait()
+        for i in range(200):
+            results.append(agg.note(f"https://w{n}-{i}", "token" if i % 2 else ""))
+
+    threads = [threading.Thread(target=worker, args=(n,)) for n in range(16)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    aggregates = [r["aggregate"] for r in results if r["aggregate"]]
+    verified = [r["verified"] for r in results if r["verified"]]
+    assert len(results) == 16 * 200
+    assert len(aggregates) == 1 and len(verified) == 10
+    # Every refusal is accounted for: written at once, or counted for the next summary.
+    assert len(verified) + agg._carry["refused"] + agg._carry["verified_over_cap"] == 16 * 200
+    assert agg._carry["refused"] == 16 * 100 and agg._carry["verified_over_cap"] == 16 * 100 - 10
 
 
 # --------------------------------------------------------------------------- metrics

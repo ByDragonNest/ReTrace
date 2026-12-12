@@ -368,6 +368,11 @@ async def lifespan(app: FastAPI):
             "Settings now live in %s; edit them there or via the Settings UI.",
             ", ".join(sorted(drift)), config.SETTINGS_FILE)
     yield
+    try:
+        # Counts a flood left unreported are written, not lost with the process.
+        _flush_cross_origin(force=True)
+    except Exception as exc:                  # noqa: BLE001 - never block shutdown on the audit
+        _log.error("cross-origin audit flush failed: %s", exc)
     await host.aclose()
 
 
@@ -722,7 +727,8 @@ class _RateLimiter:
     a runaway script or a hostile page hammering the API on one machine. Bucketing by minute keeps
     the state to one integer per key and cannot leak memory across a long run, and at most
     `max_keys` keys are tracked in a window: past that every new key shares one overflow bucket,
-    so a caller minting keys (fresh IPv6 addresses, junk sessions) cannot grow the table.
+    so a caller minting keys (fresh IPv6 addresses, junk sessions) cannot grow the table. The
+    window only moves forward, so a clock stepped back does not wipe the counts.
     """
 
     OVERFLOW = "overflow"
@@ -736,7 +742,7 @@ class _RateLimiter:
         if limit <= 0:
             return True
         now_window = int(time.time() // 60)
-        if now_window != self._window:
+        if now_window > self._window:          # forward only: a clock step back reopens nothing
             self._window = now_window
             self._hits.clear()
         if client not in self._hits and len(self._hits) >= self.max_keys:
@@ -821,23 +827,38 @@ class _CrossOriginAudit:
     entry per request, nor one per origin (the Origin header is the client's to rotate). Recording
     nothing, though, hid a drive-by at a privileged route. So:
 
-    * a refusal that carries a VERIFIED credential (`_verified_credential`) is recorded at once:
-      a real user's browser was driven by a hostile page, which is the case worth seeing. At most
-      `max_verified` such events are written per minute, globally; the rest are counted;
-    * a refusal without one (absent or invalid credential) is only counted. The first such
+    * a refusal that carries a VERIFIED credential is recorded at once: a real user's browser was
+      driven by a hostile page, which is the case worth seeing. Verified means checked here: the
+      access or harness token (constant-time compare) or a live browser session (`AUDITED_AT_ONCE`
+      over `_verified_credential`). An OIDC bearer is NOT: its presence is all that is known before
+      `_auth_guard` verifies the JWT, so a forged `Bearer junk` would fill the cap with misleading
+      entries; it takes the counted path below. At most `max_verified` immediate events are
+      written per minute, globally; the rest are counted;
+    * any other refusal (no credential, an invalid one, a bearer) is only counted. The first such
       refusal in a minute, or the first refusal of any kind while counts are still unreported,
       writes ONE aggregate event (`cross_origin.denied`, `aggregate=True`): that request's
-      details plus `earlier`, the totals since the previous aggregate (credential-less refusals,
-      distinct origins, the top few origins truncated, verified refusals over the cap, and when
-      counting began), or None when there is nothing earlier. The totals include the request
-      that triggered the previous aggregate, never the one triggering this.
+      details plus `earlier`, the totals since the previous aggregate (counted refusals, distinct
+      origins, the top `TOP` origins truncated, verified refusals over the cap, and when counting
+      began), or None when there is nothing earlier. The totals include the request that
+      triggered the previous aggregate, never the one triggering this;
+    * counts left over from a minute are flushed (`flush_due`, `aggregate=True`, `flush=True`,
+      no request details) by the first API request of any kind after the minute rolls over, if
+      that minute's aggregate is not yet spent, and on shutdown (`flush(force=True)` from the
+      lifespan), so a flood's counts are neither left unwritten nor lost on restart.
 
-    Pre-authentication writes are therefore at most one aggregate per minute plus `max_verified`
-    events that each needed a real credential. State is bounded: at most `max_origins` origins
-    are tracked (past that they share `(other)`) and one carried summary of the same size.
+    `top_origins` is the client's to shape: an attacker can send a few origins many times to fill
+    it, so it says which origins were loudest, not which ones mattered; `refused` and
+    `distinct_origins` are the reliable figures.
+
+    Pre-authentication writes are therefore at most one aggregate per minute (plus one on
+    shutdown) and `max_verified` events that each needed a real credential. Windows only move
+    forward: a clock stepped back does not reopen a spent minute. State is bounded: at most
+    `max_origins` origins are tracked (past that they share `(other)`) and a few counters.
     """
 
     TOP = 5
+    #: Credential kinds `_verified_credential` actually verified; only these are audited at once.
+    AUDITED_AT_ONCE = ("token", "session")
 
     def __init__(self, max_origins: int = 256, max_verified: int = 60):
         self.max_origins = max_origins
@@ -854,6 +875,15 @@ class _CrossOriginAudit:
     def _reset_window(self) -> None:
         self._verified = 0
         self._aggregate_sent = False
+
+    def _advance(self, now: float) -> None:
+        now_window = int(now // 60)
+        if now_window > self._window:             # forward only: a clock step back changes nothing
+            self._window = now_window
+            self._reset_window()
+
+    def _pending(self) -> bool:
+        return self._carry["refused"] > 0 or self._carry["verified_over_cap"] > 0
 
     def _count_origin(self, origin: str) -> None:
         origins = self._carry["origins"]
@@ -874,43 +904,68 @@ class _CrossOriginAudit:
     def note(self, origin: str, credential: str = "") -> Dict[str, Optional[Dict[str, Any]]]:
         """Count one refusal; return the events to write now (the in-memory part is cheap).
 
-        `{"verified": extras or None, "aggregate": extras or None}`: at most one aggregate per
-        minute, at most `max_verified` verified events per minute."""
+        `credential` is `_verified_credential`'s answer; only `AUDITED_AT_ONCE` kinds count as
+        verified. `{"verified": extras or None, "aggregate": extras or None}`: at most one
+        aggregate per minute, at most `max_verified` verified events per minute."""
         origin = (origin or "(none)")[:120]
+        kind = credential.split(":", 1)[0] if credential else ""
+        audited = kind in self.AUDITED_AT_ONCE
         now = time.time()
-        now_window = int(now // 60)
         out: Dict[str, Optional[Dict[str, Any]]] = {"verified": None, "aggregate": None}
         with self._lock:
-            if now_window != self._window:
-                self._window = now_window
-                self._reset_window()
-            verified = bool(credential) and self._verified < self.max_verified
+            self._advance(now)
+            verified = audited and self._verified < self.max_verified
             if verified:
                 self._verified += 1
-                out["verified"] = {"origin": origin, "credential": credential.split(":", 1)[0]}
-            carry = self._carry
-            pending = carry["refused"] > 0 or carry["verified_over_cap"] > 0
+                out["verified"] = {"origin": origin, "credential": kind}
+            pending = self._pending()
             if not self._aggregate_sent and (not verified or pending):
-                # A credential-less refusal, one over the verified cap, or any refusal while
-                # earlier counts are unreported: the minute's single aggregate event.
+                # A counted refusal, one over the verified cap, or any refusal while earlier
+                # counts are unreported: the minute's single aggregate event.
                 self._aggregate_sent = True
                 out["aggregate"] = {"origin": origin, "aggregate": True,
-                                    "credential": credential.split(":", 1)[0] or "none",
+                                    "credential": kind or "none",
                                     "earlier": self._summary() if pending else None}
                 self._carry = self._empty_counts()
             if not verified:
                 # Counted in the next totals, even when it is this minute's trigger.
                 if not self._carry["since"]:
                     self._carry["since"] = now
-                if credential:
+                if audited:
                     self._carry["verified_over_cap"] += 1
                 else:
                     self._carry["refused"] += 1
                     self._count_origin(origin)
         return out
 
+    def flush_due(self) -> Optional[Dict[str, Any]]:
+        """Called on every API request: the leftover counts once the minute has rolled over and
+        its aggregate is not spent, else None. The common case is two reads, no lock."""
+        if not self._pending() or int(time.time() // 60) <= self._window:
+            return None
+        return self.flush()
+
+    def flush(self, force: bool = False) -> Optional[Dict[str, Any]]:
+        """The pending summary as an aggregate event's extras, or None. `force` (shutdown)
+        writes it even when this minute's aggregate is spent."""
+        with self._lock:
+            self._advance(time.time())
+            if not self._pending() or (self._aggregate_sent and not force):
+                return None
+            self._aggregate_sent = True
+            extras = {"aggregate": True, "flush": True, "earlier": self._summary()}
+            self._carry = self._empty_counts()
+            return extras
+
 
 _cross_origin_audit = _CrossOriginAudit()
+
+
+def _flush_cross_origin(force: bool = False) -> None:
+    """Write the pending cross-origin summary, if any (shutdown: `force=True`)."""
+    extras = _cross_origin_audit.flush(force=force)
+    if extras is not None:
+        audit.record("cross_origin.denied", outcome="denied", **extras)
 
 
 def _cross_origin_events(request: Request) -> list:
@@ -947,10 +1002,13 @@ async def _request_policy(request: Request, call_next):
     cross-site write is refused (403) before it is counted, so a hostile page cannot spend a
     bucket with writes. Rate-limit refusals are not audited (one entry per request at flood rate
     would flood the trail). Cross-site refusals are counted inline (`_CrossOriginAudit`); only a
-    refusal carrying a verified credential is recorded at once (capped per minute), the rest are
-    summarised in at most one aggregate event per minute, and only an actual write goes to a
-    thread."""
+    refusal carrying a verified token or live session is recorded at once (capped per minute),
+    the rest are summarised in at most one aggregate event per minute, flushed by the first
+    request after the minute rolls over, and only an actual write goes to a thread."""
     if request.url.path.startswith("/api"):
+        due = _cross_origin_audit.flush_due()
+        if due is not None:
+            await asyncio.to_thread(audit.record, "cross_origin.denied", outcome="denied", **due)
         if not _origin_allowed(request):
             events = _cross_origin_events(request)
             if events:
@@ -1644,8 +1702,8 @@ class _SecurityHeaders:
 #   _request_policy   cross-origin writes (403) and the rate limit (429), BEFORE authentication,
 #                     so unauthenticated floods and token guessing are counted and refused;
 #                     buckets by address and VERIFIED credential (`_rate_key`); cross-site
-#                     refusals audited at once only with a verified credential (capped), the
-#                     rest in one aggregate event per minute (`_CrossOriginAudit`)
+#                     refusals audited at once only with a verified token or session (capped),
+#                     the rest in one aggregate event per minute (`_CrossOriginAudit`)
 #   _auth_guard       who the caller is (401/503)
 #   _route_policy     default-deny route permissions and project membership (403/404)
 #   _harness_gate     the harness principal's egress gate, on authorised requests only
