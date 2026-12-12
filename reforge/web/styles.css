@@ -2634,3 +2634,25 @@ pre.cf-out.clamped{max-height:calc(12 * 1.6em + 2 * var(--sp-3));overflow-y:hidd
 .rep-warn .ready-reasons li{color:inherit}
 @media (max-width:640px){.ready-row{grid-template-columns:minmax(0,1fr)}
   .ready-reason{grid-template-columns:minmax(0,1fr)}}
+
+/* ── scope limits (Overview) ─────────────────────────────────────────────
+   What the report states the assessment did not cover. A limited scope is
+   the medium-severity rail; none recorded is one quiet line.              */
+.scope-card.is-limited{border-left:2px solid var(--sev-med)}
+.scope-card.scope-none{padding-top:var(--sp-3);padding-bottom:var(--sp-3)}
+.scope-line{display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--sp-1) var(--sp-3);
+  margin:0;font-size:var(--fs-sm);color:var(--muted)}
+.scope-line strong{color:var(--text);font-weight:600}
+.scope-summary{margin:var(--sp-2) 0 var(--sp-3);font-size:var(--fs-sm);color:var(--text);
+  line-height:var(--lh-relaxed)}
+.scope-unknown{margin:var(--sp-2) 0 0;font-size:var(--fs-sm);color:var(--sev-med)}
+.scope-list{display:flex;flex-direction:column;gap:var(--sp-1);margin:0 0 var(--sp-3);
+  padding:0;list-style:none;font-size:var(--fs-label)}
+.scope-list li{display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--sp-2);
+  overflow-wrap:anywhere}
+.scope-tag{font-size:var(--fs-badge);font-weight:600;color:var(--sev-med);
+  text-transform:uppercase;letter-spacing:.04em}
+.scope-faint{color:var(--faint)}
+.scope-tbl td{vertical-align:top}
+.scope-tbl .scope-reason{color:var(--muted);overflow-wrap:anywhere}
+.scope-info{margin-top:var(--sp-2)}

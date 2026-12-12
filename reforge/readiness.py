@@ -57,7 +57,12 @@ Advisory:
     report prints both.
   - project level: hardening observations (counted, never blocking on their own), no confirmed
     vulnerability, report-level coverage limits, tool outputs ReTrace's host cut at their
-    ceiling.
+    ceiling, and the scope limits of the analysis (``scope_limit``: `report_pt.
+    analysis_coverage`, the limits the report states in its executive summary and Appendix C:
+    a team role not run or paused, an enabled tool not available, availability not recorded,
+    a check that needed the operator's approval and did not run). The scope advice is the
+    analyst's: it may say what to do about a limit (start a server and rerun); the client
+    report states the limit and never the advice.
 
   Not advice, on purpose: "single source". `findings.sources` counts evidence ids and labels,
   not independent tools, so it fired on nearly every confirmation and promised a corroboration
@@ -74,7 +79,10 @@ readers that ask often (the workflow, on every agent step and every tool search)
 `view`, memoised per project on `view_key`: a key built from what the view depends on, so it
 changes on a new or updated finding, a decision, a dispute, new evidence, an authority switch,
 a new target, and a change of the settings the redaction reads (an API key or access token, the
-analyst name).
+analyst name). The project-level advice, the scope advice included, is computed on every
+`compute` from the live project, outside the memo: the analysis coverage changes on every tool
+call, and putting it in the key would rebuild the report view (about a second at a thousand
+findings) on every call the workflow judges, for a view that does not depend on it.
 """
 from __future__ import annotations
 
@@ -89,14 +97,14 @@ _FOCUS = {"unjudged": "review", "contested": "verdict", "dispute": "review",
 #: Blocking reasons, in the order a row lists them.
 BLOCKING_KINDS = ("contested", "dispute", "unjudged", "no_evidence", "no_location")
 ADVISORY_KINDS = ("decided_over_engine", "unreviewed", "capped", "no_confirmed",
-                  "coverage_limit", "truncated", "hardening")
+                  "coverage_limit", "scope_limit", "truncated", "hardening")
 #: Each reason's name as every surface prints it (the SPA's rows, the warnings' `msg`).
 LABEL = {"contested": "Contested", "dispute": "Model proposal", "unjudged": "Not judged",
          "no_evidence": "No evidence", "no_location": "No location",
          "decided_over_engine": "Decided over the engine", "unreviewed": "Not reviewed",
          "capped": "Status lowered", "no_confirmed": "Nothing confirmed",
-         "coverage_limit": "Coverage limit", "truncated": "Truncated output",
-         "hardening": "Hardening"}
+         "coverage_limit": "Coverage limit", "scope_limit": "Scope limit",
+         "truncated": "Truncated output", "hardening": "Hardening"}
 _BANDS = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
 
 
@@ -299,6 +307,82 @@ def _truncated(session) -> bool:
                for e in (getattr(session, "investigation_log", None) or []))
 
 
+#: Read the analysis coverage: `scope_message` asks `report_pt.analysis_coverage` itself.
+_READ = object()
+
+
+def scope_message(session, cov: Any = _READ) -> str:
+    """The ``scope_limit`` advice: the scope limits the report will state (executive summary and
+    Appendix C), counted in ReTrace's fixed words, and what the analyst can do to widen the
+    coverage before delivery; "" when the analysis coverage names no limit. `cov`, when given,
+    is `report_pt.analysis_coverage(session)` already read (None: it could not be read).
+
+    Counts only, no server or tool name: names come from the configuration and the agent's
+    calls, and the Overview's scope panel shows them (escaped) beside the counts. The advice is
+    for the analyst's UI only: the client report states each limit and never the advice."""
+    from . import report_pt as rp
+    if cov is _READ:
+        try:
+            cov = rp.analysis_coverage(session)
+        except Exception:  # noqa: BLE001 - said, never taken as "no limit"
+            cov = None
+    if not isinstance(cov, dict):
+        return ("ReTrace could not read the analysis coverage of this project (analysis runs, "
+                "tools and approvals), so it cannot say whether the report's scope was limited. "
+                "Read Appendix C of the report before delivery.")
+    if not rp.scope_limited(cov):
+        return ""
+    parts: List[str] = []
+    advice: List[str] = []
+    if cov.get("team_mode"):
+        n = len(cov.get("roles_not_run") or [])
+        if n:
+            parts.append(f"{_plural(n, 'planned team role', 'planned team roles')} did not run")
+            advice.append("delegate the missing roles in team mode")
+        n = sum(1 for r in cov.get("roles_run") or [] if r.get("paused"))
+        if n:
+            parts.append(f"{_plural(n, 'team role', 'team roles')} paused waiting for an "
+                         "operator action")
+            advice.append("answer the pending requests so the paused roles finish")
+    servers = {s.get("server") for s in cov.get("servers_not_connected") or []} | {
+        s.get("server") for s in cov.get("single_servers_not_connected") or []}
+    if servers:
+        parts.append(f"{_plural(len(servers), 'analysis server was', 'analysis servers were')} "
+                     "not fully available during some or all analysis runs")
+        advice.append("start or repair the servers in the Servers panel, then rerun the "
+                      "analysis")
+    if (cov.get("team_mode") and cov.get("delegations_without_server_record")) \
+            or cov.get("single_runs_unrecorded"):
+        parts.append("tool availability was not recorded for some analysis runs")
+    gated = cov.get("approvals_not_run") or []
+
+    def count(runtime: bool, keys) -> int:
+        return sum(int(r.get(k) or 0) for r in gated if bool(r.get("runs_target")) is runtime
+                   for k in keys)
+
+    asked = count(True, rp.APPROVAL_GATED)
+    static = count(True, ("static_mode",))
+    other = count(False, [k for k, _w in rp.APPROVAL_OUTCOMES])
+    if asked:
+        parts.append(f"{_plural(asked, 'runtime check', 'runtime checks')} that needed approval "
+                     "did not run (denied, unanswered, or changed after approval)")
+    if other:
+        parts.append(f"{_plural(other, 'other action', 'other actions')} that needed approval "
+                     "did not run")
+    if asked or other:
+        advice.append("rerun the checks and approve them, if the rules of engagement allow")
+    if static:
+        parts.append(f"{_plural(static, 'runtime check was', 'runtime checks were')} refused "
+                     "because the project is in static mode")
+        advice.append("leave static mode only if the rules of engagement allow running the "
+                      "target")
+    text = "; ".join(parts) or "the analysis coverage names a limit"
+    out = (f"Coverage was limited: {text}. The report states these limits to the client in the "
+           "executive summary and Appendix C.")
+    return out + (f" To widen the coverage before delivery: {'; '.join(advice)}." if advice
+                  else "")
+
+
 # --------------------------------------------------------------------------- the memo
 #: Projects whose report view is kept (least recently used first out).
 MEMO_MAX = 16
@@ -338,7 +422,11 @@ def view_key(session) -> tuple:
     review (imports, attack surface, the uploaded name), and the finding authority and the
     settings the redaction reads (`_redaction_inputs`: the secrets masked by value, the analyst
     name) are part of it. Built from values, not object identities, so a project and its
-    `_Snapshot` (deep copies) share a key. About a millisecond for a thousand findings."""
+    `_Snapshot` (deep copies) share a key. About a millisecond for a thousand findings.
+
+    Not in the key, on purpose: the analysis coverage (investigation log, run records, role
+    reports). The view does not read it; `compute` reads it on every call (`scope_message`), so
+    the scope advice is never served from the memo."""
     from .report_pt import _authority
     prof = getattr(session, "target_profile", None) or {}
     evidence = getattr(session, "evidence", None) or []
@@ -409,9 +497,15 @@ def blocking_count(session, rv: Optional[Dict[str, Any]] = None) -> int:
 
 
 # --------------------------------------------------------------------------- the list
-def compute(session, rv: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def compute(session, rv: Optional[Dict[str, Any]] = None,
+            coverage: Any = _READ) -> Dict[str, Any]:
     """Readiness for delivery of one project, from its report view (`rv`; read through the memo
-    when not given). Returns:
+    when not given). `coverage`, when given, is `report_pt.analysis_coverage(session)` already
+    read by the caller (None: it could not be read); else it is read here. The scope advice is
+    never memoised: the memo holds the report view and its finding part only (`view_key`), and
+    the analysis coverage (the investigation log, the run records, the role reports) is read
+    on every call, so a denied check, a server that went offline or a check that ran since
+    changes the list at once, with the report view still read from the memo. Returns:
 
       state       "empty" (no finding recorded), "blocked" or "ready"
       counts      {"blocking": findings with at least one blocking reason,
@@ -438,6 +532,9 @@ def compute(session, rv: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         # The limits are listed in the report's summary; one line here says that they are.
         project.append(_project_item("coverage_limit", "The report states a coverage limit "
                                      "found by the analyzers (see the executive summary)."))
+    scope = scope_message(session, coverage)
+    if scope:
+        project.append(_project_item("scope_limit", scope))
     if _truncated(session):
         project.append(_project_item("truncated", "ReTrace cut some tool outputs at their size "
                                      "ceiling, and the rest was not kept: a manual review of "

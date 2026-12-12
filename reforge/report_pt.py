@@ -2550,6 +2550,8 @@ SERVER_PURPOSE = {
     "winsec": "Windows permission checks", "procmon": "process-monitor analysis",
     "tshark": "network-capture analysis",
 }
+#: The servers whose purpose is a plural noun phrase (`_server_plural`).
+PLURAL_PURPOSE = frozenset(k for k, v in SERVER_PURPOSE.items() if v.endswith("checks"))
 #: A server state in words (`team.server_report`).
 _STATE_WORDS = {"offline": "offline", "degraded": "degraded",
                 "disabled": "disabled", "not_configured": "not configured"}
@@ -2566,6 +2568,12 @@ def _server_label(server: Any) -> str:
     name = disarm_emphasis(_re.sub(r"[^A-Za-z0-9_.:-]", "", str(server or ""))[:40]) or "?"
     purpose = SERVER_PURPOSE.get(str(server or ""))
     return f"{purpose} ({name})" if purpose else f"the `{name}` tool"
+
+
+def _server_plural(server: Any) -> bool:
+    """Whether `_server_label(server)` is a plural noun phrase ("Windows permission checks
+    (winsec)"), so a sentence that opens with it takes "were" and "they", not "was" and "it"."""
+    return str(server or "") in PLURAL_PURPOSE
 
 
 #: Why a call that needed the operator's approval did not run, read from the investigation log
@@ -2895,10 +2903,13 @@ def _not_connected_line(s: Dict[str, Any], count_key: str, of_what: str,
     raw = s["reasons"] if handoff else _client_reasons(s["reasons"])
     reasons = "; ".join(_neutral(_clip(_one_line(x), 80)) for x in raw[:3]).rstrip(" .;:,")
     tool = _server_label(s["server"])
+    # Agreement: "Debugger (x64dbg) was ... What it ..."; "Windows permission checks (winsec)
+    # were ... What they ...".
+    was, it = ("were", "they") if _server_plural(s["server"]) else ("was", "it")
     total = s[count_key]
-    end = ("What it would have shown in that run is not covered." if s["not_connected"] == 1
-           else "What it would have shown in those runs is not covered.")
-    head = (f"- {tool[:1].upper() + tool[1:]} was not fully available during "
+    end = (f"What {it} would have shown in that run is not covered." if s["not_connected"] == 1
+           else f"What {it} would have shown in those runs is not covered.")
+    head = (f"- {tool[:1].upper() + tool[1:]} {was} not fully available during "
             f"{s['not_connected']} of {total} {'run' if total == 1 else 'runs'} of {of_what} "
             f"({states})")
     if not reasons:

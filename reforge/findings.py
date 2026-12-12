@@ -143,8 +143,10 @@ def validate(session) -> List[Dict[str, str]]:
         warns.append({"level": "info", "msg": "No CONFIRMED finding: the report contains only "
                                                "hypotheses/observations to validate."})
     if tentative:
-        warns.append({"level": "warn", "msg": f"{len(tentative)} unvalidated hypotheses: "
-                                              "confirm or reject them before delivering."})
+        n = len(tentative)
+        warns.append({"level": "warn", "msg": (
+            "1 unvalidated hypothesis: confirm or reject it before delivering." if n == 1 else
+            f"{n} unvalidated hypotheses: confirm or reject them before delivering.")})
     for f in F:
         if category(f) == "observation":
             continue

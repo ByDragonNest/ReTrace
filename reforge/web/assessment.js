@@ -131,6 +131,7 @@ function renderAssessment(snap) {
     heroHtml(snap),
     nextActionsHtml(snap),
     phaseHtml(snap),
+    scopeLimitsHtml(snap.scope_limits),
     `<div class="assess-split">${findingsBreakdownHtml(snap)}${attackSurfaceHtml(snap)}</div>`,
     targetDetailHtml(snap),
     activityHtml(snap),
@@ -295,6 +296,142 @@ function phaseHtml(snap) {
       ${(wf.next_steps || []).length
         ? `<ul class="phase-next">${wf.next_steps.map(n => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}
     </div>
+  </section>`;
+}
+
+/* ---------- scope limits ---------- */
+/* What the report states this assessment did not cover (`assessment.scope_limits`, the same
+   coverage the executive summary and Appendix C print): enabled servers that were not
+   available, team roles not run or paused, run records missing, and the checks that needed the
+   operator's approval and did not run, counted once per tool and arguments. Every name and
+   reason is escaped: server and tool names come from the configuration and the agent's calls,
+   reasons from the MCP host. The analyst's view may say what to do; the report never does. */
+const SCOPE_OUTCOMES = [
+  ["denied", "denied"], ["unanswered", "unanswered"], ["after_denials", "not asked again"],
+  ["changed_after_approval", "changed after approval"], ["static_mode", "static mode"],
+];
+
+function scopeCount(n, one, many) {
+  const k = Number(n) || 0;
+  return `${k} ${k === 1 ? one : many}`;
+}
+
+function scopeStates(states) {
+  return Object.entries(states || {}).map(([st, n]) => `${st} in ${Number(n) || 0}`).join(", ");
+}
+
+function scopeServerRows(cov) {
+  const rows = [];
+  for (const s of cov.single_servers_not_connected || []) {
+    rows.push({ server: s.server, where: "Single-agent runs", n: s.not_connected, of: s.runs,
+                states: s.states, reasons: s.reasons });
+  }
+  for (const s of cov.servers_not_connected || []) {
+    rows.push({ server: s.server, where: `Role ${s.role || "?"}`, n: s.not_connected,
+                of: s.delegations, states: s.states, reasons: s.reasons });
+  }
+  return rows;
+}
+
+function scopeLimitsHtml(sl) {
+  if (!sl) return "";
+  const disabled = (sl.servers_disabled || []).map(String);
+  const disabledNote = disabled.length
+    ? `<p class="assess-note scope-info">For information, not a limit stated to the client:
+        disabled for single-agent runs by the operator or the platform:
+        <span class="mono">${esc(disabled.join(", "))}</span>.</p>` : "";
+  if (sl.limited === null || sl.limited === undefined) {
+    return `<section class="assess-card scope-card" aria-labelledby="scopeH">
+      <h2 class="assess-h" id="scopeH">Scope limits</h2>
+      <p class="scope-unknown" role="status">Scope limits could not be read (${esc(sl.summary || "unknown")}).
+        Read Appendix C of the report before delivery.</p>
+    </section>`;
+  }
+  if (!sl.limited) {
+    return `<section class="assess-card scope-card scope-none" aria-labelledby="scopeH">
+      <p class="scope-line"><strong id="scopeH">Scope limits</strong>
+        <span>No scope limits recorded.</span></p>${disabledNote}
+    </section>`;
+  }
+  const cov = sl.analysis_coverage || {};
+  const parts = [];
+  const statics = sl.static_coverage || [];
+  if (statics.length) {
+    parts.push(`<h3 class="assess-h3">Static coverage (analyzers)</h3>
+      <ul class="scope-list">${statics.map(x => `<li>${esc(x)}</li>`).join("")}</ul>`);
+  }
+  const roles = [];
+  for (const r of cov.roles_not_run || []) {
+    const servers = (r.servers || []).map(String);
+    roles.push(`<li><span class="scope-tag">not run</span><span class="mono">${esc(r.role)}</span>`
+      + (servers.length ? ` <span class="scope-faint">uses ${esc(servers.join(", "))}</span>` : "")
+      + `</li>`);
+  }
+  for (const r of cov.roles_run || []) {
+    if (r.paused) {
+      roles.push(`<li><span class="scope-tag">paused</span><span class="mono">${esc(r.role)}</span>
+        <span class="scope-faint">waiting for an operator action</span></li>`);
+    }
+  }
+  if (roles.length) {
+    parts.push(`<h3 class="assess-h3">Team roles</h3><ul class="scope-list">${roles.join("")}</ul>`
+      + (cov.reports_trimmed ? `<p class="assess-note">Only the most recent role reports are kept:
+          a role listed as not run may have run before the oldest one.</p>` : ""));
+  }
+  const servers = scopeServerRows(cov);
+  if (servers.length) {
+    parts.push(`<h3 class="assess-h3">Servers not available</h3>
+      <div class="tbl-wrap"><table class="data-tbl scope-tbl">
+        <thead><tr><th scope="col">Server</th><th scope="col">Where</th>
+          <th scope="col" class="num">Not available</th><th scope="col">States</th>
+          <th scope="col">Reported reason</th></tr></thead>
+        <tbody>${servers.map(r => `<tr>
+          <td class="mono">${esc(r.server)}</td><td>${esc(r.where)}</td>
+          <td class="num mono">${esc(`${Number(r.n) || 0} of ${scopeCount(r.of, "run", "runs")}`)}</td>
+          <td>${esc(scopeStates(r.states))}</td>
+          <td class="scope-reason">${esc((r.reasons || []).join("; ") || "—")}</td>
+        </tr>`).join("")}</tbody>
+      </table></div>`);
+  }
+  if (sl.availability_unrecorded) {
+    parts.push(`<p class="assess-note">Tool availability was not recorded for some analysis runs
+      (made before ReTrace recorded it): which tools they had is not known.</p>`);
+  }
+  const gated = sl.approvals_not_run || [];
+  if (gated.length) {
+    parts.push(`<h3 class="assess-h3">Checks that needed approval and did not run</h3>
+      <div class="tbl-wrap"><table class="data-tbl scope-tbl">
+        <thead><tr><th scope="col">Tool</th><th scope="col">Kind</th>
+          <th scope="col" class="num">Checks</th><th scope="col">Last outcome</th></tr></thead>
+        <tbody>${gated.map(r => {
+          const runtime = !!r.runs_target;
+          const outcomes = SCOPE_OUTCOMES.filter(([k]) => Number(r[k]))
+            .map(([k, w]) => `${Number(r[k])} ${w}`).join(" · ");
+          return `<tr>
+            <td class="mono">${esc(r.tool)}</td>
+            <td>${runtime ? "Runtime check" : "Action"}</td>
+            <td class="num mono">${esc(String(Number(r.checks) || 0))}</td>
+            <td>${esc(outcomes || "—")}</td>
+          </tr>`;
+        }).join("")}</tbody>
+      </table></div>
+      <p class="assess-note">Counted once per tool and arguments, by the last attempt; a check that
+      ran later is not counted.</p>`);
+  }
+  return `<section class="assess-card scope-card is-limited" aria-labelledby="scopeH">
+    <div class="assess-head">
+      <div>
+        <h2 class="assess-h" id="scopeH">Scope limits</h2>
+        <p class="assess-sub">What the report states this assessment did not cover, in the
+        executive summary and Appendix C. To widen the coverage before delivery, start or repair
+        the servers and rerun the analysis, or rerun the checks and approve them where the rules
+        of engagement allow.</p>
+      </div>
+      <button class="btn-sm" type="button" data-action-view="reports">Reports${icon("arrow-right")}</button>
+    </div>
+    ${sl.summary ? `<p class="scope-summary">${esc(sl.summary)}</p>` : ""}
+    ${parts.join("")}
+    ${disabledNote}
   </section>`;
 }
 
@@ -663,7 +800,8 @@ const READY_KIND = {
   no_evidence: "No evidence", no_location: "No location",
   decided_over_engine: "Decided over the engine", unreviewed: "Not reviewed",
   capped: "Status lowered", no_confirmed: "Nothing confirmed",
-  coverage_limit: "Coverage limit", truncated: "Truncated output", hardening: "Hardening",
+  coverage_limit: "Coverage limit", scope_limit: "Scope limit", truncated: "Truncated output",
+  hardening: "Hardening",
 };
 /* Blocking reasons in the order the headline names them. */
 const READY_BLOCK_ORDER = ["contested", "dispute", "unjudged", "no_evidence", "no_location"];
@@ -749,11 +887,19 @@ function readinessRowHtml(item, blocking) {
 function readinessHtml(rd, where) {
   if (!rd) return "";
   const head = readinessHeadline(rd);
+  const a = (rd.advisory || []).length;
   if (rd.state === "empty") {
-    return `<p class="ready-head ready-ok" role="status">${esc(head)} The report will state that no
-      vulnerabilities were identified.</p>`;
+    /* No finding, but a coverage or scope limit: the report does not call the result clean,
+       and neither does this line; the advice says why. */
+    const limited = (rd.advisory || []).some(i => (i.advice || []).some(r =>
+      r.kind === "scope_limit" || r.kind === "coverage_limit"));
+    const line = limited
+      ? " The report will state that no vulnerability was identified in what this assessment examined, and the limits of what it examined."
+      : " The report will state that no vulnerabilities were identified.";
+    const list = a ? `<ul class="ready-list">${rd.advisory.map(i => readinessRowHtml(i, false)).join("")}</ul>` : "";
+    return `<p class="ready-head ready-ok" role="status">${esc(head + line)}</p>${list}`;
   }
-  const b = rd.counts.blocking, a = rd.advisory.length;
+  const b = rd.counts.blocking;
   const block = b ? `<ul class="ready-list">${rd.blocking.map(i => readinessRowHtml(i, true)).join("")}</ul>` : "";
   const adv = a ? `<details class="ready-adv"${where === "page" && !b ? " open" : ""}>
       <summary>${icon("chevron-right")}${esc(`${a} advisory item${a === 1 ? "" : "s"}: worth a look, never blocking`)}</summary>
