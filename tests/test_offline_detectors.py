@@ -1208,6 +1208,10 @@ def test_origin_reasons_hold_in_and_out_of_secure_execution():
     # Climbing back inside the binary's own directory stays under /tmp wherever it is.
     ("/tmp$ORIGIN/..", "/tmp", "/tmp/opt/app/bin/.."),
     ("/tmp$ORIGIN/$LIB", "/tmp", "/tmp/opt/app/bin/$LIB"),
+    # Climbing out of it ends at /tmp or below for a binary at any depth: /tmp one level deep,
+    # /tmp/tmp two levels deep, /tmp/<dir>/tmp deeper.
+    ("/tmp$ORIGIN/../../tmp", "/tmp", "/tmp/opt/app/bin/../../tmp"),
+    ("/tmp$ORIGIN/../../../../tmp", "/tmp", "/tmp/opt/app/bin/../../../../tmp"),
 ])
 def test_origin_glued_after_a_world_writable_directory_resolves_under_it(element, root,
                                                                           searched):
@@ -1236,10 +1240,31 @@ def test_origin_glued_after_a_world_writable_directory_resolves_under_it(element
     # Under /dev/shm or /tmp only for a binary one level (or at least two levels) deep: what the
     # element names depends on where the binary is installed, so nothing is claimed.
     "/dev$ORIGIN/../shm", "/tmp$ORIGIN/../..",
+    # '..' before the token leaves /tmp: '/tmp/..' is '/', so this is the binary's directory.
+    "/tmp/..$ORIGIN", "/dev/shm/..$ORIGIN",
+    # World-writable at every depth, but /var/tmp for a binary one level deep and /tmp deeper:
+    # the reason names one directory, so nothing is claimed.
+    "/tmp/$ORIGIN/../../var/tmp",
 ])
 def test_tokens_that_do_not_put_the_element_under_a_world_writable_directory(element):
     from reforge import hardening
     assert hardening._search_path_element(element) == "", element
+
+
+def test_climbing_out_of_origin_is_judged_at_every_binary_depth():
+    """The rest after the first $ORIGIN is resolved for every depth from 1 to one more than its
+    '..' count; past 64 '..' the conservative rule (never above the directory) applies."""
+    from reforge import hardening
+    # Not glued: the text shows /tmp, so the reason has no illustration.
+    assert hardening._search_path_element("/tmp/$ORIGIN/../../tmp") == (
+        "under /tmp, which every local user can write to when the program runs without secure "
+        "execution; in secure execution (AT_SECURE) glibc drops the element, because its "
+        "$ORIGIN does not start it alone or followed by '/'")
+    deep = "/tmp$ORIGIN" + "/x" * 70 + "/.." * 70
+    assert hardening._world_writable_root(deep) == "/tmp"
+    # 65 '..' climb above /tmp for a shallow binary: the fallback refuses it.
+    assert hardening._world_writable_root("/tmp$ORIGIN" + "/.." * 65 + "/tmp") == ""
+    assert hardening._world_writable_root("/tmp$ORIGIN" + "/.." * 64 + "/tmp") == "/tmp"
 
 
 def test_glued_origin_elements_reach_the_finding_and_its_secure_execution_step():

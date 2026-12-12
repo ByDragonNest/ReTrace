@@ -542,9 +542,12 @@ _ANY_DST = re.compile(r"\$(?:(?:ORIGIN|PLATFORM|LIB)(?![A-Za-z0-9_])|\{(?:ORIGIN
 _EXAMPLE_ORIGIN = "/opt/app/bin"
 
 
-#: What an ORIGIN token after an absolute prefix is evaluated as: one absolute component, the
-#: shallowest directory a binary can sit in below '/' (see `_world_writable_root`).
-_ORIGIN_PLACEHOLDER = "/ORIGIN"
+#: What an ORIGIN token after an absolute prefix is evaluated as at depth d: d absolute
+#: components, d >= 1 (a binary below '/'; see `_world_writable_root`).
+_ORIGIN_COMPONENT = "/ORIGIN"
+#: '..' components after the first ORIGIN token beyond which the exact per-depth check gives way
+#: to the conservative one (never climb above the directory).
+_MAX_DEPTH_CHECKED = 64
 
 
 def _walk(path: str, stack: List[str]) -> int:
@@ -564,6 +567,15 @@ def _walk(path: str, stack: List[str]) -> int:
     return low
 
 
+def _root_of(stack: List[str]) -> str:
+    """The world-writable directory the resolved path `stack` is, or lies under, or ""."""
+    for candidate in WORLD_WRITABLE_DIRS:
+        parts = candidate.strip("/").split("/")
+        if stack[:len(parts)] == parts:
+            return candidate
+    return ""
+
+
 def _world_writable_root(element: str) -> str:
     """The world-writable directory an absolute `element` resolves under wherever the binary is
     installed, or "".
@@ -574,29 +586,41 @@ def _world_writable_root(element: str) -> str:
     become relative names (`lib64`, `lib/x86_64-linux-gnu`, `x86_64`), never empty and never
     absolute (glibc drops the element when the value is unknown): glued after a directory they
     complete its name (`/tmp$LIB` is `/tmplib64`, at the root, which only root can create),
-    after '/' they name a child of it (`/tmp/$LIB`). Their literal text therefore resolves to the
-    same directory and is walked as it is, as is a token-free element.
+    after '/' they name a child of it (`/tmp/$LIB`). Their literal text is walked as it is, as
+    is a token-free element; that resolves to the same directory unless a $LIB of several
+    components is followed by '..' (`/var/tmp/$LIB/../../../var/tmp/x` is /var/var/tmp/x with
+    `lib/x86_64-linux-gnu`), which no linker emits and which is judged as if $LIB were one.
 
     With an ORIGIN token, the text before the first one does not depend on the binary and must
-    itself resolve under the directory; the rest is walked with each ORIGIN token as one
-    component (`_ORIGIN_PLACEHOLDER`, a binary one level below '/') and must never climb above
-    the directory. A deeper binary directory only leaves the path longer at every step, so the
-    answer holds for every binary not in '/' itself: `/dev$ORIGIN/../shm` is /dev/shm only for
-    a binary one level deep, and is not claimed."""
+    itself resolve under the directory. The rest is resolved with every ORIGIN token as d
+    components for each depth d from 1 to one more than the number of '..' in it, and every
+    result must lie under that same directory: from that depth on the '..' cannot pop all of
+    the first token's components, so no deeper binary can leave it. `/tmp$ORIGIN/../../tmp` is
+    /tmp or below at every depth and is claimed; `/tmp$ORIGIN/../..` is / for a binary one
+    level deep and `/dev$ORIGIN/../shm` is /dev/shm only for one, and neither is claimed. A
+    path that ends under a different world-writable directory at some depth
+    (`/tmp/$ORIGIN/../../var/tmp`: /var/tmp at depth 1, /tmp deeper) is not claimed either:
+    the reason names one directory. With more than `_MAX_DEPTH_CHECKED` '..' the rest must
+    instead never climb above the directory at depth 1, which implies the same at every
+    depth."""
     first = _ORIGIN_DST.search(element)
     fixed = element if first is None else element[:first.start()]
     stack: List[str] = []
     _walk(fixed, stack)
-    root = ""
-    for candidate in WORLD_WRITABLE_DIRS:
-        parts = candidate.strip("/").split("/")
-        if stack[:len(parts)] == parts:
-            root = candidate
-            break
+    root = _root_of(stack)
     if not root or first is None:
         return root
-    rest = _ORIGIN_DST.sub(_ORIGIN_PLACEHOLDER, element[len(fixed):])
-    return root if _walk(rest, stack) >= len(root.strip("/").split("/")) else ""
+    rest = element[len(fixed):]
+    ups = sum(1 for comp in rest.split("/") if comp == "..")
+    if ups > _MAX_DEPTH_CHECKED:
+        low = _walk(_ORIGIN_DST.sub(_ORIGIN_COMPONENT, rest), list(stack))
+        return root if low >= len(root.strip("/").split("/")) else ""
+    for depth in range(1, ups + 2):
+        resolved = list(stack)
+        _walk(_ORIGIN_DST.sub(_ORIGIN_COMPONENT * depth, rest), resolved)
+        if _root_of(resolved) != root:
+            return ""
+    return root
 
 
 def _search_path_element(element: str) -> str:
