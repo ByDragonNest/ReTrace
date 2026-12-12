@@ -137,8 +137,9 @@ class Principal:
     #: `Role` on purpose, so no identity-provider group can ever be mapped onto it.
     grants: FrozenSet[Permission] = field(default_factory=frozenset)
     #: Permissions this credential does not carry even though a role grants them. The loopback
-    #: caller is the local operator without `settings:write` and `approval:grant`: those need the
-    #: analyst's session cookie or token (owner decision Q1). Applied last, project roles included.
+    #: caller is the local operator without `SESSION_ONLY` (settings, approvals, finding review,
+    #: project deletion, the raw export): those need the analyst's signed-in session or token
+    #: (owner decision Q1). Applied last, project roles included.
     withheld: FrozenSet[Permission] = field(default_factory=frozenset)
     #: Whose projects this principal works on. The harness is its own subject in the audit trail
     #: but sees the projects the local operator owns, since it works them on the operator's behalf.

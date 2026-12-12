@@ -97,7 +97,8 @@ def _print_sign_in_link() -> None:
     Printed, not logged: log lines reach files, collectors and the support bundle. The link
     carries a single-use code that expires (`auth.LOGIN_TTL_S`), never the access token, and
     exchanges for the browser's session cookie once. Signing in is what lets the browser change
-    settings and grant approvals; loopback trust alone no longer does (owner decision Q1).
+    settings, grant approvals, review findings, delete projects and take the raw export
+    (`identity.SESSION_ONLY`); loopback trust alone no longer does (owner decision Q1).
     """
     import sys
 
@@ -318,9 +319,10 @@ async def lifespan(app: FastAPI):
     if config.AUTH_REQUIRED:
         if config.AUTH_TRUST_LOCALHOST:
             _log.warning("auth_trust_localhost=true - ANY local process reaches the API "
-                         "unauthenticated, except to change settings, grant approvals, delete "
-                         "projects or take the raw export, which need a signed-in browser or the "
-                         "access token. Intended for single-user workstations only.")
+                         "unauthenticated, except to change settings, grant approvals, review "
+                         "findings, delete projects or take the raw export, which need a "
+                         "signed-in browser or the access token. Intended for single-user "
+                         "workstations only.")
         # Secrets are never logged: log lines reach files, collectors and the support bundle.
         # The token is named by where it lives, with a masked tail to tell two tokens apart.
         _log.info("Auth enabled. The access token (%s) is in %s; REFORGE_TOKEN overrides it. "
@@ -508,8 +510,11 @@ class _RequestBodyLimit:
     read, up to the limit, before the route runs and replayed to it unchanged; an upload is
     streamed through and only counted.
 
-    Plain ASGI, registered first so it sits inside the authentication and route-policy
-    middlewares: a caller who may not reach the route is refused before anything is buffered."""
+    Plain ASGI, registered first (the middleware-order block near `_SecurityHeaders`) so it is
+    the innermost layer, inside authentication, the route policy and the harness gate: a caller
+    who may not reach the route is refused (401/403) before anything is buffered. The rate limit
+    and the cross-origin check run before authentication instead (`_request_policy`), which costs
+    nothing to judge."""
 
     def __init__(self, app):
         self.app = app
@@ -606,8 +611,6 @@ class _RequestBodyLimit:
         await response(scope, receive, send)
 
 
-app.add_middleware(_RequestBodyLimit)
-
 
 def canonical_api_path(path: str) -> str:
     """`/api/v1/...` as the unversioned `/api/...` the routes are registered under; any other
@@ -624,7 +627,7 @@ class _VersionPrefix:
     endpoint: the alternative is two route tables that drift. The response carries the API version
     so a client can tell what answered it.
 
-    OUTERMOST, and plain ASGI (registered after every other middleware, below `_auth_guard`). It
+    OUTERMOST, and plain ASGI (registered last, in the middleware-order block). It
     used to be the innermost `http` middleware, so authentication, the route policy and the
     central project check all saw `/api/v1/projects/<pid>/...` before the rewrite: the policy
     matched it to the PUBLIC catch-all `/api/{rest:path}` with no project id, and the rewrite then
@@ -714,7 +717,7 @@ def _origin_allowed(request: Request) -> bool:
 
 
 class _RateLimiter:
-    """Fixed-window counter per client. Deliberately simple and in-process.
+    """Fixed-window counter per key (`_rate_key`). Deliberately simple and in-process.
 
 In-process is the whole deployment, so there is nothing to share it with: what this closes is
     a runaway script or a hostile page hammering the API on one machine. Bucketing by minute keeps
@@ -740,9 +743,36 @@ In-process is the whole deployment, so there is nothing to share it with: what t
 _rate_limiter = _RateLimiter()
 
 
-@app.middleware("http")
+def _rate_key(request: Request) -> str:
+    """The rate-limit bucket: the client address AND the kind of credential the request presents
+    (`token` for the X-Reforge-Token header, `session` for the browser-session cookie, `none`).
+
+    The limit runs before authentication, so the kind is what the request *presents*, unchecked:
+    a bogus token is counted in the `token` bucket, which is the point (guessing is rate-limited).
+    Splitting by kind keeps one caller from trivially locking out another that shares its
+    address, which on a workstation is everyone (127.0.0.1): a hostile web page can drive the
+    browser at the API, but its requests carry neither the header (a custom header needs a CORS
+    preflight, which fails) nor the SameSite=Strict cookie, so it can only exhaust the `none`
+    bucket, not the signed-in SPA's `session` one or the CLI's `token` one. A local process can
+    still fill any bucket, as it could before; it is inside the loopback trust boundary anyway.
+    """
+    client = (request.client.host if request.client else "") or "unknown"
+    if request.headers.get("X-Reforge-Token"):
+        kind = "token"
+    elif request.cookies.get(_browser_session.COOKIE):
+        kind = "session"
+    else:
+        kind = "none"
+    return f"{client}|{kind}"
+
+
 async def _request_policy(request: Request, call_next):
-    """Cross-origin and rate policy, applied before authentication."""
+    """Cross-origin and rate policy, applied BEFORE authentication (see the middleware-order
+    block): every API request is judged here, credential or not, so an unauthenticated flood and
+    token guessing are refused with 429 instead of being answered 401 without limit. A
+    cross-site write is refused (403) before it is counted, so a hostile page cannot spend a
+    bucket with writes. Nothing here is audited: a refusal per request at flood rate would flood
+    the trail, and what is refused here never reached a permission decision."""
     if request.url.path.startswith("/api"):
         if not _origin_allowed(request):
             return JSONResponse(
@@ -751,9 +781,8 @@ async def _request_policy(request: Request, call_next):
                             "must come from the ReTrace UI itself.", 403,
                             origin=request.headers.get("origin", "")),
                 status_code=403)
-        client = (request.client.host if request.client else "") or "unknown"
         limit = int(getattr(config, "RATE_LIMIT_PER_MINUTE", 0) or 0)
-        if not _rate_limiter.allow(client, limit):
+        if not _rate_limiter.allow(_rate_key(request), limit):
             return JSONResponse(
                 _error_body("rate_limited",
                             f"More than {limit} API requests in a minute from this client.", 429),
@@ -762,7 +791,6 @@ async def _request_policy(request: Request, call_next):
     return await call_next(request)
 
 
-@app.middleware("http")
 async def _harness_gate(request: Request, call_next):
     """The egress gate for the harness principal, server-side (owner decision Q1, R1-51).
 
@@ -1092,13 +1120,14 @@ def _project_id_of(path_params: dict) -> str:
     return ""
 
 
-@app.middleware("http")
 async def _observe(request: Request, call_next):
     """Correlation id, timing and counters for every request.
 
-    Outermost middleware so it sees the real outcome, including requests the policy and auth
-    middlewares refuse — a deployment refusing half its traffic is exactly what the metrics should
-    show, and a filter that only counts what got through would hide it.
+    The outermost `http` middleware (inside only `_VersionPrefix` and `_SecurityHeaders`; see the
+    middleware-order block) so it sees the real outcome, including requests the rate limit, the
+    cross-origin check, authentication and the route policy refuse (429, 403, 401, 413) — a
+    deployment refusing half its traffic is exactly what the metrics should show, and a filter
+    that only counts what got through would hide it.
     """
     correlation_id = request.headers.get("X-Correlation-Id") or observability.new_correlation_id()
     observability.set_context(correlation_id=correlation_id)
@@ -1123,7 +1152,6 @@ async def _observe(request: Request, call_next):
             pass
 
 
-@app.middleware("http")
 async def _route_policy(request: Request, call_next):
     """Default-deny authorization for every API route.
 
@@ -1212,7 +1240,6 @@ async def _route_policy(request: Request, call_next):
     return await call_next(request)
 
 
-@app.middleware("http")
 async def _auth_guard(request: Request, call_next):
     """Centralized auth for the API.
 
@@ -1228,10 +1255,15 @@ async def _auth_guard(request: Request, call_next):
     * the harness token resolves to `identity.HARNESS` (workstation profile only), whatever else
       would have let the request in; its answers then pass the egress gate (`_harness_gate`);
     * the access token in the header is the analyst, with full rights;
-    * a browser session is the analyst too, but `settings:write` and `approval:grant` need the
-      session's check value in `X-Retrace-Session` as well (`SESSION_COOKIE_OPERATOR` without it);
+    * a browser session is the analyst too, but the session-only permissions
+      (`identity.SESSION_ONLY`: settings, approvals, finding review, project deletion, the raw
+      export) need the session's check value in `X-Retrace-Session` as well
+      (`SESSION_COOKIE_OPERATOR` without it);
     * loopback trust without any of these resolves to `identity.LOOPBACK_OPERATOR`, the local
-      operator without `settings:write` and `approval:grant`.
+      operator without the session-only permissions.
+
+    Runs inside `_observe` and `_request_policy` (rate limit, cross-origin) and outside the route
+    policy; the middleware-order block near `_SecurityHeaders` has the whole stack.
     """
     tok = request.headers.get("X-Reforge-Token") or ""
     client = (request.client.host if request.client else "") or ""
@@ -1276,7 +1308,7 @@ async def _auth_guard(request: Request, call_next):
             request.state.principal = _idp.resolve(request, config)
             if request.state.principal is LOCAL_OPERATOR:
                 if admitted == _auth.LOOPBACK_TRUST:
-                    # Loopback trust is not the analyst's session: no settings, no approvals.
+                    # Loopback trust is not the analyst's session: none of SESSION_ONLY.
                     request.state.principal = LOOPBACK_OPERATOR
                 elif admitted == _auth.SESSION:
                     # The cookie alone could have been replayed (another process, another port
@@ -1404,9 +1436,34 @@ class _SecurityHeaders:
             await send({"type": "http.response.body", "body": body})
 
 
+# ------------------------------------------------------------------------- middleware order
+# Registered here, in one place, because the order is the control. Starlette makes the LAST
+# registered middleware the OUTERMOST (`add_middleware` inserts at the front of
+# `user_middleware`), so this block reads innermost first. The resulting request path, outermost
+# first (tests/test_middleware_order.py pins it):
+#
+#   _VersionPrefix    /api/v1/... rewritten, so every layer below sees the router's path
+#   _SecurityHeaders  CSP and friends on every answer, the uniform 500 for an unhandled error
+#   _observe          correlation id, timing, counters: sees every refusal below (401/403/413/429)
+#   _request_policy   cross-origin writes (403) and the rate limit (429), BEFORE authentication,
+#                     so unauthenticated floods and token guessing are counted and refused
+#   _auth_guard       who the caller is (401/503)
+#   _route_policy     default-deny route permissions and project membership (403/404)
+#   _harness_gate     the harness principal's egress gate, on authorised requests only
+#   _RequestBodyLimit 413 for an oversized body, INSIDE authentication on purpose: a caller who
+#                     may not reach the route is refused (401/403) before a byte is buffered
+#   [CORSMiddleware]  only when `cors_allow_origins` is set (registered further up)
+#
+# What a request gets when more than one layer would refuse it: a cross-site write is 403
+# `cross_origin_denied` before anything else (even without a credential); over the rate limit is
+# 429 whether or not the request carries a valid credential; then 401, then 403/404, then 413.
+app.add_middleware(_RequestBodyLimit)
+app.middleware("http")(_harness_gate)
+app.middleware("http")(_route_policy)
+app.middleware("http")(_auth_guard)
+app.middleware("http")(_request_policy)
+app.middleware("http")(_observe)
 app.add_middleware(_SecurityHeaders)
-
-
 # Registered LAST, so it is the outermost middleware: every layer above, authentication and the
 # route policy included, sees the path the router dispatches on (W25-3 H1).
 app.add_middleware(_VersionPrefix)
