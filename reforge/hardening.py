@@ -542,6 +542,87 @@ _ANY_DST = re.compile(r"\$(?:(?:ORIGIN|PLATFORM|LIB)(?![A-Za-z0-9_])|\{(?:ORIGIN
 _EXAMPLE_ORIGIN = "/opt/app/bin"
 
 
+#: What an ORIGIN token after an absolute prefix is evaluated as at depth d: d absolute
+#: components, d >= 1 (a binary below '/'; see `_world_writable_root`).
+_ORIGIN_COMPONENT = "/ORIGIN"
+#: '..' components after the first ORIGIN token beyond which the exact per-depth check gives way
+#: to the conservative one (never climb above the directory).
+_MAX_DEPTH_CHECKED = 64
+
+
+def _walk(path: str, stack: List[str]) -> int:
+    """Push the components of `path` onto `stack`, resolved lexically: '' and '.' skipped, '..'
+    pops but never above '/', and a leading '//' is '/' as Linux reads it (posixpath.normpath
+    keeps `//tmp`). Symbolic links are not known. Returns the shortest the stack became."""
+    low = len(stack)
+    for comp in path.split("/"):
+        if comp in ("", "."):
+            continue
+        if comp == "..":
+            if stack:
+                stack.pop()
+            low = min(low, len(stack))
+        else:
+            stack.append(comp)
+    return low
+
+
+def _root_of(stack: List[str]) -> str:
+    """The world-writable directory the resolved path `stack` is, or lies under, or ""."""
+    for candidate in WORLD_WRITABLE_DIRS:
+        parts = candidate.strip("/").split("/")
+        if stack[:len(parts)] == parts:
+            return candidate
+    return ""
+
+
+def _world_writable_root(element: str) -> str:
+    """The world-writable directory an absolute `element` resolves under wherever the binary is
+    installed, or "".
+
+    Outside secure execution glibc substitutes every dynamic string token wherever it appears
+    (`_dl_dst_substitute`). ORIGIN becomes the binary's directory, which is absolute, so
+    `/tmp$ORIGIN` names `/tmp/opt/app/bin` for a binary in /opt/app/bin. $LIB and $PLATFORM
+    become relative names (`lib64`, `lib/x86_64-linux-gnu`, `x86_64`), never empty and never
+    absolute (glibc drops the element when the value is unknown): glued after a directory they
+    complete its name (`/tmp$LIB` is `/tmplib64`, at the root, which only root can create),
+    after '/' they name a child of it (`/tmp/$LIB`). Their literal text is walked as it is, as
+    is a token-free element; that resolves to the same directory unless a $LIB of several
+    components is followed by '..' (`/var/tmp/$LIB/../../../var/tmp/x` is /var/var/tmp/x with
+    `lib/x86_64-linux-gnu`), which no linker emits and which is judged as if $LIB were one.
+
+    With an ORIGIN token, the text before the first one does not depend on the binary and must
+    itself resolve under the directory. The rest is resolved with every ORIGIN token as d
+    components for each depth d from 1 to one more than the number of '..' in it, and every
+    result must lie under that same directory: from that depth on the '..' cannot pop all of
+    the first token's components, so no deeper binary can leave it. `/tmp$ORIGIN/../../tmp` is
+    /tmp or below at every depth and is claimed; `/tmp$ORIGIN/../..` is / for a binary one
+    level deep and `/dev$ORIGIN/../shm` is /dev/shm only for one, and neither is claimed. A
+    path that ends under a different world-writable directory at some depth
+    (`/tmp/$ORIGIN/../../var/tmp`: /var/tmp at depth 1, /tmp deeper) is not claimed either:
+    the reason names one directory. With more than `_MAX_DEPTH_CHECKED` '..' the rest must
+    instead never climb above the directory at depth 1, which implies the same at every
+    depth."""
+    first = _ORIGIN_DST.search(element)
+    fixed = element if first is None else element[:first.start()]
+    stack: List[str] = []
+    _walk(fixed, stack)
+    root = _root_of(stack)
+    if not root or first is None:
+        return root
+    rest = element[len(fixed):]
+    ups = sum(1 for comp in rest.split("/") if comp == "..")
+    if ups > _MAX_DEPTH_CHECKED:
+        low = _walk(_ORIGIN_DST.sub(_ORIGIN_COMPONENT, rest), list(stack))
+        return root if low >= len(root.strip("/").split("/")) else ""
+    for depth in range(1, ups + 2):
+        resolved = list(stack)
+        _walk(_ORIGIN_DST.sub(_ORIGIN_COMPONENT * depth, rest), resolved)
+        if _root_of(resolved) != root:
+            return ""
+    return root
+
+
 def _search_path_element(element: str) -> str:
     """Why the dynamic loader's use of one search-path element is unsafe, or "" when it is not.
 
@@ -578,14 +659,20 @@ def _search_path_element(element: str) -> str:
                     "$PLATFORM and $LIB, bare and not followed by a letter, digit or '_', or "
                     "in braces; any other '$' text is kept literally, in secure execution too)")
     else:
-        import posixpath
-        norm = posixpath.normpath(element)
-        why = next((f"under {root}, which every local user can write to"
-                    for root in WORLD_WRITABLE_DIRS
-                    if norm == root or norm.startswith(root + "/")), "")
+        root = _world_writable_root(element)
+        why = f"under {root}, which every local user can write to" if root else ""
+        first = _ORIGIN_DST.search(element)
+        if root and first and element[first.start() - 1] != "/":
+            # `/tmp$ORIGIN`, `/var/tmp${ORIGIN}/lib`: the text does not show the directory the
+            # loader opens, so the reason does.
+            glued = _text(element[:first.start()])[:_MAX_ELEMENT_SHOWN]
+            shown = _text(_ORIGIN_DST.sub(_EXAMPLE_ORIGIN, element))[:_MAX_ELEMENT_SHOWN]
+            why += (": glibc substitutes the binary's directory for the $ORIGIN glued to "
+                    f"'{glued}', so for a binary in {_EXAMPLE_ORIGIN} the loader searches "
+                    f"'{shown}'")
     if why and _secure_mode_drops(element):
-        # `lib/$ORIGIN`, `/tmp/x/$ORIGIN`: substitution keeps the element relative or under
-        # the world-writable directory, but secure execution drops it.
+        # `lib/$ORIGIN`, `/tmp/x/$ORIGIN`, `/tmp$ORIGIN`: substitution keeps the element
+        # relative or under the world-writable directory, but secure execution drops it.
         why += (" when the program runs without secure execution; in secure execution "
                 "(AT_SECURE) glibc drops the element, because its $ORIGIN does not start it "
                 "alone or followed by '/'")

@@ -736,6 +736,37 @@ def fixtures() -> List[Fixture]:
             tags=["negative", "anti-fp", "elf", "search-path"],
         ),
         Fixture(
+            "elf_runpath_glued_origin",
+            _elf(pie=True, nx=True, relro=True, bind_now=True,
+                 runpath="$ORIGIN/../lib:/tmp$ORIGIN:/var/tmp${ORIGIN}/lib",
+                 strings=b"__stack_chk_fail\x00__memcpy_chk\x00Plugin host ready\x00"),
+            expected={_SEARCH_PATH},
+            rationale="A hardened PIE whose only unsafe DT_RUNPATH elements glue $ORIGIN after a "
+                      "world-writable directory: '/tmp$ORIGIN' and '/var/tmp${ORIGIN}/lib'. "
+                      "Without secure execution glibc substitutes the binary's directory, which "
+                      "is absolute, so a binary in /opt/app/bin searches /tmp/opt/app/bin and "
+                      "/var/tmp/opt/app/bin/lib, which any local user can create; in secure "
+                      "execution the elements are dropped. One HYPOTHESIS (CWE-426).",
+            pair="elf_runpath_glued_dst",
+            arch="x86_64",
+            tags=["elf", "search-path"],
+        ),
+        Fixture(
+            "elf_runpath_glued_dst",
+            _elf(pie=True, nx=True, relro=True, bind_now=True,
+                 runpath="$ORIGIN/../lib:/tmp$LIB:/tmp${PLATFORM}/plugins:/opt/app$ORIGIN:"
+                         "/tmp$ORIGINAL",
+                 strings=b"__stack_chk_fail\x00__memcpy_chk\x00Plugin host ready\x00"),
+            expected=set(),
+            rationale="The near miss: '/tmp$LIB' and '/tmp${PLATFORM}/plugins' glue tokens that "
+                      "glibc expands to relative names (lib64, x86_64), so they name /tmplib64 "
+                      "and /tmpx86_64/plugins at the root, which only root can create; "
+                      "'/opt/app$ORIGIN' is /opt/app/opt/app/bin; '$ORIGINAL' is not a token, so "
+                      "'/tmp$ORIGINAL' is a literal root-level directory. Silence is correct.",
+            arch="x86_64",
+            tags=["negative", "anti-fp", "elf", "search-path"],
+        ),
+        Fixture(
             "elf_arm_hardened",
             _elf(machine=synth.EM_ARM, bits=32, pie=True, nx=True, relro=True, bind_now=True,
                  strings=b"__stack_chk_fail\x00__memcpy_chk\x00Sensor daemon ready\x00"),
