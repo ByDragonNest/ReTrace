@@ -5,6 +5,17 @@ Three layers, in decreasing precision:
   2. Keyword search: terms scored on name (×4), tags (×2), description (×1).
   3. Structural filters: risk_class whitelist, phase-aware tag boost, cost penalty.
 
+Only layer 2 admits a tool: the phase boost and the cost penalty reorder the tools that match at
+least one of the query's words, they never add one that matches none. A boost on its own used to
+admit tools: a dynamic role resumed with "The operator has acted. Continue." in the
+classification phase got ghidra's string tools, whose names hold that phase's hint "strings".
+Each such tool is a slot of a small local model's capped tool list and tokens in every
+search_tools reply. A function word ("the", "is", "on") is not a query word: matched as a
+substring it was a boost of its own (+4 for "is" in every `list_*` name, "on" in every
+"function"). A query with no other word (empty, or "what is the") returns nothing; search_tools
+then says that no tool matched and offers the phase's tools under that label (`search_by_phase`,
+whose query is the phase's hints).
+
 Tags and cost flow from mcp.servers.json and the manifests -> `mcp_host.tool_meta` -> ToolInfo ->
 here: a tool's own manifest `tags` and `cost` where declared, its server's otherwise. Per-tool
 tags matter for ranking: with the server's whole topic list on every tool, a tag hit (x2) cannot
@@ -112,6 +123,18 @@ _PHASE_HINTS = {
 }
 
 
+#: Function words: never a query term (module docstring); words of one character are not either.
+#: No verb here: "list", "find", "get", "read", "show" and "run" are in tool names.
+_FUNCTION_WORDS = frozenset("""
+    about after again all also am an and any are as at be been before being both but by can
+    could did do does each few for from had has have he her his how if in into is it its just
+    may me might more most must my no not of off on only onto or other our out over own per
+    please same she should so some such than that the their them then there these they this
+    those to under until up us very via was we were what when where whether which while who
+    why will with would you your
+""".split())
+
+
 class ToolRegistry:
     def __init__(self, host: MCPHost):
         self.host = host
@@ -177,7 +200,8 @@ class ToolRegistry:
                risk_classes: Optional[Sequence[str]] = None,
                phase: Optional[str] = None,
                session=None) -> List[str]:
-        """Hybrid search: exact -> keyword (name x4, tags x2, desc x1) -> phase boost."""
+        """Hybrid search: exact -> keyword (name x4, tags x2, desc x1) -> phase boost and cost
+        penalty. A tool none of the query's words matches is not returned, whatever its boost."""
         if phase is None and session is not None:
             try:
                 from . import workflow as _wf
@@ -185,7 +209,8 @@ class ToolRegistry:
             except Exception:
                 pass
 
-        terms = [t for t in re.split(r"\W+", (query or "").lower()) if len(t) >= 2]
+        terms = [t for t in re.split(r"\W+", (query or "").lower())
+                 if len(t) >= 2 and t not in _FUNCTION_WORDS]
         phase_hints = [h.lower() for h in (_PHASE_HINTS.get(phase or "") or [])]
 
         # Layer 1: exact match
@@ -201,7 +226,10 @@ class ToolRegistry:
         if exact:
             return exact[:limit]
 
-        # Layer 2+3: keyword + tags + phase boost
+        # Layer 2+3: keyword + tags, then the phase boost and the cost penalty, which only reorder
+        # the tools a query word admitted (module docstring).
+        if not terms:
+            return []
         scored = []
         for q, i in self._info.items():
             if server and i.server != server:
@@ -216,7 +244,9 @@ class ToolRegistry:
                 (4 if t in name_l else 0) +
                 (2 if t in tags_l else 0) +
                 (1 if t in desc_l else 0)
-                for t in terms) if terms else 0
+                for t in terms)
+            if not score:
+                continue                  # no query word matches: no boost brings it in
 
             if phase_hints:
                 score += sum(2 for h in phase_hints if h in name_l or h in tags_l)

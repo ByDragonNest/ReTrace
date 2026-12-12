@@ -212,6 +212,23 @@ def test_without_any_record_the_note_says_the_task_was_lost(env):
     assert model.requests[0]["history"][0]["content"] == team.RESUMED_THREAD_NOTE
 
 
+def test_a_resumed_role_is_offered_the_state_tool_again(env):
+    """The operator acted, so the role's first read is the debuggee's state. The tool list is
+    rebuilt on every delegation and the lead's "continue" names no tool: the resume preloads the
+    state tool itself. It used to come back only by accident, "has" in "The operator has acted"
+    matching "has ended" in the tool's text, and search no longer matches function words."""
+    s = _session()
+    s.role_threads["dynamic"] = _old_thread("nudge")
+    s.role_reports = [_paused_report(BRIEF)]
+    model = Model()
+    _role(s, _ctx(Host(), model), "The operator has acted. Continue.", resume=True)
+    assert STATE in model.requests[0]["names"]
+    # A fresh delegation whose brief asks for nothing of the kind gets no such preload.
+    fresh = Model()
+    _role(_session(), _ctx(Host(), fresh), "Go on with the decompiled code.")
+    assert STATE not in fresh.requests[0]["names"]
+
+
 def test_a_resume_restates_what_the_role_asked_for_and_planned(env):
     """The role's own pause request and plan come back in the resume message, defused and
     labelled as its own note (it wrote them after reading the target)."""

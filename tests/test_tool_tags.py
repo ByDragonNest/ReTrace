@@ -27,7 +27,7 @@ from pydantic import ValidationError
 
 from reforge import config, intent, mcp_host, mcp_manifest
 from reforge.mcp_host import ToolInfo, tool_meta
-from reforge.tool_registry import ALWAYS_ON_RE, ToolRegistry
+from reforge.tool_registry import _PHASE_HINTS, ALWAYS_ON_RE, ToolRegistry
 
 ROOT = Path(__file__).resolve().parent.parent
 SHIPPED = json.loads((ROOT / "reforge" / "mcp.servers.default.json")
@@ -288,6 +288,20 @@ def test_list_imports_preloads_the_sink_classified_import_list(live_registry):
                   not in query.replace(" ", "_")]
         assert wasted == [], (query, wasted)
 
+
+
+@pytest.mark.parametrize("phase", sorted(_PHASE_HINTS))
+def test_no_preload_query_returns_a_tool_on_the_phase_boost_alone(live_registry, phase):
+    """Every tool a preload query returns, in any phase, matches one of the query's words in its
+    name, tags or description (tests/test_tool_search_admission.py): the phase boost reorders,
+    it does not fill a small model's capped list with the phase's tools."""
+    by_name = {i.qualified: i for i in live_registry.host.catalog()}
+    for query in sorted(set(FIRST) | {"step run"}):
+        words = query.split()
+        for q in live_registry.search(query, 20, phase=phase):
+            i = by_name[q]
+            text = " ".join([i.name, " ".join(i.tags), i.description]).lower()
+            assert any(w in text for w in words), (phase, query, q)
 
 @pytest.mark.parametrize("query, first", [
     ("deployment audit", "winsec__full_deployment_audit"),
