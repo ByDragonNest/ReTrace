@@ -2,12 +2,13 @@
 # them. Names, arguments and risk classes follow the bridge and reforge/manifests/ghidra.json; the
 # gateway still classifies each call from the manifest, not from this file.
 # GENERATED: `description` and `schema` are what the server advertises (its docstring and
-# input schema); `tags`, `cost` and `catalogue_hint` are what the host gives each tool
-# (`mcp_host.tool_meta`: the tool's manifest entry, else the server's entry in
-# reforge/mcp.servers.default.json). Run `python3 -m evals.catalog_sync` after a change;
+# input schema); `tags`, `cost`, `catalogue_hint` and `server_tags` are what the host
+# gives each tool (`mcp_host.tool_meta`: the tool's manifest entry, else the server's
+# entry in reforge/mcp.servers.default.json). Run `python3 -m evals.catalog_sync` after a change;
 # never edit them here.
 server: ghidra
 catalogue_hint: safe_read
+server_tags: [decompile, disassemble, xref, imports, strings, functions, static, call_graph]
 tools:
 - name: list_functions
   description: |-

@@ -17,7 +17,10 @@ model (`ToolRegistry.search`, `describe`). Both are rendered here through the ho
 (`mcp_host.tool_meta` into a `ToolInfo`), so a taped run cannot rank or describe a tool
 differently from the product: hand-written per-tool tags once did exactly that.
 
-`catalogue_hint` (one per file) is the risk-class hint the host gives every tool of the server:
+`catalogue_hint` and `server_tags` (one each per file) are what the host gives every tool of the
+server whatever the tool's own tags: `server_tags` says what kind of server it is, and the mode
+preload (`agent.resolve_mode_tools`) lands a fallback only on a server carrying the entry's tag
+(a missing `server_tags` once dropped `GetCallStack` from taped debugger runs). The hint is
 the `risk_class` of the server's catalogue entry, what `ToolInfo.risk_class` carries and
 `policy.resolve_risk` takes as its `catalogue_hint`. The taped host passes that, as the live host
 does; each tool's `risk_class` below it is the manifest's class, for a reader, and
@@ -56,9 +59,9 @@ HOST_CATALOGUE = REPO_ROOT / "reforge" / "mcp.servers.default.json"
 #: The keys of a catalogue entry, in the order they are written.
 KEYS = ("name", "description", "schema", "risk_class", "tags", "cost")
 GENERATED = ("# GENERATED: `description` and `schema` are what the server advertises (its "
-             "docstring and\n# input schema); `tags`, `cost` and `catalogue_hint` are what the "
-             "host gives each tool\n# (`mcp_host.tool_meta`: the tool's manifest entry, else "
-             "the server's entry in\n# reforge/mcp.servers.default.json). Run "
+             "docstring and\n# input schema); `tags`, `cost`, `catalogue_hint` and `server_tags` "
+             "are what the host\n# gives each tool (`mcp_host.tool_meta`: the tool's manifest "
+             "entry, else the server's\n# entry in reforge/mcp.servers.default.json). Run "
              "`python3 -m evals.catalog_sync` after a change;\n# never edit them here.\n")
 
 
@@ -88,16 +91,17 @@ def host_entry(server: str, catalogue: Path = HOST_CATALOGUE) -> Dict[str, Any]:
 
 def host_meta(server: str, tool: str | None = None,
               catalogue: Path = HOST_CATALOGUE) -> Dict[str, Any]:
-    """{"tags": [...], "cost": "...", "risk_class": "..."} as `MCPHost` gives them to `tool` of
-    `server` (`ToolInfo` built from `mcp_host.tool_meta`): the tool's manifest tags and cost where
-    declared, the server's otherwise; `risk_class` is always the server's catalogue hint. Without
-    `tool`, the server's own values."""
+    """{"tags", "cost", "risk_class", "server_tags"} as `MCPHost` gives them to `tool` of `server`
+    (`ToolInfo` built from `mcp_host.tool_meta`): the tool's manifest tags and cost where declared,
+    the server's otherwise; `risk_class` (the catalogue hint) and `server_tags` are always the
+    server's. Without `tool`, the server's own values."""
     from reforge.mcp_host import ToolInfo, tool_meta
 
     entry = host_entry(server, catalogue)
     meta = tool_meta(server, tool, entry) if tool else entry
     info = ToolInfo(server, tool or "_", "", {}, server_meta=meta)
-    return {"tags": list(info.tags), "cost": info.cost, "risk_class": info.risk_class}
+    return {"tags": list(info.tags), "cost": info.cost, "risk_class": info.risk_class,
+            "server_tags": list(info.server_tags)}
 
 
 def advertised(server: str) -> Dict[str, Tuple[str, Dict[str, Any]]]:
@@ -146,7 +150,8 @@ def render(path: Path) -> str:
     if server not in SERVER_FILES:
         raise ValueError(f"{path.name}: no bundled server for {server!r}")
     live = advertised(server)
-    hint = host_meta(server)["risk_class"]
+    server_meta = host_meta(server)
+    hint, server_tags = server_meta["risk_class"], server_meta["server_tags"]
     tools: List[Dict[str, Any]] = []
     for entry in raw.get("tools") or []:
         name = entry["name"]
@@ -158,12 +163,14 @@ def render(path: Path) -> str:
         out["tags"], out["cost"] = list(meta["tags"]), meta["cost"]
         tools.append({k: out[k] for k in KEYS if k in out}
                      | {k: v for k, v in out.items() if k not in KEYS})
-    body = yaml.dump({"server": server, "catalogue_hint": hint, "tools": tools}, Dumper=_Dumper,
-                     sort_keys=False, allow_unicode=True, width=88)
+    body = yaml.dump({"server": server, "catalogue_hint": hint, "server_tags": server_tags,
+                      "tools": tools}, Dumper=_Dumper, sort_keys=False, allow_unicode=True,
+                     width=88)
     rendered = _header(text) + GENERATED + body
     # What a run loads must be exactly what the server advertises.
     loaded = yaml.safe_load(rendered)
-    assert loaded["tools"] == tools and loaded["catalogue_hint"] == hint, path.name
+    assert (loaded["tools"], loaded["catalogue_hint"], loaded["server_tags"]) == \
+        (tools, hint, server_tags), path.name
     return rendered
 
 

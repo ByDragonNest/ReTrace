@@ -213,8 +213,8 @@
       "risk_class": "sensitive_read",
       "capability": "Get disassembly of multiple instructions starting at the specified address",
       "tags": [
-        "disassemble",
-        "instructions"
+        "instructions",
+        "runtime"
       ]
     },
     {

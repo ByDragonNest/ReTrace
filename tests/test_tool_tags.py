@@ -129,6 +129,36 @@ def test_an_unreadable_manifest_registry_declares_nothing(monkeypatch):
     assert meta["tags"] == SHIPPED["ghidra"]["tags"] and meta["cost"] == SHIPPED["ghidra"]["cost"]
 
 
+def test_operator_added_tags_are_kept_after_the_tools_own():
+    """An operator's catalogue that adds a topic to a shipped server (`huge_binary`, a client's
+    product name) still finds every tool by it; the shipped topics stay replaced."""
+    spec = dict(SHIPPED["ghidra"], tags=list(SHIPPED["ghidra"]["tags"]) + ["clientx", "sink"])
+    meta = tool_meta("ghidra", "find_dangerous_imports", spec)
+    declared = mcp_manifest.registry().get("ghidra").tool("find_dangerous_imports").tags
+    assert meta["tags"] == list(declared) + ["clientx"]          # `sink` is declared already
+    assert meta["server_tags"] == spec["tags"]
+    # The shipped entry adds nothing.
+    assert tool_meta("ghidra", "find_dangerous_imports", SHIPPED["ghidra"])["tags"] == list(declared)
+
+
+@pytest.mark.parametrize("operator_cost, want", [
+    (None, "fast"),          # the shipped cost: the manifest's reviewed value
+    ("slow", "slow"),        # a huge binary: the operator's slower cost wins on every tool
+    ("high", "high"),
+    ("fast", "fast"),        # an override faster than the manifest never makes a tool faster
+])
+def test_an_operators_slower_server_cost_wins_over_the_manifests(operator_cost, want):
+    spec = dict(SHIPPED["ghidra"])
+    if operator_cost:
+        spec["cost"] = operator_cost
+    info = ToolInfo("ghidra", "decompile_function", "", {},
+                    server_meta=tool_meta("ghidra", "decompile_function", spec))
+    assert info.cost == want
+    # decompile_callers declares `medium`: an operator's `fast` leaves it medium.
+    if operator_cost == "fast":
+        assert tool_meta("ghidra", "decompile_callers", spec)["cost"] == "medium"
+
+
 def test_the_live_host_builds_every_tool_through_the_merge():
     """The connection that lists a server's tools is the one place a live ToolInfo is made."""
     source = inspect.getsource(mcp_host._Connection._run)
@@ -245,9 +275,15 @@ def test_list_imports_preloads_the_sink_classified_import_list(live_registry):
     top = live_registry.search("list imports", budget, phase="triage")
     assert top == ["ghidra__list_imports", "ghidra__find_dangerous_imports"]
     # Intent queries whose second slot used to go to an always-on tool on the server's tags
-    # alone. ("list strings" is only the mode entry's fallback, asked without the phase.)
-    for query in ("list imports", "disassemble", "debuggee state", "strings"):
-        wasted = [q for q in live_registry.search(query, budget, phase="triage")
+    # alone, searched as the agent searches them (a static intent limited to reads of the file).
+    # ("disassemble" has no second static tool to offer: its slot on an always-on tool adds
+    # nothing and costs nothing. "list strings" is only a mode entry's fallback.)
+    for query, key in (("list imports", intent.STATIC_RE), ("strings", intent.STRINGS_TRIAGE),
+                       ("debuggee state", intent.DYNAMIC_ANALYSIS)):
+        assert query in intent._INTENT_QUERIES[key]
+        hits = live_registry.search(query, budget, phase="triage",
+                                    risk_classes=intent.risk_classes_for(key))
+        wasted = [q for q in hits
                   if ALWAYS_ON_RE.match(q.partition("__")[2]) and q.partition("__")[2]
                   not in query.replace(" ", "_")]
         assert wasted == [], (query, wasted)
@@ -268,3 +304,67 @@ def test_vulnerability_path_queries_rank_the_vulnerability_tool_first(live_regis
 def test_describe_shows_the_tools_own_topics(live_registry):
     line = live_registry.describe(["ghidra__find_dangerous_imports"])
     assert "[safe_read/fast] [imports, sink, dangerous_api, cwe]" in line
+
+
+# --------------------------------------------------------------------------- static intents
+STATIC_INTENTS = (intent.STATIC_RE, intent.STRINGS_TRIAGE)
+
+
+@pytest.mark.parametrize("phase", ["", "triage"])
+def test_a_static_intent_never_preloads_a_debugger_tool(live_registry, phase):
+    """The intent preload's top INTENT_TOOL_BUDGET per query, limited as the agent limits it
+    (`intent.risk_classes_for`): no x64dbg tool in a static intent, whatever its name matches
+    ("strings" is inside `ReadStringSmart`), and the strings preload keeps `string_uses`."""
+    budget = config.INTENT_TOOL_BUDGET
+    loaded = {}
+    for key in STATIC_INTENTS:
+        risks = intent.risk_classes_for(key)
+        assert risks == ("safe_read",)
+        loaded[key] = [q for query in intent._INTENT_QUERIES[key]
+                       for q in live_registry.search(query, budget, risk_classes=risks,
+                                                     phase=phase)]
+        debugger = [q for q in loaded[key] if q.startswith("x64dbg__")]
+        assert debugger == [], (key, debugger)
+    assert "ghidra__string_uses" in loaded[intent.STRINGS_TRIAGE]
+    assert "ghidra__find_dangerous_imports" in loaded[intent.STATIC_RE]
+    # Without the limit, the name match is what would have taken the slot.
+    assert "x64dbg__ReadStringSmart" in live_registry.search("strings", budget, phase=phase)
+    # A dynamic intent is not limited.
+    assert intent.risk_classes_for(intent.DYNAMIC_ANALYSIS) is None
+
+
+@pytest.mark.parametrize("text, expect", [
+    ("show me the hardcoded strings", "ghidra__string_uses"),
+    ("disassemble the parser and decompile its callers", "ghidra__find_dangerous_imports"),
+])
+def test_the_agent_preload_of_a_static_intent_holds_no_debugger_tool(live_registry, monkeypatch,
+                                                                     text, expect):
+    """End to end through `agent.run_turn`: typed text with a static intent, an auto run (the
+    static mode set), a cloud model (no cap): the only x64dbg tools loaded are the always-on
+    ones, and the intended static tool is loaded."""
+    from reforge import agent
+    from reforge.llm import TurnResult
+    from reforge.session import Session
+
+    class Model:
+        available = True
+
+        async def run(self, system, history, tools, on_delta):
+            return TurnResult("Done.", [], "end", {})
+
+    async def no_static(session):
+        return None
+
+    monkeypatch.setattr(config, "LLM_PROVIDER", "anthropic")
+    monkeypatch.setattr(config, "SAFETY_MODE", "autonomous")
+    monkeypatch.setattr(config, "MAX_AGENT_STEPS", 2)
+    monkeypatch.setattr(agent, "_ensure_static", no_static)
+    monkeypatch.setattr(agent, "get_llm", lambda route=None: Model())
+    s = Session(name="t")
+    s.mode = "auto"
+    asyncio.run(agent.run_turn(s, host=live_registry.host, registry=live_registry,
+                               user_text=text))
+    always_on = set(live_registry.always_on())
+    debugger = sorted(q for q in s.loaded_tools if q.startswith("x64dbg__") and q not in always_on)
+    assert debugger == []
+    assert expect in s.loaded_tools

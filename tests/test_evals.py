@@ -1276,6 +1276,10 @@ def test_the_taped_host_ranks_and_describes_tools_with_the_hosts_tags_and_cost()
         assert (info.tags, info.cost) == (live.tags, live.cost), info.qualified
         assert info.risk_class == live.risk_class == shipped[info.server]["risk_class"], \
             info.qualified
+        # What kind of server it is, which the mode preload matches (`resolve_mode_tools`):
+        # compared with the shipped file itself, not only with the same merge.
+        assert info.server_tags == live.server_tags == shipped[info.server]["tags"], \
+            info.qualified
         assert info.tags, f"{info.qualified}: the host gives {info.qualified} no tags"
 
 

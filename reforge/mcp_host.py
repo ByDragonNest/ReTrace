@@ -525,6 +525,37 @@ def bundled_script(spec: Dict[str, Any]) -> str:
     return real
 
 
+#: The catalogue ReTrace ships: what an operator's own entry is compared with to tell an
+#: operator override (`tool_meta`) from the product's defaults.
+_SHIPPED_CATALOGUE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                  "mcp.servers.default.json")
+_shipped_cache: Optional[Dict[str, Any]] = None
+
+
+def _shipped_entry(server: str) -> Dict[str, Any]:
+    """The shipped catalogue's entry for `server`, or {} (not shipped, or unreadable)."""
+    global _shipped_cache
+    if _shipped_cache is None:
+        try:
+            import json as _json
+            with open(_SHIPPED_CATALOGUE, encoding="utf-8") as fh:
+                raw = _json.load(fh)
+            _shipped_cache = dict(raw.get("mcpServers", raw) or {})
+        except (OSError, ValueError, AttributeError):
+            _shipped_cache = {}
+    entry = _shipped_cache.get(server)
+    return entry if isinstance(entry, dict) else {}
+
+
+#: Slowest last: an operator's slower server cost wins over a manifest's faster tool cost.
+_COST_ORDER = ("fast", "medium", "high", "slow")
+
+
+def _slower(a: str, b: str) -> str:
+    rank = {c: i for i, c in enumerate(_COST_ORDER)}
+    return a if rank.get(a, 1) >= rank.get(b, 1) else b
+
+
 def tool_meta(server: str, tool: str,
               server_meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """The metadata the host gives one tool: its server's catalogue entry (`server_meta`, from
@@ -533,12 +564,21 @@ def tool_meta(server: str, tool: str,
     made: `_Connection` builds every `ToolInfo` from it and `evals.catalog_sync` renders the eval
     catalogues from it, so a taped run ranks and describes tools as the product does.
 
-    Only `tags` and `cost` are taken per tool. The `risk_class` stays the server's catalogue
-    hint: the manifest is already what the gateway enforces (`policy.resolve_risk` ignores the
-    hint for a manifested server), and the hint is what an unmanifested server is judged from.
-    The server's own tags stay available as `server_tags`: they say what kind of server this is
-    (a decompiler, a debugger), which the mode preload (`agent.resolve_mode_tools`) relies on.
-    A manifest that cannot be read declares nothing: the server's values stand."""
+    Precedence, per field:
+      * `tags`: the manifest's tags for the tool, then every tag the operator's entry adds to the
+        shipped catalogue's for that server (an operator's own topic still finds the tool);
+        without manifest tags, the server entry's tags as they are.
+      * `cost`: the manifest's cost for the tool, unless the operator's entry sets a server cost
+        other than the shipped one: then the SLOWER of the two (`fast < medium < high < slow`),
+        so an operator who marked a server `slow` for a huge binary keeps that penalty on every
+        tool; without a manifest cost, the server entry's.
+      * `risk_class`: always the server entry's catalogue hint. The manifest is already what the
+        gateway enforces (`policy.resolve_risk` ignores the hint for a manifested server), and
+        the hint is what an unmanifested server is judged from.
+      * `server_tags`: the server entry's tags, whatever the tool's own are: what kind of server
+        it is (a decompiler, a debugger), which the mode preload (`agent.resolve_mode_tools`)
+        relies on.
+    A manifest that cannot be read declares nothing: the server entry's values stand."""
     meta = dict(server_meta or {})
     server_tags = [str(t) for t in (meta.get("tags") or [])]
     meta["server_tags"] = server_tags
@@ -549,11 +589,17 @@ def tool_meta(server: str, tool: str,
         declared = manifest.tool(tool) if manifest is not None else None
     except Exception:  # noqa: BLE001 - an unreadable manifest declares nothing
         declared = None
-    if declared is not None:
-        if declared.tags:
-            meta["tags"] = list(declared.tags)
-        if declared.cost:
-            meta["cost"] = declared.cost
+    if declared is None:
+        return meta
+    shipped = _shipped_entry(server)
+    if declared.tags:
+        shipped_tags = {str(t) for t in (shipped.get("tags") or [])}
+        added = [t for t in server_tags if t not in shipped_tags and t not in declared.tags]
+        meta["tags"] = list(declared.tags) + list(dict.fromkeys(added))
+    if declared.cost:
+        server_cost = str(meta.get("cost") or "")
+        overridden = bool(server_cost) and server_cost != str(shipped.get("cost") or "")
+        meta["cost"] = _slower(declared.cost, server_cost) if overridden else declared.cost
     return meta
 
 

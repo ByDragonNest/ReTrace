@@ -110,12 +110,15 @@ class ToolDeclaration(BaseModel):
         description="fast | medium | high | slow, for this tool only. The host gives it to the "
                     "tool in place of the server's catalogue `cost` (`mcp_host.tool_meta`), and "
                     "search ranks a `slow` tool lower. Omit it to inherit the server's: declare "
-                    "it only for a tool whose honest running time differs from its server's.")
+                    "it only for a tool whose honest running time differs from its server's. An "
+                    "operator's catalogue that sets a server cost other than the shipped one "
+                    "gets the slower of the two (a server marked `slow` stays slow).")
     tags: List[str] = Field(
         default_factory=list,
         description="Search topics for this tool only, most telling first (`describe` shows four). "
                     "Declared, they replace the server's catalogue `tags` for this tool "
-                    "(`mcp_host.tool_meta`): search ranks a tag hit x2, so a server's whole topic "
+                    "(`mcp_host.tool_meta`; tags an operator's catalogue adds to the shipped "
+                    "entry are appended): search ranks a tag hit x2, so a server's whole topic "
                     "list on every tool lets `list_functions` outrank `find_dangerous_imports` "
                     "for \"list imports\". Name what the tool finds on the vulnerability path "
                     "(`sink`, `ioctl`, `dll_hijack`), not words its name already carries twice.")

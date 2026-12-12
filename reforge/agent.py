@@ -4400,8 +4400,11 @@ async def run_turn(session: Session, host: MCPHost, registry: ToolRegistry, user
     else:
         # Cost-aware: load only tools relevant to the detected intent (few queries, few tools).
         budget = getattr(config, "INTENT_TOOL_BUDGET", 2)
+        # A static intent preloads reads of the file only (`intent.risk_classes_for`): a
+        # debugger tool matching the words does not take a static preload's slot.
+        risks = _intent.risk_classes_for(det["intent"])
         for q in det["queries"]:
-            ordered.extend(registry.search(q, budget, session=session))
+            ordered.extend(registry.search(q, budget, risk_classes=risks, session=session))
     ordered.extend(session.mode_tools)
     ordered = list(dict.fromkeys(ordered))
     newly = set(ordered) - session.loaded_tools
