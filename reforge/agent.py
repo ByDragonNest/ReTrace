@@ -687,6 +687,16 @@ def exposed_mcp_tools(session: Session, registry: ToolRegistry, provider: str | 
     return local_tool_plan(session, cands)[0]
 
 
+def follow_up_tools(registry: ToolRegistry, server: str, *, session: Session | None = None,
+                    limit: int = 6) -> List[str]:
+    """The tools of `server` to load after parse_artifact handed it a file: those its own name
+    matches (search, inside that server only), else the server's first `limit` tools. A search
+    by the server's name alone matched other servers' tools that mention it, and matched nothing
+    of a server whose tools never say its name (tshark, winsec)."""
+    hits = registry.search(server, limit, server=server, session=session)
+    return hits or registry.server_tools(server, limit)
+
+
 def resolve_mode_tools(registry: ToolRegistry, mode: str | None, *, session: Session | None = None,
                        allowed=None) -> List[str]:
     """The catalogue tools an analysis mode needs (`intent.for_mode`), in priority order.
@@ -3800,7 +3810,8 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
             return {"id": tc.id, "content": out["content"], "is_error": True}
         # Make the procmon (or other) follow-up tools available to the agent now.
         try:
-            session.note_tools(registry.search(qualified.split("__", 1)[0], 6, session=session))
+            session.note_tools(follow_up_tools(registry, qualified.split("__", 1)[0],
+                                               session=session))
         except Exception:
             pass
         raw_text = str((out["raw"] or {}).get("text") or "")

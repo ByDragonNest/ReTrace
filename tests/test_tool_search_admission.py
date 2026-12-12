@@ -5,10 +5,11 @@ added to a keyword score of 0 and admit a tool on their own: a dynamic role resu
 operator has acted. Continue." in the classification phase got ghidra's string tools, because
 their names hold that phase's hint "strings", and a debugger query in the same phase got them
 too. Each such tool is noise in a search_tools reply and a slot in a small local model's capped
-tool list. Now the boosts only reorder the tools a query word matched. A function word is not a
-query word: matched as a substring it was a boost of its own ("is" in every `list_*` name, "on"
-in every "function"). A query with no query word returns nothing, and search_tools says so and
-offers the phase's tools under that label.
+tool list. Now the boosts only reorder the tools a query word matched. A function word admits
+nothing: matched as a substring it was a boost of its own ("is" in every `list_*` name, "on" in
+every "function"). It adds the name weight only as a whole segment of a tool's name ("to" in
+`get_xrefs_to`). A query with no other word returns nothing, and search_tools says so and offers
+the phase's tools under that label.
 """
 from __future__ import annotations
 
@@ -90,6 +91,8 @@ def test_the_phase_suggestions_still_come_from_the_phases_own_hints(registry):
 def test_a_function_word_neither_scores_nor_admits(registry):
     assert registry.search("list of the strings", 8, phase="") == \
         registry.search("list strings", 8, phase="")
+    # Inside a name segment but not one: "in" in "strings", "is" in "list" add nothing.
+    assert registry.search("strings in is", 8, phase="") == registry.search("strings", 8, phase="")
     # "is" is inside "list_strings" and "list_data_items", "on" inside every "function".
     assert registry.search("is on", 8, phase="") == []
 
@@ -117,3 +120,18 @@ def test_search_tools_says_no_tool_matched_and_offers_the_phase_tools(registry, 
     assert text.startswith("No tool found for this query.")
     assert "Suggested tools for the current phase" in text
     assert "ghidra__list_strings" in text
+
+
+def test_a_function_word_that_is_a_whole_name_segment_adds_the_name_weight():
+    tools = [_tool("ghidra", "get_xrefs_to", "References to an address.", ["xref"]),
+             _tool("ghidra", "get_xrefs_from", "References from an address.", ["xref"])]
+
+    class Host:
+        def catalog(self):
+            return tools
+
+    reg = ToolRegistry(Host())
+    assert reg.search("xrefs", 2, phase="") == ["ghidra__get_xrefs_from", "ghidra__get_xrefs_to"]
+    assert reg.search("xrefs to", 2, phase="") == ["ghidra__get_xrefs_to", "ghidra__get_xrefs_from"]
+    # It still admits nothing on its own.
+    assert reg.search("to", 2, phase="") == []
