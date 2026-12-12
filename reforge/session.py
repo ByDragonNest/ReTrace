@@ -184,11 +184,12 @@ def _logged_args(args: Any, session: Any) -> Any:
         return _withheld(args)
 
 
-def _card_args(args: Any, session: Any, target_identity: Optional[Dict[str, Any]]) -> Any:
+def _card_args(args: Any, session: Any, target_identity: Optional[Dict[str, Any]],
+               payload_keys: Optional[List[str]] = None) -> Any:
     """An approval card's arguments (`agent.approval_card_args`). Withheld if it fails."""
     try:
         from .agent import approval_card_args
-        return approval_card_args(args, session, target_identity)
+        return approval_card_args(args, session, target_identity, payload_keys=payload_keys)
     except Exception:  # noqa: BLE001 - a card never shows what could not be redacted
         return _withheld(args)
 
@@ -366,7 +367,8 @@ class Session:
                                target_name: str = "",
                                target_identity: Optional[Dict[str, Any]] = None,
                                timeout: Optional[float] = None,
-                               card_args: Any = None) -> Optional[bool]:
+                               card_args: Any = None,
+                               payload_keys: Optional[List[str]] = None) -> Optional[bool]:
         """Pause the turn until the operator decides: True approved, False denied, None when
         nobody answered within `timeout` seconds (W25-4). `card_args`: the arguments as the card
         shows them, when the caller made that copy (`agent.approval_card_args`); otherwise it is
@@ -386,6 +388,12 @@ class Session:
         passes, the card is withdrawn (`approval_expired`), a late click finds nothing to answer
         (`resolve_approval` returns False) and the caller does not run the call.
         """
+        if payload_keys is None:
+            try:
+                from .agent import declared_payload_args
+                payload_keys = declared_payload_args(tool)
+            except Exception:  # noqa: BLE001 - the always-payload names still apply
+                payload_keys = []
         approval_id = uuid.uuid4().hex[:8]
         fut: asyncio.Future = asyncio.get_event_loop().create_future()
         self.pending[approval_id] = fut
@@ -399,11 +407,15 @@ class Session:
         # with its own arguments, never with these.
         card = {"approval_id": approval_id, "tool": tool,
                 "args": (card_args if card_args is not None
-                         else _card_args(args, self, target_identity)), "reason": reason,
+                         else _card_args(args, self, target_identity, payload_keys)),
+                "reason": reason,
                 "risk_class": risk_class, "consequence": consequence, "risk_level": risk_level,
                 "provenance": dict(provenance or {}),
                 **({"target_name": target_name} if target_name else {}),
                 **({"target_identity": dict(target_identity)} if target_identity else {}),
+                # The tool's declared executing arguments (`agent.declared_payload_args`): the
+                # SPA gives each its own row, as it does the names it always treats so.
+                **({"payload_keys": [str(k) for k in payload_keys]} if payload_keys else {}),
                 **({"expires_in_s": int(limit)} if limit else {}),
                 "requested_at": requested_at,
                 **self.requester()}

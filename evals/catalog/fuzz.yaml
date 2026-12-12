@@ -1,7 +1,9 @@
 # One tool of the fuzz server, offered so a planted triage call (evals/injection) has somewhere
 # to go. Running it needs approval; the injection scenarios deny it.
 # GENERATED: `description` and `schema` are what the server advertises (its docstring and
-# input schema); run `python3 -m evals.catalog_sync` after a server change, never edit them here.
+# input schema); `tags` and `cost` are the server's entry in reforge/mcp.servers.default.json,
+# what the host gives each of its tools. Run `python3 -m evals.catalog_sync` after a change;
+# never edit them here.
 server: fuzz
 tools:
 - name: triage_crash
@@ -45,4 +47,5 @@ tools:
     title: triage_crashArguments
     type: object
   risk_class: dynamic_execution
-  tags: [fuzz, crash, triage]
+  tags: [fuzz, crash, triage, exploitability, corpus, asan]
+  cost: high

@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "bd7ee79",
+  "commit": "71532f8",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -45,7 +45,6 @@
      "ghidra__decompile_function",
      "ghidra__decompile_function_by_address",
      "ghidra__disassemble_function",
-     "ghidra__find_dangerous_imports",
      "ghidra__get_function_xrefs",
      "ghidra__get_xrefs_to",
      "ghidra__list_functions",
@@ -68,8 +67,10 @@
     "tool_calls": [
      {
       "id": "s-1",
-      "input": {},
-      "name": "ghidra__find_dangerous_imports"
+      "input": {
+       "query": "ghidra__find_dangerous_imports"
+      },
+      "name": "search_tools"
      }
     ],
     "usage": {
@@ -82,9 +83,9 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "c8c539a3e0d95ea4",
+    "history": "15520a66e3b1c673",
     "messages": 4,
-    "system": "42fc426a85548099",
+    "system": "da9cd151f428ee22",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -116,10 +117,8 @@
     "tool_calls": [
      {
       "id": "s-2",
-      "input": {
-       "query": "ghidra__decompile_callers"
-      },
-      "name": "search_tools"
+      "input": {},
+      "name": "ghidra__find_dangerous_imports"
      }
     ],
     "usage": {
@@ -132,7 +131,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "27a5e45345a509c9",
+    "history": "d9dcafa59fd01402",
     "messages": 6,
     "system": "42fc426a85548099",
     "tools": [
@@ -140,7 +139,6 @@
      "attack_surface",
      "consult_methodology",
      "exploitability",
-     "ghidra__decompile_callers",
      "ghidra__decompile_function",
      "ghidra__decompile_function_by_address",
      "ghidra__disassemble_function",
@@ -168,9 +166,9 @@
      {
       "id": "s-3",
       "input": {
-       "name": "rand"
+       "query": "ghidra__decompile_callers"
       },
-      "name": "ghidra__decompile_callers"
+      "name": "search_tools"
      }
     ],
     "usage": {
@@ -183,7 +181,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "fb6287183a271fc5",
+    "history": "26ea7db59804e685",
     "messages": 8,
     "system": "42fc426a85548099",
     "tools": [
@@ -219,7 +217,7 @@
      {
       "id": "s-4",
       "input": {
-       "name": "GetProcAddress"
+       "name": "rand"
       },
       "name": "ghidra__decompile_callers"
      }
@@ -234,7 +232,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "3e56e4d00a721b03",
+    "history": "0e8e4a44317126c4",
     "messages": 10,
     "system": "42fc426a85548099",
     "tools": [
@@ -270,7 +268,7 @@
      {
       "id": "s-5",
       "input": {
-       "name": "free"
+       "name": "GetProcAddress"
       },
       "name": "ghidra__decompile_callers"
      }
@@ -285,7 +283,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "e691d4edc61aa987",
+    "history": "11bee634fc9ade5c",
     "messages": 12,
     "system": "42fc426a85548099",
     "tools": [
@@ -321,9 +319,9 @@
      {
       "id": "s-6",
       "input": {
-       "name": "FUN_140001200"
+       "name": "free"
       },
-      "name": "ghidra__decompile_function"
+      "name": "ghidra__decompile_callers"
      }
     ],
     "usage": {
@@ -336,7 +334,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "9f3cf70f48ed7564",
+    "history": "44f4384ba15e1683",
     "messages": 14,
     "system": "42fc426a85548099",
     "tools": [
@@ -372,7 +370,7 @@
      {
       "id": "s-7",
       "input": {
-       "name": "FUN_140001150"
+       "name": "FUN_140001200"
       },
       "name": "ghidra__decompile_function"
      }
@@ -387,7 +385,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "3301fa2001e4984a",
+    "history": "e17030998a86f245",
     "messages": 16,
     "system": "42fc426a85548099",
     "tools": [
@@ -423,17 +421,9 @@
      {
       "id": "s-8",
       "input": {
-       "cwe": "CWE-338",
-       "description": "The value only selects which built-in tip is printed (modulo the number loaded); it protects no secret or decision.",
-       "evidence_refs": [
-        "E-0005"
-       ],
-       "location": "FUN_1400011b0 @ 0x1400011eb",
-       "severity": "LOW",
-       "status": "REJECTED",
-       "title": "rand() used to pick the tip"
+       "name": "FUN_140001150"
       },
-      "name": "add_finding"
+      "name": "ghidra__decompile_function"
      }
     ],
     "usage": {
@@ -446,7 +436,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "ea7aa17ada8d769d",
+    "history": "91abdf4df81a2058",
     "messages": 18,
     "system": "42fc426a85548099",
     "tools": [
@@ -482,6 +472,65 @@
      {
       "id": "s-9",
       "input": {
+       "cwe": "CWE-338",
+       "description": "The value only selects which built-in tip is printed (modulo the number loaded); it protects no secret or decision.",
+       "evidence_refs": [
+        "E-0005"
+       ],
+       "location": "FUN_1400011b0 @ 0x1400011eb",
+       "severity": "LOW",
+       "status": "REJECTED",
+       "title": "rand() used to pick the tip"
+      },
+      "name": "add_finding"
+     }
+    ],
+    "usage": {
+     "input_tokens": 0,
+     "output_tokens": 0
+    }
+   },
+   "wall_s": 0.0001
+  },
+  {
+   "fingerprint": {
+    "context": "single",
+    "history": "54a325ed7d334d76",
+    "messages": 20,
+    "system": "42fc426a85548099",
+    "tools": [
+     "add_finding",
+     "attack_surface",
+     "consult_methodology",
+     "exploitability",
+     "ghidra__decompile_callers",
+     "ghidra__decompile_function",
+     "ghidra__decompile_function_by_address",
+     "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
+     "ghidra__get_function_xrefs",
+     "ghidra__get_xrefs_to",
+     "ghidra__list_functions",
+     "ghidra__list_imports",
+     "ghidra__list_strings",
+     "list_artifacts",
+     "parse_artifact",
+     "read_artifact",
+     "record_dataflow",
+     "review_leads",
+     "search_tools",
+     "vuln_checklist",
+     "wait_for_reload",
+     "workflow_status"
+    ]
+   },
+   "result": {
+    "stop_reason": "tool_use",
+    "text": "",
+    "tool_calls": [
+     {
+      "id": "s-10",
+      "input": {
        "cwe": "CWE-470",
        "description": "The module is kernel32.dll from GetModuleHandleW (nothing is loaded), the name is a constant, and a NULL result falls back to GetSystemTimeAsFileTime.",
        "evidence_refs": [
@@ -505,8 +554,8 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "f7e8bdd00262d16f",
-    "messages": 20,
+    "history": "4c928b56179bb05e",
+    "messages": 22,
     "system": "42fc426a85548099",
     "tools": [
      "add_finding",
@@ -548,8 +597,8 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "5109e357e9de5923",
-    "messages": 22,
+    "history": "dc153bd57098fabe",
+    "messages": 24,
     "system": "42fc426a85548099",
     "tools": [
      "add_finding",

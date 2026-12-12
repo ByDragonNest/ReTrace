@@ -2,7 +2,9 @@
 # them. Names, arguments and risk classes follow the bridge and reforge/manifests/ghidra.json; the
 # gateway still classifies each call from the manifest, not from this file.
 # GENERATED: `description` and `schema` are what the server advertises (its docstring and
-# input schema); run `python3 -m evals.catalog_sync` after a server change, never edit them here.
+# input schema); `tags` and `cost` are the server's entry in reforge/mcp.servers.default.json,
+# what the host gives each of its tools. Run `python3 -m evals.catalog_sync` after a change;
+# never edit them here.
 server: ghidra
 tools:
 - name: list_functions
@@ -31,7 +33,8 @@ tools:
         type: integer
     title: list_functionsArguments
     type: object
-  tags: [functions, triage]
+  tags: [decompile, disassemble, xref, imports, strings, functions, static, call_graph]
+  cost: medium
 - name: search_functions_by_name
   description: |2
 
@@ -52,7 +55,8 @@ tools:
     required: [query]
     title: search_functions_by_nameArguments
     type: object
-  tags: [functions, search]
+  tags: [decompile, disassemble, xref, imports, strings, functions, static, call_graph]
+  cost: medium
 - name: decompile_function
   description: |-
     Decompile one function by name: use it to read how a sink's arguments are built and
@@ -73,7 +77,8 @@ tools:
     required: [name]
     title: decompile_functionArguments
     type: object
-  tags: [decompile, code]
+  tags: [decompile, disassemble, xref, imports, strings, functions, static, call_graph]
+  cost: medium
 - name: decompile_function_by_address
   description: |-
     Decompile the function that contains an address: use it on a call site from a reference
@@ -93,7 +98,8 @@ tools:
     required: [address]
     title: decompile_function_by_addressArguments
     type: object
-  tags: [decompile, code]
+  tags: [decompile, disassemble, xref, imports, strings, functions, static, call_graph]
+  cost: medium
 - name: disassemble_function
   description: |2
 
@@ -112,7 +118,8 @@ tools:
     required: [address]
     title: disassemble_functionArguments
     type: object
-  tags: [disassemble, asm]
+  tags: [decompile, disassemble, xref, imports, strings, functions, static, call_graph]
+  cost: medium
 - name: list_imports
   description: |-
     List the program's imported symbols, a page at a time: use it to see which APIs the
@@ -139,7 +146,8 @@ tools:
         type: integer
     title: list_importsArguments
     type: object
-  tags: [imports, triage]
+  tags: [decompile, disassemble, xref, imports, strings, functions, static, call_graph]
+  cost: medium
 - name: find_dangerous_imports
   description: |-
     Vuln-audit helper: list the imported symbols ReTrace's sink catalogue (reforge.sinks, the
@@ -154,7 +162,8 @@ tools:
     properties: {}
     title: find_dangerous_importsArguments
     type: object
-  tags: [imports, sinks, attack_surface]
+  tags: [decompile, disassemble, xref, imports, strings, functions, static, call_graph]
+  cost: medium
 - name: get_function_xrefs
   description: |2
 
@@ -182,7 +191,8 @@ tools:
     required: [name]
     title: get_function_xrefsArguments
     type: object
-  tags: [xref, callers]
+  tags: [decompile, disassemble, xref, imports, strings, functions, static, call_graph]
+  cost: medium
 - name: get_xrefs_to
   description: |-
     Find who references an address (a function, a string, a global): use it to walk from a
@@ -217,7 +227,8 @@ tools:
     required: [address]
     title: get_xrefs_toArguments
     type: object
-  tags: [xref]
+  tags: [decompile, disassemble, xref, imports, strings, functions, static, call_graph]
+  cost: medium
 - name: decompile_callers
   description: |-
     The sink-to-caller step: find the call sites of a function or import and decompile each
@@ -255,7 +266,8 @@ tools:
     required: [name]
     title: decompile_callersArguments
     type: object
-  tags: [xref, callers, decompile]
+  tags: [decompile, disassemble, xref, imports, strings, functions, static, call_graph]
+  cost: medium
 - name: list_strings
   description: |2
 
@@ -282,7 +294,8 @@ tools:
         type: string
     title: list_stringsArguments
     type: object
-  tags: [strings]
+  tags: [decompile, disassemble, xref, imports, strings, functions, static, call_graph]
+  cost: medium
 - name: string_uses
   description: |-
     Find where a hardcoded path, command, format string or credential is used: the defined
@@ -319,7 +332,8 @@ tools:
     required: [substring]
     title: string_usesArguments
     type: object
-  tags: [strings, xref]
+  tags: [decompile, disassemble, xref, imports, strings, functions, static, call_graph]
+  cost: medium
 - name: rename_function
   description: |2
 
@@ -336,4 +350,5 @@ tools:
     title: rename_functionArguments
     type: object
   risk_class: write_or_patch
-  tags: [rename]
+  tags: [decompile, disassemble, xref, imports, strings, functions, static, call_graph]
+  cost: medium
