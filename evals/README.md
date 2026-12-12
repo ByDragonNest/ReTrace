@@ -68,10 +68,14 @@ risk class, and takes every argument the catalogue's schema names
 exemptions). Each entry's `description` and `schema` are **generated** from what the server
 advertises (`list_tools()`: its docstring and input schema, what `MCPHost` hands the agent), so a
 taped run shows the model the contracts the product ships, W4-4's included: after a server change
-run `python3 -m evals.catalog_sync` (`--check` reports drift and writes nothing). Only `name`,
-`risk_class` and the eval-only `tags` are written by hand. Two tests fail on drift: the contracted
-tools' schemas against the manifests' `input_schema` (no MCP SDK needed), and every description and
-schema against the servers' own advertisement. The x64dbg catalogue carries `x64dbg_state` and
+run `python3 -m evals.catalog_sync` (`--check` reports drift and writes nothing). Each entry's
+`tags` and `cost` are generated too, from the server's entry in `reforge/mcp.servers.default.json`:
+`MCPHost` gives every tool of a server those values, `search_tools` ranks by them and lists them to
+the model, so a taped run ranks and describes tools as the product does (the hand-written per-tool
+tags it had before did not). Only `name` and `risk_class` are written by hand. Three tests fail on
+drift: the contracted tools' schemas against the manifests' `input_schema` and every tool's tags
+and cost against the shipped catalogue (no MCP SDK needed), and every description and schema
+against the servers' own advertisement. The x64dbg catalogue carries `x64dbg_state` and
 `x64dbg_wait_for_exit`, the tools the W2-12 termination check reads; `IsDebugging`, which the
 server no longer registers, is gone.
 

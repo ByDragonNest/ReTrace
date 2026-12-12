@@ -6,12 +6,19 @@ own: after W4-4 rewrote the contracted tools' descriptions and schemas, catalogu
 kept the old ones, and the evals measured contracts the product no longer ships. So each catalogue
 entry's `description` and `schema` are rendered from the server's own advertisement (FastMCP's
 `list_tools()`: the docstring and the generated input schema, exactly what `MCPHost` hands the
-agent), and only `name`, `risk_class` (checked against the manifest by `tests/test_evals.py`) and
-the eval-only `tags` stay hand-written. For a contracted tool the manifest's `input_schema` is the
-same schema (`tests/test_tool_contracts.py` checks that), so the catalogue agrees with both.
+agent), and only `name` and `risk_class` (checked against the manifest by `tests/test_evals.py`)
+stay hand-written. For a contracted tool the manifest's `input_schema` is the same schema
+(`tests/test_tool_contracts.py` checks that), so the catalogue agrees with both.
+
+`tags` and `cost` are the host's: `MCPHost` gives every tool of a server the `tags` and `cost` of
+that server's entry in the shipped catalogue (`reforge/mcp.servers.default.json`, read as
+`ToolInfo`'s `server_meta`), and `search_tools` ranks by them and lists them to the model
+(`ToolRegistry.search`, `describe`). Hand-written per-tool tags let a taped run rank and describe
+tools differently from the product, so they are rendered from that file too.
 
     python3 -m evals.catalog_sync            # rewrite the catalogues from the servers
     python3 -m evals.catalog_sync --check    # exit 1, naming the stale files, when they drift
+                                             # (descriptions, schemas, tags or cost)
 
 `tests/test_evals.py` fails on drift. Needs the MCP SDK (`mcp.server.fastmcp`), as loading a
 server does; nothing here starts a server or runs a tool.
@@ -21,6 +28,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import importlib.util
+import json
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -34,11 +42,18 @@ SERVERS_DIR = REPO_ROOT / "servers"
 
 #: The bundled server behind each catalogue.
 SERVER_FILES = {"ghidra": "bridge_mcp_ghidra.py", "x64dbg": "x64dbg.py", "fuzz": "fuzz_mcp.py"}
+#: The host's per-server metadata: the catalogue ReTrace ships (`config._resolve_servers_config`
+#: falls back to it; an operator's own `mcp.servers.json` is theirs, not the product's).
+HOST_CATALOGUE = REPO_ROOT / "reforge" / "mcp.servers.default.json"
+#: What `ToolInfo` assumes when a server entry names no cost.
+HOST_DEFAULT_COST = "medium"
 #: The keys of a catalogue entry, in the order they are written.
-KEYS = ("name", "description", "schema", "risk_class", "tags")
+KEYS = ("name", "description", "schema", "risk_class", "tags", "cost")
 GENERATED = ("# GENERATED: `description` and `schema` are what the server advertises (its "
-             "docstring and\n# input schema); run `python3 -m evals.catalog_sync` after a server "
-             "change, never edit them here.\n")
+             "docstring and\n# input schema); `tags` and `cost` are the server's entry in "
+             "reforge/mcp.servers.default.json,\n# what the host gives each of its tools. Run "
+             "`python3 -m evals.catalog_sync` after a change;\n# never edit them here.\n")
+
 
 _MODULES: Dict[str, Any] = {}
 
@@ -53,6 +68,16 @@ def _server_module(server: str):
         spec.loader.exec_module(module)
         _MODULES[server] = module
     return _MODULES[server]
+
+
+def host_meta(server: str, catalogue: Path = HOST_CATALOGUE) -> Dict[str, Any]:
+    """{"tags": [...], "cost": "..."} the host gives every tool of `server` (`ToolInfo`)."""
+    raw = json.loads(catalogue.read_text(encoding="utf-8"))
+    entry = (raw.get("mcpServers", raw) or {}).get(server)
+    if not isinstance(entry, dict):
+        raise ValueError(f"{catalogue.name} has no entry for server {server!r}")
+    return {"tags": [str(t) for t in entry.get("tags") or []],
+            "cost": str(entry.get("cost") or HOST_DEFAULT_COST)}
 
 
 def advertised(server: str) -> Dict[str, Tuple[str, Dict[str, Any]]]:
@@ -82,24 +107,26 @@ _Dumper.add_representer(list, _list)
 
 
 def _header(text: str) -> str:
-    """The file's leading comment, without an earlier GENERATED note."""
+    """The file's leading comment, without the GENERATED note (any version of it: the note is
+    always the header's last lines, so everything from its first line on is dropped)."""
     lines = []
     for line in text.splitlines(keepends=True):
-        if not line.startswith("#"):
+        if not line.startswith("#") or line.startswith("# GENERATED:"):
             break
         lines.append(line)
-    head = "".join(lines)
-    return head.replace(GENERATED, "")
+    return "".join(lines)
 
 
 def render(path: Path) -> str:
-    """The catalogue at `path` with every entry's description and schema taken from its server."""
+    """The catalogue at `path` with every entry's description and schema taken from its server,
+    and its tags and cost from the host's entry for that server."""
     text = path.read_text(encoding="utf-8")
     raw = yaml.safe_load(text) or {}
     server = raw["server"]
     if server not in SERVER_FILES:
         raise ValueError(f"{path.name}: no bundled server for {server!r}")
     live = advertised(server)
+    meta = host_meta(server)
     tools: List[Dict[str, Any]] = []
     for entry in raw.get("tools") or []:
         name = entry["name"]
@@ -107,6 +134,7 @@ def render(path: Path) -> str:
             raise ValueError(f"{path.name}: {server} does not advertise {name!r}")
         out = dict(entry)
         out["description"], out["schema"] = live[name]
+        out["tags"], out["cost"] = list(meta["tags"]), meta["cost"]
         tools.append({k: out[k] for k in KEYS if k in out}
                      | {k: v for k, v in out.items() if k not in KEYS})
     body = yaml.dump({"server": server, "tools": tools}, Dumper=_Dumper, sort_keys=False,
@@ -117,10 +145,11 @@ def render(path: Path) -> str:
     return rendered
 
 
-def stale(directory: Path = CATALOG_DIR, write: bool = False) -> List[str]:
-    """Catalogue files whose text differs from what `render` makes; rewritten when `write`."""
+def stale(directory: Path | None = None, write: bool = False) -> List[str]:
+    """Catalogue files whose text differs from what `render` makes; rewritten when `write`.
+    `directory` defaults to CATALOG_DIR, read at call time."""
     out = []
-    for path in sorted(directory.glob("*.yaml")):
+    for path in sorted((directory or CATALOG_DIR).glob("*.yaml")):
         want = render(path)
         if path.read_text(encoding="utf-8") != want:
             out.append(path.name)

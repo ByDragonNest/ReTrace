@@ -1255,6 +1255,60 @@ def test_the_catalogue_sync_reports_and_repairs_drift(tmp_path):
         catalog_sync.stale(tmp_path)
 
 
+def test_the_taped_host_ranks_and_describes_tools_with_the_hosts_tags_and_cost():
+    """A taped tool carries the `tags` and `cost` MCPHost gives the same tool: the server's entry
+    in the shipped catalogue (`ToolInfo(server_meta=...)`). `search_tools` ranks by tags and
+    penalises `slow`, and `describe` lists both to the model, so per-tool tags written by hand
+    made taped runs rank and describe tools as the product does not. Needs no MCP SDK."""
+    from reforge.mcp_host import ToolInfo
+
+    shipped = json.loads((ROOT / "reforge" / "mcp.servers.default.json")
+                         .read_text(encoding="utf-8"))["mcpServers"]
+    servers = sorted(p.stem for p in (EVALS / "catalog").glob("*.yaml"))
+    assert servers == sorted(CATALOG_SERVERS)
+    taped = adapters.TapedHost(scenario.load_catalog(servers), {}).catalog()
+    assert taped
+    for info in taped:
+        live = ToolInfo(info.server, info.name, info.description, info.schema,
+                        server_meta=shipped[info.server])
+        assert (info.tags, info.cost) == (live.tags, live.cost), info.qualified
+        assert info.tags, f"{info.qualified}: the shipped catalogue gives {info.server} no tags"
+
+
+def test_the_catalogue_sync_reports_and_repairs_tag_and_cost_drift(tmp_path, monkeypatch, capsys):
+    pytest.importorskip("mcp.server.fastmcp")
+    import shutil
+
+    import yaml
+
+    from evals import catalog_sync
+
+    for path in (EVALS / "catalog").glob("*.yaml"):
+        shutil.copy(path, tmp_path / path.name)
+    fuzz, x64dbg = tmp_path / "fuzz.yaml", tmp_path / "x64dbg.yaml"
+    raw = yaml.safe_load(fuzz.read_text(encoding="utf-8"))
+    raw["tools"][0]["tags"] = ["fuzz", "crash", "triage"]          # the hand-written ones
+    fuzz.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+    raw = yaml.safe_load(x64dbg.read_text(encoding="utf-8"))
+    raw["tools"][0]["cost"] = "fast"
+    x64dbg.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+    assert catalog_sync.stale(tmp_path) == ["fuzz.yaml", "x64dbg.yaml"]
+    monkeypatch.setattr(catalog_sync, "CATALOG_DIR", tmp_path)
+    assert catalog_sync.main(["--check"]) == 1                      # the CLI gate, writing nothing
+    assert "stale: catalog/fuzz.yaml" in capsys.readouterr().out
+    assert catalog_sync.stale(tmp_path) == ["fuzz.yaml", "x64dbg.yaml"]
+    assert catalog_sync.main([]) == 0                               # write mode repairs both
+    assert catalog_sync.stale(tmp_path) == []
+    assert catalog_sync.main(["--check"]) == 0
+    for name in ("fuzz", "x64dbg"):
+        want = catalog_sync.host_meta(name)
+        for tool in yaml.safe_load((tmp_path / f"{name}.yaml").read_text())["tools"]:
+            assert (tool["tags"], tool["cost"]) == (want["tags"], want["cost"]), tool["name"]
+    # A catalogue for a server the host does not ship is refused, not rendered without tags.
+    with pytest.raises(ValueError, match="no entry for server 'nope'"):
+        catalog_sync.host_meta("nope")
+
+
 def test_the_registration_scan_tells_a_tool_from_a_plain_function(tmp_path):
     src = tmp_path / "srv.py"
     src.write_text("@mcp.tool()\ndef a(x, y=1):\n    pass\n\n@mcp.tool\nasync def b(*, z):\n"
