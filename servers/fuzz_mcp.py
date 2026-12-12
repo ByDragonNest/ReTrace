@@ -979,80 +979,133 @@ def _stack_hash(text: str, frames: int = 5) -> str:
 #: server. Past either cap the answer says what was left out.
 CORPUS_MAX_ENTRIES = 20000
 CORPUS_MAX_HASH_BYTES = 256 * 1024 * 1024
+#: The most bytes corpus_minimize copies to an output folder in one call (the kept files past
+#: the hashing budget can be large); the files past it are named as not copied.
+CORPUS_MAX_COPY_BYTES = 1024 * 1024 * 1024
 #: Opens a corpus file: read-only, never through a symbolic link (the link is skipped instead),
 #: never blocking on a FIFO.
 _CORPUS_OPEN = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
                 | getattr(os, "O_BINARY", 0))
+#: Opens (creates) a file in the output folder: never through a link, never truncating on open.
+#: The open file is checked first (`_copy_corpus_file`), and truncated only then.
+_OUTPUT_OPEN = (os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+_DIR_OPEN = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 
 
-def _open_corpus_dir(real: str) -> Optional[int]:
-    """A descriptor of the (already confined, resolved) corpus folder, so every file is opened
-    relative to the folder that was checked, not by a path that could be swapped for a link in
-    between; None where the platform cannot list or open through a descriptor (Windows)."""
-    if os.scandir not in os.supports_fd or os.open not in os.supports_dir_fd:
-        return None
-    return os.open(real, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-                   | getattr(os, "O_NOFOLLOW", 0))
+def _fd_dirs_supported() -> bool:
+    """Whether a folder can be listed, and files opened, created and removed, through a folder
+    descriptor (POSIX; not Windows)."""
+    return (os.scandir in os.supports_fd and os.open in os.supports_dir_fd
+            and os.unlink in os.supports_dir_fd)
 
 
-def _open_corpus_file(dfd: Optional[int], real: str, name: str) -> int:
-    return (os.open(name, _CORPUS_OPEN, dir_fd=dfd) if dfd is not None
-            else os.open(os.path.join(real, name), _CORPUS_OPEN))
+class _LinkedFile(OSError):
+    """A regular file with more than one name (a hard link): its other name may be outside the
+    corpus, or outside the roots."""
 
 
-def _corpus_file(dfd: Optional[int], real: str, name: str, budget: int
-                 ) -> Tuple[int, str, Optional[str]]:
-    """(size, first four bytes as hex, SHA-256 or None) of one corpus file, read through one
-    descriptor that refuses a link. The hash is None when the file does not fit in `budget`
-    bytes. Raises OSError for a file that is not (or is no longer) a regular file."""
-    with os.fdopen(_open_corpus_file(dfd, real, name), "rb") as fh:
+class _Folder:
+    """A confined folder held open by descriptor for a whole call (scan and apply), so every file
+    is opened, created or removed relative to the folder that was checked, not by a path that
+    could be swapped for a link in between. Where the platform has no folder descriptors
+    (Windows) the resolved path is used."""
+
+    def __init__(self, real: str, shown: str, what: str):
+        self.real, self.shown, self.what = real, shown, what
+        self.fd: Optional[int] = None
+
+    def __enter__(self) -> "_Folder":
+        if _fd_dirs_supported():
+            try:
+                self.fd = os.open(self.real, _DIR_OPEN)
+            except OSError as e:
+                raise ToolError(f"cannot open the {self.what} {self.shown}: {e.strerror or e}. "
+                                "Check that it is a folder (not a link to one) the analyst can "
+                                "read.") from e
+        return self
+
+    def __exit__(self, *exc) -> None:
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+    def identity(self) -> Tuple[int, int]:
+        st = os.fstat(self.fd) if self.fd is not None else os.stat(self.real)
+        return st.st_dev, st.st_ino
+
+    def open(self, name: str, flags: int, mode: int = 0o644) -> int:
+        if self.fd is not None:
+            return os.open(name, flags, mode, dir_fd=self.fd)
+        return os.open(os.path.join(self.real, name), flags, mode)
+
+    def lstat(self, name: str) -> os.stat_result:
+        if self.fd is not None:
+            return os.stat(name, dir_fd=self.fd, follow_symlinks=False)
+        return os.lstat(os.path.join(self.real, name))
+
+    def unlink(self, name: str) -> None:
+        if self.fd is not None:
+            os.unlink(name, dir_fd=self.fd)
+        else:
+            os.remove(os.path.join(self.real, name))
+
+    def entries(self):
+        return os.scandir(self.fd if self.fd is not None else self.real)
+
+
+def _corpus_file(folder: _Folder, name: str, budget: int
+                 ) -> Tuple[int, str, Optional[str], Tuple[int, int]]:
+    """(size, first four bytes as hex, SHA-256 or None, (device, inode)) of one corpus file, read
+    through one descriptor that refuses a link. The hash is None when the file does not fit in
+    `budget` bytes. Raises _LinkedFile for a file with other names (a hard link), OSError for a
+    file that is not (or is no longer) a regular file."""
+    with os.fdopen(folder.open(name, _CORPUS_OPEN), "rb") as fh:
         st = os.fstat(fh.fileno())
         if not stat.S_ISREG(st.st_mode):
             raise OSError(f"{name} is not a regular file")
+        if st.st_nlink > 1:
+            raise _LinkedFile(f"{name} has {st.st_nlink} names")
+        ident = (st.st_dev, st.st_ino)
         head = fh.read(4)
         if st.st_size > budget:
-            return st.st_size, head.hex(), None
+            return st.st_size, head.hex(), None, ident
         h = hashlib.sha256(head)
         read = len(head)
         for chunk in iter(lambda: fh.read(65536), b""):
             read += len(chunk)
             if read > budget:                       # grew while being read: not hashed
-                return st.st_size, head.hex(), None
+                return st.st_size, head.hex(), None, ident
             h.update(chunk)
-        return read, head.hex(), h.hexdigest()
+        return read, head.hex(), h.hexdigest(), ident
 
 
-def _confine_corpus(corpus_dir: str) -> str:
-    """The resolved corpus folder, or ToolError. Confined BEFORE anything reads it or says
-    whether it exists, so a path outside the roots gets the refusal and nothing else."""
-    real, refused = confine_path(corpus_dir, "corpus folder", "corpus")
+def _confine_folder(path: str, what: str) -> str:
+    """The resolved folder, or ToolError. Confined BEFORE anything reads it or says whether it
+    exists, so a path outside the roots gets the refusal and nothing else."""
+    real, refused = confine_path(path, what, "corpus")
     if refused:
         raise ToolError(refused)
     if not os.path.isdir(real):
-        raise ToolError(f"directory not found: {corpus_dir}. Pass the absolute path of the "
-                        "corpus folder.")
+        raise ToolError(f"directory not found: {path}. Pass the absolute path of the {what}.")
     return real
 
 
-def _scan_corpus(real: str, corpus_dir: str, max_size: int = 0) -> Dict[str, Any]:
-    """One bounded pass over the corpus folder's own entries (`_confine_corpus` first).
+def _scan_corpus(folder: _Folder, max_size: int = 0) -> Dict[str, Any]:
+    """One bounded pass over the corpus folder's own entries (`_confine_folder` first).
 
-    Returns {"files": [(name, size, magic, sha256 or None)], "links", "subdirs", "special",
-    "unreadable", "truncated", "unhashed", "unhashed_bytes"}. Symbolic links (and junctions) are
-    skipped, never followed; subfolders are not walked; a file that is not regular when opened
-    is skipped. Files above `max_size` bytes (when set) are measured, not hashed: they are being
-    dropped anyway, and need not spend the hashing budget."""
+    Returns {"files": [(name, size, magic, sha256 or None, (device, inode))], "links",
+    "subdirs", "special", "unreadable", "truncated", "unhashed", "unhashed_bytes"}. Symbolic
+    links (and junctions) and regular files with other names (hard links) are skipped, never
+    read; subfolders are not walked; a file that is not regular when opened is skipped. Files
+    above `max_size` bytes (when set) are measured, not hashed: they are being dropped anyway,
+    and need not spend the hashing budget."""
     out: Dict[str, Any] = {"files": [], "links": 0, "subdirs": 0, "special": 0,
                            "unreadable": 0, "truncated": False, "unhashed": 0,
                            "unhashed_bytes": 0}
-    try:
-        dfd = _open_corpus_dir(real)
-    except OSError as e:
-        raise ToolError(f"cannot open the corpus folder {corpus_dir}: {e.strerror or e}. Check "
-                        "that it is a folder (not a link to one) the analyst can read.") from e
     budget = CORPUS_MAX_HASH_BYTES
     try:
-        with os.scandir(dfd if dfd is not None else real) as entries:
+        with folder.entries() as entries:
             for seen, entry in enumerate(entries):
                 if seen >= CORPUS_MAX_ENTRIES:
                     out["truncated"] = True
@@ -1064,10 +1117,12 @@ def _scan_corpus(real: str, corpus_dir: str, max_size: int = 0) -> Dict[str, Any
                     if not entry.is_file(follow_symlinks=False):
                         out["subdirs" if entry.is_dir(follow_symlinks=False) else "special"] += 1
                         continue
-                    if max_size and entry.stat(follow_symlinks=False).st_size > max_size:
-                        size, magic, digest = _corpus_file(dfd, real, entry.name, 0)
-                    else:
-                        size, magic, digest = _corpus_file(dfd, real, entry.name, budget)
+                    over = bool(max_size) and entry.stat(follow_symlinks=False).st_size > max_size
+                    size, magic, digest, ident = _corpus_file(folder, entry.name,
+                                                              0 if over else budget)
+                except _LinkedFile:
+                    out["links"] += 1
+                    continue
                 except OSError:
                     out["unreadable"] += 1
                     continue
@@ -1077,13 +1132,10 @@ def _scan_corpus(real: str, corpus_dir: str, max_size: int = 0) -> Dict[str, Any
                         out["unhashed_bytes"] += size
                 else:
                     budget -= size
-                out["files"].append((entry.name, size, magic, digest))
+                out["files"].append((entry.name, size, magic, digest, ident))
     except OSError as e:
-        raise ToolError(f"cannot list the corpus folder {corpus_dir}: {e.strerror or e}. Check "
-                        "that the analyst can read it.") from e
-    finally:
-        if dfd is not None:
-            os.close(dfd)
+        raise ToolError(f"cannot list the corpus folder {folder.shown}: {e.strerror or e}. "
+                        "Check that the analyst can read it.") from e
     return out
 
 
@@ -1091,8 +1143,8 @@ def _scan_notes(scan: Dict[str, Any]) -> List[str]:
     """What a scan skipped or left out, said aloud."""
     skipped = []
     if scan["links"]:
-        skipped.append(f"{scan['links']} symbolic link(s), not followed (a link may point "
-                       "outside the corpus)")
+        skipped.append(f"{scan['links']} link(s), not followed (symbolic links, and files with "
+                       "other names: a link may point outside the corpus)")
     if scan["subdirs"]:
         skipped.append(f"{scan['subdirs']} subfolder(s), not walked (only the folder's own "
                        "files count)")
@@ -1113,6 +1165,15 @@ def _scan_notes(scan: Dict[str, Any]) -> List[str]:
     return notes
 
 
+def _failures(verb: str, failed: List[Tuple[str, str]]) -> List[str]:
+    """The files an apply step could not handle, said aloud (the first few by name)."""
+    if not failed:
+        return []
+    shown = "; ".join(f"{one_line(n, NAME_CAP)}: {why}" for n, why in failed[:5])
+    more = f" (and {len(failed) - 5} more)" if len(failed) > 5 else ""
+    return [f"⚠ {len(failed)} file(s) not {verb}: {shown}{more}."]
+
+
 @mcp.tool()
 @offload
 def corpus_stats(corpus_dir: str) -> str:
@@ -1121,22 +1182,24 @@ def corpus_stats(corpus_dir: str) -> str:
 
     corpus_dir: absolute path of the corpus folder, inside the project workspace, a folder in
     ReTrace's external_roots, or REFORGE_TARGET_ROOTS (a folder elsewhere is refused). Only the
-    folder's own files count: subfolders are not walked and symbolic links are not followed
-    (each is counted as skipped). At most 20000 entries are read and 256 MB hashed; past either
-    the answer says what it left out. Next: corpus_minimize to drop the duplicates."""
-    real = _confine_corpus(corpus_dir)
-    scan = _scan_corpus(real, corpus_dir)
+    folder's own files count: subfolders are not walked and links (symbolic, or a file with other
+    names) are not followed (each is counted as skipped). At most 20000 entries are read and
+    256 MB hashed; past either the answer says what it left out. Next: corpus_minimize to drop
+    the duplicates."""
+    real = _confine_folder(corpus_dir, "corpus folder")
+    with _Folder(real, corpus_dir, "corpus folder") as folder:
+        scan = _scan_corpus(folder)
     notes = _scan_notes(scan)
     files = scan["files"]
     if not files:
         return "\n".join([f"# Corpus: {corpus_dir}", "Empty corpus: no regular files."] + notes)
     hashes: Dict[str, List[str]] = defaultdict(list)
     magics: Counter[str] = Counter()
-    for name, _size, magic, digest in files:
+    for name, _size, magic, digest, _ident in files:
         magics[magic] += 1
         if digest is not None:
             hashes[digest].append(name)
-    sizes = sorted(size for _n, size, _m, _d in files)
+    sizes = sorted(f[1] for f in files)
     wasted = sum(len(v) - 1 for v in hashes.values() if len(v) > 1)
     unhashed = scan["unhashed"]
     lines = [f"# Corpus: {corpus_dir}",
@@ -1161,18 +1224,47 @@ def corpus_stats(corpus_dir: str) -> str:
     return _cap("\n".join(lines))
 
 
-def _copy_corpus_file(real: str, name: str, output_dir: str) -> None:
-    """Copy one corpus file's contents (no permission bits, so no executable is staged), read
-    through a descriptor that refuses a link and written without following one."""
-    src = os.open(os.path.join(real, name), _CORPUS_OPEN)
-    with os.fdopen(src, "rb") as fin:
-        if not stat.S_ISREG(os.fstat(fin.fileno()).st_mode):
-            raise OSError(f"{name} is not a regular file")
-        dst = os.open(os.path.join(output_dir, name),
-                      os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-                      | getattr(os, "O_BINARY", 0), 0o644)
-        with os.fdopen(dst, "wb") as fout:
-            shutil.copyfileobj(fin, fout, 1 << 20)
+def _copy_corpus_file(src: _Folder, dst: _Folder, name: str, ident: Tuple[int, int],
+                      allowance: int) -> int:
+    """Copy one corpus file's contents into the output folder; returns the bytes copied. Raises
+    OSError (with the reason) instead of writing when anything is off.
+
+    The source is opened through the corpus folder, refusing a link, and must still be the file
+    the scan hashed (device, inode) with one name. The destination is opened without following
+    a link and WITHOUT truncating, then checked: a regular file, not the source itself, with no
+    other name (a hard link would carry the write to its other name, possibly outside the
+    roots); only then is it truncated and written. No permission bits are copied, and an
+    existing destination loses its execute bits, so no executable is staged."""
+    with os.fdopen(src.open(name, _CORPUS_OPEN), "rb") as fin:
+        sst = os.fstat(fin.fileno())
+        if not stat.S_ISREG(sst.st_mode) or (sst.st_dev, sst.st_ino) != tuple(ident):
+            raise OSError("changed since it was read")
+        if sst.st_nlink > 1:
+            raise OSError("it has other names (a hard link)")
+        if sst.st_size > allowance:
+            raise OSError("past the copy cap for this call")
+        out_fd = dst.open(name, _OUTPUT_OPEN, 0o644)
+        with os.fdopen(out_fd, "wb") as fout:
+            dstat = os.fstat(fout.fileno())
+            if not stat.S_ISREG(dstat.st_mode):
+                raise OSError("the destination is not a regular file")
+            if (dstat.st_dev, dstat.st_ino) == (sst.st_dev, sst.st_ino):
+                raise OSError("the destination is the source file itself")
+            if dstat.st_nlink > 1:
+                raise OSError("the destination has other names (a hard link)")
+            if dstat.st_mode & 0o111 and hasattr(os, "fchmod"):
+                os.fchmod(fout.fileno(), stat.S_IMODE(dstat.st_mode) & ~0o111)
+            os.ftruncate(fout.fileno(), 0)
+            copied = 0
+            for chunk in iter(lambda: fin.read(1 << 20), b""):
+                copied += len(chunk)
+                if copied > sst.st_size:            # grew while being copied: stop at its size
+                    chunk = chunk[:len(chunk) - (copied - sst.st_size)]
+                    copied = sst.st_size
+                fout.write(chunk)
+                if copied >= sst.st_size:
+                    break
+            return copied
 
 
 @mcp.tool()
@@ -1183,62 +1275,88 @@ def corpus_minimize(corpus_dir: str, output_dir: str = "", max_size_kb: int = 0,
     Keeps the smallest file of each duplicate set, because smaller inputs run faster.
 
     dry_run=true (default) only reports what would change. Set output_dir to copy the minimized
-    corpus elsewhere instead of deleting in place. Both folders must be inside the project's
-    roots; symbolic links and subfolders are left alone, and the same caps as corpus_stats apply
-    (a file past the hashing budget is kept, never judged a duplicate)."""
+    corpus to another folder instead of deleting in place (not the corpus folder itself). Both
+    folders must be inside the project's roots; links (symbolic, or files with other names) and
+    subfolders are left alone, and the same caps as corpus_stats apply (a file past the hashing
+    budget is kept, never judged a duplicate); at most 1 GB is copied per call."""
     # Confined before ANY read, dry run included: listing and hashing a folder outside the
     # roots discloses it; changing files there copies /bin/sh into a target root for
     # triage_crash to run, or deletes files anywhere.
-    real = _confine_corpus(corpus_dir)
+    real = _confine_folder(corpus_dir, "corpus folder")
     if output_dir and not dry_run:
-        output_dir, refused = confine_path(output_dir, "output folder")
+        output_dir, refused = confine_path(output_dir, "output folder", "corpus")
         if refused:
             raise ToolError(refused)
     max_size = max(0, int(max_size_kb)) * 1024
-    scan = _scan_corpus(real, corpus_dir, max_size)
-    groups: Dict[str, List[Tuple[str, int]]] = defaultdict(list)
-    oversized, kept_unhashed = [], []
-    for name, size, _magic, digest in scan["files"]:
-        if max_size and size > max_size:
-            oversized.append(name)
-        elif digest is None:
-            kept_unhashed.append(name)
+    with _Folder(real, corpus_dir, "corpus folder") as folder:
+        scan = _scan_corpus(folder, max_size)
+        idents = {f[0]: f[4] for f in scan["files"]}
+        groups: Dict[str, List[Tuple[str, int]]] = defaultdict(list)
+        oversized, kept_unhashed = [], []
+        for name, size, _magic, digest, _ident in scan["files"]:
+            if max_size and size > max_size:
+                oversized.append(name)
+            elif digest is None:
+                kept_unhashed.append(name)
+            else:
+                groups[digest].append((name, size))
+        keep = [min(v, key=lambda e: (e[1], e[0]))[0] for v in groups.values()] + kept_unhashed
+        kept = set(keep)
+        drop = [n for v in groups.values() for n, _s in v if n not in kept] + oversized
+
+        lines = [f"# Corpus minimisation: {corpus_dir}",
+                 f"original: {len(scan['files'])}  |  to keep: {len(keep)}  |  "
+                 f"to discard: {len(drop)}"]
+        if oversized:
+            lines.append(f"  of which {len(oversized)} over {max_size_kb} KB")
+        lines += _scan_notes(scan)
+        if dry_run:
+            lines.append("\n**dry_run=true**: nothing was changed. "
+                         "Re-run with dry_run=false to apply.")
+            return _cap("\n".join(lines))
+
+        failed: List[Tuple[str, str]] = []
+        if output_dir:
+            try:
+                os.makedirs(output_dir, exist_ok=True)
+            except OSError as e:
+                raise ToolError(f"cannot create the output folder {output_dir}: "
+                                f"{e.strerror or e}. Nothing was copied.") from e
+            with _Folder(output_dir, output_dir, "output folder") as out:
+                # By file identity, after makedirs: a case variant, a link or another
+                # spelling of the corpus folder is the corpus folder.
+                if out.identity() == folder.identity():
+                    raise ToolError(f"refused: the output folder {output_dir} is the corpus "
+                                    "folder itself; copying into it would overwrite the files "
+                                    "being read. Nothing was copied. Name another folder, or "
+                                    "leave output_dir empty to delete the duplicates in place.")
+                copied = copied_bytes = 0
+                for name in keep:
+                    try:
+                        copied_bytes += _copy_corpus_file(
+                            folder, out, name, idents[name],
+                            CORPUS_MAX_COPY_BYTES - copied_bytes)
+                        copied += 1
+                    except OSError as e:
+                        failed.append((name, e.strerror or str(e)))
+            lines.append(f"\n✅ {copied} of {len(keep)} file(s) copied to {output_dir} "
+                         f"({copied_bytes / 1024 / 1024:.1f} MB). Originals untouched: the "
+                         "output folder is not the corpus folder, and no destination was a "
+                         "corpus file or a link to one.")
+            lines += _failures("copied", failed)
         else:
-            groups[digest].append((name, size))
-    keep = [min(v, key=lambda e: (e[1], e[0]))[0] for v in groups.values()] + kept_unhashed
-    kept = set(keep)
-    drop = [n for v in groups.values() for n, _s in v if n not in kept] + oversized
-
-    lines = [f"# Corpus minimisation: {corpus_dir}",
-             f"original: {len(scan['files'])}  |  to keep: {len(keep)}  |  "
-             f"to discard: {len(drop)}"]
-    if oversized:
-        lines.append(f"  of which {len(oversized)} over {max_size_kb} KB")
-    lines += _scan_notes(scan)
-    if dry_run:
-        lines.append("\n**dry_run=true**: nothing was changed. "
-                     "Re-run with dry_run=false to apply.")
-        return _cap("\n".join(lines))
-
-    if output_dir:
-        os.makedirs(output_dir, exist_ok=True)
-        copied = 0
-        for name in keep:
-            try:
-                _copy_corpus_file(real, name, output_dir)
-                copied += 1
-            except OSError:
-                pass
-        lines.append(f"\n✅ {copied} files copied to {output_dir} (originals untouched).")
-    else:
-        removed = 0
-        for name in drop:
-            try:
-                os.remove(os.path.join(real, name))
-                removed += 1
-            except OSError:
-                pass
-        lines.append(f"\n✅ {removed} file(s) removed from {corpus_dir}.")
+            removed = 0
+            for name in drop:
+                try:
+                    st = folder.lstat(name)
+                    if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != idents[name]:
+                        raise OSError("changed since it was read")
+                    folder.unlink(name)
+                    removed += 1
+                except OSError as e:
+                    failed.append((name, e.strerror or str(e)))
+            lines.append(f"\n✅ {removed} of {len(drop)} file(s) removed from {corpus_dir}.")
+            lines += _failures("removed", failed)
     return _cap("\n".join(lines))
 
 
@@ -1373,12 +1491,15 @@ def dedup_crashes(binary: str, crashes_dir: str, args_template: str = "@@",
     refused = refused or run_identity_refusal(binary, digest)
     if refused:
         raise ToolError(refused)
-    if not os.path.isdir(crashes_dir):
-        raise ToolError(f"directory not found: {crashes_dir}. Pass the absolute path of the "
-                        "crashes folder.")
+    # Confined before the existence check: a path outside the roots gets the refusal and
+    # nothing else, not "directory not found" (an existence oracle).
+    shown_dir = crashes_dir
     crashes_dir, refused = confine_path(crashes_dir, "crashes folder")
     if refused:
         raise ToolError(refused)
+    if not os.path.isdir(crashes_dir):
+        raise ToolError(f"directory not found: {shown_dir}. Pass the absolute path of the "
+                        "crashes folder.")
     refused = check_args_template(args_template)
     if refused:
         raise ToolError(refused)

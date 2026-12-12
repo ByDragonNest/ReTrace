@@ -862,7 +862,7 @@ def test_corpus_stats_follows_no_link_out_of_the_corpus(fuzz_server, target_root
     (corpus / "sub" / "deeper").write_bytes(b"not walked")
     out = _call(fuzz_server.corpus_stats, str(corpus))
     assert "files: 1  |  unique: 1" in out, out
-    assert "3 symbolic link(s), not followed" in out
+    assert "3 link(s), not followed" in out
     assert "1 subfolder(s), not walked" in out
     assert "53454352" not in out, "the linked file's magic was read"
 
@@ -924,7 +924,7 @@ def test_corpus_minimize_copies_no_link_target_into_a_root(fuzz_server, target_r
     (corpus / "link").symlink_to(outside / "secret")
     out = _call(fuzz_server.corpus_minimize, str(corpus))
     assert "original: 3  |  to keep: 2  |  to discard: 1" in out, out
-    assert "1 symbolic link(s), not followed" in out and "dry_run=true" in out
+    assert "1 link(s), not followed" in out and "dry_run=true" in out
     stage = target_root / "stage"
     _call(fuzz_server.corpus_minimize, str(corpus), str(stage), 0, False)
     assert sorted(p.name for p in stage.iterdir()) == ["a", "c"]
@@ -953,6 +953,128 @@ def test_the_corpus_tools_run_off_the_event_loop(fuzz_server):
     tools = fuzz_server.mcp._tool_manager
     for name in ("corpus_stats", "corpus_minimize", "triage_crash", "dedup_crashes"):
         assert asyncio.iscoroutinefunction(tools.get_tool(name).fn), name
+
+
+def _corpus_with_dupes(root):
+    corpus = root / "corpus"
+    corpus.mkdir()
+    (corpus / "a").write_bytes(b"same")
+    (corpus / "b").write_bytes(b"same")
+    (corpus / "c").write_bytes(b"other")
+    return corpus
+
+
+def _contents(folder):
+    return {p.name: p.read_bytes() for p in sorted(folder.iterdir()) if p.is_file()}
+
+
+def test_corpus_minimize_refuses_the_corpus_folder_as_its_output(fuzz_server, target_root):
+    """Review (data loss): output_dir equal to the corpus folder truncated the files it was
+    reading and still said "originals untouched"."""
+    corpus = _corpus_with_dupes(target_root)
+    before = _contents(corpus)
+    for same in (str(corpus), str(corpus) + "/", str(corpus / "." )):
+        out = _refused(fuzz_server.corpus_minimize, str(corpus), same, 0, False)
+        assert out.startswith("refused: the output folder") and "corpus folder itself" in out
+        assert _contents(corpus) == before
+
+
+def _case_insensitive(path) -> bool:
+    flipped = path.parent / path.name.swapcase()
+    return path.name != path.name.swapcase() and flipped.exists()
+
+
+def test_corpus_minimize_refuses_a_case_variant_of_the_corpus_folder(fuzz_server, target_root):
+    corpus = target_root / "Corpus"
+    corpus.mkdir()
+    (corpus / "a").write_bytes(b"same")
+    (corpus / "b").write_bytes(b"same")
+    if not _case_insensitive(corpus):
+        pytest.skip("case-sensitive file system")
+    before = _contents(corpus)
+    out = _refused(fuzz_server.corpus_minimize, str(corpus), str(target_root / "cORPUS"), 0,
+                   False)
+    assert "corpus folder itself" in out
+    assert _contents(corpus) == before
+
+
+def test_corpus_minimize_never_writes_through_a_hardlinked_destination(fuzz_server, target_root,
+                                                                     tmp_path):
+    """Review: a destination name hardlinked to a file outside the roots was truncated and
+    rewritten: a write outside confinement. It is refused, said aloud, and the file is intact."""
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    victim = outside / "victim"
+    victim.write_bytes(b"precious data outside the roots")
+    corpus = _corpus_with_dupes(target_root)
+    stage = target_root / "stage"
+    stage.mkdir()
+    os.link(victim, stage / "a")
+    out = _call(fuzz_server.corpus_minimize, str(corpus), str(stage), 0, False)
+    assert victim.read_bytes() == b"precious data outside the roots"
+    assert "1 of 2 file(s) copied" in out, out
+    assert "1 file(s) not copied: a: the destination has other names (a hard link)" in out
+    assert (stage / "c").read_bytes() == b"other"
+
+
+def test_corpus_minimize_takes_the_exec_bit_off_an_overwritten_file(fuzz_server, target_root):
+    corpus = _corpus_with_dupes(target_root)
+    stage = target_root / "stage"
+    stage.mkdir()
+    (stage / "c").write_bytes(b"\x7fELF an old executable")
+    (stage / "c").chmod(0o755)
+    _call(fuzz_server.corpus_minimize, str(corpus), str(stage), 0, False)
+    assert (stage / "c").read_bytes() == b"other"
+    assert not os.access(stage / "c", os.X_OK)
+
+
+def test_corpus_files_with_other_names_are_skipped_as_links(fuzz_server, target_root, tmp_path):
+    """H1: a corpus file hardlinked to a file outside the roots is neither read, nor copied,
+    nor removed: it is counted with the links."""
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    secret = outside / "secret"
+    secret.write_bytes(b"same")                         # a duplicate of a and b, by content
+    corpus = _corpus_with_dupes(target_root)
+    os.link(secret, corpus / "z-linked")
+    out = _call(fuzz_server.corpus_stats, str(corpus))
+    assert "files: 3  |  unique: 2  |  exact duplicates: 1" in out and "1 link(s)" in out
+    out = _call(fuzz_server.corpus_minimize, str(corpus))
+    assert "original: 3" in out and "1 link(s)" in out
+    stage = target_root / "stage"
+    _call(fuzz_server.corpus_minimize, str(corpus), str(stage), 0, False)
+    assert "z-linked" not in _contents(stage)
+    _call(fuzz_server.corpus_minimize, str(corpus), "", 0, False)
+    assert (corpus / "z-linked").exists() and secret.read_bytes() == b"same"
+
+
+def test_corpus_minimize_caps_the_bytes_copied_and_reports_failures(fuzz_server, target_root,
+                                                                   monkeypatch):
+    corpus = target_root / "corpus"
+    corpus.mkdir()
+    for name in ("a", "b", "c"):
+        (corpus / name).write_bytes(name.encode() * 100)
+    monkeypatch.setattr(fuzz_server, "CORPUS_MAX_COPY_BYTES", 250)
+    out = _call(fuzz_server.corpus_minimize, str(corpus), str(target_root / "stage"), 0, False)
+    assert "2 of 3 file(s) copied" in out and "past the copy cap" in out, out
+
+    def deny(self, name):
+        raise PermissionError(13, "Permission denied")
+
+    (corpus / "d").write_bytes(b"a" * 100)              # a duplicate of a
+    monkeypatch.setattr(fuzz_server._Folder, "unlink", deny)
+    out = _call(fuzz_server.corpus_minimize, str(corpus), "", 0, False)
+    assert "0 of 1 file(s) removed" in out and "1 file(s) not removed" in out, out
+    assert "Permission denied" in out
+
+
+def test_dedup_refuses_a_folder_outside_the_roots_before_saying_it_is_missing(
+        fuzz_server, target_root, tmp_path):
+    """No existence oracle: a missing folder outside the roots gets the refusal."""
+    out = _refused(fuzz_server.dedup_crashes, str(target_root / "parser"),
+                   str(tmp_path / "does-not-exist"))
+    assert out.startswith("refused: crashes folder")
+    assert fuzz_server.ran == []
 
 
 def test_corpus_stats_on_an_empty_folder(fuzz_server, target_root):
