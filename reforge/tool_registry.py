@@ -5,11 +5,14 @@ Three layers, in decreasing precision:
   2. Keyword search: terms scored on name (×4), tags (×2), description (×1).
   3. Structural filters: risk_class whitelist, phase-aware tag boost, cost penalty.
 
-Server metadata (tags, cost) flows from mcp.servers.json -> ToolInfo -> here. The risk class does
-NOT: the catalogue's `risk_class` is one hint for a whole server, and filtering or listing on it
-told the model that `x64dbg__MemoryWrite` or `sbom__cve_lookup` was whatever the server's hint
-said. The filter and the listing use the class the gateway enforces (`policy.resolve_risk`: the
-manifest, raised by the name heuristic), and a tool the gateway refuses is not offered at all.
+Tags and cost flow from mcp.servers.json and the manifests -> `mcp_host.tool_meta` -> ToolInfo ->
+here: a tool's own manifest `tags` and `cost` where declared, its server's otherwise. Per-tool
+tags matter for ranking: with the server's whole topic list on every tool, a tag hit (x2) cannot
+tell `list_functions` from `find_dangerous_imports`. The risk class does NOT: the catalogue's
+`risk_class` is one hint for a whole server, and filtering or listing on it told the model that
+`x64dbg__MemoryWrite` or `sbom__cve_lookup` was whatever the server's hint said. The filter and
+the listing use the class the gateway enforces (`policy.resolve_risk`: the manifest, raised by
+the name heuristic), and a tool the gateway refuses is not offered at all.
 
 Phase-aware ranking uses the workflow module: recommended tools for the current phase get a score
 bonus so the agent naturally picks the right tools at the right time without being told explicitly.
@@ -252,5 +255,6 @@ class ToolRegistry:
         return [{"qualified": q, "server": i.server, "name": i.name,
                  "risk_class": self.risk_class(q), "catalogue_hint": i.risk_class,
                  "cost": i.cost, "tags": i.tags,
+                 "server_tags": getattr(i, "server_tags", i.tags),
                  "description": self._desc.get(q, "")[:120]}
                 for q, i in self._info.items()]

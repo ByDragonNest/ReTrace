@@ -10,8 +10,7 @@
     {
       "name": "binary_diff",
       "risk_class": "safe_read",
-      "capability": "Security diff between two versions of a binary (A=old, B=new): changes in mitigations,",
-      "cost": "medium"
+      "capability": "Security diff between two versions of a binary (A=old, B=new): changes in mitigations,"
     }
   ]
 }

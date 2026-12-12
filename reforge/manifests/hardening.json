@@ -10,8 +10,7 @@
     {
       "name": "hardening_audit",
       "risk_class": "safe_read",
-      "capability": "Audit a PE or ELF binary for exploit mitigations (DEP/NX, ASLR/PIE, stack canary/GS,",
-      "cost": "medium"
+      "capability": "Audit a PE or ELF binary for exploit mitigations (DEP/NX, ASLR/PIE, stack canary/GS,"
     }
   ]
 }

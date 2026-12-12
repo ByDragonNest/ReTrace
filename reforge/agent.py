@@ -734,12 +734,19 @@ def resolve_mode_tools(registry: ToolRegistry, mode: str | None, *, session: Ses
         pick = next((q for q in hits(exact)
                      if q.partition("__")[2] == exact and eligible(q)), None)
         if pick is None and meta:
+            # The SERVER's tags (what kind of server it is), not the tool's own search topics.
             pick = next((q for q in hits(query)
-                         if tag in [str(t).lower() for t in (meta.get(q) or {}).get("tags") or []]
+                         if tag in [str(t).lower() for t in _server_tags(meta.get(q) or {})]
                          and eligible(q)), None)
         if pick:
             out.append(pick)
     return out
+
+
+def _server_tags(row: Dict[str, Any]) -> List[Any]:
+    """The catalogue tags of a tool's server from a `ToolRegistry.metadata_summary` row; a
+    registry that reports no `server_tags` has only the server's, under `tags`."""
+    return list(row.get("server_tags", row.get("tags")) or [])
 
 
 def _full_meta(session: Session, registry: "ToolRegistry | None" = None) -> List[Dict[str, Any]]:

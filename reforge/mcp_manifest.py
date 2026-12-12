@@ -25,10 +25,11 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 log = logging.getLogger("reforge.mcp_manifest")
 
@@ -40,6 +41,14 @@ MAX_TOOL_TIMEOUT_SECONDS = 1800
 
 #: Ordered least to most dangerous. The order is what makes "take the higher of the two" meaningful.
 RISK_ORDER = ["safe_read", "sensitive_read", "network", "dynamic_execution", "write_or_patch"]
+#: What a tool's `cost` may say (`ToolInfo.cost`; `ToolRegistry.search` ranks `slow` lower).
+TOOL_COSTS = ("fast", "medium", "high", "slow")
+#: A per-tool search tag: a short lowercase word or snake_case phrase (`sink`, `dll_hijack`).
+#: `ToolRegistry.search` matches query words inside the joined tags and `describe` shows the
+#: first four to the model, so a tag is a topic, never a sentence.
+TAG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+#: The most tags one tool may declare: past this a tag stops meaning anything for ranking.
+MAX_TOOL_TAGS = 8
 
 
 #: What a class string nobody recognises resolves to. Running the target is the one class that
@@ -96,7 +105,20 @@ class ToolDeclaration(BaseModel):
     name: str = Field(min_length=1)
     risk_class: str = Field(description="One of RISK_ORDER.")
     capability: str = Field("", description="What it does, in one line, for the approval card.")
-    cost: str = Field("medium", description="fast | medium | slow | high")
+    cost: Optional[str] = Field(
+        None,
+        description="fast | medium | high | slow, for this tool only. The host gives it to the "
+                    "tool in place of the server's catalogue `cost` (`mcp_host.tool_meta`), and "
+                    "search ranks a `slow` tool lower. Omit it to inherit the server's: declare "
+                    "it only for a tool whose honest running time differs from its server's.")
+    tags: List[str] = Field(
+        default_factory=list,
+        description="Search topics for this tool only, most telling first (`describe` shows four). "
+                    "Declared, they replace the server's catalogue `tags` for this tool "
+                    "(`mcp_host.tool_meta`): search ranks a tag hit x2, so a server's whole topic "
+                    "list on every tool lets `list_functions` outrank `find_dangerous_imports` "
+                    "for \"list imports\". Name what the tool finds on the vulnerability path "
+                    "(`sink`, `ioctl`, `dll_hijack`), not words its name already carries twice.")
     input_schema: Optional[Dict[str, Any]] = None
     output_schema: Optional[Dict[str, Any]] = Field(
         None,
@@ -157,6 +179,25 @@ class ToolDeclaration(BaseModel):
         description="The output lists things across the whole machine (a process list): lines "
                     "naming another project's files are left out before the model, the evidence "
                     "or the log sees them.")
+
+    @field_validator("cost")
+    @classmethod
+    def _known_cost(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None and value not in TOOL_COSTS:
+            raise ValueError(f"cost must be one of {', '.join(TOOL_COSTS)}, not {value!r}")
+        return value
+
+    @field_validator("tags")
+    @classmethod
+    def _short_tags(cls, value: List[str]) -> List[str]:
+        if len(value) > MAX_TOOL_TAGS:
+            raise ValueError(f"at most {MAX_TOOL_TAGS} tags per tool, not {len(value)}")
+        bad = [t for t in value if not TAG_RE.fullmatch(str(t))]
+        if bad:
+            raise ValueError(f"tags must be short lowercase topics ({TAG_RE.pattern}): {bad}")
+        if len(set(value)) != len(value):
+            raise ValueError(f"duplicate tags: {value}")
+        return value
 
 
 class ServerManifest(BaseModel):

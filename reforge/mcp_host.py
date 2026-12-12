@@ -525,6 +525,38 @@ def bundled_script(spec: Dict[str, Any]) -> str:
     return real
 
 
+def tool_meta(server: str, tool: str,
+              server_meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """The metadata the host gives one tool: its server's catalogue entry (`server_meta`, from
+    mcp.servers.json), with the tool's own `tags` and `cost` from the server's manifest wherever
+    the manifest declares them (`mcp_manifest.ToolDeclaration`). The one place that merge is
+    made: `_Connection` builds every `ToolInfo` from it and `evals.catalog_sync` renders the eval
+    catalogues from it, so a taped run ranks and describes tools as the product does.
+
+    Only `tags` and `cost` are taken per tool. The `risk_class` stays the server's catalogue
+    hint: the manifest is already what the gateway enforces (`policy.resolve_risk` ignores the
+    hint for a manifested server), and the hint is what an unmanifested server is judged from.
+    The server's own tags stay available as `server_tags`: they say what kind of server this is
+    (a decompiler, a debugger), which the mode preload (`agent.resolve_mode_tools`) relies on.
+    A manifest that cannot be read declares nothing: the server's values stand."""
+    meta = dict(server_meta or {})
+    server_tags = [str(t) for t in (meta.get("tags") or [])]
+    meta["server_tags"] = server_tags
+    try:
+        from . import mcp_manifest
+
+        manifest = mcp_manifest.registry().get(server)
+        declared = manifest.tool(tool) if manifest is not None else None
+    except Exception:  # noqa: BLE001 - an unreadable manifest declares nothing
+        declared = None
+    if declared is not None:
+        if declared.tags:
+            meta["tags"] = list(declared.tags)
+        if declared.cost:
+            meta["cost"] = declared.cost
+    return meta
+
+
 class ToolInfo:
     def __init__(self, server: str, name: str, description: str, schema: Dict[str, Any],
                  server_meta: Optional[Dict[str, Any]] = None):
@@ -538,12 +570,17 @@ class ToolInfo:
         #: every value instead).
         self.schema_declared = bool(schema)
         m = server_meta or {}
-        self.tags: List[str] = m.get("tags") or []           # topic tags from mcp.servers.json
+        # Topic tags: the tool's own from its manifest, else its server's from mcp.servers.json
+        # (`tool_meta` makes that choice; a bare server entry here means the server's).
+        self.tags: List[str] = list(m.get("tags") or [])
+        # The server's catalogue tags, whatever the tool's own are: what kind of server it is.
+        self.server_tags: List[str] = list(m.get("server_tags", m.get("tags")) or [])
         # The CATALOGUE HINT, one class for the whole server, from mcp.servers.json. It is an
         # input to `policy.resolve_risk`, never the class itself: what the gateway enforces is
         # the resolved class (the manifest, raised by the name heuristic; see tool_registry).
         self.risk_class: str = m.get("risk_class") or "safe_read"
-        self.cost: str = m.get("cost") or "medium"           # fast | medium | high | slow
+        # fast | medium | high | slow: the tool's own from its manifest, else its server's.
+        self.cost: str = m.get("cost") or "medium"
 
 
 class ServerStopped(ConnectionError):
@@ -642,7 +679,7 @@ class _Connection:
                     for t in listed.tools:
                         schema = getattr(t, "inputSchema", None) or {"type": "object", "properties": {}}
                         info = ToolInfo(self.name, t.name, t.description or "", schema,
-                                       server_meta=self.spec)
+                                       server_meta=tool_meta(self.name, t.name, self.spec))
                         self.tools[info.qualified] = info
                     self._session = session
                     self._ready.set()

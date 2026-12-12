@@ -11,7 +11,6 @@
       "name": "build_cfg",
       "risk_class": "safe_read",
       "capability": "Builds and caches the call graph of a binary with angr (minutes); every other reach tool answers from it.",
-      "cost": "medium",
       "timeout_seconds": 900,
       "max_output_chars": 14000,
       "input_schema": {
@@ -42,7 +41,6 @@
       "name": "clear_cache",
       "risk_class": "safe_read",
       "capability": "Drops the cached call graphs, so the next build reads the file again.",
-      "cost": "medium",
       "max_output_chars": 14000,
       "input_schema": {
         "properties": {},
@@ -54,7 +52,6 @@
       "name": "find_input_to_sink_flow",
       "risk_class": "safe_read",
       "capability": "Lists functions that call both an input source and a sink, and call chains between their callers (a heuristic, not taint analysis).",
-      "cost": "medium",
       "max_output_chars": 14000,
       "input_schema": {
         "properties": {
@@ -102,7 +99,6 @@
       "name": "function_callers",
       "risk_class": "safe_read",
       "capability": "Lists the direct callers of a function in the cached call graph.",
-      "cost": "medium",
       "max_output_chars": 14000,
       "input_schema": {
         "properties": {
@@ -150,7 +146,6 @@
       "name": "paths_to_address",
       "risk_class": "safe_read",
       "capability": "Lists the call chains from an entry point or export to the function at an address.",
-      "cost": "medium",
       "max_output_chars": 14000,
       "input_schema": {
         "properties": {
@@ -197,7 +192,6 @@
       "name": "paths_to_sink",
       "risk_class": "safe_read",
       "capability": "Lists the call chains from an entry point or export to a named sink.",
-      "cost": "medium",
       "max_output_chars": 14000,
       "input_schema": {
         "properties": {
@@ -245,7 +239,6 @@
       "name": "reachable_sinks",
       "risk_class": "safe_read",
       "capability": "Lists which catalogued sinks the call graph reaches from the entry point or exports, and which it does not.",
-      "cost": "medium",
       "max_output_chars": 14000,
       "input_schema": {
         "properties": {

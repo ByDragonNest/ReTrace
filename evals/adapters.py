@@ -657,9 +657,11 @@ class TapedHost:
 
         self.tools: Dict[str, Any] = {}
         for t in catalog:
+            # The hint the live host gives (the server's catalogue class, `catalogue_hint`), not
+            # the tool's manifest class: `policy.resolve_risk` reads the manifest itself.
             info = ToolInfo(t["server"], t["name"], t.get("description", ""), t.get("schema"),
-                            {"risk_class": t.get("risk_class"), "tags": t.get("tags"),
-                             "cost": t.get("cost")})
+                            {"risk_class": t.get("catalogue_hint") or t.get("risk_class"),
+                             "tags": t.get("tags"), "cost": t.get("cost")})
             self.tools[info.qualified] = info
         self.entries = list(tape.get("calls") or [])
         self.calls: List[Dict[str, Any]] = []

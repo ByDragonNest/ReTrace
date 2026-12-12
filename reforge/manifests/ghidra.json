@@ -16,6 +16,13 @@
       "risk_class": "safe_read",
       "capability": "Decompiles the callers of a function.",
       "cost": "medium",
+      "tags": [
+        "decompile",
+        "callers",
+        "sink",
+        "call_site",
+        "dataflow"
+      ],
       "timeout_seconds": 240,
       "max_output_chars": 40000,
       "input_schema": {
@@ -56,6 +63,12 @@
       "risk_class": "safe_read",
       "capability": "Decompiles a function by name.",
       "cost": "fast",
+      "tags": [
+        "decompile",
+        "pseudocode",
+        "sink",
+        "bounds_check"
+      ],
       "max_output_chars": 40000,
       "input_schema": {
         "properties": {
@@ -79,6 +92,12 @@
       "risk_class": "safe_read",
       "capability": "Decompiles the function at an address.",
       "cost": "fast",
+      "tags": [
+        "decompile",
+        "pseudocode",
+        "call_site",
+        "address"
+      ],
       "max_output_chars": 40000,
       "input_schema": {
         "properties": {
@@ -101,43 +120,77 @@
       "name": "disassemble_function",
       "risk_class": "safe_read",
       "capability": "Disassembles the function at an address.",
-      "cost": "fast"
+      "cost": "fast",
+      "tags": [
+        "disassemble",
+        "assembly",
+        "instructions"
+      ]
     },
     {
       "name": "find_dangerous_imports",
       "risk_class": "safe_read",
       "capability": "Lists imported functions the sink catalogue knows, each tagged with its class (and CWE for the engine's sinks), then the input sources.",
-      "cost": "fast"
+      "cost": "fast",
+      "tags": [
+        "imports",
+        "sink",
+        "dangerous_api",
+        "cwe",
+        "attack_surface"
+      ]
     },
     {
       "name": "get_current_address",
       "risk_class": "safe_read",
       "capability": "Returns the address selected in the Ghidra UI.",
-      "cost": "fast"
+      "cost": "fast",
+      "tags": [
+        "gui_selection",
+        "address"
+      ]
     },
     {
       "name": "get_current_function",
       "risk_class": "safe_read",
       "capability": "Returns the function selected in the Ghidra UI.",
-      "cost": "fast"
+      "cost": "fast",
+      "tags": [
+        "gui_selection",
+        "functions"
+      ]
     },
     {
       "name": "get_function_by_address",
       "risk_class": "safe_read",
       "capability": "Returns the function containing an address.",
-      "cost": "fast"
+      "cost": "fast",
+      "tags": [
+        "functions",
+        "address"
+      ]
     },
     {
       "name": "get_function_xrefs",
       "risk_class": "safe_read",
       "capability": "Lists the references to a function.",
-      "cost": "fast"
+      "cost": "fast",
+      "tags": [
+        "xref",
+        "callers",
+        "by_name"
+      ]
     },
     {
       "name": "get_xrefs_from",
       "risk_class": "safe_read",
       "capability": "Lists the references from an address.",
       "cost": "fast",
+      "tags": [
+        "xref",
+        "callees",
+        "sink"
+      ],
       "max_output_chars": 40000,
       "input_schema": {
         "properties": {
@@ -177,6 +230,12 @@
       "risk_class": "safe_read",
       "capability": "Lists the references to an address.",
       "cost": "fast",
+      "tags": [
+        "xref",
+        "references",
+        "callers",
+        "sink"
+      ],
       "max_output_chars": 40000,
       "input_schema": {
         "properties": {
@@ -215,25 +274,45 @@
       "name": "list_classes",
       "risk_class": "safe_read",
       "capability": "Lists the classes and namespaces of the program.",
-      "cost": "fast"
+      "cost": "fast",
+      "tags": [
+        "classes",
+        "namespaces",
+        "symbols"
+      ]
     },
     {
       "name": "list_data_items",
       "risk_class": "safe_read",
       "capability": "Lists defined data items.",
-      "cost": "fast"
+      "cost": "fast",
+      "tags": [
+        "data",
+        "globals",
+        "labels"
+      ]
     },
     {
       "name": "list_exports",
       "risk_class": "safe_read",
       "capability": "Lists the exported symbols of the program loaded in Ghidra.",
-      "cost": "fast"
+      "cost": "fast",
+      "tags": [
+        "exports",
+        "entry_point",
+        "attack_surface"
+      ]
     },
     {
       "name": "list_functions",
       "risk_class": "safe_read",
       "capability": "Lists the functions of the program.",
       "cost": "fast",
+      "tags": [
+        "functions",
+        "symbols",
+        "orient"
+      ],
       "max_output_chars": 40000,
       "input_schema": {
         "properties": {
@@ -263,6 +342,12 @@
       "risk_class": "safe_read",
       "capability": "Lists the imported symbols of the program.",
       "cost": "fast",
+      "tags": [
+        "imports",
+        "api",
+        "sink",
+        "static"
+      ],
       "max_output_chars": 40000,
       "input_schema": {
         "properties": {
@@ -291,85 +376,148 @@
       "name": "list_methods",
       "risk_class": "safe_read",
       "capability": "Lists function names, paginated.",
-      "cost": "fast"
+      "cost": "fast",
+      "tags": [
+        "functions",
+        "symbols"
+      ]
     },
     {
       "name": "list_namespaces",
       "risk_class": "safe_read",
       "capability": "Lists non-global namespaces.",
-      "cost": "fast"
+      "cost": "fast",
+      "tags": [
+        "namespaces",
+        "symbols"
+      ]
     },
     {
       "name": "list_segments",
       "risk_class": "safe_read",
       "capability": "Lists the memory segments of the program.",
-      "cost": "fast"
+      "cost": "fast",
+      "tags": [
+        "segments",
+        "sections",
+        "memory_layout"
+      ]
     },
     {
       "name": "list_strings",
       "risk_class": "safe_read",
       "capability": "Lists defined strings, optionally filtered.",
-      "cost": "fast"
+      "cost": "fast",
+      "tags": [
+        "strings",
+        "hardcoded",
+        "static"
+      ]
     },
     {
       "name": "rename_data",
       "risk_class": "write_or_patch",
       "capability": "Modifies the Ghidra project database (names, comments, types); never the target file.",
-      "cost": "fast"
+      "cost": "fast",
+      "tags": [
+        "annotate",
+        "rename"
+      ]
     },
     {
       "name": "rename_function",
       "risk_class": "write_or_patch",
       "capability": "Modifies the Ghidra project database (names, comments, types); never the target file.",
-      "cost": "fast"
+      "cost": "fast",
+      "tags": [
+        "annotate",
+        "rename"
+      ]
     },
     {
       "name": "rename_function_by_address",
       "risk_class": "write_or_patch",
       "capability": "Modifies the Ghidra project database (names, comments, types); never the target file.",
-      "cost": "fast"
+      "cost": "fast",
+      "tags": [
+        "annotate",
+        "rename"
+      ]
     },
     {
       "name": "rename_variable",
       "risk_class": "write_or_patch",
       "capability": "Modifies the Ghidra project database (names, comments, types); never the target file.",
-      "cost": "fast"
+      "cost": "fast",
+      "tags": [
+        "annotate",
+        "rename"
+      ]
     },
     {
       "name": "search_functions_by_name",
       "risk_class": "safe_read",
       "capability": "Searches functions by a substring of their name.",
-      "cost": "fast"
+      "cost": "fast",
+      "tags": [
+        "functions",
+        "symbols",
+        "find"
+      ]
     },
     {
       "name": "set_decompiler_comment",
       "risk_class": "write_or_patch",
       "capability": "Modifies the Ghidra project database (names, comments, types); never the target file.",
-      "cost": "fast"
+      "cost": "fast",
+      "tags": [
+        "annotate",
+        "comment"
+      ]
     },
     {
       "name": "set_disassembly_comment",
       "risk_class": "write_or_patch",
       "capability": "Modifies the Ghidra project database (names, comments, types); never the target file.",
-      "cost": "fast"
+      "cost": "fast",
+      "tags": [
+        "annotate",
+        "comment"
+      ]
     },
     {
       "name": "set_function_prototype",
       "risk_class": "write_or_patch",
       "capability": "Modifies the Ghidra project database (names, comments, types); never the target file.",
-      "cost": "fast"
+      "cost": "fast",
+      "tags": [
+        "annotate",
+        "types"
+      ]
     },
     {
       "name": "set_local_variable_type",
       "risk_class": "write_or_patch",
       "capability": "Modifies the Ghidra project database (names, comments, types); never the target file.",
-      "cost": "fast"
+      "cost": "fast",
+      "tags": [
+        "annotate",
+        "types"
+      ]
     },
     {
       "name": "string_uses",
       "risk_class": "safe_read",
       "capability": "Lists the code that references a string.",
       "cost": "medium",
+      "tags": [
+        "strings",
+        "xref",
+        "references",
+        "hardcoded",
+        "credentials",
+        "format_string"
+      ],
       "timeout_seconds": 240,
       "max_output_chars": 40000,
       "input_schema": {
