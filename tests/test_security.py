@@ -291,7 +291,7 @@ def test_validate_flags_unvalidated_and_missing_location():
         investigation_log = [{"tool": "t", "result_preview": "…(output truncated)"}]
     warns = fx.validate(S())
     msgs = " ".join(w["msg"].lower() for w in warns)
-    assert "unvalidated hypotheses" in msgs
+    assert "1 unvalidated hypothesis: confirm or reject it" in msgs
     assert "no linked evidence" in msgs
     assert "precise location" in msgs
     assert "truncat" in msgs

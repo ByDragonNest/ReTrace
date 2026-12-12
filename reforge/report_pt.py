@@ -32,8 +32,9 @@ fill-in template (same structure, placeholder values) is produced by `template()
 """
 import json
 import re as _re
+import threading
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import findings as fx
@@ -1338,7 +1339,8 @@ def _authority_sentences(rv: Dict[str, Any]) -> List[str]:
     return [" ".join(L), ""]
 
 
-def _executive_summary(session: Session, app_name: str, rv: Dict[str, Any]) -> List[str]:
+def _executive_summary(session: Session, app_name: str, rv: Dict[str, Any],
+                       cov: Optional[Dict[str, Any]] = None) -> List[str]:
     c = rv["counts"]
     sev = rv["severity"]
     L = [
@@ -1361,7 +1363,7 @@ def _executive_summary(session: Session, app_name: str, rv: Dict[str, Any]) -> L
         L += [f"- {_limit_sentence(gap)}" for gap in rv["coverage_limits"]] + [""]
     # Tools a run did not have and runtime checks that did not run (`analysis_coverage`):
     # stated here, where a reader decides how far the result goes, and listed in Appendix C.
-    scope = scope_summary(analysis_coverage(session))
+    scope = scope_summary(cov if cov is not None else analysis_coverage(session))
     if scope:
         L += [f"**Scope limits.** {scope} Appendix C lists each limit.", ""]
     L += _authority_sentences(rv)
@@ -2461,7 +2463,8 @@ def _cited_excerpts(evs: List[Dict[str, Any]], rv: Dict[str, Any]) -> List[str]:
     return L
 
 
-def _appendices(session: Session, rv: Dict[str, Any]) -> List[str]:
+def _appendices(session: Session, rv: Dict[str, Any],
+                cov: Optional[Dict[str, Any]] = None) -> List[str]:
     none_tool = "No tool calls recorded."
     none_ev = "No evidence recorded."
     none_warn = "No validation warnings."
@@ -2501,14 +2504,41 @@ def _appendices(session: Session, rv: Dict[str, Any]) -> List[str]:
                   " not cited by any finding in this report and not listed here; the raw export "
                   "lists every record."]
     L += ["", f"### {T['appC']}", ""]
-    L += _coverage_lines(analysis_coverage(session))
+    L += _coverage_lines(cov if cov is not None else analysis_coverage(session))
     warns = _validation_warnings(session, rv)
     if warns:
         # The messages quote finding titles: neutralised like any prose the report did not write.
-        L += [f"- {'⚠️' if w['level'] == 'warn' else 'ℹ️'} {_neutral(w['msg'])}" for w in warns]
+        # In the client's wording: the analyst's advice ("confirm or reject them before
+        # delivering") stays in the analyst's views.
+        L += [f"- {'⚠️' if w['level'] == 'warn' else 'ℹ️'} {_neutral(_client_warning(w))}"
+              for w in warns]
     else:
         L.append(none_warn)
     return L + [""]
+
+
+#: The tail of a `findings.validate` message that is advice to the analyst, by kind, and what a
+#: client deliverable prints instead.
+_CLIENT_WARNING_TAIL = {
+    "single_source": (": consider independent corroboration.", "."),
+    "truncated": (": a manual review may be needed.",
+                  ": the part that was cut may not have been examined."),
+}
+
+
+def _client_warning(w: Dict[str, Any]) -> str:
+    """A `findings.validate` warning as a client deliverable prints it: a statement of the
+    assessment's state, without the analyst's advice (what to do before delivering)."""
+    kind = w.get("kind")
+    msg = str(w.get("msg") or "")
+    if kind == "unvalidated":
+        n = int(w.get("count") or 0)
+        return ("1 hypothesis remains unvalidated." if n == 1 else
+                f"{n} hypotheses remain unvalidated.")
+    tail = _CLIENT_WARNING_TAIL.get(str(kind or ""))
+    if tail and msg.endswith(tail[0]):
+        return msg[:-len(tail[0])] + tail[1]
+    return msg
 
 
 #: Role reports a project keeps (`Session.to_dict`): with this many on record, earlier ones may
@@ -2550,6 +2580,8 @@ SERVER_PURPOSE = {
     "winsec": "Windows permission checks", "procmon": "process-monitor analysis",
     "tshark": "network-capture analysis",
 }
+#: The servers whose purpose is a plural noun phrase (`_server_plural`).
+PLURAL_PURPOSE = frozenset(k for k, v in SERVER_PURPOSE.items() if v.endswith("checks"))
 #: A server state in words (`team.server_report`).
 _STATE_WORDS = {"offline": "offline", "degraded": "degraded",
                 "disabled": "disabled", "not_configured": "not configured"}
@@ -2566,6 +2598,12 @@ def _server_label(server: Any) -> str:
     name = disarm_emphasis(_re.sub(r"[^A-Za-z0-9_.:-]", "", str(server or ""))[:40]) or "?"
     purpose = SERVER_PURPOSE.get(str(server or ""))
     return f"{purpose} ({name})" if purpose else f"the `{name}` tool"
+
+
+def _server_plural(server: Any) -> bool:
+    """Whether `_server_label(server)` is a plural noun phrase ("Windows permission checks
+    (winsec)"), so a sentence that opens with it takes "were" and "they", not "was" and "it"."""
+    return str(server or "") in PLURAL_PURPOSE
 
 
 #: Why a call that needed the operator's approval did not run, read from the investigation log
@@ -2650,17 +2688,58 @@ def _runs_target(tool: str) -> bool:
         return True
 
 
-def _gated_not_run(log: List[Any]) -> List[Dict[str, Any]]:
+#: Projects whose log argument digests are kept (least recently used first out).
+ARGS_MEMO_MAX = 16
+#: Per project, by log position: (the entry, its `args` object, the digest of its arguments).
+_ARGS_MEMO: "OrderedDict[str, List[Tuple[Any, Any, str]]]" = OrderedDict()
+_ARGS_LOCK = threading.Lock()
+
+
+def _log_args_keys(pid: str, log: List[Any]) -> List[str]:
+    """`_args_key` of every entry of `log`, by position, reusing the digest computed on an
+    earlier call for the SAME entry object holding the SAME `args` object (identity, not
+    equality: the memo holds both, so an identity cannot be reused by another object). A log
+    entry is written once by `Session.log_tool` and never rewritten; a `_Snapshot` copies the
+    list, not its entries, so its reads hit too. A replaced log (a reload) or a new entry is
+    hashed afresh. Without a project id nothing is kept."""
+    with _ARGS_LOCK:
+        cached = _ARGS_MEMO.get(pid) if pid else None
+    cached = cached or []
+    fresh: List[Tuple[Any, Any, str]] = []
+    for i, entry in enumerate(log):
+        args = entry.get("args") if isinstance(entry, dict) else None
+        if i < len(cached) and cached[i][0] is entry and cached[i][1] is args:
+            fresh.append(cached[i])
+        else:
+            fresh.append((entry, args, _args_key(args) if isinstance(entry, dict) else ""))
+    if pid:
+        with _ARGS_LOCK:
+            _ARGS_MEMO[pid] = fresh
+            _ARGS_MEMO.move_to_end(pid)
+            while len(_ARGS_MEMO) > ARGS_MEMO_MAX:
+                _ARGS_MEMO.popitem(last=False)
+    return [d for _e, _a, d in fresh]
+
+
+def forget_coverage(pid: str) -> None:
+    """Drop a project's kept log argument digests (the project was deleted)."""
+    with _ARGS_LOCK:
+        _ARGS_MEMO.pop(str(pid or ""), None)
+
+
+def _gated_not_run(log: List[Any], pid: str = "") -> List[Dict[str, Any]]:
     """Per tool, the distinct checks (tool and arguments) that needed the operator's approval
     and did not run, by the outcome of their last attempt; a check that ran later, with the
     same arguments, is not counted. A harness's posting (`produced_by`) and pasted output are
     not ReTrace's approval flow: a writer's `approved: false` there says nothing about the
     operator, so they count neither way."""
     last: Dict[Tuple[str, str], str] = {}
-    for entry in log or []:
+    log = list(log or [])
+    digests = _log_args_keys(pid, log)
+    for entry, digest in zip(log, digests):
         if not isinstance(entry, dict) or entry.get("produced_by") or entry.get("pasted"):
             continue
-        key = (str(entry.get("tool") or ""), _args_key(entry.get("args")))
+        key = (str(entry.get("tool") or ""), digest)
         outcome = _approval_outcome(entry)
         if outcome:
             last.pop(key, None)
@@ -2762,6 +2841,11 @@ def analysis_coverage(session) -> Dict[str, Any]:
     Approvals (`approvals_not_run`, `_gated_not_run`): per tool, the distinct checks that
     needed the operator's approval and did not run, by `APPROVAL_OUTCOMES` key, and whether
     the tool runs the target (`runs_target`: a runtime check).
+
+    The fold over the investigation log reuses each entry's argument digest
+    (`_log_args_keys`): the expensive part (about 10 ms at five thousand calls) is paid once
+    per logged call, and everything else is read from the project on every call, so the
+    coverage is never stale.
     """
     reports = [r for r in getattr(session, "role_reports", None) or [] if isinstance(r, dict)]
     try:
@@ -2797,7 +2881,8 @@ def analysis_coverage(session) -> Dict[str, Any]:
                 for m in getattr(session, "messages", None) or []))
         else:
             out["single_runs_unrecorded"] = any(ts < first for ts in calls)
-    out["approvals_not_run"] = _gated_not_run(getattr(session, "investigation_log", None))
+    out["approvals_not_run"] = _gated_not_run(getattr(session, "investigation_log", None),
+                                              str(getattr(session, "id", "") or ""))
     if not team_mode:
         return out
     try:
@@ -2895,10 +2980,13 @@ def _not_connected_line(s: Dict[str, Any], count_key: str, of_what: str,
     raw = s["reasons"] if handoff else _client_reasons(s["reasons"])
     reasons = "; ".join(_neutral(_clip(_one_line(x), 80)) for x in raw[:3]).rstrip(" .;:,")
     tool = _server_label(s["server"])
+    # Agreement: "Debugger (x64dbg) was ... What it ..."; "Windows permission checks (winsec)
+    # were ... What they ...".
+    was, it = ("were", "they") if _server_plural(s["server"]) else ("was", "it")
     total = s[count_key]
-    end = ("What it would have shown in that run is not covered." if s["not_connected"] == 1
-           else "What it would have shown in those runs is not covered.")
-    head = (f"- {tool[:1].upper() + tool[1:]} was not fully available during "
+    end = (f"What {it} would have shown in that run is not covered." if s["not_connected"] == 1
+           else f"What {it} would have shown in those runs is not covered.")
+    head = (f"- {tool[:1].upper() + tool[1:]} {was} not fully available during "
             f"{s['not_connected']} of {total} {'run' if total == 1 else 'runs'} of {of_what} "
             f"({states})")
     if not reasons:
@@ -3096,10 +3184,13 @@ def _deterministic(session: Session, enrichment: Any = None,
     view (`out["readiness"]`), so the report and its preview banner cannot disagree.
     """
     rv = report_view(session)
+    # The analysis coverage, read once: the executive summary's scope sentence, Appendix C and
+    # the readiness list's scope advice state the same limits.
+    cov = analysis_coverage(session)
     if out is not None:
         # Before the swap below: readiness names the STORED finding behind each entry.
         from . import readiness as _readiness
-        out["readiness"] = _readiness.compute(session, rv)
+        out["readiness"] = _readiness.compute(session, rv, coverage=cov)
     original = session.findings
     try:
         session.findings = rv["findings"]
@@ -3109,7 +3200,7 @@ def _deterministic(session: Session, enrichment: Any = None,
         L += _toc()
         L += _definitions()
         L += _classification()
-        L += _executive_summary(session, app, rv)
+        L += _executive_summary(session, app, rv, cov)
         L += _methodology(rv)
         L += _reproducibility_section(session)
         L += _scope(session, app, enrichment)
@@ -3118,7 +3209,7 @@ def _deterministic(session: Session, enrichment: Any = None,
         L += _summary_table(rv)
         L += _detailed(session, rv)
         L += _conclusions(app, rv)
-        L += _appendices(session, rv)
+        L += _appendices(session, rv, cov)
         L.append(f"*{T['end']} — ReTrace · {T['classif']}*")
         # A lone surrogate (a JSON "\\ud800" a writer sent) cannot be encoded as UTF-8: it would
         # fail the response and every export. Printed as U+FFFD.

@@ -421,7 +421,9 @@ def snapshot(session) -> Dict[str, Any]:
     surface = attack_surface(session)
     # The workflow and the readiness list are judged on the same report view (W3-4).
     from . import readiness as _readiness
-    ready = _readiness.compute(session, rv)
+    # The analysis coverage is read once, for the scope panel and the readiness advice.
+    limits = scope_limits(session, rv)
+    ready = _readiness.compute(session, rv, coverage=limits["analysis_coverage"])
     phases = workflow.guidance(session, rv, ready["counts"]["blocking"])
     cov = coverage(session, buckets, phases)
 
@@ -461,7 +463,7 @@ def snapshot(session) -> Dict[str, Any]:
         },
         "attack_surface": surface,
         "coverage": cov,
-        "scope_limits": scope_limits(session, rv),
+        "scope_limits": limits,
         "workflow": phases,
         # What blocks delivery, counted as the Reports view counts it (`readiness.summary`).
         "readiness": _readiness.summary(ready),
