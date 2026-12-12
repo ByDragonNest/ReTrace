@@ -1140,6 +1140,13 @@ def test_origin_reasons_hold_in_and_out_of_secure_execution():
     assert "working directory" not in glued["reason"]
     assert "for a binary in /opt/app/bin the loader searches '/opt/app/binx'" in glued["reason"]
     assert "beside the binary's directory rather than inside it" in glued["reason"]
+    # More after the glued component: a path through the sibling, not the sibling itself
+    # (it can climb out of it), with the same condition on who can create the sibling.
+    for longer in ("${ORIGIN}x/lib", "${ORIGIN}x/../../../tmp"):
+        why = hardening._search_path_element(longer)
+        assert "a path through a directory beside the binary's directory, which whoever " \
+               "can write the parent of the binary's directory can create" in why, longer
+        assert "rather than inside it" not in why, longer
     assert "parent of the binary's directory" in glued["reason"]
     assert "in secure execution (AT_SECURE) glibc drops the element" in glued["reason"]
     # The illustration keeps the rest of the element and every further token.
@@ -1157,6 +1164,15 @@ def test_origin_reasons_hold_in_and_out_of_secure_execution():
     assert "drops" not in literal["reason"]
     for other in ("$HOME/lib", "${FOO}/lib", "$ORIGIN_X", "$LIBx"):
         assert "does not expand it" in hardening._search_path_element(other), other
+    # A leading non-token with a real $ORIGIN later is substituted, so dropped in secure
+    # execution: no "kept literally" note to contradict that.
+    for mixed in ("$HOME/$ORIGIN", "$ORIGINx/$ORIGIN"):
+        why = hardening._search_path_element(mixed)
+        assert "does not expand it" not in why and "kept literally" not in why, mixed
+        assert why.startswith("relative, so resolved against the current working directory "
+                              "when the program runs without secure execution"), mixed
+        assert "in secure execution (AT_SECURE) glibc drops the element" in why, mixed
+        assert hardening._secure_mode_drops(mixed), mixed
     # Real tokens that expand to a relative name get no "not expanded" note.
     for token in ("$LIB/plugins", "${PLATFORM}/x", "$LIB"):
         assert hardening._search_path_element(token) == \

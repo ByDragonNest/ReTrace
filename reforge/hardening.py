@@ -559,16 +559,21 @@ def _search_path_element(element: str) -> str:
         # execution `_dl_dst_substitute` copies the binary's directory in place of the token,
         # so the element names "<that directory>x", a sibling of it (absolute, not relative to
         # the working directory); in secure execution the element is dropped.
+        # With more after the glued component (`${ORIGIN}x/lib`, `${ORIGIN}x/../../tmp`) the
+        # element is a path through that sibling, which still has to exist to be traversed.
         shown = _text(_ORIGIN_DST.sub(_EXAMPLE_ORIGIN, element))[:_MAX_ELEMENT_SHOWN]
+        what = ("a path through a directory beside the binary's directory" if "/" in element
+                else "a directory beside the binary's directory rather than inside it")
         return ("an $ORIGIN token followed directly by other characters, not by '/': without "
                 "secure execution glibc substitutes the binary's directory in place of the "
-                f"token, so for a binary in {_EXAMPLE_ORIGIN} the loader searches '{shown}', a "
-                "directory beside the binary's directory rather than inside it, which whoever "
-                "can write the parent of the binary's directory can create; in secure "
-                "execution (AT_SECURE) glibc drops the element")
+                f"token, so for a binary in {_EXAMPLE_ORIGIN} the loader searches '{shown}', "
+                f"{what}, which whoever can write the parent of the binary's directory can "
+                "create; in secure execution (AT_SECURE) glibc drops the element")
     if not element.startswith("/"):
         why = "relative, so resolved against the current working directory"
-        if element.startswith("$") and not _ANY_DST.match(element):
+        # Only when the element holds no token at all: `$HOME/$ORIGIN` is substituted (and
+        # dropped in secure execution), so "kept literally" would contradict that.
+        if element.startswith("$") and not _ANY_DST.search(element):
             why += (" (glibc does not expand it: the dynamic string tokens are only $ORIGIN, "
                     "$PLATFORM and $LIB, bare and not followed by a letter, digit or '_', or "
                     "in braces; any other '$' text is kept literally, in secure execution too)")
