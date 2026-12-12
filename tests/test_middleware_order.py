@@ -225,43 +225,156 @@ def test_a_cross_site_write_is_refused_before_authentication_and_not_counted(doo
     assert c.get("/api/projects").status_code == 401          # the bucket is untouched
 
 
-def test_cross_site_refusals_are_audited_once_per_origin_per_minute(door, monkeypatch):
+def _denied(events):
+    return [kw for action, kw in events if action == "cross_origin.denied"]
+
+
+@pytest.fixture()
+def recorded(monkeypatch):
+    """Audit writes captured in memory, a fresh aggregator and a controllable clock."""
     from reforge import server
 
     events = []
+    clock = [6000.0]
     monkeypatch.setattr(server.audit, "record", lambda action, **kw: events.append((action, kw)))
-    monkeypatch.setattr(server, "_cross_origin_audit", server._CrossOriginAudit(max_origins=2))
+    monkeypatch.setattr(server, "_cross_origin_audit", server._CrossOriginAudit())
+    monkeypatch.setattr(server.time, "time", lambda: clock[0])
+    return events, clock
+
+
+def test_a_credential_less_origin_rotating_flood_writes_one_audit_event_per_minute(door, recorded):
+    """The regression: one event per origin per minute let an unauthenticated client rotating
+    Origin append ~257 fsynced entries a minute to the never-pruned trail. Now the whole flood is
+    one aggregate event, and its counts arrive with the next minute's."""
+    events, clock = recorded
     c = door()
-    for _ in range(5):
-        assert c.post("/api/settings", json={},
-                      headers={"Origin": "https://evil.example"}).status_code == 403
-    c.post("/api/projects", json={"name": "x"}, headers={"Origin": "https://other.example"})
-    c.post("/api/projects", json={"name": "x"}, headers={"Origin": "https://third.example"})
-    c.post("/api/projects", json={"name": "x"}, headers={"Origin": "https://fourth.example"})
-    c.post("/api/projects", json={"name": "x"},
-           headers={"Origin": "https://" + "a" * 300 + ".example"})
-    denied = [kw for action, kw in events if action == "cross_origin.denied"]
-    assert len(denied) == 3          # evil, other, then every further origin as one "(other)"
+    for i in range(300):
+        r = c.post("/api/settings", json={}, headers={"Origin": f"https://evil{i}.example"})
+        assert r.status_code == 403 and r.json()["error"]["code"] == "cross_origin_denied"
+    denied = _denied(events)
+    assert len(denied) == 1
     first = denied[0]
-    assert first["origin"] == "https://evil.example" and first["method"] == "POST"
+    assert first["aggregate"] is True and first["credential"] == "none"
+    assert first["origin"] == "https://evil0.example" and first["method"] == "POST"
     assert first["path"] == "/api/settings" and first["session_only"] is True
-    assert first["outcome"] == "denied"
-    assert denied[1]["path"] == "/api/projects" and denied[1]["session_only"] is False
-    assert denied[2]["origin"] == "(other)"
-    assert all(len(kw["origin"]) <= 120 for kw in denied)
+    assert first["outcome"] == "denied" and first["earlier"] is None
+
+    clock[0] += 60
+    for i in range(3):
+        c.post("/api/projects", json={"name": "x"}, headers={"Origin": "https://late.example"})
+    denied = _denied(events)
+    assert len(denied) == 2
+    second = denied[1]
+    assert second["path"] == "/api/projects" and second["session_only"] is False
+    earlier = second["earlier"]
+    assert earlier["refused"] == 300
+    assert earlier["distinct_origins"] == 256 and earlier["distinct_origins_capped"] is True
+    assert len(earlier["top_origins"]) == 5
+    assert earlier["top_origins"][0] == {"origin": "(other)", "count": 44}
+    assert earlier["verified_over_cap"] == 0 and earlier["since"] == 6000.0
+
+    clock[0] += 60
+    c.post("/api/projects", json={"name": "x"}, headers={"Origin": "https://x" + "a" * 300})
+    third = _denied(events)[2]
+    assert third["earlier"]["refused"] == 3            # the previous trigger is counted too
+    assert third["earlier"]["top_origins"] == [{"origin": "https://late.example", "count": 3}]
+    assert len(third["origin"]) == 120
 
 
-def test_repeats_are_carried_to_the_next_minutes_first_event(monkeypatch):
+def test_junk_credentials_are_treated_as_no_credential(door, recorded):
+    from reforge import browser_session
+
+    events, _clock = recorded
+    junk = door(token="not-the-token")
+    junk.cookies.set(browser_session.COOKIE, "not-a-session")
+    for i in range(20):
+        assert junk.post("/api/settings", json={},
+                         headers={"Origin": f"https://e{i}.example"}).status_code == 403
+    denied = _denied(events)
+    assert len(denied) == 1 and denied[0]["aggregate"] is True
+
+
+def test_a_cross_site_attempt_with_a_verified_credential_is_audited_at_once(door, recorded):
+    events, _clock = recorded
+    owner = door(token=config.AUTH_TOKEN)
+    signed_in = _session_client(door)
+    assert owner.post("/api/settings", json={},
+                      headers={"Origin": "https://evil.example"}).status_code == 403
+    assert signed_in.post("/api/projects", json={"name": "x"},
+                          headers={"Origin": "https://evil.example"}).status_code == 403
+    denied = _denied(events)
+    assert len(denied) == 2 and not any(kw.get("aggregate") for kw in denied)
+    assert denied[0]["credential"] == "token" and denied[0]["session_only"] is True
+    assert denied[0]["path"] == "/api/settings" and denied[0]["origin"] == "https://evil.example"
+    assert denied[1]["credential"] == "session" and denied[1]["session_only"] is False
+    assert all("session:" not in str(kw) for kw in denied)    # never the session id or its hash
+
+
+def test_verified_events_have_a_global_cap_and_the_overflow_is_summarised(door, recorded,
+                                                                          monkeypatch):
+    from reforge import server
+
+    events, clock = recorded
+    monkeypatch.setattr(server, "_cross_origin_audit", server._CrossOriginAudit(max_verified=3))
+    owner = door(token=config.AUTH_TOKEN)
+    for i in range(10):
+        owner.post("/api/settings", json={}, headers={"Origin": f"https://e{i}.example"})
+    denied = _denied(events)
+    verified = [kw for kw in denied if not kw.get("aggregate")]
+    aggregates = [kw for kw in denied if kw.get("aggregate")]
+    assert len(verified) == 3
+    assert len(aggregates) == 1 and aggregates[0]["earlier"] is None   # the 4th: over the cap
+    clock[0] += 60
+    door().post("/api/settings", json={}, headers={"Origin": "https://next.example"})
+    agg = [kw for kw in _denied(events) if kw.get("aggregate")]
+    assert len(agg) == 2
+    assert agg[1]["earlier"]["verified_over_cap"] == 7 and agg[1]["earlier"]["refused"] == 0
+
+
+def test_a_verified_refusal_flushes_unreported_counts_once_per_minute(monkeypatch):
+    """With counts pending from an earlier minute, the next refusal of any kind carries them."""
     from reforge import server
 
     agg = server._CrossOriginAudit()
     clock = [600.0]
     monkeypatch.setattr(server.time, "time", lambda: clock[0])
-    assert agg.note("https://e") == {"origin": "https://e", "repeats_previous_minute": 0}
-    assert agg.note("https://e") is None and agg.note("https://e") is None
+    assert agg.note("https://a")["aggregate"]["earlier"] is None
+    assert agg.note("https://b")["aggregate"] is None
     clock[0] += 60
-    assert agg.note("https://e") == {"origin": "https://e", "repeats_previous_minute": 2}
-    assert agg.note("x" * 500)["origin"] == "x" * 120
+    out = agg.note("https://c", "token")
+    assert out["verified"] == {"origin": "https://c", "credential": "token"}
+    assert out["aggregate"]["earlier"]["refused"] == 2
+    assert agg.note("https://d", "token")["aggregate"] is None
+    assert agg.note("https://e")["aggregate"] is None   # this minute's aggregate is spent
+
+
+def test_the_aggregator_state_is_bounded():
+    from reforge import server
+
+    agg = server._CrossOriginAudit(max_origins=8)
+    for i in range(5000):
+        agg.note(f"https://o{i}.example")
+    assert len(agg._carry["origins"]) == 9                       # 8 tracked + "(other)"
+    assert agg._carry["refused"] == 5000
+
+
+def test_a_cross_site_refusal_needs_no_thread_unless_something_is_written(door, recorded,
+                                                                          monkeypatch):
+    from reforge import server
+
+    events, _clock = recorded
+    hops = []
+    real = server.asyncio.to_thread
+
+    async def counting(fn, *a, **kw):
+        hops.append(fn)
+        return await real(fn, *a, **kw)
+
+    monkeypatch.setattr(server.asyncio, "to_thread", counting)
+    c = door()
+    for i in range(50):
+        c.post("/api/settings", json={}, headers={"Origin": f"https://e{i}.example"})
+    assert [h for h in hops if h is server._write_cross_origin] == [server._write_cross_origin]
 
 
 # --------------------------------------------------------------------------- metrics
