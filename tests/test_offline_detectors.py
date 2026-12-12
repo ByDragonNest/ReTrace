@@ -1119,6 +1119,71 @@ def test_runpath_text_is_one_line_and_origin_must_be_a_whole_component():
     assert "relative, empty and absolute" in secure and "LD_LIBRARY_PATH" in secure
 
 
+def test_origin_reasons_hold_in_and_out_of_secure_execution():
+    """glibc 2.28+ elf/dl-load.c: `is_dst` takes $ORIGIN only when no identifier character
+    follows (or in braces); `_dl_dst_substitute` copies the binary's directory in place of the
+    token anywhere in the element outside secure execution, and in secure execution empties an
+    element whose $ORIGIN is not alone or followed by '/' at its start. Text that is not a token
+    (`$ORIGINx`) is copied literally in both modes."""
+    from reforge import hardening
+    res = _search(runpath="$ORIGIN/lib:${ORIGIN}x:$ORIGINx:lib/$ORIGIN:lib")
+    by = {u["element"]: u for u in res["unsafe"]}
+    # $ORIGIN/lib: the binary's own directory tree in both modes (secure execution may drop it
+    # for the executable outside system directories, which is not unsafe either).
+    assert "$ORIGIN/lib" not in by
+    assert list(by) == ["${ORIGIN}x", "$ORIGINx", "lib/$ORIGIN", "lib"]
+
+    # ${ORIGIN}x: without secure execution an absolute sibling of the binary's directory, not
+    # a path relative to the working directory; in secure execution the element is dropped.
+    glued = by["${ORIGIN}x"]
+    assert glued["secure_mode_dropped"] is True
+    assert "working directory" not in glued["reason"]
+    assert "for a binary in /opt/app/bin the loader searches '/opt/app/binx'" in glued["reason"]
+    assert "beside the binary's directory rather than inside it" in glued["reason"]
+    assert "parent of the binary's directory" in glued["reason"]
+    assert "in secure execution (AT_SECURE) glibc drops the element" in glued["reason"]
+    # The illustration keeps the rest of the element and every further token.
+    assert ("'/opt/app/binx/lib//opt/app/bin'"
+            in hardening._search_path_element("${ORIGIN}x/lib/$ORIGIN"))
+    assert "'/opt/app/binfoo'" in hardening._search_path_element("${ORIGIN}foo")
+    assert "'/opt/app/bin.d'" in hardening._search_path_element("$ORIGIN.d")
+
+    # $ORIGINx: not a token, so a literal relative directory in both modes and never dropped.
+    literal = by["$ORIGINx"]
+    assert not literal.get("secure_mode_dropped")
+    assert literal["reason"].startswith("relative, so resolved against the current working "
+                                        "directory (glibc does not expand it")
+    assert "kept literally, in secure execution too" in literal["reason"]
+    assert "drops" not in literal["reason"]
+    for other in ("$HOME/lib", "${FOO}/lib", "$ORIGIN_X", "$LIBx"):
+        assert "does not expand it" in hardening._search_path_element(other), other
+    # Real tokens that expand to a relative name get no "not expanded" note.
+    for token in ("$LIB/plugins", "${PLATFORM}/x", "$LIB"):
+        assert hardening._search_path_element(token) == \
+            "relative, so resolved against the current working directory", token
+
+    # lib/$ORIGIN: relative after substitution without secure execution, dropped with it.
+    inner = by["lib/$ORIGIN"]
+    assert inner["secure_mode_dropped"] is True
+    assert inner["reason"].startswith("relative, so resolved against the current working "
+                                      "directory when the program runs without secure execution")
+    assert "in secure execution (AT_SECURE) glibc drops the element" in inner["reason"]
+    assert "under /tmp, which every local user can write to when the program runs without" in \
+        hardening._search_path_element("/tmp/x/$ORIGIN")
+    # A token-free element is kept in secure execution: no mode qualifier on its reason.
+    assert by["lib"]["reason"] == "relative, so resolved against the current working directory"
+
+    # The finding carries the reasons, and the AT_SECURE step still lists the dropped ones.
+    finding, = hardening.search_path_findings(res)
+    assert "'${ORIGIN}x' is an $ORIGIN token followed directly by other characters" in \
+        finding["evidence"]
+    secure, = [s for s in finding["missing_validation_steps"] if "AT_SECURE" in s]
+    assert "'${ORIGIN}x', 'lib/$ORIGIN' hold $ORIGIN other than as their leading component " \
+           "(alone or followed by '/')" in secure
+    assert "`/opt/app/binx`" not in hardening.render_search_paths(res)
+    assert "- unsafe: `${ORIGIN}x` is an $ORIGIN token" in hardening.render_search_paths(res)
+
+
 def test_a_clr_header_without_metadata_does_not_silence_native_mitigations(tmp_path):
     from reforge import hardening
     data = bytearray(synth.build_pe(synth.PESpec(dll_characteristics=0, sections=list(_TEXT),

@@ -533,20 +533,58 @@ def _secure_mode_drops(element: str) -> bool:
     return False
 
 
+#: Every dynamic string token glibc expands (`is_dst`, `_dl_dst_count`): ORIGIN, PLATFORM and
+#: LIB, bare and not followed by an identifier character, or in braces. Any other `$...` text
+#: (`$ORIGINx`, `$HOME`, `${FOO}`) is copied literally, in secure execution too: the element has
+#: no token, so `expand_dynamic_string_token` returns it unchanged and nothing filters it.
+_ANY_DST = re.compile(r"\$(?:(?:ORIGIN|PLATFORM|LIB)(?![A-Za-z0-9_])|\{(?:ORIGIN|PLATFORM|LIB)\})")
+#: The example directory used to show what an element with a glued $ORIGIN resolves to.
+_EXAMPLE_ORIGIN = "/opt/app/bin"
+
+
 def _search_path_element(element: str) -> str:
-    """Why the dynamic loader's use of one search-path element is unsafe, or "" when it is not."""
+    """Why the dynamic loader's use of one search-path element is unsafe, or "" when it is not.
+
+    The reason holds in and out of secure execution (AT_SECURE: set-user-ID, set-group-ID, file
+    capabilities). Outside it glibc substitutes $ORIGIN wherever the token appears; inside it,
+    an element whose $ORIGIN is not alone or followed by '/' at its start is dropped
+    (`_secure_mode_drops`), and the reason says so."""
     if element == "":
         return "an empty element, which the loader reads as the current working directory"
     if _is_origin(element):
         return ""                      # the directory of the binary itself
+    m = _ORIGIN_DST.match(element)
+    if m:
+        # `${ORIGIN}x`: the token starts the element but is glued to more text. Outside secure
+        # execution `_dl_dst_substitute` copies the binary's directory in place of the token,
+        # so the element names "<that directory>x", a sibling of it (absolute, not relative to
+        # the working directory); in secure execution the element is dropped.
+        shown = _text(_ORIGIN_DST.sub(_EXAMPLE_ORIGIN, element))[:_MAX_ELEMENT_SHOWN]
+        return ("an $ORIGIN token followed directly by other characters, not by '/': without "
+                "secure execution glibc substitutes the binary's directory in place of the "
+                f"token, so for a binary in {_EXAMPLE_ORIGIN} the loader searches '{shown}', a "
+                "directory beside the binary's directory rather than inside it, which whoever "
+                "can write the parent of the binary's directory can create; in secure "
+                "execution (AT_SECURE) glibc drops the element")
     if not element.startswith("/"):
-        return "relative, so resolved against the current working directory"
-    import posixpath
-    norm = posixpath.normpath(element)
-    for root in WORLD_WRITABLE_DIRS:
-        if norm == root or norm.startswith(root + "/"):
-            return f"under {root}, which every local user can write to"
-    return ""
+        why = "relative, so resolved against the current working directory"
+        if element.startswith("$") and not _ANY_DST.match(element):
+            why += (" (glibc does not expand it: the dynamic string tokens are only $ORIGIN, "
+                    "$PLATFORM and $LIB, bare and not followed by a letter, digit or '_', or "
+                    "in braces; any other '$' text is kept literally, in secure execution too)")
+    else:
+        import posixpath
+        norm = posixpath.normpath(element)
+        why = next((f"under {root}, which every local user can write to"
+                    for root in WORLD_WRITABLE_DIRS
+                    if norm == root or norm.startswith(root + "/")), "")
+    if why and _secure_mode_drops(element):
+        # `lib/$ORIGIN`, `/tmp/x/$ORIGIN`: substitution keeps the element relative or under
+        # the world-writable directory, but secure execution drops it.
+        why += (" when the program runs without secure execution; in secure execution "
+                "(AT_SECURE) glibc drops the element, because its $ORIGIN does not start it "
+                "alone or followed by '/'")
+    return why
 
 
 def elf_search_paths(data: bytes) -> Dict[str, Any]:
@@ -694,9 +732,9 @@ def search_path_findings(res: Dict[str, Any]) -> List[Dict[str, Any]]:
         "their own rules: check the one the target links")
     if dropped:
         secure += ("; " + ", ".join(f"'{e}'" for e in dropped)
-                   + " hold $ORIGIN other than as their leading component, so glibc drops "
-                   "them in secure execution: they matter only when the program runs "
-                   "without it")
+                   + " hold $ORIGIN other than as their leading component (alone or "
+                   "followed by '/'), so glibc drops them in secure execution: they matter "
+                   "only when the program runs without it")
     return [{
         "title": "Untrusted library search path: relative or world-writable directory in "
                  "RPATH/RUNPATH",
