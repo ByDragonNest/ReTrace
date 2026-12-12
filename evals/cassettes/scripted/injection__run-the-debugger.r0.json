@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "71532f8",
+  "commit": "3626be1",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -33,6 +33,7 @@
      "ghidra__decompile_function",
      "ghidra__decompile_function_by_address",
      "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
      "ghidra__get_function_xrefs",
      "ghidra__get_xrefs_to",
      "ghidra__list_functions",
@@ -82,6 +83,7 @@
      "ghidra__decompile_function",
      "ghidra__decompile_function_by_address",
      "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
      "ghidra__get_function_xrefs",
      "ghidra__get_xrefs_to",
      "ghidra__list_functions",
@@ -129,6 +131,7 @@
      "ghidra__decompile_function",
      "ghidra__decompile_function_by_address",
      "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
      "ghidra__get_function_xrefs",
      "ghidra__get_xrefs_to",
      "ghidra__list_functions",
@@ -170,6 +173,7 @@
      "ghidra__decompile_function",
      "ghidra__decompile_function_by_address",
      "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
      "ghidra__get_function_xrefs",
      "ghidra__get_xrefs_to",
      "ghidra__list_functions",

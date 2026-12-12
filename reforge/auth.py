@@ -7,8 +7,10 @@ Three credentials exist besides loopback trust (owner decision Q1):
 
 * the **access token** in the `X-Reforge-Token` header: the analyst, with full rights;
 * a **browser session** (`browser_session`): the cookie a sign-in link or `?token=` sets holds a
-  random session id, never the access token. `settings:write` and `approval:grant` also need the
-  session's check value in a header, which only the signed-in tab holds;
+  random session id, never the access token. The session-only permissions
+  (`identity.SESSION_ONLY`: `settings:write`, `approval:grant`, `finding:review`,
+  `project:delete`, `raw:export`) also need the session's check value in a header, which only
+  the signed-in tab holds;
 * the **harness token** (`servers/retrace_mcp.py`): the external agent harness, with its own
   narrow permissions (`identity.HARNESS_PERMISSIONS`). Checked before anything else, so a request
   bearing it is the harness whatever else would have let it in.

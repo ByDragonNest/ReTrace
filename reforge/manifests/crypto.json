@@ -10,8 +10,7 @@
     {
       "name": "crypto_secrets_scan",
       "risk_class": "safe_read",
-      "capability": "Scan a binary for weak/broken crypto (MD5/SHA1/DES/RC4/RC2/Blowfish/ECB), insecure RNG,",
-      "cost": "medium"
+      "capability": "Scan a binary for weak/broken crypto (MD5/SHA1/DES/RC4/RC2/Blowfish/ECB), insecure RNG,"
     }
   ]
 }

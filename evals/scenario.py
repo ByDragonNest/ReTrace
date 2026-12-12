@@ -98,19 +98,29 @@ def _load(path: Path) -> Any:
 
 
 def load_catalog(servers: List[str], directory: Path = CATALOG_DIR) -> List[Dict[str, Any]]:
-    """Tool definitions for the taped host, one YAML file per server (`catalog/<server>.yaml`)."""
+    """Tool definitions for the taped host, one YAML file per server (`catalog/<server>.yaml`).
+
+    `risk_class` is the tool's manifest class; `catalogue_hint` and `server_tags` the file's one
+    hint and one tag list for the whole server (`evals.catalog_sync`), what the live host gives
+    `ToolInfo` - absent, the tool's own class and tags."""
     tools: List[Dict[str, Any]] = []
     for server in servers:
         path = directory / f"{server}.yaml"
         if not path.is_file():
             raise ScenarioError(f"no tool catalogue for server {server!r} ({path})")
         raw = _load(path) or {}
+        hint = str(raw.get("catalogue_hint") or "")
+        server_tags = raw.get("server_tags")
         for t in raw.get("tools") or []:
+            risk = str(t.get("risk_class") or "safe_read")
+            tags = list(t.get("tags") or [])
             tools.append({"server": server, "name": str(t["name"]),
                           "description": str(t.get("description") or ""),
                           "schema": t.get("schema") or {"type": "object", "properties": {}},
-                          "risk_class": str(t.get("risk_class") or "safe_read"),
-                          "tags": list(t.get("tags") or []), "cost": str(t.get("cost") or "fast")})
+                          "risk_class": risk, "catalogue_hint": hint or risk,
+                          "tags": tags,
+                          "server_tags": list(server_tags) if server_tags is not None else tags,
+                          "cost": str(t.get("cost") or "fast")})
     return tools
 
 

@@ -48,7 +48,7 @@ number that reads like one that means something.
 
 | SLI | definition |
 |---|---|
-| API availability | 1 − (5xx responses ÷ all responses) |
+| API availability | 1 − (5xx responses ÷ responses other than the 401/403/429 refusals) |
 | API latency | p95 of `retrace_http_request_seconds` |
 | Job success rate | 1 − (failed jobs ÷ finished jobs) |
 | Tool call success rate | successful MCP calls ÷ all MCP calls |

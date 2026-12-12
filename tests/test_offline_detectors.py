@@ -1200,6 +1200,97 @@ def test_origin_reasons_hold_in_and_out_of_secure_execution():
     assert "- unsafe: `${ORIGIN}x` is an $ORIGIN token" in hardening.render_search_paths(res)
 
 
+@pytest.mark.parametrize("element,root,searched", [
+    ("/tmp$ORIGIN", "/tmp", "/tmp/opt/app/bin"),
+    ("/var/tmp${ORIGIN}/lib", "/var/tmp", "/var/tmp/opt/app/bin/lib"),
+    ("/dev/shm$ORIGIN", "/dev/shm", "/dev/shm/opt/app/bin"),
+    ("/opt/../tmp${ORIGIN}", "/tmp", "/opt/../tmp/opt/app/bin"),
+    # Climbing back inside the binary's own directory stays under /tmp wherever it is.
+    ("/tmp$ORIGIN/..", "/tmp", "/tmp/opt/app/bin/.."),
+    ("/tmp$ORIGIN/$LIB", "/tmp", "/tmp/opt/app/bin/$LIB"),
+    # Climbing out of it ends at /tmp or below for a binary at any depth: /tmp one level deep,
+    # /tmp/tmp two levels deep, /tmp/<dir>/tmp deeper.
+    ("/tmp$ORIGIN/../../tmp", "/tmp", "/tmp/opt/app/bin/../../tmp"),
+    ("/tmp$ORIGIN/../../../../tmp", "/tmp", "/tmp/opt/app/bin/../../../../tmp"),
+])
+def test_origin_glued_after_a_world_writable_directory_resolves_under_it(element, root,
+                                                                          searched):
+    """glibc elf/dl-load.c `_dl_dst_substitute`: outside secure execution ORIGIN is replaced
+    by the binary's directory, an absolute path, wherever it appears, so `/tmp$ORIGIN` is
+    `/tmp/opt/app/bin` for a binary in /opt/app/bin, a directory any local user can create; in
+    secure execution the element is dropped because the token does not start it."""
+    from reforge import hardening
+    why = hardening._search_path_element(element)
+    assert why.startswith(f"under {root}, which every local user can write to: glibc "
+                          "substitutes the binary's directory for the $ORIGIN glued to "), element
+    assert f"so for a binary in /opt/app/bin the loader searches '{searched}' when the program " \
+           "runs without secure execution; in secure execution (AT_SECURE) glibc drops the " \
+           "element, because its $ORIGIN does not start it alone or followed by '/'" in why
+    assert hardening._secure_mode_drops(element)
+
+
+@pytest.mark.parametrize("element", [
+    # $LIB and $PLATFORM expand to relative names (lib64, lib/x86_64-linux-gnu, x86_64): glued
+    # to /tmp they complete its name, a directory at the root that only root can create.
+    "/tmp$LIB", "/tmp${PLATFORM}/plugins", "/var/tmp$LIB", "/tmp$LIB$ORIGIN",
+    # Not a world-writable directory once substituted.
+    "/opt/app$ORIGIN", "/tmpdir$ORIGIN", "/var$ORIGIN", "/tmp/..$ORIGIN",
+    # Not a token: a literal directory named 'tmp$ORIGINAL' at the root.
+    "/tmp$ORIGINAL",
+    # Under /dev/shm or /tmp only for a binary one level (or at least two levels) deep: what the
+    # element names depends on where the binary is installed, so nothing is claimed.
+    "/dev$ORIGIN/../shm", "/tmp$ORIGIN/../..",
+    # '..' before the token leaves /tmp: '/tmp/..' is '/', so this is the binary's directory.
+    "/tmp/..$ORIGIN", "/dev/shm/..$ORIGIN",
+    # World-writable at every depth, but /var/tmp for a binary one level deep and /tmp deeper:
+    # the reason names one directory, so nothing is claimed.
+    "/tmp/$ORIGIN/../../var/tmp",
+])
+def test_tokens_that_do_not_put_the_element_under_a_world_writable_directory(element):
+    from reforge import hardening
+    assert hardening._search_path_element(element) == "", element
+
+
+def test_climbing_out_of_origin_is_judged_at_every_binary_depth():
+    """The rest after the first $ORIGIN is resolved for every depth from 1 to one more than its
+    '..' count; past 64 '..' the conservative rule (never above the directory) applies."""
+    from reforge import hardening
+    # Not glued: the text shows /tmp, so the reason has no illustration.
+    assert hardening._search_path_element("/tmp/$ORIGIN/../../tmp") == (
+        "under /tmp, which every local user can write to when the program runs without secure "
+        "execution; in secure execution (AT_SECURE) glibc drops the element, because its "
+        "$ORIGIN does not start it alone or followed by '/'")
+    deep = "/tmp$ORIGIN" + "/x" * 70 + "/.." * 70
+    assert hardening._world_writable_root(deep) == "/tmp"
+    # 65 '..' climb above /tmp for a shallow binary: the fallback refuses it.
+    assert hardening._world_writable_root("/tmp$ORIGIN" + "/.." * 65 + "/tmp") == ""
+    assert hardening._world_writable_root("/tmp$ORIGIN" + "/.." * 64 + "/tmp") == "/tmp"
+
+
+def test_glued_origin_elements_reach_the_finding_and_its_secure_execution_step():
+    from reforge import hardening
+    res = _search(runpath="$ORIGIN/../lib:/tmp$ORIGIN:/tmp$LIB:/var/tmp${ORIGIN}/lib")
+    assert [u["element"] for u in res["unsafe"]] == ["/tmp$ORIGIN", "/var/tmp${ORIGIN}/lib"]
+    assert all(u["secure_mode_dropped"] for u in res["unsafe"])
+    finding, = hardening.search_path_findings(res)
+    assert (finding["status"], finding["severity"], finding["cwe"]) == \
+        ("HYPOTHESIS", "MEDIUM", "CWE-426")
+    assert "'/tmp$ORIGIN' is under /tmp, which every local user can write to" in \
+        finding["evidence"]
+    assert "the loader searches '/var/tmp/opt/app/bin/lib'" in finding["evidence"]
+    secure, = [s for s in finding["missing_validation_steps"] if "AT_SECURE" in s]
+    assert "'/tmp$ORIGIN', '/var/tmp${ORIGIN}/lib' hold $ORIGIN other than as their leading " \
+           "component" in secure
+    # Token-free and slash-separated elements keep their existing reasons.
+    assert hardening._search_path_element("/tmp/$LIB") == \
+        "under /tmp, which every local user can write to"
+    assert hardening._search_path_element("/tmp/x$LIB") == \
+        "under /tmp, which every local user can write to"
+    # Linux reads a leading '//' as '/' (posixpath.normpath keeps it).
+    assert hardening._search_path_element("//tmp/plugins") == \
+        "under /tmp, which every local user can write to"
+
+
 def test_a_clr_header_without_metadata_does_not_silence_native_mitigations(tmp_path):
     from reforge import hardening
     data = bytearray(synth.build_pe(synth.PESpec(dll_characteristics=0, sections=list(_TEXT),

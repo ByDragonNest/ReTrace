@@ -213,12 +213,14 @@ def wrapper_warning(name: str, spec: Dict[str, Any]) -> str:
 
 
 #: The key of ReTrace's own record in a tool call's MCP request `_meta` (W25-4 follow-up 2).
-#: Sent only by the host, set by the gate (`agent._gated_mcp_call`) for a server whose manifest
-#: declares a run file and that is a bundled server script (`bundled_script`, by resolved
-#: path; the connection drops it for any other server): {"v": 1, "roots", "workspace",
-#: "project_dir", "target", "run_file": {"path", "sha256"}}. `_meta` is not a tool argument: the model cannot write it, no input schema shows
-#: it, and the approval card, the log and the evidence never carry it. The fuzz and frida
-#: servers re-hash the run file right before running it and refuse on any mismatch.
+#: Sent only by the host: built by `agent.host_call_meta` and set in `CALL_META` by the gate
+#: (`agent._gated_mcp_call`) for a server whose manifest declares a run file and that is a
+#: bundled server script (`bundled_script`, by resolved path; the connection drops it for any
+#: other server, `receives_call_record`): {"v": 1, "roots", "workspace", "project_dir",
+#: "target", "run_file": {"path", "sha256"}}, each key but "v" and "roots" absent when unknown.
+#: `_meta` is not a tool argument: the model cannot write it, no input schema shows it, and the
+#: approval card, the log and the evidence never carry it. The fuzz and frida servers re-hash
+#: the run file right before running it and refuse on any mismatch.
 CALL_META_KEY = "retrace/call"
 #: The `_meta` of the next call made in this context (`_Connection.call` reads it), or None.
 CALL_META: "contextvars.ContextVar[Optional[Dict[str, Any]]]" = contextvars.ContextVar(
@@ -525,6 +527,84 @@ def bundled_script(spec: Dict[str, Any]) -> str:
     return real
 
 
+#: The catalogue ReTrace ships: what an operator's own entry is compared with to tell an
+#: operator override (`tool_meta`) from the product's defaults.
+_SHIPPED_CATALOGUE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                  "mcp.servers.default.json")
+_shipped_cache: Optional[Dict[str, Any]] = None
+
+
+def _shipped_entry(server: str) -> Dict[str, Any]:
+    """The shipped catalogue's entry for `server`, or {} (not shipped, or unreadable)."""
+    global _shipped_cache
+    if _shipped_cache is None:
+        try:
+            import json as _json
+            with open(_SHIPPED_CATALOGUE, encoding="utf-8") as fh:
+                raw = _json.load(fh)
+            _shipped_cache = dict(raw.get("mcpServers", raw) or {})
+        except (OSError, ValueError, AttributeError):
+            _shipped_cache = {}
+    entry = _shipped_cache.get(server)
+    return entry if isinstance(entry, dict) else {}
+
+
+#: Slowest last: an operator's slower server cost wins over a manifest's faster tool cost.
+_COST_ORDER = ("fast", "medium", "high", "slow")
+
+
+def _slower(a: str, b: str) -> str:
+    rank = {c: i for i, c in enumerate(_COST_ORDER)}
+    return a if rank.get(a, 1) >= rank.get(b, 1) else b
+
+
+def tool_meta(server: str, tool: str,
+              server_meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """The metadata the host gives one tool: its server's catalogue entry (`server_meta`, from
+    mcp.servers.json), with the tool's own `tags` and `cost` from the server's manifest wherever
+    the manifest declares them (`mcp_manifest.ToolDeclaration`). The one place that merge is
+    made: `_Connection` builds every `ToolInfo` from it and `evals.catalog_sync` renders the eval
+    catalogues from it, so a taped run ranks and describes tools as the product does.
+
+    Precedence, per field:
+      * `tags`: the manifest's tags for the tool, then every tag the operator's entry adds to the
+        shipped catalogue's for that server (an operator's own topic still finds the tool);
+        without manifest tags, the server entry's tags as they are.
+      * `cost`: the manifest's cost for the tool, unless the operator's entry sets a server cost
+        other than the shipped one: then the SLOWER of the two (`fast < medium < high < slow`),
+        so an operator who marked a server `slow` for a huge binary keeps that penalty on every
+        tool; without a manifest cost, the server entry's.
+      * `risk_class`: always the server entry's catalogue hint. The manifest is already what the
+        gateway enforces (`policy.resolve_risk` ignores the hint for a manifested server), and
+        the hint is what an unmanifested server is judged from.
+      * `server_tags`: the server entry's tags, whatever the tool's own are: what kind of server
+        it is (a decompiler, a debugger), which the mode preload (`agent.resolve_mode_tools`)
+        relies on.
+    A manifest that cannot be read declares nothing: the server entry's values stand."""
+    meta = dict(server_meta or {})
+    server_tags = [str(t) for t in (meta.get("tags") or [])]
+    meta["server_tags"] = server_tags
+    try:
+        from . import mcp_manifest
+
+        manifest = mcp_manifest.registry().get(server)
+        declared = manifest.tool(tool) if manifest is not None else None
+    except Exception:  # noqa: BLE001 - an unreadable manifest declares nothing
+        declared = None
+    if declared is None:
+        return meta
+    shipped = _shipped_entry(server)
+    if declared.tags:
+        shipped_tags = {str(t) for t in (shipped.get("tags") or [])}
+        added = [t for t in server_tags if t not in shipped_tags and t not in declared.tags]
+        meta["tags"] = list(declared.tags) + list(dict.fromkeys(added))
+    if declared.cost:
+        server_cost = str(meta.get("cost") or "")
+        overridden = bool(server_cost) and server_cost != str(shipped.get("cost") or "")
+        meta["cost"] = _slower(declared.cost, server_cost) if overridden else declared.cost
+    return meta
+
+
 class ToolInfo:
     def __init__(self, server: str, name: str, description: str, schema: Dict[str, Any],
                  server_meta: Optional[Dict[str, Any]] = None):
@@ -538,12 +618,17 @@ class ToolInfo:
         #: every value instead).
         self.schema_declared = bool(schema)
         m = server_meta or {}
-        self.tags: List[str] = m.get("tags") or []           # topic tags from mcp.servers.json
+        # Topic tags: the tool's own from its manifest, else its server's from mcp.servers.json
+        # (`tool_meta` makes that choice; a bare server entry here means the server's).
+        self.tags: List[str] = list(m.get("tags") or [])
+        # The server's catalogue tags, whatever the tool's own are: what kind of server it is.
+        self.server_tags: List[str] = list(m.get("server_tags", m.get("tags")) or [])
         # The CATALOGUE HINT, one class for the whole server, from mcp.servers.json. It is an
         # input to `policy.resolve_risk`, never the class itself: what the gateway enforces is
         # the resolved class (the manifest, raised by the name heuristic; see tool_registry).
         self.risk_class: str = m.get("risk_class") or "safe_read"
-        self.cost: str = m.get("cost") or "medium"           # fast | medium | high | slow
+        # fast | medium | high | slow: the tool's own from its manifest, else its server's.
+        self.cost: str = m.get("cost") or "medium"
 
 
 class ServerStopped(ConnectionError):
@@ -642,7 +727,7 @@ class _Connection:
                     for t in listed.tools:
                         schema = getattr(t, "inputSchema", None) or {"type": "object", "properties": {}}
                         info = ToolInfo(self.name, t.name, t.description or "", schema,
-                                       server_meta=self.spec)
+                                       server_meta=tool_meta(self.name, t.name, self.spec))
                         self.tools[info.qualified] = info
                     self._session = session
                     self._ready.set()

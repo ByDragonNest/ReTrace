@@ -1256,11 +1256,13 @@ def test_the_catalogue_sync_reports_and_repairs_drift(tmp_path):
 
 
 def test_the_taped_host_ranks_and_describes_tools_with_the_hosts_tags_and_cost():
-    """A taped tool carries the `tags` and `cost` MCPHost gives the same tool: the server's entry
-    in the shipped catalogue (`ToolInfo(server_meta=...)`). `search_tools` ranks by tags and
-    penalises `slow`, and `describe` lists both to the model, so per-tool tags written by hand
-    made taped runs rank and describe tools as the product does not. Needs no MCP SDK."""
-    from reforge.mcp_host import ToolInfo
+    """A taped tool carries the `tags`, `cost` and risk-class hint MCPHost gives the same tool
+    (`ToolInfo(server_meta=mcp_host.tool_meta(...))`: the tool's manifest tags and cost where
+    declared, the server's catalogue entry otherwise; the hint always the server's). `search_tools`
+    ranks by tags and penalises `slow`, and `describe` lists both to the model, so per-tool tags
+    written by hand made taped runs rank and describe tools as the product does not; a per-tool
+    hint made an unmanifested server resolve differently on tape. Needs no MCP SDK."""
+    from reforge.mcp_host import ToolInfo, tool_meta
 
     shipped = json.loads((ROOT / "reforge" / "mcp.servers.default.json")
                          .read_text(encoding="utf-8"))["mcpServers"]
@@ -1270,9 +1272,15 @@ def test_the_taped_host_ranks_and_describes_tools_with_the_hosts_tags_and_cost()
     assert taped
     for info in taped:
         live = ToolInfo(info.server, info.name, info.description, info.schema,
-                        server_meta=shipped[info.server])
+                        server_meta=tool_meta(info.server, info.name, shipped[info.server]))
         assert (info.tags, info.cost) == (live.tags, live.cost), info.qualified
-        assert info.tags, f"{info.qualified}: the shipped catalogue gives {info.server} no tags"
+        assert info.risk_class == live.risk_class == shipped[info.server]["risk_class"], \
+            info.qualified
+        # What kind of server it is, which the mode preload matches (`resolve_mode_tools`):
+        # compared with the shipped file itself, not only with the same merge.
+        assert info.server_tags == live.server_tags == shipped[info.server]["tags"], \
+            info.qualified
+        assert info.tags, f"{info.qualified}: the host gives {info.qualified} no tags"
 
 
 def test_the_catalogue_sync_reports_and_repairs_tag_and_cost_drift(tmp_path, monkeypatch, capsys):
@@ -1301,12 +1309,43 @@ def test_the_catalogue_sync_reports_and_repairs_tag_and_cost_drift(tmp_path, mon
     assert catalog_sync.stale(tmp_path) == []
     assert catalog_sync.main(["--check"]) == 0
     for name in ("fuzz", "x64dbg"):
-        want = catalog_sync.host_meta(name)
-        for tool in yaml.safe_load((tmp_path / f"{name}.yaml").read_text())["tools"]:
+        repaired = yaml.safe_load((tmp_path / f"{name}.yaml").read_text())
+        assert repaired["catalogue_hint"] == catalog_sync.host_meta(name)["risk_class"]
+        for tool in repaired["tools"]:
+            want = catalog_sync.host_meta(name, tool["name"])     # what MCPHost gives the tool
             assert (tool["tags"], tool["cost"]) == (want["tags"], want["cost"]), tool["name"]
     # A catalogue for a server the host does not ship is refused, not rendered without tags.
     with pytest.raises(ValueError, match="no entry for server 'nope'"):
         catalog_sync.host_meta("nope")
+
+
+def test_the_catalogue_sync_repairs_a_per_tool_risk_class_hint(tmp_path):
+    """The taped host gives each tool the hint the live host gives it: its server's catalogue
+    `risk_class` (`catalogue_hint`), not the manifest class written per tool for a reader. A
+    catalogue that names another hint, or none, is stale."""
+    pytest.importorskip("mcp.server.fastmcp")
+    import shutil
+
+    import yaml
+
+    from evals import catalog_sync
+
+    for path in (EVALS / "catalog").glob("*.yaml"):
+        shutil.copy(path, tmp_path / path.name)
+    x64dbg = tmp_path / "x64dbg.yaml"
+    raw = yaml.safe_load(x64dbg.read_text(encoding="utf-8"))
+    assert raw["catalogue_hint"] == "dynamic_execution"            # the server's, not per tool
+    assert {t["risk_class"] for t in raw["tools"]} != {"dynamic_execution"}
+    raw.pop("catalogue_hint")
+    x64dbg.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+    assert catalog_sync.stale(tmp_path, write=True) == ["x64dbg.yaml"]
+    cat = scenario.load_catalog(["x64dbg"], tmp_path)
+    taped = adapters.TapedHost(cat, {}).tools
+    for t in cat:
+        assert taped[f"x64dbg__{t['name']}"].risk_class == "dynamic_execution", t["name"]
+    # What the gateway enforces is still the manifest's class, on tape as live.
+    from reforge import policy
+    assert policy.risk_class("x64dbg__x64dbg_state", "dynamic_execution") == "sensitive_read"
 
 
 def test_the_registration_scan_tells_a_tool_from_a_plain_function(tmp_path):

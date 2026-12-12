@@ -11,25 +11,43 @@
       "name": "check_fuzzing_setup",
       "risk_class": "safe_read",
       "capability": "Check which fuzzing and triage tooling is available, and suggest the right fuzzer for the",
-      "cost": "medium"
+      "tags": [
+        "fuzz",
+        "setup",
+        "readiness"
+      ]
     },
     {
       "name": "corpus_minimize",
       "risk_class": "write_or_patch",
       "capability": "Finds duplicate and oversized corpus files; with dry_run=false it deletes them in place, or copies the kept files to output_dir.",
-      "cost": "medium"
+      "tags": [
+        "fuzz",
+        "corpus",
+        "minimize"
+      ]
     },
     {
       "name": "corpus_stats",
       "risk_class": "safe_read",
       "capability": "Summarise a fuzzing corpus: file count, size distribution, exact duplicates, and the mix of",
-      "cost": "medium"
+      "tags": [
+        "fuzz",
+        "corpus",
+        "duplicates"
+      ]
     },
     {
       "name": "dedup_crashes",
       "risk_class": "dynamic_execution",
       "capability": "Runs the target binary once per crash file (up to max_files) and groups the crashes by stack hash. The binary must live in the project workspace or a configured target root.",
-      "cost": "medium",
+      "tags": [
+        "crash",
+        "dedup",
+        "stack_hash",
+        "triage",
+        "fuzz"
+      ],
       "timeout_seconds": 660,
       "run_file_arg": "binary",
       "payload_args": [
@@ -40,7 +58,14 @@
       "name": "triage_crash",
       "risk_class": "dynamic_execution",
       "capability": "Runs the target binary on one crash input (under gdb/cdb when present) and classifies the fault. The binary must live in the project workspace or a configured target root.",
-      "cost": "medium",
+      "tags": [
+        "crash",
+        "triage",
+        "exploitability",
+        "cwe",
+        "asan",
+        "fuzz"
+      ],
       "timeout_seconds": 330,
       "run_file_arg": "binary",
       "max_output_chars": 14000,

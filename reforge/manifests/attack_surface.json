@@ -11,7 +11,6 @@
       "name": "attack_surface_summary",
       "risk_class": "safe_read",
       "capability": "Reads a PE or ELF file: format, required privilege, entry points and imported APIs per sink class. Nothing runs.",
-      "cost": "medium",
       "max_output_chars": 12000,
       "input_schema": {
         "properties": {
@@ -35,7 +34,6 @@
       "name": "find_sink_imports",
       "risk_class": "safe_read",
       "capability": "Lists the imported APIs of one or more sink classes, with their CWE. Nothing runs.",
-      "cost": "medium",
       "max_output_chars": 12000,
       "input_schema": {
         "properties": {
@@ -67,7 +65,6 @@
       "name": "input_vectors",
       "risk_class": "safe_read",
       "capability": "Lists how untrusted input reaches the binary, from its imports. Nothing runs.",
-      "cost": "medium",
       "max_output_chars": 12000,
       "input_schema": {
         "properties": {
@@ -91,7 +88,6 @@
       "name": "list_exports",
       "risk_class": "safe_read",
       "capability": "List the exported functions of a DLL/shared object with their RVA: the entry points other code can call.",
-      "cost": "medium",
       "max_output_chars": 12000,
       "input_schema": {
         "properties": {

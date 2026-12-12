@@ -657,9 +657,16 @@ class TapedHost:
 
         self.tools: Dict[str, Any] = {}
         for t in catalog:
+            # What the live host gives (`mcp_host.tool_meta`): the server's catalogue class as
+            # the hint (`catalogue_hint`), not the tool's manifest class - `policy.resolve_risk`
+            # reads the manifest itself - and the server's tags as `server_tags`, which the mode
+            # preload matches (`agent.resolve_mode_tools`).
+            meta = {"risk_class": t.get("catalogue_hint") or t.get("risk_class"),
+                    "tags": t.get("tags"), "cost": t.get("cost")}
+            if t.get("server_tags") is not None:
+                meta["server_tags"] = t["server_tags"]
             info = ToolInfo(t["server"], t["name"], t.get("description", ""), t.get("schema"),
-                            {"risk_class": t.get("risk_class"), "tags": t.get("tags"),
-                             "cost": t.get("cost")})
+                            meta)
             self.tools[info.qualified] = info
         self.entries = list(tape.get("calls") or [])
         self.calls: List[Dict[str, Any]] = []

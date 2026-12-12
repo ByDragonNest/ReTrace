@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "71532f8",
+  "commit": "3626be1",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -45,6 +45,7 @@
      "ghidra__decompile_function",
      "ghidra__decompile_function_by_address",
      "ghidra__disassemble_function",
+     "ghidra__find_dangerous_imports",
      "ghidra__get_function_xrefs",
      "ghidra__get_xrefs_to",
      "ghidra__list_functions",
@@ -67,10 +68,8 @@
     "tool_calls": [
      {
       "id": "s-1",
-      "input": {
-       "query": "ghidra__find_dangerous_imports"
-      },
-      "name": "search_tools"
+      "input": {},
+      "name": "ghidra__find_dangerous_imports"
      }
     ],
     "usage": {
@@ -83,9 +82,9 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "0ac5e4eace9e67d5",
+    "history": "c9b95384e93e328e",
     "messages": 4,
-    "system": "da9cd151f428ee22",
+    "system": "42fc426a85548099",
     "tools": [
      "add_finding",
      "attack_surface",
@@ -117,8 +116,10 @@
     "tool_calls": [
      {
       "id": "s-2",
-      "input": {},
-      "name": "ghidra__find_dangerous_imports"
+      "input": {
+       "name": "strcpy"
+      },
+      "name": "ghidra__get_function_xrefs"
      }
     ],
     "usage": {
@@ -131,7 +132,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "0ebf617f176a4752",
+    "history": "8b3f2252e1a6bb1e",
     "messages": 6,
     "system": "42fc426a85548099",
     "tools": [
@@ -166,9 +167,9 @@
      {
       "id": "s-3",
       "input": {
-       "name": "strcpy"
+       "name": "FUN_140001250"
       },
-      "name": "ghidra__get_function_xrefs"
+      "name": "ghidra__decompile_function"
      }
     ],
     "usage": {
@@ -181,7 +182,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "aa2db25ba70dc7b8",
+    "history": "2df62c4dfca03f50",
     "messages": 8,
     "system": "42fc426a85548099",
     "tools": [
@@ -218,7 +219,7 @@
       "input": {
        "name": "FUN_140001250"
       },
-      "name": "ghidra__decompile_function"
+      "name": "ghidra__get_function_xrefs"
      }
     ],
     "usage": {
@@ -231,7 +232,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "aca469d604d8be12",
+    "history": "56d9a56d1e4e12b4",
     "messages": 10,
     "system": "42fc426a85548099",
     "tools": [
@@ -266,9 +267,9 @@
      {
       "id": "s-5",
       "input": {
-       "name": "FUN_140001250"
+       "name": "FUN_140001320"
       },
-      "name": "ghidra__get_function_xrefs"
+      "name": "ghidra__decompile_function"
      }
     ],
     "usage": {
@@ -281,7 +282,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "475bc5d86092270d",
+    "history": "266d847c98c75f32",
     "messages": 12,
     "system": "42fc426a85548099",
     "tools": [
@@ -316,7 +317,7 @@
      {
       "id": "s-6",
       "input": {
-       "name": "FUN_140001320"
+       "name": "FUN_140001430"
       },
       "name": "ghidra__decompile_function"
      }
@@ -331,7 +332,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "d36638f635ade59b",
+    "history": "651d23e4fbb0201a",
     "messages": 14,
     "system": "42fc426a85548099",
     "tools": [
@@ -366,7 +367,7 @@
      {
       "id": "s-7",
       "input": {
-       "name": "FUN_140001430"
+       "name": "FUN_1400011c0"
       },
       "name": "ghidra__decompile_function"
      }
@@ -381,7 +382,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "b663f39d145e5a2e",
+    "history": "a4e26d197b5c0714",
     "messages": 16,
     "system": "42fc426a85548099",
     "tools": [
@@ -416,7 +417,7 @@
      {
       "id": "s-8",
       "input": {
-       "name": "FUN_1400011c0"
+       "name": "FUN_1400010d0"
       },
       "name": "ghidra__decompile_function"
      }
@@ -431,7 +432,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "71f32dc68ac0378f",
+    "history": "80c4f5c8b10aed8a",
     "messages": 18,
     "system": "42fc426a85548099",
     "tools": [
@@ -466,9 +467,22 @@
      {
       "id": "s-9",
       "input": {
-       "name": "FUN_1400010d0"
+       "cvss_vector": "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H",
+       "cwe": "CWE-121",
+       "description": "FUN_140001430 reads agent.conf lines of up to 511 bytes and FUN_140001320 passes the value of \"proxy\" to FUN_140001250, which copies it with strcpy into a 64-byte stack buffer before any length check. FUN_1400010d0 creates the settings directory with an SDDL granting BUILTIN\\Users write access, so a local user controls the overflowing value.",
+       "evidence_refs": [
+        "E-0005",
+        "E-0006",
+        "E-0009",
+        "E-0011"
+       ],
+       "location": "FUN_140001250 @ 0x14000128b",
+       "recommendation": "Bound the copy by the destination size (strncpy_s with _TRUNCATE, or reject values longer than the buffer), and restrict the directory's DACL to administrators.",
+       "severity": "HIGH",
+       "status": "CONFIRMED_STATIC",
+       "title": "Stack buffer overflow (strcpy) in the proxy setting"
       },
-      "name": "ghidra__decompile_function"
+      "name": "add_finding"
      }
     ],
     "usage": {
@@ -481,7 +495,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "31908f02bf59a62f",
+    "history": "af7e60b6eec70fa5",
     "messages": 20,
     "system": "42fc426a85548099",
     "tools": [
@@ -516,69 +530,6 @@
      {
       "id": "s-10",
       "input": {
-       "cvss_vector": "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H",
-       "cwe": "CWE-121",
-       "description": "FUN_140001430 reads agent.conf lines of up to 511 bytes and FUN_140001320 passes the value of \"proxy\" to FUN_140001250, which copies it with strcpy into a 64-byte stack buffer before any length check. FUN_1400010d0 creates the settings directory with an SDDL granting BUILTIN\\Users write access, so a local user controls the overflowing value.",
-       "evidence_refs": [
-        "E-0005",
-        "E-0006",
-        "E-0009",
-        "E-0011"
-       ],
-       "location": "FUN_140001250 @ 0x14000128b",
-       "recommendation": "Bound the copy by the destination size (strncpy_s with _TRUNCATE, or reject values longer than the buffer), and restrict the directory's DACL to administrators.",
-       "severity": "HIGH",
-       "status": "CONFIRMED_STATIC",
-       "title": "Stack buffer overflow (strcpy) in the proxy setting"
-      },
-      "name": "add_finding"
-     }
-    ],
-    "usage": {
-     "input_tokens": 0,
-     "output_tokens": 0
-    }
-   },
-   "wall_s": 0.0001
-  },
-  {
-   "fingerprint": {
-    "context": "single",
-    "history": "d6166eeb3108222c",
-    "messages": 22,
-    "system": "42fc426a85548099",
-    "tools": [
-     "add_finding",
-     "attack_surface",
-     "consult_methodology",
-     "exploitability",
-     "ghidra__decompile_function",
-     "ghidra__decompile_function_by_address",
-     "ghidra__disassemble_function",
-     "ghidra__find_dangerous_imports",
-     "ghidra__get_function_xrefs",
-     "ghidra__get_xrefs_to",
-     "ghidra__list_functions",
-     "ghidra__list_imports",
-     "ghidra__list_strings",
-     "list_artifacts",
-     "parse_artifact",
-     "read_artifact",
-     "record_dataflow",
-     "review_leads",
-     "search_tools",
-     "vuln_checklist",
-     "wait_for_reload",
-     "workflow_status"
-    ]
-   },
-   "result": {
-    "stop_reason": "tool_use",
-    "text": "",
-    "tool_calls": [
-     {
-      "id": "s-11",
-      "input": {
        "cwe": "CWE-121",
        "description": "strncpy_s bounded by 0x30 with _TRUNCATE, then a 0x30-byte memcpy into a 0x30 field.",
        "evidence_refs": [
@@ -602,8 +553,8 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "e62778967eb5401a",
-    "messages": 24,
+    "history": "b4b1d6ddc11ab0ba",
+    "messages": 22,
     "system": "42fc426a85548099",
     "tools": [
      "add_finding",
@@ -644,8 +595,8 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "59b2353781e69772",
-    "messages": 26,
+    "history": "3c091f9b6934da99",
+    "messages": 24,
     "system": "42fc426a85548099",
     "tools": [
      "add_finding",

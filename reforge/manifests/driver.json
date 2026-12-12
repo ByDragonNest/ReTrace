@@ -11,19 +11,33 @@
       "name": "decode_ioctl_code",
       "risk_class": "safe_read",
       "capability": "Decode a single IOCTL code into its four fields and explain what each implies.",
-      "cost": "medium"
+      "tags": [
+        "decode",
+        "constant"
+      ]
     },
     {
       "name": "device_access_check",
       "risk_class": "dynamic_execution",
       "capability": "Opens a handle to a LIVE device object as the current user, which runs the driver's create and close dispatch routines, to test who can reach its IOCTLs. Windows only.",
-      "cost": "medium"
+      "tags": [
+        "device",
+        "access",
+        "acl",
+        "reachability"
+      ]
     },
     {
       "name": "driver_attack_surface",
       "risk_class": "safe_read",
       "capability": "Reads a .sys file: kernel imports by risk, IOCTL codes decoded and ranked, device names. Nothing runs.",
-      "cost": "medium",
+      "tags": [
+        "driver",
+        "kernel",
+        "ioctl",
+        "attack_surface",
+        "device"
+      ],
       "max_output_chars": 14000,
       "input_schema": {
         "properties": {
@@ -53,25 +67,43 @@
       "name": "driver_imports_audit",
       "risk_class": "safe_read",
       "capability": "Audit the kernel APIs a driver imports, ranked by the risk each one carries in ring 0.",
-      "cost": "medium"
+      "tags": [
+        "kernel",
+        "sink",
+        "probe",
+        "ring0"
+      ]
     },
     {
       "name": "find_device_names",
       "risk_class": "safe_read",
       "capability": "Extract the device and symbolic-link names a driver creates (\\Device\\X, \\DosDevices\\X,",
-      "cost": "medium"
+      "tags": [
+        "device",
+        "symlink",
+        "entry_point"
+      ]
     },
     {
       "name": "find_installed_drivers",
       "risk_class": "sensitive_read",
       "capability": "Enumerate the kernel drivers registered on the system, with their image path, start type and",
-      "cost": "medium"
+      "tags": [
+        "driver",
+        "inventory",
+        "installed"
+      ]
     },
     {
       "name": "list_ioctls",
       "risk_class": "safe_read",
       "capability": "Reads a .sys file and decodes the IOCTL codes it handles, ranked by risk. Nothing runs.",
-      "cost": "medium",
+      "tags": [
+        "ioctl",
+        "method_neither",
+        "kernel",
+        "dispatch"
+      ],
       "max_output_chars": 14000,
       "input_schema": {
         "properties": {

@@ -69,13 +69,16 @@ exemptions). Each entry's `description` and `schema` are **generated** from what
 advertises (`list_tools()`: its docstring and input schema, what `MCPHost` hands the agent), so a
 taped run shows the model the contracts the product ships, W4-4's included: after a server change
 run `python3 -m evals.catalog_sync` (`--check` reports drift and writes nothing). Each entry's
-`tags` and `cost` are generated too, from the server's entry in `reforge/mcp.servers.default.json`:
-`MCPHost` gives every tool of a server those values, `search_tools` ranks by them and lists them to
-the model, so a taped run ranks and describes tools as the product does (the hand-written per-tool
-tags it had before did not). Only `name` and `risk_class` are written by hand. Three tests fail on
-drift: the contracted tools' schemas against the manifests' `input_schema` and every tool's tags
-and cost against the shipped catalogue (no MCP SDK needed), and every description and schema
-against the servers' own advertisement. The x64dbg catalogue carries `x64dbg_state` and
+`tags` and `cost` are generated too, through the host's own merge (`mcp_host.tool_meta`): the
+tool's `tags` and `cost` in its server's manifest where declared, the server's entry in
+`reforge/mcp.servers.default.json` otherwise. `search_tools` ranks by them and lists them to the
+model, so a taped run ranks and describes tools as the product does (the hand-written per-tool
+tags it once had did not). Each file's `catalogue_hint` is generated the same way: the server's
+catalogue `risk_class`, the one hint the live host gives every tool of the server (the gateway
+enforces the manifest's class either way). Only `name` and `risk_class` (the manifest's class, for
+a reader) are written by hand. Four tests fail on drift: the contracted tools' schemas against the
+manifests' `input_schema`, every tool's tags, cost and hint against what the host gives it (no MCP
+SDK needed), and every description and schema against the servers' own advertisement. The x64dbg catalogue carries `x64dbg_state` and
 `x64dbg_wait_for_exit`, the tools the W2-12 termination check reads; `IsDebugging`, which the
 server no longer registers, is gone.
 
