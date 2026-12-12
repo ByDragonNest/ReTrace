@@ -277,10 +277,15 @@ def _outside(path: str, what: str, purpose: str = "triage") -> str:
     ignored = (f" Ignored as too broad, shared, world-writable or holding the workspace: "
                f"{', '.join(rejected)}."
                if rejected else "")
-    why = ("Triage runs the target on its inputs, so the target, the crash files and any output "
-           "folder must sit with the assessed target." if purpose == "triage" else
-           f"{purpose[:1].upper()}{purpose[1:]} runs only the assessed target, so it must sit "
-           "with the project.")
+    if purpose == "triage":
+        why = ("Triage runs the target on its inputs, so the target, the crash files and any "
+               "output folder must sit with the assessed target.")
+    elif purpose == "corpus":
+        why = ("Corpus tools read only the assessed target's own inputs, so the corpus folder "
+               "must sit with the project.")
+    else:
+        why = (f"{purpose[:1].upper()}{purpose[1:]} runs only the assessed target, so it must "
+               "sit with the project.")
     if host_launched():
         fix = ("Upload it to the ReTrace project, or add its folder to external_roots in "
                "ReTrace's settings and restart this server from the Servers panel.")
@@ -969,44 +974,156 @@ def _stack_hash(text: str, frames: int = 5) -> str:
 # ---------------------------------------------------------------------------
 # Tools
 # ---------------------------------------------------------------------------
+#: corpus_stats reads at most this many entries of the corpus folder, and hashes at most this many
+#: bytes in total: a folder of millions of files, or of a few huge ones, cannot hold the server.
+#: Past either cap the answer says what it left out.
+CORPUS_MAX_ENTRIES = 20000
+CORPUS_MAX_HASH_BYTES = 256 * 1024 * 1024
+#: Opens a corpus file: read-only, never through a symbolic link (the link is skipped instead),
+#: never blocking on a FIFO.
+_CORPUS_OPEN = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_BINARY", 0))
+
+
+def _open_corpus_dir(real: str) -> Optional[int]:
+    """A descriptor of the (already confined, resolved) corpus folder, so every file is opened
+    relative to the folder that was checked, not by a path that could be swapped for a link in
+    between; None where the platform cannot list or open through a descriptor (Windows)."""
+    if os.scandir not in os.supports_fd or os.open not in os.supports_dir_fd:
+        return None
+    return os.open(real, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                   | getattr(os, "O_NOFOLLOW", 0))
+
+
+def _corpus_file(dfd: Optional[int], real: str, name: str, budget: int
+                 ) -> Tuple[int, str, Optional[str]]:
+    """(size, first four bytes as hex, SHA-256 or None) of one corpus file, read through one
+    descriptor that refuses a link. The hash is None when the file does not fit in `budget`
+    bytes. Raises OSError for a file that is not (or is no longer) a regular file."""
+    fd = (os.open(name, _CORPUS_OPEN, dir_fd=dfd) if dfd is not None
+          else os.open(os.path.join(real, name), _CORPUS_OPEN))
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"{name} is not a regular file")
+        head = fh.read(4)
+        if st.st_size > budget:
+            return st.st_size, head.hex(), None
+        h = hashlib.sha256(head)
+        read = len(head)
+        for chunk in iter(lambda: fh.read(65536), b""):
+            read += len(chunk)
+            if read > budget:                       # grew while being read: not hashed
+                return st.st_size, head.hex(), None
+            h.update(chunk)
+        return read, head.hex(), h.hexdigest()
+
+
 @mcp.tool()
 def corpus_stats(corpus_dir: str) -> str:
     """Summarise a fuzzing corpus: file count, size distribution, exact duplicates, and the mix of
-    file magics. A corpus full of duplicates or of a single size wastes fuzzing cycles."""
-    if not os.path.isdir(corpus_dir):
+    file magics. A corpus full of duplicates or of a single size wastes fuzzing cycles.
+
+    corpus_dir: absolute path of the corpus folder, inside the project workspace, a folder in
+    ReTrace's external_roots, or REFORGE_TARGET_ROOTS (a folder elsewhere is refused). Only the
+    folder's own files count: subfolders are not walked and symbolic links are not followed
+    (each is counted as skipped). At most 20000 entries are read and 256 MB hashed; past either
+    the answer says what it left out. Next: corpus_minimize to drop the duplicates."""
+    real, refused = confine_path(corpus_dir, "corpus folder", "corpus")
+    if refused:
+        raise ToolError(refused)
+    if not os.path.isdir(real):
         raise ToolError(f"directory not found: {corpus_dir}. Pass the absolute path of the "
                         "corpus folder.")
-    files = [os.path.join(corpus_dir, f) for f in os.listdir(corpus_dir)
-             if os.path.isfile(os.path.join(corpus_dir, f))]
-    if not files:
-        return "Empty corpus."
-    sizes = []
+    try:
+        dfd = _open_corpus_dir(real)
+    except OSError as e:
+        raise ToolError(f"cannot open the corpus folder {corpus_dir}: {e.strerror or e}. Check "
+                        "that it is a folder (not a link to one) the analyst can read.") from e
+    sizes: List[int] = []
     hashes: Dict[str, List[str]] = defaultdict(list)
     magics: Counter[str] = Counter()
-    for f in files:
-        try:
-            sizes.append(os.path.getsize(f))
-            hashes[_sha(f)].append(f)
-            with open(f, "rb") as fh:
-                magics[fh.read(4).hex()] += 1
-        except OSError:
-            continue
+    links = subdirs = special = unreadable = unhashed = unhashed_bytes = 0
+    budget = CORPUS_MAX_HASH_BYTES
+    truncated = False
+    try:
+        with os.scandir(dfd if dfd is not None else real) as entries:
+            for seen, entry in enumerate(entries):
+                if seen >= CORPUS_MAX_ENTRIES:
+                    truncated = True
+                    break
+                try:
+                    if entry.is_symlink() or getattr(entry, "is_junction", lambda: False)():
+                        links += 1
+                        continue
+                    if not entry.is_file(follow_symlinks=False):
+                        if entry.is_dir(follow_symlinks=False):
+                            subdirs += 1
+                        else:
+                            special += 1
+                        continue
+                    size, magic, digest = _corpus_file(dfd, real, entry.name, budget)
+                except OSError:
+                    unreadable += 1
+                    continue
+                sizes.append(size)
+                magics[magic] += 1
+                if digest is None:
+                    unhashed += 1
+                    unhashed_bytes += size
+                else:
+                    budget -= size
+                    hashes[digest].append(entry.name)
+    except OSError as e:
+        raise ToolError(f"cannot list the corpus folder {corpus_dir}: {e.strerror or e}. Check "
+                        "that the analyst can read it.") from e
+    finally:
+        if dfd is not None:
+            os.close(dfd)
+
+    skipped = []
+    if links:
+        skipped.append(f"{links} symbolic link(s), not followed (a link may point outside the "
+                       "corpus)")
+    if subdirs:
+        skipped.append(f"{subdirs} subfolder(s), not walked (only the folder's own files count)")
+    if special:
+        skipped.append(f"{special} special file(s) (FIFO, socket, device)")
+    if unreadable:
+        skipped.append(f"{unreadable} file(s) that could not be opened")
+    notes = []
+    if truncated:
+        notes.append(f"⚠ stopped after {CORPUS_MAX_ENTRIES} entries: the counts cover those "
+                     "only. Split the corpus into smaller folders to see the rest.")
+    if skipped:
+        notes.append("skipped: " + "; ".join(skipped) + ".")
+    if not sizes:
+        return "\n".join([f"# Corpus: {corpus_dir}", "Empty corpus: no regular files."] + notes)
+
     dupes = {h: v for h, v in hashes.items() if len(v) > 1}
     wasted = sum(len(v) - 1 for v in dupes.values())
     sizes.sort()
+    hashed = len(sizes) - unhashed
     lines = [f"# Corpus: {corpus_dir}",
-             f"files: {len(files)}  |  unique: {len(hashes)}  |  exact duplicates: {wasted}",
+             f"files: {len(sizes)}  |  unique: {len(hashes)}"
+             + (f" (of {hashed} hashed)" if unhashed else "")
+             + f"  |  exact duplicates: {wasted}",
              f"sizes: min={sizes[0]}  median={sizes[len(sizes) // 2]}  "
              f"max={sizes[-1]}  total={sum(sizes) / 1024:.1f} KB"]
+    lines += notes
+    if unhashed:
+        lines.append(f"⚠ {unhashed} file(s) ({unhashed_bytes / 1024 / 1024:.1f} MB) were not "
+                     f"hashed: past the {CORPUS_MAX_HASH_BYTES // (1024 * 1024)} MB hashing "
+                     "budget. Duplicates among them are not counted.")
     if wasted:
-        lines.append(f"\n⚠ {wasted} duplicate files ({100 * wasted / len(files):.0f}%): "
+        lines.append(f"\n⚠ {wasted} duplicate files ({100 * wasted / len(sizes):.0f}%): "
                      "use `corpus_minimize` to remove them.")
     if sizes[-1] > 1024 * 1024:
         lines.append(f"\n⚠ largest file {sizes[-1] / 1024 / 1024:.1f} MB: large inputs "
                      "slow fuzzing down a lot. Consider trimming them.")
     lines.append("\n## Most common magic bytes")
     for magic, n in magics.most_common(8):
-        lines.append(f"  {magic}  ×{n}")
+        lines.append(f"  {magic or '(empty)'}  ×{n}")
     if len(magics) == 1:
         lines.append("\n⚠ a single magic: the corpus covers one input type only. "
                      "More variety = more coverage.")

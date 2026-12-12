@@ -199,6 +199,48 @@ def test_the_target_the_operator_chose_in_another_project_may_run(fuzz, layout):
     assert len(fuzz.ran) == 1
 
 
+def _corpus(fuzz, path, meta):
+    return asyncio.run(_call(fuzz, "corpus_stats", {"corpus_dir": str(path)}, meta))
+
+
+def test_corpus_stats_is_confined_by_the_server_like_the_other_fuzz_tools(fuzz, layout,
+                                                                          tmp_path):
+    """corpus_stats reads files, so it is scoped like dedup_crashes: this project's directory and
+    the external roots, not another project's directory, not the workspace itself, nothing
+    outside the host's roots. The host's record narrows the roots per call."""
+    meta = _record(workspace_dir=layout.ws, project_dir=layout.own)
+    res = _corpus(fuzz, layout.own, meta)
+    assert not res.isError, _text(res)
+    assert "files: 2" in _text(res)
+    assert not _corpus(fuzz, layout.ext, meta).isError
+
+    res = _corpus(fuzz, layout.other, meta)
+    assert res.isError and "another project's workspace directory" in _text(res)
+    res = _corpus(fuzz, layout.ws, meta)
+    assert res.isError and "workspace itself" in _text(res)
+
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "secret").write_bytes(b"not the project's")
+    res = _corpus(fuzz, elsewhere, meta)
+    text = _text(res)
+    assert res.isError and "refused: corpus folder" in text
+    assert "outside the directories this server may use" in text
+    assert "Corpus tools read only the assessed target's own inputs" in text
+    assert "restart this server from the Servers panel" in text
+
+    # A root the host no longer lists (removed from the settings) is closed at once.
+    narrowed = _record(workspace_dir=layout.ws, project_dir=layout.own, roots=[layout.ws])
+    res = _corpus(fuzz, layout.ext, narrowed)
+    assert res.isError and "outside the directories this server may use" in _text(res)
+
+
+def test_corpus_stats_without_a_record_reads_nothing_in_the_workspace(fuzz, layout):
+    res = _corpus(fuzz, layout.own, None)
+    assert res.isError and "another project's" in _text(res)
+    assert not _corpus(fuzz, layout.ext, None).isError
+
+
 # --------------------------------------------------------------------------- follow-up 2: identity
 def test_host_launched_a_run_without_the_hosts_record_is_refused(fuzz, layout):
     """Outside the workspace (an external root) the missing identity refuses; inside it, the

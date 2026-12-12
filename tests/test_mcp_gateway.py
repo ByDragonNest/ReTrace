@@ -822,6 +822,85 @@ def test_staging_a_shell_into_a_root_does_not_make_it_runnable(fuzz_server, targ
     assert copied.is_file() and not os.access(copied, os.X_OK), "the exec bit was copied"
 
 
+def test_corpus_stats_refuses_a_folder_outside_the_roots(fuzz_server, target_root, tmp_path):
+    """corpus_stats reads (hashes, sniffs) every file it is pointed at: confined like the other
+    fuzz tools, and refused BEFORE the existence check, so the answer does not tell whether a
+    path outside the roots exists."""
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (outside / "a").write_bytes(b"secret")
+    out = _refused(fuzz_server.corpus_stats, str(outside))
+    assert out.startswith("refused: corpus folder") and fuzz_server.TARGET_ROOTS_ENV in out
+    missing = _refused(fuzz_server.corpus_stats, str(tmp_path / "does-not-exist"))
+    assert missing.startswith("refused: corpus folder")
+    # A link inside a root that resolves outside is judged by where it points.
+    (target_root / "link-out").symlink_to(outside, target_is_directory=True)
+    out = _refused(fuzz_server.corpus_stats, str(target_root / "link-out"))
+    assert out.startswith("refused: corpus folder")
+    # Inside the root: the statistics, as before.
+    corpus = target_root / "corpus"
+    corpus.mkdir()
+    for name, data in (("a", b"GIF89a"), ("b", b"GIF89a"), ("c", b"\x89PNG....")):
+        (corpus / name).write_bytes(data)
+    out = _call(fuzz_server.corpus_stats, str(corpus))
+    assert "files: 3  |  unique: 2  |  exact duplicates: 1" in out
+    assert "47494638  ×2" in out
+
+
+def test_corpus_stats_follows_no_link_out_of_the_corpus(fuzz_server, target_root, tmp_path):
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    secret = outside / "secret"
+    secret.write_bytes(b"SECRET outside the roots" * 4)
+    corpus = target_root / "corpus"
+    corpus.mkdir()
+    (corpus / "seed").write_bytes(b"seed")
+    (corpus / "to-secret").symlink_to(secret)
+    (corpus / "to-dir").symlink_to(outside, target_is_directory=True)
+    (corpus / "loop").symlink_to(corpus, target_is_directory=True)
+    (corpus / "sub").mkdir()
+    (corpus / "sub" / "deeper").write_bytes(b"not walked")
+    out = _call(fuzz_server.corpus_stats, str(corpus))
+    assert "files: 1  |  unique: 1" in out, out
+    assert "3 symbolic link(s), not followed" in out
+    assert "1 subfolder(s), not walked" in out
+    assert "53454352" not in out, "the linked file's magic was read"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFOs")
+def test_corpus_stats_does_not_block_on_a_fifo(fuzz_server, target_root):
+    corpus = target_root / "corpus"
+    corpus.mkdir()
+    (corpus / "seed").write_bytes(b"seed")
+    os.mkfifo(corpus / "pipe")
+    out = _call(fuzz_server.corpus_stats, str(corpus))
+    assert "files: 1" in out and "1 special file(s)" in out
+
+
+def test_corpus_stats_is_bounded_and_says_what_it_left_out(fuzz_server, target_root,
+                                                          monkeypatch):
+    corpus = target_root / "corpus"
+    corpus.mkdir()
+    for i in range(5):
+        (corpus / f"f{i}").write_bytes(bytes([i]) * 64)
+    monkeypatch.setattr(fuzz_server, "CORPUS_MAX_ENTRIES", 3)
+    out = _call(fuzz_server.corpus_stats, str(corpus))
+    assert "files: 3" in out and "stopped after 3 entries" in out
+    monkeypatch.setattr(fuzz_server, "CORPUS_MAX_ENTRIES", 100)
+    monkeypatch.setattr(fuzz_server, "CORPUS_MAX_HASH_BYTES", 150)
+    out = _call(fuzz_server.corpus_stats, str(corpus))
+    assert "files: 5  |  unique: 2 (of 2 hashed)" in out, out
+    assert "3 file(s) (0.0 MB) were not hashed" in out
+    assert "Duplicates among them are not counted" in out
+
+
+def test_corpus_stats_on_an_empty_folder(fuzz_server, target_root):
+    corpus = target_root / "empty"
+    corpus.mkdir()
+    out = _call(fuzz_server.corpus_stats, str(corpus))
+    assert "Empty corpus" in out
+
+
 @pytest.mark.parametrize("broad", ["/", "~"])
 def test_a_root_that_is_too_broad_is_ignored(fuzz_server, monkeypatch, broad):
     monkeypatch.setenv(fuzz_server.TARGET_ROOTS_ENV, os.path.expanduser(broad))
