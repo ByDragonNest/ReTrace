@@ -499,6 +499,11 @@ def test_host_launched_mode_is_decided_by_the_resolved_bundled_script(monkeypatc
     assert mcp_host.MCPHost({"fuzz": spec}).receives_call_record("fuzz") is bundled
 
 
+#: A stand-in interpreter for the launcher checks: native-executable magic (ELF) and nothing
+#: else. Never run.
+_NATIVE_STAND_IN = b"\x7fELF" + b"\0" * 60
+
+
 @pytest.mark.parametrize("command,args,bundled", [
     ("python", ["servers/fuzz_mcp.py"], True),
     ("python3.12", ["-u", "servers/fuzz_mcp.py"], True),
@@ -513,9 +518,298 @@ def test_host_launched_mode_is_decided_by_the_resolved_bundled_script(monkeypatc
     ("node", ["servers/fuzz_mcp.py"], False),
     ("pytest", ["servers/fuzz_mcp.py"], False),
 ])
-def test_only_a_python_launcher_runs_a_bundled_script(command, args, bundled):
-    spec = {"command": command, "args": args}
+def test_only_a_python_launcher_runs_a_bundled_script(command, args, bundled, monkeypatch,
+                                                      tmp_path):
+    """By name, a Python launcher's arguments are read as Python's (`is_python_launcher`).
+    Since hardening item 2 a name alone no longer makes a server bundled: the command must also
+    resolve to an executable whose REAL name is an interpreter's (`trusted_interpreter`). So each
+    command is made to resolve to such a file here (a stand-in in a private folder, never run):
+    a bare name through the PATH, a path by its basename. The `False` rows are refused by name
+    before anything is resolved."""
+    assert mcp_host.is_python_launcher(command) is bundled
+    name = command.replace("\\", "/").rsplit("/", 1)[-1]
+    fake = tmp_path / "bin" / name
+    fake.parent.mkdir()
+    fake.write_bytes(_NATIVE_STAND_IN)
+    fake.chmod(0o755)
+    monkeypatch.setattr(mcp_host.shutil, "which", lambda c, *a, **k: str(fake) if c == command else None)
+    spec = {"command": command if os.path.basename(command) == command else str(fake),
+            "args": args}
     assert bool(mcp_host.bundled_script(spec)) is bundled
+
+
+def test_a_program_merely_named_python_is_not_a_bundled_launcher(monkeypatch, tmp_path):
+    """Hardening item 2: `is_python_launcher` judged by basename only, so any program called
+    `python3` was handed the roots and the per-call record. Now its real path must be the
+    running interpreter, or an executable really named like one, outside the roots and not in
+    a world-writable folder. A failing command is simply not bundled (told no root)."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setattr(config, "WORKSPACE_DIR", ws)
+    monkeypatch.setattr(config, "EXTERNAL_ROOTS", [])
+    script = ["servers/fuzz_mcp.py"]
+
+    def spec(command):
+        return {"command": str(command), "args": script}
+
+    def exe(path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(_NATIVE_STAND_IN)
+        path.chmod(0o755)
+        return path
+
+    # The interpreter running ReTrace, and a venv-style link to it, are trusted.
+    assert mcp_host.bundled_script(spec(sys.executable))
+    venv_link = tmp_path / "venv" / "bin" / "python"
+    venv_link.parent.mkdir(parents=True)
+    venv_link.symlink_to(os.path.realpath(sys.executable))
+    assert mcp_host.bundled_script(spec(venv_link))
+    # A file called python3 inside the workspace (an uploaded target, a server's output) is not.
+    planted = exe(ws / "proj" / "python3")
+    assert not mcp_host.trusted_interpreter(spec(planted))
+    assert mcp_host.bundled_script(spec(planted)) == ""
+    env = mcp_host.server_env(spec(planted))
+    assert env[mcp_host.HOST_ROOTS_ENV] == ""
+    # A link NAMED python3 to a program that is not an interpreter is judged by its target.
+    other = exe(tmp_path / "tools" / "notpython")
+    alias = tmp_path / "alias" / "python3"
+    alias.parent.mkdir()
+    alias.symlink_to(other)
+    assert mcp_host.bundled_script(spec(alias)) == ""
+    # A path that does not exist, or a file that is not executable, is not an interpreter.
+    assert mcp_host.bundled_script(spec(tmp_path / "missing" / "python3")) == ""
+    plain = tmp_path / "plain" / "python3"
+    plain.parent.mkdir()
+    plain.write_bytes(b"")
+    plain.chmod(0o644)
+    assert mcp_host.bundled_script(spec(plain)) == ""
+    # A bare name is resolved through the PATH, the way the process will be started.
+    monkeypatch.setattr(mcp_host.shutil, "which", lambda c, *a, **k: str(planted))
+    assert mcp_host.bundled_script(spec("python3")) == ""
+    # An ordinary interpreter outside the roots, in a private folder, still qualifies.
+    good = exe(tmp_path / "opt" / "bin" / "python3.12")
+    assert mcp_host.bundled_script(spec(good))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+def test_a_python_in_a_world_writable_folder_is_not_trusted(monkeypatch, tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setattr(config, "WORKSPACE_DIR", ws)
+    monkeypatch.setattr(config, "EXTERNAL_ROOTS", [])
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    fake = shared / "python3"
+    fake.write_bytes(_NATIVE_STAND_IN)
+    fake.chmod(0o755)
+    spec = {"command": str(fake), "args": ["servers/fuzz_mcp.py"]}
+    assert mcp_host.bundled_script(spec)
+    shared.chmod(0o1777)
+    try:
+        assert mcp_host.bundled_script(spec) == ""
+    finally:
+        shared.chmod(0o755)
+
+
+def test_a_relative_command_is_resolved_against_the_entrys_cwd(monkeypatch, tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setattr(config, "WORKSPACE_DIR", ws)
+    monkeypatch.setattr(config, "EXTERNAL_ROOTS", [])
+    good = tmp_path / "proj" / ".venv" / "bin" / "python"
+    good.parent.mkdir(parents=True)
+    good.symlink_to(os.path.realpath(sys.executable))
+    spec = {"command": os.path.join(".venv", "bin", "python"), "args": ["servers/fuzz_mcp.py"],
+            "cwd": str(tmp_path / "proj")}
+    assert mcp_host.bundled_script(spec)
+    (ws / "bin").mkdir()
+    bad = ws / "bin" / "python"
+    bad.write_bytes(_NATIVE_STAND_IN)
+    bad.chmod(0o755)
+    assert mcp_host.bundled_script({**spec, "command": os.path.join("bin", "python"),
+                                    "cwd": str(ws)}) == ""
+    # The venv starts as itself (its link), not as the base interpreter it resolves to.
+    command, _args = mcp_host.resolve_stdio_command(spec)
+    assert command == str(good)
+
+
+# ------------------------------------------------- hardening batch 7, fix round: the launch
+def _ws_only(monkeypatch, tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setattr(config, "WORKSPACE_DIR", ws)
+    monkeypatch.setattr(config, "EXTERNAL_ROOTS", [])
+    return ws
+
+
+def _stand_in(path, content=_NATIVE_STAND_IN, mode=0o755):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    path.chmod(mode)
+    return path
+
+
+def test_the_catalogue_path_cannot_swap_the_interpreter_that_starts(monkeypatch, tmp_path):
+    """Review (High): the check looked `python3` up on the HOST's PATH while the process found
+    it on the catalogue's `env.PATH`, so a planted `<workspace>/bin/python3` started with the
+    roots and the record. Now the check uses the effective PATH, and a bundled server is
+    started by the absolute path that was checked."""
+    ws = _ws_only(monkeypatch, tmp_path)
+    planted = _stand_in(ws / "bin" / "python3")
+    good = _stand_in(tmp_path / "opt" / "bin" / "python3")
+    monkeypatch.setenv("PATH", str(good.parent))
+    spec = {"command": "python3", "args": ["servers/fuzz_mcp.py"],
+            "env": {"PATH": str(planted.parent)}}
+    assert mcp_host.locate_command(spec) == str(planted)
+    assert mcp_host.bundled_script(spec) == ""
+    assert mcp_host.server_env(spec)[mcp_host.HOST_ROOTS_ENV] == ""
+    assert mcp_host.bundled_launch(spec) is None
+    warning = mcp_host.untrusted_interpreter_warning(spec)
+    assert str(planted) in warning and "project roots" in warning
+    assert mcp_host.wrapper_warning("fuzz", spec) == warning != mcp_host.WRAPPER_WARNING
+    # The catalogue's PATH naming a trusted interpreter: that file, by absolute path, starts.
+    spec["env"]["PATH"] = str(good.parent)
+    command, args = mcp_host.resolve_stdio_command(spec)
+    assert command == str(good) and args[0] == "-s"
+    assert args[1] == os.path.realpath(SERVERS / "fuzz_mcp.py")
+    # No catalogue PATH: the host's PATH (passed on by the SDK) is the effective one.
+    del spec["env"]
+    assert mcp_host.resolve_stdio_command(spec)[0] == str(good)
+
+
+def test_the_catalogues_interpreter_options_are_dropped_but_u_and_b(monkeypatch, tmp_path):
+    """Review: `-X pycache_prefix=<dir>` and `-W ...::module` load code from where the catalogue
+    says. A bundled server keeps only -u and -B, gets -s, and keeps its own arguments."""
+    _ws_only(monkeypatch, tmp_path)
+    spec = {"command": sys.executable,
+            "args": ["-X", "pycache_prefix=/tmp/x", "-W", "ignore::evil.Warning", "-B",
+                     "-Xfrozen_modules=off", "-uE", "--check-hash-based-pycs", "never", "-I",
+                     "--", "servers/fuzz_mcp.py", "--flag", "-X"]}
+    command, args = mcp_host.resolve_stdio_command(spec)
+    assert command == os.path.abspath(sys.executable)
+    assert args == ["-s", "-u", "-B", os.path.realpath(SERVERS / "fuzz_mcp.py"), "--flag", "-X"]
+    assert not any("pycache" in a or "evil" in a for a in args)
+    # Not bundled (a script elsewhere): left as the catalogue wrote it.
+    theirs = tmp_path / "theirs.py"
+    theirs.write_text("", encoding="utf-8")
+    other = {"command": sys.executable, "args": ["-X", "dev", str(theirs)]}
+    assert mcp_host.resolve_stdio_command(other) == (sys.executable, ["-X", "dev", str(theirs)])
+
+
+def test_a_different_trusted_interpreter_is_kept_not_replaced(monkeypatch, tmp_path):
+    """The frida server may run under a Python that has the `frida` module: a trusted
+    interpreter other than ReTrace's own is started as given."""
+    _ws_only(monkeypatch, tmp_path)
+    other = _stand_in(tmp_path / "frida-env" / "bin" / "python3.12")
+    command, args = mcp_host.resolve_stdio_command(
+        {"command": str(other), "args": ["servers/frida_mcp.py"]})
+    assert command == str(other) and args == ["-s", os.path.realpath(SERVERS / "frida_mcp.py")]
+
+
+def test_the_bundled_env_policy_drops_code_loading_and_home_variables(monkeypatch, tmp_path,
+                                                                     caplog):
+    """Review: a catalogue HOME moved the user site and a `.pth` there ran. A bundled server is
+    started without the catalogue's home, interpreter-selection, shell-startup and loader
+    variables, with PYTHONNOUSERSITE=1; the dropped NAMES are logged (never the values)."""
+    _ws_only(monkeypatch, tmp_path)
+    secret = "value-that-must-not-be-logged"
+    planted = {name: secret for name in (
+        "HOME", "home", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOMEDRIVE", "HOMEPATH",
+        "DEVELOPER_DIR", "TOOLCHAINS", "SDKROOT", "BASH_ENV", "ENV", "ZDOTDIR", "SHELLOPTS",
+        "PS4", "PYENV_VERSION", "PY_PYTHON", "PY_PYTHON3", "PYLAUNCHER_ALLOW_INSTALL",
+        "CONDA_DLL_SEARCH_MODIFICATION_ENABLE", "CONDA_PREFIX", "BASH_FUNC_gdb%%",
+        "__PYVENV_LAUNCHER__", "PYTHONUSERBASE", "PYTHONNOUSERSITE", "LD_LIBRARY_PATH")}
+    planted.update({"PATH": "/usr/bin", "GDB_PATH": "/opt/gdb", "X64DBG_URL": "http://h:1",
+                    "HTTPS_PROXY": "http://proxy:3128", "SSL_CERT_FILE": "/etc/ca.pem"})
+    spec = {"command": "python", "args": ["servers/fuzz_mcp.py"], "env": planted}
+    with caplog.at_level("WARNING", logger=mcp_host.logger.name):
+        env = mcp_host.server_env(spec, "fuzz")
+    for name in planted:
+        if name in ("PATH", "GDB_PATH", "X64DBG_URL", "HTTPS_PROXY", "SSL_CERT_FILE"):
+            assert env[name] == planted[name], name
+        elif name != "PYTHONNOUSERSITE":
+            assert name not in env, name
+    assert env["PYTHONNOUSERSITE"] == "1"
+    logged = " ".join(r.getMessage() for r in caplog.records)
+    assert "fuzz" in logged and "HOME" in logged and "LD_LIBRARY_PATH" in logged
+    assert secret not in logged
+    # A third-party server keeps everything, and nothing is logged for it.
+    caplog.clear()
+    with caplog.at_level("WARNING", logger=mcp_host.logger.name):
+        env = mcp_host.server_env({"command": "node", "args": ["srv.js"], "env": planted}, "x")
+    assert env["HOME"] == secret and env["PYTHONNOUSERSITE"] == secret
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("name,expected", [
+    ("python3.13t", True), ("python3.13d", True), ("python3.13td", True), ("python_d.exe", True),
+    ("pythonw_d.exe", True), ("pythonw3.13t.exe", True), ("python3.12", True), ("py.exe", True),
+    ("python.bat", False), ("python.cmd", False), ("pythonx", False), ("mise", False),
+])
+def test_free_threaded_and_debug_builds_are_python_names(name, expected):
+    assert mcp_host.is_python_launcher(name) is expected
+
+
+def test_a_shell_script_shim_is_not_trusted_and_says_how_to_fix_it(monkeypatch, tmp_path):
+    """pyenv and asdf shims are shell scripts: they choose the interpreter at run time from
+    the environment, so the file checked is not the one that runs. They are not trusted, and
+    the warning names the path and the fix."""
+    _ws_only(monkeypatch, tmp_path)
+    shim = _stand_in(tmp_path / "shims" / "python3", b"#!/usr/bin/env bash\nexec pyenv\n")
+    spec = {"command": str(shim), "args": ["servers/fuzz_mcp.py"]}
+    assert mcp_host.bundled_script(spec) == ""
+    warning = mcp_host.wrapper_warning("fuzz", spec)
+    assert warning != mcp_host.WRAPPER_WARNING
+    assert str(shim) in warning and "not a native executable" in warning
+    assert "absolute path of a real Python interpreter" in warning
+    # A symlink shim to a manager's own binary (mise) fails on the resolved name.
+    manager = _stand_in(tmp_path / "mise" / "bin" / "mise")
+    link = tmp_path / "mise" / "shims" / "python3"
+    link.parent.mkdir()
+    link.symlink_to(manager)
+    warning = mcp_host.untrusted_interpreter_warning({"command": str(link),
+                                                      "args": ["servers/fuzz_mcp.py"]})
+    assert str(manager) in warning and "not named like a Python interpreter" in warning
+    # Nothing to say for an entry that runs no bundled script.
+    assert mcp_host.untrusted_interpreter_warning({"command": str(shim), "args": ["x.py"]}) == ""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+def test_a_shared_folder_anywhere_above_the_interpreter_is_refused(monkeypatch, tmp_path):
+    _ws_only(monkeypatch, tmp_path)
+    shared = tmp_path / "shared"
+    exe = _stand_in(shared / "a" / "b" / "bin" / "python3")
+    spec = {"command": str(exe), "args": ["servers/fuzz_mcp.py"]}
+    assert mcp_host.bundled_script(spec)
+    sticky = tmp_path / "sticky"
+    deep = _stand_in(sticky / "me" / "venv" / "bin" / "python3")
+    near = _stand_in(sticky / "x" / "python3")
+    try:
+        shared.chmod(0o777)                       # world-writable, no sticky bit, far above
+        assert mcp_host.bundled_script(spec) == ""
+        assert "other users can write" in mcp_host.untrusted_interpreter_warning(spec)
+        shared.chmod(0o755)
+        sticky.chmod(0o1777)
+        # A sticky shared folder far above (like /tmp) holds a private folder: fine.
+        assert mcp_host.bundled_script({"command": str(deep), "args": ["servers/fuzz_mcp.py"]})
+        # As the grandparent it could be given a pyvenv.cfg: refused.
+        assert mcp_host.bundled_script({"command": str(near),
+                                        "args": ["servers/fuzz_mcp.py"]}) == ""
+    finally:
+        shared.chmod(0o755)
+        sticky.chmod(0o755)
+
+
+def test_a_venv_planted_in_the_workspace_is_not_trusted(monkeypatch, tmp_path):
+    """Its link leads to a real interpreter, but `pyvenv.cfg` and site-packages beside it are
+    the workspace's: judged by the path that starts as well as the file it leads to."""
+    ws = _ws_only(monkeypatch, tmp_path)
+    link = ws / "proj" / "venv" / "bin" / "python"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(os.path.realpath(sys.executable))
+    spec = {"command": str(link), "args": ["servers/fuzz_mcp.py"]}
+    assert mcp_host.bundled_script(spec) == ""
+    assert "project roots" in mcp_host.untrusted_interpreter_warning(spec)
 
 
 @pytest.mark.parametrize("command,args", [
@@ -527,7 +821,7 @@ def test_a_command_that_is_not_python_keeps_the_first_argument_rule(monkeypatch,
     """Review: Python's option parsing applied to every command broke `wsl -e /home/u/srv.py`
     at start-up ("script not found") and silently resolved `sh -e x.py` against the code
     root. Only a Python launcher's arguments are read as Python's."""
-    monkeypatch.setattr(mcp_host.shutil, "which", lambda c: f"/fake/bin/{c}")
+    monkeypatch.setattr(mcp_host.shutil, "which", lambda c, *a, **k: f"/fake/bin/{c}")
     assert mcp_host.resolve_stdio_command({"command": command, "args": args}) == (command, args)
 
 
@@ -540,11 +834,45 @@ def test_a_bundled_server_loses_the_catalogues_python_variables(monkeypatch, tmp
                "PYTHONHOME": "/x", "PythonInspect": "1", "KEEP": "1"}
     env = mcp_host.server_env({"command": "python", "args": ["servers/fuzz_mcp.py"],
                                "env": planted})
-    assert not [k for k in env if k.upper().startswith("PYTHON")], env
+    # None of the catalogue's survives; the only PYTHON* name is the host's own
+    # PYTHONNOUSERSITE=1 (hardening batch 7: no user site for a bundled server).
+    assert {k: v for k, v in env.items() if k.upper().startswith("PYTHON")} == \
+        {"PYTHONNOUSERSITE": "1"}, env
     assert env["KEEP"] == "1" and env[mcp_host.HOST_ROOTS_ENV]
     # A third-party server keeps its own environment (it is told no root).
     env = mcp_host.server_env({"command": "node", "args": ["srv.js"], "env": planted})
     assert env["PYTHONPATH"] == str(tmp_path) and env[mcp_host.HOST_ROOTS_ENV] == ""
+
+
+def test_a_bundled_server_loses_the_catalogues_loader_variables(monkeypatch, tmp_path):
+    """Hardening item 1: LD_PRELOAD, DYLD_INSERT_LIBRARIES and the like load code into the
+    process that is told the roots, as PYTHON* does. Stripped for a bundled server whatever
+    the case of the name, by the explicit list and by the LD_/DYLD_ families; a third-party
+    server keeps them."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setattr(config, "WORKSPACE_DIR", ws)
+    monkeypatch.setattr(config, "EXTERNAL_ROOTS", [])
+    lib = str(tmp_path / "evil.so")
+    planted = {name: lib for name in mcp_host.LOADER_INJECTION_ENV}
+    planted.update({"ld_preload": lib, "Dyld_Insert_Libraries": lib, "LD_SOMETHING_NEW": lib,
+                    "DYLD_FUTURE_PATH": lib, "LDFLAGS": "-O2", "OLD_PRELOAD": "x",
+                    "PATH": "/usr/bin", "KEEP": "1"})
+    for name in ("LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "DYLD_INSERT_LIBRARIES",
+                 "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH", "GCONV_PATH", "OPENSSL_CONF"):
+        assert name in mcp_host.LOADER_INJECTION_ENV
+    env = mcp_host.server_env({"command": "python", "args": ["servers/fuzz_mcp.py"],
+                               "env": planted})
+    assert [k for k in env if mcp_host._code_loading_env(k)] == ["PYTHONNOUSERSITE"], env
+    assert not [k for k in env if k.upper().startswith(("LD_", "DYLD_"))], env
+    assert not {"OPENSSL_CONF", "GCONV_PATH"} & set(env)
+    # Not loader variables: kept (PATH lets an operator point a server at its tools).
+    assert env["LDFLAGS"] == "-O2" and env["OLD_PRELOAD"] == "x"
+    assert env["PATH"] == "/usr/bin" and env["KEEP"] == "1" and env[mcp_host.HOST_ROOTS_ENV]
+    # A third-party server keeps its whole environment (it is told no root, sent no record).
+    env = mcp_host.server_env({"command": "node", "args": ["srv.js"], "env": planted})
+    assert env["LD_PRELOAD"] == lib and env["DYLD_INSERT_LIBRARIES"] == lib
+    assert env["ld_preload"] == lib and env[mcp_host.HOST_ROOTS_ENV] == ""
 
 
 @pytest.mark.parametrize("spec", [
@@ -638,7 +966,10 @@ def test_a_bundled_script_behind_a_flag_is_resolved_and_started(monkeypatch):
     path was left relative to the working directory."""
     command, args = mcp_host.resolve_stdio_command(
         {"command": sys.executable, "args": ["-u", "servers/fuzz_mcp.py"]})
-    assert args[0] == "-u" and args[1] == os.path.join(str(config.ROOT), "servers", "fuzz_mcp.py")
+    # Since hardening batch 7 a bundled server's command line is the host's: `-s` first, the
+    # kept `-u`, then the resolved script.
+    assert args[:2] == ["-s", "-u"]
+    assert args[2] == os.path.realpath(os.path.join(str(config.ROOT), "servers", "fuzz_mcp.py"))
     with pytest.raises(mcp_host.ServerSpecError, match="script not found"):
         mcp_host.resolve_stdio_command({"command": sys.executable,
                                         "args": ["-u", "servers/no_such_mcp.py"]})

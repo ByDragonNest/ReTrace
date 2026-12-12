@@ -383,6 +383,14 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
                          if q in allowed)
         except Exception:  # noqa: BLE001 - preloading is a convenience; search_tools remains
             pass
+    if resume:
+        # The operator acted: the debuggee may have been relaunched or have exited, and the state
+        # tool is the role's first read (W2-12). What the role loaded before the pause does not
+        # survive the reset below, and the lead's "continue" names no tool to search for (it
+        # used to come back only because "has" in "has acted" matched "has ended" in its text).
+        state = registry.state_tool()
+        if state and state in allowed:
+            brief.insert(0, state)
     session.loaded_tools = set()
     session.loaded_order = []
     session.note_tools([q for q in registry.always_on() if q in allowed])

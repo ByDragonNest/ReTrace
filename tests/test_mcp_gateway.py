@@ -1048,6 +1048,106 @@ def test_corpus_files_with_other_names_are_skipped_as_links(fuzz_server, target_
     assert (corpus / "z-linked").exists() and secret.read_bytes() == b"same"
 
 
+def _swap_for_link(folder, to):
+    """Replace `folder` by a symbolic link to `to` (the original kept beside it)."""
+    folder.rename(folder.with_name(folder.name + ".orig"))
+    folder.symlink_to(to, target_is_directory=True)
+
+
+_POSIX_FD_DIRS = pytest.mark.skipif(sys.platform.startswith("win"),
+                                    reason="folder descriptors are POSIX (Windows uses the path)")
+
+
+@_POSIX_FD_DIRS
+def test_a_parent_folder_swapped_for_a_link_after_the_check_is_not_followed(
+        fuzz_server, target_root, tmp_path, monkeypatch):
+    """Hardening item 3: O_NOFOLLOW on the corpus path covered only its last name. A parent
+    folder replaced by a link between `confine_path` and the open was followed, and the folder
+    outside the roots was listed, hashed or (dry_run=false) emptied. The gap is simulated by
+    swapping right after the check."""
+    sub = target_root / "sub"
+    sub.mkdir()
+    corpus = _corpus_with_dupes(sub)
+    outside = tmp_path / "outside"
+    (outside / "corpus").mkdir(parents=True)
+    for name in ("secret-1", "secret-2"):
+        (outside / "corpus" / name).write_bytes(b"dup")
+    real_confine = fuzz_server._confine_folder
+
+    def confine_then_swap(path, what):
+        real = real_confine(path, what)
+        _swap_for_link(sub, outside)
+        return real
+
+    monkeypatch.setattr(fuzz_server, "_confine_folder", confine_then_swap)
+    out = _refused(fuzz_server.corpus_stats, str(corpus))
+    assert out.startswith("refused: the corpus folder") and "following a link" in out, out
+    assert "secret" not in out
+    sub.unlink()
+    (target_root / "sub.orig").rename(sub)
+    out = _refused(fuzz_server.corpus_minimize, str(corpus), "", 0, False)
+    assert "following a link" in out
+    assert sorted(p.name for p in (outside / "corpus").iterdir()) == ["secret-1", "secret-2"]
+
+
+@_POSIX_FD_DIRS
+def test_an_output_folder_is_never_created_or_opened_through_a_swapped_parent(
+        fuzz_server, target_root, tmp_path, monkeypatch):
+    """Hardening item 3, the output folder: `os.makedirs` followed a parent swapped for a link
+    and the kept files were copied outside the roots. Now each folder is made and opened
+    relative to its parent's descriptor, never through a link."""
+    corpus = _corpus_with_dupes(target_root)
+    (target_root / "out").mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    real_confine = fuzz_server.confine_path
+
+    def confine_then_swap(path, what, purpose="triage"):
+        result = real_confine(path, what, purpose)
+        if what == "output folder":
+            _swap_for_link(target_root / "out", elsewhere)
+        return result
+
+    monkeypatch.setattr(fuzz_server, "confine_path", confine_then_swap)
+    out = _refused(fuzz_server.corpus_minimize, str(corpus),
+                   str(target_root / "out" / "stage" / "deep"), 0, False)
+    assert out.startswith("refused: the output folder") and "following a link" in out, out
+    assert list(elsewhere.iterdir()) == [], "nothing created or copied outside the roots"
+    assert sorted(p.name for p in corpus.iterdir()) == ["a", "b", "c"]
+
+
+@_POSIX_FD_DIRS
+def test_a_missing_nested_output_folder_is_made_folder_by_folder(fuzz_server, target_root):
+    corpus = _corpus_with_dupes(target_root)
+    stage = target_root / "runs" / "today" / "stage"
+    out = _call(fuzz_server.corpus_minimize, str(corpus), str(stage), 0, False)
+    assert "2 of 2 file(s) copied" in out, out
+    assert sorted(_contents(stage)) == ["a", "c"]
+
+
+@_POSIX_FD_DIRS
+def test_the_confined_walk_refuses_a_link_anywhere_on_the_path(fuzz_server, target_root,
+                                                               tmp_path):
+    deep = target_root / "a" / "b" / "c"
+    deep.mkdir(parents=True)
+    fd = fuzz_server._open_confined_dir(os.path.realpath(deep))
+    try:
+        assert os.path.samestat(os.fstat(fd), os.stat(deep))
+    finally:
+        os.close(fd)
+    elsewhere = tmp_path / "elsewhere" / "b" / "c"
+    elsewhere.mkdir(parents=True)
+    real = os.path.realpath(deep)
+    _swap_for_link(target_root / "a", tmp_path / "elsewhere")
+    with pytest.raises(fuzz_server._LinkOnPath):
+        fuzz_server._open_confined_dir(real)
+    # Outside every root by spelling, the walk starts at the file-system root: still no link.
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    fd = fuzz_server._open_confined_dir(os.path.realpath(plain))
+    os.close(fd)
+
+
 def test_corpus_minimize_caps_the_bytes_copied_and_reports_failures(fuzz_server, target_root,
                                                                    monkeypatch):
     corpus = target_root / "corpus"

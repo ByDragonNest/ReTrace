@@ -175,8 +175,10 @@ def test_the_rate_key_buckets_on_the_verified_credential(door, monkeypatch):
     assert server._rate_key(req()) == "127.0.0.1|anon"
     assert server._rate_key(req(headers={"X-Reforge-Token": "junk"})) == "127.0.0.1|anon"
     assert server._rate_key(req(headers={"X-Reforge-Token": config.AUTH_TOKEN})) == "127.0.0.1|token"
+    # Hardening item 4: the harness token has its own bucket (it shared `token` with the
+    # analyst's CLI, so a busy harness could rate-limit the CLI on the same address).
     assert server._rate_key(req(headers={"X-Reforge-Token": _harness_mod.current()})) \
-        == "127.0.0.1|token"
+        == "127.0.0.1|harness"
     assert server._rate_key(req(cookies={browser_session.COOKIE: "junk"})) == "127.0.0.1|anon"
     key = server._rate_key(req(cookies={browser_session.COOKIE: sid}))
     assert key.startswith("127.0.0.1|session:") and sid not in key
@@ -186,6 +188,62 @@ def test_the_rate_key_buckets_on_the_verified_credential(door, monkeypatch):
     monkeypatch.setattr(config, "IDENTITY_PROVIDER", "oidc_bearer")
     assert server._rate_key(req(headers=bearer)) == "127.0.0.1|bearer"
     assert server._rate_key(req(headers={"authorization": "Basic x"})) == "127.0.0.1|anon"
+
+
+def test_a_busy_harness_does_not_rate_limit_the_analysts_cli(door, monkeypatch):
+    """Hardening item 4: same address, both credentials verified constant-time, two buckets.
+    The harness spending its bucket leaves the CLI's untouched, and the other way round; a
+    junk token still lands in `anon`, never in either."""
+    _harness_mod.ensure()
+    harness = door(token=_harness_mod.current())
+    cli = door(token=config.AUTH_TOKEN)
+    junk = door(token="not-the-token")
+    _limit(monkeypatch, 3)
+    codes = [harness.get("/api/projects").status_code for _ in range(5)]
+    assert codes[3:] == [429, 429] and 429 not in codes[:3], codes
+    assert cli.get("/api/projects").status_code == 200
+    for _ in range(4):
+        cli.get("/api/projects")
+    assert cli.get("/api/projects").status_code == 429
+    for _ in range(4):
+        junk.get("/api/projects")
+    from reforge import server
+
+    hits = server._rate_limiter._hits
+    assert hits["127.0.0.1|harness"] == 5 and hits["127.0.0.1|token"] == 6
+    assert hits["127.0.0.1|anon"] == 4
+
+
+def test_the_harness_token_is_verified_constant_time_and_audited_at_once(monkeypatch):
+    """`harness` is a verified kind like `token`: decided by `auth._same` (constant time), so a
+    near miss is `anon`, and a cross-site refusal carrying it is recorded at once (it cannot be
+    forged to fill the cap; the event names the kind)."""
+    from types import SimpleNamespace
+
+    from reforge import auth, server
+
+    _harness_mod.ensure()
+    real = _harness_mod.current()
+    compared = []
+    original = auth._same
+
+    def spy(provided, expected):
+        compared.append(expected)
+        return original(provided, expected)
+
+    monkeypatch.setattr(server._auth, "_same", spy)
+
+    def req(token):
+        return SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"),
+                               headers={"X-Reforge-Token": token}, cookies={})
+
+    assert server._verified_credential(req(real)) == "harness"
+    assert real in compared
+    assert server._verified_credential(req(real[:-1] + ("x" if real[-1] != "x" else "y"))) == ""
+    assert "harness" in server._CrossOriginAudit.AUDITED_AT_ONCE
+    notes = server._CrossOriginAudit().note("https://evil.example", "harness")
+    assert notes["verified"] == {"origin": "https://evil.example", "credential": "harness"}
+    assert notes["aggregate"] is None
 
 
 def test_the_client_address_is_validated_and_ipv6_is_bucketed_by_its_64():

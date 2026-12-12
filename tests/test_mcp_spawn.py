@@ -20,14 +20,14 @@ from reforge import mcp_host
 
 def test_a_bare_python_that_is_not_on_the_path_resolves_to_this_interpreter(monkeypatch, tmp_path):
     script = tmp_path / "srv.py"; script.write_text("")
-    monkeypatch.setattr(mcp_host.shutil, "which", lambda c: None)
+    monkeypatch.setattr(mcp_host.shutil, "which", lambda c, *a, **k: None)
     command, args = mcp_host.resolve_stdio_command({"command": "python", "args": [str(script)]})
     assert command == sys.executable and args == [str(script)]
 
 
 def test_a_python_that_is_on_the_path_is_left_alone(monkeypatch, tmp_path):
     script = tmp_path / "srv.py"; script.write_text("")
-    monkeypatch.setattr(mcp_host.shutil, "which", lambda c: "/usr/bin/python")
+    monkeypatch.setattr(mcp_host.shutil, "which", lambda c, *a, **k: "/usr/bin/python")
     command, _ = mcp_host.resolve_stdio_command({"command": "python", "args": [str(script)]})
     assert command == "python"
 
@@ -39,7 +39,7 @@ def test_an_absolute_interpreter_is_never_rewritten(tmp_path):
 
 
 def test_another_missing_command_is_refused_by_name(monkeypatch):
-    monkeypatch.setattr(mcp_host.shutil, "which", lambda c: None)
+    monkeypatch.setattr(mcp_host.shutil, "which", lambda c, *a, **k: None)
     with pytest.raises(mcp_host.ServerSpecError, match="'node' is not on the PATH"):
         mcp_host.resolve_stdio_command({"command": "node", "args": ["x.js"]})
 
@@ -63,7 +63,7 @@ def test_every_bundled_server_in_the_shipped_catalogue_resolves(monkeypatch):
     from reforge import config
     cat = json.loads(Path(config.__file__).with_name("mcp.servers.default.json").read_text())
     servers = cat.get("mcpServers", cat)
-    monkeypatch.setattr(mcp_host.shutil, "which", lambda c: None)
+    monkeypatch.setattr(mcp_host.shutil, "which", lambda c, *a, **k: None)
     refused = {}
     for name, spec in servers.items():
         if spec.get("transport", "stdio") != "stdio":
@@ -85,7 +85,8 @@ def test_a_relative_script_path_is_resolved_against_the_code_root(monkeypatch, t
     (tmp_path / "servers" / "hardening_mcp.py").write_text("")   # a decoy in the cwd
     _, args = mcp_host.resolve_stdio_command({"command": sys.executable,
                                               "args": ["servers/hardening_mcp.py", "--x"]})
-    assert args == [str(config.ROOT / "servers" / "hardening_mcp.py"), "--x"]
+    # A bundled script: the host's command line (`mcp_host.bundled_launch`), `-s` first.
+    assert args == ["-s", os.path.realpath(config.ROOT / "servers" / "hardening_mcp.py"), "--x"]
 
 
 def test_a_missing_bundled_script_says_the_servers_need_a_checkout(monkeypatch, tmp_path):
