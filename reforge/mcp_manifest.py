@@ -226,7 +226,9 @@ class ServerManifest(BaseModel):
 
     def runs_files(self) -> bool:
         """Whether a tool of this server declares a run file (`run_file_arg`): the host then sends
-        its per-call record (`mcp_host.CALL_META_KEY`) with every call to the server."""
+        its per-call record (`mcp_host.CALL_META_KEY`) with every call to the server, if the
+        server is a bundled script given to a Python interpreter (`mcp_host.bundled_script`);
+        otherwise it sends none and warns (`mcp_host.wrapper_warning`)."""
         return any(t.run_file_arg for t in self.tools)
 
     def declares_tools(self) -> bool:

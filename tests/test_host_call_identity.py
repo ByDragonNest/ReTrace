@@ -466,8 +466,10 @@ def test_server_env_gives_a_bundled_server_the_hosts_roots(monkeypatch, tmp_path
     assert env["A"] == "1", "the catalogue's env is kept; only the roots are the host's"
     third = {"command": "node", "args": [str(tmp_path / "their_server.py")],
              "env": {mcp_host.HOST_ROOTS_ENV: "/"}}
-    assert mcp_host.HOST_ROOTS_ENV not in mcp_host.server_env(third)
-    assert mcp_host.HOST_ROOTS_ENV not in mcp_host.server_env({})
+    # Fail closed (L1): every other stdio server is told "no root" (a third party ignores it),
+    # never the catalogue's own value.
+    assert mcp_host.server_env(third)[mcp_host.HOST_ROOTS_ENV] == ""
+    assert mcp_host.server_env({})[mcp_host.HOST_ROOTS_ENV] == ""
 
 
 @pytest.mark.parametrize("args,bundled", [
@@ -493,8 +495,112 @@ def test_host_launched_mode_is_decided_by_the_resolved_bundled_script(monkeypatc
     monkeypatch.setattr(config, "EXTERNAL_ROOTS", [])
     spec = {"command": "python", "args": args}
     assert bool(mcp_host.bundled_script(spec)) is bundled
-    assert (mcp_host.HOST_ROOTS_ENV in mcp_host.server_env(spec)) is bundled
+    assert (mcp_host.server_env(spec)[mcp_host.HOST_ROOTS_ENV] != "") is bundled
     assert mcp_host.MCPHost({"fuzz": spec}).receives_call_record("fuzz") is bundled
+
+
+@pytest.mark.parametrize("command,args,bundled", [
+    ("python", ["servers/fuzz_mcp.py"], True),
+    ("python3.12", ["-u", "servers/fuzz_mcp.py"], True),
+    ("/usr/local/bin/python3", ["servers/frida_mcp.py"], True),
+    ("C:\\Python312\\python.exe", ["servers/fuzz_mcp.py"], True),
+    ("PY.EXE", ["-3", "servers/fuzz_mcp.py"], True),
+    ("pythonw", ["-X", "utf8", "servers/fuzz_mcp.py"], True),
+    ("sh", ["servers/fuzz_mcp.py"], False),              # not Python: not read as Python's
+    ("uv", ["run", "servers/fuzz_mcp.py"], False),
+    ("env", ["python3", "servers/fuzz_mcp.py"], False),
+    ("wsl", ["-e", "servers/fuzz_mcp.py"], False),
+    ("node", ["servers/fuzz_mcp.py"], False),
+    ("pytest", ["servers/fuzz_mcp.py"], False),
+])
+def test_only_a_python_launcher_runs_a_bundled_script(command, args, bundled):
+    spec = {"command": command, "args": args}
+    assert bool(mcp_host.bundled_script(spec)) is bundled
+
+
+@pytest.mark.parametrize("command,args", [
+    ("wsl", ["-e", "/home/u/srv.py"]),        # a WSL path: not checked on this machine
+    ("sh", ["-e", "x.py"]),                   # not rewritten against the code root
+    ("wsl", ["-u", "servers/fuzz_mcp.py"]),
+])
+def test_a_command_that_is_not_python_keeps_the_first_argument_rule(monkeypatch, command, args):
+    """Review: Python's option parsing applied to every command broke `wsl -e /home/u/srv.py`
+    at start-up ("script not found") and silently resolved `sh -e x.py` against the code
+    root. Only a Python launcher's arguments are read as Python's."""
+    monkeypatch.setattr(mcp_host.shutil, "which", lambda c: f"/fake/bin/{c}")
+    assert mcp_host.resolve_stdio_command({"command": command, "args": args}) == (command, args)
+
+
+def test_a_bundled_server_loses_the_catalogues_python_variables(monkeypatch, tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setattr(config, "WORKSPACE_DIR", ws)
+    monkeypatch.setattr(config, "EXTERNAL_ROOTS", [])
+    planted = {"PYTHONPATH": str(tmp_path), "pythonstartup": str(tmp_path / "s.py"),
+               "PYTHONHOME": "/x", "PythonInspect": "1", "KEEP": "1"}
+    env = mcp_host.server_env({"command": "python", "args": ["servers/fuzz_mcp.py"],
+                               "env": planted})
+    assert not [k for k in env if k.upper().startswith("PYTHON")], env
+    assert env["KEEP"] == "1" and env[mcp_host.HOST_ROOTS_ENV]
+    # A third-party server keeps its own environment (it is told no root).
+    env = mcp_host.server_env({"command": "node", "args": ["srv.js"], "env": planted})
+    assert env["PYTHONPATH"] == str(tmp_path) and env[mcp_host.HOST_ROOTS_ENV] == ""
+
+
+@pytest.mark.parametrize("spec", [
+    {"command": "uv", "args": ["run", "servers/fuzz_mcp.py"]},
+    {"command": "env", "args": ["python3", "servers/fuzz_mcp.py"]},
+    {"command": "python", "args": ["-m", "servers.fuzz_mcp"]},
+])
+def test_a_wrapped_fuzz_server_is_host_launched_with_no_root_and_says_why(monkeypatch, spec,
+                                                                          caplog):
+    """L1, fail closed: a bundled fuzz server ReTrace does not recognise is told "no root" (so it
+    runs nothing, `test_an_empty_host_roots_value_is_no_root_at_all`), not left to its
+    standalone rules; the operator is told why at connect, in health() and in the panel."""
+    assert mcp_host.server_env(spec)[mcp_host.HOST_ROOTS_ENV] == ""
+    assert mcp_host.wrapper_warning("fuzz", spec) == mcp_host.WRAPPER_WARNING
+    host = mcp_host.MCPHost({"fuzz": spec})
+    assert host.health()["fuzz"]["warning"] == mcp_host.WRAPPER_WARNING
+    host._conns["fuzz"] = SimpleNamespace(connected=True, missing="", error=None)
+    assert host.server_state("fuzz") == ("degraded", mcp_host.WRAPPER_WARNING)
+    assert host.server_status(host._servers, {"fuzz"})[0]["state_reason"] == \
+        mcp_host.WRAPPER_WARNING
+    assert "started through a wrapper" in mcp_host.WRAPPER_WARNING
+    conn = mcp_host._Connection("fuzz", spec)
+
+    async def never():
+        raise RuntimeError("not started in this test")
+
+    monkeypatch.setattr(conn, "_run", never)
+    monkeypatch.setattr(mcp_host, "CONNECT_TIMEOUT", 0.01)
+    with caplog.at_level("WARNING", logger=mcp_host.logger.name):
+        asyncio.run(conn.start())
+    assert any(mcp_host.WRAPPER_WARNING in r.getMessage() for r in caplog.records)
+
+
+def test_no_wrapper_warning_for_the_shipped_catalogue_or_third_party_servers():
+    """The shipped catalogue's servers are all bundled scripts given to `python`: each is told
+    the roots and none is warned about. A server without a run-file manifest is never warned."""
+    shipped = json.loads((ROOT / "reforge" / "mcp.servers.default.json")
+                         .read_text(encoding="utf-8"))["mcpServers"]
+    for name, spec in shipped.items():
+        assert mcp_host.bundled_script(spec), name
+        assert mcp_host.wrapper_warning(name, spec) == "", name
+    host = mcp_host.MCPHost({"theirs": {"command": "node", "args": ["srv.js"]}})
+    assert "warning" not in host.health()["theirs"]
+    assert mcp_host.wrapper_warning("ghidra", {"command": "uv", "args": ["run", "x.py"]}) == ""
+
+
+def test_the_servers_folder_is_compared_by_identity_not_spelling(monkeypatch, tmp_path):
+    root = tmp_path / "Root"
+    (root / "servers").mkdir(parents=True)
+    (root / "servers" / "fuzz_mcp.py").write_text("# stand-in\n", encoding="utf-8")
+    variant = tmp_path / "rOOT"
+    if not variant.exists():
+        pytest.skip("case-sensitive file system")
+    monkeypatch.setattr(config, "ROOT", variant)
+    spec = {"command": "python", "args": [str(root / "servers" / "fuzz_mcp.py")]}
+    assert mcp_host.bundled_script(spec) == os.path.realpath(root / "servers" / "fuzz_mcp.py")
 
 
 def test_a_link_counts_by_where_it_resolves(monkeypatch, tmp_path):
@@ -903,7 +1009,10 @@ def test_the_host_roots_variable_is_set_whatever_case_the_catalogue_used(tmp_pat
     assert bundled[mcp_host.HOST_ROOTS_ENV] == mcp_host.host_roots()
     third = mcp_host.server_env({"command": "node", "args": [str(tmp_path / "x.js")],
                                  "env": dict(spellings)})
-    assert not [k for k in third if k.upper() == mcp_host.HOST_ROOTS_ENV]
+    # No catalogue spelling survives; the host's own is the fail-closed empty value (L1).
+    assert [k for k in third if k.upper() == mcp_host.HOST_ROOTS_ENV] == \
+        [mcp_host.HOST_ROOTS_ENV]
+    assert third[mcp_host.HOST_ROOTS_ENV] == ""
 
 
 def test_the_sdk_capability_is_decided_once_from_the_signature():

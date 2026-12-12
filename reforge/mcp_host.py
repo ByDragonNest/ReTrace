@@ -107,8 +107,10 @@ TOOL_TIMEOUT_ENV = "RETRACE_TOOL_TIMEOUT"
 #: is what makes a server "host-launched": the fuzz and frida servers then take their roots from
 #: it alone (never from REFORGE_TARGET_ROOTS or their own import of reforge) and refuse to run a
 #: file whose identity the call does not carry (CALL_META_KEY). Empty when the host could not
-#: compute them: the server then has no root and runs nothing (fail closed). Set last, so a
-#: catalogue `env` cannot widen it.
+#: compute them: the server then has no root and runs nothing (fail closed). Every stdio server
+#: that is not a bundled script gets it empty too (`server_env`), so a bundled server started
+#: through a wrapper is host-launched with no root. Set last, so a catalogue `env` cannot widen
+#: it.
 HOST_ROOTS_ENV = "RETRACE_ALLOWED_ROOTS"
 
 
@@ -165,7 +167,15 @@ def host_roots() -> str:
 
 def server_env(spec: Dict[str, Any]) -> Dict[str, str]:
     """The environment a stdio server is started with: the catalogue's `env` (the SDK adds its
-    default safe variables), plus TOOL_TIMEOUT_ENV, plus HOST_ROOTS_ENV for a bundled server."""
+    default safe variables), plus TOOL_TIMEOUT_ENV, plus HOST_ROOTS_ENV.
+
+    HOST_ROOTS_ENV is the host's roots for a bundled server script (`bundled_script`) and EMPTY
+    for every other stdio server (fail closed, L1): a bundled fuzz or frida server started
+    through something ReTrace does not recognise (`uv run ...`, `env python3 ...`) is then
+    host-launched with no root and runs nothing, instead of falling back to its standalone
+    rules. A third-party server ignores the variable. A bundled server also loses the
+    catalogue's PYTHON* variables (PYTHONPATH, PYTHONSTARTUP, PYTHONHOME, ...): they would let
+    the entry run other code inside the process that is told the roots."""
     env = {str(k): str(v) for k, v in (spec.get("env") or {}).items()}
     env[TOOL_TIMEOUT_ENV] = str(int(spec.get("timeout") or getattr(config, "TOOL_CALL_TIMEOUT", 120)))
     # Windows reads environment names without regard to case: every spelling of the name goes,
@@ -173,15 +183,40 @@ def server_env(spec: Dict[str, Any]) -> Dict[str, str]:
     for key in [k for k in env if k.upper() == HOST_ROOTS_ENV]:
         del env[key]
     if bundled_script(spec):
+        for key in [k for k in env if k.upper().startswith("PYTHON")]:
+            del env[key]
         env[HOST_ROOTS_ENV] = host_roots()
+    else:
+        env[HOST_ROOTS_ENV] = ""
     return env
+
+
+#: Said when a server whose manifest declares a run file (fuzz, frida) is not a bundled script
+#: given directly to a Python interpreter: it gets no per-call record and no roots, so it runs
+#: nothing (logged at connect, in `health()` and as the Servers panel's reason).
+WRAPPER_WARNING = ("started through a wrapper: ReTrace cannot send it the approved file's "
+                   "identity; give the bundled script to a Python interpreter directly")
+
+
+def wrapper_warning(name: str, spec: Dict[str, Any]) -> str:
+    """WRAPPER_WARNING when the manifest of `name` declares a run file (`runs_files`) and `spec`
+    is not a bundled server script (`bundled_script`); "" otherwise."""
+    try:
+        from . import mcp_manifest
+
+        manifest = mcp_manifest.registry().get(name)
+    except Exception:  # noqa: BLE001 - no manifest: nothing to warn about
+        return ""
+    if not (manifest and manifest.runs_files()):
+        return ""
+    return "" if bundled_script(spec or {}) else WRAPPER_WARNING
 
 
 #: The key of ReTrace's own record in a tool call's MCP request `_meta` (W25-4 follow-up 2).
 #: Sent only by the host, set by the gate (`agent._gated_mcp_call`) for a server whose manifest
-#: declares a run file and that is a bundled server script (`bundled_script`, by resolved path;
-#: the connection drops it for any other server): {"v": 1, "workspace", "project_dir", "target", "run_file": {"path",
-#: "sha256"}}. `_meta` is not a tool argument: the model cannot write it, no input schema shows
+#: declares a run file and that is a bundled server script (`bundled_script`, by resolved
+#: path; the connection drops it for any other server): {"v": 1, "roots", "workspace",
+#: "project_dir", "target", "run_file": {"path", "sha256"}}. `_meta` is not a tool argument: the model cannot write it, no input schema shows
 #: it, and the approval card, the log and the evidence never carry it. The fuzz and frida
 #: servers re-hash the run file right before running it and refuse on any mismatch.
 CALL_META_KEY = "retrace/call"
@@ -242,7 +277,7 @@ def resolve_stdio_command(spec: Dict[str, Any]) -> Tuple[str, List[str]]:
     """
     command = str(spec.get("command") or "").strip()
     args = [str(a) for a in (spec.get("args") or [])]
-    at = script_arg_index(args)
+    at = _script_index(command, args)
     if at is not None:
         args[at] = script_path(args[at])
     if not command:
@@ -431,6 +466,35 @@ def script_arg_index(args: List[str]) -> Optional[int]:
     return None
 
 
+#: A Python interpreter or launcher, by basename (case and `.exe` ignored): python, python3,
+#: python3.12, pythonw, py, pyw. Only these have their arguments read as Python's.
+_PYTHON_LAUNCHER = re.compile(r"(?:python(?:\d+(?:\.\d+)*)?w?|pyw?)")
+
+
+def is_python_launcher(command: Any) -> bool:
+    name = re.split(r"[\\/]", str(command or "").strip())[-1].lower()
+    if name.endswith(".exe"):
+        name = name[:-4]
+    return bool(_PYTHON_LAUNCHER.fullmatch(name))
+
+
+def _script_index(command: str, args: List[str]) -> Optional[int]:
+    """The index of the script a stdio entry runs: Python's own options skipped
+    (`script_arg_index`) for a Python launcher only. Any other command keeps the plain rule (a
+    first argument that is a `.py` path): `wsl -e /home/u/srv.py` or `sh -e x.py` are not
+    Python's options, and their paths are not resolved against the code root."""
+    if is_python_launcher(command):
+        return script_arg_index(args)
+    return 0 if args and str(args[0]).lower().endswith(".py") else None
+
+
+def _same_dir(a: str, b: str) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def bundled_script(spec: Dict[str, Any]) -> str:
     """The resolved path of the bundled server script a stdio catalogue entry runs, or "".
 
@@ -440,8 +504,12 @@ def bundled_script(spec: Dict[str, Any]) -> str:
     not ReTrace's fuzz server, and a bundled script behind `-u` still is. A link to a bundled
     script counts (the bundled code runs); a link in `servers/` to a file elsewhere does not.
     Only such a server is told the host's roots (HOST_ROOTS_ENV) and sent the per-call record
-    (CALL_META_KEY), which names the workspace, the project's directory and its target."""
+    (CALL_META_KEY), which names the workspace, the project's directory and its target. The
+    command must be a Python launcher (`is_python_launcher`); the folder is compared by file
+    identity (`os.path.samefile`), so a case variant of the code root is still it."""
     if not isinstance(spec, dict) or str(spec.get("transport") or "stdio") != "stdio":
+        return ""
+    if not is_python_launcher(spec.get("command")):
         return ""
     args = [str(a) for a in (spec.get("args") or [])]
     at = script_arg_index(args)
@@ -449,10 +517,10 @@ def bundled_script(spec: Dict[str, Any]) -> str:
         return ""
     try:
         real = os.path.realpath(script_path(args[at]))
-        servers_dir = os.path.realpath(os.path.join(str(config.ROOT), "servers"))
+        servers_dir = os.path.join(str(config.ROOT), "servers")
     except (TypeError, ValueError, OSError):
         return ""
-    if os.path.dirname(real) != servers_dir or not os.path.isfile(real):
+    if not os.path.isfile(real) or not _same_dir(os.path.dirname(real), servers_dir):
         return ""
     return real
 
@@ -680,6 +748,9 @@ class _Connection:
             logger.debug("could not send a cancellation to '%s': %s", self.name, exc)
 
     async def start(self) -> None:
+        warning = wrapper_warning(self.name, self.spec)
+        if warning:
+            logger.warning("server '%s' %s", self.name, warning)
         self._task = asyncio.create_task(self._run())
         try:
             await asyncio.wait_for(self._ready.wait(), CONNECT_TIMEOUT)
@@ -762,7 +833,9 @@ class MCPHost:
         now = time.monotonic()
         return {name: {"consecutive_failures": self._fail.get(name, 0),
                        "recent_failures": sum(self._window.get(name) or ()),
-                       "breaker_open": self._open_until.get(name, 0) > now}
+                       "breaker_open": self._open_until.get(name, 0) > now,
+                       **({"warning": w} if (w := wrapper_warning(
+                           name, self._servers.get(name) or {})) else {})}
                 for name in self._servers}
 
     async def connect_all(self, enabled: Optional[set] = None) -> None:
@@ -824,6 +897,9 @@ class MCPHost:
                                     "Servers panel to use it anyway")
             return "disabled", "not enabled in the Servers panel"
         if conn.connected:
+            wrapped = wrapper_warning(name, self._servers.get(name) or {})
+            if wrapped:
+                return "degraded", wrapped
             missing = getattr(conn, "missing", "")
             if missing:
                 return "degraded", _MISSING_REASON.get(
