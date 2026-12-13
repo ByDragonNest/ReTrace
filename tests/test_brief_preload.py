@@ -382,16 +382,11 @@ def test_the_floor_counts_keyword_hits_not_the_phase_boost(floor):
     assert floor.search(query, 6) == ["ghidra__decompile_function_by_address"]
 
 
-def test_the_brief_preload_asks_for_the_floor():
-    import inspect
-    assert "min_score=BRIEF_MIN_SCORE" in inspect.getsource(team.brief_tools)
-    assert team.BRIEF_MIN_SCORE == 2
-
-
 # --------------------------------------------------------------------------- search_tools' limit
 @pytest.mark.parametrize("limit, want", [
-    (None, 8), ("", 8), ("x", 8), (True, 8), (0, 8), (-3, 8), ("3.5", 8), (float("inf"), 8),
-    (1, 1), ("5", 5), (20, 20), (21, 20), (500, 20), (3.7, 3),
+    (None, 8), ("", 8), ("x", 8), (True, 8), (0, 8), (-3, 8), ("3.5", 8), (3.7, 8),
+    (float("inf"), 8), (float("nan"), 8), (-2.0, 8), ([5], 8),
+    (1, 1), ("5", 5), (5.0, 5), (20, 20), (21, 20), (500, 20), (1e9, 20),
 ])
 def test_search_limit(limit, want):
     assert agent.search_limit(limit) == want

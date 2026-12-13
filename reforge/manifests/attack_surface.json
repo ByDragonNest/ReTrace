@@ -82,7 +82,17 @@
         "title": "input_vectorsArguments",
         "type": "object"
       },
-      "path_is_target": true
+      "path_is_target": true,
+      "tags": [
+        "attack_surface",
+        "input",
+        "source",
+        "entry_point",
+        "ioctl",
+        "ipc",
+        "network",
+        "triage"
+      ]
     },
     {
       "name": "list_exports",

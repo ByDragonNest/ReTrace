@@ -699,12 +699,15 @@ BRIEF_MIN_SCORE = 2
 #: resume ("The operator has acted. Continue.", `RESUME_HEAD`) are among them: a resumed role's
 #: preload is the state tool, and "continue" would match a debugger's "continue execution" and
 #: preload a run tool nobody asked for. Not "resume": "resume the debuggee" asks for one.
+#: "label" too, as in `_BRIEF_ASKS_WRITE`: a job label or a field label is the data a brief talks
+#: about, and as a query word it gave ghidra's `list_data_items` (tag `labels`) a slot in
+#: debugger-pause ("a job with a 200-character label").
 _BRIEF_BOILERPLATE = frozenset("""
     able analyse analysis analyst analyze binary check confirm confirmed decide determine each
     every finding findings first investigate lead look make need needs next operator please
     program record report result results role summarise summary summarize sure target task
     then use using verify want
-    acted continue continued continues continuing proceed
+    acted continue continued continues continuing proceed label labels
 """.split())
 _BRIEF_WORD = re.compile(r"\b[A-Za-z][A-Za-z0-9_]+")
 #: A brief that asks for writing to the program database or the debuggee (ghidra's renames and

@@ -60,8 +60,7 @@
         "race",
         "privesc",
         "filesystem",
-        "symlink",
-        "cwe"
+        "symlink"
       ]
     },
     {

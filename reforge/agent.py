@@ -1061,15 +1061,20 @@ SEARCH_DEFAULT_LIMIT = 8
 
 
 def search_limit(limit) -> int:
-    """search_tools' `limit` as a count: SEARCH_DEFAULT_LIMIT when it is missing or is not a
-    positive whole number ("x", true, 0, -3), never above SERVER_LISTING_CAP. A keyword search
-    took `int(limit)` as it came: "x" failed the call and 500 loaded every match of a broad
-    query into the request."""
+    """search_tools' `limit` as a count, never above SERVER_LISTING_CAP. A positive whole number
+    is taken as an integer (5), a float with no fraction (5.0) or a string of digits ("5");
+    anything else is SEARCH_DEFAULT_LIMIT: missing, not a number ("x", true), not whole (3.7,
+    "3.5", inf) or not positive (0, -3). A keyword search took `int(limit)` as it came: "x"
+    failed the call and 500 loaded every match of a broad query into the request."""
     if isinstance(limit, bool):
         return SEARCH_DEFAULT_LIMIT
+    if isinstance(limit, float):
+        if not limit.is_integer():                # 3.7, inf, nan
+            return SEARCH_DEFAULT_LIMIT
+        limit = int(limit)
     try:
-        n = int(limit)
-    except (TypeError, ValueError, OverflowError):
+        n = int(limit)                            # an int, or a string of digits
+    except (TypeError, ValueError):
         return SEARCH_DEFAULT_LIMIT
     return min(n, SERVER_LISTING_CAP) if n >= 1 else SEARCH_DEFAULT_LIMIT
 
