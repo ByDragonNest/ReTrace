@@ -445,8 +445,11 @@ function md(src, opts){
   src = (src || "").toString().replace(/\u0000/g, "");
   const blocks=[], codes=[];
   // A fence opens and closes only at the start of a line: a ``` inside a cell or a sentence
-  // used to open one there and flip every pairing after it.
-  src = src.replace(/^```(\w*)[ \t]*\r?\n([\s\S]*?)^```[ \t]*\r?$/gm,(m,l,c)=>{blocks.push(`<pre><code>${esc(c.replace(/\n$/,""))}</code></pre>`);return `\u0000${blocks.length-1}\u0000`;});
+  // used to open one there and flip every pairing after it. As in CommonMark, a fence of N>=3
+  // backticks or tildes is closed only by a line of at least N of the same character, so a
+  // tool's output framed in a longer fence (servers/_contract.untrusted_block) stays code even
+  // when it holds ``` lines of its own.
+  src = src.replace(/^((`|~)\2{2,})(\w*)[ \t]*\r?\n([\s\S]*?)^\1\2*[ \t]*\r?$/gm,(m,f,ch,l,c)=>{blocks.push(`<pre><code>${esc(c.replace(/\n$/,""))}</code></pre>`);return `\u0000${blocks.length-1}\u0000`;});
   src = esc(src);
   // Inline code is set aside so emphasis and links never rewrite it, then put back.
   src = src.replace(/`([^`]+)`/g,(m,c)=>{codes.push(`<code>${c}</code>`);return `\u0000c${codes.length-1}\u0000`;});

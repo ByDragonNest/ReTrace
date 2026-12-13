@@ -729,26 +729,43 @@ class _RateLimiter:
     `max_keys` keys are tracked in a window: past that every new key shares one overflow bucket,
     so a caller minting keys (fresh IPv6 addresses, junk sessions) cannot grow the table. The
     window only moves forward, so a clock stepped back does not wipe the counts.
+
+    FOREIGN keys (`allow(..., foreign=True)`: one per address and verified credential, see
+    `_rate_key`) live in a table of their own, bounded the same way (`max_foreign_keys`, then
+    `FOREIGN_OVERFLOW`, a bucket only foreign traffic draws from), so foreign traffic can never
+    fill the owner table and push the SPA into `OVERFLOW`. The Origin value is NOT part of a
+    foreign key: rotating it buys no extra budget.
+
+    `clock` (default `time.time`, looked up at each call) lets a test pin the window.
     """
 
     OVERFLOW = "overflow"
+    FOREIGN_OVERFLOW = "foreign-overflow"
 
-    def __init__(self, max_keys: int = 10_000):
+    def __init__(self, max_keys: int = 10_000, max_foreign_keys: int = 10_000, clock=None):
         self._window = 0
         self._hits: dict = {}
+        self._foreign: dict = {}
         self.max_keys = max_keys
+        self.max_foreign_keys = max_foreign_keys
+        self.clock = clock
 
-    def allow(self, client: str, limit: int) -> bool:
+    def allow(self, client: str, limit: int, foreign: bool = False) -> bool:
         if limit <= 0:
             return True
-        now_window = int(time.time() // 60)
+        now_window = int((self.clock or time.time)() // 60)
         if now_window > self._window:          # forward only: a clock step back reopens nothing
             self._window = now_window
             self._hits.clear()
-        if client not in self._hits and len(self._hits) >= self.max_keys:
-            client = self.OVERFLOW
-        count = self._hits.get(client, 0) + 1
-        self._hits[client] = count
+            self._foreign.clear()
+        if foreign:
+            table, cap, overflow = self._foreign, self.max_foreign_keys, self.FOREIGN_OVERFLOW
+        else:
+            table, cap, overflow = self._hits, self.max_keys, self.OVERFLOW
+        if client not in table and len(table) >= cap:
+            client = overflow
+        count = table.get(client, 0) + 1
+        table[client] = count
         return count <= limit
 
 
@@ -806,9 +823,74 @@ def _verified_credential(request: Request) -> str:
     return ""
 
 
-def _rate_key(request: Request) -> str:
-    """The rate-limit bucket: the client address (`_client_bucket`) and the VERIFIED credential
-    (`_verified_credential`):
+def _origin_class(request: Request, credential: Optional[str] = None) -> str:
+    """Which page caused this request, for the rate key: "" for the OWNER class, else a short
+    label saying why it is foreign (the label explains; the rate key only uses foreign or not).
+
+    * `Origin` present and non-empty (an empty one is absent, as in `_origin_allowed`): decides
+      alone. This server's own origin (`_same_origin`) or one the operator listed in
+      `CORS_ALLOW_ORIGINS` (a UI deliberately served elsewhere) is the owner class; any other
+      value, `null` included, is foreign (`origin:<value>`);
+    * else `Sec-Fetch-Site` present: `same-origin` and `none` (typed URL, bookmark) are the owner
+      class; `same-site` and `cross-site` (an `<img>` or `<script>` GET from another page, which
+      carries no Origin) are foreign (`sec-fetch-site:<value>`);
+    * else, no browser signal at all: the owner class, EXCEPT a request whose verified
+      credential is a browser session (`credential`, `_verified_credential`'s answer) and which
+      lacks the session's valid check value (`X-Retrace-Session`), which is foreign
+      (`session-without-check`). An `<img>` cannot set a header, so on a URL where the browser
+      sends no `Sec-Fetch-*` (see the residual below) a hostile page's GETs carrying the ambient
+      cookie still stay out of the SPA's bucket. The signed-in SPA's own `fetch` calls carry the
+      check value, so they stay in the owner class. Its header-less requests (the
+      `EventSource` stream, the `window.open` exports) carry `Sec-Fetch-Site: same-origin` on
+      every potentially trustworthy URL (https, localhost, 127.0.0.1), so they stay in the owner
+      class too; only over plain HTTP on a LAN address, where no browser sends `Sec-Fetch-*`,
+      do they, and a tab that never learned the check value (a fresh tab, already shown the
+      session banner), draw from the foreign bucket of the same address and session, which a
+      hostile page could then spend: a degraded stream or export, never the SPA's own fetches;
+    * no signal and no session: the owner class. That is curl, the CLI, the harness and every
+      non-browser client, so they keep exactly the buckets they had.
+
+    Why a caller cannot move INTO the owner bucket to spend it. A web page cannot set `Origin`,
+    `Sec-Fetch-Site` or any custom header on an `<img>` (forbidden request headers; the browser
+    writes them), so a page on another port of this host, a sibling subdomain or a foreign site
+    lands in a foreign bucket, even though the SameSite=Strict cookie rides along on same-site
+    requests. A NON-browser caller can omit or forge the headers, but that buys nothing it did
+    not already have: the owner bucket is still keyed by its address and its VERIFIED credential
+    (`_rate_key`), so to spend the signed-in SPA's session bucket it must hold the session's
+    cookie value (and its check value), or the token, i.e. already be that principal; with no
+    credential it lands in its address's `anon` exactly as before (the pre-existing
+    shared-address residual: with loopback trusted, a local process can flood the loopback
+    `anon` bucket, and could equally just call the API).
+
+    Residual: browsers send `Sec-Fetch-*` only to potentially trustworthy URLs (https,
+    localhost, 127.0.0.1) and older ones (Safari before 16.4) not at all. So over plain HTTP on a
+    LAN address, or from such a browser, a no-cors GET (`<img>`, `<script>`) from a page on
+    another port carries neither header; with a session it is caught by the check-value rule
+    above, but with NO credential (auth not required, loopback trust is not in play off
+    loopback) it lands in that address's `anon` owner bucket. Every write and every CORS request
+    carries `Origin` in all browsers.
+    """
+    origin = request.headers.get("origin")
+    if origin:
+        if _same_origin(request, origin) or origin in (
+                getattr(config, "CORS_ALLOW_ORIGINS", None) or []):
+            return ""
+        return "origin:" + origin.strip().lower()[:120]
+    site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if site:
+        return "" if site in ("same-origin", "none") else "sec-fetch-site:" + site[:32]
+    if credential and credential.startswith("session:"):
+        session = _browser_session.lookup(request.cookies.get(_browser_session.COOKIE) or "")
+        if not _browser_session.check_ok(
+                session, request.headers.get(_browser_session.CHECK_HEADER) or ""):
+            return "session-without-check"
+    return ""
+
+
+def _rate_key(request: Request, origin_class: Optional[str] = None) -> str:
+    """The rate-limit bucket: the client address (`_client_bucket`), the VERIFIED credential
+    (`_verified_credential`) and, for a request another page caused, its origin
+    (`_origin_class`; `origin_class` passes it in when the caller already has it):
 
     ===================  ==========================================  ==========================
     kind                 credential                                  verified by
@@ -831,9 +913,24 @@ def _rate_key(request: Request) -> str:
     page driving the browser, a script sending junk credentials or a flood with none all land in
     `anon`, never in the signed-in SPA's session bucket, the CLI's token bucket or the harness's
     bucket. Only a caller that holds the real credential can spend those buckets.
+
+    The foreign part closes what the credential part cannot: a page on another port of this
+    host is SAME-SITE, so the browser attaches the SameSite=Strict session cookie to its GETs,
+    and with loopback trusted the SPA itself is `anon`. Either way a hostile local page would
+    spend the SPA's own bucket and lock it out (429). A request `_origin_class` calls foreign
+    gets ONE bucket per address and verified credential, `<address>|<credential>|foreign`,
+    counted in the limiter's separate foreign table, so it throttles itself, never the owner.
+    The origin is deliberately not in the key: a client rotating the Origin header (anyone but
+    a browser can) would otherwise get a fresh full budget per value. Requests with no Origin
+    and no `Sec-Fetch-Site` keep the key they always had (the session check-value rule aside).
+    `origin_class` passes `_origin_class`'s answer in when the caller already has it.
     """
     client = _client_bucket(request.client.host if request.client else "")
-    return f"{client}|{_verified_credential(request) or 'anon'}"
+    credential = _verified_credential(request)
+    key = f"{client}|{credential or 'anon'}"
+    if origin_class is None:
+        origin_class = _origin_class(request, credential)
+    return f"{key}|foreign" if origin_class else key
 
 
 class _CrossOriginAudit:
@@ -859,10 +956,17 @@ class _CrossOriginAudit:
       An OIDC bearer is NOT: its presence is all that is known before
       `_auth_guard` verifies the JWT, so a forged `Bearer junk` would fill the cap with misleading
       entries; it takes the counted path below. At most `max_verified` immediate events are
-      written per minute, globally, and at most `max_per_origin` per (credential kind, origin),
-      so no single origin can spend the global cap and hide a genuine event elsewhere in that
-      minute; the rest are counted (`verified_over_cap`, of which `verified_over_origin_cap`
-      were refused by the per-origin cap);
+      written per minute, globally (the HARD bound: 60 by default, whatever the mix of kinds
+      and origins), at most `max_per_kind` of them per credential kind (40 by default), and at
+      most `max_per_origin` per (credential kind, origin), so no single origin can spend the
+      global cap and hide a genuine event elsewhere in that minute, and no single kind can
+      either: a dozen sibling-subdomain pages, each within its own per-origin allowance, can
+      spend at most the session kind's 40, which leaves at least `max_verified - max_per_kind`
+      (20) for a genuine token or harness refusal from a new origin. Token and harness entries
+      need the real credential, so an attacker cannot rotate them; the session kind is the one
+      a same-site page can drive. The rest are counted (`verified_over_cap`, of which
+      `verified_over_origin_cap` were refused by the per-origin cap and
+      `verified_over_kind_cap` by the per-kind cap, each while under the global cap);
     * a refusal whose only credential is the AMBIENT session cookie and whose Origin is another
       port on this server's own host (`same_site`, decided by `_same_site_refusal`) is counted,
       not recorded at once, except the FIRST such refusal per origin per hour, which is written
@@ -892,10 +996,12 @@ class _CrossOriginAudit:
     mattered; `refused`, `distinct_origins` and `same_site_session` are the reliable figures.
 
     Pre-authentication writes are therefore at most one aggregate per minute (plus one on
-    shutdown) and `max_verified` events that each needed a real credential. Windows only move
+    shutdown) and `max_verified` events that each needed a real credential: 61 entries a minute
+    with the defaults, however many origins are rotated. Windows only move
     forward: a clock stepped back does not reopen a spent minute. State is bounded: at most
     `max_origins` origins are tracked per table (past that they share `(other)`), at most
-    `max_verified` (kind, origin) pairs per minute for the per-origin cap, at most
+    `max_verified` (kind, origin) pairs per minute for the per-origin cap, one counter per
+    audited kind for the per-kind cap, at most
     `max_same_site_origins` same-site origins per hour, and a few counters.
     """
 
@@ -907,10 +1013,12 @@ class _CrossOriginAudit:
     AMBIENT = ("session",)
 
     def __init__(self, max_origins: int = 256, max_verified: int = 60, max_per_origin: int = 5,
-                 max_same_site_origins: int = 32):
+                 max_same_site_origins: int = 32, max_per_kind: int = 40):
         self.max_origins = max_origins
         self.max_verified = max_verified
         self.max_per_origin = max_per_origin
+        #: Never above the global cap: the global cap stays the hard bound.
+        self.max_per_kind = min(max_per_kind, max_verified)
         self.max_same_site_origins = max_same_site_origins
         self._lock = threading.Lock()
         self._window = 0
@@ -922,12 +1030,14 @@ class _CrossOriginAudit:
     @staticmethod
     def _empty_counts() -> Dict[str, Any]:
         return {"refused": 0, "origins": {}, "capped": False, "verified_over_cap": 0,
-                "verified_over_origin_cap": 0, "same_site_session": 0, "same_site_origins": {},
+                "verified_over_origin_cap": 0, "verified_over_kind_cap": 0,
+                "same_site_session": 0, "same_site_origins": {},
                 "same_site_capped": False, "since": 0.0}
 
     def _reset_window(self) -> None:
         self._verified = 0
         self._per_origin: Dict[tuple, int] = {}
+        self._per_kind: Dict[str, int] = {}       # keys: AUDITED_AT_ONCE only
         self._aggregate_sent = False
 
     def _advance(self, now: float) -> None:
@@ -963,6 +1073,7 @@ class _CrossOriginAudit:
                 "top_origins": self._top(c["origins"]),
                 "verified_over_cap": c["verified_over_cap"],
                 "verified_over_origin_cap": c["verified_over_origin_cap"],
+                "verified_over_kind_cap": c["verified_over_kind_cap"],
                 "same_site_session": c["same_site_session"],
                 "same_site_origins": self._top(c["same_site_origins"]),
                 "same_site_origins_capped": c["same_site_capped"],
@@ -975,8 +1086,8 @@ class _CrossOriginAudit:
         `credential` is `_verified_credential`'s answer; only `AUDITED_AT_ONCE` kinds count as
         verified, and an `AMBIENT` one with `same_site` only the first time its origin is seen in
         the hour. `{"verified": extras or None, "aggregate": extras or None}`: at most one
-        aggregate per minute, at most `max_verified` verified events per minute and
-        `max_per_origin` per (kind, origin)."""
+        aggregate per minute, at most `max_verified` verified events per minute,
+        `max_per_kind` per credential kind and `max_per_origin` per (kind, origin)."""
         origin = (origin or "(none)")[:120]
         kind = credential.split(":", 1)[0] if credential else ""
         ambient_same_site = same_site and kind in self.AMBIENT
@@ -992,9 +1103,11 @@ class _CrossOriginAudit:
             key = (kind, origin)
             under_global = self._verified < self.max_verified
             under_origin = self._per_origin.get(key, 0) < self.max_per_origin
-            verified = audited and under_global and under_origin
+            under_kind = self._per_kind.get(kind, 0) < self.max_per_kind
+            verified = audited and under_global and under_kind and under_origin
             if verified:
                 self._verified += 1
+                self._per_kind[kind] = self._per_kind.get(kind, 0) + 1
                 self._per_origin[key] = self._per_origin.get(key, 0) + 1   # <= max_verified keys
                 out["verified"] = {"origin": origin, "credential": kind}
                 if first_same_site:
@@ -1019,8 +1132,10 @@ class _CrossOriginAudit:
                     self._carry["since"] = now
                 if audited and not first_same_site:
                     self._carry["verified_over_cap"] += 1
-                    if under_global:
+                    if under_global and not under_origin:
                         self._carry["verified_over_origin_cap"] += 1
+                    elif under_global:
+                        self._carry["verified_over_kind_cap"] += 1
                 elif ambient_same_site or first_same_site:
                     self._carry["same_site_session"] += 1
                     self._count_origin(origin, "same_site_origins", "same_site_capped")
@@ -1124,7 +1239,7 @@ async def _request_policy(request: Request, call_next):
     bucket with writes. Rate-limit refusals are not audited (one entry per request at flood rate
     would flood the trail). Cross-site refusals are counted inline (`_CrossOriginAudit`); only a
     refusal carrying a verified token or live session is recorded at once (capped per minute,
-    globally and per credential kind and origin; a live session from another port on this host
+    globally, per credential kind, and per credential kind and origin; a live session from another port on this host
     is only counted after its origin's first entry in the hour, its cookie being ambient), the
     rest are summarised in at most one aggregate event per minute, flushed by the first
     request after the minute rolls over, and only an actual write goes to a thread."""
@@ -1143,7 +1258,8 @@ async def _request_policy(request: Request, call_next):
                             origin=request.headers.get("origin", "")),
                 status_code=403)
         limit = int(getattr(config, "RATE_LIMIT_PER_MINUTE", 0) or 0)
-        if not _rate_limiter.allow(_rate_key(request), limit):
+        key = _rate_key(request)               # credentials never contain "|"
+        if not _rate_limiter.allow(key, limit, foreign=key.endswith("|foreign")):
             return JSONResponse(
                 _error_body("rate_limited",
                             f"More than {limit} API requests in a minute from this client.", 429),
@@ -1824,10 +1940,12 @@ class _SecurityHeaders:
 #   _observe          correlation id, timing, counters: sees every refusal below (401/403/413/429)
 #   _request_policy   cross-origin writes (403) and the rate limit (429), BEFORE authentication,
 #                     so unauthenticated floods and token guessing are counted and refused;
-#                     buckets by address and VERIFIED credential (`_rate_key`); cross-site
-#                     refusals audited at once only with a verified token or a session on a
-#                     cross-site request (capped globally and per kind+origin), the rest in one
-#                     aggregate event per minute (`_CrossOriginAudit`)
+#                     buckets by address, VERIFIED credential and owner-or-foreign
+#                     (`_rate_key`, `_origin_class`: a foreign page never spends the SPA's
+#                     bucket, and rotating Origin buys nothing); cross-site refusals audited at once only with a
+#                     verified token or a session on a cross-site request (capped globally, per
+#                     credential kind and per kind+origin), the rest in one aggregate event per
+#                     minute (`_CrossOriginAudit`)
 #   _auth_guard       who the caller is (401/503)
 #   _route_policy     default-deny route permissions and project membership (403/404)
 #   _harness_gate     the harness principal's egress gate, on authorised requests only

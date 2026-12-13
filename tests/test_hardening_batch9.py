@@ -441,20 +441,40 @@ def test_every_default_catalogue_server_is_still_bundled():
 # ---- the target never reads the server's stdin; cdb never gets the input bytes
 def test_run_gives_the_child_the_null_device_unless_bytes_are_fed(monkeypatch):
     module = _load("fuzz_mcp.py", "fuzz_srv_b9_run")
-    seen = []
+    seen, fed = [], []
 
-    class _Done:
-        stdout, stderr, returncode = b"", b"", 0
+    class _Proc:
+        """Popen stand-in: nothing starts. Its stdin, when piped, is a real pipe the test reads."""
+        pid, returncode = 0, 0
 
-    def fake_run(cmd, **kwargs):
-        seen.append(kwargs)
-        return _Done()
+        def __init__(self, cmd, **kwargs):
+            seen.append(kwargs)
+            self.stdin = None
+            if kwargs.get("stdin") is module.subprocess.PIPE:
+                r, w = os.pipe()
+                self.stdin = os.fdopen(w, "wb")
+                fed.append(r)
 
-    monkeypatch.setattr(module.subprocess, "run", fake_run)
+    def child_reads_its_stdin(proc, timeout):
+        # The "child" reads its stdin to the end while the run is awaited, as a target would.
+        if proc.stdin is not None:
+            with os.fdopen(fed[-1], "rb") as pipe:
+                received.append(pipe.read())
+        return True
+
+    received = []
+    monkeypatch.setattr(module.subprocess, "Popen", _Proc)
+    # The group kill and the reap act on a real pid: replaced, so nothing is signalled.
+    monkeypatch.setattr(module, "_await_exit", child_reads_its_stdin)
+    monkeypatch.setattr(module, "_end_run", lambda proc: None)
     module._run(["/synthetic/target"], 5)
     assert seen[-1].get("stdin") is module.subprocess.DEVNULL and "input" not in seen[-1]
+    assert not fed, "no pipe to the child's stdin without input bytes"
     module._run(["/synthetic/target"], 5, b"INPUT")
-    assert seen[-1].get("input") == b"INPUT" and "stdin" not in seen[-1]
+    assert seen[-1].get("stdin") is module.subprocess.PIPE and "input" not in seen[-1]
+    assert received == [b"INPUT"], "the input bytes reach the child's stdin, then EOF"
+    for kwargs in seen:
+        assert kwargs.get("start_new_session") is (True if POSIX else None)
 
 
 @pytest.fixture
