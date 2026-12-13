@@ -135,3 +135,76 @@ def test_a_function_word_that_is_a_whole_name_segment_adds_the_name_weight():
     assert reg.search("xrefs to", 2, phase="") == ["ghidra__get_xrefs_to", "ghidra__get_xrefs_from"]
     # It still admits nothing on its own.
     assert reg.search("to", 2, phase="") == []
+
+
+# --------------------------------------------------------------------------- whole words
+def _reg(tools):
+    class Host:
+        def catalog(self):
+            return tools
+
+    return ToolRegistry(Host())
+
+
+@pytest.mark.parametrize("word, forms_meet", [
+    ("strings", "string"), ("imports", "import"), ("registers", "register"),
+    ("decompiled", "decompile"), ("decompiling", "decompile"), ("decompiles", "decompile"),
+    ("debugging", "debug"), ("entries", "entry"), ("processes", "process"), ("called", "call"),
+])
+def test_the_forms_of_a_word_meet(word, forms_meet):
+    from reforge.tool_registry import word_forms
+    assert word_forms(word) & word_forms(forms_meet)
+
+
+@pytest.mark.parametrize("word, other", [
+    ("callers", "call"), ("state", "stats"), ("import", "important"), ("run", "truncated"),
+    ("string", "str"), ("name", "rename"),
+])
+def test_words_that_only_share_letters_do_not(word, other):
+    from reforge.tool_registry import word_forms
+    assert not word_forms(word) & word_forms(other)
+
+
+def test_a_word_inside_a_name_segment_is_no_name_match():
+    """As a substring, "name" was a name match (+4) of every rename tool: a brief about "a long
+    name field" preloaded ghidra's rename_function, a write tool. A whole segment still is."""
+    tools = [_tool("ghidra", "rename_function", "Give a function another label.", ["annotate"]),
+             _tool("ghidra", "search_functions_by_name", "Functions whose label matches.",
+                   ["search"])]
+    reg = _reg(tools)
+    assert reg.search("name", 8, phase="") == ["ghidra__search_functions_by_name"]
+    # "strings" is inside "readstringsmart" as letters: no segment (read, string, smart).
+    reg = _reg([_tool("x64dbg", "ReadStringSmart", "Read text at an address.", ["memory"])])
+    assert reg.search("strings", 8, phase="") == []
+
+
+def test_a_word_of_four_letters_or_more_names_the_start_of_a_segment():
+    reg = _reg(CATALOGUE)
+    assert reg.search("decompil", 8, phase="") == ["ghidra__decompile_callers"]
+    # Three letters are no prefix: "dec" names nothing.
+    assert reg.search("dec", 8, phase="") == []
+    # The start of the whole name counts too (a phase hint such as "get_function").
+    assert reg.search("get_function", 8, phase="") == ["ghidra__get_function_xrefs"]
+
+
+def test_descriptions_and_tags_match_whole_words_in_any_form():
+    tools = [_tool("t", "alpha", "Lists every import of the module.", ["sink"]),
+             _tool("t", "beta", "Truncated output; reruns are cheap.", ["dll_hijack"]),
+             _tool("t", "gamma", "Process stats.", ["sinks"])]
+    reg = _reg(tools)
+    assert reg.search("imports", 8, phase="") == ["t__alpha"]       # desc "import", plural off
+    assert reg.search("run", 8, phase="") == []                     # not inside "truncated"
+    assert reg.search("hijack", 8, phase="") == ["t__beta"]         # a whole word of a tag
+    assert reg.search("state", 8, phase="") == []                   # "stats" is another word
+    assert reg.search("sink", 8, phase="") == ["t__alpha", "t__gamma"]   # tag "sinks"
+
+
+def test_equal_scores_go_to_the_name_the_query_names_most_completely():
+    tools = [_tool("procmon", "procmon_export_graph_events", "Graph of a trace, per event.",
+                   ["event"]),
+             _tool("procmon", "procmon_query_events", "Query the events of a trace.", ["event"])]
+    reg = _reg(tools)
+    # Both: "procmon" name 4, "events" name 4 + tag 2 + desc 1 = 11. By name alone the export
+    # tool would come first; two of three segments named beat two of four.
+    assert reg.search("procmon events", 2, phase="") == [
+        "procmon__procmon_query_events", "procmon__procmon_export_graph_events"]

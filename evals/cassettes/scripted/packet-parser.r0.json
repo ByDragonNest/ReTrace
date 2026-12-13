@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "5e8fcd8",
+  "commit": "41d03f3",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -52,7 +52,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
@@ -352,7 +352,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
@@ -482,7 +482,7 @@
      "ghidra__get_function_xrefs",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__rename_function",
+     "ghidra__search_functions_by_name",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -532,7 +532,7 @@
      "ghidra__get_function_xrefs",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__rename_function",
+     "ghidra__search_functions_by_name",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -572,7 +572,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
@@ -589,7 +589,7 @@
      "ghidra__get_function_xrefs",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__rename_function",
+     "ghidra__search_functions_by_name",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
@@ -629,7 +629,7 @@
      "ghidra__get_function_xrefs",
      "ghidra__list_functions",
      "ghidra__list_imports",
-     "ghidra__rename_function",
+     "ghidra__search_functions_by_name",
      "list_artifacts",
      "parse_artifact",
      "record_dataflow",
