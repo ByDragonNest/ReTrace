@@ -19,8 +19,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from typing import Annotated, Any, Dict, List, Optional, Tuple
 
 from pydantic import Field
@@ -29,7 +30,8 @@ from pydantic import Field
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _toolpath import resolve as _resolve_tool, refusals as _tool_refusals
 from _toolpath import too_broad as _shared_too_broad
-from _contract import NAME_CAP, ToolError, offload, one_line, refuse_network_path
+from _contract import (NAME_CAP, ToolError, offload, one_line, refuse_network_path,
+                       untrusted_block)
 import _out
 
 from mcp.server.fastmcp import FastMCP
@@ -72,21 +74,146 @@ def _tool(name: str) -> Optional[str]:
     return _resolve_tool(name, _tool_roots())
 
 
+#: What `_run` keeps of each output stream (stdout, stderr) of the program it starts: the first
+#: and the last this many bytes. A target that prints gigabytes cannot exhaust the server's
+#: memory; a sanitizer report or a backtrace (at the end) and the start of the run are kept, and
+#: the bytes in between are counted, not kept.
+CAPTURE_HEAD_BYTES = 1024 * 1024
+CAPTURE_TAIL_BYTES = 1024 * 1024
+#: Seconds `_run` waits, after the program ended or was killed, for its output pipes to close. A
+#: process it started (gdb's inferior, a daemon the target forked) may keep them open; past this
+#: the output read so far is used and the report says the rest was not waited for.
+CAPTURE_GRACE = 5.0
+_CHUNK = 64 * 1024
+
+
+class _Capture:
+    """One output stream of a started program, drained by a daemon thread into a bounded buffer:
+    the first `head` bytes and the last `tail` bytes, the bytes between counted in `dropped`."""
+
+    def __init__(self, fd: int, head: int, tail: int):
+        self.fd, self.head_cap, self.tail_cap = fd, max(0, head), max(0, tail)
+        self.head = bytearray()
+        self.tail: "deque[bytes]" = deque()
+        self.tail_len = self.dropped = 0
+        self.lock = threading.Lock()
+        self.abandoned = False
+        self.thread = threading.Thread(target=self._pump, name="fuzz-capture", daemon=True)
+
+    def _pump(self) -> None:
+        try:
+            while not self.abandoned:
+                chunk = os.read(self.fd, _CHUNK)
+                if not chunk:
+                    break
+                with self.lock:
+                    self._add(chunk)
+        except OSError:
+            pass
+        finally:
+            # Closed here, by the only thread that reads it. Once abandoned, a writer still
+            # holding the pipe gets EPIPE at its next write instead of filling memory here.
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+
+    def _add(self, chunk: bytes) -> None:
+        room = self.head_cap - len(self.head)
+        if room > 0:
+            self.head += chunk[:room]
+            chunk = chunk[room:]
+        if not chunk:
+            return
+        self.tail.append(chunk)
+        self.tail_len += len(chunk)
+        # Whole chunks leave from the left while the rest still covers the tail; the last cut
+        # to exactly `tail_cap` bytes happens once, in snapshot().
+        while self.tail and self.tail_len - len(self.tail[0]) >= self.tail_cap:
+            old = self.tail.popleft()
+            self.tail_len -= len(old)
+            self.dropped += len(old)
+
+    def snapshot(self) -> Tuple[bytes, bytes, int]:
+        """(head, tail, bytes dropped between them), as read so far."""
+        with self.lock:
+            head, tail, dropped = bytes(self.head), b"".join(self.tail), self.dropped
+        if len(tail) > self.tail_cap:
+            dropped += len(tail) - self.tail_cap
+            tail = tail[len(tail) - self.tail_cap:]
+        return head, tail, dropped
+
+
+def _captured_text(head: bytes, tail: bytes, dropped: int) -> str:
+    """One stream as text: head and tail, with the gap between them said where it was."""
+    if not dropped:
+        return (head + tail).decode("utf-8", "replace")
+    return (head.decode("utf-8", "replace")
+            + f"\n…[{dropped} bytes of output not kept here]…\n"
+            + tail.decode("utf-8", "replace"))
+
+
 def _run(cmd: List[str], timeout: int = 120, stdin_data: Optional[bytes] = None) -> Dict[str, Any]:
+    """Start `cmd`, wait at most `timeout` seconds (then it is killed), and return
+    {"ok", "out", "err", "rc"} or {"ok": False, "err": why[, "timeout": True]}, plus "dropped"
+    (output bytes not kept: past CAPTURE_HEAD_BYTES + CAPTURE_TAIL_BYTES of a stream) and
+    "held_open" (a process it started still held its output past CAPTURE_GRACE).
+
+    Its stdout and stderr go to pipes this server drains into bounded buffers (`_Capture`), never
+    read whole: a target that prints gigabytes cannot exhaust the server's memory."""
     # Without input bytes the child's stdin is the null device, never the server's own: on stdio
     # transport that is the host's JSON-RPC stream, which a target (or gdb) could read from.
     feed: Dict[str, Any] = ({"input": stdin_data} if stdin_data is not None
                             else {"stdin": subprocess.DEVNULL})
+    streams: List[_Capture] = []
+    writers: List[int] = []
     try:
-        p = subprocess.run(cmd, capture_output=True, timeout=timeout, **feed)
-        return {"ok": True, "out": (p.stdout or b"").decode("utf-8", "replace"),
-                "err": (p.stderr or b"").decode("utf-8", "replace"), "rc": p.returncode}
+        for _ in range(2):
+            r, w = os.pipe()
+            writers.append(w)
+            streams.append(_Capture(r, CAPTURE_HEAD_BYTES, CAPTURE_TAIL_BYTES))
+            streams[-1].thread.start()
+    except OSError as e:
+        for w in writers:
+            os.close(w)
+        for c in streams:
+            c.abandoned = True
+        return {"ok": False, "err": f"cannot create the output pipes: {e.strerror or e}"}
+    result: Dict[str, Any]
+    try:
+        try:
+            p = subprocess.run(cmd, stdout=writers[0], stderr=writers[1], timeout=timeout, **feed)
+            result = {"ok": True, "rc": p.returncode}
+        finally:
+            # The child has its own copies (or is gone): the readers see the end of the output
+            # when the child, and anything it started, close theirs.
+            for w in writers:
+                try:
+                    os.close(w)
+                except OSError:
+                    pass
     except FileNotFoundError:
-        return {"ok": False, "err": f"not found: {cmd[0]}"}
+        result = {"ok": False, "err": f"not found: {cmd[0]}"}
     except subprocess.TimeoutExpired:
-        return {"ok": False, "err": "timeout", "timeout": True}
+        result = {"ok": False, "err": "timeout", "timeout": True}
     except Exception as e:  # noqa: BLE001
-        return {"ok": False, "err": str(e)}
+        result = {"ok": False, "err": str(e)}
+    deadline = time.monotonic() + CAPTURE_GRACE
+    held = False
+    for c in streams:
+        c.thread.join(max(0.0, deadline - time.monotonic()))
+        if c.thread.is_alive():
+            c.abandoned = True
+            held = True
+    (oh, ot, od), (eh, et, ed) = (c.snapshot() for c in streams)
+    out, err = _captured_text(oh, ot, od), _captured_text(eh, et, ed)
+    if result["ok"]:
+        result.update(out=out, err=err)
+    else:
+        result["out"] = out + err                  # "err" stays the reason it failed
+    result["dropped"] = od + ed
+    result["held_open"] = held
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1205,7 +1332,8 @@ def _confine_folder(path: str, what: str) -> str:
     if refused:
         raise ToolError(refused)
     if not os.path.isdir(real):
-        raise ToolError(f"directory not found: {path}. Pass the absolute path of the {what}.")
+        raise ToolError(f"directory not found: {one_line(path)}. Pass the absolute path of the "
+                        f"{what}.")
     return real
 
 
@@ -1310,7 +1438,8 @@ def corpus_stats(corpus_dir: str) -> str:
     notes = _scan_notes(scan)
     files = scan["files"]
     if not files:
-        return "\n".join([f"# Corpus: {corpus_dir}", "Empty corpus: no regular files."] + notes)
+        return "\n".join([f"# Corpus: {one_line(corpus_dir)}", "Empty corpus: no regular files."]
+                         + notes)
     hashes: Dict[str, List[str]] = defaultdict(list)
     magics: Counter[str] = Counter()
     for name, _size, magic, digest, _ident in files:
@@ -1320,7 +1449,7 @@ def corpus_stats(corpus_dir: str) -> str:
     sizes = sorted(f[1] for f in files)
     wasted = sum(len(v) - 1 for v in hashes.values() if len(v) > 1)
     unhashed = scan["unhashed"]
-    lines = [f"# Corpus: {corpus_dir}",
+    lines = [f"# Corpus: {one_line(corpus_dir)}",
              f"files: {len(sizes)}  |  unique: {len(hashes)}"
              + (f" (of {len(sizes) - unhashed} hashed)" if unhashed else "")
              + f"  |  exact duplicates: {wasted}",
@@ -1422,7 +1551,7 @@ def corpus_minimize(corpus_dir: str, output_dir: str = "", max_size_kb: int = 0,
         kept = set(keep)
         drop = [n for v in groups.values() for n, _s in v if n not in kept] + oversized
 
-        lines = [f"# Corpus minimisation: {corpus_dir}",
+        lines = [f"# Corpus minimisation: {one_line(corpus_dir)}",
                  f"original: {len(scan['files'])}  |  to keep: {len(keep)}  |  "
                  f"to discard: {len(drop)}"]
         if oversized:
@@ -1455,7 +1584,7 @@ def corpus_minimize(corpus_dir: str, output_dir: str = "", max_size_kb: int = 0,
                         copied += 1
                     except OSError as e:
                         failed.append((name, e.strerror or str(e)))
-            lines.append(f"\n✅ {copied} of {len(keep)} file(s) copied to {output_dir} "
+            lines.append(f"\n✅ {copied} of {len(keep)} file(s) copied to {one_line(output_dir)} "
                          f"({copied_bytes / 1024 / 1024:.1f} MB). Originals untouched: the "
                          "output folder is not the corpus folder, and no destination was a "
                          "corpus file or a link to one.")
@@ -1471,9 +1600,30 @@ def corpus_minimize(corpus_dir: str, output_dir: str = "", max_size_kb: int = 0,
                     removed += 1
                 except OSError as e:
                     failed.append((name, e.strerror or str(e)))
-            lines.append(f"\n✅ {removed} of {len(drop)} file(s) removed from {corpus_dir}.")
+            lines.append(f"\n✅ {removed} of {len(drop)} file(s) removed from "
+                         f"{one_line(corpus_dir)}.")
             lines += _failures("removed", failed)
     return _cap("\n".join(lines))
+
+
+#: The most characters of the target's (and debugger's) output a triage report shows: its end,
+#: where the sanitizer report and the backtrace are.
+TRIAGE_TAIL_CHARS = 3000
+
+
+def _capture_notes(r: Dict[str, Any]) -> List[str]:
+    """What `_run` did not keep of a run's output, said by the server (outside the fence)."""
+    notes = []
+    dropped = int(r.get("dropped") or 0)
+    if dropped:
+        notes.append(f"⚠ the run wrote {dropped} bytes more than this server keeps (the first "
+                     f"{CAPTURE_HEAD_BYTES // 1024} KB and the last {CAPTURE_TAIL_BYTES // 1024} "
+                     "KB of each of stdout and stderr): the classification and the stack hash "
+                     "read what was kept, the end of the output included.")
+    if r.get("held_open"):
+        notes.append(f"⚠ a process the run started kept its output open {CAPTURE_GRACE:g}s after "
+                     "it ended: the output read until then was used, the rest was not waited for.")
+    return notes
 
 
 # The run file of triage_crash keeps its name and plain `str` annotation, the description given
@@ -1523,7 +1673,7 @@ def triage_crash(binary: str = Field(
     # '-', these bytes on stdin), never the path someone could swap after this read.
     name, data = _read_one_crash(shown, crash_real)
 
-    debugger_out = note = ""
+    note = ""
     # ignore_cleanup_errors: on Windows a target still holding its input open (or an antivirus
     # scan) must not turn a finished triage into an error.
     with tempfile.TemporaryDirectory(prefix="retrace-triage-",
@@ -1548,11 +1698,9 @@ def triage_crash(binary: str = Field(
             note = ("cdb cannot replay stdin input (it would read the bytes as debugger "
                     "commands): the target ran without a debugger. Use @@ for a debugger trace.")
             r = _run(argv, timeout, stdin_data)
-            debugger_out = (r.get("out", "") + r.get("err", ""))
         elif IS_WIN and _tool("cdb"):
             cmd = [_tool("cdb"), "-g", "-G", "-c", "g;.echo ---CRASH---;!analyze -v;q"] + argv
             r = _run(cmd, timeout)
-            debugger_out = (r.get("out", "") + r.get("err", ""))
         elif not IS_WIN and _tool("gdb"):
             script = "run\necho ---CRASH---\\n\nbt 15\ninfo registers rip rsp\nquit\n"
             # startup-with-shell off: gdb otherwise starts the program as `sh -c exec prog`, and
@@ -1563,10 +1711,8 @@ def triage_crash(binary: str = Field(
                 cmd += ["-ex", line]
             cmd += ["--args"] + argv
             r = _run(cmd, timeout, stdin_data)
-            debugger_out = (r.get("out", "") + r.get("err", ""))
         else:
             r = _run(argv, timeout, stdin_data)
-            debugger_out = (r.get("out", "") + r.get("err", ""))
 
     # The report names the file the analyst gave (each part on one line: a newline in its name
     # cannot forge a line of the answer), not the private copy the target read.
@@ -1579,6 +1725,16 @@ def triage_crash(binary: str = Field(
                 "A hang is still an availability finding (CWE-834 Excessive Iteration "
                 "or CWE-835 Infinite Loop), but it is classified separately from crashes.")
 
+    if not r.get("ok", True):
+        # Not started (missing, not executable for this platform, refused by the OS): a tool
+        # failure, not a "no crash" result anyone could cite.
+        raise ToolError(f"triage could not run {one_line(name, NAME_CAP)}: "
+                        f"{one_line(r.get('err') or 'unknown error', 300)}. Nothing was "
+                        "classified. Check that the target is an executable for this platform, "
+                        "and with check_fuzzing_setup that gdb or cdb runs.")
+    # The debugger's and the target's own words, bounded by `_run`. Only `_classify_output` and
+    # `_stack_hash` read them; the report shows them in a fence they cannot close.
+    debugger_out = (r.get("out") or "") + (r.get("err") or "")
     cls = _classify_output(debugger_out)
     shash = _stack_hash(debugger_out)
     rc = r.get("rc")
@@ -1606,9 +1762,12 @@ def triage_crash(binary: str = Field(
     else:
         lines.append("\n⚠ No extractable stack trace: without symbols deduplication is "
                      "unreliable. Build with symbols or use an ASAN build.")
-    lines.append(f"\n<details>Debugger output\n{debugger_out[-3000:]}\n</details>")
+    lines += _capture_notes(r)
+    lines.append("\n" + untrusted_block(debugger_out, "Target output", TRIAGE_TAIL_CHARS,
+                                        verdict="the classification above"))
     lines.append("\nIf you confirm the finding, record it with `add_finding` (in ReTrace) or "
-                 "`retrace_add_finding` (from an external harness), citing this output's evidence id.")
+                 "`retrace_add_finding` (from an external harness), citing this output's "
+                 "evidence id.")
     return _out.cap("\n".join(lines), CAP, "the classification is at the top")
 
 
@@ -1798,8 +1957,8 @@ def dedup_crashes(binary: str, crashes_dir: str, args_template: str = "@@",
     if refused:
         raise ToolError(refused)
     if not os.path.isdir(crashes_dir):
-        raise ToolError(f"directory not found: {shown_dir}. Pass the absolute path of the "
-                        "crashes folder.")
+        raise ToolError(f"directory not found: {one_line(shown_dir)}. Pass the absolute path of "
+                        "the crashes folder.")
     refused = check_args_template(args_template)
     if refused:
         raise ToolError(refused)
@@ -1809,7 +1968,7 @@ def dedup_crashes(binary: str, crashes_dir: str, args_template: str = "@@",
     gdb = None if IS_WIN else _tool("gdb")
 
     groups: Dict[str, Dict[str, Any]] = {}
-    unclassified = replayed = read_bytes = 0
+    unclassified = replayed = read_bytes = dropped = held = 0
     skipped_links = 0
     failed: List[Tuple[str, str]] = []
     stopped = ""
@@ -1878,7 +2037,17 @@ def dedup_crashes(binary: str, crashes_dir: str, args_template: str = "@@",
                         os.unlink(staged)
                     except OSError:
                         pass                     # the folder goes with the call anyway
-                out = r.get("out", "") + r.get("err", "")
+                if not r.get("ok", True) and not r.get("timeout"):
+                    # Not started: said as a failure, never grouped as an "unknown" crash.
+                    replayed -= 1
+                    failed.append((name, "the run could not start: "
+                                   + one_line(r.get("err") or "unknown error", 200)))
+                    continue
+                dropped += int(r.get("dropped") or 0)
+                held += bool(r.get("held_open"))
+                # Read by the parser only, never shown: the report is built from its verdict. A
+                # hang is classified as before, on nothing: its partial output is not a crash.
+                out = "" if r.get("timeout") else (r.get("out") or "") + (r.get("err") or "")
                 cls = _classify_output(out)
                 h = _stack_hash(out) or f"nostack:{cls['class']}"
                 group = groups.setdefault(h, {"representative": name, "count": 0,
@@ -1900,6 +2069,13 @@ def dedup_crashes(binary: str, crashes_dir: str, args_template: str = "@@",
     if truncated:
         lines.append(f"⚠ only the first {max_files} files were analysed (raise max_files)")
     lines += _dedup_notes(listing, skipped_links, failed)
+    if dropped:
+        lines.append(f"⚠ the runs wrote {dropped} bytes more than this server keeps (the first "
+                     f"{CAPTURE_HEAD_BYTES // 1024} KB and the last {CAPTURE_TAIL_BYTES // 1024} "
+                     "KB of each stream per run); each file was classified on what was kept.")
+    if held:
+        lines.append(f"⚠ {held} run(s) left a process holding the output open past "
+                     f"{CAPTURE_GRACE:g}s; their output was read until then.")
     if unclassified:
         lines.append(f"⚠ {unclassified} files with no recognisable crash pattern "
                      "(not reproducible?)")
@@ -1986,10 +2162,17 @@ def check_fuzzing_setup(binary: str = "") -> str:
                  "very few executions per second. Find the parsing function with the decompiler "
                  "and write a harness that calls only that.")
 
-    if binary and os.path.isfile(binary):
-        lines.append(f"\n## Notes on `{os.path.basename(binary)}`")
+    # The binary is a hint: notes only for a file inside the roots, judged before anything
+    # touches it (a network path would send this machine's credentials; a path elsewhere would
+    # say whether it exists and what it is).
+    real = confine_path(binary, "binary")[0] if binary else None
+    if binary and not real:
+        lines.append("\n(No notes on the binary: it is not a local file inside the directories "
+                     "this server may use.)")
+    if real and os.path.isfile(real):
+        lines.append(f"\n## Notes on `{one_line(os.path.basename(real), NAME_CAP)}`")
         try:
-            with open(binary, "rb") as fh:
+            with open(real, "rb") as fh:
                 magic = fh.read(4)
             if magic[:2] == b"MZ":
                 lines.append("PE: on Windows consider WinAFL with TinyInst; first check with "

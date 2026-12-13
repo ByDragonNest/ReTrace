@@ -735,6 +735,16 @@ in a folder only you can write.
 a fresh folder instead (`mkdir fresh && cp min/* fresh/`) and point the tool at that, and give
 an over-long crash file a shorter name.
 
+*Target output.* Triage and dedup keep the first 1 MB and the last 1 MB of each of the
+target's (or the debugger's) stdout and stderr per run; the bytes in between are counted, not
+kept, and the report gives the count. Sanitizer reports and backtraces come at the end, so the
+classification still reads them. A process the target starts that keeps the output open is not
+waited for more than 5 seconds after the run ends or is killed at its timeout. `triage_crash`
+shows the last 3,000 characters of that output as text the target controls: labelled "Target
+output (untrusted, verbatim)", inside a fence the output cannot close, with terminal escapes
+removed and control characters written as escapes (`\x00`). The classification above it comes
+only from the server's own parser. `dedup_crashes` shows no target output at all.
+
 **Which programs Frida and fuzz triage may run.** Both run only a native executable inside the
 project's target roots, owned by you, with one link, re-checked right before it runs (and, for a
 Frida spawn, again before the suspended process is resumed). They refuse interpreters and
