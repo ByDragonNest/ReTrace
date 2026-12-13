@@ -225,10 +225,24 @@ BUNDLED_ENV_DENY = frozenset({
 #: PYTHONUSERBASE, ...), the loaders', pyenv's version selection, the Windows `py` launcher's
 #: (PY_PYTHON, PY_PYTHON3, PYLAUNCHER_*), conda's activation (CONDA_DLL_SEARCH_MODIFICATION_*
 #: adds DLL folders), bash's exported functions (BASH_FUNC_name%%), Perl's (PERL5OPT `-M`,
-#: PERL5LIB, PERLLIB, PERL5DB, PERLIO), Ruby's (RUBYOPT `-r`, RUBYLIB, RUBYSHELL) and Lua's
-#: (LUA_INIT runs code at start; LUA_PATH/LUA_CPATH choose modules, read by tshark's Lua).
+#: PERL5LIB, PERLLIB, PERL5DB, PERLIO), Ruby's (RUBYOPT `-r`, RUBYLIB, RUBYSHELL), Lua's
+#: (LUA_INIT runs code at start; LUA_PATH/LUA_CPATH choose modules, read by tshark's Lua), and
+#: the .NET runtime's (PowerShell 7 is .NET Core, Windows PowerShell is .NET Framework):
+#: DOTNET_STARTUP_HOOKS loads an assembly at start, COR_ENABLE_PROFILING + COR_PROFILER(_PATH)
+#: and CORECLR_PROFILER(_PATH) load a profiler DLL, COMPLUS_* / DOTNET_* reconfigure the runtime.
 BUNDLED_ENV_DENY_PREFIXES = ("PYTHON", "LD_", "DYLD_", "PYENV", "PY_PYTHON", "PYLAUNCHER",
-                             "CONDA_", "BASH_FUNC_", "PERL", "RUBY", "LUA_")
+                             "CONDA_", "BASH_FUNC_", "PERL", "RUBY", "LUA_", "DOTNET_",
+                             "COMPLUS_", "COR_", "CORECLR_")
+#: Whole families by their END (compared upper-case): the sanitizer runtimes of a target the fuzz
+#: server replays. ASAN_SYMBOLIZER_PATH, LLVM_SYMBOLIZER_PATH and the like name a program the
+#: crashing target starts. ASAN_OPTIONS, UBSAN_OPTIONS, MSAN_OPTIONS, TSAN_OPTIONS, LSAN_OPTIONS
+#: and HWASAN_OPTIONS are DROPPED, not replaced by options of the server's own: every one of them
+#: accepts `external_symbolizer_path=` (a program), `include=` (more options from a file),
+#: `log_path=` (writes anywhere) or `suppressions=`, so no catalogue value is safe to pass
+#: through, and the runtimes' defaults already print the report triage parses to stderr. A
+#: fixed set chosen by the server would be one more thing to keep in step with every
+#: sanitizer's defaults for no gain in classification.
+BUNDLED_ENV_DENY_SUFFIXES = ("_SYMBOLIZER_PATH", "SAN_OPTIONS")
 #: Temporary folders (hardening batch 8): the catalogue's value is dropped and the HOST's own
 #: is passed (when the host has one), as for HOME. Not code-loading in Python itself (its
 #: `tempfile` creates names with O_EXCL and folders mode 0700), but a temporary folder another
@@ -237,7 +251,10 @@ BUNDLED_ENV_DENY_PREFIXES = ("PYTHON", "LD_", "DYLD_", "PYENV", "PY_PYTHON", "PY
 #: shims (/usr/bin/python3, /usr/bin/git) keep their lookup cache, which decides the program
 #: they start, under TMPDIR. An operator who needs a larger temporary disk sets TMPDIR for
 #: ReTrace itself; its bundled servers inherit that.
-BUNDLED_ENV_HOST_ONLY = ("TMPDIR", "TEMP", "TMP")
+BUNDLED_ENV_HOST_ONLY = ("TMPDIR", "TEMP", "TMP",
+                         # Windows: where the servers find PowerShell and the system folders
+                         # (`_toolpath.powershell`, the fuzz server's system lists).
+                         "SYSTEMROOT", "WINDIR")
 #: Set for every bundled server after the policy: no user site, whatever else is set.
 BUNDLED_ENV_SET = {"PYTHONNOUSERSITE": "1"}
 #: Kept on purpose: PATH (operators point a server at its tools with it; the interpreter itself
@@ -254,11 +271,13 @@ LOADER_INJECTION_PREFIXES = ("LD_", "DYLD_")
 
 def _code_loading_env(name: str) -> bool:
     """Whether a catalogue variable is one a bundled server is started without
-    (`BUNDLED_ENV_DENY`, `BUNDLED_ENV_DENY_PREFIXES`). Matched without regard to case: Windows
+    (`BUNDLED_ENV_DENY`, `BUNDLED_ENV_DENY_PREFIXES`, `BUNDLED_ENV_DENY_SUFFIXES`). Matched
+    without regard to case: Windows
     reads names that way, and dropping a lower-case spelling a POSIX program ignores costs
     nothing."""
     upper = name.upper()
-    return upper in BUNDLED_ENV_DENY or upper.startswith(BUNDLED_ENV_DENY_PREFIXES)
+    return (upper in BUNDLED_ENV_DENY or upper.startswith(BUNDLED_ENV_DENY_PREFIXES)
+            or upper.endswith(BUNDLED_ENV_DENY_SUFFIXES))
 
 
 def _host_only_env(name: str) -> bool:
@@ -685,24 +704,42 @@ def _native_executable(path: str) -> bool:
 
 #: Groups whose members can already become root (sudoers by default: macOS `admin`, Debian and
 #: Ubuntu `sudo`, Red Hat, Arch and BSD `wheel`, old Ubuntu `admin`), and gid 0 (`wheel` on
-#: macOS and the BSDs, `root` on Linux). Write access for them gives nobody anything new. NOT
-#: `staff`: on macOS it is every account's primary group.
+#: macOS and the BSDs, `root` on Linux). Write access for them gives nobody anything new.
+#: `staff` is added off macOS (`_privileged_names`): on Debian it owns /usr/local (2775
+#: root:staff) and its members can put programs in front of /usr/bin, root-equivalent by
+#: design; on macOS it is every account's primary group and never counts.
 _PRIVILEGED_GROUPS = frozenset({"root", "wheel", "admin", "sudo"})
+
+
+def _privileged_names() -> frozenset:
+    """`_PRIVILEGED_GROUPS`, plus `staff` except on macOS. Kept in step with
+    `servers/_toolpath._privileged_names`."""
+    return _PRIVILEGED_GROUPS | (frozenset() if sys.platform == "darwin" else {"staff"})
 
 
 def _private_group(gid: int, owner_uid: int) -> bool:
     """Whether `gid` is the private group of the account `owner_uid` (the user-private-group
     scheme of most Linux distributions, uv and conda installs there with umask 002): the group
-    has the account's name and no other member. Unknown names are not private."""
+    has the account's name, IS the account's primary group, has no other member, and no other
+    account the system lists (`pwd.getpwall`; directory accounts may be missing from it) has it
+    as its primary group. Unknown names are not private. Kept in step with
+    `servers/_toolpath._private_group`."""
     try:
         import grp
         import pwd
 
         group = grp.getgrgid(gid)
-        owner = pwd.getpwuid(owner_uid).pw_name
+        owner = pwd.getpwuid(owner_uid)
     except (ImportError, KeyError, OverflowError):
         return False
-    return group.gr_name == owner and set(group.gr_mem) <= {owner}
+    if group.gr_name != owner.pw_name or group.gr_gid != owner.pw_gid:
+        return False
+    if not set(group.gr_mem) <= {owner.pw_name}:
+        return False
+    try:
+        return not any(p.pw_gid == gid and p.pw_uid != owner_uid for p in pwd.getpwall())
+    except Exception:  # noqa: BLE001 - no account list: the checks above stand
+        return True
 
 
 def _privileged_group(gid: int) -> bool:
@@ -711,7 +748,7 @@ def _privileged_group(gid: int) -> bool:
     try:
         import grp
 
-        return grp.getgrgid(gid).gr_name in _PRIVILEGED_GROUPS
+        return grp.getgrgid(gid).gr_name in _privileged_names()
     except (ImportError, KeyError, OverflowError):
         return False
 
@@ -755,9 +792,14 @@ def _shared_folder(path: str, owner_uid: Optional[int] = None) -> str:
     Real setups pass: the python.org framework (`.../Versions/3.x/bin` is 775 root:admin,
     `Versions` 775 root:wheel), Homebrew (`/opt/homebrew/bin` is 775 <user>:admin, the Cellar
     755), the system's (/usr/bin, 755 root), venvs, uv and conda under the home folder (755
-    with umask 022; 775 <user>:<user> with the user-private-group umask 002). Refused: a
-    Python in a folder a team group can write (`/opt/conda` 775 root:conda), or under Debian's
-    old 2775 root:staff `/usr/local`: point `command` at a Python only root or you can change."""
+    with umask 022; 775 <user>:<user> with the user-private-group umask 002), and
+    Debian's 2775 root:staff `/usr/local` (`staff` counts off macOS). Refused: a Python in a
+    folder a team group can write (`/opt/conda` 775 root:conda): point `command` at a Python
+    only root or you can change.
+
+    Residuals: the OWNER of a folder is not checked (a folder another ordinary account owns
+    passes when its mode bits keep others out), and ACLs are not read (macOS and Linux ACL
+    entries can grant write access the mode bits do not show; on Windows no check runs)."""
     if owner_uid is None:
         try:
             owner_uid = os.stat(path).st_uid
