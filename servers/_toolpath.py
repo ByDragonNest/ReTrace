@@ -47,6 +47,11 @@ roots, as a relative path, or when it names nothing; then the search stops there
 fallback to another `gdb`). A refused VA_TOOLS_DIR or PATH candidate is skipped and the search
 goes on. Each refusal is written once to stderr and named in `missing_message`.
 
+Windows' own tools are never searched for (hardening batch 9): `system32(name)` takes
+`icacls`, `sc` and the like from the host's absolute `%SystemRoot%\\System32`, and
+`powershell()` Windows PowerShell from its fixed folder there; a relative SystemRoot is
+refused, a missing tool is said with its expected path.
+
 Residuals: POSIX mode bits only. The owner of a tool or folder is not checked (a folder owned
 by another ordinary account passes when its mode bits keep others out), and ACLs are not read
 (macOS and Linux ACL entries, every Windows ACL: on Windows only the roots and the relative-path
@@ -54,7 +59,9 @@ rules apply).
 """
 from __future__ import annotations
 
+import ntpath
 import os
+import re
 import stat
 import sys
 from typing import List, Optional, Sequence, Tuple
@@ -456,15 +463,79 @@ def refusals(name: str, extra_roots: Sequence[str] = ()) -> List[str]:
     return resolve_detail(name, extra_roots)[1]
 
 
+#: A Windows path that starts at a drive's root: `C:\\` or `C:/`. Anything else (`\\Windows`,
+#: `C:Windows`, `\\\\host\\share`, and mixed spellings such as `/\\host\\share` or `\\/host/share`,
+#: which Windows reads as UNC paths too) is not this machine's Windows folder.
+_DRIVE_ROOT = re.compile(r"[A-Za-z]:[\\/]")
+
+
+def system_root_problem(value: str, pathmod=None) -> str:
+    """Why `value` cannot be used as SystemRoot, or "". `pathmod` is the path module of the
+    platform judged (default `os.path`, which is `ntpath` on Windows; pass `ntpath` to test the
+    Windows rule anywhere). With `ntpath` the value must start at a drive's root
+    (`_DRIVE_ROOT`), which refuses relative, drive-relative and every network or
+    object-manager spelling; elsewhere (tests) it must be absolute."""
+    pathmod = pathmod or os.path
+    if not value:
+        return "SystemRoot is not set in the server's environment"
+    if pathmod is ntpath:
+        if value.replace("/", "\\").startswith("\\\\"):
+            return f"SystemRoot={value!r} is a network path, not this machine's Windows folder"
+        if not _DRIVE_ROOT.match(value):
+            return (f"SystemRoot={value!r} is not an absolute path from a drive letter "
+                    "(C:\\Windows): a relative one would depend on the server's working "
+                    "directory")
+        return ""
+    if not pathmod.isabs(value):
+        return (f"SystemRoot={value!r} is a relative path (it would depend on the server's "
+                "working directory)")
+    return ""
+
+
+def _system_root() -> Tuple[str, str]:
+    """(the host's %SystemRoot%, "") or ("", why it cannot be used). ReTrace's host passes its
+    own SystemRoot to a bundled server, never the catalogue's (`system_root_problem`)."""
+    raw = os.environ.get("SystemRoot", "")
+    why = system_root_problem(raw)
+    return ("", why) if why else (raw, "")
+
+
+def system32(name: str) -> Tuple[Optional[str], str]:
+    """(the absolute path of the Windows system tool `name` in the host's
+    `%SystemRoot%\\System32`, "") or (None, why not, with what to do). `name` is a bare file
+    name (`icacls`, `sc`; `.exe` is added when it has no extension).
+
+    Why: started by bare name, CreateProcess looks in the application's folder and the CURRENT
+    folder before System32, so an `icacls.exe` sitting in the server's working directory (an
+    analysed program, say) would run instead. The PATH and `<TOOL>_PATH` are never read: these
+    tools live in one place. Windows only; elsewhere the answer is (None, why)."""
+    if not name or os.path.basename(name) != name or "/" in name or "\\" in name:
+        return None, f"{name!r} is not a bare tool name"
+    if not IS_WIN:
+        return None, f"`{name}` is a Windows system tool (current platform: {sys.platform})"
+    root, why = _system_root()
+    if not root:
+        return None, (f"`{name}` not started: {why}. Start the server from ReTrace (its host "
+                      "passes the machine's own SystemRoot) or set SystemRoot to the absolute "
+                      "Windows folder, for example C:\\Windows.")
+    exe = name if os.path.splitext(name)[1] else name + ".exe"
+    path = os.path.join(root, "System32", exe)
+    if not os.path.isfile(path):
+        return None, (f"`{name}` not found at {path}. It ships with Windows: check that "
+                      "SystemRoot names the Windows folder of this machine.")
+    return path, ""
+
+
 def powershell(extra_roots: Sequence[str] = ()) -> Optional[str]:
     """The PowerShell to start, or None. On Windows: Windows PowerShell at its fixed place,
     `%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe` (SystemRoot is the host's:
-    ReTrace's host passes its own to a bundled server, never the catalogue's), else PowerShell
-    7 (`pwsh`) through `resolve`. Elsewhere `pwsh` (or `powershell`) through `resolve`. Never
-    `shutil.which`, which on Windows searches the current folder and relative PATH entries."""
+    ReTrace's host passes its own to a bundled server, never the catalogue's; a relative one is
+    not used), else PowerShell 7 (`pwsh`) through `resolve`. Elsewhere `pwsh` (or `powershell`)
+    through `resolve`. Never `shutil.which`, which on Windows searches the current folder and
+    relative PATH entries."""
     if IS_WIN:
-        system_root = os.environ.get("SystemRoot", "")
-        if system_root and os.path.isabs(system_root):
+        system_root, _why = _system_root()
+        if system_root:
             exe = os.path.join(system_root, "System32", "WindowsPowerShell", "v1.0",
                                "powershell.exe")
             if os.path.isfile(exe):

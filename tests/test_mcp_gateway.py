@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -700,16 +702,22 @@ def fuzz_server(monkeypatch):
 
     Nothing is executed: `_run` records the argv it would have run."""
     module = _load("servers/fuzz_mcp.py", "fuzz_srv_t")
-    ran = []
+    ran, runs = [], []
 
     def record(cmd, timeout=0, stdin_data=None):
+        # Files are snapshotted DURING the run: the private copy is gone after the call.
         ran.append(list(cmd))
+        staged = [a for a in cmd[1:] if os.path.isfile(a)]
+        runs.append({"cmd": list(cmd), "stdin": stdin_data,
+                     "files": {a: Path(a).read_bytes() for a in staged},
+                     "modes": {a: stat.S_IMODE(os.stat(os.path.dirname(a)).st_mode)
+                               for a in staged}})
         return {"ok": True, "out": "", "err": "", "rc": 0}
 
     monkeypatch.setattr(module, "_run", record)
     monkeypatch.setattr(module, "_tool", lambda name: None)     # no gdb/cdb: the direct path
     monkeypatch.delenv(module.TARGET_ROOTS_ENV, raising=False)
-    module.ran = ran
+    module.ran, module.runs = ran, runs
     return module
 
 
@@ -747,7 +755,25 @@ def test_triage_runs_a_binary_inside_a_configured_root(fuzz_server, tmp_path, mo
     crash.write_bytes(b"A" * 8)
     monkeypatch.setenv(fuzz_server.TARGET_ROOTS_ENV, str(root))
     _call(fuzz_server.triage_crash, str(target), str(crash))
-    assert fuzz_server.ran == [[os.path.realpath(target), os.path.realpath(crash)]]
+    # Hardening batch 9: one run, on a private copy of the bytes read, in a fresh 0700
+    # `retrace-triage-` folder outside the root that is gone after the call.
+    assert len(fuzz_server.runs) == 1, fuzz_server.runs
+    run = fuzz_server.runs[0]
+    assert len(run["cmd"]) == 2, run["cmd"]
+    staged = run["cmd"][1]
+    assert run["cmd"] == [os.path.realpath(target), staged]
+    assert run["files"] == {staged: b"A" * 8} and os.path.basename(staged) == "crash.bin"
+    folder = os.path.dirname(staged)
+    assert os.path.basename(folder).startswith("retrace-triage-"), folder
+    for r in {str(root), *fuzz_server.target_roots()}:
+        real_root = os.path.realpath(r)
+        assert os.path.commonpath([os.path.realpath(folder), real_root]) != real_root, folder
+    if os.name != "nt":
+        assert run["modes"][staged] == 0o700
+    assert not os.path.exists(folder), "the whole private folder goes with the call"
+    for spelling in {str(crash), os.path.realpath(crash)}:
+        assert not any(spelling in arg for arg in run["cmd"]), (spelling, run["cmd"])
+    assert run["stdin"] is None
 
 
 def test_triage_accepts_the_retrace_project_workspace(fuzz_server):

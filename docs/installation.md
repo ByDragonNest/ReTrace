@@ -707,14 +707,30 @@ An explicit `<TOOL>_PATH` is your choice of file: only the root rule and the rel
 apply, and if it is refused or names nothing the search stops there. On Windows only the
 `PATHEXT` extensions a process can be started from (`.com`, `.exe`, `.bat`, `.cmd`) are tried,
 never a bare file name, and Windows PowerShell is always taken from
-`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` (`pwsh` otherwise). What is
-started is the resolved file, not the link. **Fix:** install the tool in a folder only
-administrators or you can write (`/usr/bin`, `/opt/homebrew/bin`, `C:\Program Files`), outside
-the project folders, and set `<TOOL>_PATH` to its absolute path.
+`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` (`pwsh` otherwise). Windows'
+own tools (`icacls`, `sc`) are never searched for: winsec starts them from
+`%SystemRoot%\System32` (the host's SystemRoot; a relative one, or one without a drive letter,
+is refused), so an `icacls.exe` in the server's working folder is never run. A missing one is
+named with the path looked at: `install_dir_audit` stops, and `service_audit` says which checks
+did not run, instead of reporting nothing found. What is started is the resolved file, not the
+link. **Fix:** install the tool in a folder only administrators or you can write
+(`/usr/bin`, `/opt/homebrew/bin`, `C:\Program Files`), outside the project folders, and set
+`<TOOL>_PATH` to its absolute path.
 
 *Crash folders.* `dedup_crashes` replays only the crash folder's own regular files: symbolic
 links, files with more than one name (hard links), subfolders and files above 32 MB are skipped
 and counted, at most 1 GB is read per call, and the target is given a private copy of each file.
+`triage_crash` reads its one crash file by the same rules and refuses (rather than skips) a
+link, a hard-linked file or one above 32 MB; the target gets a private copy (with `-`, the bytes
+read, on stdin; under cdb, which would read those bytes as commands, the target runs without
+a debugger and the report says so). A path outside the roots gets the same refusal whether or
+not it exists, for the target as for the crash file, and a network (UNC) path is refused before
+it is touched. A target never reads the server's own stdin. A server that starts removes its
+own `retrace-triage-*` and `retrace-dedup-*` copy folders older than an hour from the temporary
+folder. *Windows caveat:* Windows has no folder descriptors and no `O_NOFOLLOW`, so the folder
+is opened by its resolved path and the crash file by name; a link (or junction) is refused when
+it is checked, but one swapped in between that check and the read is followed. Keep crash files
+in a folder only you can write.
 **Fix:** `afl-cmin` hard-links its output to the input files when it can; copy the files into
 a fresh folder instead (`mkdir fresh && cp min/* fresh/`) and point the tool at that, and give
 an over-long crash file a shorter name.
