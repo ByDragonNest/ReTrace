@@ -18,6 +18,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from collections import Counter, defaultdict
 from typing import Annotated, Any, Dict, List, Optional, Tuple
@@ -26,7 +27,8 @@ from pydantic import Field
 
 # Resolve external tools without depending on the PATH the MCP client happened to inherit.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _toolpath import resolve as _tool
+from _toolpath import resolve as _resolve_tool, refusals as _tool_refusals
+from _toolpath import too_broad as _shared_too_broad
 from _contract import NAME_CAP, ToolError, offload, one_line
 import _out
 
@@ -50,6 +52,24 @@ MaxFiles = Annotated[int, Field(ge=1, le=2000, description="Crash files to repla
 
 def _cap(s: str) -> str:
     return s[:CAP] + "\n…(truncated)" if len(s) > CAP else s
+
+
+def _tool_roots() -> List[str]:
+    """The folders a tool must not come from beside the environment's (`_toolpath.tool_roots`):
+    this server's target roots, which hold the uploaded targets and their outputs. Not the ones
+    `target_roots` rejects as too broad (a $HOME root must not refuse ~/tools/afl-fuzz);
+    `_toolpath` also leaves out a root inside an install folder."""
+    try:
+        return list(target_roots())
+    except Exception:  # noqa: BLE001 - the environment's roots still apply
+        return []
+
+
+def _tool(name: str) -> Optional[str]:
+    """The external tool `name` (gdb, cdb, afl-fuzz, ...), resolved by `_toolpath` with its
+    refusals (never from inside the target roots, a world-writable folder, or an empty or
+    relative PATH entry), or None."""
+    return _resolve_tool(name, _tool_roots())
 
 
 def _run(cmd: List[str], timeout: int = 120, stdin_data: Optional[bytes] = None) -> Dict[str, Any]:
@@ -147,21 +167,9 @@ def _too_broad(root: str) -> bool:
     A root may not be a filesystem root, the home directory or anything above it, or a system
     directory or anything above or inside one. Install folders (Program Files, /Applications,
     /Library) may not be roots themselves, but a product folder inside them may: that is where an
-    installed target lives.
+    installed target lives. The rule is `_toolpath.too_broad`, shared with the tool lookup.
     """
-    if os.path.dirname(root) == root:
-        return True
-    sealed = ["/bin", "/sbin", "/usr", "/etc", "/System", "/opt/homebrew",
-              os.environ.get("SystemRoot", r"C:\Windows")]
-    not_above = [os.path.expanduser("~"), "/Applications", "/Library",
-                 os.environ.get("ProgramFiles", r"C:\Program Files"),
-                 os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")]
-    # Only names that are absolute on this platform: realpath would anchor `C:\Windows` to the
-    # cwd on POSIX, and a root above the cwd would then be refused for no reason.
-    for d in (_real(d) for d in sealed if d and os.path.isabs(d)):
-        if _within(root, d) or _within(d, root):
-            return True
-    return any(_within(_real(d), root) for d in not_above if d and os.path.isabs(d))
+    return _shared_too_broad(root)
 
 
 #: Shared temporary folders: anyone on the machine can place a file there.
@@ -1566,6 +1574,86 @@ def triage_crash(binary: str = Field(
     return _out.cap("\n".join(lines), CAP, "the classification is at the top")
 
 
+#: The largest crash file dedup_crashes replays (fuzzer inputs are kilobytes; AFL++ caps them at
+#: 1 MB by default) and the most bytes it reads in one call; past either it says what it left.
+DEDUP_MAX_FILE_BYTES = 32 * 1024 * 1024
+DEDUP_MAX_READ_BYTES = 1024 * 1024 * 1024
+
+
+def _crash_names(folder: _Folder) -> Dict[str, Any]:
+    """One bounded pass over the crashes folder's own entries (at most CORPUS_MAX_ENTRIES):
+    {"names": sorted regular-file names, "links", "subdirs", "special", "truncated"}. Names
+    starting with "README" or "." (AFL++'s README.txt, editor files) are not crash files.
+    Symbolic links and junctions are counted, never followed; subfolders are not walked."""
+    out: Dict[str, Any] = {"names": [], "links": 0, "subdirs": 0, "special": 0,
+                           "truncated": False}
+    try:
+        with folder.entries() as entries:
+            for seen, entry in enumerate(entries):
+                if seen >= CORPUS_MAX_ENTRIES:
+                    out["truncated"] = True
+                    break
+                if entry.name.startswith(("README", ".")):
+                    continue
+                try:
+                    if entry.is_symlink() or getattr(entry, "is_junction", lambda: False)():
+                        out["links"] += 1
+                    elif entry.is_file(follow_symlinks=False):
+                        out["names"].append(entry.name)
+                    else:
+                        out["subdirs" if entry.is_dir(follow_symlinks=False) else "special"] += 1
+                except OSError:
+                    out["special"] += 1
+    except OSError as e:
+        raise ToolError(f"cannot list the crashes folder {folder.shown}: {e.strerror or e}. "
+                        "Check that the analyst can read it.") from e
+    out["names"].sort()
+    return out
+
+
+def _read_crash(folder: _Folder, name: str) -> bytes:
+    """The bytes of one crash file, read through one descriptor opened relative to the crashes
+    folder that refuses a link (`_CORPUS_OPEN`). Raises _LinkedFile for a file with other names
+    (a hard link may lead outside the roots), OSError (with the reason) for a file that is not
+    (or no longer) a regular file or is above DEDUP_MAX_FILE_BYTES."""
+    with os.fdopen(folder.open(name, _CORPUS_OPEN), "rb") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("not a regular file")
+        if st.st_nlink > 1:
+            raise _LinkedFile(f"{name} has {st.st_nlink} names")
+        if st.st_size > DEDUP_MAX_FILE_BYTES:
+            raise OSError(f"larger than {DEDUP_MAX_FILE_BYTES // (1024 * 1024)} MB")
+        data = fh.read(DEDUP_MAX_FILE_BYTES + 1)
+        if len(data) > DEDUP_MAX_FILE_BYTES:
+            raise OSError(f"grew past {DEDUP_MAX_FILE_BYTES // (1024 * 1024)} MB while read")
+        return data
+
+
+def _stage_crash(stage: str, name: str, data: bytes) -> str:
+    """Write one crash input into this call's private folder (mode 0700, made by tempfile)
+    under its own name, so a target that picks its parser by extension still does; returns the
+    path the target is given. Created exclusively, never through a link."""
+    path = os.path.join(stage, name)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_BINARY", 0), 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+    return path
+
+
+def _stage_failure(e: OSError, path: str) -> str:
+    """Why a crash file could not be copied for the target, said so the analyst can act: a
+    path too long for the platform (Windows' 260 characters, ERROR_FILENAME_EXCED_RANGE 206,
+    ENAMETOOLONG) gets the length and the fix."""
+    too_long = (e.errno == errno.ENAMETOOLONG or getattr(e, "winerror", None) in (206, 111)
+                or (IS_WIN and len(path) >= 260))
+    if too_long:
+        return (f"its name is too long to copy into the temporary folder ({len(path)} "
+                "characters with the folder): give the crash file a shorter name")
+    return f"could not be copied for the target: {e.strerror or e}"
+
+
 @mcp.tool()
 @offload
 def dedup_crashes(binary: str, crashes_dir: str, args_template: str = "@@",
@@ -1578,7 +1666,9 @@ def dedup_crashes(binary: str, crashes_dir: str, args_template: str = "@@",
     many it reached.
 
     The target RUNS once per file. binary must be inside the ReTrace project workspace, a folder
-    listed in ReTrace's external_roots, or REFORGE_TARGET_ROOTS."""
+    listed in ReTrace's external_roots, or REFORGE_TARGET_ROOTS. Only the folder's own regular
+    files are replayed (links, files with other names, subfolders and files above 32 MB are
+    skipped and counted); each is read once and the target gets a private copy of it."""
     binary, refused, checked = confine_binary_stat(binary)
     if refused:
         raise ToolError(refused)
@@ -1601,63 +1691,101 @@ def dedup_crashes(binary: str, crashes_dir: str, args_template: str = "@@",
         raise ToolError(refused)
     timeout = max(1, min(int(timeout), 120))
     max_files = max(1, min(int(max_files), 2000))
-    files = sorted(os.path.join(crashes_dir, f) for f in os.listdir(crashes_dir)
-                   if os.path.isfile(os.path.join(crashes_dir, f))
-                   and not f.startswith(("README", ".")))
-    if not files:
-        return "No crash files found."
-    truncated = len(files) > max_files
-    files = files[:max_files]
+    stdin_mode = args_template.strip() == "-"
+    gdb = None if IS_WIN else _tool("gdb")
 
     groups: Dict[str, Dict[str, Any]] = {}
-    unclassified = 0
-    deadline = time.monotonic() + DEDUP_BUDGET
-    replayed = 0
-    for f in files:
-        remaining = deadline - time.monotonic()
-        if remaining < 1:
-            break
-        per_file = max(1, int(min(timeout, remaining)))
-        replayed += 1
-        stdin_data = None
-        if args_template.strip() == "-":
-            argv = [binary]
-            with open(f, "rb") as fh:
-                stdin_data = fh.read()
-        else:
-            argv = [binary] + [f if a == "@@" else a for a in args_template.split()]
-        _still_the_checked_binary(binary, key)
-        if not IS_WIN and _tool("gdb"):
-            cmd = [_tool("gdb"), "-batch", "-nx", "-ex", "set confirm off",
-                   "-ex", "set startup-with-shell off", "-ex", "run",
-                   "-ex", "bt 15", "-ex", "quit", "--args"] + argv
-            r = _run(cmd, per_file, stdin_data)
-        else:
-            r = _run(argv, per_file, stdin_data)
-        out = r.get("out", "") + r.get("err", "")
-        cls = _classify_output(out)
-        h = _stack_hash(out) or f"nostack:{cls['class']}"
-        if h not in groups:
-            groups[h] = {"representative": f, "count": 0, "class": cls, "size": os.path.getsize(f)}
-        groups[h]["count"] += 1
-        # Keep the smallest reproducer: easier to analyse and to hand to the developer.
-        if os.path.getsize(f) < groups[h]["size"]:
-            groups[h]["representative"] = f
-            groups[h]["size"] = os.path.getsize(f)
-        if cls["class"] == "unknown":
-            unclassified += 1
+    unclassified = replayed = read_bytes = 0
+    skipped_links = 0
+    failed: List[Tuple[str, str]] = []
+    stopped = ""
+    # The crashes folder is held open by descriptor and walked name by name from its root
+    # (`_Folder`), as the corpus tools do: a link on its path, or a crash file that is a link,
+    # is never followed.
+    with _Folder(crashes_dir, shown_dir, "crashes folder") as folder:
+        listing = _crash_names(folder)
+        names = listing["names"]
+        if not names:
+            notes = _dedup_notes(listing, 0, [])
+            return "\n".join(["No crash files found."] + notes)
+        truncated = len(names) > max_files
+        names = names[:max_files]
+        deadline = time.monotonic() + DEDUP_BUDGET
+        # ignore_cleanup_errors: on Windows a target still holding its input open (or an
+        # antivirus scan) must not turn a finished replay into an error.
+        with tempfile.TemporaryDirectory(prefix="retrace-dedup-",
+                                         ignore_cleanup_errors=True) as stage:
+            for index, name in enumerate(names):
+                remaining = deadline - time.monotonic()
+                if remaining < 1:
+                    stopped = (f"⚠ stopped after {DEDUP_BUDGET}s: {replayed} file(s) replayed, "
+                               f"the rest from {one_line(name, NAME_CAP)} on were not. Lower "
+                               "`timeout` per file, or move the replayed files out and run "
+                               "again.")
+                    break
+                try:
+                    data = _read_crash(folder, name)
+                except _LinkedFile:
+                    skipped_links += 1
+                    continue
+                except OSError as e:
+                    failed.append((name, e.strerror or str(e)))
+                    continue
+                if read_bytes + len(data) > DEDUP_MAX_READ_BYTES:
+                    stopped = (f"⚠ stopped after reading {DEDUP_MAX_READ_BYTES // (1024 ** 3)} "
+                               f"GB: the rest from {one_line(name, NAME_CAP)} on were not "
+                               "replayed. Move the replayed files out and run again.")
+                    break
+                read_bytes += len(data)
+                per_file = max(1, int(min(timeout, remaining)))
+                staged = ""
+                stdin_data = None
+                if stdin_mode:
+                    argv = [binary]
+                    stdin_data = data
+                else:
+                    try:
+                        staged = _stage_crash(stage, name, data)
+                    except OSError as e:
+                        failed.append((name, _stage_failure(e, os.path.join(stage, name))))
+                        continue
+                    argv = [binary] + [staged if a == "@@" else a for a in args_template.split()]
+                replayed += 1
+                _still_the_checked_binary(binary, key)
+                if gdb:
+                    cmd = [gdb, "-batch", "-nx", "-ex", "set confirm off",
+                           "-ex", "set startup-with-shell off", "-ex", "run",
+                           "-ex", "bt 15", "-ex", "quit", "--args"] + argv
+                    r = _run(cmd, per_file, stdin_data)
+                else:
+                    r = _run(argv, per_file, stdin_data)
+                if staged:
+                    try:
+                        os.unlink(staged)
+                    except OSError:
+                        pass                     # the folder goes with the call anyway
+                out = r.get("out", "") + r.get("err", "")
+                cls = _classify_output(out)
+                h = _stack_hash(out) or f"nostack:{cls['class']}"
+                group = groups.setdefault(h, {"representative": name, "count": 0,
+                                              "class": cls, "size": len(data)})
+                group["count"] += 1
+                # Keep the smallest reproducer: easier to analyse and to hand to the developer.
+                if len(data) < group["size"]:
+                    group["representative"], group["size"] = name, len(data)
+                if cls["class"] == "unknown":
+                    unclassified += 1
 
     order = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
     ranked = sorted(groups.items(), key=lambda kv: -order.get(kv[1]["class"]["severity"], 0))
 
-    lines = [f"# Crash deduplication: {crashes_dir}",
+    lines = [f"# Crash deduplication: {one_line(crashes_dir)}",
              f"{replayed} files → **{len(groups)} distinct bugs**"]
-    if replayed < len(files):
-        lines.append(f"⚠ stopped after {DEDUP_BUDGET}s: {replayed} of {len(files)} files "
-                     f"replayed, the rest from {os.path.basename(files[replayed])} on were not. "
-                     "Lower `timeout` per file, or move the replayed files out and run again.")
+    if stopped:
+        lines.append(stopped)
     if truncated:
         lines.append(f"⚠ only the first {max_files} files were analysed (raise max_files)")
+    lines += _dedup_notes(listing, skipped_links, failed)
     if unclassified:
         lines.append(f"⚠ {unclassified} files with no recognisable crash pattern "
                      "(not reproducible?)")
@@ -1666,11 +1794,35 @@ def dedup_crashes(binary: str, crashes_dir: str, args_template: str = "@@",
         lines.append(f"\n## [{cls['severity'].upper()}] {cls['class']}  ×{g['count']}")
         lines.append(f"- CWE: {cls['cwe'] or 'n/d'}")
         lines.append(f"- {cls['description']}")
-        lines.append(f"- minimal reproducer: `{g['representative']}` ({g['size']} bytes)")
+        # The folder and the file name each on one line: a newline in a crash file's name
+        # cannot forge a line of this answer.
+        shown = os.path.join(one_line(crashes_dir), one_line(g["representative"], NAME_CAP))
+        lines.append(f"- minimal reproducer: `{shown}` ({g['size']} bytes)")
         lines.append(f"- stack hash: `{h}`")
     lines.append("\nDig into each group with `triage_crash` on the reproducer, "
                  "then record the confirmed ones with `add_finding` (or `retrace_add_finding`).")
     return _cap("\n".join(lines))
+
+
+def _dedup_notes(listing: Dict[str, Any], linked: int,
+                 failed: List[Tuple[str, str]]) -> List[str]:
+    """What dedup_crashes skipped, said aloud."""
+    skipped = []
+    links = listing["links"] + linked
+    if links:
+        skipped.append(f"{links} link(s), not followed (symbolic links, and files with other "
+                       "names: a link may point outside the crashes folder)")
+    if listing["subdirs"]:
+        skipped.append(f"{listing['subdirs']} subfolder(s), not walked")
+    if listing["special"]:
+        skipped.append(f"{listing['special']} special file(s) (FIFO, socket, device)")
+    notes = []
+    if listing["truncated"]:
+        notes.append(f"⚠ listing stopped after {CORPUS_MAX_ENTRIES} entries: split the "
+                     "crashes into smaller folders to see the rest.")
+    if skipped:
+        notes.append("skipped: " + "; ".join(skipped) + ".")
+    return notes + _failures("replayed", failed)
 
 
 @mcp.tool()
@@ -1690,12 +1842,21 @@ def check_fuzzing_setup(binary: str = "") -> str:
     }
     lines = ["# Available fuzzing tooling\n"]
     available = []
+    roots = _tool_roots()
     for t, desc in tools.items():
         p = _tool(t)
         mark = "✅" if p else "—"
         lines.append(f"{mark} `{t}` — {desc}")
         if p:
             available.append(t)
+        else:
+            refused = _tool_refusals(t, roots)
+            if refused:
+                lines.append(f"    ⚠ found but refused: {one_line(refused[0], 300)}"
+                             + (f" (and {len(refused) - 1} more)" if len(refused) > 1 else "")
+                             + ". Install it where only administrators or you can write, "
+                             f"outside the project folders, or set {t.upper().replace('-', '_')}"
+                             "_PATH.")
 
     lines.append("\n## Choosing the fuzzer")
     lines.append("- **You have the sources**: AFL++ with `afl-clang-fast` and ASAN enabled. "

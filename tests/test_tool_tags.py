@@ -294,15 +294,17 @@ def test_no_preload_query_returns_a_tool_on_the_phase_boost_alone(live_registry,
     """Every tool a preload query returns, in any phase, matches one of the query's words in its
     name, tags or description (tests/test_tool_search_admission.py): the phase boost reorders,
     it does not fill a small model's capped list with the phase's tools. A function word ("to")
-    admits nothing, so it does not count here either."""
+    admits nothing, so it does not count here either. Words match whole and in their singular
+    form ("functions" matches a description saying "function"), so the check allows that too."""
     by_name = {i.qualified: i for i in live_registry.host.catalog()}
     for query in sorted(set(FIRST) | {"step run"}):
         words = [w for w in query.split() if w not in _FUNCTION_WORDS]
         assert words, query
+        forms = {w for word in words for w in (word, word[:-1] if word.endswith("s") else word)}
         for q in live_registry.search(query, 20, phase=phase):
             i = by_name[q]
             text = " ".join([i.name, " ".join(i.tags), i.description]).lower()
-            assert any(w in text for w in words), (phase, query, q)
+            assert any(w in text for w in forms), (phase, query, q)
 
 
 @pytest.mark.parametrize("phase", ["", "triage", "exploitability"])
@@ -376,8 +378,9 @@ STATIC_INTENTS = (intent.STATIC_RE, intent.STRINGS_TRIAGE)
 @pytest.mark.parametrize("phase", ["", "triage"])
 def test_a_static_intent_never_preloads_a_debugger_tool(live_registry, phase):
     """The intent preload's top INTENT_TOOL_BUDGET per query, limited as the agent limits it
-    (`intent.risk_classes_for`): no x64dbg tool in a static intent, whatever its name matches
-    ("strings" is inside `ReadStringSmart`), and the strings preload keeps `string_uses`."""
+    (`intent.risk_classes_for`): no x64dbg tool in a static intent, whatever its name or
+    description matches ("disassemble" is in `DisasmGetInstructionRange`'s), and the strings
+    preload keeps `string_uses`."""
     budget = config.INTENT_TOOL_BUDGET
     loaded = {}
     for key in STATIC_INTENTS:
@@ -390,8 +393,14 @@ def test_a_static_intent_never_preloads_a_debugger_tool(live_registry, phase):
         assert debugger == [], (key, debugger)
     assert "ghidra__string_uses" in loaded[intent.STRINGS_TRIAGE]
     assert "ghidra__find_dangerous_imports" in loaded[intent.STATIC_RE]
-    # Without the limit, the name match is what would have taken the slot.
-    assert "x64dbg__ReadStringSmart" in live_registry.search("strings", budget, phase=phase)
+    # Without the limit, a debugger tool takes the second "disassemble" slot (its description
+    # says "disassemble").
+    assert "disassemble" in intent._INTENT_QUERIES[intent.STATIC_RE]
+    assert "x64dbg__DisasmGetInstructionRange" in live_registry.search("disassemble", budget,
+                                                                        phase=phase)
+    # "strings" no longer names `ReadStringSmart`: it is inside "readstringsmart" as letters,
+    # not a segment of the name (string, smart) nor the start of one.
+    assert "x64dbg__ReadStringSmart" not in live_registry.search("strings", budget, phase=phase)
     # A dynamic intent is not limited.
     assert intent.risk_classes_for(intent.DYNAMIC_ANALYSIS) is None
 

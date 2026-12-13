@@ -844,57 +844,90 @@ class _CrossOriginAudit:
     entry per request, nor one per origin (the Origin header is the client's to rotate). Recording
     nothing, though, hid a drive-by at a privileged route. So:
 
-    * a refusal that carries a VERIFIED credential is recorded at once: a real user's browser was
-      driven by a hostile page, which is the case worth seeing. Verified means checked here: the
-      access token or the harness token (constant-time compare; each its own kind, so the event
-      says which) or a live browser session (`AUDITED_AT_ONCE` over `_verified_credential`). The
+    * a refusal that carries a VERIFIED credential is recorded at once: a credential the user
+      holds was used from a page that is not the ReTrace UI, which is the case worth seeing.
+      Verified means checked here: the access token or the harness token (constant-time compare;
+      each its own kind, so the event says which) or a live browser session (`AUDITED_AT_ONCE`
+      over `_verified_credential`). What can actually reach this: the session cookie is
+      SameSite=Strict, so a browser attaches it only to SAME-SITE requests (a sibling subdomain
+      behind a tunnel or proxy, or a page on this host's other ports, the latter handled by the
+      next bullet), never to a request from a foreign site; a token or the harness token arrives
+      only from a client or page that was given it. The
       harness counts as verified for the same reason the access token does: nobody can forge it,
       so it cannot fill the cap with misleading entries, and a cross-site request that carries it
       means the harness credential left the harness, which is worth seeing at once.
       An OIDC bearer is NOT: its presence is all that is known before
       `_auth_guard` verifies the JWT, so a forged `Bearer junk` would fill the cap with misleading
       entries; it takes the counted path below. At most `max_verified` immediate events are
-      written per minute, globally; the rest are counted;
+      written per minute, globally, and at most `max_per_origin` per (credential kind, origin),
+      so no single origin can spend the global cap and hide a genuine event elsewhere in that
+      minute; the rest are counted (`verified_over_cap`, of which `verified_over_origin_cap`
+      were refused by the per-origin cap);
+    * a refusal whose only credential is the AMBIENT session cookie and whose Origin is another
+      port on this server's own host (`same_site`, decided by `_same_site_refusal`) is counted,
+      not recorded at once, except the FIRST such refusal per origin per hour, which is written
+      at once (`same_site=True`, within both caps) so a hostile local page leaves at least one
+      detailed entry; at most `max_same_site_origins` origins are remembered per hour (past that
+      the rest are only counted). The session cookie is SameSite=Strict, so a browser attaches
+      it to every request from a page on another port of this host: an open page (a dev server,
+      another local tool) would otherwise write the cap's worth of fsynced entries a minute. The
+      signal is kept: the totals carry `same_site_session` (how many) and `same_site_origins`
+      (the top `TOP` of them, bounded like `top_origins`). A sibling-subdomain refusal is NOT
+      downgraded: it stays on the at-once path above, bounded by the per-origin and global caps;
     * any other refusal (no credential, an invalid one, a bearer) is only counted. The first such
       refusal in a minute, or the first refusal of any kind while counts are still unreported,
       writes ONE aggregate event (`cross_origin.denied`, `aggregate=True`): that request's
-      details plus `earlier`, the totals since the previous aggregate (counted refusals, distinct
-      origins, the top `TOP` origins truncated, verified refusals over the cap, and when counting
-      began), or None when there is nothing earlier. The totals include the request that
-      triggered the previous aggregate, never the one triggering this;
+      details (`same_site=True` when it is a same-site session refusal) plus `earlier`, the
+      totals since the previous aggregate (counted refusals, distinct origins, the top `TOP`
+      origins truncated, verified refusals over the caps, same-site session refusals and their
+      origins, and when counting began), or None when there is nothing earlier. The totals
+      include the request that triggered the previous aggregate, never the one triggering this;
     * counts left over from a minute are flushed (`flush_due`, `aggregate=True`, `flush=True`,
       no request details) by the first API request of any kind after the minute rolls over, if
       that minute's aggregate is not yet spent, and on shutdown (`flush(force=True)` from the
       lifespan), so a flood's counts are neither left unwritten nor lost on restart.
 
-    `top_origins` is the client's to shape: an attacker can send a few origins many times to fill
-    it, so it says which origins were loudest, not which ones mattered; `refused` and
-    `distinct_origins` are the reliable figures.
+    `top_origins` and `same_site_origins` are the client's to shape: an attacker can send a few
+    origins many times to fill them, so they say which origins were loudest, not which ones
+    mattered; `refused`, `distinct_origins` and `same_site_session` are the reliable figures.
 
     Pre-authentication writes are therefore at most one aggregate per minute (plus one on
     shutdown) and `max_verified` events that each needed a real credential. Windows only move
     forward: a clock stepped back does not reopen a spent minute. State is bounded: at most
-    `max_origins` origins are tracked (past that they share `(other)`) and a few counters.
+    `max_origins` origins are tracked per table (past that they share `(other)`), at most
+    `max_verified` (kind, origin) pairs per minute for the per-origin cap, at most
+    `max_same_site_origins` same-site origins per hour, and a few counters.
     """
 
     TOP = 5
     #: Credential kinds `_verified_credential` actually verified; only these are audited at once.
     AUDITED_AT_ONCE = ("token", "harness", "session")
+    #: Credential kinds the browser attaches by itself (ambient): a same-site refusal carrying
+    #: only one of these is counted, not audited at once.
+    AMBIENT = ("session",)
 
-    def __init__(self, max_origins: int = 256, max_verified: int = 60):
+    def __init__(self, max_origins: int = 256, max_verified: int = 60, max_per_origin: int = 5,
+                 max_same_site_origins: int = 32):
         self.max_origins = max_origins
         self.max_verified = max_verified
+        self.max_per_origin = max_per_origin
+        self.max_same_site_origins = max_same_site_origins
         self._lock = threading.Lock()
         self._window = 0
+        self._hour = 0
+        self._same_site_seen: set = set()
         self._reset_window()
         self._carry = self._empty_counts()
 
     @staticmethod
     def _empty_counts() -> Dict[str, Any]:
-        return {"refused": 0, "origins": {}, "capped": False, "verified_over_cap": 0, "since": 0.0}
+        return {"refused": 0, "origins": {}, "capped": False, "verified_over_cap": 0,
+                "verified_over_origin_cap": 0, "same_site_session": 0, "same_site_origins": {},
+                "same_site_capped": False, "since": 0.0}
 
     def _reset_window(self) -> None:
         self._verified = 0
+        self._per_origin: Dict[tuple, int] = {}
         self._aggregate_sent = False
 
     def _advance(self, now: float) -> None:
@@ -902,58 +935,95 @@ class _CrossOriginAudit:
         if now_window > self._window:             # forward only: a clock step back changes nothing
             self._window = now_window
             self._reset_window()
+        now_hour = int(now // 3600)
+        if now_hour > self._hour:                 # forward only, like the minute window
+            self._hour = now_hour
+            self._same_site_seen.clear()
 
     def _pending(self) -> bool:
-        return self._carry["refused"] > 0 or self._carry["verified_over_cap"] > 0
+        c = self._carry
+        return c["refused"] > 0 or c["verified_over_cap"] > 0 or c["same_site_session"] > 0
 
-    def _count_origin(self, origin: str) -> None:
-        origins = self._carry["origins"]
+    def _count_origin(self, origin: str, table: str = "origins", flag: str = "capped") -> None:
+        origins = self._carry[table]
         if origin not in origins and len(origins) >= self.max_origins:
-            self._carry["capped"] = True
+            self._carry[flag] = True
             origin = "(other)"
         origins[origin] = origins.get(origin, 0) + 1
+
+    def _top(self, origins: Dict[str, int]) -> list:
+        top = sorted(origins.items(), key=lambda kv: (-kv[1], kv[0]))[:self.TOP]
+        return [{"origin": o[:80], "count": n} for o, n in top]
 
     def _summary(self) -> Dict[str, Any]:
         c = self._carry
         tracked = {k: v for k, v in c["origins"].items() if k != "(other)"}
-        top = sorted(c["origins"].items(), key=lambda kv: (-kv[1], kv[0]))[:self.TOP]
         return {"refused": c["refused"], "distinct_origins": len(tracked),
                 "distinct_origins_capped": c["capped"],
-                "top_origins": [{"origin": o[:80], "count": n} for o, n in top],
-                "verified_over_cap": c["verified_over_cap"], "since": c["since"]}
+                "top_origins": self._top(c["origins"]),
+                "verified_over_cap": c["verified_over_cap"],
+                "verified_over_origin_cap": c["verified_over_origin_cap"],
+                "same_site_session": c["same_site_session"],
+                "same_site_origins": self._top(c["same_site_origins"]),
+                "same_site_origins_capped": c["same_site_capped"],
+                "since": c["since"]}
 
-    def note(self, origin: str, credential: str = "") -> Dict[str, Optional[Dict[str, Any]]]:
+    def note(self, origin: str, credential: str = "",
+             same_site: bool = False) -> Dict[str, Optional[Dict[str, Any]]]:
         """Count one refusal; return the events to write now (the in-memory part is cheap).
 
         `credential` is `_verified_credential`'s answer; only `AUDITED_AT_ONCE` kinds count as
-        verified. `{"verified": extras or None, "aggregate": extras or None}`: at most one
-        aggregate per minute, at most `max_verified` verified events per minute."""
+        verified, and an `AMBIENT` one with `same_site` only the first time its origin is seen in
+        the hour. `{"verified": extras or None, "aggregate": extras or None}`: at most one
+        aggregate per minute, at most `max_verified` verified events per minute and
+        `max_per_origin` per (kind, origin)."""
         origin = (origin or "(none)")[:120]
         kind = credential.split(":", 1)[0] if credential else ""
-        audited = kind in self.AUDITED_AT_ONCE
+        ambient_same_site = same_site and kind in self.AMBIENT
         now = time.time()
         out: Dict[str, Optional[Dict[str, Any]]] = {"verified": None, "aggregate": None}
         with self._lock:
             self._advance(now)
-            verified = audited and self._verified < self.max_verified
+            first_same_site = (ambient_same_site and origin not in self._same_site_seen
+                               and len(self._same_site_seen) < self.max_same_site_origins)
+            if first_same_site:
+                ambient_same_site = False             # tried at once, within both caps
+            audited = kind in self.AUDITED_AT_ONCE and not ambient_same_site
+            key = (kind, origin)
+            under_global = self._verified < self.max_verified
+            under_origin = self._per_origin.get(key, 0) < self.max_per_origin
+            verified = audited and under_global and under_origin
             if verified:
                 self._verified += 1
+                self._per_origin[key] = self._per_origin.get(key, 0) + 1   # <= max_verified keys
                 out["verified"] = {"origin": origin, "credential": kind}
+                if first_same_site:
+                    # Remembered only once written: one detailed entry per origin per hour.
+                    self._same_site_seen.add(origin)
+                    out["verified"]["same_site"] = True
             pending = self._pending()
             if not self._aggregate_sent and (not verified or pending):
-                # A counted refusal, one over the verified cap, or any refusal while earlier
+                # A counted refusal, one over a verified cap, or any refusal while earlier
                 # counts are unreported: the minute's single aggregate event.
                 self._aggregate_sent = True
-                out["aggregate"] = {"origin": origin, "aggregate": True,
-                                    "credential": kind or "none",
-                                    "earlier": self._summary() if pending else None}
+                extras: Dict[str, Any] = {"origin": origin, "aggregate": True,
+                                          "credential": kind or "none",
+                                          "earlier": self._summary() if pending else None}
+                if ambient_same_site or first_same_site:
+                    extras["same_site"] = True
+                out["aggregate"] = extras
                 self._carry = self._empty_counts()
             if not verified:
                 # Counted in the next totals, even when it is this minute's trigger.
                 if not self._carry["since"]:
                     self._carry["since"] = now
-                if audited:
+                if audited and not first_same_site:
                     self._carry["verified_over_cap"] += 1
+                    if under_global:
+                        self._carry["verified_over_origin_cap"] += 1
+                elif ambient_same_site or first_same_site:
+                    self._carry["same_site_session"] += 1
+                    self._count_origin(origin, "same_site_origins", "same_site_capped")
                 else:
                     self._carry["refused"] += 1
                     self._count_origin(origin)
@@ -979,6 +1049,36 @@ class _CrossOriginAudit:
             return extras
 
 
+def _same_site_refusal(request: Request) -> bool:
+    """Whether a refused request came from another port on this server's own host: the Origin's
+    host is the Host the client used, with another port. When `Sec-Fetch-Site` is present (set by
+    the browser, a page cannot forge it) it alone decides whether the request is same-site, and
+    anything but `same-site` is not; the port comparison stands in only when it is absent. A
+    sibling subdomain (same-site, another host) is NOT matched: it stays on the at-once path.
+    Only decides how a refusal is AUDITED (`_CrossOriginAudit`), never whether it is refused:
+    `_origin_allowed` still refuses it."""
+    from urllib.parse import urlparse
+
+    origin = request.headers.get("origin") or ""
+    host_header = request.headers.get("host") or ""
+    if not origin or not host_header:
+        return False
+    try:
+        o = urlparse(origin)
+        h = urlparse("//" + host_header)
+        o_host, h_host = o.hostname, h.hostname
+        o_port, h_port = o.port, h.port
+    except ValueError:
+        return False
+    if not o.scheme or not o_host or not h_host or o_host != h_host:
+        return False
+    site = (request.headers.get("sec-fetch-site") or "").lower()
+    if site:
+        return site == "same-site"
+    default = {"http": 80, "https": 443}.get(o.scheme.lower())
+    return (o_port or default) != (h_port or default)
+
+
 _cross_origin_audit = _CrossOriginAudit()
 
 
@@ -995,7 +1095,7 @@ def _cross_origin_events(request: Request) -> list:
     notes = _cross_origin_audit.note(
         request.headers.get("origin")
         or f"sec-fetch-site:{request.headers.get('sec-fetch-site', '')}",
-        _verified_credential(request))
+        _verified_credential(request), same_site=_same_site_refusal(request))
     if notes["verified"] is None and notes["aggregate"] is None:
         return []
     route, _params = _match(request)
@@ -1023,8 +1123,10 @@ async def _request_policy(request: Request, call_next):
     cross-site write is refused (403) before it is counted, so a hostile page cannot spend a
     bucket with writes. Rate-limit refusals are not audited (one entry per request at flood rate
     would flood the trail). Cross-site refusals are counted inline (`_CrossOriginAudit`); only a
-    refusal carrying a verified token or live session is recorded at once (capped per minute),
-    the rest are summarised in at most one aggregate event per minute, flushed by the first
+    refusal carrying a verified token or live session is recorded at once (capped per minute,
+    globally and per credential kind and origin; a live session from another port on this host
+    is only counted after its origin's first entry in the hour, its cookie being ambient), the
+    rest are summarised in at most one aggregate event per minute, flushed by the first
     request after the minute rolls over, and only an actual write goes to a thread."""
     if request.url.path.startswith("/api"):
         due = _cross_origin_audit.flush_due()
@@ -1723,8 +1825,9 @@ class _SecurityHeaders:
 #   _request_policy   cross-origin writes (403) and the rate limit (429), BEFORE authentication,
 #                     so unauthenticated floods and token guessing are counted and refused;
 #                     buckets by address and VERIFIED credential (`_rate_key`); cross-site
-#                     refusals audited at once only with a verified token or session (capped),
-#                     the rest in one aggregate event per minute (`_CrossOriginAudit`)
+#                     refusals audited at once only with a verified token or a session on a
+#                     cross-site request (capped globally and per kind+origin), the rest in one
+#                     aggregate event per minute (`_CrossOriginAudit`)
 #   _auth_guard       who the caller is (401/503)
 #   _route_policy     default-deny route permissions and project membership (403/404)
 #   _harness_gate     the harness principal's egress gate, on authorised requests only

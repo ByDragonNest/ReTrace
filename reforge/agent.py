@@ -198,7 +198,8 @@ SEARCH_TOOL = {
         "query": {"type": "string"},
         # The enum is filled per request from the connected servers (`search_tool_spec`).
         "server": {"type": "string",
-                   "description": "Restrict the search to one server's tools."},
+                   "description": ("Restrict the search to one server's tools; an empty "
+                                   "query lists them.")},
         "risk_class": {"type": "string", "enum": ["safe_read","sensitive_read",
                                                    "dynamic_execution","write_or_patch","network"],
                        "description": "Restrict results to tools of this risk class."},
@@ -1053,11 +1054,53 @@ async def _handle_search(session, registry, args) -> str:
     return f"{note}\n{text}" if note else text
 
 
+#: At most this many tools from one search_tools call that lists a server's tools.
+SERVER_LISTING_CAP = 20
+
+
+def _server_listing(session, registry, server: str, risk_classes, limit) -> Tuple[List[str], str]:
+    """search_tools with an empty query and a `server`: that server's tools the gateway lets run
+    (`ToolRegistry.server_tools`, in the server's order), of `risk_classes` when given, inside the
+    role's scope and not refused by the project's mode, then at most `limit` (default 8, never
+    above SERVER_LISTING_CAP): the cap counts tools the model can get, not ones filtered after
+    it. An empty query used to match nothing and answer with the phase's tools, often another
+    server's. Returns (tools, why none): why is "scope", "mode" or "" (the server has none)."""
+    from . import team as _team
+    try:
+        cap = int(limit or 8)
+    except (TypeError, ValueError):
+        cap = 8
+    cap = max(1, min(cap, SERVER_LISTING_CAP))
+    tools = list(registry.server_tools(server, limit=10_000))
+    if risk_classes:
+        tools = [q for q in tools if registry.risk_class(q) in risk_classes]
+    scoped = [q for q in tools if _team.tool_allowed(session, q)]
+    usable = [q for q in scoped if not _refused_by_mode(session, registry, q)]
+    why = "" if usable else ("scope" if tools and not scoped else "mode" if scoped else "")
+    return usable[:cap], why
+
+
 async def _search_catalogue(session, registry, args) -> str:
     risk_classes = ([args["risk_class"]] if args.get("risk_class") else None)
-    qualifieds = registry.search(
-        args.get("query", ""), int(args.get("limit") or 8),
-        server=args.get("server"), risk_classes=risk_classes, session=session)
+    listing = bool(args.get("server")) and not str(args.get("query") or "").strip()
+    if listing:
+        qualifieds, why = _server_listing(session, registry, str(args["server"]), risk_classes,
+                                          args.get("limit"))
+        if why == "scope":
+            return ("No tool of your role matches this query. Your servers: "
+                    + ", ".join((getattr(session, "active_role", None) or {}).get("servers", [])))
+        server = str(args["server"])
+        named = server if _SERVER_ENUM_NAME.fullmatch(server) else "that server"
+        if why == "mode":
+            return f"Not loaded in this static project: the tools of {named}. {STATIC_SEARCH_NOTE}"
+        if not qualifieds:
+            return (f"No tool of {named} is available"
+                    + (" in that risk class" if risk_classes else "")
+                    + ". Search by keywords, or name another server.")
+    else:
+        qualifieds = registry.search(
+            args.get("query", ""), int(args.get("limit") or 8),
+            server=args.get("server"), risk_classes=risk_classes, session=session)
     log.info("[%s] 🔎 search_tools server=%s risk=%s -> %d tool", session.id,
              args.get("server"), args.get("risk_class"), len(qualifieds))
     content_log.info("[%s] search_tools query=%r", session.id,

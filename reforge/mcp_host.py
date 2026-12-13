@@ -198,19 +198,70 @@ BUNDLED_ENV_DENY = frozenset({
     "DEVELOPER_DIR", "TOOLCHAINS", "SDKROOT",
     # Startup files and options of a shell a server or a tool shim may start.
     "BASH_ENV", "ENV", "ZDOTDIR", "SHELLOPTS", "BASHOPTS", "PS4",
+    # Other runtimes' code-loading options (hardening batch 8). No bundled server starts Java,
+    # Node, Ruby, PHP or Tcl today (the Ghidra bridge talks HTTP to the plugin inside the
+    # analyst's own Ghidra; it never starts `analyzeHeadless`), but every program a bundled
+    # server starts inherits its environment: the fuzz server's target, gdb, tshark, syft,
+    # grype, PowerShell. JAVA_TOOL_OPTIONS / _JAVA_OPTIONS / JDK_JAVA_OPTIONS take
+    # `-javaagent:`/`-agentpath:` (an agent runs inside every JVM); CLASSPATH chooses the
+    # classes. NODE_OPTIONS takes `--require`; NODE_PATH and NODE_REPL_EXTERNAL_MODULE choose
+    # modules. PHPRC / PHP_INI_SCAN_DIR load an ini with `auto_prepend_file`. TCLLIBPATH /
+    # TCL_LIBRARY / TK_LIBRARY choose Tcl's init scripts. Perl, Ruby and Lua go by family below.
+    # Memory and JVM settings for Ghidra stay possible where they belong: in Ghidra's own
+    # `support/launch.properties` (MAXMEM, VMARGS), which no bundled server reads from here.
+    "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "CLASSPATH",
+    "NODE_OPTIONS", "NODE_PATH", "NODE_REPL_EXTERNAL_MODULE",
+    "PHPRC", "PHP_INI_SCAN_DIR", "TCLLIBPATH", "TCL_LIBRARY", "TK_LIBRARY",
+    # PowerShell (the winsec and driver servers start it with -NoProfile): built-in cmdlets
+    # such as Get-AuthenticodeSignature are auto-loaded from the folders PSModulePath lists, so
+    # a catalogue value puts its own module in front of them.
+    "PSMODULEPATH",
+    # Wireshark folders tshark loads plugins, Lua scripts and extcap programs from. The tshark
+    # server sets its own empty WIRESHARK_CONFIG_DIR; these would bring code back.
+    "WIRESHARK_DATA_DIR", "WIRESHARK_PLUGIN_DIR", "WIRESHARK_EXTCAP_DIR",
+    "WIRESHARK_RUN_FROM_BUILD_DIRECTORY",
 })
 #: Whole families (compared upper-case): Python's own (PYTHONPATH, PYTHONSTARTUP, PYTHONHOME,
 #: PYTHONUSERBASE, ...), the loaders', pyenv's version selection, the Windows `py` launcher's
 #: (PY_PYTHON, PY_PYTHON3, PYLAUNCHER_*), conda's activation (CONDA_DLL_SEARCH_MODIFICATION_*
-#: adds DLL folders), and bash's exported functions (BASH_FUNC_name%%).
+#: adds DLL folders), bash's exported functions (BASH_FUNC_name%%), Perl's (PERL5OPT `-M`,
+#: PERL5LIB, PERLLIB, PERL5DB, PERLIO), Ruby's (RUBYOPT `-r`, RUBYLIB, RUBYSHELL), Lua's
+#: (LUA_INIT runs code at start; LUA_PATH/LUA_CPATH choose modules, read by tshark's Lua), and
+#: the .NET runtime's (PowerShell 7 is .NET Core, Windows PowerShell is .NET Framework):
+#: DOTNET_STARTUP_HOOKS loads an assembly at start, COR_ENABLE_PROFILING + COR_PROFILER(_PATH)
+#: and CORECLR_PROFILER(_PATH) load a profiler DLL, COMPLUS_* / DOTNET_* reconfigure the runtime.
 BUNDLED_ENV_DENY_PREFIXES = ("PYTHON", "LD_", "DYLD_", "PYENV", "PY_PYTHON", "PYLAUNCHER",
-                             "CONDA_", "BASH_FUNC_")
+                             "CONDA_", "BASH_FUNC_", "PERL", "RUBY", "LUA_", "DOTNET_",
+                             "COMPLUS_", "COR_", "CORECLR_")
+#: Whole families by their END (compared upper-case): the sanitizer runtimes of a target the fuzz
+#: server replays. ASAN_SYMBOLIZER_PATH, LLVM_SYMBOLIZER_PATH and the like name a program the
+#: crashing target starts. ASAN_OPTIONS, UBSAN_OPTIONS, MSAN_OPTIONS, TSAN_OPTIONS, LSAN_OPTIONS
+#: and HWASAN_OPTIONS are DROPPED, not replaced by options of the server's own: every one of them
+#: accepts `external_symbolizer_path=` (a program), `include=` (more options from a file),
+#: `log_path=` (writes anywhere) or `suppressions=`, so no catalogue value is safe to pass
+#: through, and the runtimes' defaults already print the report triage parses to stderr. A
+#: fixed set chosen by the server would be one more thing to keep in step with every
+#: sanitizer's defaults for no gain in classification.
+BUNDLED_ENV_DENY_SUFFIXES = ("_SYMBOLIZER_PATH", "SAN_OPTIONS")
+#: Temporary folders (hardening batch 8): the catalogue's value is dropped and the HOST's own
+#: is passed (when the host has one), as for HOME. Not code-loading in Python itself (its
+#: `tempfile` creates names with O_EXCL and folders mode 0700), but a temporary folder another
+#: account controls is: it can rename the server's private folder away and put its own in
+#: place (the tshark server's empty Wireshark configuration lives there), and the macOS xcrun
+#: shims (/usr/bin/python3, /usr/bin/git) keep their lookup cache, which decides the program
+#: they start, under TMPDIR. An operator who needs a larger temporary disk sets TMPDIR for
+#: ReTrace itself; its bundled servers inherit that.
+BUNDLED_ENV_HOST_ONLY = ("TMPDIR", "TEMP", "TMP",
+                         # Windows: where the servers find PowerShell and the system folders
+                         # (`_toolpath.powershell`, the fuzz server's system lists).
+                         "SYSTEMROOT", "WINDIR")
 #: Set for every bundled server after the policy: no user site, whatever else is set.
 BUNDLED_ENV_SET = {"PYTHONNOUSERSITE": "1"}
 #: Kept on purpose: PATH (operators point a server at its tools with it; the interpreter itself
-#: is started by absolute path, so PATH no longer chooses it) and every other variable.
-#: Windows has no loader-injection variable of the LD_PRELOAD kind (DLLs come from the
-#: application folder, the system folders and PATH).
+#: is started by absolute path, so PATH no longer chooses it; the servers judge each tool they
+#: find on it, `servers/_toolpath.py`), JAVA_HOME and GHIDRA_* (they choose nothing a bundled
+#: server starts), and every other variable. Windows has no loader-injection variable of the
+#: LD_PRELOAD kind (DLLs come from the application folder, the system folders and PATH).
 
 # Back-compatible names for the loader part of the policy (hardening batch 7, first round).
 LOADER_INJECTION_ENV = frozenset(n for n in BUNDLED_ENV_DENY
@@ -220,11 +271,19 @@ LOADER_INJECTION_PREFIXES = ("LD_", "DYLD_")
 
 def _code_loading_env(name: str) -> bool:
     """Whether a catalogue variable is one a bundled server is started without
-    (`BUNDLED_ENV_DENY`, `BUNDLED_ENV_DENY_PREFIXES`). Matched without regard to case: Windows
+    (`BUNDLED_ENV_DENY`, `BUNDLED_ENV_DENY_PREFIXES`, `BUNDLED_ENV_DENY_SUFFIXES`). Matched
+    without regard to case: Windows
     reads names that way, and dropping a lower-case spelling a POSIX program ignores costs
     nothing."""
     upper = name.upper()
-    return upper in BUNDLED_ENV_DENY or upper.startswith(BUNDLED_ENV_DENY_PREFIXES)
+    return (upper in BUNDLED_ENV_DENY or upper.startswith(BUNDLED_ENV_DENY_PREFIXES)
+            or upper.endswith(BUNDLED_ENV_DENY_SUFFIXES))
+
+
+def _host_only_env(name: str) -> bool:
+    """Whether a catalogue variable is one whose HOST value a bundled server gets instead
+    (`BUNDLED_ENV_HOST_ONLY`), matched without regard to case."""
+    return name.upper() in BUNDLED_ENV_HOST_ONLY
 
 
 def server_env(spec: Dict[str, Any], name: str = "") -> Dict[str, str]:
@@ -238,8 +297,10 @@ def server_env(spec: Dict[str, Any], name: str = "") -> Dict[str, str]:
     host-launched with no root and runs nothing, instead of falling back to its standalone
     rules. A third-party server ignores the variable. A bundled server is also started under
     the bundled-server environment policy (`BUNDLED_ENV_DENY`, `BUNDLED_ENV_DENY_PREFIXES`,
-    then `BUNDLED_ENV_SET`): no catalogue PYTHON*, loader, home-folder, interpreter-selection
-    or shell-startup variable, and PYTHONNOUSERSITE=1. The names dropped are logged at warning
+    then `BUNDLED_ENV_SET`): no catalogue PYTHON*, loader, home-folder, interpreter-selection,
+    shell-startup or other-runtime code-loading variable (JAVA_TOOL_OPTIONS, NODE_OPTIONS,
+    PERL5OPT, ...), the host's own temporary folder instead of the catalogue's
+    (`BUNDLED_ENV_HOST_ONLY`), and PYTHONNOUSERSITE=1. The names dropped are logged at warning
     level, so an operator who set LD_LIBRARY_PATH for tshark or AFL learns why the tool now
     fails (set it system-wide or wrap the TOOL, not the server). A third-party server keeps
     its whole `env` (it is told no root and sent no record)."""
@@ -250,13 +311,18 @@ def server_env(spec: Dict[str, Any], name: str = "") -> Dict[str, str]:
     for key in [k for k in env if k.upper() == HOST_ROOTS_ENV]:
         del env[key]
     if bundled_script(spec):
-        dropped = sorted(k for k in env if _code_loading_env(k))
+        dropped = sorted(k for k in env if _code_loading_env(k) or _host_only_env(k))
         for key in dropped:
             del env[key]
         if dropped:
             logger.warning("bundled server %s is started without these catalogue variables "
-                           "(they could load other code into it): %s", name or "(unnamed)",
-                           ", ".join(dropped))
+                           "(they could load other code into it, or move its home or "
+                           "temporary folder; the host's own home and temporary folder are "
+                           "used): %s", name or "(unnamed)", ", ".join(dropped))
+        for key in BUNDLED_ENV_HOST_ONLY:
+            value = os.environ.get(key)
+            if value:
+                env[key] = value
         env.update(BUNDLED_ENV_SET)
         env[HOST_ROOTS_ENV] = host_roots()
     else:
@@ -636,21 +702,119 @@ def _native_executable(path: str) -> bool:
     return head.startswith(b"MZ") or head in _NATIVE_MAGIC
 
 
-def _shared_folder(path: str) -> str:
-    """The first folder above `path` that another user could write to, or "" (POSIX mode bits).
-    The parent and grandparent must not be world-writable at all (a venv's `pyvenv.cfg` is read
-    from either, so even a sticky shared folder could be given one); every folder above them
-    must not be world-writable without the sticky bit (`/tmp` itself may hold a private
-    folder)."""
+#: Groups whose members can already become root (sudoers by default: macOS `admin`, Debian and
+#: Ubuntu `sudo`, Red Hat, Arch and BSD `wheel`, old Ubuntu `admin`), and gid 0 (`wheel` on
+#: macOS and the BSDs, `root` on Linux). Write access for them gives nobody anything new.
+#: `staff` is added off macOS (`_privileged_names`): on Debian it owns /usr/local (2775
+#: root:staff) and its members can put programs in front of /usr/bin, root-equivalent by
+#: design; on macOS it is every account's primary group and never counts.
+_PRIVILEGED_GROUPS = frozenset({"root", "wheel", "admin", "sudo"})
+
+
+def _privileged_names() -> frozenset:
+    """`_PRIVILEGED_GROUPS`, plus `staff` except on macOS. Kept in step with
+    `servers/_toolpath._privileged_names`."""
+    return _PRIVILEGED_GROUPS | (frozenset() if sys.platform == "darwin" else {"staff"})
+
+
+def _private_group(gid: int, owner_uid: int) -> bool:
+    """Whether `gid` is the private group of the account `owner_uid` (the user-private-group
+    scheme of most Linux distributions, uv and conda installs there with umask 002): the group
+    has the account's name, IS the account's primary group, has no other member, and no other
+    account the system lists (`pwd.getpwall`; directory accounts may be missing from it) has it
+    as its primary group. Unknown names are not private. Kept in step with
+    `servers/_toolpath._private_group`."""
+    try:
+        import grp
+        import pwd
+
+        group = grp.getgrgid(gid)
+        owner = pwd.getpwuid(owner_uid)
+    except (ImportError, KeyError, OverflowError):
+        return False
+    if group.gr_name != owner.pw_name or group.gr_gid != owner.pw_gid:
+        return False
+    if not set(group.gr_mem) <= {owner.pw_name}:
+        return False
+    try:
+        return not any(p.pw_gid == gid and p.pw_uid != owner_uid for p in pwd.getpwall())
+    except Exception:  # noqa: BLE001 - no account list: the checks above stand
+        return True
+
+
+def _privileged_group(gid: int) -> bool:
+    if gid == 0:
+        return True
+    try:
+        import grp
+
+        return grp.getgrgid(gid).gr_name in _privileged_names()
+    except (ImportError, KeyError, OverflowError):
+        return False
+
+
+def _others_write(st: os.stat_result, owner_uid: int) -> str:
+    """Who besides the owner may write a file or folder with this stat (POSIX mode bits only),
+    as a phrase, or "": "everyone" for the world-write bit; "group <name>" for the group-write
+    bit unless the group is privileged (`_PRIVILEGED_GROUPS`, gid 0) or a private group
+    (`_private_group`) of the entry's own owner (the bit then adds nobody) or of `owner_uid`
+    (the interpreter file's owner, who could replace it anyway)."""
+    if st.st_mode & 0o002:
+        return "everyone"
+    if st.st_mode & 0o020 and not (_privileged_group(st.st_gid)
+                                   or _private_group(st.st_gid, st.st_uid)
+                                   or _private_group(st.st_gid, owner_uid)):
+        try:
+            import grp
+
+            name = grp.getgrgid(st.st_gid).gr_name
+        except (ImportError, KeyError, OverflowError):
+            name = str(st.st_gid)
+        return f"group {name}"
+    return ""
+
+
+def _shared_folder(path: str, owner_uid: Optional[int] = None) -> str:
+    """The first folder above `path` that another account could write to, with who, or ""
+    (POSIX mode bits; Windows ACLs are not read). `owner_uid`: the owner of the interpreter
+    file (default: whoever owns `path`).
+
+    THE RULE (hardening batch 8). A folder others may write lets them replace the interpreter,
+    rename the folder away, or plant a `pyvenv.cfg`:
+    * The parent and grandparent must not be world-writable at all (a venv's `pyvenv.cfg` is
+      read from either, so even a sticky shared folder could be given one); every folder above
+      them must not be world-writable without the sticky bit (`/tmp` itself may hold a private
+      folder).
+    * No folder may be GROUP-writable (with the same sticky allowance above the grandparent)
+      unless its group is one whose members can already become root (`_PRIVILEGED_GROUPS`,
+      gid 0), or the private group (`_private_group`) of the folder's own owner or of the
+      interpreter file's owner: a group with that account's name and no other member.
+    Real setups pass: the python.org framework (`.../Versions/3.x/bin` is 775 root:admin,
+    `Versions` 775 root:wheel), Homebrew (`/opt/homebrew/bin` is 775 <user>:admin, the Cellar
+    755), the system's (/usr/bin, 755 root), venvs, uv and conda under the home folder (755
+    with umask 022; 775 <user>:<user> with the user-private-group umask 002), and
+    Debian's 2775 root:staff `/usr/local` (`staff` counts off macOS). Refused: a Python in a
+    folder a team group can write (`/opt/conda` 775 root:conda): point `command` at a Python
+    only root or you can change.
+
+    Residuals: the OWNER of a folder is not checked (a folder another ordinary account owns
+    passes when its mode bits keep others out), and ACLs are not read (macOS and Linux ACL
+    entries can grant write access the mode bits do not show; on Windows no check runs)."""
+    if owner_uid is None:
+        try:
+            owner_uid = os.stat(path).st_uid
+        except OSError:
+            owner_uid = -1
     cur = os.path.dirname(path)
     depth = 0
     while True:
         try:
-            mode = os.stat(cur).st_mode
+            st = os.stat(cur)
         except OSError:
             return cur
-        if mode & 0o002 and (depth < 2 or not mode & 0o1000):
-            return cur
+        who = _others_write(st, owner_uid)
+        if who and (depth < 2 or not st.st_mode & 0o1000):
+            return f"{cur} ({who})"
         parent = os.path.dirname(cur)
         if parent == cur:
             return ""
@@ -667,7 +831,9 @@ def interpreter_problem(spec: Dict[str, Any]) -> Tuple[str, str]:
     * a path, and the file its links lead to, that are outside every root the servers are
       given (`host_roots_list`: an uploaded target or a server's output called `python3` does
       not qualify, nor a venv planted there), with no folder above either that another user
-      may write (`_shared_folder`, POSIX), whose file is executable, is REALLY named like an
+      may write (`_shared_folder`, POSIX: world-writable, or group-writable by a group that is
+      neither privileged nor the file owner's private group), a file only its owner (or such a
+      group) may write, executable, REALLY named like an
       interpreter (`is_python_launcher` on the resolved name: a Homebrew `python3` leads to the
       framework's `python3.12`, a venv's `bin/python` to its base interpreter) and is a native
       executable (ELF, Mach-O, PE). A shell-script shim (pyenv, asdf) or a symlink shim to a
@@ -693,8 +859,18 @@ def interpreter_problem(spec: Dict[str, Any]) -> Tuple[str, str]:
         return located, (f"{shown} is not a native executable (a shell-script shim, such as "
                          "pyenv's or asdf's?)")
     if os.name != "nt":
+        # POSIX mode bits only: on Windows the ACLs are not read (documented residual; an
+        # interpreter under Program Files or the user's own AppData is what real setups use).
+        try:
+            fst = os.stat(real)
+        except OSError:
+            return located, f"{shown} cannot be read"
+        who = _others_write(fst, fst.st_uid)
+        if who:
+            return located, (f"{shown} can be written by {who}, not only by its owner: another "
+                             "account could replace it")
         for path in dict.fromkeys((located, real)):
-            shared = _shared_folder(path)
+            shared = _shared_folder(path, fst.st_uid)
             if shared:
                 return located, f"{shown} sits under {shared}, which other users can write to"
     for root in host_roots_list(quiet=True):

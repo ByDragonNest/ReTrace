@@ -27,6 +27,18 @@ tell `list_functions` from `find_dangerous_imports`. The risk class does NOT: th
 the listing use the class the gateway enforces (`policy.resolve_risk`: the manifest, raised by
 the name heuristic), and a tool the gateway refuses is not offered at all.
 
+Layer 2 matches query words to whole words, never to substrings. A word matches a tool's name
+when it, in any of its forms (`word_forms`: a plural, `-ed` or `-ing` ending), is one of the
+name's segments (`name_segments`: `_`, `.`, `-` and camelCase), one of its `_`-parts or the
+whole name; or when it begins the whole name (four characters or more: "get_function" ->
+`get_function_xrefs`) or a segment (six or more: "decompil" -> `decompile_function`). A tag
+matches as a whole tag or a whole word of one ("hijack" in `dll_hijack`), a description as a
+whole word, both in any form, never by prefix. The phase hints match the same way. As
+substrings, "name" admitted ghidra's `rename_function` (a write tool) on a brief about "a long
+name field", "run" every description saying "truncated", "strings" the debugger's
+`ReadStringSmart`. Equal scores go to the tool whose name the query names the most completely
+(`_Words.coverage`), then by name.
+
 Phase-aware ranking uses the workflow module: recommended tools for the current phase get a score
 bonus so the agent naturally picks the right tools at the right time without being told explicitly.
 """
@@ -148,6 +160,110 @@ def name_segments(name: str) -> set:
             for m in _NAME_SEGMENT.findall(part)}
 
 
+_DOUBLED = re.compile(r"([b-df-hj-km-np-rtv-y])\1$")      # a doubled consonant, not l, s or z
+
+
+def word_forms(word: str) -> frozenset:
+    """`word`, lowercase, and what it is with one plural, `-ed` or `-ing` ending taken off (and an
+    `e` put back after `-ed`/`-ing`): two words match when their forms meet. strings/string,
+    imports/import, registers/register, cookies/cookie, entries/entry, used/use,
+    decompiled/decompiles/decompiling/decompile, debugging/debug. A doubled consonant is undone
+    only when three letters or more remain (stepped/step, added/add, never "ad"). Agent nouns
+    stay apart ("callers" is not "call"), and so do words that only share letters ("state" is not
+    "stats", "import" not "important"); alias, bias and canvas are no plurals."""
+    w = str(word or "").lower()
+    out = {w}
+
+    def stem(base: str) -> None:
+        undone = _DOUBLED.sub(r"\1", base)
+        if len(undone) < 3:
+            undone = base
+        out.update((undone, undone + "e"))
+
+    if len(w) > 4 and w.endswith("ies"):
+        out.update((w[:-3] + "y", w[:-1]))
+    elif len(w) > 4 and w.endswith(("sses", "shes", "ches", "xes")):
+        out.add(w[:-2])
+    elif len(w) > 3 and w.endswith("s") and not w.endswith(("ss", "us", "is", "ias", "vas")):
+        out.add(w[:-1])
+    elif len(w) > 6 and w.endswith("ing"):
+        stem(w[:-3])
+    elif len(w) > 3 and w.endswith("ed"):
+        stem(w[:-2])
+    return frozenset(out)
+
+
+_WORD = re.compile(r"\w+")
+
+
+def _text_words(text: str) -> set:
+    """The whole words of `text`, lowercase: each `\\w+` run, its `_`-parts and its camelCase
+    segments (`msvcrt!strcpy` -> msvcrt, strcpy; `BreakAtApiAndInspect` -> break, at, ...)."""
+    out = set()
+    for word in _WORD.findall(str(text or "")):
+        out.add(word.lower())
+        out.update(p.lower() for p in word.split("_") if p)
+        out.update(name_segments(word))
+    return out
+
+
+class _Words:
+    """A tool's searchable words, computed once per catalogue (`ToolRegistry.rebuild`)."""
+    __slots__ = ("segments", "name", "name_forms", "tag_forms", "desc_forms")
+
+    #: A query word this long or longer also names a segment it begins ("decompil", "string");
+    #: shorter ones only begin the whole name ("get_function"). At four, "name" named
+    #: `list_namespaces` and "call" every `*_callers`.
+    SEGMENT_PREFIX_MIN = 6
+    NAME_PREFIX_MIN = 4
+
+    def __init__(self, name: str, tags, description: str):
+        self.segments = name_segments(name)
+        self.name = str(name or "").lower()
+        parts = {p for p in re.split(r"[_.\-]+", self.name) if p}
+        self.name_forms = frozenset().union(*(word_forms(t) for t in self.segments | parts))
+        tag_words = set()
+        for tag in tags or ():
+            tag_words.add(str(tag).lower())
+            tag_words |= _text_words(str(tag))
+        self.tag_forms = frozenset().union(*(word_forms(t) for t in tag_words))
+        self.desc_forms = frozenset().union(*(word_forms(t) for t in _text_words(description)))
+
+    def _names_segment(self, word: str, segment: str) -> bool:
+        return (not word_forms(word).isdisjoint(word_forms(segment))
+                or (len(word) >= self.SEGMENT_PREFIX_MIN and segment.startswith(word)))
+
+    def in_name(self, word: str) -> bool:
+        """`word`, in any form (`word_forms`), is a whole segment or `_`-part of the name, or the
+        whole name; or it begins the whole name (four characters or more: "get_function"), or
+        a segment (six or more: "decompil", "string"). "breakpoints" names
+        `SetHardwareBreakpoint`, "functions" `decompile_function`, "registers"
+        `GetRegisterDump`; "name" does not name `rename_function` or `list_namespaces`."""
+        if word == self.name or not self.name_forms.isdisjoint(word_forms(word)):
+            return True
+        if len(word) >= self.NAME_PREFIX_MIN and self.name.startswith(word):
+            return True
+        return len(word) >= self.SEGMENT_PREFIX_MIN and any(
+            s.startswith(word) for s in self.segments)
+
+    def coverage(self, words) -> float:
+        """The share of the name's segments that a query word names: the tie-break between
+        tools of equal score, so "procmon events" ranks `procmon_query_events` (two of three)
+        above `procmon_export_graph_events` (two of four)."""
+        if not self.segments:
+            return 0.0
+        hit = sum(1 for s in self.segments if any(self._names_segment(w, s) for w in words))
+        return hit / len(self.segments)
+
+    def in_tags(self, word: str) -> bool:
+        """A whole tag, or a whole word of one ("hijack" in `dll_hijack`), in any form."""
+        return not self.tag_forms.isdisjoint(word_forms(word))
+
+    def in_description(self, word: str) -> bool:
+        """A whole word of the description, in any form (`word_forms`)."""
+        return not self.desc_forms.isdisjoint(word_forms(word))
+
+
 class ToolRegistry:
     def __init__(self, host: MCPHost):
         self.host = host
@@ -158,6 +274,7 @@ class ToolRegistry:
         self._san  = {}
         self._rev  = {}
         self._desc = {}
+        self._words = {}
         seen: set[str] = set()
         for info in self.host.catalog():
             if not (VALID_TOOL_NAME.fullmatch(str(info.name or ""))
@@ -167,6 +284,7 @@ class ToolRegistry:
                 continue
             self._info[info.qualified] = info
             self._desc[info.qualified] = clean_description(info.description)
+            self._words[info.qualified] = _Words(info.name, info.tags, info.description or "")
             name = _NAME_RE.sub("_", info.qualified)[:64]
             while name in seen:
                 name = (name[:60] + "_" + str(len(seen)))[:64]
@@ -177,6 +295,12 @@ class ToolRegistry:
     def _decision(self, qualified: str) -> dict:
         info = self._info.get(qualified)
         return policy.resolve_risk(qualified, getattr(info, "risk_class", "") or "")
+
+    def names_tool(self, qualified: str, words) -> bool:
+        """Whether one of `words` names the tool (`_Words.in_name`: a whole segment, part or
+        name in any form, or the start of one)."""
+        w = self._words.get(qualified)
+        return bool(w) and any(w.in_name(str(x).lower()) for x in words or ())
 
     def risk_class(self, qualified: str) -> str:
         """The class the gateway enforces for this tool, not the catalogue hint."""
@@ -213,8 +337,9 @@ class ToolRegistry:
                risk_classes: Optional[Sequence[str]] = None,
                phase: Optional[str] = None,
                session=None) -> List[str]:
-        """Hybrid search: exact -> keyword (name x4, tags x2, desc x1) -> phase boost and cost
-        penalty. A tool none of the query's words matches is not returned, whatever its boost."""
+        """Hybrid search: exact -> keyword (name x4, tags x2, desc x1; whole words, module
+        docstring) -> phase boost and cost penalty. A tool none of the query's words matches is
+        not returned, whatever its boost."""
         if phase is None and session is not None:
             try:
                 from . import workflow as _wf
@@ -250,32 +375,29 @@ class ToolRegistry:
                 continue
             if not self._offerable(q, risk_classes):
                 continue
-            name_l = i.name.lower()
-            tags_l = " ".join(i.tags).lower()
-            desc_l = (i.description or "").lower()
+            w = self._words.get(q) or _Words(i.name, i.tags, i.description or "")
 
             score = sum(
-                (4 if t in name_l else 0) +
-                (2 if t in tags_l else 0) +
-                (1 if t in desc_l else 0)
+                (4 if w.in_name(t) else 0) +
+                (2 if w.in_tags(t) else 0) +
+                (1 if w.in_description(t) else 0)
                 for t in terms)
             if not score:
                 continue                  # no query word matches: no boost brings it in
             if function_words:
-                segments = name_segments(i.name)
-                score += sum(4 for t in function_words if t in segments)
+                score += sum(4 for t in function_words if t in w.segments)
 
             if phase_hints:
-                score += sum(2 for h in phase_hints if h in name_l or h in tags_l)
+                score += sum(2 for h in phase_hints if w.in_name(h) or w.in_tags(h))
 
             if i.cost == "slow" and not any(t in ("decoded", "slow") for t in terms):
                 score -= 2
 
             if score > 0:
-                scored.append((score, q))
+                scored.append((score, -w.coverage(words), q))
 
-        scored.sort(key=lambda x: (-x[0], x[1]))
-        return [q for _, q in scored[:limit]]
+        scored.sort(key=lambda x: (-x[0], x[1], x[2]))
+        return [q for *_, q in scored[:limit]]
 
     def search_by_phase(self, phase: str, limit: int = 6) -> List[str]:
         hints = _PHASE_HINTS.get(phase, [])
