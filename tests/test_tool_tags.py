@@ -234,7 +234,7 @@ FIRST = {
     "references to address xref": "ghidra__get_xrefs_to",
     "list strings": "ghidra__list_strings",
     "breakpoint": "x64dbg__DebugSetBreakpoint",
-    "registers memory": "x64dbg__MemoryRead",
+    "registers memory": "x64dbg__MemoryRead",      # a tie: see test_registers_memory_is_a_tie
     "call arguments": "x64dbg__ReadCallArguments",
     "read call arguments": "x64dbg__ReadCallArguments",
     "debuggee state": "x64dbg__x64dbg_state",
@@ -364,6 +364,61 @@ def test_the_procmon_follow_up_still_comes_from_its_name_match(live_registry):
 ])
 def test_vulnerability_path_queries_rank_the_vulnerability_tool_first(live_registry, query, first):
     assert live_registry.search(query, 4, phase="")[0] == first
+
+
+@pytest.mark.parametrize("phase", ["vuln_hunting", "", "triage", "exploitability"])
+def test_race_condition_finds_the_toctou_view(live_registry, phase):
+    """"race condition" is how an analyst names CWE-367; the tool's name says "toctou" and its
+    description "time-of-check/time-of-use", so before its own tags the query found only
+    `GetBreakpointList` (whose description says "breakCondition"). Its tag "race" ranks it
+    first wherever no phase boost applies; in exploitability the "breakpoint" hint lifts
+    GetBreakpointList over it, and it stays in the top two."""
+    hits = live_registry.search("race condition", 2, phase=phase)
+    assert "procmon__procmon_toctou_candidates" in hits, hits
+    if phase != "exploitability":
+        assert hits[0] == "procmon__procmon_toctou_candidates"
+    assert live_registry.search("toctou", 1, phase=phase) == ["procmon__procmon_toctou_candidates"]
+    assert live_registry.search("race", 1, phase=phase) == ["procmon__procmon_toctou_candidates"]
+
+
+def test_the_toctou_view_keeps_its_servers_relevant_topics():
+    """Per-tool tags replace the server's for that tool (`tool_meta`): the procmon topics that
+    describe it are repeated, the ones that do not (dll_hijack, registry) are dropped, and the
+    other procmon tools keep the server's list. "race", not "race_condition": a tag's words
+    match one by one, and "condition" alone ("breakpoint condition") is no TOCTOU query."""
+    meta = tool_meta("procmon", "procmon_toctou_candidates", SHIPPED["procmon"])
+    assert {"toctou", "privesc", "filesystem"} <= set(meta["tags"]) <= (
+        set(SHIPPED["procmon"]["tags"]) | {"race", "symlink", "cwe"})
+    assert "dll_hijack" not in meta["tags"] and "condition" not in " ".join(meta["tags"])
+    assert meta["server_tags"] == SHIPPED["procmon"]["tags"]
+    other = tool_meta("procmon", "procmon_query_events", SHIPPED["procmon"])
+    assert other["tags"] == SHIPPED["procmon"]["tags"]
+
+
+@pytest.mark.parametrize("phase", ["", "triage", "exploitability"])
+def test_registers_memory_is_a_tie(live_registry, phase):
+    """The "registers memory" pin (FIRST) rests on the last tie-break, the name. `MemoryRead`
+    and `RegisterGet` each match one query word in name, tags and description (7), and each
+    name has two segments, one of them named (coverage 1/2); `GetRegisterDump` names one of
+    three. The exploitability hints ("memory", "registers", "inspect") add 4 to all three.
+    No principled change splits them: no tool reads both, a name hit on two query words does not
+    occur here, and a tag of the other word on either tool would be false (x64dbg's manifest is
+    not this change's to edit either). What the dynamic intent's preload needs is its two slots
+    (INTENT_TOOL_BUDGET) holding one memory reader and one register reader, which the tie gives
+    whichever comes first; this test fails if the scores stop tying, so the pin is looked at
+    again rather than silently kept by the alphabet."""
+    words = ["registers", "memory"]
+
+    def keyword(q):
+        w = live_registry._words[q]
+        return sum((4 if w.in_name(t) else 0) + (2 if w.in_tags(t) else 0)
+                   + (1 if w.in_description(t) else 0) for t in words)
+
+    mem, reg = "x64dbg__MemoryRead", "x64dbg__RegisterGet"
+    assert keyword(mem) == keyword(reg) == 7
+    assert live_registry._words[mem].coverage(words) == live_registry._words[reg].coverage(words)
+    assert live_registry.search("registers memory", config.INTENT_TOOL_BUDGET,
+                                phase=phase) == [mem, reg]
 
 
 def test_describe_shows_the_tools_own_topics(live_registry):

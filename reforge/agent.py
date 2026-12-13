@@ -1054,23 +1054,35 @@ async def _handle_search(session, registry, args) -> str:
     return f"{note}\n{text}" if note else text
 
 
-#: At most this many tools from one search_tools call that lists a server's tools.
+#: At most this many tools from one search_tools call, a listing or a keyword search.
 SERVER_LISTING_CAP = 20
+#: search_tools' `limit` when the model gives none, or one that is no positive whole number.
+SEARCH_DEFAULT_LIMIT = 8
+
+
+def search_limit(limit) -> int:
+    """search_tools' `limit` as a count: SEARCH_DEFAULT_LIMIT when it is missing or is not a
+    positive whole number ("x", true, 0, -3), never above SERVER_LISTING_CAP. A keyword search
+    took `int(limit)` as it came: "x" failed the call and 500 loaded every match of a broad
+    query into the request."""
+    if isinstance(limit, bool):
+        return SEARCH_DEFAULT_LIMIT
+    try:
+        n = int(limit)
+    except (TypeError, ValueError, OverflowError):
+        return SEARCH_DEFAULT_LIMIT
+    return min(n, SERVER_LISTING_CAP) if n >= 1 else SEARCH_DEFAULT_LIMIT
 
 
 def _server_listing(session, registry, server: str, risk_classes, limit) -> Tuple[List[str], str]:
     """search_tools with an empty query and a `server`: that server's tools the gateway lets run
     (`ToolRegistry.server_tools`, in the server's order), of `risk_classes` when given, inside the
-    role's scope and not refused by the project's mode, then at most `limit` (default 8, never
-    above SERVER_LISTING_CAP): the cap counts tools the model can get, not ones filtered after
-    it. An empty query used to match nothing and answer with the phase's tools, often another
-    server's. Returns (tools, why none): why is "scope", "mode" or "" (the server has none)."""
+    role's scope and not refused by the project's mode, then at most `limit` (`search_limit`:
+    default 8, never above SERVER_LISTING_CAP): the cap counts tools the model can get, not ones
+    filtered after it. An empty query used to match nothing and answer with the phase's tools,
+    often another server's. Returns (tools, why none): why is "scope", "mode" or "" (the server has none)."""
     from . import team as _team
-    try:
-        cap = int(limit or 8)
-    except (TypeError, ValueError):
-        cap = 8
-    cap = max(1, min(cap, SERVER_LISTING_CAP))
+    cap = search_limit(limit)
     tools = list(registry.server_tools(server, limit=10_000))
     if risk_classes:
         tools = [q for q in tools if registry.risk_class(q) in risk_classes]
@@ -1099,7 +1111,7 @@ async def _search_catalogue(session, registry, args) -> str:
                     + ". Search by keywords, or name another server.")
     else:
         qualifieds = registry.search(
-            args.get("query", ""), int(args.get("limit") or 8),
+            args.get("query", ""), search_limit(args.get("limit")),
             server=args.get("server"), risk_classes=risk_classes, session=session)
     log.info("[%s] 🔎 search_tools server=%s risk=%s -> %d tool", session.id,
              args.get("server"), args.get("risk_class"), len(qualifieds))

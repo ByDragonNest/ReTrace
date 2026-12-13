@@ -686,14 +686,25 @@ BRIEF_SCAN_CHARS = 600
 BRIEF_MAX_TERMS = 10
 #: Per server, the brief's matches a role starts with.
 BRIEF_TOOLS_PER_SERVER = 2
+#: The keyword score (`ToolRegistry.search` `min_score`) a brief match needs to be preloaded: a
+#: word of the tool's name (4) or tags (2), or two words of its description. One description word
+#: is too weak a reason to spend a slot of a small model's capped list: in debugger-pause
+#: "character" (a 200-character label) preloaded `decompile_function_by_address`, and in
+#: packet-parser "trace" preloaded `decompile_callers` for the static role. The model's own
+#: search_tools calls keep every whole-word match.
+BRIEF_MIN_SCORE = 2
 #: Words of a lead's brief that say what to do with the result, not what to look at: no tool and
 #: no bug class is named by them, and as query words they matched whatever description says
-#: "confirm" or "report". Function words (`tool_registry._FUNCTION_WORDS`) go too.
+#: "confirm" or "report". Function words (`tool_registry._FUNCTION_WORDS`) go too. The words of a
+#: resume ("The operator has acted. Continue.", `RESUME_HEAD`) are among them: a resumed role's
+#: preload is the state tool, and "continue" would match a debugger's "continue execution" and
+#: preload a run tool nobody asked for. Not "resume": "resume the debuggee" asks for one.
 _BRIEF_BOILERPLATE = frozenset("""
     able analyse analysis analyst analyze binary check confirm confirmed decide determine each
     every finding findings first investigate lead look make need needs next operator please
     program record report result results role summarise summary summarize sure target task
     then use using verify want
+    acted continue continued continues continuing proceed
 """.split())
 _BRIEF_WORD = re.compile(r"\b[A-Za-z][A-Za-z0-9_]+")
 #: A brief that asks for writing to the program database or the debuggee (ghidra's renames and
@@ -738,7 +749,8 @@ def _brief_keeps(registry, q: str, terms: List[str], writes: bool) -> bool:
 
 def brief_tools(registry, task: str, role: Dict[str, Any], allowed, *, session=None) -> List[str]:
     """Per server of the role, in the role's order, its best BRIEF_TOOLS_PER_SERVER matches of
-    `brief_query(task)` inside `allowed`, write tools as `_brief_keeps` says."""
+    `brief_query(task)` of at least BRIEF_MIN_SCORE inside `allowed`, write tools as
+    `_brief_keeps` says."""
     query = brief_query(task)
     if not query:
         return []
@@ -748,7 +760,7 @@ def brief_tools(registry, task: str, role: Dict[str, Any], allowed, *, session=N
     for server in role.get("servers") or []:
         try:
             hits = registry.search(query, BRIEF_TOOLS_PER_SERVER + 4, server=server,
-                                   session=session)
+                                   session=session, min_score=BRIEF_MIN_SCORE)
             picked = [q for q in hits if q in allowed and _brief_keeps(registry, q, terms, writes)]
         except Exception:  # noqa: BLE001 - preloading is a convenience; search_tools remains
             continue
