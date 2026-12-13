@@ -314,8 +314,10 @@ def test_a_flood_of_output_stays_bounded_and_the_sanitizer_report_survives(runne
     kept = runner.CAPTURE_HEAD_BYTES + runner.CAPTURE_TAIL_BYTES
     assert len(r["out"]) < kept + 200 and len(r["err"]) < kept + 200
     # 128 MB written: what is held at once is a small multiple of the caps (per stream a head,
-    # a tail trimmed once it passes twice its cap, and their text), never the output's size.
-    assert peak < 8 * kept, peak
+    # a tail trimmed once it passes twice its cap, and their text; ~14 MB measured), never the
+    # output's size (reading it whole held the 128 MB and its decoded text). The margin leaves
+    # room for other threads' allocations in a full test run.
+    assert peak < 12 * kept, peak
     assert r["out"].startswith("BEGIN\n")
     assert r["err"].endswith(ASAN_TAIL)
     total = 6 + 2 * 64 * (1 << 20) + len(ASAN_TAIL)
@@ -421,7 +423,7 @@ def test_a_grandchild_holding_the_output_is_killed_with_the_run(runner, monkeypa
     pid = int(re.search(r"GRANDCHILD (\d+)", r["out"]).group(1))
     try:
         assert r["ok"] and r["held_open"] is False, "the group kill closed the pipes"
-        assert elapsed < 2.5, f"{elapsed:.2f}s: the grace period was not needed"
+        assert elapsed < runner.CAPTURE_GRACE - 1, f"{elapsed:.2f}s: the grace was not needed"
         assert r["err"].endswith(ASAN_TAIL)
         assert _gone(pid), "the grandchild died with the run's process group"
     finally:
@@ -438,17 +440,17 @@ def test_a_grandchild_that_left_the_group_cannot_keep_threads_or_descriptors(run
                                  start_new_session=True)
         print(f"ESCAPED {child.pid}", flush=True)
     """
-    fds, threads = _open_fds(), threading.active_count()
+    fds, threads = _open_fds(), _capture_threads()
     start = time.monotonic()
     r = runner._run(_py(script), 30)
     pid = int(re.search(r"ESCAPED (\d+)", r["out"]).group(1))
     try:
         assert r["ok"] and r["held_open"] is True
         deadline = start + runner.CAPTURE_GRACE + 1.0
-        while time.monotonic() < deadline and (threading.active_count() > threads
+        while time.monotonic() < deadline and (_capture_threads() > threads
                                                or (fds is not None and _open_fds() > fds)):
             time.sleep(0.05)
-        assert threading.active_count() <= threads, "the abandoned readers exited"
+        assert _capture_threads() <= threads, "the abandoned readers exited"
         if fds is not None:
             assert _open_fds() <= fds, "and closed their descriptors"
     finally:
@@ -467,7 +469,7 @@ def test_fifty_runs_with_forking_targets_leak_nothing(runner):
     """
     argv = _py(script)
     runner._run(argv, 30)                        # warm-up: lazy imports, the first pipes
-    fds, threads = _open_fds(), threading.active_count()
+    fds, threads = _open_fds(), _capture_threads()
     forked = []
     for _ in range(50):
         r = runner._run(argv, 30)
@@ -475,7 +477,7 @@ def test_fifty_runs_with_forking_targets_leak_nothing(runner):
         forked.append(int(re.search(r"FORKED (\d+)", r["out"]).group(1)))
     try:
         time.sleep(0.3)
-        assert threading.active_count() <= threads
+        assert _capture_threads() <= threads
         if fds is not None:
             assert _open_fds() <= fds
         assert all(_gone(pid) for pid in forked), "no orphan outlives its run"
@@ -525,10 +527,25 @@ def test_a_missing_program_is_said_and_no_pipe_is_left_open(runner):
 
 
 def _open_fds():
+    """Open pipe descriptors of this process (the kind `_run` makes), or None where they cannot
+    be listed. Counting only pipes keeps a file another test opens or closes meanwhile out."""
+    import stat as _stat
+
     for d in ("/dev/fd", "/proc/self/fd"):
         if os.path.isdir(d):
-            return len(os.listdir(d))
+            count = 0
+            for name in os.listdir(d):
+                try:
+                    count += _stat.S_ISFIFO(os.fstat(int(name)).st_mode)
+                except (OSError, ValueError):
+                    pass
+            return count
     return None
+
+
+def _capture_threads() -> int:
+    """Threads `_run` started (readers and stdin feeders) that are still alive."""
+    return sum(t.name in ("fuzz-capture", "fuzz-stdin") for t in threading.enumerate())
 
 
 def test_run_starts_a_new_session_and_never_reads_output_whole(runner, monkeypatch):
