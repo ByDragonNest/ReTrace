@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -26,6 +25,7 @@ import _out  # noqa: E402
 from _contract import (ToolError, offload, is_network_path, refuse_network_path,  # noqa: E402
                        NAME_CAP, one_line)
 from _reforge_locator import ensure_reforge, missing_reforge_message  # noqa: E402
+from _toolpath import powershell as _powershell_exe  # noqa: E402
 
 _REFORGE_ROOT, _TRIED = ensure_reforge()
 try:
@@ -96,9 +96,13 @@ def _run(cmd: List[str], timeout: int = 60) -> Dict[str, Any]:
 
 
 def _powershell(script: str, timeout: int = 90) -> Dict[str, Any]:
-    exe = shutil.which("powershell") or shutil.which("pwsh")
+    # Windows PowerShell at its fixed place under the host's SystemRoot, else pwsh judged by
+    # `_toolpath` (never a plain PATH search: on Windows it tries the current folder first).
+    exe = _powershell_exe()
     if not exe:
-        return {"ok": False, "err": "PowerShell not found"}
+        return {"ok": False, "err": (
+            "PowerShell not found (looked for %SystemRoot%\\System32\\WindowsPowerShell"
+            "\\v1.0\\powershell.exe, then pwsh; set PWSH_PATH to the absolute path of pwsh)")}
     return _run([exe, "-NoProfile", "-NonInteractive", "-Command", script], timeout)
 
 
