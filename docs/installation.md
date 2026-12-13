@@ -722,7 +722,15 @@ links, files with more than one name (hard links), subfolders and files above 32
 and counted, at most 1 GB is read per call, and the target is given a private copy of each file.
 `triage_crash` reads its one crash file by the same rules and refuses (rather than skips) a
 link, a hard-linked file or one above 32 MB; the target gets a private copy (with `-`, the bytes
-read, on stdin). A path outside the roots gets the same refusal whether or not it exists.
+read, on stdin; under cdb, which would read those bytes as commands, the target runs without
+a debugger and the report says so). A path outside the roots gets the same refusal whether or
+not it exists, for the target as for the crash file, and a network (UNC) path is refused before
+it is touched. A target never reads the server's own stdin. A server that starts removes its
+own `retrace-triage-*` and `retrace-dedup-*` copy folders older than an hour from the temporary
+folder. *Windows caveat:* Windows has no folder descriptors and no `O_NOFOLLOW`, so the folder
+is opened by its resolved path and the crash file by name; a link (or junction) is refused when
+it is checked, but one swapped in between that check and the read is followed. Keep crash files
+in a folder only you can write.
 **Fix:** `afl-cmin` hard-links its output to the input files when it can; copy the files into
 a fresh folder instead (`mkdir fresh && cp min/* fresh/`) and point the tool at that, and give
 an over-long crash file a shorter name.

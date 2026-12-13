@@ -435,3 +435,178 @@ def test_every_default_catalogue_server_is_still_bundled():
     assert len(servers) == 14
     for name, spec in servers.items():
         assert mcp_host.bundled_script(spec), name
+
+
+# =========================================================================== fix round
+# ---- the target never reads the server's stdin; cdb never gets the input bytes
+def test_run_gives_the_child_the_null_device_unless_bytes_are_fed(monkeypatch):
+    module = _load("fuzz_mcp.py", "fuzz_srv_b9_run")
+    seen = []
+
+    class _Done:
+        stdout, stderr, returncode = b"", b"", 0
+
+    def fake_run(cmd, **kwargs):
+        seen.append(kwargs)
+        return _Done()
+
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
+    module._run(["/synthetic/target"], 5)
+    assert seen[-1].get("stdin") is module.subprocess.DEVNULL and "input" not in seen[-1]
+    module._run(["/synthetic/target"], 5, b"INPUT")
+    assert seen[-1].get("input") == b"INPUT" and "stdin" not in seen[-1]
+
+
+@pytest.fixture
+def with_cdb(fuzz, monkeypatch):
+    cdb = r"C:\Debuggers\cdb.exe"
+    monkeypatch.setattr(fuzz, "IS_WIN", True)
+    monkeypatch.setattr(fuzz, "_tool", lambda name: cdb if name == "cdb" else None)
+    return cdb
+
+
+def test_cdb_never_gets_stdin_input_the_target_runs_directly(fuzz, with_cdb):
+    crash = _stand_in(fuzz.root / "input", b"g;.shell calc")
+    out = _triage(fuzz, crash, "-")
+    assert len(fuzz.ran) == 1
+    assert fuzz.ran[0]["cmd"] == [os.path.realpath(fuzz.root / "parser")], "no debugger"
+    assert fuzz.ran[0]["stdin"] == b"g;.shell calc"
+    assert "cdb cannot replay stdin input" in out and "Use @@" in out
+    assert out.splitlines()[0].startswith("# Triage:")
+
+
+def test_cdb_still_traces_a_file_input(fuzz, with_cdb):
+    _triage(fuzz, _stand_in(fuzz.root / "input", b"A"), "@@")
+    cmd = fuzz.ran[0]["cmd"]
+    assert cmd[0] == with_cdb and fuzz.ran[0]["stdin"] is None
+    assert os.path.basename(cmd[-1]) == "input" and fuzz.ran[0]["files"]
+
+
+# ---- SystemRoot judged as Windows judges it, on any platform
+@pytest.mark.parametrize("value,ok", [
+    ("C:\\Windows", True), ("c:/Windows", True), ("D:\\WINNT", True),
+    ("", False), ("Windows", False), ("\\Windows", False), ("/Windows", False),
+    ("C:Windows", False), (".\\Windows", False),
+    ("\\\\host\\share\\Windows", False), ("//host/share/Windows", False),
+    ("/\\host\\share", False), ("\\/host/share", False),
+    ("\\\\?\\C:\\Windows", False), ("\\\\.\\C:\\Windows", False), ("\\??\\C:\\Windows", False),
+])
+def test_system_root_is_judged_with_windows_path_rules(value, ok):
+    import ntpath
+
+    toolpath = _load("_toolpath.py", "toolpath_b9_nt")
+    why = toolpath.system_root_problem(value, ntpath)
+    assert (why == "") is ok, (value, why)
+    if not ok:
+        assert "SystemRoot" in why
+
+
+def test_a_mixed_separator_network_system_root_is_never_used(toolpath, windows, monkeypatch):
+    import ntpath
+
+    monkeypatch.setattr(toolpath.os, "path", ntpath)
+    for value in ("/\\host\\share", "\\/host/share"):
+        monkeypatch.setenv("SystemRoot", value)
+        exe, why = toolpath.system32("icacls")
+        assert exe is None and "network" in why, (value, why)
+
+
+# ---- binary: no existence oracle, no network path
+def test_a_missing_binary_outside_the_roots_answers_as_an_existing_one(fuzz, tmp_path):
+    outside = tmp_path / "outside"
+    present = _stand_in(outside / "tool", b"\x7fELF")
+    absent = outside / "absent"
+    fn = getattr(fuzz.triage_crash, "fn", fuzz.triage_crash)
+    crash = _stand_in(fuzz.root / "c", b"A")
+
+    def said(binary):
+        with pytest.raises(ToolError) as exc:
+            fn(binary=str(binary), crash_file=str(crash), args_template="@@", timeout=5)
+        return str(exc.value)
+
+    assert "not found" not in said(absent)
+    assert said(absent).replace(str(absent), "<p>") == said(present).replace(str(present), "<p>")
+    assert said(fuzz.root / "absent").startswith("binary not found:")
+    real, why, st = fuzz.confine_binary_stat(str(absent))
+    assert real is None and "outside the directories" in why
+    assert fuzz.ran == []
+
+
+@pytest.mark.parametrize("unc", ["\\\\attacker\\share\\x", "//attacker/share/x",
+                                 "/\\attacker\\share\\x", "\\??\\UNC\\attacker\\share\\x"])
+def test_fuzz_refuses_network_paths_before_touching_them(fuzz, monkeypatch, unc):
+    touched = []
+    real_real = fuzz._real
+    monkeypatch.setattr(fuzz, "_real", lambda p: touched.append(p) or real_real(p))
+    crash = _stand_in(fuzz.root / "c", b"A")
+    fn = getattr(fuzz.triage_crash, "fn", fuzz.triage_crash)
+    for kwargs, what in ((dict(binary=unc, crash_file=str(crash)), "binary"),
+                         (dict(binary=str(fuzz.root / "parser"), crash_file=unc), "crash file")):
+        with pytest.raises(ToolError) as exc:
+            fn(args_template="@@", timeout=5, **kwargs)
+        assert f"{what} " in str(exc.value) and "network" in str(exc.value)
+    with pytest.raises(ToolError, match="network"):
+        getattr(fuzz.dedup_crashes, "fn", fuzz.dedup_crashes)(str(fuzz.root / "parser"), unc)
+    assert not [p for p in touched if "attacker" in str(p)], touched
+    assert fuzz.ran == []
+
+
+# ---- the link check is by what the name is, not by its spelling
+def test_one_file_spelled_two_ways_is_not_taken_for_a_link(fuzz, monkeypatch):
+    crash = _stand_in(fuzz.root / "crash", b"SAME FILE")
+    real_confine = fuzz.confine_path
+
+    def other_spelling(path, what, purpose="triage"):
+        real, why = real_confine(path, what, purpose)
+        if what == "crash file" and real:        # as a Windows long name for an 8.3 one
+            real = os.path.join(os.path.dirname(real), os.curdir, os.path.basename(real))
+        return real, why
+
+    monkeypatch.setattr(fuzz, "confine_path", other_spelling)
+    _triage(fuzz, crash)
+    assert list(fuzz.ran[0]["files"].values()) == [b"SAME FILE"]
+
+
+def test_a_reparse_point_counts_as_a_link(fuzz):
+    from types import SimpleNamespace
+
+    regular = stat.S_IFREG | 0o644
+    assert fuzz._is_link_stat(SimpleNamespace(st_mode=regular, st_file_attributes=0x400))
+    assert not fuzz._is_link_stat(SimpleNamespace(st_mode=regular, st_file_attributes=0x20))
+    assert fuzz._is_link_stat(SimpleNamespace(st_mode=stat.S_IFLNK | 0o777))
+
+
+# ---- leftover private copies are swept at server start
+def test_stale_private_copies_are_swept(fuzz, tmp_path, monkeypatch):
+    base = tmp_path / "tmp"
+    base.mkdir()
+    monkeypatch.setattr(fuzz.tempfile, "tempdir", str(base))
+    old = [base / "retrace-triage-old", base / "retrace-dedup-old"]
+    for d in old:
+        _stand_in(d / "crash", b"A")
+    fresh = base / "retrace-triage-fresh"
+    _stand_in(fresh / "crash", b"A")
+    other = base / "someone-else-old"
+    _stand_in(other / "x", b"A")
+    keep = _stand_in(tmp_path / "keep" / "precious", b"P")
+    stale = 2 * fuzz.STALE_STAGE_SECONDS
+    when = __import__("time").time() - stale
+    for d in (*old, other):
+        os.utime(d, (when, when))
+    if POSIX:
+        (old[0] / "link").symlink_to(keep.parent)            # removed, never followed
+        os.utime(old[0], (when, when))
+        (base / "retrace-dedup-link").symlink_to(keep.parent)
+        os.utime(base / "retrace-dedup-link", (when, when), follow_symlinks=False)
+    removed = fuzz.sweep_stale_copies()
+    assert sorted(removed) == sorted(str(d) for d in old)
+    assert fresh.exists() and other.exists() and keep.read_bytes() == b"P"
+    if POSIX:
+        assert (base / "retrace-dedup-link").is_symlink(), "a link is not a copy folder"
+
+
+def test_the_sweep_runs_only_at_server_start():
+    source = (SERVERS / "fuzz_mcp.py").read_text(encoding="utf-8")
+    main = source[source.index('if __name__ == "__main__":'):]
+    assert "sweep_stale_copies()" in main
+    assert source.count("sweep_stale_copies()") == 1, "never at import (tests, smoke test)"

@@ -59,7 +59,9 @@ rules apply).
 """
 from __future__ import annotations
 
+import ntpath
 import os
+import re
 import stat
 import sys
 from typing import List, Optional, Sequence, Tuple
@@ -461,24 +463,41 @@ def refusals(name: str, extra_roots: Sequence[str] = ()) -> List[str]:
     return resolve_detail(name, extra_roots)[1]
 
 
+#: A Windows path that starts at a drive's root: `C:\\` or `C:/`. Anything else (`\\Windows`,
+#: `C:Windows`, `\\\\host\\share`, and mixed spellings such as `/\\host\\share` or `\\/host/share`,
+#: which Windows reads as UNC paths too) is not this machine's Windows folder.
+_DRIVE_ROOT = re.compile(r"[A-Za-z]:[\\/]")
+
+
+def system_root_problem(value: str, pathmod=None) -> str:
+    """Why `value` cannot be used as SystemRoot, or "". `pathmod` is the path module of the
+    platform judged (default `os.path`, which is `ntpath` on Windows; pass `ntpath` to test the
+    Windows rule anywhere). With `ntpath` the value must start at a drive's root
+    (`_DRIVE_ROOT`), which refuses relative, drive-relative and every network or
+    object-manager spelling; elsewhere (tests) it must be absolute."""
+    pathmod = pathmod or os.path
+    if not value:
+        return "SystemRoot is not set in the server's environment"
+    if pathmod is ntpath:
+        if value.replace("/", "\\").startswith("\\\\"):
+            return f"SystemRoot={value!r} is a network path, not this machine's Windows folder"
+        if not _DRIVE_ROOT.match(value):
+            return (f"SystemRoot={value!r} is not an absolute path from a drive letter "
+                    "(C:\\Windows): a relative one would depend on the server's working "
+                    "directory")
+        return ""
+    if not pathmod.isabs(value):
+        return (f"SystemRoot={value!r} is a relative path (it would depend on the server's "
+                "working directory)")
+    return ""
+
+
 def _system_root() -> Tuple[str, str]:
     """(the host's %SystemRoot%, "") or ("", why it cannot be used). ReTrace's host passes its
-    own SystemRoot to a bundled server, never the catalogue's. A relative value is refused: it
-    would name a different folder depending on the server's working directory, which is where
-    an analysed program may sit."""
+    own SystemRoot to a bundled server, never the catalogue's (`system_root_problem`)."""
     raw = os.environ.get("SystemRoot", "")
-    if not raw:
-        return "", "SystemRoot is not set in the server's environment"
-    if not os.path.isabs(raw):
-        return "", (f"SystemRoot={raw!r} is a relative path (it would depend on the server's "
-                    "working directory)")
-    if os.name == "nt":
-        drive = os.path.splitdrive(raw)[0]
-        if not drive:                    # `\Windows`: relative to the current drive
-            return "", f"SystemRoot={raw!r} has no drive letter"
-        if drive.startswith(("\\\\", "//")):
-            return "", f"SystemRoot={raw!r} is a network path, not this machine's Windows folder"
-    return raw, ""
+    why = system_root_problem(raw)
+    return ("", why) if why else (raw, "")
 
 
 def system32(name: str) -> Tuple[Optional[str], str]:
