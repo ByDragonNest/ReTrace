@@ -476,6 +476,122 @@ def test_concurrent_notes_write_one_aggregate_and_at_most_the_verified_cap(monke
     assert agg._carry["refused"] == 16 * 100 and agg._carry["verified_over_cap"] == 16 * 100 - 10
 
 
+def test_a_same_site_port_flood_with_a_live_session_is_aggregated_not_audited_at_once(
+        door, recorded):
+    """The regression: a page on another 127.0.0.1 port is same-site, so the browser sends the
+    SameSite=Strict session cookie; every refusal named a live session and was written at once,
+    up to the 60/min global cap (fsynced, never pruned), spending it for genuine events. Now such
+    refusals take the counted path: <= 1 aggregate a minute, 0 at-once entries, and the totals
+    still say how many there were and from where."""
+    events, clock = recorded
+    signed_in = _session_client(door)
+    for minute in range(3):
+        for i in range(100):
+            # TestClient's Host is `testserver`: same host, another port, as a 127.0.0.1 page.
+            hdrs = {"Origin": "http://testserver:5173"}
+            if i % 2:
+                hdrs = {"Origin": "http://elsewhere.test:3000", "Sec-Fetch-Site": "same-site"}
+            r = signed_in.post("/api/projects", json={"name": "x"}, headers=hdrs)
+            assert r.status_code == 403 and r.json()["error"]["code"] == "cross_origin_denied"
+        denied = _denied(events)
+        assert len(denied) <= minute + 1                 # at most one write per minute
+        assert all(kw["aggregate"] is True for kw in denied)   # never an at-once entry
+        clock[0] += 60
+    from reforge import server
+    server._flush_cross_origin(force=True)
+    denied = _denied(events)
+    assert denied[0]["same_site"] is True and denied[0]["credential"] == "session"
+    assert denied[0]["earlier"] is None
+    earlier = denied[1]["earlier"]
+    assert earlier["same_site_session"] == 100 and earlier["refused"] == 0
+    assert earlier["verified_over_cap"] == 0
+    assert {o["origin"]: o["count"] for o in earlier["same_site_origins"]} == {
+        "http://testserver:5173": 50, "http://elsewhere.test:3000": 50}
+    assert sum(kw["earlier"]["same_site_session"] for kw in denied if kw["earlier"]) == 300
+    assert "session:" not in repr(denied)
+
+    # The global cap is untouched by the flood: a genuine cross-site event is still at once.
+    owner = door(token=config.AUTH_TOKEN)
+    owner.post("/api/projects", json={"name": "x"}, headers={"Origin": "https://evil.example"})
+    last = _denied(events)[-1]
+    assert last["credential"] == "token" and "aggregate" not in last
+
+
+def test_same_site_is_decided_by_sec_fetch_site_or_the_origin_port():
+    from types import SimpleNamespace
+
+    from reforge import server
+
+    def req(headers):
+        return SimpleNamespace(headers={"host": "127.0.0.1:8000", **headers})
+
+    assert server._same_site_refusal(req({"origin": "http://127.0.0.1:5173"}))
+    assert server._same_site_refusal(req({"origin": "http://127.0.0.1"}))
+    assert server._same_site_refusal(req({"sec-fetch-site": "Same-Site"}))
+    assert not server._same_site_refusal(req({"origin": "https://evil.example"}))
+    assert not server._same_site_refusal(req({"origin": "https://evil.example",
+                                              "sec-fetch-site": "cross-site"}))
+    assert not server._same_site_refusal(req({"origin": "http://localhost:5173"}))
+    assert not server._same_site_refusal(req({"origin": "http://127.0.0.1:8000"}))
+    assert not server._same_site_refusal(req({"origin": "http://127.0.0.1:99999"}))
+    assert not server._same_site_refusal(req({"origin": "null"}))
+    assert not server._same_site_refusal(req({}))
+
+
+def test_only_an_ambient_credential_is_downgraded_on_a_same_site_refusal(monkeypatch):
+    """A token or the harness token is not attached by the browser: a same-site refusal that
+    carries one still means the credential was handed to a page, so it is audited at once."""
+    from reforge import server
+
+    monkeypatch.setattr(server.time, "time", lambda: 6000.0)
+    agg = server._CrossOriginAudit()
+    for kind in ("token", "harness"):
+        notes = agg.note("http://127.0.0.1:5173", kind, same_site=True)
+        assert notes["verified"] == {"origin": "http://127.0.0.1:5173", "credential": kind}
+    notes = agg.note("https://evil.example", "session:abcd", same_site=False)
+    assert notes["verified"] == {"origin": "https://evil.example", "credential": "session"}
+    notes = agg.note("http://127.0.0.1:5173", "session:abcd", same_site=True)
+    assert notes["verified"] is None and notes["aggregate"]["same_site"] is True
+
+
+def test_one_origin_cannot_spend_the_global_cap(monkeypatch):
+    """At most `max_per_origin` at-once events per (credential kind, origin) per minute; the
+    overflow is counted (`verified_over_cap`, of which `verified_over_origin_cap`), and another
+    origin or kind still gets through in the same minute."""
+    from reforge import server
+
+    clock = [6000.0]
+    monkeypatch.setattr(server.time, "time", lambda: clock[0])
+    agg = server._CrossOriginAudit(max_verified=60, max_per_origin=5)
+    results = [agg.note("https://loud.example", "token") for _ in range(100)]
+    assert sum(1 for r in results if r["verified"]) == 5
+    assert sum(1 for r in results if r["aggregate"]) == 1      # the first overflow
+    assert agg.note("https://other.example", "token")["verified"] is not None
+    assert agg.note("https://loud.example", "harness")["verified"] is not None
+    assert agg.note("https://loud.example", "session:x")["verified"] is not None
+    clock[0] += 60
+    flushed = agg.flush()
+    assert flushed["earlier"]["verified_over_cap"] == 95
+    assert flushed["earlier"]["verified_over_origin_cap"] == 95
+    # A new minute reopens the per-origin allowance (forward-only windows unchanged).
+    assert agg.note("https://loud.example", "token")["verified"] is not None
+
+
+def test_the_global_cap_still_holds_across_origins(monkeypatch):
+    from reforge import server
+
+    monkeypatch.setattr(server.time, "time", lambda: 6000.0)
+    agg = server._CrossOriginAudit(max_verified=10, max_per_origin=5)
+    loud = [agg.note("https://loud.example", "token") for _ in range(8)]   # 5 at once, 3 over
+    results = loud + [agg.note(f"https://o{i % 7}.example", "token") for i in range(192)]
+    assert sum(1 for r in results if r["verified"]) == 10
+    assert sum(1 for r in results if r["aggregate"]) == 1
+    assert agg._carry["verified_over_cap"] == 190
+    # Below the global cap the overflow came from the per-origin cap; past it, from the global.
+    assert agg._carry["verified_over_origin_cap"] == 3
+    assert len(agg._per_origin) <= 10
+
+
 # --------------------------------------------------------------------------- metrics
 def _count(status: str, route: str) -> float:
     counters = observability.METRICS.snapshot()["counters"]
