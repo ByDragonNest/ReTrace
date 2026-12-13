@@ -20,6 +20,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import stat
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -104,10 +105,16 @@ def layout(tmp_path):
 def fuzz(monkeypatch, layout):
     """fuzz_mcp in process, host-launched with the workspace as its only root; `_run` records."""
     module = _load("fuzz_mcp.py", "fuzz_srv_hostcall")
-    ran = []
+    ran, runs = [], []
 
     def record(cmd, timeout=0, stdin_data=None):
+        # Files are snapshotted DURING the run: the private copy is gone after the call.
         ran.append(list(cmd))
+        staged = [a for a in cmd[1:] if os.path.isfile(a)]
+        runs.append({"cmd": list(cmd), "stdin": stdin_data,
+                     "files": {a: Path(a).read_bytes() for a in staged},
+                     "modes": {a: stat.S_IMODE(os.stat(os.path.dirname(a)).st_mode)
+                               for a in staged}})
         return {"ok": True, "out": "", "err": "", "rc": 0}
 
     monkeypatch.setattr(module, "_run", record)
@@ -115,8 +122,34 @@ def fuzz(monkeypatch, layout):
     monkeypatch.setattr(module, "_retrace_roots", lambda: [])
     monkeypatch.delenv(module.TARGET_ROOTS_ENV, raising=False)
     monkeypatch.setenv(module.HOST_ROOTS_ENV, layout.roots)
-    module.ran = ran
+    module.ran, module.runs = ran, runs
     return module
+
+
+def _ran_on_a_private_copy(fuzz, layout, binary=None, crash=None):
+    """Hardening batch 9: triage_crash runs the approved binary once, on a private copy of the
+    bytes it read, in a fresh 0700 `retrace-triage-` folder outside every target root that is
+    gone after the call; the crash file's own path reaches no argument and nothing is fed on
+    stdin in @@ mode."""
+    binary, crash = Path(binary or layout.binary), Path(crash or layout.crash)
+    assert len(fuzz.runs) == 1, fuzz.runs
+    run = fuzz.runs[0]
+    assert len(run["cmd"]) == 2, run["cmd"]
+    staged = run["cmd"][1]
+    assert run["cmd"] == [os.path.realpath(binary), staged]
+    assert run["files"] == {staged: crash.read_bytes()}, "the copy holds the original bytes"
+    assert os.path.basename(staged) == crash.name
+    folder = os.path.dirname(staged)
+    assert os.path.basename(folder).startswith("retrace-triage-"), folder
+    for root in {*fuzz.target_roots(), str(layout.ws), str(layout.ext)}:
+        real_root = os.path.realpath(root)
+        assert os.path.commonpath([os.path.realpath(folder), real_root]) != real_root, folder
+    if os.name != "nt":
+        assert run["modes"][staged] == 0o700, oct(run["modes"][staged])
+    assert not os.path.exists(folder), "the whole private folder goes with the call"
+    for spelling in {str(crash), os.path.realpath(crash)}:
+        assert not any(spelling in arg for arg in run["cmd"]), (spelling, run["cmd"])
+    assert run["stdin"] is None, "nothing is fed on stdin in @@ mode"
 
 
 def _triage(fuzz, layout, meta, binary=None, crash=None):
@@ -159,7 +192,7 @@ def test_standalone_the_documented_sources_still_apply(fuzz, layout, monkeypatch
     assert fuzz.target_roots() == [os.path.realpath(layout.own)]
     res = _triage(fuzz, layout, None)
     assert not res.isError, _text(res)
-    assert fuzz.ran == [[os.path.realpath(layout.binary), os.path.realpath(layout.crash)]]
+    _ran_on_a_private_copy(fuzz, layout)
 
 
 def test_a_crash_file_of_another_project_is_refused_by_the_server(fuzz, layout):
@@ -267,6 +300,22 @@ def test_host_launched_without_a_record_nothing_in_the_workspace_is_used(fuzz, l
     assert fuzz.confine_path(str(layout.ext / "crash.bin"), "crash file")[0]
 
 
+def test_a_binary_rewritten_while_the_crash_file_is_staged_is_not_run(fuzz, layout,
+                                                                      monkeypatch):
+    """The binary is re-checked after the private copy is made, right before the run."""
+    real_stage = fuzz._stage_crash
+
+    def stage_then_rewrite(stage, name, data):
+        staged = real_stage(stage, name, data)
+        layout.binary.write_bytes(b"\x7fELF rewritten while the crash file was staged")
+        return staged
+
+    monkeypatch.setattr(fuzz, "_stage_crash", stage_then_rewrite)
+    res = _triage(fuzz, layout, _record(layout.binary))
+    assert res.isError and "changed after it was checked" in _text(res), _text(res)
+    assert fuzz.ran == [] and fuzz.runs == []
+
+
 def test_the_record_cannot_be_written_as_an_argument(fuzz, layout):
     """`_meta` is the request's, not the tool's: an argument named like it is ignored."""
     ext_bin = layout.ext / "parser"
@@ -280,7 +329,7 @@ def test_the_record_cannot_be_written_as_an_argument(fuzz, layout):
 def test_the_approved_file_runs(fuzz, layout):
     res = _triage(fuzz, layout, _record(layout.binary))
     assert not res.isError, _text(res)
-    assert fuzz.ran == [[os.path.realpath(layout.binary), os.path.realpath(layout.crash)]]
+    _ran_on_a_private_copy(fuzz, layout)
 
 
 def test_a_file_changed_after_the_approval_is_refused(fuzz, layout):

@@ -234,7 +234,7 @@ FIRST = {
     "references to address xref": "ghidra__get_xrefs_to",
     "list strings": "ghidra__list_strings",
     "breakpoint": "x64dbg__DebugSetBreakpoint",
-    "registers memory": "x64dbg__MemoryRead",
+    "registers memory": "x64dbg__MemoryRead",      # a tie: see test_registers_memory_is_a_tie
     "call arguments": "x64dbg__ReadCallArguments",
     "read call arguments": "x64dbg__ReadCallArguments",
     "debuggee state": "x64dbg__x64dbg_state",
@@ -364,6 +364,143 @@ def test_the_procmon_follow_up_still_comes_from_its_name_match(live_registry):
 ])
 def test_vulnerability_path_queries_rank_the_vulnerability_tool_first(live_registry, query, first):
     assert live_registry.search(query, 4, phase="")[0] == first
+
+
+@pytest.mark.parametrize("phase", ["vuln_hunting", "", "triage", "exploitability"])
+def test_race_condition_finds_the_toctou_view(live_registry, phase):
+    """"race condition" is how an analyst names CWE-367; the tool's name says "toctou" and its
+    description "time-of-check/time-of-use", so before its own tags the query found only
+    `GetBreakpointList` (whose description says "breakCondition"). Its tag "race" ranks it
+    first wherever no phase boost applies; in exploitability the "breakpoint" hint lifts
+    GetBreakpointList over it, and it stays in the top two."""
+    hits = live_registry.search("race condition", 2, phase=phase)
+    assert "procmon__procmon_toctou_candidates" in hits, hits
+    if phase != "exploitability":
+        assert hits[0] == "procmon__procmon_toctou_candidates"
+    assert live_registry.search("toctou", 1, phase=phase) == ["procmon__procmon_toctou_candidates"]
+    assert live_registry.search("race", 1, phase=phase) == ["procmon__procmon_toctou_candidates"]
+
+
+def test_the_toctou_view_keeps_its_servers_relevant_topics():
+    """Per-tool tags replace the server's for that tool (`tool_meta`): the procmon topics that
+    describe it are repeated, the ones that do not (dll_hijack, registry) are dropped, and the
+    other procmon tools keep the server's list. "race", not "race_condition": a tag's words
+    match one by one, and "condition" alone ("breakpoint condition") is no TOCTOU query. No
+    "cwe" either: under the brief preload's floor a tag hit alone admits a tool, and every brief
+    that names a CWE would preload this one (below)."""
+    meta = tool_meta("procmon", "procmon_toctou_candidates", SHIPPED["procmon"])
+    assert {"toctou", "privesc", "filesystem"} <= set(meta["tags"]) <= (
+        set(SHIPPED["procmon"]["tags"]) | {"race", "symlink"})
+    assert "dll_hijack" not in meta["tags"] and "condition" not in " ".join(meta["tags"])
+    assert "cwe" not in meta["tags"]
+    assert meta["server_tags"] == SHIPPED["procmon"]["tags"]
+    other = tool_meta("procmon", "procmon_query_events", SHIPPED["procmon"])
+    assert other["tags"] == SHIPPED["procmon"]["tags"]
+
+
+ARTIFACTS = {"name": "artifacts", "servers": ["procmon", "tshark"]}
+
+
+def test_a_brief_that_names_a_cwe_does_not_preload_the_toctou_view(live_registry):
+    """With "cwe" among its tags, "Rate each sink by its CWE" left procmon_toctou_candidates as
+    the artifacts role's only preload."""
+    from reforge import team
+    allowed = set(live_registry.all_qualified())
+    assert team.brief_tools(live_registry, "Rate each sink by its CWE.", ARTIFACTS,
+                            allowed) == []
+    tools = team.brief_tools(live_registry, "Find race conditions in the installer temp files.",
+                             ARTIFACTS, allowed)
+    assert "procmon__procmon_toctou_candidates" in tools
+
+
+DEBUGGER_PAUSE_BRIEF = ("Confirm at runtime the strcpy in handle_job: break on msvcrt!strcpy "
+                        "while a job with a 200-character label is sent to the pipe, and read "
+                        "the source length.")
+
+
+def test_a_job_label_preloads_no_data_listing(live_registry):
+    """debugger-pause on the live catalogue: "label" (the job's) gave ghidra's
+    `list_data_items` a slot through its `labels` tag. A label in a brief is data the brief
+    talks about, as `_BRIEF_ASKS_WRITE` already treats it."""
+    from reforge import team
+    assert "label" not in team.brief_query(DEBUGGER_PAUSE_BRIEF).split()
+    role = {"name": "dynamic", "servers": ["x64dbg", "ghidra"], "mode": "dynamic"}
+    tools = team.brief_tools(live_registry, DEBUGGER_PAUSE_BRIEF, role,
+                             set(live_registry.all_qualified()))
+    assert "ghidra__list_data_items" not in tools
+    assert "x64dbg__BreakAndInspect" in tools
+
+
+@pytest.mark.parametrize("query", ["use after free", "use-after-free", "free", "uaf",
+                                   "double free"])
+@pytest.mark.parametrize("phase", ["", "triage", "attack_surface", "vuln_hunting"])
+def test_use_after_free_finds_the_sink_classified_imports(live_registry, query, phase):
+    """`find_dangerous_imports` lists the catalogue's free class (free, HeapFree: CWE-415/416)
+    with the sinks; its description says "free" once, which the brief preload's floor does not
+    count. Its tags `use_after_free` and `uaf` find it. In vuln_hunting the phase hints
+    ("string_uses", "get_function", "xref") lift string_uses and get_function_xrefs, which match
+    "use" in name or description, above it on "use after free": it stays in the top three."""
+    hits = live_registry.search(query, 3, phase=phase)
+    assert "ghidra__find_dangerous_imports" in hits, hits
+    if phase != "vuln_hunting" or query in ("free", "uaf", "double free"):
+        assert hits[0] == "ghidra__find_dangerous_imports", hits
+
+
+@pytest.mark.parametrize("brief", ["Look for a use after free on the error path of handle_job.",
+                                   "Check the use-after-free in the cleanup path."])
+def test_a_use_after_free_brief_preloads_the_sink_classified_imports(live_registry, brief):
+    """"use" is brief boilerplate, so "use-after-free" leaves "free" alone in the query ("after"
+    is a function word): the tag carries it over the floor."""
+    from reforge import team
+    assert "free" in team.brief_query(brief).split()
+    assert "use" not in team.brief_query(brief).split()
+    role = {"name": "reconstruct", "servers": ["ghidra"]}
+    tools = team.brief_tools(live_registry, brief, role, set(live_registry.all_qualified()))
+    assert tools[0] == "ghidra__find_dangerous_imports", tools
+
+
+def test_ioctl_finds_the_input_vectors(live_registry):
+    """`input_vectors` reports IOCTLs among the ways input arrives; its description says
+    "IOCTLs" once, below the brief floor. The tag `ioctl` carries it; its own tags keep the
+    attack_surface server's topics that describe it (not `sink` or `cwe`, find_sink_imports's)."""
+    from reforge import team
+    meta = tool_meta("attack_surface", "input_vectors", SHIPPED["attack_surface"])
+    assert {"attack_surface", "input", "source", "entry_point", "ioctl"} <= set(meta["tags"])
+    assert not {"sink", "cwe"} & set(meta["tags"])
+    for phase in ("", "attack_surface", "triage"):
+        assert live_registry.search("ioctl", 1, server="attack_surface", phase=phase) == [
+            "attack_surface__input_vectors"]
+        assert "attack_surface__input_vectors" in live_registry.search("ioctl", 3, phase=phase)
+    role = {"name": "reconstruct", "servers": ["attack_surface"]}
+    tools = team.brief_tools(live_registry, "Enumerate the IOCTL handlers and their input "
+                             "buffers.", role, set(live_registry.all_qualified()))
+    assert tools[0] == "attack_surface__input_vectors", tools
+
+
+@pytest.mark.parametrize("phase", ["", "triage", "exploitability"])
+def test_registers_memory_is_a_tie(live_registry, phase):
+    """The "registers memory" pin (FIRST) rests on the last tie-break, the name. `MemoryRead`
+    and `RegisterGet` each match one query word in name, tags and description (7), and each
+    name has two segments, one of them named (coverage 1/2); `GetRegisterDump` names one of
+    three. The exploitability hints ("memory", "registers", "inspect") add 4 to all three.
+    No principled change splits them: no tool reads both, a name hit on two query words does not
+    occur here, and a tag of the other word on either tool would be false (x64dbg's manifest is
+    not this change's to edit either). What the dynamic intent's preload needs is its two slots
+    (INTENT_TOOL_BUDGET) holding one memory reader and one register reader, which the tie gives
+    whichever comes first; this test fails if the scores stop tying, so the pin is looked at
+    again rather than silently kept by the alphabet."""
+    words = ["registers", "memory"]
+
+    def keyword(q):
+        w = live_registry._words[q]
+        return sum((4 if w.in_name(t) else 0) + (2 if w.in_tags(t) else 0)
+                   + (1 if w.in_description(t) else 0) for t in words)
+
+    mem, reg = "x64dbg__MemoryRead", "x64dbg__RegisterGet"
+    assert keyword(mem) == keyword(reg) == 7
+    assert live_registry._words[mem].coverage(words) == live_registry._words[reg].coverage(words)
+    assert live_registry.search("registers memory", config.INTENT_TOOL_BUDGET,
+                                phase=phase) == [mem, reg]
 
 
 def test_describe_shows_the_tools_own_topics(live_registry):

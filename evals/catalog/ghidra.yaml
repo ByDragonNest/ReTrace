@@ -165,7 +165,7 @@ tools:
     properties: {}
     title: find_dangerous_importsArguments
     type: object
-  tags: [imports, sink, dangerous_api, cwe, attack_surface]
+  tags: [imports, sink, dangerous_api, cwe, attack_surface, use_after_free, uaf]
   cost: fast
 - name: get_function_xrefs
   description: |2

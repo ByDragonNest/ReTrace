@@ -278,3 +278,141 @@ def test_a_query_with_a_server_still_searches(registry, monkeypatch):
 def test_the_search_tool_says_how_to_list_a_server():
     assert "empty query" in agent.SEARCH_TOOL["input_schema"]["properties"]["server"][
         "description"]
+
+
+# --------------------------------------------------------------------------- resume words
+#: A debugger whose run tool says "continue": what a resumed role's brief must not preload.
+RESUMABLE = [
+    _tool("x64dbg", "DebugRun", "Continue execution of the debuggee until a breakpoint or exit.",
+          ["run"], risk="dynamic_execution"),
+    _tool("x64dbg", "x64dbg_state", "Whether the debuggee is running, paused or terminated.",
+          ["state"]),
+    _tool("ghidra", "decompile_function", "Decompile a function by name.", ["decompile"]),
+]
+
+
+@pytest.fixture
+def resumable(monkeypatch):
+    monkeypatch.setattr(config, "SAFETY_MODE", "autonomous")
+
+    class Host:
+        def catalog(self):
+            return RESUMABLE
+
+    return ToolRegistry(Host())
+
+
+@pytest.mark.parametrize("task", [
+    "The operator has acted. Continue.",            # what the lead writes (debugger-pause)
+    team.RESUME_HEAD,
+    "Continue, then proceed as before.",
+    "Continuing the task: proceed.",
+])
+def test_a_resume_brief_preloads_no_run_tool(resumable, task):
+    """A resumed role's preload is the state tool (`run_role` puts it first); the lead's
+    "continue" names no tool. It is a word of DebugRun's description, so a query of it would
+    preload a run tool for a role the operator just resumed."""
+    assert "x64dbg__DebugRun" in resumable.search("continue", 4)
+    assert team.brief_query(task) == ""
+    assert team.brief_tools(resumable, task, DYNAMIC, set(resumable.all_qualified())) == []
+
+
+def test_resume_is_still_a_request_to_run(resumable):
+    """"resume the debuggee" asks for the run tool: only the words of the resume note go."""
+    assert "resume" not in team._BRIEF_BOILERPLATE
+    assert "debuggee" in team.brief_query("Resume the debuggee until the breakpoint.").split()
+
+
+# --------------------------------------------------------------------------- the preload's floor
+#: Each tool matched by the briefs below in one way: a name word, one description word, two.
+FLOOR = [
+    _tool("ghidra", "decompile_function_by_address",
+          "Decompile the function at an address; a character buffer shows as char[].",
+          ["decompile"]),
+    _tool("ghidra", "list_strings", "Defined strings with their address and length.",
+          ["strings"]),
+    _tool("x64dbg", "BreakAtApiAndInspect", "Break on an API and read its arguments.",
+          ["breakpoint", "sink"]),
+    _tool("x64dbg", "GetCallStack", "Call stack of the current thread.", ["stack"]),
+]
+
+
+@pytest.fixture
+def floor(monkeypatch):
+    monkeypatch.setattr(config, "SAFETY_MODE", "autonomous")
+
+    class Host:
+        def catalog(self):
+            return FLOOR
+
+    return ToolRegistry(Host())
+
+
+def test_one_description_word_is_no_reason_to_preload(floor):
+    """debugger-pause: "a 200-character label" preloaded `decompile_function_by_address` on
+    "character", a word of its description and nothing else. A model's own search still finds
+    it: the floor is the preload's only."""
+    brief = "Break on msvcrt!strcpy while a job with a 200-character label is sent."
+    query = team.brief_query(brief)
+    assert "ghidra__decompile_function_by_address" in floor.search(query, 6, server="ghidra")
+    assert floor.search(query, 6, server="ghidra", min_score=team.BRIEF_MIN_SCORE) == []
+    tools = team.brief_tools(floor, brief, DYNAMIC, set(floor.all_qualified()))
+    assert tools == ["x64dbg__BreakAtApiAndInspect"]          # "break": a word of its name
+
+
+def test_two_description_words_or_a_tag_still_preload(floor):
+    tools = team.brief_tools(floor, "Read the length of the defined label.", DYNAMIC,
+                             set(floor.all_qualified()))
+    assert "ghidra__list_strings" in tools                    # "defined" and "length": 2
+    assert "x64dbg__BreakAtApiAndInspect" not in tools        # "read" alone: 1
+    tools = team.brief_tools(floor, "Look at the stack when the sink is reached.", DYNAMIC,
+                             set(floor.all_qualified()))
+    assert sorted(tools) == ["x64dbg__BreakAtApiAndInspect", "x64dbg__GetCallStack"]  # tag, name
+
+
+def test_the_floor_counts_keyword_hits_not_the_phase_boost(floor):
+    """The phase boost and a function word that is a name segment reorder admitted tools; they
+    never lift a one-word description match over the floor."""
+    query = "character"
+    for phase in ("", "vuln_hunting", "validation"):
+        assert floor.search(query, 6, phase=phase,
+                            min_score=team.BRIEF_MIN_SCORE) == [], phase
+    assert floor.search("at character", 6, min_score=team.BRIEF_MIN_SCORE) == []
+    # Unset, the model's search keeps every whole-word match.
+    assert floor.search(query, 6) == ["ghidra__decompile_function_by_address"]
+
+
+# --------------------------------------------------------------------------- search_tools' limit
+@pytest.mark.parametrize("limit, want", [
+    (None, 8), ("", 8), ("x", 8), (True, 8), (0, 8), (-3, 8), ("3.5", 8), (3.7, 8),
+    (float("inf"), 8), (float("nan"), 8), (-2.0, 8), ([5], 8),
+    (1, 1), ("5", 5), (5.0, 5), (20, 20), (21, 20), (500, 20), (1e9, 20),
+])
+def test_search_limit(limit, want):
+    assert agent.search_limit(limit) == want
+
+
+def test_a_keyword_search_is_capped_like_the_listing(monkeypatch):
+    """A keyword search took `int(limit)` as given: "x" failed the call, 500 loaded every match."""
+    monkeypatch.setattr(config, "SAFETY_MODE", "autonomous")
+    many = [_tool("big", f"tool_{i:02d}", "A read of debuggee memory.") for i in range(40)]
+
+    class Host:
+        def catalog(self):
+            return many
+
+    reg = ToolRegistry(Host())
+    asked = []
+    search = reg.search
+
+    def spy(query, limit=8, **kw):
+        hits = search(query, limit, **kw)
+        asked.append((limit, len(hits)))
+        return hits
+
+    monkeypatch.setattr(reg, "search", spy)
+    for limit, want in ((500, agent.SERVER_LISTING_CAP), ("x", 8), (-1, 8), (None, 8), (3, 3)):
+        asked.clear()
+        _, text = _search(reg, monkeypatch, {"query": "memory", "limit": limit})
+        assert text.startswith("Tools loaded (now callable):"), (limit, text)
+        assert asked == [(want, want)], (limit, asked)

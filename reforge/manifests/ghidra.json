@@ -137,7 +137,9 @@
         "sink",
         "dangerous_api",
         "cwe",
-        "attack_surface"
+        "attack_surface",
+        "use_after_free",
+        "uaf"
       ]
     },
     {

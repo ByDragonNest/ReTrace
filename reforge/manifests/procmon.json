@@ -54,7 +54,14 @@
     {
       "name": "procmon_toctou_candidates",
       "risk_class": "safe_read",
-      "capability": "Find time-of-check/time-of-use candidates (CWE-367)."
+      "capability": "Find time-of-check/time-of-use candidates (CWE-367).",
+      "tags": [
+        "toctou",
+        "race",
+        "privesc",
+        "filesystem",
+        "symlink"
+      ]
     },
     {
       "name": "procmon_va_summary",

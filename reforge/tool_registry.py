@@ -336,10 +336,18 @@ class ToolRegistry:
                server: Optional[str] = None,
                risk_classes: Optional[Sequence[str]] = None,
                phase: Optional[str] = None,
-               session=None) -> List[str]:
+               session=None,
+               min_score: int = 0) -> List[str]:
         """Hybrid search: exact -> keyword (name x4, tags x2, desc x1; whole words, module
         docstring) -> phase boost and cost penalty. A tool none of the query's words matches is
-        not returned, whatever its boost."""
+        not returned, whatever its boost.
+
+        `min_score`: the keyword score (name, tags and description only: no function word, phase
+        boost or cost penalty) a tool needs to be returned. The model's own searches leave it at
+        0, so any whole-word match admits a tool; the role's brief preload
+        (`team.brief_tools`) asks for 2, so a tool matched by one word of its description alone
+        ("character" in `decompile_function`'s) takes no slot of a capped tool list nobody
+        asked for."""
         if phase is None and session is not None:
             try:
                 from . import workflow as _wf
@@ -382,7 +390,7 @@ class ToolRegistry:
                 (2 if w.in_tags(t) else 0) +
                 (1 if w.in_description(t) else 0)
                 for t in terms)
-            if not score:
+            if not score or score < min_score:
                 continue                  # no query word matches: no boost brings it in
             if function_words:
                 score += sum(4 for t in function_words if t in w.segments)
