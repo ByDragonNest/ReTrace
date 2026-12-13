@@ -26,6 +26,7 @@ from _contract import (ToolError, offload, is_network_path, refuse_network_path,
                        NAME_CAP, one_line)
 from _reforge_locator import ensure_reforge, missing_reforge_message  # noqa: E402
 from _toolpath import powershell as _powershell_exe  # noqa: E402
+from _toolpath import system32 as _system32  # noqa: E402
 
 _REFORGE_ROOT, _TRIED = ensure_reforge()
 try:
@@ -93,6 +94,30 @@ def _run(cmd: List[str], timeout: int = 60) -> Dict[str, Any]:
         return {"ok": False, "err": f"timeout after {timeout}s"}
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "err": str(e)}
+
+
+def _run_system(name: str, args: List[str], timeout: int = 60) -> Dict[str, Any]:
+    """Run the Windows system tool `name` (icacls, sc) from the host's absolute
+    `%SystemRoot%\\System32` (`_toolpath.system32`), never by bare name: CreateProcess would
+    look in the current folder first, where an analysed `icacls.exe` may sit. Off Windows
+    nothing is started and the answer is the one a missing tool always gave (every tool that
+    needs these refuses off Windows before getting here)."""
+    if not IS_WIN:
+        return {"ok": False, "err": f"executable not found: {name}"}
+    exe, why = _system32(name)
+    if not exe:
+        return {"ok": False, "err": why}
+    return _run([exe, *args], timeout)
+
+
+def _need_system_tools(*names: str) -> None:
+    """Refuse up front when a system tool a walk needs cannot be started: one failed icacls per
+    object would otherwise end as "no object is writable", a clean report from a check that
+    never ran."""
+    for name in names:
+        exe, why = _system32(name)
+        if not exe:
+            raise ToolError(f"{why} Nothing was audited.")
 
 
 def _powershell(script: str, timeout: int = 90) -> Dict[str, Any]:
@@ -168,7 +193,7 @@ def _has_write(rights: str) -> List[str]:
 
 
 def _audit_acl(target: str, timeout: int = 60) -> Dict[str, Any]:
-    r = _run(["icacls", target], timeout=max(1, int(timeout)))
+    r = _run_system("icacls", [target], timeout=max(1, int(timeout)))
     if not r.get("ok"):
         return {"error": r.get("err")}
     findings = []
@@ -224,6 +249,7 @@ def _install_dir_audit(directory: str, max_items: int = 400) -> str:
     refuse_network_path(directory, "directory")
     if not IS_WIN:
         raise _need_windows("install_dir_audit")
+    _need_system_tools("icacls")
     if not os.path.isdir(directory):
         raise ToolError(f"directory not found: {directory}. Pass the absolute path of the "
                         "installation directory.")
@@ -302,6 +328,10 @@ def _service_audit(service_name: str = "") -> str:
     }
     """
     deadline = time.monotonic() + SERVICE_BUDGET
+    # The unquoted-path check needs no tool; the ACL and DACL checks do. A tool that cannot be
+    # started is said in the report instead of passing for "nothing found".
+    unavailable = {name: why for name, (exe, why) in
+                   (("icacls", _system32("icacls")), ("sc", _system32("sc"))) if not exe}
     r = _powershell(ps)
     if not r.get("ok"):
         raise ToolError(f"PowerShell error: {r.get('err')}")
@@ -367,7 +397,7 @@ def _service_audit(service_name: str = "") -> str:
                                  "cwe": "CWE-732", "detail": d,
                                  "aces": dacl["weak_aces"], "privileged": privileged})
 
-        sd = _run(["sc", "sdshow", svc["name"]], timeout=20)
+        sd = _run_system("sc", ["sdshow", svc["name"]], timeout=20)
         if sd.get("ok") and sd["out"]:
             sddl = sd["out"].strip()
             # WD = Everyone, BU = Users, AU = Authenticated Users with write/control rights.
@@ -382,8 +412,12 @@ def _service_audit(service_name: str = "") -> str:
     if audited < len(rows):
         lines.append(f"⚠ Stopped after {SERVICE_BUDGET}s: pass a service_name to audit the "
                      "target's own services.")
+    checks = {"icacls": "writable service binaries and folders", "sc": "service DACLs"}
+    for name, why in unavailable.items():
+        lines.append(f"⚠ {checks[name]} NOT checked: {one_line(why, 400)}")
     if not findings:
-        lines.append("\n✅ No misconfiguration detected.")
+        lines.append("\n✅ No misconfiguration detected"
+                     + (" in the checks that ran." if unavailable else "."))
         return "\n".join(lines)
 
     crit = [f for f in findings if f.get("privileged")]

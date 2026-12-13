@@ -1496,48 +1496,64 @@ def triage_crash(binary: str = Field(
     refused = refused or run_identity_refusal(binary, digest)
     if refused:
         raise ToolError(refused)
-    if not os.path.isfile(crash_file):
-        raise ToolError(f"crash file not found: {crash_file}. Pass the absolute path of one "
-                        "crash input.")
-    crash_file, refused = confine_path(crash_file, "crash file")
+    # Confined BEFORE anything says whether the file exists: a path outside the roots gets the
+    # refusal and nothing else, never "not found" (an existence oracle).
+    shown = crash_file
+    crash_real, refused = confine_path(crash_file, "crash file")
     if refused:
-        raise ToolError(refused)
+        raise ToolError(one_line(refused))       # it names the path: kept on one line
     refused = check_args_template(args_template)
     if refused:
         raise ToolError(refused)
     timeout = max(1, min(int(timeout), MAX_RUN_TIMEOUT))
-
-    stdin_data = None
-    if args_template.strip() == "-":
-        argv = [binary]
-        with open(crash_file, "rb") as fh:
-            stdin_data = fh.read()
-    else:
-        argv = [binary] + [crash_file if a == "@@" else a for a in args_template.split()]
+    # Read once, as dedup_crashes reads each file: one descriptor that refuses a link, a regular
+    # single-name file, at most DEDUP_MAX_FILE_BYTES. The target gets a private copy (or, with
+    # '-', these bytes on stdin), never the path someone could swap after this read.
+    name, data = _read_one_crash(shown, crash_real)
 
     debugger_out = ""
-    _still_the_checked_binary(binary, key)
-    if IS_WIN and _tool("cdb"):
-        cmd = [_tool("cdb"), "-g", "-G", "-c", "g;.echo ---CRASH---;!analyze -v;q"] + argv
-        r = _run(cmd, timeout)
-        debugger_out = (r.get("out", "") + r.get("err", ""))
-    elif not IS_WIN and _tool("gdb"):
-        script = "run\necho ---CRASH---\\n\nbt 15\ninfo registers rip rsp\nquit\n"
-        # startup-with-shell off: gdb otherwise starts the program as `sh -c exec prog`, and a
-        # file with a native header that is really a script would run under the shell.
-        cmd = [_tool("gdb"), "-batch", "-nx", "-ex", "set confirm off",
-               "-ex", "set startup-with-shell off"]
-        for line in script.strip().split("\n"):
-            cmd += ["-ex", line]
-        cmd += ["--args"] + argv
-        r = _run(cmd, timeout, stdin_data)
-        debugger_out = (r.get("out", "") + r.get("err", ""))
-    else:
-        r = _run(argv, timeout, stdin_data)
-        debugger_out = (r.get("out", "") + r.get("err", ""))
+    # ignore_cleanup_errors: on Windows a target still holding its input open (or an antivirus
+    # scan) must not turn a finished triage into an error.
+    with tempfile.TemporaryDirectory(prefix="retrace-triage-",
+                                     ignore_cleanup_errors=True) as stage:
+        stdin_data = None
+        if args_template.strip() == "-":
+            argv = [binary]
+            stdin_data = data
+        else:
+            try:
+                staged = _stage_crash(stage, name, data)
+            except OSError as e:
+                raise ToolError(f"crash file {one_line(shown)}: "
+                                f"{_stage_failure(e, os.path.join(stage, name))}. "
+                                "Nothing was run.") from e
+            argv = [binary] + [staged if a == "@@" else a for a in args_template.split()]
 
+        _still_the_checked_binary(binary, key)
+        if IS_WIN and _tool("cdb"):
+            cmd = [_tool("cdb"), "-g", "-G", "-c", "g;.echo ---CRASH---;!analyze -v;q"] + argv
+            r = _run(cmd, timeout)
+            debugger_out = (r.get("out", "") + r.get("err", ""))
+        elif not IS_WIN and _tool("gdb"):
+            script = "run\necho ---CRASH---\\n\nbt 15\ninfo registers rip rsp\nquit\n"
+            # startup-with-shell off: gdb otherwise starts the program as `sh -c exec prog`, and
+            # a file with a native header that is really a script would run under the shell.
+            cmd = [_tool("gdb"), "-batch", "-nx", "-ex", "set confirm off",
+                   "-ex", "set startup-with-shell off"]
+            for line in script.strip().split("\n"):
+                cmd += ["-ex", line]
+            cmd += ["--args"] + argv
+            r = _run(cmd, timeout, stdin_data)
+            debugger_out = (r.get("out", "") + r.get("err", ""))
+        else:
+            r = _run(argv, timeout, stdin_data)
+            debugger_out = (r.get("out", "") + r.get("err", ""))
+
+    # The report names the file the analyst gave (each part on one line: a newline in its name
+    # cannot forge a line of the answer), not the private copy the target read.
+    title = f"# Triage: {one_line(name, NAME_CAP)}"
     if r.get("timeout"):
-        return (f"# Triage: {one_line(os.path.basename(crash_file), NAME_CAP)}\n\n"
+        return (f"{title}\ncrash file: `{one_line(shown)}`\n\n"
                 f"⏱ **Hang**, not a crash: no termination within {timeout}s.\n"
                 "A hang is still an availability finding (CWE-834 Excessive Iteration "
                 "or CWE-835 Infinite Loop), but it is classified separately from crashes.")
@@ -1546,8 +1562,9 @@ def triage_crash(binary: str = Field(
     shash = _stack_hash(debugger_out)
     rc = r.get("rc")
 
-    lines = [f"# Triage: {one_line(os.path.basename(crash_file), NAME_CAP)}",
+    lines = [title,
              f"target: `{one_line(binary)}`",
+             f"crash file: `{one_line(shown)}`",
              f"exit code: {rc}"]
     if cls["class"] == "unknown" and rc == 0:
         lines.append("\n✅ No crash: the target exited normally. "
@@ -1652,6 +1669,58 @@ def _stage_failure(e: OSError, path: str) -> str:
         return (f"its name is too long to copy into the temporary folder ({len(path)} "
                 "characters with the folder): give the crash file a shorter name")
     return f"could not be copied for the target: {e.strerror or e}"
+
+
+def _read_one_crash(shown: str, real: str) -> Tuple[str, bytes]:
+    """(file name, bytes) of the one crash file triage_crash replays; `real` is what
+    `confine_path` accepted for `shown`. Read as dedup_crashes reads each file (`_read_crash`):
+    the folder walked by descriptor from its root (`_Folder`), the file opened relative to it
+    through one O_NOFOLLOW descriptor, a regular file with one name, at most
+    DEDUP_MAX_FILE_BYTES. A crash file that is itself a link is refused, not followed: the link
+    could be swapped for another between this read and the run. Raises ToolError saying what
+    to do. Existence is only said for a path inside the roots."""
+    name = os.path.basename(shown)
+    parent = _real(os.path.dirname(shown) or os.curdir)
+    if not name or name in (os.curdir, os.pardir):
+        raise ToolError(f"crash file {one_line(shown)} names a folder, not a file. Pass the "
+                        "absolute path of one crash input.")
+    if os.path.normcase(os.path.join(parent, name)) != os.path.normcase(real):
+        # The last name resolved elsewhere: a link. Its own folder is judged first, so a link
+        # outside the roots gets the plain refusal and nothing else.
+        if not any(_inside(parent, root) for root in target_roots()):
+            raise ToolError(one_line(_outside(shown, "crash file")))
+        raise ToolError(_crash_link_refusal(shown))
+    missing = (f"crash file not found: {one_line(shown)}. Pass the absolute path of one crash "
+               "input.")
+    # The folder confine_path accepted, walked by descriptor (a parent swapped for a link
+    # from here on fails the walk), not the spelling resolved again.
+    folder_real = os.path.dirname(real)
+    if not os.path.isdir(folder_real):
+        raise ToolError(missing)
+    try:
+        with _Folder(folder_real, one_line(os.path.dirname(shown)),
+                     "folder of the crash file") as folder:
+            return name, _read_crash(folder, name)
+    except FileNotFoundError as e:
+        raise ToolError(missing) from e
+    except _LinkedFile as e:
+        raise ToolError(f"refused: crash file {one_line(shown)} has more than one name (a hard "
+                        "link), and its other name may be outside the roots. Copy it to a "
+                        "fresh file (`cp`, not `ln`) and pass the copy. Nothing was run.") from e
+    except OSError as e:
+        if e.errno in _LINK_ERRNOS:
+            raise ToolError(_crash_link_refusal(shown)) from e
+        why = e.strerror or str(e)
+        fix = ("Minimise it first (afl-tmin), or pass a smaller reproducer: fuzzer inputs are "
+               "kilobytes." if "MB" in why else "Pass the absolute path of one regular file.")
+        raise ToolError(f"crash file {one_line(shown)} not read: {why}. {fix} "
+                        "Nothing was run.") from e
+
+
+def _crash_link_refusal(shown: str) -> str:
+    return (f"refused: crash file {one_line(shown)} is a symbolic link (or became one while it "
+            "was read). Links are not followed: one could be pointed elsewhere between the "
+            "check and the run. Pass the path of the file itself. Nothing was run.")
 
 
 @mcp.tool()
