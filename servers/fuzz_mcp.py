@@ -28,6 +28,7 @@ from pydantic import Field
 # Resolve external tools without depending on the PATH the MCP client happened to inherit.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _toolpath import resolve as _resolve_tool, refusals as _tool_refusals
+from _toolpath import too_broad as _shared_too_broad
 from _contract import NAME_CAP, ToolError, offload, one_line
 import _out
 
@@ -54,13 +55,14 @@ def _cap(s: str) -> str:
 
 
 def _tool_roots() -> List[str]:
-    """Every folder a tool must not come from: this server's target roots, the ones dropped
-    as too broad included (`_toolpath` also reads the host's roots from the environment)."""
+    """The folders a tool must not come from beside the environment's (`_toolpath.tool_roots`):
+    this server's target roots, which hold the uploaded targets and their outputs. Not the ones
+    `target_roots` rejects as too broad (a $HOME root must not refuse ~/tools/afl-fuzz);
+    `_toolpath` also leaves out a root inside an install folder."""
     try:
-        roots, rejected = target_roots(include_rejected=True)
+        return list(target_roots())
     except Exception:  # noqa: BLE001 - the environment's roots still apply
         return []
-    return list(roots) + list(rejected)
 
 
 def _tool(name: str) -> Optional[str]:
@@ -165,21 +167,9 @@ def _too_broad(root: str) -> bool:
     A root may not be a filesystem root, the home directory or anything above it, or a system
     directory or anything above or inside one. Install folders (Program Files, /Applications,
     /Library) may not be roots themselves, but a product folder inside them may: that is where an
-    installed target lives.
+    installed target lives. The rule is `_toolpath.too_broad`, shared with the tool lookup.
     """
-    if os.path.dirname(root) == root:
-        return True
-    sealed = ["/bin", "/sbin", "/usr", "/etc", "/System", "/opt/homebrew",
-              os.environ.get("SystemRoot", r"C:\Windows")]
-    not_above = [os.path.expanduser("~"), "/Applications", "/Library",
-                 os.environ.get("ProgramFiles", r"C:\Program Files"),
-                 os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")]
-    # Only names that are absolute on this platform: realpath would anchor `C:\Windows` to the
-    # cwd on POSIX, and a root above the cwd would then be refused for no reason.
-    for d in (_real(d) for d in sealed if d and os.path.isabs(d)):
-        if _within(root, d) or _within(d, root):
-            return True
-    return any(_within(_real(d), root) for d in not_above if d and os.path.isabs(d))
+    return _shared_too_broad(root)
 
 
 #: Shared temporary folders: anyone on the machine can place a file there.
@@ -1652,6 +1642,18 @@ def _stage_crash(stage: str, name: str, data: bytes) -> str:
     return path
 
 
+def _stage_failure(e: OSError, path: str) -> str:
+    """Why a crash file could not be copied for the target, said so the analyst can act: a
+    path too long for the platform (Windows' 260 characters, ERROR_FILENAME_EXCED_RANGE 206,
+    ENAMETOOLONG) gets the length and the fix."""
+    too_long = (e.errno == errno.ENAMETOOLONG or getattr(e, "winerror", None) in (206, 111)
+                or (IS_WIN and len(path) >= 260))
+    if too_long:
+        return (f"its name is too long to copy into the temporary folder ({len(path)} "
+                "characters with the folder): give the crash file a shorter name")
+    return f"could not be copied for the target: {e.strerror or e}"
+
+
 @mcp.tool()
 @offload
 def dedup_crashes(binary: str, crashes_dir: str, args_template: str = "@@",
@@ -1709,7 +1711,10 @@ def dedup_crashes(binary: str, crashes_dir: str, args_template: str = "@@",
         truncated = len(names) > max_files
         names = names[:max_files]
         deadline = time.monotonic() + DEDUP_BUDGET
-        with tempfile.TemporaryDirectory(prefix="retrace-dedup-") as stage:
+        # ignore_cleanup_errors: on Windows a target still holding its input open (or an
+        # antivirus scan) must not turn a finished replay into an error.
+        with tempfile.TemporaryDirectory(prefix="retrace-dedup-",
+                                         ignore_cleanup_errors=True) as stage:
             for index, name in enumerate(names):
                 remaining = deadline - time.monotonic()
                 if remaining < 1:
@@ -1742,7 +1747,7 @@ def dedup_crashes(binary: str, crashes_dir: str, args_template: str = "@@",
                     try:
                         staged = _stage_crash(stage, name, data)
                     except OSError as e:
-                        failed.append((name, f"could not be staged: {e.strerror or e}"))
+                        failed.append((name, _stage_failure(e, os.path.join(stage, name))))
                         continue
                     argv = [binary] + [staged if a == "@@" else a for a in args_template.split()]
                 replayed += 1
@@ -1762,20 +1767,19 @@ def dedup_crashes(binary: str, crashes_dir: str, args_template: str = "@@",
                 out = r.get("out", "") + r.get("err", "")
                 cls = _classify_output(out)
                 h = _stack_hash(out) or f"nostack:{cls['class']}"
-                path = os.path.join(crashes_dir, name)
-                group = groups.setdefault(h, {"representative": path, "count": 0,
+                group = groups.setdefault(h, {"representative": name, "count": 0,
                                               "class": cls, "size": len(data)})
                 group["count"] += 1
                 # Keep the smallest reproducer: easier to analyse and to hand to the developer.
                 if len(data) < group["size"]:
-                    group["representative"], group["size"] = path, len(data)
+                    group["representative"], group["size"] = name, len(data)
                 if cls["class"] == "unknown":
                     unclassified += 1
 
     order = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
     ranked = sorted(groups.items(), key=lambda kv: -order.get(kv[1]["class"]["severity"], 0))
 
-    lines = [f"# Crash deduplication: {crashes_dir}",
+    lines = [f"# Crash deduplication: {one_line(crashes_dir)}",
              f"{replayed} files → **{len(groups)} distinct bugs**"]
     if stopped:
         lines.append(stopped)
@@ -1790,7 +1794,10 @@ def dedup_crashes(binary: str, crashes_dir: str, args_template: str = "@@",
         lines.append(f"\n## [{cls['severity'].upper()}] {cls['class']}  ×{g['count']}")
         lines.append(f"- CWE: {cls['cwe'] or 'n/d'}")
         lines.append(f"- {cls['description']}")
-        lines.append(f"- minimal reproducer: `{g['representative']}` ({g['size']} bytes)")
+        # The folder and the file name each on one line: a newline in a crash file's name
+        # cannot forge a line of this answer.
+        shown = os.path.join(one_line(crashes_dir), one_line(g["representative"], NAME_CAP))
+        lines.append(f"- minimal reproducer: `{shown}` ({g['size']} bytes)")
         lines.append(f"- stack hash: `{h}`")
     lines.append("\nDig into each group with `triage_crash` on the reproducer, "
                  "then record the confirmed ones with `add_finding` (or `retrace_add_finding`).")
