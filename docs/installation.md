@@ -647,17 +647,77 @@ ReTrace builds the command line itself: `<interpreter> -s [-u] [-B] <script> <yo
 `<interpreter>` is the absolute path your `command` names, looked up on the entry's own
 `env.PATH` when it sets one, and it must be a real Python interpreter: `sys.executable`, or a
 native executable (not a pyenv/asdf shell shim, not a mise link) really named `python*`, outside
-the project roots and with no folder above it that other users can write. Interpreter options
-other than `-u` and `-B` are dropped. The entry's `env` loses the variables that load code or
-choose the program (`PYTHON*`, `LD_*`, `DYLD_*`, `HOME` and the Windows profile variables,
-`DEVELOPER_DIR`, `BASH_ENV`, `PYENV*`, `PY_PYTHON*`, `CONDA_*`, OpenSSL config paths and a few
-more; the host's own `HOME` is passed instead) and gets `PYTHONNOUSERSITE=1`; the names dropped
-are logged as a warning. If a tool such as tshark or AFL needs `LD_LIBRARY_PATH`, set it in the
-tool's own wrapper (`TSHARK_PATH=/path/to/wrapper`), not in the server's `env`. An interpreter
-that fails the check still starts, but without the project roots and the per-call record, and
-the Servers panel says why: put the absolute path of a real interpreter in `command`
-(`python3 -c "import sys; print(sys.executable)"` prints one). Third-party servers are started
-as written, with their whole `env`.
+the project roots, that no other account may change. Interpreter options other than `-u` and
+`-B` are dropped. An interpreter that fails the check still starts, but without the project
+roots and the per-call record, and the Servers panel says why. **Fix:** put the absolute path of
+a real interpreter in `command` (`python3 -c "import sys; print(sys.executable)"` prints one).
+Third-party servers are started as written, with their whole `env`.
+
+*Who may change the interpreter.* POSIX mode bits are read on the interpreter file and on every
+folder above it (and above the venv link that starts it). Refused: anything world-writable
+(above the grandparent a sticky folder such as `/tmp` is fine), and anything **group-writable**
+unless the group is one whose members can already become root (gid 0, `wheel`, `admin`, `sudo`,
+and `staff` on Linux, where Debian's `/usr/local` is 2775 root:staff; never `staff` on macOS,
+where it is every account's group) or a private group of the owner (named after the account,
+its primary group, nobody else in it). The python.org framework (775 root:admin), Homebrew
+(`/opt/homebrew/bin` is 775 you:admin), the system Python, and venvs, uv and conda under your
+home folder pass. A Python in a team-writable folder (`/opt/conda` 775 root:conda) does not.
+Not checked: who owns each folder, macOS and Linux ACL entries, and anything on Windows.
+
+*The environment.* The entry's `env` loses every variable that loads code or chooses the program,
+for the server and for every program it starts (the fuzz target, gdb, tshark, syft, grype,
+PowerShell), and the names dropped are logged as a warning:
+- Python and the loaders: `PYTHON*`, `LD_*`, `DYLD_*`, `GCONV_PATH`, OpenSSL config paths,
+  `PYENV*`, `PY_PYTHON*`, `PYLAUNCHER*`, `CONDA_*`, `__PYVENV_LAUNCHER__`, `DEVELOPER_DIR`,
+  `TOOLCHAINS`, `SDKROOT`;
+- shells: `BASH_ENV`, `ENV`, `ZDOTDIR`, `SHELLOPTS`, `BASHOPTS`, `PS4`, `BASH_FUNC_*`;
+- other runtimes: `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `CLASSPATH`,
+  `NODE_OPTIONS`, `NODE_PATH`, `NODE_REPL_EXTERNAL_MODULE`, `PERL*`, `RUBY*`, `LUA_*`, `PHPRC`,
+  `PHP_INI_SCAN_DIR`, `TCLLIBPATH`, `TCL_LIBRARY`, `TK_LIBRARY`, and .NET's `DOTNET_*`,
+  `COMPLUS_*`, `COR_*`, `CORECLR_*` (PowerShell profiler and startup hooks);
+- `PSModulePath`, and Wireshark's `WIRESHARK_DATA_DIR`, `WIRESHARK_PLUGIN_DIR`,
+  `WIRESHARK_EXTCAP_DIR`, `WIRESHARK_RUN_FROM_BUILD_DIRECTORY`;
+- the sanitizers' `*_SYMBOLIZER_PATH` and `*SAN_OPTIONS` (`ASAN_OPTIONS`, `UBSAN_OPTIONS`, ...):
+  each can name a program, a file of more options or a log path, and the runtimes' defaults
+  already print what triage reads.
+
+The home folder (`HOME` and the Windows profile variables), the temporary folder (`TMPDIR`,
+`TEMP`, `TMP`) and on Windows `SystemRoot`/`windir` are the host's own, never the catalogue's: a
+temporary folder another account controls could replace the server's private files, and the
+macOS xcrun shims keep their lookup cache there. To give the servers a larger temporary disk,
+set `TMPDIR` for ReTrace itself. Every bundled server also gets `PYTHONNOUSERSITE=1`. Ghidra's
+memory settings stay in Ghidra's `support/launch.properties` (no bundled server starts a JVM:
+the bridge talks to the plugin over HTTP). **Fix:** if a tool needs `LD_LIBRARY_PATH` or a
+sanitizer option, put it in the tool's own wrapper and point the server at the wrapper
+(`TSHARK_PATH=/path/to/wrapper`), not in the server's `env`.
+
+*Which tools the servers start.* gdb, cdb, tshark, syft, grype, AFL and PowerShell are looked up
+through `<TOOL>_PATH` (for example `GDB_PATH`), then `VA_TOOLS_DIR`, then `PATH` entry by entry,
+then the usual Windows folders. A candidate is refused, and the refusal is named in the tool's
+"not found" answer, in `check_fuzzing_setup` and on the server's stderr, when it is:
+- inside a folder that holds uploaded targets or their outputs (the project workspace, an
+  `external_roots` entry, `REFORGE_TARGET_ROOTS`); a root that is your home folder or above, or
+  an install folder or a product folder inside one (`/Applications/Wireshark.app`,
+  `C:\Program Files\...`), does not count, so the installed tool still resolves;
+- found through an empty or relative `PATH` entry (`.`, `::`), or given as a relative path;
+- (from `VA_TOOLS_DIR`, `PATH` or the Windows folders) a file, or a folder on the way to it
+  including every link's folder, that other accounts may write, by the same rule as the
+  interpreter's (the tool's own folder gets no sticky allowance).
+An explicit `<TOOL>_PATH` is your choice of file: only the root rule and the relative-path rule
+apply, and if it is refused or names nothing the search stops there. On Windows only the
+`PATHEXT` extensions a process can be started from (`.com`, `.exe`, `.bat`, `.cmd`) are tried,
+never a bare file name, and Windows PowerShell is always taken from
+`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` (`pwsh` otherwise). What is
+started is the resolved file, not the link. **Fix:** install the tool in a folder only
+administrators or you can write (`/usr/bin`, `/opt/homebrew/bin`, `C:\Program Files`), outside
+the project folders, and set `<TOOL>_PATH` to its absolute path.
+
+*Crash folders.* `dedup_crashes` replays only the crash folder's own regular files: symbolic
+links, files with more than one name (hard links), subfolders and files above 32 MB are skipped
+and counted, at most 1 GB is read per call, and the target is given a private copy of each file.
+**Fix:** `afl-cmin` hard-links its output to the input files when it can; copy the files into
+a fresh folder instead (`mkdir fresh && cp min/* fresh/`) and point the tool at that, and give
+an over-long crash file a shorter name.
 
 **Which programs Frida and fuzz triage may run.** Both run only a native executable inside the
 project's target roots, owned by you, with one link, re-checked right before it runs (and, for a
