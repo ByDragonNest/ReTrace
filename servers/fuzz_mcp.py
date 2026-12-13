@@ -15,6 +15,7 @@ import hashlib
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -80,22 +81,47 @@ def _tool(name: str) -> Optional[str]:
 #: the bytes in between are counted, not kept.
 CAPTURE_HEAD_BYTES = 1024 * 1024
 CAPTURE_TAIL_BYTES = 1024 * 1024
-#: Seconds `_run` waits, after the program ended or was killed, for its output pipes to close. A
-#: process it started (gdb's inferior, a daemon the target forked) may keep them open; past this
-#: the output read so far is used and the report says the rest was not waited for.
+#: Seconds `_run` waits, after the run ended and its process group was killed, for its output
+#: pipes to close. Only a process that left the group (`setsid()`) can still hold them; past
+#: this the output read so far is used, the report says so, and the reader closes its end.
 CAPTURE_GRACE = 5.0
+#: How often a reader or the stdin feeder wakes up to see whether it was abandoned (POSIX).
+_POLL_SECONDS = 0.25
 _CHUNK = 64 * 1024
+#: POSIX: each run is the leader of its own session and process group, and the whole group is
+#: killed when the run ends (normally or at its timeout). Windows: only the started process is
+#: killed at the timeout (no job object yet), so a process it started can outlive the run.
+_GROUPS = not IS_WIN
+
+
+def _wait_readable(fd: int, writable: bool = False) -> bool:
+    """Whether `fd` is ready within _POLL_SECONDS (POSIX; poll() has no FD_SETSIZE limit)."""
+    import select
+
+    if hasattr(select, "poll"):
+        poller = select.poll()
+        poller.register(fd, select.POLLOUT if writable else select.POLLIN)
+        return bool(poller.poll(int(_POLL_SECONDS * 1000)))
+    ready = select.select([] if writable else [fd], [fd] if writable else [], [], _POLL_SECONDS)
+    return bool(ready[0] or ready[1])
 
 
 class _Capture:
     """One output stream of a started program, drained by a daemon thread into a bounded buffer:
-    the first `head` bytes and the last `tail` bytes, the bytes between counted in `dropped`."""
+    the first `head` bytes and the last `tail` bytes, the bytes between counted in `dropped`.
+
+    On POSIX the reader polls its pipe and checks `abandoned` every _POLL_SECONDS, so once
+    abandoned it exits and closes its end even when the process holding the other end (one that
+    escaped the run's process group) never writes or closes it. On Windows (no poll on pipes) it
+    blocks in read until the writer closes or writes."""
 
     def __init__(self, fd: int, head: int, tail: int):
         self.fd, self.head_cap, self.tail_cap = fd, max(0, head), max(0, tail)
         self.head = bytearray()
-        self.tail: "deque[bytes]" = deque()
-        self.tail_len = self.dropped = 0
+        # One buffer, trimmed to `tail_cap` once it passes twice that: memory is bounded by the
+        # bytes, not by the number of writes (a deque of 1-byte chunks cost ~30x their size).
+        self.tail = bytearray()
+        self.dropped = 0
         self.lock = threading.Lock()
         self.abandoned = False
         self.thread = threading.Thread(target=self._pump, name="fuzz-capture", daemon=True)
@@ -103,12 +129,14 @@ class _Capture:
     def _pump(self) -> None:
         try:
             while not self.abandoned:
+                if _GROUPS and not _wait_readable(self.fd):
+                    continue
                 chunk = os.read(self.fd, _CHUNK)
                 if not chunk:
                     break
                 with self.lock:
                     self._add(chunk)
-        except OSError:
+        except (OSError, ValueError):
             pass
         finally:
             # Closed here, by the only thread that reads it. Once abandoned, a writer still
@@ -125,68 +153,159 @@ class _Capture:
             chunk = chunk[room:]
         if not chunk:
             return
-        self.tail.append(chunk)
-        self.tail_len += len(chunk)
-        # Whole chunks leave from the left while the rest still covers the tail; the last cut
-        # to exactly `tail_cap` bytes happens once, in snapshot().
-        while self.tail and self.tail_len - len(self.tail[0]) >= self.tail_cap:
-            old = self.tail.popleft()
-            self.tail_len -= len(old)
-            self.dropped += len(old)
+        self.tail += chunk
+        if len(self.tail) > 2 * self.tail_cap:
+            cut = len(self.tail) - self.tail_cap
+            del self.tail[:cut]
+            self.dropped += cut
 
-    def snapshot(self) -> Tuple[bytes, bytes, int]:
-        """(head, tail, bytes dropped between them), as read so far."""
+    def take(self) -> Tuple[bytearray, bytearray, int]:
+        """(head, tail, bytes dropped between them), as read so far. The buffers are handed
+        over, not copied (a reader still running, abandoned, starts new ones)."""
         with self.lock:
-            head, tail, dropped = bytes(self.head), b"".join(self.tail), self.dropped
+            head, tail, dropped = self.head, self.tail, self.dropped
+            self.head, self.tail, self.dropped = bytearray(), bytearray(), 0
+            self.head_cap = 0                    # anything read later goes to the new tail
         if len(tail) > self.tail_cap:
             dropped += len(tail) - self.tail_cap
-            tail = tail[len(tail) - self.tail_cap:]
+            del tail[:len(tail) - self.tail_cap]
         return head, tail, dropped
 
 
-def _captured_text(head: bytes, tail: bytes, dropped: int) -> str:
+class _Feeder:
+    """Writes the input bytes to the child's stdin from a daemon thread, then closes it. On POSIX
+    the pipe is non-blocking and polled, so an abandoned feeder (the run ended or timed out with
+    input unread) exits instead of blocking on a full pipe forever."""
+
+    def __init__(self, pipe, data: bytes):
+        self.pipe, self.data = pipe, data
+        self.abandoned = False
+        self.thread = threading.Thread(target=self._feed, name="fuzz-stdin", daemon=True)
+
+    def _feed(self) -> None:
+        try:
+            fd = self.pipe.fileno()
+            view = memoryview(self.data)
+            if _GROUPS:
+                os.set_blocking(fd, False)
+            while view and not self.abandoned:
+                if _GROUPS and not _wait_readable(fd, writable=True):
+                    continue
+                try:
+                    view = view[os.write(fd, view[:_CHUNK]):]
+                except BlockingIOError:
+                    continue
+        except (OSError, ValueError):
+            pass                                 # EPIPE: the child stopped reading or ended
+        finally:
+            try:
+                self.pipe.close()
+            except (OSError, ValueError):
+                pass
+
+
+def _captured_text(head: bytearray, tail: bytearray, dropped: int) -> str:
     """One stream as text: head and tail, with the gap between them said where it was."""
     if not dropped:
-        return (head + tail).decode("utf-8", "replace")
+        head += tail
+        return head.decode("utf-8", "replace")
     return (head.decode("utf-8", "replace")
             + f"\n…[{dropped} bytes of output not kept here]…\n"
             + tail.decode("utf-8", "replace"))
 
 
+def _await_exit(proc: "subprocess.Popen", timeout: float) -> bool:
+    """Whether the run's leader exited within `timeout` seconds. On POSIX it is NOT reaped
+    (waitid WNOWAIT): its pid, which is also its process group's id, stays reserved until
+    `_end_run` has signalled the group, so a reused pid is never signalled."""
+    if not _GROUPS:
+        try:
+            proc.wait(timeout=timeout)
+            return True
+        except subprocess.TimeoutExpired:
+            return False
+    deadline = time.monotonic() + timeout
+    pause = 0.005
+    while True:
+        try:
+            if os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None:
+                return True
+        except ChildProcessError:
+            return True                          # already reaped elsewhere: nothing to wait for
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        time.sleep(min(pause, left))
+        pause = min(pause * 2, 0.02)
+
+
+def _end_run(proc: "subprocess.Popen") -> None:
+    """Kill what is left of the run, then reap the leader. POSIX: SIGKILL to the whole process
+    group (the target, gdb's inferior, anything they forked that stayed in the group) while the
+    leader is still unreaped, then wait. Windows: kill the started process if it still runs."""
+    if _GROUPS:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    elif proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass                                     # unkillable (uninterruptible I/O): not waited
+
+
 def _run(cmd: List[str], timeout: int = 120, stdin_data: Optional[bytes] = None) -> Dict[str, Any]:
-    """Start `cmd`, wait at most `timeout` seconds (then it is killed), and return
+    """Start `cmd`, wait at most `timeout` seconds, kill what is left of it, and return
     {"ok", "out", "err", "rc"} or {"ok": False, "err": why[, "timeout": True]}, plus "dropped"
     (output bytes not kept: past CAPTURE_HEAD_BYTES + CAPTURE_TAIL_BYTES of a stream) and
-    "held_open" (a process it started still held its output past CAPTURE_GRACE).
+    "held_open" (a process that escaped the run's group still held its output past
+    CAPTURE_GRACE).
 
     Its stdout and stderr go to pipes this server drains into bounded buffers (`_Capture`), never
-    read whole: a target that prints gigabytes cannot exhaust the server's memory."""
-    # Without input bytes the child's stdin is the null device, never the server's own: on stdio
-    # transport that is the host's JSON-RPC stream, which a target (or gdb) could read from.
-    feed: Dict[str, Any] = ({"input": stdin_data} if stdin_data is not None
-                            else {"stdin": subprocess.DEVNULL})
+    read whole: a target that prints gigabytes cannot exhaust the server's memory. On POSIX the
+    run is a new session (`start_new_session`), and its whole process group is killed when it
+    ends or times out (`_end_run`): a process it forked cannot keep the pipes, two threads and
+    two descriptors per run alive, or outlive the run, unless it left the group itself."""
     streams: List[_Capture] = []
-    writers: List[int] = []
+    pipes: List[Tuple[int, int]] = []
     try:
         for _ in range(2):
-            r, w = os.pipe()
-            writers.append(w)
-            streams.append(_Capture(r, CAPTURE_HEAD_BYTES, CAPTURE_TAIL_BYTES))
-            streams[-1].thread.start()
-    except OSError as e:
-        for w in writers:
-            os.close(w)
-        for c in streams:
-            c.abandoned = True
-        return {"ok": False, "err": f"cannot create the output pipes: {e.strerror or e}"}
+            pipes.append(os.pipe())
+            capture = _Capture(pipes[-1][0], CAPTURE_HEAD_BYTES, CAPTURE_TAIL_BYTES)
+            capture.thread.start()
+            streams.append(capture)
+    except Exception as e:  # noqa: BLE001 - a thread or a pipe could not be made
+        for index, (r, w) in enumerate(pipes):
+            ends = (w,) if index < len(streams) else (r, w)  # a started reader closes its own
+            for fd in ends:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        for capture in streams:
+            capture.abandoned = True
+        return {"ok": False, "err": f"cannot set up the output capture: {e}"}
+    writers = [w for _r, w in pipes]
+    # Without input bytes the child's stdin is the null device, never the server's own: on stdio
+    # transport that is the host's JSON-RPC stream, which a target (or gdb) could read from.
+    options: Dict[str, Any] = {
+        "stdin": subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
+        "stdout": writers[0], "stderr": writers[1]}
+    if _GROUPS:
+        options["start_new_session"] = True
     result: Dict[str, Any]
+    proc = None
     try:
         try:
-            p = subprocess.run(cmd, stdout=writers[0], stderr=writers[1], timeout=timeout, **feed)
-            result = {"ok": True, "rc": p.returncode}
+            proc = subprocess.Popen(cmd, **options)
         finally:
-            # The child has its own copies (or is gone): the readers see the end of the output
-            # when the child, and anything it started, close theirs.
+            # The child has its own copies (or none was made): the readers see the end of the
+            # output when every process holding a copy is gone.
             for w in writers:
                 try:
                     os.close(w)
@@ -194,24 +313,39 @@ def _run(cmd: List[str], timeout: int = 120, stdin_data: Optional[bytes] = None)
                     pass
     except FileNotFoundError:
         result = {"ok": False, "err": f"not found: {cmd[0]}"}
-    except subprocess.TimeoutExpired:
-        result = {"ok": False, "err": "timeout", "timeout": True}
     except Exception as e:  # noqa: BLE001
         result = {"ok": False, "err": str(e)}
+    if proc is not None:
+        feeder = _Feeder(proc.stdin, stdin_data) if stdin_data is not None else None
+        if feeder:
+            feeder.thread.start()
+        try:
+            exited = _await_exit(proc, timeout)
+        finally:
+            _end_run(proc)
+            if feeder:
+                feeder.abandoned = True
+        result = ({"ok": True, "rc": proc.returncode} if exited
+                  else {"ok": False, "err": "timeout", "timeout": True})
     deadline = time.monotonic() + CAPTURE_GRACE
     held = False
-    for c in streams:
-        c.thread.join(max(0.0, deadline - time.monotonic()))
-        if c.thread.is_alive():
-            c.abandoned = True
+    for capture in streams:
+        capture.thread.join(max(0.0, deadline - time.monotonic()))
+        if capture.thread.is_alive():
+            capture.abandoned = True
             held = True
-    (oh, ot, od), (eh, et, ed) = (c.snapshot() for c in streams)
-    out, err = _captured_text(oh, ot, od), _captured_text(eh, et, ed)
+    texts, dropped = [], 0
+    for capture in streams:                      # one stream's buffers at a time
+        head, tail, gap = capture.take()
+        texts.append(_captured_text(head, tail, gap))
+        dropped += gap
+        del head, tail
+    out, err = texts
     if result["ok"]:
         result.update(out=out, err=err)
     else:
         result["out"] = out + err                  # "err" stays the reason it failed
-    result["dropped"] = od + ed
+    result["dropped"] = dropped
     result["held_open"] = held
     return result
 
