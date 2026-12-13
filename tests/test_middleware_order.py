@@ -89,6 +89,7 @@ def door(tmp_path, monkeypatch):
     monkeypatch.delenv(_harness_mod.TOKEN_ENV, raising=False)
     _harness_mod._cache.update(key=None, token="")
     server._rate_limiter._hits.clear()
+    server._rate_limiter._foreign.clear()
     clients = []
 
     def make(token: str = "", host: str = "127.0.0.1"):
@@ -102,6 +103,7 @@ def door(tmp_path, monkeypatch):
     for c in clients:
         c.__exit__(None, None, None)
     server._rate_limiter._hits.clear()
+    server._rate_limiter._foreign.clear()
     _harness_mod._cache.update(key=None, token="")
 
 
@@ -110,6 +112,7 @@ def _limit(monkeypatch, n: int):
 
     monkeypatch.setattr(config, "RATE_LIMIT_PER_MINUTE", n)
     server._rate_limiter._hits.clear()
+    server._rate_limiter._foreign.clear()
 
 
 # --------------------------------------------------------------------------- rate limit
@@ -649,6 +652,189 @@ def test_the_global_cap_still_holds_across_origins(monkeypatch):
     # Below the global cap the overflow came from the per-origin cap; past it, from the global.
     assert agg._carry["verified_over_origin_cap"] == 3
     assert len(agg._per_origin) <= 10
+
+
+# --------------------------------------------------------------------------- foreign-origin buckets
+def test_a_foreign_page_carrying_the_session_cannot_lock_the_spa_out(door, monkeypatch):
+    """The residual: a page on another port of 127.0.0.1 is same-site, so the browser sends the
+    SameSite=Strict session cookie with its GETs; they drew from the SPA's own session bucket
+    and 1000 of them put the SPA on 429. Now they draw from their own foreign-origin bucket."""
+    from reforge import server
+
+    signed_in = _session_client(door)
+    _limit(monkeypatch, 30)
+    hostile = {"Origin": "http://127.0.0.1:9999"}
+    codes = [signed_in.get("/api/projects", headers=hostile).status_code for _ in range(1000)]
+    # The foreign bucket itself throttles: exactly the limit gets through.
+    assert codes.count(200) == 30 and codes.count(429) == 970 and codes[:30] == [200] * 30
+    # The same-origin SPA, however it presents itself, is in the owner bucket and unthrottled.
+    for hdrs in ({}, {"Sec-Fetch-Site": "same-origin"}, {"Sec-Fetch-Site": "none"},
+                 {"Origin": "http://testserver"}):
+        for _ in range(5):
+            assert signed_in.get("/api/projects", headers=hdrs).status_code == 200, hdrs
+    owner_keys = [k for k in server._rate_limiter._hits if "|session:" in k]
+    assert len(owner_keys) == 1 and server._rate_limiter._hits[owner_keys[0]] == 20
+    foreign = server._rate_limiter._foreign
+    assert list(foreign.values()) == [1000]
+    assert next(iter(foreign)).endswith("|origin:http://127.0.0.1:9999")
+
+
+def test_an_origin_less_cross_site_get_is_foreign_by_sec_fetch_site(door, monkeypatch):
+    """An `<img>` or `<script>` GET carries no Origin, only `Sec-Fetch-Site`; with loopback
+    trusted the SPA is `anon`, so the same flood would hit it through `anon`."""
+    monkeypatch.setattr(config, "AUTH_TRUST_LOCALHOST", True)
+    spa = door()
+    _limit(monkeypatch, 10)
+    for site in ("same-site", "cross-site"):
+        codes = [spa.get("/api/projects", headers={"Sec-Fetch-Site": site}).status_code
+                 for _ in range(50)]
+        assert codes.count(429) == 40, (site, codes)
+    assert spa.get("/api/projects").status_code == 200
+    assert spa.get("/api/projects", headers={"Sec-Fetch-Site": "same-origin"}).status_code == 200
+
+
+def test_a_non_browser_client_keeps_its_bucket():
+    """No Origin and no Sec-Fetch-Site: the owner class, so the key is exactly what it was."""
+    from types import SimpleNamespace
+
+    from reforge import server
+
+    def req(headers):
+        return SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"),
+                               headers={"host": "127.0.0.1:8000", **headers}, cookies={})
+
+    assert server._origin_class(req({})) == ""
+    assert server._rate_key(req({})) == "127.0.0.1|anon"
+    assert server._origin_class(req({"sec-fetch-site": "same-origin"})) == ""
+    assert server._origin_class(req({"sec-fetch-site": "None"})) == ""
+    assert server._origin_class(req({"origin": "http://127.0.0.1:8000"})) == ""
+    # Origin decides alone when present.
+    assert server._origin_class(req({"origin": "http://127.0.0.1:8000",
+                                     "sec-fetch-site": "same-origin"})) == ""
+    assert server._origin_class(req({"origin": "http://127.0.0.1:9999",
+                                     "sec-fetch-site": "same-origin"})) \
+        == "origin:http://127.0.0.1:9999"
+    assert server._origin_class(req({"origin": "null"})) == "origin:null"
+    assert server._origin_class(req({"origin": "HTTPS://Evil.example"})) \
+        == "origin:https://evil.example"
+    assert len(server._origin_class(req({"origin": "https://" + "a" * 500}))) == 7 + 120
+    assert server._origin_class(req({"sec-fetch-site": "same-site"})) == "sec-fetch-site:same-site"
+    assert server._rate_key(req({"origin": "https://evil.example"})) \
+        == "127.0.0.1|anon|origin:https://evil.example"
+
+
+def test_a_configured_cors_origin_is_the_owner_class(monkeypatch):
+    """A UI the operator deliberately serves elsewhere (`CORS_ALLOW_ORIGINS`) is the SPA: it
+    must not be pushed into a foreign key, where minted origins could crowd it into overflow."""
+    from types import SimpleNamespace
+
+    from reforge import server
+
+    monkeypatch.setattr(config, "CORS_ALLOW_ORIGINS", ["https://ui.example"])
+    r = SimpleNamespace(headers={"host": "api.example", "origin": "https://ui.example",
+                                 "sec-fetch-site": "cross-site"})
+    assert server._origin_class(r) == ""
+    r.headers["origin"] = "https://ui.example.evil"
+    assert server._origin_class(r) == "origin:https://ui.example.evil"
+
+
+def test_foreign_key_state_is_bounded_and_overflow_is_foreign_only(door, monkeypatch):
+    """A caller minting origins fills at most `max_foreign_keys` keys, then one shared foreign
+    overflow bucket; the owner table and the SPA are untouched."""
+    from reforge import server
+
+    monkeypatch.setattr(server, "_rate_limiter", server._RateLimiter(max_foreign_keys=8))
+    signed_in = _session_client(door)
+    _limit(monkeypatch, 5)
+    for i in range(2000):
+        signed_in.get("/api/projects", headers={"Origin": f"http://127.0.0.1:{10000 + i}"})
+    limiter = server._rate_limiter
+    assert len(limiter._foreign) == 9                       # 8 keys + the foreign overflow
+    assert limiter._foreign[server._RateLimiter.FOREIGN_OVERFLOW] == 2000 - 8
+    assert not limiter._hits                                # nothing reached the owner table
+    assert server._RateLimiter.OVERFLOW not in limiter._hits
+    for _ in range(5):
+        assert signed_in.get("/api/projects").status_code == 200
+    # A new origin past the cap shares the (spent) foreign overflow, never the owner bucket.
+    assert signed_in.get("/api/projects",
+                         headers={"Origin": "http://127.0.0.1:1"}).status_code == 429
+    limiter._window = -1                                    # a window roll clears both tables
+    signed_in.get("/api/projects")
+    assert len(limiter._hits) == 1 and not limiter._foreign
+
+
+# --------------------------------------------------------------------------- per-kind audit cap
+def test_sibling_origins_cannot_spend_the_global_cap_for_a_token_refusal(monkeypatch):
+    """The residual: 12 sibling origins x 5 (each within the per-origin cap) filled the global
+    60/min, so a genuine token refusal from a cross-site attacker afterwards was only counted.
+    The session kind now stops at `max_per_kind` (40), leaving room for token and harness."""
+    from reforge import server
+
+    clock = [6000.0]
+    monkeypatch.setattr(server.time, "time", lambda: clock[0])
+    agg = server._CrossOriginAudit()
+    results = [agg.note(f"https://s{i}.example.com", "session:x")
+               for i in range(12) for _ in range(5)]
+    assert sum(1 for r in results if r["verified"]) == 40
+    assert agg._carry["verified_over_cap"] == 20 and agg._carry["verified_over_kind_cap"] == 20
+    token = agg.note("https://evil.example", "token")
+    assert token["verified"] == {"origin": "https://evil.example", "credential": "token"}
+    assert agg.note("https://evil2.example", "harness")["verified"] is not None
+    clock[0] += 60
+    flushed = agg.flush()
+    assert flushed["earlier"]["verified_over_kind_cap"] == 20
+    assert flushed["earlier"]["verified_over_origin_cap"] == 0
+
+
+def test_sibling_floods_leave_a_token_refusal_at_once_through_the_server(door, recorded):
+    events, _clock = recorded
+    signed_in = _session_client(door)
+    for i in range(12):
+        for _ in range(5):
+            signed_in.post("/api/projects", json={"name": "x"},
+                           headers={"Origin": f"https://s{i}.example.com",
+                                    "Sec-Fetch-Site": "same-site"})
+    owner = door(token=config.AUTH_TOKEN)
+    owner.post("/api/projects", json={"name": "x"}, headers={"Origin": "https://evil.example"})
+    at_once = [kw for kw in _denied(events) if not kw.get("aggregate")]
+    assert len(at_once) == 41
+    assert at_once[-1]["credential"] == "token" and at_once[-1]["origin"] == "https://evil.example"
+
+
+def test_the_entries_per_minute_bound_holds_under_origin_rotation(monkeypatch):
+    """10,000 rotated origins over every credential kind and both same-site flags: per minute at
+    most `max_verified` (60) at-once entries plus one aggregate; the per-kind cap holds; state
+    stays bounded."""
+    from reforge import server
+
+    clock = [6000.0]
+    monkeypatch.setattr(server.time, "time", lambda: clock[0])
+    agg = server._CrossOriginAudit()
+    kinds = ("session:a", "session:b", "token", "harness", "", "bearer")
+    per_minute = []
+    for minute in range(3):
+        written, by_kind = 0, {}
+        for i in range(10_000):
+            kind = kinds[i % len(kinds)]
+            notes = agg.note(f"https://r{minute}-{i}.example", kind, same_site=bool(i % 4 == 0))
+            if notes["verified"]:
+                written += 1
+                k = notes["verified"]["credential"]
+                by_kind[k] = by_kind.get(k, 0) + 1
+            if notes["aggregate"]:
+                written += 1
+            assert len(agg._per_origin) <= agg.max_verified
+            assert set(agg._per_kind) <= set(server._CrossOriginAudit.AUDITED_AT_ONCE)
+        assert written <= agg.max_verified + 1
+        assert all(n <= agg.max_per_kind for n in by_kind.values()), by_kind
+        assert by_kind.get("token", 0) > 0 and by_kind.get("harness", 0) > 0
+        per_minute.append(written)
+        clock[0] += 60
+    assert per_minute == [61, 61, 61]
+    assert len(agg._same_site_seen) <= agg.max_same_site_origins
+    assert len(agg._carry["origins"]) <= agg.max_origins + 1
+    # The per-kind cap never exceeds the global one: the global stays the hard bound.
+    assert server._CrossOriginAudit(max_verified=10).max_per_kind == 10
 
 
 # --------------------------------------------------------------------------- metrics
