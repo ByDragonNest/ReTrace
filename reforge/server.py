@@ -730,26 +730,30 @@ class _RateLimiter:
     so a caller minting keys (fresh IPv6 addresses, junk sessions) cannot grow the table. The
     window only moves forward, so a clock stepped back does not wipe the counts.
 
-    Keys of FOREIGN-origin requests (`allow(..., foreign=True)`, see `_origin_class`) live in a
-    table of their own, at most `max_foreign_keys` per window, past which every new foreign key
-    shares `FOREIGN_OVERFLOW`, a bucket only foreign origins draw from. So an Origin-minting
-    caller can neither fill the owner table (pushing the SPA into `OVERFLOW`) nor grow memory.
+    FOREIGN keys (`allow(..., foreign=True)`: one per address and verified credential, see
+    `_rate_key`) live in a table of their own, bounded the same way (`max_foreign_keys`, then
+    `FOREIGN_OVERFLOW`, a bucket only foreign traffic draws from), so foreign traffic can never
+    fill the owner table and push the SPA into `OVERFLOW`. The Origin value is NOT part of a
+    foreign key: rotating it buys no extra budget.
+
+    `clock` (default `time.time`, looked up at each call) lets a test pin the window.
     """
 
     OVERFLOW = "overflow"
     FOREIGN_OVERFLOW = "foreign-overflow"
 
-    def __init__(self, max_keys: int = 10_000, max_foreign_keys: int = 1_024):
+    def __init__(self, max_keys: int = 10_000, max_foreign_keys: int = 10_000, clock=None):
         self._window = 0
         self._hits: dict = {}
         self._foreign: dict = {}
         self.max_keys = max_keys
         self.max_foreign_keys = max_foreign_keys
+        self.clock = clock
 
     def allow(self, client: str, limit: int, foreign: bool = False) -> bool:
         if limit <= 0:
             return True
-        now_window = int(time.time() // 60)
+        now_window = int((self.clock or time.time)() // 60)
         if now_window > self._window:          # forward only: a clock step back reopens nothing
             self._window = now_window
             self._hits.clear()
@@ -819,46 +823,68 @@ def _verified_credential(request: Request) -> str:
     return ""
 
 
-def _origin_class(request: Request) -> str:
+def _origin_class(request: Request, credential: Optional[str] = None) -> str:
     """Which page caused this request, for the rate key: "" for the OWNER class, else a short
-    label naming the foreign origin.
+    label saying why it is foreign (the label explains; the rate key only uses foreign or not).
 
-    * `Origin` present: decides alone. This server's own origin (`_same_origin`) or one the
-      operator listed in `CORS_ALLOW_ORIGINS` (a UI deliberately served elsewhere) is the owner
-      class; any other value, `null` included, is foreign and labelled by itself (lowercased,
-      truncated to 120 characters);
-    * `Origin` absent, `Sec-Fetch-Site` present: `same-origin` and `none` (the user typed the
-      URL, a bookmark) are the owner class; `same-site` and `cross-site` (an `<img>` or
-      `<script>` GET from another page, which carries no Origin) are foreign, labelled
-      `sec-fetch-site:<value>`;
-    * neither: the owner class. That is curl, the CLI, the harness and every non-browser client,
-      so they keep exactly the buckets they had.
+    * `Origin` present and non-empty (an empty one is absent, as in `_origin_allowed`): decides
+      alone. This server's own origin (`_same_origin`) or one the operator listed in
+      `CORS_ALLOW_ORIGINS` (a UI deliberately served elsewhere) is the owner class; any other
+      value, `null` included, is foreign (`origin:<value>`);
+    * else `Sec-Fetch-Site` present: `same-origin` and `none` (typed URL, bookmark) are the owner
+      class; `same-site` and `cross-site` (an `<img>` or `<script>` GET from another page, which
+      carries no Origin) are foreign (`sec-fetch-site:<value>`);
+    * else, no browser signal at all: the owner class, EXCEPT a request whose verified
+      credential is a browser session (`credential`, `_verified_credential`'s answer) and which
+      lacks the session's valid check value (`X-Retrace-Session`), which is foreign
+      (`session-without-check`). An `<img>` cannot set a header, so on a URL where the browser
+      sends no `Sec-Fetch-*` (see the residual below) a hostile page's GETs carrying the ambient
+      cookie still stay out of the SPA's bucket. The signed-in SPA's own `fetch` calls carry the
+      check value, so they stay in the owner class. Its header-less requests (the
+      `EventSource` stream, the `window.open` exports) carry `Sec-Fetch-Site: same-origin` on
+      every potentially trustworthy URL (https, localhost, 127.0.0.1), so they stay in the owner
+      class too; only over plain HTTP on a LAN address, where no browser sends `Sec-Fetch-*`,
+      do they, and a tab that never learned the check value (a fresh tab, already shown the
+      session banner), draw from the foreign bucket of the same address and session, which a
+      hostile page could then spend: a degraded stream or export, never the SPA's own fetches;
+    * no signal and no session: the owner class. That is curl, the CLI, the harness and every
+      non-browser client, so they keep exactly the buckets they had.
 
-    Why a caller cannot move INTO the owner bucket to spend it. A web page cannot set `Origin`
-    or `Sec-Fetch-Site` (forbidden request headers; the browser writes them), so a page on
-    another port of this host, a sibling subdomain or a foreign site always lands in a foreign
-    key, even though the SameSite=Strict cookie rides along on its same-site requests. A
-    NON-browser caller can omit or forge both headers, but that buys nothing it did not already
-    have: the owner bucket is still keyed by its address and its VERIFIED credential
-    (`_rate_key`), so to spend the signed-in SPA's session bucket it must hold that session's
-    cookie value, or the token, i.e. already be that principal; with no credential it lands in
-    its address's `anon` exactly as before (the pre-existing shared-address residual: with
-    loopback trusted, a local process can flood the loopback `anon` bucket, and could equally
-    just call the API). Residual: a browser too old to send `Sec-Fetch-Site` (Safari before
-    16.4) sends neither header on a cross-origin no-cors GET (`<img>`, `<script>`), so such a
-    GET still counts against the owner class; every write and every CORS request carries
-    `Origin` in all browsers.
+    Why a caller cannot move INTO the owner bucket to spend it. A web page cannot set `Origin`,
+    `Sec-Fetch-Site` or any custom header on an `<img>` (forbidden request headers; the browser
+    writes them), so a page on another port of this host, a sibling subdomain or a foreign site
+    lands in a foreign bucket, even though the SameSite=Strict cookie rides along on same-site
+    requests. A NON-browser caller can omit or forge the headers, but that buys nothing it did
+    not already have: the owner bucket is still keyed by its address and its VERIFIED credential
+    (`_rate_key`), so to spend the signed-in SPA's session bucket it must hold the session's
+    cookie value (and its check value), or the token, i.e. already be that principal; with no
+    credential it lands in its address's `anon` exactly as before (the pre-existing
+    shared-address residual: with loopback trusted, a local process can flood the loopback
+    `anon` bucket, and could equally just call the API).
+
+    Residual: browsers send `Sec-Fetch-*` only to potentially trustworthy URLs (https,
+    localhost, 127.0.0.1) and older ones (Safari before 16.4) not at all. So over plain HTTP on a
+    LAN address, or from such a browser, a no-cors GET (`<img>`, `<script>`) from a page on
+    another port carries neither header; with a session it is caught by the check-value rule
+    above, but with NO credential (auth not required, loopback trust is not in play off
+    loopback) it lands in that address's `anon` owner bucket. Every write and every CORS request
+    carries `Origin` in all browsers.
     """
     origin = request.headers.get("origin")
-    if origin is not None:
+    if origin:
         if _same_origin(request, origin) or origin in (
                 getattr(config, "CORS_ALLOW_ORIGINS", None) or []):
             return ""
-        return "origin:" + (origin.strip().lower()[:120] or "(empty)")
+        return "origin:" + origin.strip().lower()[:120]
     site = (request.headers.get("sec-fetch-site") or "").strip().lower()
-    if not site or site in ("same-origin", "none"):
-        return ""
-    return "sec-fetch-site:" + site[:32]
+    if site:
+        return "" if site in ("same-origin", "none") else "sec-fetch-site:" + site[:32]
+    if credential and credential.startswith("session:"):
+        session = _browser_session.lookup(request.cookies.get(_browser_session.COOKIE) or "")
+        if not _browser_session.check_ok(
+                session, request.headers.get(_browser_session.CHECK_HEADER) or ""):
+            return "session-without-check"
+    return ""
 
 
 def _rate_key(request: Request, origin_class: Optional[str] = None) -> str:
@@ -888,19 +914,23 @@ def _rate_key(request: Request, origin_class: Optional[str] = None) -> str:
     `anon`, never in the signed-in SPA's session bucket, the CLI's token bucket or the harness's
     bucket. Only a caller that holds the real credential can spend those buckets.
 
-    The origin part closes what the credential part cannot: a page on another port of this host
-    is SAME-SITE, so the browser attaches the SameSite=Strict session cookie to its GETs, and
-    with loopback trusted the SPA itself is `anon`. Either way a hostile local page would spend
-    the SPA's own bucket and lock it out (429). A foreign-origin request gets the suffix
-    `|<origin class>` and is counted in the limiter's separate foreign table (bounded, with an
-    overflow bucket shared by foreign origins only), so it throttles itself, never the owner.
-    Requests with no Origin and no `Sec-Fetch-Site` keep the key they always had.
+    The foreign part closes what the credential part cannot: a page on another port of this
+    host is SAME-SITE, so the browser attaches the SameSite=Strict session cookie to its GETs,
+    and with loopback trusted the SPA itself is `anon`. Either way a hostile local page would
+    spend the SPA's own bucket and lock it out (429). A request `_origin_class` calls foreign
+    gets ONE bucket per address and verified credential, `<address>|<credential>|foreign`,
+    counted in the limiter's separate foreign table, so it throttles itself, never the owner.
+    The origin is deliberately not in the key: a client rotating the Origin header (anyone but
+    a browser can) would otherwise get a fresh full budget per value. Requests with no Origin
+    and no `Sec-Fetch-Site` keep the key they always had (the session check-value rule aside).
+    `origin_class` passes `_origin_class`'s answer in when the caller already has it.
     """
     client = _client_bucket(request.client.host if request.client else "")
-    key = f"{client}|{_verified_credential(request) or 'anon'}"
+    credential = _verified_credential(request)
+    key = f"{client}|{credential or 'anon'}"
     if origin_class is None:
-        origin_class = _origin_class(request)
-    return f"{key}|{origin_class}" if origin_class else key
+        origin_class = _origin_class(request, credential)
+    return f"{key}|foreign" if origin_class else key
 
 
 class _CrossOriginAudit:
@@ -1228,9 +1258,8 @@ async def _request_policy(request: Request, call_next):
                             origin=request.headers.get("origin", "")),
                 status_code=403)
         limit = int(getattr(config, "RATE_LIMIT_PER_MINUTE", 0) or 0)
-        origin_class = _origin_class(request)
-        if not _rate_limiter.allow(_rate_key(request, origin_class), limit,
-                                   foreign=bool(origin_class)):
+        key = _rate_key(request)               # credentials never contain "|"
+        if not _rate_limiter.allow(key, limit, foreign=key.endswith("|foreign")):
             return JSONResponse(
                 _error_body("rate_limited",
                             f"More than {limit} API requests in a minute from this client.", 429),
@@ -1911,9 +1940,9 @@ class _SecurityHeaders:
 #   _observe          correlation id, timing, counters: sees every refusal below (401/403/413/429)
 #   _request_policy   cross-origin writes (403) and the rate limit (429), BEFORE authentication,
 #                     so unauthenticated floods and token guessing are counted and refused;
-#                     buckets by address, VERIFIED credential and, for a page on another
-#                     origin, that origin (`_rate_key`, `_origin_class`: a foreign page never
-#                     spends the SPA's bucket); cross-site refusals audited at once only with a
+#                     buckets by address, VERIFIED credential and owner-or-foreign
+#                     (`_rate_key`, `_origin_class`: a foreign page never spends the SPA's
+#                     bucket, and rotating Origin buys nothing); cross-site refusals audited at once only with a
 #                     verified token or a session on a cross-site request (capped globally, per
 #                     credential kind and per kind+origin), the rest in one aggregate event per
 #                     minute (`_CrossOriginAudit`)
