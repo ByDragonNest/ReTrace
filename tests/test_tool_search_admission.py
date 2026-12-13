@@ -150,6 +150,7 @@ def _reg(tools):
     ("strings", "string"), ("imports", "import"), ("registers", "register"),
     ("decompiled", "decompile"), ("decompiling", "decompile"), ("decompiles", "decompile"),
     ("debugging", "debug"), ("entries", "entry"), ("processes", "process"), ("called", "call"),
+    ("cookies", "cookie"), ("used", "use"), ("added", "add"), ("stepped", "step"),
 ])
 def test_the_forms_of_a_word_meet(word, forms_meet):
     from reforge.tool_registry import word_forms
@@ -165,6 +166,15 @@ def test_words_that_only_share_letters_do_not(word, other):
     assert not word_forms(word) & word_forms(other)
 
 
+@pytest.mark.parametrize("word, never", [
+    ("added", "ad"), ("alias", "alia"), ("bias", "bia"), ("canvas", "canva"),
+])
+def test_a_form_is_never_a_cut_too_far(word, never):
+    from reforge.tool_registry import word_forms
+    assert never not in word_forms(word)
+    assert word in word_forms(word)
+
+
 def test_a_word_inside_a_name_segment_is_no_name_match():
     """As a substring, "name" was a name match (+4) of every rename tool: a brief about "a long
     name field" preloaded ghidra's rename_function, a write tool. A whole segment still is."""
@@ -173,18 +183,29 @@ def test_a_word_inside_a_name_segment_is_no_name_match():
                    ["search"])]
     reg = _reg(tools)
     assert reg.search("name", 8, phase="") == ["ghidra__search_functions_by_name"]
-    # "strings" is inside "readstringsmart" as letters: no segment (read, string, smart).
-    reg = _reg([_tool("x64dbg", "ReadStringSmart", "Read text at an address.", ["memory"])])
-    assert reg.search("strings", 8, phase="") == []
+    # Four letters begin no segment: "name" is not `list_namespaces`, "call" not `*_callers`.
+    reg = _reg([_tool("ghidra", "list_namespaces", "Namespaces of the program.", ["symbols"]),
+                _tool("ghidra", "decompile_callers", "Decompile each caller.", ["xref"])])
+    assert reg.search("name", 8, phase="") == []
+    assert reg.search("call", 8, phase="") == []
+    # A form of the word is a whole segment: "strings" is `ReadStringSmart`'s "string",
+    # "breakpoints" `SetHardwareBreakpoint`'s, "functions" `decompile_function`'s.
+    reg = _reg([_tool("x64dbg", "ReadStringSmart", "Read text at an address.", ["memory"]),
+                _tool("x64dbg", "SetHardwareBreakpoint", "Arm a debug register.", ["debug"]),
+                _tool("ghidra", "decompile_function", "C pseudocode.", ["decompile"])])
+    assert reg.search("strings", 8, phase="") == ["x64dbg__ReadStringSmart"]
+    assert reg.search("breakpoints", 8, phase="") == ["x64dbg__SetHardwareBreakpoint"]
+    assert reg.search("functions", 8, phase="") == ["ghidra__decompile_function"]
 
 
-def test_a_word_of_four_letters_or_more_names_the_start_of_a_segment():
+def test_a_word_of_six_letters_or_more_names_the_start_of_a_segment():
     reg = _reg(CATALOGUE)
     assert reg.search("decompil", 8, phase="") == ["ghidra__decompile_callers"]
-    # Three letters are no prefix: "dec" names nothing.
-    assert reg.search("dec", 8, phase="") == []
-    # The start of the whole name counts too (a phase hint such as "get_function").
+    # Shorter words begin no segment: "calle" is not the "callers" of decompile_callers.
+    assert reg.search("calle", 8, phase="") == []
+    # The start of the whole name counts from four letters (a phase hint, "get_function").
     assert reg.search("get_function", 8, phase="") == ["ghidra__get_function_xrefs"]
+    assert reg.search("list_dat", 8, phase="") == ["ghidra__list_data_items"]
 
 
 def test_descriptions_and_tags_match_whole_words_in_any_form():

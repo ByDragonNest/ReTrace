@@ -28,16 +28,16 @@ the listing use the class the gateway enforces (`policy.resolve_risk`: the manif
 the name heuristic), and a tool the gateway refuses is not offered at all.
 
 Layer 2 matches query words to whole words, never to substrings. A word matches a tool's name
-when it is one of the name's segments (`name_segments`: `_`, `.`, `-` and camelCase), one of its
-`_`-parts or the whole name, or, for a word of four characters or more, the start of a segment
-or of the name ("decompil" -> `decompile_function`, "get_function" -> `get_function_xrefs`). A
-tag matches as a whole tag or a whole word of one ("hijack" in `dll_hijack`), a description as a
-whole word; both compare the word's forms (`word_forms`: a plural, `-ed` or `-ing` ending, so
-"strings" is "string"), never a prefix. The phase hints match the same way. As substrings,
-"name" admitted ghidra's `rename_function` (a write tool) on a brief about "a long name field",
-"run" every description saying "truncated", "strings" the debugger's `ReadStringSmart`. Equal
-scores go to the tool whose name the query names the most completely (`_Words.coverage`), then
-by name.
+when it, in any of its forms (`word_forms`: a plural, `-ed` or `-ing` ending), is one of the
+name's segments (`name_segments`: `_`, `.`, `-` and camelCase), one of its `_`-parts or the
+whole name; or when it begins the whole name (four characters or more: "get_function" ->
+`get_function_xrefs`) or a segment (six or more: "decompil" -> `decompile_function`). A tag
+matches as a whole tag or a whole word of one ("hijack" in `dll_hijack`), a description as a
+whole word, both in any form, never by prefix. The phase hints match the same way. As
+substrings, "name" admitted ghidra's `rename_function` (a write tool) on a brief about "a long
+name field", "run" every description saying "truncated", "strings" the debugger's
+`ReadStringSmart`. Equal scores go to the tool whose name the query names the most completely
+(`_Words.coverage`), then by name.
 
 Phase-aware ranking uses the workflow module: recommended tools for the current phase get a score
 bonus so the agent naturally picks the right tools at the right time without being told explicitly.
@@ -166,23 +166,30 @@ _DOUBLED = re.compile(r"([b-df-hj-km-np-rtv-y])\1$")      # a doubled consonant,
 def word_forms(word: str) -> frozenset:
     """`word`, lowercase, and what it is with one plural, `-ed` or `-ing` ending taken off (and an
     `e` put back after `-ed`/`-ing`): two words match when their forms meet. strings/string,
-    imports/import, registers/register, decompiled/decompiles/decompiling/decompile,
-    debugging/debug, entries/entry. Agent nouns stay apart ("callers" is not "call"), and so do
-    words that only share letters ("state" is not "stats", "import" not "important")."""
+    imports/import, registers/register, cookies/cookie, entries/entry, used/use,
+    decompiled/decompiles/decompiling/decompile, debugging/debug. A doubled consonant is undone
+    only when three letters or more remain (stepped/step, added/add, never "ad"). Agent nouns
+    stay apart ("callers" is not "call"), and so do words that only share letters ("state" is not
+    "stats", "import" not "important"); alias, bias and canvas are no plurals."""
     w = str(word or "").lower()
     out = {w}
+
+    def stem(base: str) -> None:
+        undone = _DOUBLED.sub(r"\1", base)
+        if len(undone) < 3:
+            undone = base
+        out.update((undone, undone + "e"))
+
     if len(w) > 4 and w.endswith("ies"):
-        out.add(w[:-3] + "y")
+        out.update((w[:-3] + "y", w[:-1]))
     elif len(w) > 4 and w.endswith(("sses", "shes", "ches", "xes")):
         out.add(w[:-2])
-    elif len(w) > 3 and w.endswith("s") and not w.endswith(("ss", "us", "is")):
+    elif len(w) > 3 and w.endswith("s") and not w.endswith(("ss", "us", "is", "ias", "vas")):
         out.add(w[:-1])
     elif len(w) > 6 and w.endswith("ing"):
-        base = _DOUBLED.sub(r"\1", w[:-3])
-        out.update((base, base + "e"))
-    elif len(w) > 4 and w.endswith("ed"):
-        base = _DOUBLED.sub(r"\1", w[:-2])
-        out.update((base, base + "e"))
+        stem(w[:-3])
+    elif len(w) > 3 and w.endswith("ed"):
+        stem(w[:-2])
     return frozenset(out)
 
 
@@ -202,12 +209,19 @@ def _text_words(text: str) -> set:
 
 class _Words:
     """A tool's searchable words, computed once per catalogue (`ToolRegistry.rebuild`)."""
-    __slots__ = ("segments", "name", "parts", "tag_forms", "desc_forms")
+    __slots__ = ("segments", "name", "name_forms", "tag_forms", "desc_forms")
+
+    #: A query word this long or longer also names a segment it begins ("decompil", "string");
+    #: shorter ones only begin the whole name ("get_function"). At four, "name" named
+    #: `list_namespaces` and "call" every `*_callers`.
+    SEGMENT_PREFIX_MIN = 6
+    NAME_PREFIX_MIN = 4
 
     def __init__(self, name: str, tags, description: str):
         self.segments = name_segments(name)
         self.name = str(name or "").lower()
-        self.parts = {p for p in re.split(r"[_.\-]+", self.name) if p}
+        parts = {p for p in re.split(r"[_.\-]+", self.name) if p}
+        self.name_forms = frozenset().union(*(word_forms(t) for t in self.segments | parts))
         tag_words = set()
         for tag in tags or ():
             tag_words.add(str(tag).lower())
@@ -215,26 +229,30 @@ class _Words:
         self.tag_forms = frozenset().union(*(word_forms(t) for t in tag_words))
         self.desc_forms = frozenset().union(*(word_forms(t) for t in _text_words(description)))
 
-    @staticmethod
-    def _names(word: str, token: str) -> bool:
-        return token == word or (len(word) >= 4 and token.startswith(word))
+    def _names_segment(self, word: str, segment: str) -> bool:
+        return (not word_forms(word).isdisjoint(word_forms(segment))
+                or (len(word) >= self.SEGMENT_PREFIX_MIN and segment.startswith(word)))
 
     def in_name(self, word: str) -> bool:
-        """`word` is a whole segment of the name, a whole `_`-part or the whole name; or, four
-        characters or more, the start of a segment or of the name. No other form of the word: a
-        plural is a prefix of nothing, so "registers" names `RegisterSet` (the name starts with
-        it) and not `GetRegisterDump`, as before."""
-        if word in self.parts or word == self.name:
+        """`word`, in any form (`word_forms`), is a whole segment or `_`-part of the name, or the
+        whole name; or it begins the whole name (four characters or more: "get_function"), or
+        a segment (six or more: "decompil", "string"). "breakpoints" names
+        `SetHardwareBreakpoint`, "functions" `decompile_function`, "registers"
+        `GetRegisterDump`; "name" does not name `rename_function` or `list_namespaces`."""
+        if word == self.name or not self.name_forms.isdisjoint(word_forms(word)):
             return True
-        return self._names(word, self.name) or any(self._names(word, s) for s in self.segments)
+        if len(word) >= self.NAME_PREFIX_MIN and self.name.startswith(word):
+            return True
+        return len(word) >= self.SEGMENT_PREFIX_MIN and any(
+            s.startswith(word) for s in self.segments)
 
     def coverage(self, words) -> float:
-        """The share of the name's segments that a query word names (`in_name`'s rule): the
-        tie-break between tools of equal score, so "procmon events" ranks `procmon_query_events`
-        (two of three) above `procmon_export_graph_events` (two of four)."""
+        """The share of the name's segments that a query word names: the tie-break between
+        tools of equal score, so "procmon events" ranks `procmon_query_events` (two of three)
+        above `procmon_export_graph_events` (two of four)."""
         if not self.segments:
             return 0.0
-        hit = sum(1 for s in self.segments if any(self._names(w, s) for w in words))
+        hit = sum(1 for s in self.segments if any(self._names_segment(w, s) for w in words))
         return hit / len(self.segments)
 
     def in_tags(self, word: str) -> bool:
@@ -277,6 +295,12 @@ class ToolRegistry:
     def _decision(self, qualified: str) -> dict:
         info = self._info.get(qualified)
         return policy.resolve_risk(qualified, getattr(info, "risk_class", "") or "")
+
+    def names_tool(self, qualified: str, words) -> bool:
+        """Whether one of `words` names the tool (`_Words.in_name`: a whole segment, part or
+        name in any form, or the start of one)."""
+        w = self._words.get(qualified)
+        return bool(w) and any(w.in_name(str(x).lower()) for x in words or ())
 
     def risk_class(self, qualified: str) -> str:
         """The class the gateway enforces for this tool, not the catalogue hint."""

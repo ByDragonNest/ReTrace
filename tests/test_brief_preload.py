@@ -113,6 +113,65 @@ def test_a_brief_that_asks_for_writing_may_preload_a_write_tool(registry, brief,
     assert expect in team.brief_tools(registry, brief, DYNAMIC, allowed)
 
 
+#: write_or_patch tools that are no edit of the program: in their shipped manifests, breakpoints
+#: and registers write debuggee state, generate_sbom and corpus_minimize write files.
+STATE_WRITERS = [
+    _tool("x64dbg", "SetHardwareBreakpoint", "Arm a hardware breakpoint on an address.",
+          ["breakpoint"]),
+    _tool("x64dbg", "DebugSetBreakpoint", "Set a software breakpoint on an address.",
+          ["breakpoint"]),
+    _tool("x64dbg", "MemoryRead", "Read debuggee memory at an address.", ["memory"]),
+    _tool("sbom", "generate_sbom", "Generate an SBOM (CycloneDX) of the components found.",
+          ["sbom", "component"]),
+    _tool("sbom", "detect_components", "Third-party components and versions; feeds the SBOM.",
+          ["component", "sbom"]),
+    _tool("fuzz", "corpus_minimize", "Minimize a fuzzing corpus to the inputs that add coverage.",
+          ["fuzz", "corpus"]),
+    _tool("fuzz", "triage_crash", "Triage a crash input from the corpus.", ["crash", "corpus"]),
+    _tool("ghidra", "rename_function", "Rename a function: give it a new name.", ["rename"]),
+    _tool("ghidra", "search_functions_by_name", "Functions whose name contains a substring.",
+          ["search"]),
+]
+
+
+@pytest.fixture
+def writers(monkeypatch):
+    monkeypatch.setattr(config, "SAFETY_MODE", "autonomous")
+
+    class Host:
+        def catalog(self):
+            return STATE_WRITERS
+
+    reg = ToolRegistry(Host())
+    for q in ("x64dbg__SetHardwareBreakpoint", "x64dbg__DebugSetBreakpoint",
+              "sbom__generate_sbom", "fuzz__corpus_minimize", "ghidra__rename_function"):
+        assert reg.risk_class(q) == "write_or_patch", q
+    return reg
+
+
+@pytest.mark.parametrize("brief, servers, expect", [
+    ("Set a hardware breakpoint on the length check at 0x401200 and read the counter.",
+     ["x64dbg"], ["x64dbg__SetHardwareBreakpoint", "x64dbg__DebugSetBreakpoint"]),
+    ("Generate an SBOM of the bundled libraries so their versions can be matched to CVEs.",
+     ["sbom"], ["sbom__generate_sbom"]),
+    ("Minimize the corpus before triage of the crashes.", ["fuzz"], ["fuzz__corpus_minimize"]),
+])
+def test_a_brief_that_names_a_state_writing_tool_preloads_it(writers, brief, servers, expect):
+    """The write filter keeps a write_or_patch tool a query word names: a breakpoint, an SBOM,
+    a minimized corpus are what these briefs ask for, not edits of the program."""
+    role = {"name": "r", "servers": servers}
+    tools = team.brief_tools(writers, brief, role, set(writers.all_qualified()))
+    for q in expect:
+        assert q in tools, (q, tools)
+
+
+def test_packet_parser_still_does_not_preload_rename_function(writers):
+    """"name" is only in rename_function's description, never a word of its name: no write."""
+    tools = team.brief_tools(writers, PACKET_BRIEF, DYNAMIC, set(writers.all_qualified()))
+    assert "ghidra__rename_function" not in tools
+    assert "ghidra__search_functions_by_name" in tools
+
+
 def test_a_job_label_is_no_request_to_write(registry):
     allowed = set(registry.all_qualified())
     tools = team.brief_tools(registry, "Read the job label name.",
@@ -167,9 +226,10 @@ def test_the_listing_is_bounded(registry):
             return many
 
     reg = ToolRegistry(Host())
-    assert len(agent._server_listing(reg, "big", None, 500)) == agent.SERVER_LISTING_CAP
-    assert len(agent._server_listing(reg, "big", None, None)) == 8
-    assert len(agent._server_listing(reg, "big", None, "x")) == 8
+    s = Session(name="t")
+    assert len(agent._server_listing(s, reg, "big", None, 500)[0]) == agent.SERVER_LISTING_CAP
+    assert len(agent._server_listing(s, reg, "big", None, None)[0]) == 8
+    assert len(agent._server_listing(s, reg, "big", None, "x")[0]) == 8
 
 
 def test_an_empty_listing_says_so_and_does_not_echo_odd_names(registry, monkeypatch):
@@ -183,6 +243,31 @@ def test_the_listing_keeps_the_roles_scope(registry, monkeypatch):
     role = {"name": "static", "servers": ["ghidra"], "mode": "static"}
     _, text = _search(registry, monkeypatch, {"query": "", "server": "x64dbg"}, role=role)
     assert text.startswith("No tool of your role matches this query.")
+
+
+def test_the_cap_counts_only_tools_the_role_and_the_mode_let_through(monkeypatch):
+    """Filtered before the cap: a server whose first tools a static project refuses still lists
+    up to `limit` tools the model can get, not `limit` minus the refused ones."""
+    monkeypatch.setattr(config, "SAFETY_MODE", "autonomous")
+    tools = ([_tool("dbg", f"run_{i}", "Run the debuggee.", risk="dynamic_execution")
+              for i in range(3)]
+             + [_tool("dbg", f"read_{i}", "Read debuggee state.") for i in range(3)])
+
+    class Host:
+        def catalog(self):
+            return tools
+
+    reg = ToolRegistry(Host())
+    s = Session(name="t")
+    refused = {"dbg__run_0", "dbg__run_1", "dbg__run_2"}
+    monkeypatch.setattr(agent, "_refused_by_mode", lambda session, registry, q: q in refused)
+    got, why = agent._server_listing(s, reg, "dbg", None, 2)
+    assert got == ["dbg__read_0", "dbg__read_1"] and why == ""
+    monkeypatch.setattr(agent, "_refused_by_mode", lambda session, registry, q: True)
+    assert agent._server_listing(s, reg, "dbg", None, 2) == ([], "mode")
+    _, text = _search(reg, monkeypatch, {"query": "", "server": "dbg"})
+    assert text.startswith("Not loaded in this static project: the tools of dbg.")
+    assert agent.STATIC_SEARCH_NOTE in text
 
 
 def test_a_query_with_a_server_still_searches(registry, monkeypatch):

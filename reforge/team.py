@@ -696,9 +696,9 @@ _BRIEF_BOILERPLATE = frozenset("""
     then use using verify want
 """.split())
 _BRIEF_WORD = re.compile(r"\b[A-Za-z][A-Za-z0-9_]+")
-#: A brief that asks for writing to the program database or the debuggee: only then may a
-#: write_or_patch tool (ghidra's renames and comments, x64dbg's MemoryWrite) be preloaded. Not
-#: "label" alone: a job label or a field label is what a brief about a copy talks about.
+#: A brief that asks for writing to the program database or the debuggee (ghidra's renames and
+#: comments, x64dbg's MemoryWrite): every write_or_patch tool its words match may be preloaded.
+#: Not "label" alone: a job label or a field label is what a brief about a copy talks about.
 _BRIEF_ASKS_WRITE = re.compile(
     r"\b(?:re-?name\w*|annotat\w*|comment\w*|re-?label\w*|re-?type\w*|patch\w*|"
     r"prototype\w*)\b", re.I)
@@ -722,22 +722,34 @@ def brief_query(task: str) -> str:
     return " ".join(terms)
 
 
+def _brief_keeps(registry, q: str, terms: List[str], writes: bool) -> bool:
+    """A brief match the preload keeps. A write_or_patch tool (the class the gateway enforces,
+    `ToolRegistry.risk_class`) only when the brief asks for writing (`_BRIEF_ASKS_WRITE`) or one
+    of the query's words names the tool (`ToolRegistry.names_tool`). The class covers more than
+    edits of the program: setting a breakpoint (`DebugSetBreakpoint`, `SetHardwareBreakpoint`),
+    `RegisterSet`, sbom's `generate_sbom` and fuzz's `corpus_minimize` write files or debuggee
+    state too, and "set a hardware breakpoint" or "generate an SBOM" asks for exactly that tool.
+    A write tool matched only by a description word ("name" in `rename_function`'s) would be
+    gated anyway, and in a small model's capped list it takes a read's place."""
+    if writes or registry.risk_class(q) != "write_or_patch":
+        return True
+    return registry.names_tool(q, terms)
+
+
 def brief_tools(registry, task: str, role: Dict[str, Any], allowed, *, session=None) -> List[str]:
     """Per server of the role, in the role's order, its best BRIEF_TOOLS_PER_SERVER matches of
-    `brief_query(task)` inside `allowed`. A write_or_patch tool (the class the gateway enforces,
-    `ToolRegistry.risk_class`) only when the brief asks for writing (`_BRIEF_ASKS_WRITE`): it
-    would be gated anyway, and in a small model's capped list it takes a read's place."""
+    `brief_query(task)` inside `allowed`, write tools as `_brief_keeps` says."""
     query = brief_query(task)
     if not query:
         return []
+    terms = query.split()
     writes = bool(_BRIEF_ASKS_WRITE.search(str(task or "")))
     out: List[str] = []
     for server in role.get("servers") or []:
         try:
             hits = registry.search(query, BRIEF_TOOLS_PER_SERVER + 4, server=server,
                                    session=session)
-            picked = [q for q in hits if q in allowed
-                      and (writes or registry.risk_class(q) != "write_or_patch")]
+            picked = [q for q in hits if q in allowed and _brief_keeps(registry, q, terms, writes)]
         except Exception:  # noqa: BLE001 - preloading is a convenience; search_tools remains
             continue
         out.extend(picked[:BRIEF_TOOLS_PER_SERVER])
