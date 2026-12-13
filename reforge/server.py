@@ -844,10 +844,15 @@ class _CrossOriginAudit:
     entry per request, nor one per origin (the Origin header is the client's to rotate). Recording
     nothing, though, hid a drive-by at a privileged route. So:
 
-    * a refusal that carries a VERIFIED credential is recorded at once: a real user's browser was
-      driven by a hostile page, which is the case worth seeing. Verified means checked here: the
-      access token or the harness token (constant-time compare; each its own kind, so the event
-      says which) or a live browser session (`AUDITED_AT_ONCE` over `_verified_credential`). The
+    * a refusal that carries a VERIFIED credential is recorded at once: a credential the user
+      holds was used from a page that is not the ReTrace UI, which is the case worth seeing.
+      Verified means checked here: the access token or the harness token (constant-time compare;
+      each its own kind, so the event says which) or a live browser session (`AUDITED_AT_ONCE`
+      over `_verified_credential`). What can actually reach this: the session cookie is
+      SameSite=Strict, so a browser attaches it only to SAME-SITE requests (a sibling subdomain
+      behind a tunnel or proxy, or a page on this host's other ports, the latter handled by the
+      next bullet), never to a request from a foreign site; a token or the harness token arrives
+      only from a client or page that was given it. The
       harness counts as verified for the same reason the access token does: nobody can forge it,
       so it cannot fill the cap with misleading entries, and a cross-site request that carries it
       means the harness credential left the harness, which is worth seeing at once.
@@ -858,15 +863,17 @@ class _CrossOriginAudit:
       so no single origin can spend the global cap and hide a genuine event elsewhere in that
       minute; the rest are counted (`verified_over_cap`, of which `verified_over_origin_cap`
       were refused by the per-origin cap);
-    * a refusal whose only credential is the AMBIENT session cookie and whose request is
-      same-site (`same_site`, decided by `_same_site_refusal`: `Sec-Fetch-Site: same-site`, or
-      an Origin on this server's host with another port) is counted, not recorded at once. The
-      session cookie is SameSite=Strict, so a browser attaches it to every request from a page
-      on another 127.0.0.1 port: each refusal names a live session without the user's browser
-      having been driven by a foreign site, and an open page (a dev server, another local tool)
-      would otherwise write the cap's worth of fsynced entries a minute. The signal is kept: the
-      totals carry `same_site_session` (how many) and `same_site_origins` (the top `TOP` of
-      them, bounded like `top_origins`);
+    * a refusal whose only credential is the AMBIENT session cookie and whose Origin is another
+      port on this server's own host (`same_site`, decided by `_same_site_refusal`) is counted,
+      not recorded at once, except the FIRST such refusal per origin per hour, which is written
+      at once (`same_site=True`, within both caps) so a hostile local page leaves at least one
+      detailed entry; at most `max_same_site_origins` origins are remembered per hour (past that
+      the rest are only counted). The session cookie is SameSite=Strict, so a browser attaches
+      it to every request from a page on another port of this host: an open page (a dev server,
+      another local tool) would otherwise write the cap's worth of fsynced entries a minute. The
+      signal is kept: the totals carry `same_site_session` (how many) and `same_site_origins`
+      (the top `TOP` of them, bounded like `top_origins`). A sibling-subdomain refusal is NOT
+      downgraded: it stays on the at-once path above, bounded by the per-origin and global caps;
     * any other refusal (no credential, an invalid one, a bearer) is only counted. The first such
       refusal in a minute, or the first refusal of any kind while counts are still unreported,
       writes ONE aggregate event (`cross_origin.denied`, `aggregate=True`): that request's
@@ -888,7 +895,8 @@ class _CrossOriginAudit:
     shutdown) and `max_verified` events that each needed a real credential. Windows only move
     forward: a clock stepped back does not reopen a spent minute. State is bounded: at most
     `max_origins` origins are tracked per table (past that they share `(other)`), at most
-    `max_verified` (kind, origin) pairs per minute for the per-origin cap, and a few counters.
+    `max_verified` (kind, origin) pairs per minute for the per-origin cap, at most
+    `max_same_site_origins` same-site origins per hour, and a few counters.
     """
 
     TOP = 5
@@ -898,12 +906,16 @@ class _CrossOriginAudit:
     #: only one of these is counted, not audited at once.
     AMBIENT = ("session",)
 
-    def __init__(self, max_origins: int = 256, max_verified: int = 60, max_per_origin: int = 5):
+    def __init__(self, max_origins: int = 256, max_verified: int = 60, max_per_origin: int = 5,
+                 max_same_site_origins: int = 32):
         self.max_origins = max_origins
         self.max_verified = max_verified
         self.max_per_origin = max_per_origin
+        self.max_same_site_origins = max_same_site_origins
         self._lock = threading.Lock()
         self._window = 0
+        self._hour = 0
+        self._same_site_seen: set = set()
         self._reset_window()
         self._carry = self._empty_counts()
 
@@ -923,6 +935,10 @@ class _CrossOriginAudit:
         if now_window > self._window:             # forward only: a clock step back changes nothing
             self._window = now_window
             self._reset_window()
+        now_hour = int(now // 3600)
+        if now_hour > self._hour:                 # forward only, like the minute window
+            self._hour = now_hour
+            self._same_site_seen.clear()
 
     def _pending(self) -> bool:
         c = self._carry
@@ -957,17 +973,22 @@ class _CrossOriginAudit:
         """Count one refusal; return the events to write now (the in-memory part is cheap).
 
         `credential` is `_verified_credential`'s answer; only `AUDITED_AT_ONCE` kinds count as
-        verified, and an `AMBIENT` one only when `same_site` is False. `{"verified": extras or
-        None, "aggregate": extras or None}`: at most one aggregate per minute, at most
-        `max_verified` verified events per minute and `max_per_origin` per (kind, origin)."""
+        verified, and an `AMBIENT` one with `same_site` only the first time its origin is seen in
+        the hour. `{"verified": extras or None, "aggregate": extras or None}`: at most one
+        aggregate per minute, at most `max_verified` verified events per minute and
+        `max_per_origin` per (kind, origin)."""
         origin = (origin or "(none)")[:120]
         kind = credential.split(":", 1)[0] if credential else ""
         ambient_same_site = same_site and kind in self.AMBIENT
-        audited = kind in self.AUDITED_AT_ONCE and not ambient_same_site
         now = time.time()
         out: Dict[str, Optional[Dict[str, Any]]] = {"verified": None, "aggregate": None}
         with self._lock:
             self._advance(now)
+            first_same_site = (ambient_same_site and origin not in self._same_site_seen
+                               and len(self._same_site_seen) < self.max_same_site_origins)
+            if first_same_site:
+                ambient_same_site = False             # tried at once, within both caps
+            audited = kind in self.AUDITED_AT_ONCE and not ambient_same_site
             key = (kind, origin)
             under_global = self._verified < self.max_verified
             under_origin = self._per_origin.get(key, 0) < self.max_per_origin
@@ -976,6 +997,10 @@ class _CrossOriginAudit:
                 self._verified += 1
                 self._per_origin[key] = self._per_origin.get(key, 0) + 1   # <= max_verified keys
                 out["verified"] = {"origin": origin, "credential": kind}
+                if first_same_site:
+                    # Remembered only once written: one detailed entry per origin per hour.
+                    self._same_site_seen.add(origin)
+                    out["verified"]["same_site"] = True
             pending = self._pending()
             if not self._aggregate_sent and (not verified or pending):
                 # A counted refusal, one over a verified cap, or any refusal while earlier
@@ -984,7 +1009,7 @@ class _CrossOriginAudit:
                 extras: Dict[str, Any] = {"origin": origin, "aggregate": True,
                                           "credential": kind or "none",
                                           "earlier": self._summary() if pending else None}
-                if ambient_same_site:
+                if ambient_same_site or first_same_site:
                     extras["same_site"] = True
                 out["aggregate"] = extras
                 self._carry = self._empty_counts()
@@ -992,11 +1017,11 @@ class _CrossOriginAudit:
                 # Counted in the next totals, even when it is this minute's trigger.
                 if not self._carry["since"]:
                     self._carry["since"] = now
-                if audited:
+                if audited and not first_same_site:
                     self._carry["verified_over_cap"] += 1
                     if under_global:
                         self._carry["verified_over_origin_cap"] += 1
-                elif ambient_same_site:
+                elif ambient_same_site or first_same_site:
                     self._carry["same_site_session"] += 1
                     self._count_origin(origin, "same_site_origins", "same_site_capped")
                 else:
@@ -1025,15 +1050,15 @@ class _CrossOriginAudit:
 
 
 def _same_site_refusal(request: Request) -> bool:
-    """Whether a refused request came from this server's own site: `Sec-Fetch-Site: same-site`
-    (set by the browser, a page cannot forge it), or an Origin whose host is the Host the client
-    used with another port (a page on another 127.0.0.1 port). Only decides how a refusal is
-    AUDITED (`_CrossOriginAudit`), never whether it is refused: `_origin_allowed` still refuses
-    it."""
+    """Whether a refused request came from another port on this server's own host: the Origin's
+    host is the Host the client used, with another port. When `Sec-Fetch-Site` is present (set by
+    the browser, a page cannot forge it) it alone decides whether the request is same-site, and
+    anything but `same-site` is not; the port comparison stands in only when it is absent. A
+    sibling subdomain (same-site, another host) is NOT matched: it stays on the at-once path.
+    Only decides how a refusal is AUDITED (`_CrossOriginAudit`), never whether it is refused:
+    `_origin_allowed` still refuses it."""
     from urllib.parse import urlparse
 
-    if (request.headers.get("sec-fetch-site") or "").lower() == "same-site":
-        return True
     origin = request.headers.get("origin") or ""
     host_header = request.headers.get("host") or ""
     if not origin or not host_header:
@@ -1047,6 +1072,9 @@ def _same_site_refusal(request: Request) -> bool:
         return False
     if not o.scheme or not o_host or not h_host or o_host != h_host:
         return False
+    site = (request.headers.get("sec-fetch-site") or "").lower()
+    if site:
+        return site == "same-site"
     default = {"http": 80, "https": 443}.get(o.scheme.lower())
     return (o_port or default) != (h_port or default)
 
@@ -1096,8 +1124,9 @@ async def _request_policy(request: Request, call_next):
     bucket with writes. Rate-limit refusals are not audited (one entry per request at flood rate
     would flood the trail). Cross-site refusals are counted inline (`_CrossOriginAudit`); only a
     refusal carrying a verified token or live session is recorded at once (capped per minute,
-    globally and per credential kind and origin; a live session on a same-site request, such as
-    a page on another 127.0.0.1 port, is only counted, its cookie being ambient), the rest are summarised in at most one aggregate event per minute, flushed by the first
+    globally and per credential kind and origin; a live session from another port on this host
+    is only counted after its origin's first entry in the hour, its cookie being ambient), the
+    rest are summarised in at most one aggregate event per minute, flushed by the first
     request after the minute rolls over, and only an actual write goes to a thread."""
     if request.url.path.startswith("/api"):
         due = _cross_origin_audit.flush_due()

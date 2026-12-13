@@ -478,36 +478,40 @@ def test_concurrent_notes_write_one_aggregate_and_at_most_the_verified_cap(monke
 
 def test_a_same_site_port_flood_with_a_live_session_is_aggregated_not_audited_at_once(
         door, recorded):
-    """The regression: a page on another 127.0.0.1 port is same-site, so the browser sends the
-    SameSite=Strict session cookie; every refusal named a live session and was written at once,
-    up to the 60/min global cap (fsynced, never pruned), spending it for genuine events. Now such
-    refusals take the counted path: <= 1 aggregate a minute, 0 at-once entries, and the totals
-    still say how many there were and from where."""
+    """The regression: a page on another port of this host is same-site, so the browser sends
+    the SameSite=Strict session cookie; every refusal named a live session and was written at
+    once, up to the 60/min global cap (fsynced, never pruned), spending it for genuine events.
+    Now only the first refusal per origin per hour is written at once (one detailed entry each);
+    the rest take the counted path, <= 1 aggregate a minute, and the totals still say how many
+    there were and from where."""
     events, clock = recorded
     signed_in = _session_client(door)
+    origins = ("http://testserver:5173", "http://testserver:3000")
     for minute in range(3):
         for i in range(100):
             # TestClient's Host is `testserver`: same host, another port, as a 127.0.0.1 page.
-            hdrs = {"Origin": "http://testserver:5173"}
-            if i % 2:
-                hdrs = {"Origin": "http://elsewhere.test:3000", "Sec-Fetch-Site": "same-site"}
+            hdrs = {"Origin": origins[i % 2]}
+            if i % 4 == 1:
+                hdrs["Sec-Fetch-Site"] = "same-site"
             r = signed_in.post("/api/projects", json={"name": "x"}, headers=hdrs)
             assert r.status_code == 403 and r.json()["error"]["code"] == "cross_origin_denied"
-        denied = _denied(events)
-        assert len(denied) <= minute + 1                 # at most one write per minute
-        assert all(kw["aggregate"] is True for kw in denied)   # never an at-once entry
+        aggregates = [kw for kw in _denied(events) if kw.get("aggregate")]
+        assert len(aggregates) <= minute + 1               # at most one aggregate per minute
         clock[0] += 60
     from reforge import server
     server._flush_cross_origin(force=True)
     denied = _denied(events)
-    assert denied[0]["same_site"] is True and denied[0]["credential"] == "session"
-    assert denied[0]["earlier"] is None
-    earlier = denied[1]["earlier"]
-    assert earlier["same_site_session"] == 100 and earlier["refused"] == 0
-    assert earlier["verified_over_cap"] == 0
-    assert {o["origin"]: o["count"] for o in earlier["same_site_origins"]} == {
-        "http://testserver:5173": 50, "http://elsewhere.test:3000": 50}
-    assert sum(kw["earlier"]["same_site_session"] for kw in denied if kw["earlier"]) == 300
+    at_once = [kw for kw in denied if not kw.get("aggregate")]
+    assert sorted(kw["origin"] for kw in at_once) == sorted(origins)   # one per origin per hour
+    assert all(kw["same_site"] is True and kw["credential"] == "session" for kw in at_once)
+    aggregates = [kw for kw in denied if kw.get("aggregate")]
+    assert aggregates[0]["same_site"] is True and aggregates[0]["earlier"] is None
+    assert sum(kw["earlier"]["same_site_session"] for kw in aggregates if kw["earlier"]) == 298
+    assert all(kw["earlier"]["verified_over_cap"] == 0 for kw in aggregates if kw["earlier"])
+    first_totals = aggregates[1]["earlier"]
+    assert first_totals["same_site_session"] == 98 and first_totals["refused"] == 0
+    assert {o["origin"]: o["count"] for o in first_totals["same_site_origins"]} == {
+        origins[0]: 49, origins[1]: 49}
     assert "session:" not in repr(denied)
 
     # The global cap is untouched by the flood: a genuine cross-site event is still at once.
@@ -515,6 +519,25 @@ def test_a_same_site_port_flood_with_a_live_session_is_aggregated_not_audited_at
     owner.post("/api/projects", json={"name": "x"}, headers={"Origin": "https://evil.example"})
     last = _denied(events)[-1]
     assert last["credential"] == "token" and "aggregate" not in last
+
+    # A new hour: one more detailed entry per origin.
+    clock[0] += 3600
+    signed_in.post("/api/projects", json={"name": "x"}, headers={"Origin": origins[0]})
+    assert [kw for kw in _denied(events) if not kw.get("aggregate")][-1]["origin"] == origins[0]
+
+
+def test_a_sibling_subdomain_session_refusal_stays_on_the_at_once_path(door, recorded):
+    """Same-site but another host (a sibling subdomain behind a tunnel): not downgraded, bounded
+    by the per-origin cap (5) and the global cap."""
+    events, _clock = recorded
+    signed_in = _session_client(door)
+    for _ in range(20):
+        signed_in.post("/api/projects", json={"name": "x"},
+                       headers={"Origin": "https://other.example.com",
+                                "Sec-Fetch-Site": "same-site"})
+    at_once = [kw for kw in _denied(events) if not kw.get("aggregate")]
+    assert len(at_once) == 5 and all("same_site" not in kw for kw in at_once)
+    assert all(kw["credential"] == "session" for kw in at_once)
 
 
 def test_same_site_is_decided_by_sec_fetch_site_or_the_origin_port():
@@ -527,7 +550,16 @@ def test_same_site_is_decided_by_sec_fetch_site_or_the_origin_port():
 
     assert server._same_site_refusal(req({"origin": "http://127.0.0.1:5173"}))
     assert server._same_site_refusal(req({"origin": "http://127.0.0.1"}))
-    assert server._same_site_refusal(req({"sec-fetch-site": "Same-Site"}))
+    assert server._same_site_refusal(req({"origin": "http://127.0.0.1:5173",
+                                          "sec-fetch-site": "Same-Site"}))
+    # Sec-Fetch-Site, when present, decides alone: cross-site is never downgraded.
+    assert not server._same_site_refusal(req({"origin": "https://127.0.0.1:8443",
+                                              "sec-fetch-site": "cross-site"}))
+    # Only another port on this host: a sibling subdomain is not matched.
+    assert not server._same_site_refusal(req({"sec-fetch-site": "same-site"}))
+    assert not server._same_site_refusal(SimpleNamespace(headers={
+        "host": "retrace.example.com", "origin": "https://other.example.com",
+        "sec-fetch-site": "same-site"}))
     assert not server._same_site_refusal(req({"origin": "https://evil.example"}))
     assert not server._same_site_refusal(req({"origin": "https://evil.example",
                                               "sec-fetch-site": "cross-site"}))
@@ -546,12 +578,39 @@ def test_only_an_ambient_credential_is_downgraded_on_a_same_site_refusal(monkeyp
     monkeypatch.setattr(server.time, "time", lambda: 6000.0)
     agg = server._CrossOriginAudit()
     for kind in ("token", "harness"):
-        notes = agg.note("http://127.0.0.1:5173", kind, same_site=True)
-        assert notes["verified"] == {"origin": "http://127.0.0.1:5173", "credential": kind}
+        for _ in range(3):
+            notes = agg.note("http://127.0.0.1:5173", kind, same_site=True)
+            assert notes["verified"] == {"origin": "http://127.0.0.1:5173", "credential": kind}
     notes = agg.note("https://evil.example", "session:abcd", same_site=False)
     assert notes["verified"] == {"origin": "https://evil.example", "credential": "session"}
+    first = agg.note("http://127.0.0.1:5173", "session:abcd", same_site=True)
+    assert first["verified"] == {"origin": "http://127.0.0.1:5173", "credential": "session",
+                                 "same_site": True}
     notes = agg.note("http://127.0.0.1:5173", "session:abcd", same_site=True)
     assert notes["verified"] is None and notes["aggregate"]["same_site"] is True
+
+
+def test_the_first_same_site_entry_per_hour_is_bounded(monkeypatch):
+    """At most `max_same_site_origins` origins get a detailed entry per hour (rotating ports
+    cannot buy unbounded at-once writes); the rest are counted. A first that misses the caps is
+    counted as same-site and keeps its origin's chance."""
+    from reforge import server
+
+    clock = [7200.0]
+    monkeypatch.setattr(server.time, "time", lambda: clock[0])
+    agg = server._CrossOriginAudit(max_same_site_origins=3, max_verified=60)
+    results = [agg.note(f"http://127.0.0.1:{5000 + i}", "session:x", same_site=True)
+               for i in range(10)]
+    assert sum(1 for r in results if r["verified"]) == 3
+    assert len(agg._same_site_seen) == 3
+    assert agg._carry["same_site_session"] == 7 and agg._carry["verified_over_cap"] == 0
+    full = server._CrossOriginAudit(max_verified=0)
+    assert full.note("http://127.0.0.1:1", "session:x", same_site=True)["verified"] is None
+    assert not full._same_site_seen and full._carry["same_site_session"] == 1
+    clock[0] -= 3600                                   # a clock step back reopens nothing
+    assert agg.note("http://127.0.0.1:9999", "session:x", same_site=True)["verified"] is None
+    clock[0] = 7200.0 + 3600
+    assert agg.note("http://127.0.0.1:5000", "session:x", same_site=True)["verified"]
 
 
 def test_one_origin_cannot_spend_the_global_cap(monkeypatch):
