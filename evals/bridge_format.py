@@ -23,6 +23,13 @@ callers rule, the marker room, the least code shown) are read from its source, n
 Tags are never fixed: `TagSource` draws them from a seeded generator, so a tape renders the same
 on every author run, and the taped host (`adapters.TapedHost`) draws fresh ones for every answer
 it serves, as the bridge does.
+
+Misses (batch 16): `miss(tool, args)` is what ReTrace's host reads when Ghidra has nothing for the
+call: the GhidraMCP 1.x plugin's reply (`PLUGIN_MISS`) mapped as the bridge maps it (`v1_failure`,
+its failure and hint tables read from its source), a failure raised as a ToolError and worded by
+FastMCP (`tool_error`), anything else the tool's ordinary answer (`listing`). A tape entry
+`miss: true` is served through it; `tests/test_eval_ghidra_misses.py` pins it to the real bridge
+through a real MCP round trip.
 """
 from __future__ import annotations
 
@@ -311,6 +318,197 @@ def callers(name: str, sites: Sequence[Tuple[str, str]], code_at: Mapping[str, s
     if len(text) > cap:
         raise FormatError("a callers answer above OUTPUT_CAP is not replicated")
     return text
+
+
+# --------------------------------------------------------------------------- misses (batch 16)
+#: What the GhidraMCP 1.x plugin replies when it has nothing for the arguments, per bridge tool:
+#: (the plugin endpoint the tool asks, the reply, `{arg}` standing for the argument as sent).
+#: Sources, as `servers/bridge_mcp_ghidra.py` reads the plugin (GhidraMCPPlugin.java 1.4):
+#: "Function not found" and the "No function found at or containing address " prefix are in the
+#: bridge's own table of the plugin's in-band failures (`_V1_FAILURES`); "No references found to
+#: function: X" is named in its module docstring as an empty result; "No functions matching 'X'"
+#: is the plugin reply `tests/test_ghidra_bridge.py` pins (written from the plugin source). The
+#: two empty replies are `ASSUMED_MISSES`. decompile_callers asks function_xrefs; string_uses
+#: asks strings with the substring as the plugin's filter.
+PLUGIN_MISS: Dict[str, Tuple[str, str]] = {
+    "ghidra__decompile_function": ("decompile", "Function not found"),
+    "ghidra__decompile_function_by_address": (
+        "decompile_function", "No function found at or containing address {address}"),
+    "ghidra__disassemble_function": (
+        "disassemble_function", "No function found at or containing address {address}"),
+    "ghidra__get_function_xrefs": ("function_xrefs", "No references found to function: {name}"),
+    "ghidra__decompile_callers": ("function_xrefs", "No references found to function: {name}"),
+    "ghidra__search_functions_by_name": ("searchFunctions", "No functions matching '{query}'"),
+    "ghidra__get_xrefs_to": ("xrefs_to", ""),
+    "ghidra__string_uses": ("strings", ""),
+}
+#: The plugin replies above that nothing in this repository states: the 1.x plugin's
+#: `paginateList` returns "" for a page with no items, and neither getXrefsTo nor
+#: listDefinedStrings has an empty-result message of its own. Pinned so that widening it is a
+#: visible change.
+ASSUMED_MISSES = {"xrefs_to": "", "strings": ""}
+#: The tools `miss` answers, the bridge's argument a miss echoes, and what the argument must look
+#: like for the replica to answer (anything else is an argument error, which it does not
+#: replicate: FastMCP's validation, the bridge's own refusal of an empty query).
+MISS_TOOLS = tuple(PLUGIN_MISS)
+_MISS_ARG = {"ghidra__decompile_function": "name",
+             "ghidra__decompile_function_by_address": "address",
+             "ghidra__disassemble_function": "address",
+             "ghidra__get_function_xrefs": "name", "ghidra__decompile_callers": "name",
+             "ghidra__search_functions_by_name": "query", "ghidra__get_xrefs_to": "address",
+             "ghidra__string_uses": "substring"}
+#: Arguments of the miss tools whose value FastMCP checks against the bridge's annotations
+#: (`Address`, `FunctionName`, the page sizes, `Offset`): (minimum, maximum) for an integer.
+_PAGES = {"ghidra__get_xrefs_to": {"limit": (1, 500), "offset": (0, 10_000_000)},
+          "ghidra__decompile_callers": {"limit": (1, 20), "offset": (0, 10_000_000)},
+          "ghidra__string_uses": {"limit": (1, 100), "offset": (0, 10_000_000)}}
+#: The text ReTrace's host reads for an MCP result with no content (`MCPHost._flatten`).
+NO_OUTPUT = "(no output)"
+
+
+def _source_values(path: Path) -> Dict[str, Any]:
+    """The module-level assignments of `path` that are literals, or literals built from string
+    names, frozensets, tuples and dicts of them (the bridge's failure and hint tables)."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    names: Dict[str, Any] = {}
+
+    def value(node: ast.AST) -> Any:
+        if isinstance(node, ast.Constant):
+            return node.value
+        if isinstance(node, ast.Name) and node.id in names:
+            return names[node.id]
+        if isinstance(node, ast.Tuple):
+            return tuple(value(e) for e in node.elts)
+        if isinstance(node, ast.Set):
+            return {value(e) for e in node.elts}
+        if isinstance(node, ast.Dict):
+            return {value(k): value(v) for k, v in zip(node.keys, node.values)}
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == "frozenset" and len(node.args) == 1 and not node.keywords):
+            return frozenset(value(node.args[0]))
+        raise ValueError(ast.dump(node)[:80])
+
+    for node in tree.body:
+        target, val = None, None
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target, val = node.targets[0], node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            target, val = node.target, node.value
+        if isinstance(target, ast.Name):
+            try:
+                names[target.id] = value(val)
+            except ValueError:
+                continue
+    return names
+
+
+def _default_hint(path: Path) -> str:
+    """The hint `_v1_failure` gives a failure its hint table does not name: the second argument
+    of its `_V1_HINTS.get(...)`."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "_v1_failure":
+            for sub in ast.walk(node):
+                if (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute)
+                        and sub.func.attr == "get" and isinstance(sub.func.value, ast.Name)
+                        and sub.func.value.id == "_V1_HINTS" and len(sub.args) == 2
+                        and isinstance(sub.args[1], ast.Constant)):
+                    return str(sub.args[1].value)
+    raise FormatError(f"{path.name}: _v1_failure has no default hint")
+
+
+@lru_cache(maxsize=1)
+def failure_tables() -> Dict[str, Any]:
+    """The bridge's `_V1_FAILURES`, `_V1_HINTS`, `_NO_PROGRAM`, `_v1_failure`'s default hint and
+    its ADDRESS_PATTERN, read from its source."""
+    found = _source_values(BRIDGE)
+    missing = [n for n in ("_V1_FAILURES", "_V1_HINTS", "_NO_PROGRAM", "ADDRESS_PATTERN")
+               if n not in found]
+    if missing:
+        raise FormatError(f"{BRIDGE.name}: cannot read {', '.join(missing)}")
+    return {"failures": found["_V1_FAILURES"], "hints": found["_V1_HINTS"],
+            "no_program": found["_NO_PROGRAM"], "default_hint": _default_hint(BRIDGE),
+            "address": re.compile(found["ADDRESS_PATTERN"])}
+
+
+def v1_failure(endpoint: str, reply: str) -> Optional[str]:
+    """`_v1_failure`: the ToolError message the bridge raises when a one-line 1.x reply is one of
+    that endpoint's failures, else None."""
+    t = failure_tables()
+    line = (reply or "").strip()
+    if not line or "\n" in line:
+        return None
+    exact, prefixes = t["failures"].get(endpoint, (frozenset(), ()))
+    if line == t["no_program"] or line in exact or (prefixes and line.startswith(prefixes)):
+        hint = t["hints"].get(line, t["default_hint"])
+        return f"Ghidra could not do '{endpoint}': {_visible(line)[:400]}. {hint}"
+    return None
+
+
+def tool_error(tool: str, message: str) -> str:
+    """What ReTrace's host reads of a ToolError the tool raised: FastMCP wraps the message
+    (`Tool.run`: "Error executing tool <name>: ...") and sends it as the error's one text."""
+    return f"Error executing tool {tool.split('__', 1)[-1]}: {message}"
+
+
+def listing(lines: Sequence[str]) -> str:
+    """What ReTrace's host reads of a tool that returned a list: one text content per element,
+    joined with newlines (`MCPHost._flatten`); no content at all reads as NO_OUTPUT."""
+    return "\n".join(lines) if lines else NO_OUTPUT
+
+
+def miss_argument(tool: str, args: Mapping[str, Any]) -> str:
+    """The argument a miss of `tool` echoes, checked as the bridge's annotations check it.
+    FormatError for arguments the replica does not answer (an argument error, not a miss)."""
+    if tool not in PLUGIN_MISS:
+        raise FormatError(f"{tool}: no miss replica")
+    key = _MISS_ARG[tool]
+    value = args.get(key)
+    if not isinstance(value, str) or not value:
+        raise FormatError(f"{tool}: `{key}` must be a non-empty string")
+    if key == "address" and not failure_tables()["address"].match(value):
+        raise FormatError(f"{tool}: {value[:40]!r} is not an address as the bridge takes one")
+    if key == "name" and tool != "ghidra__get_function_xrefs" and len(value) > 512:
+        raise FormatError(f"{tool}: a name longer than 512 characters")
+    if key == "substring" and len(value) > 200:
+        raise FormatError(f"{tool}: a substring longer than 200 characters")
+    for arg, (lo, hi) in _PAGES.get(tool, {}).items():
+        if arg in args and (isinstance(args[arg], bool) or not isinstance(args[arg], int)
+                            or not lo <= args[arg] <= hi):
+            raise FormatError(f"{tool}: `{arg}` must be an integer in {lo}-{hi}")
+    return value
+
+
+def plugin_miss(tool: str, args: Mapping[str, Any]) -> Tuple[str, str]:
+    """(endpoint, reply) of the 1.x plugin when it has nothing for `args`."""
+    value = miss_argument(tool, args)
+    endpoint, reply = PLUGIN_MISS[tool]
+    return endpoint, reply.replace("{" + _MISS_ARG[tool] + "}", value)
+
+
+def miss(tool: str, args: Mapping[str, Any], *, skipped: int = 0) -> Tuple[str, bool]:
+    """(text, is_error) ReTrace's host reads when `tool` is called with `args` and Ghidra has
+    nothing for them: no such function, no function at or containing the address, no
+    references, no match. The 1.x plugin's reply (`PLUGIN_MISS`) goes through the bridge as the
+    bridge maps it: a reply that is one of the endpoint's failures raises ToolError (an MCP tool
+    error, as FastMCP words it); anything else is the tool's ordinary answer. `skipped`: for
+    decompile_callers, the references the bridge left out as not a call (`parse_xrefs`), when
+    the function has only those. FormatError for arguments the replica does not answer."""
+    endpoint, reply = plugin_miss(tool, args)
+    failed = v1_failure(endpoint, reply)
+    if tool == CALLERS_TOOL:
+        if failed:
+            return tool_error(tool, failed), True
+        # No reference line parses: no call site, and the bridge says so in its own words.
+        return callers(args["name"], [], {}, tags=TagSource(0), skipped=skipped), False
+    if failed:
+        return tool_error(tool, failed), True
+    if tool == "ghidra__string_uses":
+        # string_uses lists the plugin's matching strings; with none it answers in its words.
+        if _v1_lines(reply):
+            raise FormatError("string_uses: a miss with matching strings is not a miss")
+        return f"No strings containing '{args['substring']}'.", False
+    return listing(_v1_lines(reply)), False
 
 
 # --------------------------------------------------------------------------- tags

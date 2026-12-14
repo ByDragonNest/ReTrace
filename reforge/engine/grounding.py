@@ -816,6 +816,11 @@ def _record_text(rec: Mapping[str, Any], ctx: Context) -> Tuple[str, bool]:
     # a truncation notice, wherever it sits (a compact cut note in the middle of an answer, a
     # capped list's marker, the host's ceiling): "12000-character ceiling" is not 0x12000.
     body = _ev.without_cut_notices(_ev.unwrap_server_block(body))
+    if complete and _ev.is_empty_answer(body):
+        # "No references found to function: X", "(no output)": the call found nothing, and the
+        # only name or address the record holds (in its text, its summary, its location) is the
+        # one the model asked about. It grounds nothing (batch 16).
+        return "", True
     return (head + "\n" + body)[:MAX_TEXT + 1000], complete
 
 
@@ -1605,9 +1610,12 @@ def check_evidence_relevant(finding: Mapping[str, Any], known: Mapping[str, Mapp
         shared = sorted(forms & facts.hexes)
         if shared:
             return _result(EVIDENCE_RELEVANT, True, f"{ref} mentions {_hexs(shared[0])}")
-        if _ev.server_of(rec) == "ghidra" and "decompil" in _ev.tool_of(rec).lower():
+        if (_ev.server_of(rec) == "ghidra" and "decompil" in _ev.tool_of(rec).lower()
+                and facts.words):
             # Decompiled C prints no addresses. A decompilation of the function whose entry is
-            # at most _FUNCTION_SPAN below the claimed address is taken to be about it.
+            # at most _FUNCTION_SPAN below the claimed address is taken to be about it. A
+            # decompile call that found nothing (no words: `record_facts` of an empty answer)
+            # holds no code and is not one.
             decompiled.append(ref)
             loc = rec.get("location") if isinstance(rec.get("location"), Mapping) else {}
             entry = _FUNC_ADDR_RE.fullmatch(str(loc.get("function") or ""))

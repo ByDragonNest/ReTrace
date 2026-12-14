@@ -312,9 +312,7 @@ calls:
       ```
   - tool: ghidra__decompile_function
     match: any
-    is_error: true
-    code: tool_error
-    text: "Ghidra could not do 'decompile': Function not found. Check the exact name with search_functions_by_name, or use decompile_function_by_address.\n"
+    miss: true
   - tool: ghidra__decompile_function_by_address
     args: {address: "0x140001000"}
     text: *c_140001000
@@ -385,7 +383,7 @@ calls:
       (checked 24 imports against ReTrace's sink catalogue; sinks: 6, input sources: 1. An import the catalogue does not list is not shown. An import is not a finding: a sink is a lead once an argument is traced to an input source; 'context, not a lead' marks APIs the engine raises no lead on.)
   - tool: ghidra__get_function_xrefs
     args: {name: "entry"}
-    text: "No references found to function: entry\n"
+    miss: true
   - tool: ghidra__get_function_xrefs
     args: {name: "FUN_140001030"}
     text: |
@@ -509,7 +507,7 @@ calls:
     text: "From 140001024 in entry [UNCONDITIONAL_CALL]\n"
   - tool: ghidra__get_xrefs_to
     args: {address: "0x140001000"}
-    text: "No references found\n"
+    miss: true
   - tool: ghidra__get_xrefs_to
     args: {address: "0x140001030"}
     text: |

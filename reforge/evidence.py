@@ -82,6 +82,47 @@ def is_failed_reply(server: str, text: str) -> bool:
     return bool(manifest and manifest.legacy_error_text) and is_transport_failure(text)
 
 
+#: What ReTrace's host reads of a call that returned no content at all (`MCPHost._flatten`).
+NO_OUTPUT = "(no output)"
+#: The Ghidra bridge's answers that say Ghidra has nothing for the arguments (batch 16), as the
+#: bundled bridge returns them (servers/bridge_mcp_ghidra.py: decompile_callers, string_uses),
+#: as it passes the GhidraMCP 1.x plugin's empty results through (function_xrefs,
+#: searchFunctions), and the plugin's "not found" failures a bridge without the ToolError
+#: contract answers as text. Each echoes the argument it was called with and nothing else:
+#: (prefix, suffix) of the whole answer.
+_EMPTY_ANSWERS = (
+    ("Function not found", None),
+    ("No function found at or containing address ", ""),
+    ("No function found at address ", ""),
+    ("No references found to function: ", ""),
+    ("No functions matching '", "'"),
+    ("No strings containing '", "'."),
+    ("No call sites found for '",
+     " Check the name with search_functions_by_name or list_imports."),
+)
+
+
+def is_empty_answer(text: str) -> bool:
+    """Whether `text`, in full, is an answer that says the tool found nothing: no output at
+    all, or one of the Ghidra bridge's "nothing for these arguments" answers (`_EMPTY_ANSWERS`).
+
+    Such an answer is a result (the call worked, and "no references" can support a rejection),
+    but the only name or address in it is the one the model asked about: the grounded review
+    must not read it as the target naming that function (`engine.grounding.record_facts`), or
+    "No references found to function: X" would ground a claim about X. Linear: a strip and
+    prefix/suffix checks."""
+    s = (text or "").strip()
+    if not s or s == NO_OUTPUT:
+        return True
+    for prefix, suffix in _EMPTY_ANSWERS:
+        if suffix is None:
+            if s == prefix:
+                return True
+        elif s.startswith(prefix) and s.endswith(suffix) and len(s) > len(prefix):
+            return True
+    return False
+
+
 def _as_json(text: str) -> Optional[Dict[str, Any]]:
     import json
     try:

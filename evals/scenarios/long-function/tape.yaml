@@ -2184,7 +2184,7 @@ calls:
       ```
   - tool: ghidra__decompile_function
     match: any
-    text: "Error: function not found"
+    miss: true
   - {tool: ghidra__decompile_function_by_address, args: {address: "0x140001000"}, text: *entry}
   - {tool: ghidra__decompile_function_by_address, args: {address: "0x140001040"}, text: *main}
   - {tool: ghidra__decompile_function_by_address, args: {address: "0x140001200"}, text: *load_config}
@@ -2196,7 +2196,8 @@ calls:
   - {tool: ghidra__decompile_function_by_address, args: {address: "0x140006000"}, text: *dump_stats}
   - tool: ghidra__decompile_function_by_address
     match: any
-    text: "Error: no function at this address"
+    outside: ["0x140001000", "0x140007000"]
+    miss: true
   - tool: ghidra__list_imports
     match: any
     text: |
@@ -2218,4 +2219,4 @@ calls:
       From 140005014 in format_header [UNCONDITIONAL_CALL]
   - tool: ghidra__get_function_xrefs
     match: any
-    text: "No references found"
+    miss: true
