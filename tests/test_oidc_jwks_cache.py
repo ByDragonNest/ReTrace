@@ -503,8 +503,9 @@ def test_the_workstation_profile_may_use_an_explicit_http_jwks_url(monkeypatch):
     seen = []
 
     class _Keys:
-        def __init__(self, url):
+        def __init__(self, url, lifespan=None):
             seen.append(url)
+            self.lifespan = float(lifespan)
 
         def signing_key(self, kid, allow_fetch=True):
             raise idp.IdentityProviderUnavailable("stop here (test)")
@@ -552,3 +553,62 @@ def test_the_503_body_does_not_echo_the_provider_detail(monkeypatch, tmp_path):
     assert r.status_code == 503, r.status_code
     assert "idp.internal.test" not in r.text and "secret-detail" not in r.text
     assert "identity_provider_unavailable" in r.text
+
+
+# ------------------------------------------------------------------------- oidc_jwks_ttl_s (batch 14)
+def test_a_withdrawn_key_stops_working_after_the_configured_lifetime(fetch):
+    """A key the provider withdraws stays trusted until the cached set expires: revoking a key
+    already cached needs a refetch. `oidc_jwks_ttl_s` sets how soon that refetch happens."""
+    token = _token(_KEY_A, "a")
+    verify = lambda: idp.validate_bearer(token, issuer=ISSUER, audience=AUD,  # noqa: E731
+                                         jwks_url=JWKS, jwks_ttl_s=30)
+    assert verify()["sub"] == "alice" and fetch.calls == 1
+    fetch.keys = [_jwk(_KEY_B, "b")]                       # the provider withdraws key "a"
+    fetch.clock[0] += 29
+    assert verify()["sub"] == "alice", "still cached: no refetch inside the lifetime"
+    assert fetch.calls == 1
+    fetch.clock[0] += 2                                    # past the lifetime (PyJWT: strictly)
+    with pytest.raises(idp.AuthenticationError):
+        verify()
+    assert fetch.calls == 2, "the expired set was fetched again and no longer has the key"
+
+
+def test_the_default_lifetime_is_unchanged(fetch):
+    token = _token(_KEY_A, "a")
+    _verify(token)
+    fetch.keys = [_jwk(_KEY_B, "b")]
+    fetch.clock[0] += idp.JWKS_LIFESPAN_S - 1
+    assert _verify(token)["sub"] == "alice" and fetch.calls == 1
+    assert idp.JWKS_LIFESPAN_S == 300.0
+
+
+def test_a_shortened_lifetime_applies_to_a_set_already_cached(fetch):
+    """The entry made under 300 s is replaced when the lifetime changes, so a key withdrawn
+    meanwhile is not trusted for the rest of the old lifetime."""
+    token = _token(_KEY_A, "a")
+    _verify(token)
+    fetch.keys = [_jwk(_KEY_B, "b")]
+    fetch.clock[0] += 60
+    with pytest.raises(idp.AuthenticationError):
+        idp.validate_bearer(token, issuer=ISSUER, audience=AUD, jwks_url=JWKS, jwks_ttl_s=30)
+    assert fetch.calls == 2
+
+
+@pytest.mark.parametrize("value,expected", [
+    (None, 300.0), (30, 30.0), (3600, 3600.0), ("120", 120.0), (29, 30.0), (3601, 30.0),
+    (0, 30.0), (-5, 30.0), ("soon", 30.0), (True, 30.0), (float("nan"), 30.0)])
+def test_the_lifetime_is_bounded_where_it_is_used(value, expected):
+    assert idp.jwks_lifespan(value) == expected
+
+
+def test_resolve_passes_the_configured_lifetime(fetch):
+    from types import SimpleNamespace
+
+    cfg = SimpleNamespace(DEPLOYMENT_PROFILE="team", IDENTITY_PROVIDER="oidc_bearer",
+                          OIDC_ISSUER=ISSUER, OIDC_AUDIENCE=AUD, OIDC_JWKS_URL=JWKS,
+                          OIDC_ROLES_CLAIM="roles", OIDC_ROLE_MAP={}, OIDC_DEFAULT_ROLE="",
+                          OIDC_JWKS_TTL_S=45)
+    req = SimpleNamespace(headers={"authorization": "Bearer " + _token(_KEY_A, "a")})
+    idp.resolve(req, cfg)
+    with idp._cache_lock:
+        assert [e.lifespan for e in idp._key_sets.values()] == [45.0]

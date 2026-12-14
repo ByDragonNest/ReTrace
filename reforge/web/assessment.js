@@ -7,7 +7,8 @@
    than no dashboard at all.
 
    Depends on globals defined by app.js: $, esc, api, apiErrorText, apiErrorHtml, switchTab,
-   sessionId, sendPromptSafe, fmtBytes, downloadText, generateReport, runPlaybook.
+   sessionId, sendPromptSafe, fmtBytes, downloadText, generateReport, runPlaybook,
+   exportGraphArtifact, downloadApi.
    ================================================================ */
 
 /* ---------- shared formatting ---------- */
@@ -1049,13 +1050,13 @@ function renderReports(snap, ready, readyError) {
     b.onclick = () => exportReport(b.dataset.reportFmt, b);
   });
   const sarif = $("#rcSarif");
-  if (sarif) sarif.onclick = () => window.open(`/api/projects/${sessionId}/export/sarif`, "_blank");
+  if (sarif) sarif.onclick = () => exportGraphArtifact("sarif");
   const cdx = $("#rcCdx");
-  if (cdx) cdx.onclick = () => window.open(`/api/projects/${sessionId}/export/cyclonedx`, "_blank");
+  if (cdx) cdx.onclick = () => exportGraphArtifact("cyclonedx");
   const raw = $("#rcRaw");
   if (raw) raw.onclick = () => exportRaw();
   const tpl = $("#rcTemplate");
-  if (tpl) tpl.onclick = () => window.open("/api/report/template", "_blank");
+  if (tpl) tpl.onclick = () => downloadApi("/api/report/template", "template_report.md");
 }
 
 /* Export a report in the requested format. Generates the Markdown first when needed, so the

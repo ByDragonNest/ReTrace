@@ -101,7 +101,13 @@ def test_a_refused_send_is_shown_and_resets():
 
 
 def test_the_stream_resyncs_on_reconnect():
-    assert "evSource.onopen" in APP and "resyncTurnState" in APP
+    """The stream is read through `openEventStream` (batch 14: `fetch`, so it carries the
+    session check value), whose `onopen` fires on the first connection and on every reconnect
+    (executed in tests/test_spa_stream_owner_bucket.py)."""
+    connect = APP[APP.index("function connect("):APP.index("\n}\n", APP.index("function connect("))]
+    assert "openEventStream(" in connect and "onopen: ()=>resyncTurnState(id)" in connect
+    stream = APP[APP.index("function openEventStream("):APP.index("function connect(")]
+    assert "handlers.onopen()" in stream
     assert "p.busy" in APP
 
 

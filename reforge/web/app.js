@@ -715,13 +715,93 @@ async function resyncTurnState(id){
     reconcilePending(p.pending, !!p.busy);
   }catch(e){ /* the next event will tell */ }
 }
+/* The project's event stream (server-sent events), read through the wrapped `fetch` rather than
+ * `EventSource`. EventSource cannot send a header, so the stream went without this tab's session
+ * check value (`X-Retrace-Session`); over plain HTTP on a LAN address, where browsers send no
+ * `Sec-Fetch-Site`, the server then could not tell it from a hostile page's GET carrying the
+ * ambient cookie, and drew it from the foreign rate bucket, which such a page can spend
+ * (server._origin_class). Through `fetch` it carries the check value like every other call, so it
+ * stays in this tab's own bucket. A foreign page gains nothing: it cannot read the check value
+ * (sessionStorage is per origin) and cannot set the header without a CORS request, which carries
+ * its Origin.
+ *
+ * Same contract as EventSource for its callers: `onmessage({data})` per event, `onopen()` on the
+ * first connection and on every reconnect, `close()`. A dropped connection or a 5xx/429 is
+ * retried with backoff (1 s doubling to 30 s, plus up to 25% jitter; a 429's `Retry-After`, in
+ * seconds and at most 5 minutes, when longer); 401, 403 and 404 end the stream, as EventSource
+ * ends on any non-200 answer (the fetch wrapper shows the sign-in banner for 401). The frame
+ * boundary is searched only in what arrived since the last search, and more than
+ * STREAM_MAX_PENDING characters without one aborts the connection (then the backoff): a server
+ * or proxy that never ends a frame cannot grow the buffer without bound. */
+const STREAM_MAX_PENDING = 8 * 1024 * 1024;
+function streamRetryDelay(base, status, retryAfter){
+  let wait = base + Math.floor(Math.random() * base * 0.25);
+  if(status === 429 && retryAfter){
+    const secs = Number(retryAfter);
+    if(Number.isFinite(secs) && secs > 0) wait = Math.max(wait, Math.min(secs, 300) * 1000);
+  }
+  return wait;
+}
+function openEventStream(url, handlers){
+  const ctl = {closed: false, _abort: null,
+    close(){ this.closed = true; if(this._abort) try{ this._abort.abort(); }catch(e){} }};
+  const dispatch = (block) => {
+    const data = [];
+    for(const line of block.split("\n")){
+      if(line.startsWith("data:")) data.push(line.slice(line.startsWith("data: ") ? 6 : 5));
+    }
+    if(!data.length || ctl.closed || !handlers.onmessage) return;
+    try{ handlers.onmessage({data: data.join("\n")}); }catch(e){ /* one bad event never ends the stream */ }
+  };
+  (async () => {
+    let delay = 1000;
+    while(!ctl.closed){
+      const ac = (typeof AbortController === "function") ? new AbortController() : null;
+      ctl._abort = ac;
+      let status = 0, retryAfter = "";
+      try{
+        const r = await fetch(url, {headers: {"Accept": "text/event-stream"}, cache: "no-store",
+                                    signal: ac ? ac.signal : undefined});
+        status = r.status;
+        retryAfter = (r.headers && r.headers.get("Retry-After")) || "";
+        if(r.ok && r.body && !ctl.closed){
+          delay = 1000;
+          if(handlers.onopen) try{ handlers.onopen(); }catch(e){}
+          const reader = r.body.getReader();
+          const dec = new TextDecoder();
+          let buf = "", scanned = 0;
+          for(;;){
+            const {value, done} = await reader.read();
+            if(done || ctl.closed) break;
+            buf += dec.decode(value, {stream: true}).replace(/\r\n/g, "\n");
+            let i;
+            // From one before the old end: a boundary may straddle two chunks.
+            while((i = buf.indexOf("\n\n", Math.max(0, scanned - 1))) !== -1){
+              dispatch(buf.slice(0, i)); buf = buf.slice(i + 2); scanned = 0;
+            }
+            scanned = buf.length;
+            if(buf.length > STREAM_MAX_PENDING){ status = -1; break; }   // no frame end: abort
+          }
+          try{ reader.cancel(); }catch(e){}
+          if(status === -1 && ac) try{ ac.abort(); }catch(e){}
+        }
+      }catch(e){ /* no answer, or the stream broke: retried below */ }
+      if(ctl.closed) return;
+      if(status === 401 || status === 403 || status === 404){ ctl.closed = true; return; }
+      await new Promise((res) => setTimeout(res, streamRetryDelay(delay, status, retryAfter)));
+      delay = Math.min(delay * 2, 30000);
+    }
+  })();
+  return ctl;
+}
 function connect(id){
   if(evSource) evSource.close();
-  evSource = new EventSource(`/api/stream/${id}`);
-  evSource.onmessage = (m)=>handle(JSON.parse(m.data));
-  // Fires on the first connection and on every automatic reconnect (server restarted, network
-  // blip). The server's view of "is a turn running" wins over whatever the bar was showing.
-  evSource.onopen = ()=>resyncTurnState(id);
+  evSource = openEventStream(`/api/stream/${id}`, {
+    onmessage: (m)=>handle(JSON.parse(m.data)),
+    // Fires on the first connection and on every reconnect (server restarted, network blip).
+    // The server's view of "is a turn running" wins over whatever the bar was showing.
+    onopen: ()=>resyncTurnState(id),
+  });
 }
 
 /* ---------- chat rendering ---------- */
@@ -1850,6 +1930,20 @@ async function exportGraphArtifact(kind){
     if(!r.ok){ alert("Export failed."); return; }
     downloadJson(await r.json(), kind==="sarif"?`reforge_findings.sarif.json`:`reforge_sbom.cdx.json`);
   }catch(e){ alert("Network error during the export."); }
+}
+/* Download an API GET answer as a file, through the wrapped `fetch` so the request carries this
+   tab's session check value. `window.open(url)` sent none: over plain HTTP on a LAN address it
+   drew from the foreign rate bucket a hostile page can spend (see openEventStream). The file is
+   always saved as `name`, the caller's: a name taken from the answer could carry bidi or control
+   characters or a misleading extension. */
+async function downloadApi(path, name){
+  try{
+    const r=await fetch(path);
+    if(!r.ok){ alert("Download failed."); return; }
+    const blob=await r.blob(); const url=URL.createObjectURL(blob);
+    const a=document.createElement("a"); a.href=url; a.download=name;
+    document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
+  }catch(e){ alert("Network error during the download."); }
 }
 {const a=$("#exportSarif"); if(a) a.addEventListener("click",()=>exportGraphArtifact("sarif"));
  const b=$("#exportCdx"); if(b) b.addEventListener("click",()=>exportGraphArtifact("cyclonedx"));}
