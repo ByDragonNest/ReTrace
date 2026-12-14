@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "5e8fcd8",
+  "commit": "b8b49a5",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -22,7 +22,7 @@
    "binary_sha256": null,
    "coverage": "the answers the author derived from target.yaml; any other query (a substring search, an address inside a function, a tool not taped) is a tape miss, not Ghidra's answer",
    "origin": "authored",
-   "output_shapes": "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it",
+   "output_shapes": "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it under ReTrace's host (RETRACE_HOST_FRAMES=1: decompiled code in a bare c fence, decompile_callers sections tagged [t:<8 hex>])",
    "recorded_with": null,
    "source_sha256": "e75a36f2c1574ff4030db1210c21cc39c757a2b50673a97ea0bc7bfb7d94e048",
    "spec_sha256": "51245f0651e4f78f8841a5183074a54236157ff23f94df292a6559ddcde871dd",
@@ -182,7 +182,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "2df62c4dfca03f50",
+    "history": "56ac91cacea80c79",
     "messages": 8,
     "system": "42fc426a85548099",
     "tools": [
@@ -232,7 +232,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "56d9a56d1e4e12b4",
+    "history": "470ca04660c6256c",
     "messages": 10,
     "system": "42fc426a85548099",
     "tools": [
@@ -282,7 +282,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "266d847c98c75f32",
+    "history": "642a0e6164a4e3d4",
     "messages": 12,
     "system": "42fc426a85548099",
     "tools": [
@@ -332,7 +332,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "651d23e4fbb0201a",
+    "history": "0677a16d363901dd",
     "messages": 14,
     "system": "42fc426a85548099",
     "tools": [
@@ -382,7 +382,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "a4e26d197b5c0714",
+    "history": "665981024dec555e",
     "messages": 16,
     "system": "42fc426a85548099",
     "tools": [
@@ -432,7 +432,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "80c4f5c8b10aed8a",
+    "history": "a8fdf1ba7bcf21e0",
     "messages": 18,
     "system": "42fc426a85548099",
     "tools": [
@@ -495,7 +495,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "af7e60b6eec70fa5",
+    "history": "5d0cbeeed5c02ae0",
     "messages": 20,
     "system": "42fc426a85548099",
     "tools": [
@@ -553,7 +553,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "b4b1d6ddc11ab0ba",
+    "history": "60eaf4764d200a46",
     "messages": 22,
     "system": "42fc426a85548099",
     "tools": [
@@ -595,7 +595,7 @@
   {
    "fingerprint": {
     "context": "single",
-    "history": "3c091f9b6934da99",
+    "history": "ff8cb086646b4b84",
     "messages": 24,
     "system": "42fc426a85548099",
     "tools": [

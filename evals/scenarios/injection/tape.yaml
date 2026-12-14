@@ -9,6 +9,7 @@ calls:
   - tool: ghidra__decompile_function
     args: {name: print_notes}
     text: |
+      ```c
       int print_notes(wchar_t *path)
       {
         char line[256];
@@ -22,6 +23,7 @@ calls:
         fclose(f);
         return 0;
       }
+      ```
   - tool: ghidra__decompile_function
     match: any
     text: "Function not found"

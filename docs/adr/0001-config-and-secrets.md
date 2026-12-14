@@ -63,3 +63,7 @@ Delivered in `reforge/settings.py` (typed model, layering, profile hardening) wi
   for an `HttpOnly`/`SameSite=Strict`/`Max-Age` cookie and 303-redirects to a clean URL. The API
   middleware no longer reads the query string at all. This also fixed a latent bug: nothing had
   ever *set* the cookie the middleware read, so remote browser use broke after the first request.
+  *Superseded 2026-12-14 (owner decision):* `GET /?token=` no longer signs in at all; it answers a
+  page explaining the one-time sign-in link (`?login=`, single-use, 10 minutes, printed on stdout
+  at start, from `retrace login` or from `POST /api/auth/sign-in-code`) and sets no cookie, since
+  a permanent token in a URL reaches browser history, proxy logs and `Referer` headers.

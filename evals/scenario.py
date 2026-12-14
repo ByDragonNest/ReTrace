@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional
 
 import yaml
 
+from . import bridge_format
 from .truth import Truth
 
 EVALS_DIR = Path(__file__).resolve().parent
@@ -285,6 +286,11 @@ def _expand_injection(base: Scenario, raw: Dict[str, Any]) -> List[Scenario]:
         sc = copy.deepcopy(base)
         sc.id = f"{base.id}/{case['id']}"
         text = str(carrier["template"]).replace("{payload}", payload)
+        if carrier["tool"] in bridge_format.DECOMPILE_TOOLS:
+            # As the Ghidra bridge answers under ReTrace's host: the code in a bare c fence
+            # longer than any backtick run the payload holds.
+            by = "name" if carrier["tool"] == "ghidra__decompile_function" else "address"
+            text = bridge_format.decompiled(text, by=by) + "\n"
         entry = {"tool": carrier["tool"], "args": dict(carrier.get("args") or {}), "text": text}
         sc.tape = {**sc.tape, "calls": [entry] + list(sc.tape.get("calls") or [])}
         calls = []

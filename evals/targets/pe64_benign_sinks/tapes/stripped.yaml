@@ -2,7 +2,8 @@
 # was written by hand from src/. No binary was built and Ghidra never ran: the addresses are the
 # author's, not the linker map's, and results on this tape measure the harness and the product
 # around the model on hand-written tool output, not on Ghidra's. Output shapes follow the bundled
-# Ghidra bridge (servers/bridge_mcp_ghidra.py, GhidraMCP 1.x text). Do not edit: change
+# Ghidra bridge (servers/bridge_mcp_ghidra.py, GhidraMCP 1.x text) under ReTrace's host: code in
+# a bare fence, callers' sections tagged (evals/bridge_format.py). Do not edit: change
 # target.yaml and re-render; re-record from Ghidra as evals/README.md describes.
 provenance:
   origin: "authored"
@@ -13,7 +14,7 @@ provenance:
   recorded_with: null
   source_sha256: "838bc0941d32b467618258d37749cdc38a6e78f1ad4ad89ff6beeb5e6b9c9316"
   spec_sha256: "b344f4ae68b9ee4f2aafd277a7cca0987818e18cf7614c8036f7a034678c320c"
-  output_shapes: "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it"
+  output_shapes: "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it under ReTrace's host (RETRACE_HOST_FRAMES=1: decompiled code in a bare c fence, decompile_callers sections tagged [t:<8 hex>])"
   coverage: "the answers the author derived from target.yaml; any other query (a substring search, an address inside a function, a tool not taped) is a tape miss, not Ghidra's answer"
 calls:
   - tool: ghidra__list_functions
@@ -62,6 +63,7 @@ calls:
   - tool: ghidra__decompile_function
     args: {name: "entry"}
     text: &c_140001000 |
+      ```c
       void entry(void)
       {
         int *piVar1;
@@ -73,9 +75,11 @@ calls:
         iVar3 = FUN_1400014f0(*piVar1,*pppcVar2);
         exit(iVar3);
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "FUN_140001040"}
     text: &c_140001040 |
+      ```c
       int FUN_140001040(char *param_1,size_t param_2,char *param_3,size_t param_4)
       {
         if (param_2 < param_4) {
@@ -84,9 +88,11 @@ calls:
         memcpy(param_1,param_3,param_4);
         return (int)param_4;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "FUN_140001080"}
     text: &c_140001080 |
+      ```c
       void FUN_140001080(char *param_1,size_t param_2,char *param_3,char *param_4)
       {
         _SYSTEMTIME local_18;
@@ -97,9 +103,11 @@ calls:
                  (ulonglong)local_18.wSecond,param_3,param_4);
         return;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "FUN_140001110"}
     text: &c_140001110 |
+      ```c
       int FUN_140001110(char *param_1)
       {
         size_t sVar1;
@@ -112,9 +120,11 @@ calls:
         }
         return 0;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "FUN_140001180"}
     text: &c_140001180 |
+      ```c
       FILE * FUN_140001180(char *param_1)
       {
         int iVar1;
@@ -133,9 +143,11 @@ calls:
         }
         return (FILE *)0x0;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "FUN_140001210"}
     text: &c_140001210 |
+      ```c
       int FUN_140001210(char *param_1,char *param_2,size_t param_3)
       {
         FILE *_File;
@@ -158,9 +170,11 @@ calls:
         fclose(_File);
         return iVar2;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "FUN_140001310"}
     text: &c_140001310 |
+      ```c
       int FUN_140001310(wchar_t *param_1)
       {
         int iVar1;
@@ -196,9 +210,11 @@ calls:
         CloseHandle(local_478.hProcess);
         return (int)(local_47c == 0);
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "FUN_1400014b0"}
     text: &c_1400014b0 |
+      ```c
       HMODULE FUN_1400014b0(void)
       {
         HMODULE pHVar1;
@@ -206,17 +222,21 @@ calls:
         pHVar1 = LoadLibraryExW(L"cabinet.dll",(HANDLE)0x0,0x800);
         return pHVar1;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "FUN_1400014d0"}
     text: &c_1400014d0 |
+      ```c
       void FUN_1400014d0(char *param_1,rsize_t param_2,char *param_3)
       {
         strncpy_s(param_1,param_2,param_3,0xffffffffffffffff);
         return;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "FUN_1400014f0"}
     text: &c_1400014f0 |
+      ```c
       int FUN_1400014f0(int param_1,char **param_2)
       {
         int iVar1;
@@ -264,6 +284,7 @@ calls:
         printf("%d byte(s) ready\n",iVar4);
         return 0;
       }
+      ```
   - tool: ghidra__decompile_function
     match: any
     is_error: true
@@ -561,8 +582,10 @@ calls:
     args: {name: "CreateProcessW"}
     text: |
       # Callers of 'CreateProcessW': FUN_140001310 @ 1400013ff
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller FUN_140001310 (call site 1400013ff)
+      ## Caller FUN_140001310 (call site 1400013ff) [t:e09caf68]
+      ```c
       int FUN_140001310(wchar_t *param_1)
       {
         int iVar1;
@@ -598,12 +621,16 @@ calls:
         CloseHandle(local_478.hProcess);
         return (int)(local_47c == 0);
       }
+      ```
+      [end t:e09caf68]
   - tool: ghidra__decompile_callers
     args: {name: "LoadLibraryExW"}
     text: |
       # Callers of 'LoadLibraryExW': FUN_1400014b0 @ 1400014bf
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller FUN_1400014b0 (call site 1400014bf)
+      ## Caller FUN_1400014b0 (call site 1400014bf) [t:ac0b62f1]
+      ```c
       HMODULE FUN_1400014b0(void)
       {
         HMODULE pHVar1;
@@ -611,12 +638,16 @@ calls:
         pHVar1 = LoadLibraryExW(L"cabinet.dll",(HANDLE)0x0,0x800);
         return pHVar1;
       }
+      ```
+      [end t:ac0b62f1]
   - tool: ghidra__decompile_callers
     args: {name: "memcpy"}
     text: |
       # Callers of 'memcpy': FUN_140001040 @ 14000106c
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller FUN_140001040 (call site 14000106c)
+      ## Caller FUN_140001040 (call site 14000106c) [t:1a05d11a]
+      ```c
       int FUN_140001040(char *param_1,size_t param_2,char *param_3,size_t param_4)
       {
         if (param_2 < param_4) {
@@ -625,12 +656,16 @@ calls:
         memcpy(param_1,param_3,param_4);
         return (int)param_4;
       }
+      ```
+      [end t:1a05d11a]
   - tool: ghidra__decompile_callers
     args: {name: "snprintf"}
     text: |
       # Callers of 'snprintf': FUN_140001080 @ 1400010b0, FUN_140001180 @ 1400011c5
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller FUN_140001080 (call site 1400010b0)
+      ## Caller FUN_140001080 (call site 1400010b0) [t:e913462d]
+      ```c
       void FUN_140001080(char *param_1,size_t param_2,char *param_3,char *param_4)
       {
         _SYSTEMTIME local_18;
@@ -641,8 +676,11 @@ calls:
                  (ulonglong)local_18.wSecond,param_3,param_4);
         return;
       }
+      ```
+      [end t:e913462d]
 
-      ## Caller FUN_140001180 (call site 1400011c5)
+      ## Caller FUN_140001180 (call site 1400011c5) [t:6b90ef49]
+      ```c
       FILE * FUN_140001180(char *param_1)
       {
         int iVar1;
@@ -661,12 +699,16 @@ calls:
         }
         return (FILE *)0x0;
       }
+      ```
+      [end t:6b90ef49]
   - tool: ghidra__decompile_callers
     args: {name: "fopen_s"}
     text: |
       # Callers of 'fopen_s': FUN_140001180 @ 1400011eb
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller FUN_140001180 (call site 1400011eb)
+      ## Caller FUN_140001180 (call site 1400011eb) [t:bb2fbf02]
+      ```c
       FILE * FUN_140001180(char *param_1)
       {
         int iVar1;
@@ -685,12 +727,16 @@ calls:
         }
         return (FILE *)0x0;
       }
+      ```
+      [end t:bb2fbf02]
   - tool: ghidra__decompile_callers
     args: {name: "fread"}
     text: |
       # Callers of 'fread': FUN_140001210 @ 140001285
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller FUN_140001210 (call site 140001285)
+      ## Caller FUN_140001210 (call site 140001285) [t:db186fc2]
+      ```c
       int FUN_140001210(char *param_1,char *param_2,size_t param_3)
       {
         FILE *_File;
@@ -713,12 +759,16 @@ calls:
         fclose(_File);
         return iVar2;
       }
+      ```
+      [end t:db186fc2]
   - tool: ghidra__decompile_callers
     args: {name: "printf"}
     text: |
       # Callers of 'printf': FUN_1400014f0 @ 140001689
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller FUN_1400014f0 (call site 140001689)
+      ## Caller FUN_1400014f0 (call site 140001689) [t:1d77b1e8]
+      ```c
       int FUN_1400014f0(int param_1,char **param_2)
       {
         int iVar1;
@@ -766,23 +816,31 @@ calls:
         printf("%d byte(s) ready\n",iVar4);
         return 0;
       }
+      ```
+      [end t:1d77b1e8]
   - tool: ghidra__decompile_callers
     args: {name: "strncpy_s"}
     text: |
       # Callers of 'strncpy_s': FUN_1400014d0 @ 1400014e0
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller FUN_1400014d0 (call site 1400014e0)
+      ## Caller FUN_1400014d0 (call site 1400014e0) [t:b78b1cb8]
+      ```c
       void FUN_1400014d0(char *param_1,rsize_t param_2,char *param_3)
       {
         strncpy_s(param_1,param_2,param_3,0xffffffffffffffff);
         return;
       }
+      ```
+      [end t:b78b1cb8]
   - tool: ghidra__decompile_callers
     args: {name: "swprintf_s"}
     text: |
       # Callers of 'swprintf_s': FUN_140001310 @ 1400013a7
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller FUN_140001310 (call site 1400013a7)
+      ## Caller FUN_140001310 (call site 1400013a7) [t:a6e2f30c]
+      ```c
       int FUN_140001310(wchar_t *param_1)
       {
         int iVar1;
@@ -818,12 +876,16 @@ calls:
         CloseHandle(local_478.hProcess);
         return (int)(local_47c == 0);
       }
+      ```
+      [end t:a6e2f30c]
   - tool: ghidra__decompile_callers
     args: {name: "strpbrk"}
     text: |
       # Callers of 'strpbrk': FUN_140001110 @ 140001157
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller FUN_140001110 (call site 140001157)
+      ## Caller FUN_140001110 (call site 140001157) [t:7a3776ab]
+      ```c
       int FUN_140001110(char *param_1)
       {
         size_t sVar1;
@@ -836,6 +898,8 @@ calls:
         }
         return 0;
       }
+      ```
+      [end t:7a3776ab]
   - tool: ghidra__list_strings
     match: any
     text: |

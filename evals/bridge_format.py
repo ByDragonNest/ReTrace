@@ -1,0 +1,468 @@
+"""The Ghidra bridge's answer shapes for decompiled code, as taped (batch 12).
+
+Under ReTrace's host (`RETRACE_HOST_FRAMES=1`, set by `reforge/mcp_host.py` for the bundled
+servers) `servers/bridge_mcp_ghidra.py` answers:
+
+* `decompile_function` / `decompile_function_by_address`: the code in a bare backtick fence with a
+  `c` info string, the fence longer than any backtick run in the code (`_contract.fence`). A
+  function larger than one answer (OUTPUT_CAP) is cut at a line end, the fence closed, and the
+  shared truncation marker follows it.
+* `decompile_callers`: a header naming the callers, the callers rule, a blank line, a paging
+  marker when more callers exist, then per caller `## Caller <name> (call site <addr>)
+  [t:<8 hex>]`, the caller's fenced code and `[end t:<8 hex>]`, the tag drawn after the code
+  exists so the code cannot carry it.
+
+The bridge cannot be imported here: it needs the MCP SDK and `requests` at import time, and the
+corpus, the scenario loader and the long-function renderer stay standard-library only (they run
+at discovery). So this module REPLICATES the bridge's compact formatting as pure functions, and
+`tests/test_eval_bridge_format.py` pins it: it runs the real bridge tools (a fake 1.x plugin
+answering, `RETRACE_HOST_FRAMES=1`, the same tag source) on the same inputs, and on every taped
+decompile and callers answer, and requires the same text. The bridge's constants (OUTPUT_CAP, the
+callers rule, the marker room, the least code shown) are read from its source, not copied.
+
+Tags are never fixed: `TagSource` draws them from a seeded generator, so a tape renders the same
+on every author run, and the taped host (`adapters.TapedHost`) draws fresh ones for every answer
+it serves, as the bridge does.
+"""
+from __future__ import annotations
+
+import ast
+import hashlib
+import random
+import re
+import unicodedata
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SERVERS = REPO_ROOT / "servers"
+BRIDGE = SERVERS / "bridge_mcp_ghidra.py"
+CONTRACT = SERVERS / "_contract.py"
+OUT = SERVERS / "_out.py"
+
+#: The tools whose answers this module shapes.
+DECOMPILE_TOOLS = ("ghidra__decompile_function", "ghidra__decompile_function_by_address")
+CALLERS_TOOL = "ghidra__decompile_callers"
+
+
+class FormatError(ValueError):
+    """Input the bridge would not answer this way (or that this replica does not cover)."""
+
+
+# --------------------------------------------------------------------------- the bridge's constants
+def _constants(path: Path, names: Sequence[str]) -> Dict[str, Any]:
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    found: Dict[str, Any] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name) and t.id in names:
+                    found[t.id] = ast.literal_eval(node.value)
+    missing = [n for n in names if n not in found]
+    if missing:
+        raise FormatError(f"{path.name} defines no {', '.join(missing)}")
+    return found
+
+
+@lru_cache(maxsize=1)
+def constants() -> Dict[str, Any]:
+    """OUTPUT_CAP, _CALLERS_MARKER_ROOM, _MIN_CODE_SHOWN, CALLERS_RULE and decompile_callers'
+    default `limit` (CALLERS_LIMIT) of the bridge, NAME_CAP of the contract and the truncation
+    MARKER of servers/_out.py, read from their source."""
+    out = _constants(BRIDGE, ("OUTPUT_CAP", "_CALLERS_MARKER_ROOM", "_MIN_CODE_SHOWN",
+                              "CALLERS_RULE"))
+    out.update(_constants(CONTRACT, ("NAME_CAP",)))
+    out.update(_constants(OUT, ("MARKER",)))
+    out["CALLERS_LIMIT"] = _default(BRIDGE, "decompile_callers", "limit")
+    return out
+
+
+def _default(path: Path, function: str, arg: str) -> Any:
+    """The default value of `arg` in `function`'s signature in `path`."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == function:
+            args = node.args.args
+            defaults = dict(zip([a.arg for a in args[len(args) - len(node.args.defaults):]],
+                                node.args.defaults))
+            if arg in defaults:
+                return ast.literal_eval(defaults[arg])
+    raise FormatError(f"{path.name}: {function} has no default for {arg}")
+
+
+# --------------------------------------------------------------------------- servers/_contract.py
+_HIDDEN = ("Cc", "Cf", "Zl", "Zp", "Co", "Cn")
+_HIDDEN_CHARS = frozenset("\u034f\u115f\u1160\u3164\uffa0\u2800")
+_HIDDEN_RANGES = ((0xFE00, 0xFE0F), (0xE0100, 0xE01EF))
+_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~]"
+                   r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[ -~]?")
+_BACKTICKS = re.compile(r"`+")
+_LANG = re.compile(r"[A-Za-z0-9_+.-]{1,20}")
+
+
+def is_hidden(ch: str) -> bool:
+    if ch in _HIDDEN_CHARS:
+        return True
+    code = ord(ch)
+    if any(lo <= code <= hi for lo, hi in _HIDDEN_RANGES):
+        return True
+    return unicodedata.category(ch) in _HIDDEN
+
+
+def one_line(value: Any, cap: Optional[int] = None) -> str:
+    text = str(value)
+    if cap is not None and len(text) > cap:
+        text = text[:cap] + "\u2026"
+    if text.isascii() and text.isprintable():
+        return text
+    out = []
+    for ch in text:
+        if ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif is_hidden(ch):
+            out.append(f"\\u{ord(ch):04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def untrusted_text(value: Any) -> str:
+    text = _ANSI.sub("", str(value).replace("\r\n", "\n"))
+    if text.isascii() and text.replace("\n", "").replace("\t", "").isprintable():
+        return text
+    out = []
+    for ch in text:
+        if ch in "\n\t":
+            out.append(ch)
+        elif ch == "\r":
+            out.append("\\r")
+        elif is_hidden(ch):
+            out.append(f"\\x{ord(ch):02x}" if ord(ch) < 0x100 else f"\\u{ord(ch):04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _body(value: Any, limit: Optional[int], keep: str):
+    raw = str(value)
+    total = len(raw)
+    head_kept = keep == "head"
+    if limit and total > limit:
+        shown = raw[:limit] if head_kept else raw[-limit:]
+    else:
+        shown = raw
+    body = untrusted_text(shown).rstrip("\n")
+    if limit and len(body) > limit:
+        body = body[:limit] if head_kept else body[len(body) - limit:]
+    return body, len(shown), total
+
+
+def fence_for(body: str) -> str:
+    """A backtick fence longer than any backtick run in `body`: the content cannot close it."""
+    return "`" * max(3, max((len(run) for run in _BACKTICKS.findall(body)), default=0) + 1)
+
+
+def fence(value: Any, limit: Optional[int] = None, *, lang: str = "text",
+          keep: str = "tail") -> str:
+    """`_contract.fence`: the compact frame."""
+    body, _shown, _total = _body(value, limit, keep)
+    f = fence_for(body)
+    info = lang if isinstance(lang, str) and _LANG.fullmatch(lang) else "text"
+    return f"{f}{info}\n{body}\n{f}"
+
+
+# --------------------------------------------------------------------------- the 1.x plugin's reply
+def _visible(line: str) -> str:
+    if line.isascii() and line.isprintable():
+        return line
+    return "".join(f"\\u{ord(ch):04x}" if ch != "\t" and is_hidden(ch) else ch for ch in line)
+
+
+def _v1_lines(text: str) -> List[str]:
+    lines = (text or "").split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [_visible(line[:-1] if line.endswith("\r") else line) for line in lines]
+
+
+def plugin_code(reply: str, *, by: str) -> str:
+    """The code the bridge holds once a 1.x plugin replied `reply`: `safe_post("decompile")`
+    (by name: lines joined, stripped) or `safe_get("decompile_function")` (by address, and
+    each caller in decompile_callers: lines joined)."""
+    lines = _v1_lines(reply)
+    return "\n".join(lines).strip() if by == "name" else "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- the bridge
+def _code_block(code: str, room: Optional[int] = None) -> str:
+    limit = room if room is not None and len(code) > room else None
+    return fence(code, limit, lang="c", keep="head")
+
+
+def _fit_block(code: str, budget: int) -> Tuple[Optional[str], int]:
+    least = constants()["_MIN_CODE_SHOWN"]
+    block = _code_block(code)
+    if len(block) <= budget:
+        return block, len(code)
+    keep = len(code) - (len(block) - budget)
+    for _ in range(6):
+        if keep < least:
+            break
+        head = code[:keep]
+        cut = head.rfind("\n")
+        if cut >= keep * 3 // 4:
+            head = head[:cut]
+        block = _code_block(code, len(head))
+        if len(block) <= budget:
+            return block, len(head)
+        keep = len(head) - (len(block) - budget) - 1
+    return None, 0
+
+
+def _framed_code(code: str, hint: str) -> str:
+    cap, marker = constants()["OUTPUT_CAP"], constants()["MARKER"]
+    block, shown = _fit_block(code, cap)
+    if block is not None and shown == len(code):
+        return block
+    hint = (hint or "ask for less").strip().rstrip(".")
+    width = len(str(len(code)))
+    marker_room = len(f"\n{marker}showing {'9' * width} of {len(code)} characters; {hint})")
+    block, shown = _fit_block(code, cap - marker_room)
+    if block is None:
+        return f"{marker}{len(code)} characters; {hint})"[:cap]
+    return f"{block}\n{marker}showing {shown} of {len(code)} characters; {hint})"
+
+
+_HINT_BY_NAME = ("the function is larger than one answer: read the rest with "
+                 "disassemble_function on its address")
+_HINT_BY_ADDRESS = ("the function is larger than one answer: read the rest with "
+                    "disassemble_function on this address")
+
+
+def decompiled(reply: str, *, by: str = "name") -> str:
+    """What `decompile_function` (by="name") or `decompile_function_by_address` (by="address")
+    answers in compact mode when the 1.x plugin's reply is `reply`."""
+    if by not in ("name", "address"):
+        raise FormatError("by must be 'name' or 'address'")
+    return _framed_code(plugin_code(reply, by=by),
+                        _HINT_BY_NAME if by == "name" else _HINT_BY_ADDRESS)
+
+
+def _more(start: int, shown: int, total: Optional[int], unit: str) -> str:
+    marker = constants()["MARKER"]
+    nxt = start + shown
+    span = f"{start + 1}-{nxt}"
+    if total is None:
+        return f"{marker}showing {span} {unit}; there may be more; call again with offset={nxt})"
+    return f"{marker}showing {span} of {int(total)} {unit}; call again with offset={nxt})"
+
+
+def callers(name: str, sites: Sequence[Tuple[str, str]], code_at: Mapping[str, str], *,
+            tags: TagSource, limit: Optional[int] = None, offset: int = 0,
+            complete: bool = True, skipped: int = 0) -> str:
+    """What `decompile_callers(name, limit, offset)` answers in compact mode. `sites`: the call
+    sites as the bridge keeps them from the plugin's references, in order, one per calling
+    function, `(address, function)`; `code_at[address]`: the plugin's reply decompiling the
+    function at that call site; `complete`: the references were read to their end (no paging
+    note, fewer than the bridge's cap). `tags` draws each section's tag. `skipped`: the references
+    the bridge skipped (not a CALL/JUMP, or the function's own thunk), which its answer names only
+    when no call site is left; `parse_xrefs` counts them."""
+    c = constants()
+    cap, marker = c["OUTPUT_CAP"], c["MARKER"]
+    limit = c["CALLERS_LIMIT"] if limit is None else limit
+    limit, offset = max(1, min(int(limit), 20)), max(0, int(offset))
+    if not sites:
+        return (f"No call sites found for '{name}'"
+                + (f" ({skipped} non-call references skipped)." if skipped else ".")
+                + " Check the name with search_functions_by_name or list_imports.")
+    chosen = list(sites)[offset:offset + limit]
+    if not chosen:
+        raise FormatError("an offset past the callers is not replicated")
+    cap_name = c["NAME_CAP"]
+    out = [f"# Callers of '{one_line(name, cap_name)}': "
+           + ", ".join(f"{one_line(f, cap_name) if f else '?'} @ {a}" for a, f in chosen), ""]
+    out.insert(1, c["CALLERS_RULE"])
+    if offset + len(chosen) < len(sites) or not complete:
+        out.append(_more(offset, len(chosen), len(sites) if complete else None,
+                         "calling functions") + "\n")
+    for i, (addr, func) in enumerate(chosen):
+        shown = one_line(func, cap_name) if func else "?"
+        heading = f"## Caller {shown} (call site {addr})"
+        code = plugin_code(code_at[addr], by="address")
+        room = cap - len("\n".join(out)) - len(heading) - 40 - c["_CALLERS_MARKER_ROOM"]
+        block, kept = _fit_block(code, room)
+        if block is not None:
+            tag = tags.tag(block)
+            out.append(f"{heading} [t:{tag}]\n{block}\n[end t:{tag}]\n")
+        if block is not None and kept == len(code):
+            continue
+        left = len(chosen) - i - (1 if block is not None else 0)
+        more = f"; {left} more caller(s) of this page not shown" if left else ""
+        cut = "; the last caller's code is cut" if block is not None else ""
+        out.append(f"{marker}the answer reached its {cap}-character cap{cut}{more}; "
+                   "lower `limit`, or decompile one caller with decompile_function_by_address)")
+        break
+    text = "\n".join(out)
+    if len(text) > cap:
+        raise FormatError("a callers answer above OUTPUT_CAP is not replicated")
+    return text
+
+
+# --------------------------------------------------------------------------- tags
+class TagSource:
+    """Separation tags from a seeded generator: the same seed draws the same tags in the same
+    order (a tape renders the same on every run), and every draw is a new tag. `tag(*texts)` is
+    `_contract.new_tag`: eight hex digits that occur in none of `texts`."""
+
+    def __init__(self, seed: Any):
+        digest = hashlib.sha256(repr(seed).encode("utf-8")).digest()
+        self._rng = random.Random(int.from_bytes(digest[:8], "big"))  # noqa: S311 - reproducible tags, not secrecy
+
+    def _draw(self, width: int, texts: Iterable[str]) -> str:
+        texts = [str(t) for t in texts]
+        while True:
+            tag = f"{self._rng.getrandbits(width * 4):0{width}x}"
+            if not any(tag in t for t in texts):
+                return tag
+
+    def tag(self, *texts: str) -> str:
+        return self._draw(8, texts)
+
+
+# --------------------------------------------------------------------------- reading answers back
+_FENCE_LINE = re.compile(r"^(`{3,})c$")
+_HEADER = re.compile(r"^# Callers of '(.*)': (.*)$")
+_HEADING = re.compile(r"^## Caller (.+) \(call site ([^()\s]+)\) \[t:([0-9a-f]{8})\]$")
+_MORE_TOTAL = re.compile("^\u2026" r"\(truncated: showing (\d+)-(\d+)(?: of (\d+))? calling functions; ")
+
+
+def read_decompiled(text: str) -> Optional[str]:
+    """The code of a compact decompile answer (the fence's content), or None when `text` is not
+    one whole fenced block. A cut answer (a marker after the block) is not read back."""
+    lines = str(text).rstrip("\n").split("\n")
+    if len(lines) < 2:
+        return None
+    m = _FENCE_LINE.match(lines[0])
+    if not m or lines[-1] != m.group(1):
+        return None
+    body = lines[1:-1]
+    if any(line == m.group(1) for line in body):
+        return None
+    return "\n".join(body)
+
+
+def read_callers(text: str) -> Optional[Dict[str, Any]]:
+    """{name, callers: [(address, function, code, tag)], total, more} of a compact callers
+    answer, or None when `text` is not one. Strict: every line is accounted for."""
+    rule = constants()["CALLERS_RULE"]
+    lines = str(text).rstrip("\n").split("\n")
+    head = _HEADER.match(lines[0]) if lines else None
+    if not head or len(lines) < 3 or lines[1] != rule or lines[2] != "":
+        return None
+    i, total, more = 3, None, False
+    if i < len(lines) and lines[i].startswith(constants()["MARKER"]):
+        m = _MORE_TOTAL.match(lines[i])
+        if not m or i + 1 >= len(lines) or lines[i + 1] != "":
+            return None
+        more, total = True, int(m.group(3)) if m.group(3) else None
+        i += 2
+    found: List[Tuple[str, str, str, str]] = []
+    while i < len(lines):
+        h = _HEADING.match(lines[i])
+        if not h or i + 1 >= len(lines):
+            return None
+        f = _FENCE_LINE.match(lines[i + 1])
+        if not f:
+            return None
+        j = i + 2
+        while j < len(lines) and lines[j] != f.group(1):
+            j += 1
+        if j + 1 >= len(lines) or lines[j + 1] != f"[end t:{h.group(3)}]":
+            return None
+        found.append((h.group(2), h.group(1), "\n".join(lines[i + 2:j]), h.group(3)))
+        i = j + 2
+        if i < len(lines):
+            if lines[i] != "":
+                return None
+            i += 1
+    if not found:
+        return None
+    return {"name": head.group(1), "callers": found, "total": total, "more": more}
+
+
+class _Replay:
+    """A tag source that hands back given tags in order (to re-render an answer as it was)."""
+
+    def __init__(self, tags: Sequence[str]):
+        self._tags = list(tags)
+
+    def tag(self, *texts: str) -> str:
+        return self._tags.pop(0)
+
+
+def reshape(tool: str, args: Mapping[str, Any], text: str,
+            tags: Optional[TagSource] = None) -> Optional[str]:
+    """The bridge's answer rebuilt from what `text` holds (its code, its callers and their tags),
+    or None when `text` is not in the bridge's compact shape at all. Equal to `text` exactly
+    when the taped answer is shaped the way the bridge shapes it. `tags`: draw the callers'
+    section tags from it instead of keeping the ones `text` holds."""
+    if tool in DECOMPILE_TOOLS:
+        code = read_decompiled(text)
+        if code is None:
+            return None
+        by = "name" if tool == "ghidra__decompile_function" else "address"
+        return decompiled(code, by=by)
+    if tool == CALLERS_TOOL:
+        parsed = read_callers(text)
+        if parsed is None:
+            return None
+        sites = [(a, f) for a, f, _c, _t in parsed["callers"]]
+        if parsed["more"] and parsed["total"]:
+            sites += [(f"{0xdead0000 + k:x}", f"FUN_extra_{k}")
+                      for k in range(parsed["total"] - len(sites))]
+        code_at = {a: c for a, _f, c, _t in parsed["callers"]}
+        return callers(parsed["name"], sites, code_at,
+                       tags=tags or _Replay([t for *_r, t in parsed["callers"]]),
+                       limit=args.get("limit"),
+                       complete=not (parsed["more"] and parsed["total"] is None))
+    return None
+
+
+def retagged(args: Mapping[str, Any], text: str, tags: TagSource) -> str:
+    """A taped decompile_callers answer as the bridge would serve it again: the same callers and
+    code under section tags freshly drawn from `tags`. Text that is not a compact callers answer
+    (no call sites, a cut answer) comes back as it is."""
+    again = reshape(CALLERS_TOOL, args, text, tags)
+    if again is None:
+        return text
+    return again + "\n" if text.endswith("\n") and not again.endswith("\n") else again
+
+
+def parse_xrefs(name: str, text: str) -> Tuple[List[Tuple[str, str]], int]:
+    """(call sites, skipped) decompile_callers keeps of `name` from `From <addr> in <func>
+    [<TYPE>]` reference lines: the sites in order, CALL/JUMP references only, not the function's
+    own thunk, the first site of each calling function; `skipped` counts the references it left
+    out as not a call or the own thunk (a repeated caller is not counted). For the hand-written
+    tapes, whose lines are this simple."""
+    sites: List[Tuple[str, str]] = []
+    skipped = 0
+    seen = set()
+    for line in str(text).splitlines():
+        m = re.match(r"^From (\S+) in (\S+) \[([A-Z_]+)\]\s*$", line.strip())
+        if not m:
+            continue
+        addr, func, rtype = m.groups()
+        own_thunk = func.lstrip("_").lower() == name.strip().lstrip("_").lower()
+        if ("CALL" not in rtype and "JUMP" not in rtype) or own_thunk:
+            skipped += 1
+            continue
+        if func in seen:
+            continue
+        seen.add(func)
+        sites.append((addr, func))
+    return sites, skipped

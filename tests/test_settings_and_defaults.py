@@ -367,14 +367,19 @@ def test_api_accepts_the_token_in_the_header(client):
     assert r.status_code == 200
 
 
-def test_bootstrap_link_exchanges_the_token_for_a_hardened_cookie_and_clears_the_url(client):
-    from reforge import config
-    r = client.get(f"/?token={config.AUTH_TOKEN}")
-    assert r.status_code == 303, "the bootstrap link must redirect so the token leaves the URL"
+def test_sign_in_link_exchanges_a_one_time_code_for_a_hardened_cookie_and_clears_the_url(client):
+    """Adapted (owner decision 2026-12-14): this exchanged `?token=<access token>`, which no
+    longer signs in. The same cookie and redirect guarantees now hold for the one-time code, and
+    the code itself must not survive into the Location header either."""
+    from reforge import auth, config
+    code = auth.mint_login_code(config.AUTH_TOKEN)
+    r = client.get(f"/?login={code}")
+    assert r.status_code == 303, "the sign-in link must redirect so the code leaves the URL"
     # The redirect is to "/" with the session's check value in the fragment (owner decision Q1,
     # review M1): never the token. It used to be exactly "/".
     location = r.headers["location"]
     assert location.split("#", 1)[0] == "/" and config.AUTH_TOKEN not in location
+    assert code not in location
 
     cookie = r.headers.get("set-cookie", "")
     assert "reforge_token=" in cookie
@@ -387,18 +392,37 @@ def test_bootstrap_link_exchanges_the_token_for_a_hardened_cookie_and_clears_the
     assert client.get("/api/status").status_code == 200
 
 
-def test_a_wrong_bootstrap_token_just_serves_the_page_and_sets_nothing(client):
-    """The SPA loads for anyone - it is not secret - but an unauthenticated caller gets no cookie.
+def test_a_bootstrap_token_link_is_refused_with_an_explanation_and_sets_nothing(client):
+    """An unauthenticated caller gets no cookie, and neither does anyone using `?token=`.
 
-    `GET /` issues the session cookie to a caller that *would* have been allowed to call the API.
-    An unauthorised one must get the page and nothing else: the auth middleware lets every
-    non-/api path through, so "reached the index route" is not evidence of anything.
+    `GET /` issues the session cookie only on a sign-in. The auth middleware lets every non-/api
+    path through, so "reached the index route" is not evidence of anything.
+
+    Adapted (owner decision 2026-12-14): a wrong `?token=` used to get the SPA (200). `?token=`
+    is retired, so a wrong token, and the right one (next test), get the page that explains the
+    new sign-in link, with no cookie.
     """
     r = client.get("/?token=not-the-token")
-    assert r.status_code == 200
+    assert r.status_code == 410
+    assert "Sign-in links have changed" in r.text and "retrace login" in r.text
     assert "reforge_token=" not in r.headers.get("set-cookie", ""), \
         "the session credential was handed to an unauthenticated caller"
     assert client.get("/api/status").status_code == 401
+
+
+def test_the_real_access_token_in_the_url_no_longer_signs_in(client):
+    """Owner decision 2026-12-14: the permanent token must not travel in a URL, so even the right
+    one is refused; the page says why, and the header keeps working."""
+    from reforge import config
+    r = client.get(f"/?token={config.AUTH_TOKEN}")
+    assert r.status_code == 410 and "Sign-in links have changed" in r.text
+    assert "set-cookie" not in r.headers
+    assert config.AUTH_TOKEN not in r.text
+    assert r.headers["cache-control"] == "no-store"
+    assert r.headers["referrer-policy"] == "no-referrer"
+    assert client.get("/api/status").status_code == 401
+    assert client.get("/api/status",
+                      headers={"X-Reforge-Token": config.AUTH_TOKEN}).status_code == 200
 
 
 def test_loopback_trust_is_allowed_on_a_workstation_and_forced_off_elsewhere():
@@ -416,8 +440,9 @@ def test_loopback_trust_is_allowed_on_a_workstation_and_forced_off_elsewhere():
 def test_a_signed_in_caller_receives_a_hardened_session_cookie(client):
     """The cookie - not the reason the caller was let in - is the durable credential.
 
-    Owner decision Q1, round 2: the cookie comes from a sign-in (`?token=` here, or a one-time
-    link), whose redirect hands the page the session's check value. `GET /` with the token in
+    Owner decision Q1, round 2: the cookie comes from a sign-in (a one-time link; `?token=` was
+    used here until owner decision 2026-12-14 retired it), whose redirect hands the page the
+    session's check value. `GET /` with the token in
     the header used to set one too; that session's check value could never reach a page, so it
     only filled the session table (64 such requests evicted the analyst's session). The header
     caller keeps full rights through its header, and gets no cookie."""
@@ -427,9 +452,11 @@ def test_a_signed_in_caller_receives_a_hardened_session_cookie(client):
     assert "reforge_token=" not in header_only.headers.get("set-cookie", "")
     assert client.get("/api/status",
                       headers={"X-Reforge-Token": config.AUTH_TOKEN}).status_code == 200
-    r = client.get(f"/?token={config.AUTH_TOKEN}")
+    from reforge import auth
+    code = auth.mint_login_code(config.AUTH_TOKEN)
+    r = client.get(f"/?login={code}")
     cookie = r.headers.get("set-cookie", "")
-    assert "reforge_token=" in cookie and config.AUTH_TOKEN not in cookie
+    assert "reforge_token=" in cookie and config.AUTH_TOKEN not in cookie and code not in cookie
     assert "httponly" in cookie.lower() and "samesite=strict" in cookie.lower()
 
 
