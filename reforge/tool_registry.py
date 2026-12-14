@@ -42,9 +42,12 @@ name field", "run" every description saying "truncated", "strings" the debugger'
 Phase-aware ranking uses the workflow module: recommended tools for the current phase get a score
 bonus so the agent naturally picks the right tools at the right time without being told explicitly.
 The bonus goes only to a tool a query word other than request boilerplate (`BOILERPLATE_WORDS`:
-"use", "check", "confirm") matches. A tag that names the kind of work rather than a tool's topic
-(`GENERIC_TAGS`: "cwe", "runtime", "find") ranks, but does not count toward `min_score`, the
-brief preload's floor.
+"use", "check", "confirm") matches, and to a write_or_patch tool only when the query asks for
+writing (`WRITE_QUERY`: "rename", "comment", "patch", "set", "write", ...): "decompiler main" is
+a read, and the "decompile" hint no longer lifts `set_decompiler_comment` there. A tag that
+names the kind of work rather than a tool's topic (`GENERIC_TAGS`: "cwe", "runtime", "find")
+ranks, but does not count toward `min_score`, the brief preload's floor; nor does a request verb
+(`GENERIC_VERBS`: "find", "search") in a tool's name or description.
 """
 import logging
 import re
@@ -199,6 +202,34 @@ GENERIC_TAGS = frozenset({"cwe", "triage", "exploitability", "runtime", "dynamic
 #: whatever it asks, so inside a compound tag they name nothing. The other generic tags classify
 #: the work (its stage, its mode), which a compound can be about.
 GENERIC_VERBS = frozenset({"find", "search"})
+#: Outside tags too, a query word that is a GENERIC_VERBS word in any form ("find", "finds",
+#: "searching") counts nothing toward a search's `min_score` (the brief floor), unless it is the
+#: tool's whole name: as a name segment ("find" of `find_dangerous_imports`, `find_sink_imports`,
+#: `PatternFindMem`, `find_device_names`; "search" of `search_functions_by_name`) it names the
+#: request, not the tool's topic, as it does inside a compound tag, and so it does as a word of a
+#: description ("Find ..." opens many). "Find the code that parses the license file." preloaded
+#: `find_dangerous_imports`, `find_sink_imports` and four more `find_*` tools on "find" alone,
+#: and `decompile_callers` on "find" and "code" in its description. The word still ranks (name
+#: x4, description x1): a model's own "find dangerous imports" or "find" search is unchanged.
+#: "find" stays off the function words on purpose, for that ranking.
+
+
+#: A request to write to the program database or the debuggee: ghidra's renames, comments,
+#: types and prototypes, a patch. The role's brief preload keeps a write_or_patch tool its words
+#: match only when the brief says one of these (`team._BRIEF_ASKS_WRITE` is this pattern). Not
+#: "label" alone: a job label or a field label is what a brief about a copy talks about.
+_WRITE_WORDS = (r"re-?name\w*|annotat\w*|comment\w*|re-?label\w*|re-?type\w*|patch\w*|"
+                r"prototype\w*")
+WRITE_REQUEST = re.compile(rf"\b(?:{_WRITE_WORDS})\b", re.I)
+#: A search query that asks for writing: WRITE_REQUEST, and the verbs of any edit a model's own
+#: query says ("set a breakpoint", "write memory", "add a comment", "delete the breakpoint").
+#: Present tense only, past forms describe a state ("the added check"); not "change" ("a state
+#: change") or "label" (data, above). Without one, a write_or_patch tool earns no phase boost
+#: (`ToolRegistry.search`): in vuln_hunting "decompiler main" ranked `set_decompiler_comment`
+#: second, lifted by the "decompile" hint that begins its "decompiler" segment.
+WRITE_QUERY = re.compile(
+    rf"\b(?:{_WRITE_WORDS}|write|writes|writing|set|sets|add|adds|adding|edit|edits|editing|"
+    r"modify|modifies|modifying|delete|deletes|deleting|remove|removes|removing)\b", re.I)
 
 
 _NAME_SEGMENT = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
@@ -269,9 +300,24 @@ class _Words:
     SEGMENT_PREFIX_MIN = 6
     NAME_PREFIX_MIN = 4
     #: A query word this long or longer ending in "er" also names the segment it is the agent
-    #: noun of, less the "r" ("decompiler" -> `decompile`): "use the decompiler on main" found
-    #: only `set_decompiler_comment`, a write tool, and no decompile tool. Not shorter: "caller"
-    #: stays apart from "call" (`word_forms`), and "user" from "use".
+    #: noun of, less the "r" ("decompiler" -> `decompile`, "disassembler" -> `disassemble`): "use
+    #: the decompiler on main" found only `set_decompiler_comment`, a write tool, and no
+    #: decompile tool. It names the segment for the tie-break too (`coverage`): "decompiler
+    #: main" ranked that write tool first, its "decompiler" segment named and the decompile
+    #: tools' "decompile" not. Not shorter, and no other agent-noun form; each was checked on
+    #: the shipped catalogue (tests/test_tool_tags.py pins them):
+    #: - "caller" stays apart from "call" (`word_forms`), "user" from "use".
+    #: - "parser" -> "parse" would name x64dbg's `MiscParseExpression` (write_or_patch): in a
+    #:   brief "the config parser" is the target's function, and the brief preload keeps a write
+    #:   tool a query word names. "writer" -> `MemoryWrite` the same way.
+    #: - "debugger" (doubled consonant, "debug") would name all eight `Debug*` tools at once
+    #:   (run, stop, step, set and delete a breakpoint): it names the x64dbg server, which a
+    #:   search lists by `server`, and "in the debugger" in a brief would fill the server's
+    #:   preload slots with them, ahead of the tool the brief is about.
+    #: - "fuzzer" names the fuzz server the same way; "fuzzing" (`word_forms`) already names
+    #:   `check_fuzzing_setup`, and "fuzzer" finds it by its description.
+    #: - "tracer" (six letters) would name frida's `trace_*`, but lowering the minimum to six
+    #:   lets "parser" and "writer" in; a model says "trace" for them.
     AGENT_NOUN_MIN = 8
 
     def __init__(self, name: str, tags, description: str):
@@ -299,9 +345,15 @@ class _Words:
             return set()
         return {whole} | (_text_words(str(tag)) - GENERIC_VERBS)
 
+    def _agent_noun_of(self, word: str, segment: str) -> bool:
+        """`word` is the agent noun of `segment` ("decompiler" of `decompile`)."""
+        return (len(word) >= self.AGENT_NOUN_MIN and word.endswith("er")
+                and word[:-1] == segment)
+
     def _names_segment(self, word: str, segment: str) -> bool:
         return (not word_forms(word).isdisjoint(word_forms(segment))
-                or (len(word) >= self.SEGMENT_PREFIX_MIN and segment.startswith(word)))
+                or (len(word) >= self.SEGMENT_PREFIX_MIN and segment.startswith(word))
+                or self._agent_noun_of(word, segment))
 
     def in_name(self, word: str) -> bool:
         """`word`, in any form (`word_forms`), is a whole segment or `_`-part of the name, or the
@@ -315,8 +367,7 @@ class _Words:
             return True
         if len(word) >= self.NAME_PREFIX_MIN and self.name.startswith(word):
             return True
-        if (len(word) >= self.AGENT_NOUN_MIN and word.endswith("er")
-                and word[:-1] in self.segments):
+        if any(self._agent_noun_of(word, s) for s in self.segments):
             return True                   # the agent noun: "decompiler" -> decompile
         return len(word) >= self.SEGMENT_PREFIX_MIN and any(
             s.startswith(word) for s in self.segments)
@@ -423,10 +474,12 @@ class ToolRegistry:
 
         The phase boost goes only to a tool that a query word other than BOILERPLATE_WORDS
         matches: "use" admits `string_uses`, but on "use after free" the vuln_hunting hints do
-        not lift it over `find_dangerous_imports`.
+        not lift it over `find_dangerous_imports`. A write_or_patch tool (the class the gateway
+        enforces) gets it only when the query asks for writing (`WRITE_QUERY`).
 
         `min_score`: the keyword score (name, tags and description only: no function word, phase
-        boost, cost penalty or GENERIC_TAGS hit) a tool needs to be returned. The model's own
+        boost, cost penalty, GENERIC_TAGS hit, or GENERIC_VERBS word other than the whole name)
+        a tool needs to be returned. The model's own
         searches leave it at 0, so any whole-word match admits a tool; the role's brief preload
         (`team.brief_tools`) asks for 2, so a tool matched by one word of its description alone
         ("character" in `decompile_function`'s), or by a generic tag alone ("cwe" in
@@ -460,6 +513,8 @@ class ToolRegistry:
         # the tools a query word admitted (module docstring).
         if not terms:
             return []
+        asks_write = bool(WRITE_QUERY.search(query or ""))
+        verbs = {t for t in terms if not GENERIC_VERBS.isdisjoint(word_forms(t))}
         scored = []
         for q, i in self._info.items():
             if server and i.server != server:
@@ -473,16 +528,19 @@ class ToolRegistry:
                         for n, g, d in hits.values())
             if not score:
                 continue                  # no query word matches: no boost brings it in
-            if min_score and sum((4 if n else 0) + (2 if g and w.in_specific_tags(t) else 0)
-                                 + (1 if d else 0)
+            if min_score and sum((4 if n and (t not in verbs or t == w.name) else 0)
+                                 + (2 if g and w.in_specific_tags(t) else 0)
+                                 + (1 if d and t not in verbs else 0)
                                  for t, (n, g, d) in hits.items()) < min_score:
-                continue                  # under the floor without its generic tags
+                continue                  # under the floor without its generic tags and verbs
             if function_words:
                 score += sum(4 for t in function_words if t in w.segments)
 
             # The boost lifts a tool the query is about: one a word other than the request's
-            # boilerplate matches (BOILERPLATE_WORDS: "use" alone does not make string_uses one).
-            if phase_hints and any(any(hits[t]) for t in terms if t not in BOILERPLATE_WORDS):
+            # boilerplate matches (BOILERPLATE_WORDS: "use" alone does not make string_uses one),
+            # and a write_or_patch tool only when the query asks for writing (WRITE_QUERY).
+            if (phase_hints and any(any(hits[t]) for t in terms if t not in BOILERPLATE_WORDS)
+                    and (asks_write or self.risk_class(q) != "write_or_patch")):
                 score += sum(2 for h in phase_hints if w.in_name(h) or w.in_tags(h))
 
             if i.cost == "slow" and not any(t in ("decoded", "slow") for t in terms):

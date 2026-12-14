@@ -559,8 +559,11 @@ def test_a_roles_brief_matches_are_more_recent_than_its_pins(local, monkeypatch)
     monkeypatch.setattr(agent, "_loop", spy)
     ctx = {"host": host, "registry": reg, "llm": _Model(), "provider_name": "local",
            "model_name": "m", "delta": _no_static, "max_steps": 1}
+    # The brief names a topic of the static servers' tools ("input"): with only "Find" in
+    # common with them (these descriptions are the manifests' one-line capabilities), it
+    # matched the `find_*` tools by a request verb, which no longer preloads (batch 16).
     asyncio.run(team.run_role(Session(name="t"), ctx, "static",
-                              "Find where the command line reaches CreateProcessA"))
+                              "Find where the command line input reaches CreateProcessA"))
     order, pins = seen["order"], seen["pins"]
     brief_only = [q for q in order if q not in pins and q not in reg.always_on()]
     assert pins and brief_only

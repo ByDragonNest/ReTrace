@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .tool_registry import BOILERPLATE_WORDS
+from .tool_registry import BOILERPLATE_WORDS, WRITE_REQUEST
 
 log = logging.getLogger("reforge")
 
@@ -703,10 +703,11 @@ _BRIEF_BOILERPLATE = BOILERPLATE_WORDS
 _BRIEF_WORD = re.compile(r"\b[A-Za-z][A-Za-z0-9_]+")
 #: A brief that asks for writing to the program database or the debuggee (ghidra's renames and
 #: comments, x64dbg's MemoryWrite): every write_or_patch tool its words match may be preloaded.
-#: Not "label" alone: a job label or a field label is what a brief about a copy talks about.
-_BRIEF_ASKS_WRITE = re.compile(
-    r"\b(?:re-?name\w*|annotat\w*|comment\w*|re-?label\w*|re-?type\w*|patch\w*|"
-    r"prototype\w*)\b", re.I)
+#: `tool_registry.WRITE_REQUEST`, which search's own write-query pattern extends: not "label"
+#: alone (a job label or a field label is what a brief about a copy talks about), and not the
+#: generic edit verbs a model's search says ("set", "add", "write"), which a brief also uses for
+#: the report ("write up", "add to the finding").
+_BRIEF_ASKS_WRITE = WRITE_REQUEST
 
 
 def brief_query(task: str) -> str:
