@@ -211,7 +211,12 @@ GENERIC_VERBS = frozenset({"find", "search"})
 #: `find_dangerous_imports`, `find_sink_imports` and four more `find_*` tools on "find" alone,
 #: and `decompile_callers` on "find" and "code" in its description. The word still ranks (name
 #: x4, description x1): a model's own "find dangerous imports" or "find" search is unchanged.
-#: "find" stays off the function words on purpose, for that ranking.
+#: "find" stays off the function words on purpose, for that ranking. Accepted trade-off: "Search
+#: for the IOCTL dispatch routine and check the input buffer length." no longer preloads
+#: `search_functions_by_name` (it matched on "search" alone); a brief that names what it looks
+#: for ("Search for the function that ...") still does. The source-to-sink tools a "Find where X
+#: reaches Y" brief needs carry their topic as a tag instead (`reach` on reach's
+#: `find_input_to_sink_flow`, `command_exec` on attack_surface's `find_sink_imports`).
 
 
 #: A request to write to the program database or the debuggee: ghidra's renames, comments,
@@ -223,13 +228,18 @@ _WRITE_WORDS = (r"re-?name\w*|annotat\w*|comment\w*|re-?label\w*|re-?type\w*|pat
 WRITE_REQUEST = re.compile(rf"\b(?:{_WRITE_WORDS})\b", re.I)
 #: A search query that asks for writing: WRITE_REQUEST, and the verbs of any edit a model's own
 #: query says ("set a breakpoint", "write memory", "add a comment", "delete the breakpoint").
-#: Present tense only, past forms describe a state ("the added check"); not "change" ("a state
-#: change") or "label" (data, above). Without one, a write_or_patch tool earns no phase boost
+#: Present tense only, past forms describe a state ("the added check", "the overwritten return
+#: address"); not "change" ("a state change"), "label" (data, above) or "fill" ("fill the buffer"
+#: is the input a brief sends to the target, not a write ReTrace makes). The role's brief preload
+#: does not count these words as naming a write tool (`team._brief_keeps`): "Set a breakpoint"
+#: named ghidra's `set_*_comment` tools through their "set" segment, "write up the root cause"
+#: x64dbg's `MemoryWrite`. Without one, a write_or_patch tool earns no phase boost
 #: (`ToolRegistry.search`): in vuln_hunting "decompiler main" ranked `set_decompiler_comment`
 #: second, lifted by the "decompile" hint that begins its "decompiler" segment.
 WRITE_QUERY = re.compile(
     rf"\b(?:{_WRITE_WORDS}|write|writes|writing|set|sets|add|adds|adding|edit|edits|editing|"
-    r"modify|modifies|modifying|delete|deletes|deleting|remove|removes|removing)\b", re.I)
+    r"modify|modifies|modifying|delete|deletes|deleting|remove|removes|removing|"
+    r"overwrite|overwrites|overwriting)\b", re.I)
 
 
 _NAME_SEGMENT = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
@@ -305,7 +315,7 @@ class _Words:
     #: decompile tool. It names the segment for the tie-break too (`coverage`): "decompiler
     #: main" ranked that write tool first, its "decompiler" segment named and the decompile
     #: tools' "decompile" not. Not shorter, and no other agent-noun form; each was checked on
-    #: the shipped catalogue (tests/test_tool_tags.py pins them):
+    #: the shipped catalogue (tests/test_tool_search_batch16.py pins them):
     #: - "caller" stays apart from "call" (`word_forms`), "user" from "use".
     #: - "parser" -> "parse" would name x64dbg's `MiscParseExpression` (write_or_patch): in a
     #:   brief "the config parser" is the target's function, and the brief preload keeps a write
@@ -436,8 +446,9 @@ class ToolRegistry:
         """The class the gateway enforces for this tool, not the catalogue hint."""
         return str(self._decision(qualified).get("risk_class") or "")
 
-    def _offerable(self, qualified: str, risk_classes: Optional[Sequence[str]]) -> bool:
-        decision = self._decision(qualified)
+    def _offerable(self, qualified: str, risk_classes: Optional[Sequence[str]],
+                   decision: Optional[dict] = None) -> bool:
+        decision = decision if decision is not None else self._decision(qualified)
         if not decision.get("allowed", True):
             return False                  # the gateway refuses it: listing it wastes a turn
         return not risk_classes or decision.get("risk_class") in risk_classes
@@ -519,7 +530,8 @@ class ToolRegistry:
         for q, i in self._info.items():
             if server and i.server != server:
                 continue
-            if not self._offerable(q, risk_classes):
+            decision = self._decision(q)
+            if not self._offerable(q, risk_classes, decision):
                 continue
             w = self._words.get(q) or _Words(i.name, i.tags, i.description or "")
 
@@ -540,7 +552,7 @@ class ToolRegistry:
             # boilerplate matches (BOILERPLATE_WORDS: "use" alone does not make string_uses one),
             # and a write_or_patch tool only when the query asks for writing (WRITE_QUERY).
             if (phase_hints and any(any(hits[t]) for t in terms if t not in BOILERPLATE_WORDS)
-                    and (asks_write or self.risk_class(q) != "write_or_patch")):
+                    and (asks_write or decision.get("risk_class") != "write_or_patch")):
                 score += sum(2 for h in phase_hints if w.in_name(h) or w.in_tags(h))
 
             if i.cost == "slow" and not any(t in ("decoded", "slow") for t in terms):

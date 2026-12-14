@@ -22,8 +22,7 @@ import test_tool_tags
 
 from reforge import config, team
 from reforge.mcp_host import ToolInfo
-from reforge.tool_registry import (_PHASE_HINTS, GENERIC_VERBS, WRITE_QUERY, WRITE_REQUEST,
-                                   ToolRegistry)
+from reforge.tool_registry import _PHASE_HINTS, GENERIC_VERBS, WRITE_QUERY, WRITE_REQUEST, ToolRegistry
 
 live_registry = test_tool_tags.live_registry
 
@@ -35,7 +34,7 @@ PHASES = ["", *sorted(_PHASE_HINTS)]
     "add a comment in the decompiler", "rename the function", "patch the jump",
     "set the function prototype", "retype the local", "annotate main", "set a breakpoint",
     "write memory", "delete the breakpoint", "remove the hardware breakpoint", "edit the bytes",
-    "modify the register", "Re-name it",
+    "modify the register", "Re-name it", "overwrite the length field",
 ])
 def test_a_query_that_asks_for_writing(text):
     assert WRITE_QUERY.search(text), text
@@ -45,6 +44,7 @@ def test_a_query_that_asks_for_writing(text):
     "decompiler main", "use the decompiler on main", "the job label", "a state change",
     "the added length check", "the settings directory is writable", "address of the buffer",
     "decompile callers", "memory", "breakpoint", "find dangerous imports",
+    "the overwritten return address", "fill the buffer with A",
 ])
 def test_a_query_that_does_not(text):
     assert not WRITE_QUERY.search(text), text
@@ -111,6 +111,13 @@ def test_patch_the_jump_keeps_the_write_tools_boost(live_registry, phase):
         assert hits.index("bindiff__binary_diff") + 1 == hits.index("x64dbg__MemoryWrite"), hits
 
 
+def test_breakpoint_in_the_debugger_phase_still_ranks_the_breakpoint_setter_first(live_registry):
+    """`DebugSetBreakpoint` no longer gets the "breakpoint" hint's boost on a bare "breakpoint",
+    and still ranks first on its own words (name, tags, description: 7)."""
+    assert live_registry.search("breakpoint", 1, phase="exploitability") == [
+        "x64dbg__DebugSetBreakpoint"]
+
+
 def test_a_read_query_no_longer_lifts_the_write_tool_in_the_debugger_phase(live_registry):
     """"memory" in exploitability: `MemoryWrite` matches it, as before, but the "memory" hint
     lifts only the reads; with "write" it is first again."""
@@ -138,6 +145,39 @@ def test_a_brief_that_asks_for_a_comment_still_preloads_the_comment_tool(live_re
     tools = team.brief_tools(live_registry, "Add a comment on the strcpy line in the decompiler.",
                              role, set(live_registry.all_qualified()))
     assert tools[0] == "ghidra__set_decompiler_comment", tools
+
+
+#: `roles/dynamic.md`'s servers.
+DYNAMIC_ROLE = {"name": "dynamic", "servers": ["x64dbg", "frida", "fuzz", "ghidra"]}
+COMMENT_TOOLS = {"ghidra__set_decompiler_comment", "ghidra__set_disassembly_comment"}
+
+
+@pytest.mark.parametrize("brief, gone", [
+    ("Set a breakpoint on recv and read the buffer.", COMMENT_TOOLS),
+    ("Set a hardware breakpoint on the length field.", COMMENT_TOOLS),
+    ("Set a breakpoint on CreateProcessA and read the command line argument.", COMMENT_TOOLS),
+    ("Write a proof of concept input that overflows the buffer.", {"x64dbg__MemoryWrite"}),
+    ("Add the crash to the finding and write up the root cause.", {"x64dbg__MemoryWrite"}),
+])
+def test_an_edit_verb_alone_names_no_write_tool_for_the_brief(live_registry, brief, gone):
+    """`team._brief_keeps` keeps a write tool a brief word names, but not by a word of an edit
+    (WRITE_QUERY): "set" is a segment of ghidra's comment setters, "write" of `MemoryWrite`."""
+    tools = team.brief_tools(live_registry, brief, DYNAMIC_ROLE,
+                             set(live_registry.all_qualified()))
+    assert not gone & set(tools), tools
+
+
+@pytest.mark.parametrize("brief, kept", [
+    ("Write memory at the length field to 0xFFFF and resume.", "x64dbg__MemoryWrite"),
+    ("Delete the breakpoint on strcpy and continue.", "x64dbg__DebugDeleteBreakpoint"),
+    ("Set a hardware breakpoint on the length field.", "x64dbg__SetHardwareBreakpoint"),
+    ("Set a breakpoint on recv and read the buffer.", "x64dbg__DebugSetBreakpoint"),
+    ("Set the register EAX to zero and step.", "x64dbg__RegisterSet"),
+])
+def test_a_brief_that_names_the_written_object_keeps_the_write_tool(live_registry, brief, kept):
+    tools = team.brief_tools(live_registry, brief, DYNAMIC_ROLE,
+                             set(live_registry.all_qualified()))
+    assert kept in tools, tools
 
 
 # =========================================================================== 2. request verbs
@@ -198,6 +238,39 @@ def test_a_request_verb_in_a_name_carries_no_brief(live_registry, brief, gone):
     tools = team.brief_tools(live_registry, brief, EVERY_FIND_SERVER,
                              set(live_registry.all_qualified()))
     assert gone not in tools, tools
+
+
+STATIC_ROLE = {"name": "static", "servers": ["ghidra", "reach", "attack_surface"]}
+
+
+@pytest.mark.parametrize("brief, expect", [
+    ("Find where recv data reaches strcpy in parse_packet.",
+     ["reach__find_input_to_sink_flow"]),
+    ("Find where the command line reaches CreateProcessA",
+     ["reach__find_input_to_sink_flow", "attack_surface__find_sink_imports"]),
+])
+def test_a_source_to_sink_brief_preloads_the_flow_tools(live_registry, brief, expect):
+    """Before batch 16 these tools reached the floor on "find" (name) and "reaches"
+    (description); "find" no longer counts there. Their own tags carry them: `reach` (any form:
+    "reaches") on find_input_to_sink_flow, `command_exec` (the server's own class name) on
+    find_sink_imports. The static role has no reach tool among its mode pins, so for a local
+    model this preload is how the flow tool is offered at all."""
+    tools = team.brief_tools(live_registry, brief, STATIC_ROLE,
+                             set(live_registry.all_qualified()))
+    for q in expect:
+        assert q in tools, (q, tools)
+
+
+def test_the_flow_tags_are_the_tools_own():
+    from reforge.mcp_host import tool_meta
+    shipped = test_tool_tags.SHIPPED
+    meta = tool_meta("reach", "find_input_to_sink_flow", shipped["reach"])
+    assert meta["tags"] == list(shipped["reach"]["tags"]) + ["reach"]
+    meta = tool_meta("attack_surface", "find_sink_imports", shipped["attack_surface"])
+    assert meta["tags"] == list(shipped["attack_surface"]["tags"]) + ["command_exec"]
+    # The other tools of both servers keep the server's list.
+    assert tool_meta("reach", "paths_to_sink", shipped["reach"])["tags"] == \
+        shipped["reach"]["tags"]
 
 
 def _reg(tools):

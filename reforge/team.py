@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .tool_registry import BOILERPLATE_WORDS, WRITE_REQUEST
+from .tool_registry import BOILERPLATE_WORDS, WRITE_QUERY, WRITE_REQUEST
 
 log = logging.getLogger("reforge")
 
@@ -736,10 +736,15 @@ def _brief_keeps(registry, q: str, terms: List[str], writes: bool) -> bool:
     `RegisterSet`, sbom's `generate_sbom` and fuzz's `corpus_minimize` write files or debuggee
     state too, and "set a hardware breakpoint" or "generate an SBOM" asks for exactly that tool.
     A write tool matched only by a description word ("name" in `rename_function`'s) would be
-    gated anyway, and in a small model's capped list it takes a read's place."""
+    gated anyway, and in a small model's capped list it takes a read's place. A word of an
+    edit (`tool_registry.WRITE_QUERY`: "set", "write", "delete") names no write tool here: it is
+    a segment of many ("Set a breakpoint on recv" named ghidra's `set_decompiler_comment` and
+    `set_disassembly_comment`; "write up the root cause" and "Write a proof of concept" x64dbg's
+    `MemoryWrite`), and a brief that wants one of them names its object too ("breakpoint",
+    "memory")."""
     if writes or registry.risk_class(q) != "write_or_patch":
         return True
-    return registry.names_tool(q, terms)
+    return registry.names_tool(q, [t for t in terms if not WRITE_QUERY.fullmatch(t)])
 
 
 def brief_tools(registry, task: str, role: Dict[str, Any], allowed, *, session=None) -> List[str]:

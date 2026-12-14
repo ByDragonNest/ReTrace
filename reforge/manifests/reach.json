@@ -52,6 +52,15 @@
       "name": "find_input_to_sink_flow",
       "risk_class": "safe_read",
       "capability": "Lists functions that call both an input source and a sink, and call chains between their callers (a heuristic, not taint analysis).",
+      "tags": [
+        "reachability",
+        "call_graph",
+        "path",
+        "sink",
+        "cfg",
+        "angr",
+        "reach"
+      ],
       "max_output_chars": 14000,
       "input_schema": {
         "properties": {
