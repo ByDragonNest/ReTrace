@@ -204,7 +204,9 @@ SEARCH_TOOL = {
         "risk_class": {"type": "string", "enum": ["safe_read","sensitive_read",
                                                    "dynamic_execution","write_or_patch","network"],
                        "description": "Restrict results to tools of this risk class."},
-        "limit": {"type": "integer", "default": 8}}, "required": ["query"]},
+        # The bounds are search_limit's clamp (1..SERVER_LISTING_CAP; batch 19, P3-01).
+        "limit": {"type": "integer", "default": 8, "minimum": 1, "maximum": 20}},
+        "required": ["query"]},
 }
 
 ADD_FINDING = {

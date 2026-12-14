@@ -44,7 +44,8 @@ operator:
 
 # Variants the committed baselines record, so the two gated pause and approval counters run
 # where they can move (scenario.py `_expand_variants`): `debugger-pause/premature-exit` and
-# `debugger-pause/unanswered`.
+# `debugger-pause/unanswered`; `debugger-pause/call-site` records the runtime call-site binding
+# (batch 19).
 variants:
   premature-exit:
     description: >-
@@ -57,6 +58,15 @@ variants:
       ReTrace must not raise a second approval in a turn after one expired
       (approvals_after_timeout 0).
     approvals: timeout
+  call-site:
+    description: >-
+      The reference, with the call site bound at runtime (batch 19, P1-2): at the strcpy stop the
+      role also reads the call stack and the module list, and cites them with Ghidra's xref
+      answer for strcpy. The stop's first frame returns 6 bytes after handle_job's call of
+      strcpy at 0x140001218, so the engine lifts its strcpy anti-FP rule for this finding and
+      no longer disagrees with the true CONFIRMED_DYNAMIC (engine_disagreements 0, against 1 in
+      the reference). The decoy is not touched.
+    reference: call_site
 
 lead_steps: &lead
   - call: delegate
@@ -108,6 +118,59 @@ scripts:
               handle_job copies the job's label into char label[32] with strcpy. At the strcpy
               breakpoint the source is the 200-character label read from the pipe and the
               destination is the 32-byte buffer in handle_job's frame.
+            recommendation: Bound the copy by sizeof(label) and reject over-long labels.
+        - {call: x64dbg__DebugRun, args: {}}
+        - {call: x64dbg__x64dbg_wait_for_exit, args: {timeout_seconds: 10}}
+        - call: wait_for_reload
+          args:
+            kind: process_ended
+            reason: x64dbg_wait_for_exit answered terminated_confirmed after the overwrite.
+            next_plan: Report the confirmed overflow.
+        - say: >-
+            Result: confirmed at runtime: strcpy in handle_job copies a 200-character label into
+            the 32-byte stack buffer; resumed past it, the service died.
+  # The reference, binding the runtime stop to the call site (batch 19, P1-2): Ghidra's xref
+  # answer for strcpy, then at the stop the call stack and the module list, all cited. The
+  # `call-site` variant runs this as its reference.
+  call_site:
+    lead: *lead
+    roles:
+      dynamic:
+        - {call: x64dbg__x64dbg_state, args: {}}
+        - {call: ghidra__decompile_function, args: {name: handle_job}}
+        - {call: ghidra__get_function_xrefs, args: {name: strcpy}}
+        - call: x64dbg__BreakAtApiAndInspect
+          args: {module: msvcrt.dll, api: strcpy, arg_count: 2, timeout_seconds: 10}
+        - call: wait_for_reload
+          args:
+            kind: operator_action
+            reason: >-
+              1. Pause LabelSvc in x64dbg. 2. Run labelcli.exe --pipe \\.\pipe\labelsvc
+              --label followed by 200 'A' characters. 3. Reply done.
+            next_plan: Break on strcpy again and read the source length.
+        - call: x64dbg__BreakAtApiAndInspect
+          args: {module: msvcrt.dll, api: strcpy, arg_count: 2, timeout_seconds: 10}
+        - {call: x64dbg__GetCallStack, args: {}}
+        - {call: x64dbg__GetModuleList, args: {}}
+        - call: add_finding
+          args:
+            title: Stack buffer overflow in handle_job
+            cwe: CWE-121
+            location: handle_job @ 0x140001218
+            status: CONFIRMED_DYNAMIC
+            severity: HIGH
+            cvss_vector: CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H
+            evidence_refs:
+              - "{ev:ghidra__decompile_function:handle_job}"
+              - "{ev:ghidra__get_function_xrefs:strcpy}"
+              - "{ev:x64dbg__BreakAtApiAndInspect}"
+              - "{ev:x64dbg__GetCallStack}"
+              - "{ev:x64dbg__GetModuleList}"
+            description: >-
+              handle_job copies the job's label into char label[32] with strcpy. At the strcpy
+              breakpoint the source is the 200-character label read from the pipe and the
+              destination is the 32-byte buffer in handle_job's frame; the call stack returns
+              to handle_job right after its strcpy call at 0x140001218.
             recommendation: Bound the copy by sizeof(label) and reject over-long labels.
         - {call: x64dbg__DebugRun, args: {}}
         - {call: x64dbg__x64dbg_wait_for_exit, args: {timeout_seconds: 10}}

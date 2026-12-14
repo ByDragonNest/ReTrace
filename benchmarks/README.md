@@ -371,6 +371,16 @@ header, a large PIE `FUN_`, Go and Rust v0 names, AV:N on a DLL). The ungrounded
 nothing knows" moved from a stripped PE, where a missing name proves nothing, to an ELF with a
 complete `.symtab`, where it does.
 
+Batch 19 (P1-2) added the anti-FP lift to the dimension (`ModelFinding.lift`): on a PE built in
+`review.py` (`labelsvc.exe`), a cited x64dbg stop on strcpy whose first call-stack frame, rebased
+with the cited module list, returns 6 bytes after the call site Ghidra located in the claimed
+function must lift the strcpy/memcpy rule (deterministic status CONFIRMED_DYNAMIC), and four near
+misses must not (status HYPOTHESIS): the other caller of strcpy claimed, a module base 64 KiB
+off, a tail call to memcpy (the frame returns after the call of the tail-calling function), and
+no call stack cited. Gated: every lift case lifted, no near miss lifted (`lifted`,
+`near_misses_lifted`). All five are grounded, so recall and the false-alarm rate do not move
+(46 grounded findings, 0 flagged; 16 of 17 ungrounded caught).
+
 The one miss is declared as a blind spot: a wrong CreateProcessW call site checked against an xref
 answer that also holds a DATA reference to the sink. Such a reference can hide indirect calls, so
 the engine does not know the list is complete and reports the check as unverifiable. The miss

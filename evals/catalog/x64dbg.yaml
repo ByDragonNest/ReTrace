@@ -175,3 +175,17 @@ tools:
   risk_class: sensitive_read
   tags: [stack, call_stack, callers]
   cost: high
+- name: GetModuleList
+  description: |2
+
+    Get list of loaded modules.
+
+    Returns:
+        Dictionary with count, modules (list of objects), and summary (human-readable lines).
+  schema:
+    properties: {}
+    title: GetModuleListArguments
+    type: object
+  risk_class: sensitive_read
+  tags: [modules, aslr, base_address]
+  cost: high

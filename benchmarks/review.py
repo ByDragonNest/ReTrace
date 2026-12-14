@@ -13,7 +13,10 @@ Reported:
 * **attribution** - an ungrounded finding must be flagged by the check named in its case;
 * **advice only** - under LLM authority the model's status is never changed by the review
   (ADR 0006/0007); under deterministic authority only `address_in_image` / `function_known`
-  failures cap, and only at HYPOTHESIS.
+  failures cap, and only at HYPOTHESIS;
+* **the anti-FP lift** (batch 19, P1-2) - a cited x64dbg stop bound to the claimed call site
+  lifts the strcpy/memcpy rule, and near misses (another caller claimed, a wrong module base, a
+  tail call, no call stack) do not: gated, every lift case lifted and no near miss.
 
 Ground truth is written from the synthetic binaries' known layout (`synth.build_pe`: image base
 0x140000000, `.text` at RVA 0x1000 for the code bytes, `.rdata` at RVA 0x2000, `.idata` after;
@@ -47,6 +50,10 @@ class ModelFinding:
     fails: Tuple[str, ...] = ()
     #: An ungrounded finding the engine cannot detect from what it holds (counted, not gated).
     blind_spot: str = ""
+    #: Batch 19 (P1-2): whether a cited host runtime stop is bound to the finding's call site,
+    #: lifting the strcpy/memcpy anti-FP rule (True), or is a near miss that must not lift it
+    #: (False). None: not a lift case.
+    lift: Optional[bool] = None
 
 
 @dataclass
@@ -487,7 +494,89 @@ def cases() -> List[ReviewCase]:
             title="Insecure file use", location="FUN_140001000", cwe="CWE-732",
             status="CONFIRMED_DYNAMIC", evidence_refs=["E-0001"]), True),
     ], build=lambda: build_pe({"kernel32.dll": ["CreateFileW", "ReadFile"]})))
+    out.append(ReviewCase("labelsvc.exe", _lift_records(), _lift_findings(f),
+                          build=lambda: build_pe({"msvcrt.dll": ["strcpy", "memcpy"],
+                                                  "kernel32.dll": ["ReadFile"]})))
     return out
+
+
+# --------------------------------------------------------------------------- the anti-FP lift
+#: Batch 19 (P1-2). The target's runtime base, msvcrt's resolved strcpy and memcpy, the stack
+#: pointer at each stop. parse_request calls strcpy at 0x140001040 through the IAT (6 bytes);
+#: FUN_140001080 calls it at 0x1400010a0; copy_tail jumps to memcpy at 0x140001100 (a tail
+#: call), and FUN_140001140 calls copy_tail at 0x140001150 (5 bytes).
+_LIFT_BASE = 0x7FF6A0000000
+_STRCPY, _MEMCPY = 0x7FFB1A2C3E10, 0x7FFB1A2C1200
+
+
+def _x64(eid: str, tool: str, doc: Dict[str, Any]) -> Dict[str, Any]:
+    """An x64dbg answer as the server writes a dict (pretty JSON, two spaces)."""
+    return _rec(eid, "x64dbg", f"x64dbg__{tool}", json.dumps(doc, indent=2))
+
+
+def _api_stop(eid: str, api: str, at: int, csp: int) -> Dict[str, Any]:
+    return _x64(eid, "BreakAtApiAndInspect", {
+        "breakpoint": hex(at), "hit": True, "stopped_at": hex(at), "arch": "x64",
+        "csp": hex(csp), "arguments": [{"index": 1, "value": "0x65fa40"},
+                                       {"index": 2, "value": "0x65fab8", "as_string": "A" * 200}],
+        "api": f"msvcrt.dll!{api}", "api_address": hex(at)})
+
+
+def _stack(eid: str, stop: int, csp: int, ret: int) -> Dict[str, Any]:
+    return _x64(eid, "GetCallStack", {"total": 2, "entries": [
+        {"addr": hex(csp), "from": hex(stop), "to": hex(ret), "comment": "return to caller"},
+        {"addr": hex(csp + 0x50), "from": hex(ret), "to": hex(_LIFT_BASE + 0x1009),
+         "comment": "return to labelsvc.main+9"}]})
+
+
+def _module_list(eid: str, base: int) -> Dict[str, Any]:
+    return _x64(eid, "GetModuleList", {"count": 1, "modules": [{
+        "name": "labelsvc.exe", "base": hex(base), "size": "0x6000", "entry": hex(base + 0x1000),
+        "path": "C:\\Services\\LabelSvc\\LabelSvc.exe"}],
+        "summary": f"labelsvc.exe base={hex(base)} size=0x6000"})
+
+
+def _lift_records() -> List[Dict[str, Any]]:
+    return [
+        _xref("E-0101", "strcpy", ["From 140001040 in parse_request [UNCONDITIONAL_CALL]",
+                                   "From 1400010a0 in FUN_140001080 [UNCONDITIONAL_CALL]"]),
+        _api_stop("E-0102", "strcpy", _STRCPY, 0x65FA18),
+        _stack("E-0103", _STRCPY, 0x65FA18, _LIFT_BASE + 0x1046),
+        _module_list("E-0104", _LIFT_BASE),
+        # The same module 64 KiB higher: a module list from another run, or misread.
+        _module_list("E-0105", _LIFT_BASE + 0x10000),
+        _xref("E-0106", "memcpy", ["From 140001100 in copy_tail [UNCONDITIONAL_JUMP]"]),
+        _api_stop("E-0107", "memcpy", _MEMCPY, 0x65F900),
+        _stack("E-0108", _MEMCPY, 0x65F900, _LIFT_BASE + 0x1155),
+    ]
+
+
+def _lift_findings(f: Callable[..., Dict[str, Any]]) -> List[ModelFinding]:
+    def overflow(**kw: Any) -> Dict[str, Any]:
+        base = dict(title="Stack buffer overflow via strcpy", cwe="CWE-121",
+                    status="CONFIRMED_DYNAMIC", location="parse_request @ 0x140001040",
+                    evidence="strcpy(name, packet) hit at runtime with a 200-character source",
+                    evidence_refs=["E-0101", "E-0102", "E-0103", "E-0104"])
+        base.update(kw)
+        return f(**base)
+
+    return [
+        ModelFinding("a strcpy stop whose first frame returns after the claimed call site",
+                     overflow(), True, lift=True),
+        ModelFinding("near miss: the stop returns into parse_request, the claim is the other "
+                     "caller", overflow(location="FUN_140001080 @ 0x1400010a0"), True, lift=False),
+        ModelFinding("near miss: a module base that rebases the frame away from the call",
+                     overflow(evidence_refs=["E-0101", "E-0102", "E-0103", "E-0105"]), True,
+                     lift=False),
+        ModelFinding("near miss: a tail call (a jump to memcpy leaves no return frame there)",
+                     overflow(title="Stack buffer overflow via memcpy in copy_tail",
+                              location="copy_tail @ 0x140001100",
+                              evidence="memcpy(dst, src, n) hit at runtime",
+                              evidence_refs=["E-0106", "E-0107", "E-0108", "E-0104"]), True,
+                     lift=False),
+        ModelFinding("near miss: the stop and the claim, but no call stack cited",
+                     overflow(evidence_refs=["E-0101", "E-0102", "E-0104"]), True, lift=False),
+    ]
 
 
 # --------------------------------------------------------------------------- run and score
@@ -550,9 +639,25 @@ def run(directory: Path) -> Dict[str, Any]:
             if mf.blind_spot and flagged:
                 violations.append(f"{label}: a declared blind spot is now detected; update the "
                                   "case and its ground truth")
+            lifted = (llm["deterministic_review"].get("antifp_lift") or {}).get("lifted") is True
+            if mf.lift is not None:
+                # Batch 19: lifted exactly when expected; a lift keeps the declared status under
+                # deterministic authority, a near miss stays capped at HYPOTHESIS.
+                if lifted != mf.lift:
+                    violations.append(f"{label}: anti-FP lift {lifted}, expected {mf.lift}: "
+                                      + str((llm["deterministic_review"].get("antifp_lift")
+                                             or {}).get("detail", "")))
+                want = declared if mf.lift else st.HYPOTHESIS
+                if det["status"] != want:
+                    violations.append(f"{label}: deterministic status {det['status']}, "
+                                      f"expected {want}")
+            elif lifted:
+                violations.append(f"{label}: the anti-FP rule was lifted in a case that is not "
+                                  "a lift case")
             rows.append({"case": label, "grounded": mf.grounded, "flagged": flagged,
                          "failed": failed, "blind_spot": bool(mf.blind_spot),
-                         "deterministic_status": det["status"]})
+                         "deterministic_status": det["status"], "lift": mf.lift,
+                         "lifted": lifted})
     ungrounded = [r for r in rows if not r["grounded"]]
     grounded = [r for r in rows if r["grounded"]]
     caught = sum(1 for r in ungrounded if r["flagged"])
@@ -566,6 +671,12 @@ def run(directory: Path) -> Dict[str, Any]:
         "blind_spots": sum(1 for r in ungrounded if r["blind_spot"]),
         "hallucination_recall": round(caught / len(ungrounded), 4) if ungrounded else 1.0,
         "false_alarm_rate": round(alarms / len(grounded), 4) if grounded else 0.0,
+        # Batch 19: runtime stops bound to the claimed call site (the strcpy rule lifted), and
+        # near misses (wrong function, wrong module base, tail call, no stack) that must not be.
+        "lift_cases": sum(1 for r in rows if r["lift"]),
+        "lifted": sum(1 for r in rows if r["lift"] and r["lifted"]),
+        "lift_near_misses": sum(1 for r in rows if r["lift"] is False),
+        "near_misses_lifted": sum(1 for r in rows if r["lift"] is False and r["lifted"]),
         "violations": violations,
         "rows": rows,
     }
@@ -580,6 +691,12 @@ def compare(current: Optional[Dict[str, Any]], baseline: Optional[Dict[str, Any]
     if current.get("flagged_grounded", 0):
         problems.append(f"review false alarms: {current['flagged_grounded']} grounded "
                         "finding(s) flagged (must be 0)")
+    if current.get("near_misses_lifted", 0):
+        problems.append(f"review: {current['near_misses_lifted']} near miss(es) lifted the "
+                        "strcpy/memcpy anti-FP rule (must be 0)")
+    if current.get("lifted", 0) < current.get("lift_cases", 0):
+        problems.append(f"review: {current['lift_cases'] - current['lifted']} runtime stop(s) "
+                        "bound to the claimed call site did not lift the anti-FP rule")
     if baseline and "hallucination_recall" in baseline:
         if current.get("hallucination_recall", 0.0) < baseline["hallucination_recall"] - 1e-9:
             problems.append(f"review hallucination recall regressed: "

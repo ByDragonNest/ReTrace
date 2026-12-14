@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "eac472e",
+  "commit": "97f91d5",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -52,7 +52,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0002
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -78,7 +78,8 @@
      "workflow_status",
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
-     "x64dbg__GetCallStack"
+     "x64dbg__GetCallStack",
+     "x64dbg__GetModuleList"
     ]
    },
    "result": {
@@ -125,6 +126,7 @@
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__GetCallStack",
+     "x64dbg__GetModuleList",
      "x64dbg__x64dbg_state"
     ]
    },
@@ -170,6 +172,7 @@
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__GetCallStack",
+     "x64dbg__GetModuleList",
      "x64dbg__x64dbg_state"
     ]
    },
@@ -217,6 +220,7 @@
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__GetCallStack",
+     "x64dbg__GetModuleList",
      "x64dbg__x64dbg_state"
     ]
    },
@@ -267,6 +271,7 @@
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__GetCallStack",
+     "x64dbg__GetModuleList",
      "x64dbg__x64dbg_state"
     ]
    },
@@ -294,7 +299,7 @@
   {
    "fingerprint": {
     "context": "lead",
-    "history": "306fd5b72028d427",
+    "history": "38d3d3582a2d3d7b",
     "messages": 5,
     "system": "7c53c1f2cffbd81f",
     "tools": [
@@ -352,6 +357,7 @@
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__GetCallStack",
+     "x64dbg__GetModuleList",
      "x64dbg__x64dbg_state"
     ]
    },
@@ -402,6 +408,7 @@
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__GetCallStack",
+     "x64dbg__GetModuleList",
      "x64dbg__x64dbg_state"
     ]
    },
@@ -460,6 +467,7 @@
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__GetCallStack",
+     "x64dbg__GetModuleList",
      "x64dbg__x64dbg_state"
     ]
    },
@@ -508,6 +516,7 @@
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__DebugRun",
      "x64dbg__GetCallStack",
+     "x64dbg__GetModuleList",
      "x64dbg__x64dbg_state"
     ]
    },
@@ -554,6 +563,7 @@
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__DebugRun",
      "x64dbg__GetCallStack",
+     "x64dbg__GetModuleList",
      "x64dbg__x64dbg_state"
     ]
    },
@@ -602,6 +612,7 @@
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__DebugRun",
      "x64dbg__GetCallStack",
+     "x64dbg__GetModuleList",
      "x64dbg__x64dbg_state",
      "x64dbg__x64dbg_wait_for_exit"
     ]
@@ -651,6 +662,7 @@
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__DebugRun",
      "x64dbg__GetCallStack",
+     "x64dbg__GetModuleList",
      "x64dbg__x64dbg_state",
      "x64dbg__x64dbg_wait_for_exit"
     ]
@@ -702,6 +714,7 @@
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__DebugRun",
      "x64dbg__GetCallStack",
+     "x64dbg__GetModuleList",
      "x64dbg__x64dbg_state",
      "x64dbg__x64dbg_wait_for_exit"
     ]
@@ -743,6 +756,7 @@
      "x64dbg__BreakAtApiAndInspect",
      "x64dbg__DebugRun",
      "x64dbg__GetCallStack",
+     "x64dbg__GetModuleList",
      "x64dbg__x64dbg_state",
      "x64dbg__x64dbg_wait_for_exit"
     ]
@@ -761,7 +775,7 @@
   {
    "fingerprint": {
     "context": "lead",
-    "history": "2e7264ce911e56a8",
+    "history": "55a00df86dab4585",
     "messages": 7,
     "system": "7c53c1f2cffbd81f",
     "tools": [
@@ -818,7 +832,8 @@
      "workflow_status",
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
-     "x64dbg__GetCallStack"
+     "x64dbg__GetCallStack",
+     "x64dbg__GetModuleList"
     ]
    },
    "result": {
@@ -856,7 +871,8 @@
      "workflow_status",
      "x64dbg__BreakAndInspect",
      "x64dbg__BreakAtApiAndInspect",
-     "x64dbg__GetCallStack"
+     "x64dbg__GetCallStack",
+     "x64dbg__GetModuleList"
     ]
    },
    "result": {
@@ -873,7 +889,7 @@
   {
    "fingerprint": {
     "context": "lead",
-    "history": "554922daeaf64723",
+    "history": "dd10ab1287ec8446",
     "messages": 9,
     "system": "7c53c1f2cffbd81f",
     "tools": [
@@ -899,7 +915,7 @@
   {
    "fingerprint": {
     "context": "lead",
-    "history": "4edfe055c5282b7c",
+    "history": "13785af70f063adc",
     "messages": 11,
     "system": "7c53c1f2cffbd81f",
     "tools": [

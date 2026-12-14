@@ -525,6 +525,12 @@ def _print(result: Dict[str, Any]) -> None:
         print(f"review        flagged {rv['flagged_ungrounded']}/{rv['ungrounded']} ungrounded "
               f"(recall {rv['hallucination_recall']:.3f}, {rv['blind_spots']} known blind spot)"
               f"   false alarms {rv['flagged_grounded']}/{rv['grounded']} grounded")
+        if "lift_cases" in rv:
+            # Batch 19 (P1-2): the strcpy/memcpy anti-FP rule lifted by a stop bound to the call
+            # site, and the near misses that must leave it in place.
+            print(f"review lift   {rv['lifted']}/{rv['lift_cases']} bound stop(s) lifted the "
+                  f"anti-FP rule   near misses lifted {rv['near_misses_lifted']}/"
+                  f"{rv['lift_near_misses']}")
     lat = s["latency_ms"]
     print(f"latency  total {lat['total']:.1f} ms   p50 {lat['p50']:.2f}   p95 {lat['p95']:.2f}   "
           f"p99 {lat['p99']:.2f}   max {lat['max']:.2f}")

@@ -392,6 +392,20 @@ def test_search_limit(limit, want):
     assert agent.search_limit(limit) == want
 
 
+def test_the_schema_bounds_are_the_clamp():
+    """Batch 19 (P3-01, owner-approved): the model is told the range search_limit enforces.
+    Every whole number inside the bounds is taken as given, the edges included; just outside,
+    the clamp moves it (above: the cap; below: the default)."""
+    limit = agent.SEARCH_TOOL["input_schema"]["properties"]["limit"]
+    assert limit["type"] == "integer"
+    assert limit["default"] == agent.SEARCH_DEFAULT_LIMIT
+    assert (limit["minimum"], limit["maximum"]) == (1, agent.SERVER_LISTING_CAP)
+    lo, hi = limit["minimum"], limit["maximum"]
+    assert [agent.search_limit(n) for n in range(lo, hi + 1)] == list(range(lo, hi + 1))
+    assert agent.search_limit(hi + 1) == hi and agent.search_limit(lo - 1) != lo - 1
+    assert lo <= limit["default"] <= hi
+
+
 def test_a_keyword_search_is_capped_like_the_listing(monkeypatch):
     """A keyword search took `int(limit)` as given: "x" failed the call, 500 loaded every match."""
     monkeypatch.setattr(config, "SAFETY_MODE", "autonomous")
