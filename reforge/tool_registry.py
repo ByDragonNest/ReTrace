@@ -41,6 +41,10 @@ name field", "run" every description saying "truncated", "strings" the debugger'
 
 Phase-aware ranking uses the workflow module: recommended tools for the current phase get a score
 bonus so the agent naturally picks the right tools at the right time without being told explicitly.
+The bonus goes only to a tool a query word other than request boilerplate (`BOILERPLATE_WORDS`:
+"use", "check", "confirm") matches. A tag that names the kind of work rather than a tool's topic
+(`GENERIC_TAGS`: "cwe", "runtime", "find") ranks, but does not count toward `min_score`, the
+brief preload's floor.
 """
 import logging
 import re
@@ -150,6 +154,41 @@ _FUNCTION_WORDS = frozenset("""
 """.split())
 
 
+#: Words of a request that say what to do with the result, not what to look at: no tool and no
+#: bug class is named by them ("use", "check", "confirm", "report", "target"). The role's brief
+#: preload drops them from its query (`team.brief_query`, whose `_BRIEF_BOILERPLATE` this is). In
+#: a search they still admit a tool, but a tool only they match earns no phase boost
+#: (`ToolRegistry.search`): "use after free" in vuln_hunting put `string_uses` ("uses") and
+#: `get_function_xrefs` (a description saying "use") above `find_dangerous_imports`, which the
+#: query is about, because the phase's hints name them. The words of a resume ("The operator has
+#: acted. Continue.", `team.RESUME_HEAD`) are among them: a resumed role's preload is the state
+#: tool, and "continue" would match a debugger's "continue execution" and preload a run tool
+#: nobody asked for. Not "resume": "resume the debuggee" asks for one. "label" too: a job label
+#: or a field label is the data a brief talks about, and as a query word it gave ghidra's
+#: `list_data_items` (tag `labels`) a slot in debugger-pause ("a job with a 200-character label").
+BOILERPLATE_WORDS = frozenset("""
+    able analyse analysis analyst analyze binary check confirm confirmed decide determine each
+    every finding findings first investigate lead look make need needs next operator please
+    program record report result results role summarise summary summarize sure target task
+    then use using verify want
+    acted continue continued continues continuing proceed label labels
+""".split())
+
+#: Tags that name the kind of work, its stage or a classification every finding has, or a verb
+#: of any request, not what a tool reads or finds: words a brief uses whatever the task ("find",
+#: "search for", "give its CWE", "confirm at runtime", "triage the crashes", "assess the
+#: exploitability", "the static evidence"). A hit on one still ranks (x2) in a search, but it
+#: does not count toward a search's `min_score`, the floor the role's brief preload asks for
+#: (`team.BRIEF_MIN_SCORE`): with "cwe" among `find_dangerous_imports`'s tags, every brief naming
+#: a CWE preloaded it on that tag alone, as it did `procmon_toctou_candidates` before that tag was
+#: dropped there, and every brief starting "Find ..." preloaded `search_functions_by_name` (tag
+#: "find"). The tags stay: they are true, and a model's own "cwe" or "find function" search still
+#: ranks by them. No BOILERPLATE_WORDS here ("confirm" is a tag too): the brief's query drops
+#: those before it searches. `tests/test_tool_tags.py` checks the shipped tags against this list.
+GENERIC_TAGS = frozenset({"cwe", "triage", "exploitability", "runtime", "dynamic", "static",
+                          "find", "search"})
+
+
 _NAME_SEGMENT = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
 
 
@@ -209,7 +248,8 @@ def _text_words(text: str) -> set:
 
 class _Words:
     """A tool's searchable words, computed once per catalogue (`ToolRegistry.rebuild`)."""
-    __slots__ = ("segments", "name", "name_forms", "tag_forms", "desc_forms")
+    __slots__ = ("segments", "name", "name_forms", "tag_forms", "specific_tag_forms",
+                 "desc_forms")
 
     #: A query word this long or longer also names a segment it begins ("decompil", "string");
     #: shorter ones only begin the whole name ("get_function"). At four, "name" named
@@ -222,11 +262,14 @@ class _Words:
         self.name = str(name or "").lower()
         parts = {p for p in re.split(r"[_.\-]+", self.name) if p}
         self.name_forms = frozenset().union(*(word_forms(t) for t in self.segments | parts))
-        tag_words = set()
+        tag_words, specific = set(), set()
         for tag in tags or ():
-            tag_words.add(str(tag).lower())
-            tag_words |= _text_words(str(tag))
+            words = {str(tag).lower()} | _text_words(str(tag))
+            tag_words |= words
+            if str(tag).lower() not in GENERIC_TAGS:
+                specific |= words
         self.tag_forms = frozenset().union(*(word_forms(t) for t in tag_words))
+        self.specific_tag_forms = frozenset().union(*(word_forms(t) for t in specific))
         self.desc_forms = frozenset().union(*(word_forms(t) for t in _text_words(description)))
 
     def _names_segment(self, word: str, segment: str) -> bool:
@@ -258,6 +301,10 @@ class _Words:
     def in_tags(self, word: str) -> bool:
         """A whole tag, or a whole word of one ("hijack" in `dll_hijack`), in any form."""
         return not self.tag_forms.isdisjoint(word_forms(word))
+
+    def in_specific_tags(self, word: str) -> bool:
+        """`in_tags`, leaving out the tags in GENERIC_TAGS ("cwe", "runtime")."""
+        return not self.specific_tag_forms.isdisjoint(word_forms(word))
 
     def in_description(self, word: str) -> bool:
         """A whole word of the description, in any form (`word_forms`)."""
@@ -342,12 +389,16 @@ class ToolRegistry:
         docstring) -> phase boost and cost penalty. A tool none of the query's words matches is
         not returned, whatever its boost.
 
+        The phase boost goes only to a tool that a query word other than BOILERPLATE_WORDS
+        matches: "use" admits `string_uses`, but on "use after free" the vuln_hunting hints do
+        not lift it over `find_dangerous_imports`.
+
         `min_score`: the keyword score (name, tags and description only: no function word, phase
-        boost or cost penalty) a tool needs to be returned. The model's own searches leave it at
-        0, so any whole-word match admits a tool; the role's brief preload
+        boost, cost penalty or GENERIC_TAGS hit) a tool needs to be returned. The model's own
+        searches leave it at 0, so any whole-word match admits a tool; the role's brief preload
         (`team.brief_tools`) asks for 2, so a tool matched by one word of its description alone
-        ("character" in `decompile_function`'s) takes no slot of a capped tool list nobody
-        asked for."""
+        ("character" in `decompile_function`'s), or by a generic tag alone ("cwe" in
+        `find_dangerous_imports`'s), takes no slot of a capped tool list nobody asked for."""
         if phase is None and session is not None:
             try:
                 from . import workflow as _wf
@@ -385,17 +436,21 @@ class ToolRegistry:
                 continue
             w = self._words.get(q) or _Words(i.name, i.tags, i.description or "")
 
-            score = sum(
-                (4 if w.in_name(t) else 0) +
-                (2 if w.in_tags(t) else 0) +
-                (1 if w.in_description(t) else 0)
-                for t in terms)
-            if not score or score < min_score:
+            hits = {t: (w.in_name(t), w.in_tags(t), w.in_description(t)) for t in terms}
+            score = sum((4 if n else 0) + (2 if g else 0) + (1 if d else 0)
+                        for n, g, d in hits.values())
+            if not score:
                 continue                  # no query word matches: no boost brings it in
+            if min_score and sum((4 if n else 0) + (2 if g and w.in_specific_tags(t) else 0)
+                                 + (1 if d else 0)
+                                 for t, (n, g, d) in hits.items()) < min_score:
+                continue                  # under the floor without its generic tags
             if function_words:
                 score += sum(4 for t in function_words if t in w.segments)
 
-            if phase_hints:
+            # The boost lifts a tool the query is about: one a word other than the request's
+            # boilerplate matches (BOILERPLATE_WORDS: "use" alone does not make string_uses one).
+            if phase_hints and any(any(hits[t]) for t in terms if t not in BOILERPLATE_WORDS):
                 score += sum(2 for h in phase_hints if w.in_name(h) or w.in_tags(h))
 
             if i.cost == "slow" and not any(t in ("decoded", "slow") for t in terms):
