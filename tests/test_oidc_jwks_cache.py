@@ -481,6 +481,45 @@ def test_the_workstation_profile_may_use_another_jwks_host(fetch, monkeypatch):
     assert p.subject == "alice" and fetch.calls == 1
 
 
+
+# ------------------------------------------------------------------------------ explicit JWKS URL
+@pytest.mark.parametrize("url", ["http://keys.elsewhere.test/jwks", "ftp://issuer.test/jwks",
+                                 "keys.elsewhere.test/jwks", "https:///jwks"])
+def test_a_shared_install_refuses_an_explicit_jwks_url_that_is_not_https(fetch, url):
+    """Batch 13: an explicitly configured oidc_jwks_url used to be fetched unchecked. Off the
+    workstation profile it must be https with a host, checked before any fetch."""
+    with pytest.raises(idp.IdentityProviderUnavailable, match="oidc_jwks_url"):
+        idp.resolve(_req(_token(_KEY_A, "a")), _cfg(OIDC_JWKS_URL=url))
+    assert fetch.calls == 0
+
+
+def test_an_explicit_jwks_url_may_be_on_another_host_than_the_issuers(fetch):
+    p = idp.resolve(_req(_token(_KEY_A, "a")),
+                    _cfg(OIDC_JWKS_URL="https://keys.elsewhere.test/jwks"))
+    assert p.subject == "alice" and fetch.calls == 1
+
+
+def test_the_workstation_profile_may_use_an_explicit_http_jwks_url(monkeypatch):
+    seen = []
+
+    class _Keys:
+        def __init__(self, url):
+            seen.append(url)
+
+        def signing_key(self, kid, allow_fetch=True):
+            raise idp.IdentityProviderUnavailable("stop here (test)")
+
+    monkeypatch.setattr(idp, "_IssuerKeys", _Keys)
+    idp._reset_caches()
+    try:
+        with pytest.raises(idp.IdentityProviderUnavailable, match="stop here"):
+            idp.resolve(_req(_token(_KEY_A, "a")),
+                        _cfg(DEPLOYMENT_PROFILE="workstation",
+                             OIDC_JWKS_URL="http://localhost:8080/jwks"))
+    finally:
+        idp._reset_caches()
+    assert seen == ["http://localhost:8080/jwks"], "the explicit URL was not used as given"
+
 # ------------------------------------------------------------------------------ the 503 body
 def test_the_503_body_does_not_echo_the_provider_detail(monkeypatch, tmp_path):
     """Pre-existing leak: the body carried the well-known URL and the exception text."""

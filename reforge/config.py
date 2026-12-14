@@ -374,6 +374,32 @@ def _export() -> None:
     _wd = Path(s.workspace_dir)
     g["WORKSPACE_DIR"] = _wd if _wd.is_absolute() else (STATE_ROOT / s.workspace_dir)
     g["WORKSPACE_DIR"].mkdir(parents=True, exist_ok=True)
+    _oidc_changed(s)
+
+
+#: The OIDC settings the identity provider's caches were filled under (`_oidc_changed`).
+_OIDC_IN_FORCE: Any = None
+
+
+def _oidc_changed(s) -> None:
+    """Drop the JWKS and discovery caches when the OIDC settings in force change.
+
+    The key-set cache is keyed by (issuer, JWKS URL), so stale keys are never used for a new
+    issuer or URL; this drops them (and a discovery failure remembered for the old issuer) at
+    once instead of letting them age out. Not on the first export: nothing is cached yet, and
+    importing identity_providers from config's own import is avoided."""
+    global _OIDC_IN_FORCE
+    current = (s.identity_provider, s.oidc_issuer, s.oidc_jwks_url, s.oidc_audience,
+               s.deployment_profile)
+    previous, _OIDC_IN_FORCE = _OIDC_IN_FORCE, current
+    if previous is None or previous == current:
+        return
+    try:
+        from . import identity_providers
+    except Exception as exc:  # noqa: BLE001 - never fail a settings change on this
+        _log.warning("OIDC settings changed but the key caches could not be reset: %s", exc)
+        return
+    identity_providers._reset_caches()
 
 
 # Facade surface for the names that have no literal in the legacy block above. _export() assigns

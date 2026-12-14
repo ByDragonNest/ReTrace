@@ -4620,6 +4620,56 @@ async def new_sign_in_code(request: Request):
                         headers={"Cache-Control": "no-store"})
 
 
+@app.post("/api/auth/rotate-token")
+async def rotate_access_token(request: Request):
+    """Replace the access token in a running ReTrace, without a restart.
+
+    The same door as `POST /api/auth/sign-in-code`: the access token in the `X-Reforge-Token`
+    header only (the route policy's `settings:write` refuses loopback trust, a cookie without
+    its check value and the harness; this handler refuses a signed-in tab and any identity
+    provider's user). It writes the secrets store first (`auth.write_access_token`: atomic,
+    0600, other secrets kept); only then is the token swapped in memory, every browser session
+    revoked and the record of used sign-in codes emptied (codes minted under the old token no
+    longer verify: they are keyed with it). Nothing is swapped when the write fails.
+
+    The new token is NOT in the response: it is read from the file the answer names, on the
+    ReTrace machine. Whoever rotates because the old token leaked thereby cuts off the party
+    holding the leaked copy, and that party cannot follow the rotation by calling this route
+    itself: at worst it forces the owner to read the file again. The audit entry records the
+    rotation and how many sessions were revoked, never a token.
+    """
+    from .identity import LOCAL_OPERATOR
+
+    actor = principal_of(request)
+    if not config.AUTH_REQUIRED or not config.AUTH_TOKEN:
+        raise APIError("auth_disabled", "Authentication is off: there is no access token in "
+                       "force to rotate. Run `retrace rotate-token` instead.", status=409)
+    if actor is not LOCAL_OPERATOR:
+        raise APIError("forbidden", "Only the access token (X-Reforge-Token header) can rotate "
+                       "the access token; on the ReTrace machine, run `retrace rotate-token`.",
+                       status=403)
+    try:
+        token, path = await asyncio.to_thread(_auth.rotate_access_token)
+    except _auth.RotationRefused as exc:
+        raise APIError("rotation_refused", str(exc), status=409)
+    except OSError as exc:
+        raise APIError("rotation_failed", f"the secrets store could not be written "
+                       f"({type(exc).__name__}); the access token is unchanged.", status=500)
+    config.AUTH_TOKEN = token
+    del token
+    with _browser_session._lock:
+        revoked = len(_browser_session._sessions)
+    _browser_session.clear()
+    _USED_LOGIN_CODES.clear()
+    await asyncio.to_thread(audit.record, "auth.token_rotated", principal=actor, outcome="ok",
+                            via="api", location=str(path), sessions_revoked=revoked)
+    return JSONResponse({"rotated": True, "stored_in": str(path), "key": _auth.TOKEN_KEY,
+                         "sessions_revoked": revoked,
+                         "detail": "The new token is not in this answer: read it from that "
+                                   "file on the ReTrace machine. The old token, every browser "
+                                   "session and every outstanding sign-in link stopped working."},
+                        headers={"Cache-Control": "no-store"})
+
 @app.get("/favicon.ico", include_in_schema=False)
 async def favicon():
     """No icon is shipped; answer 204 instead of letting this 404 on every page load."""

@@ -111,8 +111,30 @@ gets a browser session, so treat the terminal like the token file.
 used to exchange the permanent token for a session; a token in a URL ends up in browser history,
 proxy logs and `Referer` headers, so it now answers a page explaining the one-time link, and sets
 no cookie. If you opened such a link with your real token, remove it from your browser history
-and consider replacing the token. Scripts and the CLI keep sending the token in the
-`X-Reforge-Token` header, which is unchanged.
+and replace the token (`retrace rotate-token`, below). Scripts and the CLI keep sending the token
+in the `X-Reforge-Token` header, which is unchanged.
+
+**Replacing the access token.** `retrace rotate-token` writes a new token to
+`<state dir>/.reforge_secrets.json` (key `auth_token`) and prints where it is, never the value:
+read it from that file, as on the first start. The file is rewritten atomically (a temporary
+file, fsynced, renamed over it) with mode 0600, and the provider keys and other secrets in it are
+kept. A ReTrace that is already running keeps accepting the old token until you **restart** it;
+the restart also signs every browser out (sessions live in memory), so run `retrace login`
+afterwards. Sign-in links made with the old token stop working wherever the new one is in force:
+they are keyed with it. The rotation is in the audit trail (`auth.token_rotated`), without the
+value. It is refused while `REFORGE_TOKEN` is set: change the variable instead. An install that
+still keeps an old `.reforge_secrets.json` next to the source gets the new file in the state
+directory, and is told that the old file still holds the previous (now unused) token.
+
+To rotate a running server without a restart, `POST /api/auth/rotate-token` with the current
+token in the `X-Reforge-Token` header (the same rule as `POST /api/auth/sign-in-code`: a
+signed-in tab, loopback trust and the harness token are refused). It writes the file the same
+way, swaps the token in memory, revokes every browser session and answers where the new token is
+stored. The new token is **not** in the answer: you read it from the file on the ReTrace machine.
+So whoever rotates because the old token leaked cuts off the holder of the leaked copy, who cannot
+follow the rotation by calling the route; at worst they force you to read the file again. The
+harness token is a separate credential and neither command changes it
+(`retrace harness-token rotate` replaces it).
 
 **Signing in on the workstation.** Open the sign-in link once, in the tab you will work in. The
 server starts a **browser session**: your browser gets an `HttpOnly`, `SameSite=Strict` cookie
@@ -194,6 +216,7 @@ The `retrace` console script is the whole automation surface besides the API:
 | `retrace check` | import the app and report profile, state directory, settings file and route count — the thing to run after an upgrade |
 | `retrace login [--open]` | print (and open) a one-time browser sign-in link (a single-use code, not the token) |
 | `retrace harness-token [path\|rotate]` | print where the external harness's token is, or replace it; never prints the token |
+| `retrace rotate-token` | replace the access token in the secrets store (atomic, 0600, other secrets kept); never prints it; restart ReTrace to apply |
 
 `config set` refuses a value the server would refuse, writes that one key and nothing else, and
 never accepts a secret (those go in the secrets store). It never touches the source tree. The
@@ -300,8 +323,14 @@ the provider is not contacted for 5 seconds: requests that need a fetch get 503 
 tokens signed with a key in a still-valid cached set keep working. Fetches run in a small pool of
 worker threads (4) separate from the event loop; when all are busy, a request that needs one gets
 503 instead of waiting. On the team profile, a discovered `jwks_uri` must be https on the issuer's
-host (set `oidc_jwks_url` explicitly otherwise). Changing `oidc_issuer` or `oidc_jwks_url`
-needs no cache flush: keys are cached per issuer and URL. And a backup of the state directory — see
+host (set `oidc_jwks_url` explicitly otherwise). An explicit `oidc_jwks_url` must be https too
+on the team profile, but may be on any host: providers often publish their keys on a host other
+than the issuer's, and the explicit value is your deliberate choice. `retrace config set` refuses
+an http value (or switching to `team` over one) with an error naming the setting; a value that
+reaches the settings file another way is dropped at load with a warning (bearer verification
+then falls back to discovery), and checked again before any key fetch. The workstation profile
+accepts http (a local test provider). Changing the OIDC settings in a running process drops the
+cached keys and discovery results at once; keys are cached per issuer and URL in any case. And a backup of the state directory — see
 [Where state lives](#where-state-lives). What you do
 **not** have to provide: a database server, a queue, or a reverse proxy. SQLite with optimistic
 locking handles a handful of analysts; the limit is concurrent *writers*, and the symptom when you

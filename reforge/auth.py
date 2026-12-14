@@ -1,7 +1,9 @@
 """Centralized, pure authorization decision for the local API.
 
 Kept dependency-free and side-effect-free so it is trivially unit-testable. The HTTP middleware
-in server.py extracts the request fields and delegates the decision here.
+in server.py extracts the request fields and delegates the decision here. The one exception is
+the token-rotation section at the end (`rotate_access_token`), which writes the secrets store for
+`retrace rotate-token` and `POST /api/auth/rotate-token`.
 
 Three credentials exist besides loopback trust (owner decision Q1):
 
@@ -179,3 +181,114 @@ def check_login_code(code: str, key: str, used: Dict[str, int], *,
         raise SignInCodesExhausted("too many sign-in links used within their lifetime")
     used[nonce] = expires
     return True
+
+
+# --------------------------------------------------------------------------- token rotation
+#: The key of the access token in the secrets store (`config.SECRETS_FILE`).
+TOKEN_KEY = "auth_token"
+#: The environment variable that overrides the stored token (`config.AUTH_TOKEN`).
+TOKEN_ENV = "REFORGE_TOKEN"
+
+
+class RotationRefused(RuntimeError):
+    """The access token cannot be rotated here (it comes from the environment, the secrets file
+    is a link or unreadable). Nothing was written."""
+
+
+def new_access_token() -> str:
+    """A fresh access token, the same shape the first start mints (`config.AUTH_TOKEN`)."""
+    return secrets.token_urlsafe(24)
+
+
+def masked(token: str) -> str:
+    """A token as the startup log shows it: its last four characters, never the value."""
+    return f"…{token[-4:]}" if token and len(token) >= 16 else "(set)"
+
+
+def write_access_token(path, token: str, *, legacy=None) -> None:
+    """Store `token` under `TOKEN_KEY` in the secrets file at `path`, atomically, mode 0600.
+
+    The other secrets in the file (provider keys, the Neo4j password) are kept. A temporary file
+    is created next to it, 0600 from the first byte (`O_EXCL`), written, fsynced and renamed over
+    the file, and the directory is fsynced: a crash leaves the old file or the new one, never a
+    truncated one that loses the provider keys. When there is no file at `path` yet, the other
+    secrets are carried over from `legacy` (an install that still keeps them next to the source;
+    that file is not modified). Refuses (`RotationRefused`) a symbolic link or a non-regular file
+    at `path`, and a file whose content is not a JSON object: rewriting it would follow someone
+    else's choice of target or lose secrets it could not read.
+    """
+    import json
+    import os
+    import stat
+    from pathlib import Path
+
+    path = Path(path)
+    current: Dict[str, object] = {}
+    source = None
+    if os.path.lexists(path):
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise RotationRefused(f"{path} is not a regular file; nothing was written")
+        source = path
+    elif legacy is not None and Path(legacy).is_file():
+        source = Path(legacy)
+    if source is not None:
+        try:
+            loaded = json.loads(source.read_text(encoding="utf-8") or "{}")
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            raise RotationRefused(f"{source} cannot be read as JSON ({type(exc).__name__}); "
+                                  "nothing was written, so no other secret is lost") from None
+        if not isinstance(loaded, dict):
+            raise RotationRefused(f"{source} does not hold a JSON object; nothing was written")
+        current = loaded
+    current[TOKEN_KEY] = token
+    text = json.dumps(current, indent=2)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{secrets.token_hex(4)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    try:
+        os.chmod(path, 0o600)              # os.replace keeps the temporary file's 0600 already
+    except OSError:
+        pass
+    if hasattr(os, "O_DIRECTORY"):
+        try:
+            dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
+
+
+def rotate_access_token(*, environ=None):
+    """Replace the access token in the secrets store. Returns (new token, path written).
+
+    The caller never prints the token: it names the path (`config.SECRETS_FILE`, key
+    `TOKEN_KEY`). Sign-in codes minted under the old token stop verifying at once wherever the
+    new one is in force (they are HMACs keyed with it). Refused while `REFORGE_TOKEN` is set: the
+    environment wins over the file, so a new value there would change nothing.
+    """
+    import os
+
+    from . import config
+
+    env = os.environ if environ is None else environ
+    if env.get(TOKEN_ENV):
+        raise RotationRefused(f"the access token comes from the {TOKEN_ENV} environment "
+                              "variable; change it there")
+    token = new_access_token()
+    write_access_token(config.SECRETS_FILE, token, legacy=config.LEGACY_SECRETS_FILE)
+    return token, config.SECRETS_FILE
