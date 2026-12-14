@@ -49,7 +49,8 @@ ROUTE_PERMISSIONS: Dict[Tuple[str, str], Policy] = {
     # A fresh one-time sign-in link (owner decision 2026-12-14). A code becomes a full browser
     # session, so minting one needs as much: `settings:write` is administrator-only and
     # session-only (loopback trust, a cookie without the check value and the harness are
-    # refused here), and the handler further admits only the access token or a signed-in tab.
+    # refused here), and the handler further admits only the access token header (a signed-in tab
+    # is refused, so script in the SPA origin cannot mint a portable session).
     ("POST", "/api/auth/sign-in-code"): Permission.SETTINGS_WRITE.value,
 
     # --- reading ---------------------------------------------------------------------------
