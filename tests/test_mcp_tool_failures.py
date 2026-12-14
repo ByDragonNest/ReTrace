@@ -29,7 +29,6 @@ import sys
 import threading
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -834,23 +833,21 @@ def test_every_declared_timeout_names_a_budget():
 # =========================================================================== reach
 @pytest.fixture()
 def reach(monkeypatch):
+    """The reach server with its build's child process replaced by an in-process stand-in that
+    waits on `gate` (the slot, cache and identity rules are the parent's). The child itself is
+    tested with a fake angr in tests/test_reach_child.py."""
     module = _load("reach_mcp.py", "w25_reach")
     builds = []
     gate = threading.Event()
 
-    class Project:
-        def __init__(self, path, auto_load_libs=False):
-            self.analyses = SimpleNamespace(CFGFast=self._cfg)
+    def run_child(real, budget, memory_mb):
+        builds.append(1)
+        gate.wait(2)
+        return {"arch": "AMD64", "entry": 0x1000, "exports": [], "synthetic": [],
+                "functions": {}, "edges": [], "nodes": 0}
 
-        def _cfg(self, progress_callback=None, **kwargs):
-            builds.append(1)
-            gate.wait(2)
-            for pct in (10, 50, 90):
-                if progress_callback:
-                    progress_callback(pct)
-            return SimpleNamespace(functions={})
-
-    monkeypatch.setattr(module, "_angr", lambda: SimpleNamespace(Project=Project))
+    monkeypatch.setattr(module, "_angr", lambda: None)
+    monkeypatch.setattr(module, "_run_child", run_child)
     module.builds, module.gate = builds, gate
     return module
 
@@ -925,9 +922,14 @@ def test_reach_keeps_a_bounded_number_of_cfgs(reach, tmp_path):
     assert len(reach._CACHE) == reach.MAX_CFGS
 
 
-def test_a_reach_build_stops_at_its_budget(reach, tmp_path, monkeypatch):
-    reach.gate.set()
-    monkeypatch.setattr(reach, "BUILD_BUDGET", -1)          # already past it at the first tick
+def test_a_failed_reach_build_releases_its_slot_and_caches_nothing(reach, tmp_path,
+                                                                    monkeypatch):
+    """Whatever the child's failure (the deadline, a crash: tests/test_reach_child.py runs them
+    for real), the slot is free again and nothing is cached."""
+    def deadline(real, budget, memory_mb):
+        raise ToolError(f"angr did not finish the CFG within {budget}s and the build was stopped")
+
+    monkeypatch.setattr(reach, "_run_child", deadline)
     with pytest.raises(ToolError, match="did not finish the CFG"):
         reach._load(str(_target(tmp_path)))
     assert reach._CACHE == {} and reach._BUILDING == {}

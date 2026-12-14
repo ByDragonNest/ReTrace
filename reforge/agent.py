@@ -3693,9 +3693,10 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
 
     if tc.name == "project_status":
         from . import team as _team
-        # Finding titles and role summaries are model-written after reading the target.
-        return {"id": tc.id, "content": frame_untrusted("project_status",
-                                                        _team.project_status(session),
+        # Finding titles and role summaries are model-written after reading the target. In a
+        # worker thread: it asks the plugins behind the Ghidra and x64dbg bridges (bounded).
+        status = await asyncio.to_thread(_team.project_status, session)
+        return {"id": tc.id, "content": frame_untrusted("project_status", status,
                                                         session=session),
                 "is_error": False}
 

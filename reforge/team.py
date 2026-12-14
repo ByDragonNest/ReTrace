@@ -20,6 +20,7 @@ Role definitions are Markdown files with YAML front matter in `reforge/roles/` (
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import time
@@ -324,7 +325,9 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
     # Which of the role's servers it actually has (W2-10). A role left with no server tool and no
     # artifact to read would run blind and report "nothing found": it is refused instead, before
     # any session state changes, and the lead is told why.
-    servers = server_report(ctx, role)
+    # In a worker thread: the report asks the plugins behind the Ghidra and x64dbg bridges
+    # (bounded, cached; `MCPHost.server_state`), and must not hold the event loop meanwhile.
+    servers = await asyncio.to_thread(server_report, ctx, role)
     servers_line = f"[{role_name} servers: {format_server_report(servers)}]"
     if _runs_blind(role, servers):
         log.warning("[%s] role %s refused: none of its servers is connected (%s)",
@@ -630,9 +633,11 @@ def server_report(ctx: Dict[str, Any], role: Dict[str, Any]) -> List[Dict[str, A
     it can say (`MCPHost.server_state`), else from whether the registry holds the server's tools.
     "connected" means the MCP server is up and lists its tools. "degraded" is a server that
     reported at start that a dependency is missing (reach without angr, frida without frida), or
-    a Ghidra bridge whose GhidraMCP plugin does not answer on its loopback port (asked again at
-    each report: the plugin may start after the bridge). `tools`
-    counts the server's tools in the registry. The reason is a fixed phrase, never an error text.
+    a Ghidra or x64dbg bridge whose plugin does not answer on its loopback port (asked again at
+    each report: the plugin may start after the bridge). An x64dbg bridge whose plugin is on
+    another machine stays "connected" with a reason that says its readiness is not checked.
+    `tools` counts the server's tools in the registry. The reason is a fixed phrase, never an
+    error text.
     """
     registry, host = ctx.get("registry"), ctx.get("host")
     try:
@@ -678,10 +683,13 @@ def run_server_report(ctx: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 
 def format_server_report(rows: List[Dict[str, Any]]) -> str:
-    """`ghidra connected (30 tools), reach offline (its script is missing)`."""
+    """`ghidra connected (30 tools), reach offline (its script is missing)`. A connected
+    server with a reason (an x64dbg plugin on another machine, whose readiness nobody checked)
+    shows both: `x64dbg connected (25 tools; the x64dbg plugin is on another machine, ...)`."""
     parts = []
     for r in rows:
-        detail = f"{r['tools']} tools" if r["state"] == "connected" else r["reason"]
+        detail = (f"{r['tools']} tools" + (f"; {r['reason']}" if r.get("reason") else "")
+                  if r["state"] == "connected" else r["reason"])
         parts.append(f"{r['server']} {r['state'].replace('_', ' ')}"
                      + (f" ({detail})" if detail else ""))
     return ", ".join(parts) or "no servers"

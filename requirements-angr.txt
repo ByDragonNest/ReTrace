@@ -1,20 +1,23 @@
 # ============================================================================
-#  reach_mcp — analisi di raggiungibilita su call graph
+#  reach_mcp - call-graph reachability with angr
 #
-#  METTILO IN UN VENV SEPARATO. angr pesa circa 1 GB, tira dentro decine di
-#  dipendenze transitive con pin stretti (claripy, cle, pyvex, archinfo,
-#  unicorn, z3-solver) e va regolarmente in conflitto con altri pacchetti.
+#  PUT IT IN A SEPARATE VENV. angr is about 1 GB, pulls in dozens of tightly
+#  pinned transitive dependencies (claripy, cle, pyvex, archinfo, unicorn,
+#  z3-solver) and regularly conflicts with other packages.
 #
-#      python -m venv .venv-angr
-#      .venv-angr\Scripts\activate
-#      pip install -r requirements-angr.txt
+#      python3 -m venv .venv-angr
+#      .venv-angr/bin/pip install -r requirements-angr.txt
+#      (Windows: .venv-angr\Scripts\pip install -r requirements-angr.txt)
 #
-#  Poi punta SOLO il server reach a questo interprete nella config MCP:
-#      "command": "C:/va/.venv-angr/Scripts/python.exe",
-#      "args": ["C:/va/servers/reach_mcp.py"]
+#  Then point ONLY the reach entry of mcp.servers.json at that interpreter, by
+#  absolute path (relative script paths resolve against the ReTrace checkout):
+#      "command": "/path/to/ReTrace/.venv-angr/bin/python",
+#      "args": ["servers/reach_mcp.py"]
+#  (Windows: "C:/path/to/ReTrace/.venv-angr/Scripts/python.exe")
 #
-#  Su Windows puo servire Visual C++ Build Tools per compilare le estensioni.
-#  Testato con angr 9.3.3.
+#  On Windows the Visual C++ Build Tools may be needed to build extensions.
+#  The CFG build runs in a child process killed at its deadline; see
+#  docs/installation.md (REACH_BUILD_BUDGET, REACH_BUILD_MAX_MEMORY_MB).
 # ============================================================================
 
 mcp>=1.2.0,<2

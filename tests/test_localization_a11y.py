@@ -465,6 +465,22 @@ def test_no_italian_in_comments_docstrings_or_any_backend_string():
     assert not offenders, "Italian in comments, docstrings or strings:\n" + "\n".join(offenders[:60])
 
 
+def test_no_italian_in_the_requirements_files():
+    """The root `requirements*.txt` are what an operator reads to install a server's
+    dependencies: requirements-angr.txt explained the reach venv in Italian, and
+    requirements-optional.txt still described a removed x64dbg subcommand in Italian (batch 18)."""
+    files = sorted(ROOT.glob("requirements*.txt"))
+    assert any(p.name == "requirements-angr.txt" for p in files), "the scan found no file"
+    offenders = []
+    for path in files:
+        for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            text = line.split("#", 1)[1] if "#" in line else ""
+            m = _italian_in(text)
+            if m:
+                offenders.append(f"{path.name}:{n}: [{m.group(0)}] {text.strip()[:90]}")
+    assert not offenders, "Italian in a requirements file:\n" + "\n".join(offenders)
+
+
 # --------------------------------------------------------------------------- model- and client-facing docstrings
 def _defs_with_docstrings(path: Path):
     import ast

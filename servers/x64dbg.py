@@ -6,6 +6,7 @@ import re
 import time
 from typing import Annotated, Any, Callable, Dict, List, Optional
 import requests
+from urllib.parse import urlsplit
 
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
@@ -24,21 +25,61 @@ from mcp.server.fastmcp.exceptions import ToolError as _ToolError
 
 DEFAULT_X64DBG_SERVER = "http://127.0.0.1:8888/"
 
+def _with_slash(url: str) -> str:
+    """A base URL that ends with `/`: every call is `{base}{endpoint}`, so
+    `http://127.0.0.1:8888` would ask `http://127.0.0.1:8888IsDebugActive`."""
+    return url if url.endswith("/") else url + "/"
+
+
+#: Remote use: the plugin on another machine. Off by default: the bridge then refuses a plugin URL
+#: that is not on this machine, as the Ghidra bridge does without --allow-remote-ghidra. The
+#: traffic is plain, unauthenticated HTTP (debugger commands and the debuggee's memory), so it is
+#: an explicit choice: this argument, or X64DBG_ALLOW_REMOTE=1 in the x64dbg entry's env.
+_ALLOW_REMOTE_FLAG = "--allow-remote-x64dbg"
+_ALLOW_REMOTE_ENV = "X64DBG_ALLOW_REMOTE"
+#: Arguments with which this script serves MCP; any other first argument runs the operator CLI.
+_SERVE_WORDS = {"--serve", "serve", _ALLOW_REMOTE_FLAG}
+_LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+#: The most bytes of one plugin reply read; a larger reply is refused, not read.
+MAX_REPLY_BYTES = 16 * 1024 * 1024
+
+
+def _serving(argv: list[str]) -> bool:
+    """Whether these arguments start the MCP server: none, or only serve words and a URL."""
+    return all(a in _SERVE_WORDS or a.startswith("http") for a in argv[1:])
+
+
 def _resolve_server_url_from_args_env() -> str:
+    """The plugin's base URL: X64DBG_URL (the catalogue entry's `env`), else the first argument
+    that starts with `http` when the arguments serve MCP (`servers/x64dbg.py http://host:port/`),
+    else the default. ReTrace's host reads it the same way for its readiness probe
+    (`mcp_host._x64dbg_bridge`)."""
     env_url = os.getenv("X64DBG_URL")
     if env_url and env_url.startswith("http"):
-        return env_url
-    if len(sys.argv) > 1 and isinstance(sys.argv[1], str) and sys.argv[1].startswith("http"):
-        return sys.argv[1]
+        return _with_slash(env_url)
+    if _serving(sys.argv):
+        arg_url = next((a for a in sys.argv[1:] if a.startswith("http")), "")
+        if arg_url:
+            return _with_slash(arg_url)
     return DEFAULT_X64DBG_SERVER
 
+
+def _remote_allowed() -> bool:
+    """--allow-remote-x64dbg among the serving arguments, or X64DBG_ALLOW_REMOTE=1 (true, yes,
+    on) in the environment."""
+    if _serving(sys.argv) and _ALLOW_REMOTE_FLAG in sys.argv[1:]:
+        return True
+    return os.getenv(_ALLOW_REMOTE_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
 x64dbg_server_url = _resolve_server_url_from_args_env()
+allow_remote = _remote_allowed()
 _X64DBG_LAST_STATE: Dict[str, Any] = {}
 
 def set_x64dbg_server_url(url: str) -> None:
     global x64dbg_server_url
     if url and url.startswith("http"):
-        x64dbg_server_url = url
+        x64dbg_server_url = _with_slash(url)
 
 mcp = FastMCP("x64dbg-mcp")
 
@@ -104,6 +145,9 @@ def _tool_with_contract(*dargs: Any, **dkwargs: Any) -> Callable[[Callable[..., 
         def checked(*args: Any, **kwargs: Any) -> Any:
             result = fn(*args, **kwargs)
             why = _bridge_failure(result)
+            if why and _REFUSED in why:
+                # Not a plugin failure: the bridge refused the plugin's address. Say only that.
+                raise _ToolError(_one_line(why.split(_REFUSED, 1)[1], 800))
             if why:
                 raise _ToolError(
                     f"{_one_line(why, 800)}. The x64dbg bridge did not complete the call: check "
@@ -133,54 +177,100 @@ mcp.tool = _tool_with_contract  # type: ignore[method-assign]
 # ============================================================================
 
 
+#: Marks a call the bridge refused before sending it (`_remote_refusal`).
+_REFUSED = "refused by the bridge: "
+
+
+def _remote_refusal() -> str:
+    """"" when the plugin URL may be used; else the refusal, in the failure-text shape the state
+    probes and `_tool_with_contract` read."""
+    try:
+        host = (urlsplit(x64dbg_server_url).hostname or "").lower()
+    except ValueError:
+        host = ""
+    if host in _LOOPBACK or allow_remote:
+        return ""
+    return (f"Request failed: {_REFUSED}the x64dbg plugin at {x64dbg_server_url} is not on this "
+            "machine, and the bridge talks to another machine only when remote use is turned on "
+            "(plain, unauthenticated HTTP: debugger commands and the debuggee's memory cross the "
+            "network). To use it on purpose, set X64DBG_ALLOW_REMOTE to 1 in the x64dbg entry's "
+            "env (or add --allow-remote-x64dbg to its arguments).")
+
+
+#: One HTTP session for every call to the plugin, made on first use.
+_SESSION: requests.Session | None = None
+
+
+def _session() -> requests.Session:
+    global _SESSION
+    if _SESSION is None:
+        session = requests.Session()
+        # No proxy, .netrc or CA settings from the environment: the replies come from the plugin
+        # and nothing else.
+        session.trust_env = False
+        _SESSION = session
+    return _SESSION
+
+
+def _plugin_request(method: str, endpoint: str, timeout: int, params: dict | None = None,
+                    data: Any = None) -> Any:
+    """One request to the plugin: no proxy, no redirects (a 3xx is a failure: following one let
+    a plugin, or whatever listens on its port, answer with another local service's data), at
+    most MAX_REPLY_BYTES read. Returns parsed JSON, else the text; a failure as
+    "Request failed: ..." or "Error NNN: ..." text (the ERROR CONTRACT above)."""
+    refusal = _remote_refusal()
+    if refusal:
+        return refusal
+    url = f"{x64dbg_server_url}{endpoint}"
+    try:
+        if method == "GET":
+            response = _session().get(url, params=params, timeout=timeout,
+                                      allow_redirects=False, stream=True)
+        else:
+            response = _session().post(url, data=data, timeout=timeout,
+                                       allow_redirects=False, stream=True)
+        try:
+            chunks, size = [], 0
+            for chunk in response.iter_content(64 * 1024):
+                size += len(chunk)
+                if size > MAX_REPLY_BYTES:
+                    return (f"Request failed: the plugin's reply to {endpoint} is larger than "
+                            f"{MAX_REPLY_BYTES // (1024 * 1024)} MB and was not read; ask for "
+                            "less (a smaller size or count)")
+                chunks.append(chunk)
+            status = response.status_code
+        finally:
+            response.close()
+    except Exception as e:
+        return f"Request failed: {str(e)}"
+    text = b"".join(chunks).decode("utf-8", errors="replace")
+    if 300 <= status < 400:
+        return (f"Error {status}: the plugin answered with a redirect, which is not followed; "
+                "point X64DBG_URL at the plugin itself")
+    if status >= 400:
+        return f"Error {status}: {text.strip()}"
+    # Parsed JSON first, as requests' Response.json() did
+    try:
+        return json.loads(text)
+    except ValueError:
+        return text.strip()
+
+
 def safe_get(endpoint: str, params: dict = None):
     """
     Perform a GET request with optional query parameters.
     Returns parsed JSON if possible, otherwise text content
     """
-    if params is None:
-        params = {}
+    return _plugin_request("GET", endpoint, 15, params=params or {})
 
-    url = f"{x64dbg_server_url}{endpoint}"
-
-    try:
-        response = requests.get(url, params=params, timeout=15)
-        response.encoding = 'utf-8'
-        if response.ok:
-            # Try to parse as JSON first
-            try:
-                return response.json()
-            except ValueError:
-                return response.text.strip()
-        else:
-            return f"Error {response.status_code}: {response.text.strip()}"
-    except Exception as e:
-        return f"Request failed: {str(e)}"
 
 def safe_post(endpoint: str, data: dict | str):
     """
     Perform a POST request with data.
     Returns parsed JSON if possible, otherwise text content
     """
-    try:
-        url = f"{x64dbg_server_url}{endpoint}"
-        if isinstance(data, dict):
-            response = requests.post(url, data=data, timeout=5)
-        else:
-            response = requests.post(url, data=data.encode("utf-8"), timeout=5)
-        
-        response.encoding = 'utf-8'
-        
-        if response.ok:
-            # Try to parse as JSON first
-            try:
-                return response.json()
-            except ValueError:
-                return response.text.strip()
-        else:
-            return f"Error {response.status_code}: {response.text.strip()}"
-    except Exception as e:
-        return f"Request failed: {str(e)}"
+    body = data if isinstance(data, dict) else data.encode("utf-8")
+    return _plugin_request("POST", endpoint, 5, data=body)
 
 
 def _jsonish(value: Any) -> Any:
@@ -1624,11 +1714,16 @@ def main_cli():
     parser.add_argument("tool", help="Tool/function name (e.g. ExecCommand, RegisterGet, MemoryRead)")
     parser.add_argument("args", nargs="*", help="Arguments for the tool")
     parser.add_argument("--x64dbg-url", dest="x64dbg_url", default=os.getenv("X64DBG_URL"), help="x64dbg HTTP server URL")
+    parser.add_argument(_ALLOW_REMOTE_FLAG, dest="allow_remote", action="store_true",
+                        help="Allow a plugin URL that is not on this machine (plain HTTP)")
 
     opts = parser.parse_args()
 
     if opts.x64dbg_url:
         set_x64dbg_server_url(opts.x64dbg_url)
+    if opts.allow_remote:
+        global allow_remote
+        allow_remote = True
 
     # Map CLI call → actual MCP tool function
     if opts.tool in globals():
@@ -1941,12 +2036,13 @@ def BreakAtApiAndInspect(module: str, api: str, arg_count: int = 4, as_strings: 
 
 if __name__ == "__main__":
     # Modes:
-    #  - "serve" or "--serve", or no argument: run the MCP server
+    #  - no argument, or only "serve"/"--serve", the plugin's URL (read by
+    #    `_resolve_server_url_from_args_env`) and --allow-remote-x64dbg: run the MCP server
     #  - otherwise: the operator's tool-invocation CLI (one call, typed by a person)
     # There is no model loop here: a model reaches these tools only through an MCP client,
     # which is where ReTrace's gate (approval, risk class, VM isolation) applies.
     if len(sys.argv) > 1:
-        if sys.argv[1] in ("--serve", "serve"):
+        if _serving(sys.argv):
             mcp.run()
         else:
             main_cli()
