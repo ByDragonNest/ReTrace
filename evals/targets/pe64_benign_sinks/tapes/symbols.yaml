@@ -59,7 +59,9 @@ calls:
     text: "ship_set_tag @ 1400014d0\n"
   - tool: ghidra__search_functions_by_name
     args: {query: "main"}
-    text: "main @ 1400014f0\n"
+    text: |
+      main @ 1400014f0
+      mainCRTStartup @ 140001000
   - tool: ghidra__decompile_function
     args: {name: "mainCRTStartup"}
     text: &c_140001000 |
@@ -901,16 +903,16 @@ calls:
     text: |
       140002000: "%04u-%02u-%02uT%02u:%02u:%02uZ [%s] %s"
       140002028: ".."
-      14000202c: "\\/:*?\"<>|"
-      140002038: "%s\\%s"
-      140002040: "C:\\ProgramData\\Logship\\spool"
+      14000202c: "\/:*?"<>|"
+      140002038: "%s\%s"
+      140002040: "C:\ProgramData\Logship\spool"
       140002060: "rb"
       140002064: "Application"
       14000207c: "System"
       14000208c: "Setup"
-      140002098: "wevtutil.exe epl %ls \"%ls\\%ls.evtx\" /ow:true"
-      1400020f4: "C:\\ProgramData\\Logship\\export"
-      140002130: "C:\\Windows\\System32\\wevtutil.exe"
+      140002098: "wevtutil.exe epl %ls "%ls\%ls.evtx" /ow:true"
+      1400020f4: "C:\ProgramData\Logship\export"
+      140002130: "C:\Windows\System32\wevtutil.exe"
       140002174: "cabinet.dll"
       14000218c: "default"
       140002194: "--export="
@@ -922,14 +924,14 @@ calls:
   - tool: ghidra__string_uses
     args: {substring: "wevtutil"}
     text: |
-      140002098: "wevtutil.exe epl %ls \"%ls\\%ls.evtx\" /ow:true"
+      140002098: "wevtutil.exe epl %ls "%ls\%ls.evtx" /ow:true"
           used at: From 1400013b0 in ship_export_channel [DATA]
-      140002130: "C:\\Windows\\System32\\wevtutil.exe"
+      140002130: "C:\Windows\System32\wevtutil.exe"
           used at: From 140001406 in ship_export_channel [DATA]
   - tool: ghidra__string_uses
     args: {substring: "spool"}
     text: |
-      140002040: "C:\\ProgramData\\Logship\\spool"
+      140002040: "C:\ProgramData\Logship\spool"
           used at: From 1400011d0 in ship_open_spool [DATA]
   - tool: ghidra__string_uses
     args: {substring: "dll"}
@@ -941,21 +943,21 @@ calls:
   - tool: ghidra__string_uses
     args: {substring: "export"}
     text: |
-      1400020f4: "C:\\ProgramData\\Logship\\export"
+      1400020f4: "C:\ProgramData\Logship\export"
           used at: From 1400013d4 in ship_export_channel [DATA]
       140002194: "--export="
           used at: From 14000157f in main [DATA]
   - tool: ghidra__string_uses
     args: {substring: "ProgramData"}
     text: |
-      140002040: "C:\\ProgramData\\Logship\\spool"
+      140002040: "C:\ProgramData\Logship\spool"
           used at: From 1400011d0 in ship_open_spool [DATA]
-      1400020f4: "C:\\ProgramData\\Logship\\export"
+      1400020f4: "C:\ProgramData\Logship\export"
           used at: From 1400013d4 in ship_export_channel [DATA]
   - tool: ghidra__string_uses
     args: {substring: "%s"}
     text: |
       140002000: "%04u-%02u-%02uT%02u:%02u:%02uZ [%s] %s"
           used at: From 1400010b7 in ship_format_line [DATA]
-      140002038: "%s\\%s"
+      140002038: "%s\%s"
           used at: From 1400011cd in ship_open_spool [DATA]

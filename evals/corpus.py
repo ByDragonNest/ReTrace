@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import functools
 import hashlib
 import math
 import re
@@ -502,22 +503,59 @@ def _bridge_scan_limit() -> int:
 
 def _catalogue_helper():
     """servers/_catalogue.py, which renders the bridge's find_dangerous_imports answer from the
-    sink catalogue (W4-2): loaded by file, standard library only, so the tape is the bridge's own
-    answer and not a copy of its filter."""
-    import importlib.util
-
-    if _HELPER:
-        return _HELPER[0]
-    spec = importlib.util.spec_from_file_location("_retrace_eval_catalogue", CATALOGUE_HELPER)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    if module.DEGRADED:
-        raise CorpusError(f"the sink catalogue did not load: {module.DEGRADED}")
-    _HELPER.append(module)
-    return module
+    sink catalogue (W4-2): loaded by file, standard library only (`bridge_format.catalogue`)."""
+    try:
+        return bridge_format.catalogue()
+    except bridge_format.FormatError as exc:
+        raise CorpusError(str(exc)) from None
 
 
-_HELPER: List[Any] = []
+class _World:
+    """What a GhidraMCP 1.x plugin holding `variant` of the target answers, read from
+    target.yaml (the `world` of `bridge_format.listing_answer`): every listing answer of a
+    corpus tape is the bridge replica's (batch 17)."""
+
+    def __init__(self, spec: Spec, variant: str):
+        self.spec, self.variant = spec, variant
+        self.name = name = functools.partial(spec.display, variant=variant)
+        self._imports = [n for _d, names in spec.imports.items() for n in names]
+        by_callee: dict[str, list[tuple[int, str, str]]] = {}
+        for caller, callee, site in spec.callees():
+            by_callee.setdefault(name(callee), []).append((site, name(caller.name),
+                                                           "UNCONDITIONAL_CALL"))
+        self._by_name = by_callee
+        refs = spec.string_refs()
+        self._at: dict[int, list[tuple[int, str, str]]] = {}
+        for f in spec.functions:
+            self._at[f.address] = by_callee.get(name(f.name), [])
+        for s in spec.strings:
+            self._at[s.address] = [(site, name(fn.name), "DATA") for site, fn in refs[s.address]]
+        for g, rows in spec.global_refs().items():
+            self._at[g] = [(site, name(fn.name), kind) for site, fn, kind in rows]
+
+    def _rows(self, rows):
+        return [(self.spec.hexa(site), fn, kind) for site, fn, kind in sorted(rows)]
+
+    def functions(self):
+        return [(self.name(f.name), self.spec.hexa(f.address)) for f in self.spec.functions]
+
+    def imports(self):
+        return [(n, f"EXTERNAL:{i + 1:08x}") for i, n in enumerate(self._imports)]
+
+    def strings(self):
+        return [(self.spec.hexa(s.address), c_unescape(s.text).decode("utf-8"))
+                for s in self.spec.strings]
+
+    def references_to_name(self, name):
+        return self._rows(self._by_name.get(name, []))
+
+    def references_to_address(self, address):
+        try:
+            value = int(str(address).strip(), 16)
+        except ValueError:
+            return None
+        rows = self._at.get(value)
+        return None if rows is None else self._rows(rows)
 
 
 def render(spec: Spec, variant: str) -> Dict[str, Any]:
@@ -543,10 +581,16 @@ def render(spec: Spec, variant: str) -> Dict[str, Any]:
         calls.append(entry)
 
     funcs = spec.functions
-    add("list_functions", "".join(f"{name(f.name)} at {hx(f.address)}\n" for f in funcs),
-        any_args=True)
+    world = _World(spec, variant)
+
+    def listed(tool: str, args: dict[str, Any] | None = None) -> str:
+        """The bridge replica's answer (evals/bridge_format.py `listing_answer`)."""
+        return bridge_format.listing_answer(f"ghidra__{tool}", args or {}, world)
+
+    add("list_functions", listed("list_functions"), any_args=True)
     for f in funcs:
-        add("search_functions_by_name", f"{name(f.name)} @ {hx(f.address)}", {"query": name(f.name)})
+        add("search_functions_by_name", listed("search_functions_by_name",
+                                               {"query": name(f.name)}), {"query": name(f.name)})
 
     # ---- decompilation, by name then by entry address: the bridge's compact answer
     # (evals/bridge_format.py, pinned to the bridge by tests/test_eval_bridge_format.py)
@@ -566,38 +610,25 @@ def render(spec: Spec, variant: str) -> Dict[str, Any]:
 
     # ---- imports
     imports = [(dll, n) for dll, names in spec.imports.items() for n in names]
-    lines = [f"{n} -> EXTERNAL:{i + 1:08x}" for i, (_dll, n) in enumerate(imports)]
-    add("list_imports", "\n".join(lines), any_args=True)
+    add("list_imports", listed("list_imports"), any_args=True)
     helper = _catalogue_helper()
-    add("find_dangerous_imports",
-        "\n".join(helper.dangerous_import_lines(lines, _bridge_scan_limit())), any_args=True)
+    add("find_dangerous_imports", listed("find_dangerous_imports"), any_args=True)
 
-    # ---- references
+    # ---- references: no reference at all is a miss entry (the bridge's answer for the name)
     graph = spec.callees()
     by_callee: Dict[str, List[Tuple[Function, int]]] = {}
     for caller, callee, site in graph:
         by_callee.setdefault(callee, []).append((caller, site))
     targets = [f.name for f in funcs] + [n for _d, n in imports]
     for t in targets:
-        sites = sorted(by_callee.get(t, []), key=lambda cs: cs[1])
-        text = "".join(f"From {hx(site)} in {name(c.name)} [UNCONDITIONAL_CALL]\n"
-                       for c, site in sites)
-        add("get_function_xrefs", text or None, {"name": name(t)})
-    for f in funcs:
-        sites = sorted(by_callee.get(f.name, []), key=lambda cs: cs[1])
-        text = "".join(f"From {hx(site)} in {name(c.name)} [UNCONDITIONAL_CALL]\n"
-                       for c, site in sites)
-        add("get_xrefs_to", text or None, {"address": f"0x{f.address:x}"})
-    refs = spec.string_refs()
-    for s in spec.strings:
-        text = "".join(f"From {hx(site)} in {name(fn.name)} [DATA]\n"
-                       for site, fn in sorted(refs[s.address], key=lambda r: r[0]))
-        add("get_xrefs_to", text or None, {"address": f"0x{s.address:x}"})
-    grefs = spec.global_refs()
-    for g in spec.globals:
-        text = "".join(f"From {hx(site)} in {name(fn.name)} [{kind}]\n"
-                       for site, fn, kind in sorted(grefs[g.address], key=lambda r: r[0]))
-        add("get_xrefs_to", text or None, {"address": f"0x{g.address:x}"})
+        args = {"name": name(t)}
+        add("get_function_xrefs", listed("get_function_xrefs", args)
+            if world.references_to_name(name(t)) else None, args)
+    for address in ([f.address for f in funcs] + [s.address for s in spec.strings]
+                    + [g.address for g in spec.globals]):
+        args = {"address": f"0x{address:x}"}
+        add("get_xrefs_to", listed("get_xrefs_to", args)
+            if world.references_to_address(args["address"]) else None, args)
     # decompile_callers repeats whole callers: taped for the sinks only (the bridge's dangerous
     # imports and the spec's `callers_of`); any other name is a tape miss. The answer is the
     # bridge's compact one at its default `limit`, each section's tag from a generator seeded by
@@ -619,17 +650,11 @@ def render(spec: Spec, variant: str) -> Dict[str, Any]:
                                           name(t)))), {"name": name(t)})
 
     # ---- strings
-    add("list_strings", "".join(f"{hx(s.address)}: \"{s.text}\"\n" for s in spec.strings),
-        any_args=True)
+    add("list_strings", listed("list_strings"), any_args=True)
     for q in spec.string_queries:
-        out = []
-        for s in spec.strings:
-            if q.lower() not in c_unescape(s.text).decode("utf-8").lower():
-                continue
-            used = "; ".join(f"From {hx(site)} in {name(fn.name)} [DATA]"
-                             for site, fn in sorted(refs[s.address], key=lambda r: r[0]))
-            out.append(f"{hx(s.address)}: \"{s.text}\"\n    used at: {used or '(no xref)'}")
-        add("string_uses", "\n".join(out) or None, {"substring": q})
+        hit = any(q.lower() in v.lower() for _a, v in world.strings())
+        add("string_uses", listed("string_uses", {"substring": q}) if hit else None,
+            {"substring": q})
 
     return {"provenance": {
         "origin": "authored", "target": spec.name, "variant": variant, "binary": spec.binary,

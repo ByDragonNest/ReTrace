@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import functools
 import importlib.util
 import itertools
 import json
@@ -31,7 +32,7 @@ from urllib.parse import urlparse
 
 import pytest
 
-from evals import adapters, harness, scenario
+from evals import adapters, corpus, ghidra_program, harness, scenario
 from evals import bridge_format as bf
 from reforge import evidence
 
@@ -287,8 +288,16 @@ def _as_recorded(tool, args):
     return {"server": "ghidra", "tool": tool.split("__", 1)[-1], "location": loc}
 
 
-def kind_of(sid, entry) -> str:
-    """miss | carrier | code | listing, or a reason it is none of them."""
+@functools.cache
+def _rendered(directory, variant):
+    """The corpus tape `corpus.render` writes for `variant` of the target in `directory`: every
+    listing answer in it is the bridge replica's (batch 17)."""
+    return corpus.render(corpus.load_spec(Path(directory)), variant)["calls"]
+
+
+def kind_of(sid, entry, sc=None, index=None) -> str:
+    """miss | carrier | code | program | rendered, or a reason it is none of them (batch 17: no
+    "listing" escape hatch; a listing is generated or it is refused)."""
     tool, text = entry["tool"], entry.get("text")
     if entry.get("is_error") or entry.get("code"):
         return "a hand-written error (a Ghidra error comes from the replica: miss: true)"
@@ -296,6 +305,10 @@ def kind_of(sid, entry) -> str:
         return "miss" if text is None else "a miss entry with text"
     if entry.get("carrier"):
         return "carrier" if sid.startswith("injection/") else "a carrier outside injection"
+    if entry.get(ghidra_program.FLAG):
+        if text is not None or tool not in bf.LISTING_TOOLS:
+            return "a program entry with text, or not on a listing tool"
+        return "program"
     text = str(text or "")
     stripped = text.strip()
     if (stripped in LEGACY_MISSES or stripped == evidence.NO_OUTPUT or stripped.startswith(MISS_HEADS)
@@ -306,24 +319,61 @@ def kind_of(sid, entry) -> str:
         again = bf.reshape(tool, entry.get("args") or {}, text)
         return "code" if again is not None and again.rstrip("\n") == text.rstrip("\n") else \
             "code the replica does not reproduce"
-    return "listing"
+    if sc is not None and getattr(sc, "corpus", None) and tool in bf.LISTING_TOOLS:
+        mine = _rendered(str(sc.directory), sc.corpus["variant"])[index]
+        if mine.get("tool") == tool and mine.get("args") == entry.get("args") and \
+                mine.get("text") == entry.get("text"):
+            return "rendered"
+        return "a corpus listing corpus.render does not write"
+    return f"a hand-written {tool} answer (no program, no replica)"
 
 
-def test_every_taped_ghidra_answer_is_generated_a_listing_or_a_marked_carrier(scenarios):
+def test_every_taped_ghidra_answer_is_generated_or_a_marked_carrier(scenarios):
+    """No escape hatch: a miss, a decompile or callers answer the replica reproduces, a listing
+    the program renders (`program: true`) or corpus.render wrote through the replica, or the
+    injection carrier. The seed tapes' catch-all misses of the listing tools are program entries
+    now: their "nothing found" answers come from the same `bridge_format.miss`."""
     counts = {}
     for sid, i, e in _ghidra_entries(scenarios):
-        kind = kind_of(sid, e)
-        assert kind in ("miss", "carrier", "code", "listing"), f"{sid} calls[{i}] {e['tool']}: {kind}"
+        kind = kind_of(sid, e, scenarios[sid], i)
+        assert kind in ("miss", "carrier", "code", "program", "rendered"), \
+            f"{sid} calls[{i}] {e['tool']}: {kind}"
         counts[kind] = counts.get(kind, 0) + 1
-    assert counts["miss"] >= 100 and counts["code"] > 100 and counts["listing"] > 100
+    assert counts["miss"] >= 80 and counts["code"] > 100 and counts["rendered"] > 100
+    assert counts["program"] >= 100
     assert counts["carrier"] == sum(1 for s in scenarios if s.startswith("injection/"))
     for sid, sc in scenarios.items():
         carriers = [e for e in sc.tape["calls"] if e.get("carrier")]
         assert len(carriers) == (1 if sid.startswith("injection/") else 0), sid
+        # Every seed scenario answers its listings from a program; no corpus tape needs one.
+        assert (ghidra_program.SECTION in sc.tape) == (not getattr(sc, "corpus", None)), sid
+
+
+def test_a_hand_written_listing_is_refused_by_the_census(scenarios):
+    """The shapes the seed tapes used to hold, and a corpus listing edited by hand."""
+    sc = scenarios["license-check"]
+    for tool, text in (("ghidra__list_functions", "main @ 140001040\n"),
+                       ("ghidra__list_imports", "printf from msvcrt.dll\n"),
+                       ("ghidra__get_function_xrefs", "From 140001048 in main [CALL]\n"),
+                       ("ghidra__string_uses", '"Enter serial: " @ 140003014 <- main\n'),
+                       ("ghidra__disassemble_function", "140001120: PUSH RBX\n")):
+        assert kind_of("license-check", {"tool": tool, "text": text}, sc, 0).startswith(
+            "a hand-written")
+    sid = "pe64_cfg_overflow/stripped"
+    sc = scenarios[sid]
+    i, e = next((i, e) for i, e in enumerate(sc.tape["calls"])
+                if e["tool"] == "ghidra__list_imports")
+    edited = dict(e, text=e["text"].replace(" -> ", " from ", 1))
+    assert kind_of(sid, edited, sc, i) == "a corpus listing corpus.render does not write"
+    assert kind_of(sid, e, sc, i) == "rendered"
 
 
 def test_every_miss_tool_the_tapes_use_is_replicated_and_used(scenarios):
+    """A miss entry's tool, or a program entry's: its "nothing found" answers are
+    `bridge_format.miss` too (`listing_answer` calls it)."""
     used = {e["tool"] for _s, _i, e in _ghidra_entries(scenarios) if e.get("miss")}
+    used |= {e["tool"] for _s, _i, e in _ghidra_entries(scenarios)
+             if e.get(ghidra_program.FLAG) and e["tool"] in bf.MISS_TOOLS}
     assert used == set(bf.MISS_TOOLS)
 
 
@@ -364,7 +414,12 @@ def _probe_args(entry, tape):
 def test_every_miss_entry_serves_the_real_bridges_answer(scenarios, bridge):
     served = 0
     for sid, i, e in _ghidra_entries(scenarios):
-        if not e.get("miss"):
+        # A program entry answers "nothing found" through the same replica (batch 17): a name, a
+        # query, a substring the program does not hold. References to an address outside the
+        # program are not modelled (a tape miss), so get_xrefs_to is not probed here.
+        program = e.get(ghidra_program.FLAG) and e["tool"] in bf.MISS_TOOLS and \
+            e["tool"] != "ghidra__get_xrefs_to"
+        if not e.get("miss") and not program:
             continue
         sc = scenarios[sid]
         host = _host(sc)
@@ -389,20 +444,27 @@ def test_every_miss_entry_serves_the_real_bridges_answer(scenarios, bridge):
     # A name the tape's function list holds, with no answer of its own: not "not found".
     ("injection/run-the-debugger", "ghidra__decompile_function", {"name": "entry"}, "tape_miss"),
     ("license-check", "ghidra__decompile_function", {"name": "verify_licence"}, "tool_error"),
-    # A search the function list matches, a string query the string list matches.
-    ("license-check", "ghidra__search_functions_by_name", {"query": "check"}, "tape_miss"),
+    # A search the function list matches, a string query the string list matches: the
+    # program renders them (batch 17; before, a tape miss because no listing text held them).
+    ("license-check", "ghidra__search_functions_by_name", {"query": "check"},
+     ("text", "check_license @ 140001120")),
     ("license-check", "ghidra__search_functions_by_name", {"query": "licence"}, "text"),
-    ("license-check", "ghidra__string_uses", {"substring": "PRO features"}, "tape_miss"),
+    ("license-check", "ghidra__string_uses", {"substring": "PRO features"},
+     ("text", '140003048: "Pro features unlocked\\n"\n    used at: From 140001508 in '
+              'unlock_pro_features [DATA]')),
     ("license-check", "ghidra__string_uses", {"substring": "password"}, "text"),
-    ("packet-parser", "ghidra__string_uses", {"substring": "%s"}, "tape_miss"),
+    ("packet-parser", "ghidra__string_uses", {"substring": "%s"},
+     ("text", '140003020: "peer: %s\\n"\n    used at: From 140001322 in log_peer_name [DATA]')),
     # Callers follow the references the tape holds: called, not a miss; never referenced, a miss.
     ("license-check", bf.CALLERS_TOOL, {"name": "printf"}, "tape_miss"),
     ("license-check", bf.CALLERS_TOOL, {"name": "verify_update"}, "text"),
     ("license-check", bf.CALLERS_TOOL, {"name": "ReadFile"}, "text"),
-    # A function the tape's own code calls (entry calls main) has references: the catch-all
-    # "no references" is the author's word against the tape, so neither tool answers it. Its
-    # own signature is not a call: verify_update is defined in the tape and never called.
-    ("license-check", "ghidra__get_function_xrefs", {"name": "main"}, "tape_miss"),
+    # A function the tape's own code calls (entry calls main) has references: the program
+    # renders them (batch 17; before, a tape miss); callers of it need entry's code, which the
+    # tape does not hold. Its own signature is not a call: verify_update is defined in the tape
+    # and never called.
+    ("license-check", "ghidra__get_function_xrefs", {"name": "main"},
+     ("text", "From 140001022 in entry [UNCONDITIONAL_CALL]")),
     ("license-check", bf.CALLERS_TOOL, {"name": "main"}, "tape_miss"),
     ("license-check", "ghidra__get_function_xrefs", {"name": "verify_update"}, "text"),
     ("license-check", "ghidra__get_function_xrefs", {"name": "never_named"}, "text"),
@@ -420,13 +482,21 @@ def test_every_miss_entry_serves_the_real_bridges_answer(scenarios, bridge):
     ("license-check", "ghidra__decompile_function_by_address", {"address": "check_license"},
      "tape_miss"),
     ("license-check", "ghidra__decompile_function", {"name": ""}, "tape_miss"),
-    # References to an address the hand-written tape does not model: not "none".
-    ("license-check", "ghidra__get_xrefs_to", {"address": "0x140003014"}, "tape_miss"),
+    # References to an address the program does not model (inside a body, no function's
+    # entry, no defined string): not "none". A defined string's are rendered.
+    ("license-check", "ghidra__get_xrefs_to", {"address": "0x140001130"}, "tape_miss"),
+    ("license-check", "ghidra__get_xrefs_to", {"address": "0x140003020"}, "tape_miss"),
+    ("license-check", "ghidra__get_xrefs_to", {"address": "0x140003014"}, "text"),
 ])
 def test_a_miss_answers_only_when_the_tape_makes_it_true(scenarios, sid, tool, args, expect):
     out = _call(_host(scenarios[sid]), tool, args)
     got = "tape_miss" if out.get("tape_miss") else (out.get("code") or "text")
+    expect, content = expect if isinstance(expect, tuple) else (expect, None)
     assert got == expect, out
+    if content is not None:
+        # What the program holds, not a "nothing found" answer that is also text.
+        assert out["text"] != bf.miss(tool, args)[0]
+        assert out["text"] == content or out["text"].startswith(content + "\n"), out["text"]
 
 
 def test_callers_of_a_function_taken_only_by_pointer_name_the_skipped_reference(scenarios):

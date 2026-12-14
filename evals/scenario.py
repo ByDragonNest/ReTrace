@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional
 
 import yaml
 
-from . import bridge_format
+from . import bridge_format, ghidra_program
 from .truth import Truth
 
 EVALS_DIR = Path(__file__).resolve().parent
@@ -218,6 +218,10 @@ def load_tape(directory: Path) -> Dict[str, Any]:
             raw = _load(path) or {}
             raw.setdefault("calls", [])
             check_misses(raw, str(path))
+            try:
+                ghidra_program.from_tape(raw, str(path))
+            except ghidra_program.ProgramError as exc:
+                raise ScenarioError(str(exc)) from None
             return raw
     return {"calls": []}
 
