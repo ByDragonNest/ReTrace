@@ -286,24 +286,29 @@ machine still uses ReTrace through loopback trust, except for **changing setting
 approvals** (leaving static mode included), **deleting projects and the raw export**: those need
 a signed-in tab or the access token (owner decision Q1), so a local process that merely reaches
 the port, or replays the session cookie without the tab's check value, cannot do them. The link
-carries a single-use code (not the access token) that expires after 10 minutes, and is printed
-on standard output, never logged (the one deliberate exception to "secrets are never logged"). With `auth_required=false` anyone who can reach the port has full rights.
+carries a single-use code (not the access token) that expires after 10 minutes. It is printed,
+never logged (the one deliberate exception to "secrets are never logged"), and by default only
+when standard output is a terminal, since service managers and `docker logs` store standard
+output; `REFORGE_SIGN_IN_LINK=tty|always|never` changes that (docs/installation.md). With
+`auth_required=false` anyone who can reach the port has full rights.
 
 **When loopback is not trusted** (the `team` profile, or `auth_trust_localhost=false` on a shared
 machine), the sign-in link, `retrace login` or `POST /api/auth/sign-in-code` (with the token in
-the `X-Reforge-Token` header, or from a signed-in tab) is how a browser gets any credential. The
+the `X-Reforge-Token` header; a signed-in tab cannot call it) is how a browser gets any
+credential. The
 log never prints the token itself (log lines reach files, collectors and the support bundle); it
 says where to read it:
 
 ```
 Auth enabled. The access token (…x7Qd) is in <state dir>/.reforge_secrets.json (key 'auth_token');
-REFORGE_TOKEN overrides it. To sign a browser in, open the one-time link printed on standard
-output, or run `retrace login` for a new one.
+REFORGE_TOKEN overrides it. To sign a browser in, open the one-time link printed on the
+terminal, or run `retrace login` for a new one.
 ```
 
 The link exchanges its single-use code for a browser session and redirects to a clean URL, so it
-does not stay in the address bar, history or any `Referer` header; uvicorn's access log masks the
-`login=` value of that one request. `?token=<access token>` links no longer sign in (since
+does not stay in the address bar, history or any `Referer` header; uvicorn's access log replaces
+the whole query of `/` with `?<redacted>` (gunicorn's or hypercorn's access loggers are not
+covered). Sessions and used codes are per process: several workers are unsupported. `?token=<access token>` links no longer sign in (since
 2026-12-14): the permanent token must not travel in a URL, so that request answers a page
 explaining the one-time link and sets no cookie.
 

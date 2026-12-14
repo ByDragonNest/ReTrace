@@ -75,16 +75,47 @@ def admitted_by(path: str, method: str, client_host: str, *,
 # --------------------------------------------------------------------------- sign-in links
 #: How long a one-time sign-in link stays usable (owner decision 2026-12-14: 10 minutes).
 LOGIN_TTL_S = 10 * 60
-_LOGIN_CONTEXT = b"retrace-login-v1"
+#: Format v2: expiry in milliseconds. v1 codes (seconds, `retrace-login-v1`) are refused: their
+#: MAC is under another context, and they lived 10 minutes at most anyway.
+_LOGIN_CONTEXT = b"retrace-login-v2"
+#: At most this many used codes are remembered (each until its expiry). Past it, minting and
+#: redeeming are refused (`SignInCodesExhausted`) instead of the set growing without bound. Only
+#: a valid code adds an entry, so reaching it needs the access token: 10,000 sign-ins in 10 min.
+MAX_USED_CODES = 10_000
 
 
-def _login_mac(key: str, expires: int, nonce: str) -> str:
-    msg = _LOGIN_CONTEXT + b"|" + str(expires).encode() + b"|" + nonce.encode()
+class SignInCodesExhausted(RuntimeError):
+    """Too many sign-in codes were used within their lifetime; try again when they expire."""
+
+
+def _ms(seconds: float) -> int:
+    return int(seconds * 1000)
+
+
+def _login_mac(key: str, expires_ms: int, nonce: str) -> str:
+    msg = _LOGIN_CONTEXT + b"|" + str(expires_ms).encode() + b"|" + nonce.encode()
     return hmac.new(key.encode("utf-8"), msg, hashlib.sha256).hexdigest()[:32]
 
 
+def prune_used(used: Dict[str, int], *, now: Optional[float] = None) -> None:
+    """Forget used codes that have expired (`used`: nonce -> expiry in ms)."""
+    now_ms = _ms(now if now is not None else time.time())
+    for nonce, expires in list(used.items()):
+        if expires < now_ms:
+            used.pop(nonce, None)
+
+
+def ensure_capacity(used: Dict[str, int], *, now: Optional[float] = None) -> None:
+    """Raise `SignInCodesExhausted` when no further code could be recorded as used."""
+    prune_used(used, now=now)
+    if len(used) >= MAX_USED_CODES:
+        raise SignInCodesExhausted(
+            f"{MAX_USED_CODES} sign-in links were used in the last {LOGIN_TTL_S // 60} minutes; "
+            "no more can be issued or redeemed until they expire")
+
+
 def mint_login_code(key: str, *, now: Optional[float] = None, ttl: int = LOGIN_TTL_S) -> str:
-    """A one-time sign-in code: `<expiry>.<nonce>.<mac>`, keyed with the access token.
+    """A one-time sign-in code: `<expiry ms>.<nonce>.<mac>`, keyed with the access token.
 
     Not the token, and not derivable into it: the nonce is 128 random bits (`secrets`) and the
     MAC 128 bits of HMAC-SHA256 under the access token, so a code cannot be guessed or forged
@@ -95,7 +126,7 @@ def mint_login_code(key: str, *, now: Optional[float] = None, ttl: int = LOGIN_T
     """
     if not key:
         raise ValueError("no access token to key the sign-in code with")
-    expires = int((now if now is not None else time.time()) + ttl)
+    expires = _ms((now if now is not None else time.time()) + ttl)
     nonce = secrets.token_hex(16)
     return f"{expires}.{nonce}.{_login_mac(key, expires, nonce)}"
 
@@ -113,19 +144,18 @@ def sign_in_url(code: str, host: str, port: int) -> str:
 def check_login_code(code: str, key: str, used: Dict[str, int], *,
                      now: Optional[float] = None, ttl: int = LOGIN_TTL_S,
                      not_before: Optional[float] = None) -> bool:
-    """True once for a valid, unexpired, unused code; records it in `used` (nonce -> expiry).
+    """True once for a valid, unexpired, unused code; records it in `used` (nonce -> expiry ms).
 
     The MAC is compared in constant time (`hmac.compare_digest`). The nonce is recorded before
     True is returned, so a code is consumed by its first successful check even if whatever the
-    caller does next fails. `not_before` (the server's start time) refuses codes minted before
-    it: `used` lives in memory only, so without it a code already exchanged would work again
-    after a restart, within its lifetime. Expired, used, forged and malformed codes all answer
-    False alike; the caller cannot tell them apart and neither can whoever sent the code.
+    caller does next fails. `not_before` (the server's start time, in seconds; compared in
+    milliseconds) refuses codes minted before it: `used` lives in this process's memory only, so
+    without it a code already exchanged would work again after a restart, within its lifetime.
+    Expired, used, forged and malformed codes all answer False alike. A valid unused code that
+    cannot be recorded because `used` is full raises `SignInCodesExhausted` and stays unused.
     """
     now = now if now is not None else time.time()
-    for nonce, expires in list(used.items()):
-        if expires < now:
-            used.pop(nonce, None)
+    prune_used(used, now=now)
     if not key or not code or len(code) > 128:
         return False
     parts = code.split(".")
@@ -135,14 +165,17 @@ def check_login_code(code: str, key: str, used: Dict[str, int], *,
     if not raw_exp.isascii() or not raw_exp.isdigit() or not nonce or not mac:
         return False
     expires = int(raw_exp)
-    if expires < now or expires > now + ttl + 60:       # expired, or minted with a longer ttl
+    now_ms, ttl_ms = _ms(now), ttl * 1000
+    if expires < now_ms or expires > now_ms + ttl_ms + 60_000:   # expired, or a longer ttl
         return False
-    if not_before is not None and expires - ttl < int(not_before):
+    if not_before is not None and expires - ttl_ms < _ms(not_before):
         return False                                    # minted before this server started
     if not hmac.compare_digest(mac.encode("utf-8", "surrogatepass"),
                                _login_mac(key, expires, nonce).encode()):
         return False
     if nonce in used:
         return False
+    if len(used) >= MAX_USED_CODES:
+        raise SignInCodesExhausted("too many sign-in links used within their lifetime")
     used[nonce] = expires
     return True

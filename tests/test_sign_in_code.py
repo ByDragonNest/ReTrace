@@ -267,7 +267,10 @@ def test_the_refresh_route_is_declared_with_a_session_only_permission(server):
     assert route_policy.undeclared(server.app.routes) == []
 
 
-def test_the_refresh_route_needs_the_token_or_a_signed_in_tab(server):
+def test_the_refresh_route_needs_the_access_token(server):
+    """Batch-12 fix round: a signed-in tab with its check value used to be admitted. Script
+    injected into the SPA origin could then mint links, carry them off and redeem them elsewhere,
+    a session that survives logout and renews forever; only the token holder may mint now."""
     with _client(server) as anon:
         assert anon.post(ROUTE).status_code == 401
     with _client(server, addr=LOOPBACK) as loop:
@@ -278,14 +281,20 @@ def test_the_refresh_route_needs_the_token_or_a_signed_in_tab(server):
     with _client(server, addr=LOOPBACK,
                  headers={"X-Reforge-Token": harness.current()}) as h:
         assert h.post(ROUTE).status_code == 403, "the harness must not mint a session"
-    # A session cookie without the tab's check value (replayed cookie): refused.
+    # A session cookie, without and with the tab's check value: both refused.
     with _client(server) as c:
         signed = c.get(f"/?login={_code()}")
         assert signed.status_code == 303
         assert c.post(ROUTE).status_code == 403
         check = signed.headers["location"].split(f"#{browser_session.FRAGMENT_KEY}=", 1)[1]
-        ok = c.post(ROUTE, headers={browser_session.CHECK_HEADER: check})
-        assert ok.status_code == 200 and ok.json()["url"]
+        r = c.post(ROUTE, headers={browser_session.CHECK_HEADER: check})
+        assert r.status_code == 403 and "url" not in r.json()
+        # The same tab may still do session-only acts: the refusal is specific to minting.
+        who = c.get("/api/whoami", headers={browser_session.CHECK_HEADER: check}).json()
+        assert who["auth_method"] == "session"
+        # After logout nothing minted earlier by the tab can exist; the cookie is dead.
+        c.post("/api/session/logout", headers={browser_session.CHECK_HEADER: check})
+        assert c.post(ROUTE, headers={browser_session.CHECK_HEADER: check}).status_code == 401
 
 
 def test_the_refresh_route_returns_a_working_single_use_code(server):
@@ -331,6 +340,7 @@ class _Capture(logging.Handler):
 
 
 def test_codes_never_reach_the_log_or_the_audit_trail(server, capsys, monkeypatch):
+    monkeypatch.setenv(server.SIGN_IN_LINK_ENV, "always")
     capture = _Capture()
     capture.setFormatter(logging.Formatter("%(name)s %(message)s"))
     root = logging.getLogger()
@@ -392,3 +402,130 @@ def test_refusals_are_audited_with_bounded_volume(server):
     assert sent > 4 * per_client
     for e in refused:
         assert set(e["detail"]) == {"method", "client", "unaudited_before"}
+
+
+# --------------------------------------------------------------------------- startup link modes
+class _Out:
+    def __init__(self, tty):
+        self.tty, self.text = tty, ""
+
+    def isatty(self):
+        return self.tty
+
+    def write(self, text):
+        self.text += text
+
+    def flush(self):
+        pass
+
+
+@pytest.mark.parametrize("mode,tty,printed", [
+    (None, True, True), (None, False, False),
+    ("tty", True, True), ("tty", False, False),
+    ("always", False, True), ("always", True, True),
+    ("never", True, False), ("never", False, False),
+    ("sometimes", True, False),                       # unknown: fail closed
+])
+def test_the_startup_link_is_printed_only_where_asked(server, monkeypatch, caplog,
+                                                      mode, tty, printed):
+    if mode is None:
+        monkeypatch.delenv(server.SIGN_IN_LINK_ENV, raising=False)
+    else:
+        monkeypatch.setenv(server.SIGN_IN_LINK_ENV, mode)
+    out = _Out(tty)
+    monkeypatch.setattr(sys, "stdout", out)
+    with caplog.at_level(logging.INFO):
+        server._print_sign_in_link()
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    assert ("/?login=" in out.text) is printed
+    assert "/?login=" not in logged
+    if not printed:
+        assert out.text == "" and "retrace login" in logged
+    if mode == "sometimes":
+        assert server.SIGN_IN_LINK_ENV in logged
+
+
+# --------------------------------------------------------------------------- the access log
+def _access_record(target: str):
+    return logging.LogRecord("uvicorn.access", logging.INFO, __file__, 1,
+                             '%s - "%s %s HTTP/%s" %d',
+                             ("127.0.0.1:5000", "GET", target, "1.1", 200), None)
+
+
+@pytest.mark.parametrize("target", [
+    "/?login=1797241178000.abcdef0123456789.0123456789abcdef",
+    "/?%6Cogin=1797241178000.abcdef0123456789.0123456789abcdef",
+    "/?%6c%6F%67%69%6E=1797241178000.abcdef0123456789.0123456789abcdef",
+    "/?%74oken=secret-access-token-value",
+    "/?x=1&%74%6F%6B%65%6E=secret-access-token-value",
+    "/?anything=at-all",
+])
+def test_the_access_log_redacts_the_whole_query_of_the_root(server, target):
+    record = _access_record(target)
+    assert logging.getLogger("uvicorn.access").filter(record)
+    message = record.getMessage()
+    assert '"GET /?<redacted> HTTP/1.1" 200' in message
+    secret = target.split("=", 1)[1]
+    ok = _absent(secret, message)
+    assert ok, "the query value reached the access log"
+
+
+def test_the_access_log_redacts_encoded_secret_keys_elsewhere_and_keeps_plain_queries(server):
+    record = _access_record("/api/projects?%74oken=secret-access-token-value")
+    logging.getLogger("uvicorn.access").filter(record)
+    ok = _absent("secret-access-token-value", record.getMessage())
+    assert ok and "/api/projects?<redacted>" in record.getMessage()
+    plain = _access_record("/api/projects/p1/strings?limit=50")
+    logging.getLogger("uvicorn.access").filter(plain)
+    assert "/api/projects/p1/strings?limit=50" in plain.getMessage()
+
+
+# --------------------------------------------------------------------------- format v2
+def test_codes_are_format_v2_in_milliseconds_and_v1_codes_are_refused():
+    import hashlib
+    import hmac as _hmac
+    now = auth.time.time()
+    code = auth.mint_login_code("k" * 40, now=now)
+    expires = int(code.split(".")[0])
+    assert abs(expires - int((now + auth.LOGIN_TTL_S) * 1000)) <= 1
+    # A v1 code: expiry in seconds, MAC under the v1 context.
+    exp_s, nonce = int(now + auth.LOGIN_TTL_S), "ab" * 16
+    mac = _hmac.new(b"k" * 40, b"retrace-login-v1|" + str(exp_s).encode() + b"|" + nonce.encode(),
+                    hashlib.sha256).hexdigest()[:32]
+    assert not auth.check_login_code(f"{exp_s}.{nonce}.{mac}", "k" * 40, {}, now=now)
+
+
+def test_not_before_has_millisecond_precision():
+    """A process started half a second after a code was minted refuses it (whole seconds let
+    every code minted earlier in the same second through)."""
+    now = auth.time.time()
+    code = auth.mint_login_code("k" * 40, now=now)
+    assert not auth.check_login_code(code, "k" * 40, {}, now=now + 1, not_before=now + 0.5)
+    assert auth.check_login_code(code, "k" * 40, {}, now=now + 1, not_before=now - 0.001)
+
+
+# --------------------------------------------------------------------------- bounded used set
+def test_the_used_code_record_is_capped(server, monkeypatch):
+    monkeypatch.setattr(auth, "MAX_USED_CODES", 3)
+    far = int((auth.time.time() + 300) * 1000)
+    for i in range(3):
+        server._USED_LOGIN_CODES[f"n{i}"] = far
+    code = _code()
+    with _client(server) as browser:
+        r = browser.get(f"/?login={code}")
+        assert r.status_code == 503 and "set-cookie" not in r.headers
+        assert "Too many sign-ins" in r.text
+    assert len(server._USED_LOGIN_CODES) == 3, "the record must not grow past its cap"
+    with _client(server, headers={"X-Reforge-Token": config.AUTH_TOKEN}) as cli:
+        refused = cli.post(ROUTE)
+        assert refused.status_code == 503
+        assert refused.json()["error"]["code"] == "sign_in_codes_exhausted"
+    server._USED_LOGIN_CODES.pop("n0")
+    with _client(server) as browser:
+        assert browser.get(f"/?login={code}").status_code == 303, "the refused code was unused"
+
+
+def test_expired_entries_free_the_cap():
+    used = {f"n{i}": 1 for i in range(5)}                # long expired
+    auth.ensure_capacity(used)
+    assert used == {}

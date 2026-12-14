@@ -748,7 +748,11 @@ def test_the_access_log_masks_the_bootstrap_token():
                                ("127.0.0.1:5000", "GET", f"/?token={token}&x=1", "1.1", 302), None)
     assert logging.getLogger("uvicorn.access").filter(record)
     message = record.getMessage()
-    assert token not in message and "token=***&x=1" in message
+    # Adapted (batch 12 fix round): the token value used to be masked in place
+    # (`token=***&x=1`). `/` never takes a secret in its query now, so its whole query is
+    # replaced, which also covers percent-encoded key names.
+    assert token not in message and '"GET /?<redacted> HTTP/1.1" 302' in message
+    assert "x=1" not in message
 
 
 def test_credentials_in_the_local_url_are_never_shown(monkeypatch):

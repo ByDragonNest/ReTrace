@@ -460,6 +460,9 @@ def test_a_non_ascii_sign_in_attempt_is_refused_and_counted_not_a_500(app_state)
 
 def test_the_sign_in_link_is_printed_not_logged_and_names_the_served_address(
         app_state, capsys, caplog, monkeypatch):
+    # Adapted (batch 12 fix round): the link is printed only on a terminal by default; pytest's
+    # captured stdout is not one, so this asks for it explicitly.
+    monkeypatch.setenv(app_state.SIGN_IN_LINK_ENV, "always")
     monkeypatch.setenv(app_state.SERVE_HOST_ENV, "127.0.0.1")
     monkeypatch.setenv(app_state.SERVE_PORT_ENV, "8766")
     with caplog.at_level("INFO"), _client(app_state) as c:

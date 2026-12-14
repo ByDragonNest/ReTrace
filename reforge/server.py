@@ -92,22 +92,51 @@ def _served_address():
     return host, port
 
 
+#: When the startup sign-in link is printed: `tty` (default) only when standard output is a
+#: terminal, `always`, or `never`. An unknown value means `never` (fail closed).
+SIGN_IN_LINK_ENV = "REFORGE_SIGN_IN_LINK"
+_SIGN_IN_LINK_MODES = ("never", "tty", "always")
+
+
+def _sign_in_link_mode() -> str:
+    raw = (os.environ.get(SIGN_IN_LINK_ENV) or "tty").strip().lower()
+    if raw in _SIGN_IN_LINK_MODES:
+        return raw
+    logging.getLogger("reforge").warning(
+        "%s must be one of never, tty, always; treating it as never.", SIGN_IN_LINK_ENV)
+    return "never"
+
+
 def _print_sign_in_link() -> None:
     """Print a one-time sign-in link on the console the analyst started ReTrace from.
 
-    THE ONE DELIBERATE EXCEPTION to "secrets are never logged" (owner decision 2026-12-14). The
-    line goes to standard output with `print`, never through `logging`: every log handler
-    (stderr via `basicConfig`, the in-memory ring the support bundle reads, any handler an
-    operator adds) and the audit trail are bypassed, and since log records go to stderr, a
-    supervisor that sends the log to a file (`2>retrace.log`) does not capture the code either.
-    It is printed once per start. The link carries a single-use code that expires
-    (`auth.LOGIN_TTL_S`, 10 minutes), never the access token, and exchanges for the browser's
-    session cookie once. Signing in is what lets the browser change settings, grant approvals,
-    review findings, delete projects and take the raw export (`identity.SESSION_ONLY`); loopback
-    trust alone no longer does (owner decision Q1).
+    THE ONE DELIBERATE EXCEPTION to "secrets are never logged" (owner decision 2026-12-14), and a
+    narrow one. The code is written with `print`, never through `logging`, so no log handler (the
+    stderr stream, the in-memory ring the support bundle reads, any handler an operator adds) and
+    not the audit trail sees it. But standard output is not private either: uvicorn's access log
+    goes there too, so launchd, journald, `docker logs` and `>file 2>&1` would store a live code.
+    So by default (`REFORGE_SIGN_IN_LINK=tty`) the link is printed only when standard output is a
+    terminal; otherwise one line, without a code, says to run `retrace login`. `always` prints it
+    regardless (the operator accepts that their output capture holds a code for 10 minutes);
+    `never` never prints it. The link carries a single-use code that expires
+    (`auth.LOGIN_TTL_S`), never the access token, and exchanges for a browser session once.
+    Signing in is what lets the browser change settings, grant approvals, review findings,
+    delete projects and take the raw export (`identity.SESSION_ONLY`); loopback trust alone no
+    longer does (owner decision Q1).
     """
     import sys
 
+    mode = _sign_in_link_mode()
+    try:
+        is_tty = bool(sys.stdout.isatty())
+    except Exception:
+        is_tty = False
+    if mode == "never" or (mode == "tty" and not is_tty):
+        logging.getLogger("reforge").info(
+            "One-time browser link not printed (%s). Run `retrace login` on this machine for "
+            "one.",
+            f"{SIGN_IN_LINK_ENV}=never" if mode == "never" else "standard output is not a terminal")
+        return
     try:
         code = _auth.mint_login_code(config.AUTH_TOKEN)
     except ValueError:
@@ -118,17 +147,39 @@ def _print_sign_in_link() -> None:
 
 
 class _TokenQueryFilter(logging.Filter):
-    """Masks `token=` and `login=` in uvicorn's access log: `GET /?token=…` (the retired browser
-    bootstrap, which an old bookmark may still send) and `GET /?login=…` (the one-time sign-in
-    link) were written there verbatim, and from there to files, collectors and the bundle."""
+    """Keeps sign-in secrets out of uvicorn's access log, which reaches files, collectors and the
+    support bundle.
 
+    `/` never takes a secret in its query any more, yet it is where one arrives (`?login=`, and
+    `?token=` from an old bookmark), so the whole query of `/` is replaced with `?<redacted>`:
+    matching key names missed percent-encoded ones (`/?%6Cogin=`). Any other path whose query,
+    once percent-decoded, names `token`, `reforge_token` or `login` is redacted the same way.
+    uvicorn passes the path as `args[2]` (`'%s - "%s %s HTTP/%s" %d'`). Only uvicorn's access
+    logger is covered: gunicorn's or hypercorn's own access loggers are not.
+    """
+
+    _KEY = re.compile(r"(?i)(?:^|[?&;])(?:token|reforge_token|login)=")
     _TOKEN = re.compile(r"(?i)([?&](?:token|reforge_token|login)=)[^&\s\"']*")
+    REDACTED = "?<redacted>"
+
+    @classmethod
+    def _clean_target(cls, target: str) -> str:
+        path, sep, query = target.partition("?")
+        if not sep:
+            return target
+        from urllib.parse import unquote
+        if path in ("", "/") or cls._KEY.search(unquote(query)) or cls._KEY.search(query):
+            return path + cls.REDACTED
+        return target
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
             if isinstance(record.args, tuple):
+                args = list(record.args)
+                if len(args) >= 3 and isinstance(args[2], str):
+                    args[2] = self._clean_target(args[2])
                 record.args = tuple(self._TOKEN.sub(r"\1***", a) if isinstance(a, str) else a
-                                    for a in record.args)
+                                    for a in args)
             if isinstance(record.msg, str):
                 record.msg = self._TOKEN.sub(r"\1***", record.msg)
         except Exception:                    # a logging filter must never raise
@@ -333,7 +384,7 @@ async def lifespan(app: FastAPI):
         # Secrets are never logged: log lines reach files, collectors and the support bundle.
         # The token is named by where it lives, with a masked tail to tell two tokens apart.
         _log.info("Auth enabled. The access token (%s) is in %s; REFORGE_TOKEN overrides it. "
-                  "To sign a browser in, open the one-time link printed on standard output, or "
+                  "To sign a browser in, open the one-time link printed on the terminal, or "
                   "run `retrace login` for a new one.",
                   _masked_token(config.AUTH_TOKEN), config.auth_token_location())
     else:
@@ -4377,7 +4428,7 @@ _sign_in_refusals_unaudited = 0
 #: The clock sign-in codes are checked against (a test injects one), and the time this process
 #: started: codes minted before it are refused, since the record of used codes is in memory only.
 _sign_in_clock = time.time
-_SIGN_IN_NOT_BEFORE = int(time.time())
+_SIGN_IN_NOT_BEFORE = time.time()     # compared in milliseconds (`auth.check_login_code`)
 
 
 def _sign_in_refusal_entry(method: str, client: str) -> Optional[Dict[str, Any]]:
@@ -4411,8 +4462,7 @@ _SIGN_IN_REFUSED_HTML = _SIGN_IN_PAGE.format(
           "<li>run <code>retrace login</code> (add <code>--open</code> to open it in your "
           "browser), or</li>\n"
           "<li>restart ReTrace and open the link it prints on its console, or</li>\n"
-          "<li>from a tab that is already signed in, or with the access token in the "
-          "<code>X-Reforge-Token</code> header, call "
+          "<li>with the access token in the <code>X-Reforge-Token</code> header, call "
           "<code>POST /api/auth/sign-in-code</code>.</li>\n</ul>"))
 
 _TOKEN_LINK_RETIRED_HTML = _SIGN_IN_PAGE.format(
@@ -4426,6 +4476,14 @@ _TOKEN_LINK_RETIRED_HTML = _SIGN_IN_PAGE.format(
           "browser history and consider replacing the token (see the installation guide, "
           "Authentication). Scripts keep sending the token in the <code>X-Reforge-Token</code> "
           "header, which is unchanged.</p>"))
+
+
+_SIGN_IN_EXHAUSTED_HTML = _SIGN_IN_PAGE.format(
+    title="Too many sign-ins",
+    body=(f"<p>Nothing was signed in. Too many sign-in links were used in the last "
+          f"{_auth.LOGIN_TTL_S // 60} minutes; ReTrace keeps a bounded record of them. Your "
+          "link was not used: try it again in a few minutes, before it expires, or get a new "
+          "one with <code>retrace login</code>.</p>"))
 
 
 def _sign_in_page(html: str, status: int) -> Response:
@@ -4469,10 +4527,15 @@ async def index(request: Request):
     retired = "token" in params
     if retired or "login" in params:
         code = params.get("login") or ""
-        if (not retired and code and config.AUTH_TOKEN
-                and _auth.check_login_code(code, config.AUTH_TOKEN, _USED_LOGIN_CODES,
-                                           now=_sign_in_clock(),
-                                           not_before=_SIGN_IN_NOT_BEFORE)):
+        try:
+            valid = bool(not retired and code and config.AUTH_TOKEN
+                         and _auth.check_login_code(code, config.AUTH_TOKEN, _USED_LOGIN_CODES,
+                                                    now=_sign_in_clock(),
+                                                    not_before=_SIGN_IN_NOT_BEFORE))
+        except _auth.SignInCodesExhausted:
+            # A valid code, left unused: the record of used codes is full (`MAX_USED_CODES`).
+            return _sign_in_page(_SIGN_IN_EXHAUSTED_HTML, 503)
+        if valid:
             return _signed_in(request, "one_time_link")
         # Logged at debug only, and never with the code: the audit entry below is the record.
         logging.getLogger("reforge").debug("a sign-in attempt was refused")
@@ -4516,7 +4579,8 @@ async def logout(request: Request):
     return resp
 
 
-#: Nonces of sign-in codes already exchanged (nonce -> expiry), so each link works once.
+#: Nonces of sign-in codes already exchanged (nonce -> expiry in ms), so each link works once.
+#: Per process, like the browser sessions: running several workers or processes is unsupported.
 _USED_LOGIN_CODES: dict = {}
 
 
@@ -4524,24 +4588,30 @@ _USED_LOGIN_CODES: dict = {}
 async def new_sign_in_code(request: Request):
     """A fresh one-time sign-in link, without restarting ReTrace.
 
-    For the access-token holder (`X-Reforge-Token`, e.g. a remote browser's owner with `curl`)
-    and a signed-in tab with its check value: exactly the callers that already hold the
-    analyst's full rights. A code becomes such a session, so nobody with less may mint one:
-    loopback trust, a replayed session cookie without the check value and the harness are
-    refused by the route policy (`settings:write` is session-only and the harness lacks it), and
-    any other principal (an identity provider's user) is refused here, since the session a code
-    starts is the local operator's. The link is in the response body only: never logged or
-    audited (the audit entry records that one was issued, and by whom).
+    For the access-token holder only (`X-Reforge-Token`, e.g. a remote browser's owner with
+    `curl`; on the server itself `retrace login` does the same without a request). NOT for a
+    signed-in tab, even with its check value: script injected into the SPA's origin could then
+    mint links, carry them away and redeem them elsewhere, a session that outlives logout and
+    renews itself forever (security review, batch 12). A code becomes a full session, so nobody
+    with less than the token may mint one: loopback trust, a session cookie and the harness are
+    refused by the route policy (`settings:write` is session-only and the harness lacks it) or
+    here, as is any identity provider's user, since the session a code starts is the local
+    operator's. The link is in the response body only: never logged or audited (the audit
+    entry records that one was issued, and by whom).
     """
-    from .identity import LOCAL_OPERATOR, SESSION_OPERATOR
+    from .identity import LOCAL_OPERATOR
 
     actor = principal_of(request)
     if not config.AUTH_REQUIRED or not config.AUTH_TOKEN:
         raise APIError("auth_disabled", "Authentication is off: there is nothing to sign in to.",
                        status=409)
-    if actor is not LOCAL_OPERATOR and actor is not SESSION_OPERATOR:
-        raise APIError("forbidden", "Only the access token or a signed-in tab can issue a "
-                       "sign-in link.", status=403)
+    if actor is not LOCAL_OPERATOR:
+        raise APIError("forbidden", "Only the access token (X-Reforge-Token header) can issue a "
+                       "sign-in link; on the ReTrace machine, run `retrace login`.", status=403)
+    try:
+        _auth.ensure_capacity(_USED_LOGIN_CODES, now=_sign_in_clock())
+    except _auth.SignInCodesExhausted as exc:
+        raise APIError("sign_in_codes_exhausted", str(exc), status=503)
     code = _auth.mint_login_code(config.AUTH_TOKEN, now=_sign_in_clock())
     await asyncio.to_thread(audit.record, "session.sign_in_code", principal=actor, outcome="ok",
                             method=getattr(actor, "auth_method", ""))
