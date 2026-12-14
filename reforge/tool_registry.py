@@ -185,6 +185,10 @@ BOILERPLATE_WORDS = frozenset("""
 #: "find"). The tags stay: they are true, and a model's own "cwe" or "find function" search still
 #: ranks by them. No BOILERPLATE_WORDS here ("confirm" is a tag too): the brief's query drops
 #: those before it searches. `tests/test_tool_tags.py` checks the shipped tags against this list.
+#: Only a whole tag is generic: a compound tag is a topic, and each of its words counts
+#: (frida's `runtime_confirmation` carries "Confirm at runtime the strcpy..." to trace_sinks,
+#: which `roles/dynamic.md` prescribes for it). Known residual: a generic word inside a compound
+#: whose topic it is not counts too ("search" in winsec's `search_order`).
 GENERIC_TAGS = frozenset({"cwe", "triage", "exploitability", "runtime", "dynamic", "static",
                           "find", "search"})
 
@@ -256,6 +260,11 @@ class _Words:
     #: `list_namespaces` and "call" every `*_callers`.
     SEGMENT_PREFIX_MIN = 6
     NAME_PREFIX_MIN = 4
+    #: A query word this long or longer ending in "er" also names the segment it is the agent
+    #: noun of, less the "r" ("decompiler" -> `decompile`): "use the decompiler on main" found
+    #: only `set_decompiler_comment`, a write tool, and no decompile tool. Not shorter: "caller"
+    #: stays apart from "call" (`word_forms`), and "user" from "use".
+    AGENT_NOUN_MIN = 8
 
     def __init__(self, name: str, tags, description: str):
         self.segments = name_segments(name)
@@ -281,11 +290,16 @@ class _Words:
         whole name; or it begins the whole name (four characters or more: "get_function"), or
         a segment (six or more: "decompil", "string"). "breakpoints" names
         `SetHardwareBreakpoint`, "functions" `decompile_function`, "registers"
-        `GetRegisterDump`; "name" does not name `rename_function` or `list_namespaces`."""
+        `GetRegisterDump`; "name" does not name `rename_function` or `list_namespaces`. A word
+        of eight or more ending in "er" names the segment it is the agent noun of
+        (`AGENT_NOUN_MIN`: "decompiler" names `decompile_function`)."""
         if word == self.name or not self.name_forms.isdisjoint(word_forms(word)):
             return True
         if len(word) >= self.NAME_PREFIX_MIN and self.name.startswith(word):
             return True
+        if (len(word) >= self.AGENT_NOUN_MIN and word.endswith("er")
+                and word[:-1] in self.segments):
+            return True                   # the agent noun: "decompiler" -> decompile
         return len(word) >= self.SEGMENT_PREFIX_MIN and any(
             s.startswith(word) for s in self.segments)
 

@@ -38,7 +38,7 @@ import math
 from functools import lru_cache
 from typing import Any, Dict, List, Optional
 
-from .bridge_format import (SERVERS, FormatError, _body, _constants, _LANG, fence_for, is_hidden,
+from .bridge_format import (_LANG, SERVERS, FormatError, _body, _constants, fence_for, is_hidden,
                             one_line)
 
 SERVER = SERVERS / "x64dbg.py"
