@@ -203,7 +203,14 @@ def test_a_2x_plugin_is_detected_once_and_spoken_to_at_its_own_paths(monkeypatch
                                               "type": "string", "length": 12}]))),
     })
     bridge = plugin.install(monkeypatch, _bridge())
-    assert bridge.decompile_function("main") == "int main() {\n}"
+    # Batch 11: the code comes back whole and verbatim, framed as the program's text (an
+    # untrusted block with a `c` fence, the label and the end line naming the function).
+    lines = bridge.decompile_function("main").split("\n")
+    assert len(lines) == 6
+    assert lines[0].startswith("Decompiled C of main (untrusted, verbatim) [block ")
+    assert lines[1:5] == ["```c", "int main() {", "}", "```"]
+    tag = lines[0].split("[block ", 1)[1][:16]
+    assert lines[5] == f"End of decompiled C of main [block {tag}]."
     assert bridge.list_methods() == ["main"]
     assert bridge.search_functions_by_name("ma") == ["main @ 00401000"]
     assert bridge.rename_function("a", "b").startswith("Done: ")

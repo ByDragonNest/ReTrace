@@ -324,9 +324,12 @@ def evidence_ids_in(content: str) -> List[str]:
 
 
 def _first_line(payload: str) -> str:
+    """The first line of a frame's payload that is output: a server frame's own lines (a block
+    label, a fence, a tag line) are skipped, so a stub keeps the C signature, not ```c."""
+    from .evidence import is_frame_line
     for line in payload.splitlines():
         line = line.strip()
-        if line:
+        if line and not is_frame_line(line):
             return clip(line, STUB_LINE_CHARS)
     return ""
 

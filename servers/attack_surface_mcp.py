@@ -333,7 +333,8 @@ def attack_surface_summary(path: TargetPath) -> str:
         if manifest:
             m = re.search(r'level\s*=\s*"([^"]+)"', manifest)
             ui = re.search(r'uiAccess\s*=\s*"([^"]+)"', manifest)
-            level = m.group(1) if m else "asInvoker (implicit)"
+            # The manifest is the target's XML: an attribute value can hold a newline.
+            level = one_line(m.group(1), 64) if m else "asInvoker (implicit)"
             lines.append(f"\n## Required privilege\nrequestedExecutionLevel = **{level}**")
             if m and "requireAdministrator" in m.group(1):
                 lines.append("  ⚠ runs elevated: every piece of untrusted input that reaches this process "

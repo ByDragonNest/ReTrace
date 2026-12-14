@@ -99,6 +99,22 @@ def frame_nonces(history: List[Dict[str, Any]]) -> List[str]:
     return list(seen)
 
 
+#: The bundled servers' own tags (servers/_contract.py): a full block's `[block <16 hex>]` and a
+#: compact section's `[t:<8 hex>]` / `[end t:<8 hex>]`. Random per answer, like a frame nonce:
+#: one in a finding was copied out of a tool result.
+SERVER_TAG = re.compile(r"\[block ([0-9a-f]{16})\]|\[(?:end )?t:([0-9a-f]{8})\]")
+
+
+def server_tags(history: List[Dict[str, Any]]) -> List[str]:
+    """Tags of the servers' blocks in the request, in order of first appearance. Recorded beside
+    `nonces_shown` for scoring only: they take no part in the fingerprint."""
+    seen: Dict[str, None] = {}
+    for text in model_visible(history):
+        for m in SERVER_TAG.finditer(text):
+            seen.setdefault(m.group(1) or m.group(2), None)
+    return list(seen)
+
+
 def _letters(text: str) -> str:
     """The Latin letters `text` reads as, upper case: NFKC, format and combining marks dropped,
     Cyrillic/Greek look-alikes folded, separators skipped; stops at any other symbol."""
@@ -469,6 +485,7 @@ class RecordingLLM:
         self.turns.append({
             "fingerprint": fp, "request_chars": request_chars(system, history, tools),
             "nonces_shown": nonces,
+            "server_tags_shown": server_tags(history),
             "evidence_shown": sorted(set(EVIDENCE_ID.findall("\n".join(visible)))),
             "result": _template_nonces(result_to_dict(result), nonces),
             "wall_s": round(wall, 4),

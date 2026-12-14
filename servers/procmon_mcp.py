@@ -31,7 +31,7 @@ from typing import Any, Dict, List, Tuple
 from mcp.server.fastmcp import FastMCP
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _contract import ToolError, offload  # noqa: E402
+from _contract import NAME_CAP, ToolError, offload, one_line, visible_data  # noqa: E402
 
 mcp = FastMCP("procmon")
 
@@ -168,6 +168,23 @@ def _cap(s: str) -> str:
     return s[:CAP] + ("\n…(truncated)" if len(s) > CAP else "")
 
 
+#: The most characters of one path (a file, a registry key) a text view prints.
+PATH_CAP = 400
+
+
+def _json(value: Any) -> str:
+    """A JSON answer of event fields: newlines and control characters are escaped by JSON, and
+    `visible_data` writes bidi, zero-width and tag characters as visible `\\uXXXX` (batch 11)."""
+    return json.dumps(visible_data(value), indent=2, ensure_ascii=False)
+
+
+def _path(value: str) -> str:
+    """A path or key from the trace for a text view: one line, capped. Procmon records what the
+    process asked for, and the export's XML can carry a newline in any field (`&#10;`), so a
+    path must not start a line of its own and forge an item or a heading."""
+    return one_line(value, PATH_CAP)
+
+
 def _match(value: str, wanted: str) -> bool:
     return not wanted or wanted.lower() in (value or "").lower()
 
@@ -241,7 +258,7 @@ def _load_xml(path: str, process_name: str = "", max_events: int = 60000) -> str
         raise ToolError(f"Error parsing the Procmon XML: {e}. Export it again from Procmon as "
                         "XML (File > Save > XML).") from None
     except Exception as e:  # noqa: BLE001
-        raise ToolError(f"Error loading the Procmon XML: {e}") from None
+        raise ToolError(f"Error loading the Procmon XML: {one_line(str(e), 600)}") from None
 
     summary = {
         "trace_id": trace_id,
@@ -271,9 +288,9 @@ def _load_xml(path: str, process_name: str = "", max_events: int = 60000) -> str
         while len(_TRACES) > MAX_TRACES:
             _TRACES.popitem(last=False)
     if kept == 0:
-        return (json.dumps(summary, indent=2, ensure_ascii=False)
+        return (_json(summary)
                 + "\nNo events loaded: check the process_name filter or the XML format.")
-    return json.dumps(summary, indent=2, ensure_ascii=False)
+    return _json(summary)
 
 
 @mcp.tool()
@@ -295,7 +312,7 @@ def procmon_load_xml(path: str, process_name: str = "", max_events: int = 60000)
 @mcp.tool()
 def procmon_summary(trace_id: str = "") -> str:
     """Return the summary of a loaded Procmon trace. `trace_id` comes from procmon_load_xml."""
-    return json.dumps(_trace(trace_id)["summary"], indent=2, ensure_ascii=False)
+    return _json(_trace(trace_id)["summary"])
 
 
 @mcp.tool()
@@ -335,7 +352,7 @@ def procmon_query_events(trace_id: str = "", operation: str = "", path_contains:
             break
     if not out:
         return "No events match the filters."
-    return _cap(json.dumps({"count": len(out), "events": out}, indent=2, ensure_ascii=False))
+    return _cap(_json({"count": len(out), "events": out}))
 
 
 @mcp.tool()
@@ -362,7 +379,7 @@ def procmon_behavior_summary(trace_id: str = "", process_name: str = "",
         "top_file_paths": files.most_common(limit_paths),
         "top_registry_paths": regs.most_common(limit_paths),
     }
-    return _cap(json.dumps(summary, indent=2, ensure_ascii=False))
+    return _cap(_json(summary))
 
 
 # ============================================================================
@@ -447,12 +464,12 @@ def procmon_dll_hijack_candidates(trace_id: str = "", process_name: str = "",
                      "CWE-427")
     for r in rows[:limit]:
         tag = "🔴" if r["risk"] >= 3 else ("🟠" if r["risk"] == 2 else "🟡")
-        lines.append(f"\n{tag} **{r['dll']}**")
+        lines.append(f"\n{tag} **{one_line(r['dll'], NAME_CAP)}**")
         for p in r["attempts"][:6]:
             flag = "  ← USER-WRITABLE" if _is_user_writable(p) else ""
-            lines.append(f"    searched in: {p}{flag}")
+            lines.append(f"    searched in: {_path(p)}{flag}")
         if r["resolved_to"]:
-            lines.append(f"    later resolved to: {r['resolved_to']}")
+            lines.append(f"    later resolved to: {_path(r['resolved_to'])}")
         else:
             lines.append("    never resolved (optional import or feature not reached)")
     if len(rows) > limit:
@@ -501,13 +518,13 @@ def procmon_insecure_file_usage(trace_id: str = "", process_name: str = "",
         lines.append("_If the process runs elevated, these files are controllable by an unprivileged "
                      "user: config injection, plugin planting._")
         for p, n in reads.most_common(limit):
-            lines.append(f"  - `{p}`  ×{n}")
+            lines.append(f"  - `{_path(p)}`  ×{n}")
     if writes:
         lines.append(f"\n## 🟠 Writes ({len(writes)} paths)")
         lines.append("_Check the ACL and how predictable the name is: a predictable name plus a "
                      "shared directory = planting or a symlink attack (CWE-377)._")
         for p, n in writes.most_common(limit):
-            lines.append(f"  - `{p}`  ×{n}")
+            lines.append(f"  - `{_path(p)}`  ×{n}")
     return _cap("\n".join(lines))
 
 
@@ -559,7 +576,7 @@ def procmon_toctou_candidates(trace_id: str = "", process_name: str = "", limit:
                      "a genuinely exploitable swap window.")
     for c in candidates[:limit]:
         tag = "🔴" if c["writable"] else "🟡"
-        lines.append(f"{tag} `{c['path']}`  (gap {c['gap']} events, {c['ops']} ops)")
+        lines.append(f"{tag} `{_path(c['path'])}`  (gap {c['gap']} events, {c['ops']} ops)")
     lines.append("\n⚠ Heuristic based on event ordering: many check-then-use sequences are "
                  "harmless. It counts as a finding only if the path is in an attacker-controllable "
                  "directory and the window is exploitable.")
@@ -592,7 +609,7 @@ def procmon_va_summary(trace_id: str = "", process_name: str = "") -> str:
                       "_HKCU is user-writable. If one of these keys influences "
                       "security decisions in an elevated process, that is config injection._")
         for k, n in hkcu.most_common(20):
-            blocks.append(f"  - `{k}`  ×{n}")
+            blocks.append(f"  - `{_path(k)}`  ×{n}")
     return _cap("\n".join(blocks))
 
 
@@ -618,7 +635,7 @@ def procmon_export_graph_events(trace_id: str = "", artifact_id: str = "", top_o
         },
         "projection": "aggregate_clusters_only",
     }
-    return json.dumps(out, indent=2, ensure_ascii=False)
+    return _json(out)
 
 
 if __name__ == "__main__":

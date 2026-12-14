@@ -29,7 +29,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fuzz_mcp import (  # noqa: E402
     check_args_template, confine_binary, confine_binary_stat, expected_sha256, file_key,
     hash_regular_file, macho_signature, run_file_digest, run_identity_refusal, unchanged)
-from _contract import one_line  # noqa: E402
+from _contract import NAME_CAP, one_line  # noqa: E402
 import _out  # noqa: E402
 
 
@@ -240,8 +240,16 @@ def _subject(ident: Dict[str, Any]) -> str:
     """What ran, in the title: the verified image's name, never what the model typed."""
     name = os.path.basename(str(ident.get("path") or "")) or str(ident.get("name") or "?")
     if ident.get("mode") == "attach":
-        return f"{ident.get('name') or name} (PID {ident.get('pid')})"
-    return name
+        return f"{_subject_text(ident.get('name') or name)} (PID {ident.get('pid')})"
+    return _subject_text(name)
+
+
+def _subject_text(value: Any) -> str:
+    """A process or file name in the title: one line, at most 200 characters once escaped, so
+    the title keeps the shape `# Trace sink: <subject> (<classes>)` ReTrace reads it by
+    (`evidence._FRIDA_TITLE`, a subject of at most 260 characters)."""
+    text = _one_line(value, NAME_CAP)
+    return text if len(text) <= 200 else text[:199] + "…"
 
 
 def _cap(s: str) -> str:
@@ -710,10 +718,11 @@ def _format(result: Dict[str, Any], title: str, ident: Optional[Dict[str, Any]] 
             if strs:
                 lines.append(f"  - {'  ||  '.join(_one_line(str(s)[:160]) for s in strs)}")
             else:
-                ptrs = ", ".join(_one_line(a.get("value")) for a in e.get("args", [])[:4])
+                ptrs = ", ".join(_one_line(a.get("value"), 64) for a in e.get("args", [])[:4])
                 lines.append(f"  - (no string) args: {ptrs}")
             if e.get("stack"):
-                lines.append(f"      called from: {_one_line(e['stack'][0])}")
+                # A symbol the target's modules export: the target names it, so it is capped.
+                lines.append(f"      called from: {_one_line(e['stack'][0], 200)}")
         dupes = len(evs) - len(seen)
         if dupes > 0:
             lines.append(f"  _({dupes} calls with identical arguments omitted)_")
@@ -761,7 +770,9 @@ def frida_list_processes(filter_name: str = "") -> str:
     if not targets:
         return ("No running process runs a target this server may attach to (an executable in "
                 "the project's target roots). Spawn the target with trace_sinks(spawn=true).")
-    return _cap("\n".join(f"{p.pid:>8}  {p.name}  {i}"
+    # A process names itself (prctl, argv[0]) and its path is a file name in the target roots:
+    # one line each, capped, so neither can forge a row of this listing.
+    return _cap("\n".join(f"{p.pid:>8}  {_one_line(p.name, NAME_CAP)}  {_one_line(i, 400)}"
                           for p, i in sorted(targets, key=lambda t: str(t[0].name))))
 
 

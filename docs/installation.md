@@ -751,6 +751,26 @@ drawn after the output was read, and only that end line closes the block. The cl
 above it comes only from the server's own parser. `dedup_crashes` shows no target output at all.
 The ReTrace UI renders a fence of N backticks or tildes as closed only by a line of at least N.
 
+*Target text in the other servers.* The same rule applies wherever a server repeats text the
+target (or a tool reading it) controls. Free text of several lines is framed the same way:
+decompiled code from Ghidra (`decompile_function`, `decompile_function_by_address`, each caller
+of `decompile_callers`, labelled "Decompiled C of ..." with a `c` fence), an x64dbg reply that is
+plain text rather than JSON, icacls's own output in `acl_audit`, and syft or grype output that
+is not JSON. A single value in a listing (a process, module, DLL, service, device or component
+name; a file, registry or image path; an HTTP header or request path from a capture; a
+certificate subject; an import name or string in a binary diff) is written on one line, with
+newlines and control or format characters as visible escapes (`\n`, `\u202e`), and capped. JSON
+answers (x64dbg, Procmon queries and summaries) keep JSON's escaping, and bidi overrides,
+zero-width and invisible tag characters are also written as `\uXXXX`. A multi-line comment in a
+Ghidra 1.x disassembly stays on its instruction's row. A function too large for one answer is
+cut at a line end, its block closed, and the truncation marker follows the block. Started by
+ReTrace (which sets `RETRACE_HOST_FRAMES=1` for its bundled servers and frames every tool result
+in its own nonce frame), a server writes the bare fence only: the answer starts with the code,
+and a block costs a few characters. `decompile_callers` then puts a random tag on each caller's
+heading and a matching `[end t:<tag>]` line after its code, since several callers share one
+answer. Started by any other client (no `RETRACE_HOST_FRAMES`), a server writes the full block
+with its label and tagged end line, about 330 characters more per block.
+
 **Which programs Frida and fuzz triage may run.** Both run only a native executable inside the
 project's target roots, owned by you, with one link, re-checked right before it runs (and, for a
 Frida spawn, again before the suspended process is resumed). They refuse interpreters and

@@ -26,7 +26,7 @@ from pydantic import Field
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _toolpath import resolve as _tool, missing_message as _tool_missing
 from _reforge_locator import ensure_reforge, missing_reforge_message
-from _contract import NAME_CAP, ToolError, offload, one_line
+from _contract import NAME_CAP, ToolError, offload, one_line, target_block
 import _out
 
 _REFORGE_ROOT, _TRIED = ensure_reforge()
@@ -147,11 +147,12 @@ def generate_sbom(path: str, output_path: str = "", timeout: Timeout = 300) -> s
         if r.get("timeout"):
             raise ToolError(f"syft did not finish within {budget}s. Retry with a larger `timeout` "
                             f"(up to {MAX_TIMEOUT}), or use `detect_components`.")
-        raise ToolError(f"Syft: error: {r.get('err', '')[:800]}")
+        raise ToolError(f"Syft: error: {one_line(r.get('err', ''), 800)}")
     try:
         sbom = json.loads(r["out"])
     except json.JSONDecodeError:
-        raise ToolError(f"Syft: non-JSON output:\n{r['out'][:1500]}") from None
+        raise ToolError("Syft: non-JSON output. "
+                        + target_block(r["out"], "Syft's output", 1500, keep="head")) from None
 
     comps = sbom.get("components", []) or []
     if output_path:
@@ -161,12 +162,15 @@ def generate_sbom(path: str, output_path: str = "", timeout: Timeout = 300) -> s
         except OSError as e:
             raise ToolError(f"error writing the SBOM to {output_path}: {e}. Choose a writable "
                             "output_path, or leave it empty to only list the components.") from None
-    lines = [f"# SBOM: {os.path.basename(path)} — {len(comps)} components"]
+    lines = [f"# SBOM: {one_line(os.path.basename(path), NAME_CAP)} — {len(comps)} components"]
     if output_path:
-        lines.append(f"written to `{output_path}`")
+        lines.append(f"written to `{one_line(output_path, 400)}`")
+    # Syft reads names, versions and purls out of the target (package metadata, assembly and
+    # module info): one line each, capped, so a component cannot forge a row or a heading.
     for c in comps[:100]:
-        purl = c.get("purl", "")
-        lines.append(f"- {c.get('name', '?')} {c.get('version', '?')}"
+        purl = one_line(c.get("purl", "") or "", 300)
+        lines.append(f"- {one_line(c.get('name', '?'), NAME_CAP)} "
+                     f"{one_line(c.get('version', '?'), 64)}"
                      + (f"  `{purl}`" if purl else ""))
     if len(comps) > 100:
         lines.append(f"…{len(comps) - 100} more")
@@ -214,12 +218,12 @@ def scan_vulnerabilities(path: str, min_severity: str = "medium", timeout: Timeo
                 + "\nMeanwhile `detect_components` works with no network and no database.")
 
     if not r["ok"] and not r.get("out"):
-        raise ToolError(f"Grype: error: {(r.get('err') or '')[:800]}")
+        raise ToolError(f"Grype: error: {one_line(r.get('err') or '', 800)}")
     try:
         data = json.loads(r["out"])
     except json.JSONDecodeError:
-        raise ToolError(
-            f"Grype: non-JSON output:\n{(r.get('out') or r.get('err', ''))[:1500]}") from None
+        raise ToolError("Grype: non-JSON output. " + target_block(
+            r.get("out") or r.get("err", ""), "Grype's output", 1500, keep="head")) from None
 
     floor = SEV_ORDER.get(min_severity.lower(), 2)
     matches = []
@@ -229,15 +233,19 @@ def scan_vulnerabilities(path: str, min_severity: str = "medium", timeout: Timeo
         if SEV_ORDER.get(sev, 0) < floor:
             continue
         art = m.get("artifact", {})
+        # The package name and version are read from the target; the rest from grype's
+        # database. Every field is one line and capped before it is printed.
         matches.append({
-            "id": vuln.get("id", "?"),
-            "severity": sev,
-            "package": art.get("name", "?"),
-            "version": art.get("version", "?"),
-            "fixed_in": ", ".join((vuln.get("fix", {}) or {}).get("versions", []) or []) or "n/d",
-            "cvss": next((str(c.get("metrics", {}).get("baseScore"))
-                          for c in (vuln.get("cvss") or []) if c.get("metrics")), "n/d"),
-            "desc": (vuln.get("description") or "")[:200],
+            "id": one_line(vuln.get("id", "?"), 60),
+            "severity": one_line(sev, 20),
+            "package": one_line(art.get("name", "?"), NAME_CAP),
+            "version": one_line(art.get("version", "?"), 64),
+            "fixed_in": one_line(", ".join(str(v) for v in (vuln.get("fix", {}) or {}).get(
+                "versions", []) or []) or "n/d", 200),
+            "cvss": one_line(next((str(c.get("metrics", {}).get("baseScore"))
+                                   for c in (vuln.get("cvss") or []) if c.get("metrics")),
+                                  "n/d"), 20),
+            "desc": one_line(vuln.get("description") or "", 200),
         })
     if not matches:
         return (f"No vulnerability of severity >= {min_severity}.\n"
