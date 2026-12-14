@@ -183,7 +183,11 @@ def _prose_text(text: Any, trusted: bool = False) -> str:
       emphasis, link or HTML of its own.
     Leading and trailing blank lines are dropped.
     """
-    raw = str(text if text is not None else "").replace("\r\n", "\n").replace("\r", "\n")
+    # U+2028/U+2029 read as line breaks too (as `_excerpt_lines` reads them), so the line after
+    # one gets `lead_escape` like any other: a renderer that starts a line there (a browser's
+    # multiline regex) must not find a fence or a heading the exporters print as text.
+    raw = (str(text if text is not None else "").replace("\r\n", "\n").replace("\r", "\n")
+           .replace("\u2028", "\n").replace("\u2029", "\n"))
     lines = [defang_backticks(_strip_controls(line)) for line in raw.split("\n")]
     while lines and not lines[0].strip():
         lines.pop(0)
@@ -2401,7 +2405,8 @@ def _excerpt_block(rec: Dict[str, Any]) -> List[str]:
     """
     from . import evidence as _ev
     rid = _id_text(rec.get("id"), 40) or "?"
-    lines = _excerpt_lines(rec.get("raw_excerpt"))
+    # A server's frame (block label, fence, end line, tags) is not the output: only its content.
+    lines = _excerpt_lines(_ev.unwrap_server_block(str(rec.get("raw_excerpt") or "")))
     tool = _ident(rec.get("tool_name"), 60)
     src = _id_text(rec.get("source"), 20) or "?"
     kind = ("runtime observation" if _ev.is_runtime_record(rec)

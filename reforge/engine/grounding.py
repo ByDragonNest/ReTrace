@@ -811,6 +811,9 @@ def _record_text(rec: Mapping[str, Any], ctx: Context) -> Tuple[str, bool]:
         full = ctx.full_text(rec)
         if full is not None:
             body, complete = full[:MAX_TEXT], len(full) <= MAX_TEXT
+    # A server's frame is not evidence: its label (the function name it was asked for, which
+    # the claim also names), random tags and character counts must not ground a claim.
+    body = _ev.unwrap_server_block(body)
     return (head + "\n" + body)[:MAX_TEXT + 1000], complete
 
 

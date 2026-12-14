@@ -64,7 +64,7 @@ knowledge = ["pypdf>=4.0.0"]
 neo4j = ["neo4j>=5.0"]
 # OIDC bearer-token validation (reforge/identity_providers.py, lazy imports). Only needed when
 # identity_provider = "oidc_bearer"; the workstation profile's local operator needs neither.
-oidc = ["PyJWT[crypto]>=2.8", "httpx>=0.27"]
+oidc = ["PyJWT[crypto]>=2.13", "httpx>=0.27"]
 dev = [
   "pytest>=8.0",
   "tomli>=2.0; python_version < '3.11'",   # tomllib backport for the packaging tests on 3.10

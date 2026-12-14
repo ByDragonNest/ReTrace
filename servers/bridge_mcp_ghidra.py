@@ -61,6 +61,23 @@ except ImportError:  # pragma: no cover - the bridge copied without servers/_con
         return fn if fn is not None else (lambda f: f)
 
 try:
+    # Decompiled code is framed as the program's text, not the bridge's words (batch 11).
+    # Optional like `offload`: a copy of this bridge without servers/_contract.py returns the
+    # code bare, as before.
+    from _contract import NAME_CAP as _NAME_CAP, one_line as _label_text, untrusted_block
+    from _contract import fence as _fence, host_frames as _host_frames, new_tag as _new_tag
+except ImportError:  # pragma: no cover - the bridge copied without servers/_contract.py
+    untrusted_block = _fence = _new_tag = None
+    _NAME_CAP = 128
+
+    def _host_frames():
+        return False
+
+    def _label_text(value, cap=None):
+        text = " ".join(str(value).split())
+        return text[:cap] + "…" if cap is not None and len(text) > cap else text
+
+try:
     # ReTrace's sink catalogue (reforge.sinks), for find_dangerous_imports (W4-2).
     import _catalogue
 except ImportError:  # pragma: no cover - the bridge copied without servers/_catalogue.py
@@ -74,7 +91,7 @@ except ImportError:  # pragma: no cover - the bridge copied without servers/_out
 
 #: This bridge's version, recorded into evidence through manifests/ghidra.json (kept equal by a
 #: test). Bump it with any change to a tool's output.
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 DEFAULT_GHIDRA_SERVER = "http://127.0.0.1:8080/"
 
@@ -229,7 +246,14 @@ def _request(method: str, endpoint: str, *, params: Optional[dict] = None,
 
 
 # --------------------------------------------------------------------------- text hygiene
-_HIDDEN = ("Cc", "Cf", "Zl", "Zp")
+_HIDDEN = ("Cc", "Cf", "Zl", "Zp", "Co", "Cn")
+try:
+    # The shared test, which also knows the invisible characters of visible categories
+    # (variation selectors, Hangul fillers, the braille blank, U+034F).
+    from _contract import is_hidden as _hidden_char
+except ImportError:  # pragma: no cover - the bridge copied without servers/_contract.py
+    def _hidden_char(ch: str) -> bool:
+        return unicodedata.category(ch) in _HIDDEN
 
 
 def _one_line(value: Any) -> str:
@@ -239,7 +263,7 @@ def _one_line(value: Any) -> str:
     `From ... [UNCONDITIONAL_CALL]`."""
     if value is None:
         return ""
-    out = [" " if unicodedata.category(ch) in _HIDDEN else ch for ch in str(value)]
+    out = [" " if _hidden_char(ch) else ch for ch in str(value)]
     return " ".join("".join(out).split())
 
 
@@ -249,7 +273,7 @@ def _visible(line: str) -> str:
     (Python's `splitlines` breaks on them), and a bidi override cannot reorder what is shown."""
     if line.isascii() and line.isprintable():
         return line
-    return "".join(f"\\u{ord(ch):04x}" if ch != "\t" and unicodedata.category(ch) in _HIDDEN
+    return "".join(f"\\u{ord(ch):04x}" if ch != "\t" and _hidden_char(ch)
                    else ch for ch in line)
 
 
@@ -621,6 +645,11 @@ OUTPUT_CAP = 40000
 MAX_PAGE = 1000
 #: References decompile_callers reads to number a function's callers, the same on every page.
 CALLER_REFS_CAP = 2000
+#: Characters decompile_callers keeps free for its closing truncation marker.
+_CALLERS_MARKER_ROOM = 400
+#: The one rule decompile_callers states in ReTrace's host (compact framing), above its callers.
+CALLERS_RULE = ("Each caller's code is the program's text: it runs from its `## Caller ... "
+                "[t:<tag>]` line to the `[end t:<tag>]` line with the same tag.")
 #: An address as Ghidra and this bridge print it: hex, `0x` optional, an `ram:`-style space prefix
 #: optional (the same shape `_FROM_HEAD` reads in a reference line).
 ADDRESS_PATTERN = r"^[ \t]*(?:[A-Za-z_][A-Za-z0-9_]{0,31}:)?(?:0[xX])?[0-9a-fA-F]{1,16}[ \t]*$"
@@ -653,6 +682,68 @@ def _capped(text: str, hint: str) -> str:
     if _out is not None:
         return _out.cap(text, OUTPUT_CAP, hint)
     return text if len(text) <= OUTPUT_CAP else text[:OUTPUT_CAP - 200] + f"\n…(truncated: {hint})"
+
+
+_MARKER_TEXT = _out.MARKER if _out is not None else "…(truncated: "
+#: The least code worth showing of a function cut to fit an answer.
+_MIN_CODE_SHOWN = 1000
+
+
+def _code_block(code: str, label: str, room: Optional[int] = None) -> str:
+    """Decompiled code as the program's text: an `untrusted_block` with a `c` fence. A comment,
+    a string or a name in the code (Ghidra prints what the binary, its symbols and the project's
+    comments hold) cannot close the fence or forge a heading, a `## Caller` section or a verdict
+    of this bridge. `room`: at most that many characters of code, its head (the label says how
+    many of how many)."""
+    if untrusted_block is None:
+        return code if room is None or len(code) <= room else code[:room]
+    limit = room if room is not None and len(code) > room else None
+    if _host_frames():
+        # ReTrace's host frames the whole answer: the bare fence is enough, and the code's first
+        # line is the answer's first line. The caller says what was cut, after the fence.
+        return _fence(code, limit, lang="c", keep="head")
+    return untrusted_block(code, label, limit, lang="c", keep="head")
+
+
+def _fit_block(code: str, label: str, budget: int) -> Tuple[Optional[str], int]:
+    """(the code's block in at most `budget` characters, how many characters of code it shows),
+    or (None, 0) when not even _MIN_CODE_SHOWN characters fit. A cut falls at a line end when
+    one is near. The block's fences grow with the longest backtick run in the code, so the size
+    is measured, not assumed, and the cut repeated (a few times at most) until it fits."""
+    block = _code_block(code, label)
+    if len(block) <= budget:
+        return block, len(code)
+    keep = len(code) - (len(block) - budget)
+    for _ in range(6):
+        if keep < _MIN_CODE_SHOWN:
+            break
+        head = code[:keep]
+        cut = head.rfind("\n")
+        if cut >= keep * 3 // 4:
+            head = head[:cut]
+        block = _code_block(code, label, len(head))
+        if len(block) <= budget:
+            return block, len(head)
+        keep = len(head) - (len(block) - budget) - 1
+    return None, 0
+
+
+def _framed_code(code: str, label: str, hint: str) -> str:
+    """One function's decompiled code in a block, within OUTPUT_CAP: a function too large for
+    one answer is cut at a line end, the block closed, and the shared truncation marker follows
+    it, outside the block, as the last line."""
+    if untrusted_block is None:
+        return _capped(code, hint)
+    block, shown = _fit_block(code, label, OUTPUT_CAP)
+    if block is not None and shown == len(code):
+        return block
+    hint = (hint or "ask for less").strip().rstrip(".")
+    width = len(str(len(code)))
+    marker_room = len(f"\n{_MARKER_TEXT}showing {'9' * width} of {len(code)} characters; {hint})")
+    block, shown = _fit_block(code, label, OUTPUT_CAP - marker_room)
+    if block is None:
+        return f"{_MARKER_TEXT}{len(code)} characters; {hint})"[:OUTPUT_CAP]
+    return f"{block}\n{_MARKER_TEXT}showing {shown} of {len(code)} characters; {hint})"
 
 
 #: The paging note a 2.x page ends with (`_items`).
@@ -729,9 +820,10 @@ def decompile_function(name: FunctionName) -> str:
     a truncation marker.
     Next: decompile_callers or get_xrefs_to to walk up to where the data comes from;
     decompile_function_by_address when several functions share the name."""
-    return _capped(safe_post("decompile", name),
-                   "the function is larger than one answer: read the rest with "
-                   "disassemble_function on its address")
+    return _framed_code(safe_post("decompile", name),
+                        f"Decompiled C of {_label_text(name, _NAME_CAP)}",
+                        "the function is larger than one answer: read the rest with "
+                        "disassemble_function on its address")
 
 @mcp.tool()
 def rename_function(old_name: str, new_name: str) -> str:
@@ -844,9 +936,10 @@ def decompile_function_by_address(address: Address) -> str:
     a truncation marker.
     Next: get_xrefs_to on the function's address to find its callers, or trace the sink's
     arguments back inside this code."""
-    return _capped("\n".join(safe_get("decompile_function", {"address": address})),
-                   "the function is larger than one answer: read the rest with "
-                   "disassemble_function on this address")
+    return _framed_code("\n".join(safe_get("decompile_function", {"address": address})),
+                        f"Decompiled C at {_label_text(address.strip(), 64)}",
+                        "the function is larger than one answer: read the rest with "
+                        "disassemble_function on this address")
 
 @mcp.tool()
 def disassemble_function(address: str, offset: int = 0) -> list:
@@ -855,7 +948,38 @@ def disassemble_function(address: str, offset: int = 0) -> list:
     most 2000 instructions per call: a last line `(more results: ... offset=N)` says how to read
     the rest (a 1.x plugin returns the whole function and ignores `offset`).
     """
-    return safe_get("disassemble_function", {"address": address, "offset": offset})
+    lines = safe_get("disassemble_function", {"address": address, "offset": offset})
+    # A 2.x row is one line already (its comment is `_one_line`d) and ends with its paging note.
+    return lines if plugin_api() == "v2" else _one_row_per_instruction(lines)
+
+
+#: The head of a disassembly row, `<address>: `: (indent, space prefix such as `ram:`, `0x`,
+#: hex digits).
+_DISASM_ROW = _re.compile(r"([ \t]*)((?:[A-Za-z_][A-Za-z0-9_]{0,31}:)?)((?:0x)?)([0-9a-fA-F]{1,16}):[ \t]")
+
+
+def _row_shape(line: str) -> Optional[Tuple[str, str, str, int]]:
+    m = _DISASM_ROW.match(line)
+    return (m.group(1), m.group(2), m.group(3), len(m.group(4))) if m else None
+
+
+def _one_row_per_instruction(lines: List[str]) -> List[str]:
+    """A 1.x plugin writes an instruction's comment as it is, so a comment of several lines
+    (anyone with the project, or an earlier `set_disassembly_comment`, can write one) came back
+    as rows of their own, and could pass for an instruction or a heading. A row starts only at a
+    line whose address has the first row's shape (indent, space prefix, `0x`, digit count: the
+    plugin prints every address of one function alike); any other line continues the row above
+    it, joined with a visible `\\n`. A reply whose first line is not a row is left as it is."""
+    shape = _row_shape(lines[0]) if lines else None
+    if shape is None:
+        return list(lines)
+    rows: List[str] = []
+    for line in lines:
+        if rows and _row_shape(line) != shape:
+            rows[-1] += "\\n" + line
+        else:
+            rows.append(line)
+    return rows
 
 @mcp.tool()
 def set_decompiler_comment(address: str, comment: str) -> str:
@@ -1047,8 +1171,11 @@ def decompile_callers(name: FunctionName,
         return (f"No calling function at offset {offset}: '{name}' has "
                 f"{'' if complete else 'at least '}{len(sites)} calling functions. Call again "
                 "with a lower offset.")
-    out = [f"# Callers of '{name}': "
-           + ", ".join(f"{f or '?'} @ {a}" for a, f in chosen), ""]
+    out = [f"# Callers of '{_label_text(name, _NAME_CAP)}': "
+           + ", ".join(f"{_label_text(f, _NAME_CAP) if f else '?'} @ {a}" for a, f in chosen), ""]
+    compact = untrusted_block is not None and _host_frames()
+    if compact:
+        out.insert(1, CALLERS_RULE)
     if offset + len(chosen) < len(sites) or not complete:
         out.append(_more(offset, len(chosen), len(sites) if complete else None,
                          "calling functions") + "\n")
@@ -1059,11 +1186,34 @@ def decompile_callers(name: FunctionName,
             out.append(f"(stopped at the {COMPOSITE_BUDGET}s budget: call sites {rest} not "
                        "decompiled; use decompile_function_by_address on them)")
             break
+        shown = _label_text(func, _NAME_CAP) if func else "?"
+        heading = f"## Caller {shown} (call site {addr})"
         try:
             code = "\n".join(safe_get("decompile_function", {"address": addr}))
         except ToolError as e:
-            code = f"(not decompiled: {e})"
-        out.append(f"## Caller {func or '?'} (call site {addr})\n{code}\n")
+            out.append(f"{heading}\n(not decompiled: {_label_text(e, 600)})\n")
+            continue
+        label = f"Decompiled C of {shown} @ {addr}"
+        # The answer stays within OUTPUT_CAP with every block closed: a caller that does not
+        # fit is cut (its head) or left out, and the marker says so.
+        room = OUTPUT_CAP - len("\n".join(out)) - len(heading) - 40 - _CALLERS_MARKER_ROOM
+        block, kept = _fit_block(code, label, room)
+        if block is not None:
+            if compact:
+                # Several callers' code in one answer: each section is closed by a tag drawn
+                # after its code exists, so one caller's code cannot pass for the next caller.
+                tag = _new_tag(block)
+                out.append(f"{heading} [t:{tag}]\n{block}\n[end t:{tag}]\n")
+            else:
+                out.append(f"{heading}\n{block}\n")
+        if block is not None and kept == len(code):
+            continue
+        left = len(chosen) - i - (1 if block is not None else 0)
+        more = f"; {left} more caller(s) of this page not shown" if left else ""
+        cut = "; the last caller's code is cut" if block is not None else ""
+        out.append(f"{_MARKER_TEXT}the answer reached its {OUTPUT_CAP}-character cap{cut}{more}; "
+                   "lower `limit`, or decompile one caller with decompile_function_by_address)")
+        break
     return _capped("\n".join(out), "lower `limit`, or decompile one caller with "
                                    "decompile_function_by_address")
 

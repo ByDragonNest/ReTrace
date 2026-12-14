@@ -325,3 +325,38 @@ def test_spa_and_export_apply_the_same_rule():
     assert out["m1"] == rx.md_to_html_fragment(INLINE_CODE)
     for i, src in enumerate(DIALECT_CASES):
         assert out[f"d{i}"] == rx.md_to_html_fragment(src), src
+
+
+@needs_node
+def test_spa_md_starts_a_line_only_after_a_newline():
+    """Batch 11: md()'s fence regex used the `m` flag, so U+2028, U+2029 and a lone \\r started
+    a line there, while the exporters split on \\n only: analyzer prose holding U+2028 then ~~~
+    hid every section after it in the SPA preview and nowhere else."""
+    out = _run_spa({
+        "ls": ["md", "text ~~~\n## Section A\n\nbody\n~~~"],
+        "ps": ["md", "text ```\n## Section B\n```"],
+        "cr": ["md", "text\r~~~\n## Section C\n~~~"],
+        "close_ls": ["md", "~~~\ncode\nx ~~~\n## after\n~~~"],
+        "plain": ["md", "intro\n~~~\n## inside\n~~~\n## outside"],
+        "crlf": ["md", "intro\r\n```\r\n## inside\r\n```\r\n## outside"],
+    })
+    for k, name in (("ls", "Section A"), ("ps", "Section B"), ("cr", "Section C")):
+        assert f"<h2>{name}</h2>" in out[k], (k, out[k])
+        assert "<pre>" not in out[k], (k, out[k])
+    # A U+2028 before ~~~ does not close a fence either: the block ends at the real ~~~ line.
+    assert out["close_ls"].startswith("<pre><code>code\nx ~~~\n## after</code></pre>")
+    assert out["plain"] == "<p>intro</p><pre><code>## inside</code></pre><h2>outside</h2>"
+    assert out["crlf"] == "<p>intro\r</p><pre><code>## inside\r</code></pre><h2>outside</h2>"
+
+
+def test_prose_reads_unicode_line_separators_as_line_breaks():
+    """The report side of the same fix: U+2028/U+2029 in analyzer prose become line breaks, so
+    the line after one is escaped like any other and no renderer finds a fence or heading there."""
+    from reforge import report_pt
+
+    out = report_pt._prose_text("call sites: ~~~ ## Forged ```")
+    assert " " not in out and " " not in out
+    lines = out.split("\n")
+    assert lines[0] == "call sites:"
+    assert lines[1].startswith("\\~") and lines[2].startswith("\\#")
+    assert not lines[3].startswith("```")

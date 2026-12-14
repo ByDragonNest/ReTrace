@@ -27,7 +27,7 @@ from pydantic import Field
 # Resolve external tools without depending on the PATH the MCP client happened to inherit.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _toolpath import resolve as _tool  # noqa: E402
-from _contract import ToolError, offload, refuse_network_path  # noqa: E402
+from _contract import ToolError, offload, one_line, refuse_network_path  # noqa: E402
 from _reforge_locator import ensure_reforge, missing_reforge_message  # noqa: E402
 
 _REFORGE_ROOT, _TRIED = ensure_reforge()
@@ -89,6 +89,8 @@ DISPLAY_FILTER = ("tcp.len > 0 && (" + " || ".join(f"tcp.port == {p}" for p in _
 #: tshark's message naming fields this version does not know ("Some fields aren't valid").
 _INVALID_FIELDS_HINT = "aren't valid"
 _LDAP_STARTTLS_OID = "1.3.6.1.4.1.1466.20037"
+#: The most characters of one evidence line shown (frame, endpoints, method, redacted path).
+EVIDENCE_LINE_CAP = 400
 
 
 class _Run:
@@ -300,7 +302,10 @@ def _render(name: str, findings: List[dict], stats: Dict[str, int]) -> str:
         lines.append(f"## {f['id']}: {f['title']} ({f['severity'].upper()}, "
                      f"{', '.join(f['cwe'])}, {f['count']} occurrence(s))")
         lines.append(f["summary"])
-        lines.extend(f"- {e}" for e in f["evidence"])
+        # An evidence line carries the capture's words: a Host header, a request path, a
+        # Content-Type, a server address. One line each, capped: a header value cannot start a
+        # line of its own and forge an item or a heading.
+        lines.extend(f"- {one_line(e, EVIDENCE_LINE_CAP)}" for e in f["evidence"])
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
@@ -343,8 +348,8 @@ def transport_security_audit(pcap: str, timeout: Timeout = 120) -> str:
         run = _stream(pcap, fields, left, feed)
     if run.returncode != 0 and not run.rows and not run.stopped:
         raise ToolError(f"tshark failed (exit {run.returncode}): "
-                        f"{(run.stderr or '').strip()[:600]}. Check that the file is a capture "
-                        "tshark can read.")
+                        f"{one_line((run.stderr or '').strip(), 600)}. Check that the file is a "
+                        "capture tshark can read.")
     out = _render(_shown_name(pcap), auditor.findings(), auditor.stats())
     if run.stopped:
         out += (f"\n(Partial audit: tshark was {run.stopped}; the frames after that were not "

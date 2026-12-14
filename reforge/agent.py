@@ -2472,6 +2472,11 @@ def frame_untrusted(source: str, text: str, *, evidence_id: Optional[str] = None
         payload = payload[:end]
         if cut is not None:
             cut.update(at=len(payload), total=total)
+        # A cut inside a server's code fence would leave the notice and the end marker inside
+        # the block, where they read as the program's text: close the fence first.
+        fence = evidence.open_fence(payload)
+        if fence:
+            payload += f"\n{fence}"
         payload += f"\n…(output truncated: {total} total characters)"
     payload = defuse_markers(payload)
     nonce = secrets.token_hex(8)
@@ -3374,7 +3379,8 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
     eid = None
     if not is_err and out_text.strip():
         server = qualified.split("__", 1)[0]
-        first = out_text.strip().splitlines()[0][:200]
+        # The first line of the output, or of a server frame's content (not its label or fence).
+        first = evidence.summary_line(out_text)
         # The model's arguments, stored as evidence: redacted like the output (FU-C1).
         loc = {}
         if args.get("name"):

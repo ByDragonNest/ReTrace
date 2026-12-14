@@ -114,6 +114,15 @@ TOOL_TIMEOUT_ENV = "RETRACE_TOOL_TIMEOUT"
 HOST_ROOTS_ENV = "RETRACE_ALLOWED_ROOTS"
 
 
+#: Told to every BUNDLED stdio server (batch 11): "1", ReTrace frames each tool result itself
+#: (`agent.frame_untrusted`, a nonce frame the result cannot close), so the server writes target
+#: text in a bare code fence instead of its full labelled block (`servers/_contract.target_block`).
+#: An external harness that starts a server itself does not set it and gets the full block. Set
+#: last, like HOST_ROOTS_ENV; a catalogue spelling of it is dropped for every server, so a
+#: third-party server is never told it and a catalogue cannot switch a bundled one off.
+HOST_FRAMES_ENV = "RETRACE_HOST_FRAMES"
+
+
 def _holds(root: Any, inner: Any) -> bool:
     """`root` is `inner` or one of its parents, by spelling or by file identity (a case variant
     on a case-insensitive file system)."""
@@ -289,7 +298,7 @@ def _host_only_env(name: str) -> bool:
 def server_env(spec: Dict[str, Any], name: str = "") -> Dict[str, str]:
     """The environment a stdio server is started with: the catalogue's `env` (the SDK adds its
     default safe variables: HOME, PATH, USER, ... from the host), plus TOOL_TIMEOUT_ENV, plus
-    HOST_ROOTS_ENV.
+    HOST_ROOTS_ENV, plus HOST_FRAMES_ENV for a bundled server script.
 
     HOST_ROOTS_ENV is the host's roots for a bundled server script (`bundled_script`) and EMPTY
     for every other stdio server (fail closed, L1): a bundled fuzz or frida server started
@@ -308,7 +317,7 @@ def server_env(spec: Dict[str, Any], name: str = "") -> Dict[str, str]:
     env[TOOL_TIMEOUT_ENV] = str(int(spec.get("timeout") or getattr(config, "TOOL_CALL_TIMEOUT", 120)))
     # Windows reads environment names without regard to case: every spelling of the name goes,
     # so a catalogue's `retrace_allowed_roots` cannot stand beside (or for) the host's value.
-    for key in [k for k in env if k.upper() == HOST_ROOTS_ENV]:
+    for key in [k for k in env if k.upper() in (HOST_ROOTS_ENV, HOST_FRAMES_ENV)]:
         del env[key]
     if bundled_script(spec):
         dropped = sorted(k for k in env if _code_loading_env(k) or _host_only_env(k))
@@ -325,6 +334,7 @@ def server_env(spec: Dict[str, Any], name: str = "") -> Dict[str, str]:
                 env[key] = value
         env.update(BUNDLED_ENV_SET)
         env[HOST_ROOTS_ENV] = host_roots()
+        env[HOST_FRAMES_ENV] = "1"
     else:
         env[HOST_ROOTS_ENV] = ""
     return env
