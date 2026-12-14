@@ -130,8 +130,9 @@ def test_fastmcp_argument_validation_is_permanent():
     text = ("Error executing tool decompile_function_by_address: 1 validation error for "
             "decompile_function_by_addressArguments\naddress\n  String should match pattern")
     assert classify("tool_error", text).kind == PERMANENT
-    assert classify("tool_error", "Error executing tool search_functions_by_name: query is "
-                                  "required: pass a substring of the function name.").kind == PERMANENT
+    refusal = ("Error executing tool search_functions_by_name: query is required: pass a "
+               "substring of the function name.")
+    assert classify("tool_error", refusal).kind == PERMANENT
 
 
 @pytest.mark.parametrize("text", [
@@ -215,7 +216,8 @@ class _Host:
         self.calls.append((qualified, dict(args)))
         if qualified == RENAME:
             self.renamed = True
-            return {"is_error": False, "text": "Renamed successfully", "risk_class": "write_or_patch"}
+            return {"is_error": False, "text": "Renamed successfully",
+                    "risk_class": "write_or_patch"}
         if qualified == SEARCH:
             return {"is_error": False, "text": "check_license @ 140001120"}
         if qualified == DECOMPILE and args.get("name") == "verify_licence" and not self.renamed:
