@@ -20,6 +20,7 @@ Role definitions are Markdown files with YAML front matter in `reforge/roles/` (
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import time
@@ -324,7 +325,9 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
     # Which of the role's servers it actually has (W2-10). A role left with no server tool and no
     # artifact to read would run blind and report "nothing found": it is refused instead, before
     # any session state changes, and the lead is told why.
-    servers = server_report(ctx, role)
+    # In a worker thread: the report asks the plugins behind the Ghidra and x64dbg bridges
+    # (bounded, cached; `MCPHost.server_state`), and must not hold the event loop meanwhile.
+    servers = await asyncio.to_thread(server_report, ctx, role)
     servers_line = f"[{role_name} servers: {format_server_report(servers)}]"
     if _runs_blind(role, servers):
         log.warning("[%s] role %s refused: none of its servers is connected (%s)",

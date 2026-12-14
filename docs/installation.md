@@ -770,15 +770,32 @@ refuses every call to it.
 
 The **x64dbg** bridge is checked the same way. It talks to the plugin at `X64DBG_URL` from its
 entry's `env` (ReTrace starts a server with its entry's `env` only, so setting `X64DBG_URL` for
-ReTrace itself does not reach the bridge), else at a URL given as the script's first argument,
-else at `http://127.0.0.1:8888/`; a missing trailing `/` is added. When that address is on this
-machine ReTrace reads the plugin's `IsDebugActive` once (a debugger-state read that changes
-nothing; at most 0.5 s, no proxy, repeated after 5 s). Nothing answering reports `x64dbg degraded
-(the x64dbg plugin is not answering; ...)`, and an answer that is not the plugin's (port 8888 is
-also Jupyter's default) reports `degraded (another program answers on the x64dbg plugin's port;
-...)`. A degraded x64dbg is what the dynamic role is told, and a run with it degraded is a scope
-limit in the report. A plugin on another machine is not checked: the server stays `connected`,
-and the role report and the Servers panel add that whether the plugin answers is not checked.
+ReTrace itself does not reach the bridge), else at a URL given as the script's argument, else at
+`http://127.0.0.1:8888/`; a missing trailing `/` is added. When that address is on this machine
+ReTrace reads the plugin's `IsDebugActive` once (a debugger-state read that changes nothing; at
+most 0.5 s in total from the connect to the last byte, however slowly something answers; no
+proxy; repeated after 5 s). Nothing answering reports `x64dbg degraded (the x64dbg plugin is not
+answering; ...)`, and an answer that is not the plugin's (port 8888 is also Jupyter's default)
+reports `degraded (another program answers on the x64dbg plugin's port; ...)`. A degraded x64dbg
+is what the dynamic role is told, and a run with it degraded is a scope limit in the report. The
+bridge never follows a redirect (a 3xx is an error) and reads at most 16 MB of one reply.
+
+**x64dbg on another machine** (the usual setup when ReTrace runs on macOS or Linux and x64dbg in
+a Windows VM or PC) needs one explicit setting. The bridge talks plain, unauthenticated HTTP: the
+debugger commands and the debuggee's memory cross the network as they are, so by default it
+refuses a plugin URL that is not on this machine, and the Servers panel reports `x64dbg degraded
+(the x64dbg plugin is on another machine and remote use is not turned on, ...)`. To use it on
+purpose, put both variables in the x64dbg entry's `env`:
+
+```json
+"env": {"X64DBG_URL": "http://192.0.2.10:8888/", "X64DBG_ALLOW_REMOTE": "1"}
+```
+
+(`--allow-remote-x64dbg` among the entry's arguments does the same.) Use it on a network you
+trust, or forward the plugin's port over SSH (`ssh -L 8888:127.0.0.1:8888 windows-host`) and keep
+the default URL: a tunnelled plugin is on this machine, needs no setting, and is checked. A remote
+plugin is not checked: the server stays `connected`, and the role report and the Servers panel
+add that whether the plugin answers is not checked.
 
 **The reach server's CFG build** (`build_cfg`) runs angr in a child process
 (`servers/_reach_worker.py`, started with the reach server's own interpreter) that sends back
@@ -794,7 +811,10 @@ The child is killed at the build's deadline, 840 s (below the host's 900 s timeo
   before the deadline; set a shorter `REACH_BUILD_BUDGET` if that happens.
 
 The child also gets a CPU-time limit (`RLIMIT_CPU`, the deadline plus 60 s, enforced on macOS
-too) and exits by itself if the reach server goes away mid-build.
+too) and exits by itself if the reach server goes away mid-build. An answer larger than 256 MB
+is refused and the child killed as soon as it passes that size. The child is started with `-s`
+(no user site-packages) but not `-I`: under ReTrace a bundled server already gets no `PYTHON*`
+variable from its entry, so the child inherits none either.
 
 **Permissions.** The catalogue names the commands ReTrace starts with your rights, so on macOS
 and Linux an `mcp.servers.json` that another user could change is not loaded: one that is group-

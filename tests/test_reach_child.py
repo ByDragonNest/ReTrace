@@ -226,6 +226,69 @@ def test_without_angr_the_install_hint_comes_before_any_child(tmp_path, monkeypa
         module._load(str(_target(tmp_path)))
 
 
+def _fake_worker(tmp_path, body: str) -> str:
+    """A stand-in for _reach_worker.py: the server runs it the same way."""
+    path = tmp_path / "fake_worker.py"
+    path.write_text(body, encoding="utf-8")
+    return str(path)
+
+
+@pytest.mark.parametrize("answer,expected", [
+    ("not json at all", r"ended without a result \(exit status 0\)"),
+    ('[1, 2]', r"ended without a result"),
+    ('{"ok": {"functions": [1, 2]}}', r"malformed answer"),
+    ('{"ok": {"functions": {"x": "main"}}}', r"malformed answer"),
+    ('{"ok": {"functions": {}, "edges": [[1]]}}', r"malformed answer"),
+    ('{"ok": {"functions": {}, "synthetic": [5]}}', r"malformed answer"),
+    ('{"ok": {"functions": {}, "exports": ["x"]}}', r"malformed answer"),
+    ('{"ok": "yes"}', r"answer without a CFG"),
+])
+def test_a_malformed_answer_from_the_child_is_a_tool_error(reach, tmp_path, monkeypatch,
+                                                           answer, expected):
+    worker = _fake_worker(tmp_path, f"import sys\nsys.stdout.write({answer!r})\n")
+    monkeypatch.setattr(reach, "_WORKER", worker)
+    with pytest.raises(ToolError, match=expected):
+        reach._load(str(_target(tmp_path)))
+    assert reach._CACHE == {}
+    assert reach._BUILD_SLOT.acquire(blocking=False)
+    reach._BUILD_SLOT.release()
+
+
+def test_the_architecture_name_is_one_short_line(reach, tmp_path, monkeypatch):
+    data = {"ok": {"arch": "AMD64\n## forged heading" + "A" * 500, "entry": 4096,
+                   "functions": {"4096": "main"}, "edges": [], "nodes": 1}}
+    worker = _fake_worker(tmp_path, "import sys, json\n"
+                                    f"sys.stdout.write(json.dumps({data!r}))\n")
+    monkeypatch.setattr(reach, "_WORKER", worker)
+    target = str(_target(tmp_path))
+    out = reach.build_cfg.fn(path=target)
+    arch_line = next(line for line in out.splitlines() if line.startswith("arch: "))
+    arch = reach._cached(target)["proj"].arch.name
+    assert "\n" not in arch and len(arch) <= 40       # one_line: a newline is shown escaped
+    assert not any(line.startswith("## forged") for line in out.splitlines())
+    assert "entry point: 0x1000" in arch_line
+
+
+def test_an_oversized_answer_is_refused_and_the_child_killed_at_once(reach, tmp_path,
+                                                                     monkeypatch):
+    pidfile = tmp_path / "big.pid"
+    worker = _fake_worker(tmp_path, (
+        "import os, sys, time\n"
+        f"open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
+        "sys.stdout.buffer.write(b'x' * 300000); sys.stdout.flush()\n"
+        "time.sleep(600)\n"))
+    monkeypatch.setattr(reach, "_WORKER", worker)
+    monkeypatch.setattr(reach, "MAX_RESULT_BYTES", 100000)
+    monkeypatch.setenv("REACH_BUILD_BUDGET", "120")
+    started = time.monotonic()
+    with pytest.raises(ToolError, match="larger than 0 MB|larger than .* MB and was not read"):
+        reach._load(str(_target(tmp_path)))
+    assert time.monotonic() - started < 20, "the child ran on to the deadline"
+    if os.name == "posix":
+        assert not _alive(int(pidfile.read_text()))
+    assert reach._CHILD is None
+
+
 # --------------------------------------------------------------------------- configuration
 @pytest.mark.parametrize("raw,expected", [
     (None, 840), ("30", 30), (" 120 ", 120), ("5000", 840), ("abc", 840), ("0", 1), ("-5", 1),

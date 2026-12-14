@@ -187,15 +187,29 @@ def _run_child(real: str, budget: int, memory_mb: int) -> dict[str, Any]:
     it sent back. The child is killed at `budget` seconds. Raises ToolError for a deadline, a
     failed build, a child that ran out of memory or ended without an answer."""
     global _CHILD
+    # `-s`, not `-I`: no user site, while PYTHONPATH still counts. Under ReTrace's host a bundled
+    # server is started without any PYTHON* variable of the catalogue's, so the child inherits
+    # none either; run by hand, it is the operator's own (the tests put a fake angr there).
     proc = subprocess.Popen(
         [sys.executable, "-s", _WORKER, real, str(budget), str(memory_mb)],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, close_fds=True)
     _CHILD = proc
     chunks: list[bytes] = []
+    oversize = threading.Event()
 
     def read() -> None:
+        size = 0
         try:
-            chunks.append(proc.stdout.read(MAX_RESULT_BYTES + 1) if proc.stdout else b"")
+            while proc.stdout is not None:
+                chunk = proc.stdout.read1(1024 * 1024)
+                if not chunk:
+                    return
+                size += len(chunk)
+                if size > MAX_RESULT_BYTES:
+                    oversize.set()
+                    _kill(proc)           # at once: nothing more of it would be read
+                    return
+                chunks.append(chunk)
         except (OSError, ValueError):
             pass
 
@@ -211,6 +225,10 @@ def _run_child(real: str, budget: int, memory_mb: int) -> dict[str, Any]:
                             "obfuscated for a whole-program CFG: work from Ghidra's xrefs on the "
                             "sinks instead.") from None
         reader.join(30)
+        if oversize.is_set():
+            raise ToolError("angr built the CFG, but its answer is larger than "
+                            f"{MAX_RESULT_BYTES // (1024 * 1024)} MB and was not read (its "
+                            "process was killed): work from Ghidra's xrefs on the sinks instead.")
     finally:
         for pipe in (proc.stdin, proc.stdout):
             try:
@@ -220,10 +238,6 @@ def _run_child(real: str, budget: int, memory_mb: int) -> dict[str, Any]:
                 pass
         _CHILD = None
     raw = b"".join(chunks)
-    if len(raw) > MAX_RESULT_BYTES:
-        raise ToolError("angr built the CFG, but its answer is larger than "
-                        f"{MAX_RESULT_BYTES // (1024 * 1024)} MB and was not read: work from "
-                        "Ghidra's xrefs on the sinks instead.")
     try:
         result = json.loads(raw.decode("utf-8")) if raw else None
     except ValueError:
@@ -315,7 +329,7 @@ def _snapshot_ctx(data: dict[str, Any], real: str) -> dict[str, Any]:
         kernel_object=ranges[1] if len(ranges) > 1 else None)
     nodes = int(data.get("nodes") or 0)
     proj = SimpleNamespace(entry=int(data.get("entry") or 0),
-                           arch=SimpleNamespace(name=str(data.get("arch") or "?")),
+                           arch=SimpleNamespace(name=one_line(data.get("arch") or "?", 32)),
                            loader=loader, kb=SimpleNamespace(functions=functions))
     cfg = SimpleNamespace(functions=functions,
                           graph=SimpleNamespace(number_of_nodes=lambda: nodes))
@@ -363,7 +377,13 @@ def _load(path: str, force: bool = False) -> Dict[str, Any]:
             if entry is not None:
                 return entry
         _BUILDING[key] = time.monotonic()
-        entry = _snapshot_ctx(_run_child(real, build_budget(), memory_cap_mb()), real)
+        data = _run_child(real, build_budget(), memory_cap_mb())
+        try:
+            entry = _snapshot_ctx(data, real)
+        except (TypeError, ValueError, AttributeError, KeyError, IndexError):
+            raise ToolError("angr's build process sent a malformed answer, so no CFG was cached. "
+                            "Call build_cfg again once; if it fails the same way, work from "
+                            "Ghidra's xrefs on the sinks instead.") from None
         with _GUARD:
             _CACHE[key] = entry
             _CACHE.move_to_end(key)

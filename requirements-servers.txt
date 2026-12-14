@@ -5,6 +5,6 @@
 #   Windows: install Wireshark (it includes tshark) and make sure tshark is on the PATH
 #   Debian/Ubuntu: sudo apt install tshark
 
-# Neo4j OPTIONAL graph backend (servers/grafo). Off by default: the graph lives in SQLite anyway.
+# Neo4j OPTIONAL graph backend (reforge/neo4j_sync.py; the `neo4j` extra). Off by default: the graph lives in SQLite anyway.
 # Enable it with config.NEO4J_ENABLED=True (or env REFORGE_NEO4J_ENABLED=1) after installing:
 neo4j>=5.0            # mirror of the Threat/Evidence graph on Neo4j + Cypher exploration

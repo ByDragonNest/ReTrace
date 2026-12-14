@@ -68,10 +68,12 @@ def _closed_port() -> int:
         return s.getsockname()[1]
 
 
-def _host(url=None, name="x64dbg", args=None):
+def _host(url=None, name="x64dbg", args=None, allow=False):
     spec = {"command": "python", "args": args or ["servers/x64dbg.py"]}
     if url:
         spec["env"] = {"X64DBG_URL": url}
+    if allow:
+        spec.setdefault("env", {})["X64DBG_ALLOW_REMOTE"] = "1"
     host = mcp_host.MCPHost({name: spec})
     host._conns = {name: _Conn()}
     return host
@@ -149,12 +151,108 @@ def test_the_plugin_is_asked_again_once_the_cache_expires(monkeypatch):
         assert len(plugin.paths) == 2
 
 
-def test_a_remote_plugin_is_never_probed_and_reads_unknown(monkeypatch):
+def test_a_remote_plugin_is_never_probed_and_refused_unless_remote_use_is_on(monkeypatch):
+    """The bridge refuses a plugin on another machine (plain HTTP) without X64DBG_ALLOW_REMOTE;
+    with it, the server is connected and its readiness unknown."""
     monkeypatch.setattr(mcp_host, "x64dbg_plugin_probe",
                         lambda url: pytest.fail("a remote plugin must never be probed"))
-    host = _host("http://10.0.0.5:8888/")
-    assert host.server_state("x64dbg") == ("connected", mcp_host.X64DBG_PLUGIN_UNKNOWN)
+    assert _host("http://10.0.0.5:8888/").server_state("x64dbg") == (
+        "degraded", mcp_host.X64DBG_REMOTE_REFUSED)
+    assert _host("http://10.0.0.5:8888/", allow=True).server_state("x64dbg") == (
+        "connected", mcp_host.X64DBG_PLUGIN_UNKNOWN)
     assert "not checked" in mcp_host.X64DBG_PLUGIN_UNKNOWN
+    assert "X64DBG_ALLOW_REMOTE to 1" in mcp_host.X64DBG_REMOTE_REFUSED
+    # The client deliverable keeps the fact, not the advice.
+    assert report_pt._client_reasons([mcp_host.X64DBG_REMOTE_REFUSED]) == [
+        "the x64dbg plugin is on another machine and remote use is not turned on, so the bridge "
+        "refuses every call"]
+
+
+@pytest.mark.parametrize("args,env,allowed", [
+    (["servers/x64dbg.py"], {}, False),
+    (["servers/x64dbg.py"], {"X64DBG_ALLOW_REMOTE": "1"}, True),
+    (["servers/x64dbg.py"], {"X64DBG_ALLOW_REMOTE": " Yes "}, True),
+    (["servers/x64dbg.py"], {"X64DBG_ALLOW_REMOTE": "0"}, False),
+    (["servers/x64dbg.py", "--allow-remote-x64dbg"], {}, True),
+    (["servers/x64dbg.py", "http://10.0.0.5:8888/", "--allow-remote-x64dbg"], {}, True),
+    # Not a serving command line: the bridge runs its CLI and reads neither.
+    (["servers/x64dbg.py", "RegisterGet", "--allow-remote-x64dbg"], {}, False),
+])
+def test_remote_use_is_read_as_the_bridge_reads_it(args, env, allowed):
+    assert mcp_host._x64dbg_bridge("x64dbg", {"args": args, "env": env})[1] is allowed
+
+
+def test_entry_env_names_are_matched_as_the_platform_does(monkeypatch):
+    """Windows reads environment names without regard to case; POSIX does not, and neither does
+    the bridge there, so a lower-case name is not read on POSIX."""
+    spec = {"args": ["servers/x64dbg.py"],
+            "env": {"x64dbg_url": "http://127.0.0.1:9/", "X64dbg_Allow_Remote": "1"}}
+    monkeypatch.setattr(mcp_host.os, "name", "nt")
+    assert mcp_host._x64dbg_bridge("x64dbg", spec) == ("http://127.0.0.1:9/", True)
+    monkeypatch.setattr(mcp_host.os, "name", "posix")
+    assert mcp_host._x64dbg_bridge("x64dbg", spec) == ("http://127.0.0.1:8888/", False)
+
+
+class _Drip:
+    """A listener on 127.0.0.1 that answers one byte every `pause` seconds: `mode` is "status"
+    (the status line itself), "headers" (endless headers) or "body" (a body that never ends)."""
+
+    def __init__(self, mode, pause=0.1):
+        self.mode, self.pause = mode, pause
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(5)
+        self.url = f"http://127.0.0.1:{self.sock.getsockname()[1]}/"
+        self.stop = threading.Event()
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        try:
+            conn, _ = self.sock.accept()
+        except OSError:
+            return
+        with conn:
+            conn.recv(4096)
+            stream = {"status": b"HTTP/1.1 200 OK" * 100,
+                      "headers": b"HTTP/1.1 200 OK\r\n" + b"X: y\r\n" * 2000,
+                      "body": b"HTTP/1.1 200 OK\r\nContent-Length: 4000\r\n\r\n"
+                              + b"a" * 4000}[self.mode]
+            for i in range(len(stream)):
+                if self.stop.is_set():
+                    return
+                try:
+                    conn.send(stream[i:i + 1])
+                except OSError:
+                    return
+                time.sleep(self.pause)
+
+    def close(self):
+        self.stop.set()
+        self.sock.close()
+
+
+@pytest.mark.parametrize("mode", ["status", "headers", "body"])
+def test_an_answer_dripped_a_byte_at_a_time_cannot_stretch_the_probe(mode):
+    """Review PoC (drip.py): `http.client`'s timeout is per socket operation, so a listener that
+    sent a byte every 0.4 s kept the probe, and the API's event loop, for hours."""
+    drip = _Drip(mode)
+    try:
+        started = time.monotonic()
+        assert mcp_host.x64dbg_plugin_probe(drip.url) == "down"
+        assert time.monotonic() - started < mcp_host.X64DBG_PROBE_TIMEOUT + 0.5
+        assert mcp_host._X64DBG_PROBES[drip.url][1] == "down", "the overrun is cached"
+    finally:
+        drip.close()
+
+
+def test_a_reply_without_a_length_is_read_to_the_close():
+    """An HTTP/1.0 answer with no Content-Length ends when the peer closes."""
+    assert mcp_host._x64dbg_reply(b"HTTP/1.0 200 OK\r\n\r\n{\"isRunning\": false}",
+                                  final=False) is None
+    assert mcp_host._x64dbg_reply(b"HTTP/1.0 200 OK\r\n\r\n{\"isRunning\": false}",
+                                  final=True) == "up"
+    assert mcp_host._x64dbg_reply(b"SSH-2.0-OpenSSH_9.6\r\n", final=True) == "foreign"
+    assert mcp_host._x64dbg_reply(b"", final=True) == "down"
 
 
 # --------------------------------------------------------------------------- where the URL comes from
@@ -225,7 +323,7 @@ def test_a_degraded_x64dbg_reads_so_in_the_role_report_and_blinds_the_role(monke
 
 
 def test_a_remote_x64dbg_stays_usable_and_says_it_was_not_checked():
-    host = _host("http://10.0.0.5:8888/")
+    host = _host("http://10.0.0.5:8888/", allow=True)
     registry = types.SimpleNamespace(all_qualified=lambda: ["x64dbg__x64dbg_state",
                                                             "x64dbg__MemoryRead"])
     rows = team.server_report({"host": host, "registry": registry}, {"servers": ["x64dbg"]})
@@ -257,7 +355,7 @@ def test_the_report_lists_a_degraded_x64dbg_without_operator_advice():
 
 
 def test_the_servers_panel_gets_the_state_and_shows_a_connected_server_s_reason():
-    host = _host("http://10.0.0.5:8888/")
+    host = _host("http://10.0.0.5:8888/", allow=True)
     row = host.server_status({"x64dbg": host._servers["x64dbg"]}, {"x64dbg"})[0]
     assert (row["state"], row["state_reason"]) == ("connected", mcp_host.X64DBG_PLUGIN_UNKNOWN)
     app = (ROOT / "reforge" / "web" / "app.js").read_text(encoding="utf-8")
@@ -278,3 +376,155 @@ def test_the_probe_answer_shapes():
     assert ok(200, b'{"isRunning": true}') and ok(200, b"true") and ok(200, b" false\n")
     assert not ok(200, b'{"isRunning": "yes"}') and not ok(500, b'{"isRunning": true}')
     assert not ok(200, json.dumps({"isDebugging": True}).encode())
+
+
+# --------------------------------------------------------------------------- the bridge's HTTP calls
+def _bridge_module(monkeypatch, tag, url=None, allow=None, argv=None):
+    import importlib.util
+
+    pytest.importorskip("mcp.server.fastmcp")
+    pytest.importorskip("requests")
+    for key, value in (("X64DBG_URL", url), ("X64DBG_ALLOW_REMOTE", allow)):
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
+    monkeypatch.setattr(sys, "argv", argv or ["x64dbg.py"])
+    spec = importlib.util.spec_from_file_location(tag, str(ROOT / "servers" / "x64dbg.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_bridge_never_follows_a_redirect(monkeypatch):
+    """Review PoC (redir.py): requests followed a 302 from the plugin's port to another loopback
+    service (ReTrace's own API, trusted from localhost) and returned its data as the debugger's."""
+    with _Plugin(body=b'{"secret": "other-client-project"}') as victim:
+        class Redirect(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                self.send_response(302)
+                self.send_header("Location", victim.url + "api/projects")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            do_POST = do_GET  # noqa: N815
+
+            def log_message(self, *args):
+                pass
+
+        plugin = ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
+        threading.Thread(target=plugin.serve_forever, daemon=True).start()
+        try:
+            x64 = _bridge_module(monkeypatch, "p21_redirect",
+                                 url=f"http://127.0.0.1:{plugin.server_address[1]}")
+            got = x64.safe_get("IsDebugActive")
+            posted = x64.safe_post("ExecCommand", {"cmd": "x"})
+        finally:
+            plugin.shutdown()
+            plugin.server_close()
+        assert victim.paths == [], "the redirect was followed"
+        for answer in (got, posted):
+            assert isinstance(answer, str) and answer.startswith("Error 302: ")
+            assert "secret" not in answer and x64._bridge_failure(answer)
+
+
+def test_the_bridge_reads_a_bounded_reply(monkeypatch):
+    with _Plugin(body=b"a" * 5000) as plugin:
+        x64 = _bridge_module(monkeypatch, "p21_cap", url=plugin.url)
+        monkeypatch.setattr(x64, "MAX_REPLY_BYTES", 1000)
+        answer = x64.safe_get("Memory/Read", {"addr": "0", "size": "5000"})
+    assert answer.startswith("Request failed: ") and "larger than" in answer
+    assert x64.MAX_REPLY_BYTES == 1000 and x64._bridge_failure(answer)
+
+
+def test_the_bridge_keeps_its_answers_and_ignores_proxy_settings(monkeypatch):
+    monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{_closed_port()}/")
+    monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{_closed_port()}/")
+    with _Plugin(body=b'{"isRunning": true}') as plugin:
+        x64 = _bridge_module(monkeypatch, "p21_ok", url=plugin.url)
+        assert x64.safe_get("IsDebugActive") == {"isRunning": True}
+        assert x64.IsDebugActive() is True
+    with _Plugin(body=b"  0x401000 \n") as plugin:
+        x64 = _bridge_module(monkeypatch, "p21_text", url=plugin.url)
+        assert x64.safe_get("Register/Get", {"register": "rip"}) == "0x401000"
+    with _Plugin(body=b"no such endpoint", status=404) as plugin:
+        x64 = _bridge_module(monkeypatch, "p21_404", url=plugin.url)
+        assert x64.safe_get("Nope") == "Error 404: no such endpoint"
+    x64 = _bridge_module(monkeypatch, "p21_closed", url=f"http://127.0.0.1:{_closed_port()}/")
+    assert x64.safe_get("IsDebugActive").startswith("Request failed: ")
+
+
+def test_a_remote_plugin_is_refused_without_the_opt_in(monkeypatch):
+    import asyncio
+
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    x64 = _bridge_module(monkeypatch, "p21_remote", url="http://192.0.2.10:8888/")
+    assert x64.allow_remote is False
+    sent = []
+    monkeypatch.setattr(x64, "_session", lambda: sent.append(1))
+    answer = x64.safe_get("IsDebugActive")
+    assert sent == [], "a request left for the remote plugin"
+    assert answer.startswith("Request failed: refused by the bridge: ")
+    assert "X64DBG_ALLOW_REMOTE to 1" in answer and "unauthenticated" in answer
+    # A client sees the refusal alone, not the "is x64dbg running" hint of a plugin failure.
+    with pytest.raises(ToolError) as exc:
+        asyncio.run(x64.mcp.call_tool("RegisterGet", {"register": "rip"}))
+    text = str(exc.value)
+    assert "X64DBG_ALLOW_REMOTE to 1" in text and "did not complete the call" not in text
+    # Opted in, by env or by argument: not refused.
+    assert _bridge_module(monkeypatch, "p21_remote_env", url="http://192.0.2.10:8888/",
+                          allow="1")._remote_refusal() == ""
+    by_arg = _bridge_module(monkeypatch, "p21_remote_arg", argv=[
+        "x64dbg.py", "--allow-remote-x64dbg", "http://192.0.2.10:8888"])
+    assert by_arg.allow_remote is True and by_arg.x64dbg_server_url == "http://192.0.2.10:8888/"
+    assert by_arg._remote_refusal() == ""
+    assert by_arg._serving(["x64dbg.py", "--allow-remote-x64dbg", "http://h/"])
+    assert not by_arg._serving(["x64dbg.py", "RegisterGet", "rip"])
+
+
+# --------------------------------------------------------------------------- off the event loop
+def _off_the_loop(answer):
+    """A stand-in that fails when called on a running event loop (a worker thread has none)."""
+    import asyncio
+
+    def call(*args, **kwargs):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return answer
+        pytest.fail("a plugin probe ran on the event loop")
+    return call
+
+
+def test_the_servers_endpoint_probes_in_a_worker_thread(monkeypatch):
+    import asyncio
+
+    from reforge import server
+
+    fake = types.SimpleNamespace(server_status=_off_the_loop([{"name": "x64dbg"}]))
+    monkeypatch.setattr(server, "host", fake)
+    monkeypatch.setattr(server.config, "load_server_config", lambda: {})
+    assert asyncio.run(server.list_servers()) == [{"name": "x64dbg"}]
+
+
+def test_a_delegation_asks_for_its_servers_in_a_worker_thread(monkeypatch):
+    import asyncio
+
+    rows = [{"server": "x64dbg", "state": "degraded", "tools": 0, "reason": "r"}]
+    monkeypatch.setattr(team, "server_report", _off_the_loop(rows))
+    monkeypatch.setattr(team, "load_roles", lambda: {"dynamic": {"servers": ["x64dbg"]}})
+    session = types.SimpleNamespace(id="p", active_role=None)
+    text = asyncio.run(team.run_role(session, {}, "dynamic", "check", False))
+    assert "NOT RUN" in text                     # refused: none of its servers is connected
+
+
+def test_project_status_runs_in_a_worker_thread():
+    """agent's `project_status` meta tool calls the plugins through team.project_status."""
+    import inspect
+
+    from reforge import agent
+
+    src = inspect.getsource(agent)
+    assert "await asyncio.to_thread(_team.project_status, session)" in src
+    assert "_team.project_status(session)," not in src

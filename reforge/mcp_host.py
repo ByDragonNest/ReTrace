@@ -580,20 +580,40 @@ X64DBG_PLUGIN_DEFAULT = "http://127.0.0.1:8888/"
 #: The plugin endpoint the readiness probe reads: a debugger-state read that changes nothing and
 #: answers with or without a debuggee (`{"isRunning": false}`), the one `x64dbg_state` reads.
 X64DBG_PROBE_ENDPOINT = "IsDebugActive"
-#: The whole probe's bound (connect + one small read). The plugin answers on loopback at once;
-#: the bound only matters for a port that accepts and then says nothing.
+#: The whole probe's bound, wall clock, from the connect to the last byte read. The plugin answers
+#: on loopback at once; a port that accepts and then says nothing, or drips its answer a byte at a
+#: time, reads "down" when it runs out.
 X64DBG_PROBE_TIMEOUT = 0.5
 #: The most bytes of the probe's answer read: the plugin's is a few bytes of JSON.
 X64DBG_PROBE_READ = 4096
 #: Probe answers, by plugin base URL: (when, "up" / "down" / "foreign").
 _X64DBG_PROBES: dict[str, tuple[float, str]] = {}
+#: The bridge's own words for remote use (`servers/x64dbg.py`): an argument, or its entry's env.
+X64DBG_ALLOW_REMOTE_FLAG = "--allow-remote-x64dbg"
+X64DBG_ALLOW_REMOTE_ENV = "X64DBG_ALLOW_REMOTE"
+#: Arguments with which the bridge serves MCP (anything else runs its operator CLI).
+_X64DBG_SERVE_WORDS = {"--serve", "serve", X64DBG_ALLOW_REMOTE_FLAG}
 
 
-def x64dbg_plugin_url(name: str, spec: dict[str, Any]) -> str | None:
-    """The base URL of the x64dbg plugin behind an x64dbg bridge entry, else None, read the way
-    the bridge reads it (`servers/x64dbg.py` `_resolve_server_url_from_args_env`): the entry's
-    `env` X64DBG_URL when it starts with `http`, else the argument right after the script when it
-    does, else the bridge's default. With a trailing `/`, as the bridge adds one.
+def _entry_env(spec: dict[str, Any], key: str) -> str:
+    """A variable of a catalogue entry's `env` as the server will read it: by exact name on
+    POSIX, without regard to case on Windows (where the environment ignores it)."""
+    env = spec.get("env") or {}
+    if not isinstance(env, dict):
+        return ""
+    if os.name == "nt":
+        return next((str(v) for k, v in env.items() if str(k).upper() == key.upper()), "")
+    return str(env.get(key) or "")
+
+
+def _x64dbg_bridge(name: str, spec: dict[str, Any]) -> tuple[str, bool] | None:
+    """(plugin base URL, remote use allowed) of an x64dbg bridge entry, else None, read the way
+    the bridge reads them (`servers/x64dbg.py` `_resolve_server_url_from_args_env`,
+    `_remote_allowed`): the URL is the entry's `env` X64DBG_URL when it starts with `http`, else
+    the first argument after the script that does (when every argument is one the bridge serves
+    with), else the bridge's default, with a trailing `/` as the bridge adds one. Remote use is
+    --allow-remote-x64dbg among those arguments, or X64DBG_ALLOW_REMOTE=1 (true, yes, on) in the
+    entry's env.
 
     A bridge entry is one named `x64dbg` or one whose script is `x64dbg.py`. The bridge never
     reads ReTrace's own environment: the host starts a server with its entry's `env` only (and
@@ -604,13 +624,34 @@ def x64dbg_plugin_url(name: str, spec: dict[str, Any]) -> str | None:
         if name != "x64dbg":
             return None
         at = script_arg_index(args)
+    rest = args[at + 1:] if at is not None else []
+    serving = all(a in _X64DBG_SERVE_WORDS or a.startswith("http") for a in rest)
     url = X64DBG_PLUGIN_DEFAULT
-    env_url = str((spec.get("env") or {}).get("X64DBG_URL") or "")
+    env_url = _entry_env(spec, "X64DBG_URL")
+    arg_url = next((a for a in rest if a.startswith("http")), "") if serving else ""
     if env_url.startswith("http"):
         url = env_url
-    elif at is not None and at + 1 < len(args) and args[at + 1].startswith("http"):
-        url = args[at + 1]
-    return url if url.endswith("/") else url + "/"
+    elif arg_url:
+        url = arg_url
+    allowed = ((serving and X64DBG_ALLOW_REMOTE_FLAG in rest)
+               or _entry_env(spec, X64DBG_ALLOW_REMOTE_ENV).strip().lower()
+               in ("1", "true", "yes", "on"))
+    return (url if url.endswith("/") else url + "/"), allowed
+
+
+def x64dbg_plugin_url(name: str, spec: dict[str, Any]) -> str | None:
+    """The base URL of the x64dbg plugin behind an x64dbg bridge entry, else None
+    (`_x64dbg_bridge`)."""
+    bridge = _x64dbg_bridge(name, spec)
+    return bridge[0] if bridge else None
+
+
+def x64dbg_remote_refused(name: str, spec: dict[str, Any]) -> bool:
+    """An x64dbg bridge pointed at a plugin on another machine without remote use turned on:
+    the bridge refuses every call (`servers/x64dbg.py` `_remote_refusal`)."""
+    bridge = _x64dbg_bridge(name, spec)
+    return bool(bridge) and _x64dbg_plugin_host(bridge[0])[0] not in _LOOPBACK_HOSTS \
+        and not bridge[1]
 
 
 def _x64dbg_plugin_host(url: str) -> tuple[str, int]:
@@ -643,14 +684,75 @@ def _x64dbg_answer_is_plugin(status: int, body: bytes) -> bool:
     return isinstance(value, bool)
 
 
+_HTTP_STATUS = re.compile(rb"^HTTP/1\.[01] (\d{3})[ \r]")
+_CONTENT_LENGTH = re.compile(rb"^content-length:[ \t]*(\d{1,9})[ \t]*$", re.I | re.M)
+
+
+def _x64dbg_reply(data: bytes, final: bool) -> str | None:
+    """The probe's verdict on the bytes read so far: "up", "foreign", or None while the answer
+    is not complete. `final`: nothing more will come (the peer closed, or the read cap)."""
+    head, sep, body = data.partition(b"\r\n\r\n")
+    if not sep:
+        return ("down" if not data else "foreign") if final else None
+    m = _HTTP_STATUS.match(head)
+    if not m:
+        return "foreign"
+    length = _CONTENT_LENGTH.search(head)
+    if length:
+        want = int(length.group(1))
+        if len(body) < want:
+            return "foreign" if final else None
+        body = body[:want]
+    elif not final:
+        return None
+    return "up" if _x64dbg_answer_is_plugin(int(m.group(1)), body) else "foreign"
+
+
+def _x64dbg_ask(host: str, port: int, path: str) -> str:
+    """One GET of `path` on host:port within X64DBG_PROBE_TIMEOUT in total: every connect, send
+    and read waits only for what is left of it, so an answer dripped a byte at a time cannot
+    stretch it. A raw socket, not `http.client`, whose timeout is per operation; no proxy."""
+    import socket
+
+    deadline = time.monotonic() + X64DBG_PROBE_TIMEOUT
+
+    def left() -> float:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("x64dbg plugin probe deadline")
+        return remaining
+
+    name = f"[{host}]" if ":" in host else host
+    request = (f"GET {path} HTTP/1.0\r\nHost: {name}:{port}\r\nConnection: close\r\n"
+               "Accept: application/json\r\n\r\n").encode("ascii")
+    data = b""
+    try:
+        with socket.create_connection((host, port), timeout=left()) as sock:
+            sock.settimeout(left())
+            sock.sendall(request)
+            while len(data) < X64DBG_PROBE_READ:
+                sock.settimeout(left())
+                chunk = sock.recv(X64DBG_PROBE_READ - len(data))
+                if not chunk:
+                    break
+                data += chunk
+                verdict = _x64dbg_reply(data, final=False)
+                if verdict is not None:
+                    return verdict
+    except (OSError, UnicodeError):          # refused, reset, or the deadline (TimeoutError)
+        return "down"
+    return _x64dbg_reply(data, final=True) or "foreign"
+
+
 def x64dbg_plugin_probe(url: str) -> str:
     """What answers at an x64dbg plugin base URL on this machine: "up" (the plugin), "down"
-    (nothing accepts or answers in time) or "foreign" (something answers, not as the plugin).
-    One GET of X64DBG_PROBE_ENDPOINT, the bridge's own `{url}{endpoint}`, bounded by
-    X64DBG_PROBE_TIMEOUT, at most X64DBG_PROBE_READ bytes read, no proxy, cached for
-    PLUGIN_PROBE_TTL. Loopback only: a remote URL is never asked and reads "down" here (the
-    caller does not probe one, `server_state`)."""
-    import http.client
+    (nothing accepts, or no whole answer within X64DBG_PROBE_TIMEOUT) or "foreign" (something
+    answers, not as the plugin). One GET of X64DBG_PROBE_ENDPOINT, the bridge's own
+    `{url}{endpoint}`, bounded in total by X64DBG_PROBE_TIMEOUT (`_x64dbg_ask`), at most
+    X64DBG_PROBE_READ bytes read, no proxy, cached for PLUGIN_PROBE_TTL whatever the answer.
+    Loopback only: a remote URL is never asked and reads "down" here (the caller does not probe
+    one, `server_state`)."""
+    from urllib.parse import quote, urlsplit
 
     now = time.monotonic()
     cached = _X64DBG_PROBES.get(url)
@@ -659,30 +761,27 @@ def x64dbg_plugin_probe(url: str) -> str:
     host, port = _x64dbg_plugin_host(url)
     answer = "down"
     if host in _LOOPBACK_HOSTS and port:
-        from urllib.parse import urlsplit
-
-        path = (urlsplit(url).path or "/") + X64DBG_PROBE_ENDPOINT
-        conn = http.client.HTTPConnection(host, port, timeout=X64DBG_PROBE_TIMEOUT)
         try:
-            conn.request("GET", path, headers={"Connection": "close"})
-            response = conn.getresponse()
-            body = response.read(X64DBG_PROBE_READ)
-            answer = "up" if _x64dbg_answer_is_plugin(response.status, body) else "foreign"
-        except (OSError, http.client.HTTPException):
-            answer = "down"
-        finally:
-            conn.close()
+            path = quote((urlsplit(url).path or "/") + X64DBG_PROBE_ENDPOINT, safe="/%:@-._~")
+        except ValueError:
+            path = ""
+        if path:
+            answer = _x64dbg_ask(host, port, path)
     _X64DBG_PROBES[url] = (now, answer)
     return answer
 
 
-#: The fixed reasons of an x64dbg bridge's plugin readiness (`server_state`).
+#: The fixed reasons of an x64dbg bridge's plugin readiness (`server_state`). The part after the
+#: `;` is advice to the operator: a client deliverable leaves it out (`report_pt._ADVICE_RX`).
 X64DBG_PLUGIN_DOWN = ("the x64dbg plugin is not answering; open the target in x64dbg with the "
                       "HTTP plugin loaded")
 X64DBG_PLUGIN_FOREIGN = ("another program answers on the x64dbg plugin's port; point the "
                          "entry's X64DBG_URL in mcp.servers.json at the plugin")
 X64DBG_PLUGIN_UNKNOWN = ("the x64dbg plugin is on another machine, so whether it answers is not "
                          "checked")
+X64DBG_REMOTE_REFUSED = ("the x64dbg plugin is on another machine and remote use is not turned "
+                         "on, so the bridge refuses every call; to use it, set "
+                         "X64DBG_ALLOW_REMOTE to 1 in the x64dbg entry's env in mcp.servers.json")
 
 
 #: `sys.platform` prefixes per catalogue `platforms` value.
@@ -1566,7 +1665,9 @@ class MCPHost:
         to a model (team.server_report).
 
         A `connected` server has no reason, except an x64dbg bridge whose plugin is on another
-        machine: its readiness is unknown (X64DBG_PLUGIN_UNKNOWN). It stays `connected`, so a
+        machine with remote use turned on (X64DBG_ALLOW_REMOTE; without it the bridge refuses
+        every call and the server is `degraded`, X64DBG_REMOTE_REFUSED): its readiness is
+        unknown (X64DBG_PLUGIN_UNKNOWN). It stays `connected`, so a
         role may use it and the report does not list it as unavailable, and the reason says that
         nobody checked: the role report (`team.format_server_report`) and the Servers panel
         show it."""
@@ -1597,12 +1698,15 @@ class MCPHost:
                 return "degraded", ("the GhidraMCP plugin is not answering; open the target in "
                                     "Ghidra with the plugin enabled")
             # The x64dbg bridge too connects whether or not x64dbg runs: ask its plugin the
-            # same way (bounded, cached), on this machine only.
-            x64 = x64dbg_plugin_url(name, spec)
+            # same way (bounded, cached), on this machine only. A plugin on another machine is
+            # refused by the bridge unless remote use is turned on, and never probed.
+            x64 = _x64dbg_bridge(name, spec)
             if x64:
-                if _x64dbg_plugin_host(x64)[0] not in _LOOPBACK_HOSTS:
+                if _x64dbg_plugin_host(x64[0])[0] not in _LOOPBACK_HOSTS:
+                    if not x64[1]:
+                        return "degraded", X64DBG_REMOTE_REFUSED
                     return "connected", X64DBG_PLUGIN_UNKNOWN
-                answer = x64dbg_plugin_probe(x64)
+                answer = x64dbg_plugin_probe(x64[0])
                 if answer == "down":
                     return "degraded", X64DBG_PLUGIN_DOWN
                 if answer == "foreign":

@@ -2227,7 +2227,10 @@ def _knowledge_status() -> Dict[str, Any]:
 @app.get("/api/servers")
 async def list_servers():
     """Per-server status + the tools each one exposes (name + one-line description)."""
-    return host.server_status(config.load_server_config(), enabled_servers)
+    # In a worker thread: the status asks the Ghidra and x64dbg plugins on this machine (each
+    # bounded and cached, `MCPHost.server_state`), and must not hold the event loop meanwhile.
+    return await asyncio.to_thread(host.server_status, config.load_server_config(),
+                                   enabled_servers)
 
 
 class ServerToggleIn(BaseModel):

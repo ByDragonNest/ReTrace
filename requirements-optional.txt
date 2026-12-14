@@ -1,19 +1,14 @@
 # ============================================================================
-#  Dipendenze opzionali — installa solo quelle dei server che attivi davvero.
+#  Optional dependencies: install only those of the servers you actually use.
 #      pip install -r requirements-optional.txt
-#  oppure una riga alla volta.
+#  or one line at a time.
 #
-#  NB: angr NON e qui. Vedi requirements-angr.txt: va in un venv separato.
+#  angr is NOT here: see requirements-angr.txt, it goes in a separate venv.
 # ============================================================================
 
-# --- frida_mcp: tracing API a runtime ---------------------------------------
-# frida e frida-tools devono avere major version compatibili: installali
-# insieme, mai uno solo. Su Windows serve eseguire come amministratore per
-# attach a processi elevati.
+# --- frida_mcp: runtime API tracing -----------------------------------------
+# frida and frida-tools must have compatible major versions: install them
+# together, never just one. On Windows, attaching to elevated processes needs
+# an administrator prompt.
 frida>=16.0.0
 frida-tools>=12.0.0
-
-# --- x64dbg.py, sottocomando `claude` ---------------------------------------
-# Serve SOLO se usi la modalita chat CLI integrata (`python x64dbg.py claude`).
-# Non serve per il funzionamento del server MCP.
-anthropic>=0.40.0

@@ -96,7 +96,9 @@ SCRATCH_WRITES: Dict[Tuple[str, str], str] = {}
 #: other network call in the same server is scanned like any server's. The scan also checks
 #: that every URL literal in the source is a loopback address (the base's default).
 LOOPBACK_BRIDGES: Dict[str, Tuple[str, str]] = {
-    "x64dbg": ("x64dbg_server_url", "HTTP bridge to the x64dbg plugin on 127.0.0.1"),
+    "x64dbg": ("x64dbg_server_url", "HTTP bridge to the x64dbg plugin on 127.0.0.1; a plugin on "
+               "another machine only with --allow-remote-x64dbg or X64DBG_ALLOW_REMOTE=1 (plain "
+               "HTTP, the operator's explicit choice), else every call is refused"),
     "ghidra": ("ghidra_server_url", "HTTP bridge to the GhidraMCP plugin on 127.0.0.1"),
     "retrace": ("_base()", "HTTP client of ReTrace's own API, 127.0.0.1 by default"),
 }
