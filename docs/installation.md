@@ -257,7 +257,11 @@ What you still have to provide: an OIDC issuer and this API's audience
 accept tokens the issuer signed for any application. Groups in the roles claim grant a role only
 through `oidc_role_map` (`{"sec-team": "security_manager"}`); an unmapped group grants nothing,
 even one spelled like a ReTrace role, so a provider that already emits `analyst` needs
-`{"analyst": "analyst"}`. And a backup of the state directory — see
+`{"analyst": "analyst"}`. The issuer's signing keys (JWKS, and the discovery document when
+`oidc_jwks_url` is not set) are fetched once and cached per process for 5 minutes, so a key the
+provider withdraws stops being accepted within 5 minutes. A token signed with a newly published
+key triggers at most one refresh per 30 seconds; until then it is refused. After a failed fetch,
+the provider is not contacted again for 5 seconds. And a backup of the state directory — see
 [Where state lives](#where-state-lives). What you do
 **not** have to provide: a database server, a queue, or a reverse proxy. SQLite with optimistic
 locking handles a handful of analysts; the limit is concurrent *writers*, and the symptom when you

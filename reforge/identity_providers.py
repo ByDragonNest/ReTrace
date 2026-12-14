@@ -19,7 +19,10 @@ authenticating proxy that performs the flow and forwards the token, or wait for 
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional
+import threading
+import time
+from collections import OrderedDict
+from typing import Any, Dict, List, Optional, Tuple
 
 from .identity import ANONYMOUS, LOCAL_OPERATOR, Principal, parse_roles
 
@@ -45,12 +48,137 @@ def _bearer(headers) -> str:
 
 
 # --------------------------------------------------------------------------- OIDC
+# Key material is cached per process. A PyJWKClient used to be built per request, so every bearer
+# request fetched the issuer's JWKS (and its discovery document) synchronously: a request flood
+# became outbound traffic, and `resolve` runs inside the async API middleware, so each fetch also
+# held the event loop. Now each (issuer, jwks_uri) has one client whose JWK set is cached for
+# JWKS_LIFESPAN_S; an unknown `kid` (key rotation) refreshes it at most once per
+# JWKS_REFRESH_INTERVAL_S, and a failed fetch is not retried for JWKS_FAILURE_BACKOFF_S, so
+# forged `kid` values or an unreachable provider cannot turn requests into fetches. A fetch that
+# does happen still runs where `resolve` is called (the event loop today), bounded by
+# JWKS_FETCH_TIMEOUT_S; with the cache that is at most one fetch per interval, not one per request.
+
+#: Seconds a fetched JWK set (and a discovered jwks_uri) is trusted before it is fetched again. A
+#: key the identity provider withdraws stops being accepted at most this long after.
+JWKS_LIFESPAN_S = 300.0
+#: At most one refresh per this many seconds per issuer for a token whose `kid` is not in the
+#: cached set (a rotated key). Tokens signed with a key published less than this long after the
+#: last refresh are refused until the next one is allowed.
+JWKS_REFRESH_INTERVAL_S = 30.0
+#: After a failed fetch, requests are refused without contacting the provider for this long.
+JWKS_FAILURE_BACKOFF_S = 5.0
+#: Timeout of one JWKS or discovery fetch.
+JWKS_FETCH_TIMEOUT_S = 10.0
+#: Distinct (issuer, jwks_uri) pairs kept; the least recently used is dropped beyond it.
+JWKS_CACHE_MAX = 8
+
+_cache_lock = threading.Lock()
+_key_sets: "OrderedDict[Tuple[str, str], _IssuerKeys]" = OrderedDict()
+_discovered: Dict[str, Tuple[float, str, str]] = {}     # issuer -> (monotonic, url, error)
+
+
+def _now() -> float:
+    return time.monotonic()
+
+
+class _UnknownKey(Exception):
+    """No key in the issuer's JWK set has the token's `kid` (after the refresh, if one was
+    allowed)."""
+
+
+class _IssuerKeys:
+    """One issuer's signing keys: a PyJWKClient whose JWK-set cache (`lifespan`) is the key
+    cache, plus the refresh rate limit and failure backoff.
+
+    Keys are looked up through `get_signing_keys()`, never `get_signing_key()`: the latter
+    refreshes the set on every unknown `kid`, with no limit, and its `cache_keys` LRU never
+    expires, so a key the provider withdrew would stay trusted for the life of the process.
+    """
+
+    def __init__(self, url: str) -> None:
+        from jwt import PyJWKClient
+
+        self.client = PyJWKClient(url, cache_jwk_set=True, lifespan=JWKS_LIFESPAN_S,
+                                  timeout=JWKS_FETCH_TIMEOUT_S)
+        self._lock = threading.Lock()
+        self._last_refresh = float("-inf")
+        self._failed_at = float("-inf")
+        self._failure = ""
+
+    def _keys(self, refresh: bool):
+        from jwt import PyJWKClientConnectionError
+
+        if _now() - self._failed_at < JWKS_FAILURE_BACKOFF_S:
+            raise PyJWKClientConnectionError(f"not retried yet after: {self._failure}")
+        try:
+            return self.client.get_signing_keys(refresh=refresh)
+        except PyJWKClientConnectionError as exc:
+            self._failed_at, self._failure = _now(), str(exc)
+            raise
+
+    def signing_key(self, kid: Any):
+        # The lock covers the fetch, so concurrent callers wait for one fetch instead of each
+        # making their own; verification itself happens outside it.
+        with self._lock:
+            key = self.client.match_kid(self._keys(refresh=False), kid)
+            if key is None and _now() - self._last_refresh >= JWKS_REFRESH_INTERVAL_S:
+                self._last_refresh = _now()
+                key = self.client.match_kid(self._keys(refresh=True), kid)
+        if key is None:
+            raise _UnknownKey(f"no signing key matches kid {str(kid)[:64]!r}")
+        return key
+
+
+def _issuer_keys(issuer: str, url: str) -> _IssuerKeys:
+    with _cache_lock:
+        entry = _key_sets.get((issuer, url))
+        if entry is None:
+            entry = _key_sets[(issuer, url)] = _IssuerKeys(url)
+            while len(_key_sets) > JWKS_CACHE_MAX:
+                _key_sets.popitem(last=False)
+        else:
+            _key_sets.move_to_end((issuer, url))
+        return entry
+
+
+def _reset_caches() -> None:
+    """Forget every cached key set and discovered jwks_uri (tests, configuration changes)."""
+    with _cache_lock:
+        _key_sets.clear()
+        _discovered.clear()
+
+
+def _jwks_url_for(issuer: str) -> str:
+    """`_discover_jwks_url`, cached per issuer for JWKS_LIFESPAN_S; a failure is remembered for
+    JWKS_FAILURE_BACKOFF_S so an unreachable provider is not contacted on every request."""
+    with _cache_lock:
+        hit = _discovered.get(issuer)
+    if hit:
+        at, url, error = hit
+        age = _now() - at
+        if url and age < JWKS_LIFESPAN_S:
+            return url
+        if error and age < JWKS_FAILURE_BACKOFF_S:
+            raise IdentityProviderUnavailable(error)
+    try:
+        url = _discover_jwks_url(issuer)
+    except IdentityProviderUnavailable as exc:
+        with _cache_lock:
+            _discovered[issuer] = (_now(), "", str(exc))
+        raise
+    with _cache_lock:
+        _discovered[issuer] = (_now(), url, "")
+        while len(_discovered) > JWKS_CACHE_MAX:
+            _discovered.pop(next(iter(_discovered)))
+    return url
+
+
 def _discover_jwks_url(issuer: str) -> str:
     import httpx
 
     well_known = issuer.rstrip("/") + "/.well-known/openid-configuration"
     try:
-        response = httpx.get(well_known, timeout=10.0)
+        response = httpx.get(well_known, timeout=JWKS_FETCH_TIMEOUT_S)
         response.raise_for_status()
         url = response.json().get("jwks_uri")
     except Exception as exc:
@@ -86,7 +214,6 @@ def validate_bearer(token: str, *, issuer: str, audience: str,
     """
     try:
         import jwt
-        from jwt import PyJWKClient
     except ImportError as exc:                 # pragma: no cover - dependency is declared
         raise AuthenticationError(
             "OIDC is configured but PyJWT is not installed; install retrace[oidc]") from exc
@@ -106,9 +233,10 @@ def validate_bearer(token: str, *, issuer: str, audience: str,
         raise IdentityProviderUnavailable(
             "oidc_audience is not configured; bearer tokens are refused until it is")
 
-    url = jwks_url or _discover_jwks_url(issuer)
+    url = jwks_url or _jwks_url_for(issuer)
     try:
-        signing_key = PyJWKClient(url, cache_keys=True).get_signing_key_from_jwt(token)
+        kid = jwt.get_unverified_header(token).get("kid")
+        signing_key = _issuer_keys(issuer, url).signing_key(kid)
         claims = jwt.decode(
             token, signing_key.key,
             algorithms=["RS256", "RS384", "RS512", "ES256", "ES384"],
