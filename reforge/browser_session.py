@@ -103,9 +103,13 @@ def revoke(sid: str) -> bool:
         return _sessions.pop(_key(sid), None) is not None
 
 
-def clear() -> None:
+def clear() -> int:
+    """Forget every session (a restart, or an access-token rotation). Returns how many were
+    live or not yet purged."""
     with _lock:
+        n = len(_sessions)
         _sessions.clear()
+        return n
 
 
 def _purge(now: float) -> None:

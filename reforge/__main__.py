@@ -173,22 +173,26 @@ def cmd_rotate_token(args: argparse.Namespace) -> int:
     """Replace the permanent access token. Never prints it: names the file that holds it.
 
     Writes the secrets store atomically (0600, other secrets kept) and records the rotation in
-    the audit trail, without the value. A ReTrace already running keeps the old token in memory
-    until it restarts (or rotates live through `POST /api/auth/rotate-token`); its browser
-    sessions are in memory too, so the restart signs every browser out. Sign-in links made with
-    the old token stop working wherever the new one is in force. The harness token is a separate
-    credential and is not changed (`retrace harness-token rotate` replaces it).
+    the audit trail, without the value. A legacy store next to the source that still holds the
+    token has that key removed (its other keys kept); when it cannot be, nothing is written. A
+    ReTrace already running keeps the old token in memory until it restarts (or rotates live
+    through `POST /api/auth/rotate-token`); its browser sessions are in memory too, so the
+    restart signs every browser out. Sign-in links made with the old token stop working
+    wherever the new one is in force. The harness token is a separate credential and is not
+    changed (`retrace harness-token rotate` replaces it).
     """
     from . import audit, auth, config
     from .identity import LOCAL_OPERATOR
 
+    report: dict = {}
     try:
-        token, path = auth.rotate_access_token()
+        token, path = auth.rotate_access_token(report=report)
     except (OSError, auth.RotationRefused) as exc:
         print(f"not rotated: {exc}", file=sys.stderr)
         return 2
     audit.record("auth.token_rotated", principal=LOCAL_OPERATOR, outcome="ok", via="cli",
-                 location=str(path), takes_effect="at the next restart")
+                 location=str(path), takes_effect="at the next restart",
+                 legacy_cleaned=bool(report.get("legacy_stripped")))
     tail = auth.masked(token)
     del token
     print(f"New access token ({tail}) written to {path} (key '{auth.TOKEN_KEY}', mode 0600).\n"
@@ -196,23 +200,18 @@ def cmd_rotate_token(args: argparse.Namespace) -> int:
           "A running ReTrace still accepts the old token until it is restarted; restart it now. "
           "The restart signs every browser out; run `retrace login` afterwards for a new "
           "sign-in link. Sign-in links made before the rotation no longer work.\n"
+          f"A ReTrace started with {auth.TOKEN_ENV} in its own environment keeps using that "
+          "token, whatever the file says: change the variable there.\n"
           "Update scripts that send the X-Reforge-Token header. The harness token "
           "(`retrace harness-token`) is separate and unchanged.")
-    legacy = config.LEGACY_SECRETS_FILE
-    try:
-        stale = (legacy != path and legacy.is_file()
-                 and auth.TOKEN_KEY in json.loads(legacy.read_text(encoding="utf-8")))
-    except (OSError, UnicodeDecodeError, ValueError, TypeError):
-        stale = False
-    if stale:
-        print(f"note: {legacy} (an older location) still holds the previous token. It is no "
-              "longer used; delete it, or remove its 'auth_token' key, once the other secrets "
-              f"it holds are in {path}.", file=sys.stderr)
+    if report.get("legacy_stripped"):
+        print(f"note: the previous token was also removed from {report['legacy_stripped']} (an "
+              "older location next to the source); its other keys were kept there and copied "
+              f"to {path}.", file=sys.stderr)
     if not config.AUTH_REQUIRED:
         print("note: authentication is off (auth_required=false); the token takes effect when "
               "it is turned on.", file=sys.stderr)
     return 0
-
 
 def cmd_check(args: argparse.Namespace) -> int:
     from . import config

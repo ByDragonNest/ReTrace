@@ -22,8 +22,10 @@ Three credentials exist besides loopback trust (owner decision Q1):
 import hashlib
 import hmac
 import secrets
+import threading
 import time
-from typing import Dict, Optional
+from contextlib import contextmanager
+from typing import Callable, Dict, Iterator, Optional, Set, Tuple
 
 LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 
@@ -189,10 +191,38 @@ TOKEN_KEY = "auth_token"
 #: The environment variable that overrides the stored token (`config.AUTH_TOKEN`).
 TOKEN_ENV = "REFORGE_TOKEN"
 
+#: Serialises every write of the secrets store in this process: a rotation (write the file, swap
+#: the token in memory, revoke sessions) and `config.save_secrets` never interleave. Across
+#: processes (`retrace rotate-token` next to a running server) the state directory is also
+#: `flock`ed for the duration (`secrets_lock`).
+_SECRETS_LOCK = threading.Lock()
+#: Bumped on every swap of the access token in memory (`swap_token`). `_auth_guard` records it
+#: on a request admitted by the token; a credential-minting handler refuses a request whose
+#: recorded generation is no longer current, and an open event stream admitted by the token
+#: ends when it changes.
+_generation = 0
+#: Every access token this process replaced, for the rest of its life: redaction keeps masking
+#: them (`redact._known_secrets`), since text written before the rotation can still hold one.
+REPLACED_TOKENS: Set[str] = set()
+
 
 class RotationRefused(RuntimeError):
     """The access token cannot be rotated here (it comes from the environment, the secrets file
-    is a link or unreadable). Nothing was written."""
+    is a link or unreadable, the legacy file cannot be cleaned). Nothing was written."""
+
+
+class SecretsUnreadable(RuntimeError):
+    """A secrets file exists but cannot be used (not a regular file, unreadable, not a JSON
+    object). Never silently replaced by an older copy or by an empty store."""
+
+
+class StaleCredential(RuntimeError):
+    """The token a request was admitted with is no longer the token in force."""
+
+
+def generation() -> int:
+    """How many times this process swapped the access token (`swap_token`)."""
+    return _generation
 
 
 def new_access_token() -> str:
@@ -205,63 +235,127 @@ def masked(token: str) -> str:
     return f"…{token[-4:]}" if token and len(token) >= 16 else "(set)"
 
 
-def write_access_token(path, token: str, *, legacy=None) -> None:
-    """Store `token` under `TOKEN_KEY` in the secrets file at `path`, atomically, mode 0600.
+@contextmanager
+def secrets_lock(directory) -> Iterator[None]:
+    """Hold the in-process secrets lock and, where `fcntl` exists, an exclusive `flock` on the
+    state directory itself (no lock file is created), so another ReTrace process writing the
+    same store waits instead of interleaving."""
+    import os
 
-    The other secrets in the file (provider keys, the Neo4j password) are kept. A temporary file
-    is created next to it, 0600 from the first byte (`O_EXCL`), written, fsynced and renamed over
-    the file, and the directory is fsynced: a crash leaves the old file or the new one, never a
-    truncated one that loses the provider keys. When there is no file at `path` yet, the other
-    secrets are carried over from `legacy` (an install that still keeps them next to the source;
-    that file is not modified). Refuses (`RotationRefused`) a symbolic link or a non-regular file
-    at `path`, and a file whose content is not a JSON object: rewriting it would follow someone
-    else's choice of target or lose secrets it could not read.
-    """
+    with _SECRETS_LOCK:
+        fd = None
+        try:
+            import fcntl
+
+            os.makedirs(directory, exist_ok=True)
+            fd = os.open(directory, os.O_RDONLY)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except (ImportError, OSError):
+            if fd is not None:
+                os.close(fd)
+            fd = None
+        try:
+            yield
+        finally:
+            if fd is not None:
+                os.close(fd)                    # closing releases the flock
+
+
+def read_secrets_file(path, *, nofollow: bool = True) -> Optional[Dict[str, object]]:
+    """The secrets file at `path` as a dict; None when there is none (missing, or empty).
+
+    Opened with `O_NOFOLLOW` (when `nofollow`) and checked with `fstat` on the open descriptor,
+    so what is read is the regular file that was checked. Raises `SecretsUnreadable` for
+    anything else at the path: a link (with `nofollow`), a directory, an unreadable file, or
+    content that is not a JSON object. An empty file is "no store yet", not an error."""
+    import json
+    import os
+    import stat
+
+    flags = os.O_RDONLY | (getattr(os, "O_NOFOLLOW", 0) if nofollow else 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise SecretsUnreadable(f"{path} cannot be opened ({exc.strerror or type(exc).__name__}"
+                                "; a symbolic link is not followed)") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SecretsUnreadable(f"{path} is not a regular file")
+        with os.fdopen(fd, "rb") as fh:
+            fd = None
+            raw = fh.read()
+    finally:
+        if fd is not None:
+            os.close(fd)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise SecretsUnreadable(f"{path} is not UTF-8 text") from None
+    if not text.strip():
+        return None
+    try:
+        loaded = json.loads(text)
+    except ValueError as exc:
+        raise SecretsUnreadable(f"{path} is not valid JSON (line {getattr(exc, 'lineno', '?')})"
+                                ) from None
+    if not isinstance(loaded, dict):
+        raise SecretsUnreadable(f"{path} does not hold a JSON object")
+    return loaded
+
+
+def atomic_write_json(path, data: Dict[str, object]) -> None:
+    """Replace the file at `path` with `data` as JSON, atomically, mode 0600.
+
+    A temporary file is created next to it (`O_EXCL`, `O_NOFOLLOW`, 0600, then `fchmod` 0600 on
+    the descriptor, whatever the umask), written, fsynced and renamed over the file, and the
+    directory is fsynced: a crash leaves the old file or the new one, never a truncated one.
+    Refuses (`SecretsUnreadable`) a link or a non-regular file at `path`.
+
+    Run as root (sudo) in a state directory someone else owns, the new file keeps the owner of
+    the file it replaces (or of the directory, when there was none): a root-owned 0600 store
+    would lock the analyst's own ReTrace out of its token and provider keys."""
     import json
     import os
     import stat
     from pathlib import Path
 
     path = Path(path)
-    current: Dict[str, object] = {}
-    source = None
     if os.path.lexists(path):
         st = os.lstat(path)
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            raise RotationRefused(f"{path} is not a regular file; nothing was written")
-        source = path
-    elif legacy is not None and Path(legacy).is_file():
-        source = Path(legacy)
-    if source is not None:
-        try:
-            loaded = json.loads(source.read_text(encoding="utf-8") or "{}")
-        except (OSError, UnicodeDecodeError, ValueError) as exc:
-            raise RotationRefused(f"{source} cannot be read as JSON ({type(exc).__name__}); "
-                                  "nothing was written, so no other secret is lost") from None
-        if not isinstance(loaded, dict):
-            raise RotationRefused(f"{source} does not hold a JSON object; nothing was written")
-        current = loaded
-    current[TOKEN_KEY] = token
-    text = json.dumps(current, indent=2)
-    path.parent.mkdir(parents=True, exist_ok=True)
+            raise SecretsUnreadable(f"{path} is not a regular file; nothing was written")
+        owner = (st.st_uid, st.st_gid)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        dst = os.stat(path.parent)
+        owner = (dst.st_uid, dst.st_gid)
+    as_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    text = json.dumps(data, indent=2)
     tmp = path.with_name(f"{path.name}.{secrets.token_hex(4)}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                 0o600)
     try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        if as_root and owner != (0, 0) and hasattr(os, "fchown"):
+            os.fchown(fd, owner[0], owner[1])
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = None
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
     except BaseException:
+        if fd is not None:
+            os.close(fd)
         try:
             os.unlink(tmp)
         except OSError:
             pass
         raise
-    try:
-        os.chmod(path, 0o600)              # os.replace keeps the temporary file's 0600 already
-    except OSError:
-        pass
     if hasattr(os, "O_DIRECTORY"):
         try:
             dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -273,22 +367,122 @@ def write_access_token(path, token: str, *, legacy=None) -> None:
             pass
 
 
-def rotate_access_token(*, environ=None):
+def write_access_token(path, token: str, *, legacy=None) -> None:
+    """Store `token` under `TOKEN_KEY` in the secrets file at `path` (`atomic_write_json`),
+    keeping the other secrets in it. When there is no store at `path` yet (missing or empty),
+    the other secrets are carried over from `legacy` (an install that still keeps them next to
+    the source). Refuses (`RotationRefused`) a store it cannot read: rewriting it would lose
+    the secrets it could not read. The caller holds `secrets_lock`."""
+    try:
+        current = read_secrets_file(path)
+        if current is None and legacy is not None:
+            current = read_secrets_file(legacy)
+    except SecretsUnreadable as exc:
+        raise RotationRefused(f"{exc}; nothing was written, so no other secret is lost") from None
+    current = dict(current or {})
+    current[TOKEN_KEY] = token
+    try:
+        atomic_write_json(path, current)
+    except SecretsUnreadable as exc:
+        raise RotationRefused(str(exc)) from None
+
+
+def _legacy_with_token(legacy) -> Optional[Dict[str, object]]:
+    """The legacy store's content when it still holds an access token, else None."""
+    if legacy is None:
+        return None
+    try:
+        content = read_secrets_file(legacy)
+    except SecretsUnreadable as exc:
+        raise RotationRefused(f"{exc}; it may hold the previous token, so nothing was "
+                              "written. Fix or remove it, then rotate again.") from None
+    return content if content and TOKEN_KEY in content else None
+
+
+def _rotate_file_locked(env, report: Optional[Dict[str, object]]) -> Tuple[str, object]:
+    import os
+
+    from . import config
+
+    if env.get(TOKEN_ENV):
+        raise RotationRefused(f"the access token comes from the {TOKEN_ENV} environment "
+                              "variable; change it there")
+    legacy = config.LEGACY_SECRETS_FILE
+    path = config.SECRETS_FILE
+    stale = _legacy_with_token(legacy) if legacy != path else None
+    if stale is not None and not os.access(os.path.dirname(os.path.abspath(legacy)) or ".",
+                                           os.W_OK | os.X_OK):
+        raise RotationRefused(f"{legacy} (an older location) still holds the access token and "
+                              "its directory cannot be written, so the old token could not be "
+                              "removed from it; nothing was written. Remove its 'auth_token' "
+                              "key yourself, then rotate again.")
+    token = new_access_token()
+    write_access_token(path, token, legacy=legacy)
+    if stale is not None:
+        stale.pop(TOKEN_KEY, None)
+        try:
+            atomic_write_json(legacy, stale)
+        except (OSError, SecretsUnreadable) as exc:
+            raise RotationRefused(
+                f"the new token was written to {path}, but the previous one could not be "
+                f"removed from {legacy} ({type(exc).__name__}); remove its 'auth_token' key "
+                "yourself") from None
+        if report is not None:
+            report["legacy_stripped"] = str(legacy)
+    return token, path
+
+
+def rotate_access_token(*, environ=None, report: Optional[Dict[str, object]] = None):
     """Replace the access token in the secrets store. Returns (new token, path written).
 
     The caller never prints the token: it names the path (`config.SECRETS_FILE`, key
-    `TOKEN_KEY`). Sign-in codes minted under the old token stop verifying at once wherever the
-    new one is in force (they are HMACs keyed with it). Refused while `REFORGE_TOKEN` is set: the
-    environment wins over the file, so a new value there would change nothing.
-    """
+    `TOKEN_KEY`). A legacy store next to the source that still holds a token has that key
+    removed (its other keys kept, `report["legacy_stripped"]`); when it cannot be, nothing is
+    written. Sign-in codes minted under the old token stop verifying wherever the new one is in
+    force (they are HMACs keyed with it). Refused while `REFORGE_TOKEN` is set: the environment
+    wins over the file, so a new value there would change nothing. Does not touch the token in
+    this process's memory (`rotate_live` does)."""
     import os
 
     from . import config
 
     env = os.environ if environ is None else environ
-    if env.get(TOKEN_ENV):
-        raise RotationRefused(f"the access token comes from the {TOKEN_ENV} environment "
-                              "variable; change it there")
-    token = new_access_token()
-    write_access_token(config.SECRETS_FILE, token, legacy=config.LEGACY_SECRETS_FILE)
-    return token, config.SECRETS_FILE
+    with secrets_lock(config.SECRETS_FILE.parent):
+        return _rotate_file_locked(env, report)
+
+
+def swap_token(new: str) -> None:
+    """Put `new` in force in this process. The token is assigned before the generation moves:
+    a reader that sees the new generation also sees the new token. The old token joins
+    `REPLACED_TOKENS`. The caller holds `secrets_lock` (`rotate_live`)."""
+    global _generation
+    from . import config
+
+    old = getattr(config, "AUTH_TOKEN", "") or ""
+    if old:
+        REPLACED_TOKENS.add(old)
+    config.AUTH_TOKEN = new
+    _generation += 1
+
+
+def rotate_live(presented: str, recorded_generation: Optional[int], *, environ=None,
+                on_swap: Optional[Callable[[], object]] = None,
+                report: Optional[Dict[str, object]] = None):
+    """Rotate in a running server, as one step under `secrets_lock`: check that the caller's
+    token is still the one in force (`StaleCredential` otherwise, nothing written), write the
+    store, swap the token in memory, then `on_swap()` (revoke sessions, forget used codes).
+    Returns (path written, what `on_swap` returned). A failed write swaps nothing."""
+    import os
+
+    from . import config
+
+    env = os.environ if environ is None else environ
+    with secrets_lock(config.SECRETS_FILE.parent):
+        if (recorded_generation is None or recorded_generation != _generation
+                or not _same(presented, getattr(config, "AUTH_TOKEN", "") or "")):
+            raise StaleCredential("the access token this request carried was replaced")
+        token, path = _rotate_file_locked(env, report)
+        swap_token(token)
+        del token
+        result = on_swap() if on_swap is not None else None
+    return path, result

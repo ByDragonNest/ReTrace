@@ -117,20 +117,33 @@ in the `X-Reforge-Token` header, which is unchanged.
 **Replacing the access token.** `retrace rotate-token` writes a new token to
 `<state dir>/.reforge_secrets.json` (key `auth_token`) and prints where it is, never the value:
 read it from that file, as on the first start. The file is rewritten atomically (a temporary
-file, fsynced, renamed over it) with mode 0600, and the provider keys and other secrets in it are
-kept. A ReTrace that is already running keeps accepting the old token until you **restart** it;
-the restart also signs every browser out (sessions live in memory), so run `retrace login`
-afterwards. Sign-in links made with the old token stop working wherever the new one is in force:
-they are keyed with it. The rotation is in the audit trail (`auth.token_rotated`), without the
-value. It is refused while `REFORGE_TOKEN` is set: change the variable instead. An install that
-still keeps an old `.reforge_secrets.json` next to the source gets the new file in the state
-directory, and is told that the old file still holds the previous (now unused) token.
+file created 0600, fsynced, renamed over it) and the provider keys and other secrets in it are
+kept. Every write of the store (a rotation, a provider key saved from Settings) holds one lock,
+in the process and on the state directory, so two writers never interleave. Run with `sudo` in a
+state directory you own, the file keeps your ownership instead of becoming root's. A ReTrace
+that is already running keeps accepting the old token until you **restart** it; the restart also
+signs every browser out (sessions live in memory), so run `retrace login` afterwards. A ReTrace
+started with `REFORGE_TOKEN` in its own environment keeps that token whatever the file says. Sign-in
+links made with the old token stop working wherever the new one is in force: they are keyed with
+it. The rotation is in the audit trail (`auth.token_rotated`), without the value. It is refused
+while `REFORGE_TOKEN` is set in the shell you run it from: change the variable instead.
+
+An install that still keeps an old `.reforge_secrets.json` next to the source: the rotation copies
+its other keys into the state directory and removes `auth_token` from the old file (its other
+keys stay); when it cannot write there, it refuses and changes nothing. A store in the state
+directory that exists but cannot be read (not JSON, not a regular file) is never replaced by the
+old copy or by an empty one: ReTrace refuses to start until you fix or move it. An empty file
+counts as no store.
 
 To rotate a running server without a restart, `POST /api/auth/rotate-token` with the current
 token in the `X-Reforge-Token` header (the same rule as `POST /api/auth/sign-in-code`: a
-signed-in tab, loopback trust and the harness token are refused). It writes the file the same
-way, swaps the token in memory, revokes every browser session and answers where the new token is
-stored. The new token is **not** in the answer: you read it from the file on the ReTrace machine.
+signed-in tab, loopback trust, the harness token and an identity provider's users are refused).
+In one step it writes the file the same way, swaps the token in memory, revokes every browser
+session and forgets used sign-in codes, then answers where the new token is stored. A request
+admitted with the old token just before the swap can no longer mint a sign-in link (401), open
+event streams admitted by the old token or by a revoked session close within one keepalive
+interval (also at sign-out), and the old token stays masked by redaction for the life of the
+process. The new token is **not** in the answer: you read it from the file on the ReTrace machine.
 So whoever rotates because the old token leaked cuts off the holder of the leaked copy, who cannot
 follow the rotation by calling the route; at worst they force you to read the file again. The
 harness token is a separate credential and neither command changes it
@@ -329,7 +342,10 @@ than the issuer's, and the explicit value is your deliberate choice. `retrace co
 an http value (or switching to `team` over one) with an error naming the setting; a value that
 reaches the settings file another way is dropped at load with a warning (bearer verification
 then falls back to discovery), and checked again before any key fetch. The workstation profile
-accepts http (a local test provider). Changing the OIDC settings in a running process drops the
+accepts http (a local test provider). **Upgrading** (batch 13): a team install whose settings file
+sets an http `oidc_jwks_url` now drops that value at start (a warning names it), and bearer
+verification falls back to discovery from the issuer, which must then publish an https
+`jwks_uri` on its own host; set an https `oidc_jwks_url` before upgrading. Changing the OIDC settings in a running process drops the
 cached keys and discovery results at once; keys are cached per issuer and URL in any case. And a backup of the state directory — see
 [Where state lives](#where-state-lives). What you do
 **not** have to provide: a database server, a queue, or a reverse proxy. SQLite with optimistic

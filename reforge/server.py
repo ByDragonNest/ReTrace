@@ -1820,6 +1820,10 @@ async def _auth_guard(request: Request, call_next):
     is_api = request.url.path.startswith("/api")
     session = (_browser_session.lookup(request.cookies.get(_browser_session.COOKIE) or "")
                if is_api else None)
+    # The generation is read before the token: a rotation assigns the new token before it moves
+    # the generation, so a request admitted here never carries a generation newer than the token
+    # it was compared with (`auth.swap_token`).
+    token_generation = _auth.generation()
     admitted = _auth.admitted_by(
         request.url.path, request.method, client,
         token_provided=tok, token_expected=config.AUTH_TOKEN,
@@ -1827,6 +1831,11 @@ async def _auth_guard(request: Request, call_next):
         harness_token=_harness.current() if is_api and tok else "",
         session_valid=session is not None)
     allowed = bool(admitted)
+    # What a credential-minting handler and an open event stream check later: how the request got
+    # in, and, for the access token, under which generation (batch 13 review: a request admitted
+    # with the old token must not mint a code, or keep a stream, under the new one).
+    request.state.admitted_by = admitted
+    request.state.token_generation = token_generation if admitted == _auth.TOKEN else None
     if (is_api and request.method != "OPTIONS" and request.headers.get(_harness.CLIENT_HEADER)
             and admitted != _auth.HARNESS):
         # retrace_mcp says it is the harness but does not hold the harness token (the analyst's
@@ -3814,22 +3823,52 @@ async def approve(body: ApproveIn, request: Request):
     return {"ok": ok}
 
 
+#: How long an idle event stream waits before its keepalive (and before re-checking that its
+#: credential still holds).
+_STREAM_KEEPALIVE_S = 15.0
+
+
+def _stream_credential_check(request: Request):
+    """A callable that answers whether the credential an event stream was opened with still
+    holds (batch 13 review): the access token it was admitted by is still the one in force (the
+    generation recorded at admission is current), and the browser session it was admitted by
+    still exists (not revoked by logout or a rotation, not expired). Loopback trust and an open
+    API carry no credential to lose."""
+    admitted = getattr(request.state, "admitted_by", "")
+    recorded = getattr(request.state, "token_generation", None)
+    sid = (request.cookies.get(_browser_session.COOKIE) or "") if admitted == _auth.SESSION else ""
+
+    def holds() -> bool:
+        if admitted == _auth.TOKEN and recorded != _auth.generation():
+            return False
+        if admitted == _auth.SESSION and _browser_session.lookup(sid) is None:
+            return False
+        return True
+
+    return holds
+
+
 @app.get("/api/stream/{session_id}")
-async def stream(session_id: str):
+async def stream(session_id: str, request: Request):
     session = store.get(session_id)
     if not session:
         raise HTTPException(404, "session not found")
+    holds = _stream_credential_check(request)
 
     async def gen():
         q = session.subscribe()
         try:
-            while True:
+            while holds():
                 try:
-                    event = await asyncio.wait_for(q.get(), timeout=15.0)
+                    event = await asyncio.wait_for(q.get(), timeout=_STREAM_KEEPALIVE_S)
                 except asyncio.TimeoutError:
+                    if not holds():
+                        break
                     # Keeps proxies and browsers from closing an idle stream; not an event.
                     yield ": keepalive\n\n"
                     continue
+                if not holds():
+                    break                       # the event is not delivered past a revocation
                 yield f"data: {json.dumps(event, default=str)}\n\n"
         finally:
             session.unsubscribe(q)
@@ -4584,6 +4623,34 @@ async def logout(request: Request):
 _USED_LOGIN_CODES: dict = {}
 
 
+def _token_caller_current(request: Request) -> str:
+    """The access token in force, when `request` was admitted by the access token in its header
+    and that token is still the one in force; raises 401 otherwise.
+
+    A rotation can complete between `_auth_guard` admitting a request and the handler running
+    (the middleware yields to the loop). A handler that mints a credential (a sign-in code, a new
+    token) must then refuse, never mint under the new token for a caller who presented the old
+    one: the generation recorded at admission must still be current, and the key returned is
+    compared with the header the caller sent. Synchronous: call it with no `await` between it
+    and the minting it guards."""
+    presented = request.headers.get("X-Reforge-Token") or ""
+    recorded = getattr(request.state, "token_generation", None)
+    key = config.AUTH_TOKEN or ""
+    if (getattr(request.state, "admitted_by", "") != _auth.TOKEN or recorded is None
+            or recorded != _auth.generation() or not _auth._same(presented, key)):
+        raise APIError("unauthorized", "The access token this request carried was replaced; "
+                       "send the current one.", status=401)
+    return key
+
+
+def _mint_for_token_caller(request: Request) -> str:
+    """A sign-in code keyed with the token the caller presented, which is still in force."""
+    key = _token_caller_current(request)
+    code = _auth.mint_login_code(key, now=_sign_in_clock())
+    _token_caller_current(request)            # unchanged while it was minted, or the code is dropped
+    return code
+
+
 @app.post("/api/auth/sign-in-code")
 async def new_sign_in_code(request: Request):
     """A fresh one-time sign-in link, without restarting ReTrace.
@@ -4612,7 +4679,7 @@ async def new_sign_in_code(request: Request):
         _auth.ensure_capacity(_USED_LOGIN_CODES, now=_sign_in_clock())
     except _auth.SignInCodesExhausted as exc:
         raise APIError("sign_in_codes_exhausted", str(exc), status=503)
-    code = _auth.mint_login_code(config.AUTH_TOKEN, now=_sign_in_clock())
+    code = _mint_for_token_caller(request)
     await asyncio.to_thread(audit.record, "session.sign_in_code", principal=actor, outcome="ok",
                             method=getattr(actor, "auth_method", ""))
     return JSONResponse({"url": _auth.sign_in_url(code, *_served_address()),
@@ -4648,27 +4715,43 @@ async def rotate_access_token(request: Request):
         raise APIError("forbidden", "Only the access token (X-Reforge-Token header) can rotate "
                        "the access token; on the ReTrace machine, run `retrace rotate-token`.",
                        status=403)
+    _token_caller_current(request)
+    presented = request.headers.get("X-Reforge-Token") or ""
+    recorded = request.state.token_generation
+
+    def _revoke_everything() -> int:
+        # Under the secrets lock, right after the swap (`auth.rotate_live`): no request can mint
+        # a code under the new token from an old session or code in between.
+        revoked_n = _browser_session.clear()
+        _USED_LOGIN_CODES.clear()
+        return revoked_n
+
     try:
-        token, path = await asyncio.to_thread(_auth.rotate_access_token)
+        path, revoked = await asyncio.to_thread(_auth.rotate_live, presented, recorded,
+                                                on_swap=_revoke_everything)
+    except _auth.StaleCredential:
+        raise APIError("unauthorized", "The access token this request carried was replaced; "
+                       "send the current one.", status=401)
     except _auth.RotationRefused as exc:
         raise APIError("rotation_refused", str(exc), status=409)
     except OSError as exc:
         raise APIError("rotation_failed", f"the secrets store could not be written "
                        f"({type(exc).__name__}); the access token is unchanged.", status=500)
-    config.AUTH_TOKEN = token
-    del token
-    with _browser_session._lock:
-        revoked = len(_browser_session._sessions)
-    _browser_session.clear()
-    _USED_LOGIN_CODES.clear()
-    await asyncio.to_thread(audit.record, "auth.token_rotated", principal=actor, outcome="ok",
-                            via="api", location=str(path), sessions_revoked=revoked)
-    return JSONResponse({"rotated": True, "stored_in": str(path), "key": _auth.TOKEN_KEY,
-                         "sessions_revoked": revoked,
-                         "detail": "The new token is not in this answer: read it from that "
-                                   "file on the ReTrace machine. The old token, every browser "
-                                   "session and every outstanding sign-in link stopped working."},
-                        headers={"Cache-Control": "no-store"})
+    body = {"rotated": True, "stored_in": str(path), "key": _auth.TOKEN_KEY,
+            "sessions_revoked": revoked,
+            "detail": "The new token is not in this answer: read it from that file on the "
+                      "ReTrace machine. The old token, every browser session and every "
+                      "outstanding sign-in link stopped working."}
+    try:
+        await asyncio.to_thread(audit.record, "auth.token_rotated", principal=actor,
+                                outcome="ok", via="api", location=str(path),
+                                sessions_revoked=revoked)
+    except Exception as exc:  # noqa: BLE001 - the rotation happened; say so, do not answer 500
+        logging.getLogger("reforge").error("the token rotation could not be audited: %s",
+                                           type(exc).__name__)
+        body["warning"] = ("The rotation was applied but could not be written to the audit "
+                           "trail; the server log has the reason.")
+    return JSONResponse(body, headers={"Cache-Control": "no-store"})
 
 @app.get("/favicon.ico", include_in_schema=False)
 async def favicon():
