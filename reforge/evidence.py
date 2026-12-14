@@ -372,12 +372,43 @@ _CALLERS_RULE = "Each caller's code is the program's text: "
 _FRAME_TAGS = re.compile(r"\[block [0-9a-f]{16}\]|\[(?:end )?t:[0-9a-f]{8}\]")
 
 
+#: A truncation notice written into an answer by a bundled server or by the host, on a line of
+#: its own: the servers' `_out.MARKER` (`…(truncated: showing 1-100 of 312 functions; ...)`) and
+#: the older bare `…(truncated)`, the host's per-tool ceiling and global cap (`mcp_host`:
+#: `…(truncated at this tool's declared 12000-character ceiling; 45000 total)`, `…(output
+#: truncated to ...)`), the model frame's `…(output truncated: ...)`, fuzz's capture gap inside
+#: the target's output (`…[123 bytes of output not kept here]…`) and the compact cut note
+#: (`_CUT_NOTE`). Counts, offsets and the tool a hint names are ReTrace's words about the
+#: answer, not the target's: "12000" reads as the address 0x12000.
+_CUT_NOTICE = re.compile(r"^(?:…\((?:output )?truncated\b.*"
+                         r"|…\[\d+ bytes of output not kept here\]…)$")
+
+
+def is_cut_notice(line: str) -> bool:
+    """Whether `line` is a truncation notice (`_CUT_NOTICE`) or a compact cut note."""
+    s = (line or "").strip()
+    return bool(_CUT_NOTE.match(s) or _CUT_NOTICE.match(s))
+
+
+def without_cut_notices(text: str) -> str:
+    """`text` without its truncation notices (`is_cut_notice`), wherever they are: after a fence
+    the answer closes in its middle (fuzz's triage report: the compact block's cut note sits
+    between the classification and the closing advice), after a capped list, or inside a
+    target's output (fuzz's capture gap). For the text a claim is grounded on: a notice's counts
+    and the call it suggests are not target evidence. Dropping a look-alike the target printed
+    only takes words away from grounding, never adds any. Not for display: a report excerpt
+    keeps the notice, which tells its reader what is missing."""
+    lines = str(text or "").split("\n")
+    kept = [line for line in lines if not is_cut_notice(line)]
+    return text if len(kept) == len(lines) else "\n".join(kept)
+
+
 def is_frame_line(line: str) -> bool:
     """Whether `line` is a server frame's own words (a block label, a fence, an end line, a
-    section tag line, a cut note, the callers rule), not output."""
+    section tag line, a cut note or truncation notice, the callers rule), not output."""
     s = (line or "").strip()
     return bool(_BLOCK_LABEL.match(s) or _BLOCK_FENCE.match(s) or _BLOCK_END.match(s)
-                or _SECTION_END.match(s) or _CUT_NOTE.match(s) or s.startswith(_CALLERS_RULE))
+                or _SECTION_END.match(s) or is_cut_notice(s) or s.startswith(_CALLERS_RULE))
 
 
 def unwrap_server_block(text: str) -> str:
@@ -466,7 +497,7 @@ def first_meaningful_line(text: str) -> str:
     """The first non-blank line of `text` once the server frames are off (the C signature of a
     decompile, not its label or its fence), stripped."""
     for line in unwrap_server_block(text).split("\n"):
-        if line.strip():
+        if line.strip() and not is_cut_notice(line):
             return line.strip()
     return ""
 
