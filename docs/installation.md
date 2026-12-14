@@ -161,6 +161,36 @@ follow the rotation by calling the route; at worst they force you to read the fi
 harness token is a separate credential and neither command changes it
 (`retrace harness-token rotate` replaces it).
 
+From the ReTrace machine, `retrace rotate-token --live` makes that call for you: it talks to
+the configured `host` and `port` (or `--host`/`--port`) with stdlib `http.client`, over
+**loopback only**. `localhost` and a wildcard bind (`0.0.0.0`, `::`) are reached as 127.0.0.1 or
+::1; any other address or name is refused without connecting, so the token never crosses the
+network. Before it sends the token, the peer on that port must prove that it holds it: on the
+same TCP connection the CLI asks `GET /api/auth/hello?n=<random 128-bit hex>` and checks, in
+constant time, that the answer is `HMAC-SHA256(token, "retrace-hello-v1|" + n)`. A process
+squatting the port (another local user's, while ReTrace is stopped) cannot compute that, so it
+never receives the token; neither does a ReTrace holding another token (another state directory,
+`REFORGE_TOKEN` in its environment) or an older ReTrace without the route. The token then goes
+only on that same connection: if the server closes it after the proof, the CLI stops rather than
+reconnect. `/api/auth/hello` is the one API route the server answers without a credential
+(rate-limited like any unauthenticated request); its proof is under its own context, so it opens
+nothing else.
+
+The command prints where the new token is and how many browser sessions were signed out, never a
+token, and strips control and terminal escape characters from anything the server says. Exit
+statuses: 0 rotated; 2 not rotated (the peer did not prove itself, the server refused: 401, or 403
+`session_required` with loopback trust on, 503 `secrets_busy`, which means try again, 429, ...);
+3 the connection could not be opened, nothing rotated; 4 **outcome unknown**: the rotation request
+was sent but its answer was lost (a timeout, a reset). In that last case the server may already
+have rotated the token and signed every browser out, so do not rotate the file: check first (run
+the command again, or look for `auth.token_rotated` in the audit trail). One 15-second deadline
+covers the whole exchange, so a peer sending its answer a byte at a time cannot hold the command.
+`--fallback-to-file` rotates the file only, exactly like `retrace rotate-token` (restart to
+apply), and only when the connection itself could not be opened (status 3): never once a peer
+accepted the connection, since the file and a running server would then disagree. `--live` is a
+flag, not the default, so that plain `rotate-token` does what it always did whatever happens to
+listen on the port.
+
 **Signing in on the workstation.** Open the sign-in link once, in the tab you will work in. The
 server starts a **browser session**: your browser gets an `HttpOnly`, `SameSite=Strict` cookie
 holding a random session id (never the access token), and the tab receives the session's check
@@ -242,6 +272,7 @@ The `retrace` console script is the whole automation surface besides the API:
 | `retrace login [--open]` | print (and open) a one-time browser sign-in link (a single-use code, not the token) |
 | `retrace harness-token [path\|rotate]` | print where the external harness's token is, or replace it; never prints the token |
 | `retrace rotate-token` | replace the access token in the secrets store (atomic, 0600, other secrets kept); never prints it; restart ReTrace to apply |
+| `retrace rotate-token --live [--host H] [--port P] [--fallback-to-file]` | ask the ReTrace running on this machine to rotate now (loopback only; the server must first prove it holds the token; signs every browser out); never prints a token; exit 4 means outcome unknown |
 
 `config set` refuses a value the server would refuse, writes that one key and nothing else, and
 never accepts a secret (those go in the secrets store). It never touches the source tree. The
@@ -276,6 +307,7 @@ shipped default and never the value of a lower layer:
 | `cors_allow_origins` / `external_roots` | none |
 | `llm_provider` | `none` (no model; deterministic analysis still runs) |
 | `oidc_audience` / `oidc_roles_claim` / `oidc_role_map` / `oidc_default_role` | empty: bearer tokens are refused until the audience is set |
+| `oidc_jwks_ttl_s` | `30` (a withdrawn signing key is trusted for the shortest time) |
 
 Any other setting whose environment value is unreadable takes the value in `settings.json`, then
 its default, with a warning in the log. An unreadable `retention_days` means **no** retention
@@ -339,9 +371,16 @@ accept tokens the issuer signed for any application. Groups in the roles claim g
 through `oidc_role_map` (`{"sec-team": "security_manager"}`); an unmapped group grants nothing,
 even one spelled like a ReTrace role, so a provider that already emits `analyst` needs
 `{"analyst": "analyst"}`. The issuer's signing keys (JWKS, and the discovery document when
-`oidc_jwks_url` is not set) are cached per process. A fetched key set is trusted for 5 minutes
-from the fetch, so a key the provider withdraws is still accepted for up to 5 minutes after the
-last fetch that saw it. A token whose key is not in the cached set (a newly published key)
+`oidc_jwks_url` is not set) are cached per process. A fetched key set is trusted for
+`oidc_jwks_ttl_s` seconds from the fetch (default 300, i.e. 5 minutes; 30 to 3600; an unreadable
+value falls back to 30), so a key the provider withdraws is still accepted for up to that long
+after the last fetch that saw it. Revoking a key that is already cached needs a refetch, and
+nothing tells ReTrace a key was withdrawn: the lifetime is the bound. Lower it (for example
+`retrace config set oidc_jwks_ttl_s 60`) when a withdrawn key must stop working sooner; each
+issuer's key set is then fetched once per that interval. A shorter lifetime also shortens how
+long bearer authentication survives an identity-provider outage: once the cached set expires and
+the JWKS endpoint cannot be reached, every bearer request is answered 503 until it can. Changing
+it drops the cached keys at once. The discovered `jwks_uri` keeps its own 5-minute cache. A token whose key is not in the cached set (a newly published key)
 triggers at most one refresh per 30 seconds per issuer; until a refresh finds the key, the token
 is refused (401). After any failed fetch (unreachable, timeout, a body that is not a key set),
 the provider is not contacted for 5 seconds: requests that need a fetch get 503 meanwhile, while

@@ -271,11 +271,13 @@ ROUTE_CLASSES: Dict[Tuple[str, str], Tuple[str, bool]] = {
 EVIDENCE_SUMMARY = (FINDINGS, False)
 
 #: Answers that carry no project data and leave ungated: the egress decision itself (gating it
-#: would withhold the verdict under `local_only`), and the two public routes.
+#: would withhold the verdict under `local_only`), and the public routes (the hello's proof is
+#: answered to anyone; the door admits it without recognising any credential, `auth.HELLO`).
 UNGATED = frozenset({
     ("POST", "/api/egress/harness"),
     ("GET", "/api/status"),
     ("GET", "/api/whoami"),
+    ("GET", "/api/auth/hello"),
 })
 
 #: Answers that never end. Refused before dispatch: the gate cannot read a stream to the end.

@@ -312,8 +312,8 @@ covered). Sessions and used codes are per process: several workers are unsupport
 2026-12-14): the permanent token must not travel in a URL, so that request answers a page
 explaining the one-time link and sets no cookie. If a token leaked (an old bookmark, a log),
 `retrace rotate-token` replaces it (never printed; restart ReTrace to apply), or
-`POST /api/auth/rotate-token` with the current token rotates a running server, signs every
-browser out and closes open event streams; see [docs/installation.md](docs/installation.md).
+`retrace rotate-token --live` (`POST /api/auth/rotate-token` with the current token, sent over
+loopback only after the server proves it holds that token) rotates a running server, signs every browser out and closes open event streams; see [docs/installation.md](docs/installation.md).
 
 **An external harness** (Claude Code through `servers/retrace_mcp.py`) authenticates with its own
 harness token (`<state dir>/.reforge_harness_token`, `retrace harness-token`), as the principal

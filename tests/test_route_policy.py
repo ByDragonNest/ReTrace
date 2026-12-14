@@ -51,7 +51,10 @@ def test_only_a_short_explicit_list_is_public():
     non_catchall = [k for k in public if "{rest:path}" not in k[1]]
     assert len(non_catchall) <= 4, f"too many public routes: {non_catchall}"
     for method, path in non_catchall:
-        assert path in ("/api/status", "/api/whoami"), f"{path} should not be public"
+        # /api/auth/hello (batch 14): the server proves it holds the token before the CLI sends
+        # it (tests/test_token_rotation.py); it reads and changes nothing.
+        assert path in ("/api/status", "/api/whoami", "/api/auth/hello"), \
+            f"{path} should not be public"
 
 
 def test_state_changing_routes_are_never_public():

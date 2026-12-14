@@ -896,14 +896,19 @@ def _origin_class(request: Request, credential: Optional[str] = None) -> str:
       lacks the session's valid check value (`X-Retrace-Session`), which is foreign
       (`session-without-check`). An `<img>` cannot set a header, so on a URL where the browser
       sends no `Sec-Fetch-*` (see the residual below) a hostile page's GETs carrying the ambient
-      cookie still stay out of the SPA's bucket. The signed-in SPA's own `fetch` calls carry the
-      check value, so they stay in the owner class. Its header-less requests (the
-      `EventSource` stream, the `window.open` exports) carry `Sec-Fetch-Site: same-origin` on
-      every potentially trustworthy URL (https, localhost, 127.0.0.1), so they stay in the owner
-      class too; only over plain HTTP on a LAN address, where no browser sends `Sec-Fetch-*`,
-      do they, and a tab that never learned the check value (a fresh tab, already shown the
-      session banner), draw from the foreign bucket of the same address and session, which a
-      hostile page could then spend: a degraded stream or export, never the SPA's own fetches;
+      cookie still stay out of the SPA's bucket. Every API request the signed-in SPA makes goes
+      through its wrapped `fetch` and carries the check value, so it stays in the owner class:
+      that includes the event stream (`openEventStream` in app.js reads the server-sent events
+      through `fetch`, not `EventSource`, which cannot send a header) and the SARIF, CycloneDX
+      and template downloads (`exportGraphArtifact`, `downloadApi`; `window.open` sent no
+      header). Before batch 14 those two drew from the foreign bucket over plain HTTP on a LAN
+      address, where no browser sends `Sec-Fetch-*`, so a hostile page could starve them. No
+      new way into the owner class was added for them (no URL ticket, no new route): the check
+      value is the one proof, it lives in the tab's sessionStorage (per origin), and a page that
+      is not the SPA can send a custom header only in a CORS request, which carries its Origin
+      and is therefore foreign whatever the header says. What remains in the foreign bucket of
+      the same address and session: a tab that never learned the check value (a fresh tab,
+      already shown the session banner), which has no session rights beyond loopback's either;
     * no signal and no session: the owner class. That is curl, the CLI, the harness and every
       non-browser client, so they keep exactly the buckets they had.
 
@@ -1847,6 +1852,14 @@ async def _auth_guard(request: Request, call_next):
                         "harness token file; `retrace harness-token` prints where it is), not "
                         "the analyst's token or loopback trust.", 401),
             status_code=401)
+    if admitted == _auth.HELLO:
+        # GET /api/auth/hello: no credential, no identity resolved (an identity provider is not
+        # consulted for it); the handler answers a proof of the token and nothing else. Counted
+        # by the rate limit like any unauthenticated request (`_request_policy` runs first).
+        from .identity import ANONYMOUS
+
+        request.state.principal = ANONYMOUS
+        return await call_next(request)
     if admitted == _auth.HARNESS:
         from .identity import HARNESS
 
@@ -4688,6 +4701,28 @@ async def new_sign_in_code(request: Request):
                             method=getattr(actor, "auth_method", ""))
     return JSONResponse({"url": _auth.sign_in_url(code, *_served_address()),
                          "expires_in_s": _auth.LOGIN_TTL_S},
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/auth/hello")
+async def auth_hello(n: str = ""):
+    """Prove to `retrace rotate-token --live` that this server holds the access token, before
+    the CLI sends it (batch 14 review: whatever listens on the loopback port, e.g. another local
+    user's process while ReTrace is stopped, must never receive the token).
+
+    Answers `auth.hello_proof(token, n)` for a lowercase hex nonce of 32 to 64 characters. The
+    door admits this one GET without a credential (`auth.HELLO`); the rate limit counts it like
+    any unauthenticated request. The proof is domain-separated (`retrace-hello-v1`) from the
+    sign-in codes, so it opens nothing; it reveals no more about the token than any HMAC under a
+    256-bit key. Not audited (anyone may ask). With authentication off there is no token: 409.
+    """
+    if not isinstance(n, str) or not _auth.HELLO_NONCE_RE.fullmatch(n):
+        raise APIError("bad_nonce", "n must be 32 to 64 lowercase hex characters.", status=400)
+    key = config.AUTH_TOKEN or ""
+    if not config.AUTH_REQUIRED or not key:
+        raise APIError("auth_disabled", "Authentication is off: there is no access token.",
+                       status=409)
+    return JSONResponse({"proof": _auth.hello_proof(key, n), "context": "retrace-hello-v1"},
                         headers={"Cache-Control": "no-store"})
 
 

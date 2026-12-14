@@ -57,6 +57,12 @@ ROUTE_PERMISSIONS: Dict[Tuple[str, str], Policy] = {
     # decides who holds full rights): `settings:write`, and the handler admits only the access
     # token header. The new token is never in the answer.
     ("POST", "/api/auth/rotate-token"): Permission.SETTINGS_WRITE.value,
+    # The server's proof that it holds the access token (HMAC over the caller's nonce,
+    # `auth.hello_proof`), asked by `retrace rotate-token --live` BEFORE it sends the token, so a
+    # process squatting the port never receives it. Public by necessity (the caller has not
+    # authenticated yet, and the door admits this one GET without a credential); it reads
+    # nothing and changes nothing, and the rate limit counts it.
+    ("GET", "/api/auth/hello"): PUBLIC,
 
     # --- reading ---------------------------------------------------------------------------
     ("GET", "/api/projects"): Permission.PROJECT_READ.value,
