@@ -187,7 +187,7 @@ def cmd_rotate_token(args: argparse.Namespace) -> int:
     report: dict = {}
     try:
         token, path = auth.rotate_access_token(report=report)
-    except (OSError, auth.RotationRefused) as exc:
+    except (OSError, auth.RotationRefused, auth.SecretsBusy) as exc:
         print(f"not rotated: {exc}", file=sys.stderr)
         return 2
     audit.record("auth.token_rotated", principal=LOCAL_OPERATOR, outcome="ok", via="cli",

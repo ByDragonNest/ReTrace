@@ -2740,7 +2740,9 @@ async def update_settings(body: SettingsIn, request: Request):
             "deployment_profile": body.deployment_profile,
             "analyst_name": body.analyst_name}.items() if v is not None}
         try:
-            config.persist_settings(vals)
+            # Off the event loop: it writes the settings file and, for a provider key, the
+            # secrets store under its lock (`auth.secrets_lock`, bounded wait).
+            await asyncio.to_thread(config.persist_settings, vals)
         except Exception as exc:
             return {**config.current_settings(), "persist_error": str(exc)}
     return config.current_settings()
@@ -3834,11 +3836,13 @@ def _stream_credential_check(request: Request):
     generation recorded at admission is current), and the browser session it was admitted by
     still exists (not revoked by logout or a rotation, not expired). Loopback trust and an open
     API carry no credential to lose."""
-    admitted = getattr(request.state, "admitted_by", "")
+    admitted = getattr(request.state, "admitted_by", None)
     recorded = getattr(request.state, "token_generation", None)
     sid = (request.cookies.get(_browser_session.COOKIE) or "") if admitted == _auth.SESSION else ""
 
     def holds() -> bool:
+        if not admitted:
+            return False        # fail closed: not admitted through `_auth_guard`, or refused
         if admitted == _auth.TOKEN and recorded != _auth.generation():
             return False
         if admitted == _auth.SESSION and _browser_session.lookup(sid) is None:
@@ -4734,6 +4738,8 @@ async def rotate_access_token(request: Request):
                        "send the current one.", status=401)
     except _auth.RotationRefused as exc:
         raise APIError("rotation_refused", str(exc), status=409)
+    except _auth.SecretsBusy as exc:
+        raise APIError("secrets_busy", str(exc), status=503)
     except OSError as exc:
         raise APIError("rotation_failed", f"the secrets store could not be written "
                        f"({type(exc).__name__}); the access token is unchanged.", status=500)

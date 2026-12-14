@@ -29,9 +29,10 @@ FORBIDDEN_NAMES = {
     ".reforge_secrets.json", ".reforge_harness_token", ".env", ".env.local", "servers_state.json",
     "reforge.db", "reforge.db-wal", "reforge.db-shm", ".DS_Store", "Thumbs.db",
 }
-#: Name prefixes refused like FORBIDDEN_NAMES: the harness token's temporary files
-#: (`.reforge_harness_token.<hex>.tmp`, left behind if a rotation is interrupted).
-FORBIDDEN_PREFIXES = (".reforge_harness_token.",)
+#: Name prefixes refused like FORBIDDEN_NAMES: the harness token's and the secrets store's
+#: temporary files (`.reforge_harness_token.<hex>.tmp`, `.reforge_secrets.json.<hex>.tmp`, left
+#: behind if a write is interrupted) and the secrets store's lock file.
+FORBIDDEN_PREFIXES = (".reforge_harness_token.", ".reforge_secrets.json.")
 FORBIDDEN_SUFFIXES = (".pem", ".key", ".pyc", ".pyo", ".db", ".sqlite", ".sqlite3", ".wal")
 FORBIDDEN_PARTS = (
     ".git", ".pytest_cache", ".ruff_cache", ".mypy_cache", "__pycache__",
