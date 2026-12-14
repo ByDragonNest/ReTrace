@@ -340,6 +340,8 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
              list(getattr(session, "loaded_order", []) or []),
              list(getattr(session, "mode_tools", []) or []),
              list(getattr(session, "last_search", []) or []))
+    # The lead's calls that failed for good (agent.llm_repeat): its own, not the role's.
+    saved_failures = dict(getattr(session, "_call_failures", {}) or {})
     # A thread saved by an older version could start with a result whose call was cut away.
     thread = (agent.llm_context.paired(list(session.role_threads.get(role_name, [])))[0]
               if resume else [])
@@ -396,6 +398,7 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
     session.mode_tools = pins
     session.last_search = []
     session._call_counts = {}
+    session._call_failures = {}
     agent.llm_context.reset_floor(session, role_name)     # a new thread: no earlier view cut
     findings_before = len(session.findings)
     # The calls this role logs (W3-8): its report counts them; while it runs, the transcript does.
@@ -416,6 +419,7 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
         # Cancelled (Stop) before the role ran: nothing of it may stay set on the session.
         (session.messages, session.loaded_tools, session._call_counts, session.loaded_order,
          session.mode_tools, session.last_search) = saved
+        session._call_failures = saved_failures
         session.active_role = None
         session.role_task = None
         session._role_log_from = None
@@ -438,6 +442,7 @@ async def run_role(session, ctx: Dict[str, Any], role_name: str, task: str,
         role_messages = session.messages
         (session.messages, session.loaded_tools, session._call_counts, session.loaded_order,
          session.mode_tools, session.last_search) = saved
+        session._call_failures = saved_failures
         session.active_role = None
         session.role_task = None
         session._role_log_from = None
@@ -728,23 +733,44 @@ def brief_query(task: str) -> str:
     return " ".join(terms)
 
 
+def written_objects(segments: List[str]) -> List[str]:
+    """The segments of a write tool's name that name what it writes, not the writing.
+
+    A name with an edit verb (`tool_registry.WRITE_QUERY`: set, write, delete, rename, comment,
+    ...) has every other segment as its object, wherever the verb sits: `MemoryWrite` -> memory,
+    `RegisterSet` -> register, `DebugSetBreakpoint` -> debug, breakpoint,
+    `set_decompiler_comment` -> decompiler. A name without one has an action the edit verbs do
+    not know, and its last segment is what it acts on in the Verb+Noun order the catalogues use
+    (`MiscParseExpression` -> expression, `generate_sbom` -> sbom). In a Noun+Verb name
+    (`corpus_minimize`) the last segment is the action: a brief names it only when it asks for
+    that action, and "the corpus" alone does not preload a tool that rewrites it."""
+    edits = {s for s in segments if WRITE_QUERY.fullmatch(s)}
+    if edits:
+        return [s for s in segments if s not in edits]
+    return list(segments[-1:])
+
+
 def _brief_keeps(registry, q: str, terms: List[str], writes: bool) -> bool:
     """A brief match the preload keeps. A write_or_patch tool (the class the gateway enforces,
     `ToolRegistry.risk_class`) only when the brief asks for writing (`_BRIEF_ASKS_WRITE`) or one
-    of the query's words names the tool (`ToolRegistry.names_tool`). The class covers more than
-    edits of the program: setting a breakpoint (`DebugSetBreakpoint`, `SetHardwareBreakpoint`),
-    `RegisterSet`, sbom's `generate_sbom` and fuzz's `corpus_minimize` write files or debuggee
-    state too, and "set a hardware breakpoint" or "generate an SBOM" asks for exactly that tool.
-    A write tool matched only by a description word ("name" in `rename_function`'s) would be
-    gated anyway, and in a small model's capped list it takes a read's place. A word of an
-    edit (`tool_registry.WRITE_QUERY`: "set", "write", "delete") names no write tool here: it is
-    a segment of many ("Set a breakpoint on recv" named ghidra's `set_decompiler_comment` and
+    of the query's words names what the tool writes (`written_objects`, through
+    `ToolRegistry.names_tool`). The class covers more than edits of the program: setting a
+    breakpoint (`DebugSetBreakpoint`, `SetHardwareBreakpoint`), `RegisterSet`, sbom's
+    `generate_sbom` and fuzz's `corpus_minimize` write files or debuggee state too, and "set a
+    hardware breakpoint" or "generate an SBOM" asks for exactly that tool. A write tool matched
+    only by a description word ("name" in `rename_function`'s) would be gated anyway, and in a
+    small model's capped list it takes a read's place.
+
+    The verb of a write tool's name names nothing here. An edit verb is a segment of many tools
+    ("Set a breakpoint on recv" named ghidra's `set_decompiler_comment` and
     `set_disassembly_comment`; "write up the root cause" and "Write a proof of concept" x64dbg's
     `MemoryWrite`), and a brief that wants one of them names its object too ("breakpoint",
-    "memory")."""
+    "memory"). Another verb is what the TARGET does in a brief: "Find the code that parses the
+    license file." kept x64dbg's `MiscParseExpression` through "parses" (batch 17)."""
     if writes or registry.risk_class(q) != "write_or_patch":
         return True
-    return registry.names_tool(q, [t for t in terms if not WRITE_QUERY.fullmatch(t)])
+    words = [t for t in terms if not WRITE_QUERY.fullmatch(t)]
+    return registry.names_tool(q, words, segments=written_objects(registry.name_parts(q)))
 
 
 def brief_tools(registry, task: str, role: Dict[str, Any], allowed, *, session=None) -> List[str]:

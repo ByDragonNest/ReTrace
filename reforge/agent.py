@@ -19,6 +19,7 @@ from . import static_analysis
 from .llm import ToolCall, get_llm
 from . import llm as _llm_mod
 from . import llm_context
+from . import llm_repeat as _repeat
 from .knowledge import get_kb
 from . import knowledge as _kb
 from .mcp_host import MCPHost
@@ -3154,7 +3155,8 @@ async def _gated_mcp_call(session: Session, host: MCPHost, registry: ToolRegistr
     if tools is None:
         return _refused(f"Tool '{qualified}' is not available: no MCP host is running.")
     if qualified not in tools:
-        return _refused(f"Unknown tool: {qualified}. Use search_tools to find the right one.")
+        return _refused(f"Unknown tool: {qualified}. Use search_tools to find the right one.",
+                        unknown_tool=True)
     info = tools.get(qualified)
     # Arguments the tool does not declare, and files of another project, are refused before
     # anything else is decided: before the isolation check and before any approval prompt, so an
@@ -3624,16 +3626,24 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
     if not isinstance(args, dict):
         args = {}
 
-    # Anti-loop: block an identical call repeated too many times in this turn.
+    # Anti-loop: block an identical call repeated too many times in this turn. A call that
+    # failed for good (`llm_repeat`: no such function, arguments that do not fit) is blocked on
+    # its first repeat, with what to do instead.
     sig = call_signature(tc.name, args)
     counts = getattr(session, "_call_counts", None)
     if counts is None:
         counts = session._call_counts = {}
     counts[sig] = counts.get(sig, 0) + 1
-    if counts[sig] > getattr(config, "REPEAT_CALL_LIMIT", 3):
-        msg = (f"You have already run this identical call {counts[sig] - 1} times with the same "
-               "result. Do not repeat it: perform a DIFFERENT action or, if done, conclude.")
-        log.info("[%s] ⟳ repeated call blocked (%dx)", session.id, counts[sig])
+    if counts[sig] > _repeat.limit(session, sig, getattr(config, "REPEAT_CALL_LIMIT", 3)):
+        failed = _repeat.permanent(session, sig)
+        if failed is not None:
+            msg = _repeat.refusal(failed)
+        else:
+            msg = (f"You have already run this identical call {counts[sig] - 1} times with the "
+                   "same result. Do not repeat it: perform a DIFFERENT action or, if done, "
+                   "conclude.")
+        log.info("[%s] ⟳ repeated call blocked (%dx%s)", session.id, counts[sig],
+                 ", it failed for good" if failed is not None else "")
         content_log.info("[%s] repeated call: %s", session.id, _short(_log_redact(sig), 80))
         if tc.name == "delegate":
             # The SPA draws a refused delegation as a "not run" block, live as after a reload
@@ -3641,7 +3651,7 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
             await session.emit("tool_call", tool="delegate",
                                args=redacted_args(args, session), gated=False, meta=True)
         await session.emit("tool_result", tool=tc.name, text=msg, is_error=True, meta=True)
-        return {"id": tc.id, "content": msg, "is_error": True}
+        return {"id": tc.id, "content": msg, "is_error": True, "repeat_blocked": True}
 
     if tc.name == "search_tools":
         await session.emit("status", text="Looking for the right tools\u2026", busy=True)
@@ -3944,11 +3954,51 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
     except (KeyError, AttributeError):
         pass
     out = await _gated_mcp_call(session, host, registry, qualified, args)
+    _note_outcome(session, registry, sig, qualified, out)
     content = out["content"]
     if defaulted and out.get("executed", True):
         content = PATH_DEFAULT_NOTE + content
     return {"id": tc.id, "content": content, "is_error": out["is_error"],
             "cut": out.get("cut", False)}
+
+
+#: Risk classes that only read: a call of any other class that succeeds may have changed what
+#: the server answers (a rename), so the server's permanent failures are forgotten.
+_READ_CLASSES = ("safe_read", "sensitive_read")
+
+
+def _note_outcome(session: Session, registry: ToolRegistry, sig: str, qualified: str,
+                  out: Dict[str, Any]) -> None:
+    """After an MCP call: remember a PERMANENT failure of `sig` (`llm_repeat.classify`, from the
+    host's code and the server's text) and offer the tools its hint names; after a write that
+    succeeded, forget the server's permanent failures. A refusal before the call (approval,
+    scope, mode) has its own rules and is not classified, except a tool the host does not have."""
+    raw = out.get("raw") if isinstance(out.get("raw"), dict) else None
+    server = qualified.partition("__")[0]
+    if not out.get("is_error"):
+        if out.get("executed", True):
+            try:
+                rclass = (raw or {}).get("risk_class") or registry.risk_class(qualified)
+            except Exception:  # noqa: BLE001 - a registry without classes: forget, to be safe
+                rclass = ""
+            if rclass not in _READ_CLASSES:
+                _repeat.forget_server(session, server)
+        return
+    if raw is not None and out.get("executed", True):
+        failure = _repeat.classify(raw.get("code"), str(raw.get("text") or ""))
+    elif out.get("unknown_tool"):
+        failure = _repeat.HOST_CODES["unknown_tool"]
+    else:
+        failure = None
+    _repeat.note(session, sig, qualified, failure)
+    if failure is None or not failure.follow_up or registry is None:
+        return
+    from . import team as _team
+    known = set(registry.all_qualified())
+    follow = [f"{server}__{name}" for name in failure.follow_up]
+    follow = [q for q in follow if q in known and _team.tool_allowed(session, q)]
+    if follow:
+        session.note_tools(follow)
 
 
 def llm_first_active() -> bool:
@@ -4214,6 +4264,7 @@ async def _loop(session: Session, ctx: Dict[str, Any], *, max_steps: int,
     ctx_warned = False
     stagnation = 0
     session._call_counts = {}
+    session._call_failures = {}             # calls that failed for good (llm_repeat)
     session._evidence_hidden = False        # this agent's own view decides (llm_context.shape)
     if not getattr(session, "active_role", None):
         session._budget_refusal = None      # a new turn; a role's refusal stops its lead's turn
