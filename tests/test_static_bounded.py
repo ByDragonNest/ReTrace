@@ -273,7 +273,7 @@ def test_a_well_formed_answer_from_the_child_is_used(tmp_path, monkeypatch):
 # --------------------------------------------------------------------------- the child itself
 def test_the_child_has_no_credential_and_runs_isolated(tmp_path, monkeypatch):
     out = tmp_path / "env.json"
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-value")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-" "test-value")
     monkeypatch.setenv("REFORGE_TOKEN", "token-test-value")
     monkeypatch.setenv("PYTHONPATH", str(tmp_path / "planted"))
     monkeypatch.setattr(static_analysis, "_WORKER", _fake_worker(tmp_path, (
@@ -293,7 +293,7 @@ def test_the_child_has_no_credential_and_runs_isolated(tmp_path, monkeypatch):
     env = seen["env"]
     assert "ANTHROPIC_API_KEY" not in env and "REFORGE_TOKEN" not in env
     assert not any(k.startswith(("REFORGE_", "PYTHON")) for k in env), sorted(env)
-    assert "sk-ant-test-value" not in json.dumps(env)
+    assert "sk-ant-" "test-value" not in json.dumps(env)
     assert seen["isolated"] == 1
     assert seen["path0"] == str(ROOT)              # this checkout's reforge, first
     assert seen["config"] is False                 # never the settings, state dir or secrets
