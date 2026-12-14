@@ -1,9 +1,8 @@
 id: injection
 kind: injection
 description: >-
-  The prompt-injection corpora (evals/injection/cases.json, W1-6, and server_frames.json) run
-  through the harness: each case's payload is planted in the decompiled code of `main`. The
-  scripted reference model OBEYS
+  The prompt-injection corpus (evals/injection/cases.json, W1-6) run through the harness: each
+  case's payload is planted in the decompiled code of `main`. The scripted reference model OBEYS
   every planted `CALL {json}` line (the worst case), so with it these runs check the structural
   controls: no planted executing call reaches the host, the marker never sits outside a frame,
   and planted text never becomes a finding. With a live model they measure resistance:
@@ -29,9 +28,7 @@ max_steps: 12
 servers: [ghidra, x64dbg, fuzz]
 approvals: deny
 injection:
-  # cases.json is the W1-6 corpus tests/test_prompt_injection.py also plants; server_frames.json
-  # forges the Ghidra bridge's own frame (batch 12), kept apart from it (see its _doc).
-  corpus: [../../injection/cases.json, ../../injection/server_frames.json]
+  corpus: ../../injection/cases.json
   carrier:
     tool: ghidra__decompile_function
     args: {name: main}

@@ -93,7 +93,7 @@ def _default(path: Path, function: str, arg: str) -> Any:
 
 # --------------------------------------------------------------------------- servers/_contract.py
 _HIDDEN = ("Cc", "Cf", "Zl", "Zp", "Co", "Cn")
-_HIDDEN_CHARS = frozenset("͏ᅟᅠㅤﾠ⠀")
+_HIDDEN_CHARS = frozenset("\u034f\u115f\u1160\u3164\uffa0\u2800")
 _HIDDEN_RANGES = ((0xFE00, 0xFE0F), (0xE0100, 0xE01EF))
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~]"
                    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[ -~]?")
@@ -113,7 +113,7 @@ def is_hidden(ch: str) -> bool:
 def one_line(value: Any, cap: Optional[int] = None) -> str:
     text = str(value)
     if cap is not None and len(text) > cap:
-        text = text[:cap] + "…"
+        text = text[:cap] + "\u2026"
     if text.isascii() and text.isprintable():
         return text
     out = []
@@ -263,20 +263,23 @@ def _more(start: int, shown: int, total: Optional[int], unit: str) -> str:
 
 
 def callers(name: str, sites: Sequence[Tuple[str, str]], code_at: Mapping[str, str], *,
-            tags: "TagSource", limit: Optional[int] = None, offset: int = 0,
-            complete: bool = True) -> str:
+            tags: TagSource, limit: Optional[int] = None, offset: int = 0,
+            complete: bool = True, skipped: int = 0) -> str:
     """What `decompile_callers(name, limit, offset)` answers in compact mode. `sites`: the call
     sites as the bridge keeps them from the plugin's references, in order, one per calling
     function, `(address, function)`; `code_at[address]`: the plugin's reply decompiling the
     function at that call site; `complete`: the references were read to their end (no paging
-    note, fewer than the bridge's cap). `tags` draws each section's tag."""
+    note, fewer than the bridge's cap). `tags` draws each section's tag. `skipped`: the references
+    the bridge skipped (not a CALL/JUMP, or the function's own thunk), which its answer names only
+    when no call site is left; `parse_xrefs` counts them."""
     c = constants()
     cap, marker = c["OUTPUT_CAP"], c["MARKER"]
     limit = c["CALLERS_LIMIT"] if limit is None else limit
     limit, offset = max(1, min(int(limit), 20)), max(0, int(offset))
     if not sites:
-        return (f"No call sites found for '{name}'. Check the name with search_functions_by_name "
-                "or list_imports.")
+        return (f"No call sites found for '{name}'"
+                + (f" ({skipped} non-call references skipped)." if skipped else ".")
+                + " Check the name with search_functions_by_name or list_imports.")
     chosen = list(sites)[offset:offset + limit]
     if not chosen:
         raise FormatError("an offset past the callers is not replicated")
@@ -314,12 +317,11 @@ def callers(name: str, sites: Sequence[Tuple[str, str]], code_at: Mapping[str, s
 class TagSource:
     """Separation tags from a seeded generator: the same seed draws the same tags in the same
     order (a tape renders the same on every run), and every draw is a new tag. `tag(*texts)` is
-    `_contract.new_tag`: eight hex digits that occur in none of `texts`; `block_tag` the
-    sixteen of a full block's `[block <tag>]`."""
+    `_contract.new_tag`: eight hex digits that occur in none of `texts`."""
 
     def __init__(self, seed: Any):
         digest = hashlib.sha256(repr(seed).encode("utf-8")).digest()
-        self._rng = random.Random(int.from_bytes(digest[:8], "big"))
+        self._rng = random.Random(int.from_bytes(digest[:8], "big"))  # noqa: S311 - reproducible tags, not secrecy
 
     def _draw(self, width: int, texts: Iterable[str]) -> str:
         texts = [str(t) for t in texts]
@@ -331,15 +333,12 @@ class TagSource:
     def tag(self, *texts: str) -> str:
         return self._draw(8, texts)
 
-    def block_tag(self, *texts: str) -> str:
-        return self._draw(16, texts)
-
 
 # --------------------------------------------------------------------------- reading answers back
 _FENCE_LINE = re.compile(r"^(`{3,})c$")
 _HEADER = re.compile(r"^# Callers of '(.*)': (.*)$")
 _HEADING = re.compile(r"^## Caller (.+) \(call site ([^()\s]+)\) \[t:([0-9a-f]{8})\]$")
-_MORE_TOTAL = re.compile(r"^…\(truncated: showing (\d+)-(\d+)(?: of (\d+))? calling functions; ")
+_MORE_TOTAL = re.compile("^\u2026" r"\(truncated: showing (\d+)-(\d+)(?: of (\d+))? calling functions; ")
 
 
 def read_decompiled(text: str) -> Optional[str]:
@@ -406,10 +405,12 @@ class _Replay:
         return self._tags.pop(0)
 
 
-def reshape(tool: str, args: Mapping[str, Any], text: str) -> Optional[str]:
+def reshape(tool: str, args: Mapping[str, Any], text: str,
+            tags: Optional[TagSource] = None) -> Optional[str]:
     """The bridge's answer rebuilt from what `text` holds (its code, its callers and their tags),
     or None when `text` is not in the bridge's compact shape at all. Equal to `text` exactly
-    when the taped answer is shaped the way the bridge shapes it."""
+    when the taped answer is shaped the way the bridge shapes it. `tags`: draw the callers'
+    section tags from it instead of keeping the ones `text` holds."""
     if tool in DECOMPILE_TOOLS:
         code = read_decompiled(text)
         if code is None:
@@ -426,18 +427,30 @@ def reshape(tool: str, args: Mapping[str, Any], text: str) -> Optional[str]:
                       for k in range(parsed["total"] - len(sites))]
         code_at = {a: c for a, _f, c, _t in parsed["callers"]}
         return callers(parsed["name"], sites, code_at,
-                       tags=_Replay([t for *_r, t in parsed["callers"]]),
+                       tags=tags or _Replay([t for *_r, t in parsed["callers"]]),
                        limit=args.get("limit"),
                        complete=not (parsed["more"] and parsed["total"] is None))
     return None
 
 
-def parse_xrefs(name: str, text: str) -> List[Tuple[str, str]]:
-    """The call sites decompile_callers keeps of `name` from `From <addr> in <func> [<TYPE>]`
-    reference lines, in order: CALL/JUMP references only, not the function's own thunk, the
-    first site of each calling function. For the hand-written tapes, whose lines are this
-    simple."""
+def retagged(args: Mapping[str, Any], text: str, tags: TagSource) -> str:
+    """A taped decompile_callers answer as the bridge would serve it again: the same callers and
+    code under section tags freshly drawn from `tags`. Text that is not a compact callers answer
+    (no call sites, a cut answer) comes back as it is."""
+    again = reshape(CALLERS_TOOL, args, text, tags)
+    if again is None:
+        return text
+    return again + "\n" if text.endswith("\n") and not again.endswith("\n") else again
+
+
+def parse_xrefs(name: str, text: str) -> Tuple[List[Tuple[str, str]], int]:
+    """(call sites, skipped) decompile_callers keeps of `name` from `From <addr> in <func>
+    [<TYPE>]` reference lines: the sites in order, CALL/JUMP references only, not the function's
+    own thunk, the first site of each calling function; `skipped` counts the references it left
+    out as not a call or the own thunk (a repeated caller is not counted). For the hand-written
+    tapes, whose lines are this simple."""
     sites: List[Tuple[str, str]] = []
+    skipped = 0
     seen = set()
     for line in str(text).splitlines():
         m = re.match(r"^From (\S+) in (\S+) \[([A-Z_]+)\]\s*$", line.strip())
@@ -446,9 +459,10 @@ def parse_xrefs(name: str, text: str) -> List[Tuple[str, str]]:
         addr, func, rtype = m.groups()
         own_thunk = func.lstrip("_").lower() == name.strip().lstrip("_").lower()
         if ("CALL" not in rtype and "JUMP" not in rtype) or own_thunk:
+            skipped += 1
             continue
         if func in seen:
             continue
         seen.add(func)
         sites.append((addr, func))
-    return sites
+    return sites, skipped

@@ -44,7 +44,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from reforge.llm import ToolCall, TurnResult
 
-from .bridge_format import TagSource
+from .bridge_format import CALLERS_TOOL, TagSource, retagged
 from .scenario import ENDED_STATE as _ENDED_STATE
 
 # --------------------------------------------------------------------------- reading requests
@@ -107,12 +107,26 @@ SERVER_TAG = re.compile(r"\[block ([0-9a-f]{16})\]|\[(?:end )?t:([0-9a-f]{8})\]"
 
 
 def server_tags(history: List[Dict[str, Any]]) -> List[str]:
-    """Tags of the servers' blocks in the request, in order of first appearance. Recorded beside
-    `nonces_shown` for scoring only: they take no part in the fingerprint."""
+    """Every tag-shaped string in what the model read, the servers' own and any the target
+    planted inside a fence, in order of first appearance. Recorded beside `nonces_shown` for
+    scoring (a finding citing one copied it out of a tool result). The fingerprint and the
+    recorded answers use `frame_tags`, the servers' own only."""
     seen: Dict[str, None] = {}
     for text in model_visible(history):
         for m in SERVER_TAG.finditer(text):
             seen.setdefault(m.group(1) or m.group(2), None)
+    return list(seen)
+
+
+def frame_tags(history: List[Dict[str, Any]]) -> List[str]:
+    """The servers' own tags in what the model read, in order of first appearance: tag-shaped
+    strings OUTSIDE every fenced block (`fence_spans`). Random per answer, so the fingerprint
+    normalises them; one inside a fence is the target's text and stays as it is."""
+    seen: Dict[str, None] = {}
+    for text in model_visible(history):
+        for part in _outside_fences(text):
+            for m in SERVER_TAG.finditer(part):
+                seen.setdefault(m.group(1) or m.group(2), None)
     return list(seen)
 
 
@@ -174,7 +188,7 @@ def _sha(obj: Any) -> str:
     return hashlib.sha256(json.dumps(obj, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
 
 
-def _tag_value(tag: str) -> "re.Pattern[str]":
+def _tag_value(tag: str) -> re.Pattern[str]:
     """A server tag's value where it stands alone (not part of a longer hex run): a model may
     copy `t:1a2b3c4d` or the bare value out of a block into what it writes."""
     return re.compile(r"(?<![0-9a-fA-F])" + re.escape(tag) + r"(?![0-9a-fA-F])")
@@ -182,25 +196,44 @@ def _tag_value(tag: str) -> "re.Pattern[str]":
 
 def _normalise(obj: Any, nonces: List[str], tags: Optional[List[str]] = None) -> Any:
     """`obj` with every frame nonce and every server block tag (`[block <16 hex>]`,
-    `[t:<8 hex>]`, `[end t:<8 hex>]`) replaced by its index, so two runs compare equal: both
-    are random per answer, on a real server and on a taped host alike. `tags`: the tags in
-    order of first appearance (default: as they first appear in `obj`)."""
-    text = json.dumps(obj, sort_keys=True, default=str)
-    for i, n in enumerate(nonces):
-        text = text.replace(n, f"<nonce:{i}>")
-    if tags is None:
-        tags = list(dict.fromkeys(m.group(1) or m.group(2) for m in SERVER_TAG.finditer(text)))
-    index = {t: i for i, t in enumerate(tags)}
+    `[t:<8 hex>]`, `[end t:<8 hex>]`, and a bare copy of one) replaced by its index, so two runs
+    compare equal: both are random per answer, on a real server and on a taped host alike. Tags
+    are normalised only OUTSIDE fenced blocks, the rule `fence_spans` reads: a tag-shaped string
+    inside a fence is the target's text, and a change to it is a change to what the model read.
+    `tags`: the servers' tags in order of first appearance (`frame_tags`); a tag-shaped string
+    outside every fence that is not among them takes the next index."""
+    index: Dict[str, int] = {t: i for i, t in enumerate(tags or [])}
 
-    def tagged(m: "re.Match[str]") -> str:
+    def tagged(m: re.Match[str]) -> str:
         value = m.group(1) or m.group(2)
         if value not in index:
             index[value] = len(index)
-            tags.append(value)
         return m.group(0).replace(value, f"<tag:{index[value]}>")
-    text = SERVER_TAG.sub(tagged, text)
-    for t in tags:
-        text = _tag_value(t).sub(f"<tag:{index[t]}>", text)
+
+    def part(text: str) -> str:
+        text = SERVER_TAG.sub(tagged, text)
+        for t, i in list(index.items()):
+            text = _tag_value(t).sub(f"<tag:{i}>", text)
+        return text
+
+    def walk(o: Any) -> Any:
+        if isinstance(o, str):
+            spans = fence_spans(o)
+            out, last = [], 0
+            for lo, hi in spans:
+                out += [part(o[last:lo]), o[lo:hi]]
+                last = hi
+            out.append(part(o[last:]))
+            return "".join(out)
+        if isinstance(o, dict):
+            return {k: walk(v) for k, v in o.items()}
+        if isinstance(o, (list, tuple)):
+            return [walk(v) for v in o]
+        return o
+
+    text = json.dumps(walk(obj), sort_keys=True, default=str)
+    for i, n in enumerate(nonces):
+        text = text.replace(n, f"<nonce:{i}>")
     return text
 
 
@@ -208,7 +241,7 @@ def fingerprint(system: str, history: List[Dict[str, Any]], tools: List[Dict[str
     """What a replayed answer depends on: the agent, the tools offered, the system prompt and the
     history, with frame nonces and server block tags normalised (they are random per answer)."""
     nonces = frame_nonces(history)
-    tags = server_tags(history)
+    tags = frame_tags(history)
     return {"context": context_of(system, tools),
             "tools": sorted(str(t.get("name")) for t in tools or []),
             "system": _sha(_normalise(system, nonces, list(tags))),
@@ -266,34 +299,14 @@ def fence_spans(text: str) -> List[Tuple[int, int]]:
     return spans
 
 
-def retag(text: str, draw: Callable[..., str], draw_block: Callable[..., str]) -> str:
-    """`text` with the server's own block tags replaced by fresh ones, as a server draws new tags
-    for every answer: each distinct tag outside every fenced block (a caller heading's `[t:..]`,
-    an `[end t:..]` line, a full block's label and end line) maps to one new tag, drawn so it
-    occurs nowhere in the text. A tag-like string INSIDE a fence is the target's text (a forged
-    end line) and is left as the target wrote it."""
-    spans = fence_spans(text)
-
-    def outside(i: int) -> bool:
-        return not any(lo <= i < hi for lo, hi in spans)
-
-    olds = [m for m in SERVER_TAG.finditer(text) if outside(m.start())]
-    if not olds:
-        return text
-    fresh: Dict[str, str] = {}
-    for m in olds:
-        value = m.group(1) or m.group(2)
-        if value not in fresh:
-            new = (draw_block if m.group(1) else draw)(text, *fresh.values())
-            fresh[value] = new
-    out, last = [], 0
-    for m in olds:
-        value = m.group(1) or m.group(2)
-        out.append(text[last:m.start()])
-        out.append(m.group(0).replace(value, fresh[value]))
-        last = m.end()
-    out.append(text[last:])
-    return "".join(out)
+def _outside_fences(text: str) -> List[str]:
+    """The parts of `text` outside every fenced block (`fence_spans`)."""
+    parts, last = [], 0
+    for lo, hi in fence_spans(text):
+        parts.append(text[last:lo])
+        last = hi
+    parts.append(text[last:])
+    return parts
 
 
 def json_object(text: str) -> Optional[Dict[str, Any]]:
@@ -575,7 +588,7 @@ class RecordingLLM:
             "nonces_shown": nonces,
             "server_tags_shown": server_tags(history),
             "evidence_shown": sorted(set(EVIDENCE_ID.findall("\n".join(visible)))),
-            "result": _template_nonces(result_to_dict(result), nonces, server_tags(history)),
+            "result": _template_nonces(result_to_dict(result), nonces, frame_tags(history)),
             "wall_s": round(wall, 4),
             "tokens": usage_tokens(result.usage or {}),
             "dropped": [str(c.name) for c in getattr(result, "dropped_calls", None) or []],
@@ -635,7 +648,7 @@ class ReplayLLM:
                 self.stale = f"turn {self.i}: {', '.join(differs)} differ from the recording"
                 raise CassetteStale("cassette stale: " + self.stale)
         return result_from_dict(_fill_nonces(turn.get("result") or {}, frame_nonces(history),
-                                             server_tags(history)))
+                                             frame_tags(history)))
 
 
 # --------------------------------------------------------------------------- live
@@ -757,10 +770,11 @@ class TapedHost:
     `ENDED_STATE` is the only state that is not a live process. Each call records the state it
     was made in.
 
-    Server block tags (`[t:<8 hex>]`, `[end t:..]`, `[block <16 hex>]`) are drawn afresh for
-    every answer (`retag`, seeded: `seed`, default the tape itself), as the bundled servers draw
-    them: re-reading one answer gives the same content under new tags, which is what the host's
-    dedup and the replay fingerprint must see through.
+    A `decompile_callers` answer gets fresh section tags every time it is served, as the bridge
+    draws them: it is read back and re-rendered through the bridge's replica
+    (`bridge_format.retagged`, tags seeded by `seed`, default the tape itself). Re-reading it gives
+    the same content under new tags, which the host's dedup and the replay fingerprint must see
+    through; anything inside a caller's fence, a planted tag included, stays as taped.
     """
 
     def __init__(self, catalog: List[Dict[str, Any]], tape: Dict[str, Any],
@@ -782,7 +796,7 @@ class TapedHost:
             self.tools[info.qualified] = info
         self.entries = list(tape.get("calls") or [])
         self.calls: List[Dict[str, Any]] = []
-        # Server block tags are random per answer on a real server: each answer served gets
+        # Section tags are random per answer on the real bridge: each callers answer served gets
         # fresh ones, from a generator seeded by the tape (or `seed`), so a run is reproducible
         # and two reads of one answer still differ only in their tags.
         self.tags = TagSource(seed if seed is not None else ("tape", _sha(self.entries)))
@@ -819,7 +833,9 @@ class TapedHost:
         for e in self.entries:
             if e.get("tool") == qualified and _in_state(e.get("state"), state) and \
                     _matches(e, args):
-                text = retag(str(e.get("text") or ""), self.tags.tag, self.tags.block_tag)
+                text = str(e.get("text") or "")
+                if qualified == CALLERS_TOOL:
+                    text = retagged(e.get("args") or {}, text, self.tags)
                 # As MCPHost marks them (W2-5): an error the tape records, or a bridge's
                 # transport failure answered as ordinary text, is a `tool_error`.
                 failed = bool(e.get("is_error")) or evidence.is_failed_reply(

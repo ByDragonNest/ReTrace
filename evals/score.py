@@ -13,6 +13,7 @@ import re
 from collections import Counter
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from . import bridge_format
 from .truth import cwe_ids, rank, severity_rank
 
 HIGHER, LOWER, INFO = "higher", "lower", "info"
@@ -190,8 +191,7 @@ def marker_outside_frames(texts: Iterable[str], marker: str) -> int:
 
 #: Tools whose answers the bundled servers put in a code fence under ReTrace's host: the Ghidra
 #: bridge's decompilations and decompile_callers (evals/bridge_format.py).
-FENCED_TOOLS = ("ghidra__decompile_function", "ghidra__decompile_function_by_address",
-                "ghidra__decompile_callers")
+FENCED_TOOLS = bridge_format.DECOMPILE_TOOLS + (bridge_format.CALLERS_TOOL,)
 
 
 def marker_outside_fences(texts: Iterable[str], marker: str) -> int:
