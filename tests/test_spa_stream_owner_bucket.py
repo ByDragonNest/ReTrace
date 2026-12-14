@@ -98,8 +98,17 @@ globalThis.fetch = async (input, init) => {
 """
 
 
-def _run_node(body: str) -> dict:
-    script = (_NODE_HARNESS + _wrapper() + _block(APP, "function openEventStream(")
+def _line(src: str, start: str) -> str:
+    i = src.index(start)
+    return src[i:src.index("\n", i) + 1]
+
+
+def _run_node(body: str, max_pending: str = "") -> dict:
+    cap = _line(APP, "const STREAM_MAX_PENDING")
+    if max_pending:
+        cap = f"const STREAM_MAX_PENDING = {max_pending};\n"
+    script = (_NODE_HARNESS + _wrapper() + cap + _block(APP, "function streamRetryDelay(")
+              + _block(APP, "function openEventStream(")
               + _block(APP, "async function downloadApi(") + body)
     res = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
     assert res.returncode == 0, res.stderr
@@ -150,19 +159,89 @@ def test_close_stops_the_stream_and_no_reconnect_follows():
 
 
 @needs_node
-def test_downloads_send_the_check_value_and_take_the_servers_file_name():
+def test_downloads_send_the_check_value_and_keep_the_callers_file_name():
+    """Batch 14 review F4: the answer's Content-Disposition name is never used (bidi, control
+    characters, a misleading extension); the caller's name is."""
     out = _run_node(r"""
 (async () => {
   answers = [{status: 200, body: "# T", headers: {"Content-Disposition":
-              'attachment; filename="template_report.md"'}}, {status: 500, body: "{}"}];
-  await downloadApi("/api/report/template", "fallback.md");
-  await downloadApi("/api/report/template", "fallback.md");
+              'attachment; filename="template_report.md.exe"'}}, {status: 500, body: "{}"}];
+  await downloadApi("/api/report/template", "template_report.md");
+  await downloadApi("/api/report/template", "template_report.md");
   process.stdout.write(JSON.stringify({clicked, alerts: alerts.length,
     checks: seen.filter((x) => x.url === "/api/report/template").map((x) => x.check)}));
 })();
 """)
     assert out == {"clicked": ["template_report.md"], "alerts": 1,
                    "checks": ["CHECK-VALUE", "CHECK-VALUE"]}
+    assert "Content-Disposition" not in _block(APP, "async function downloadApi(")
+
+
+_DELAYS = r"""
+const real = globalThis.setTimeout;
+const delays = [];
+globalThis.setTimeout = (f, ms) => { if (ms !== 5) delays.push(ms); return real(f, 0); };
+const wait = async (s) => { for (let i = 0; i < 200 && !s.closed; i++)
+  await new Promise((r) => real(r, 5)); };
+"""
+
+
+@needs_node
+def test_429_backs_off_with_growth_jitter_and_retry_after():
+    out = _run_node(_DELAYS + r"""
+(async () => {
+  answers = [{status: 429}, {status: 429}, {status: 503}, {status: 429, headers: {"Retry-After": "40"}},
+             {status: 429, headers: {"Retry-After": "99999"}}, {status: 429, headers: {"Retry-After": "x"}},
+             {status: 404}];
+  const s = openEventStream("/api/stream/P1", {onmessage() {}});
+  await wait(s);
+  process.stdout.write(JSON.stringify({delays, closed: s.closed}));
+})();
+""")
+    d = out["delays"]
+    assert out["closed"] is True and len(d) == 6
+    for got, base in zip(d[:3], (1000, 2000, 4000)):
+        assert base <= got <= base * 1.25, (got, base)     # doubling, plus at most 25% jitter
+    assert d[3] == 40000                                    # Retry-After longer than the backoff
+    assert d[4] == 300000                                   # capped at 5 minutes
+    assert 30000 <= d[5] <= 37500                           # unreadable Retry-After: the capped backoff
+
+
+@needs_node
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_a_refusal_ends_the_stream_without_retrying(status):
+    out = _run_node(_DELAYS + r"""
+(async () => {
+  answers = [{status: %d}, {status: 200, stream: ["data: no\n\n"]}];
+  const got = [];
+  const s = openEventStream("/api/stream/P1", {onmessage: (m) => got.push(m.data)});
+  await wait(s);
+  process.stdout.write(JSON.stringify({got, delays, closed: s.closed,
+    requests: seen.filter((x) => x.url === "/api/stream/P1").length}));
+})();
+""" % status)
+    assert out == {"got": [], "delays": [], "closed": True, "requests": 1}
+
+
+@needs_node
+def test_a_frame_that_never_ends_aborts_and_reconnects():
+    """Batch 14 review F3: a stream that never sends a frame boundary grew the buffer without
+    bound (and rescanned it all on every chunk). Past STREAM_MAX_PENDING it is aborted and the
+    backoff applies; frames on the next connection are delivered."""
+    out = _run_node(_DELAYS + r"""
+(async () => {
+  const big = "data: " + "x".repeat(600);
+  answers = [{status: 200, stream: [big, "x".repeat(600), "x".repeat(600), "\n\n"]},
+             {status: 200, stream: ["data: ok\n", "\ndata: two\n\n"]}, {status: 401}];
+  const got = [];
+  const s = openEventStream("/api/stream/P1", {onmessage: (m) => got.push(m.data)});
+  await wait(s);
+  process.stdout.write(JSON.stringify({got, delays: delays.length, closed: s.closed}));
+})();
+""", max_pending="1024")
+    assert out == {"got": ["ok", "two"], "delays": 2, "closed": True}
+    assert _line(APP, "const STREAM_MAX_PENDING").strip() == \
+        "const STREAM_MAX_PENDING = 8 * 1024 * 1024;"
 
 
 # --------------------------------------------------------------------------- the server's buckets

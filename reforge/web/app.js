@@ -727,8 +727,21 @@ async function resyncTurnState(id){
  *
  * Same contract as EventSource for its callers: `onmessage({data})` per event, `onopen()` on the
  * first connection and on every reconnect, `close()`. A dropped connection or a 5xx/429 is
- * retried with backoff (1 s doubling to 30 s); 401, 403 and 404 end the stream, as EventSource
- * ends on any non-200 answer (the fetch wrapper shows the sign-in banner for 401). */
+ * retried with backoff (1 s doubling to 30 s, plus up to 25% jitter; a 429's `Retry-After`, in
+ * seconds and at most 5 minutes, when longer); 401, 403 and 404 end the stream, as EventSource
+ * ends on any non-200 answer (the fetch wrapper shows the sign-in banner for 401). The frame
+ * boundary is searched only in what arrived since the last search, and more than
+ * STREAM_MAX_PENDING characters without one aborts the connection (then the backoff): a server
+ * or proxy that never ends a frame cannot grow the buffer without bound. */
+const STREAM_MAX_PENDING = 8 * 1024 * 1024;
+function streamRetryDelay(base, status, retryAfter){
+  let wait = base + Math.floor(Math.random() * base * 0.25);
+  if(status === 429 && retryAfter){
+    const secs = Number(retryAfter);
+    if(Number.isFinite(secs) && secs > 0) wait = Math.max(wait, Math.min(secs, 300) * 1000);
+  }
+  return wait;
+}
 function openEventStream(url, handlers){
   const ctl = {closed: false, _abort: null,
     close(){ this.closed = true; if(this._abort) try{ this._abort.abort(); }catch(e){} }};
@@ -745,30 +758,37 @@ function openEventStream(url, handlers){
     while(!ctl.closed){
       const ac = (typeof AbortController === "function") ? new AbortController() : null;
       ctl._abort = ac;
-      let status = 0;
+      let status = 0, retryAfter = "";
       try{
         const r = await fetch(url, {headers: {"Accept": "text/event-stream"}, cache: "no-store",
                                     signal: ac ? ac.signal : undefined});
         status = r.status;
+        retryAfter = (r.headers && r.headers.get("Retry-After")) || "";
         if(r.ok && r.body && !ctl.closed){
           delay = 1000;
           if(handlers.onopen) try{ handlers.onopen(); }catch(e){}
           const reader = r.body.getReader();
           const dec = new TextDecoder();
-          let buf = "";
+          let buf = "", scanned = 0;
           for(;;){
             const {value, done} = await reader.read();
             if(done || ctl.closed) break;
             buf += dec.decode(value, {stream: true}).replace(/\r\n/g, "\n");
             let i;
-            while((i = buf.indexOf("\n\n")) !== -1){ dispatch(buf.slice(0, i)); buf = buf.slice(i + 2); }
+            // From one before the old end: a boundary may straddle two chunks.
+            while((i = buf.indexOf("\n\n", Math.max(0, scanned - 1))) !== -1){
+              dispatch(buf.slice(0, i)); buf = buf.slice(i + 2); scanned = 0;
+            }
+            scanned = buf.length;
+            if(buf.length > STREAM_MAX_PENDING){ status = -1; break; }   // no frame end: abort
           }
-          if(!ctl.closed) try{ reader.cancel(); }catch(e){}
+          try{ reader.cancel(); }catch(e){}
+          if(status === -1 && ac) try{ ac.abort(); }catch(e){}
         }
       }catch(e){ /* no answer, or the stream broke: retried below */ }
       if(ctl.closed) return;
       if(status === 401 || status === 403 || status === 404){ ctl.closed = true; return; }
-      await new Promise((res) => setTimeout(res, delay));
+      await new Promise((res) => setTimeout(res, streamRetryDelay(delay, status, retryAfter)));
       delay = Math.min(delay * 2, 30000);
     }
   })();
@@ -1913,16 +1933,15 @@ async function exportGraphArtifact(kind){
 }
 /* Download an API GET answer as a file, through the wrapped `fetch` so the request carries this
    tab's session check value. `window.open(url)` sent none: over plain HTTP on a LAN address it
-   drew from the foreign rate bucket a hostile page can spend (see openEventStream). The file name
-   is the server's (Content-Disposition), else `name`. */
+   drew from the foreign rate bucket a hostile page can spend (see openEventStream). The file is
+   always saved as `name`, the caller's: a name taken from the answer could carry bidi or control
+   characters or a misleading extension. */
 async function downloadApi(path, name){
   try{
     const r=await fetch(path);
     if(!r.ok){ alert("Download failed."); return; }
-    const cd=r.headers.get("Content-Disposition")||"";
-    const m=/filename="?([^";]+)"?/i.exec(cd);
     const blob=await r.blob(); const url=URL.createObjectURL(blob);
-    const a=document.createElement("a"); a.href=url; a.download=(m&&m[1])||name;
+    const a=document.createElement("a"); a.href=url; a.download=name;
     document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
   }catch(e){ alert("Network error during the download."); }
 }

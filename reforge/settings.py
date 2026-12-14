@@ -323,7 +323,9 @@ class Settings(BaseModel):
                     "for up to this long after the last fetch that saw it: revoking an already "
                     "cached key needs a refetch, and this is how soon one happens. 30 to 3600; "
                     "the default 300 (5 minutes). Lower it when a withdrawn key must stop "
-                    "working sooner; each issuer's set is then fetched once per this interval. "
+                    "working sooner; each issuer's set is then fetched once per this interval, "
+                    "and bearer authentication survives an identity-provider outage only as "
+                    "long as the cached set (503 after it expires). "
                     "An unreadable value falls back to 30, the shortest window.")
 
     # ---- browser-facing request policy -----------------------------------------------------

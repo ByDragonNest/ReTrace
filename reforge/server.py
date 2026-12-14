@@ -1852,6 +1852,14 @@ async def _auth_guard(request: Request, call_next):
                         "harness token file; `retrace harness-token` prints where it is), not "
                         "the analyst's token or loopback trust.", 401),
             status_code=401)
+    if admitted == _auth.HELLO:
+        # GET /api/auth/hello: no credential, no identity resolved (an identity provider is not
+        # consulted for it); the handler answers a proof of the token and nothing else. Counted
+        # by the rate limit like any unauthenticated request (`_request_policy` runs first).
+        from .identity import ANONYMOUS
+
+        request.state.principal = ANONYMOUS
+        return await call_next(request)
     if admitted == _auth.HARNESS:
         from .identity import HARNESS
 
@@ -4693,6 +4701,28 @@ async def new_sign_in_code(request: Request):
                             method=getattr(actor, "auth_method", ""))
     return JSONResponse({"url": _auth.sign_in_url(code, *_served_address()),
                          "expires_in_s": _auth.LOGIN_TTL_S},
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/auth/hello")
+async def auth_hello(n: str = ""):
+    """Prove to `retrace rotate-token --live` that this server holds the access token, before
+    the CLI sends it (batch 14 review: whatever listens on the loopback port, e.g. another local
+    user's process while ReTrace is stopped, must never receive the token).
+
+    Answers `auth.hello_proof(token, n)` for a lowercase hex nonce of 32 to 64 characters. The
+    door admits this one GET without a credential (`auth.HELLO`); the rate limit counts it like
+    any unauthenticated request. The proof is domain-separated (`retrace-hello-v1`) from the
+    sign-in codes, so it opens nothing; it reveals no more about the token than any HMAC under a
+    256-bit key. Not audited (anyone may ask). With authentication off there is no token: 409.
+    """
+    if not isinstance(n, str) or not _auth.HELLO_NONCE_RE.fullmatch(n):
+        raise APIError("bad_nonce", "n must be 32 to 64 lowercase hex characters.", status=400)
+    key = config.AUTH_TOKEN or ""
+    if not config.AUTH_REQUIRED or not key:
+        raise APIError("auth_disabled", "Authentication is off: there is no access token.",
+                       status=409)
+    return JSONResponse({"proof": _auth.hello_proof(key, n), "context": "retrace-hello-v1"},
                         headers={"Cache-Control": "no-store"})
 
 

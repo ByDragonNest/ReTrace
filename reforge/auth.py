@@ -21,6 +21,7 @@ Three credentials exist besides loopback trust (owner decision Q1):
 """
 import hashlib
 import hmac
+import re
 import secrets
 import threading
 import time
@@ -36,6 +37,16 @@ TOKEN = "token"                  # the analyst's access token (X-Reforge-Token h
 SESSION = "session"              # a live browser session (cookie)
 HARNESS = "harness"              # the harness token
 LOOPBACK_TRUST = "loopback"      # no valid credential; a loopback client with loopback trusted
+HELLO = "hello"                  # GET /api/auth/hello: the server's proof of the token, no
+                                 # credential needed (`hello_proof`)
+
+#: The one API path the door opens without a credential (GET only): `retrace rotate-token
+#: --live` asks it to prove, before the CLI sends the access token, that the peer on the port
+#: holds that token. Its answer is `hello_proof`, useless for anything else.
+HELLO_PATH = "/api/auth/hello"
+#: The hello nonce: lowercase hex, 32 to 64 characters (128 to 256 bits).
+HELLO_NONCE_RE = re.compile(r"[0-9a-f]{32,64}")
+_HELLO_CONTEXT = b"retrace-hello-v1"
 
 
 def _same(provided: str, expected: str) -> bool:
@@ -63,6 +74,8 @@ def admitted_by(path: str, method: str, client_host: str, *,
         return PUBLIC_PATH
     if method == "OPTIONS":
         return PUBLIC_PATH
+    if path == HELLO_PATH and method == "GET":
+        return HELLO
     if harness_token and _same(token_provided, harness_token):
         return HARNESS
     if not auth_required:
@@ -94,6 +107,19 @@ class SignInCodesExhausted(RuntimeError):
 
 def _ms(seconds: float) -> int:
     return int(seconds * 1000)
+
+
+def hello_proof(key: str, nonce: str) -> str:
+    """HMAC-SHA256(access token, "retrace-hello-v1|" + nonce), hex. What a running ReTrace
+    answers on `GET /api/auth/hello?n=<nonce>` so `retrace rotate-token --live` can tell it from a
+    process squatting the port before sending the token. Anyone may ask, so it is an oracle for
+    this one context only: domain-separated from the sign-in codes (`retrace-login-v2|...`), which
+    are the only other MAC keyed with the token, and the nonce is hex only, so no message of one
+    context can be a message of the other."""
+    if not key or not HELLO_NONCE_RE.fullmatch(nonce or ""):
+        raise ValueError("a hello proof needs an access token and a hex nonce")
+    msg = _HELLO_CONTEXT + b"|" + nonce.encode("ascii")
+    return hmac.new(key.encode("utf-8"), msg, hashlib.sha256).hexdigest()
 
 
 def _login_mac(key: str, expires_ms: int, nonce: str) -> str:
