@@ -783,7 +783,8 @@ class TapedHost:
     bridge's or the plugin's words for no references or no match), rendered then, so it echoes
     what the model sent. It answers only when the rest of the tape makes the miss true (`_miss`):
     a name or address the tape's function list holds, a search or string query its listings
-    match, callers of a function its references show called, or an address inside the entry's
+    match, callers of a function its references show called, references to or callers of a
+    function its decompilations call (`_called_in_tape`), or an address inside the entry's
     `outside` range is not a miss, and falls through to the next entry (in the end a tape miss):
     the tape does not hold that answer, and saying Ghidra has nothing would be untrue.
     """
@@ -884,6 +885,22 @@ class TapedHost:
         e = self._entry(qualified, {}, state)
         return None if e is None or e.get("miss") else str(e.get("text") or "")
 
+    def _called_in_tape(self, name: str) -> bool:
+        """Whether a taped decompilation calls `name` (`name(` in a function's body, past its
+        signature): then the tape knows a reference to it, and a catch-all "no references" for
+        it would be the author's word against the tape's own code. Carriers are not code."""
+        if not name:
+            return False
+        call = re.compile(r"(?<![\w$:.])" + re.escape(name) + r"\s*\(")
+        for e in self.entries:
+            if e.get("tool") not in _bf.DECOMPILE_TOOLS or e.get("miss") or e.get("carrier"):
+                continue
+            text = str(e.get("text") or "")
+            body = text[text.find("{") + 1:] if "{" in text else ""
+            if call.search(body):
+                return True
+        return False
+
     def _miss(self, e: Dict[str, Any], qualified: str, args: Dict[str, Any],
               state: Optional[str]) -> Optional[Tuple[str, bool]]:
         """(text, is_error) of a `miss: true` entry for these arguments, or None when the tape
@@ -912,12 +929,18 @@ class TapedHost:
             want = str(args.get("substring") or "").lower()
             if strings is None or any(want in s.lower() for s in strings):
                 return None
+        elif qualified == "ghidra__get_function_xrefs":
+            if self._called_in_tape(str(args.get("name") or "")):
+                return None
         elif qualified == CALLERS_TOOL:
             # decompile_callers reads function_xrefs: what the tape answers there decides.
             refs = self._entry("ghidra__get_function_xrefs", {"name": args.get("name")}, state)
             if refs is None:
                 return None
-            if not refs.get("miss"):
+            if refs.get("miss"):
+                if self._called_in_tape(str(args.get("name") or "")):
+                    return None
+            else:
                 sites, skipped = _bf.parse_xrefs(str(args.get("name") or ""),
                                                  str(refs.get("text") or ""))
                 if sites:

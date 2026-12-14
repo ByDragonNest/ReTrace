@@ -816,10 +816,13 @@ def _record_text(rec: Mapping[str, Any], ctx: Context) -> Tuple[str, bool]:
     # a truncation notice, wherever it sits (a compact cut note in the middle of an answer, a
     # capped list's marker, the host's ceiling): "12000-character ceiling" is not 0x12000.
     body = _ev.without_cut_notices(_ev.unwrap_server_block(body))
-    if complete and _ev.is_empty_answer(body):
-        # "No references found to function: X", "(no output)": the call found nothing, and the
-        # only name or address the record holds (in its text, its summary, its location) is the
-        # one the model asked about. It grounds nothing (batch 16).
+    if complete and _ev.is_empty_answer(body, server=_ev.server_of(rec), tool=_ev.tool_of(rec),
+                                        location=loc):
+        # "No references found to function: X" (exactly, X the record's own argument), "(no
+        # output)": the call found nothing, and the only name or address the record holds (in
+        # its text, its summary, its location) is the one the model asked about. It grounds
+        # nothing (batch 16). A record without an excerpt is not one: its summary and location
+        # are what it holds.
         return "", True
     return (head + "\n" + body)[:MAX_TEXT + 1000], complete
 

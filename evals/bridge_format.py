@@ -42,6 +42,9 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+#: The text ReTrace's host reads for an MCP result with no content (`MCPHost._flatten`).
+from reforge.evidence import NO_OUTPUT
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SERVERS = REPO_ROOT / "servers"
 BRIDGE = SERVERS / "bridge_mcp_ghidra.py"
@@ -92,7 +95,7 @@ def _default(path: Path, function: str, arg: str) -> Any:
         if isinstance(node, ast.FunctionDef) and node.name == function:
             args = node.args.args
             defaults = dict(zip([a.arg for a in args[len(args) - len(node.args.defaults):]],
-                                node.args.defaults))
+                                node.args.defaults, strict=True))
             if arg in defaults:
                 return ast.literal_eval(defaults[arg])
     raise FormatError(f"{path.name}: {function} has no default for {arg}")
@@ -362,8 +365,6 @@ _MISS_ARG = {"ghidra__decompile_function": "name",
 _PAGES = {"ghidra__get_xrefs_to": {"limit": (1, 500), "offset": (0, 10_000_000)},
           "ghidra__decompile_callers": {"limit": (1, 20), "offset": (0, 10_000_000)},
           "ghidra__string_uses": {"limit": (1, 100), "offset": (0, 10_000_000)}}
-#: The text ReTrace's host reads for an MCP result with no content (`MCPHost._flatten`).
-NO_OUTPUT = "(no output)"
 
 
 def _source_values(path: Path) -> Dict[str, Any]:
@@ -382,7 +383,7 @@ def _source_values(path: Path) -> Dict[str, Any]:
         if isinstance(node, ast.Set):
             return {value(e) for e in node.elts}
         if isinstance(node, ast.Dict):
-            return {value(k): value(v) for k, v in zip(node.keys, node.values)}
+            return {value(k): value(v) for k, v in zip(node.keys, node.values, strict=True)}
         if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
                 and node.func.id == "frozenset" and len(node.args) == 1 and not node.keywords):
             return frozenset(value(node.args[0]))

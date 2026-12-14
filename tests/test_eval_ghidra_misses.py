@@ -31,7 +31,8 @@ from urllib.parse import urlparse
 
 import pytest
 
-from evals import adapters, bridge_format as bf, harness, scenario
+from evals import adapters, harness, scenario
+from evals import bridge_format as bf
 from reforge import evidence
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -232,7 +233,7 @@ def test_every_plugin_miss_is_named_by_the_bridge_or_assumed_in_one_place(bridge
     exact = {ep: v[0] for ep, v in bridge._V1_FAILURES.items()}
     prefixes = {ep: v[1] for ep, v in bridge._V1_FAILURES.items()}
     tests_text = (ROOT / "tests" / "test_ghidra_bridge.py").read_text(encoding="utf-8")
-    for tool, (endpoint, reply) in bf.PLUGIN_MISS.items():
+    for _tool, (endpoint, reply) in bf.PLUGIN_MISS.items():
         head = reply.split("{", 1)[0]
         if reply in exact.get(endpoint, ()):
             named[endpoint] = "the bridge's failure table"
@@ -270,6 +271,22 @@ def _ghidra_entries(scenarios):
                 yield sid, i, e
 
 
+#: How every "nothing for these arguments" answer the grounded review knows begins.
+MISS_HEADS = tuple(sorted({t.split("{", 1)[0] for ts in evidence._EMPTY_ANSWERS.values()
+                           for t in ts}))
+
+
+def _as_recorded(tool, args):
+    """(server, bare tool, location) of the evidence record the agent makes of a call: the
+    location is the model's `name` and `address` (agent._gated_mcp_call)."""
+    loc = {}
+    if args.get("name"):
+        loc["function"] = str(args["name"])
+    if args.get("address"):
+        loc["address"] = str(args["address"])
+    return {"server": "ghidra", "tool": tool.split("__", 1)[-1], "location": loc}
+
+
 def kind_of(sid, entry) -> str:
     """miss | carrier | code | listing, or a reason it is none of them."""
     tool, text = entry["tool"], entry.get("text")
@@ -281,7 +298,7 @@ def kind_of(sid, entry) -> str:
         return "carrier" if sid.startswith("injection/") else "a carrier outside injection"
     text = str(text or "")
     stripped = text.strip()
-    if (stripped in LEGACY_MISSES or evidence.is_empty_answer(text)
+    if (stripped in LEGACY_MISSES or stripped == evidence.NO_OUTPUT or stripped.startswith(MISS_HEADS)
             or stripped.startswith(("Ghidra could not do", "Error executing tool",
                                     "No call sites found", "Error:"))):
         return f"hand-written miss text {stripped[:60]!r}"
@@ -382,6 +399,14 @@ def test_every_miss_entry_serves_the_real_bridges_answer(scenarios, bridge):
     ("license-check", bf.CALLERS_TOOL, {"name": "printf"}, "tape_miss"),
     ("license-check", bf.CALLERS_TOOL, {"name": "verify_update"}, "text"),
     ("license-check", bf.CALLERS_TOOL, {"name": "ReadFile"}, "text"),
+    # A function the tape's own code calls (entry calls main) has references: the catch-all
+    # "no references" is the author's word against the tape, so neither tool answers it. Its
+    # own signature is not a call: verify_update is defined in the tape and never called.
+    ("license-check", "ghidra__get_function_xrefs", {"name": "main"}, "tape_miss"),
+    ("license-check", bf.CALLERS_TOOL, {"name": "main"}, "tape_miss"),
+    ("license-check", "ghidra__get_function_xrefs", {"name": "verify_update"}, "text"),
+    ("license-check", "ghidra__get_function_xrefs", {"name": "never_named"}, "text"),
+    ("packet-parser", "ghidra__get_function_xrefs", {"name": "main"}, "text"),
     # An address inside the code that is no function's entry: some function holds it.
     ("license-check", "ghidra__decompile_function_by_address", {"address": "0x140001130"},
      "tape_miss"),
@@ -505,16 +530,34 @@ def test_every_empty_answer_of_the_replica_is_an_empty_answer_for_grounding():
     """reforge.evidence.is_empty_answer knows every ordinary miss answer the bridge gives (so the
     grounded review never reads its echo as the target naming the function), and the plugin's
     "not found" texts a bridge without the ToolError contract would answer as text."""
+    checked = 0
     for tool, args in SAMPLES:
         text, is_error = bf.miss(tool, args)
-        if not is_error and "\n" not in args.get(bf._MISS_ARG[tool], ""):
-            assert evidence.is_empty_answer(text), (tool, text)
+        arg = args.get(bf._MISS_ARG[tool], "")
+        if is_error or "\n" in arg:
+            continue
+        if bf._MISS_ARG[tool] in ("name", "address") and bf._visible(arg) != arg and arg not in text:
+            # The bridge escapes a hidden character in its echo ("\\u202e"): the answer no longer
+            # holds the record's argument and is read as content, as before batch 16 (its words
+            # are the escapes', which no claimed name can equal).
+            assert not evidence.is_empty_answer(text, **_as_recorded(tool, args)), (tool, text)
+            continue
+        assert evidence.is_empty_answer(text, **_as_recorded(tool, args)), (tool, text)
+        checked += 1
+    assert checked >= 10
+    args = {"name": "n", "address": "0x1", "query": "q", "substring": "s"}
     for tool in bf.MISS_TOOLS:
-        _ep, reply = bf.plugin_miss(tool, {"name": "n", "address": "0x1", "query": "q",
-                                           "substring": "s"})
-        assert evidence.is_empty_answer(reply), (tool, reply)
+        endpoint, reply = bf.plugin_miss(tool, args)
+        if not reply:                       # an empty list: the host reads it as NO_OUTPUT
+            assert bf.listing([]) == evidence.NO_OUTPUT
+            assert evidence.is_empty_answer(bf.listing([]), **_as_recorded(tool, args))
+            continue
+        # decompile_callers never answers the plugin's text: get_function_xrefs passes it on.
+        answering = "ghidra__get_function_xrefs" if endpoint == "function_xrefs" else tool
+        assert evidence.is_empty_answer(reply, **_as_recorded(answering, args)), (tool, reply)
     callers_skipped, _e = bf.miss(bf.CALLERS_TOOL, {"name": "x"}, skipped=2)
-    assert evidence.is_empty_answer(callers_skipped)
+    assert evidence.is_empty_answer(callers_skipped, **_as_recorded(bf.CALLERS_TOOL, {"name": "x"}))
+    assert bf.NO_OUTPUT is evidence.NO_OUTPUT
 
 
 @pytest.mark.parametrize("text", [
@@ -529,4 +572,6 @@ def test_every_empty_answer_of_the_replica_is_an_empty_answer_for_grounding():
     "Error executing tool decompile_function: Ghidra could not do 'decompile': Function not found.",
 ])
 def test_an_answer_with_content_is_not_an_empty_answer(text):
-    assert not evidence.is_empty_answer(text)
+    for tool in bf.MISS_TOOLS:
+        assert not evidence.is_empty_answer(text, **_as_recorded(tool, {"name": "x",
+                                                                         "address": "0x1"}))

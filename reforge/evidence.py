@@ -12,10 +12,11 @@ Provenance (ADR 0007). Every record says who produced it:
 Admission reads provenance only from these records, never from what a finding says about itself.
 A record without `produced_by` (stored before ADR 0007) is treated as not host-produced.
 """
+import functools
 import hashlib
 import itertools
 import re
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 
 EXCERPT_CAP = 1500
 VALID_SOURCES = {"ghidra", "x64dbg", "tshark", "procmon",
@@ -84,43 +85,77 @@ def is_failed_reply(server: str, text: str) -> bool:
 
 #: What ReTrace's host reads of a call that returned no content at all (`MCPHost._flatten`).
 NO_OUTPUT = "(no output)"
+_CALLERS_HINT = ". Check the name with search_functions_by_name or list_imports."
 #: The Ghidra bridge's answers that say Ghidra has nothing for the arguments (batch 16), as the
 #: bundled bridge returns them (servers/bridge_mcp_ghidra.py: decompile_callers, string_uses),
 #: as it passes the GhidraMCP 1.x plugin's empty results through (function_xrefs,
 #: searchFunctions), and the plugin's "not found" failures a bridge without the ToolError
-#: contract answers as text. Each echoes the argument it was called with and nothing else:
-#: (prefix, suffix) of the whole answer.
-_EMPTY_ANSWERS = (
-    ("Function not found", None),
-    ("No function found at or containing address ", ""),
-    ("No function found at address ", ""),
-    ("No references found to function: ", ""),
-    ("No functions matching '", "'"),
-    ("No strings containing '", "'."),
-    ("No call sites found for '",
-     " Check the name with search_functions_by_name or list_imports."),
-)
+#: contract answers as text. Per bare tool name: whole single-line answers, `{function}` and
+#: `{address}` the record's own argument (its location, the model's `name` / `address`),
+#: `{skipped}` a count, `{echo}` an argument the record does not keep (a search query or
+#: substring: the agent stores only `name` and `address` as the location).
+_EMPTY_ANSWERS: Dict[str, Tuple[str, ...]] = {
+    "decompile_function": ("Function not found",),
+    "decompile_function_by_address": ("No function found at or containing address {address}",
+                                      "No function found at address {address}"),
+    "disassemble_function": ("No function found at or containing address {address}",
+                             "No function found at address {address}"),
+    "get_function_xrefs": ("No references found to function: {function}",),
+    "decompile_callers": ("No call sites found for '{function}'" + _CALLERS_HINT,
+                          "No call sites found for '{function}' ({skipped} non-call references "
+                          "skipped)" + _CALLERS_HINT),
+    "search_functions_by_name": ("No functions matching '{echo}'",),
+    "string_uses": ("No strings containing '{echo}'.",),
+}
+_EMPTY_FIELD = re.compile(r"\{(function|address|skipped|echo)\}")
 
 
-def is_empty_answer(text: str) -> bool:
-    """Whether `text`, in full, is an answer that says the tool found nothing: no output at
-    all, or one of the Ghidra bridge's "nothing for these arguments" answers (`_EMPTY_ANSWERS`).
+@functools.cache
+def _empty_template(template: str) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+    """(literal pieces, field names) of an `_EMPTY_ANSWERS` template, split once."""
+    parts = _EMPTY_FIELD.split(template)
+    return tuple(parts[0::2]), tuple(parts[1::2])
+
+
+def _matches_empty(s: str, template: str, location: Mapping[str, Any]) -> bool:
+    pieces, fields = _empty_template(template)
+    pattern = re.escape(pieces[0])
+    for field, piece in zip(fields, pieces[1:], strict=True):
+        if field in ("function", "address"):
+            value = str(location.get(field) or "")
+            if not value:
+                return False                     # no argument to compare the echo against
+            pattern += re.escape(value)
+        elif field == "skipped":
+            pattern += r"[0-9]{1,9}"
+        else:
+            pattern += r"[^\n]{1,512}"            # the bridge caps a query at 512, a substring at 200
+        pattern += re.escape(piece)
+    return re.fullmatch(pattern, s) is not None
+
+
+def is_empty_answer(text: str, *, server: str = "", tool: str = "",
+                    location: Optional[Mapping[str, Any]] = None) -> bool:
+    """Whether `text`, in full, is an answer that says the call found nothing: the host's
+    NO_OUTPUT (any server), or, for a Ghidra record (`server` "ghidra", bare `tool` name), one
+    of the bridge's "nothing for these arguments" answers in `_EMPTY_ANSWERS`, matched exactly:
+    one line, the echoed name or address equal to the record's own argument (`location`).
 
     Such an answer is a result (the call worked, and "no references" can support a rejection),
     but the only name or address in it is the one the model asked about: the grounded review
     must not read it as the target naming that function (`engine.grounding.record_facts`), or
-    "No references found to function: X" would ground a claim about X. Linear: a strip and
-    prefix/suffix checks."""
+    "No references found to function: X" would ground a claim about X. Anything else, a
+    second line, another server, another name, is content and grounds as before: a target's
+    own text that starts like a miss must not strip a record of what it holds. Empty text is
+    not an answer of either kind (a record without an excerpt keeps its summary and location).
+    Linear: a strip and at most two anchored matches per tool."""
     s = (text or "").strip()
-    if not s or s == NO_OUTPUT:
+    if s == NO_OUTPUT:
         return True
-    for prefix, suffix in _EMPTY_ANSWERS:
-        if suffix is None:
-            if s == prefix:
-                return True
-        elif s.startswith(prefix) and s.endswith(suffix) and len(s) > len(prefix):
-            return True
-    return False
+    if server != "ghidra" or not s or "\n" in s:
+        return False
+    loc = location if isinstance(location, Mapping) else {}
+    return any(_matches_empty(s, t, loc) for t in _EMPTY_ANSWERS.get(tool, ()))
 
 
 def _as_json(text: str) -> Optional[Dict[str, Any]]:

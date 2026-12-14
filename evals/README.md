@@ -132,7 +132,9 @@ falls through to a tape miss, because "Ghidra has nothing" would be untrue: `dec
 of a name the tape's function list holds, a search or `string_uses` query its function or string
 list matches, `decompile_callers` of a function whose taped references include a call (callers
 follow the references, as in the bridge; a function taken only by pointer gets the bridge's "N
-non-call references skipped"), and an address inside the entry's `outside: [lo, hi]` (the code
+non-call references skipped"), `get_function_xrefs` and `decompile_callers` of a function a taped
+decompilation calls (`name(` past the signature: license-check's `entry` calls `main`, so "no
+references to main" would be the author's word against the tape's own code), and an address inside the entry's `outside: [lo, hi]` (the code
 the tape describes, where an address that is no function's entry belongs to some function).
 `get_xrefs_to` has no catch-all in the hand-written tapes any more: strings, globals and functions
 there are referenced, and an empty answer for them would be untrue. Answers from a 2.x plugin
@@ -748,7 +750,12 @@ left as committed.
   grounded review read that echo (and the record's location, the same name) as the target naming
   X: on a target with a complete symbol table a function that does not exist passed
   `function_known` when the finding cited the empty answer, and `evidence_relevant` passed on
-  any empty answer about the claimed name or address. No committed run cites one.
+  any empty answer about the claimed name or address. No committed run cites one. Only the
+  exact answer counts: a Ghidra record, one line, the echoed name or address equal to the
+  record's own argument (the host's `(no output)` on any server). A second line, another server
+  (an x64dbg log whose first line the debuggee prints) or another name is content, and a record
+  with no excerpt keeps its summary and location (static-analysis evidence). A name the bridge
+  escapes (a hidden character) no longer matches its echo and is read as content, as before.
 - Not covered: the hand-written tapes' listing answers (function and import lists, references,
   string searches) are the tape authors' text, partly in shapes the bridge does not print (`name
   @ addr` in a function list, `X from DLL` imports, `[CALL]` reference types, their own
