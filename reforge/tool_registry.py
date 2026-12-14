@@ -304,6 +304,13 @@ def _text_words(text: str) -> set:
     return out
 
 
+#: Words that name a name segment in a brief though they share no form with it, per segment
+#: (`_Words.names_one_of`, which `team._brief_keeps` reads): "Minimise the corpus" and "Shrink
+#: the crash corpus" ask for fuzz's `corpus_minimize`. Only the brief's object test reads them;
+#: search ranking does not.
+SEGMENT_SYNONYMS = {"minimize": frozenset({"minimise", "shrink", "reduce"})}
+
+
 class _Words:
     """A tool's searchable words, computed once per catalogue (`ToolRegistry.rebuild`)."""
     __slots__ = ("segments", "ordered", "name", "name_forms", "tag_forms", "specific_tag_forms",
@@ -390,8 +397,12 @@ class _Words:
 
     def names_one_of(self, word: str, segments) -> bool:
         """`word` is the whole name, or names one of `segments` (`_names_segment`: in any form,
-        its start at six characters or more, or its agent noun)."""
-        return word == self.name or any(self._names_segment(word, s) for s in segments)
+        its start at six characters or more, or its agent noun, or a SEGMENT_SYNONYMS word)."""
+        if word == self.name:
+            return True
+        forms = word_forms(word)
+        return any(self._names_segment(word, s)
+                   or not forms.isdisjoint(SEGMENT_SYNONYMS.get(s, ())) for s in segments)
 
     def coverage(self, words) -> float:
         """The share of the name's segments that a query word names: the tie-break between

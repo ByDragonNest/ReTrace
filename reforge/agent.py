@@ -3967,36 +3967,50 @@ async def _dispatch_call(session: Session, host: MCPHost, registry: ToolRegistry
 _READ_CLASSES = ("safe_read", "sensitive_read")
 
 
+def _risk_of(registry: ToolRegistry, qualified: str, raw: Optional[Dict[str, Any]] = None) -> str:
+    try:
+        return str((raw or {}).get("risk_class") or registry.risk_class(qualified) or "")
+    except Exception:  # noqa: BLE001 - a registry without classes: treated as not a read
+        return ""
+
+
 def _note_outcome(session: Session, registry: ToolRegistry, sig: str, qualified: str,
                   out: Dict[str, Any]) -> None:
-    """After an MCP call: remember a PERMANENT failure of `sig` (`llm_repeat.classify`, from the
-    host's code and the server's text) and offer the tools its hint names; after a write that
-    succeeded, forget the server's permanent failures. A refusal before the call (approval,
-    scope, mode) has its own rules and is not classified, except a tool the host does not have."""
+    """After an MCP call (`llm_repeat`). A success on the server lets each call that failed there
+    for good run once more, and a write that succeeded forgets them. A PERMANENT failure of `sig`
+    is remembered, and the read tools its hint names are offered. A refusal before the call
+    (approval, scope, mode) has its own rules and is not classified, except a tool the host does
+    not have (PERMANENT only when the catalogue does not have it either)."""
     raw = out.get("raw") if isinstance(out.get("raw"), dict) else None
-    server = qualified.partition("__")[0]
+    server, _sep, bare = qualified.partition("__")
     if not out.get("is_error"):
         if out.get("executed", True):
-            try:
-                rclass = (raw or {}).get("risk_class") or registry.risk_class(qualified)
-            except Exception:  # noqa: BLE001 - a registry without classes: forget, to be safe
-                rclass = ""
-            if rclass not in _READ_CLASSES:
+            _repeat.note(session, sig, qualified, None)
+            if _risk_of(registry, qualified, raw) in _READ_CLASSES:
+                _repeat.allow_retry(session, server)
+            else:
                 _repeat.forget_server(session, server)
         return
+    try:
+        known = set(registry.all_qualified()) if registry is not None else set()
+    except Exception:  # noqa: BLE001
+        known = set()
+    catalogued = qualified in known
     if raw is not None and out.get("executed", True):
-        failure = _repeat.classify(raw.get("code"), str(raw.get("text") or ""))
+        failure = _repeat.classify(raw.get("code"), str(raw.get("text") or ""), tool=bare,
+                                   bridge=_repeat.is_bridge(server), catalogued=catalogued)
     elif out.get("unknown_tool"):
-        failure = _repeat.HOST_CODES["unknown_tool"]
+        failure = _repeat.classify("unknown_tool", "", catalogued=catalogued)
     else:
         failure = None
     _repeat.note(session, sig, qualified, failure)
     if failure is None or not failure.follow_up or registry is None:
         return
     from . import team as _team
-    known = set(registry.all_qualified())
     follow = [f"{server}__{name}" for name in failure.follow_up]
-    follow = [q for q in follow if q in known and _team.tool_allowed(session, q)]
+    follow = [q for q in follow if q in known and _team.tool_allowed(session, q)
+              and _risk_of(registry, q) in _READ_CLASSES
+              and not _refused_by_mode(session, registry, q)]
     if follow:
         session.note_tools(follow)
 

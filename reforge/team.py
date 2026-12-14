@@ -733,6 +733,10 @@ def brief_query(task: str) -> str:
     return " ".join(terms)
 
 
+#: Name segments that join others and name nothing written ("by", "at", "to", ...).
+_CONNECTIVES = frozenset({"by", "at", "to", "from", "of", "in", "on", "for", "and"})
+
+
 def written_objects(segments: List[str]) -> List[str]:
     """The segments of a write tool's name that name what it writes, not the writing.
 
@@ -743,7 +747,14 @@ def written_objects(segments: List[str]) -> List[str]:
     not know, and its last segment is what it acts on in the Verb+Noun order the catalogues use
     (`MiscParseExpression` -> expression, `generate_sbom` -> sbom). In a Noun+Verb name
     (`corpus_minimize`) the last segment is the action: a brief names it only when it asks for
-    that action, and "the corpus" alone does not preload a tool that rewrites it."""
+    that action, and "the corpus" alone does not preload a tool that rewrites it ("minimise",
+    "shrink" and "reduce" name it too: `tool_registry.SEGMENT_SYNONYMS`). Connectives name
+    nothing, and what follows "by" is the lookup key, not the object:
+    `rename_function_by_address` -> function."""
+    if "by" in segments:
+        # `rename_function_by_address`: what follows "by" is how the tool finds its object.
+        segments = segments[:segments.index("by")]
+    segments = [s for s in segments if s not in _CONNECTIVES]
     edits = {s for s in segments if WRITE_QUERY.fullmatch(s)}
     if edits:
         return [s for s in segments if s not in edits]

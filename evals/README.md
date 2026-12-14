@@ -767,17 +767,20 @@ left as committed.
 
 ## Measured: batch 17, a failed call blocked on its first repeat (scripted, deterministic)
 
-`reforge/llm_repeat.py` classifies a failed MCP call from the host's code and, for a server's own
-tool error, the Ghidra bridge's whole message (FastMCP's prefix, the bridge's prefix, one of the
-plugin's failure replies that endpoint can give or a 2.x error code, and the hint the bridge
-appends; `tests/test_llm_repeat.py` pins the tables to the bridge's source). PERMANENT (no
-function of that name or at that address, a missing argument, arguments that fail validation,
-no such tool) is refused on its first identical repeat with what to do instead, and the hint's
-tool (`search_functions_by_name`) is offered from the failure on. TRANSIENT (a timeout, a server
-busy, stopped or not reachable, the bridge's "Retry once") and unknown errors (a tape miss
-included) keep `REPEAT_CALL_LIMIT`. The harness reads a repeat block from the dispatcher's own
-mark on the result (`repeat_blocked`), no longer from the counter, which a permanent block does
-not need to pass.
+`reforge/llm_repeat.py` classifies a failed MCP call from the host's code and, for a tool error
+of the bundled Ghidra server only, the bridge's whole message (FastMCP's prefix naming the tool
+called, the bridge's prefix, one of the plugin's failure replies that endpoint can give or a 2.x
+error code, and the hint the bridge appends; `tests/test_llm_repeat.py` pins the tables to the
+bridge's source). PERMANENT (no function of that name or at that address, a missing argument,
+arguments that fail validation, a tool neither the host nor the catalogue has) is refused on its
+first identical repeat, back to back, with what to do instead, and the hint's read tool
+(`search_functions_by_name`) is offered from the failure on. Once any later call to the same
+server succeeds the failed call may run once more (Ghidra's analysis may have created the
+function the search now lists), and a write there forgets the record. TRANSIENT (a timeout, a
+server busy, stopped or not reachable, a tool the host lost but the catalogue has, the bridge's
+"Retry once") and unknown errors (a tape miss, another server's text) keep `REPEAT_CALL_LIMIT`.
+The harness reads a repeat block from the dispatcher's own mark on the result (`repeat_blocked`),
+no longer from the counter, which a permanent block does not need to pass.
 
 - **Gated metrics did not move** on the 27 runs, scripted or strict replay, against main's
   committed baselines (d88d473). `license-check/misses` keeps `tool_errors` 2: its reference
@@ -795,7 +798,10 @@ not need to pass.
   0x140003014` three times, then the reference's search, two decompilations and the finding;
   not in the baselines; its two counts are pinned in `tests/test_llm_repeat.py`): tool errors
   6 to 2, repeats blocked 1 to 5, model calls 15 to 14 (the search loaded by the hint), recall
-  1.0 in both.
+  1.0 in both. Its repeats are back to back, so the one more try after a success elsewhere on
+  the server (the review round) leaves these numbers as they were. A model that alternates a
+  successful read of the same server with the same failing call is not blocked sooner than
+  before: up to `REPEAT_CALL_LIMIT` (three) tool errors, as on main.
 
 ## Live baseline (advisory)
 

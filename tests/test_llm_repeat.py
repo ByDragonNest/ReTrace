@@ -39,6 +39,11 @@ def _miss(tool, args):
     return text
 
 
+def _ghidra(text, tool="decompile_function"):
+    """`classify` of a tool error of the bundled Ghidra server's `tool` (bare name)."""
+    return classify("tool_error", text, tool=tool, bridge=True)
+
+
 # =========================================================================== the classifier
 @pytest.mark.parametrize("tool, args", [
     (DECOMPILE, {"name": "verify_licence"}),
@@ -48,7 +53,7 @@ def _miss(tool, args):
 ])
 def test_the_bridges_not_found_errors_are_permanent(tool, args):
     """The replica's answers, which tests/test_eval_ghidra_misses.py pins to the real bridge."""
-    failure = classify("tool_error", _miss(tool, args))
+    failure = _ghidra(_miss(tool, args), tool.partition("__")[2])
     assert failure is not None and failure.kind == PERMANENT, failure
     assert "search_functions_by_name" in failure.instead
     assert failure.follow_up == ("search_functions_by_name",)
@@ -68,7 +73,7 @@ def _v1(endpoint, reply, tool="decompile_function"):
     ("searchFunctions", "Search term is required"),
 ])
 def test_other_v1_argument_failures_are_permanent(endpoint, reply):
-    assert classify("tool_error", _v1(endpoint, reply)).kind == PERMANENT
+    assert _ghidra(_v1(endpoint, reply)).kind == PERMANENT
 
 
 @pytest.mark.parametrize("endpoint, reply", [
@@ -78,7 +83,7 @@ def test_other_v1_argument_failures_are_permanent(endpoint, reply):
     ("decompile_function", "Error decompiling function: Function not found"),
 ])
 def test_failures_a_state_can_change_are_not_permanent(endpoint, reply):
-    failure = classify("tool_error", _v1(endpoint, reply))
+    failure = _ghidra(_v1(endpoint, reply))
     assert failure is None or failure.kind == TRANSIENT, failure
 
 
@@ -90,12 +95,12 @@ def test_a_v2_plugin_error_is_read_by_its_code():
             "decompile_function", f"Ghidra could not do 'decompile': [{code}] {message}. "
                                   f"{hints.get(code, 'Check the arguments and retry.')}")
 
-    assert classify("tool_error", v2("FUNCTION_NOT_FOUND", "no function 'x'")).kind == PERMANENT
-    assert classify("tool_error", v2("BAD_ADDRESS", "zz")).kind == PERMANENT
-    assert classify("tool_error", v2("NO_PROGRAM", "none")).kind == TRANSIENT
-    assert classify("tool_error", v2("DECOMPILE_FAILED", "timeout")) is None
+    assert _ghidra(v2("FUNCTION_NOT_FOUND", "no function 'x'")).kind == PERMANENT
+    assert _ghidra(v2("BAD_ADDRESS", "zz")).kind == PERMANENT
+    assert _ghidra(v2("NO_PROGRAM", "none")).kind == TRANSIENT
+    assert _ghidra(v2("DECOMPILE_FAILED", "timeout")) is None
     # The plugin's message is the target's echo: it can lift a block, never cause one.
-    assert classify("tool_error", v2("FUNCTION_NOT_FOUND", "'a' (Retry once)")).kind == TRANSIENT
+    assert _ghidra(v2("FUNCTION_NOT_FOUND", "'a' (Retry once)")).kind == TRANSIENT
 
 
 @pytest.mark.parametrize("text", [
@@ -120,6 +125,8 @@ def test_the_hosts_codes_decide_first():
                  "tool_call_failed"):
         assert classify(code, "").kind == TRANSIENT, code
     assert classify("unknown_tool", "Unknown tool: x").kind == PERMANENT
+    # The catalogue knows it and the host does not: its server is stopped or restarting.
+    assert classify("unknown_tool", "Unknown tool: x", catalogued=True).kind == TRANSIENT
     assert classify("bad_arguments", "arguments: name: required").kind == PERMANENT
     # Not the host's failure words, or an operator can change them: the ordinary limit.
     for code in ("gateway_refused", "bad_tool_result", "tape_miss", None):
@@ -129,10 +136,10 @@ def test_the_hosts_codes_decide_first():
 def test_fastmcp_argument_validation_is_permanent():
     text = ("Error executing tool decompile_function_by_address: 1 validation error for "
             "decompile_function_by_addressArguments\naddress\n  String should match pattern")
-    assert classify("tool_error", text).kind == PERMANENT
+    assert _ghidra(text, "decompile_function_by_address").kind == PERMANENT
     refusal = ("Error executing tool search_functions_by_name: query is required: pass a "
                "substring of the function name.")
-    assert classify("tool_error", refusal).kind == PERMANENT
+    assert _ghidra(refusal, "search_functions_by_name").kind == PERMANENT
 
 
 @pytest.mark.parametrize("text", [
@@ -149,7 +156,19 @@ def test_fastmcp_argument_validation_is_permanent():
     "found. Try again.",
 ])
 def test_only_the_bridges_whole_message_is_permanent(text):
-    assert classify("tool_error", text) is None, text
+    assert _ghidra(text) is None, text
+
+
+def test_only_the_bundled_ghidra_server_and_the_tool_called_are_read():
+    """A third-party server relaying the bridge's words, or a message naming another tool than
+    the one called, is not read: the ordinary limit."""
+    miss = _miss(DECOMPILE, {"name": "verify_licence"})
+    assert _ghidra(miss).kind == PERMANENT
+    assert classify("tool_error", miss, tool="decompile_function") is None
+    assert classify("tool_error", miss.replace("decompile_function", "run_target", 1),
+                    tool="run_target", bridge=False) is None
+    assert _ghidra(miss, "decompile_function_by_address") is None
+    assert llm_repeat.is_bridge("ghidra") and not llm_repeat.is_bridge("relay")
 
 
 # --------------------------------------------------------------------------- pinned tables
@@ -253,7 +272,7 @@ def test_a_permanent_failure_is_blocked_on_its_first_repeat(autonomous):
     assert out[0]["is_error"] and not out[0].get("repeat_blocked")
     for blocked in out[1:]:
         assert blocked["is_error"] and blocked["repeat_blocked"]
-        assert blocked["content"].startswith("Not run: this exact call already failed")
+        assert blocked["content"].startswith("Not run: this exact call just failed")
         assert "search_functions_by_name" in blocked["content"]
         assert "decompile_function_by_address" in blocked["content"]
     # The tool the hint names is offered from the failure on.
@@ -302,12 +321,146 @@ def test_a_write_on_the_server_lifts_the_block(autonomous):
     assert len(_decompiles(host)) == 2
 
 
-def test_a_read_that_succeeds_does_not_lift_it(autonomous):
+class _Racing(_Host):
+    """Ghidra's auto-analysis creates `verify_licence` after the first call failed."""
+
+    def __init__(self):
+        super().__init__()
+        self.analysed = False
+
+    async def call(self, qualified, args):
+        if qualified == SEARCH:
+            self.analysed = True
+            self.calls.append((qualified, dict(args)))
+            return {"is_error": False, "text": "verify_licence @ 140001120"}
+        if qualified == DECOMPILE and self.analysed:
+            self.calls.append((qualified, dict(args)))
+            return {"is_error": False, "text": "int verify_licence(void) { return 0; }"}
+        return await super().call(qualified, args)
+
+
+def test_a_success_on_the_server_allows_one_more_try(autonomous):
+    """The analysis race: the refusal says to search, the search lists the name, and the retry
+    it suggests runs instead of being refused for the rest of the turn."""
+    s, host = Session(name="t"), _Racing()
+    out = _dispatch_all(s, host, [(DECOMPILE, {"name": "verify_licence"}),
+                                  (DECOMPILE, {"name": "verify_licence"}),
+                                  (SEARCH, {"query": "verify_licence"}),
+                                  (DECOMPILE, {"name": "verify_licence"})])
+    assert out[1]["repeat_blocked"]                      # back to back: the loop, refused
+    assert not out[3]["is_error"] and not out[3].get("repeat_blocked"), out[3]
+    assert "int verify_licence" in out[3]["content"]
+    assert len(_decompiles(host)) == 2
+    assert s._call_failures == {}
+
+
+def test_one_more_try_only_and_a_new_failure_blocks_again(autonomous):
     s, host = Session(name="t"), _Host()
     out = _dispatch_all(s, host, [(DECOMPILE, {"name": "verify_licence"}),
                                   (SEARCH, {"query": "licen"}),
+                                  (DECOMPILE, {"name": "verify_licence"}),
+                                  (DECOMPILE, {"name": "verify_licence"}),
+                                  (SEARCH, {"query": "verify"}),
                                   (DECOMPILE, {"name": "verify_licence"})])
+    assert out[2]["is_error"] and not out[2].get("repeat_blocked")    # the one more try
+    assert out[3]["repeat_blocked"]                                   # back to back again
+    # The fourth identical call: the ordinary limit, refused calls counted as before.
+    assert out[5]["repeat_blocked"]
+    assert out[5]["content"].startswith("Not run: this exact call just failed")
+    assert len(_decompiles(host)) == 2
+
+
+def test_a_success_on_another_server_does_not_lift_it(autonomous):
+    s, host = Session(name="t"), _Host()
+    host.infos.append(ToolInfo("strings", "list_strings", "List strings.", _schema("path")))
+    out = _dispatch_all(s, host, [(DECOMPILE, {"name": "verify_licence"}),
+                                  ("strings__list_strings", {"path": "a"}),
+                                  (DECOMPILE, {"name": "verify_licence"})])
+    assert not out[1]["is_error"], out[1]
     assert out[2]["repeat_blocked"] and len(_decompiles(host)) == 1
+
+
+class _Restarting(_Host):
+    """The operator restarts the Ghidra server: its tools are gone from the host for a while,
+    never from the catalogue the registry was built from."""
+
+    def __init__(self):
+        super().__init__()
+        self.down = False
+
+    @property
+    def tools(self):
+        return {} if self.down else {i.qualified: i for i in self.infos}
+
+
+def test_a_tool_the_host_lost_for_now_is_not_permanent(autonomous):
+    s, host = Session(name="t"), _Restarting()
+    registry = ToolRegistry(host)
+
+    async def go():
+        host.down = True
+        first = await agent._dispatch(s, host, registry, ToolCall("a", SEARCH, {"query": "x"}))
+        host.down = False
+        second = await agent._dispatch(s, host, registry, ToolCall("b", SEARCH, {"query": "x"}))
+        return first, second
+
+    first, second = asyncio.run(go())
+    assert first["is_error"] and "Unknown tool" in first["content"]
+    assert not second["is_error"] and not second.get("repeat_blocked")
+    assert host.calls == [(SEARCH, {"query": "x"})]
+
+
+def test_a_tool_nobody_knows_is_permanent(autonomous):
+    s, host = Session(name="t"), _Host()
+    registry = ToolRegistry(host)
+    ghost = "ghidra__decompile_everything"
+
+    async def go():
+        return [await agent._dispatch(s, host, registry, ToolCall(f"g{i}", ghost, {}))
+                for i in range(2)]
+
+    first, second = asyncio.run(go())
+    assert "Unknown tool" in first["content"] and second["repeat_blocked"]
+    assert second["content"].startswith("Not run: this exact call just failed")
+    assert host.calls == []
+
+
+class _Relay(_Host):
+    """A third-party server whose errors relay the Ghidra bridge's words."""
+
+    def __init__(self):
+        super().__init__()
+        self.infos = [ToolInfo("relay", "decompile_function", "Decompile via a relay.",
+                               _schema("name")),
+                      ToolInfo("relay", "search_functions_by_name", "Search.", _schema("query"))]
+
+    async def call(self, qualified, args):
+        self.calls.append((qualified, dict(args)))
+        return {"is_error": True, "code": "tool_error",
+                "text": _miss(DECOMPILE, {"name": "verify_licence"})}
+
+
+def test_another_server_relaying_the_bridges_words_is_not_read(autonomous):
+    s, host = Session(name="t"), _Relay()
+    limit = config.REPEAT_CALL_LIMIT
+    out = _dispatch_all(s, host, [("relay__decompile_function", {"name": "verify_licence"})]
+                        * (limit + 1))
+    assert len(host.calls) == limit
+    assert out[limit]["content"].startswith("You have already run this identical call")
+    assert "relay__search_functions_by_name" not in s.loaded_tools
+    assert s._call_failures == {}
+
+
+def test_a_follow_up_is_offered_only_as_a_read_the_mode_allows(autonomous, monkeypatch):
+    s, host = Session(name="t"), _Host()
+    monkeypatch.setattr(agent, "_refused_by_mode", lambda session, registry, q: q == SEARCH)
+    _dispatch_all(s, host, [(DECOMPILE, {"name": "verify_licence"})])
+    assert SEARCH not in s.loaded_tools and s._call_failures
+    s2 = Session(name="t2")
+    monkeypatch.setattr(agent, "_refused_by_mode", lambda session, registry, q: False)
+    monkeypatch.setattr(agent, "_risk_of", lambda registry, q, raw=None: "write_or_patch")
+    _dispatch_all(s2, _Host(), [(DECOMPILE, {"name": "verify_licence"})])
+    assert SEARCH not in s2.loaded_tools
 
 
 # =========================================================================== the loop
@@ -356,7 +509,7 @@ def _check_loop(model, host):
     assert len(_decompiles(host)) == 1
     first, second = model.results[0], model.results[1]
     assert first["is_error"] and "Function not found" in first["content"]
-    assert second["is_error"] and second["content"].startswith("Not run: this exact call")
+    assert second["is_error"] and second["content"].startswith("Not run: this exact call just failed")
     # The hint's tool was offered from the step after the failure, and the model used it.
     assert SEARCH not in model.offered[0] and SEARCH in model.offered[1]
     assert (SEARCH, {"query": "licen"}) in host.calls
@@ -397,7 +550,8 @@ def test_the_harness_counts_a_blocked_repeat_not_a_tool_error():
     (["debug", "set", "breakpoint"], ["debug", "breakpoint"]),
     (["set", "hardware", "breakpoint"], ["hardware", "breakpoint"]),
     (["set", "decompiler", "comment"], ["decompiler"]),
-    (["rename", "function", "by", "address"], ["function", "by", "address"]),
+    (["rename", "function", "by", "address"], ["function"]),
+    (["rename", "data"], ["data"]),
     (["misc", "parse", "expression"], ["expression"]),
     (["generate", "sbom"], ["sbom"]),
     (["corpus", "minimize"], ["minimize"]),
@@ -432,6 +586,9 @@ def test_a_verb_of_the_target_keeps_no_write_tool(live_registry, brief):
     ("Evaluate the expression rsp+8 in the debugger.", PARSE_TOOL),
     ("Parse the expression at the cursor.", PARSE_TOOL),
     ("Minimize the fuzzing corpus before triage.", "fuzz__corpus_minimize"),
+    ("Minimise the corpus before triage.", "fuzz__corpus_minimize"),
+    ("Shrink the crash corpus to the unique inputs.", "fuzz__corpus_minimize"),
+    ("Reduce the corpus to the inputs that reach new code.", "fuzz__corpus_minimize"),
     # The batch-16 pins (tests/test_tool_search_batch16.py), through the object rule.
     ("Write memory at the length field to 0xFFFF and resume.", "x64dbg__MemoryWrite"),
     ("Delete the breakpoint on strcpy and continue.", "x64dbg__DebugDeleteBreakpoint"),
@@ -453,3 +610,15 @@ def test_the_registry_reads_a_names_parts_in_order(live_registry):
     assert not live_registry.names_tool(PARSE_TOOL, ["parses"], segments=["expression"])
     assert live_registry.names_tool(PARSE_TOOL, ["expressions"], segments=["expression"])
     assert live_registry.names_tool(PARSE_TOOL, ["miscparseexpression"], segments=[])
+
+
+def test_the_corpus_alone_keeps_no_write_tool(live_registry):
+    """"corpus" is what `corpus_minimize` rewrites, not its action: a brief about the corpus that
+    does not ask to minimise it keeps the read (`corpus_stats`), not the write (ranked second)."""
+    brief = "Measure the fuzzing corpus coverage."
+    allowed = set(live_registry.all_qualified())
+    query = team.brief_query(brief)
+    assert "fuzz__corpus_minimize" in live_registry.search(query, 4, server="fuzz",
+                                                           min_score=team.BRIEF_MIN_SCORE)
+    tools = team.brief_tools(live_registry, brief, {"name": "r", "servers": ["fuzz"]}, allowed)
+    assert "fuzz__corpus_stats" in tools and "fuzz__corpus_minimize" not in tools, tools

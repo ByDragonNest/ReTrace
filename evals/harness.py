@@ -297,8 +297,8 @@ def _run(scenario, model, *, repeat, target, mode, model_name, budget, agent,
     original_dispatch = agent._dispatch
 
     async def observed(session_, host_, registry_, tc, offered=None):
-        from reforge import team
         from reforge import llm as _llm
+        from reforge import team
 
         name = str(tc.name)
         is_finding = name == "add_finding"
