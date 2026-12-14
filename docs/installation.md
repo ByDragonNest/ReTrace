@@ -135,6 +135,18 @@ directory that exists but cannot be read (not JSON, not a regular file) is never
 old copy or by an empty one: ReTrace refuses to start until you fix or move it. An empty file
 counts as no store.
 
+The store's lock is a file of its own, `<state dir>/.reforge_secrets.json.lock` (mode 0600,
+owned by the account that runs ReTrace; a link, or one another account owns, is refused). A
+writer waits at most 5 seconds for it: past that, `rotate-token` and the live route refuse (the
+route answers 503) and saving a provider key logs an error; nothing is written half-way. Saving
+settings from the browser no longer blocks the server while it waits.
+
+**Upgrading** (batch 13): a secrets store that exists but cannot be used, because it is not
+valid JSON, is not a regular file, or cannot be read by your account (for example one left
+root-owned by an earlier `sudo` run), now stops ReTrace at start, and `retrace rotate-token` and
+`retrace check` with it, instead of being silently replaced. Fix the file (`chown` it back to
+yourself, mode 0600) or move it aside, then start again.
+
 To rotate a running server without a restart, `POST /api/auth/rotate-token` with the current
 token in the `X-Reforge-Token` header (the same rule as `POST /api/auth/sign-in-code`: a
 signed-in tab, loopback trust, the harness token and an identity provider's users are refused).

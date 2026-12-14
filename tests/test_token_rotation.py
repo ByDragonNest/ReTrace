@@ -754,3 +754,125 @@ def test_the_command_notes_a_cleaned_legacy_file_and_authentication_off(store, c
     assert "authentication is off" in out.err
     assert auth.TOKEN_ENV in out.out, "the REFORGE_TOKEN caveat is missing"
     assert "auth_token" not in _stored(legacy)
+
+
+# --------------------------------------------------------------------------- the secrets lock
+def _hold(path, seconds=3.0):
+    """Another process holding `flock(LOCK_EX)` on `path` (a directory or a file)."""
+    holder = subprocess.Popen(
+        [sys.executable, "-I", "-c",
+         "import fcntl,os,sys,time; fd=os.open(sys.argv[1],os.O_RDONLY); "
+         "fcntl.flock(fd,fcntl.LOCK_EX); print('held',flush=True); time.sleep(float(sys.argv[2]))",
+         str(path), str(seconds)], stdout=subprocess.PIPE, text=True)
+    assert holder.stdout.readline().strip() == "held"
+    return holder
+
+
+@pytest.mark.skipif(os.name != "posix", reason="flock")
+def test_a_lock_on_the_state_directory_no_longer_stalls_a_write(store):
+    """The re-check's PoC: anyone who can open the state directory read-only could flock it,
+    and save_secrets (run on the event loop by POST /api/settings) waited for as long as they
+    held it. The lock is a 0600 file of our own now; the directory lock is irrelevant."""
+    holder = _hold(store.parent)
+    try:
+        t = time.monotonic()
+        config.save_secrets({"neo4j_password": "changed-while-dir-locked"})
+        waited = time.monotonic() - t
+    finally:
+        holder.kill()
+        holder.wait()
+    assert waited < 1.0
+    assert _stored(store)["neo4j_password"] == "changed-while-dir-locked"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="flock")
+def test_a_held_lock_fails_the_write_within_the_bound(store, server, monkeypatch, caplog):
+    monkeypatch.setattr(auth, "SECRETS_LOCK_TIMEOUT_S", 0.5)
+    config.save_secrets({"neo4j_password": "first"})          # creates the lock file
+    lock = store.parent / auth.LOCK_FILENAME
+    before = store.read_bytes()
+    old = config.AUTH_TOKEN
+    holder = _hold(lock, seconds=10)
+    try:
+        t = time.monotonic()
+        config.save_secrets({"neo4j_password": "second"})
+        waited = time.monotonic() - t
+        assert 0.4 <= waited < 3.0, waited
+        assert store.read_bytes() == before, "a write went through without the lock"
+        assert "could not persist secrets" in caplog.text
+        with _client(server, headers={"X-Reforge-Token": old}) as c:
+            t = time.monotonic()
+            r = c.post(ROUTE)
+            assert time.monotonic() - t < 3.0
+        assert r.status_code == 503 and "secrets_busy" in r.text
+        assert config.AUTH_TOKEN == old and store.read_bytes() == before
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX modes")
+def test_the_lock_file_is_ours_and_0600(store):
+    config.save_secrets({"neo4j_password": "x"})
+    lock = store.parent / auth.LOCK_FILENAME
+    st = lock.lstat()
+    assert stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o600
+    assert st.st_uid == os.geteuid()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX links")
+def test_a_lock_file_that_is_a_link_is_refused(store, tmp_path_factory):
+    target = tmp_path_factory.mktemp("elsewhere") / "target"
+    target.write_text("untouched", encoding="utf-8")
+    (store.parent / auth.LOCK_FILENAME).symlink_to(target)
+    before = store.read_bytes()
+    with pytest.raises(auth.SecretsBusy, match="symbolic link"):
+        auth.rotate_access_token(environ={})
+    assert store.read_bytes() == before and target.read_text(encoding="utf-8") == "untouched"
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid"), reason="POSIX owners")
+def test_a_lock_file_another_account_owns_is_refused(store, monkeypatch):
+    config.save_secrets({"neo4j_password": "x"})               # the lock file exists, ours
+    real = os.geteuid()
+    monkeypatch.setattr(os, "geteuid", lambda: real + 1)
+    before = store.read_bytes()
+    with pytest.raises(auth.SecretsBusy, match="another account"):
+        auth.rotate_access_token(environ={})
+    assert store.read_bytes() == before
+
+
+def test_a_stream_without_an_admission_record_fails_closed(server, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(server, "_STREAM_KEEPALIVE_S", 0.01)
+    pid = server.store.create().id
+    request = SimpleNamespace(state=SimpleNamespace(), cookies={}, headers={})
+
+    async def run():
+        response = await server.stream(pid, request)
+        with pytest.raises(StopAsyncIteration):
+            await response.body_iterator.__anext__()
+
+    asyncio.run(run())
+
+
+def test_the_settings_route_persists_off_the_event_loop(server, monkeypatch):
+    import asyncio
+
+    seen = []
+
+    def persist(values):
+        try:
+            asyncio.get_running_loop()
+            seen.append("on the loop")
+        except RuntimeError:
+            seen.append("worker thread")
+        return config.STATE_ROOT / "settings.json"
+
+    monkeypatch.setattr(config, "persist_settings", persist)
+    with _client(server, headers={"X-Reforge-Token": config.AUTH_TOKEN}) as c:
+        r = c.post("/api/settings", json={"persist": True, "analyst_name": "Test Analyst"})
+    assert r.status_code == 200, r.text
+    assert seen == ["worker thread"]

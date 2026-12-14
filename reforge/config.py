@@ -236,7 +236,8 @@ def save_secrets(values: Dict[str, Any]) -> None:
     visible to the operator instead of silently rotating the token on every start. Written the
     way a token rotation writes (`auth.atomic_write_json`: temporary file, fsync, rename, 0600)
     under the same lock (`auth.secrets_lock`), so a rotation and this never interleave. A store
-    that exists but cannot be read is not overwritten.
+    that exists but cannot be read is not overwritten, and a lock held by another process past
+    `auth.SECRETS_LOCK_TIMEOUT_S` fails the write (logged) instead of waiting forever.
     """
     from . import auth as _auth
 
@@ -245,7 +246,7 @@ def save_secrets(values: Dict[str, Any]) -> None:
             cur = dict(_load_secrets())
             cur.update({k: v for k, v in values.items() if v is not None})
             _auth.atomic_write_json(SECRETS_FILE, cur)
-    except (OSError, _auth.SecretsUnreadable) as exc:
+    except (OSError, _auth.SecretsUnreadable, _auth.SecretsBusy) as exc:
         _log.error("could not persist secrets to %s (%s) - credentials will not survive a restart",
                    SECRETS_FILE, exc)
 

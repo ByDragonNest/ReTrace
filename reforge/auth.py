@@ -235,30 +235,98 @@ def masked(token: str) -> str:
     return f"…{token[-4:]}" if token and len(token) >= 16 else "(set)"
 
 
+#: The lock file next to the secrets store. A dedicated 0600 file owned by this account, never
+#: the directory: anyone who can open a directory read-only can `flock` it (batch 13 re-check).
+LOCK_FILENAME = ".reforge_secrets.json.lock"
+#: How long a writer waits for the secrets lock before giving up (`SecretsBusy`).
+SECRETS_LOCK_TIMEOUT_S = 5.0
+_LOCK_POLL_S = 0.05
+
+
+class SecretsBusy(RuntimeError):
+    """The secrets store is locked by another writer for longer than `SECRETS_LOCK_TIMEOUT_S`,
+    or its lock file is unsafe. Nothing was written."""
+
+
+def _open_lock_file(directory) -> int:
+    """Open (creating it 0600) the lock file in `directory`. Refuses a link, a non-regular file,
+    and a file another account owns: whoever controls the lock file could hold the lock. Run as
+    root, the directory owner's lock file is accepted and a new one is given to that owner."""
+    import os
+    import stat
+
+    path = os.path.join(os.fspath(directory), LOCK_FILENAME)
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except OSError as exc:
+        raise SecretsBusy(f"the secrets lock file {path} cannot be opened "
+                          f"({exc.strerror or type(exc).__name__}; a symbolic link is refused)"
+                          ) from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SecretsBusy(f"the secrets lock file {path} is not a regular file")
+        if hasattr(os, "geteuid"):
+            me = os.geteuid()
+            mine = {me}
+            if me == 0:
+                # Under sudo in the analyst's state directory the lock file is the directory
+                # owner's (like the store, `atomic_write_json`): a root-owned 0600 lock file
+                # would lock the analyst's own ReTrace out of every later write.
+                d_st = os.stat(directory)
+                mine.add(d_st.st_uid)
+                if st.st_uid == 0 and d_st.st_uid != 0 and hasattr(os, "fchown"):
+                    os.fchown(fd, d_st.st_uid, d_st.st_gid)
+            if st.st_uid not in mine:
+                raise SecretsBusy(f"the secrets lock file {path} belongs to another account; "
+                                  "remove it")
+        if hasattr(os, "fchmod") and stat.S_IMODE(st.st_mode) != 0o600:
+            os.fchmod(fd, 0o600)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 @contextmanager
-def secrets_lock(directory) -> Iterator[None]:
+def secrets_lock(directory, *, timeout: Optional[float] = None) -> Iterator[None]:
     """Hold the in-process secrets lock and, where `fcntl` exists, an exclusive `flock` on the
-    state directory itself (no lock file is created), so another ReTrace process writing the
-    same store waits instead of interleaving."""
+    store's lock file (`LOCK_FILENAME`, 0600, ours), so another ReTrace process writing the same
+    store waits instead of interleaving. Never blocks without bound: both are tried for at most
+    `timeout` (default `SECRETS_LOCK_TIMEOUT_S`), then `SecretsBusy` is raised and nothing is
+    written."""
     import os
 
-    with _SECRETS_LOCK:
-        fd = None
+    limit = SECRETS_LOCK_TIMEOUT_S if timeout is None else timeout
+    deadline = time.monotonic() + limit
+    if not _SECRETS_LOCK.acquire(timeout=max(0.0, limit)):
+        raise SecretsBusy(f"the secrets store is busy (another write in this process took "
+                          f"over {limit:g} s); nothing was written")
+    fd = None
+    try:
         try:
             import fcntl
-
+        except ImportError:
+            fcntl = None
+        if fcntl is not None:
             os.makedirs(directory, exist_ok=True)
-            fd = os.open(directory, os.O_RDONLY)
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        except (ImportError, OSError):
-            if fd is not None:
-                os.close(fd)
-            fd = None
-        try:
-            yield
-        finally:
-            if fd is not None:
-                os.close(fd)                    # closing releases the flock
+            fd = _open_lock_file(directory)
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise SecretsBusy(
+                            f"the secrets store is locked by another process "
+                            f"({os.path.join(os.fspath(directory), LOCK_FILENAME)}) for over "
+                            f"{limit:g} s; nothing was written. Try again.") from None
+                    time.sleep(_LOCK_POLL_S)
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)                        # closing releases the flock
+        _SECRETS_LOCK.release()
 
 
 def read_secrets_file(path, *, nofollow: bool = True) -> Optional[Dict[str, object]]:
