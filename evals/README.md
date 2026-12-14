@@ -97,10 +97,26 @@ backtick run in it, and for callers the header, the callers rule, then per calle
 replicates the bridge's formatting as pure functions (the bridge needs the MCP SDK to import, the
 loaders stay standard-library only) and reads its constants from its source;
 `tests/test_eval_bridge_format.py` pins the replica to the real bridge (run in-process against a
-fake 1.x plugin) and every taped answer to both. The x64dbg answers in the tapes are JSON (dict
-replies, which the server writes as JSON, not as a fence); no tape holds a multi-line plain-text
-x64dbg reply. The hand-written tapes' catch-all misses (`Function not found`, `No callers found`,
-...) are left as text.
+fake 1.x plugin) and every taped answer to both. The hand-written tapes' catch-all misses
+(`Function not found`, `No callers found`, ...) are left as text.
+
+**What the x64dbg answers look like** (batch 13). Under the host `servers/x64dbg.py` hands FastMCP
+each result through `_shown`, and FastMCP writes a dict as `pydantic_core.to_json(indent=2)`: one
+member per line, two-space indent, `": "` after a key, non-ASCII kept, `[]`/`{}` when empty, the
+strings first passed through `_contract.visible_data`. A one-line text reply is `one_line`d, a
+multi-line one is a bare `text` fence (its first `_TEXT_REPLY_CAP` characters), and a list is one
+text content per element, which the host joins with newlines. Every taped x64dbg answer is in
+that shape; the tapes used to hand-wrap their own JSON. `evals/x64dbg_format.py` replicates the
+formatting (standard library only, reading the cap from the server's source);
+`tests/test_eval_x64dbg_format.py` pins it to the real server run in-process through FastMCP's
+`call_tool` against a fake plugin (fixed and seeded fuzzed replies), and every taped answer to
+both. The replica covers the values the plugin's JSON holds and refuses the rest (an exponent
+float, a non-string key) rather than guess. Only the layout is pinned: the tapes' keys and
+values are still hand-written, not what the tools compute (the taped `BreakAtApiAndInspect` hits
+carry `caller`, `note`, `string` and 0-based `index` where the tool writes `breakpoint`,
+`stopped_at`, `arch`, `csp`, 1-based `index` and `as_string`; `x64dbg_state` leaves out the
+registers, disassembly, call stack and threads it adds; the `GetCallStack` entries use
+`address`/`module`/`symbol`, not the plugin's `addr`/`from`/`to`/`comment`).
 
 **Tags.** Tapes never hold fixed tags: the corpus and the converted tapes draw them from a
 generator seeded per answer (`bridge_format.TagSource`), and `TapedHost` serves every
