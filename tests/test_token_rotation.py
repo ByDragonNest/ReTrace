@@ -1105,7 +1105,8 @@ class _Peer:
         import re as _re
 
         n = _re.search(r"[?&]n=([0-9a-f]+)", line).group(1)
-        return auth.hello_proof(self.token, n) if self.token else "0" * 64
+        return (auth.hello_proof(self.token, n, auth.hello_binding("127.0.0.1", self.port))
+                if self.token else "0" * 64)
 
     def _serve(self):
         import socket
@@ -1289,14 +1290,19 @@ def test_server_text_echoing_the_token_is_scrubbed(peer, capsys):
 
 
 # --------------------------------------------------------------------------- the hello route
-def test_the_hello_route_proves_the_token_without_a_credential(server, monkeypatch):
+TESTSERVER = auth.hello_binding("testserver", 80)            # TestClient's scope["server"]
+
+
+def test_the_hello_route_proves_the_token_to_a_loopback_client_without_a_credential(
+        server, monkeypatch):
     monkeypatch.setattr(config, "AUTH_TRUST_LOCALHOST", False)
     nonce = "0123456789abcdef" * 2
-    with _client(server) as c:                               # remote, no credential at all
+    with _client(server, addr=LOOPBACK) as c:                # loopback, no credential, no trust
         r = c.get(f"/api/auth/hello?n={nonce}")
         assert r.status_code == 200, r.text
-        ok = r.json()["proof"] == auth.hello_proof(config.AUTH_TOKEN, nonce)
+        ok = r.json()["proof"] == auth.hello_proof(config.AUTH_TOKEN, nonce, TESTSERVER)
         assert ok and r.headers["cache-control"] == "no-store"
+        assert r.json()["bound_to"] == TESTSERVER and r.json()["context"] == "retrace-hello-v2"
         ok = _absent(config.AUTH_TOKEN, r.text)
         assert ok
         for bad in ("", "abc", "G" * 32, "0" * 31, "0" * 65, "AB" * 16, "0" * 32 + "%0a"):
@@ -1307,34 +1313,143 @@ def test_the_hello_route_proves_the_token_without_a_credential(server, monkeypat
         assert c.get("/api/whoami").status_code == 401
 
 
-def test_the_hello_proof_is_domain_separated_and_bounded():
+@pytest.mark.parametrize("addr", [REMOTE, ("192.168.1.20", 5), ("2001:db8::7", 5)])
+def test_off_loopback_the_hello_route_needs_the_usual_credential(server, monkeypatch, addr):
+    """Review H1: a team deployment must not publish a proof oracle. Off loopback the door
+    treats the hello like any route: 401 without a credential, answered with one."""
+    monkeypatch.setattr(config, "AUTH_TRUST_LOCALHOST", True)
+    nonce = "f" * 32
+    with _client(server, addr=addr) as c:
+        r = c.get(f"/api/auth/hello?n={nonce}")
+        assert r.status_code == 401 and "proof" not in r.text
+    with _client(server, addr=addr, headers={"X-Reforge-Token": config.AUTH_TOKEN}) as c:
+        r = c.get(f"/api/auth/hello?n={nonce}")
+        assert r.status_code == 200
+    assert auth.admitted_by(auth.HELLO_PATH, "GET", addr[0], token_provided="",
+                            token_expected="t" * 40, auth_required=True,
+                            trust_localhost=True) == ""
+    for host in ("127.0.0.1", "127.0.0.9", "::1", "::ffff:127.0.0.1"):
+        assert auth.admitted_by(auth.HELLO_PATH, "GET", host, token_provided="",
+                                token_expected="t" * 40, auth_required=True,
+                                trust_localhost=False) == auth.HELLO, host
+    for host in ("localhost", "", "0.0.0.0", "10.0.0.1"):
+        assert auth.admitted_by(auth.HELLO_PATH, "GET", host, token_provided="",
+                                token_expected="t" * 40, auth_required=True,
+                                trust_localhost=False) == "", host
+
+
+def test_the_hello_proof_is_domain_separated_bound_and_bounded():
     key = auth.new_access_token()
     nonce = "a" * 32
-    proof = auth.hello_proof(key, nonce)
-    assert len(proof) == 64 and proof != auth.hello_proof(key, "a" * 33)
-    assert proof != auth.hello_proof(auth.new_access_token(), nonce)
+    here = auth.hello_binding("127.0.0.1", 8000)
+    proof = auth.hello_proof(key, nonce, here)
+    assert len(proof) == 64 and proof != auth.hello_proof(key, "a" * 33, here)
+    assert proof != auth.hello_proof(auth.new_access_token(), nonce, here)
+    # Bound to the socket address: another port or address is another proof.
+    assert proof != auth.hello_proof(key, nonce, auth.hello_binding("127.0.0.1", 8001))
+    assert proof != auth.hello_proof(key, nonce, auth.hello_binding("127.0.0.2", 8000))
     # Not a sign-in MAC under any expiry: the contexts differ (`retrace-login-v2`).
     assert proof[:32] != auth._login_mac(key, 0, nonce)
     for bad in ("", "A" * 32, "a" * 31, "a" * 65, "z" * 32):
         with pytest.raises(ValueError):
-            auth.hello_proof(key, bad)
+            auth.hello_proof(key, bad, here)
+    for bad_binding in ("", "a|b:1", "x" * 301):
+        with pytest.raises(ValueError):
+            auth.hello_proof(key, nonce, bad_binding)
     with pytest.raises(ValueError):
-        auth.hello_proof("", nonce)
+        auth.hello_proof("", nonce, here)
+
+
+@pytest.mark.parametrize("host,port,expected", [
+    ("127.0.0.1", 8000, "127.0.0.1:8000"), ("::1", 8000, "[::1]:8000"),
+    ("[::1]", "8000", "[::1]:8000"), ("0:0:0:0:0:0:0:1", 8000, "[::1]:8000"),
+    ("::ffff:127.0.0.1", 8000, "127.0.0.1:8000"), ("fe80::1%lo0", 9, "[fe80::1]:9"),
+    ("TestServer", 80, "testserver:80")])
+def test_the_binding_is_spelled_one_way(host, port, expected):
+    assert auth.hello_binding(host, port) == expected
+    for bad in ((None, 80), ("127.0.0.1", 0), ("127.0.0.1", 70000), ("a b", 80), ("x|y", 80)):
+        with pytest.raises((ValueError, TypeError)):
+            auth.hello_binding(*bad)
 
 
 def test_the_hello_route_is_rate_limited(server, monkeypatch):
     monkeypatch.setattr(config, "RATE_LIMIT_PER_MINUTE", 5)
     monkeypatch.setattr(server, "_rate_limiter", server._RateLimiter())
     nonce = "0" * 32
-    with _client(server) as c:
+    with _client(server, addr=LOOPBACK) as c:
         codes = [c.get(f"/api/auth/hello?n={nonce}").status_code for _ in range(8)]
     assert codes.count(200) == 5 and codes.count(429) == 3
 
 
 def test_the_hello_route_answers_409_with_authentication_off(server, monkeypatch):
     monkeypatch.setattr(config, "AUTH_REQUIRED", False)
-    with _client(server) as c:
+    with _client(server, addr=LOOPBACK) as c:
         assert c.get("/api/auth/hello?n=" + "0" * 32).status_code == 409
+
+
+def test_a_relaying_squatter_never_receives_the_token(live, capsys, monkeypatch):
+    """Review R1 (the reviewer's PoC as a test): a listener on the CLI's target port forwards
+    the connection to the real ReTrace on another port. The real server's proof is bound to ITS
+    socket address, so the CLI (bound to its target) rejects it and never sends the token."""
+    import socket
+    import threading
+
+    real_port = live
+    captured = bytearray()
+    lsock = socket.socket()
+    lsock.bind(("127.0.0.1", 0))
+    lsock.listen(4)
+    relay_port = lsock.getsockname()[1]
+
+    def pump(a, b, log):
+        try:
+            while True:
+                d = a.recv(65536)
+                if not d:
+                    break
+                if log:
+                    captured.extend(d)
+                b.sendall(d)
+        except OSError:
+            pass
+        finally:
+            for x in (a, b):
+                try:
+                    x.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def run():
+        while True:
+            try:
+                c, _ = lsock.accept()
+            except OSError:
+                return
+            u = socket.create_connection(("127.0.0.1", real_port))
+            threading.Thread(target=pump, args=(u, c, False), daemon=True).start()
+            threading.Thread(target=pump, args=(c, u, True), daemon=True).start()
+
+    threading.Thread(target=run, daemon=True).start()
+    old = config.AUTH_TOKEN
+    before = config.SECRETS_FILE.read_bytes()
+    try:
+        monkeypatch.setattr(config, "PORT", relay_port)
+        assert cli.main(["rotate-token", "--live", "--fallback-to-file"]) == 2
+    finally:
+        lsock.close()
+    err = capsys.readouterr().err
+    assert "did not prove" in err and "NOT sent" in err
+    time.sleep(0.2)
+    ok = _absent(old, bytes(captured).decode("latin-1"))
+    assert ok, "the relay captured the token"
+    assert b"GET /api/auth/hello?n=" in captured and b"rotate-token" not in captured
+    ok = config.AUTH_TOKEN == old
+    assert ok and config.SECRETS_FILE.read_bytes() == before
+    # The same server, reached directly, still rotates: the binding is its own address.
+    monkeypatch.setattr(config, "PORT", real_port)
+    assert cli.main(["rotate-token", "--live"]) == 0
+    ok = config.AUTH_TOKEN != old
+    assert ok
 
 
 @pytest.mark.parametrize("mode,status", [("refuse401", "401"), ("refuse403", "403")])

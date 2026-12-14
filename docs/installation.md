@@ -167,13 +167,24 @@ the configured `host` and `port` (or `--host`/`--port`) with stdlib `http.client
 ::1; any other address or name is refused without connecting, so the token never crosses the
 network. Before it sends the token, the peer on that port must prove that it holds it: on the
 same TCP connection the CLI asks `GET /api/auth/hello?n=<random 128-bit hex>` and checks, in
-constant time, that the answer is `HMAC-SHA256(token, "retrace-hello-v1|" + n)`. A process
-squatting the port (another local user's, while ReTrace is stopped) cannot compute that, so it
-never receives the token; neither does a ReTrace holding another token (another state directory,
-`REFORGE_TOKEN` in its environment) or an older ReTrace without the route. The token then goes
-only on that same connection: if the server closes it after the proof, the CLI stops rather than
-reconnect. `/api/auth/hello` is the one API route the server answers without a credential
-(rate-limited like any unauthenticated request); its proof is under its own context, so it opens
+constant time, that the answer is `HMAC-SHA256(token, "retrace-hello-v2|" + n + "|" +
+<address>:<port>)`. The server binds the proof to the local address of the socket that accepted
+the connection; the CLI checks it against the address it connected to (after the loopback mapping
+above; IPv6 written compressed in brackets on both sides). What that guarantees, precisely: the
+token is sent only to a process that can produce a proof under the token for the very
+address and port the CLI dialled, on the connection it dialled. A process holding that port
+without the token (another local user's, while ReTrace is stopped) cannot; nor can one that
+relays the connection to a real ReTrace listening on another address or port, because that
+ReTrace's proof names its own address. A ReTrace holding another token (another state directory,
+`REFORGE_TOKEN` in its environment) or an older ReTrace without the route fails the check too. In
+every such case the token is not sent and nothing is rotated. What it does not cover: a process
+that already holds the token (it can compute the proof, but then it has nothing to steal), or
+one able to share the exact address and port with ReTrace itself (the operating system refuses a
+second listener there unless both opt into port sharing). The token then goes only on that same
+connection: if the server closes it after the proof, the CLI stops rather than reconnect.
+`/api/auth/hello` answers without a credential only to a loopback client; from any other address
+it needs the usual credentials, so a shared deployment publishes no proof oracle. It is
+rate-limited like any unauthenticated request, and its proof is under its own context, so it opens
 nothing else.
 
 The command prints where the new token is and how many browser sessions were signed out, never a
