@@ -567,6 +567,22 @@ class Session:
             ev[flag] = _evidence.runtime_observation(ev, None, target=self.target_path)
         else:
             ev[flag] = False                         # nothing complete to check it against
+        # The identity of the image the tool ran (P1-1) follows the same rule: the host's own
+        # reading of the server's header, never a value the caller put on the dict.
+        ident_key = _evidence.IDENTITY_FIELD
+        if ev.get("produced_by") != _evidence.PRODUCED_BY_HOST:
+            ident = None
+        elif raw_full is not None:
+            ident = _evidence.runtime_identity(ev, raw_full)
+        elif built_by_make:
+            ident = ev.get(ident_key)                # computed by make() on the full output
+        elif not ev.get("truncated"):
+            ident = _evidence.runtime_identity(ev, None)
+        else:
+            ident = None
+        ev.pop(ident_key, None)
+        if ident is not None:
+            ev[ident_key] = ident
         h = ev.get("hash")
         if h:
             # Dedup only within the same producer and tool. Matching on the output hash alone let

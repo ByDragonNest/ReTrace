@@ -181,6 +181,22 @@ def _producer(rec: Dict[str, Any]) -> str:
     return f"{who} ({rp.PRODUCER_LABEL[who]})" if who in rp.PRODUCER_LABEL else "not recorded"
 
 
+def _ctx_of(session) -> Any:
+    """The project's grounding Context (the target's identity), or None."""
+    try:
+        return session.grounding_context() if callable(
+            getattr(session, "grounding_context", None)) else None
+    except Exception:  # noqa: BLE001 - without it no record is judged by identity
+        return None
+
+
+def _other_program(rec: Dict[str, Any], ctx: Any) -> bool:
+    """Whether this runtime record ran another program, by the SHA-256 its server verified
+    (batch 18, P1-1): it is then not runtime proof of the target."""
+    from .engine import grounding as _grounding
+    return _grounding.identity_match(rec, ctx) is False
+
+
 def _kind(rec: Dict[str, Any]) -> str:
     from . import evidence as _ev
     if _ev.is_runtime_record(rec):
@@ -533,6 +549,7 @@ def _evidence_md(session, rv: Dict[str, Any]) -> List[str]:
     from . import evidence as _ev
     recs = [e for e in getattr(session, "evidence", None) or [] if isinstance(e, dict)]
     cited = rp.cited_evidence(rv)
+    ctx = _ctx_of(session)
     L = [_h(2, "3. Evidence records"),
          f"\nEvery evidence record of the project ({len(recs)}), with its stored excerpt (at "
          f"most {_ev.EXCERPT_CAP} characters of the tool output). In this document control "
@@ -551,10 +568,17 @@ def _evidence_md(session, rv: Dict[str, Any]) -> List[str]:
         L.append(_kv("Tool", rp._code(rec.get("tool_name")) or "not recorded"))
         L.append(_kv("Producer", _producer(rec)))
         flag = rec.get(_ev.RUNTIME_FLAG) is True
+        other = _ev.is_runtime_record(rec) and _other_program(rec, ctx)
         L.append(_kv("Runtime observation",
-                     ("yes (host-computed flag)" if _ev.is_runtime_record(rec)
+                     ("yes (host-computed flag), of another program: the SHA-256 the tool "
+                      "verified is not the target's, so it is not runtime proof of the target"
+                      if other
+                      else "yes (host-computed flag)" if _ev.is_runtime_record(rec)
                       else "no (the flag is set on a record that is not tool output)" if flag
                       else "no")))
+        ident = _ev.identity_of(rec)
+        if ident is not None:
+            L.append(_kv("Image SHA-256 (verified by the tool)", rp._code(ident["sha256"])))
         L.append(_kv("Kind", _kind(rec)))
         L.append(_kv("Location", rp._code(_location_text(rec.get("location"))) or "none"))
         L.append(_kv("Summary", rp._neutral(rp.neutralise_labels(
@@ -931,15 +955,20 @@ def _finding_json(f: Dict[str, Any], bucket: str, rv: Dict[str, Any]) -> Dict[st
     }
 
 
-def _evidence_json(rec: Dict[str, Any], cited: Dict[str, List[str]]) -> Dict[str, Any]:
+def _evidence_json(rec: Dict[str, Any], cited: Dict[str, List[str]],
+                   ctx: Any = None) -> Dict[str, Any]:
     from . import evidence as _ev
+    ident = _ev.identity_of(rec)
+    other = _ev.is_runtime_record(rec) and _other_program(rec, ctx)
     return {
         "id": rec.get("id"),
         "source": rec.get("source"),
         "tool_name": rec.get("tool_name"),
         "produced_by": rec.get("produced_by"),
         "runtime_observation": rec.get(_ev.RUNTIME_FLAG) is True,
-        "counts_as_runtime_proof": _ev.is_runtime_record(rec),
+        "counts_as_runtime_proof": _ev.is_runtime_record(rec) and not other,
+        "image_sha256": ident["sha256"] if ident is not None else None,
+        "ran_another_program": other,
         "kind": _kind(rec),
         "location": rec.get("location") or {},
         "location_text": _location_text(rec.get("location")),
@@ -959,6 +988,7 @@ def build_bundle(session) -> Dict[str, Any]:
     rv = rp.report_view(session)
     prof = getattr(session, "target_profile", None) or {}
     cited = rp.cited_evidence(rv)
+    ctx = _ctx_of(session)
     try:
         repro: Optional[Dict[str, Any]] = rp.reproducibility(session)
     except Exception:  # noqa: BLE001 - a bundle without it is still the bundle
@@ -1009,8 +1039,8 @@ def build_bundle(session) -> Dict[str, Any]:
         "severity": rv["severity"],
         "risk": rv["risk"],
         "buckets": {b: [_finding_json(f, b, rv) for f in rv[b]] for b in rp.BUCKETS},
-        "evidence": [_evidence_json(e, cited) for e in getattr(session, "evidence", None) or []
-                     if isinstance(e, dict)],
+        "evidence": [_evidence_json(e, cited, ctx)
+                     for e in getattr(session, "evidence", None) or [] if isinstance(e, dict)],
     }
 
 

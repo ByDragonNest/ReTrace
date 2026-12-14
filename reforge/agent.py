@@ -1235,14 +1235,22 @@ def _reason_text(reasons: List[Any], declared: str = "") -> str:
     return "; ".join(out[:_FEEDBACK_REASONS])
 
 
-def _host_runtime_cited(session, stored: Dict[str, Any]) -> bool:
-    """Whether the stored finding cites a runtime record ReTrace's own host produced."""
+def _runtime_proof(session, stored: Dict[str, Any]) -> Dict[str, Any]:
+    """What the stored finding's cited records prove at runtime, as admission reads them: host
+    runtime records, minus those that ran another program by the SHA-256 the tool verified
+    (`intake.identity_bound`, P1-1), listed in `other_image_refs`."""
+    from .engine import intake as _intake
     known = evidence.index(getattr(session, "evidence", None)) or {}
-    for r in stored.get("evidence_refs") or []:
-        rec = known.get(str(r))
-        if rec and evidence.is_runtime_record(rec) and evidence.is_host_produced(rec):
-            return True
-    return False
+    refs = [str(r) for r in stored.get("evidence_refs") or []]
+    ctx = session.grounding_context() if callable(getattr(session, "grounding_context",
+                                                          None)) else None
+    return _intake.identity_bound(_intake.provenance(refs, known), known, ctx) or {}
+
+
+def _host_runtime_cited(session, stored: Dict[str, Any]) -> bool:
+    """Whether the stored finding cites a runtime record ReTrace's own host produced (of the
+    target itself, when the tool verified which image it ran)."""
+    return bool(_runtime_proof(session, stored).get("host_runtime"))
 
 
 def _engine_reasons(stored: Dict[str, Any]) -> List[str]:
@@ -1275,7 +1283,14 @@ def _evidence_gaps(session, stored: Dict[str, Any], refs: Dict[str, List[str]]) 
     from .engine import adapter as _adapter, status as _st
     declared = _st.normalize(stored.get("declared_status") or stored.get("status"))
     gaps: List[str] = []
-    if declared == _st.CONFIRMED_DYNAMIC and not _host_runtime_cited(session, stored):
+    proof = (_runtime_proof(session, stored) if declared == _st.CONFIRMED_DYNAMIC else {})
+    if declared == _st.CONFIRMED_DYNAMIC and proof.get("other_image_refs") \
+            and not proof.get("host_runtime"):
+        # The cited trace ran another program (P1-1): point at the target's own image.
+        gaps.append("a runtime record of the target's own image, cited by its id (the cited "
+                    "runtime records ran another program: the SHA-256 the tool verified is not "
+                    "the target's)")
+    elif declared == _st.CONFIRMED_DYNAMIC and not proof.get("host_runtime"):
         # Only a dynamic claim is pointed at the debugger: a static run told "add a runtime
         # record" for every CONFIRMED drifts into dynamic tools it was not asked to use.
         gaps.append("a runtime record of a debugger call ReTrace ran, cited by its id")
@@ -4062,6 +4077,15 @@ async def _ensure_static(session: Session) -> None:
     if not session.target_path or session.static_done:
         return
     await session.emit("status", text="Running static analysis on the target…", busy=True)
+    # The recorded SHA-256 belongs to the file the last pass read: dropped now, so a pass that
+    # fails below leaves no hash of a replaced target (P1-1). The file version read before the
+    # pass is stored with the new hash; the runtime identity rule uses that hash only while the
+    # file is still that version (`grounding.Context.target_digest`).
+    if isinstance(session.target_profile, dict):
+        session.target_profile.pop("sha256", None)
+        session.target_profile.pop("file_version", None)
+    from . import binary_identity as _binary_identity
+    version = _binary_identity.file_version(session.target_path)
     try:
         res = await asyncio.to_thread(static_analysis.analyze, session.target_path)
         # Parse the image map for the grounded review now, off the event loop (W2-9): every
@@ -4112,6 +4136,8 @@ async def _ensure_static(session: Session) -> None:
             added += 1
             await session.emit("finding", finding=dict(stored))
     prof = dict(res.get("target") or {})
+    if version is not None and version == _binary_identity.file_version(session.target_path):
+        prof["file_version"] = list(version)
     prof["mitigations"] = (res.get("hardening") or {}).get("mitigations", [])
     prof["sections"] = res.get("sections", [])
     session.target_profile = prof

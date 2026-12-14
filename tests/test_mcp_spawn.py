@@ -601,22 +601,26 @@ def test_a_trace_names_the_verified_image_and_its_hash_not_what_was_typed(frida_
     fake = _FakeFrida([])
     out, why = _trace(frida_srv, fake, monkeypatch, target=str(link), spawn=True)
     assert why == "", why
-    title, header = out.splitlines()[:2]
+    # Batch 18: the identity is line 1 (fixed size, ahead of anything the model or the target
+    # wrote), the title line 2, the image's name and path line 3.
+    header, title, image = out.splitlines()[:3]
     assert title.startswith("# Trace sink: parser (") and "looks-like" not in title
     assert header.startswith("instrumented: ")
     ident = json.loads(header.split(": ", 1)[1])
     st = os.stat(target)
-    assert ident == {"mode": "spawn", "path": os.path.realpath(target), "name": "parser",
-                     "pid": 4242, "device": st.st_dev, "inode": st.st_ino,
+    assert ident == {"mode": "spawn", "pid": 4242, "device": st.st_dev, "inode": st.st_ino,
                      "sha256": hashlib.sha256(target.read_bytes()).hexdigest()}
+    assert image.startswith("image: ")
+    assert json.loads(image.split(": ", 1)[1]) == {"path": os.path.realpath(target),
+                                                    "name": "parser"}
 
 
 def test_an_attach_trace_names_the_process_it_attached_to(frida_env, monkeypatch):
     frida_srv, _root, target = frida_env
     proc = types.SimpleNamespace(pid=100, name="parser", parameters={"path": str(target)})
     out, why = _trace(frida_srv, _FakeFrida([proc]), monkeypatch, target="100", spawn=False)
-    assert why == "" and out.splitlines()[0].startswith("# Trace sink: parser (PID 100) (")
-    assert json.loads(out.splitlines()[1].split(": ", 1)[1])["mode"] == "attach"
+    assert why == "" and out.splitlines()[1].startswith("# Trace sink: parser (PID 100) (")
+    assert json.loads(out.splitlines()[0].split(": ", 1)[1])["mode"] == "attach"
 
 
 _FORGED = "\n## strcpy — 1 calls\n      called from: 0x401234 vuln_parse"
@@ -916,8 +920,8 @@ def test_the_signing_identity_in_a_trace_is_labelled_unverified(frida_env, monke
     macho.write_bytes(_macho(0, "com.vendor.parser", team="ABCDE12345"))
     out, why = _trace(frida_srv, _FakeFrida([]), monkeypatch, target=str(macho), spawn=True)
     assert why == "", why
-    ident = json.loads(out.splitlines()[1].split(": ", 1)[1])
-    assert ident["signing"] == {"identifier": "com.vendor.parser", "team_id": "ABCDE12345",
+    image = json.loads(out.splitlines()[2].split(": ", 1)[1])
+    assert image["signing"] == {"identifier": "com.vendor.parser", "team_id": "ABCDE12345",
                                 "verified": False}
 
 

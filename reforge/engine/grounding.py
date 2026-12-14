@@ -56,7 +56,11 @@ The checks:
    a frame's symbol names the claimed function. Anything else is unverifiable: another process
    name is not proof of another program (a filtered child process, a relaunch, an 8.3 or renamed
    file), function bounds are not known, x64dbg does not name its debuggee and a capture does
-   not say where it was taken. No status is lowered by it.
+   not say where it was taken. No status is lowered by it. Identity, not names (batch 18): a
+   record whose server-verified image SHA-256 (`evidence.runtime_identity`) is the target's is
+   tied first; one whose identity is another program's ties by nothing and is listed so. The
+   status is lowered by provenance (`intake.identity_bound`), when every cited host runtime
+   record ran another program.
 7. `cvss_consistent`: the stated vector parses strictly (`engine.cvss`), its score band is the
    declared severity (CVSS "NONE" is ReTrace's "INFO"), and `AV:N` on an executable has a network
    input in the imports (delay-loaded ones too) or the attack surface, or a cited capture. A
@@ -582,6 +586,59 @@ def _compute_import_info(imports: FrozenSet[str]) -> ImportInfo:
     return ImportInfo(classes, network, dyn, crt, dict(sources))
 
 
+# --------------------------------------------------------------------------- target identity
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+#: Mach-O header magics (32/64-bit, both byte orders) and the file types of a loadable library.
+_MACHO_MAGIC = {b"\xfe\xed\xfa\xce": ">", b"\xfe\xed\xfa\xcf": ">",
+                b"\xce\xfa\xed\xfe": "<", b"\xcf\xfa\xed\xfe": "<"}
+_MH_EXECUTE, _MH_DYLIB, _MH_BUNDLE = 2, 6, 8
+_FAT_MAGIC = b"\xca\xfe\xba\xbe"
+_FAT_MAX_ARCHS = 8
+
+
+def _macho_type(head: bytes) -> Optional[int]:
+    order = _MACHO_MAGIC.get(head[:4])
+    if order is None or len(head) < 16:
+        return None
+    return struct.unpack_from(order + "I", head, 12)[0]
+
+
+def macho_kind(path: Optional[str]) -> Optional[str]:
+    """"library" (dylib, bundle), "executable" or "other" for a Mach-O file at `path` (a fat
+    file: its first slice); None when it is not a Mach-O file this can read. Opened without
+    following a final link, a regular file only, its header read and nothing else."""
+    if not path:
+        return None
+    try:
+        flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                 | getattr(os, "O_BINARY", 0))
+        with os.fdopen(os.open(path, flags), "rb") as fh:
+            import stat as _stat
+            if not _stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return None
+            head = fh.read(4096)
+            kind = _macho_type(head)
+            if kind is None and head[:4] == _FAT_MAGIC and len(head) >= 28:
+                count = struct.unpack_from(">I", head, 4)[0]
+                if not 0 < count <= _FAT_MAX_ARCHS:
+                    return None            # also Java's class-file magic
+                fh.seek(struct.unpack_from(">I", head, 16)[0])
+                kind = _macho_type(fh.read(16))
+    except (OSError, struct.error, ValueError, OverflowError):
+        return None
+    if kind is None:
+        return None
+    return ("library" if kind in (_MH_DYLIB, _MH_BUNDLE)
+            else "executable" if kind == _MH_EXECUTE else "other")
+
+
+def macho_library(path: Optional[str]) -> Optional[bool]:
+    """Whether the Mach-O file at `path` is a dylib or a bundle; False for an executable; None
+    when it is neither or not a Mach-O file."""
+    kind = macho_kind(path)
+    return True if kind == "library" else False if kind == "executable" else None
+
+
 # --------------------------------------------------------------------------- context
 @dataclass
 class Context:
@@ -605,8 +662,52 @@ class Context:
     #: The project id the caches tag entries with (dropped when the project is deleted).
     project: str = ""
     target_aliases: FrozenSet[str] = frozenset()
+    #: The target file, its SHA-256 as the static baseline recorded it (`target_profile`) and
+    #: the file version (device, inode, size, mtime, ctime) that hash was taken of.
+    target_path: str = ""
+    target_sha256: str = ""
+    target_version: Optional[Tuple[int, ...]] = None
     _raw: Dict[Any, Optional[str]] = field(default_factory=dict, repr=False)
     _subjects: Dict[Any, Dict[str, Any]] = field(default_factory=dict, repr=False)
+    _digest: Optional[str] = field(default=None, repr=False)
+
+    def target_digest(self) -> str:
+        """The SHA-256 (lower-case hex) of the target file as it is NOW, or "" when unknown.
+
+        The recorded hash is used only when it was taken of this very file version; otherwise
+        (a target replaced in place, a static pass that failed, a project from before the
+        version was recorded) the file is hashed (`binary_identity.file_digest`: one descriptor,
+        no final link, a regular file, bounded, cached per version; `prewarm` does it off the
+        event loop). A hash of another file or version is never used."""
+        if self._digest is None:
+            from .. import binary_identity as _bi
+            recorded = str(self.target_sha256 or "").strip().lower()
+            now = _bi.file_version(self.target_path) if self.target_path else None
+            if now is None:
+                self._digest = ""
+            elif (_SHA256_HEX.fullmatch(recorded) and self.target_version is not None
+                    and tuple(self.target_version) == now):
+                self._digest = recorded
+            else:
+                digest, _version = _bi.file_digest(self.target_path)
+                self._digest = digest
+        return self._digest
+
+    def target_library(self) -> Optional[bool]:
+        """Whether the target is a library: True for a PE DLL, an ELF shared object without an
+        interpreter, a Mach-O dylib or bundle; False for a PE or Mach-O executable and an ELF
+        ET_EXEC; None when not known, an ELF ET_DYN with an interpreter included (a PIE
+        executable, or a library such as libc.so.6 or Qt's that also runs)."""
+        img = self.image
+        if img is not None:
+            if img.fmt == "ELF" and img.elf_dyn and not img.library:
+                return None
+            return bool(img.library)
+        return macho_library(self.target_path)
+
+    def target_is_macho(self) -> bool:
+        """Whether the target is a Mach-O file (its SHA-256 changes when it is re-signed)."""
+        return self.image is None and macho_kind(self.target_path) is not None
 
     @property
     def info(self) -> ImportInfo:
@@ -635,9 +736,13 @@ def _basename(path: Any) -> str:
 def build_context(*, target_path: Optional[str] = None, image: Optional[ImageMap] = None,
                   imports: Iterable[str] = (), attack_surface: Optional[Mapping[str, Any]] = None,
                   read_raw: Optional[Callable[[Mapping[str, Any]], Optional[str]]] = None,
-                  project: str = "", target_aliases: Iterable[str] = ()) -> Context:
+                  project: str = "", target_aliases: Iterable[str] = (),
+                  target_sha256: str = "",
+                  target_version: Optional[Tuple[int, ...]] = None) -> Context:
     """A Context from a target path (parsed and cached) and what the session already knows.
-    `target_aliases`: other names the target ran under (an upload's original name)."""
+    `target_aliases`: other names the target ran under (an upload's original name);
+    `target_sha256`: the target's SHA-256 the static baseline recorded, with `target_version`,
+    the file version it was taken of (used only while the file is still that version)."""
     img = image if image is not None else image_map(target_path, project)
     names = {str(i) for i in imports or () if isinstance(i, str) and i}
     if img is not None:
@@ -651,7 +756,9 @@ def build_context(*, target_path: Optional[str] = None, image: Optional[ImageMap
     aliases = {own} | {_basename(a) for a in target_aliases or () if isinstance(a, str)}
     return Context(image=img, imports=frozen, sources=dict(sources),
                    target_name=os.path.basename(target_path or ""), read_raw=read_raw,
-                   project=project, target_aliases=frozenset(a for a in aliases if a))
+                   project=project, target_aliases=frozenset(a for a in aliases if a),
+                   target_path=str(target_path or ""), target_sha256=str(target_sha256 or ""),
+                   target_version=target_version)
 
 
 def context_for_session(session: Any) -> Context:
@@ -675,10 +782,17 @@ def context_for_session(session: Any) -> Context:
     name = getattr(session, "target_name", None)
     if target and isinstance(name, str) and name and name not in aliases:
         aliases.append(name)
+    profile = getattr(session, "target_profile", None)
+    sha = profile.get("sha256") if isinstance(profile, Mapping) else ""
+    version = profile.get("file_version") if isinstance(profile, Mapping) else None
+    version = (tuple(version) if isinstance(version, (list, tuple)) and len(version) == 5
+               and all(isinstance(v, int) for v in version) else None)
     return build_context(target_path=target,
                          imports=getattr(session, "static_imports", None) or (),
                          attack_surface=getattr(session, "attack_surface", None) or {},
-                         read_raw=reader, project=str(sid or ""), target_aliases=aliases)
+                         read_raw=reader, project=str(sid or ""), target_aliases=aliases,
+                         target_sha256=sha if isinstance(sha, str) else "",
+                         target_version=version)
 
 
 def prewarm(session: Any, refs: Iterable[Any]) -> None:
@@ -687,8 +801,11 @@ def prewarm(session: Any, refs: Iterable[Any]) -> None:
     try:
         ctx = context_for_session(session)
         known = _ev.index(getattr(session, "evidence", None)) or {}
-        for _r, rec in _host_cited({"evidence_refs": list(refs or [])}, known):
+        cited = _host_cited({"evidence_refs": list(refs or [])}, known)
+        for _r, rec in cited:
             record_facts(rec, ctx)
+        if any(_ev.identity_of(rec) is not None for _r, rec in cited):
+            ctx.target_digest()          # hashed here, not on the event loop at admission
     except Exception:  # noqa: BLE001 - a cache warm-up never fails anything
         pass
 
@@ -1730,9 +1847,23 @@ def _same_program(name: str, aliases: FrozenSet[str]) -> bool:
     return False
 
 
+def identity_match(rec: Mapping[str, Any], ctx: Optional[Context]) -> Optional[bool]:
+    """`evidence.identity_matches` of a record against the Context's target: True when the
+    image the tool verified (or, for a library, a loaded module it lists) has the target's
+    SHA-256, False when it is another program's, None when unknown. The target is hashed only
+    when a record carries an identity to compare."""
+    if ctx is None or _ev.identity_of(rec) is None:
+        return None
+    return _ev.identity_matches(rec, ctx.target_digest(), ctx.target_library(),
+                                macho=ctx.target_is_macho())
+
+
 def _process_tie(rec: Mapping[str, Any], ctx: Context) -> Optional[str]:
     """How a host runtime record observed the target's own process, or None. A triage report is
-    runtime proof only when its binary is the project's target (`evidence._triage_ok`)."""
+    runtime proof only when its binary is the project's target (`evidence._triage_ok`). An
+    identity the tool verified (P1-1) ties by hash, before any name is read."""
+    if identity_match(rec, ctx) is True:
+        return "ran an image whose verified SHA-256 is the target's"
     if _ev.server_of(rec) == "fuzz" and _ev.tool_of(rec) == "triage_crash":
         return "the triaged binary is the project's target"
     hit = next((n for n in _subject(rec, ctx).get("processes") or []
@@ -1757,11 +1888,19 @@ def check_runtime_relevant(finding: Mapping[str, Any], known: Mapping[str, Mappi
     It never fails. A process name other than the target's is not proof of another program
     (fix round 1, lead's decision): the query may have been filtered to a child process (the
     command an injection ran), the target may relaunch under another name, Frida names what the
-    model passed it, an 8.3 name or a renamed delivery differs from the stored one. A runtime
-    record about another program may lower a status once the tool reports the identity of the
-    image it instrumented (a hash), not by name. Function bounds are not known, x64dbg does not
-    name its debuggee, and a capture does not say where it was taken. A bridge-posted record
-    never grounds a claim alone.
+    model passed it, an 8.3 name or a renamed delivery differs from the stored one.
+
+    Identity, not names (batch 18, P1-1): a record whose host-computed `runtime_identity` (the
+    SHA-256 the Frida or triage server verified for the image it ran, read from the server's own
+    header, `evidence.runtime_identity`) is the target's is tied first; for a library target, a
+    loaded module with the target's SHA-256 counts. A record whose identity is another
+    program's ties by nothing else in it and is listed as such here (still `ok: None`); the
+    status is lowered by provenance, not by this check: when EVERY cited host runtime record
+    carries an identity and none is the target's, `intake.identity_bound` takes their runtime
+    proof away and CONFIRMED_DYNAMIC is stored as CONFIRMED_STATIC (LLM authority) or capped by
+    the gate (deterministic authority). A record without an identity keeps the name rule above.
+    Function bounds are not known, x64dbg does not name its debuggee, and a capture does not say
+    where it was taken. A bridge-posted record never grounds a claim alone.
     """
     cited = _cited(finding, known)
     host = [(r, rec) for r, rec in cited if _ev.is_host_produced(rec)
@@ -1792,6 +1931,13 @@ def check_runtime_relevant(finding: Mapping[str, Any], known: Mapping[str, Mappi
     tied: List[str] = []
     unknown: List[str] = []
     for ref, rec in host:
+        if identity_match(rec, ctx) is False:
+            # Another program, by the hash of the image the tool verified: no name, API or
+            # address in it ties it to this claim. Its runtime proof is taken away by provenance
+            # (`intake.identity_bound`), not here.
+            unknown.append(f"{ref} (ran another program: the SHA-256 the tool verified is not "
+                           "the target's)")
+            continue
         how = _process_tie(rec, ctx)
         if how is not None:
             tied.append(f"{ref} {how}")
