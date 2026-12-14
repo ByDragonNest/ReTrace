@@ -63,13 +63,35 @@ def _entropy(data: bytes) -> float:
     return -sum((c / n) * math.log2(c / n) for c in freq if c)
 
 
-def _strings(data: bytes, min_len: int = 5) -> List[str]:
-    out = []
-    out += [m.decode("ascii", "ignore") for m in
-            re.findall(rb"[\x20-\x7e]{%d,}" % min_len, data)]
-    out += [m.decode("utf-16-le", "ignore") for m in
-            re.findall((rb"(?:[\x20-\x7e]\x00){%d,}" % min_len), data)]
+#: Printable strings kept in a result (`strings`).
+MAX_STRINGS = 2000
+
+
+def _strings(data: bytes, min_len: int = 5, limit: "int | None" = None) -> "list[str]":
+    """The ASCII printable runs of `data`, then its UTF-16LE ones; the first `limit` of them.
+    Stops matching at `limit`: collecting every run first cost fifteen times the file size in
+    memory (20 MB of short runs: 292 MB) for a result cut to 2,000 strings (P2-4)."""
+    out: list[str] = []
+    for rx, codec in ((rb"[\x20-\x7e]{%d,}" % min_len, "ascii"),
+                      (rb"(?:[\x20-\x7e]\x00){%d,}" % min_len, "utf-16-le")):
+        for m in re.finditer(rx, data):
+            if limit is not None and len(out) >= limit:
+                return out
+            out.append(m.group().decode(codec, "ignore"))
     return out
+
+
+def _section_length(section, size: int) -> "int | None":
+    """`len(section.get_data())` without copying the bytes, or None: pefile slices the image
+    from the adjusted raw pointer for SizeOfRawData bytes, never past PointerToRawData +
+    SizeOfRawData, and the slice stops at the end of the image (`size` bytes)."""
+    try:
+        start = section.get_PointerToRawData_adj()
+        end = min(start + section.SizeOfRawData,
+                  section.PointerToRawData + section.SizeOfRawData, size)
+    except Exception:  # noqa: BLE001 - a section pefile cannot place: read it as before
+        return None
+    return max(0, end - start)
 
 
 def _pe_profile(data: bytes) -> Dict[str, Any]:
@@ -96,7 +118,13 @@ def _pe_profile(data: bytes) -> Dict[str, Any]:
         except Exception:  # noqa: BLE001
             key = None
         if key is None or key not in measured:
-            raw = s.get_data()
+            # Past the budget only the sample is copied out of the image: copying each whole
+            # section first cost (sections x file size), 2,048 sections over 64 MB took 6 s.
+            full = _section_length(s, len(data)) if key is not None else None
+            if full is not None and spent + full > _ENTROPY_BUDGET:
+                raw = s.get_data(length=min(_ENTROPY_SAMPLE, s.SizeOfRawData))
+            else:
+                raw = s.get_data()
             if spent + len(raw) > _ENTROPY_BUDGET:
                 raw = raw[:_ENTROPY_SAMPLE]
             spent += len(raw)
@@ -269,7 +297,7 @@ def analyze(path: str) -> Dict[str, Any]:
     n_sinks = sum(len(v) for v in (attack.get("sinks") or {}).values())
     summary = (f"{target['format']} {target['arch']}, {len(findings)} findings, "
                f"{n_sinks} dangerous sinks, {len(attack.get('sources') or {})} input sources")
-    raw_strings = _strings(data, min_len=6)
+    raw_strings = _strings(data, min_len=6, limit=MAX_STRINGS)
     attack_surface = {
         "sinks": attack.get("sinks", {}),
         "sources": attack.get("sources", {}),
@@ -281,7 +309,7 @@ def analyze(path: str) -> Dict[str, Any]:
             "attack_surface": attack_surface, "load_surface": surface or {},
             "ioctl_surface": ioctl or {}, "library_search_path": search or {},
             "analysis_gaps": gaps,
-            "strings": raw_strings[:2000], "imports": pe.get("imports", []),
+            "strings": raw_strings[:MAX_STRINGS], "imports": pe.get("imports", []),
             "sections": pe.get("sections", []),
             "report_markdown": report, "summary": summary}
 

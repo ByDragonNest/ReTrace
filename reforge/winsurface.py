@@ -22,6 +22,7 @@ What the import table can and cannot say (CWE-427, uncontrolled search path elem
 """
 from __future__ import annotations
 
+import bisect
 import re
 from collections import Counter, defaultdict
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -378,6 +379,42 @@ _MODRM_OPCODES = frozenset({
 _CMP_SITE = re.compile(rb"(?=([\x3d\x2d]|\x81[\xf8-\xfb\xfd-\xff\x7c\x7d])(.{4}))", re.DOTALL)
 
 
+class _Ranges:
+    """A set of byte offsets kept as sorted, disjoint, non-adjacent [start, end) ranges."""
+
+    def __init__(self) -> None:
+        self.starts: list[int] = []
+        self.ends: list[int] = []
+
+    def uncovered(self, start: int, end: int) -> list[tuple[int, int]]:
+        """The parts of [start, end) not in the set, in ascending order."""
+        out: list[tuple[int, int]] = []
+        i = max(bisect.bisect_right(self.starts, start) - 1, 0)
+        pos = start
+        while i < len(self.starts) and self.starts[i] < end:
+            a, b = self.starts[i], self.ends[i]
+            if b > pos:
+                if a > pos:
+                    out.append((pos, a))
+                pos = b
+                if pos >= end:
+                    return out
+            i += 1
+        if pos < end:
+            out.append((pos, end))
+        return out
+
+    def add(self, start: int, end: int) -> None:
+        """Add [start, end), merging the ranges it overlaps or touches."""
+        lo = bisect.bisect_left(self.ends, start)          # first range ending at or after start
+        hi = bisect.bisect_right(self.starts, end)         # past the last starting at or before end
+        if lo < hi:
+            start = min(start, self.starts[lo])
+            end = max(end, self.ends[hi - 1])
+        self.starts[lo:hi] = [start]
+        self.ends[lo:hi] = [end]
+
+
 def code_sections(pe, budget: int = MAX_SCAN_BYTES
                   ) -> Tuple[List[Tuple[str, bytes, int]], List[str]]:
     """([(name, bytes, RVA)], coverage gaps) of a parsed PE's code sections, each file byte at
@@ -385,7 +422,10 @@ def code_sections(pe, budget: int = MAX_SCAN_BYTES
     `budget` bytes in all."""
     data = pe.__data__
     size = len(data)
-    taken: List[Tuple[int, int]] = []          # disjoint [start, end) ranges already read
+    # The ranges already read, merged, sorted and disjoint: a new section's unread pieces are
+    # found by bisection. Splitting each section against every earlier range in turn was cubic
+    # in the section count: 2,047 overlapping code sections of a 1 MB driver took 28 s (P2-4).
+    taken = _Ranges()
     out: List[Tuple[str, bytes, int]] = []
     total, cut, overlapped = 0, 0, 0
     for sec in pe.sections:
@@ -399,18 +439,7 @@ def code_sections(pe, budget: int = MAX_SCAN_BYTES
         end = min(size, start + sec.SizeOfRawData)
         if start >= end:
             continue
-        pieces = [(start, end)]
-        for a, b in taken:
-            nxt = []
-            for x, y in pieces:
-                if b <= x or a >= y:
-                    nxt.append((x, y))
-                    continue
-                if x < a:
-                    nxt.append((x, a))
-                if b < y:
-                    nxt.append((b, y))
-            pieces = nxt
+        pieces = taken.uncovered(start, end)
         overlapped += (end - start) - sum(y - x for x, y in pieces)
         for x, y in pieces:
             room = budget - total
@@ -421,7 +450,7 @@ def code_sections(pe, budget: int = MAX_SCAN_BYTES
                 cut += (y - x) - room
                 y = x + room
             out.append((name, bytes(data[x:y]), sec.VirtualAddress + (x - start)))
-            taken.append((x, y))
+            taken.add(x, y)
             total += y - x
     gaps = []
     if cut:
