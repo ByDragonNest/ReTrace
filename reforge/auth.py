@@ -37,16 +37,18 @@ TOKEN = "token"                  # the analyst's access token (X-Reforge-Token h
 SESSION = "session"              # a live browser session (cookie)
 HARNESS = "harness"              # the harness token
 LOOPBACK_TRUST = "loopback"      # no valid credential; a loopback client with loopback trusted
-HELLO = "hello"                  # GET /api/auth/hello: the server's proof of the token, no
-                                 # credential needed (`hello_proof`)
+HELLO = "hello"                  # GET /api/auth/hello from a loopback client: the server's
+                                 # proof of the token, no credential needed (`hello_proof`)
 
-#: The one API path the door opens without a credential (GET only): `retrace rotate-token
-#: --live` asks it to prove, before the CLI sends the access token, that the peer on the port
-#: holds that token. Its answer is `hello_proof`, useless for anything else.
+#: The one API path the door opens without a credential (GET only, and only to a loopback
+#: client: elsewhere it takes the usual credentials, so a shared deployment publishes no proof
+#: oracle): `retrace rotate-token --live` asks it to prove, before the CLI sends the access
+#: token, that the peer on the port holds that token. Its answer is `hello_proof`, useless for
+#: anything else.
 HELLO_PATH = "/api/auth/hello"
 #: The hello nonce: lowercase hex, 32 to 64 characters (128 to 256 bits).
 HELLO_NONCE_RE = re.compile(r"[0-9a-f]{32,64}")
-_HELLO_CONTEXT = b"retrace-hello-v1"
+_HELLO_CONTEXT = b"retrace-hello-v2"
 
 
 def _same(provided: str, expected: str) -> bool:
@@ -74,7 +76,7 @@ def admitted_by(path: str, method: str, client_host: str, *,
         return PUBLIC_PATH
     if method == "OPTIONS":
         return PUBLIC_PATH
-    if path == HELLO_PATH and method == "GET":
+    if path == HELLO_PATH and method == "GET" and _is_loopback(client_host):
         return HELLO
     if harness_token and _same(token_provided, harness_token):
         return HARNESS
@@ -109,16 +111,67 @@ def _ms(seconds: float) -> int:
     return int(seconds * 1000)
 
 
-def hello_proof(key: str, nonce: str) -> str:
-    """HMAC-SHA256(access token, "retrace-hello-v1|" + nonce), hex. What a running ReTrace
+def _is_loopback(host: str) -> bool:
+    """A loopback client address: 127.0.0.0/8, ::1, or either IPv4-mapped. Not a name."""
+    import ipaddress
+
+    try:
+        addr = ipaddress.ip_address((host or "").split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr.is_loopback
+
+
+def hello_binding(host: str, port) -> str:
+    """The socket address a hello proof is bound to, one spelling on both sides: an IPv4
+    address as is, an IPv4-mapped IPv6 address as the IPv4 address, an IPv6 address compressed
+    in brackets (zone dropped), a name lowercased; then `:port`. The server uses the accepted
+    connection's local address (uvicorn's `scope["server"]`, the socket's `getsockname()`), the
+    CLI the address it connected to."""
+    import ipaddress
+
+    raw = str(host or "").strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+    try:
+        addr = ipaddress.ip_address(raw.split("%", 1)[0])
+    except ValueError:
+        name = raw.lower()
+        if not name or len(name) > 255 or not re.fullmatch(r"[a-z0-9.\-]+", name):
+            raise ValueError("a hello binding needs an address or a host name") from None
+        text = name
+    else:
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        text = f"[{addr.compressed}]" if addr.version == 6 else str(addr)
+    port = int(port)
+    if not 0 < port < 65536:
+        raise ValueError("a hello binding needs a TCP port")
+    return f"{text}:{port}"
+
+
+def hello_proof(key: str, nonce: str, binding: str) -> str:
+    """HMAC-SHA256(access token, "retrace-hello-v2|" + nonce + "|" + binding), hex, where
+    `binding` is `hello_binding(host, port)` of the server's own socket. What a running ReTrace
     answers on `GET /api/auth/hello?n=<nonce>` so `retrace rotate-token --live` can tell it from a
-    process squatting the port before sending the token. Anyone may ask, so it is an oracle for
-    this one context only: domain-separated from the sign-in codes (`retrace-login-v2|...`), which
-    are the only other MAC keyed with the token, and the nonce is hex only, so no message of one
-    context can be a message of the other."""
+    process holding the port before sending the token.
+
+    The binding defeats a relay: a process on the CLI's target port that forwards the
+    connection to the real ReTrace on another address or port obtains a proof bound to THAT
+    address, which the CLI (computing with its own target) rejects, so the token is never sent
+    through it (batch 14 review R1).
+
+    Only a loopback client may ask without a credential (`admitted_by`), so it is an oracle for
+    this one context only: domain-separated from the sign-in codes (`retrace-login-v2|...`), the
+    only other MAC keyed with the token; the nonce is hex only and the binding is `host:port`."""
     if not key or not HELLO_NONCE_RE.fullmatch(nonce or ""):
         raise ValueError("a hello proof needs an access token and a hex nonce")
-    msg = _HELLO_CONTEXT + b"|" + nonce.encode("ascii")
+    if not binding or "|" in binding or len(binding) > 300:
+        raise ValueError("a hello proof needs a socket binding")
+    msg = (_HELLO_CONTEXT + b"|" + nonce.encode("ascii") + b"|"
+           + binding.encode("ascii", "strict"))
     return hmac.new(key.encode("utf-8"), msg, hashlib.sha256).hexdigest()
 
 

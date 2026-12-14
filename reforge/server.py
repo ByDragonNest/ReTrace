@@ -1853,7 +1853,7 @@ async def _auth_guard(request: Request, call_next):
                         "the analyst's token or loopback trust.", 401),
             status_code=401)
     if admitted == _auth.HELLO:
-        # GET /api/auth/hello: no credential, no identity resolved (an identity provider is not
+        # GET /api/auth/hello from a loopback client: no credential, no identity resolved (an identity provider is not
         # consulted for it); the handler answers a proof of the token and nothing else. Counted
         # by the rate limit like any unauthenticated request (`_request_policy` runs first).
         from .identity import ANONYMOUS
@@ -4705,16 +4705,18 @@ async def new_sign_in_code(request: Request):
 
 
 @app.get("/api/auth/hello")
-async def auth_hello(n: str = ""):
+async def auth_hello(request: Request, n: str = ""):
     """Prove to `retrace rotate-token --live` that this server holds the access token, before
     the CLI sends it (batch 14 review: whatever listens on the loopback port, e.g. another local
     user's process while ReTrace is stopped, must never receive the token).
 
-    Answers `auth.hello_proof(token, n)` for a lowercase hex nonce of 32 to 64 characters. The
-    door admits this one GET without a credential (`auth.HELLO`); the rate limit counts it like
-    any unauthenticated request. The proof is domain-separated (`retrace-hello-v1`) from the
-    sign-in codes, so it opens nothing; it reveals no more about the token than any HMAC under a
-    256-bit key. Not audited (anyone may ask). With authentication off there is no token: 409.
+    Answers `auth.hello_proof(token, n, binding)` for a lowercase hex nonce of 32 to 64
+    characters, bound to this connection's LOCAL socket address (`scope["server"]`, which uvicorn
+    takes from the accepted socket's `getsockname()`): a relay listening on the CLI's target and
+    forwarding to this server on another address or port gets a proof the CLI rejects. The door
+    admits this GET without a credential from a loopback client only (`auth.HELLO`); from
+    anywhere else it needs the usual credentials. The rate limit counts it like any
+    unauthenticated request. Not audited. With authentication off there is no token: 409.
     """
     if not isinstance(n, str) or not _auth.HELLO_NONCE_RE.fullmatch(n):
         raise APIError("bad_nonce", "n must be 32 to 64 lowercase hex characters.", status=400)
@@ -4722,7 +4724,14 @@ async def auth_hello(n: str = ""):
     if not config.AUTH_REQUIRED or not key:
         raise APIError("auth_disabled", "Authentication is off: there is no access token.",
                        status=409)
-    return JSONResponse({"proof": _auth.hello_proof(key, n), "context": "retrace-hello-v1"},
+    server_addr = request.scope.get("server") or (None, None)
+    try:
+        binding = _auth.hello_binding(server_addr[0], server_addr[1])
+    except (TypeError, ValueError, IndexError):
+        raise APIError("hello_unavailable", "This connection has no local socket address to "
+                       "bind the proof to.", status=503)
+    return JSONResponse({"proof": _auth.hello_proof(key, n, binding),
+                         "context": "retrace-hello-v2", "bound_to": binding},
                         headers={"Cache-Control": "no-store"})
 
 

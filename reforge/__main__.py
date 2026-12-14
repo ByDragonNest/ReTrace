@@ -379,9 +379,11 @@ def _rotate_token_live(args: argparse.Namespace) -> int:
     1. connect. Failing here (refused, connect timeout) is the only "nobody answered": exit
        EXIT_UNREACHABLE, or with `--fallback-to-file` the file-only rotation;
     2. hello: `GET /api/auth/hello?n=<random 128-bit hex>`; the peer must answer
-       `auth.hello_proof(token, n)`, checked in constant time. A peer that cannot (a process
-       squatting the port while ReTrace is stopped, an older ReTrace, another state directory)
-       never receives the token: exit 2, nothing rotated, no fallback;
+       `auth.hello_proof(token, n, <target>:<port>)`, bound to the address the CLI connected
+       to (the server binds it to its socket's local address), checked in constant time. A peer
+       that cannot (a process squatting the port while ReTrace is stopped, one relaying it to a
+       ReTrace on another address or port, an older ReTrace, another state directory) never
+       receives the token: exit 2, nothing rotated, no fallback;
     3. rotate, with the token in `X-Reforge-Token`, on the same socket (a peer that closed it
        after the hello is refused: no reconnection carries the token). Once this request is
        sent, a lost answer (timeout, reset, a truncated body) means the server may have rotated:
@@ -452,14 +454,15 @@ def _rotate_token_live(args: argparse.Namespace) -> int:
                   "Check what listens on that port.", file=sys.stderr)
             return 2
         proof = _json_body(raw).get("proof") if status == 200 else None
-        expected = auth.hello_proof(token, nonce)
+        expected = auth.hello_proof(token, nonce, auth.hello_binding(target, port))
         if not (isinstance(proof, str) and hmac_equal(proof, expected)):
             hint = (" (no such route: a ReTrace older than this command?)" if status == 404
                     else " (authentication is off there)" if status == 409 else "")
             print(f"not rotated: the peer at {where} did not prove that it holds the access token "
                   f"configured here (answer {status}{hint}). The access token was NOT sent. It "
-                  "may be another program, or another user's, squatting the port, or a ReTrace "
-                  "on another state directory or with REFORGE_TOKEN in its environment.",
+                  "may be another program, or another user's, holding the port (perhaps "
+                  "relaying it to a ReTrace elsewhere), or a ReTrace on another state "
+                  "directory or with REFORGE_TOKEN in its environment.",
                   file=sys.stderr)
             return 2
         if will_close or conn.sock is not sock or deadline.expired:
