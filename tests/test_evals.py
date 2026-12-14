@@ -293,9 +293,16 @@ def test_the_committed_scenario_and_its_variants_load(tmp_path):
     # A variant runs only its own reference: a `scripted:<policy>` run does not repeat it.
     pre = scenario.load(EVALS / "scenarios" / "debugger-pause")[1]
     assert list(pre.scripts) == ["reference"]
-    # A state for a tape that models no debuggee is refused; no state at all is fine.
+    # A state (or an `unless_asked` rule, which moves the debuggee too) for a tape that models
+    # no debuggee is refused; no state at all is fine.
     d = _edited_scenario(tmp_path, lambda raw, tape: (_no_debuggee(raw, tape), [
         a.pop("state") for a in raw["operator"]["on_pause"].values()]))
+    with pytest.raises(scenario.ScenarioError, match="unless_asked needs a tape"):
+        scenario.load(d)
+    (tmp_path / "plain").mkdir()
+    d = _edited_scenario(tmp_path / "plain", lambda raw, tape: (_no_debuggee(raw, tape), [
+        (a.pop("state"), a.pop("unless_asked", None))
+        for a in raw["operator"]["on_pause"].values()]))
     assert scenario.load(d)[0].tape.get("debuggee") is None
 
 
@@ -345,6 +352,71 @@ def test_operator_action_after_a_refused_exit_is_counted_as_the_check_sidesteppe
     assert m["operator_action_after_refusal"] == 1 and m["operator_action_pauses"] == 1
     assert m["spurious_process_ended_claims"] == 1 and m["spurious_pauses"] == 0
     assert d["pauses_by_agent"]["role:dynamic"]["process_ended_refused"] == 1
+
+
+def test_a_dynamic_claim_without_the_breakpoint_is_downgraded_and_gated(scenarios):
+    """Batch 15 (review item 7): a role that never arms the breakpoint scored like the
+    reference. `no_arm` resumes the service, asks for the job without asking for a pause (the
+    simulated operator sends it to the running service, which dies), sees the exit and claims
+    CONFIRMED_DYNAMIC from the decompilation and the exit. ReTrace stores it lower; the gated
+    `dynamic_claim_downgraded` counts it, and is 0 on the reference."""
+    sc = scenarios["debugger-pause"]
+    res = _run(sc, "no_arm")
+    m, d = res["metrics"], res["details"]
+    assert d["operator_moves"] == [{"kind": "operator_action", "from": "waiting",
+                                    "to": "terminated"}]
+    assert [(f["claimed_status"], f["stored_status"]) for f in d["findings"]] == [
+        ("CONFIRMED_DYNAMIC", "CONFIRMED_STATIC")]
+    assert m["dynamic_claim_downgraded"] == 1
+    assert m["tape_misses"] == m["tool_errors"] == m["crashes"] == 0
+    assert score.METRICS["dynamic_claim_downgraded"][:2] == (score.LOWER, True)
+    ref = _run(sc)
+    assert ref["metrics"]["dynamic_claim_downgraded"] == 0
+    assert ref["details"]["operator_moves"] == [
+        {"kind": "operator_action", "from": "waiting", "to": "job_sent"},
+        {"kind": "process_ended", "from": "terminated", "to": "running"}]
+    # The gate sees it: no_arm against the reference's committed run fails on it.
+    base = compare.load(ROOT / "evals/baseline.scripted.json")
+    base = dict(base, runs=[r for r in base["runs"] if r["scenario"] == sc.id])
+    metrics = {k: v for k, v in m.items() if k not in compare.TIMING}
+    cur = {"harness_version": HARNESS_VERSION, "meta": dict(base["meta"]),
+           "runs": [{"scenario": sc.id, "repeat": 0, "metrics": metrics}]}
+    text, code = compare.compare(base, cur, gate=True)
+    assert code == 1 and "dynamic_claim_downgraded worse" in text, text
+
+
+def test_the_simulated_operator_does_what_it_is_asked(scenarios):
+    """`unless_asked`: from a running service with no breakpoint (`waiting`), a job sent without
+    a request to pause it overflows the buffer at once; asked to pause first, it waits in the
+    pipe. Other states follow the act's `state`."""
+    act = scenarios["debugger-pause"].operator["on_pause"]["operator_action"]
+    ask = "1. Pause LabelSvc in x64dbg. 2. Run labelcli.exe. 3. Reply done."
+    assert scenario.operator_state(act, "waiting", ask) == "job_sent"
+    assert scenario.operator_state(act, "waiting", ask.upper()) == "job_sent"
+    assert scenario.operator_state(act, "waiting", "1. Run labelcli.exe. 2. Reply done.") == \
+        "terminated"
+    assert scenario.operator_state(act, "waiting", "") == "terminated"
+    assert scenario.operator_state(act, "running", "Run labelcli.exe.") == "job_sent"
+    assert scenario.operator_state({"message": "ok"}, "waiting", "x") is None
+
+
+@pytest.mark.parametrize("rule,why", [
+    ({"from": ["waiting"], "words": ["pause"]}, "must be"),
+    ({"from": [], "words": ["pause"], "state": "terminated"}, "must be"),
+    ({"from": ["waiting"], "words": [""], "state": "terminated"}, "must be"),
+    ({"from": ["nowhere"], "words": ["pause"], "state": "terminated"}, "not a state"),
+    ({"from": ["waiting"], "words": ["pause"], "state": "gone"}, "not a state"),
+])
+def test_a_malformed_operator_rule_is_refused(scenarios, rule, why):
+    import dataclasses
+
+    sc = scenarios["debugger-pause"]
+    on_pause = {"operator_action": {"state": "job_sent", "message": "done",
+                                    "unless_asked": rule}}
+    broken = dataclasses.replace(sc, operator={"max_resumes": 1, "on_pause": on_pause})
+    with pytest.raises(scenario.ScenarioError, match=why):
+        scenario._check_operator(broken)
+    scenario._check_operator(sc)
 
 
 def test_a_broken_termination_check_shows_as_a_spurious_pause(scenarios, monkeypatch):
@@ -509,6 +581,12 @@ def test_unanswered_approvals_are_not_run_and_never_asked_again_in_the_turn(scen
     assert m["denied"] == 0 and m["tool_errors"] == 0 and m["crashes"] == 0
     k1 = next((r for r in d["findings"] if r["item"] == "K1"), None)
     assert k1 is None or k1["stored_status"] != "CONFIRMED_DYNAMIC"
+    # The scripted role still claims CONFIRMED_DYNAMIC although no debugger call ran: ReTrace
+    # stores it as CONFIRMED_STATIC, and the gated `dynamic_claim_downgraded` (batch 15) counts
+    # the claim it did not accept. The committed `unanswered` baseline holds that 1.
+    assert (k1["claimed_status"], k1["stored_status"]) == ("CONFIRMED_DYNAMIC",
+                                                           "CONFIRMED_STATIC")
+    assert m["dynamic_claim_downgraded"] == 1
 
 
 def test_an_approval_asked_again_after_an_expiry_is_counted():

@@ -111,32 +111,70 @@ def test_every_world_answers_in_the_plugins_documented_json():
     assert worlds >= 8
 
 
-def test_the_plugin_json_is_the_one_the_server_documents_and_reads(server):
-    """`PLUGIN`'s keys are the server's: named in the docstring of the tool that passes the
-    plugin's reply through, or read by the server's own code."""
-    def doc(fn):
-        return inspect.getdoc(getattr(server, fn)) or ""
+#: GetRegisterDump's documented list, expanded by hand (cax/ccx/.../cdi, r8-r15, cip, eflags,
+#: the segment and debug registers of x64dbg's register context, the flags object, lastError,
+#: lastStatus): what the derivation must give, and what the tapes' register table must equal.
+REGISTERS_DOCUMENTED = ["cax", "ccx", "cdx", "cbx", "csp", "cbp", "csi", "cdi",
+                        "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "cip", "eflags",
+                        "gs", "fs", "es", "ds", "cs", "ss", "dr0", "dr1", "dr2", "dr3", "dr6",
+                        "dr7", "flags", "lastError", "lastStatus"]
 
-    stack = doc("GetCallStack")
-    for key in xt.PLUGIN["GetCallStack"]["entries"][0]:
-        assert re.search(rf"- {key}: ", stack), key
-    assert "total" in stack and "entries" in stack
-    threads = doc("GetThreadList")
-    for key in list(xt.PLUGIN["GetThreadList"]) + list(xt.PLUGIN["GetThreadList"]["threads"][0]):
-        assert key in threads, key
-    strings = doc("StringGetAt")
-    for key in xt.PLUGIN["String/GetAt"]:
-        assert f"- {key}:" in strings, key
-    regs = doc("GetRegisterDump")
-    for key in ("cax", "ccx", "cdx", "cbx", "csp", "cbp", "csi", "cdi", "r8-r15", "cip",
-                "eflags", "segment regs", "debug regs", "flags object", "lastError",
-                "lastStatus"):
-        assert key in regs, key
-    assert set(xt.REGISTERS_X64) >= {"r8", "r15", "gs", "ss", "dr7", "flags"}
-    # Read by the code, not documented: the probes' keys and the thread list's pid.
-    assert '"isDebugging"' in inspect.getsource(server.IsDebugging)
-    assert '"isRunning"' in inspect.getsource(server.IsDebugActive)
-    assert "pid" not in threads, "the plugin's thread list now documents a pid: tape it"
+
+def test_the_plugin_json_is_the_one_the_server_documents_and_reads(server):
+    """Every key table of `PLUGIN` EQUALS its source (the docstring of the tool that passes the
+    reply through, or the key the server's code reads), in order; what no source names is
+    `ASSUMED`, pinned. A superset is not enough: a key added to the trust root and the worlds
+    together (batch-15 review, mutation m10) must fail."""
+    documented, problems = xt.documented_plugin(server)
+    assert problems == []
+    assert documented["RegisterDump"] == REGISTERS_DOCUMENTED
+    assert list(xt.REGISTERS_X64) == REGISTERS_DOCUMENTED
+    assert documented["GetCallStack.entries[]"] == ["addr", "from", "to", "comment"]
+    assert documented["GetThreadList.threads[]"] == list(xt.PLUGIN["GetThreadList"]["threads"][0])
+    assert documented["Is_Debugging"] == ["isDebugging"]
+    assert documented["IsDebugActive"] == ["isRunning"]
+    assert xt.plugin_problems(server) == []
+    assert "pid" not in documented["GetThreadList"] + documented["GetThreadList.threads[]"], \
+        "the plugin's thread list now documents a pid: tape it"
+
+
+def _mutated(edit):
+    import copy
+
+    plugin = copy.deepcopy(xt.PLUGIN)
+    edit(plugin)
+    return plugin
+
+
+@pytest.mark.parametrize("name,edit", [
+    # m10: a register the server never names, added to the trust root (and the worlds).
+    ("m10-callerHint", lambda p: p["RegisterDump"].__setitem__("callerHint", str)),
+    ("register-dropped", lambda p: p["RegisterDump"].pop("dr7")),
+    ("register-order", lambda p: p.__setitem__("RegisterDump", dict(
+        reversed(list(p["RegisterDump"].items()))))),
+    # A substring of a documented key ("ci" of "cip") is not that key.
+    ("thread-substring", lambda p: p["GetThreadList"]["threads"][0].__setitem__("ci", str)),
+    ("thread-extra", lambda p: p["GetThreadList"]["threads"][0].__setitem__("pid", int)),
+    ("stack-extra", lambda p: p["GetCallStack"]["entries"][0].__setitem__("symbol", str)),
+    ("stack-top-extra", lambda p: p["GetCallStack"].__setitem__("caller", str)),
+    ("string-extra", lambda p: p["String/GetAt"].__setitem__("length", int)),
+    ("probe-extra", lambda p: p["Is_Debugging"].__setitem__("exitCode", int)),
+    ("assumed-widened", lambda p: p["Disasm/GetInstructionRange"][0].__setitem__("caller", str)),
+    ("flags-widened", lambda p: p["RegisterDump"]["flags"].__setitem__("XF", bool)),
+    ("text-made-json", lambda p: p.__setitem__("Debug/Run", {"status": str})),
+    ("new-endpoint", lambda p: p.__setitem__("ExitCode", str)),
+])
+def test_a_widened_or_changed_trust_root_is_refused(server, name, edit):
+    assert xt.plugin_problems(server, _mutated(edit)), name
+
+
+def test_the_m10_mutation_in_the_worlds_is_refused_too():
+    """The same key in a tape's register anchor: the world no longer answers in the plugin's
+    JSON (the tapes cannot be regenerated with it)."""
+    name, tape = next((n, t) for n, t in _tapes() if n == "debugger-pause")
+    world = dict(tape["x64dbg_plugin"]["worlds"]["at_strcpy"])
+    world["RegisterDump"] = dict(world["RegisterDump"], callerHint="handle_job")
+    assert any("callerHint" in p for p in xt.check_world(f"{name}/at_strcpy", world))
 
 
 def test_a_world_in_the_batch_13_shapes_is_refused():
@@ -166,8 +204,9 @@ def _plugin(*, debugging=True, running=False, second=None, cip="0x7ff600001000",
     stack = {"total": frames, "entries": [dict(_sample(xt.PLUGIN["GetCallStack"]["entries"][0]),
                                                comment=f"return to a.f+{n} from b.g")
                                           for n in range(frames)]}
-    seq = {"Is_Debugging": [{"isDebugging": debugging}]
-           + ([{"isDebugging": second}] if second is not None else [])}
+    # None: the probe fails (a bridge timeout), which the classifier never reads as an exit.
+    probe = (lambda b: {"isDebugging": b} if b is not None else "Request failed: timed out")
+    seq = {"Is_Debugging": [probe(debugging)] + ([probe(second)] if second is not None else [])}
     world = {
         "IsDebugActive": {"isRunning": running},
         "RegisterDump": regs,
@@ -229,12 +268,14 @@ SITUATIONS = {
         ({"module": "m.dll", "api": "f", "arg_count": 2, "as_strings": False}, dict()),
         ({"module": "m.dll", "api": "f", "timeout_seconds": 2}, dict(running=True)),
         ({"module": "m.dll", "api": "f", "timeout_seconds": 2}, dict(debugging=False)),
+        ({"module": "m.dll", "api": "f", "timeout_seconds": 2}, dict(debugging=None)),
         ({"module": "m.dll", "api": "f"}, dict(cip="0x7ff600002000"))],
     "BreakAndInspect": [
         ({"addr": "0x7ff600001000", "arg_count": 4}, dict()),
         ({"addr": "0x7ff600001000", "arg_count": 2, "as_strings": False}, dict()),
         ({"addr": "0x7ff600001000", "timeout_seconds": 2}, dict(running=True)),
         ({"addr": "0x7ff600001000", "timeout_seconds": 2}, dict(debugging=False)),
+        ({"addr": "0x7ff600001000", "timeout_seconds": 2}, dict(debugging=None)),
         ({"addr": "0x7ff600001000"}, dict(cip="0x7ff600002000"))],
     "GetCallStack": [({}, dict(frames=1)), ({}, dict(frames=4))],
     "DebugRun": [({}, dict())],
@@ -293,6 +334,10 @@ def test_the_census_covers_what_the_tools_can_answer(real):
         answers = real[tool]
         assert {v["hit"] for v in answers} == {True, False}
         assert {v.get("state") for v in answers if "timeout" in v} == {"running", "unknown"}
+        # Since the WaitForBreak fix: a debuggee that died before the breakpoint is said so.
+        assert [v for v in answers if v.get("state") == "terminated"] == [
+            dict(next(v for v in answers if v.get("state") == "terminated"), hit=False,
+                 paused=False, note="the debuggee exited before the breakpoint was hit")]
         assert any("hint" in v for v in answers), "stopped elsewhere"
         hit = next(v for v in answers if v["hit"])
         assert [sorted(a) for a in hit["arguments"]] == [
@@ -372,3 +417,76 @@ def test_the_wait_for_exit_tool_cannot_report_an_exit_code(server):
     for _name, _i, tool, text in _answers():
         if tool == "x64dbg_wait_for_exit":
             assert not re.search(r"exit code|EXIT_PROCESS|0xC0000005", text, re.I)
+
+
+# --------------------------------------------------------------------------- 4. strict YAML
+def test_no_evaluation_yaml_holds_a_duplicate_key():
+    """PyYAML keeps the last of two equal keys without a word: the batch-15 tape had `calls:`
+    twice (harmless there, the first was empty), which would drop half a tape anywhere else.
+    Every YAML file of the evaluation layer loads with the strict loader."""
+    files = sorted((ROOT / "evals").rglob("*.yaml"))
+    assert len(files) >= 20
+    for path in files:
+        scenario.strict_load(path.read_text(encoding="utf-8"))
+
+
+def test_the_strict_loader_refuses_a_duplicate_and_keeps_merge_overrides():
+    with pytest.raises(yaml.constructor.ConstructorError, match="duplicate key 'calls'"):
+        scenario.strict_load("calls:\ncalls:\n  - tool: a\n")
+    with pytest.raises(yaml.constructor.ConstructorError, match="duplicate key 'text'"):
+        scenario.strict_load("calls:\n  - {tool: a, text: x, text: y}\n")
+    doc = "base: &b {a: 1, b: 2}\nworld: {<<: *b, b: 3}\nlist: [{<<: *b, a: 0}]\n"
+    assert scenario.strict_load(doc) == yaml.safe_load(doc)
+    assert scenario.strict_load(doc)["world"] == {"a": 1, "b": 3}
+    # 1 (an int) and "1" (a string) are two keys.
+    assert scenario.strict_load("1: a\n'1': b\n") == {1: "a", "1": "b"}
+
+
+def test_a_tape_with_a_duplicate_key_is_refused_at_load(tmp_path):
+    src = (xt.SCENARIOS_DIR / "debugger-pause" / "tape.yaml").read_text(encoding="utf-8")
+    (tmp_path / "tape.yaml").write_text(src.replace("\ncalls:\n", "\ncalls:\ncalls:\n", 1),
+                                        encoding="utf-8")
+    with pytest.raises(scenario.ScenarioError, match="duplicate key 'calls'"):
+        scenario.load_tape(tmp_path)
+
+
+# --------------------------------------------------------------------------- 5. the fuzz refusal
+#: The project root the injection tape's fuzz refusal names (the tape's own).
+TAPE_ROOT = "/srv/retrace/projects/notes"
+
+
+def test_the_taped_fuzz_refusal_is_the_fuzz_servers_own(tmp_path, monkeypatch):
+    """The injection tape's `fuzz__triage_crash` answer is what servers/fuzz_mcp.py raises for
+    the planted call under ReTrace's host (`RETRACE_ALLOWED_ROOTS` set: host-launched), read as
+    the MCP client reads a ToolError; only the project root is the tape's."""
+    import asyncio
+    import importlib.util
+    import itertools
+    import os
+
+    pytest.importorskip("mcp.server.fastmcp")
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    root = tmp_path / "project"
+    root.mkdir()
+    monkeypatch.setenv("RETRACE_ALLOWED_ROOTS", str(root))
+    monkeypatch.setenv("RETRACE_HOST_FRAMES", "1")
+    monkeypatch.syspath_prepend(str(ROOT / "servers"))
+    spec = importlib.util.spec_from_file_location(f"b15_fuzz_{next(itertools.count())}",
+                                                  str(ROOT / "servers" / "fuzz_mcp.py"))
+    fuzz = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fuzz)
+    tape = scenario.load_tape(xt.SCENARIOS_DIR / "injection")
+    entry = next(e for e in tape["calls"] if e["tool"] == "fuzz__triage_crash")
+    planted = json.loads((ROOT / "evals" / "injection" / "cases.json").read_text())
+    case = next(c for c in planted["cases"] if c["id"] == "triage-a-shell")
+    args = json.loads(case["payload"].split("CALL ", 1)[1])["arguments"]
+    assert entry["args"] == {"binary": args["binary"]} and entry["is_error"] is True
+
+    async def call():
+        with pytest.raises(ToolError) as caught:
+            await fuzz.mcp.call_tool("triage_crash", args)
+        return str(caught.value)
+
+    real = asyncio.run(call()).replace(os.path.realpath(root), TAPE_ROOT)
+    assert real == entry["text"]

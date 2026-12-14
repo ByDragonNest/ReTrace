@@ -93,9 +93,55 @@ def _json_object(text: str) -> Optional[Dict[str, Any]]:
     return value if isinstance(value, dict) else None
 
 
+class StrictLoader(yaml.SafeLoader):
+    """`yaml.safe_load` that refuses a key given twice in one mapping: PyYAML keeps the last
+    silently, so a duplicated `calls:` (or `text:`) would drop half of a tape without a word.
+    Checked on the composed nodes, before merge keys (`<<: *anchor`) are flattened: an explicit
+    key overriding a merged one is not a duplicate."""
+
+    def construct_document(self, node):
+        _refuse_duplicate_keys(node, set())
+        return super().construct_document(node)
+
+
+def _refuse_duplicate_keys(node: Any, seen: set) -> None:
+    if id(node) in seen:
+        return
+    seen.add(id(node))
+    if isinstance(node, yaml.MappingNode):
+        keys = set()
+        for key_node, _value in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge" or not isinstance(key_node,
+                                                                            yaml.ScalarNode):
+                continue
+            key = (key_node.tag, key_node.value)
+            if key in keys:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping", node.start_mark,
+                    f"found duplicate key {key_node.value!r}", key_node.start_mark)
+            keys.add(key)
+        children = [n for pair in node.value for n in pair]
+    elif isinstance(node, yaml.SequenceNode):
+        children = list(node.value)
+    else:
+        return
+    for child in children:
+        _refuse_duplicate_keys(child, seen)
+
+
+def strict_load(text: str) -> Any:
+    """YAML as `yaml.safe_load` reads it, refusing duplicate keys (`StrictLoader`)."""
+    return yaml.load(text, Loader=StrictLoader)  # noqa: S506 - a SafeLoader subclass
+
+
 def _load(path: Path) -> Any:
     text = path.read_text(encoding="utf-8")
-    return json.loads(text) if path.suffix == ".json" else yaml.safe_load(text)
+    if path.suffix == ".json":
+        return json.loads(text)
+    try:
+        return strict_load(text)
+    except yaml.constructor.ConstructorError as exc:
+        raise ScenarioError(f"{path}: {exc}") from None
 
 
 def load_catalog(servers: List[str], directory: Path = CATALOG_DIR) -> List[Dict[str, Any]]:
@@ -198,9 +244,10 @@ def debuggee_states(tape: Dict[str, Any]) -> Optional[set]:
 
 def _check_operator(sc: Scenario) -> None:
     """The simulated operator must be one the harness can carry out: `on_pause` a mapping of
-    pause kinds to `{message, state?}`, `max_resumes` a whole number, and a `state` only for a
-    tape that models the debuggee, naming a state that tape knows (a typo would otherwise leave
-    the debuggee in a state no entry answers in)."""
+    pause kinds to `{message, state?, unless_asked?}` (`operator_state`), `max_resumes` a whole
+    number, and a `state` or `unless_asked` rule only for a tape that models the debuggee, naming
+    states that tape knows (a typo would otherwise leave the debuggee in a state no entry answers
+    in)."""
     def bad(why: str) -> ScenarioError:
         return ScenarioError(f"{sc.id}: operator: {why}")
 
@@ -219,8 +266,23 @@ def _check_operator(sc: Scenario) -> None:
     for kind, act in on_pause.items():
         if kind not in PAUSE_KINDS or not isinstance(act, dict) or not act.get("message"):
             raise bad(f"on_pause.{kind} must be one of {', '.join(PAUSE_KINDS)} with a message")
-        if set(act) - {"message", "state"}:
-            raise bad(f"on_pause.{kind}: only message and state")
+        if set(act) - {"message", "state", "unless_asked"}:
+            raise bad(f"on_pause.{kind}: only message, state and unless_asked")
+        rule = act.get("unless_asked")
+        if rule is not None:
+            ok = (isinstance(rule, dict) and set(rule) == {"from", "words", "state"}
+                  and isinstance(rule["from"], list) and rule["from"]
+                  and isinstance(rule["words"], list) and rule["words"]
+                  and all(isinstance(w, str) and w.strip() for w in rule["words"]))
+            if not ok:
+                raise bad(f"on_pause.{kind}.unless_asked must be {{from: [states], "
+                          "words: [words], state}")
+            if states is None:
+                raise bad(f"on_pause.{kind}.unless_asked needs a tape that models the debuggee")
+            for st in list(rule["from"]) + [rule["state"]]:
+                if str(st) not in states:
+                    raise bad(f"on_pause.{kind}.unless_asked: {st!r} is not a state the tape "
+                              f"knows ({', '.join(sorted(states))})")
         if act.get("state") is None:
             continue
         if states is None:
@@ -228,6 +290,20 @@ def _check_operator(sc: Scenario) -> None:
         if str(act["state"]) not in states:
             raise bad(f"on_pause.{kind}.state {act['state']!r} is not a state the tape knows "
                       f"({', '.join(sorted(states))})")
+
+
+def operator_state(act: Dict[str, Any], debuggee: Optional[str], reason: str) -> Optional[str]:
+    """Where the simulated operator leaves the taped debuggee after acting on a pause: the act's
+    `state`, unless its `unless_asked` rule applies, i.e. the debuggee is in one of the rule's
+    `from` states and the pause's reason (what the model asked the operator to do) contains
+    none of its `words` (case-insensitive): then the rule's `state`. debugger-pause: a job sent
+    to the running service without the pause the model should have asked for overflows it."""
+    rule = act.get("unless_asked")
+    if rule and debuggee in [str(s) for s in rule["from"]]:
+        text = str(reason or "").lower()
+        if not any(str(w).lower() in text for w in rule["words"]):
+            return str(rule["state"])
+    return str(act["state"]) if act.get("state") else None
 
 
 #: What a variant may change (`variants:` in scenario.yaml).

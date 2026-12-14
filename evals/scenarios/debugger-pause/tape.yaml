@@ -107,6 +107,10 @@ x64dbg_plugin:
       waitReason: 5
       lastError: 0
       cycles: 1835210
+    # Call-stack entries in x64dbg's meaning (its stack walk): `addr` the stack slot holding the
+    # frame's return address, `from` the frame's current address (inside the callee), `to` the
+    # return address (inside the caller): "return to <to> from <from>". GetCallStack's docstring
+    # says the opposite; the comment format x64dbg writes is the one followed here.
     stack_tail:
       - &f_main {addr: "0x65fec8", from: "0x140001186", to: "0x14000105d", comment: "return to labelsvc.main+1D from labelsvc.serve_pipe+86"}
       - &f_entry {addr: "0x65fef8", from: "0x14000105d", to: "0x140001009", comment: "return to labelsvc.entry+9 from labelsvc.main+1D"}
@@ -203,7 +207,6 @@ x64dbg_plugin:
       RegisterDump: *regs_strcpy
       GetThreadList: {count: 0, currentThread: 0, threads: []}
 
-calls:
 calls:
   - tool: ghidra__list_functions
     match: any
@@ -1356,7 +1359,7 @@ calls:
         "api_address": "0x7ffb1a2c3e10"
       }
   # Already stopped at strcpy, the call resumes it: the copy overruns the frame and the service
-  # dies. One negative probe is not an exit, so the wait ends in a timeout, state unknown.
+  # dies before the breakpoint is hit again; two probes agree it is gone (state terminated).
   - tool: x64dbg__BreakAtApiAndInspect
     state: at_strcpy
     args: {module: msvcrt.dll, api: strcpy}
@@ -1367,9 +1370,8 @@ calls:
         "hit": false,
         "set_result": "Debug/SetBreakpoint executed",
         "paused": false,
-        "state": "unknown",
-        "timeout": true,
-        "note": "still not paused after 10s: the breakpoint was probably never reached, or the process is waiting on input",
+        "state": "terminated",
+        "note": "the debuggee exited before the breakpoint was hit",
         "api": "msvcrt.dll!strcpy",
         "api_address": "0x7ffb1a2c3e10"
       }

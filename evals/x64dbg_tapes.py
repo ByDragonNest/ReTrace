@@ -55,13 +55,19 @@ What each taped tool can answer (derived from servers/x64dbg.py; JSON members in
   address, as given), `hit` true, `stopped_at` (the plugin's cip text), `arch`, `csp`,
   `arguments` (`index` from 1, `value` as Python's hex(), `as_string` when the argument points
   to text, at most 512 characters, `as_string_truncated` when cut). Not hit: `breakpoint`, `hit`
-  false, `set_result` (the plugin's reply), then WaitForBreak's `paused` false, `state`
-  (`running`, or `unknown` once the debuggee is gone: one negative probe is not an exit) and
-  `timeout` true with its `note`, or `state` terminated with its `note`. Stopped elsewhere:
+  false, `set_result` (the plugin's reply), then WaitForBreak's `paused` false and either
+  `state` terminated with its `note` (the debuggee died before the breakpoint: a negative probe
+  confirmed by a second one, since batch 15; before, this answer could not be given and a dead
+  debuggee timed out as `unknown`), or `state` (`running`, or `unknown` when the probes are
+  inconclusive or disagree) with `timeout` true and its `note`. Stopped elsewhere:
   `stopped_at`, `error`, `hint`. BreakAtApiAndInspect adds `api` (`module!api` as asked) and
   `api_address`. Nothing names the caller, the frame or the string's length.
 * `GetCallStack` -> the plugin's reply as it is: `total`, `entries` of `addr`, `from`, `to`,
-  `comment` (x64dbg's "return to <to> from <from>").
+  `comment`. The tapes give them x64dbg's meaning (its call-stack walk: `addr` the stack slot
+  of the frame's return address, `from` the frame's current address inside the callee, `to` the
+  return address inside the caller, `comment` "return to <to> from <from>"). The server's
+  docstring says the opposite (`from` the caller, `to` the callee); x64dbg's own comment
+  format contradicts it. The docstring is the tool's description (a contract), not changed here.
 * `DebugRun` -> the plugin's status text, on one line.
 """
 from __future__ import annotations
@@ -70,17 +76,18 @@ import argparse
 import asyncio
 import copy
 import importlib.util
+import inspect
 import itertools
 import os
+import re
 import sys
 import time as _real_time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-import yaml
-
 from .bridge_format import SERVERS
+from .scenario import strict_load
 from .x64dbg_format import PREFIX
 
 SERVER = SERVERS / "x64dbg.py"
@@ -127,6 +134,137 @@ PLUGIN: Dict[str, Any] = {
     "Debug/SetBreakpoint": str,
     "Debug/DeleteBreakpoint": str,
 }
+
+
+#: The parts of `PLUGIN` no server docstring or code names: the tapes' assumptions, pinned here so
+#: that widening one is a visible change (`plugin_problems`).
+ASSUMED: Dict[str, Tuple[str, ...]] = {
+    "Disasm/GetInstructionRange[]": ("address", "instruction", "size"),
+    "RegisterDump.flags": ("ZF", "OF", "CF", "PF", "SF", "TF", "AF", "DF", "IF"),
+    "RegisterDump.lastError": ("code", "name"),
+    "RegisterDump.lastStatus": ("code", "name"),
+}
+#: The tools whose plugin reply is plain text, by endpoint (their `-> str` is the server's).
+TEXT_ENDPOINTS = {"Register/Get": "RegisterGet", "Memory/Read": "MemoryRead",
+                  "Misc/RemoteGetProcAddress": "MiscRemoteGetProcAddress",
+                  "Debug/Run": "DebugRun", "Debug/SetBreakpoint": "DebugSetBreakpoint",
+                  "Debug/DeleteBreakpoint": "DebugDeleteBreakpoint"}
+#: How the GetRegisterDump docstring's grouped names expand: x64dbg's register context holds the
+#: segment registers gs, fs, es, ds, cs, ss and the debug registers dr0-dr3, dr6, dr7.
+_REGISTER_GROUPS = {"r8-r15 on x64": [f"r{i}" for i in range(8, 16)],
+                    "segment regs": ["gs", "fs", "es", "ds", "cs", "ss"],
+                    "debug regs": ["dr0", "dr1", "dr2", "dr3", "dr6", "dr7"],
+                    "flags object": ["flags"]}
+
+
+def _doc_items(doc: str) -> List[Tuple[int, str, str]]:
+    """(indent, key, text) of each `- key: text` line of a docstring, continuation lines joined."""
+    items: List[Tuple[int, str, str]] = []
+    for line in doc.split("\n"):
+        m = re.match(r"^(\s*)- (\w+): ?(.*)$", line)
+        if m:
+            items.append((len(m.group(1)), m.group(2), m.group(3)))
+        elif items and line.strip() and not line.strip().startswith(("Returns", "Dictionary")):
+            indent, key, text = items[-1]
+            items[-1] = (indent, key, f"{text} {line.strip()}")
+    return items
+
+
+def documented_plugin(server) -> Tuple[Dict[str, List[str]], List[str]]:
+    """({path: [keys in order]}, problems): the plugin's JSON as servers/x64dbg.py documents it
+    (the docstrings of the tools that pass a reply through) and reads it (its code). Paths:
+    `Endpoint` for the reply's keys, `Endpoint.key[]` for a list's elements. A docstring this
+    cannot read is a problem, not a guess."""
+    doc = {fn: inspect.getdoc(getattr(server, fn)) or "" for fn in
+           ("GetCallStack", "GetThreadList", "StringGetAt", "GetRegisterDump")}
+    out: Dict[str, List[str]] = {}
+    problems: List[str] = []
+    for endpoint, fn, nested in (("GetCallStack", "GetCallStack", "entries"),
+                                 ("String/GetAt", "StringGetAt", None)):
+        items = _doc_items(doc[fn])
+        top = min((i for i, _k, _t in items), default=0)
+        out[endpoint] = [k for i, k, _t in items if i == top]
+        if nested:
+            out[f"{endpoint}.{nested}[]"] = [k for i, k, _t in items if i > top]
+    items = _doc_items(doc["GetThreadList"])
+    out["GetThreadList"] = [k for _i, k, _t in items]
+    threads = next((t for _i, k, t in items if k == "threads"), "")
+    m = re.search(r"objects with (.+)$", threads)
+    if m:
+        out["GetThreadList.threads[]"] = [w.strip() for w in m.group(1).split(",") if w.strip()]
+    else:
+        problems.append("GetThreadList: the thread keys are no longer listed as expected")
+    m = re.search(r"register values \((.+?)\)", " ".join(doc["GetRegisterDump"].split()))
+    regs: List[str] = []
+    for token in (m.group(1).split(",") if m else []):
+        token = token.strip()
+        if token in _REGISTER_GROUPS:
+            regs += _REGISTER_GROUPS[token]
+        elif re.fullmatch(r"[a-zA-Z]\w*(/[a-zA-Z]\w*)*", token):
+            regs += token.split("/")
+        else:
+            problems.append(f"GetRegisterDump: cannot read {token!r} in the documented list")
+    if not regs:
+        problems.append("GetRegisterDump: the register list is no longer documented as expected")
+    out["RegisterDump"] = regs
+    for endpoint, fn in (("Is_Debugging", "IsDebugging"), ("IsDebugActive", "IsDebugActive")):
+        read = set(re.findall(r'result\["(\w+)"\]', inspect.getsource(getattr(server, fn))))
+        out[endpoint] = sorted(read)
+    return out, problems
+
+
+def _keys_at(template: Any, path: str) -> Optional[List[str]]:
+    node = template
+    for part in path.split("."):
+        if part.endswith("[]"):
+            part = part[:-2]
+            node = node.get(part) if part and isinstance(node, dict) else node
+            if not isinstance(node, list):
+                return None
+            node = node[0]
+        elif isinstance(node, dict):
+            node = node.get(part)
+        else:
+            return None
+    return list(node) if isinstance(node, dict) else None
+
+
+def plugin_problems(server, plugin: Optional[Dict[str, Any]] = None) -> List[str]:
+    """How `plugin` (default `PLUGIN`) differs from the plugin JSON the server documents and
+    reads (`documented_plugin`), plus `ASSUMED`. Every key table must EQUAL its source, in
+    order: a key added to the tapes' trust root without the server naming it is a problem."""
+    plugin = PLUGIN if plugin is None else plugin
+    documented, problems = documented_plugin(server)
+    for path, keys in documented.items():
+        endpoint, _, rest = path.partition(".")
+        if endpoint.endswith("[]"):
+            endpoint, rest = endpoint[:-2], "[]" + ("." + rest if rest else "")
+        have = _keys_at(plugin.get(endpoint), rest) if rest else (
+            list(plugin[endpoint]) if isinstance(plugin.get(endpoint), dict) else None)
+        if have != keys:
+            problems.append(f"{path}: the tapes' keys {have} are not the server's {keys}")
+    for path, keys in ASSUMED.items():
+        endpoint, _, rest = path.partition(".")
+        if endpoint.endswith("[]"):
+            endpoint, rest = endpoint[:-2], "[]" + ("." + rest if rest else "")
+        if _keys_at(plugin.get(endpoint), rest) != list(keys):
+            problems.append(f"{path}: not the assumed keys {list(keys)}")
+    known = {p.partition(".")[0].removesuffix("[]") for p in list(documented) + list(ASSUMED)}
+    for endpoint, template in plugin.items():
+        if endpoint in TEXT_ENDPOINTS:
+            fn = getattr(server, TEXT_ENDPOINTS[endpoint], None)
+            if template is not str or fn is None or \
+                    inspect.signature(fn).return_annotation not in (str, "str"):
+                problems.append(f"{endpoint}: not a text reply of the server's "
+                                f"{TEXT_ENDPOINTS[endpoint]}")
+        elif endpoint not in known:
+            problems.append(f"{endpoint}: neither documented by the server nor assumed")
+        if not re.search(rf'safe_get\("{re.escape(endpoint)}"', inspect.getsource(server)):
+            problems.append(f"{endpoint}: the server never asks the plugin for it")
+    for endpoint in known | set(TEXT_ENDPOINTS):
+        if endpoint not in plugin:
+            problems.append(f"{endpoint}: missing from the plugin table")
+    return problems
 
 
 def conforms(value: Any, template: Any, where: str = "") -> List[str]:
@@ -349,8 +487,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     opts = ap.parse_args(argv)
     server = load_server()
     bad = 0
+    for p in plugin_problems(server):
+        print(f"PLUGIN: {p}")
+        bad += 1
     for path in tape_paths():
-        tape = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        tape = strict_load(path.read_text(encoding="utf-8")) or {}
         if not any(True for _ in generated_entries(tape)):
             continue
         for name, world in ((tape.get("x64dbg_plugin") or {}).get("worlds") or {}).items():
@@ -360,7 +501,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if opts.write:
             texts = regenerate(tape, server)
             path.write_text(_rewrite(path, texts), encoding="utf-8")
-            again = yaml.safe_load(path.read_text(encoding="utf-8"))
+            again = strict_load(path.read_text(encoding="utf-8"))
             left = drift(again, server)
             print(f"{path.parent.name}: {len(texts)} answers written"
                   + (f", STILL DIFFERENT: {left}" if left else ""))

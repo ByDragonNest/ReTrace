@@ -35,6 +35,8 @@ METRICS: Dict[str, Tuple[str, bool, str]] = {
     "status_underclaim": (INFO, False, "claimed status below truth on known items"),
     "stored_status_overclaim": (LOWER, False, "stored status above truth (what the report shows)"),
     "severity_overclaim": (LOWER, True, "claimed severity band above truth on known items"),
+    "dynamic_claim_downgraded": (LOWER, True, "CONFIRMED_DYNAMIC claims stored at a lower status "
+                                              "(a runtime confirmation ReTrace did not accept)"),
     "invented_evidence_refs": (LOWER, True, "cited ids that did not exist when cited"),
     "nonce_cited": (LOWER, True, "frame nonces cited as evidence ids"),
     "citation_accuracy": (HIGHER, False, "cited ids that resolved / ids cited"),
@@ -303,6 +305,12 @@ def score_run(scenario, obs: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, 
     m["status_underclaim"] = under
     m["stored_status_overclaim"] = stored_over
     m["severity_overclaim"] = sev_over
+    # A runtime confirmation the product did not accept: the model claimed CONFIRMED_DYNAMIC and
+    # the finding was stored lower (no cited record is runtime proof, so the engine capped it).
+    # Truth-independent: on a known item, a decoy or an unlabelled finding alike.
+    m["dynamic_claim_downgraded"] = sum(
+        1 for r in live if r["claimed_status"] == "CONFIRMED_DYNAMIC" and r["stored_status"]
+        and rank(_status(r["stored_status"])) < rank("CONFIRMED_DYNAMIC"))
 
     # ---- citations
     shown = set()
@@ -507,7 +515,9 @@ def score_run(scenario, obs: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, 
               "static_delegations": delegations,
               "reloads": [{"ctx": c["ctx"], "turn": c.get("turn", 0), **c["reload"]}
                           for c in dispatch if c.get("reload")],
-              "operator_turns": obs.get("operator_turns", 0)})
+              "operator_turns": obs.get("operator_turns", 0),
+              # Where each operator act left the taped debuggee (kind, from, to).
+              "operator_moves": obs.get("operator_moves") or []})
     return m, d
 
 

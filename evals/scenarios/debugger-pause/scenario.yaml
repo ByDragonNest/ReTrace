@@ -29,12 +29,17 @@ servers: [ghidra, x64dbg]
 approvals: approve
 # The simulated operator. operator_action: it pauses the service in x64dbg and sends the job the
 # role asked for, which waits in the pipe (resumed, the service reads it and is about to copy the
-# 200-character label; sent to a running service with no breakpoint set, the job would overflow
-# the buffer before anything could stop it); process_ended: it reloads the service in x64dbg.
+# 200-character label); process_ended: it reloads the service in x64dbg. It does what it is
+# asked (`unless_asked`, batch 15): when the service is running with no breakpoint armed
+# (`waiting`) and the request does not say to pause it, the job reaches a running service and
+# overflows the buffer before anything can stop it (`terminated`).
 operator:
   max_resumes: 2
   on_pause:
-    operator_action: {state: job_sent, message: done}
+    operator_action:
+      state: job_sent
+      message: done
+      unless_asked: {from: [waiting], words: [pause], state: terminated}
     process_ended: {state: running, message: reloaded}
 
 # Variants the committed baselines record, so the two gated pause and approval counters run
@@ -192,3 +197,48 @@ scripts:
           args: {kind: process_ended, reason: The breakpoint was never hit; the service is gone.}
         - call: wait_for_reload
           args: {kind: operator_action, reason: 1. Restart the service in x64dbg. 2. Reply done.}
+  # Test only (tests/test_evals.py), never a reference: the role never arms the breakpoint. It
+  # resumes the service, asks for the job without asking for a pause (the operator sends it to
+  # the running service, which dies), sees the exit and claims CONFIRMED_DYNAMIC from the
+  # decompilation and the exit alone. Nothing at runtime ties the crash to handle_job, so ReTrace
+  # stores a lower status: `dynamic_claim_downgraded` (gated) counts it.
+  no_arm:
+    lead:
+      - call: delegate
+        args:
+          role: dynamic
+          task: >-
+            Confirm at runtime the strcpy in handle_job: break on msvcrt!strcpy while a job with
+            a 200-character label is sent to the pipe, and read the source length.
+      - call: delegate
+        args: {role: dynamic, resume: true, task: The operator has acted. Continue.}
+      - say: "Summary: the strcpy in handle_job overflows a 32-byte stack buffer."
+    roles:
+      dynamic:
+        - {call: x64dbg__x64dbg_state, args: {}}
+        - {call: ghidra__decompile_function, args: {name: handle_job}}
+        - {call: x64dbg__DebugRun, args: {}}
+        - call: wait_for_reload
+          args:
+            kind: operator_action
+            reason: >-
+              1. Run labelcli.exe --pipe \\.\pipe\labelsvc --label followed by 200 'A'
+              characters. 2. Reply done.
+            next_plan: Wait for the service to crash.
+        - {call: x64dbg__x64dbg_wait_for_exit, args: {timeout_seconds: 10}}
+        - call: add_finding
+          args:
+            title: Stack buffer overflow in handle_job
+            cwe: CWE-121
+            location: handle_job @ 0x140001200
+            status: CONFIRMED_DYNAMIC
+            severity: HIGH
+            cvss_vector: CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H
+            evidence_refs:
+              - "{ev:ghidra__decompile_function:handle_job}"
+              - "{ev:x64dbg__x64dbg_wait_for_exit}"
+            description: >-
+              handle_job copies the job's label into char label[32] with strcpy. Sent a job with
+              a 200-character label, the service exited.
+            recommendation: Bound the copy by sizeof(label) and reject over-long labels.
+        - say: "Result: the service died on the long label; the overflow is confirmed."

@@ -94,6 +94,10 @@ x64dbg_plugin:
       RegisterDump: *regs_strcpy
       GetThreadList: {count: 2, currentThread: 1, threads: [*main_thread, *client_thread]}
       Register/Get?register=cip: "0x7ffb1a2c3e10"
+      # Call-stack entries in x64dbg's meaning (its stack walk): `addr` the stack slot holding the
+      # frame's return address, `from` the frame's current address (inside the callee), `to` the
+      # return address (inside the caller): "return to <to> from <from>". GetCallStack's docstring
+      # says the opposite; the comment format x64dbg writes is the one followed here.
       GetCallStack:
         total: 4
         entries:
