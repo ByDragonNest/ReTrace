@@ -125,3 +125,45 @@ def test_changing_the_oidc_settings_resets_the_key_caches(field, value):
         config.SETTINGS = original
         config._export()
         idp._reset_caches()
+
+
+# --------------------------------------------------------------------------- oidc_jwks_ttl_s (batch 14)
+def test_the_jwks_lifetime_is_a_bounded_setting():
+    assert Settings().oidc_jwks_ttl_s == 300
+    assert Settings(oidc_jwks_ttl_s=30).oidc_jwks_ttl_s == 30
+    assert Settings(oidc_jwks_ttl_s=3600).oidc_jwks_ttl_s == 3600
+    for bad in (29, 3601, 0, -1, "soon"):
+        with pytest.raises(ValidationError) as info:
+            Settings(oidc_jwks_ttl_s=bad)
+        assert [e["loc"] for e in info.value.errors()] == [("oidc_jwks_ttl_s",)]
+    assert config.OIDC_JWKS_TTL_S == config.SETTINGS.oidc_jwks_ttl_s
+
+
+def test_an_unreadable_jwks_lifetime_takes_the_shortest(tmp_path):
+    (tmp_path / settings_mod.SETTINGS_FILENAME).write_text(json.dumps(
+        {"oidc_jwks_ttl_s": 99999, "oidc_issuer": "https://idp.example.test"}), encoding="utf-8")
+    s, _notes, dropped = settings_mod.load_report(tmp_path, environ={})
+    assert s.oidc_jwks_ttl_s == settings_mod.FAIL_CLOSED_VALUES["oidc_jwks_ttl_s"] == 30
+    assert "oidc_jwks_ttl_s" in dropped and s.oidc_issuer == "https://idp.example.test"
+
+
+def test_config_set_validates_the_jwks_lifetime(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(config, "STATE_ROOT", tmp_path)
+    monkeypatch.delenv("REFORGE_OIDC_JWKS_TTL_S", raising=False)
+    assert cli.main(["config", "set", "oidc_jwks_ttl_s", "10"]) == 2
+    assert "oidc_jwks_ttl_s" in capsys.readouterr().err
+    assert cli.main(["config", "set", "oidc_jwks_ttl_s", "60"]) == 0
+    assert json.loads((tmp_path / "settings.json").read_text())["oidc_jwks_ttl_s"] == 60
+
+
+def test_changing_the_jwks_lifetime_resets_the_key_caches():
+    original = config.SETTINGS
+    try:
+        _fill_caches()
+        config.SETTINGS = original.model_copy(update={"oidc_jwks_ttl_s": 60})
+        config._export()
+        assert _caches_empty(), "a shorter lifetime must hold for keys already cached"
+        assert config.OIDC_JWKS_TTL_S == 60
+    finally:
+        config.SETTINGS = original
+        config._export()

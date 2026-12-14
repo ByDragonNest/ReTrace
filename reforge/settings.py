@@ -82,6 +82,9 @@ FAIL_CLOSED_VALUES: Dict[str, Any] = {
     "oidc_roles_claim": "",
     "oidc_role_map": {},
     "oidc_default_role": "",
+    # An unreadable key-cache lifetime takes the shortest one: a key the provider withdraws is
+    # then trusted for the least time (`oidc_jwks_ttl_s`).
+    "oidc_jwks_ttl_s": 30,
 }
 
 
@@ -313,6 +316,15 @@ class Settings(BaseModel):
     oidc_default_role: str = Field(
         "", description="Role for an authenticated caller whose groups map to nothing. Empty "
                         "means no permissions, which is the fail-closed choice.")
+    oidc_jwks_ttl_s: int = Field(
+        300, ge=30, le=3600,
+        description="Seconds a fetched JWK set (the identity provider's signing keys) is trusted "
+                    "before it is fetched again. A key the provider withdraws is still accepted "
+                    "for up to this long after the last fetch that saw it: revoking an already "
+                    "cached key needs a refetch, and this is how soon one happens. 30 to 3600; "
+                    "the default 300 (5 minutes). Lower it when a withdrawn key must stop "
+                    "working sooner; each issuer's set is then fetched once per this interval. "
+                    "An unreadable value falls back to 30, the shortest window.")
 
     # ---- browser-facing request policy -----------------------------------------------------
     cors_allow_origins: List[str] = Field(

@@ -8,6 +8,8 @@
     retrace login [--open]        print (and open) a one-time browser sign-in link
     retrace harness-token [path|rotate]   where the external harness's token is, or replace it
     retrace rotate-token          replace the access token (never printed; restart to apply)
+    retrace rotate-token --live [--host H] [--port P] [--fallback-to-file]
+                                  ask the running ReTrace (loopback only) to rotate it now
 
 `config set` goes through the same `Settings` model as the file and the environment, so a value
 the server would refuse is refused here too, and `team` hardening applies to it exactly as it
@@ -180,7 +182,21 @@ def cmd_rotate_token(args: argparse.Namespace) -> int:
     restart signs every browser out. Sign-in links made with the old token stop working
     wherever the new one is in force. The harness token is a separate credential and is not
     changed (`retrace harness-token rotate` replaces it).
+
+    `--live` rotates the running ReTrace instead (`_rotate_token_live`: loopback only, the server
+    writes the file and signs every browser out); `--fallback-to-file` rotates the file as above
+    when no server answers.
     """
+    if getattr(args, "live", False):
+        return _rotate_token_live(args)
+    if getattr(args, "fallback_to_file", False) or getattr(args, "host", None) \
+            or getattr(args, "port", None):
+        print("--fallback-to-file, --host and --port only apply with --live", file=sys.stderr)
+        return 2
+    return _rotate_token_file()
+
+
+def _rotate_token_file(*, fallback: bool = False) -> int:
     from . import audit, auth, config
     from .identity import LOCAL_OPERATOR
 
@@ -195,9 +211,13 @@ def cmd_rotate_token(args: argparse.Namespace) -> int:
                  legacy_cleaned=bool(report.get("legacy_stripped")))
     tail = auth.masked(token)
     del token
+    if fallback:
+        print("No running ReTrace answered, so the token was rotated in the file only "
+              "(--fallback-to-file).")
     print(f"New access token ({tail}) written to {path} (key '{auth.TOKEN_KEY}', mode 0600).\n"
           f"It is never printed: read it from that file, which only your user can read.\n"
-          "A running ReTrace still accepts the old token until it is restarted; restart it now. "
+          "A running ReTrace still accepts the old token until it is restarted; restart it now "
+          "(or, next time, use `retrace rotate-token --live` while it runs). "
           "The restart signs every browser out; run `retrace login` afterwards for a new "
           "sign-in link. Sign-in links made before the rotation no longer work.\n"
           f"A ReTrace started with {auth.TOKEN_ENV} in its own environment keeps using that "
@@ -212,6 +232,152 @@ def cmd_rotate_token(args: argparse.Namespace) -> int:
         print("note: authentication is off (auth_required=false); the token takes effect when "
               "it is turned on.", file=sys.stderr)
     return 0
+
+#: Exit status of `rotate-token --live` when no ReTrace answered on the loopback address (and
+#: `--fallback-to-file` was not given). Any other refusal is 2.
+EXIT_UNREACHABLE = 3
+#: Seconds `rotate-token --live` waits to connect and for the answer.
+LIVE_TIMEOUT_S = 15.0
+
+
+def _loopback_target(host: str) -> str:
+    """The loopback address `rotate-token --live` connects to for the configured `host`, or
+    ValueError. Loopback only, so the access token in the request never leaves the machine:
+    a loopback IP as given; `localhost` as 127.0.0.1 (never resolved: a hosts file could point
+    it elsewhere); a wildcard bind (0.0.0.0, ::) as the loopback address of its family, which
+    such a server also listens on. Any other address or name is refused, unresolved."""
+    import ipaddress
+
+    raw = (host or "").strip()
+    name = raw[1:-1] if raw.startswith("[") and raw.endswith("]") else raw
+    if name.lower() == "localhost":
+        return "127.0.0.1"
+    try:
+        addr = ipaddress.ip_address(name.split("%", 1)[0])
+    except ValueError:
+        raise ValueError(f"{raw!r} is not a loopback address; --live connects over loopback only "
+                         "(127.0.0.1, ::1 or localhost)") from None
+    if addr.is_unspecified:
+        return "::1" if addr.version == 6 else "127.0.0.1"
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if not addr.is_loopback:
+        raise ValueError(f"{raw!r} is not a loopback address; --live connects over loopback only "
+                         "(127.0.0.1, ::1 or localhost). Rotate on the ReTrace machine itself.")
+    return str(addr)
+
+
+def _live_token() -> str:
+    """The access token this machine's configuration holds (the one a running ReTrace on the same
+    state directory accepts). Read through the config facade; never printed."""
+    from . import config
+
+    return config.AUTH_TOKEN or ""
+
+
+def _rotate_token_live(args: argparse.Namespace) -> int:
+    """Ask the running ReTrace to rotate its access token (`POST /api/auth/rotate-token`).
+
+    The server writes the secrets store, swaps the token in memory, revokes every browser
+    session and records the rotation in the audit trail; the CLI only asks, over loopback, with
+    the current token in the `X-Reforge-Token` header, using stdlib `http.client` (no proxy is
+    ever consulted). Neither token is printed: the answer names the file, never the value, and
+    any server text shown is scrubbed of the token sent. When no server answers, nothing is
+    rotated unless `--fallback-to-file` asks for the file-only rotation; a server that answers
+    and refuses (401, 403, 409, 429, 503 `secrets_busy`) never triggers the fallback, since
+    rotating the file behind its back would leave the two out of step.
+    """
+    import http.client
+    import socket
+
+    from . import config
+
+    host = args.host or config.HOST
+    port = int(args.port or config.PORT)
+    try:
+        target = _loopback_target(str(host))
+    except ValueError as exc:
+        print(f"not rotated: {exc}", file=sys.stderr)
+        return 2
+    if not 0 < port < 65536:
+        print(f"not rotated: {port} is not a TCP port", file=sys.stderr)
+        return 2
+    token = _live_token()
+    if not token:
+        print("not rotated: no access token is configured here, so the running ReTrace cannot be "
+              "asked (authentication off, or no secrets store); use `retrace rotate-token`",
+              file=sys.stderr)
+        return 2
+    where = f"[{target}]:{port}" if ":" in target else f"{target}:{port}"
+
+    def scrub(text: str) -> str:
+        return str(text).replace(token, "***")[:500]
+
+    conn = http.client.HTTPConnection(target, port, timeout=LIVE_TIMEOUT_S)
+    try:
+        conn.request("POST", "/api/auth/rotate-token", body=b"",
+                     headers={"X-Reforge-Token": token, "Content-Length": "0",
+                              "Accept": "application/json"})
+        resp = conn.getresponse()
+        status, raw = resp.status, resp.read(64 * 1024)
+    except (ConnectionError, socket.timeout, TimeoutError, OSError,
+            http.client.HTTPException) as exc:
+        reason = type(exc).__name__
+        if getattr(args, "fallback_to_file", False):
+            print(f"No ReTrace answered at {where} ({reason}).", file=sys.stderr)
+            return _rotate_token_file(fallback=True)
+        print(f"not rotated: no ReTrace answered at {where} ({reason}). Start it, check "
+              "`host`/`port` (or pass --host/--port), or rotate the file only with "
+              "`retrace rotate-token` (or add --fallback-to-file) and restart ReTrace.",
+              file=sys.stderr)
+        return EXIT_UNREACHABLE
+    finally:
+        conn.close()
+    try:
+        body = json.loads(raw.decode("utf-8", "replace") or "{}")
+    except ValueError:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    error = body.get("error") if isinstance(body.get("error"), dict) else {}
+    code = scrub(error.get("code") or "")
+    message = scrub(error.get("message") or body.get("detail") or "")
+    if status == 200 and body.get("rotated") is True:
+        stored = scrub(body.get("stored_in") or "the secrets store")
+        revoked = body.get("sessions_revoked")
+        revoked = revoked if isinstance(revoked, int) else "every"
+        print(f"Rotated live: the ReTrace running at {where} now accepts only the new access "
+              f"token, written to {stored} (key '{scrub(body.get('key') or 'auth_token')}', "
+              "mode 0600). It is never printed: read it from that file.\n"
+              f"The old token stopped working, {revoked} browser session(s) were signed out, "
+              "and sign-in links made before the rotation no longer work; run `retrace login` "
+              "for a new one. Update scripts that send the X-Reforge-Token header. The harness "
+              "token (`retrace harness-token`) is separate and unchanged.")
+        if body.get("warning"):
+            print(f"warning: {scrub(body['warning'])}", file=sys.stderr)
+        return 0
+    if status == 401 or (status == 403 and code == "session_required"):
+        # 403 session_required: with loopback trust on, a token the server does not hold is
+        # ignored and the request is served as plain loopback, which may not rotate.
+        print(f"not rotated: the ReTrace at {where} did not accept the access token configured "
+              f"here ({status}{' ' + code if code else ''}). It may run on another state directory or with REFORGE_TOKEN in its own "
+              "environment, or the token was already rotated: check which ReTrace answers "
+              "there.", file=sys.stderr)
+    elif status == 503 and code == "secrets_busy":
+        print(f"not rotated: the ReTrace at {where} could not take the secrets store lock "
+              f"(503 secrets_busy: another write is in progress). Try again in a moment."
+              + (f" Server: {message}" if message else ""), file=sys.stderr)
+    elif status == 429:
+        print(f"not rotated: the ReTrace at {where} is rate limiting this client (429). Try "
+              "again in a minute.", file=sys.stderr)
+    else:
+        label = f"{status} {code}".strip()
+        print(f"not rotated: the ReTrace at {where} answered {label}"
+              + (f": {message.rstrip('.')}" if message else "")
+              + ". Nothing was changed by this command.",
+              file=sys.stderr)
+    return 2
+
 
 def cmd_check(args: argparse.Namespace) -> int:
     from . import config
@@ -262,9 +428,21 @@ def build_parser() -> argparse.ArgumentParser:
                         help="where the external harness's token is, or rotate it")
     ht.add_argument("action", choices=("path", "rotate"), nargs="?", default="path")
     ht.set_defaults(func=cmd_harness_token)
-    sub.add_parser("rotate-token",
-                   help="replace the access token (never printed; restart ReTrace to apply)"
-                   ).set_defaults(func=cmd_rotate_token)
+    rt = sub.add_parser("rotate-token",
+                        help="replace the access token (never printed; restart ReTrace to "
+                             "apply, or --live to rotate a running ReTrace now)")
+    rt.add_argument("--live", action="store_true",
+                    help="ask the ReTrace running on this machine to rotate it now "
+                         "(POST /api/auth/rotate-token over loopback, with the current token); "
+                         "it writes the file and signs every browser out")
+    rt.add_argument("--host", help="with --live: the server's address (loopback only; default "
+                                   "the configured host)")
+    rt.add_argument("--port", type=int, help="with --live: the server's port (default the "
+                                             "configured port)")
+    rt.add_argument("--fallback-to-file", action="store_true",
+                    help="with --live: when no ReTrace answers, rotate the file only, as without "
+                         "--live (never when a server answers and refuses)")
+    rt.set_defaults(func=cmd_rotate_token)
     return p
 
 

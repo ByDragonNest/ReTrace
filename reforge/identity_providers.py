@@ -52,7 +52,8 @@ def _bearer(headers) -> str:
 # Key material is cached per process. A PyJWKClient used to be built per request, so every bearer
 # request fetched the issuer's JWKS (and its discovery document) synchronously, on the event loop:
 # a request flood became outbound traffic and a blocked loop. Now:
-# - each (issuer, jwks_uri) has one client whose JWK set is trusted for JWKS_LIFESPAN_S;
+# - each (issuer, jwks_uri) has one client whose JWK set is trusted for `oidc_jwks_ttl_s`
+#   (JWKS_LIFESPAN_S by default, `jwks_lifespan`);
 # - an unknown `kid` (key rotation) refreshes the set at most once per JWKS_REFRESH_INTERVAL_S;
 # - after a failed fetch (any failure: unreachable, non-JSON, reset) the provider is not contacted
 #   for JWKS_FAILURE_BACKOFF_S, but a set still within its lifespan keeps answering, so a failed
@@ -62,10 +63,16 @@ def _bearer(headers) -> str:
 #   cache miss in a worker thread of a small pool of its own, so OIDC fetches cannot hold the
 #   loop or starve anyio's shared thread pool.
 
-#: Seconds a fetched JWK set (and a discovered jwks_uri) is trusted before it is fetched again. A
-#: key the identity provider withdraws stops being accepted at most this long after the fetch
-#: that last saw it.
+#: Seconds a fetched JWK set (and a discovered jwks_uri) is trusted before it is fetched again, by
+#: default. A key the identity provider withdraws stops being accepted at most this long after the
+#: fetch that last saw it. The key set's lifetime is the `oidc_jwks_ttl_s` setting (bounded to
+#: JWKS_LIFESPAN_BOUNDS_S, `jwks_lifespan`); the discovered jwks_uri keeps this one.
 JWKS_LIFESPAN_S = 300.0
+#: The bounds of `oidc_jwks_ttl_s` (settings.py), checked again where the value is used.
+JWKS_LIFESPAN_BOUNDS_S = (30.0, 3600.0)
+#: What an out-of-range or non-numeric lifetime becomes here, however it reached the config: the
+#: shortest, as the settings' fail-closed value (FAIL_CLOSED_VALUES["oidc_jwks_ttl_s"]).
+JWKS_LIFESPAN_FALLBACK_S = 30.0
 #: At most one refresh per this many seconds per issuer for a token whose `kid` is not in the
 #: cached set (a rotated key). Tokens signed with a key published less than this long after the
 #: last refresh are refused until the next one is allowed.
@@ -116,10 +123,11 @@ class _IssuerKeys:
     expires, so a key the provider withdrew would stay trusted for the life of the process.
     """
 
-    def __init__(self, url: str) -> None:
+    def __init__(self, url: str, lifespan: float = JWKS_LIFESPAN_S) -> None:
         from jwt import PyJWKClient
 
-        self.client = PyJWKClient(url, cache_jwk_set=True, lifespan=JWKS_LIFESPAN_S,
+        self.lifespan = float(lifespan)
+        self.client = PyJWKClient(url, cache_jwk_set=True, lifespan=self.lifespan,
                                   timeout=JWKS_FETCH_TIMEOUT_S)
         self._lock = threading.Lock()
         self._last_refresh = float("-inf")
@@ -193,11 +201,33 @@ class _IssuerKeys:
         return key
 
 
-def _issuer_keys(issuer: str, url: str) -> _IssuerKeys:
+def jwks_lifespan(value: Any = None) -> float:
+    """The key-set lifetime in seconds for a configured `oidc_jwks_ttl_s` (`value`): the default
+    when unset, the value when it is a number within JWKS_LIFESPAN_BOUNDS_S, else
+    JWKS_LIFESPAN_FALLBACK_S (the settings model refuses such a value; this covers a config
+    patched another way)."""
+    if value is None:
+        return JWKS_LIFESPAN_S
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return JWKS_LIFESPAN_FALLBACK_S
+    if isinstance(value, bool) or not (JWKS_LIFESPAN_BOUNDS_S[0] <= seconds
+                                       <= JWKS_LIFESPAN_BOUNDS_S[1]):
+        return JWKS_LIFESPAN_FALLBACK_S
+    return seconds
+
+
+def _issuer_keys(issuer: str, url: str, lifespan: float = JWKS_LIFESPAN_S) -> _IssuerKeys:
+    """The cached key set of (issuer, url). An entry made under another lifetime is replaced
+    (its keys are fetched again): a shortened lifetime must hold for keys already cached."""
     with _cache_lock:
         entry = _key_sets.get((issuer, url))
+        if entry is not None and entry.lifespan != float(lifespan):
+            del _key_sets[(issuer, url)]
+            entry = None
         if entry is None:
-            entry = _key_sets[(issuer, url)] = _IssuerKeys(url)
+            entry = _key_sets[(issuer, url)] = _IssuerKeys(url, lifespan)
             while len(_key_sets) > JWKS_CACHE_MAX:
                 _key_sets.popitem(last=False)
         else:
@@ -318,7 +348,8 @@ def _looks_like_a_jwt(token: str) -> bool:
 def validate_bearer(token: str, *, issuer: str, audience: str,
                     jwks_url: str = "", require_audience: bool = True,
                     strict: bool = True,
-                    allow_fetch: Optional[bool] = None) -> Dict[str, Any]:
+                    allow_fetch: Optional[bool] = None,
+                    jwks_ttl_s: Any = None) -> Dict[str, Any]:
     """Verify a JWT's signature, issuer, audience and expiry. Returns its claims.
 
     Everything here is a hard failure. A token that cannot be verified is not a token with fewer
@@ -334,7 +365,9 @@ def validate_bearer(token: str, *, issuer: str, audience: str,
     (`_check_explicit_jwks_url`: https, any host). `allow_fetch=False` never contacts the provider: a verdict that needs a
     fetch raises FetchRequired instead. Unset, it is read from `_fetch_allowed`, which
     `resolve_async` clears for its first, on-the-loop attempt. The provider being unreachable is
-    IdentityProviderUnavailable (503), not a bad credential.
+    IdentityProviderUnavailable (503), not a bad credential. `jwks_ttl_s` is the configured
+    `oidc_jwks_ttl_s` (`jwks_lifespan`; unset, JWKS_LIFESPAN_S): how long a fetched key set, and
+    so a key the provider has since withdrawn, is trusted.
     """
     try:
         import jwt
@@ -364,7 +397,8 @@ def validate_bearer(token: str, *, issuer: str, audience: str,
     url = jwks_url or _jwks_url_for(issuer, strict=strict, allow_fetch=allow_fetch)
     try:
         kid = jwt.get_unverified_header(token).get("kid")
-        signing_key = _issuer_keys(issuer, url).signing_key(kid, allow_fetch=allow_fetch)
+        signing_key = _issuer_keys(issuer, url, jwks_lifespan(jwks_ttl_s)).signing_key(
+            kid, allow_fetch=allow_fetch)
         claims = jwt.decode(
             token, signing_key.key,
             algorithms=["RS256", "RS384", "RS512", "ES256", "ES384"],
@@ -444,6 +478,7 @@ def resolve(request, cfg) -> Principal:
             issuer=getattr(cfg, "OIDC_ISSUER", ""),
             audience=getattr(cfg, "OIDC_AUDIENCE", ""),
             jwks_url=getattr(cfg, "OIDC_JWKS_URL", ""),
+            jwks_ttl_s=getattr(cfg, "OIDC_JWKS_TTL_S", None),
             require_audience=True,
             strict=profile != "workstation",
         )

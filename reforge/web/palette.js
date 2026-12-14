@@ -7,7 +7,7 @@
    category with no matches is simply not shown.
 
    Depends on globals from app.js: $, esc, api, switchTab, sessionId, openFinding, findingsData,
-   tmShowNode, runPlaybook, generateReport, exportRaw.
+   tmShowNode, runPlaybook, generateReport, exportRaw, exportGraphArtifact.
    ================================================================ */
 
 const PALETTE_MAX_PER_GROUP = 6;
@@ -40,9 +40,9 @@ function paletteCommands() {
     { label: "Generate report", hint: "Build the deterministic assessment report",
       run: () => { switchTab("reports"); generateReport(); } },
     { label: "Export SARIF 2.1.0", hint: "Findings for code-scanning pipelines",
-      run: () => window.open(`/api/projects/${sessionId}/export/sarif`, "_blank") },
+      run: () => exportGraphArtifact("sarif") },
     { label: "Export CycloneDX SBOM", hint: "Third-party components",
-      run: () => window.open(`/api/projects/${sessionId}/export/cyclonedx`, "_blank") },
+      run: () => exportGraphArtifact("cyclonedx") },
     { label: "Export raw investigation", hint: "Everything, as one Markdown document",
       run: () => exportRaw() },
     { label: "Toggle theme", hint: "Switch between dark and light", run: () => toggleTheme() },

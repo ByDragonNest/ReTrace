@@ -355,6 +355,7 @@ def _export() -> None:
         OIDC_ROLES_CLAIM=s.oidc_roles_claim,
         OIDC_ROLE_MAP=dict(s.oidc_role_map),
         OIDC_DEFAULT_ROLE=s.oidc_default_role,
+        OIDC_JWKS_TTL_S=s.oidc_jwks_ttl_s,
         CORS_ALLOW_ORIGINS=list(s.cors_allow_origins),
         RATE_LIMIT_PER_MINUTE=s.rate_limit_per_minute,
         ALLOW_OUTSIDE_WORKSPACE=s.allow_outside_workspace,
@@ -401,11 +402,13 @@ def _oidc_changed(s) -> None:
 
     The key-set cache is keyed by (issuer, JWKS URL), so stale keys are never used for a new
     issuer or URL; this drops them (and a discovery failure remembered for the old issuer) at
-    once instead of letting them age out. Not on the first export: nothing is cached yet, and
+    once instead of letting them age out. A changed `oidc_jwks_ttl_s` drops them too: a
+    shorter lifetime then holds for keys already cached, not only for the next fetch. Not on the
+    first export: nothing is cached yet, and
     importing identity_providers from config's own import is avoided."""
     global _OIDC_IN_FORCE
     current = (s.identity_provider, s.oidc_issuer, s.oidc_jwks_url, s.oidc_audience,
-               s.deployment_profile)
+               s.deployment_profile, s.oidc_jwks_ttl_s)
     previous, _OIDC_IN_FORCE = _OIDC_IN_FORCE, current
     if previous is None or previous == current:
         return
@@ -448,6 +451,7 @@ OIDC_JWKS_URL: str = SETTINGS.oidc_jwks_url
 OIDC_ROLES_CLAIM: str = SETTINGS.oidc_roles_claim
 OIDC_ROLE_MAP: dict = dict(SETTINGS.oidc_role_map)
 OIDC_DEFAULT_ROLE: str = SETTINGS.oidc_default_role
+OIDC_JWKS_TTL_S: int = SETTINGS.oidc_jwks_ttl_s
 
 _export()
 

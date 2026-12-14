@@ -876,3 +876,216 @@ def test_the_settings_route_persists_off_the_event_loop(server, monkeypatch):
         r = c.post("/api/settings", json={"persist": True, "analyst_name": "Test Analyst"})
     assert r.status_code == 200, r.text
     assert seen == ["worker thread"]
+
+
+# --------------------------------------------------------------------------- rotate-token --live
+# `retrace rotate-token --live` asks a running ReTrace to rotate over loopback (batch 14). The app
+# is served by uvicorn on 127.0.0.1 (an ephemeral port) in a thread of this process; nothing else
+# is contacted.
+@pytest.fixture()
+def live(server, monkeypatch):
+    import threading
+
+    import uvicorn
+
+    cfg = uvicorn.Config(server.app, host="127.0.0.1", port=0, log_level="warning",
+                         lifespan="off", access_log=False)
+    srv = uvicorn.Server(cfg)
+    thread = threading.Thread(target=srv.run, daemon=True)
+    thread.start()
+    deadline = time.time() + 20
+    while not srv.started and thread.is_alive() and time.time() < deadline:
+        time.sleep(0.02)
+    assert srv.started, "the test server did not start"
+    port = srv.servers[0].sockets[0].getsockname()[1]
+    monkeypatch.setattr(config, "HOST", "127.0.0.1")
+    monkeypatch.setattr(config, "PORT", port)
+    yield port
+    srv.should_exit = True
+    thread.join(timeout=10)
+
+
+def _closed_port() -> int:
+    import socket
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def _no_connection(monkeypatch):
+    import http.client
+
+    def refuse(*a, **k):
+        raise AssertionError("a connection was attempted")
+
+    monkeypatch.setattr(http.client, "HTTPConnection", refuse)
+
+
+def test_live_rotation_rotates_the_running_server_and_revokes_its_sessions(live, capsys):
+    old = config.AUTH_TOKEN
+    harness_before = harness.token_path().read_bytes()
+    with _client(srv_mod()) as tab:
+        check = _sign_in(tab)
+        assert tab.get("/api/whoami", headers={browser_session.CHECK_HEADER: check}) \
+            .status_code == 200
+        assert cli.main(["rotate-token", "--live"]) == 0
+        assert tab.get("/api/whoami").status_code == 401, "a session survived the rotation"
+    out = capsys.readouterr()
+    text = out.out + out.err
+    new = config.AUTH_TOKEN
+    assert new != old and _stored(config.SECRETS_FILE)["auth_token"] == new
+    ok = _absent(new, text) and _absent(old, text)
+    assert ok, "a token was printed"
+    assert "Rotated live" in out.out and str(config.SECRETS_FILE) in out.out
+    assert "1 browser session(s)" in out.out
+    with _client(srv_mod(), headers={"X-Reforge-Token": old}) as c:
+        assert c.get("/api/whoami").status_code == 401, "the old token still works"
+    assert harness.token_path().read_bytes() == harness_before
+    raw, entries = _audit_entries("auth.token_rotated")
+    assert len(entries) == 1 and entries[0]["detail"]["via"] == "api"
+    ok = _absent(new, raw) and _absent(old, raw)
+    assert ok
+
+
+def srv_mod():
+    from reforge import server as srv
+
+    return srv
+
+
+def test_live_rotation_reports_an_unreachable_server_and_changes_nothing(store, capsys,
+                                                                       monkeypatch):
+    before = store.read_bytes()
+    old = config.AUTH_TOKEN
+    monkeypatch.setattr(config, "HOST", "127.0.0.1")
+    monkeypatch.setattr(config, "PORT", _closed_port())
+    assert cli.main(["rotate-token", "--live"]) == cli.EXIT_UNREACHABLE
+    out = capsys.readouterr()
+    text = out.out + out.err
+    assert "no ReTrace answered" in out.err and "--fallback-to-file" in out.err
+    ok = _absent(old, text)
+    assert ok
+    assert store.read_bytes() == before and config.AUTH_TOKEN == old
+    assert _audit_entries("auth.token_rotated")[1] == []
+
+
+def test_the_file_fallback_needs_its_flag_and_applies_only_when_nobody_answers(store, capsys,
+                                                                             monkeypatch):
+    old = config.AUTH_TOKEN
+    monkeypatch.setattr(config, "HOST", "127.0.0.1")
+    monkeypatch.setattr(config, "PORT", _closed_port())
+    assert cli.main(["rotate-token", "--live", "--fallback-to-file"]) == 0
+    out = capsys.readouterr()
+    text = out.out + out.err
+    new = _stored(store)["auth_token"]
+    assert new != old
+    ok = _absent(new, text) and _absent(old, text)
+    assert ok, "a token was printed"
+    assert "file only" in out.out and "restart" in out.out.lower()
+    raw, entries = _audit_entries("auth.token_rotated")
+    assert len(entries) == 1 and entries[0]["detail"]["via"] == "cli"
+    # Without --live the flag is refused rather than silently ignored.
+    assert cli.main(["rotate-token", "--fallback-to-file"]) == 2
+
+
+@pytest.mark.parametrize("host", ["203.0.113.9", "192.168.1.10", "10.0.0.1", "example.test",
+                                  "retrace.local", "::ffff:203.0.113.9", "2001:db8::1", ""])
+def test_live_rotation_refuses_a_non_loopback_host_without_connecting(store, capsys,
+                                                                    monkeypatch, host):
+    before = store.read_bytes()
+    _no_connection(monkeypatch)
+    monkeypatch.setattr(config, "HOST", host)
+    assert cli.main(["rotate-token", "--live", "--fallback-to-file"]) == 2
+    assert "loopback" in capsys.readouterr().err
+    assert store.read_bytes() == before
+    monkeypatch.setattr(config, "HOST", "127.0.0.1")
+    assert cli.main(["rotate-token", "--live", "--host", host or "nowhere"]) == 2
+    assert store.read_bytes() == before
+
+
+@pytest.mark.parametrize("host,target", [("127.0.0.1", "127.0.0.1"), ("localhost", "127.0.0.1"),
+                                         ("LOCALHOST", "127.0.0.1"), ("0.0.0.0", "127.0.0.1"),
+                                         ("::", "::1"), ("::1", "::1"), ("[::1]", "::1"),
+                                         ("127.0.0.2", "127.0.0.2"),
+                                         ("::ffff:127.0.0.1", "127.0.0.1")])
+def test_loopback_targets(host, target):
+    assert cli._loopback_target(host) == target
+
+
+@pytest.mark.parametrize("trust_loopback,status", [(False, "401"), (True, "403")])
+def test_live_rotation_reports_a_refused_token(live, capsys, monkeypatch, trust_loopback,
+                                               status):
+    """A token the server does not hold: 401, or with loopback trust on, the request is served
+    as plain loopback and refused 403 `session_required`. Both say the token was not accepted."""
+    monkeypatch.setattr(config, "AUTH_TRUST_LOCALHOST", trust_loopback)
+    before = config.SECRETS_FILE.read_bytes()
+    old = config.AUTH_TOKEN
+    wrong = auth.new_access_token()
+    monkeypatch.setattr(cli, "_live_token", lambda: wrong)
+    assert cli.main(["rotate-token", "--live", "--fallback-to-file"]) == 2
+    out = capsys.readouterr()
+    text = out.out + out.err
+    assert status in out.err and "did not accept the access token" in out.err
+    ok = _absent(wrong, text) and _absent(old, text)
+    assert ok
+    assert config.SECRETS_FILE.read_bytes() == before and config.AUTH_TOKEN == old, \
+        "a server that answered must never trigger the file fallback"
+
+
+def test_live_rotation_reports_a_busy_secrets_store(live, capsys, monkeypatch):
+    before = config.SECRETS_FILE.read_bytes()
+    old = config.AUTH_TOKEN
+
+    def busy(*a, **k):
+        raise auth.SecretsBusy("the secrets store is locked by another writer (test)")
+
+    monkeypatch.setattr(auth, "rotate_live", busy)
+    assert cli.main(["rotate-token", "--live", "--fallback-to-file"]) == 2
+    out = capsys.readouterr()
+    assert "secrets_busy" in out.err and "Try again" in out.err
+    ok = _absent(old, out.out + out.err)
+    assert ok
+    assert config.SECRETS_FILE.read_bytes() == before and config.AUTH_TOKEN == old
+
+
+def test_live_rotation_without_a_configured_token_does_not_connect(store, capsys, monkeypatch):
+    _no_connection(monkeypatch)
+    monkeypatch.setattr(config, "AUTH_TOKEN", "")
+    assert cli.main(["rotate-token", "--live"]) == 2
+    assert "no access token" in capsys.readouterr().err
+
+
+def test_server_text_echoing_the_token_is_scrubbed(store, capsys, monkeypatch):
+    """Defence in depth: whatever a server answers, the token sent is never printed."""
+    import http.client
+
+    token = config.AUTH_TOKEN
+
+    class _Resp:
+        status = 409
+
+        def read(self, n=-1):
+            return json.dumps({"error": {"code": "x", "message": f"echo {token}"}}).encode()
+
+    class _Conn:
+        def __init__(self, host, port, timeout=None):
+            assert host == "127.0.0.1"
+
+        def request(self, *a, **k):
+            pass
+
+        def getresponse(self):
+            return _Resp()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(http.client, "HTTPConnection", _Conn)
+    monkeypatch.setattr(config, "HOST", "127.0.0.1")
+    assert cli.main(["rotate-token", "--live"]) == 2
+    out = capsys.readouterr()
+    ok = _absent(token, out.out + out.err)
+    assert ok and "echo ***" in out.err
