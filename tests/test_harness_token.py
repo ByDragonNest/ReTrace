@@ -414,8 +414,11 @@ def test_a_sign_in_link_works_once(app_state):
         assert c.get(f"/?login={code}").status_code == 303
     with _client(app_state) as fresh:
         again = fresh.get(f"/?login={code}")
-        assert again.status_code == 200 and "reforge_token=" not in again.headers.get(
+        # Adapted (owner decision 2026-12-14): a used code got the SPA (200); it now gets the
+        # plain "expired or already used" page (400), still with no cookie.
+        assert again.status_code == 400 and "reforge_token=" not in again.headers.get(
             "set-cookie", ""), "a sign-in link must work once"
+        assert "expired or was already used" in again.text
 
 
 def test_refused_sign_ins_are_rate_limited_but_a_valid_link_always_works(app_state, caplog):
@@ -425,8 +428,10 @@ def test_refused_sign_ins_are_rate_limited_but_a_valid_link_always_works(app_sta
     checked). Now the code is verified first and a valid unused one is always accepted; only
     refusals are counted, and past the limit a refusal answers 429."""
     with caplog.at_level("INFO"), _client(app_state) as c:
+        # Adapted (owner decision 2026-12-14): a refused code answered the SPA (200); it now
+        # answers the plain refusal page (400). The limit and the 429 are unchanged.
         for i in range(app_state._SIGN_IN_FAILURES_PER_MINUTE):
-            assert c.get(f"/?login=1.{i}.junk").status_code == 200
+            assert c.get(f"/?login=1.{i}.junk").status_code == 400
         assert c.get("/?login=1.x.junk").status_code == 429
         assert c.get("/?token=not-the-token").status_code == 429
         good = c.get(f"/?login={auth.mint_login_code(config.AUTH_TOKEN)}")
@@ -442,10 +447,12 @@ def test_a_non_ascii_sign_in_attempt_is_refused_and_counted_not_a_500(app_state)
     with a traceback before the failure limiter counted it."""
     with _client(app_state) as c:
         for i in range(app_state._SIGN_IN_FAILURES_PER_MINUTE // 2):
+            # Adapted (owner decision 2026-12-14): both answered the SPA (200). `?token=` now
+            # answers the retired-link page (410) and a refused code the refusal page (400).
             r = c.get("/", params={"token": f"jeton-\u00e9t\u00e9-{i}"})
-            assert r.status_code == 200 and "reforge_token=" not in r.headers.get("set-cookie", "")
+            assert r.status_code == 410 and "reforge_token=" not in r.headers.get("set-cookie", "")
             r = c.get("/", params={"login": f"\u0661\u0662\u0663.\u00f1{i}.\u00fc"})
-            assert r.status_code == 200 and "reforge_token=" not in r.headers.get("set-cookie", "")
+            assert r.status_code == 400 and "reforge_token=" not in r.headers.get("set-cookie", "")
         assert c.get("/", params={"token": "\u00e9"}).status_code == 429, "counted as failures"
         good = c.get(f"/?login={auth.mint_login_code(config.AUTH_TOKEN)}")
         assert good.status_code == 303
@@ -453,12 +460,19 @@ def test_a_non_ascii_sign_in_attempt_is_refused_and_counted_not_a_500(app_state)
 
 def test_the_sign_in_link_is_printed_not_logged_and_names_the_served_address(
         app_state, capsys, caplog, monkeypatch):
+    # Adapted (batch 12 fix round): the link is printed only on a terminal by default; pytest's
+    # captured stdout is not one, so this asks for it explicitly.
+    monkeypatch.setenv(app_state.SIGN_IN_LINK_ENV, "always")
     monkeypatch.setenv(app_state.SERVE_HOST_ENV, "127.0.0.1")
     monkeypatch.setenv(app_state.SERVE_PORT_ENV, "8766")
     with caplog.at_level("INFO"), _client(app_state) as c:
         c.get("/api/status")
-    err = capsys.readouterr().err
+    # Adapted (owner decision 2026-12-14): the link went to stderr, the log's own stream; it now
+    # goes to stdout, so redirecting the log to a file does not capture the code.
+    captured = capsys.readouterr()
+    err = captured.out
     assert "http://127.0.0.1:8766/?login=" in err and config.AUTH_TOKEN not in err
+    assert "?login=" not in captured.err
     logged = "\n".join(r.getMessage() for r in caplog.records)
     assert "?login=" not in logged and config.AUTH_TOKEN not in logged
     assert harness.current() and harness.current() not in logged + err

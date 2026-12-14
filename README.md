@@ -286,23 +286,31 @@ machine still uses ReTrace through loopback trust, except for **changing setting
 approvals** (leaving static mode included), **deleting projects and the raw export**: those need
 a signed-in tab or the access token (owner decision Q1), so a local process that merely reaches
 the port, or replays the session cookie without the tab's check value, cannot do them. The link
-carries a single-use code (not the access token) that expires after 15 minutes, and is printed,
-not logged. With `auth_required=false` anyone who can reach the port has full rights.
+carries a single-use code (not the access token) that expires after 10 minutes. It is printed,
+never logged (the one deliberate exception to "secrets are never logged"), and by default only
+when standard output is a terminal, since service managers and `docker logs` store standard
+output; `REFORGE_SIGN_IN_LINK=tty|always|never` changes that (docs/installation.md). With
+`auth_required=false` anyone who can reach the port has full rights.
 
 **When loopback is not trusted** (the `team` profile, or `auth_trust_localhost=false` on a shared
-machine), the sign-in link, `retrace login` or `?token=` is how a browser gets any credential. The
+machine), the sign-in link, `retrace login` or `POST /api/auth/sign-in-code` (with the token in
+the `X-Reforge-Token` header; a signed-in tab cannot call it) is how a browser gets any
+credential. The
 log never prints the token itself (log lines reach files, collectors and the support bundle); it
 says where to read it:
 
 ```
 Auth enabled. The access token (…x7Qd) is in <state dir>/.reforge_secrets.json (key 'auth_token');
-REFORGE_TOKEN overrides it. To sign a browser in, open the one-time link printed below, run
-`retrace login`, or open http://127.0.0.1:8000/?token=<that token>.
+REFORGE_TOKEN overrides it. To sign a browser in, open the one-time link printed on the
+terminal, or run `retrace login` for a new one.
 ```
 
-Either link exchanges its secret for a browser session and redirects to a clean URL, so it does
-not stay in the address bar, history or any `Referer` header; uvicorn's access log masks the
-`token=` and `login=` values of that one request.
+The link exchanges its single-use code for a browser session and redirects to a clean URL, so it
+does not stay in the address bar, history or any `Referer` header; uvicorn's access log replaces
+the whole query of `/` with `?<redacted>` (gunicorn's or hypercorn's access loggers are not
+covered). Sessions and used codes are per process: several workers are unsupported. `?token=<access token>` links no longer sign in (since
+2026-12-14): the permanent token must not travel in a URL, so that request answers a page
+explaining the one-time link and sets no cookie.
 
 **An external harness** (Claude Code through `servers/retrace_mcp.py`) authenticates with its own
 harness token (`<state dir>/.reforge_harness_token`, `retrace harness-token`), as the principal
@@ -672,8 +680,9 @@ A random access token protects `/api` (`reforge/auth.py`, enforced by middleware
 - The external harness (`servers/retrace_mcp.py`) uses a separate harness token
   (`.reforge_harness_token` in the state directory) with four permissions of its own.
 - Remote/tunnel callers must present the token in the `X-Reforge-Token` header, or sign the
-  browser in once (`http://host:8000/?token=<TOKEN>`, or a `retrace login` link): the
-  `reforge_token` cookie then holds a browser-session id, never the token.
+  browser in once with a one-time link (`retrace login` on the server, or
+  `POST /api/auth/sign-in-code` with the header): the `reforge_token` cookie then holds a
+  browser-session id, never the token. `?token=` in a URL no longer signs in.
 - Disable entirely (**not recommended**) with `AUTH_REQUIRED=False`: anyone who can reach the
   port then has full rights.
 

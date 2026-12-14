@@ -46,6 +46,11 @@ ROUTE_PERMISSIONS: Dict[Tuple[str, str], Policy] = {
     # Ends the caller's own browser session (the cookie it presents; nobody else's). Not PUBLIC,
     # since it changes state: `project:read` is what every signed-in role holds.
     ("POST", "/api/session/logout"): Permission.PROJECT_READ.value,
+    # A fresh one-time sign-in link (owner decision 2026-12-14). A code becomes a full browser
+    # session, so minting one needs as much: `settings:write` is administrator-only and
+    # session-only (loopback trust, a cookie without the check value and the harness are
+    # refused here), and the handler further admits only the access token or a signed-in tab.
+    ("POST", "/api/auth/sign-in-code"): Permission.SETTINGS_WRITE.value,
 
     # --- reading ---------------------------------------------------------------------------
     ("GET", "/api/projects"): Permission.PROJECT_READ.value,
