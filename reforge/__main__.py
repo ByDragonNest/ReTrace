@@ -103,8 +103,12 @@ def cmd_login(args: argparse.Namespace) -> int:
 
     The link carries a single-use code keyed with the access token, never the token itself; it
     works once, for `auth.LOGIN_TTL_S`, against a ReTrace that reads the same access token (the
-    same state directory, or the same REFORGE_TOKEN). Signing a browser in is what lets it change
-    settings and grant approvals on a workstation where loopback is trusted (owner decision Q1).
+    same state directory, or the same REFORGE_TOKEN), started before the link was minted (a
+    restart refuses older links). Minted here from the access token the server code path reads,
+    which is never printed: the CLI cannot reach the running server's memory, and needs no
+    network call to it. Signing a browser in is what lets it change settings and grant
+    approvals on a workstation where loopback is trusted (owner decision Q1). `?token=` links no
+    longer sign anything in (owner decision 2026-12-14).
     """
     from . import auth, config
 

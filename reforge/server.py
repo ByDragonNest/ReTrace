@@ -12,7 +12,8 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Response, Request, UploadFile, File
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse, JSONResponse
+from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse, RedirectResponse,
+                               StreamingResponse)
 from fastapi.staticfiles import StaticFiles
 from typing import Annotated, Any, Dict, Literal, Optional
 
@@ -94,11 +95,16 @@ def _served_address():
 def _print_sign_in_link() -> None:
     """Print a one-time sign-in link on the console the analyst started ReTrace from.
 
-    Printed, not logged: log lines reach files, collectors and the support bundle. The link
-    carries a single-use code that expires (`auth.LOGIN_TTL_S`), never the access token, and
-    exchanges for the browser's session cookie once. Signing in is what lets the browser change
-    settings, grant approvals, review findings, delete projects and take the raw export
-    (`identity.SESSION_ONLY`); loopback trust alone no longer does (owner decision Q1).
+    THE ONE DELIBERATE EXCEPTION to "secrets are never logged" (owner decision 2026-12-14). The
+    line goes to standard output with `print`, never through `logging`: every log handler
+    (stderr via `basicConfig`, the in-memory ring the support bundle reads, any handler an
+    operator adds) and the audit trail are bypassed, and since log records go to stderr, a
+    supervisor that sends the log to a file (`2>retrace.log`) does not capture the code either.
+    It is printed once per start. The link carries a single-use code that expires
+    (`auth.LOGIN_TTL_S`, 10 minutes), never the access token, and exchanges for the browser's
+    session cookie once. Signing in is what lets the browser change settings, grant approvals,
+    review findings, delete projects and take the raw export (`identity.SESSION_ONLY`); loopback
+    trust alone no longer does (owner decision Q1).
     """
     import sys
 
@@ -108,12 +114,13 @@ def _print_sign_in_link() -> None:
         return
     print(f"\n  Sign in to ReTrace (one-time link, valid {_auth.LOGIN_TTL_S // 60} minutes):\n"
           f"    {_auth.sign_in_url(code, *_served_address())}\n"
-          "  Run `retrace login` for a new one.\n", file=sys.stderr, flush=True)
+          "  Run `retrace login` for a new one.\n", file=sys.stdout, flush=True)
 
 
 class _TokenQueryFilter(logging.Filter):
-    """Masks `token=` in uvicorn's access log: `GET /?token=…` (the one-time browser bootstrap)
-    was written there verbatim, and from there to files, collectors and the support bundle."""
+    """Masks `token=` and `login=` in uvicorn's access log: `GET /?token=…` (the retired browser
+    bootstrap, which an old bookmark may still send) and `GET /?login=…` (the one-time sign-in
+    link) were written there verbatim, and from there to files, collectors and the bundle."""
 
     _TOKEN = re.compile(r"(?i)([?&](?:token|reforge_token|login)=)[^&\s\"']*")
 
@@ -326,10 +333,9 @@ async def lifespan(app: FastAPI):
         # Secrets are never logged: log lines reach files, collectors and the support bundle.
         # The token is named by where it lives, with a masked tail to tell two tokens apart.
         _log.info("Auth enabled. The access token (%s) is in %s; REFORGE_TOKEN overrides it. "
-                  "To sign a browser in, open the one-time link printed below, run "
-                  "`retrace login`, or open http://%s:%s/?token=<that token>.",
-                  _masked_token(config.AUTH_TOKEN), config.auth_token_location(), config.HOST,
-                  config.PORT)
+                  "To sign a browser in, open the one-time link printed on standard output, or "
+                  "run `retrace login` for a new one.",
+                  _masked_token(config.AUTH_TOKEN), config.auth_token_location())
     else:
         _log.warning("AUTH DISABLED - the /api endpoints are open to anyone who can reach them.")
     # The harness token (owner decision Q1): servers/retrace_mcp.py authenticates with it, as a
@@ -1737,7 +1743,7 @@ async def _auth_guard(request: Request, call_next):
     """Centralized auth for the API.
 
     The credential is the `X-Reforge-Token` header (automation, the harness) or the browser
-    session cookie a sign-in link or `?token=` set (`browser_session`: a session id, never the
+    session cookie a one-time sign-in link set (`browser_session`: a session id, never the
     access token). Neither is read from the query string: a token in a URL ends up in access
     logs, shell history, browser history and Referer headers.
 
@@ -1891,6 +1897,29 @@ _DOCS_HEADERS = tuple(
     for name, value in _SECURITY_HEADERS)
 
 
+#: `GET /` carrying a sign-in query (`?login=`, or the retired `?token=`): the URL holds a
+#: secret, so no referrer at all, not even to this origin (owner decision 2026-12-14). Safe here
+#: although `no-referrer` breaks the SPA's POSTs (see above): this answer is the sign-in redirect
+#: or a plain refusal page with no script and no form, and the policy of a redirect does not carry
+#: over to the page it leads to, which gets `same-origin` again.
+_SIGN_IN_HEADERS = tuple(
+    (name, b"no-referrer") if name == b"referrer-policy" else (name, value)
+    for name, value in _SECURITY_HEADERS)
+_SIGN_IN_QUERY_KEYS = frozenset({"login", "token"})
+
+
+def _is_sign_in_request(relative: str, scope) -> bool:
+    if relative != "/":
+        return False
+    from urllib.parse import parse_qsl
+    raw = scope.get("query_string", b"") or b""
+    try:
+        keys = {k for k, _ in parse_qsl(raw.decode("latin-1"), keep_blank_values=True)}
+    except Exception:                              # never fail a response over a header choice
+        return True
+    return bool(keys & _SIGN_IN_QUERY_KEYS)
+
+
 class _SecurityHeaders:
     """Plain ASGI, so streamed responses (the event stream) pass through untouched.
 
@@ -1909,7 +1938,9 @@ class _SecurityHeaders:
         root = scope.get("root_path", "") or ""
         path = str(scope.get("path") or "")
         relative = path[len(root):] if root and path.startswith(root) else path
-        extra = _DOCS_HEADERS if relative in _DOCS_PATHS else _SECURITY_HEADERS
+        extra = (_DOCS_HEADERS if relative in _DOCS_PATHS
+                 else _SIGN_IN_HEADERS if _is_sign_in_request(relative, scope)
+                 else _SECURITY_HEADERS)
         started = False
 
         async def with_headers(message):
@@ -4328,43 +4359,135 @@ def _signed_in(request: Request, method: str) -> Response:
     return redirect
 
 
-#: Refused sign-in attempts per client per minute (`?login=` and `?token=`). A valid code is
-#: verified first and always accepted: every loopback caller shares 127.0.0.1, so counting all
-#: attempts let any local process lock the analyst out with ten junk codes a minute (round 2).
-#: Past the limit, a refused attempt is answered 429 instead of the page.
+#: Refused sign-in attempts per client per minute (`?login=`, and the retired `?token=`). A valid
+#: code is verified first and always accepted: every loopback caller shares 127.0.0.1, so
+#: counting all attempts let any local process lock the analyst out with ten junk codes a minute
+#: (round 2). Past the limit, a refused attempt is answered 429 instead of the page.
 _SIGN_IN_FAILURES_PER_MINUTE = 10
 _sign_in_failures = _RateLimiter()
+
+#: Refused sign-ins written to the audit trail per minute, across every client. "/" is
+#: unauthenticated, so one entry per junk code would let anyone flood the trail; past the cap a
+#: refusal is only counted, and the next entry written carries that count (`unaudited_before`).
+#: Never the code, the token or the URL: only how the attempt was made and from which address.
+_SIGN_IN_REFUSALS_AUDITED_PER_MINUTE = 5
+_sign_in_refusal_audit = _RateLimiter(max_keys=1)
+_sign_in_refusals_unaudited = 0
+
+#: The clock sign-in codes are checked against (a test injects one), and the time this process
+#: started: codes minted before it are refused, since the record of used codes is in memory only.
+_sign_in_clock = time.time
+_SIGN_IN_NOT_BEFORE = int(time.time())
+
+
+def _sign_in_refusal_entry(method: str, client: str) -> Optional[Dict[str, Any]]:
+    """The audit detail for a refused sign-in, or None past this minute's cap (then only
+    counted). Decided on the event loop, so the cap and the count need no lock; only the write
+    goes to a thread."""
+    global _sign_in_refusals_unaudited
+    if not _sign_in_refusal_audit.allow("all", _SIGN_IN_REFUSALS_AUDITED_PER_MINUTE):
+        _sign_in_refusals_unaudited += 1
+        return None
+    before, _sign_in_refusals_unaudited = _sign_in_refusals_unaudited, 0
+    return {"method": method, "client": client[:64], "unaudited_before": before}
+
+
+_SIGN_IN_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>ReTrace sign-in</title></head>
+<body><main>
+<h1>{title}</h1>
+{body}
+<p><a href="/">Continue to ReTrace</a></p>
+</main></body></html>
+"""
+
+#: One page for an expired, already used or wrong code: telling them apart would tell whoever
+#: holds a code whether it was ever valid.
+_SIGN_IN_REFUSED_HTML = _SIGN_IN_PAGE.format(
+    title="This sign-in link has expired or was already used",
+    body=(f"<p>Nothing was signed in. A sign-in link works once and for "
+          f"{_auth.LOGIN_TTL_S // 60} minutes.</p>\n"
+          "<p>To get a new one, on the machine ReTrace runs on:</p>\n<ul>\n"
+          "<li>run <code>retrace login</code> (add <code>--open</code> to open it in your "
+          "browser), or</li>\n"
+          "<li>restart ReTrace and open the link it prints on its console, or</li>\n"
+          "<li>from a tab that is already signed in, or with the access token in the "
+          "<code>X-Reforge-Token</code> header, call "
+          "<code>POST /api/auth/sign-in-code</code>.</li>\n</ul>"))
+
+_TOKEN_LINK_RETIRED_HTML = _SIGN_IN_PAGE.format(
+    title="Sign-in links have changed",
+    body=("<p>Nothing was signed in. ReTrace no longer accepts the access token in the address "
+          "(<code>?token=</code>): a token in a URL ends up in browser history, proxy logs and "
+          "Referer headers.</p>\n"
+          "<p>When ReTrace starts, its console prints a one-time sign-in link. Open that link, "
+          "or run <code>retrace login</code> on the machine ReTrace runs on for a new one.</p>\n"
+          "<p>If the address you opened held your real access token, remove it from your "
+          "browser history and consider replacing the token (see the installation guide, "
+          "Authentication). Scripts keep sending the token in the <code>X-Reforge-Token</code> "
+          "header, which is unchanged.</p>"))
+
+
+def _sign_in_page(html: str, status: int) -> Response:
+    """A plain refusal page: no cookie, no script, never cached (`no-referrer` comes from
+    `_SecurityHeaders`, which owns the security headers)."""
+    return HTMLResponse(html, status_code=status, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/")
 async def index(request: Request):
-    """Serve the SPA, and exchange a sign-in link (`?login=`) or `?token=` for a browser session.
+    """Serve the SPA, and exchange a one-time sign-in link (`?login=`) for a browser session.
 
-    The token used to be left in the URL and stored in a JS-readable cookie, and later in an
-    HttpOnly cookie as itself. The cookie now holds a server-side session id (`browser_session`)
-    and the browser is redirected to a clean URL, so the secret appears exactly once, in one
-    request.
+    The permanent access token used to be accepted here as `?token=`, which put it in browser
+    history, proxy and access logs and Referer headers (owner decision 2026-12-14). `?token=` now
+    signs nothing in: it answers a page saying how to sign in, sets no cookie and is not even
+    compared with the token, so it is no oracle. The token in the `X-Reforge-Token` header
+    (scripts, the CLI) is unchanged.
+
+    A code (`auth.check_login_code`) is checked in constant time and consumed by its first
+    successful check, before the session is created, so it is single-use even if a later step
+    fails. Success sets the session cookie and answers 303 to `/` with the session's check value
+    in the fragment (`_signed_in`): the code leaves the address bar and the history entry, the
+    response carries `Cache-Control: no-store`, and `_SecurityHeaders` sends `Referrer-Policy:
+    no-referrer` on any `/` request with a sign-in query. An expired, used or wrong code gets one
+    page for all three; refusals are counted per address (`_sign_in_failures`, then 429) and
+    audited with a global cap (`_sign_in_refusal_entry`).
+
+    Middleware: "/" is outside `/api`, so `_request_policy` (API rate limit, Origin check),
+    `_auth_guard` and the route policy let it through; the per-address failure limiter here is
+    its rate limit. Cross-site requests: a hostile page can make a victim's browser navigate to
+    `/?login=...`, but only with a code it knows. Codes are unguessable (a 128-bit random nonce
+    and a 128-bit HMAC under the access token), single-use, expire in 10 minutes and appear only on the
+    analyst's console or in an authenticated response, so such a navigation can at worst sign the
+    victim in with the victim's own code (which they would have opened anyway), never with an
+    attacker's: the attacker cannot mint one without the token. Login CSRF into an attacker's
+    session is therefore impossible on a single-principal workstation. The old `?token=` exchange
+    is gone, so a page that learnt the token through a leaked URL cannot use this route either.
     """
     client = (request.client.host if request.client else "") or ""
-    tok = request.query_params.get("token")
-    code = request.query_params.get("login")
-    if (tok or code) and config.AUTH_TOKEN:
-        # Compared as bytes: `secrets.compare_digest` raises on a non-ASCII str, which answered
-        # 500 before the failure was counted (round 3).
-        if tok and _auth._same(tok, config.AUTH_TOKEN):
-            return _signed_in(request, "access_token_link")
-        # The one-time sign-in link (startup console, `retrace login`): a single-use code keyed
-        # with the access token, never the token itself. Exchanged once for a browser session.
-        if code and _auth.check_login_code(code, config.AUTH_TOKEN, _USED_LOGIN_CODES):
+    params = request.query_params
+    retired = "token" in params
+    if retired or "login" in params:
+        code = params.get("login") or ""
+        if (not retired and code and config.AUTH_TOKEN
+                and _auth.check_login_code(code, config.AUTH_TOKEN, _USED_LOGIN_CODES,
+                                           now=_sign_in_clock(),
+                                           not_before=_SIGN_IN_NOT_BEFORE)):
             return _signed_in(request, "one_time_link")
-        # Neither audited nor logged per attempt: "/" is unauthenticated, and a write per junk
-        # code is a cheap way to flood the trail. The SPA says how to sign in.
+        # Logged at debug only, and never with the code: the audit entry below is the record.
         logging.getLogger("reforge").debug("a sign-in attempt was refused")
         if not _sign_in_failures.allow(client or "unknown", _SIGN_IN_FAILURES_PER_MINUTE):
             return JSONResponse(
                 _error_body("rate_limited", "Too many refused sign-in attempts from this "
                             "client in the last minute. A valid sign-in link still works.", 429),
-                status_code=429)
+                status_code=429, headers={"Cache-Control": "no-store"})
+        entry = _sign_in_refusal_entry(
+            "access_token_link_retired" if retired else "one_time_link", client)
+        if entry is not None:
+            await asyncio.to_thread(audit.record, "session.sign_in", outcome="refused", **entry)
+        if retired:
+            return _sign_in_page(_TOKEN_LINK_RETIRED_HTML, 410)
+        return _sign_in_page(_SIGN_IN_REFUSED_HTML, 400)
 
     resp: Response = FileResponse(WEB / "index.html")
     resp.headers["Cache-Control"] = "no-cache, must-revalidate"
@@ -4395,6 +4518,36 @@ async def logout(request: Request):
 
 #: Nonces of sign-in codes already exchanged (nonce -> expiry), so each link works once.
 _USED_LOGIN_CODES: dict = {}
+
+
+@app.post("/api/auth/sign-in-code")
+async def new_sign_in_code(request: Request):
+    """A fresh one-time sign-in link, without restarting ReTrace.
+
+    For the access-token holder (`X-Reforge-Token`, e.g. a remote browser's owner with `curl`)
+    and a signed-in tab with its check value: exactly the callers that already hold the
+    analyst's full rights. A code becomes such a session, so nobody with less may mint one:
+    loopback trust, a replayed session cookie without the check value and the harness are
+    refused by the route policy (`settings:write` is session-only and the harness lacks it), and
+    any other principal (an identity provider's user) is refused here, since the session a code
+    starts is the local operator's. The link is in the response body only: never logged or
+    audited (the audit entry records that one was issued, and by whom).
+    """
+    from .identity import LOCAL_OPERATOR, SESSION_OPERATOR
+
+    actor = principal_of(request)
+    if not config.AUTH_REQUIRED or not config.AUTH_TOKEN:
+        raise APIError("auth_disabled", "Authentication is off: there is nothing to sign in to.",
+                       status=409)
+    if actor is not LOCAL_OPERATOR and actor is not SESSION_OPERATOR:
+        raise APIError("forbidden", "Only the access token or a signed-in tab can issue a "
+                       "sign-in link.", status=403)
+    code = _auth.mint_login_code(config.AUTH_TOKEN, now=_sign_in_clock())
+    await asyncio.to_thread(audit.record, "session.sign_in_code", principal=actor, outcome="ok",
+                            method=getattr(actor, "auth_method", ""))
+    return JSONResponse({"url": _auth.sign_in_url(code, *_served_address()),
+                         "expires_in_s": _auth.LOGIN_TTL_S},
+                        headers={"Cache-Control": "no-store"})
 
 
 @app.get("/favicon.ico", include_in_schema=False)

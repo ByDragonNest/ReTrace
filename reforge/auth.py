@@ -6,8 +6,10 @@ in server.py extracts the request fields and delegates the decision here.
 Three credentials exist besides loopback trust (owner decision Q1):
 
 * the **access token** in the `X-Reforge-Token` header: the analyst, with full rights;
-* a **browser session** (`browser_session`): the cookie a sign-in link or `?token=` sets holds a
-  random session id, never the access token. The session-only permissions
+* a **browser session** (`browser_session`): the cookie a one-time sign-in link (`?login=`) sets
+  holds a random session id, never the access token. `GET /?token=` no longer signs anything in
+  (owner decision 2026-12-14): a permanent token in a URL reaches browser history, proxy logs
+  and Referer headers. The session-only permissions
   (`identity.SESSION_ONLY`: `settings:write`, `approval:grant`, `finding:review`,
   `project:delete`, `raw:export`) also need the session's check value in a header, which only
   the signed-in tab holds;
@@ -71,8 +73,8 @@ def admitted_by(path: str, method: str, client_host: str, *,
 
 
 # --------------------------------------------------------------------------- sign-in links
-#: How long a one-time sign-in link stays usable.
-LOGIN_TTL_S = 15 * 60
+#: How long a one-time sign-in link stays usable (owner decision 2026-12-14: 10 minutes).
+LOGIN_TTL_S = 10 * 60
 _LOGIN_CONTEXT = b"retrace-login-v1"
 
 
@@ -84,14 +86,17 @@ def _login_mac(key: str, expires: int, nonce: str) -> str:
 def mint_login_code(key: str, *, now: Optional[float] = None, ttl: int = LOGIN_TTL_S) -> str:
     """A one-time sign-in code: `<expiry>.<nonce>.<mac>`, keyed with the access token.
 
-    Not the token, and not derivable into it: a code exchanges for the session cookie once,
-    within `ttl`, and is worthless afterwards. The server and `retrace login` mint the same shape
-    from the same key, so the CLI can hand the analyst a fresh link without talking to the server.
+    Not the token, and not derivable into it: the nonce is 128 random bits (`secrets`) and the
+    MAC 128 bits of HMAC-SHA256 under the access token, so a code cannot be guessed or forged
+    without the token. It exchanges for the session cookie once, within `ttl`, and is worthless
+    afterwards. Nothing about it is stored on disk: the server keeps only the nonces already
+    used, in memory. The server and `retrace login` mint the same shape from the same key, so the
+    CLI can hand the analyst a fresh link without talking to the server.
     """
     if not key:
         raise ValueError("no access token to key the sign-in code with")
     expires = int((now if now is not None else time.time()) + ttl)
-    nonce = secrets.token_hex(12)
+    nonce = secrets.token_hex(16)
     return f"{expires}.{nonce}.{_login_mac(key, expires, nonce)}"
 
 
@@ -106,8 +111,17 @@ def sign_in_url(code: str, host: str, port: int) -> str:
 
 
 def check_login_code(code: str, key: str, used: Dict[str, int], *,
-                     now: Optional[float] = None, ttl: int = LOGIN_TTL_S) -> bool:
-    """True once for a valid, unexpired, unused code; records it in `used` (nonce -> expiry)."""
+                     now: Optional[float] = None, ttl: int = LOGIN_TTL_S,
+                     not_before: Optional[float] = None) -> bool:
+    """True once for a valid, unexpired, unused code; records it in `used` (nonce -> expiry).
+
+    The MAC is compared in constant time (`hmac.compare_digest`). The nonce is recorded before
+    True is returned, so a code is consumed by its first successful check even if whatever the
+    caller does next fails. `not_before` (the server's start time) refuses codes minted before
+    it: `used` lives in memory only, so without it a code already exchanged would work again
+    after a restart, within its lifetime. Expired, used, forged and malformed codes all answer
+    False alike; the caller cannot tell them apart and neither can whoever sent the code.
+    """
     now = now if now is not None else time.time()
     for nonce, expires in list(used.items()):
         if expires < now:
@@ -118,12 +132,15 @@ def check_login_code(code: str, key: str, used: Dict[str, int], *,
     if len(parts) != 3:
         return False
     raw_exp, nonce, mac = parts
-    if not raw_exp.isdigit() or not nonce or not mac:
+    if not raw_exp.isascii() or not raw_exp.isdigit() or not nonce or not mac:
         return False
     expires = int(raw_exp)
     if expires < now or expires > now + ttl + 60:       # expired, or minted with a longer ttl
         return False
-    if not hmac.compare_digest(mac.encode(), _login_mac(key, expires, nonce).encode()):
+    if not_before is not None and expires - ttl < int(not_before):
+        return False                                    # minted before this server started
+    if not hmac.compare_digest(mac.encode("utf-8", "surrogatepass"),
+                               _login_mac(key, expires, nonce).encode()):
         return False
     if nonce in used:
         return False

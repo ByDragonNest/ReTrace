@@ -80,20 +80,31 @@ ReTrace never writes inside its own installation directory. The test suite asser
 ```
 Profile: workstation | safety=assisted (approval gate ON) | workspace=… | external paths=False
 Auth enabled. The access token (…x7Qd) is in <state dir>/.reforge_secrets.json (key 'auth_token');
-REFORGE_TOKEN overrides it. To sign a browser in, open the one-time link printed below, run
-`retrace login`, or open http://127.0.0.1:8000/?token=<that token>.
+REFORGE_TOKEN overrides it. To sign a browser in, open the one-time link printed on standard
+output, or run `retrace login` for a new one.
 Harness token (for servers/retrace_mcp.py) is in <state dir>/.reforge_harness_token.
 
-  Sign in to ReTrace (one-time link, valid 15 minutes):
+  Sign in to ReTrace (one-time link, valid 10 minutes):
     http://127.0.0.1:8000/?login=1764…
   Run `retrace login` for a new one.
 ```
 
 Neither token is ever logged: read the access token from the file the line names (an older
 install may keep it in `.reforge_secrets.json` next to the source; the line names whichever file
-holds it). The sign-in link is printed on the console only, never written to the log. It carries
-a single-use code (not the access token) that expires after 15 minutes. Whoever opens it first
-gets a browser session, so treat the console like the token file.
+holds it). The sign-in link is the one deliberate exception to "secrets are never logged": it is
+printed once, on **standard output**, and never goes through the logger, so it is not in the log
+(which goes to standard error), the support bundle or the audit trail. If you capture ReTrace's
+output, send standard output somewhere private or discard it (`retrace serve 2>retrace.log`
+keeps the log and leaves the link on the terminal). The link carries a single-use code (not the
+access token) that expires after 10 minutes and stops working when ReTrace restarts. Whoever
+opens it first gets a browser session, so treat the console like the token file.
+
+**`?token=` links no longer sign in** (since 2026-12-14). `http://host:8000/?token=<access token>`
+used to exchange the permanent token for a session; a token in a URL ends up in browser history,
+proxy logs and `Referer` headers, so it now answers a page explaining the one-time link, and sets
+no cookie. If you opened such a link with your real token, remove it from your browser history
+and consider replacing the token. Scripts and the CLI keep sending the token in the
+`X-Reforge-Token` header, which is unchanged.
 
 **Signing in on the workstation.** Open the sign-in link once, in the tab you will work in. The
 server starts a **browser session**: your browser gets an `HttpOnly`, `SameSite=Strict` cookie
@@ -102,13 +113,21 @@ value, which it keeps in its `sessionStorage` and sends with every API call. The
 after 12 hours, when ReTrace restarts, or at `POST /api/session/logout`. When the link has
 expired, or the session has, run `retrace login` (add `--open` to open it in your default
 browser) for a fresh link; it works against a running ReTrace that uses the same state directory
-or the same `REFORGE_TOKEN`. A tab you open by typing the address is not signed in (it has no
+or the same `REFORGE_TOKEN` and was started before the link was made. From a tab that is already
+signed in, or from any machine with the access token, `POST /api/auth/sign-in-code` (with the
+`X-Reforge-Token` header, or the tab's session) returns `{"url": ..., "expires_in_s": 600}`: a
+fresh link for another browser, without a restart. Loopback trust and the harness token cannot
+call it. A tab you open by typing the address is not signed in (it has no
 check value); open the link in it, or use the tab you signed in. The **Sign out** button (bottom
 right, shown while the tab is signed in) ends the session on the server.
 
-A valid, unused link always signs in. Refused attempts (a used, expired or wrong code, or a wrong
-`?token=`) are counted per client address, and every local process shares `127.0.0.1`: past ten a
-minute a refused attempt answers `429`, but a valid link still works. At most 64 sessions are
+A valid, unused link always signs in, and redirects to `/` so the code leaves the address bar
+and history (the answer also carries `Referrer-Policy: no-referrer` and `Cache-Control:
+no-store`). A used, expired or wrong code gets one page for all three ("expired or was already
+used", with how to get a new link). Refused attempts (those, and any `?token=`) are counted per
+client address, and every local process shares `127.0.0.1`: past ten a minute a refused attempt
+answers `429`, but a valid link still works. Refusals are audited (`session.sign_in`, outcome
+`refused`; never the code), at most five entries a minute, the next entry counting the rest. At most 64 sessions are
 kept (the oldest is dropped); only a sign-in creates one. `GET /` with the access token in the
 `X-Reforge-Token` header no longer starts a session: that caller keeps full rights through its
 header, and a session whose check value could never reach a page would only push yours out.
@@ -140,7 +159,8 @@ rights, the session-only acts included; there is no credential to ask for.
 
 When loopback is **not** trusted (the `team` profile forces that, and you can set
 `auth_trust_localhost=false` on a workstation you share with other local processes or users),
-the sign-in link, `retrace login` or `?token=` is how a browser gets any credential at all.
+the sign-in link, `retrace login` or `POST /api/auth/sign-in-code` is how a browser gets any
+credential at all.
 Either way it is the session that authenticates afterwards, so tightening the setting later will
 not break a tab that is already open.
 
