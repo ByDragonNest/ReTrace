@@ -26,7 +26,7 @@ from pydantic import Field
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _toolpath import resolve as _tool, missing_message as _tool_missing
 from _reforge_locator import ensure_reforge, missing_reforge_message
-from _contract import NAME_CAP, ToolError, offload, one_line, untrusted_block
+from _contract import NAME_CAP, ToolError, offload, one_line, target_block
 import _out
 
 _REFORGE_ROOT, _TRIED = ensure_reforge()
@@ -152,7 +152,7 @@ def generate_sbom(path: str, output_path: str = "", timeout: Timeout = 300) -> s
         sbom = json.loads(r["out"])
     except json.JSONDecodeError:
         raise ToolError("Syft: non-JSON output. "
-                        + untrusted_block(r["out"], "Syft's output", 1500, keep="head")) from None
+                        + target_block(r["out"], "Syft's output", 1500, keep="head")) from None
 
     comps = sbom.get("components", []) or []
     if output_path:
@@ -222,7 +222,7 @@ def scan_vulnerabilities(path: str, min_severity: str = "medium", timeout: Timeo
     try:
         data = json.loads(r["out"])
     except json.JSONDecodeError:
-        raise ToolError("Grype: non-JSON output. " + untrusted_block(
+        raise ToolError("Grype: non-JSON output. " + target_block(
             r.get("out") or r.get("err", ""), "Grype's output", 1500, keep="head")) from None
 
     floor = SEV_ORDER.get(min_severity.lower(), 2)

@@ -23,7 +23,7 @@ from pydantic import AliasChoices, Field
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _out  # noqa: E402
 from _contract import (ToolError, offload, is_network_path, refuse_network_path,  # noqa: E402
-                       NAME_CAP, one_line, untrusted_block)
+                       NAME_CAP, closing_fence, one_line, target_block)
 from _reforge_locator import ensure_reforge, missing_reforge_message  # noqa: E402
 from _toolpath import powershell as _powershell_exe  # noqa: E402
 from _toolpath import system32 as _system32  # noqa: E402
@@ -68,6 +68,22 @@ def _cap(s: str) -> str:
 PATH_CAP = 400
 #: The most characters of icacls's own output a report shows.
 RAW_ACL_CAP = 4000
+#: The most weak ACL entries an acl_audit report lists (all are in icacls's output below them).
+WEAK_ACE_ROWS = 20
+#: Characters a block adds around its content (label, fences, end line; a cut note).
+_BLOCK_ROOM = 700
+
+
+def _capped(text: str, hint: str, limit: int = 0) -> str:
+    """`text` within `limit` (CAP by default) with the shared truncation marker; a cut that lands
+    inside a code fence closes the fence first, so the marker is not read as the tool's text."""
+    limit = limit or CAP
+    out = _out.cap(text, limit - 20, hint)
+    if out == text:
+        return text
+    head, _sep, marker = out.rpartition("\n")
+    closer = closing_fence(head)
+    return f"{head}\n{closer}\n{marker}" if closer else out
 
 
 def _text(value: Any, cap: int = PATH_CAP) -> str:
@@ -227,6 +243,13 @@ def acl_audit(path: str) -> str:
     (Users, Everyone, Authenticated Users). If a low-privileged user can overwrite a binary that
     runs elevated — or any file in its directory — that is a direct privilege escalation,
     typically CWE-732."""
+    return _acl_report(path, RAW_ACL_CAP, CAP)
+
+
+def _acl_report(path: str, raw_cap: int, budget: int) -> str:
+    """acl_audit's report within `budget` characters: at most WEAK_ACE_ROWS weak entries, then
+    icacls's own output in a block sized from what is left (at most `raw_cap`), so no cap ever
+    cuts the block open."""
     refuse_network_path(path)
     if not IS_WIN:
         raise _need_windows("acl_audit")
@@ -234,22 +257,27 @@ def acl_audit(path: str) -> str:
         raise ToolError(f"path not found: {path}. Pass the absolute path of a file or directory.")
     res = _audit_acl(path)
     if "error" in res:
-        raise ToolError(f"icacls error: {res['error']}")
+        raise ToolError(f"icacls error: {_text(res['error'], 600)}")
     lines = [f"# ACL: {_text(path)}"]
-    if res["weak_aces"]:
+    weak = res["weak_aces"]
+    if weak:
         lines.append("\n🔴 **WEAK PERMISSIONS** — CWE-732 (Incorrect Permission Assignment)")
-        for f in res["weak_aces"]:
+        for f in weak[:WEAK_ACE_ROWS]:
             lines.append(f"  - `{_text(f['principal'], NAME_CAP)}` has {', '.join(f['granted'])} "
                          f"→ {_text(f['rights'], 200)}")
+        if len(weak) > WEAK_ACE_ROWS:
+            lines.append(f"  …and {len(weak) - WEAK_ACE_ROWS} more weak entries (in the ACL below)")
         lines.append("\nImpact: if the target runs with higher privileges than whoever holds "
                      "these permissions, it is a direct privilege escalation.")
     else:
         lines.append("\n✅ No untrusted principal has write permission.")
-    # icacls echoes the path and every principal: its text goes in a block, not in a <details>
-    # element a `</details>` in a file name would close.
-    lines.append("\n" + untrusted_block(res["raw"], "Full ACL as icacls printed it",
-                                        RAW_ACL_CAP, keep="head"))
-    return _cap("\n".join(lines))
+    # icacls echoes the path and every principal: its text goes in a block (a bare fence under
+    # ReTrace's host), not in a <details> element a `</details>` in a file name would close.
+    room = budget - len("\n".join(lines)) - _BLOCK_ROOM
+    raw_shown = max(200, min(raw_cap, room))
+    lines.append("\n" + target_block(res["raw"], "Full ACL as icacls printed it", raw_shown,
+                                     keep="head"))
+    return _capped("\n".join(lines), "call acl_audit on the one path")
 
 
 @mcp.tool()
@@ -351,7 +379,7 @@ def _service_audit(service_name: str = "") -> str:
                    (("icacls", _system32("icacls")), ("sc", _system32("sc"))) if not exe}
     r = _powershell(ps)
     if not r.get("ok"):
-        raise ToolError(f"PowerShell error: {r.get('err')}")
+        raise ToolError(f"PowerShell error: {_text(r.get('err'), 600)}")
 
     rows = []
     for line in r["out"].splitlines():
@@ -513,27 +541,28 @@ def dll_hijack_candidates(path: str) -> str:
     rows.sort(key=lambda r: -r["risk"])
     high = [r for r in rows if r["risk"] >= 2]
 
-    lines = [f"# DLL hijacking candidates: {os.path.basename(path)}",
-             f"app dir: `{app_dir}`", f"{len(rows)} imported DLLs"]
+    shown_dir = _text(app_dir)
+    lines = [f"# DLL hijacking candidates: {_text(os.path.basename(path), NAME_CAP)}",
+             f"app dir: `{shown_dir}`", f"{len(rows)} imported DLLs"]
     if not IS_WIN:
         lines.append("\n⚠ Not on Windows: presence in System32 cannot be checked, "
                      "so the verdict is partial.")
     if high:
         lines.append(f"\n🔴 {len(high)} candidates (CWE-427 Uncontrolled Search Path)")
         for r in high:
-            lines.append(f"  - **{r['dll']}** [{r['kind']}] — {r['verdict']}")
+            lines.append(f"  - **{_text(r['dll'], NAME_CAP)}** [{r['kind']}] — {r['verdict']}")
         lines.append("\n⚠ A candidate is exploitable ONLY if the search directory is writable. "
-                     f"Confirm with: `acl_audit('{app_dir}')`. Without that confirmation it is a "
+                     f"Confirm with: `acl_audit('{shown_dir}')`. Without that confirmation it is a "
                      "false positive and must not be reported.")
     else:
         lines.append("\n✅ No obvious candidate: every DLL is a KnownDLL or lives in System32.")
 
     low_rows = [r for r in rows if r["risk"] < 2]
     if low_rows:
-        lines.append(f"\n<details>Low-risk DLLs ({len(low_rows)})\n"
-                     + "\n".join(f"  {r['dll']} — {r['verdict']}" for r in low_rows)
-                     + "\n</details>")
-    return _cap("\n".join(lines))
+        # Plain rows, one DLL each: no <details> element a name could close.
+        lines.append(f"\nLow-risk DLLs ({len(low_rows)}):")
+        lines.extend(f"  - {_text(r['dll'], NAME_CAP)} — {r['verdict']}" for r in low_rows)
+    return _capped("\n".join(lines), "the low-risk DLLs are listed last")
 
 
 @mcp.tool()
@@ -573,7 +602,7 @@ def signature_check(path: str) -> str:
           "$($s.SignerCertificate.NotAfter)|$($s.TimeStamperCertificate.Subject)\"")
     r = _powershell(ps)
     if not r.get("ok"):
-        raise ToolError(f"PowerShell error: {r.get('err')}")
+        raise ToolError(f"PowerShell error: {_text(r.get('err'), 600)}")
     parts = (r["out"].strip().splitlines() or [""])[0].split("|")
     status = parts[0] if parts else "Unknown"
     # Every field after the status is the certificate's: whoever signed the binary chose the
@@ -642,8 +671,8 @@ def full_deployment_audit(path: _DeployPath, install_dir: _InstallDir = "",
             blocks.append("\n## 5. Service\n" + _section(lambda: _service_audit(service_name)))
     else:
         blocks.append("\n⚠ ACL/service checks skipped: not on Windows.")
-    return _out.cap("\n".join(blocks), CAP, "run the checks one at a time: signature_check, "
-                                             "dll_hijack_candidates, acl_audit, install_dir_audit")
+    return _capped("\n".join(blocks), "run the checks one at a time: signature_check, "
+                                      "dll_hijack_candidates, acl_audit, install_dir_audit")
 
 
 if __name__ == "__main__":

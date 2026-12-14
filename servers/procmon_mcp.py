@@ -258,7 +258,7 @@ def _load_xml(path: str, process_name: str = "", max_events: int = 60000) -> str
         raise ToolError(f"Error parsing the Procmon XML: {e}. Export it again from Procmon as "
                         "XML (File > Save > XML).") from None
     except Exception as e:  # noqa: BLE001
-        raise ToolError(f"Error loading the Procmon XML: {e}") from None
+        raise ToolError(f"Error loading the Procmon XML: {one_line(str(e), 600)}") from None
 
     summary = {
         "trace_id": trace_id,

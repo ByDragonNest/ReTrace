@@ -240,8 +240,16 @@ def _subject(ident: Dict[str, Any]) -> str:
     """What ran, in the title: the verified image's name, never what the model typed."""
     name = os.path.basename(str(ident.get("path") or "")) or str(ident.get("name") or "?")
     if ident.get("mode") == "attach":
-        return f"{_one_line(ident.get('name') or name, NAME_CAP)} (PID {ident.get('pid')})"
-    return name
+        return f"{_subject_text(ident.get('name') or name)} (PID {ident.get('pid')})"
+    return _subject_text(name)
+
+
+def _subject_text(value: Any) -> str:
+    """A process or file name in the title: one line, at most 200 characters once escaped, so
+    the title keeps the shape `# Trace sink: <subject> (<classes>)` ReTrace reads it by
+    (`evidence._FRIDA_TITLE`, a subject of at most 260 characters)."""
+    text = _one_line(value, NAME_CAP)
+    return text if len(text) <= 200 else text[:199] + "…"
 
 
 def _cap(s: str) -> str:
@@ -670,7 +678,7 @@ def _format(result: Dict[str, Any], title: str, ident: Optional[Dict[str, Any]] 
     errors = [m for m in meta if m.get("_meta") == "script_error"]
     absent = sorted({_one_line(m.get("api", "?")) for m in meta if m.get("_meta") == "not_found"})
 
-    lines = [f"# {_one_line(title, 400)}"]
+    lines = [f"# {_one_line(title)}"]
     if ident:
         lines.append("instrumented: " + json.dumps(ident, ensure_ascii=True, sort_keys=True))
     lines.append(f"hooks installed: {len(hooked)}  |  events captured: {len(events)}"

@@ -13,8 +13,12 @@ from pydantic import Field
 # The shared tool contract (servers/_contract.py) frames the debuggee's text. Private names: the
 # CLI lists capitalised module globals as tools.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _contract import one_line as _one_line, untrusted_block as _untrusted_block  # noqa: E402
+from _contract import one_line as _one_line, target_block as _target_block  # noqa: E402
 from _contract import visible_data as _visible_data  # noqa: E402
+
+#: The most characters of one plain-text reply shown (its head): a block cut by the host's own
+#: cap would lose its closing fence.
+_TEXT_REPLY_CAP = 20000
 # Private name: the CLI lists capitalised module globals as tools.
 from mcp.server.fastmcp.exceptions import ToolError as _ToolError
 
@@ -77,12 +81,18 @@ def _shown(tool: str, result: Any) -> Any:
       the state probes and ReTrace's evidence predicates read the same JSON.
     * A plain-text reply on one line (a register, a hex dump) is `one_line`d: the same text
       when it is printable ASCII.
-    * A plain-text reply of several lines is the plugin's text verbatim: it goes in an
-      `untrusted_block`, so no line of it can pass for this server's own words."""
+    * A plain-text reply of several lines is the plugin's text verbatim: it goes in a fence
+      (`target_block`: the bare fence under ReTrace's host, which frames the result itself; the
+      full labelled block for any other client), its first _TEXT_REPLY_CAP characters.
+    * A list is NOT written as one JSON text: FastMCP gives each element its own text content,
+      which a client joins with newlines, so every element goes through these rules itself
+      (a string element as a reply of its own, a dict or list element as JSON)."""
     if isinstance(result, str):
         if "\n" in result.strip():
-            return _untrusted_block(result, f"x64dbg {tool} reply")
+            return _target_block(result, f"x64dbg {tool} reply", _TEXT_REPLY_CAP, keep="head")
         return _one_line(result)
+    if isinstance(result, (list, tuple)):
+        return [_shown(tool, item) for item in result]
     return _visible_data(result)
 
 

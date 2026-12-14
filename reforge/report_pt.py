@@ -2401,7 +2401,8 @@ def _excerpt_block(rec: Dict[str, Any]) -> List[str]:
     """
     from . import evidence as _ev
     rid = _id_text(rec.get("id"), 40) or "?"
-    lines = _excerpt_lines(rec.get("raw_excerpt"))
+    # A server's frame (block label, fence, end line, tags) is not the output: only its content.
+    lines = _excerpt_lines(_ev.unwrap_server_block(str(rec.get("raw_excerpt") or "")))
     tool = _ident(rec.get("tool_name"), 60)
     src = _id_text(rec.get("source"), 20) or "?"
     kind = ("runtime observation" if _ev.is_runtime_record(rec)

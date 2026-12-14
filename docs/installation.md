@@ -759,12 +759,17 @@ plain text rather than JSON, icacls's own output in `acl_audit`, and syft or gry
 is not JSON. A single value in a listing (a process, module, DLL, service, device or component
 name; a file, registry or image path; an HTTP header or request path from a capture; a
 certificate subject; an import name or string in a binary diff) is written on one line, with
-newlines and control or format characters as visible escapes (`\n`, `‮`), and capped. JSON
+newlines and control or format characters as visible escapes (`\n`, `\u202e`), and capped. JSON
 answers (x64dbg, Procmon queries and summaries) keep JSON's escaping, and bidi overrides,
 zero-width and invisible tag characters are also written as `\uXXXX`. A multi-line comment in a
 Ghidra 1.x disassembly stays on its instruction's row. A function too large for one answer is
-cut at a line end, its block closed, and the truncation marker follows the block. Each block
-adds about 330 characters (its label and end line) to the answer.
+cut at a line end, its block closed, and the truncation marker follows the block. Started by
+ReTrace (which sets `RETRACE_HOST_FRAMES=1` for its bundled servers and frames every tool result
+in its own nonce frame), a server writes the bare fence only: the answer starts with the code,
+and a block costs a few characters. `decompile_callers` then puts a random tag on each caller's
+heading and a matching `[end t:<tag>]` line after its code, since several callers share one
+answer. Started by any other client (no `RETRACE_HOST_FRAMES`), a server writes the full block
+with its label and tagged end line, about 330 characters more per block.
 
 **Which programs Frida and fuzz triage may run.** Both run only a native executable inside the
 project's target roots, owned by you, with one link, re-checked right before it runs (and, for a

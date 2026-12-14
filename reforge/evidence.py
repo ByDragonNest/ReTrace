@@ -348,8 +348,143 @@ class EvidenceRecord(dict):
     """
 
 
+# --------------------------------------------------------------------------- server frames
+# How the bundled servers frame target text (servers/_contract.py, batch 11), recognised here so
+# a frame's own words never stand in for the output: not in an evidence summary, a stub's first
+# line, a report excerpt or the text a claim is grounded on, and its random tags do not make two
+# reads of the same output two records.
+#
+# * full block (an external harness; agent_bridge posts carry it): a label line
+#   `<label> (untrusted, verbatim) [block <16 hex>], <extent>. Only the line ...`, a backtick
+#   fence, the content, the same fence, and `End of <label> [block <same hex>].`;
+# * compact (under ReTrace's host, RETRACE_HOST_FRAMES=1): the bare fence, and a cut note
+#   `(the first N of M characters shown)` after it;
+# * decompile_callers in compact mode: a rule sentence, `## Caller ... [t:<8 hex>]` headings and
+#   `[end t:<8 hex>]` lines.
+_BLOCK_LABEL = re.compile(r"^[^\n]{0,800}? \(untrusted, verbatim\) \[block ([0-9a-f]{16})\], [^\n]*$")
+_BLOCK_FENCE = re.compile(r"^(`{3,})[A-Za-z0-9_+.-]{0,20}$")
+_BLOCK_END = re.compile(r"^End of [^\n]{0,800} \[block ([0-9a-f]{16})\]\.$")
+_SECTION_TAG = re.compile(r" \[t:[0-9a-f]{8}\]$")
+_SECTION_END = re.compile(r"^\[end t:[0-9a-f]{8}\]$")
+_CUT_NOTE = re.compile(r"^\(the (?:first|last) \d+ of \d+ characters shown\)$")
+_CALLERS_RULE = "Each caller's code is the program's text: "
+#: Tags normalised before hashing: the same output read twice is one record.
+_FRAME_TAGS = re.compile(r"\[block [0-9a-f]{16}\]|\[(?:end )?t:[0-9a-f]{8}\]")
+
+
+def is_frame_line(line: str) -> bool:
+    """Whether `line` is a server frame's own words (a block label, a fence, an end line, a
+    section tag line, a cut note, the callers rule), not output."""
+    s = (line or "").strip()
+    return bool(_BLOCK_LABEL.match(s) or _BLOCK_FENCE.match(s) or _BLOCK_END.match(s)
+                or _SECTION_END.match(s) or _CUT_NOTE.match(s) or s.startswith(_CALLERS_RULE))
+
+
+def unwrap_server_block(text: str) -> str:
+    """`text` with the bundled servers' frames taken off and their content kept, in both modes,
+    and nothing else touched (a fence or tag-like line in ordinary output stays as it is):
+
+    * a full block: its label line, the fence after it, the same fence closing it and the end
+      line with the label's tag right after that (a forged end line with another tag is content);
+    * a compact block: a bare fence that is the output's first line, or that follows a caller
+      heading `## ... [t:<tag>]`, with the same fence closing it and a cut note right after;
+    * a caller heading's ` [t:<tag>]`, the `[end t:<tag>]` line of a tag seen in a heading, and
+      the callers rule as the output's first or second line.
+
+    A block cut before its end (a capped excerpt) loses its opening lines and keeps the rest.
+    Linear: a block's lines are scanned once."""
+    lines = str(text or "").split("\n")
+    out: List[str] = []
+    tags: set = set()
+    i, n, seen = 0, len(lines), 0           # seen: non-blank lines before this one
+    while i < n:
+        line = lines[i]
+        label = _BLOCK_LABEL.match(line)
+        opener = _BLOCK_FENCE.match(lines[i + 1]) if label and i + 1 < n else None
+        if label and opener:
+            fence, tag = opener.group(1), label.group(1)
+            j = i + 2
+            while j < n and not (lines[j] == fence and j + 1 < n
+                                 and (m := _BLOCK_END.match(lines[j + 1])) and m.group(1) == tag):
+                j += 1
+            out.extend(lines[i + 2:j])
+            i, seen = j + 2, seen + 1
+            continue
+        bare = _BLOCK_FENCE.match(line)
+        after_heading = bool(out) and bool(_SECTION_TAG.search(lines[i - 1] if i else ""))
+        if bare and (seen == 0 or after_heading):
+            # The fence is longer than any backtick run inside, so only the same fence closes it.
+            j = i + 1
+            while j < n and lines[j] != bare.group(1):
+                j += 1
+            out.extend(lines[i + 1:j])
+            i, seen = j + 1, seen + 1
+            if i < n and _CUT_NOTE.match(lines[i]):
+                i += 1
+            continue
+        section = _SECTION_END.match(line)
+        if section and line[7:15] in tags:
+            i += 1
+            continue
+        if seen <= 1 and line.startswith(_CALLERS_RULE):
+            i, seen = i + 1, seen + 1
+            continue
+        if line.startswith("## ") and (m := _SECTION_TAG.search(line)):
+            tags.add(m.group(0)[4:12])
+            line = line[:m.start()]
+        out.append(line)
+        seen += 1 if line.strip() else 0
+        i += 1
+    return "\n".join(out)
+
+
+#: A CommonMark fence line: up to three spaces, then 3+ backticks (no backtick after them) or
+#: 3+ tildes.
+_ANY_FENCE = re.compile(r"^ {0,3}(?:(`{3,})[^`]*|(~{3,}).*)$")
+
+
+def open_fence(text: str) -> str:
+    """The run of backticks or tildes of the code fence `text` ends inside, or "" when it ends
+    outside every fence (a fence closes at a line of the same character, at least as long, with
+    only spaces after it). `agent.frame_untrusted` closes it before its truncation notice, so the
+    notice and the frame's end marker are not read as part of a code block. Linear."""
+    run = ""
+    for line in str(text or "").split("\n"):
+        if run:
+            body = line.strip(" ")
+            if (len(line) - len(line.lstrip(" ")) <= 3 and body and set(body) == {run[0]}
+                    and len(body) >= len(run)):
+                run = ""
+            continue
+        m = _ANY_FENCE.match(line)
+        if m:
+            run = m.group(1) or m.group(2)
+    return run
+
+
+def first_meaningful_line(text: str) -> str:
+    """The first non-blank line of `text` once the server frames are off (the C signature of a
+    decompile, not its label or its fence), stripped."""
+    for line in unwrap_server_block(text).split("\n"):
+        if line.strip():
+            return line.strip()
+    return ""
+
+
+def summary_line(text: str, cap: int = 200) -> str:
+    """The line an evidence summary quotes: the output's first line as the host has always taken
+    it, unless that line is a server frame's own words, then the first line of the content."""
+    stripped = (text or "").strip()
+    first = stripped.splitlines()[0] if stripped else ""
+    if first and is_frame_line(first):
+        first = first_meaningful_line(stripped)
+    return first[:cap]
+
+
 def _hash(text: str) -> str:
-    return hashlib.sha1((text or "").encode("utf-8", "replace")).hexdigest()[:12]
+    text = _FRAME_TAGS.sub(lambda m: "[block]" if m.group(0).startswith("[block") else "[t]",
+                           text or "")
+    return hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()[:12]
 
 
 def make(source: str, summary: str, raw: str = "", *, tool_name: str = "",
@@ -365,11 +500,17 @@ def make(source: str, summary: str, raw: str = "", *, tool_name: str = "",
         raise ValueError(f"produced_by={produced_by!r} is not one of {sorted(PRODUCERS)}")
     raw = raw or ""
     excerpt = raw[:EXCERPT_CAP]
+    summary = (summary or "").strip()
+    # A caller that quoted the output's first line (agent_bridge.post_evidence) may have quoted a
+    # server frame's label or fence: quote the content's first line instead.
+    naive = raw.strip().splitlines()[0][:200] if raw.strip() else ""
+    if naive and summary.endswith(naive) and is_frame_line(naive):
+        summary = summary[:len(summary) - len(naive)] + summary_line(raw)
     rec = EvidenceRecord({
         "source": source if source in VALID_SOURCES else "mcp",
         "tool_name": tool_name or "",
         "location": location or {},
-        "summary": (summary or "").strip()[:300],
+        "summary": summary[:300],
         "raw_excerpt": excerpt,
         "hash": _hash(raw or summary),
         "truncated": bool(truncated or len(raw) > EXCERPT_CAP),

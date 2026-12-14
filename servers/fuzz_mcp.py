@@ -32,7 +32,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _toolpath import resolve as _resolve_tool, refusals as _tool_refusals
 from _toolpath import too_broad as _shared_too_broad
 from _contract import (NAME_CAP, ToolError, offload, one_line, refuse_network_path,
-                       untrusted_block)
+                       target_block)
 import _out
 
 from mcp.server.fastmcp import FastMCP
@@ -1897,8 +1897,8 @@ def triage_crash(binary: str = Field(
         lines.append("\n⚠ No extractable stack trace: without symbols deduplication is "
                      "unreliable. Build with symbols or use an ASAN build.")
     lines += _capture_notes(r)
-    lines.append("\n" + untrusted_block(debugger_out, "Target output", TRIAGE_TAIL_CHARS,
-                                        verdict="the classification above"))
+    lines.append("\n" + target_block(debugger_out, "Target output", TRIAGE_TAIL_CHARS,
+                                     verdict="the classification above"))
     lines.append("\nIf you confirm the finding, record it with `add_finding` (in ReTrace) or "
                  "`retrace_add_finding` (from an external harness), citing this output's "
                  "evidence id.")

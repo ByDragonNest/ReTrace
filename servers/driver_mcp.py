@@ -524,7 +524,7 @@ def device_access_check(device_path: str) -> str:
     """
     r = _powershell(ps)
     if not r.get("ok"):
-        raise ToolError(f"PowerShell error: {r.get('err')}")
+        raise ToolError(f"PowerShell error: {one_line(r.get('err') or '', 600)}")
     out = r["out"].strip().splitlines()
     status, err_code, user, is_admin = "?", "?", "?", "?"
     for line in out:
@@ -574,7 +574,7 @@ def find_installed_drivers(name_filter: str = "") -> str:
           r'"$($_.Name)|$($_.PathName)|$($_.StartMode)|$($_.State)|$($_.ServiceType)" }')
     r = _powershell(ps)
     if not r.get("ok"):
-        raise ToolError(f"PowerShell error: {r.get('err')}")
+        raise ToolError(f"PowerShell error: {one_line(r.get('err') or '', 600)}")
     rows = []
     winroot = (os.environ.get("SystemRoot", r"C:\Windows")).lower()
     for line in r["out"].splitlines():
