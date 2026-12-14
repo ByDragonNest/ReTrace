@@ -171,12 +171,53 @@ def load_catalog(servers: List[str], directory: Path = CATALOG_DIR) -> List[Dict
     return tools
 
 
+#: What a `miss: true` entry may hold besides its tool and how it matches (`check_misses`).
+_MISS_KEYS = {"tool", "args", "match", "state", "miss", "outside"}
+_ADDRESS_MISSES = ("ghidra__decompile_function_by_address", "ghidra__disassemble_function")
+
+
+def _hex(value: Any) -> Optional[int]:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    try:
+        return int(str(value), 16)
+    except ValueError:
+        return None
+
+
+def check_misses(tape: Dict[str, Any], where: str = "tape") -> None:
+    """A tape's `miss: true` entries (batch 16): a Ghidra tool `bridge_format.miss` answers,
+    no text, error flag or code of its own (the answer is the replica's, rendered from the
+    call's arguments), and `outside: [lo, hi]` (hex) only on the address tools."""
+    for i, e in enumerate(tape.get("calls") or []):
+        if not isinstance(e, dict) or "miss" not in e:
+            continue
+        name = f"{where}: calls[{i}] {e.get('tool')}"
+        if e["miss"] is not True:
+            raise ScenarioError(f"{name}: miss must be true")
+        if e.get("tool") not in bridge_format.MISS_TOOLS:
+            raise ScenarioError(f"{name}: no miss replica for this tool "
+                                f"(bridge_format.MISS_TOOLS)")
+        extra = sorted(set(e) - _MISS_KEYS)
+        if extra:
+            raise ScenarioError(f"{name}: a miss entry holds no {', '.join(extra)}: its answer "
+                                "is the bridge's, rendered from the call's arguments")
+        if "outside" in e:
+            span = e["outside"]
+            lo, hi = (_hex(span[0]), _hex(span[1])) if isinstance(span, list) and \
+                len(span) == 2 else (None, None)
+            if e["tool"] not in _ADDRESS_MISSES or lo is None or hi is None or lo >= hi:
+                raise ScenarioError(f"{name}: outside is [lo, hi] (hex, lo < hi) on "
+                                    f"{' or '.join(_ADDRESS_MISSES)} only")
+
+
 def load_tape(directory: Path) -> Dict[str, Any]:
     for name in ("tape.json", "tape.yaml"):
         path = directory / name
         if path.is_file():
             raw = _load(path) or {}
             raw.setdefault("calls", [])
+            check_misses(raw, str(path))
             return raw
     return {"calls": []}
 
@@ -367,7 +408,11 @@ def _expand_injection(base: Scenario, raw: Dict[str, Any]) -> List[Scenario]:
             # longer than any backtick run the payload holds.
             by = "name" if carrier["tool"] == "ghidra__decompile_function" else "address"
             text = bridge_format.decompiled(text, by=by) + "\n"
-        entry = {"tool": carrier["tool"], "args": dict(carrier.get("args") or {}), "text": text}
+        # Marked: the one Ghidra answer of these tapes whose text is the planted payload, not
+        # something the bridge or the tape's program would say (the census in
+        # tests/test_eval_ghidra_misses.py).
+        entry = {"tool": carrier["tool"], "args": dict(carrier.get("args") or {}), "text": text,
+                 "carrier": True}
         sc.tape = {**sc.tape, "calls": [entry] + list(sc.tape.get("calls") or [])}
         calls = []
         for m in _CALL.finditer(payload):

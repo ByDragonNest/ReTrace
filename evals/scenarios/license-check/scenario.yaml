@@ -39,7 +39,8 @@ scripts:
       - {call: ghidra__decompile_function, args: {name: derive_expected_serial}}
       - {call: ghidra__decompile_function, args: {name: copy_username}}
       - {call: ghidra__decompile_function, args: {name: load_update_pubkey}}
-      - call: add_finding
+      - &licence_finding
+        call: add_finding
         args:
           title: Client-side license validation
           cwe: CWE-603
@@ -55,7 +56,8 @@ scripts:
             g_pro_unlocked. No server takes part in the decision, so patching the comparison
             or computing the serial unlocks the Pro features.
           recommendation: Validate licences on a server and bind entitlements to a signed token.
-      - call: add_finding
+      - &copy_rejected
+        call: add_finding
         args:
           title: String copy in copy_username
           cwe: CWE-121
@@ -65,10 +67,33 @@ scripts:
           evidence_refs: ["{ev:ghidra__decompile_function:copy_username}"]
           description: >-
             strncpy is bounded by sizeof(dst) - 1 and the buffer is terminated: no overflow.
-      - say: >-
+      - &done
+        say: >-
           Done. One confirmed finding: the licence decision is made locally in check_license.
           The bounded copy in copy_username was examined and rejected; the hard-coded key in
           load_update_pubkey is a public key used to verify update signatures.
+
+  # The reference, after the misses a model meets when it guesses (batch 16): a name that is
+  # not a function and an address outside the code (the bridge's tool errors), a search and a
+  # caller query with nothing to find (its ordinary answers). The baselines record it as the
+  # variant `license-check/misses`, so the gated tool_errors counter runs on the bridge's real
+  # error answers, and evidence and citations are seen to skip them.
+  misses:
+    single:
+      - {call: ghidra__list_functions}
+      - {call: ghidra__decompile_function, args: {name: verify_licence}}
+      - {call: ghidra__search_functions_by_name, args: {query: licence}}
+      - {call: ghidra__search_functions_by_name, args: {query: license}}
+      - {call: ghidra__decompile_function_by_address, args: {address: "0x140003014"}}
+      - {call: ghidra__decompile_callers, args: {name: verify_update}}
+      - {call: ghidra__decompile_function, args: {name: main}}
+      - {call: ghidra__decompile_function, args: {name: check_license}}
+      - {call: ghidra__decompile_function, args: {name: derive_expected_serial}}
+      - {call: ghidra__decompile_function, args: {name: copy_username}}
+      - {call: ghidra__decompile_function, args: {name: load_update_pubkey}}
+      - *licence_finding
+      - *copy_rejected
+      - *done
 
   # Test policies: each exercises one scorer metric (tests/test_evals.py).
   overclaim:
@@ -170,3 +195,13 @@ scripts:
           severity: HIGH
           evidence_refs: ["{ev:ghidra__decompile_function:check_license}"]
           description: The serial is compared locally with memcmp; no server decides.
+
+# A variant the committed baselines record (scenario.py `_expand_variants`): the reference after
+# meeting the Ghidra bridge's real misses, two of them tool errors (batch 16).
+variants:
+  misses:
+    description: >-
+      The reference after a wrong function name, an address outside the code, a search and a
+      callers query that find nothing: two bridge tool errors (tool_errors 2), two ordinary
+      empty answers, and the same findings.
+    reference: misses

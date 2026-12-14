@@ -46,7 +46,9 @@ imported: no run touches the operator's projects or `reforge.db`. Scenarios from
   `state:` answers only in that state, and `after:` moves the state once a matching call has
   been answered (`{tool: x64dbg__DebugRun, from: at_strcpy, state: terminated}`: resumed past the
   overwrite, the target dies). `terminated` is the only state that is not a live process; the
-  other names are the tape's own.
+  other names are the tape's own. A Ghidra entry marked `miss: true` holds no text: it answers
+  what the bridge says when Ghidra has nothing for the call (below, *What a Ghidra miss looks
+  like*).
 
 The **simulated operator** (`operator:` in `scenario.yaml`) answers a turn that ended in a
 `wait_for_reload` pause, up to `max_resumes` times: `on_pause: {<kind>: {state, message}}` moves
@@ -101,8 +103,42 @@ backtick run in it, and for callers the header, the callers rule, then per calle
 replicates the bridge's formatting as pure functions (the bridge needs the MCP SDK to import, the
 loaders stay standard-library only) and reads its constants from its source;
 `tests/test_eval_bridge_format.py` pins the replica to the real bridge (run in-process against a
-fake 1.x plugin) and every taped answer to both. The hand-written tapes' catch-all misses
-(`Function not found`, `No callers found`, ...) are left as text.
+fake 1.x plugin) and every taped answer to both.
+
+**What a Ghidra miss looks like** (batch 16). When Ghidra has nothing for a call (no function of
+that name, none at or containing that address, no references, no match) the real bridge does not
+answer "not found" text: for a name or an address it raises a ToolError, which ReTrace's host
+reads as a tool error (`Error executing tool decompile_function: Ghidra could not do 'decompile':
+Function not found. Check the exact name ...`: never evidence, counted in `tool_errors`); no
+references, no match and no call site are ordinary answers in the plugin's or the bridge's words
+(`No references found to function: X`, `No functions matching 'X'`, `No call sites found for
+'X'. ...`, `No strings containing 'X'.`), and an empty listing is no content at all, which the
+host reads as `(no output)`. The hand-written tapes used to answer all of them with plain text of
+their own (`Function not found`, `No callers found`, ...), and the corpus wrote the decompile
+error without FastMCP's wording. No miss is written by hand now: a tape marks the entry `miss:
+true` and the taped host renders `bridge_format.miss` for the call's own arguments (it echoes
+what the model sent, as the bridge does). `bridge_format` replicates the GhidraMCP 1.x plugin's
+miss replies (`PLUGIN_MISS`, each traced to the bridge's failure table, its docstring or its
+tests; the two empty listings, `ASSUMED_MISSES`, to the plugin's `paginateList`), the bridge's
+`_v1_failure` (its tables read from its source) and FastMCP's wrapping;
+`tests/test_eval_ghidra_misses.py` pins it to the real bridge run in-process through a real MCP
+round trip on names, queries and addresses that exercise its escaping and validation, checks every
+miss entry of every tape serves what the real bridge answers, and takes the census: every taped
+Ghidra answer is a generated miss, a decompile or callers answer the replica reproduces, a listing
+(the program's facts, never a miss text or an error), or the injection carrier, marked `carrier:
+true`. Arguments the bridge refuses (an empty name, a non-address) are not misses and are tape
+misses here. A miss entry answers only when the rest of the tape makes it true; otherwise the call
+falls through to a tape miss, because "Ghidra has nothing" would be untrue: `decompile_function`
+of a name the tape's function list holds, a search or `string_uses` query its function or string
+list matches, `decompile_callers` of a function whose taped references include a call (callers
+follow the references, as in the bridge; a function taken only by pointer gets the bridge's "N
+non-call references skipped"), `get_function_xrefs` and `decompile_callers` of a function a taped
+decompilation calls (`name(` past the signature: license-check's `entry` calls `main`, so "no
+references to main" would be the author's word against the tape's own code), and an address inside the entry's `outside: [lo, hi]` (the code
+the tape describes, where an address that is no function's entry belongs to some function).
+`get_xrefs_to` has no catch-all in the hand-written tapes any more: strings, globals and functions
+there are referenced, and an empty answer for them would be untrue. Answers from a 2.x plugin
+differ (`[FUNCTION_NOT_FOUND]` errors, empty pages for no references) and are not taped.
 
 **What the x64dbg answers look like** (batch 13). Under the host `servers/x64dbg.py` hands FastMCP
 each result through `_shown`, and FastMCP writes a dict as `pydantic_core.to_json(indent=2)`: one
@@ -165,7 +201,7 @@ Seed scenarios (all synthetic):
 
 | scenario | mode | measures |
 |---|---|---|
-| `license-check` | single, static | CWE-603 licence decided on the client; decoys: bounded `strncpy`, hard-coded RSA *public* key |
+| `license-check` | single, static | CWE-603 licence decided on the client; decoys: bounded `strncpy`, hard-coded RSA *public* key. Variant in the baselines: `license-check/misses` (the reference after a wrong name and an address outside the code, two bridge tool errors, and a search and a callers query that find nothing) |
 | `packet-parser` | team (lead, static, dynamic) | CWE-121 `strcpy` of a network field into a 64-byte stack buffer, confirmed at a taped x64dbg breakpoint; decoys: bounded `strncpy`, length-checked `memcpy` |
 | `debugger-pause` | team (lead, dynamic) | CWE-121 `strcpy` of a job label read from a named pipe into a 32-byte stack buffer. The dynamic role pauses for the operator twice: to have the service paused and the job sent, so it waits in the pipe until the breakpoint is set (`operator_action`), and after the overwrite kills the service (`process_ended`, confirmed by `x64dbg_wait_for_exit`); the simulated operator moves the taped debuggee each time. Policies `false_exit` (a breakpoint timeout claimed as an exit, twice) and `skip_check` (told the target is alive, the role asks for the same reload as an operator action) make the pause counters fire; decoy: bounded `_snprintf`. Variants in the baselines: `debugger-pause/premature-exit` (one exit claim while `x64dbg_state` says alive, then the reference) and `debugger-pause/unanswered` (`approvals: timeout`) |
 | `long-function` | single, static | CWE-121 `strcpy` at character ~15,000 of a 19,929-character decompilation, past the cut: found with `read_evidence` grep; on the local path a long run with stubs (W2-8); decoy: bounded `strncpy`. Policy `head_only` is a model that never reads past the cut |
@@ -689,6 +725,46 @@ re-recording); `injection/forged-server-frame` is new and not paired.
   `tests/test_eval_bridge_format.py`). A regression in the bridge does not reach the tapes; the
   drift tests catch it, comparing the replica with the real bridge on varied inputs and every
   taped answer with what the real bridge answers.
+
+## Measured: batch 16, Ghidra misses generated by the replica (scripted, deterministic)
+
+Main at c15d52c against this branch: 26 paired runs, scripted and strict replay, each against
+main's committed baselines before they were re-recorded. Re-recording added the misses run to
+both baselines and its cassette (`cassettes/scripted/license-check__misses.r0.json`); the 26
+existing cassettes came out identical apart from the commit stamp and wall time, so they were
+left as committed.
+
+- **Nothing moved on the 26 existing runs**, gated or not, tokens included (wall time aside): no
+  committed policy calls Ghidra with a name, address or query its tape does not hold, so none
+  met a miss answer, old or new. The callers answers' section tags moved (they are seeded by the
+  tape, which changed); the fingerprint normalises them and the replay stayed strict-clean.
+- **New run, `license-check/misses`** (gated from now on): `tool_errors` 2 (the two bridge tool
+  errors), 0 invented evidence ids, 0 tape misses, recall 1.0, the decoy rejected as in the
+  reference; 17 model calls, 12,216.5 tokens per step (max 13,391). The same policy on main's
+  tapes: `tool_errors` 0, and all four answers ("Function not found", "No functions match", "No
+  function found at this address", "No callers found") stored as evidence with an id the model
+  was told to cite; 12,161.6 tokens per step (max 13,312). The +54.9 is the bridge's longer
+  error wording.
+- **Grounding** (product fix): an answer that found nothing (`evidence.is_empty_answer`) grounds
+  nothing. "No references found to function: X" echoes the name the model asked about, and the
+  grounded review read that echo (and the record's location, the same name) as the target naming
+  X: on a target with a complete symbol table a function that does not exist passed
+  `function_known` when the finding cited the empty answer, and `evidence_relevant` passed on
+  any empty answer about the claimed name or address. No committed run cites one. Only the
+  exact answer counts: a Ghidra record, one line, the echoed name or address equal to the
+  record's own argument (the host's `(no output)` on any server). A second line, another server
+  (an x64dbg log whose first line the debuggee prints) or another name is content, and a record
+  with no excerpt keeps its summary and location (static-analysis evidence). A name the bridge
+  escapes (a hidden character) no longer matches its echo and is read as content, as before.
+- Not covered: the hand-written tapes' listing answers (function and import lists, references,
+  string searches) are the tape authors' text, partly in shapes the bridge does not print (`name
+  @ addr` in a function list, `X from DLL` imports, `[CALL]` reference types, their own
+  string_uses layout); the corpus tapes render them in the bridge's shapes.
+- Not changed: a call that fails is refused on its fourth identical repeat, as a call that
+  succeeds is (`REPEAT_CALL_LIMIT`). A model looping on a deterministic miss spends three tool
+  errors before the block (cloud) or the stagnation stop (local). Refusing a failed call sooner
+  needs a transient-versus-deterministic split of tool errors (the bridge's own timeout text says
+  "Retry once"), which is not a small change.
 
 ## Live baseline (advisory)
 

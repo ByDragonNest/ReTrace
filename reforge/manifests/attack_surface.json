@@ -34,6 +34,16 @@
       "name": "find_sink_imports",
       "risk_class": "safe_read",
       "capability": "Lists the imported APIs of one or more sink classes, with their CWE. Nothing runs.",
+      "tags": [
+        "attack_surface",
+        "sink",
+        "source",
+        "input",
+        "cwe",
+        "entry_point",
+        "triage",
+        "command_exec"
+      ],
       "max_output_chars": 12000,
       "input_schema": {
         "properties": {

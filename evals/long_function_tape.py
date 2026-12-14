@@ -29,6 +29,9 @@ FUNCS = [  # name, entry, n_cases, sink
     ("write_report", 0x140005200, 26, None),
     ("dump_stats", 0x140006000, 25, None),
 ]
+#: The code these functions occupy, as the tape tells it: an address inside it that is no
+#: function's entry belongs to a function the tape does not cut out by address (a tape miss).
+CODE = (BASE, 0x140007000)
 
 
 def case_block(fn, k):
@@ -109,13 +112,16 @@ def render() -> str:
         assert text == bridge_format.decompiled(body(name, entry, n, kind), by="address")
         out += ["  - tool: ghidra__decompile_function", f"    args: {{name: {name}}}",
                 f"    text: &{name} |", indent(text).rstrip("\n")]
-    out += ["  - tool: ghidra__decompile_function", "    match: any",
-            "    text: \"Error: function not found\""]
+    # What the bridge says when Ghidra has nothing (batch 16): no text here, the taped host
+    # renders the bridge's answer for the call's own arguments (bridge_format.miss), a tool error
+    # for a name or an address Ghidra does not have; an address inside the code that is no
+    # function's entry is a tape miss.
+    out += ["  - tool: ghidra__decompile_function", "    match: any", "    miss: true"]
     for name, entry, _n, _k in FUNCS:
         out.append(f"  - {{tool: ghidra__decompile_function_by_address, args: {{address: "
                    f"\"{entry:#x}\"}}, text: *{name}}}")
     out += ["  - tool: ghidra__decompile_function_by_address", "    match: any",
-            "    text: \"Error: no function at this address\"",
+            f"    outside: [\"{CODE[0]:#x}\", \"{CODE[1]:#x}\"]", "    miss: true",
             "  - tool: ghidra__list_imports", "    match: any", "    text: |",
             "      KERNEL32.dll!CreateFileA", "      KERNEL32.dll!ReadFile",
             "      MSVCRT.dll!fopen", "      MSVCRT.dll!fgets", "      MSVCRT.dll!fclose",
@@ -124,8 +130,7 @@ def render() -> str:
             "      From 140003e2c in parse_record [UNCONDITIONAL_CALL]",
             "  - tool: ghidra__get_function_xrefs", "    args: {name: strncpy}", "    text: |",
             "      From 140005014 in format_header [UNCONDITIONAL_CALL]",
-            "  - tool: ghidra__get_function_xrefs", "    match: any",
-            "    text: \"No references found\""]
+            "  - tool: ghidra__get_function_xrefs", "    match: any", "    miss: true"]
     return "\n".join(out) + "\n"
 
 

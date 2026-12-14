@@ -268,6 +268,149 @@ def test_a_named_function_fails_only_against_a_complete_symtab(tmp_path):
         "grounding function_known failed: a function the location names")
 
 
+#: Answers that say the tool found nothing (batch 16): the bundled Ghidra bridge's own, the 1.x
+#: plugin's empty results it passes through, the plugin's "not found" a bridge without the
+#: ToolError contract answers as text, and the host's text for no content.
+EMPTY_ANSWERS = [
+    ("ghidra__decompile_callers", "No call sites found for 'verify_key_v2'. Check the name with "
+                                  "search_functions_by_name or list_imports."),
+    ("ghidra__decompile_callers", "No call sites found for 'verify_key_v2' (2 non-call "
+                                  "references skipped). Check the name with "
+                                  "search_functions_by_name or list_imports."),
+    ("ghidra__get_function_xrefs", "No references found to function: verify_key_v2"),
+    ("ghidra__search_functions_by_name", "No functions matching 'verify_key_v2'"),
+    ("ghidra__string_uses", "No strings containing 'verify_key_v2'."),
+    ("ghidra__decompile_function", "Function not found"),
+    ("ghidra__decompile_function_by_address",
+     "No function found at or containing address 0x401234"),
+    ("ghidra__get_xrefs_to", "(no output)"),
+]
+
+
+@pytest.mark.parametrize("tool,raw", EMPTY_ANSWERS)
+def test_an_answer_that_found_nothing_grounds_nothing(tmp_path, tool, raw):
+    """"No references found to function: X" echoes the name the model asked about; it is not
+    the target naming X. Cited, it must not make a function the complete symbol table lacks
+    "known", nor make the record relevant to the claim (its location holds the same echo)."""
+    p = tmp_path / "elf"
+    p.write_bytes(_elf())
+    rec = _rec("E-0009", "ghidra", tool, raw, summary=f"{tool}: {raw[:60]}",
+               location={"function": "verify_key_v2", "address": "0x401234"})
+    f = _f(location="verify_key_v2()", evidence_refs=["E-0009"], status="CONFIRMED_STATIC")
+    known = _known(rec)
+    c = _check(g.FUNCTION_KNOWN, f, known, _ctx(p))
+    assert c["ok"] is False and c["detail"].startswith("verify_key_v2 is not in the exports")
+    at = _check(g.EVIDENCE_RELEVANT, _f(location="verify_key_v2 @ 0x401234",
+                                        evidence_refs=["E-0009"]), known, _ctx(p))
+    assert at["ok"] is False and at["detail"].startswith("no cited tool record mentions")
+    # The same record with content grounds as before.
+    hit = _rec("E-0009", "ghidra", tool, "From 00401300 in verify_key_v2 [UNCONDITIONAL_CALL]",
+               location={"function": "verify_key_v2"})
+    assert _check(g.FUNCTION_KNOWN, f, _known(hit), _ctx(p))["ok"] is True
+
+
+def test_a_truncated_record_is_not_read_as_empty(pe):
+    """Only an answer read whole is judged empty: a cut one may say more past its excerpt."""
+    rec = _rec("E-0009", "ghidra", "ghidra__decompile_function", "Function not found",
+               location={"function": "parse_header"})
+    rec[1]["truncated"] = True
+    c = _check(g.FUNCTION_KNOWN, _f(location="parse_header()", evidence_refs=["E-0009"]),
+               _known(rec), _ctx(pe))
+    assert c["ok"] is True and "appears in E-0009" in c["detail"]
+
+
+#: (tool, the whole empty answer) for a record whose arguments were name `memcpy` and address
+#: 0x140001040: each matches exactly, and is the base of the negative cases below.
+EXACT_EMPTY = [
+    ("ghidra__get_function_xrefs", "No references found to function: memcpy"),
+    ("ghidra__decompile_callers", "No call sites found for 'memcpy'. Check the name with "
+                                  "search_functions_by_name or list_imports."),
+    ("ghidra__decompile_callers", "No call sites found for 'memcpy' (3 non-call references "
+                                  "skipped). Check the name with search_functions_by_name or "
+                                  "list_imports."),
+    ("ghidra__decompile_function_by_address",
+     "No function found at or containing address 0x140001040"),
+    ("ghidra__disassemble_function", "No function found at address 0x140001040"),
+    ("ghidra__search_functions_by_name", "No functions matching 'memcpy'"),
+    ("ghidra__string_uses", "No strings containing 'memcpy'."),
+    ("ghidra__decompile_function", "Function not found"),
+]
+ARGS = {"function": "memcpy", "address": "0x140001040"}
+
+
+@pytest.mark.parametrize("tool,raw", EXACT_EMPTY)
+def test_only_the_exact_answer_built_from_the_records_own_argument_is_empty(tool, raw):
+    """A Ghidra "found nothing" answer is the whole single-line text the bridge builds from the
+    call's own argument. A second line, another server, or another name than the record's
+    argument is content: a target's text that begins like a miss must not blank a record."""
+    bare = tool.split("__", 1)[1]
+    assert evidence.is_empty_answer(raw, server="ghidra", tool=bare, location=ARGS)
+    assert evidence.is_empty_answer("  " + raw + "\n", server="ghidra", tool=bare, location=ARGS)
+    # More than one line, whatever follows (a call site, a crash, a blank line and more text).
+    for tail in ("\nFrom 140001040 in FUN_140001000 [UNCONDITIONAL_CALL]",
+                 "\nEXCEPTION_ACCESS_VIOLATION at 0x140001040 in parse_header", "\n\nmore"):
+        assert not evidence.is_empty_answer(raw + tail, server="ghidra", tool=bare,
+                                            location=ARGS), tail
+    # Not a Ghidra record: an x64dbg log line, a runtime record, an MCP server of the target's.
+    for server in ("x64dbg", "frida", "mcp", "static_analysis", ""):
+        assert not evidence.is_empty_answer(raw, server=server, tool=bare, location=ARGS)
+    # Another tool's answer: decompile_callers never answers get_function_xrefs' text.
+    others = [t for t, _r in EXACT_EMPTY if t != tool and not raw.startswith("No function found")]
+    for other in others:
+        if not any(r == raw for t, r in EXACT_EMPTY if t == other):
+            assert not evidence.is_empty_answer(raw, server="ghidra",
+                                                tool=other.split("__", 1)[1], location=ARGS)
+    if "memcpy" in raw and bare in ("get_function_xrefs", "decompile_callers"):
+        # The echo must be the record's own name: another one is the answer about another call.
+        assert not evidence.is_empty_answer(raw, server="ghidra", tool=bare,
+                                            location={"function": "strcpy"})
+        assert not evidence.is_empty_answer(raw, server="ghidra", tool=bare, location={})
+        assert not evidence.is_empty_answer(raw.replace("memcpy", "memcpy_s"), server="ghidra",
+                                            tool=bare, location=ARGS)
+    if "0x140001040" in raw:
+        assert not evidence.is_empty_answer(raw, server="ghidra", tool=bare,
+                                            location={"address": "0x140001044"})
+        assert not evidence.is_empty_answer(raw, server="ghidra", tool=bare, location={})
+    # The host's text for no content is the same on every server.
+    for server in ("ghidra", "x64dbg", "mcp"):
+        assert evidence.is_empty_answer("(no output)", server=server, tool=bare, location={})
+    assert not evidence.is_empty_answer("", server="ghidra", tool=bare, location=ARGS)
+
+
+def test_a_ghidra_answer_that_starts_like_a_miss_but_lists_a_site_still_grounds(pe):
+    rec = _rec("E-0001", "ghidra", "ghidra__get_function_xrefs",
+               "No references found to function: memcpy\n"
+               "From 140001040 in FUN_140001000 [UNCONDITIONAL_CALL]",
+               location={"function": "memcpy"})
+    f = _f(location="FUN_140001000 @ 0x140001040", evidence_refs=["E-0001"])
+    c = _check(g.EVIDENCE_RELEVANT, f, _known(rec), _ctx(pe))
+    assert c["ok"] is True, c
+
+
+def test_a_runtime_record_whose_first_line_reads_like_a_miss_keeps_its_facts(pe):
+    """The debuggee controls what an x64dbg log prints: a first line that reads like a Ghidra
+    miss must not strip the record of the crash it reports."""
+    text = ("No function found at address 0x140001040\n"
+            "EXCEPTION_ACCESS_VIOLATION at 0x140001040 in parse_header")
+    rec = _rec("E-0001", "x64dbg", "x64dbg__GetLog", text, location={"address": "0x140001040"})
+    facts = g.record_facts(rec[1], _ctx(pe))
+    assert "parse_header" in facts.words and 0x140001040 in facts.hexes
+    one_line = _rec("E-0002", "x64dbg", "x64dbg__GetLog",
+                    "No function found at address 0x140001040", location={"address": "0x140001040"})
+    assert 0x140001040 in g.record_facts(one_line[1], _ctx(pe)).hexes
+
+
+def test_a_record_without_an_excerpt_keeps_its_summary_and_location(pe):
+    """Static-analysis evidence carries its facts in its summary and location (agent.py makes it
+    with raw=""): an empty excerpt is not an answer that found nothing."""
+    rec = _rec("E-0001", "static_analysis", "static_analysis", "",
+               location={"function": "FUN_140001000 @ 0x140001040"},
+               summary="Stack overflow in FUN_140001000")
+    f = _f(location="FUN_140001000 @ 0x140001040", evidence_refs=["E-0001"])
+    c = _check(g.EVIDENCE_RELEVANT, f, _known(rec), _ctx(pe))
+    assert c["ok"] is True and "E-0001" in c["detail"], c
+
+
 def test_a_model_label_next_to_a_grounded_address_is_not_a_failure(pe):
     c = _check(g.FUNCTION_KNOWN, _f(location="handle_packet() at FUN_140001000"), {}, _ctx(pe))
     assert c["ok"] is True and "label handle_packet is not a symbol" in c["detail"]

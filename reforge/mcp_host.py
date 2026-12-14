@@ -56,6 +56,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from . import config
+from .evidence import NO_OUTPUT
 
 logger = logging.getLogger("reforge.mcp_host")
 
@@ -1726,7 +1727,7 @@ class MCPHost:
                 parts.append(block.text)
             else:
                 parts.append(str(getattr(block, "text", block)))
-        return "\n".join(parts) if parts else "(no output)"
+        return "\n".join(parts) if parts else NO_OUTPUT
 
     async def aclose(self) -> None:
         await asyncio.gather(*(c.stop() for c in self._conns.values()), return_exceptions=True)

@@ -135,7 +135,7 @@ def test_every_taped_call_site_lies_inside_the_function_it_names(target, variant
     for e in tape["calls"]:
         if e["tool"] not in ("ghidra__get_function_xrefs", "ghidra__get_xrefs_to"):
             continue
-        for line in e["text"].splitlines():
+        for line in str(e.get("text") or "").splitlines():   # a miss: no references
             m = _XREF_LINE.match(line)
             if not m:
                 continue

@@ -95,8 +95,8 @@ def test_the_generators_rewrite_keeps_everything_but_the_answers(tmp_path):
     path.write_text(src, encoding="utf-8")
     again = yaml.safe_load(xt._rewrite(path, texts))
     for i, e in enumerate(tape["calls"]):
-        want = "{\n  \"x\": 1\n}\n" if i in texts else e.get("text")
-        assert again["calls"][i] == dict(e, text=want), i
+        want = dict(e, text="{\n  \"x\": 1\n}\n") if i in texts else e   # a miss has no text
+        assert again["calls"][i] == want, i
     assert {k: v for k, v in again.items() if k != "calls"} == \
         {k: v for k, v in tape.items() if k != "calls"}
 

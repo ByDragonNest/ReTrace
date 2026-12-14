@@ -27,13 +27,6 @@ ROOT = Path(__file__).resolve().parent.parent
 SERVERS = ROOT / "servers"
 _N = itertools.count()
 
-#: The hand-written tapes' catch-all answers for a name or address they do not hold. Not code:
-#: the bridge would raise a ToolError for most of them (see "left open" in the batch report);
-#: they are left as they were, so the gated metrics of the runs that meet them do not move.
-LEGACY_MISSES = {"Function not found", "No function found at this address", "No callers found",
-                 "Error: function not found", "Error: no function at this address"}
-
-
 @pytest.fixture(scope="module")
 def scenarios():
     return {s.id: s for s in scenario.discover()}
@@ -223,11 +216,12 @@ def test_the_copied_sanitisers_are_the_contracts_on_fuzzed_strings(contract):
 def _decompile_and_callers_entries(scenarios):
     """(scenario id, tape index, entry) of every Ghidra decompile and callers answer in every
     tape: the hand-written scenarios (the injection carriers included), long-function and the
-    corpus targets, both variants."""
+    corpus targets, both variants. A `miss: true` entry holds no answer of its own: the taped
+    host renders the bridge's (batch 16, tests/test_eval_ghidra_misses.py)."""
     seen = set()
     for sid, sc in sorted(scenarios.items()):
         for i, e in enumerate(sc.tape.get("calls") or []):
-            if e.get("tool") not in bf.DECOMPILE_TOOLS + (bf.CALLERS_TOOL,):
+            if e.get("tool") not in bf.DECOMPILE_TOOLS + (bf.CALLERS_TOOL,) or e.get("miss"):
                 continue
             key = (e["tool"], json.dumps(e.get("args"), sort_keys=True), e.get("text"))
             if key in seen:
@@ -242,7 +236,7 @@ def _is_code(entry) -> bool:
     text = str(entry.get("text") or "")
     if entry.get("is_error") or evidence.is_failed_reply("ghidra", text):
         return False
-    return text.strip() not in LEGACY_MISSES and not text.startswith("No call sites found for ")
+    return not text.startswith("No call sites found for ")
 
 
 def test_every_taped_decompile_and_callers_answer_is_shaped_as_the_bridge_shapes_it(scenarios):
