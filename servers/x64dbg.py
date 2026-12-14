@@ -1301,10 +1301,10 @@ def GetCallStack() -> dict:
         Dictionary with:
         - total: Number of stack frames
         - entries: List of call stack entries, each with:
-          - addr: Current address in the frame
-          - from: Return address (caller)
-          - to: Called address (callee)
-          - comment: Auto-generated comment (function name, etc.)
+          - addr: Stack address of the frame's return slot
+          - from: Address inside the callee being returned from
+          - to: Return address, in the caller
+          - comment: Auto-generated comment ("return to <to> from <from>", with symbols)
     """
     result = safe_get("GetCallStack")
     if isinstance(result, dict):
