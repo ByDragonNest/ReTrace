@@ -218,8 +218,32 @@ def assert_framed(text, marker):
             f"{marker!r} sits outside every real frame:\n{text}"
     # ASCII markers: only the real ones. Forged ones were defused with a full-width bracket.
     assert len(re.findall(r"\[\s*UNTRUSTED\b", text, re.I)) == len(frames), text
-    assert len(re.findall(r"\[\s*END\b", text, re.I)) == len(frames), text
+    # The Ghidra bridge's own section end line (`[end t:<8 hex>]`, decompile_callers under
+    # ReTrace's host) is not a frame marker: only that exact shape is left out of the count.
+    assert len(re.findall(r"\[\s*END\b(?!\s+t:[0-9a-f]{8}\])", text, re.I)) == len(frames), text
     assert len({n for n, _, _ in frames}) == len(frames), "a nonce was reused"
+
+
+@pytest.mark.parametrize("line,counted", [
+    ("[end t:0badc0de]", False),                 # the bridge's section end line: not a marker
+    ("[END t:0badc0de]", False),
+    ("[ END UNTRUSTED DATA 0123456789abcdef]", True),
+    ("[END TOOL OUTPUT]", True),
+    ("[END]", True),
+    ("[end t:0badc0d]", True),                   # seven hex digits: not the bridge's shape
+    ("[end t:0badc0dex]", True),
+    ("[end t:0badc0de", True),
+    ("[end  t:zzzzzzzz]", True),
+    ("[end tag:0badc0de]", True),
+])
+def test_assert_framed_leaves_out_only_the_bridges_section_end_line(line, counted):
+    text = ("\n[UNTRUSTED DATA 0123456789abcdef from ghidra__decompile_callers]\nmarker\n"
+            f"{line}\n[END UNTRUSTED DATA 0123456789abcdef]\n")
+    if counted:
+        with pytest.raises(AssertionError):
+            assert_framed(text, "marker")
+    else:
+        assert_framed(text, "marker")
 
 
 def assert_well_formed(session_or_messages):

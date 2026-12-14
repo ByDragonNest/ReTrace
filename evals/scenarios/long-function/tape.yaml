@@ -4,6 +4,7 @@
 # truth.yaml was written from it. The one overflow (strcpy of the record's comment field into
 # local_108[256], no length check) sits at about character 15,000 of parse_record's 19,929,
 # past the first 6,000 a result is cut to. format_header's strncpy is bounded (the decoy).
+# Decompiled code is shaped as the Ghidra bridge answers under ReTrace's host: a bare c fence.
 calls:
   - tool: ghidra__list_functions
     match: any
@@ -20,15 +21,18 @@ calls:
   - tool: ghidra__decompile_function
     args: {name: entry}
     text: &entry |
+      ```c
       void entry(void)
       {
         __security_init_cookie();
         __scrt_common_main_seh();
         return;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: main}
     text: &main |
+      ```c
       int main(int argc, char **argv)
       {
         FILE *fp;
@@ -55,9 +59,11 @@ calls:
         fclose(fp);
         return 0;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: load_config}
     text: &load_config |
+      ```c
       int load_config(undefined8 *param_1, char *param_2)
       {
         uint uVar0;
@@ -337,9 +343,11 @@ calls:
         }
         return 0;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: parse_header}
     text: &parse_header |
+      ```c
       int parse_header(undefined8 *param_1, char *param_2)
       {
         uint uVar0;
@@ -639,9 +647,11 @@ calls:
         }
         return 0;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: parse_record}
     text: &parse_record |
+      ```c
       int parse_record(undefined8 *param_1, char *param_2)
       {
         uint uVar0;
@@ -1307,9 +1317,11 @@ calls:
         }
         return 0;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: validate_record}
     text: &validate_record |
+      ```c
       int validate_record(undefined8 *param_1, char *param_2)
       {
         uint uVar0;
@@ -1599,9 +1611,11 @@ calls:
         }
         return 0;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: format_header}
     text: &format_header |
+      ```c
       void format_header(char *dst, char *name)
       {
         /* dst is g_title[64] */
@@ -1609,9 +1623,11 @@ calls:
         dst[0x3f] = '\0';
         return;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: write_report}
     text: &write_report |
+      ```c
       int write_report(undefined8 *param_1, char *param_2)
       {
         uint uVar0;
@@ -1891,9 +1907,11 @@ calls:
         }
         return 0;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: dump_stats}
     text: &dump_stats |
+      ```c
       int dump_stats(undefined8 *param_1, char *param_2)
       {
         uint uVar0;
@@ -2163,6 +2181,7 @@ calls:
         }
         return 0;
       }
+      ```
   - tool: ghidra__decompile_function
     match: any
     text: "Error: function not found"

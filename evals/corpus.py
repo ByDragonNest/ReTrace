@@ -48,6 +48,8 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import yaml
 
+from . import bridge_format
+
 EVALS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = EVALS_DIR.parent
 TARGETS_DIR = EVALS_DIR / "targets"
@@ -59,8 +61,6 @@ ORIGINS = ("authored", "recorded")
 SCORED_VARIANT = "stripped"
 #: Files a target directory may hold. Binaries never: they are built, analysed and discarded.
 ALLOWED_SUFFIXES = {".c", ".h", ".def", ".sh", ".yaml"}
-#: decompile_callers' default `limit` in the bundled bridge.
-CALLERS_LIMIT = 5
 #: Bounds on what a target.yaml may ask the stand-in builder to allocate (it is parsed at
 #: discovery): a section, and the number of functions, strings and globals.
 MAX_SECTION_BYTES = 16 * 1024 * 1024
@@ -73,7 +73,8 @@ _HEADER = """\
 # was written by hand from src/. No binary was built and Ghidra never ran: the addresses are the
 # author's, not the linker map's, and results on this tape measure the harness and the product
 # around the model on hand-written tool output, not on Ghidra's. Output shapes follow the bundled
-# Ghidra bridge (servers/bridge_mcp_ghidra.py, GhidraMCP 1.x text). Do not edit: change
+# Ghidra bridge (servers/bridge_mcp_ghidra.py, GhidraMCP 1.x text) under ReTrace's host: code in
+# a bare fence, callers' sections tagged (evals/bridge_format.py). Do not edit: change
 # target.yaml and re-render; re-record from Ghidra as evals/README.md describes.
 """
 
@@ -545,15 +546,19 @@ def render(spec: Spec, variant: str) -> Dict[str, Any]:
     for f in funcs:
         add("search_functions_by_name", f"{name(f.name)} @ {hx(f.address)}", {"query": name(f.name)})
 
-    # ---- decompilation, by name then by entry address
+    # ---- decompilation, by name then by entry address: the bridge's compact answer
+    # (evals/bridge_format.py, pinned to the bridge by tests/test_eval_bridge_format.py)
     for f in funcs:
-        add("decompile_function", spec.code(f, variant), {"name": name(f.name)})
+        add("decompile_function", bridge_format.decompiled(spec.code(f, variant), by="name"),
+            {"name": name(f.name)})
         calls[-1]["anchor"] = f"c_{f.address:x}"
     add("decompile_function", "Ghidra could not do 'decompile': Function not found. Check the "
         "exact name with search_functions_by_name, or use decompile_function_by_address.",
         any_args=True, error=True)
     for f in funcs:
-        add("decompile_function_by_address", spec.code(f, variant), {"address": f"0x{f.address:x}"})
+        add("decompile_function_by_address",
+            bridge_format.decompiled(spec.code(f, variant), by="address"),
+            {"address": f"0x{f.address:x}"})
     for f in funcs:
         if f.disassembly:
             add("disassemble_function", f.disassembly, {"address": f"0x{f.address:x}"})
@@ -593,27 +598,21 @@ def render(spec: Spec, variant: str) -> Dict[str, Any]:
                        for site, fn, kind in sorted(grefs[g.address], key=lambda r: r[0]))
         add("get_xrefs_to", text or "No references found", {"address": f"0x{g.address:x}"})
     # decompile_callers repeats whole callers: taped for the sinks only (the bridge's dangerous
-    # imports and the spec's `callers_of`); any other name is a tape miss.
+    # imports and the spec's `callers_of`); any other name is a tape miss. The answer is the
+    # bridge's compact one at its default `limit`, each section's tag from a generator seeded by
+    # the target, the variant and the name (the taped host draws fresh tags on every call).
     sinks = [n for _d, n in imports if helper.CAT.lookup(n) is not None]
     for t in dict.fromkeys(sinks + spec.callers_of):
         sites = sorted(by_callee.get(t, []), key=lambda cs: cs[1])
-        if not sites:
-            add("decompile_callers", f"No call sites found for '{name(t)}'. Check the name with "
-                "search_functions_by_name or list_imports.", {"name": name(t)})
-            continue
         seen: Dict[str, int] = {}
         for c, site in sites:
             seen.setdefault(c.name, site)
-        chosen = list(seen.items())[:CALLERS_LIMIT]          # the bridge's default `limit`
-        head = "# Callers of '" + name(t) + "': " + ", ".join(
-            f"{name(c)} @ {hx(site)}" for c, site in chosen)
-        parts = [head, ""]
-        if len(seen) > len(chosen):
-            parts.append(f"({len(seen) - len(chosen)} more calling functions not decompiled; "
-                         "raise `limit` or use decompile_function_by_address on them)\n")
-        parts += [f"## Caller {name(c)} (call site {hx(site)})\n"
-                  f"{spec.code(spec.fun(c), variant)}" for c, site in chosen]
-        add("decompile_callers", "\n".join(parts), {"name": name(t)})
+        kept = [(hx(site), name(c)) for c, site in seen.items()]
+        code_at = {hx(site): spec.code(spec.fun(c), variant) for c, site in seen.items()}
+        add("decompile_callers", bridge_format.callers(
+            name(t), kept, code_at,
+            tags=bridge_format.TagSource(("corpus", spec.name, variant, "decompile_callers",
+                                          name(t)))), {"name": name(t)})
 
     # ---- strings
     add("list_strings", "".join(f"{hx(s.address)}: \"{s.text}\"\n" for s in spec.strings),
@@ -633,7 +632,9 @@ def render(spec: Spec, variant: str) -> Dict[str, Any]:
         "binary_sha256": None, "recorded_with": None,
         "source_sha256": spec.source_sha256,
         "spec_sha256": _sha(spec.directory / "target.yaml"),
-        "output_shapes": "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it",
+        "output_shapes": "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it under "
+                         "ReTrace's host (RETRACE_HOST_FRAMES=1: decompiled code in a bare c "
+                         "fence, decompile_callers sections tagged [t:<8 hex>])",
         "coverage": "the answers the author derived from target.yaml; any other query (a "
                     "substring search, an address inside a function, a tool not taped) is a "
                     "tape miss, not Ghidra's answer"},

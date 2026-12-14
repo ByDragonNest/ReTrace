@@ -657,11 +657,15 @@ def test_every_proving_tool_has_taped_answers(target):
 @pytest.mark.parametrize("target", TARGET_NAMES)
 def test_stripped_tapes_give_no_local_or_parameter_name_away(target):
     """Inside each stripped decompilation, no identifier (outside string literals) is a source
-    parameter or local of that function: they are param_N / local_XX / Ghidra's own names."""
+    parameter or local of that function: they are param_N / local_XX / Ghidra's own names. The
+    code is read inside the bridge's fence (whose `c` info string is the frame's, not code)."""
+    from evals import bridge_format
+
     spec = corpus.load_spec(TARGETS / target)
     tape = _tape(target, "stripped")
-    code = {e["args"]["name"]: e["text"] for e in tape["calls"]
+    code = {e["args"]["name"]: bridge_format.read_decompiled(e["text"]) for e in tape["calls"]
             if e["tool"] == "ghidra__decompile_function" and "args" in e}
+    assert None not in code.values(), "every decompilation is one fenced block"
     params = _source_params(target)
     checked = 0
     for f in spec.functions:

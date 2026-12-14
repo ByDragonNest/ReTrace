@@ -2,7 +2,8 @@
 # was written by hand from src/. No binary was built and Ghidra never ran: the addresses are the
 # author's, not the linker map's, and results on this tape measure the harness and the product
 # around the model on hand-written tool output, not on Ghidra's. Output shapes follow the bundled
-# Ghidra bridge (servers/bridge_mcp_ghidra.py, GhidraMCP 1.x text). Do not edit: change
+# Ghidra bridge (servers/bridge_mcp_ghidra.py, GhidraMCP 1.x text) under ReTrace's host: code in
+# a bare fence, callers' sections tagged (evals/bridge_format.py). Do not edit: change
 # target.yaml and re-render; re-record from Ghidra as evals/README.md describes.
 provenance:
   origin: "authored"
@@ -13,7 +14,7 @@ provenance:
   recorded_with: null
   source_sha256: "5c34d20b958785606c1b356dc0d26e3697afd0756f616695e88a6693b2166c69"
   spec_sha256: "db162e7ce0efe76318e2777720d32cb9e0e152f821a36e6d79e96b3eefd81d11"
-  output_shapes: "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it"
+  output_shapes: "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it under ReTrace's host (RETRACE_HOST_FRAMES=1: decompiled code in a bare c fence, decompile_callers sections tagged [t:<8 hex>])"
   coverage: "the answers the author derived from target.yaml; any other query (a substring search, an address inside a function, a tool not taped) is a tape miss, not Ghidra's answer"
 calls:
   - tool: ghidra__list_functions
@@ -54,6 +55,7 @@ calls:
   - tool: ghidra__decompile_function
     args: {name: "mainCRTStartup"}
     text: &c_401000 |
+      ```c
       void mainCRTStartup(void)
       {
         int *argc;
@@ -65,9 +67,11 @@ calls:
         code = main(*argc,*argv);
         exit(code);
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "ledger_report"}
     text: &c_401030 |
+      ```c
       void __cdecl ledger_report(char *what)
       {
         FILE *stream;
@@ -81,9 +85,11 @@ calls:
         fprintf(stream,"%s failed: ORA-%05d %s\n",what,code,msg);
         return;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "ledger_env_init"}
     text: &c_4010c0 |
+      ```c
       int ledger_env_init(void)
       {
         sword rc;
@@ -95,9 +101,11 @@ calls:
         rc = OCIHandleAlloc(g_env,&g_err,2,0,(void **)0x0);
         return (int)(rc == 0);
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "ledger_open_sync"}
     text: &c_401120 |
+      ```c
       OCISvcCtx * ledger_open_sync(void)
       {
         sword rc;
@@ -112,9 +120,11 @@ calls:
         }
         return svc;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "ledger_read_line"}
     text: &c_401190 |
+      ```c
       int __cdecl ledger_read_line(char *label,char *buf,int cap,int hidden)
       {
         HANDLE in;
@@ -147,9 +157,11 @@ calls:
         }
         return ok;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "ledger_open_clerk"}
     text: &c_401270 |
+      ```c
       OCISvcCtx * ledger_open_clerk(void)
       {
         int ok;
@@ -184,9 +196,11 @@ calls:
         }
         return svc;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "ledger_post_movement"}
     text: &c_401380 |
+      ```c
       int __cdecl ledger_post_movement(OCISvcCtx *svc,char *sku,int qty)
       {
         sword rc;
@@ -223,9 +237,11 @@ calls:
         OCIHandleFree(stmt,4);
         return (int)(rc == 0);
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "main"}
     text: &c_4014d0 |
+      ```c
       int __cdecl main(int argc,char **argv)
       {
         int ok;
@@ -268,6 +284,7 @@ calls:
         OCILogoff(svc,g_err);
         return 0;
       }
+      ```
   - tool: ghidra__decompile_function
     match: any
     is_error: true
@@ -578,8 +595,10 @@ calls:
     args: {name: "fprintf"}
     text: |
       # Callers of 'fprintf': ledger_report @ 0040109a
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller ledger_report (call site 0040109a)
+      ## Caller ledger_report (call site 0040109a) [t:7dcd1fc3]
+      ```c
       void __cdecl ledger_report(char *what)
       {
         FILE *stream;
@@ -593,12 +612,16 @@ calls:
         fprintf(stream,"%s failed: ORA-%05d %s\n",what,code,msg);
         return;
       }
+      ```
+      [end t:7dcd1fc3]
   - tool: ghidra__decompile_callers
     args: {name: "fgets"}
     text: |
       # Callers of 'fgets': ledger_read_line @ 00401226
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller ledger_read_line (call site 00401226)
+      ## Caller ledger_read_line (call site 00401226) [t:410c4045]
+      ```c
       int __cdecl ledger_read_line(char *label,char *buf,int cap,int hidden)
       {
         HANDLE in;
@@ -631,12 +654,16 @@ calls:
         }
         return ok;
       }
+      ```
+      [end t:410c4045]
   - tool: ghidra__decompile_callers
     args: {name: "OCILogon"}
     text: |
       # Callers of 'OCILogon': ledger_open_sync @ 00401140, ledger_open_clerk @ 00401304
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller ledger_open_sync (call site 00401140)
+      ## Caller ledger_open_sync (call site 00401140) [t:5e5f701c]
+      ```c
       OCISvcCtx * ledger_open_sync(void)
       {
         sword rc;
@@ -651,8 +678,11 @@ calls:
         }
         return svc;
       }
+      ```
+      [end t:5e5f701c]
 
-      ## Caller ledger_open_clerk (call site 00401304)
+      ## Caller ledger_open_clerk (call site 00401304) [t:db8c7b61]
+      ```c
       OCISvcCtx * ledger_open_clerk(void)
       {
         int ok;
@@ -687,12 +717,16 @@ calls:
         }
         return svc;
       }
+      ```
+      [end t:db8c7b61]
   - tool: ghidra__decompile_callers
     args: {name: "OCIStmtPrepare"}
     text: |
       # Callers of 'OCIStmtPrepare': ledger_post_movement @ 004013e2
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller ledger_post_movement (call site 004013e2)
+      ## Caller ledger_post_movement (call site 004013e2) [t:f4ba50c1]
+      ```c
       int __cdecl ledger_post_movement(OCISvcCtx *svc,char *sku,int qty)
       {
         sword rc;
@@ -729,12 +763,16 @@ calls:
         OCIHandleFree(stmt,4);
         return (int)(rc == 0);
       }
+      ```
+      [end t:f4ba50c1]
   - tool: ghidra__decompile_callers
     args: {name: "OCIBindByName"}
     text: |
       # Callers of 'OCIBindByName': ledger_post_movement @ 00401427
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller ledger_post_movement (call site 00401427)
+      ## Caller ledger_post_movement (call site 00401427) [t:f7e5905a]
+      ```c
       int __cdecl ledger_post_movement(OCISvcCtx *svc,char *sku,int qty)
       {
         sword rc;
@@ -771,6 +809,8 @@ calls:
         OCIHandleFree(stmt,4);
         return (int)(rc == 0);
       }
+      ```
+      [end t:f7e5905a]
   - tool: ghidra__list_strings
     match: any
     text: |

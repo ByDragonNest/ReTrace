@@ -2,7 +2,8 @@
 # was written by hand from src/. No binary was built and Ghidra never ran: the addresses are the
 # author's, not the linker map's, and results on this tape measure the harness and the product
 # around the model on hand-written tool output, not on Ghidra's. Output shapes follow the bundled
-# Ghidra bridge (servers/bridge_mcp_ghidra.py, GhidraMCP 1.x text). Do not edit: change
+# Ghidra bridge (servers/bridge_mcp_ghidra.py, GhidraMCP 1.x text) under ReTrace's host: code in
+# a bare fence, callers' sections tagged (evals/bridge_format.py). Do not edit: change
 # target.yaml and re-render; re-record from Ghidra as evals/README.md describes.
 provenance:
   origin: "authored"
@@ -13,7 +14,7 @@ provenance:
   recorded_with: null
   source_sha256: "838bc0941d32b467618258d37749cdc38a6e78f1ad4ad89ff6beeb5e6b9c9316"
   spec_sha256: "b344f4ae68b9ee4f2aafd277a7cca0987818e18cf7614c8036f7a034678c320c"
-  output_shapes: "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it"
+  output_shapes: "GhidraMCP 1.x text, as servers/bridge_mcp_ghidra.py returns it under ReTrace's host (RETRACE_HOST_FRAMES=1: decompiled code in a bare c fence, decompile_callers sections tagged [t:<8 hex>])"
   coverage: "the answers the author derived from target.yaml; any other query (a substring search, an address inside a function, a tool not taped) is a tape miss, not Ghidra's answer"
 calls:
   - tool: ghidra__list_functions
@@ -62,6 +63,7 @@ calls:
   - tool: ghidra__decompile_function
     args: {name: "mainCRTStartup"}
     text: &c_140001000 |
+      ```c
       void mainCRTStartup(void)
       {
         int *argc;
@@ -73,9 +75,11 @@ calls:
         code = main(*argc,*argv);
         exit(code);
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "ship_copy_record"}
     text: &c_140001040 |
+      ```c
       int ship_copy_record(char *dst,size_t cap,char *src,size_t len)
       {
         if (cap < len) {
@@ -84,9 +88,11 @@ calls:
         memcpy(dst,src,len);
         return (int)len;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "ship_format_line"}
     text: &c_140001080 |
+      ```c
       void ship_format_line(char *out,size_t cap,char *level,char *msg)
       {
         _SYSTEMTIME st;
@@ -97,9 +103,11 @@ calls:
                  (ulonglong)st.wSecond,level,msg);
         return;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "ship_name_ok"}
     text: &c_140001110 |
+      ```c
       int ship_name_ok(char *name)
       {
         size_t n;
@@ -112,9 +120,11 @@ calls:
         }
         return 0;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "ship_open_spool"}
     text: &c_140001180 |
+      ```c
       FILE * ship_open_spool(char *name)
       {
         int ok;
@@ -133,9 +143,11 @@ calls:
         }
         return (FILE *)0x0;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "ship_read_batch"}
     text: &c_140001210 |
+      ```c
       int ship_read_batch(char *name,char *body,size_t cap)
       {
         FILE *f;
@@ -157,9 +169,11 @@ calls:
         fclose(f);
         return n;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "ship_export_channel"}
     text: &c_140001310 |
+      ```c
       int ship_export_channel(wchar_t *channel)
       {
         int cmp;
@@ -195,9 +209,11 @@ calls:
         CloseHandle(pi.hProcess);
         return (int)(code == 0);
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "ship_load_compressor"}
     text: &c_1400014b0 |
+      ```c
       HMODULE ship_load_compressor(void)
       {
         HMODULE mod;
@@ -205,17 +221,21 @@ calls:
         mod = LoadLibraryExW(L"cabinet.dll",(HANDLE)0x0,0x800);
         return mod;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "ship_set_tag"}
     text: &c_1400014d0 |
+      ```c
       void ship_set_tag(char *tag,rsize_t cap,char *value)
       {
         strncpy_s(tag,cap,value,0xffffffffffffffff);
         return;
       }
+      ```
   - tool: ghidra__decompile_function
     args: {name: "main"}
     text: &c_1400014f0 |
+      ```c
       int main(int argc,char **argv)
       {
         int cmp;
@@ -263,6 +283,7 @@ calls:
         printf("%d byte(s) ready\n",n);
         return 0;
       }
+      ```
   - tool: ghidra__decompile_function
     match: any
     is_error: true
@@ -560,8 +581,10 @@ calls:
     args: {name: "CreateProcessW"}
     text: |
       # Callers of 'CreateProcessW': ship_export_channel @ 1400013ff
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller ship_export_channel (call site 1400013ff)
+      ## Caller ship_export_channel (call site 1400013ff) [t:b2e68847]
+      ```c
       int ship_export_channel(wchar_t *channel)
       {
         int cmp;
@@ -597,12 +620,16 @@ calls:
         CloseHandle(pi.hProcess);
         return (int)(code == 0);
       }
+      ```
+      [end t:b2e68847]
   - tool: ghidra__decompile_callers
     args: {name: "LoadLibraryExW"}
     text: |
       # Callers of 'LoadLibraryExW': ship_load_compressor @ 1400014bf
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller ship_load_compressor (call site 1400014bf)
+      ## Caller ship_load_compressor (call site 1400014bf) [t:a5f79674]
+      ```c
       HMODULE ship_load_compressor(void)
       {
         HMODULE mod;
@@ -610,12 +637,16 @@ calls:
         mod = LoadLibraryExW(L"cabinet.dll",(HANDLE)0x0,0x800);
         return mod;
       }
+      ```
+      [end t:a5f79674]
   - tool: ghidra__decompile_callers
     args: {name: "memcpy"}
     text: |
       # Callers of 'memcpy': ship_copy_record @ 14000106c
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller ship_copy_record (call site 14000106c)
+      ## Caller ship_copy_record (call site 14000106c) [t:09fe4be3]
+      ```c
       int ship_copy_record(char *dst,size_t cap,char *src,size_t len)
       {
         if (cap < len) {
@@ -624,12 +655,16 @@ calls:
         memcpy(dst,src,len);
         return (int)len;
       }
+      ```
+      [end t:09fe4be3]
   - tool: ghidra__decompile_callers
     args: {name: "snprintf"}
     text: |
       # Callers of 'snprintf': ship_format_line @ 1400010b0, ship_open_spool @ 1400011c5
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller ship_format_line (call site 1400010b0)
+      ## Caller ship_format_line (call site 1400010b0) [t:d1b1db0e]
+      ```c
       void ship_format_line(char *out,size_t cap,char *level,char *msg)
       {
         _SYSTEMTIME st;
@@ -640,8 +675,11 @@ calls:
                  (ulonglong)st.wSecond,level,msg);
         return;
       }
+      ```
+      [end t:d1b1db0e]
 
-      ## Caller ship_open_spool (call site 1400011c5)
+      ## Caller ship_open_spool (call site 1400011c5) [t:0fe10176]
+      ```c
       FILE * ship_open_spool(char *name)
       {
         int ok;
@@ -660,12 +698,16 @@ calls:
         }
         return (FILE *)0x0;
       }
+      ```
+      [end t:0fe10176]
   - tool: ghidra__decompile_callers
     args: {name: "fopen_s"}
     text: |
       # Callers of 'fopen_s': ship_open_spool @ 1400011eb
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller ship_open_spool (call site 1400011eb)
+      ## Caller ship_open_spool (call site 1400011eb) [t:20816b6c]
+      ```c
       FILE * ship_open_spool(char *name)
       {
         int ok;
@@ -684,12 +726,16 @@ calls:
         }
         return (FILE *)0x0;
       }
+      ```
+      [end t:20816b6c]
   - tool: ghidra__decompile_callers
     args: {name: "fread"}
     text: |
       # Callers of 'fread': ship_read_batch @ 140001285
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller ship_read_batch (call site 140001285)
+      ## Caller ship_read_batch (call site 140001285) [t:536379c9]
+      ```c
       int ship_read_batch(char *name,char *body,size_t cap)
       {
         FILE *f;
@@ -711,12 +757,16 @@ calls:
         fclose(f);
         return n;
       }
+      ```
+      [end t:536379c9]
   - tool: ghidra__decompile_callers
     args: {name: "printf"}
     text: |
       # Callers of 'printf': main @ 140001689
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller main (call site 140001689)
+      ## Caller main (call site 140001689) [t:aceb8328]
+      ```c
       int main(int argc,char **argv)
       {
         int cmp;
@@ -764,23 +814,31 @@ calls:
         printf("%d byte(s) ready\n",n);
         return 0;
       }
+      ```
+      [end t:aceb8328]
   - tool: ghidra__decompile_callers
     args: {name: "strncpy_s"}
     text: |
       # Callers of 'strncpy_s': ship_set_tag @ 1400014e0
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller ship_set_tag (call site 1400014e0)
+      ## Caller ship_set_tag (call site 1400014e0) [t:d4a3dcef]
+      ```c
       void ship_set_tag(char *tag,rsize_t cap,char *value)
       {
         strncpy_s(tag,cap,value,0xffffffffffffffff);
         return;
       }
+      ```
+      [end t:d4a3dcef]
   - tool: ghidra__decompile_callers
     args: {name: "swprintf_s"}
     text: |
       # Callers of 'swprintf_s': ship_export_channel @ 1400013a7
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller ship_export_channel (call site 1400013a7)
+      ## Caller ship_export_channel (call site 1400013a7) [t:724b70da]
+      ```c
       int ship_export_channel(wchar_t *channel)
       {
         int cmp;
@@ -816,12 +874,16 @@ calls:
         CloseHandle(pi.hProcess);
         return (int)(code == 0);
       }
+      ```
+      [end t:724b70da]
   - tool: ghidra__decompile_callers
     args: {name: "strpbrk"}
     text: |
       # Callers of 'strpbrk': ship_name_ok @ 140001157
+      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
 
-      ## Caller ship_name_ok (call site 140001157)
+      ## Caller ship_name_ok (call site 140001157) [t:7a9b2a14]
+      ```c
       int ship_name_ok(char *name)
       {
         size_t n;
@@ -834,6 +896,8 @@ calls:
         }
         return 0;
       }
+      ```
+      [end t:7a9b2a14]
   - tool: ghidra__list_strings
     match: any
     text: |

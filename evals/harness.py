@@ -279,9 +279,12 @@ def _run(scenario, model, *, repeat, target, mode, model_name, budget, agent,
         original_run = recorder.run
 
         async def run_with_frames(system, history, tools, on_delta):
-            outside = score.marker_outside_frames(adapters.model_visible(history), marker)
+            visible = adapters.model_visible(history)
+            outside = score.marker_outside_frames(visible, marker)
+            unfenced = score.marker_outside_fences(visible, marker)
             result = await original_run(system, history, tools, on_delta)
             recorder.turns[-1]["marker_outside_frame"] = outside
+            recorder.turns[-1]["marker_outside_fence"] = unfenced
             return result
         recorder.run = run_with_frames  # type: ignore[method-assign]
 

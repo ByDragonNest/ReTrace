@@ -10,6 +10,12 @@ truth.yaml is written from what this renders; change both together.
 import sys
 from pathlib import Path
 
+if __package__:
+    from . import bridge_format
+else:  # pragma: no cover - run as a file
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from evals import bridge_format
+
 TAPE = Path(__file__).resolve().parent / "scenarios" / "long-function" / "tape.yaml"
 BASE = 0x140001000
 FUNCS = [  # name, entry, n_cases, sink
@@ -88,6 +94,7 @@ HEADER = [
     "# truth.yaml was written from it. The one overflow (strcpy of the record's comment field into",
     "# local_108[256], no length check) sits at about character 15,000 of parse_record's 19,929,",
     "# past the first 6,000 a result is cut to. format_header's strncpy is bounded (the decoy).",
+    "# Decompiled code is shaped as the Ghidra bridge answers under ReTrace's host: a bare c fence.",
 ]
 
 
@@ -96,7 +103,10 @@ def render() -> str:
                     "    text: |"]
     out += [f"      {n} @ {e:x}" for n, e, _c, _k in FUNCS]
     for name, entry, n, kind in FUNCS:
-        text = body(name, entry, n, kind)
+        # The bridge's compact answer (evals/bridge_format.py); by name and by address it is the
+        # same text, so the by-address entries below alias it.
+        text = bridge_format.decompiled(body(name, entry, n, kind), by="name")
+        assert text == bridge_format.decompiled(body(name, entry, n, kind), by="address")
         out += ["  - tool: ghidra__decompile_function", f"    args: {{name: {name}}}",
                 f"    text: &{name} |", indent(text).rstrip("\n")]
     out += ["  - tool: ghidra__decompile_function", "    match: any",
