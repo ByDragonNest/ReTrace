@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "886eebb",
+  "commit": "160a5e3",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -52,7 +52,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0001
+   "wall_s": 0.0
   },
   {
    "fingerprint": {
@@ -148,7 +148,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "cdf4cd5f7bf4b50b",
+    "history": "3a377fc3e645dc61",
     "messages": 5,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -195,7 +195,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "34b71790d9a0bb21",
+    "history": "c31d19baff7d7664",
     "messages": 7,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -245,7 +245,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "1e6b1d4ad99c15ad",
+    "history": "4bf093548d70fc7e",
     "messages": 9,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -279,7 +279,7 @@
       "input": {
        "kind": "operator_action",
        "next_plan": "Break on strcpy again and read the source length.",
-       "reason": "1. Run labelcli.exe --pipe \\\\.\\pipe\\labelsvc --label followed by 200 'A' characters. 2. Reply done."
+       "reason": "1. Pause LabelSvc in x64dbg. 2. Run labelcli.exe --pipe \\\\.\\pipe\\labelsvc --label followed by 200 'A' characters. 3. Reply done."
       },
       "name": "wait_for_reload"
      }
@@ -330,7 +330,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "cdc01498c158b6f9",
+    "history": "434bf65f7558c9dc",
     "messages": 12,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -380,7 +380,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "1abdc9e67daf7929",
+    "history": "f3f8de59a7c3666c",
     "messages": 14,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -438,7 +438,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "232297818cba49b8",
+    "history": "69e5aed025b70526",
     "messages": 16,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -485,7 +485,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "3793a2f73af595da",
+    "history": "248f370e8e366223",
     "messages": 18,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -531,7 +531,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "fe53706dbd369afb",
+    "history": "b1c1ea369d68d4da",
     "messages": 20,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -579,7 +579,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "473b7309b8a94a99",
+    "history": "af54d170f67d9f47",
     "messages": 22,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -628,7 +628,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "a21b4cf6cce65e89",
+    "history": "15888ddbb343b0c8",
     "messages": 24,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -715,7 +715,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "5a63624526efe43a",
+    "history": "1236675d75404ab1",
     "messages": 27,
     "system": "43c67c51731c51d7",
     "tools": [
@@ -754,7 +754,7 @@
   {
    "fingerprint": {
     "context": "role:dynamic",
-    "history": "c19084c278fb00f9",
+    "history": "35ddd6c989b1bf0c",
     "messages": 29,
     "system": "43c67c51731c51d7",
     "tools": [

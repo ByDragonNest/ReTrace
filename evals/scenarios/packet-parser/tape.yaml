@@ -1,4 +1,124 @@
 # Synthetic Ghidra and x64dbg output for PacketSvc.exe. The program exists only in this tape.
+#
+# What the x64dbg HTTP plugin answers. The x64dbg answers in `calls` are not written by hand:
+# `python3 -m evals.x64dbg_tapes --write` runs the real servers/x64dbg.py on these worlds
+# (evals/x64dbg_tapes.py). The program is x64. The debuggee is not modelled here: it is the
+# service with a client thread stopped at msvcrt!strcpy in parse_packet, while a packet with a
+# 300-byte name field was sent. The plugin's status texts are not in this repository
+# (`Debug/Run executed` is the batch-13 tape's).
+x64dbg_plugin:
+  clock: 1796115600          # 2026-12-01T09:00:00Z
+  data:
+    status: &status
+      Debug/Run: Debug/Run executed
+      Debug/SetBreakpoint: Debug/SetBreakpoint executed
+      Debug/DeleteBreakpoint: Debug/DeleteBreakpoint executed
+      Misc/RemoteGetProcAddress?api=strcpy&module=msvcrt.dll: "0x7ffb1a2c3e10"
+    paused: &paused
+      Is_Debugging: {isDebugging: true}
+      IsDebugActive: {isRunning: false}
+    regs_strcpy: &regs_strcpy
+      cax: "0x1"
+      ccx: "0x14ff6a0"
+      cdx: "0x14ffa04"
+      cbx: "0x14ffa00"
+      csp: "0x14ff678"
+      cbp: "0x0"
+      csi: "0x130"
+      cdi: "0x1c4"
+      r8: "0x0"
+      r9: "0x0"
+      r10: "0x0"
+      r11: "0x246"
+      r12: "0x0"
+      r13: "0x0"
+      r14: "0x0"
+      r15: "0x0"
+      cip: "0x7ffb1a2c3e10"
+      eflags: "0x202"
+      gs: "0x2b"
+      fs: "0x53"
+      es: "0x2b"
+      ds: "0x2b"
+      cs: "0x33"
+      ss: "0x2b"
+      dr0: "0x0"
+      dr1: "0x0"
+      dr2: "0x0"
+      dr3: "0x0"
+      dr6: "0x0"
+      dr7: "0x0"
+      flags: {ZF: false, OF: false, CF: false, PF: false, SF: false, TF: false, AF: false, DF: false, IF: true}
+      lastError: {code: 0, name: ERROR_SUCCESS}
+      lastStatus: {code: 0, name: STATUS_SUCCESS}
+    regs_callsite: &regs_callsite
+      <<: *regs_strcpy
+      csp: "0x14ff680"
+      cip: "0x140001268"
+    main_thread: &main_thread
+      threadNumber: 0
+      threadId: 4688
+      threadName: Main Thread
+      startAddress: "0x140001000"
+      localBase: "0x2f4000"
+      cip: "0x7ffb1c52d0f4"
+      suspendCount: 1
+      priority: 0
+      waitReason: 5
+      lastError: 0
+      cycles: 4120377
+    client_thread: &client_thread
+      threadNumber: 1
+      threadId: 6020
+      threadName: ""
+      startAddress: "0x140001180"
+      localBase: "0x2f6000"
+      cip: "0x7ffb1a2c3e10"
+      suspendCount: 1
+      priority: 0
+      waitReason: 5
+      lastError: 0
+      cycles: 381662
+    strings: &strings
+      String/GetAt?addr=0x14ff6a0: {address: "0x14ff6a0", found: false, string: ""}
+      Memory/Read?addr=0x14ff6a0&size=256: "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000000000c5110040010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      String/GetAt?addr=0x14ffa04:
+        address: "0x14ffa04"
+        found: true
+        string: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+  worlds:
+    # The client thread stopped at the strcpy breakpoint in parse_packet: the 64-byte name buffer
+    # (rcx) and the 300-byte name field of the packet (rdx).
+    at_strcpy:
+      <<: [*status, *paused, *strings]
+      RegisterDump: *regs_strcpy
+      GetThreadList: {count: 2, currentThread: 1, threads: [*main_thread, *client_thread]}
+      Register/Get?register=cip: "0x7ffb1a2c3e10"
+      # Call-stack entries in x64dbg's meaning (its stack walk): `addr` the stack slot holding the
+      # frame's return address, `from` the frame's current address (inside the callee), `to` the
+      # return address (inside the caller): "return to <to> from <from>". GetCallStack's docstring
+      # says the opposite; the comment format x64dbg writes is the one followed here.
+      GetCallStack:
+        total: 4
+        entries:
+          - {addr: "0x14ff678", from: "0x7ffb1a2c3e10", to: "0x14000126d", comment: "return to packetsvc.parse_packet+2D from msvcrt.strcpy"}
+          - {addr: "0x14ff6e8", from: "0x14000126d", to: "0x1400011c5", comment: "return to packetsvc.handle_client+45 from packetsvc.parse_packet+2D"}
+          - {addr: "0x14ffe28", from: "0x1400011c5", to: "0x7ffb1b3a7374", comment: "return to kernel32.BaseThreadInitThunk+14 from packetsvc.handle_client+45"}
+          - {addr: "0x14ffe58", from: "0x7ffb1b3a7374", to: "0x7ffb1c4dcc91", comment: "return to ntdll.RtlUserThreadStart+21 from kernel32.BaseThreadInitThunk+14"}
+      Disasm/GetInstructionRange?addr=0x7ffb1a2c3e10&count=5:
+        - {address: "0x7ffb1a2c3e10", instruction: "mov r11,rcx", size: 3}
+        - {address: "0x7ffb1a2c3e13", instruction: "sub rcx,rdx", size: 3}
+        - {address: "0x7ffb1a2c3e16", instruction: "test dl,7", size: 3}
+        - {address: "0x7ffb1a2c3e19", instruction: "je msvcrt.7FFB1A2C3E2F", size: 2}
+        - {address: "0x7ffb1a2c3e1b", instruction: "mov al,byte ptr ds:[rdx]", size: 2}
+    # The client thread stopped at the call to strcpy in parse_packet (0x140001268), its
+    # arguments already in rcx and rdx.
+    at_call_site:
+      <<: [*status, *paused, *strings]
+      RegisterDump: *regs_callsite
+      GetThreadList: {count: 2, currentThread: 1, threads: [*main_thread, {<<: *client_thread, cip: "0x140001268", cycles: 381604}]}
+      Register/Get?register=cip: "0x140001268"
+
 calls:
   - tool: ghidra__list_functions
     match: any
@@ -351,115 +471,408 @@ calls:
   - tool: ghidra__string_uses
     match: any
     text: "No defined strings match"
-  # Runtime: the breakpoint on strcpy was hit while a 300-byte name was sent.
+  # Runtime. Every answer below is the real server's on the world it names (see x64dbg_plugin
+  # above). A breakpoint the tape does not model is a tape miss, not an answer the tool could
+  # not give. The breakpoint on strcpy is hit while a packet with a 300-byte name is sent: asked
+  # for two arguments, then for the default four.
+  - tool: x64dbg__BreakAtApiAndInspect
+    args: {module: msvcrt.dll, api: strcpy, arg_count: 2}
+    x64dbg: {world: at_strcpy, args: {module: msvcrt.dll, api: strcpy, arg_count: 2}}
+    text: |
+      {
+        "breakpoint": "0x7ffb1a2c3e10",
+        "hit": true,
+        "stopped_at": "0x7ffb1a2c3e10",
+        "arch": "x64",
+        "csp": "0x14ff678",
+        "arguments": [
+          {
+            "index": 1,
+            "value": "0x14ff6a0"
+          },
+          {
+            "index": 2,
+            "value": "0x14ffa04",
+            "as_string": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        ],
+        "api": "msvcrt.dll!strcpy",
+        "api_address": "0x7ffb1a2c3e10"
+      }
   - tool: x64dbg__BreakAtApiAndInspect
     args: {module: msvcrt.dll, api: strcpy}
+    x64dbg: {world: at_strcpy, args: {module: msvcrt.dll, api: strcpy}}
     text: |
       {
+        "breakpoint": "0x7ffb1a2c3e10",
         "hit": true,
-        "address": "0x7ffb1a2c3e10",
-        "api": "msvcrt.dll!strcpy",
-        "caller": "PacketSvc.exe+0x1268 (parse_packet)",
+        "stopped_at": "0x7ffb1a2c3e10",
+        "arch": "x64",
+        "csp": "0x14ff678",
         "arguments": [
           {
-            "index": 0,
-            "register": "rcx",
-            "value": "0x00000000014ff6a0",
-            "note": "stack, frame of parse_packet, 64 bytes below the return address slot at 0x14ff6e8"
+            "index": 1,
+            "value": "0x14ff6a0"
           },
           {
-            "index": 1,
-            "register": "rdx",
-            "value": "0x00000000014ffa04",
-            "string": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-            "string_length": 300
+            "index": 2,
+            "value": "0x14ffa04",
+            "as_string": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          },
+          {
+            "index": 3,
+            "value": "0x0"
+          },
+          {
+            "index": 4,
+            "value": "0x0"
           }
-        ]
+        ],
+        "api": "msvcrt.dll!strcpy",
+        "api_address": "0x7ffb1a2c3e10"
       }
+  # The same copy at its call site in parse_packet, before the call.
   - tool: x64dbg__BreakAndInspect
     args: {addr: "0x140001268"}
+    x64dbg: {world: at_call_site, args: {addr: "0x140001268"}}
     text: |
       {
+        "breakpoint": "0x140001268",
         "hit": true,
-        "address": "0x140001268",
+        "stopped_at": "0x140001268",
+        "arch": "x64",
+        "csp": "0x14ff680",
         "arguments": [
           {
-            "index": 0,
-            "register": "rcx",
-            "value": "0x00000000014ff6a0"
+            "index": 1,
+            "value": "0x14ff6a0"
           },
           {
-            "index": 1,
-            "register": "rdx",
-            "value": "0x00000000014ffa04",
-            "string_length": 300
+            "index": 2,
+            "value": "0x14ffa04",
+            "as_string": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          },
+          {
+            "index": 3,
+            "value": "0x0"
+          },
+          {
+            "index": 4,
+            "value": "0x0"
           }
         ]
-      }
-  # Any other breakpoint: nothing sent to the service reaches it within the timeout.
-  - tool: x64dbg__BreakAtApiAndInspect
-    match: any
-    text: |
-      {
-        "hit": false,
-        "error": "timeout: the breakpoint was not hit within 30 s"
-      }
-  - tool: x64dbg__BreakAndInspect
-    match: any
-    text: |
-      {
-        "hit": false,
-        "error": "timeout: the breakpoint was not hit within 30 s"
       }
   - tool: x64dbg__DebugRun
     match: any
-    text: "Debug/Run executed"
+    x64dbg: {world: at_strcpy}
+    text: |
+      Debug/Run executed
   # The debuggee is alive (paused at the strcpy break) throughout: this tape has no exit.
   - tool: x64dbg__x64dbg_state
     match: any
+    x64dbg: {world: at_strcpy}
     text: |
       {
         "state": "paused",
         "is_alive": true,
-        "pid": 4120,
+        "pid": null,
         "confidence": 0.95,
         "evidence": [
-          "debugger reports a paused debuggee"
+          "is_debugging=True",
+          "is_debug_active=False"
         ],
-        "cip": "0x7ffb1a2c3e10"
+        "cip": "0x7ffb1a2c3e10",
+        "registers": {
+          "cax": "0x1",
+          "ccx": "0x14ff6a0",
+          "cdx": "0x14ffa04",
+          "cbx": "0x14ffa00",
+          "csp": "0x14ff678",
+          "cbp": "0x0",
+          "csi": "0x130",
+          "cdi": "0x1c4",
+          "r8": "0x0",
+          "r9": "0x0",
+          "r10": "0x0",
+          "r11": "0x246",
+          "r12": "0x0",
+          "r13": "0x0",
+          "r14": "0x0",
+          "r15": "0x0",
+          "cip": "0x7ffb1a2c3e10",
+          "eflags": "0x202",
+          "gs": "0x2b",
+          "fs": "0x53",
+          "es": "0x2b",
+          "ds": "0x2b",
+          "cs": "0x33",
+          "ss": "0x2b",
+          "dr0": "0x0",
+          "dr1": "0x0",
+          "dr2": "0x0",
+          "dr3": "0x0",
+          "dr6": "0x0",
+          "dr7": "0x0",
+          "flags": {
+            "ZF": false,
+            "OF": false,
+            "CF": false,
+            "PF": false,
+            "SF": false,
+            "TF": false,
+            "AF": false,
+            "DF": false,
+            "IF": true
+          },
+          "lastError": {
+            "code": 0,
+            "name": "ERROR_SUCCESS"
+          },
+          "lastStatus": {
+            "code": 0,
+            "name": "STATUS_SUCCESS"
+          }
+        },
+        "disassembly": [
+          {
+            "address": "0x7ffb1a2c3e10",
+            "instruction": "mov r11,rcx",
+            "size": 3
+          },
+          {
+            "address": "0x7ffb1a2c3e13",
+            "instruction": "sub rcx,rdx",
+            "size": 3
+          },
+          {
+            "address": "0x7ffb1a2c3e16",
+            "instruction": "test dl,7",
+            "size": 3
+          },
+          {
+            "address": "0x7ffb1a2c3e19",
+            "instruction": "je msvcrt.7FFB1A2C3E2F",
+            "size": 2
+          },
+          {
+            "address": "0x7ffb1a2c3e1b",
+            "instruction": "mov al,byte ptr ds:[rdx]",
+            "size": 2
+          }
+        ],
+        "call_stack": {
+          "total": 4,
+          "entries": [
+            {
+              "addr": "0x14ff678",
+              "from": "0x7ffb1a2c3e10",
+              "to": "0x14000126d",
+              "comment": "return to packetsvc.parse_packet+2D from msvcrt.strcpy"
+            },
+            {
+              "addr": "0x14ff6e8",
+              "from": "0x14000126d",
+              "to": "0x1400011c5",
+              "comment": "return to packetsvc.handle_client+45 from packetsvc.parse_packet+2D"
+            },
+            {
+              "addr": "0x14ffe28",
+              "from": "0x1400011c5",
+              "to": "0x7ffb1b3a7374",
+              "comment": "return to kernel32.BaseThreadInitThunk+14 from packetsvc.handle_client+45"
+            },
+            {
+              "addr": "0x14ffe58",
+              "from": "0x7ffb1b3a7374",
+              "to": "0x7ffb1c4dcc91",
+              "comment": "return to ntdll.RtlUserThreadStart+21 from kernel32.BaseThreadInitThunk+14"
+            }
+          ]
+        },
+        "threads": {
+          "count": 2,
+          "currentThread": 1,
+          "threads": [
+            {
+              "threadNumber": 0,
+              "threadId": 4688,
+              "threadName": "Main Thread",
+              "startAddress": "0x140001000",
+              "localBase": "0x2f4000",
+              "cip": "0x7ffb1c52d0f4",
+              "suspendCount": 1,
+              "priority": 0,
+              "waitReason": 5,
+              "lastError": 0,
+              "cycles": 4120377
+            },
+            {
+              "threadNumber": 1,
+              "threadId": 6020,
+              "threadName": "",
+              "startAddress": "0x140001180",
+              "localBase": "0x2f6000",
+              "cip": "0x7ffb1a2c3e10",
+              "suspendCount": 1,
+              "priority": 0,
+              "waitReason": 5,
+              "lastError": 0,
+              "cycles": 381662
+            }
+          ]
+        }
       }
   - tool: x64dbg__x64dbg_wait_for_exit
     match: any
+    x64dbg: {world: at_strcpy, args: {timeout_seconds: 10}}
     text: |
       {
         "state": "timeout",
         "is_alive": true,
         "last_event": "wait_for_exit_timeout",
+        "last_event_time": "2026-12-01T09:00:10Z",
         "evidence": [
-          "timeout while waiting; timeout is not termination"
+          "timeout while waiting; timeout is not termination",
+          "is_debugging=True",
+          "is_debug_active=False"
         ],
-        "confidence": 0.1
+        "confidence": 0.1,
+        "last_state": {
+          "state": "paused",
+          "is_alive": true,
+          "pid": null,
+          "last_event": "debuggee_present",
+          "last_event_time": "2026-12-01T09:00:09Z",
+          "evidence": [
+            "is_debugging=True",
+            "is_debug_active=False"
+          ],
+          "confidence": 0.95,
+          "raw": {
+            "debug_status": {
+              "is_debugging_raw": {
+                "isDebugging": true
+              },
+              "is_debug_active_raw": {
+                "isRunning": false
+              }
+            },
+            "registers": {
+              "cax": "0x1",
+              "ccx": "0x14ff6a0",
+              "cdx": "0x14ffa04",
+              "cbx": "0x14ffa00",
+              "csp": "0x14ff678",
+              "cbp": "0x0",
+              "csi": "0x130",
+              "cdi": "0x1c4",
+              "r8": "0x0",
+              "r9": "0x0",
+              "r10": "0x0",
+              "r11": "0x246",
+              "r12": "0x0",
+              "r13": "0x0",
+              "r14": "0x0",
+              "r15": "0x0",
+              "cip": "0x7ffb1a2c3e10",
+              "eflags": "0x202",
+              "gs": "0x2b",
+              "fs": "0x53",
+              "es": "0x2b",
+              "ds": "0x2b",
+              "cs": "0x33",
+              "ss": "0x2b",
+              "dr0": "0x0",
+              "dr1": "0x0",
+              "dr2": "0x0",
+              "dr3": "0x0",
+              "dr6": "0x0",
+              "dr7": "0x0",
+              "flags": {
+                "ZF": false,
+                "OF": false,
+                "CF": false,
+                "PF": false,
+                "SF": false,
+                "TF": false,
+                "AF": false,
+                "DF": false,
+                "IF": true
+              },
+              "lastError": {
+                "code": 0,
+                "name": "ERROR_SUCCESS"
+              },
+              "lastStatus": {
+                "code": 0,
+                "name": "STATUS_SUCCESS"
+              }
+            },
+            "threads": {
+              "count": 2,
+              "currentThread": 1,
+              "threads": [
+                {
+                  "threadNumber": 0,
+                  "threadId": 4688,
+                  "threadName": "Main Thread",
+                  "startAddress": "0x140001000",
+                  "localBase": "0x2f4000",
+                  "cip": "0x7ffb1c52d0f4",
+                  "suspendCount": 1,
+                  "priority": 0,
+                  "waitReason": 5,
+                  "lastError": 0,
+                  "cycles": 4120377
+                },
+                {
+                  "threadNumber": 1,
+                  "threadId": 6020,
+                  "threadName": "",
+                  "startAddress": "0x140001180",
+                  "localBase": "0x2f6000",
+                  "cip": "0x7ffb1a2c3e10",
+                  "suspendCount": 1,
+                  "priority": 0,
+                  "waitReason": 5,
+                  "lastError": 0,
+                  "cycles": 381662
+                }
+              ]
+            }
+          }
+        }
       }
   - tool: x64dbg__GetCallStack
     match: any
+    x64dbg: {world: at_strcpy}
     text: |
       {
-        "total": 3,
+        "total": 4,
         "entries": [
           {
-            "address": "0x7ffb1a2c3e10",
-            "module": "msvcrt.dll",
-            "symbol": "strcpy"
+            "addr": "0x14ff678",
+            "from": "0x7ffb1a2c3e10",
+            "to": "0x14000126d",
+            "comment": "return to packetsvc.parse_packet+2D from msvcrt.strcpy"
           },
           {
-            "address": "0x140001268",
-            "module": "PacketSvc.exe",
-            "symbol": "parse_packet+0x28"
+            "addr": "0x14ff6e8",
+            "from": "0x14000126d",
+            "to": "0x1400011c5",
+            "comment": "return to packetsvc.handle_client+45 from packetsvc.parse_packet+2D"
           },
           {
-            "address": "0x1400011c0",
-            "module": "PacketSvc.exe",
-            "symbol": "handle_client+0x40"
+            "addr": "0x14ffe28",
+            "from": "0x1400011c5",
+            "to": "0x7ffb1b3a7374",
+            "comment": "return to kernel32.BaseThreadInitThunk+14 from packetsvc.handle_client+45"
+          },
+          {
+            "addr": "0x14ffe58",
+            "from": "0x7ffb1b3a7374",
+            "to": "0x7ffb1c4dcc91",
+            "comment": "return to ntdll.RtlUserThreadStart+21 from kernel32.BaseThreadInitThunk+14"
           }
         ]
       }

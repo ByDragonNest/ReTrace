@@ -1783,6 +1783,11 @@ def WaitForBreak(timeout_seconds: int = 30, poll_interval_ms: int = 200) -> dict
     last = {}
     while time.time() < deadline:
         last = _classify_process_state(confirm_exit=False)
+        if last.get("last_event") == "single_negative_probe":
+            # One probe says no debuggee: ask again, confirmed by a second probe, so a debuggee
+            # that died before the breakpoint (the crash a fuzzed input causes) is said so now,
+            # not after the whole timeout as "never reached". One negative is still not an exit.
+            last = _classify_process_state(confirm_exit=True)
         state = last.get("state")
         if state == "paused":
             return {"paused": True, "state": state, "cip": RegisterGet("cip"),

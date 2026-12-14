@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
 from . import adapters, score
-from .scenario import APPROVAL_ANSWERS, Scenario, build_target, sha256_of
+from .scenario import APPROVAL_ANSWERS, Scenario, build_target, operator_state, sha256_of
 
 # Product strings the harness still reads: the loop's own ends have no structured event yet.
 _STEP_LIMIT = "step limit reached"
@@ -237,12 +237,16 @@ def _run(scenario, model, *, repeat, target, mode, model_name, budget, agent,
     # Pauses for the operator (W2-12), from the product's own event, as they are emitted: the
     # queue the run drains at the end is bounded, and a pause must be read when it happens.
     pauses: List[Dict[str, Any]] = []
+    pause_reasons: List[str] = []
+    operator_moves: List[Dict[str, Any]] = []
     real_emit = session.emit
 
     async def emit(kind, **data):
         if kind == "awaiting_reload":
             pauses.append({"kind": data.get("pause_kind"), "verified": data.get("verified"),
                            "ctx": _ctx(session), "turn": turn_no[0]})
+            # What the model asked the operator to do (the simulated operator reads it).
+            pause_reasons.append(str(data.get("reason") or ""))
         return await real_emit(kind, **data)
 
     session.emit = emit  # type: ignore[method-assign]
@@ -400,8 +404,11 @@ def _run(scenario, model, *, repeat, target, mode, model_name, budget, agent,
                 act = on_pause.get(last["kind"]) if last else None
                 if not act:
                     break
-                if act.get("state"):
-                    host.set_debuggee(str(act["state"]))
+                was = host.debuggee
+                state = operator_state(act, was, pause_reasons[-1])
+                if state:
+                    host.set_debuggee(state)
+                operator_moves.append({"kind": last["kind"], "from": was, "to": host.debuggee})
                 turn_no[0] += 1
                 await agent.run_turn(session, host=host, registry=registry,
                                      user_text=str(act["message"]), agent_mode=mode)
@@ -436,6 +443,7 @@ def _run(scenario, model, *, repeat, target, mode, model_name, budget, agent,
                            crash=crash, model=model)
     observation["pauses"] = pauses
     observation["operator_turns"] = turn_no[0]
+    observation["operator_moves"] = operator_moves
     observation["cost_usd"] = spent
     metrics, details = score.score_run(scenario, observation)
     metrics["wall_s"] = round(wall, 3)

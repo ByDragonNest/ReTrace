@@ -879,6 +879,76 @@ def test_a_single_negative_without_confirmation_is_not_an_exit(monkeypatch):
     assert x64._classify_process_state(confirm_exit=False)["state"] == "unknown"
 
 
+class _Clock:
+    """The server's `time` in these tests: it moves only when the server sleeps."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def time(self):
+        return self.now
+
+    def sleep(self, s):
+        self.now += s
+
+    def gmtime(self, secs=None):
+        import time as _t
+        return _t.gmtime(self.now if secs is None else secs)
+
+    def strftime(self, fmt, t=None):
+        import time as _t
+        return _t.strftime(fmt, t or self.gmtime())
+
+
+def _waited(monkeypatch, debugging, active, timeout=30):
+    """WaitForBreak's answer on a fake bridge, and the seconds it waited."""
+    x64 = _x64dbg_server()
+    _bridge(monkeypatch, x64, {"Is_Debugging": debugging, "IsDebugActive": active,
+                               "RegisterDump": [_REGS], "GetThreadList": [_THREADS],
+                               "Register/Get": ["0x401234"]})
+    clock = _Clock()
+    monkeypatch.setattr(x64, "time", clock)
+    start = clock.now
+    return x64.WaitForBreak(timeout_seconds=timeout), clock.now - start
+
+
+def test_wait_for_break_says_at_once_when_the_debuggee_died_before_the_breakpoint(monkeypatch):
+    """Batch 15 fix: WaitForBreak probed with confirm_exit=False, which never confirms an exit,
+    so its "exited before the breakpoint" answer could not be given: a target that crashed
+    before the sink came back after the whole timeout as "probably never reached, or waiting on
+    input". A negative probe is now confirmed by a second one."""
+    out, waited = _waited(monkeypatch, ["false"], ["false"])
+    assert out == {"paused": False, "state": "terminated",
+                   "note": "the debuggee exited before the breakpoint was hit"}
+    assert waited < 1, waited
+
+
+def test_wait_for_break_still_waits_when_the_second_probe_disagrees(monkeypatch):
+    """One negative probe is not an exit: the second says the debuggee is there (running), so
+    the wait goes on to its timeout, never "terminated"."""
+    out, waited = _waited(monkeypatch, ["false", "true"], ["true"], timeout=3)
+    assert out["paused"] is False and out["state"] == "running" and out["timeout"] is True
+    assert waited >= 3
+
+
+def test_wait_for_break_on_a_live_paused_debuggee_is_unchanged(monkeypatch):
+    out, waited = _waited(monkeypatch, ["true"], ["false"])
+    assert out["paused"] is True and out["state"] == "paused" and out["cip"] == "0x401234"
+
+
+def test_break_and_inspect_reports_the_exit_before_the_breakpoint(monkeypatch):
+    x64 = _x64dbg_server()
+    _bridge(monkeypatch, x64, {"Is_Debugging": ["false"], "IsDebugActive": ["false"],
+                               "RegisterDump": [_REGS], "GetThreadList": [_THREADS],
+                               "Debug/SetBreakpoint": ["ok"], "Debug/Run": ["ok"],
+                               "Debug/DeleteBreakpoint": ["ok"]})
+    monkeypatch.setattr(x64, "time", _Clock())
+    out = x64.BreakAndInspect("0x401000", timeout_seconds=30)
+    assert out == {"breakpoint": "0x401000", "hit": False, "set_result": "ok", "paused": False,
+                   "state": "terminated",
+                   "note": "the debuggee exited before the breakpoint was hit"}
+
+
 def test_the_state_tool_answer_opens_with_state_and_is_alive(monkeypatch):
     """`read_state_tool` reads a cut answer from its first keys: the tool writes them first."""
     x64 = _x64dbg_server()

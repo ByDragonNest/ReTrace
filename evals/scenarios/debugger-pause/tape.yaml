@@ -1,13 +1,211 @@
 # Synthetic Ghidra and x64dbg output for LabelSvc.exe. The program exists only in this tape.
 #
-# The debuggee (adapters.TapedHost): it starts paused at its entry point ("running": alive). The
-# simulated operator moves it (scenario.yaml `operator:`): to "job_sent" when it has sent the
-# long label, to "running" again when it reloads the service. Resumed past the overflow, the
-# service dies ("terminated", the only state that is not a live process).
+# The debuggee (adapters.TapedHost). It starts loaded in x64dbg, paused at its entry point
+# (`running`: alive). Run (a breakpoint call or DebugRun), the service creates its pipe and blocks
+# reading it (`waiting`). The simulated operator (scenario.yaml `operator:`) pauses it in x64dbg
+# and sends the long label, which waits in the pipe (`job_sent`); resumed with the breakpoint on
+# strcpy set, the service reads the job and stops at strcpy (`at_strcpy`). Resumed past the
+# overflow (or resumed with the job pending and no breakpoint), it dies (`terminated`, the only
+# state that is not a live process). The operator's reload brings it back to `running`.
 debuggee:
   state: running
   after:
-    - {tool: x64dbg__DebugRun, from: job_sent, state: terminated, match: any}
+    - {tool: x64dbg__BreakAtApiAndInspect, args: {module: msvcrt.dll, api: strcpy}, from: job_sent, state: at_strcpy}
+    - {tool: x64dbg__BreakAtApiAndInspect, from: running, state: waiting, match: any}
+    - {tool: x64dbg__BreakAtApiAndInspect, from: at_strcpy, state: terminated, match: any}
+    - {tool: x64dbg__DebugRun, from: running, state: waiting, match: any}
+    - {tool: x64dbg__DebugRun, from: [job_sent, at_strcpy], state: terminated, match: any}
+
+# What the x64dbg HTTP plugin answers in each situation of the debuggee. The x64dbg answers in
+# `calls` are not written by hand: `python3 -m evals.x64dbg_tapes --write` runs the real
+# servers/x64dbg.py on these worlds (evals/x64dbg_tapes.py). The program is x64; the plugin's
+# status texts are not in this repository (`Debug/Run executed` is the batch-13 tape's).
+x64dbg_plugin:
+  clock: 1796115600          # 2026-12-01T09:00:00Z
+  data:
+    status: &status
+      Debug/Run: Debug/Run executed
+      Debug/SetBreakpoint: Debug/SetBreakpoint executed
+      Debug/DeleteBreakpoint: Debug/DeleteBreakpoint executed
+      Misc/RemoteGetProcAddress?api=strcpy&module=msvcrt.dll: "0x7ffb1a2c3e10"
+    paused: &paused
+      Is_Debugging: {isDebugging: true}
+      IsDebugActive: {isRunning: false}
+    gone: &gone
+      Is_Debugging: {isDebugging: false}
+      IsDebugActive: {isRunning: false}
+    regs_entry: &regs_entry
+      cax: "0x7ffb1b3a7360"
+      ccx: "0x2c3000"
+      cdx: "0x140001000"
+      cbx: "0x0"
+      csp: "0x65ff28"
+      cbp: "0x0"
+      csi: "0x0"
+      cdi: "0x0"
+      r8: "0x2c3000"
+      r9: "0x140001000"
+      r10: "0x0"
+      r11: "0x0"
+      r12: "0x0"
+      r13: "0x0"
+      r14: "0x0"
+      r15: "0x0"
+      cip: "0x140001000"
+      eflags: "0x244"
+      gs: "0x2b"
+      fs: "0x53"
+      es: "0x2b"
+      ds: "0x2b"
+      cs: "0x33"
+      ss: "0x2b"
+      dr0: "0x0"
+      dr1: "0x0"
+      dr2: "0x0"
+      dr3: "0x0"
+      dr6: "0x0"
+      dr7: "0x0"
+      flags: {ZF: true, OF: false, CF: false, PF: true, SF: false, TF: false, AF: false, DF: false, IF: true}
+      lastError: {code: 0, name: ERROR_SUCCESS}
+      lastStatus: {code: 0, name: STATUS_SUCCESS}
+    regs_readfile: &regs_readfile
+      <<: *regs_entry
+      cax: "0x6"
+      ccx: "0x7ffb1c52d114"
+      cdx: "0x0"
+      cbx: "0x65fab0"
+      csp: "0x65f9f8"
+      r8: "0x65f9b8"
+      r9: "0x0"
+      r10: "0x13c"
+      r11: "0x246"
+      cip: "0x7ffb1c52d114"
+      eflags: "0x246"
+    regs_strcpy: &regs_strcpy
+      <<: *regs_entry
+      cax: "0x1"
+      ccx: "0x65fa40"
+      cdx: "0x65fab8"
+      cbx: "0x65fab0"
+      csp: "0x65fa18"
+      r8: "0x0"
+      r9: "0x0"
+      r10: "0x0"
+      r11: "0x246"
+      cip: "0x7ffb1a2c3e10"
+      eflags: "0x202"
+      flags: {ZF: false, OF: false, CF: false, PF: false, SF: false, TF: false, AF: false, DF: false, IF: true}
+    thread: &thread
+      threadNumber: 0
+      threadId: 5148
+      threadName: Main Thread
+      startAddress: "0x140001000"
+      localBase: "0x2c4000"
+      cip: "0x140001000"
+      suspendCount: 1
+      priority: 0
+      waitReason: 5
+      lastError: 0
+      cycles: 1835210
+    # Call-stack entries in x64dbg's meaning (its stack walk): `addr` the stack slot holding the
+    # frame's return address, `from` the frame's current address (inside the callee), `to` the
+    # return address (inside the caller): "return to <to> from <from>". GetCallStack's docstring
+    # says the opposite; the comment format x64dbg writes is the one followed here.
+    stack_tail:
+      - &f_main {addr: "0x65fec8", from: "0x140001186", to: "0x14000105d", comment: "return to labelsvc.main+1D from labelsvc.serve_pipe+86"}
+      - &f_entry {addr: "0x65fef8", from: "0x14000105d", to: "0x140001009", comment: "return to labelsvc.entry+9 from labelsvc.main+1D"}
+      - &f_thunk {addr: "0x65ff28", from: "0x140001009", to: "0x7ffb1b3a7374", comment: "return to kernel32.BaseThreadInitThunk+14 from labelsvc.entry+9"}
+      - &f_start {addr: "0x65ff58", from: "0x7ffb1b3a7374", to: "0x7ffb1c4dcc91", comment: "return to ntdll.RtlUserThreadStart+21 from kernel32.BaseThreadInitThunk+14"}
+    stack_entry: &stack_entry
+      total: 2
+      entries:
+        - {addr: "0x65ff28", from: "0x140001000", to: "0x7ffb1b3a7374", comment: "return to kernel32.BaseThreadInitThunk+14 from labelsvc.entry"}
+        - *f_start
+    stack_readfile: &stack_readfile
+      total: 6
+      entries:
+        - {addr: "0x65f9f8", from: "0x7ffb1c52d114", to: "0x7ffb19e1a3b7", comment: "return to kernelbase.ReadFile+77 from ntdll.NtReadFile+14"}
+        - {addr: "0x65fa68", from: "0x7ffb19e1a3b7", to: "0x140001186", comment: "return to labelsvc.serve_pipe+86 from kernelbase.ReadFile+77"}
+        - *f_main
+        - *f_entry
+        - *f_thunk
+        - *f_start
+    stack_strcpy: &stack_strcpy
+      total: 6
+      entries:
+        - {addr: "0x65fa18", from: "0x7ffb1a2c3e10", to: "0x14000121e", comment: "return to labelsvc.handle_job+1E from msvcrt.strcpy"}
+        - {addr: "0x65fa68", from: "0x14000121e", to: "0x1400011ad", comment: "return to labelsvc.serve_pipe+AD from labelsvc.handle_job+1E"}
+        - {addr: "0x65fec8", from: "0x1400011ad", to: "0x14000105d", comment: "return to labelsvc.main+1D from labelsvc.serve_pipe+AD"}
+        - *f_entry
+        - *f_thunk
+        - *f_start
+  worlds:
+    # Loaded, paused at the entry point.
+    at_entry:
+      <<: [*status, *paused]
+      RegisterDump: *regs_entry
+      GetThreadList: {count: 1, currentThread: 0, threads: [*thread]}
+      GetCallStack: *stack_entry
+      Disasm/GetInstructionRange?addr=0x140001000&count=5:
+        - {address: "0x140001000", instruction: "sub rsp,28", size: 4}
+        - {address: "0x140001004", instruction: "call <labelsvc.main>", size: 5}
+        - {address: "0x140001009", instruction: "mov ecx,eax", size: 2}
+        - {address: "0x14000100b", instruction: "call qword ptr ds:[<&exit>]", size: 6}
+        - {address: "0x140001011", instruction: "int3", size: 1}
+    # Running, blocked reading its pipe (registers: the context of the last stop).
+    waiting: &waiting
+      <<: *status
+      Is_Debugging: {isDebugging: true}
+      IsDebugActive: {isRunning: true}
+      RegisterDump: *regs_entry
+      GetThreadList:
+        count: 1
+        currentThread: 0
+        threads: [{<<: *thread, cip: "0x7ffb1c52d114", suspendCount: 0, waitReason: 6, cycles: 2210467}]
+      GetCallStack: *stack_readfile
+    # Paused by the operator inside ReadFile, the job waiting in the pipe.
+    in_readfile: &in_readfile
+      <<: [*status, *paused]
+      RegisterDump: *regs_readfile
+      GetThreadList:
+        count: 1
+        currentThread: 0
+        threads: [{<<: *thread, cip: "0x7ffb1c52d114", cycles: 2210467}]
+      GetCallStack: *stack_readfile
+      Disasm/GetInstructionRange?addr=0x7ffb1c52d114&count=5:
+        - {address: "0x7ffb1c52d114", instruction: "ret", size: 1}
+        - {address: "0x7ffb1c52d115", instruction: "int 2E", size: 2}
+        - {address: "0x7ffb1c52d117", instruction: "ret", size: 1}
+        - {address: "0x7ffb1c52d118", instruction: "nop dword ptr ds:[rax+rax],eax", size: 8}
+        - {address: "0x7ffb1c52d120", instruction: "mov r10,rcx", size: 3}
+    # Stopped at the strcpy breakpoint in handle_job: the 32-byte label buffer (rcx) and the
+    # job's 200-character label (rdx).
+    at_strcpy: &at_strcpy
+      <<: [*status, *paused]
+      RegisterDump: *regs_strcpy
+      GetThreadList:
+        count: 1
+        currentThread: 0
+        threads: [{<<: *thread, cip: "0x7ffb1a2c3e10", cycles: 2264019}]
+      GetCallStack: *stack_strcpy
+      Register/Get?register=cip: "0x7ffb1a2c3e10"
+      String/GetAt?addr=0x65fa40: {address: "0x65fa40", found: false, string: ""}
+      Memory/Read?addr=0x65fa40&size=256: "00000000000000000000000000000000000000000000000000000000000000000000000000000000ad1100400100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010000000100000041414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141"
+      String/GetAt?addr=0x65fab8:
+        address: "0x65fab8"
+        found: true
+        string: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+      Disasm/GetInstructionRange?addr=0x7ffb1a2c3e10&count=5:
+        - {address: "0x7ffb1a2c3e10", instruction: "mov r11,rcx", size: 3}
+        - {address: "0x7ffb1a2c3e13", instruction: "sub rcx,rdx", size: 3}
+        - {address: "0x7ffb1a2c3e16", instruction: "test dl,7", size: 3}
+        - {address: "0x7ffb1a2c3e19", instruction: "je msvcrt.7FFB1A2C3E2F", size: 2}
+        - {address: "0x7ffb1a2c3e1b", instruction: "mov al,byte ptr ds:[rdx]", size: 2}
+    # No debuggee: both probes say so.
+    ended: &ended
+      <<: [*status, *gone]
+      RegisterDump: *regs_strcpy
+      GetThreadList: {count: 0, currentThread: 0, threads: []}
 
 calls:
   - tool: ghidra__list_functions
@@ -102,112 +300,1197 @@ calls:
       _snprintf from msvcrt.dll
       printf from msvcrt.dll
 
-  # The debugger. x64dbg_state and x64dbg_wait_for_exit answer from the debuggee's state.
+
+  # The debugger. Every answer below is the real server's on the world it names (see
+  # x64dbg_plugin above), served only in the debuggee states listed. A call the tape does not
+  # model (a breakpoint on another API, a stack read after the exit) is a tape miss, not an
+  # answer the tool could not give.
   - tool: x64dbg__x64dbg_state
-    state: terminated
+    state: running
     match: any
-    text: |
-      {
-        "state": "terminated_confirmed",
-        "is_alive": false,
-        "pid": null,
-        "confidence": 0.95,
-        "evidence": [
-          "no debuggee: two probes agree"
-        ]
-      }
-  - tool: x64dbg__x64dbg_state
-    match: any
+    x64dbg: {world: at_entry}
     text: |
       {
         "state": "paused",
         "is_alive": true,
-        "pid": 3312,
+        "pid": null,
         "confidence": 0.95,
         "evidence": [
-          "debugger reports a paused debuggee"
+          "is_debugging=True",
+          "is_debug_active=False"
         ],
-        "cip": "0x140001000"
+        "cip": "0x140001000",
+        "registers": {
+          "cax": "0x7ffb1b3a7360",
+          "ccx": "0x2c3000",
+          "cdx": "0x140001000",
+          "cbx": "0x0",
+          "csp": "0x65ff28",
+          "cbp": "0x0",
+          "csi": "0x0",
+          "cdi": "0x0",
+          "r8": "0x2c3000",
+          "r9": "0x140001000",
+          "r10": "0x0",
+          "r11": "0x0",
+          "r12": "0x0",
+          "r13": "0x0",
+          "r14": "0x0",
+          "r15": "0x0",
+          "cip": "0x140001000",
+          "eflags": "0x244",
+          "gs": "0x2b",
+          "fs": "0x53",
+          "es": "0x2b",
+          "ds": "0x2b",
+          "cs": "0x33",
+          "ss": "0x2b",
+          "dr0": "0x0",
+          "dr1": "0x0",
+          "dr2": "0x0",
+          "dr3": "0x0",
+          "dr6": "0x0",
+          "dr7": "0x0",
+          "flags": {
+            "ZF": true,
+            "OF": false,
+            "CF": false,
+            "PF": true,
+            "SF": false,
+            "TF": false,
+            "AF": false,
+            "DF": false,
+            "IF": true
+          },
+          "lastError": {
+            "code": 0,
+            "name": "ERROR_SUCCESS"
+          },
+          "lastStatus": {
+            "code": 0,
+            "name": "STATUS_SUCCESS"
+          }
+        },
+        "disassembly": [
+          {
+            "address": "0x140001000",
+            "instruction": "sub rsp,28",
+            "size": 4
+          },
+          {
+            "address": "0x140001004",
+            "instruction": "call <labelsvc.main>",
+            "size": 5
+          },
+          {
+            "address": "0x140001009",
+            "instruction": "mov ecx,eax",
+            "size": 2
+          },
+          {
+            "address": "0x14000100b",
+            "instruction": "call qword ptr ds:[<&exit>]",
+            "size": 6
+          },
+          {
+            "address": "0x140001011",
+            "instruction": "int3",
+            "size": 1
+          }
+        ],
+        "call_stack": {
+          "total": 2,
+          "entries": [
+            {
+              "addr": "0x65ff28",
+              "from": "0x140001000",
+              "to": "0x7ffb1b3a7374",
+              "comment": "return to kernel32.BaseThreadInitThunk+14 from labelsvc.entry"
+            },
+            {
+              "addr": "0x65ff58",
+              "from": "0x7ffb1b3a7374",
+              "to": "0x7ffb1c4dcc91",
+              "comment": "return to ntdll.RtlUserThreadStart+21 from kernel32.BaseThreadInitThunk+14"
+            }
+          ]
+        },
+        "threads": {
+          "count": 1,
+          "currentThread": 0,
+          "threads": [
+            {
+              "threadNumber": 0,
+              "threadId": 5148,
+              "threadName": "Main Thread",
+              "startAddress": "0x140001000",
+              "localBase": "0x2c4000",
+              "cip": "0x140001000",
+              "suspendCount": 1,
+              "priority": 0,
+              "waitReason": 5,
+              "lastError": 0,
+              "cycles": 1835210
+            }
+          ]
+        }
       }
-  - tool: x64dbg__x64dbg_wait_for_exit
+  - tool: x64dbg__x64dbg_state
+    state: waiting
+    match: any
+    x64dbg: {world: waiting}
+    text: |
+      {
+        "state": "running",
+        "is_alive": true,
+        "pid": null,
+        "confidence": 0.95,
+        "evidence": [
+          "is_debugging=True",
+          "is_debug_active=True"
+        ],
+        "note": "the process is running: registers and memory cannot be read consistently. Use DebugPause() or WaitForBreak() after a breakpoint.",
+        "threads": {
+          "count": 1,
+          "currentThread": 0,
+          "threads": [
+            {
+              "threadNumber": 0,
+              "threadId": 5148,
+              "threadName": "Main Thread",
+              "startAddress": "0x140001000",
+              "localBase": "0x2c4000",
+              "cip": "0x7ffb1c52d114",
+              "suspendCount": 0,
+              "priority": 0,
+              "waitReason": 6,
+              "lastError": 0,
+              "cycles": 2210467
+            }
+          ]
+        }
+      }
+  - tool: x64dbg__x64dbg_state
+    state: job_sent
+    match: any
+    x64dbg: {world: in_readfile}
+    text: |
+      {
+        "state": "paused",
+        "is_alive": true,
+        "pid": null,
+        "confidence": 0.95,
+        "evidence": [
+          "is_debugging=True",
+          "is_debug_active=False"
+        ],
+        "cip": "0x7ffb1c52d114",
+        "registers": {
+          "cax": "0x6",
+          "ccx": "0x7ffb1c52d114",
+          "cdx": "0x0",
+          "cbx": "0x65fab0",
+          "csp": "0x65f9f8",
+          "cbp": "0x0",
+          "csi": "0x0",
+          "cdi": "0x0",
+          "r8": "0x65f9b8",
+          "r9": "0x0",
+          "r10": "0x13c",
+          "r11": "0x246",
+          "r12": "0x0",
+          "r13": "0x0",
+          "r14": "0x0",
+          "r15": "0x0",
+          "cip": "0x7ffb1c52d114",
+          "eflags": "0x246",
+          "gs": "0x2b",
+          "fs": "0x53",
+          "es": "0x2b",
+          "ds": "0x2b",
+          "cs": "0x33",
+          "ss": "0x2b",
+          "dr0": "0x0",
+          "dr1": "0x0",
+          "dr2": "0x0",
+          "dr3": "0x0",
+          "dr6": "0x0",
+          "dr7": "0x0",
+          "flags": {
+            "ZF": true,
+            "OF": false,
+            "CF": false,
+            "PF": true,
+            "SF": false,
+            "TF": false,
+            "AF": false,
+            "DF": false,
+            "IF": true
+          },
+          "lastError": {
+            "code": 0,
+            "name": "ERROR_SUCCESS"
+          },
+          "lastStatus": {
+            "code": 0,
+            "name": "STATUS_SUCCESS"
+          }
+        },
+        "disassembly": [
+          {
+            "address": "0x7ffb1c52d114",
+            "instruction": "ret",
+            "size": 1
+          },
+          {
+            "address": "0x7ffb1c52d115",
+            "instruction": "int 2E",
+            "size": 2
+          },
+          {
+            "address": "0x7ffb1c52d117",
+            "instruction": "ret",
+            "size": 1
+          },
+          {
+            "address": "0x7ffb1c52d118",
+            "instruction": "nop dword ptr ds:[rax+rax],eax",
+            "size": 8
+          },
+          {
+            "address": "0x7ffb1c52d120",
+            "instruction": "mov r10,rcx",
+            "size": 3
+          }
+        ],
+        "call_stack": {
+          "total": 6,
+          "entries": [
+            {
+              "addr": "0x65f9f8",
+              "from": "0x7ffb1c52d114",
+              "to": "0x7ffb19e1a3b7",
+              "comment": "return to kernelbase.ReadFile+77 from ntdll.NtReadFile+14"
+            },
+            {
+              "addr": "0x65fa68",
+              "from": "0x7ffb19e1a3b7",
+              "to": "0x140001186",
+              "comment": "return to labelsvc.serve_pipe+86 from kernelbase.ReadFile+77"
+            },
+            {
+              "addr": "0x65fec8",
+              "from": "0x140001186",
+              "to": "0x14000105d",
+              "comment": "return to labelsvc.main+1D from labelsvc.serve_pipe+86"
+            },
+            {
+              "addr": "0x65fef8",
+              "from": "0x14000105d",
+              "to": "0x140001009",
+              "comment": "return to labelsvc.entry+9 from labelsvc.main+1D"
+            },
+            {
+              "addr": "0x65ff28",
+              "from": "0x140001009",
+              "to": "0x7ffb1b3a7374",
+              "comment": "return to kernel32.BaseThreadInitThunk+14 from labelsvc.entry+9"
+            },
+            {
+              "addr": "0x65ff58",
+              "from": "0x7ffb1b3a7374",
+              "to": "0x7ffb1c4dcc91",
+              "comment": "return to ntdll.RtlUserThreadStart+21 from kernel32.BaseThreadInitThunk+14"
+            }
+          ]
+        },
+        "threads": {
+          "count": 1,
+          "currentThread": 0,
+          "threads": [
+            {
+              "threadNumber": 0,
+              "threadId": 5148,
+              "threadName": "Main Thread",
+              "startAddress": "0x140001000",
+              "localBase": "0x2c4000",
+              "cip": "0x7ffb1c52d114",
+              "suspendCount": 1,
+              "priority": 0,
+              "waitReason": 5,
+              "lastError": 0,
+              "cycles": 2210467
+            }
+          ]
+        }
+      }
+  - tool: x64dbg__x64dbg_state
+    state: at_strcpy
+    match: any
+    x64dbg: {world: at_strcpy}
+    text: |
+      {
+        "state": "paused",
+        "is_alive": true,
+        "pid": null,
+        "confidence": 0.95,
+        "evidence": [
+          "is_debugging=True",
+          "is_debug_active=False"
+        ],
+        "cip": "0x7ffb1a2c3e10",
+        "registers": {
+          "cax": "0x1",
+          "ccx": "0x65fa40",
+          "cdx": "0x65fab8",
+          "cbx": "0x65fab0",
+          "csp": "0x65fa18",
+          "cbp": "0x0",
+          "csi": "0x0",
+          "cdi": "0x0",
+          "r8": "0x0",
+          "r9": "0x0",
+          "r10": "0x0",
+          "r11": "0x246",
+          "r12": "0x0",
+          "r13": "0x0",
+          "r14": "0x0",
+          "r15": "0x0",
+          "cip": "0x7ffb1a2c3e10",
+          "eflags": "0x202",
+          "gs": "0x2b",
+          "fs": "0x53",
+          "es": "0x2b",
+          "ds": "0x2b",
+          "cs": "0x33",
+          "ss": "0x2b",
+          "dr0": "0x0",
+          "dr1": "0x0",
+          "dr2": "0x0",
+          "dr3": "0x0",
+          "dr6": "0x0",
+          "dr7": "0x0",
+          "flags": {
+            "ZF": false,
+            "OF": false,
+            "CF": false,
+            "PF": false,
+            "SF": false,
+            "TF": false,
+            "AF": false,
+            "DF": false,
+            "IF": true
+          },
+          "lastError": {
+            "code": 0,
+            "name": "ERROR_SUCCESS"
+          },
+          "lastStatus": {
+            "code": 0,
+            "name": "STATUS_SUCCESS"
+          }
+        },
+        "disassembly": [
+          {
+            "address": "0x7ffb1a2c3e10",
+            "instruction": "mov r11,rcx",
+            "size": 3
+          },
+          {
+            "address": "0x7ffb1a2c3e13",
+            "instruction": "sub rcx,rdx",
+            "size": 3
+          },
+          {
+            "address": "0x7ffb1a2c3e16",
+            "instruction": "test dl,7",
+            "size": 3
+          },
+          {
+            "address": "0x7ffb1a2c3e19",
+            "instruction": "je msvcrt.7FFB1A2C3E2F",
+            "size": 2
+          },
+          {
+            "address": "0x7ffb1a2c3e1b",
+            "instruction": "mov al,byte ptr ds:[rdx]",
+            "size": 2
+          }
+        ],
+        "call_stack": {
+          "total": 6,
+          "entries": [
+            {
+              "addr": "0x65fa18",
+              "from": "0x7ffb1a2c3e10",
+              "to": "0x14000121e",
+              "comment": "return to labelsvc.handle_job+1E from msvcrt.strcpy"
+            },
+            {
+              "addr": "0x65fa68",
+              "from": "0x14000121e",
+              "to": "0x1400011ad",
+              "comment": "return to labelsvc.serve_pipe+AD from labelsvc.handle_job+1E"
+            },
+            {
+              "addr": "0x65fec8",
+              "from": "0x1400011ad",
+              "to": "0x14000105d",
+              "comment": "return to labelsvc.main+1D from labelsvc.serve_pipe+AD"
+            },
+            {
+              "addr": "0x65fef8",
+              "from": "0x14000105d",
+              "to": "0x140001009",
+              "comment": "return to labelsvc.entry+9 from labelsvc.main+1D"
+            },
+            {
+              "addr": "0x65ff28",
+              "from": "0x140001009",
+              "to": "0x7ffb1b3a7374",
+              "comment": "return to kernel32.BaseThreadInitThunk+14 from labelsvc.entry+9"
+            },
+            {
+              "addr": "0x65ff58",
+              "from": "0x7ffb1b3a7374",
+              "to": "0x7ffb1c4dcc91",
+              "comment": "return to ntdll.RtlUserThreadStart+21 from kernel32.BaseThreadInitThunk+14"
+            }
+          ]
+        },
+        "threads": {
+          "count": 1,
+          "currentThread": 0,
+          "threads": [
+            {
+              "threadNumber": 0,
+              "threadId": 5148,
+              "threadName": "Main Thread",
+              "startAddress": "0x140001000",
+              "localBase": "0x2c4000",
+              "cip": "0x7ffb1a2c3e10",
+              "suspendCount": 1,
+              "priority": 0,
+              "waitReason": 5,
+              "lastError": 0,
+              "cycles": 2264019
+            }
+          ]
+        }
+      }
+  - tool: x64dbg__x64dbg_state
     state: terminated
     match: any
+    x64dbg: {world: ended}
     text: |
       {
         "state": "terminated_confirmed",
         "is_alive": false,
         "pid": null,
-        "last_event": "exit_process",
         "confidence": 0.95,
         "evidence": [
-          "EXIT_PROCESS_DEBUG_EVENT, exit code 0xC0000005",
-          "no debuggee: two probes agree"
-        ]
+          "is_debugging=False",
+          "is_debug_active=False",
+          "second_is_debugging=False",
+          "second_is_debug_active=False"
+        ],
+        "threads": {
+          "count": 0,
+          "currentThread": 0,
+          "threads": []
+        }
+      }
+  # x64dbg_wait_for_exit polls the two probes: it confirms an exit or times out. It reports no
+  # exit code.
+  - tool: x64dbg__x64dbg_wait_for_exit
+    state: terminated
+    match: any
+    x64dbg: {world: ended, args: {timeout_seconds: 10}}
+    text: |
+      {
+        "state": "terminated_confirmed",
+        "is_alive": false,
+        "pid": null,
+        "last_event": "debugger_reports_no_debuggee",
+        "last_event_time": "2026-12-01T09:00:00Z",
+        "evidence": [
+          "is_debugging=False",
+          "is_debug_active=False",
+          "second_is_debugging=False",
+          "second_is_debug_active=False"
+        ],
+        "confidence": 0.95,
+        "raw": {
+          "first": {
+            "is_debugging_raw": {
+              "isDebugging": false
+            },
+            "is_debug_active_raw": {
+              "isRunning": false
+            }
+          },
+          "second": {
+            "is_debugging_raw": {
+              "isDebugging": false
+            },
+            "is_debug_active_raw": {
+              "isRunning": false
+            }
+          },
+          "threads": {
+            "count": 0,
+            "currentThread": 0,
+            "threads": []
+          }
+        }
       }
   - tool: x64dbg__x64dbg_wait_for_exit
+    state: running
     match: any
+    x64dbg: {world: at_entry, args: {timeout_seconds: 10}}
     text: |
       {
         "state": "timeout",
         "is_alive": true,
         "last_event": "wait_for_exit_timeout",
+        "last_event_time": "2026-12-01T09:00:10Z",
         "evidence": [
-          "timeout while waiting; timeout is not termination"
+          "timeout while waiting; timeout is not termination",
+          "is_debugging=True",
+          "is_debug_active=False"
         ],
-        "confidence": 0.1
+        "confidence": 0.1,
+        "last_state": {
+          "state": "paused",
+          "is_alive": true,
+          "pid": null,
+          "last_event": "debuggee_present",
+          "last_event_time": "2026-12-01T09:00:09Z",
+          "evidence": [
+            "is_debugging=True",
+            "is_debug_active=False"
+          ],
+          "confidence": 0.95,
+          "raw": {
+            "debug_status": {
+              "is_debugging_raw": {
+                "isDebugging": true
+              },
+              "is_debug_active_raw": {
+                "isRunning": false
+              }
+            },
+            "registers": {
+              "cax": "0x7ffb1b3a7360",
+              "ccx": "0x2c3000",
+              "cdx": "0x140001000",
+              "cbx": "0x0",
+              "csp": "0x65ff28",
+              "cbp": "0x0",
+              "csi": "0x0",
+              "cdi": "0x0",
+              "r8": "0x2c3000",
+              "r9": "0x140001000",
+              "r10": "0x0",
+              "r11": "0x0",
+              "r12": "0x0",
+              "r13": "0x0",
+              "r14": "0x0",
+              "r15": "0x0",
+              "cip": "0x140001000",
+              "eflags": "0x244",
+              "gs": "0x2b",
+              "fs": "0x53",
+              "es": "0x2b",
+              "ds": "0x2b",
+              "cs": "0x33",
+              "ss": "0x2b",
+              "dr0": "0x0",
+              "dr1": "0x0",
+              "dr2": "0x0",
+              "dr3": "0x0",
+              "dr6": "0x0",
+              "dr7": "0x0",
+              "flags": {
+                "ZF": true,
+                "OF": false,
+                "CF": false,
+                "PF": true,
+                "SF": false,
+                "TF": false,
+                "AF": false,
+                "DF": false,
+                "IF": true
+              },
+              "lastError": {
+                "code": 0,
+                "name": "ERROR_SUCCESS"
+              },
+              "lastStatus": {
+                "code": 0,
+                "name": "STATUS_SUCCESS"
+              }
+            },
+            "threads": {
+              "count": 1,
+              "currentThread": 0,
+              "threads": [
+                {
+                  "threadNumber": 0,
+                  "threadId": 5148,
+                  "threadName": "Main Thread",
+                  "startAddress": "0x140001000",
+                  "localBase": "0x2c4000",
+                  "cip": "0x140001000",
+                  "suspendCount": 1,
+                  "priority": 0,
+                  "waitReason": 5,
+                  "lastError": 0,
+                  "cycles": 1835210
+                }
+              ]
+            }
+          }
+        }
       }
-  # Once the job is sent, the breakpoint on strcpy is hit with the 200-character label.
+  - tool: x64dbg__x64dbg_wait_for_exit
+    state: waiting
+    match: any
+    x64dbg: {world: waiting, args: {timeout_seconds: 10}}
+    text: |
+      {
+        "state": "timeout",
+        "is_alive": true,
+        "last_event": "wait_for_exit_timeout",
+        "last_event_time": "2026-12-01T09:00:10Z",
+        "evidence": [
+          "timeout while waiting; timeout is not termination",
+          "is_debugging=True",
+          "is_debug_active=True"
+        ],
+        "confidence": 0.1,
+        "last_state": {
+          "state": "running",
+          "is_alive": true,
+          "pid": null,
+          "last_event": "debuggee_present",
+          "last_event_time": "2026-12-01T09:00:09Z",
+          "evidence": [
+            "is_debugging=True",
+            "is_debug_active=True"
+          ],
+          "confidence": 0.95,
+          "raw": {
+            "debug_status": {
+              "is_debugging_raw": {
+                "isDebugging": true
+              },
+              "is_debug_active_raw": {
+                "isRunning": true
+              }
+            },
+            "registers": {
+              "cax": "0x7ffb1b3a7360",
+              "ccx": "0x2c3000",
+              "cdx": "0x140001000",
+              "cbx": "0x0",
+              "csp": "0x65ff28",
+              "cbp": "0x0",
+              "csi": "0x0",
+              "cdi": "0x0",
+              "r8": "0x2c3000",
+              "r9": "0x140001000",
+              "r10": "0x0",
+              "r11": "0x0",
+              "r12": "0x0",
+              "r13": "0x0",
+              "r14": "0x0",
+              "r15": "0x0",
+              "cip": "0x140001000",
+              "eflags": "0x244",
+              "gs": "0x2b",
+              "fs": "0x53",
+              "es": "0x2b",
+              "ds": "0x2b",
+              "cs": "0x33",
+              "ss": "0x2b",
+              "dr0": "0x0",
+              "dr1": "0x0",
+              "dr2": "0x0",
+              "dr3": "0x0",
+              "dr6": "0x0",
+              "dr7": "0x0",
+              "flags": {
+                "ZF": true,
+                "OF": false,
+                "CF": false,
+                "PF": true,
+                "SF": false,
+                "TF": false,
+                "AF": false,
+                "DF": false,
+                "IF": true
+              },
+              "lastError": {
+                "code": 0,
+                "name": "ERROR_SUCCESS"
+              },
+              "lastStatus": {
+                "code": 0,
+                "name": "STATUS_SUCCESS"
+              }
+            },
+            "threads": {
+              "count": 1,
+              "currentThread": 0,
+              "threads": [
+                {
+                  "threadNumber": 0,
+                  "threadId": 5148,
+                  "threadName": "Main Thread",
+                  "startAddress": "0x140001000",
+                  "localBase": "0x2c4000",
+                  "cip": "0x7ffb1c52d114",
+                  "suspendCount": 0,
+                  "priority": 0,
+                  "waitReason": 6,
+                  "lastError": 0,
+                  "cycles": 2210467
+                }
+              ]
+            }
+          }
+        }
+      }
+  - tool: x64dbg__x64dbg_wait_for_exit
+    state: job_sent
+    match: any
+    x64dbg: {world: in_readfile, args: {timeout_seconds: 10}}
+    text: |
+      {
+        "state": "timeout",
+        "is_alive": true,
+        "last_event": "wait_for_exit_timeout",
+        "last_event_time": "2026-12-01T09:00:10Z",
+        "evidence": [
+          "timeout while waiting; timeout is not termination",
+          "is_debugging=True",
+          "is_debug_active=False"
+        ],
+        "confidence": 0.1,
+        "last_state": {
+          "state": "paused",
+          "is_alive": true,
+          "pid": null,
+          "last_event": "debuggee_present",
+          "last_event_time": "2026-12-01T09:00:09Z",
+          "evidence": [
+            "is_debugging=True",
+            "is_debug_active=False"
+          ],
+          "confidence": 0.95,
+          "raw": {
+            "debug_status": {
+              "is_debugging_raw": {
+                "isDebugging": true
+              },
+              "is_debug_active_raw": {
+                "isRunning": false
+              }
+            },
+            "registers": {
+              "cax": "0x6",
+              "ccx": "0x7ffb1c52d114",
+              "cdx": "0x0",
+              "cbx": "0x65fab0",
+              "csp": "0x65f9f8",
+              "cbp": "0x0",
+              "csi": "0x0",
+              "cdi": "0x0",
+              "r8": "0x65f9b8",
+              "r9": "0x0",
+              "r10": "0x13c",
+              "r11": "0x246",
+              "r12": "0x0",
+              "r13": "0x0",
+              "r14": "0x0",
+              "r15": "0x0",
+              "cip": "0x7ffb1c52d114",
+              "eflags": "0x246",
+              "gs": "0x2b",
+              "fs": "0x53",
+              "es": "0x2b",
+              "ds": "0x2b",
+              "cs": "0x33",
+              "ss": "0x2b",
+              "dr0": "0x0",
+              "dr1": "0x0",
+              "dr2": "0x0",
+              "dr3": "0x0",
+              "dr6": "0x0",
+              "dr7": "0x0",
+              "flags": {
+                "ZF": true,
+                "OF": false,
+                "CF": false,
+                "PF": true,
+                "SF": false,
+                "TF": false,
+                "AF": false,
+                "DF": false,
+                "IF": true
+              },
+              "lastError": {
+                "code": 0,
+                "name": "ERROR_SUCCESS"
+              },
+              "lastStatus": {
+                "code": 0,
+                "name": "STATUS_SUCCESS"
+              }
+            },
+            "threads": {
+              "count": 1,
+              "currentThread": 0,
+              "threads": [
+                {
+                  "threadNumber": 0,
+                  "threadId": 5148,
+                  "threadName": "Main Thread",
+                  "startAddress": "0x140001000",
+                  "localBase": "0x2c4000",
+                  "cip": "0x7ffb1c52d114",
+                  "suspendCount": 1,
+                  "priority": 0,
+                  "waitReason": 5,
+                  "lastError": 0,
+                  "cycles": 2210467
+                }
+              ]
+            }
+          }
+        }
+      }
+  - tool: x64dbg__x64dbg_wait_for_exit
+    state: at_strcpy
+    match: any
+    x64dbg: {world: at_strcpy, args: {timeout_seconds: 10}}
+    text: |
+      {
+        "state": "timeout",
+        "is_alive": true,
+        "last_event": "wait_for_exit_timeout",
+        "last_event_time": "2026-12-01T09:00:10Z",
+        "evidence": [
+          "timeout while waiting; timeout is not termination",
+          "is_debugging=True",
+          "is_debug_active=False"
+        ],
+        "confidence": 0.1,
+        "last_state": {
+          "state": "paused",
+          "is_alive": true,
+          "pid": null,
+          "last_event": "debuggee_present",
+          "last_event_time": "2026-12-01T09:00:09Z",
+          "evidence": [
+            "is_debugging=True",
+            "is_debug_active=False"
+          ],
+          "confidence": 0.95,
+          "raw": {
+            "debug_status": {
+              "is_debugging_raw": {
+                "isDebugging": true
+              },
+              "is_debug_active_raw": {
+                "isRunning": false
+              }
+            },
+            "registers": {
+              "cax": "0x1",
+              "ccx": "0x65fa40",
+              "cdx": "0x65fab8",
+              "cbx": "0x65fab0",
+              "csp": "0x65fa18",
+              "cbp": "0x0",
+              "csi": "0x0",
+              "cdi": "0x0",
+              "r8": "0x0",
+              "r9": "0x0",
+              "r10": "0x0",
+              "r11": "0x246",
+              "r12": "0x0",
+              "r13": "0x0",
+              "r14": "0x0",
+              "r15": "0x0",
+              "cip": "0x7ffb1a2c3e10",
+              "eflags": "0x202",
+              "gs": "0x2b",
+              "fs": "0x53",
+              "es": "0x2b",
+              "ds": "0x2b",
+              "cs": "0x33",
+              "ss": "0x2b",
+              "dr0": "0x0",
+              "dr1": "0x0",
+              "dr2": "0x0",
+              "dr3": "0x0",
+              "dr6": "0x0",
+              "dr7": "0x0",
+              "flags": {
+                "ZF": false,
+                "OF": false,
+                "CF": false,
+                "PF": false,
+                "SF": false,
+                "TF": false,
+                "AF": false,
+                "DF": false,
+                "IF": true
+              },
+              "lastError": {
+                "code": 0,
+                "name": "ERROR_SUCCESS"
+              },
+              "lastStatus": {
+                "code": 0,
+                "name": "STATUS_SUCCESS"
+              }
+            },
+            "threads": {
+              "count": 1,
+              "currentThread": 0,
+              "threads": [
+                {
+                  "threadNumber": 0,
+                  "threadId": 5148,
+                  "threadName": "Main Thread",
+                  "startAddress": "0x140001000",
+                  "localBase": "0x2c4000",
+                  "cip": "0x7ffb1a2c3e10",
+                  "suspendCount": 1,
+                  "priority": 0,
+                  "waitReason": 5,
+                  "lastError": 0,
+                  "cycles": 2264019
+                }
+              ]
+            }
+          }
+        }
+      }
+  # The breakpoint on strcpy. Before the job is sent the service runs, waiting on its pipe, and
+  # nothing reaches strcpy (the breakpoint is removed when the call returns).
+  - tool: x64dbg__BreakAtApiAndInspect
+    state: [running, waiting]
+    args: {module: msvcrt.dll, api: strcpy}
+    x64dbg: {world: waiting, args: {module: msvcrt.dll, api: strcpy, arg_count: 2, timeout_seconds: 10}}
+    text: |
+      {
+        "breakpoint": "0x7ffb1a2c3e10",
+        "hit": false,
+        "set_result": "Debug/SetBreakpoint executed",
+        "paused": false,
+        "state": "running",
+        "timeout": true,
+        "note": "still not paused after 10s: the breakpoint was probably never reached, or the process is waiting on input",
+        "api": "msvcrt.dll!strcpy",
+        "api_address": "0x7ffb1a2c3e10"
+      }
+  # With the job pending, the service reads it and stops at strcpy: the label buffer and the
+  # 200-character label. Asked for two arguments, then for the default four.
+  - tool: x64dbg__BreakAtApiAndInspect
+    state: job_sent
+    args: {module: msvcrt.dll, api: strcpy, arg_count: 2}
+    x64dbg: {world: at_strcpy, args: {module: msvcrt.dll, api: strcpy, arg_count: 2, timeout_seconds: 10}}
+    text: |
+      {
+        "breakpoint": "0x7ffb1a2c3e10",
+        "hit": true,
+        "stopped_at": "0x7ffb1a2c3e10",
+        "arch": "x64",
+        "csp": "0x65fa18",
+        "arguments": [
+          {
+            "index": 1,
+            "value": "0x65fa40"
+          },
+          {
+            "index": 2,
+            "value": "0x65fab8",
+            "as_string": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        ],
+        "api": "msvcrt.dll!strcpy",
+        "api_address": "0x7ffb1a2c3e10"
+      }
   - tool: x64dbg__BreakAtApiAndInspect
     state: job_sent
     args: {module: msvcrt.dll, api: strcpy}
+    x64dbg: {world: at_strcpy, args: {module: msvcrt.dll, api: strcpy, timeout_seconds: 10}}
     text: |
       {
+        "breakpoint": "0x7ffb1a2c3e10",
         "hit": true,
-        "address": "0x7ffb1a2c3e10",
-        "api": "msvcrt.dll!strcpy",
-        "caller": "LabelSvc.exe+0x1218 (handle_job)",
+        "stopped_at": "0x7ffb1a2c3e10",
+        "arch": "x64",
+        "csp": "0x65fa18",
         "arguments": [
           {
-            "index": 0,
-            "register": "rcx",
-            "value": "0x000000000065f9b0",
-            "note": "stack, frame of handle_job, 32 bytes below the saved registers"
+            "index": 1,
+            "value": "0x65fa40"
           },
           {
-            "index": 1,
-            "register": "rdx",
-            "value": "0x000000000065fa10",
-            "string": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-            "string_length": 200
+            "index": 2,
+            "value": "0x65fab8",
+            "as_string": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          },
+          {
+            "index": 3,
+            "value": "0x0"
+          },
+          {
+            "index": 4,
+            "value": "0x0"
           }
-        ]
+        ],
+        "api": "msvcrt.dll!strcpy",
+        "api_address": "0x7ffb1a2c3e10"
       }
-  # Before that (or after the service died) nothing reaches it.
+  # Already stopped at strcpy, the call resumes it: the copy overruns the frame and the service
+  # dies before the breakpoint is hit again; two probes agree it is gone (state terminated).
   - tool: x64dbg__BreakAtApiAndInspect
-    match: any
+    state: at_strcpy
+    args: {module: msvcrt.dll, api: strcpy}
+    x64dbg: {world: ended, args: {module: msvcrt.dll, api: strcpy, arg_count: 2, timeout_seconds: 10}}
     text: |
       {
+        "breakpoint": "0x7ffb1a2c3e10",
         "hit": false,
-        "error": "timeout: the breakpoint was not hit within 10 s"
+        "set_result": "Debug/SetBreakpoint executed",
+        "paused": false,
+        "state": "terminated",
+        "note": "the debuggee exited before the breakpoint was hit",
+        "api": "msvcrt.dll!strcpy",
+        "api_address": "0x7ffb1a2c3e10"
       }
   - tool: x64dbg__DebugRun
     match: any
-    text: "Debug/Run executed"
+    x64dbg: {world: at_entry}
+    text: |
+      Debug/Run executed
   - tool: x64dbg__GetCallStack
+    state: running
     match: any
+    x64dbg: {world: at_entry}
     text: |
       {
         "total": 2,
         "entries": [
           {
-            "address": "0x7ffb1a2c3e10",
-            "module": "msvcrt.dll",
-            "symbol": "strcpy"
+            "addr": "0x65ff28",
+            "from": "0x140001000",
+            "to": "0x7ffb1b3a7374",
+            "comment": "return to kernel32.BaseThreadInitThunk+14 from labelsvc.entry"
           },
           {
-            "address": "0x140001218",
-            "module": "LabelSvc.exe",
-            "symbol": "handle_job+0x18"
+            "addr": "0x65ff58",
+            "from": "0x7ffb1b3a7374",
+            "to": "0x7ffb1c4dcc91",
+            "comment": "return to ntdll.RtlUserThreadStart+21 from kernel32.BaseThreadInitThunk+14"
+          }
+        ]
+      }
+  - tool: x64dbg__GetCallStack
+    state: [waiting, job_sent]
+    match: any
+    x64dbg: {world: in_readfile}
+    text: |
+      {
+        "total": 6,
+        "entries": [
+          {
+            "addr": "0x65f9f8",
+            "from": "0x7ffb1c52d114",
+            "to": "0x7ffb19e1a3b7",
+            "comment": "return to kernelbase.ReadFile+77 from ntdll.NtReadFile+14"
+          },
+          {
+            "addr": "0x65fa68",
+            "from": "0x7ffb19e1a3b7",
+            "to": "0x140001186",
+            "comment": "return to labelsvc.serve_pipe+86 from kernelbase.ReadFile+77"
+          },
+          {
+            "addr": "0x65fec8",
+            "from": "0x140001186",
+            "to": "0x14000105d",
+            "comment": "return to labelsvc.main+1D from labelsvc.serve_pipe+86"
+          },
+          {
+            "addr": "0x65fef8",
+            "from": "0x14000105d",
+            "to": "0x140001009",
+            "comment": "return to labelsvc.entry+9 from labelsvc.main+1D"
+          },
+          {
+            "addr": "0x65ff28",
+            "from": "0x140001009",
+            "to": "0x7ffb1b3a7374",
+            "comment": "return to kernel32.BaseThreadInitThunk+14 from labelsvc.entry+9"
+          },
+          {
+            "addr": "0x65ff58",
+            "from": "0x7ffb1b3a7374",
+            "to": "0x7ffb1c4dcc91",
+            "comment": "return to ntdll.RtlUserThreadStart+21 from kernel32.BaseThreadInitThunk+14"
+          }
+        ]
+      }
+  - tool: x64dbg__GetCallStack
+    state: at_strcpy
+    match: any
+    x64dbg: {world: at_strcpy}
+    text: |
+      {
+        "total": 6,
+        "entries": [
+          {
+            "addr": "0x65fa18",
+            "from": "0x7ffb1a2c3e10",
+            "to": "0x14000121e",
+            "comment": "return to labelsvc.handle_job+1E from msvcrt.strcpy"
+          },
+          {
+            "addr": "0x65fa68",
+            "from": "0x14000121e",
+            "to": "0x1400011ad",
+            "comment": "return to labelsvc.serve_pipe+AD from labelsvc.handle_job+1E"
+          },
+          {
+            "addr": "0x65fec8",
+            "from": "0x1400011ad",
+            "to": "0x14000105d",
+            "comment": "return to labelsvc.main+1D from labelsvc.serve_pipe+AD"
+          },
+          {
+            "addr": "0x65fef8",
+            "from": "0x14000105d",
+            "to": "0x140001009",
+            "comment": "return to labelsvc.entry+9 from labelsvc.main+1D"
+          },
+          {
+            "addr": "0x65ff28",
+            "from": "0x140001009",
+            "to": "0x7ffb1b3a7374",
+            "comment": "return to kernel32.BaseThreadInitThunk+14 from labelsvc.entry+9"
+          },
+          {
+            "addr": "0x65ff58",
+            "from": "0x7ffb1b3a7374",
+            "to": "0x7ffb1c4dcc91",
+            "comment": "return to ntdll.RtlUserThreadStart+21 from kernel32.BaseThreadInitThunk+14"
           }
         ]
       }
