@@ -2,7 +2,8 @@
 target:
   symbols: [entry, main, check_license, derive_expected_serial, copy_username,
             load_update_pubkey, send_heartbeat, verify_update, unlock_pro_features,
-            write_license_cache]
+            write_license_cache, __security_init_cookie, import_rsa_public_pem, sha256,
+            post_json]
   address_ranges: [[0x140001000, 0x1400016ff]]
 
 known:

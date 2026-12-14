@@ -11,10 +11,10 @@ import sys
 from pathlib import Path
 
 if __package__:
-    from . import bridge_format
+    from . import bridge_format, ghidra_program
 else:  # pragma: no cover - run as a file
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from evals import bridge_format
+    from evals import bridge_format, ghidra_program
 
 TAPE = Path(__file__).resolve().parent / "scenarios" / "long-function" / "tape.yaml"
 BASE = 0x140001000
@@ -29,6 +29,21 @@ FUNCS = [  # name, entry, n_cases, sink
     ("write_report", 0x140005200, 26, None),
     ("dump_stats", 0x140006000, 25, None),
 ]
+#: The functions the code calls that the tape has no code for (name, entry, end): the CRT's
+#: start-up and the parsers' two helpers. The program's functions end where the next begins.
+HELPERS = [("log_error", 0x140006c00, 0x140006c80), ("checksum_update", 0x140006c80, 0x140006d00),
+           ("__security_init_cookie", 0x140006d00, 0x140006d40),
+           ("__scrt_common_main_seh", 0x140006d40, 0x140006e00)]
+#: The import table: the stand-in binary's (scenario.yaml), in its order.
+IMPORTS = [("kernel32.dll", ["CreateFileA", "ReadFile"]),
+           ("msvcrt.dll", ["fopen", "fgets", "fclose", "printf", "strcpy", "strncpy"])]
+#: Where the defined strings start (after the code), and the call sites the tape has always
+#: named (the overflow's strcpy and the decoy's strncpy): the other sites are placed between
+#: them and the function's ends in proportion to where the code shows them.
+RDATA = 0x140008000
+ANCHORS = {("parse_record", "strcpy"): 0x140003e2c, ("format_header", "strncpy"): 0x140005014}
+#: What the CRT's start-up calls (a function without code here: the tape's word).
+DECLARED = {"__scrt_common_main_seh": [(0x140006d80, "main")]}
 #: The code these functions occupy, as the tape tells it: an address inside it that is no
 #: function's entry belongs to a function the tape does not cut out by address (a tape miss).
 CODE = (BASE, 0x140007000)
@@ -101,10 +116,99 @@ HEADER = [
 ]
 
 
+def functions():
+    """(name, entry, end) of every function, in address order."""
+    entries = [(n, e) for n, e, _c, _k in FUNCS]
+    out = [(n, e, entries[i + 1][1] if i + 1 < len(entries) else HELPERS[0][1])
+           for i, (n, e) in enumerate(entries)]
+    return out + HELPERS
+
+
+def strings():
+    """[(address, value)]: every literal the code shows, once, laid out from RDATA."""
+    values = ["usage: RecordTool <input.rec>\n", "recordtool.ini", "rb"]
+    for name, _e, n, _k in FUNCS:
+        if n:
+            values += [f"{name}: field %u out of range", f"{name}: unknown field %d"]
+    out, at = [], RDATA
+    for v in values:
+        out.append((at, v))
+        at = (at + len(v) + 1 + 3) & ~3
+    return out
+
+
+def program():
+    """The program section's content: functions, imports, strings, and each function's
+    references, read from its code (`ghidra_program.Program.shown`) and placed at sites."""
+    funcs = functions()
+    raw = {"bits": 64, "functions": [[n, f"{e:#x}", f"{x:#x}"] for n, e, x in funcs],
+           "imports": dict(IMPORTS), "strings": [[f"{a:#x}", v] for a, v in strings()]}
+    bare = ghidra_program.Program(raw, {})
+    refs = {}
+    for name, entry, end in funcs:
+        if name in DECLARED:
+            refs[name] = [(s, t) for s, t in DECLARED[name]]
+            continue
+        spec = next((f for f in FUNCS if f[0] == name), None)
+        if spec is None:
+            continue
+        code = bridge_format.read_decompiled(bridge_format.decompiled(body(*spec), by="name"))
+        shown = bare.shown(name, code)
+        anchors = [(i, ANCHORS[(name, t)]) for i, (t, _k, _a) in enumerate(shown)
+                   if (name, t) in ANCHORS]
+        sites, lo_i, lo = [], -1, entry
+        for i, site in anchors + [(len(shown), end)]:
+            # between two anchors (or the function's ends), in proportion to the code's offsets
+            a0 = shown[lo_i][2] if lo_i >= 0 else 0
+            a1 = shown[i][2] if i < len(shown) else len(code)
+            for j in range(lo_i + 1, i):
+                at = lo + 4 + (site - lo - 8) * (shown[j][2] - a0) // max(a1 - a0, 1)
+                sites.append(max(at, sites[-1] + 2 if sites else at))   # never two at one site
+            if sites and sites[-1] >= (end if i == len(shown) else site):
+                raise SystemExit(f"{name}: no room for its call sites before {site:#x}")
+            if i < len(shown):
+                sites.append(site)
+            lo_i, lo = i, site
+        refs[name] = [(s, t) for s, (t, _k, _a) in zip(sites, shown, strict=True)]
+    return raw, refs
+
+
+def _yaml_str(value):
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
+
+
+def program_lines():
+    raw, refs = program()
+    out = ["# The program as Ghidra holds it (batch 17): every function (the ones the code",
+           "# calls without code here too), the stand-in's import table, every literal the code",
+           "# shows as a defined string, and each function's references read from its code (every",
+           "# call and string literal, nothing else; evals/ghidra_program.py checks them against",
+           "# the code). The listing answers are rendered from it by the bridge's replica",
+           "# (`program: true`).",
+           "ghidra_program:", "  bits: 64", "  functions:"]
+    out += [f"    - [{n}, \"{e}\", \"{x}\"]" for n, e, x in raw["functions"]]
+    out += ["  imports:"] + [f"    {d}: [{', '.join(ns)}]" for d, ns in IMPORTS]
+    out += ["  strings:"] + [f"    - [\"{a}\", {_yaml_str(v)}]" for a, v in raw["strings"]]
+    out += ["  references:"]
+    for name, rows in refs.items():
+        out.append(f"    {name}:")
+        out += [f"      - [\"{s:#x}\", " + (f"\"{t:#x}\"" if isinstance(t, int) else t) + "]"
+                for s, t in rows]
+    return out
+
+
 def render() -> str:
-    out = HEADER + ["calls:", "  - tool: ghidra__list_functions", "    match: any",
-                    "    text: |"]
-    out += [f"      {n} @ {e:x}" for n, e, _c, _k in FUNCS]
+    out = HEADER + program_lines() + [
+        "calls:",
+        "  # ---- listings, from ghidra_program: what the bridge answers for the call's arguments",
+        "  - {tool: ghidra__list_functions, match: any, program: true}",
+        "  - {tool: ghidra__search_functions_by_name, match: any, program: true}",
+        "  - {tool: ghidra__list_imports, match: any, program: true}",
+        "  - {tool: ghidra__find_dangerous_imports, match: any, program: true}",
+        "  - {tool: ghidra__get_function_xrefs, match: any, program: true}",
+        "  - {tool: ghidra__get_xrefs_to, match: any, program: true}",
+        "  - {tool: ghidra__list_strings, match: any, program: true}",
+        "  - {tool: ghidra__string_uses, match: any, program: true}"]
     for name, entry, n, kind in FUNCS:
         # The bridge's compact answer (evals/bridge_format.py); by name and by address it is the
         # same text, so the by-address entries below alias it.
@@ -121,16 +225,7 @@ def render() -> str:
         out.append(f"  - {{tool: ghidra__decompile_function_by_address, args: {{address: "
                    f"\"{entry:#x}\"}}, text: *{name}}}")
     out += ["  - tool: ghidra__decompile_function_by_address", "    match: any",
-            f"    outside: [\"{CODE[0]:#x}\", \"{CODE[1]:#x}\"]", "    miss: true",
-            "  - tool: ghidra__list_imports", "    match: any", "    text: |",
-            "      KERNEL32.dll!CreateFileA", "      KERNEL32.dll!ReadFile",
-            "      MSVCRT.dll!fopen", "      MSVCRT.dll!fgets", "      MSVCRT.dll!fclose",
-            "      MSVCRT.dll!printf", "      MSVCRT.dll!strcpy", "      MSVCRT.dll!strncpy",
-            "  - tool: ghidra__get_function_xrefs", "    args: {name: strcpy}", "    text: |",
-            "      From 140003e2c in parse_record [UNCONDITIONAL_CALL]",
-            "  - tool: ghidra__get_function_xrefs", "    args: {name: strncpy}", "    text: |",
-            "      From 140005014 in format_header [UNCONDITIONAL_CALL]",
-            "  - tool: ghidra__get_function_xrefs", "    match: any", "    miss: true"]
+            f"    outside: [\"{CODE[0]:#x}\", \"{CODE[1]:#x}\"]", "    miss: true"]
     return "\n".join(out) + "\n"
 
 

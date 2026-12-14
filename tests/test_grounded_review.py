@@ -387,6 +387,23 @@ def test_a_ghidra_answer_that_starts_like_a_miss_but_lists_a_site_still_grounds(
     assert c["ok"] is True, c
 
 
+def test_an_import_listings_external_numbers_are_not_addresses(pe):
+    """The bundled bridge lists imports as `name -> EXTERNAL:<8 hex>` (batch 17: the real shape,
+    servers/bridge_mcp_ghidra.py): the number orders the import in Ghidra's EXTERNAL space, it is
+    no address of the image. A big import table numbers past 0x1000, so read as hex words its
+    lines would "mention" small RVAs and file offsets of the claim."""
+    text = "\n".join(f"imp{i} -> EXTERNAL:{i:08x}" for i in range(1, 0x1100, 0x100))
+    text += "\nstrcpy -> EXTERNAL:00001044"
+    rec = _rec("E-0001", "ghidra", "ghidra__list_imports", text, location={})
+    facts = g.record_facts(rec[1], _ctx(pe))
+    assert "strcpy" in facts.words
+    assert not facts.hexes & {0x1044, 0x1041, 0x1001}, sorted(facts.hexes)[:5]
+    # A real address next to one is still read: `ram:` is an address space, EXTERNAL is not.
+    rec = _rec("E-0002", "ghidra", "ghidra__get_xrefs_to",
+               "From ram:140001044 in main [UNCONDITIONAL_CALL] EXTERNAL:00001044", location={})
+    assert g.record_facts(rec[1], _ctx(pe)).hexes == {0x140001044}
+
+
 def test_a_runtime_record_whose_first_line_reads_like_a_miss_keeps_its_facts(pe):
     """The debuggee controls what an x64dbg log prints: a first line that reads like a Ghidra
     miss must not strip the record of the crash it reports."""

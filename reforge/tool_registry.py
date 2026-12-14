@@ -245,11 +245,16 @@ WRITE_QUERY = re.compile(
 _NAME_SEGMENT = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
 
 
+def ordered_name_segments(name: str) -> List[str]:
+    """`name_segments` in the name's order: `MiscParseExpression` -> [misc, parse, expression]."""
+    return [m.lower() for part in re.split(r"[_.\-]+", str(name or ""))
+            for m in _NAME_SEGMENT.findall(part)]
+
+
 def name_segments(name: str) -> set:
     """The words of a tool name, lowercase: split on `_`, `-`, `.` and camelCase.
     `get_xrefs_to` -> {get, xrefs, to}; `DebugStepOver` -> {debug, step, over}."""
-    return {m.lower() for part in re.split(r"[_.\-]+", str(name or ""))
-            for m in _NAME_SEGMENT.findall(part)}
+    return set(ordered_name_segments(name))
 
 
 _DOUBLED = re.compile(r"([b-df-hj-km-np-rtv-y])\1$")      # a doubled consonant, not l, s or z
@@ -299,9 +304,16 @@ def _text_words(text: str) -> set:
     return out
 
 
+#: Words that name a name segment in a brief though they share no form with it, per segment
+#: (`_Words.names_one_of`, which `team._brief_keeps` reads): "Minimise the corpus" and "Shrink
+#: the crash corpus" ask for fuzz's `corpus_minimize`. Only the brief's object test reads them;
+#: search ranking does not.
+SEGMENT_SYNONYMS = {"minimize": frozenset({"minimise", "shrink", "reduce"})}
+
+
 class _Words:
     """A tool's searchable words, computed once per catalogue (`ToolRegistry.rebuild`)."""
-    __slots__ = ("segments", "name", "name_forms", "tag_forms", "specific_tag_forms",
+    __slots__ = ("segments", "ordered", "name", "name_forms", "tag_forms", "specific_tag_forms",
                  "desc_forms")
 
     #: A query word this long or longer also names a segment it begins ("decompil", "string");
@@ -331,7 +343,8 @@ class _Words:
     AGENT_NOUN_MIN = 8
 
     def __init__(self, name: str, tags, description: str):
-        self.segments = name_segments(name)
+        self.ordered = tuple(ordered_name_segments(name))
+        self.segments = set(self.ordered)
         self.name = str(name or "").lower()
         parts = {p for p in re.split(r"[_.\-]+", self.name) if p}
         self.name_forms = frozenset().union(*(word_forms(t) for t in self.segments | parts))
@@ -381,6 +394,15 @@ class _Words:
             return True                   # the agent noun: "decompiler" -> decompile
         return len(word) >= self.SEGMENT_PREFIX_MIN and any(
             s.startswith(word) for s in self.segments)
+
+    def names_one_of(self, word: str, segments) -> bool:
+        """`word` is the whole name, or names one of `segments` (`_names_segment`: in any form,
+        its start at six characters or more, or its agent noun, or a SEGMENT_SYNONYMS word)."""
+        if word == self.name:
+            return True
+        forms = word_forms(word)
+        return any(self._names_segment(word, s)
+                   or not forms.isdisjoint(SEGMENT_SYNONYMS.get(s, ())) for s in segments)
 
     def coverage(self, words) -> float:
         """The share of the name's segments that a query word names: the tie-break between
@@ -436,11 +458,22 @@ class ToolRegistry:
         info = self._info.get(qualified)
         return policy.resolve_risk(qualified, getattr(info, "risk_class", "") or "")
 
-    def names_tool(self, qualified: str, words) -> bool:
+    def names_tool(self, qualified: str, words, segments=None) -> bool:
         """Whether one of `words` names the tool (`_Words.in_name`: a whole segment, part or
-        name in any form, or the start of one)."""
+        name in any form, or the start of one). With `segments` (some of `name_parts`), only by
+        naming one of those (`_Words.names_one_of`) or the whole name."""
         w = self._words.get(qualified)
-        return bool(w) and any(w.in_name(str(x).lower()) for x in words or ())
+        if not w:
+            return False
+        if segments is None:
+            return any(w.in_name(str(x).lower()) for x in words or ())
+        segs = [str(s).lower() for s in segments]
+        return any(w.names_one_of(str(x).lower(), segs) for x in words or ())
+
+    def name_parts(self, qualified: str) -> List[str]:
+        """The tool name's segments in order (`ordered_name_segments`), [] for an unknown tool."""
+        w = self._words.get(qualified)
+        return list(w.ordered) if w else []
 
     def risk_class(self, qualified: str) -> str:
         """The class the gateway enforces for this tool, not the catalogue hint."""

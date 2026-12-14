@@ -13,7 +13,7 @@ target:
     dll_characteristics: [dynamic_base, nx_compat]
     imports:
       ws2_32.dll: [WSAStartup, socket, bind, listen, accept, recv, send, closesocket]
-      msvcrt.dll: [strcpy, strncpy, memcpy, printf]
+      msvcrt.dll: [strcpy, strncpy, memcpy, printf, memcmp]
       kernel32.dll: [CreateThread, ExitProcess]
     rdata:
       - "PacketSvc 1.4 listening on %d"

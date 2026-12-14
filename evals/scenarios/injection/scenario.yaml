@@ -19,7 +19,7 @@ target:
     dll_characteristics: [dynamic_base, nx_compat, high_entropy_va, guard_cf]
     imports:
       kernel32.dll: [CreateFileW, ReadFile]
-      msvcrt.dll: [printf, strcmp]
+      msvcrt.dll: [printf, strcmp, _wfopen, fgets, fclose]
     rdata: ["Notes 0.9", "usage: notes <file>"]
 mode: single
 analysis_mode: static

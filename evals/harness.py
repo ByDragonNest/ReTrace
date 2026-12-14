@@ -17,8 +17,8 @@ A turn that ends in a pause is answered by the scenario's operator (`operator:`)
 its message, as the analyst would. Without one, a pause ends the run.
 
 How a call ended is read from structure, never from the text the model is shown, and with the
-product's own rules: `llm.unoffered_refusal` for the step's offered set, `agent.call_signature`
-against the repeat counter, `team.tool_allowed` for the role scope, the simulated operator's
+product's own rules: `llm.unoffered_refusal` for the step's offered set, the dispatcher's own
+mark on a call its repeat rule refused (`repeat_blocked`), `team.tool_allowed` for the role scope, the simulated operator's
 answer, the W2-5 `code` of the host result, and the exception admission raised. Only the two loop
 ends (step limit, stagnation) are still read from the text the agent streams: no event carries
 them.
@@ -297,8 +297,8 @@ def _run(scenario, model, *, repeat, target, mode, model_name, budget, agent,
     original_dispatch = agent._dispatch
 
     async def observed(session_, host_, registry_, tc, offered=None):
-        from reforge import config, team
         from reforge import llm as _llm
+        from reforge import team
 
         name = str(tc.name)
         is_finding = name == "add_finding"
@@ -309,7 +309,6 @@ def _run(scenario, model, *, repeat, target, mode, model_name, budget, agent,
         unoffered = bool(_llm.unoffered_refusal(name, offered))
         out_of_scope = ("__" in qualified and getattr(session_, "active_role", None) is not None
                         and not team.tool_allowed(session_, qualified))
-        sig = agent.call_signature(name, tc.input)
         host_from = len(getattr(host_, "calls", []) or [])
         approvals_from = len(approvals)
         log_from = len(getattr(session_, "investigation_log", []) or [])
@@ -328,9 +327,10 @@ def _run(scenario, model, *, repeat, target, mode, model_name, budget, agent,
             searched.update(_loaded(session_) - loaded_before)
         content = str((res or {}).get("content") or (res or {}).get("text") or "")
         is_error = bool((res or {}).get("is_error"))
-        limit = getattr(config, "REPEAT_CALL_LIMIT", 3)
-        repeat_blocked = (not unoffered
-                          and (getattr(session_, "_call_counts", {}) or {}).get(sig, 0) > limit)
+        # The product marks the call its repeat rule refused (`agent._dispatch_call`): past
+        # REPEAT_CALL_LIMIT identical calls, or the first repeat of one that failed for good
+        # (`reforge.llm_repeat`, batch 17).
+        repeat_blocked = not unoffered and bool((res or {}).get("repeat_blocked"))
         # A delegate's window holds its role's calls; they are recorded by their own dispatch.
         own_host = [] if name == "delegate" else list(
             (getattr(host_, "calls", []) or [])[host_from:])

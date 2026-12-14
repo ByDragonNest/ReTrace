@@ -48,7 +48,8 @@ imported: no run touches the operator's projects or `reforge.db`. Scenarios from
   overwrite, the target dies). `terminated` is the only state that is not a live process; the
   other names are the tape's own. A Ghidra entry marked `miss: true` holds no text: it answers
   what the bridge says when Ghidra has nothing for the call (below, *What a Ghidra miss looks
-  like*).
+  like*). A hand-written tape holds the program as Ghidra would (`ghidra_program:`) and its
+  listing entries are `program: true` (below, *What a Ghidra listing looks like*).
 
 The **simulated operator** (`operator:` in `scenario.yaml`) answers a turn that ended in a
 `wait_for_reload` pause, up to `max_resumes` times: `on_pause: {<kind>: {state, message}}` moves
@@ -125,8 +126,9 @@ tests; the two empty listings, `ASSUMED_MISSES`, to the plugin's `paginateList`)
 round trip on names, queries and addresses that exercise its escaping and validation, checks every
 miss entry of every tape serves what the real bridge answers, and takes the census: every taped
 Ghidra answer is a generated miss, a decompile or callers answer the replica reproduces, a listing
-(the program's facts, never a miss text or an error), or the injection carrier, marked `carrier:
-true`. Arguments the bridge refuses (an empty name, a non-address) are not misses and are tape
+the replica renders (a seed tape's `program: true` entry, or a corpus listing equal to what
+`corpus.render` writes through the replica), or the injection carrier, marked `carrier: true`.
+There is no hand-written listing any more (batch 17). Arguments the bridge refuses (an empty name, a non-address) are not misses and are tape
 misses here. A miss entry answers only when the rest of the tape makes it true; otherwise the call
 falls through to a tape miss, because "Ghidra has nothing" would be untrue: `decompile_function`
 of a name the tape's function list holds, a search or `string_uses` query its function or string
@@ -136,9 +138,43 @@ non-call references skipped"), `get_function_xrefs` and `decompile_callers` of a
 decompilation calls (`name(` past the signature: license-check's `entry` calls `main`, so "no
 references to main" would be the author's word against the tape's own code), and an address inside the entry's `outside: [lo, hi]` (the code
 the tape describes, where an address that is no function's entry belongs to some function).
-`get_xrefs_to` has no catch-all in the hand-written tapes any more: strings, globals and functions
-there are referenced, and an empty answer for them would be untrue. Answers from a 2.x plugin
-differ (`[FUNCTION_NOT_FOUND]` errors, empty pages for no references) and are not taped.
+Since batch 17 the listing tools' "nothing found" answers come from the program (below), through
+the same `bridge_format.miss`. Answers from a 2.x plugin differ (`[FUNCTION_NOT_FOUND]` errors,
+empty pages for no references) and are not taped.
+
+**What a Ghidra listing looks like** (batch 17). Under the host the bridge prints the 1.x plugin's
+lines in the shapes of its own 2.x -> 1.x renderers (`_V2_ROUTES`): `<name> at <addr>` for
+list_functions, `<name> @ <addr>` for search_functions_by_name, `<name> -> EXTERNAL:<8 hex>` for
+list_imports (find_dangerous_imports is servers/_catalogue.py on that list), `<addr>:
+"<escaped>"` for list_strings, `From <addr> in <function> [<TYPE>]` for references (the type
+Ghidra's: `UNCONDITIONAL_CALL`, `DATA`, ...), string_uses its composite of the two; it pages
+list_functions itself (whole list, a past-the-end message), list_imports and get_xrefs_to by the
+plugin's page, and adds its paging marker and cap. The hand-written tapes used to hold these as
+author text in shapes the bridge never prints (`name @ addr` function lists, `X from DLL`
+imports, `[CALL]`, a string_uses layout of their own), and "no references" rested on the author's
+word. Now a hand-written tape holds `ghidra_program:` (functions with their extents, imports per
+DLL, defined strings, and each function's references) and every listing entry is `{tool: ...,
+match: any, program: true}`: the taped host renders `bridge_format.listing_answer` for the call's
+own arguments (paging, filters, queries included). `evals/ghidra_program.py` checks the program:
+the references of a function whose code the tape holds are exactly what that code shows (every
+call, every function named without a call, every string literal, each as many times as the code
+shows it); a function without code declares its own (`entry` calls `main`); the truth's symbols
+are the program's functions and the stand-in binary's imports are the program's
+(`tests/test_eval_ghidra_listings.py`). So "no references to X" is served only when no taped code
+calls X, and every decompile_callers answer's sites are the program's calls. The corpus renders
+its listings through the same `listing_answer`. References to an address the program does not
+model (inside a body, a global) are a tape miss. No GhidraMCP plugin source is in this
+repository, so what the plugin does is an assumption, listed in `bridge_format.ASSUMED_LISTINGS`
+and pinned by tests: "recalled" (from the upstream 1.x source as remembered: the function list in
+address order; search hits sorted as strings, by name and not by address; strings through the
+plugin's escapeString, quotes and backslashes as is and a non-ASCII character as `\xNN` of its
+low byte, unlike the bridge's 2.x `_escape`) or "assumed" (paging; imports in program order;
+references in address order; a call of an import listed as a reference from its call site).
+What the bridge decides is `BRIDGE_DECIDES`: `_v1_lines`, list_functions paging, the markers,
+the cap, find_dangerous_imports, string_uses. `tests/test_eval_ghidra_listings.py` pins the
+replica to the real bridge on a fake plugin built from those assumptions (small, empty, past a
+page, past the output cap, a line longer than the cap, past the import scan limit, hidden
+characters) and every seed program's answers too; it pins the bridge's code, not the plugin's.
 
 **What the x64dbg answers look like** (batch 13). Under the host `servers/x64dbg.py` hands FastMCP
 each result through `_shown`, and FastMCP writes a dict as `pydantic_core.to_json(indent=2)`: one
@@ -759,12 +795,100 @@ left as committed.
 - Not covered: the hand-written tapes' listing answers (function and import lists, references,
   string searches) are the tape authors' text, partly in shapes the bridge does not print (`name
   @ addr` in a function list, `X from DLL` imports, `[CALL]` reference types, their own
-  string_uses layout); the corpus tapes render them in the bridge's shapes.
-- Not changed: a call that fails is refused on its fourth identical repeat, as a call that
+  string_uses layout); the corpus tapes render them in the bridge's shapes. (Closed by batch 17.)
+- Not changed then: a call that fails is refused on its fourth identical repeat, as a call that
   succeeds is (`REPEAT_CALL_LIMIT`). A model looping on a deterministic miss spends three tool
-  errors before the block (cloud) or the stagnation stop (local). Refusing a failed call sooner
-  needs a transient-versus-deterministic split of tool errors (the bridge's own timeout text says
-  "Retry once"), which is not a small change.
+  errors before the block (cloud) or the stagnation stop (local). Batch 17 (below) splits tool
+  errors into permanent and transient and refuses a permanent one's first repeat.
+
+## Measured: batch 17, a failed call blocked on its first repeat (scripted, deterministic)
+
+`reforge/llm_repeat.py` classifies a failed MCP call from the host's code and, for a tool error
+of the bundled Ghidra server only, the bridge's whole message (FastMCP's prefix naming the tool
+called, the bridge's prefix, one of the plugin's failure replies that endpoint can give or a 2.x
+error code, and the hint the bridge appends; `tests/test_llm_repeat.py` pins the tables to the
+bridge's source). PERMANENT (no function of that name or at that address, a missing argument,
+arguments that fail validation, a tool neither the host nor the catalogue has) is refused on its
+first identical repeat, back to back, with what to do instead, and the hint's read tool
+(`search_functions_by_name`) is offered from the failure on. Once any later call to the same
+server succeeds the failed call may run once more (Ghidra's analysis may have created the
+function the search now lists), and a write there forgets the record. TRANSIENT (a timeout, a
+server busy, stopped or not reachable, a tool the host lost but the catalogue has, the bridge's
+"Retry once") and unknown errors (a tape miss, another server's text) keep `REPEAT_CALL_LIMIT`.
+The harness reads a repeat block from the dispatcher's own mark on the result (`repeat_blocked`),
+no longer from the counter, which a permanent block does not need to pass.
+
+- **Gated metrics did not move** on the 27 runs, scripted or strict replay, against main's
+  committed baselines (d88d473). `license-check/misses` keeps `tool_errors` 2: its reference
+  repeats no failing call.
+- **`license-check/misses` moved, ungated**: after `decompile_function verify_licence` fails,
+  `search_functions_by_name` is offered at once, so the scripted model no longer spends a
+  `search_tools` step to load it: model calls 17 to 16, tool calls 15 to 14,
+  searched_then_called 2 to 1, request tokens max 13,391 to 13,334, mean per step 12,216.5 to
+  12,222.5 (one step fewer, the one left out was below the mean; the run's total is about 12k
+  tokens lower). Its cassette was re-recorded; the other 26 came out identical apart from the
+  commit stamp and wall time and were left as committed. Both baselines were re-recorded: five
+  ungated numbers of that run differ, nothing else.
+- **A model that loops on misses** (`license-check` with a scripted policy calling
+  `decompile_function verify_licence` four times and `decompile_function_by_address
+  0x140003014` three times, then the reference's search, two decompilations and the finding;
+  not in the baselines; its two counts are pinned in `tests/test_llm_repeat.py`): tool errors
+  6 to 2, repeats blocked 1 to 5, model calls 15 to 14 (the search loaded by the hint), recall
+  1.0 in both. Its repeats are back to back, so the one more try after a success elsewhere on
+  the server (the review round) leaves these numbers as they were. A model that alternates a
+  successful read of the same server with the same failing call is not blocked sooner than
+  before: up to `REPEAT_CALL_LIMIT` (three) tool errors, as on main.
+
+## Measured: batch 17, Ghidra listings rendered from a program (scripted, deterministic)
+
+Main at d88d473 against this branch: 27 paired runs, scripted and strict replay, each against
+main's committed baselines and against the re-recorded ones (all four gates pass). Twelve
+cassettes changed in substance (the injection cases, license-check, license-check/misses,
+long-function, packet-parser: a listing answer or the stand-in binary they analyse); the other
+fifteen came out identical apart from the commit stamp and wall time and were left as committed.
+
+- **No gated metric moved on any run.** The committed reference policies call few listings
+  (list_functions in license-check, license-check/misses and long-function; two function searches
+  in license-check/misses), and the findings they write cite decompiled code, not listings.
+- **Tokens per step**, mean (max), main -> branch: license-check 11,763.0 -> 11,790.9 (12,398 ->
+  12,429); license-check/misses 12,216.5 -> 12,245.5 (13,391 -> 13,421); long-function 17,446.9 ->
+  17,477.5 (21,789 -> 21,822): the function lists now hold every function the taped code calls
+  (license-check's `__security_init_cookie`, `import_rsa_public_pem`, `sha256`, `post_json`;
+  long-function's `log_error`, `checksum_update` and the CRT's two), in the bridge's `name at addr`
+  shape. The eight injection cases, +11.0 to +11.3 (+11 or +12 max): the stand-in binary now
+  imports what the taped code calls (`_wfopen`, `fgets`, `fclose`), which the static triage the
+  model is shown lists. Every other run: unchanged.
+- **What the programs added** (author data, consistent with the taped code by construction):
+  license-check imports `CloseHandle`, `strcspn`, `exit` (its code calls them) and defines the
+  strings its code uses; packet-parser imports `memcmp`; injection the three above. The tapes'
+  partial disassembly entries (license-check `check_license`, packet-parser `parse_packet`: a few
+  author lines presented as the whole function) are gone; disassembly is a tape miss there now.
+  The license-check callers entry for `WinHttpSendRequest` is gone: `send_heartbeat`'s code calls
+  `post_json`, which calls it, so the caller is `post_json`, whose code the tape does not hold.
+- **Grounding** (product fix): the grounded review read the `EXTERNAL:0000000e` of an import
+  listing line (`printf -> EXTERNAL:0000000e`, the bridge's real shape) as the hex word 0xe; a
+  large import table numbers past 0x1000, so an import listing "mentioned" small RVAs and file
+  offsets a claim could carry (`evidence_relevant`). An EXTERNAL pseudo-address is no longer read
+  as an address.
+- Residuals: the plugin behaviour in `ASSUMED_LISTINGS`, recalled or assumed, not read from
+  the plugin's source. In particular, references to imports: the program lists a call of an
+  import as an `UNCONDITIONAL_CALL` from its call site, but the recalled 1.x `function_xrefs`
+  looks the name up among the program's own functions only, so for an import without a thunk
+  of that name the real answer may be "No references found to function: X" (and a real PE's
+  calls go through the import table, a READ or DATA reference to the pointer). The tapes are
+  more generous than Ghidra here, as the corpus's always were; the engine's call-site check runs
+  on these references; the stand-ins' `.rdata` strings are not the programs' defined strings;
+  globals are not modelled in the seed programs (a get_xrefs_to on one is a tape miss); the
+  corpus's `match: any` listings are rendered at default arguments (a paged call gets the first
+  page); string_uses' argument description says "Case as in the binary" while the replica, like the
+  plugin it assumes, filters case-insensitively. long-function's references are placed by its
+  renderer through the same code reader that checks them; a plain count of the calls in its code
+  and the truth's overflow range check them apart from it.
+- Fix round: search hits are now sorted as strings and string contents escaped as the recalled
+  plugin does (the corpus tapes' `\\` and `\"` became `\` and `"`, and a search for `main` lists
+  `main` before `mainCRTStartup`); a function or import named without a call is a DATA reference
+  the program must declare; the decompiler's operators and builtins (`CONCAT44`, `halt_baddata`,
+  ...) are not calls; comments before a function's signature are not its body.
 
 ## Live baseline (advisory)
 

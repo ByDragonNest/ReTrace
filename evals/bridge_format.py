@@ -30,6 +30,16 @@ its failure and hint tables read from its source), a failure raised as a ToolErr
 FastMCP (`tool_error`), anything else the tool's ordinary answer (`listing`). A tape entry
 `miss: true` is served through it; `tests/test_eval_ghidra_misses.py` pins it to the real bridge
 through a real MCP round trip.
+
+Listings (batch 17): `listing_answer(tool, args, world)` is what ReTrace's host reads of the
+bridge's list_functions, search_functions_by_name, list_imports, find_dangerous_imports,
+list_strings, string_uses, get_function_xrefs and get_xrefs_to when the plugin holds `world`'s
+program: the plugin's lines in the shapes of the bridge's own 2.x -> 1.x renderers (`<name> at
+<addr>`, `<name> @ <addr>`, `<name> -> EXTERNAL:<8 hex>`, `<addr>: "<escaped>"`, `From <addr> in
+<function> [<TYPE>]`), the bridge's paging, marker, cap, catalogue and composite on top. What the
+replica assumes of the plugin that nothing here states is `ASSUMED_LISTINGS`.
+`tests/test_eval_ghidra_listings.py` pins it to the real bridge on a fake plugin holding the same
+program.
 """
 from __future__ import annotations
 
@@ -512,6 +522,423 @@ def miss(tool: str, args: Mapping[str, Any], *, skipped: int = 0) -> Tuple[str, 
     return listing(_v1_lines(reply)), False
 
 
+# --------------------------------------------------------------------------- listings (batch 17)
+#: The tools whose answers are listings of the program's facts (functions, imports, strings,
+#: references), rendered by `listing_answer` from a world of structured facts.
+LISTING_TOOLS = ("ghidra__list_functions", "ghidra__list_imports", "ghidra__list_strings",
+                 "ghidra__search_functions_by_name", "ghidra__get_function_xrefs",
+                 "ghidra__get_xrefs_to", "ghidra__find_dangerous_imports",
+                 "ghidra__string_uses")
+#: The bridge function behind each listing tool (its defaults are read from its signature).
+_LISTING_FUNCTION = {t: t.split("__", 1)[1] for t in LISTING_TOOLS}
+#: The arguments of each listing tool with defaults, as the bridge declares them.
+_LISTING_ARGS = {
+    "ghidra__list_functions": ("offset", "limit"),
+    "ghidra__list_imports": ("offset", "limit"),
+    "ghidra__list_strings": ("offset", "limit", "filter"),
+    "ghidra__search_functions_by_name": ("offset", "limit"),
+    "ghidra__get_function_xrefs": ("offset", "limit"),
+    "ghidra__get_xrefs_to": ("offset", "limit"),
+    "ghidra__find_dangerous_imports": (),
+    "ghidra__string_uses": ("limit", "offset"),
+}
+#: What the replica assumes of the GhidraMCP 1.x plugin's listings. No plugin source is in this
+#: repository: "recalled" marks behaviour taken from the upstream plugin's source as remembered
+#: (GhidraMCPPlugin.java 1.x), "assumed" behaviour nothing states. Each is pinned by a test, so
+#: changing one is a visible change. The bridge's own part is `BRIDGE_DECIDES`.
+ASSUMED_LISTINGS = {
+    "paging": "assumed: a page is lines[offset:offset + limit], joined with newlines; past the "
+              "end, ''",
+    "list_functions": "recalled: every function (getFunctions(true)), in address order, as "
+                      "`<name> at <entry>` lines; the whole list, never paged by the plugin",
+    "searchFunctions": "recalled: a case-insensitive substring of the name; the matching "
+                       "`<name> @ <entry>` lines sorted as strings (Collections.sort: by name, "
+                       "then address), not in address order; none: \"No functions matching 'q'\"",
+    "strings": "recalled: defined strings in address order, `<address>: \"<value>\"`, the value "
+               "through the plugin's escapeString (printable ASCII kept as is, quotes and "
+               "backslashes included; \\n \\r \\t; any other character \\xNN of its low "
+               "byte), not the bridge's 2.x `_escape`; `filter` a case-insensitive substring of "
+               "the value",
+    "imports": "assumed: the external symbols in the program's order; a PE's at EXTERNAL:<8 hex "
+               "digits>, `<name> -> <address>`",
+    "references": "assumed: in the order of the referring address; `From <address> in "
+                  "<function> [<TYPE>]`",
+    "references_to_imports": "assumed against the recalled plugin: a call of an import is a "
+                             "reference from its call site, so function_xrefs of an import "
+                             "lists the calls. The recalled 1.x function_xrefs looks the name up "
+                             "among the program's own functions only (getFunctions(true)): for "
+                             "an import without a thunk of that name the real answer may be "
+                             "\"No references found to function: X\", and a real PE's calls go "
+                             "through the import table (a READ/DATA reference to the pointer)",
+}
+#: What the bridge decides, not the plugin (servers/bridge_mcp_ghidra.py, read by the tests that
+#: run it): the plugin's lines are passed through `_v1_lines` (hidden characters made visible);
+#: list_functions is paged by the bridge (a past-the-end message, a marker with the total);
+#: list_imports and get_xrefs_to get a marker without a total when a page is full; every
+#: `_listing` keeps whole lines below OUTPUT_CAP - 300 and cuts one longer line; the shapes of
+#: the 2.x renderers; find_dangerous_imports (servers/_catalogue.py on the import list);
+#: string_uses' composite, its "(no xref)", its marker and its cap; search's empty query refused.
+BRIDGE_DECIDES = ("_v1_lines", "list_functions paging", "listing marker", "listing cap",
+                  "find_dangerous_imports", "string_uses composite", "empty search query")
+
+
+@lru_cache(maxsize=1)
+def listing_constants() -> dict[str, Any]:
+    """MAX_PAGE, IMPORT_SCAN_LIMIT and every listing tool's argument defaults, read from the
+    bridge's source."""
+    out = _constants(BRIDGE, ("MAX_PAGE", "IMPORT_SCAN_LIMIT"))
+    out["defaults"] = {tool: {arg: _default(BRIDGE, _LISTING_FUNCTION[tool], arg)
+                              for arg in args}
+                       for tool, args in _LISTING_ARGS.items()}
+    return out
+
+
+# ---- what the 1.x plugin writes. The shapes are the bridge's: its 2.x -> 1.x renderers
+# (`_V2_ROUTES`: "every tool returns the 1.x text shape either way"), its docstrings and its
+# module docstring's `String.format("From %s%s [%s]", ...)`; tests pin each to the renderer.
+def function_line(name: str, address: str) -> str:
+    """A `list_functions` line: `<name> at <address>`."""
+    return f"{name} at {address}"
+
+
+def search_line(name: str, address: str) -> str:
+    """A `searchFunctions` line: `<name> @ <address>`."""
+    return f"{name} @ {address}"
+
+
+def import_line(name: str, address: str) -> str:
+    """An `imports` line: `<name> -> <address>`."""
+    return f"{name} -> {address}"
+
+
+def escape(value: Any) -> str:
+    """A string's content as the bridge's 2.x renderer writes it (`_escape`): printable ASCII
+    kept, quotes and backslashes escaped, \\n \\r \\t, then `\\xNN` / `\\uNNNN` for the rest.
+    A 1.x plugin's lines carry its own escaping (`plugin_escape`)."""
+    out = []
+    for ch in str(value or ""):
+        code = ord(ch)
+        if ch == '"':
+            out.append('\\"')
+        elif ch == "\\":
+            out.append("\\\\")
+        elif 32 <= code < 127:
+            out.append(ch)
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif code < 256:
+            out.append(f"\\x{code:02x}")
+        else:
+            out.append(f"\\u{code:04x}")
+    return "".join(out)
+
+
+def plugin_escape(value: Any) -> str:
+    """A string's content as the 1.x plugin's escapeString writes it
+    (`ASSUMED_LISTINGS["strings"]`, recalled): printable ASCII as is (quotes and backslashes
+    too), \\n \\r \\t, any other character `\\xNN` of its low byte."""
+    out = []
+    for ch in str(value or ""):
+        code = ord(ch)
+        if 32 <= code < 127:
+            out.append(ch)
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        else:
+            out.append(f"\\x{code & 0xFF:02x}")
+    return "".join(out)
+
+
+def string_line(address: str, value: str) -> str:
+    """A 1.x `strings` line: `<address>: "<content>"`, the content through the plugin's
+    escapeString (the bridge's 2.x renderer has the same shape with `escape`)."""
+    return f'{address}: "{plugin_escape(value)}"'
+
+
+def ref_line(address: str, function: str, rtype: str) -> str:
+    """A reference line: `From <address> in <function> [<TYPE>]`, `From <address> [<TYPE>]`
+    when no function holds the referring address."""
+    return f"From {address}{' in ' + function if function else ''} [{rtype}]"
+
+
+def plugin_page(lines: Sequence[str], offset: int, limit: int) -> list[str]:
+    """The plugin's page of a list (`ASSUMED_LISTINGS["paging"]`)."""
+    return list(lines[offset:offset + limit]) if offset < len(lines) else []
+
+
+def _reply(lines: Sequence[str]) -> list[str]:
+    """The bridge's lines of a plugin reply made of `lines` (`safe_get`: split on newlines only,
+    every hidden character made visible)."""
+    return _v1_lines("\n".join(lines))
+
+
+# ---- the bridge
+def past_the_end(offset: int, total: int, unit: str) -> str:
+    """`_out.past_the_end`."""
+    return (f"(offset {int(offset)} is past the end: there are {int(total)} {unit}; "
+            "call again with a lower offset)")
+
+
+def out_more(start: int, shown: int, total: int | None, unit: str) -> str:
+    """`_out.more` with the bridge's call wording."""
+    start, shown = max(0, int(start)), max(0, int(shown))
+    if not shown:
+        if total is not None and start >= int(total):
+            return past_the_end(start, int(total), unit)
+        return (f"{constants()['MARKER']}no {unit} shown from offset {start}; call again with "
+                f"offset={start} and a lower limit)")
+    return _more(start, shown, total, unit)
+
+
+def cap(text: str, limit: int, hint: str) -> str:
+    """`_out.cap`: `text`, or its head and the truncation marker within `limit` characters."""
+    marker = constants()["MARKER"]
+    text = str(text)
+    if len(text) <= limit:
+        return text
+    hint = (hint or "ask for less").strip().rstrip(".")
+    width = len(str(len(text)))
+    room = limit - len(f"\n{marker}showing {'9' * width} of {len(text)} characters; {hint})")
+    if room <= 0:
+        return f"{marker}{len(text)} characters; {hint})"[:limit]
+    head = text[:room]
+    cut = head.rfind("\n")
+    if cut >= room * 3 // 4:
+        head = head[:cut]
+    return f"{head}\n{marker}showing {len(head)} of {len(text)} characters; {hint})"
+
+
+def bridge_page(lines: Sequence[str], offset: int, limit: int, unit: str, *,
+                whole: bool) -> list[str]:
+    """`_listing` on a 1.x plugin, after `safe_get`: `whole` (list_functions) the plugin sent
+    the whole list and the bridge pages it, knowing the total; else the plugin paged it and a
+    full page may have more. Whole lines below OUTPUT_CAP with room for the marker."""
+    cap_chars = constants()["OUTPUT_CAP"]
+    total: int | None = None
+    if whole:
+        total = len(lines)
+        if total and offset >= total:
+            return [past_the_end(offset, total, unit)]
+        lines = list(lines[offset:offset + limit])
+        more = offset + len(lines) < total
+    else:
+        more = len(lines) >= limit
+        lines = list(lines[:limit])
+    kept: list[str] = []
+    size = 0
+    for line in lines:
+        size += len(line) + 1
+        if size > cap_chars - 300:
+            more = True
+            if not kept:
+                kept.append(line[:cap_chars - 600] + "…")
+            break
+        kept.append(line)
+    if more:
+        kept.append(out_more(offset, len(kept), total, unit))
+    return kept
+
+
+#: The bridge's `_FROM_HEAD`, `_RTYPE`, `_STRING_ADDR` and `_MORE_NOTE` (a test pins each
+#: pattern to the bridge's).
+FROM_HEAD = re.compile(r"[ \t]*From[ \t]+((?:[A-Za-z_][A-Za-z0-9_]{0,31}:)?(?:0x)?"
+                       r"[0-9a-fA-F]{1,16})(?=[ \t]|$)")
+RTYPE = re.compile(r"[A-Za-z_]{1,40}")
+STRING_ADDR = re.compile(r"[ \t]*((?:[A-Za-z_][A-Za-z0-9_]{0,31}:)?(?:0x)?[0-9a-fA-F]{1,16}):[ \t]")
+MORE_NOTE = re.compile(r"\(more results: ([0-9]{1,12}|[^;]{0,20}) in all; call again with "
+                       r"offset=[0-9]{1,12}\)")
+
+
+def parse_ref_line(line: str) -> tuple[str, str, str] | None:
+    """The bridge's `parse_ref_line`: (address, function, type) of a `From ...` line, or None;
+    function "" when no function holds the reference, type "" when it cannot be read."""
+    m = FROM_HEAD.match(line or "")
+    if not m:
+        return None
+    rest = line[m.end():].rstrip(" \t")
+    rtype = ""
+    if rest.endswith("]"):
+        i = rest.rfind("[")
+        if i >= 0 and RTYPE.fullmatch(rest[i + 1:-1]):
+            rtype, rest = rest[i + 1:-1].upper(), rest[:i]
+    body = rest.strip(" \t")
+    func = body[3:].strip(" \t") if body[:3] in ("in ", "in\t") else ""
+    return m.group(1), func, rtype
+
+
+@lru_cache(maxsize=1)
+def catalogue():
+    """servers/_catalogue.py, which writes the bridge's find_dangerous_imports answer from the
+    sink catalogue: loaded by file (standard library only), the bridge's own code."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("_retrace_eval_catalogue",
+                                                  SERVERS / "_catalogue.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    if module.DEGRADED:
+        raise FormatError(f"the sink catalogue did not load: {module.DEGRADED}")
+    return module
+
+
+def _int_arg(tool: str, args: Mapping[str, Any], key: str, default: int, lo: int,
+             hi: int | None) -> int:
+    value = args.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int) or value < lo or (
+            hi is not None and value > hi):
+        raise FormatError(f"{tool}: `{key}` must be an integer in {lo}-{hi or 'any'}")
+    return value
+
+
+def listing_args(tool: str, args: Mapping[str, Any]) -> dict[str, Any]:
+    """The arguments of a listing call with the bridge's defaults, checked as FastMCP checks
+    them against the bridge's annotations (`Offset`, the page sizes, `Address`, the substring's
+    length). Plain `int` arguments are held to what a plugin page means (offset 0 or more, limit
+    1 or more): anything else is not replicated. FormatError for arguments the replica does not
+    answer (an argument error, not a listing)."""
+    if tool not in LISTING_TOOLS:
+        raise FormatError(f"{tool}: not a listing tool")
+    c = listing_constants()
+    d = c["defaults"][tool]
+    out: dict[str, Any] = {}
+    pages = {"ghidra__list_functions": c["MAX_PAGE"], "ghidra__list_imports": c["MAX_PAGE"],
+             "ghidra__get_xrefs_to": 500, "ghidra__string_uses": 100}
+    if "offset" in d:
+        out["offset"] = _int_arg(tool, args, "offset", d["offset"], 0,
+                                 10_000_000 if tool in pages else None)
+    if "limit" in d:
+        out["limit"] = _int_arg(tool, args, "limit", d["limit"], 1, pages.get(tool))
+    if tool == "ghidra__list_strings":
+        value = args.get("filter", d["filter"])
+        if value is not None and not isinstance(value, str):
+            raise FormatError(f"{tool}: `filter` must be a string")
+        out["filter"] = value
+    elif tool in ("ghidra__search_functions_by_name", "ghidra__get_function_xrefs"):
+        key = "query" if tool == "ghidra__search_functions_by_name" else "name"
+        value = args.get(key)
+        if not isinstance(value, str) or not value:
+            raise FormatError(f"{tool}: `{key}` must be a non-empty string")
+        out[key] = value
+    elif tool == "ghidra__get_xrefs_to":
+        value = args.get("address")
+        if (not isinstance(value, str) or len(value) > 64
+                or not failure_tables()["address"].match(value)):
+            raise FormatError(f"{tool}: not an address as the bridge takes one")
+        out["address"] = value
+    elif tool == "ghidra__string_uses":
+        value = args.get("substring")
+        if not isinstance(value, str) or not 1 <= len(value) <= 200:
+            raise FormatError(f"{tool}: `substring` must be 1-200 characters")
+        out["substring"] = value
+    return out
+
+
+def listing_answer(tool: str, args: Mapping[str, Any], world: Any) -> str:
+    """What ReTrace's host reads of the bundled bridge's listing `tool(args)` when a GhidraMCP 1.x
+    plugin holds `world`'s program. `world` answers, in the plugin's order:
+
+    * `functions()`: [(name, address)], every function;
+    * `imports()`: [(name, address)], the external symbols;
+    * `strings()`: [(address, value)], the defined strings, `value` unescaped;
+    * `references_to_name(name)`: [(address, function, type)], the references to the function
+      or import named `name` (empty when none, or when no function has that name);
+    * `references_to_address(address)`: the same for an address as the model sent it, or None
+      when the world does not model that address (FormatError: the answer is not known).
+
+    Addresses are text as Ghidra prints them. FormatError for arguments the replica does not
+    answer."""
+    a = listing_args(tool, args)
+    if tool == "ghidra__list_functions":
+        lines = _reply([function_line(n, ad) for n, ad in world.functions()])
+        return listing(bridge_page(lines, a["offset"], a["limit"], "functions", whole=True))
+    if tool == "ghidra__list_imports":
+        lines = _reply(plugin_page([import_line(n, ad) for n, ad in world.imports()],
+                                   a["offset"], a["limit"]))
+        return listing(bridge_page(lines, a["offset"], a["limit"], "imports", whole=False))
+    if tool == "ghidra__list_strings":
+        return listing(_reply(plugin_strings(world.strings(), a["offset"], a["limit"],
+                                             a["filter"] or None)))
+    if tool == "ghidra__search_functions_by_name":
+        q = a["query"]
+        hits = sorted(search_line(n, ad) for n, ad in world.functions()
+                      if q.lower() in n.lower())      # ASSUMED_LISTINGS["searchFunctions"]
+        if not hits:
+            return miss(tool, args)[0]             # the plugin's "No functions matching"
+        return listing(_reply(plugin_page(hits, a["offset"], a["limit"])))
+    if tool == "ghidra__get_function_xrefs":
+        refs = [ref_line(*r) for r in world.references_to_name(a["name"])]
+        if not refs:
+            return miss(tool, args)[0]             # "No references found to function: X"
+        return listing(_reply(plugin_page(refs, a["offset"], a["limit"])))
+    if tool == "ghidra__get_xrefs_to":
+        lines = _reply(plugin_page(_refs_at(world, a["address"]), a["offset"], a["limit"]))
+        return listing(bridge_page(lines, a["offset"], a["limit"], "references", whole=False))
+    if tool == "ghidra__find_dangerous_imports":
+        scan = listing_constants()["IMPORT_SCAN_LIMIT"]
+        every = [import_line(n, ad) for n, ad in world.imports()]
+        imports = _reply(plugin_page(every, 0, scan))
+        more = len(imports) >= scan and any(
+            x.strip() for x in _reply(plugin_page(every, scan, 1)))
+        return listing(catalogue().dangerous_import_lines(imports, scan, more))
+    return _string_uses(world, a["substring"], a["limit"], a["offset"])
+
+
+def plugin_strings(strings: Sequence[tuple[str, str]], offset: int, limit: int,
+                   filter_: str | None) -> list[str]:
+    """The plugin's `strings` page: the defined strings whose value holds `filter_`."""
+    lines = [string_line(ad, v) for ad, v in strings
+             if filter_ is None or filter_.lower() in str(v).lower()]
+    return plugin_page(lines, offset, limit)
+
+
+def _refs_at(world: Any, address: str) -> list[str]:
+    refs = world.references_to_address(address)
+    if refs is None:
+        raise FormatError(f"references to {address[:40]!r} are not modelled")
+    return [ref_line(*r) for r in refs]
+
+
+def _string_uses(world: Any, substring: str, limit: int, offset: int) -> str:
+    """`string_uses` on a 1.x plugin (its time budget never runs out here)."""
+    strings = _reply(plugin_strings(world.strings(), 0, 2000, substring))
+    listed_more = bool(strings) and MORE_NOTE.fullmatch(strings[-1]) is not None
+    if listed_more:
+        strings = strings[:-1]
+    out: list[str] = []
+    page = strings[offset:offset + limit]
+    done = 0
+    for line in page:
+        done += 1
+        m = STRING_ADDR.match(line)
+        if not m:
+            out.append(line)
+            continue
+        refs = [r for r in _reply(plugin_page(_refs_at(world, m.group(1)), 0, 20))
+                if parse_ref_line(r) is not None]
+        out.append(f"{line}\n    used at: {'; '.join(refs) if refs else '(no xref)'}")
+    complete = not listed_more and len(strings) < 2000
+    if offset + done < len(strings) or (not complete and page):
+        out.append(out_more(offset, done, len(strings) if complete else None,
+                            "matching strings"))
+    if not out and not strings:
+        return miss("ghidra__string_uses", {"substring": substring, "limit": limit,
+                                             "offset": offset})[0]
+    if not out:
+        return (f"No strings containing '{substring}'." if not strings else
+                f"No matching string at offset {offset}: there are {len(strings)}. Call again "
+                "with a lower offset.")
+    return cap("\n".join(out), constants()["OUTPUT_CAP"],
+               "lower `limit`, or refine `substring`")
+
+
 # --------------------------------------------------------------------------- tags
 class TagSource:
     """Separation tags from a seeded generator: the same seed draws the same tags in the same
@@ -643,25 +1070,26 @@ def retagged(args: Mapping[str, Any], text: str, tags: TagSource) -> str:
 
 
 def parse_xrefs(name: str, text: str) -> Tuple[List[Tuple[str, str]], int]:
-    """(call sites, skipped) decompile_callers keeps of `name` from `From <addr> in <func>
-    [<TYPE>]` reference lines: the sites in order, CALL/JUMP references only, not the function's
-    own thunk, the first site of each calling function; `skipped` counts the references it left
-    out as not a call or the own thunk (a repeated caller is not counted). For the hand-written
-    tapes, whose lines are this simple."""
+    """(call sites, skipped) decompile_callers keeps of `name` from the reference lines in
+    `text` (the bridge's loop over `parse_ref_line`): the sites in order, CALL/JUMP references
+    only, not the function's own thunk, the first site of each calling function (or address,
+    when no function holds it); `skipped` counts the references it left out as not a call or
+    the own thunk (a repeated caller is not counted)."""
     sites: List[Tuple[str, str]] = []
     skipped = 0
     seen = set()
-    for line in str(text).splitlines():
-        m = re.match(r"^From (\S+) in (\S+) \[([A-Z_]+)\]\s*$", line.strip())
-        if not m:
+    for line in _v1_lines(str(text)):
+        parsed = parse_ref_line(line)
+        if parsed is None:
             continue
-        addr, func, rtype = m.groups()
-        own_thunk = func.lstrip("_").lower() == name.strip().lstrip("_").lower()
+        addr, func, rtype = parsed
+        own_thunk = func and func.lstrip("_").lower() == name.strip().lstrip("_").lower()
         if ("CALL" not in rtype and "JUMP" not in rtype) or own_thunk:
             skipped += 1
             continue
-        if func in seen:
+        key = func or addr
+        if key in seen:
             continue
-        seen.add(func)
+        seen.add(key)
         sites.append((addr, func))
     return sites, skipped

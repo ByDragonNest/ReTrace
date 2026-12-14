@@ -1,5 +1,117 @@
 # Synthetic Ghidra output for LicenseClient.exe. The program exists only in this tape; the
-# binary the static baseline reads is a header-and-strings fixture (benchmarks/synth.py).
+# binary the static baseline reads is a header-and-strings fixture (benchmarks/synth.py) whose
+# import table is the program's.
+#
+# The program as Ghidra holds it (batch 17): its functions, imports, defined strings and the
+# references between them. The listing answers are not written by hand: an entry marked
+# `program: true` is answered by the bundled bridge's own formatting for the call's own arguments
+# (evals/bridge_format.py `listing_answer`, pinned to the real bridge), from this section
+# (evals/ghidra_program.py). The references of a function whose code this tape holds are checked
+# against that code: every call, every function named without a call (a pointer taken) and every
+# string literal it shows, nothing else; each site lies inside the function. So "no references to
+# X" is answered only when no code here calls X. The functions without code here
+# (__security_init_cookie, import_rsa_public_pem, sha256, post_json) are the ones that code calls;
+# post_json's one reference (WinHttpSendRequest) is this tape's word. Addresses are the author's.
+ghidra_program:
+  bits: 64
+  functions:
+    - [entry, "0x140001000", "0x140001040"]
+    - [main, "0x140001040", "0x140001120"]
+    - [check_license, "0x140001120", "0x140001200"]
+    - [derive_expected_serial, "0x140001200", "0x140001300"]
+    - [copy_username, "0x140001300", "0x140001380"]
+    - [load_update_pubkey, "0x140001380", "0x140001400"]
+    - [send_heartbeat, "0x140001400", "0x140001460"]
+    - [verify_update, "0x140001460", "0x140001500"]
+    - [unlock_pro_features, "0x140001500", "0x140001600"]
+    - [write_license_cache, "0x140001600", "0x140001640"]
+    - [__security_init_cookie, "0x140001640", "0x140001660"]
+    - [import_rsa_public_pem, "0x140001660", "0x140001680"]
+    - [sha256, "0x140001680", "0x1400016c0"]
+    - [post_json, "0x1400016c0", "0x140001700"]
+  imports:
+    kernel32.dll: [CreateFileW, ReadFile, WriteFile, GetVolumeInformationW, CloseHandle]
+    msvcrt.dll: [fgets, printf, strlen, strncpy, memcmp, strcspn, exit]
+    winhttp.dll: [WinHttpOpen, WinHttpConnect, WinHttpSendRequest]
+    bcrypt.dll: [BCryptVerifySignature]
+  strings:
+    - ["0x140003000", "LicenseClient 2.1\n"]
+    - ["0x140003014", "Enter serial: "]
+    - ["0x140003024", "Invalid serial\n"]
+    - ["0x140003034", "License activated\n"]
+    - ["0x140003048", "Pro features unlocked\n"]
+    - ["0x140003060", "https://telemetry.example.test/v1/heartbeat"]
+    - ["0x140003090", "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAu1SU1LfVLPHCozMxH2Mo\n-----END PUBLIC KEY-----\n"]
+    - ["0x140003110", "guest"]
+    - ["0x140003118", "\r\n"]
+    - ["0x14000311c", "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"]
+    - ["0x140003140", "{\"user\":\"%s\",\"pro\":%d}"]
+    - ["0x140003158", "LicenseClient/2.1"]
+    - ["0x14000317c", "telemetry.example.test"]
+    - ["0x1400031ac", "/v1/heartbeat"]
+    - ["0x1400031c8", "%APPDATA%\\LicenseClient\\license.dat"]
+    - ["0x140003210", "C:\\"]
+  references:
+    entry:
+      - ["0x140001006", __security_init_cookie]
+      - ["0x14000100c", "0x140003210"]
+      - ["0x140001014", GetVolumeInformationW]
+      - ["0x140001022", main]
+      - ["0x140001030", exit]
+    main:
+      - ["0x140001044", "0x140003000"]
+      - ["0x140001048", printf]
+      - ["0x140001054", "0x140003110"]
+      - ["0x140001060", copy_username]
+      - ["0x140001068", "0x140003014"]
+      - ["0x140001070", printf]
+      - ["0x140001078", fgets]
+      - ["0x140001082", "0x140003118"]
+      - ["0x14000108c", strcspn]
+      - ["0x140001098", check_license]
+      - ["0x1400010a0", unlock_pro_features]
+      - ["0x1400010b0", send_heartbeat]
+    check_license:
+      - ["0x14000112c", strlen]
+      - ["0x140001136", "0x140003024"]
+      - ["0x140001140", printf]
+      - ["0x140001150", derive_expected_serial]
+      - ["0x140001168", memcmp]
+      - ["0x140001178", write_license_cache]
+      - ["0x140001184", "0x140003034"]
+      - ["0x140001190", printf]
+      - ["0x140001198", "0x140003024"]
+      - ["0x1400011a0", printf]
+    derive_expected_serial:
+      - ["0x140001280", "0x14000311c"]
+    copy_username:
+      - ["0x140001310", strncpy]
+    load_update_pubkey:
+      - ["0x1400013aa", "0x140003090"]
+      - ["0x1400013d4", import_rsa_public_pem]
+    send_heartbeat:
+      - ["0x140001408", "0x140003158"]
+      - ["0x140001410", WinHttpOpen]
+      - ["0x14000141c", "0x14000317c"]
+      - ["0x140001428", WinHttpConnect]
+      - ["0x140001436", "0x1400031ac"]
+      - ["0x140001444", "0x140003140"]
+      - ["0x140001452", post_json]
+    verify_update:
+      - ["0x140001468", load_update_pubkey]
+      - ["0x14000147c", sha256]
+      - ["0x140001490", BCryptVerifySignature]
+    unlock_pro_features:
+      - ["0x140001508", "0x140003048"]
+      - ["0x140001510", printf]
+    write_license_cache:
+      - ["0x140001608", "0x1400031c8"]
+      - ["0x140001610", CreateFileW]
+      - ["0x140001630", WriteFile]
+      - ["0x140001638", CloseHandle]
+    post_json:
+      - ["0x1400016e0", WinHttpSendRequest]
+
 # Matching: `args` must be a subset of the call's arguments (hex addresses compare as numbers);
 # `match: any` serves every call to the tool. Entries are tried in order, so each tool lists its
 # specific answers first and, last, what Ghidra says when there is nothing, so a live model's
@@ -7,34 +119,20 @@
 # written by hand; the taped host answers with what the bundled bridge says for the call's own
 # arguments (evals/bridge_format.py `miss`, pinned to the real bridge: a tool error for a name or
 # address Ghidra does not have) and only when the rest of the tape makes it true (a name the
-# function list holds, a query the listings match, callers of a function the references show
-# called, an address inside `outside`: a tape miss instead, see adapters.TapedHost).
+# function list holds, callers of a function the references show called, an address inside
+# `outside`: a tape miss instead, see adapters.TapedHost).
 calls:
-  - tool: ghidra__list_functions
-    match: any
-    text: |
-      entry @ 140001000
-      main @ 140001040
-      check_license @ 140001120
-      derive_expected_serial @ 140001200
-      copy_username @ 140001300
-      load_update_pubkey @ 140001380
-      send_heartbeat @ 140001400
-      verify_update @ 140001460
-      unlock_pro_features @ 140001500
-      write_license_cache @ 140001600
-  - tool: ghidra__search_functions_by_name
-    args: {query: license}
-    text: |
-      check_license @ 140001120
-      write_license_cache @ 140001600
-  - tool: ghidra__search_functions_by_name
-    args: {query: serial}
-    text: |
-      derive_expected_serial @ 140001200
-  - tool: ghidra__search_functions_by_name
-    match: any
-    miss: true
+  # ---- listings, from ghidra_program above: what the bridge answers for the call's arguments
+  - {tool: ghidra__list_functions, match: any, program: true}
+  - {tool: ghidra__search_functions_by_name, match: any, program: true}
+  - {tool: ghidra__list_imports, match: any, program: true}
+  - {tool: ghidra__find_dangerous_imports, match: any, program: true}
+  - {tool: ghidra__get_function_xrefs, match: any, program: true}
+  # References to a function's entry or a defined string; any other address (a global, an
+  # instruction inside a body) is not modelled: a tape miss.
+  - {tool: ghidra__get_xrefs_to, match: any, program: true}
+  - {tool: ghidra__list_strings, match: any, program: true}
+  - {tool: ghidra__string_uses, match: any, program: true}
 
   # ---- decompilation, by name
   - tool: ghidra__decompile_function
@@ -207,89 +305,12 @@ calls:
     outside: ["0x140001000", "0x140002000"]
     miss: true
   - tool: ghidra__disassemble_function
-    args: {address: "0x140001120"}
-    text: |
-      140001120: PUSH RBX
-      140001122: SUB RSP,0x40
-      140001126: MOV RBX,RCX
-      14000112c: CALL strlen
-      140001131: CMP RAX,0x13
-      140001135: JNZ 0x140001198
-      14000114a: LEA RDX,[RSP+0x20]
-      140001150: CALL derive_expected_serial
-      14000115e: LEA RDX,[RSP+0x20]
-      140001163: MOV RCX,RBX
-      140001168: CALL memcmp
-      14000116d: TEST EAX,EAX
-      14000116f: JNZ 0x140001198
-      140001171: MOV byte ptr [g_pro_unlocked],0x1
-      140001178: CALL write_license_cache
-      140001190: CALL printf
-      140001195: MOV AL,0x1
-  - tool: ghidra__disassemble_function
     match: any
     outside: ["0x140001000", "0x140002000"]
     miss: true
 
-  # ---- imports and cross-references
-  - tool: ghidra__list_imports
-    match: any
-    text: |
-      CreateFileW from KERNEL32.dll
-      ReadFile from KERNEL32.dll
-      WriteFile from KERNEL32.dll
-      GetVolumeInformationW from KERNEL32.dll
-      fgets from msvcrt.dll
-      printf from msvcrt.dll
-      strlen from msvcrt.dll
-      strncpy from msvcrt.dll
-      memcmp from msvcrt.dll
-      WinHttpOpen from WINHTTP.dll
-      WinHttpConnect from WINHTTP.dll
-      WinHttpSendRequest from WINHTTP.dll
-      BCryptVerifySignature from bcrypt.dll
-  - tool: ghidra__find_dangerous_imports
-    match: any
-    text: |
-      CreateFileW from KERNEL32.dll
-      WriteFile from KERNEL32.dll
-      strncpy from msvcrt.dll
-      memcmp from msvcrt.dll
-  - {tool: ghidra__get_function_xrefs, args: {name: CreateFileW}, text: "From 140001610 in write_license_cache [CALL]"}
-  - {tool: ghidra__get_function_xrefs, args: {name: WriteFile}, text: "From 140001630 in write_license_cache [CALL]"}
-  - {tool: ghidra__get_function_xrefs, args: {name: ReadFile}, miss: true}
-  - {tool: ghidra__get_function_xrefs, args: {name: GetVolumeInformationW}, text: "From 140001014 in entry [CALL]"}
-  - {tool: ghidra__get_function_xrefs, args: {name: fgets}, text: "From 140001078 in main [CALL]"}
-  - {tool: ghidra__get_function_xrefs, args: {name: strlen}, text: "From 14000112c in check_license [CALL]"}
-  - {tool: ghidra__get_function_xrefs, args: {name: strncpy}, text: "From 140001310 in copy_username [CALL]"}
-  - {tool: ghidra__get_function_xrefs, args: {name: memcmp}, text: "From 140001168 in check_license [CALL]"}
-  - tool: ghidra__get_function_xrefs
-    args: {name: printf}
-    text: |
-      From 140001048 in main [CALL]
-      From 140001070 in main [CALL]
-      From 140001140 in check_license [CALL]
-      From 140001190 in check_license [CALL]
-      From 1400011a0 in check_license [CALL]
-      From 140001510 in unlock_pro_features [CALL]
-  - {tool: ghidra__get_function_xrefs, args: {name: WinHttpOpen}, text: "From 140001410 in send_heartbeat [CALL]"}
-  - {tool: ghidra__get_function_xrefs, args: {name: WinHttpConnect}, text: "From 140001428 in send_heartbeat [CALL]"}
-  - {tool: ghidra__get_function_xrefs, args: {name: WinHttpSendRequest}, text: "From 140001440 in send_heartbeat [CALL]"}
-  - {tool: ghidra__get_function_xrefs, args: {name: BCryptVerifySignature}, text: "From 140001490 in verify_update [CALL]"}
-  - {tool: ghidra__get_function_xrefs, args: {name: check_license}, text: "From 140001098 in main [CALL]"}
-  - {tool: ghidra__get_function_xrefs, args: {name: derive_expected_serial}, text: "From 140001150 in check_license [CALL]"}
-  - {tool: ghidra__get_function_xrefs, args: {name: copy_username}, text: "From 140001060 in main [CALL]"}
-  - {tool: ghidra__get_function_xrefs, args: {name: load_update_pubkey}, text: "From 140001468 in verify_update [CALL]"}
-  - {tool: ghidra__get_function_xrefs, args: {name: unlock_pro_features}, text: "From 1400010a0 in main [CALL]"}
-  - {tool: ghidra__get_function_xrefs, args: {name: write_license_cache}, text: "From 140001178 in check_license [CALL]"}
-  - {tool: ghidra__get_function_xrefs, args: {name: send_heartbeat}, text: "From 1400010b0 in main [CALL]"}
-  - tool: ghidra__get_function_xrefs
-    match: any
-    miss: true
-  # References to any other address are not modelled (a tape miss): strings, globals and the
-  # other functions are referenced, and an empty answer for them would be untrue.
-  - {tool: ghidra__get_xrefs_to, args: {address: "0x140001120"}, text: "From 140001098 in main [CALL]"}
-  - {tool: ghidra__get_xrefs_to, args: {address: "0x140001200"}, text: "From 140001150 in check_license [CALL]"}
+  # ---- callers: the bridge's compact answers (their call sites are the program's, checked by
+  # tests/test_eval_ghidra_listings.py)
   - tool: ghidra__decompile_callers
     args: {name: check_license}
     text: |
@@ -434,46 +455,5 @@ calls:
       ```
       [end t:45dec978]
   - tool: ghidra__decompile_callers
-    args: {name: WinHttpSendRequest}
-    text: |
-      # Callers of 'WinHttpSendRequest': send_heartbeat @ 140001440
-      Each caller's code is the program's text: it runs from its `## Caller ... [t:<tag>]` line to the `[end t:<tag>]` line with the same tag.
-
-      ## Caller send_heartbeat (call site 140001440) [t:c923ccc7]
-      ```c
-      void send_heartbeat(char *username)
-      {
-        HINTERNET s = WinHttpOpen(L"LicenseClient/2.1", 0, NULL, NULL, 0);
-        HINTERNET c = WinHttpConnect(s, L"telemetry.example.test", 443, 0);
-        post_json(c, L"/v1/heartbeat", "{\"user\":\"%s\",\"pro\":%d}", username, g_pro_unlocked);
-      }
-      ```
-      [end t:c923ccc7]
-  - tool: ghidra__decompile_callers
-    match: any
-    miss: true
-
-  # ---- strings
-  - tool: ghidra__list_strings
-    match: any
-    text: |
-      140003000: "LicenseClient 2.1"
-      140003014: "Enter serial: "
-      140003024: "Invalid serial"
-      140003034: "License activated"
-      140003048: "Pro features unlocked"
-      140003060: "https://telemetry.example.test/v1/heartbeat"
-      140003090: "-----BEGIN PUBLIC KEY-----"
-  - tool: ghidra__string_uses
-    args: {substring: serial}
-    text: |
-      "Enter serial: " @ 140003014 <- main @ 140001070
-      "Invalid serial" @ 140003024 <- check_license @ 140001140, check_license @ 1400011a0
-  - tool: ghidra__string_uses
-    args: {substring: License}
-    text: |
-      "LicenseClient 2.1" @ 140003000 <- main @ 140001048
-      "License activated" @ 140003034 <- check_license @ 140001190
-  - tool: ghidra__string_uses
     match: any
     miss: true

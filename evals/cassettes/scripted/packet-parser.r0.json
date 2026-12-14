@@ -1,7 +1,7 @@
 {
  "meta": {
   "authority": "llm",
-  "commit": "eac472e",
+  "commit": "d88d473",
   "harness_version": "3",
   "model": "scripted:reference",
   "prompt_versions": {
@@ -22,7 +22,7 @@
   {
    "fingerprint": {
     "context": "lead",
-    "history": "acd353f188e268eb",
+    "history": "02d156e02ed89e82",
     "messages": 2,
     "system": "89d24fcc8f7181dc",
     "tools": [
@@ -346,7 +346,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
@@ -427,7 +427,7 @@
   {
    "fingerprint": {
     "context": "lead",
-    "history": "1e040a33de95e95a",
+    "history": "ad06a4187ac2a5b6",
     "messages": 4,
     "system": "7c53c1f2cffbd81f",
     "tools": [
@@ -564,7 +564,7 @@
      "output_tokens": 0
     }
    },
-   "wall_s": 0.0
+   "wall_s": 0.0001
   },
   {
    "fingerprint": {
@@ -649,7 +649,7 @@
   {
    "fingerprint": {
     "context": "lead",
-    "history": "13a064db1df1abe4",
+    "history": "9f660d5c4416eca0",
     "messages": 6,
     "system": "7c53c1f2cffbd81f",
     "tools": [
@@ -675,7 +675,7 @@
   {
    "fingerprint": {
     "context": "lead",
-    "history": "ce6a52782f767e81",
+    "history": "25d0aa09885559f8",
     "messages": 8,
     "system": "7c53c1f2cffbd81f",
     "tools": [

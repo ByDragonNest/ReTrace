@@ -551,12 +551,26 @@ def test_the_bridge_matches_names_not_substrings(monkeypatch):
 
 
 def test_the_eval_tapes_render_the_bridges_own_answer():
-    """evals/corpus.py used to copy the bridge's substring filter; it now calls the same code."""
-    from evals import corpus
+    """evals/corpus.py used to copy the bridge's substring filter; it now calls the same code.
+    Since batch 17 every listing of a tape (the corpus's and the seed programs') goes through
+    `evals/bridge_format.listing_answer`, which calls the catalogue helper the bridge calls."""
+    from evals import bridge_format, corpus
 
     src = (ROOT / "evals" / "corpus.py").read_text(encoding="utf-8")
-    assert "_DANGEROUS_APIS" not in src and "dangerous_import_lines" in src
+    replica = (ROOT / "evals" / "bridge_format.py").read_text(encoding="utf-8")
+    assert "_DANGEROUS_APIS" not in src and "_DANGEROUS_APIS" not in replica
+    assert "dangerous_import_lines" in replica and "listing_answer" in src
     assert corpus._bridge_scan_limit() == 2000
+    assert bridge_format.listing_constants()["IMPORT_SCAN_LIMIT"] == 2000
+    # What a corpus tape answers is the helper's own answer on the tape's import listing.
+    helper = _load("_catalogue.py", "b17_corpus")
+    spec = corpus.load_spec(ROOT / "evals" / "targets" / "pe64_import_decoys")
+    calls = corpus.render(spec, "symbols")["calls"]
+    listed = next(e["text"] for e in calls if e["tool"] == "ghidra__list_imports")
+    dangerous = next(e["text"] for e in calls if e["tool"] == "ghidra__find_dangerous_imports")
+    lines = listed.rstrip("\n").split("\n")
+    assert dangerous.rstrip("\n") == "\n".join(helper.dangerous_import_lines(lines, 2000))
+    assert " -> EXTERNAL:" in listed
 
 
 # --------------------------------------------------------------------------- degraded and spawned

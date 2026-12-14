@@ -768,7 +768,11 @@ def _cited(finding: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]]
 # --------------------------------------------------------------------------- record facts
 _IDENT_RE = re.compile(r"(?<![0-9A-Za-z_$~.])[A-Za-z_~][A-Za-z0-9_~$]{0,127}"
                        r"(?:(?:::|\.)[A-Za-z_~][A-Za-z0-9_~$]{0,127}){0,8}")
-_HEXWORD_RE = re.compile(r"(?<![0-9A-Za-z_])(?:0x)?([0-9a-fA-F]{4,16})(?![0-9A-Za-z_])")
+#: A hex word of a record. Not a Ghidra EXTERNAL pseudo-address (`printf -> EXTERNAL:0000000e`
+#: in the bridge's import listing numbers the import, it is no address in the image: read as
+#: one, a large import table "mentions" every small RVA and file offset).
+_HEXWORD_RE = re.compile(r"(?<![0-9A-Za-z_])(?<!EXTERNAL:)(?:0x)?([0-9a-fA-F]{4,16})"
+                         r"(?![0-9A-Za-z_])")
 #: Ghidra's address-bearing labels (`DAT_140002000`, `PTR_...`, `LAB_...`, `FUN_...`).
 _LABEL_RE = re.compile(r"(?<![0-9A-Za-z_])(?:FUN|sub|DAT|PTR|LAB|UNK)_([0-9a-fA-F]{4,16})"
                        r"(?![0-9A-Za-z_])")
