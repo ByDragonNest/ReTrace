@@ -337,7 +337,7 @@ calls:
   - {tool: ghidra__get_function_xrefs, args: {name: accept}, text: "From 1400010b0 in main [CALL]"}
   - {tool: ghidra__get_function_xrefs, args: {name: CreateThread}, text: "From 1400010d0 in main [CALL]"}
   - {tool: ghidra__get_function_xrefs, args: {name: closesocket}, text: "From 1400011e0 in handle_client [CALL]"}
-  - {tool: ghidra__get_function_xrefs, args: {name: send}, text: "No references found"}
+  - {tool: ghidra__get_function_xrefs, args: {name: send}, miss: true}
   - {tool: ghidra__get_function_xrefs, args: {name: handle_client}, text: "From 1400010d0 in main [DATA]"}
   - {tool: ghidra__get_function_xrefs, args: {name: log_peer_name}, text: "From 140001270 in parse_packet [CALL]"}
   - {tool: ghidra__get_function_xrefs, args: {name: handle_admin}, text: "From 140001288 in parse_packet [CALL]"}
@@ -348,13 +348,14 @@ calls:
       From 140001098 in main [CALL]
       From 140001330 in log_peer_name [CALL]
       From 140001460 in run_admin_command [CALL]
+  # The misses below are `miss: true`: the bridge's own answer for the call's arguments, only
+  # when the rest of this tape makes it true (evals/bridge_format.py `miss`, adapters.TapedHost).
   - tool: ghidra__get_function_xrefs
     match: any
-    text: "No references found"
+    miss: true
+  # References to any other address are not modelled (a tape miss): an empty answer for a
+  # referenced string, global or function would be untrue.
   - {tool: ghidra__get_xrefs_to, args: {address: "0x140001240"}, text: "From 1400011c0 in handle_client [CALL]"}
-  - tool: ghidra__get_xrefs_to
-    match: any
-    text: "No references found"
   - tool: ghidra__decompile_callers
     args: {name: recv}
     text: |
@@ -440,13 +441,15 @@ calls:
       [end t:8a2407b0]
   - tool: ghidra__decompile_callers
     match: any
-    text: "No callers found"
+    miss: true
   - tool: ghidra__decompile_function
     match: any
-    text: "Function not found"
+    miss: true
+  # Outside the code only: an address inside it but not a function's entry is a tape miss.
   - tool: ghidra__decompile_function_by_address
     match: any
-    text: "No function found at this address"
+    outside: ["0x140001000", "0x140002000"]
+    miss: true
   - tool: ghidra__disassemble_function
     args: {address: "0x140001240"}
     text: |
@@ -464,13 +467,14 @@ calls:
       140001270: CALL log_peer_name
   - tool: ghidra__disassemble_function
     match: any
-    text: "No function found at this address"
+    outside: ["0x140001000", "0x140002000"]
+    miss: true
   - tool: ghidra__search_functions_by_name
     match: any
-    text: "No functions match"
+    miss: true
   - tool: ghidra__string_uses
     match: any
-    text: "No defined strings match"
+    miss: true
   # Runtime. Every answer below is the real server's on the world it names (see x64dbg_plugin
   # above). A breakpoint the tape does not model is a tape miss, not an answer the tool could
   # not give. The breakpoint on strcpy is hit while a packet with a 300-byte name is sent: asked

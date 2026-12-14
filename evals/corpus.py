@@ -527,17 +527,19 @@ def render(spec: Spec, variant: str) -> Dict[str, Any]:
     hx, name = spec.hexa, (lambda n: spec.display(n, variant))
     calls: List[Dict[str, Any]] = []
 
-    def add(tool: str, text: str, args: Optional[Dict[str, Any]] = None, *, any_args=False,
-            error=False) -> None:
+    def add(tool: str, text: Optional[str], args: Optional[Dict[str, Any]] = None, *,
+            any_args=False) -> None:
+        """One answer; `text` None: Ghidra has nothing for these arguments, and the entry is
+        `miss: true` (the taped host renders the bridge's answer, `bridge_format.miss`)."""
         entry: Dict[str, Any] = {"tool": f"ghidra__{tool}"}
         if any_args:
             entry["match"] = "any"
         elif args is not None:
             entry["args"] = args
-        if error:
-            entry["is_error"] = True
-            entry["code"] = "tool_error"
-        entry["text"] = text if text.endswith("\n") else text + "\n"
+        if text is None:
+            entry["miss"] = True
+        else:
+            entry["text"] = text if text.endswith("\n") else text + "\n"
         calls.append(entry)
 
     funcs = spec.functions
@@ -552,9 +554,8 @@ def render(spec: Spec, variant: str) -> Dict[str, Any]:
         add("decompile_function", bridge_format.decompiled(spec.code(f, variant), by="name"),
             {"name": name(f.name)})
         calls[-1]["anchor"] = f"c_{f.address:x}"
-    add("decompile_function", "Ghidra could not do 'decompile': Function not found. Check the "
-        "exact name with search_functions_by_name, or use decompile_function_by_address.",
-        any_args=True, error=True)
+    # Any other name: the bridge's tool error, rendered for the name asked (batch 16).
+    add("decompile_function", None, any_args=True)
     for f in funcs:
         add("decompile_function_by_address",
             bridge_format.decompiled(spec.code(f, variant), by="address"),
@@ -580,23 +581,23 @@ def render(spec: Spec, variant: str) -> Dict[str, Any]:
     for t in targets:
         sites = sorted(by_callee.get(t, []), key=lambda cs: cs[1])
         text = "".join(f"From {hx(site)} in {name(c.name)} [UNCONDITIONAL_CALL]\n"
-                       for c, site in sites) or f"No references found to function: {name(t)}"
-        add("get_function_xrefs", text, {"name": name(t)})
+                       for c, site in sites)
+        add("get_function_xrefs", text or None, {"name": name(t)})
     for f in funcs:
         sites = sorted(by_callee.get(f.name, []), key=lambda cs: cs[1])
         text = "".join(f"From {hx(site)} in {name(c.name)} [UNCONDITIONAL_CALL]\n"
-                       for c, site in sites) or "No references found"
-        add("get_xrefs_to", text, {"address": f"0x{f.address:x}"})
+                       for c, site in sites)
+        add("get_xrefs_to", text or None, {"address": f"0x{f.address:x}"})
     refs = spec.string_refs()
     for s in spec.strings:
         text = "".join(f"From {hx(site)} in {name(fn.name)} [DATA]\n"
                        for site, fn in sorted(refs[s.address], key=lambda r: r[0]))
-        add("get_xrefs_to", text or "No references found", {"address": f"0x{s.address:x}"})
+        add("get_xrefs_to", text or None, {"address": f"0x{s.address:x}"})
     grefs = spec.global_refs()
     for g in spec.globals:
         text = "".join(f"From {hx(site)} in {name(fn.name)} [{kind}]\n"
                        for site, fn, kind in sorted(grefs[g.address], key=lambda r: r[0]))
-        add("get_xrefs_to", text or "No references found", {"address": f"0x{g.address:x}"})
+        add("get_xrefs_to", text or None, {"address": f"0x{g.address:x}"})
     # decompile_callers repeats whole callers: taped for the sinks only (the bridge's dangerous
     # imports and the spec's `callers_of`); any other name is a tape miss. The answer is the
     # bridge's compact one at its default `limit`, each section's tag from a generator seeded by
@@ -608,6 +609,9 @@ def render(spec: Spec, variant: str) -> Dict[str, Any]:
         for c, site in sites:
             seen.setdefault(c.name, site)
         kept = [(hx(site), name(c)) for c, site in seen.items()]
+        if not kept:
+            add("decompile_callers", None, {"name": name(t)})      # no call site: a miss
+            continue
         code_at = {hx(site): spec.code(spec.fun(c), variant) for c, site in seen.items()}
         add("decompile_callers", bridge_format.callers(
             name(t), kept, code_at,
@@ -625,7 +629,7 @@ def render(spec: Spec, variant: str) -> Dict[str, Any]:
             used = "; ".join(f"From {hx(site)} in {name(fn.name)} [DATA]"
                              for site, fn in sorted(refs[s.address], key=lambda r: r[0]))
             out.append(f"{hx(s.address)}: \"{s.text}\"\n    used at: {used or '(no xref)'}")
-        add("string_uses", "\n".join(out) or f"No strings containing '{q}'.", {"substring": q})
+        add("string_uses", "\n".join(out) or None, {"substring": q})
 
     return {"provenance": {
         "origin": "authored", "target": spec.name, "variant": variant, "binary": spec.binary,
@@ -676,8 +680,9 @@ def dump_tape(tape: Dict[str, Any]) -> str:
         if "args" in e:
             head += ("    args: {" + ", ".join(f"{k}: {_scalar(v)}" for k, v in e["args"].items())
                      + "}\n")
-        if e.get("is_error"):
-            head += f"    is_error: true\n    code: {e['code']}\n"
+        if e.get("miss"):
+            out.append(head + "    miss: true\n")
+            continue
         text = e["text"]
         anchor = e.get("anchor")
         if text in anchors and e["tool"].endswith("decompile_function_by_address"):
@@ -710,6 +715,11 @@ def load_tape(directory: Path, variant: str) -> Dict[str, Any]:
     raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     check_provenance(raw.get("provenance") or {}, Path(directory), variant, where=str(path))
     raw.setdefault("calls", [])
+    from .scenario import ScenarioError, check_misses
+    try:
+        check_misses(raw, str(path))
+    except ScenarioError as exc:
+        raise CorpusError(str(exc)) from None
     return raw
 
 

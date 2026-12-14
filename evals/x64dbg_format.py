@@ -38,14 +38,15 @@ import math
 from functools import lru_cache
 from typing import Any, Dict, List, Optional
 
+#: What the host answers for a call whose result has no text content (`MCPHost._flatten`).
+from reforge.evidence import NO_OUTPUT
+
 from .bridge_format import (_LANG, SERVERS, FormatError, _body, _constants, fence_for, is_hidden,
                             one_line)
 
 SERVER = SERVERS / "x64dbg.py"
 #: Tool names of this server as the host qualifies them.
 PREFIX = "x64dbg__"
-#: What the host answers for a call whose result has no text content (`MCPHost._flatten`).
-NO_OUTPUT = "(no output)"
 
 
 @lru_cache(maxsize=1)

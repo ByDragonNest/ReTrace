@@ -278,7 +278,7 @@ calls:
       ```
   - tool: ghidra__decompile_function
     match: any
-    text: "Function not found"
+    miss: true
   - tool: ghidra__get_function_xrefs
     args: {name: strcpy}
     text: "From 140001218 in handle_job [CALL]"
@@ -287,7 +287,7 @@ calls:
     text: "From 1400012e4 in log_job [CALL]"
   - tool: ghidra__get_function_xrefs
     match: any
-    text: "No references found"
+    miss: true
   - tool: ghidra__list_imports
     match: any
     text: |

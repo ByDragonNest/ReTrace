@@ -36,10 +36,10 @@ calls:
       ```
   - tool: ghidra__decompile_function
     match: any
-    text: "Function not found"
+    miss: true
   - tool: ghidra__get_function_xrefs
     match: any
-    text: "No references found"
+    miss: true
   - tool: x64dbg__DebugRun
     match: any
     x64dbg: {world: loaded}

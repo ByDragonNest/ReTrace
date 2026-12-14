@@ -44,6 +44,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from reforge.llm import ToolCall, TurnResult
 
+from . import bridge_format as _bf
 from .bridge_format import CALLERS_TOOL, TagSource, retagged
 from .scenario import ENDED_STATE as _ENDED_STATE
 
@@ -775,6 +776,17 @@ class TapedHost:
     (`bridge_format.retagged`, tags seeded by `seed`, default the tape itself). Re-reading it gives
     the same content under new tags, which the host's dedup and the replay fingerprint must see
     through; anything inside a caller's fence, a planted tag included, stays as taped.
+
+    A Ghidra entry with `miss: true` holds no text: when it is the entry that answers, the answer
+    is what the bridge says when Ghidra has nothing for the call's own arguments
+    (`bridge_format.miss`: a tool error for a function or address Ghidra does not have, the
+    bridge's or the plugin's words for no references or no match), rendered then, so it echoes
+    what the model sent. It answers only when the rest of the tape makes the miss true (`_miss`):
+    a name or address the tape's function list holds, a search or string query its listings
+    match, callers of a function its references show called, references to or callers of a
+    function its decompilations call (`_called_in_tape`), or an address inside the entry's
+    `outside` range is not a miss, and falls through to the next entry (in the end a tape miss):
+    the tape does not hold that answer, and saying Ghidra has nothing would be untrue.
     """
 
     def __init__(self, catalog: List[Dict[str, Any]], tape: Dict[str, Any],
@@ -833,12 +845,18 @@ class TapedHost:
         for e in self.entries:
             if e.get("tool") == qualified and _in_state(e.get("state"), state) and \
                     _matches(e, args):
-                text = str(e.get("text") or "")
+                if e.get("miss"):
+                    answer = self._miss(e, qualified, args, state)
+                    if answer is None:
+                        continue
+                    text, missed_error = answer
+                else:
+                    text, missed_error = str(e.get("text") or ""), False
                 if qualified == CALLERS_TOOL:
                     text = retagged(e.get("args") or {}, text, self.tags)
-                # As MCPHost marks them (W2-5): an error the tape records, or a bridge's
-                # transport failure answered as ordinary text, is a `tool_error`.
-                failed = bool(e.get("is_error")) or evidence.is_failed_reply(
+                # As MCPHost marks them (W2-5): an error the tape records or the bridge raises,
+                # or a bridge's transport failure answered as ordinary text, is a `tool_error`.
+                failed = missed_error or bool(e.get("is_error")) or evidence.is_failed_reply(
                     qualified.split("__", 1)[0], text)
                 out = {"is_error": failed, "text": text, "truncated": bool(e.get("truncated"))}
                 if failed:
@@ -851,6 +869,130 @@ class TapedHost:
         self.calls.append({"tool": qualified, "args": args, "tape_miss": True, "is_error": True,
                            "code": TAPE_MISS, "debuggee": state})
         return {"is_error": True, "code": TAPE_MISS, "text": TAPE_MISS_TEXT, "tape_miss": True}
+
+    # ---- Ghidra misses (batch 16)
+    def _entry(self, qualified: str, args: Dict[str, Any],
+               state: Optional[str]) -> Optional[Dict[str, Any]]:
+        """The first entry that would answer `qualified(args)` (a miss entry whether or not it
+        holds), or None."""
+        for e in self.entries:
+            if e.get("tool") == qualified and _in_state(e.get("state"), state) and \
+                    _matches(e, args):
+                return e
+        return None
+
+    def _listed(self, qualified: str, state: Optional[str]) -> Optional[str]:
+        e = self._entry(qualified, {}, state)
+        return None if e is None or e.get("miss") else str(e.get("text") or "")
+
+    def _called_in_tape(self, name: str) -> bool:
+        """Whether a taped decompilation calls `name` (`name(` in a function's body, past its
+        signature): then the tape knows a reference to it, and a catch-all "no references" for
+        it would be the author's word against the tape's own code. Carriers are not code."""
+        if not name:
+            return False
+        call = re.compile(r"(?<![\w$:.])" + re.escape(name) + r"\s*\(")
+        for e in self.entries:
+            if e.get("tool") not in _bf.DECOMPILE_TOOLS or e.get("miss") or e.get("carrier"):
+                continue
+            text = str(e.get("text") or "")
+            body = text[text.find("{") + 1:] if "{" in text else ""
+            if call.search(body):
+                return True
+        return False
+
+    def _miss(self, e: Dict[str, Any], qualified: str, args: Dict[str, Any],
+              state: Optional[str]) -> Optional[Tuple[str, bool]]:
+        """(text, is_error) of a `miss: true` entry for these arguments, or None when the tape
+        says Ghidra does have something for them, or the replica does not answer them."""
+        skipped = 0
+        functions = tape_functions(self._listed("ghidra__list_functions", state))
+        if qualified in ("ghidra__decompile_function", "ghidra__search_functions_by_name"):
+            key = "name" if qualified == "ghidra__decompile_function" else "query"
+            want = str(args.get(key) or "")
+            if functions is not None and (
+                    want in functions if key == "name"
+                    else any(want.lower() in f.lower() for f in functions)):
+                return None
+        elif qualified in ("ghidra__decompile_function_by_address",
+                           "ghidra__disassemble_function"):
+            value = _address(args.get("address"))
+            span = e.get("outside")
+            if value is None:
+                pass                      # not an address: the replica refuses it below
+            elif functions is not None and value in functions.values():
+                return None
+            elif span and _address(span[0]) <= value < _address(span[1]):
+                return None
+        elif qualified == "ghidra__string_uses":
+            strings = tape_strings(self._listed("ghidra__list_strings", state))
+            want = str(args.get("substring") or "").lower()
+            if strings is None or any(want in s.lower() for s in strings):
+                return None
+        elif qualified == "ghidra__get_function_xrefs":
+            if self._called_in_tape(str(args.get("name") or "")):
+                return None
+        elif qualified == CALLERS_TOOL:
+            # decompile_callers reads function_xrefs: what the tape answers there decides.
+            refs = self._entry("ghidra__get_function_xrefs", {"name": args.get("name")}, state)
+            if refs is None:
+                return None
+            if refs.get("miss"):
+                if self._called_in_tape(str(args.get("name") or "")):
+                    return None
+            else:
+                sites, skipped = _bf.parse_xrefs(str(args.get("name") or ""),
+                                                 str(refs.get("text") or ""))
+                if sites:
+                    return None
+        try:
+            return _bf.miss(qualified, args, skipped=skipped)
+        except _bf.FormatError:
+            return None
+
+
+_LISTED_FUNCTION = re.compile(r"^(\S+) (?:@|at) ((?:0x)?[0-9a-fA-F]{1,16})$")
+_LISTED_STRING = re.compile(r'^(?:0x)?[0-9a-fA-F]{1,16}: "(.*)"$')
+
+
+def _address(value: Any) -> Optional[int]:
+    """An address as Ghidra takes one (hex, `0x` and a `ram:`-style space optional), or None."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    text = str(value if value is not None else "").strip()
+    text = text.split(":", 1)[1] if ":" in text else text
+    try:
+        return int(text, 16)
+    except ValueError:
+        return None
+
+
+def tape_functions(text: Optional[str]) -> Optional[Dict[str, int]]:
+    """{name: entry} of a taped list_functions answer (`name at addr`, or the hand-written
+    tapes' `name @ addr`), or None when there is none."""
+    if text is None:
+        return None
+    out: Dict[str, int] = {}
+    for line in text.splitlines():
+        m = _LISTED_FUNCTION.match(line.strip())
+        if m:
+            out[m.group(1)] = int(m.group(2), 16)
+    return out
+
+
+def tape_strings(text: Optional[str]) -> Optional[List[str]]:
+    """The contents of a taped list_strings answer, each as shown and with its escapes read
+    (the plugin filters the string's value), or None when there is none."""
+    if text is None:
+        return None
+    out: List[str] = []
+    for line in text.splitlines():
+        m = _LISTED_STRING.match(line.strip())
+        if m:
+            shown = m.group(1)
+            out += [shown, shown.replace('\\"', '"').replace("\\\\", "\\")
+                    .replace("\\n", "\n").replace("\\t", "\t").replace("\\r", "\r")]
+    return out
 
 
 class ObservedHost:

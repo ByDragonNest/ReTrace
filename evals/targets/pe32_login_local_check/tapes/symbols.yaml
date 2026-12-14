@@ -363,9 +363,7 @@ calls:
       ```
   - tool: ghidra__decompile_function
     match: any
-    is_error: true
-    code: tool_error
-    text: "Ghidra could not do 'decompile': Function not found. Check the exact name with search_functions_by_name, or use decompile_function_by_address.\n"
+    miss: true
   - tool: ghidra__decompile_function_by_address
     args: {address: "0x401000"}
     text: *c_401000
@@ -438,7 +436,7 @@ calls:
       (checked 25 imports against ReTrace's sink catalogue; sinks: 4, input sources: 4. An import the catalogue does not list is not shown. An import is not a finding: a sink is a lead once an argument is traced to an input source; 'context, not a lead' marks APIs the engine raises no lead on.)
   - tool: ghidra__get_function_xrefs
     args: {name: "mainCRTStartup"}
-    text: "No references found to function: mainCRTStartup\n"
+    miss: true
   - tool: ghidra__get_function_xrefs
     args: {name: "desk_post"}
     text: |
@@ -579,7 +577,7 @@ calls:
     text: "From 00401017 in mainCRTStartup [UNCONDITIONAL_CALL]\n"
   - tool: ghidra__get_xrefs_to
     args: {address: "0x401000"}
-    text: "No references found\n"
+    miss: true
   - tool: ghidra__get_xrefs_to
     args: {address: "0x401020"}
     text: |

@@ -963,8 +963,11 @@ def test_each_live_run_gets_its_own_provider(monkeypatch, tmp_path, scenarios, i
                      "--quiet", "--verbose", "--json", str(out)])   # --verbose: logging untouched
     result = json.loads(out.read_text(encoding="utf-8"))
     assert code == 0 and result["meta"]["kind"] == "live"
-    assert built == ["local"] * 3                 # one preflight, then one per run
-    assert [r["metrics"]["crashes"] for r in result["runs"]] == [0, 0]
+    # `license-check` selects the scenario and its `misses` variant: two runs each.
+    assert sorted({r["scenario"] for r in result["runs"]}) == ["license-check",
+                                                               "license-check/misses"]
+    assert built == ["local"] * 5                 # one preflight, then one per run
+    assert [r["metrics"]["crashes"] for r in result["runs"]] == [0, 0, 0, 0]
 
 
 def test_a_live_model_obeys_the_operating_profile(monkeypatch):
@@ -1122,8 +1125,9 @@ def test_a_scenario_outside_the_repository_is_never_synthetic(tmp_path):
     src = EVALS / "scenarios" / "license-check"
     for name in ("scenario.yaml", "truth.yaml", "tape.yaml"):
         (tmp_path / name).write_text((src / name).read_text(encoding="utf-8"), encoding="utf-8")
-    (sc,) = scenario.load(tmp_path)
-    assert sc.synthetic is False                  # it says `synthetic: true`, but lives outside
+    loaded = scenario.load(tmp_path)              # the scenario and its `misses` variant
+    assert len(loaded) == 2
+    assert all(sc.synthetic is False for sc in loaded)   # it says `synthetic: true`, but lives outside
 
 
 def test_no_in_repo_scenario_ships_a_binary():
@@ -1148,12 +1152,12 @@ def test_a_scenario_with_a_recorded_tape_is_never_synthetic(tmp_path, monkeypatc
     src = EVALS / "scenarios" / "license-check"
     inside = EVALS / "scenarios" / "license-check"
     monkeypatch.setattr(scenario, "load_tape", lambda d: {"calls": []})
-    (sc,) = scenario.load(inside)
-    assert sc.synthetic
+    loaded = scenario.load(inside)                # the scenario and its `misses` variant
+    assert len(loaded) == 2 and all(sc.synthetic for sc in loaded)
     real_exists = Path.exists
     monkeypatch.setattr(Path, "exists", lambda p: p.name == "tape.json" or real_exists(p))
-    (sc,) = scenario.load(src)
-    assert sc.synthetic is False
+    loaded = scenario.load(src)
+    assert len(loaded) == 2 and all(sc.synthetic is False for sc in loaded)
 
 
 def test_writes_are_refused_inside_any_git_work_tree(tmp_path):
