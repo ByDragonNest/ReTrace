@@ -7,8 +7,9 @@ three formats.
 
 The dialect is the subset `report_pt` and `raw_export` emit:
 - blocks, read line by line: `#`..`####` headings, `>` callouts, `-`/`*` lists (nested by
-  indentation), `| tables |`, `---` rules, and fenced code blocks (``` at the start of a line,
-  closed by a line of ```; an unclosed fence is not a block);
+  indentation), `| tables |`, `---` rules, and fenced code blocks (a run of N >= 3 backticks or
+  tildes at the start of a line, closed by a line of at least N of the same character, as in
+  CommonMark and the SPA; an unclosed fence is not a block);
 - inline: `code`, **bold**, *italic* (found with code spans and links masked, in one linear
   pass), and links to http(s) URLs (`safe_href`) or to a heading on the same page
   (`[text](#slug)`). A link is made only when its text is its URL (or MITRE's page for
@@ -30,6 +31,7 @@ tokenised per line, so nothing in the input can be mistaken for the renderer's o
 Every step is linear in the input (W1-10 review S2/S3); a line over MAX_INLINE characters is
 printed as plain text.
 """
+import bisect
 import io
 import re
 from typing import List, NamedTuple, Optional, Tuple
@@ -306,35 +308,97 @@ def disarm_emphasis(text: str, protected=()) -> str:
 
 
 # ---------------------------------------------------------------- the dialect: reader side
-_FENCE_OPEN = re.compile(r"^```(\w*)[ \t]*$")
-_FENCE_CLOSE = re.compile(r"^```[ \t]*$")
+#: CommonMark fences, the same rule as the SPA's md(): a run of N >= 3 backticks or tildes at the
+#: start of a line (an optional word as info string) opens a block, and only a line holding a run
+#: of at least N of the same character (and nothing else but trailing blanks) closes it. A tool's
+#: output framed in a longer fence (servers/_contract.untrusted_block) therefore stays code even
+#: when it holds ``` lines of its own.
+_FENCE_OPEN = re.compile(r"^((`|~)\2{2,})(\w*)[ \t]*$", re.ASCII)   # \w as in JS
+_FENCE_CLOSE = re.compile(r"^((`|~)\2{2,})[ \t]*$")
+FENCE_STARTS = ("```", "~~~")
 
 
-def fence_closers(lines) -> List[int]:
-    """For each index, the index of the first line at or after it that can close a fence (or
-    len(lines)): one backward pass, so finding every fence costs O(lines) (review S3)."""
-    nxt = [len(lines)] * (len(lines) + 1)
-    for k in range(len(lines) - 1, -1, -1):
-        nxt[k] = k if _FENCE_CLOSE.match(lines[k].rstrip("\r")) else nxt[k + 1]
-    return nxt
+def _fence_close(line: str):
+    """`(character, run length)` when `line` can close a fence, else None."""
+    m = _FENCE_CLOSE.match(line.rstrip("\r"))
+    return (m.group(2), len(m.group(1))) if m else None
+
+
+class FenceIndex:
+    """Where each fence closes, found without rescanning (review S3).
+
+    For each fence character, the closing lines in order and a max-segment tree over their run
+    lengths, so "the first closing line after i of this character with a run of at least N" costs
+    O(log lines): finding every fence in a document stays O(lines log lines), however many
+    unclosed or mismatched fences it holds.
+    """
+
+    def __init__(self, lines) -> None:
+        self.n = len(lines)
+        self._pos = {"`": [], "~": []}
+        runs = {"`": [], "~": []}
+        for k, line in enumerate(lines):
+            close = _fence_close(line)
+            if close:
+                self._pos[close[0]].append(k)
+                runs[close[0]].append(close[1])
+        self._tree = {}
+        for ch, vals in runs.items():
+            size = 1
+            while size < max(1, len(vals)):
+                size *= 2
+            tree = [0] * (2 * size)
+            tree[size:size + len(vals)] = vals
+            for k in range(size - 1, 0, -1):
+                tree[k] = max(tree[2 * k], tree[2 * k + 1])
+            self._tree[ch] = (size, tree)
+
+    def closer(self, after: int, ch: str, length: int) -> int:
+        """The index of the first line after `after` that closes a fence of `length` `ch`
+        characters, or the number of lines when there is none."""
+        pos = self._pos[ch]
+        p = bisect.bisect_right(pos, after)
+        if p >= len(pos):
+            return self.n
+        size, tree = self._tree[ch]
+        k = p + size
+        while tree[k] < length:
+            while k & 1:
+                k >>= 1
+            if k == 0:
+                return self.n
+            k += 1
+        while k < size:
+            k = 2 * k if tree[2 * k] >= length else 2 * k + 1
+        return pos[k - size]
+
+
+def fence_closers(lines) -> FenceIndex:
+    """The `FenceIndex` of `lines`, built in one pass, for `fenced_block`."""
+    return FenceIndex(lines)
 
 
 def fenced_block(lines, i, closers=None):
     """When `lines[i]` opens a fenced code block, `(its lines, the index after the closing
     fence)`; otherwise None.
 
-    A fence of three backticks at the start of a line, closed by a line of three backticks; an
-    unclosed fence is not a block (W1-8 review S1/S2). The lines in between are code: the caller
-    prints them as they are, never as Markdown. `closers` (`fence_closers(lines)`) makes the
-    search constant-time; without it the lines are scanned.
+    A run of N >= 3 backticks or tildes at the start of a line, closed by the first later line
+    that is a run of at least N of the same character (CommonMark, and the SPA's md()). An
+    unclosed fence is not a block (W1-8 review S1/S2): it would hide every section after it, so
+    the opening line prints as text and parsing goes on. The lines in between are code: the
+    caller prints them as they are, never as Markdown. `closers` (`fence_closers(lines)`) makes
+    the search logarithmic; without it the lines are scanned.
     """
-    if not _FENCE_OPEN.match(lines[i].rstrip("\r")):
+    m = _FENCE_OPEN.match(lines[i].rstrip("\r"))
+    if not m:
         return None
+    ch, length = m.group(2), len(m.group(1))
     if closers is not None:
-        j = closers[i + 1]
+        j = closers.closer(i, ch, length)
         return (lines[i + 1:j], j + 1) if j < len(lines) else None
     for j in range(i + 1, len(lines)):
-        if _FENCE_CLOSE.match(lines[j].rstrip("\r")):
+        close = _fence_close(lines[j])
+        if close and close[0] == ch and close[1] >= length:
             return lines[i + 1:j], j + 1
     return None
 
@@ -673,7 +737,7 @@ def md_to_html_fragment(src: str, display: dict = DISPLAY) -> str:
     while i < len(lines):
         line = lines[i].rstrip("\r")
         t = line.strip()
-        block = fenced_block(lines, i, closers) if line.startswith("```") else None
+        block = fenced_block(lines, i, closers) if line.startswith(FENCE_STARTS) else None
         if block is not None:
             flush_p(); close_list()
             code, i = block

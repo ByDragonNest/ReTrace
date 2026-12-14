@@ -448,8 +448,9 @@ function md(src, opts){
   // used to open one there and flip every pairing after it. As in CommonMark, a fence of N>=3
   // backticks or tildes is closed only by a line of at least N of the same character, so a
   // tool's output framed in a longer fence (servers/_contract.untrusted_block) stays code even
-  // when it holds ``` lines of its own.
-  src = src.replace(/^((`|~)\2{2,})(\w*)[ \t]*\r?\n([\s\S]*?)^\1\2*[ \t]*\r?$/gm,(m,f,ch,l,c)=>{blocks.push(`<pre><code>${esc(c.replace(/\n$/,""))}</code></pre>`);return `\u0000${blocks.length-1}\u0000`;});
+  // when it holds ``` lines of its own. A line starts only after \n (no `m` flag): U+2028, U+2029
+  // or a lone \r must not start a fence here when the exporters, which split on \n, see none.
+  src = src.replace(/(?<![^\n])((`|~)\2{2,})(\w*)[ \t]*\r?\n([\s\S]*?)(?<![^\n])\1\2*[ \t]*\r?(?![^\n])/g,(m,f,ch,l,c)=>{blocks.push(`<pre><code>${esc(c.replace(/\n$/,""))}</code></pre>`);return `\u0000${blocks.length-1}\u0000`;});
   src = esc(src);
   // Inline code is set aside so emphasis and links never rewrite it, then put back.
   src = src.replace(/`([^`]+)`/g,(m,c)=>{codes.push(`<code>${c}</code>`);return `\u0000c${codes.length-1}\u0000`;});

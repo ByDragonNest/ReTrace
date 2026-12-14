@@ -1798,7 +1798,9 @@ async def _auth_guard(request: Request, call_next):
                                SESSION_COOKIE_OPERATOR, SESSION_OPERATOR)
 
         try:
-            request.state.principal = _idp.resolve(request, config)
+            # Answered on the loop from cached key material; only a JWKS or discovery fetch runs
+            # in a worker thread, through OIDC's own small limiter (identity_providers).
+            request.state.principal = await _idp.resolve_async(request, config)
             if request.state.principal is LOCAL_OPERATOR:
                 if admitted == _auth.LOOPBACK_TRUST:
                     # Loopback trust is not the analyst's session: none of SESSION_ONLY.
@@ -1815,8 +1817,15 @@ async def _auth_guard(request: Request, call_next):
         except _idp.IdentityProviderUnavailable as exc:
             # 503, not 401: the credential may be perfectly good and we simply cannot check it.
             # Answering 401 would tell an operator their users' logins broke when the IdP is down.
+            # The detail (the provider's URLs, the exception text) is for the operator's log,
+            # never for an unauthenticated caller.
+            logging.getLogger("reforge.identity").warning(
+                "identity provider unavailable: %s", exc)
             return JSONResponse(
-                _error_body("identity_provider_unavailable", str(exc), 503), status_code=503)
+                _error_body("identity_provider_unavailable",
+                            "The identity provider could not be used to check this credential. "
+                            "Try again later; the server log has the reason.", 503),
+                status_code=503)
         if request.state.principal is ANONYMOUS or request.state.principal.is_anonymous():
             # The shared token got them through the door; it does not say who they are. On a
             # profile that requires an identity provider, that is not enough.

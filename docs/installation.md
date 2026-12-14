@@ -257,7 +257,18 @@ What you still have to provide: an OIDC issuer and this API's audience
 accept tokens the issuer signed for any application. Groups in the roles claim grant a role only
 through `oidc_role_map` (`{"sec-team": "security_manager"}`); an unmapped group grants nothing,
 even one spelled like a ReTrace role, so a provider that already emits `analyst` needs
-`{"analyst": "analyst"}`. And a backup of the state directory — see
+`{"analyst": "analyst"}`. The issuer's signing keys (JWKS, and the discovery document when
+`oidc_jwks_url` is not set) are cached per process. A fetched key set is trusted for 5 minutes
+from the fetch, so a key the provider withdraws is still accepted for up to 5 minutes after the
+last fetch that saw it. A token whose key is not in the cached set (a newly published key)
+triggers at most one refresh per 30 seconds per issuer; until a refresh finds the key, the token
+is refused (401). After any failed fetch (unreachable, timeout, a body that is not a key set),
+the provider is not contacted for 5 seconds: requests that need a fetch get 503 meanwhile, while
+tokens signed with a key in a still-valid cached set keep working. Fetches run in a small pool of
+worker threads (4) separate from the event loop; when all are busy, a request that needs one gets
+503 instead of waiting. On the team profile, a discovered `jwks_uri` must be https on the issuer's
+host (set `oidc_jwks_url` explicitly otherwise). Changing `oidc_issuer` or `oidc_jwks_url`
+needs no cache flush: keys are cached per issuer and URL. And a backup of the state directory — see
 [Where state lives](#where-state-lives). What you do
 **not** have to provide: a database server, a queue, or a reverse proxy. SQLite with optimistic
 locking handles a handful of analysts; the limit is concurrent *writers*, and the symptom when you
